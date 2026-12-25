@@ -445,6 +445,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecPopcnt { .. }
         | MKind::VecUDot { .. }
         | MKind::VecSDot { .. }
+        | MKind::VecMaddWD { .. }
         | MKind::VecSadZero { .. }
         | MKind::VecSelect { .. }
         | MKind::VecLoad { .. }

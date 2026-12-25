@@ -4,11 +4,13 @@ use std::collections::VecDeque;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, DataId, EhAux, FuncId, Function, Inst,
-    InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId,
+    AsmOperandKind, BlockId, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred,
+    Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::callgraph::CallGraph;
+use crate::analysis::cfg::CfgInfo;
+use crate::analysis::dom::DomTree;
 
 /// Stack-slot escape lattice (`NoEscape < ArgEscape < GlobalEscape`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,32 +68,44 @@ pub enum AllocatorKind {
     NoAllocShimMarker,
 }
 
-/// Classifies a plain or Rust v0-mangled global allocator symbol name.
+/// Classifies a plain or Rust v0-mangled global/default allocator symbol name.
 pub fn classify_allocator_symbol(name: &str) -> Option<AllocatorKind> {
     match name {
-        "__rust_alloc" | "___rust_alloc" => return Some(AllocatorKind::Alloc),
-        "__rust_alloc_zeroed" | "___rust_alloc_zeroed" => return Some(AllocatorKind::AllocZeroed),
-        "__rust_realloc" | "___rust_realloc" => return Some(AllocatorKind::Realloc),
-        "__rust_dealloc" | "___rust_dealloc" => return Some(AllocatorKind::Dealloc),
+        "__rust_alloc" | "___rust_alloc" | "__rdl_alloc" | "___rdl_alloc" => {
+            return Some(AllocatorKind::Alloc);
+        }
+        "__rust_alloc_zeroed"
+        | "___rust_alloc_zeroed"
+        | "__rdl_alloc_zeroed"
+        | "___rdl_alloc_zeroed" => return Some(AllocatorKind::AllocZeroed),
+        "__rust_realloc" | "___rust_realloc" | "__rdl_realloc" | "___rdl_realloc" => {
+            return Some(AllocatorKind::Realloc);
+        }
+        "__rust_dealloc" | "___rust_dealloc" | "__rdl_dealloc" | "___rdl_dealloc" => {
+            return Some(AllocatorKind::Dealloc);
+        }
         "__rust_no_alloc_shim_is_unstable_v2" | "___rust_no_alloc_shim_is_unstable_v2" => {
             return Some(AllocatorKind::NoAllocShimMarker);
         }
         _ => {}
     }
-    if name.starts_with("_R") {
-        if name.ends_with("7___rustc12___rust_alloc") {
+    let v0 = name.strip_prefix("__R").map(|_| &name[1..]).unwrap_or(name);
+    if v0.starts_with("_R") {
+        if v0.ends_with("7___rustc12___rust_alloc") || v0.ends_with("7___rustc11___rdl_alloc") {
             return Some(AllocatorKind::Alloc);
         }
-        if name.ends_with("7___rustc19___rust_alloc_zeroed") {
+        if v0.ends_with("7___rustc19___rust_alloc_zeroed")
+            || v0.ends_with("7___rustc18___rdl_alloc_zeroed")
+        {
             return Some(AllocatorKind::AllocZeroed);
         }
-        if name.ends_with("7___rustc14___rust_realloc") {
+        if v0.ends_with("7___rustc14___rust_realloc") || v0.ends_with("7___rustc13___rdl_realloc") {
             return Some(AllocatorKind::Realloc);
         }
-        if name.ends_with("7___rustc14___rust_dealloc") {
+        if v0.ends_with("7___rustc14___rust_dealloc") || v0.ends_with("7___rustc13___rdl_dealloc") {
             return Some(AllocatorKind::Dealloc);
         }
-        if name.ends_with("7___rustc35___rust_no_alloc_shim_is_unstable_v2") {
+        if v0.ends_with("7___rustc35___rust_no_alloc_shim_is_unstable_v2") {
             return Some(AllocatorKind::NoAllocShimMarker);
         }
     }
@@ -1166,6 +1180,674 @@ pub(crate) fn alias_decomposed(
     alias_decomposed_inner(func, escapes, None, d1, size1, d2, size2)
 }
 
+/// Inclusive unsigned value range `[min, max]` for an integer SSA value of width `<= 64`,
+/// representing its unsigned bit-value in `[0, 2^width - 1]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedRange {
+    pub min: u64,
+    pub max: u64,
+}
+
+impl UnsignedRange {
+    /// Creates an inclusive unsigned range `[min, max]`, returning `None` if `min > max`.
+    #[inline]
+    pub const fn new(min: u64, max: u64) -> Option<Self> {
+        if min <= max {
+            Some(Self { min, max })
+        } else {
+            None
+        }
+    }
+
+    /// Full unsigned range `[0, 2^width - 1]` for an integer width in `1..=64`.
+    #[inline]
+    pub const fn full_for_width(width: u8) -> Option<Self> {
+        if width == 0 || width > 64 {
+            None
+        } else if width == 64 {
+            Some(Self {
+                min: 0,
+                max: u64::MAX,
+            })
+        } else {
+            Some(Self {
+                min: 0,
+                max: (1u64 << width) - 1,
+            })
+        }
+    }
+
+    /// Maximum non-negative signed value `2^(width - 1) - 1` for `width` in `2..=64`.
+    #[inline]
+    pub const fn signed_max_for_width(width: u8) -> Option<u64> {
+        if width < 2 || width > 64 {
+            None
+        } else {
+            Some((1u64 << (width - 1)) - 1)
+        }
+    }
+
+    /// Returns the intersection `[max(min), min(max)]`, or `None` if empty.
+    #[inline]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        let min = if self.min > other.min {
+            self.min
+        } else {
+            other.min
+        };
+        let max = if self.max < other.max {
+            self.max
+        } else {
+            other.max
+        };
+        Self::new(min, max)
+    }
+
+    /// Returns the convex hull `[min(min), max(max)]` of two ranges.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        let min = if self.min < other.min {
+            self.min
+        } else {
+            other.min
+        };
+        let max = if self.max > other.max {
+            self.max
+        } else {
+            other.max
+        };
+        Self { min, max }
+    }
+}
+
+/// Dominating-guard unsigned range facts collected for a specific program point (basic block).
+#[derive(Clone, Debug, Default)]
+pub struct KnownUnsignedBounds {
+    bounds: FxHashMap<ValueId, UnsignedRange>,
+    /// Values whose dominating guards contradicted each other (unreachable path);
+    /// querying them conservatively yields `None`.
+    contradictory: FxHashSet<ValueId>,
+}
+
+impl KnownUnsignedBounds {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+
+    /// Narrows the known unsigned range for `v` by intersecting with `range`.
+    pub fn tighten(&mut self, v: ValueId, range: UnsignedRange) {
+        if self.contradictory.contains(&v) {
+            return;
+        }
+        if let Some(&prev) = self.bounds.get(&v) {
+            if let Some(inter) = prev.intersect(range) {
+                self.bounds.insert(v, inter);
+            } else {
+                self.bounds.remove(&v);
+                self.contradictory.insert(v);
+            }
+        } else {
+            self.bounds.insert(v, range);
+        }
+    }
+
+    /// Returns the dominating-guard range recorded directly for `v`, if any.
+    #[inline]
+    pub fn get(&self, v: ValueId) -> Option<UnsignedRange> {
+        if self.contradictory.contains(&v) {
+            None
+        } else {
+            self.bounds.get(&v).copied()
+        }
+    }
+}
+
+/// Collects sound unsigned range facts guaranteed to hold at entry to `target_bb`
+/// from dominating `Branch` guards (`ICmp::Ult`/`Ule`/`Ugt`/`Uge`/`Eq`/`Sge`/`Sgt`,
+/// non-negative-guarded `Slt`/`Sle`, and `And`/`Or`/`Xor(x, 1)` boolean guards).
+pub fn collect_dominating_unsigned_bounds(
+    func: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    target_bb: BlockId,
+) -> KnownUnsignedBounds {
+    let mut out = KnownUnsignedBounds::default();
+    if target_bb.is_invalid() || target_bb.index() >= func.blocks.len() {
+        return out;
+    }
+
+    // Collect dominating guard edges `(cond_val, taken_true)` along the dominator chain
+    // from `target_bb` up to entry, then apply them top-down so non-negativity guards
+    // (`Sge(x, 0)`) are recorded before signed upper-bound guards (`Slt(x, c)`).
+    let mut guards: Vec<(ValueId, bool)> = Vec::new();
+    let mut cur = target_bb;
+    let mut steps = 0usize;
+    let max_steps = func.blocks.len().min(512);
+    while steps < max_steps {
+        steps += 1;
+        let Some(idom) = dom.idom(cur) else {
+            break;
+        };
+        if idom.is_invalid() || idom == cur {
+            break;
+        }
+        let term_id = func.blocks[idom.index()].last_inst;
+        if term_id.is_valid() {
+            let term = func.insts[term_id.index()];
+            if term.op == Opcode::Branch {
+                let ops = func.inst_raw_operands(&term);
+                if ops.len() >= 3 {
+                    let cond = ValueId::new(ops[0]);
+                    let t_bb = BlockId::new(ops[1]);
+                    let f_bb = BlockId::new(ops[2]);
+                    if t_bb != f_bb {
+                        // A branch target `b` guarantees the branch outcome at `target_bb`
+                        // iff `b` dominates `target_bb` AND every predecessor of `b` is either
+                        // `idom` itself or a backedge dominated by `b`.
+                        let edge_unique = |b: BlockId| -> bool {
+                            dom.dominates(b, target_bb)
+                                && cfg
+                                    .preds(b)
+                                    .iter()
+                                    .all(|&p| p == idom || dom.dominates(b, p))
+                        };
+                        if edge_unique(t_bb) {
+                            guards.push((cond, true));
+                        } else if edge_unique(f_bb) {
+                            guards.push((cond, false));
+                        }
+                    }
+                }
+            }
+        }
+        cur = idom;
+    }
+
+    // Apply top-down (entry -> target_bb).
+    for &(cond, truth) in guards.iter().rev() {
+        apply_guard_fact(func, cond, truth, &mut out, 0);
+    }
+    // Second pass so signed upper bounds (`Slt`/`Sle`) benefit from any non-negativity
+    // guard regardless of branch order along the dominator chain.
+    if guards.len() > 1 {
+        for &(cond, truth) in guards.iter().rev() {
+            apply_guard_fact(func, cond, truth, &mut out, 0);
+        }
+    }
+    out
+}
+
+fn invert_icmp_pred(pred: ICmpPred) -> ICmpPred {
+    match pred {
+        ICmpPred::Eq => ICmpPred::Ne,
+        ICmpPred::Ne => ICmpPred::Eq,
+        ICmpPred::Ult => ICmpPred::Uge,
+        ICmpPred::Ule => ICmpPred::Ugt,
+        ICmpPred::Ugt => ICmpPred::Ule,
+        ICmpPred::Uge => ICmpPred::Ult,
+        ICmpPred::Slt => ICmpPred::Sge,
+        ICmpPred::Sle => ICmpPred::Sgt,
+        ICmpPred::Sgt => ICmpPred::Sle,
+        ICmpPred::Sge => ICmpPred::Slt,
+    }
+}
+
+fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
+    match pred {
+        ICmpPred::Eq => ICmpPred::Eq,
+        ICmpPred::Ne => ICmpPred::Ne,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+    }
+}
+
+fn apply_guard_fact(
+    func: &Function,
+    cond: ValueId,
+    truth: bool,
+    out: &mut KnownUnsignedBounds,
+    depth: u32,
+) {
+    if depth >= 4 {
+        return;
+    }
+    let Some(meta) = func.value_meta(cond) else {
+        return;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return;
+    }
+    let Some(&inst) = func.insts.get(meta.def as usize) else {
+        return;
+    };
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::And if truth && ops.len() >= 2 => {
+            apply_guard_fact(func, ValueId::new(ops[0]), true, out, depth + 1);
+            apply_guard_fact(func, ValueId::new(ops[1]), true, out, depth + 1);
+        }
+        Opcode::Or if !truth && ops.len() >= 2 => {
+            apply_guard_fact(func, ValueId::new(ops[0]), false, out, depth + 1);
+            apply_guard_fact(func, ValueId::new(ops[1]), false, out, depth + 1);
+        }
+        Opcode::Xor if ops.len() >= 2 => {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if const_int_bits(func, b).is_some_and(|(bits, w)| w == 1 && (bits & 1) == 1) {
+                apply_guard_fact(func, a, !truth, out, depth + 1);
+            } else if const_int_bits(func, a).is_some_and(|(bits, w)| w == 1 && (bits & 1) == 1) {
+                apply_guard_fact(func, b, !truth, out, depth + 1);
+            }
+        }
+        Opcode::ICmp if ops.len() >= 2 => {
+            let Some(raw_pred) = ICmpPred::from_u16(inst.aux) else {
+                return;
+            };
+            let pred = if truth {
+                raw_pred
+            } else {
+                invert_icmp_pred(raw_pred)
+            };
+            let lhs = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            if let Some((bits, w)) = const_int_bits(func, rhs) {
+                apply_icmp_const_bound(func, lhs, pred, bits, w, out);
+            } else if let Some((bits, w)) = const_int_bits(func, lhs) {
+                apply_icmp_const_bound(func, rhs, swap_icmp_pred(pred), bits, w, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_icmp_const_bound(
+    func: &Function,
+    val: ValueId,
+    pred: ICmpPred,
+    raw_bits: u128,
+    width: u8,
+    out: &mut KnownUnsignedBounds,
+) {
+    let Some(full) = UnsignedRange::full_for_width(width) else {
+        return;
+    };
+    let mask = full.max;
+    let c = (raw_bits as u64) & mask;
+    let c_signed = sext_bits(u128::from(c), width);
+    let smax = UnsignedRange::signed_max_for_width(width);
+
+    let bound = match pred {
+        ICmpPred::Ult => {
+            if c == 0 {
+                // Contradictory unsigned `< 0`.
+                out.bounds.remove(&val);
+                out.contradictory.insert(val);
+                return;
+            }
+            UnsignedRange::new(0, c - 1)
+        }
+        ICmpPred::Ule => UnsignedRange::new(0, c),
+        ICmpPred::Ugt => {
+            if c >= mask {
+                out.bounds.remove(&val);
+                out.contradictory.insert(val);
+                return;
+            }
+            UnsignedRange::new(c + 1, mask)
+        }
+        ICmpPred::Uge => UnsignedRange::new(c, mask),
+        ICmpPred::Eq => UnsignedRange::new(c, c),
+        ICmpPred::Ne => {
+            if c == 0 && mask > 0 {
+                UnsignedRange::new(1, mask)
+            } else if c == mask && mask > 0 {
+                UnsignedRange::new(0, mask - 1)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Sge => {
+            if c_signed >= 0
+                && let Some(sm) = smax
+            {
+                UnsignedRange::new(c_signed as u64, sm)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Sgt => {
+            if c_signed >= -1
+                && let Some(sm) = smax
+                && (c_signed + 1) <= i128::from(sm)
+            {
+                UnsignedRange::new((c_signed + 1) as u64, sm)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Slt => {
+            // Only narrows the unsigned upper bound when `val` is already proven non-negative
+            // (otherwise negative values wrap to `>= 2^(width - 1)` in unsigned representation).
+            if c_signed > 0
+                && let Some(sm) = smax
+                && query_unsigned_range_inner(func, Some(out), val, 0)
+                    .is_some_and(|r| r.max <= sm)
+            {
+                UnsignedRange::new(0, (c_signed - 1) as u64)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Sle => {
+            if c_signed >= 0
+                && let Some(sm) = smax
+                && query_unsigned_range_inner(func, Some(out), val, 0)
+                    .is_some_and(|r| r.max <= sm)
+            {
+                UnsignedRange::new(0, c_signed as u64)
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(r) = bound {
+        out.tighten(val, r);
+    }
+}
+
+/// Computes the tightest known unsigned range `[min, max]` for integer SSA value `v`,
+/// combining intrinsic definition bounds (`ConstInt`, `ZExt`, `And`, `LShr`, `URem`,
+/// `Ctz`/`Clz`/`Popcnt`, `Select`, non-negative `SExt`) with dominating-guard `bounds`.
+pub fn query_unsigned_range(
+    func: &Function,
+    bounds: Option<&KnownUnsignedBounds>,
+    v: ValueId,
+) -> Option<UnsignedRange> {
+    query_unsigned_range_inner(func, bounds, v, 0)
+}
+
+fn query_unsigned_range_inner(
+    func: &Function,
+    bounds: Option<&KnownUnsignedBounds>,
+    v: ValueId,
+    depth: u32,
+) -> Option<UnsignedRange> {
+    let meta = func.value_meta(v)?;
+    let width = meta.ty.int_bits()?;
+    let full = UnsignedRange::full_for_width(width)?;
+
+    let mut cur = full;
+    if let Some(b) = bounds {
+        if b.contradictory.contains(&v) {
+            return None;
+        }
+        if let Some(gr) = b.get(v) {
+            cur = cur.intersect(gr)?;
+        }
+    }
+
+    if depth >= 4 || meta.flags.contains(ValueFlags::IS_PARAM) {
+        return Some(cur);
+    }
+    let Some(&inst) = func.insts.get(meta.def as usize) else {
+        return Some(cur);
+    };
+    let ops = func.inst_raw_operands(&inst);
+    let intrinsic = match inst.op {
+        Opcode::ConstInt => {
+            if let Some(ConstData::Int(bits)) = func.aux_consts.get(inst.ops_start as usize) {
+                let c = (*bits as u64) & full.max;
+                UnsignedRange::new(c, c)
+            } else {
+                None
+            }
+        }
+        Opcode::ConstZero => UnsignedRange::new(0, 0),
+        Opcode::ZExt if !ops.is_empty() => {
+            let src = ValueId::new(ops[0]);
+            let sw = func.value_type(src).and_then(TypeId::int_bits)?;
+            let src_full = UnsignedRange::full_for_width(sw)?;
+            if let Some(sr) = query_unsigned_range_inner(func, bounds, src, depth + 1) {
+                sr.intersect(src_full)
+            } else {
+                Some(src_full)
+            }
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            // `SExt` preserves the non-negative unsigned range ONLY when the source is
+            // provably non-negative (`max <= signed_max(src_width)`).
+            let src = ValueId::new(ops[0]);
+            let sw = func.value_type(src).and_then(TypeId::int_bits)?;
+            let sm = UnsignedRange::signed_max_for_width(sw)?;
+            if let Some(sr) = query_unsigned_range_inner(func, bounds, src, depth + 1)
+                && sr.max <= sm
+            {
+                Some(sr)
+            } else {
+                None
+            }
+        }
+        Opcode::And if ops.len() >= 2 => {
+            let ra = query_unsigned_range_inner(func, bounds, ValueId::new(ops[0]), depth + 1);
+            let rb = query_unsigned_range_inner(func, bounds, ValueId::new(ops[1]), depth + 1);
+            let max_v = match (ra, rb) {
+                (Some(a), Some(b)) => a.max.min(b.max),
+                (Some(a), None) => a.max,
+                (None, Some(b)) => b.max,
+                (None, None) => full.max,
+            };
+            UnsignedRange::new(0, max_v)
+        }
+        Opcode::LShr if ops.len() >= 2 => {
+            if let Some((bits, _)) = const_int_bits(func, ValueId::new(ops[1]))
+                && bits < u128::from(width)
+            {
+                let sh = bits as u32;
+                let ra = query_unsigned_range_inner(func, bounds, ValueId::new(ops[0]), depth + 1)
+                    .unwrap_or(full);
+                UnsignedRange::new(ra.min >> sh, ra.max >> sh)
+            } else {
+                None
+            }
+        }
+        Opcode::URem if ops.len() >= 2 => {
+            if let Some((bits, _)) = const_int_bits(func, ValueId::new(ops[1])) {
+                let d = (bits as u64) & full.max;
+                if d > 0 {
+                    let ra = query_unsigned_range_inner(
+                        func,
+                        bounds,
+                        ValueId::new(ops[0]),
+                        depth + 1,
+                    )
+                    .unwrap_or(full);
+                    UnsignedRange::new(0, (d - 1).min(ra.max))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Opcode::Ctz | Opcode::Clz | Opcode::Popcnt if !ops.is_empty() => {
+            let op_w = func
+                .value_type(ValueId::new(ops[0]))
+                .and_then(TypeId::int_bits)
+                .unwrap_or(width);
+            UnsignedRange::new(0, u64::from(op_w).min(full.max))
+        }
+        Opcode::Select if ops.len() >= 3 => {
+            let ra = query_unsigned_range_inner(func, bounds, ValueId::new(ops[1]), depth + 1)?;
+            let rb = query_unsigned_range_inner(func, bounds, ValueId::new(ops[2]), depth + 1)?;
+            Some(ra.union(rb))
+        }
+        _ => None,
+    };
+
+    if let Some(ir) = intrinsic {
+        cur = cur.intersect(ir)?;
+    }
+    Some(cur)
+}
+
+/// Queries aliasing given pre-decomposed pointers `d1` and `d2`, optional `NO_ALIAS`
+/// non-captured parameter safety flags, and optional dominating-guard [`KnownUnsignedBounds`].
+///
+/// For same-base pointers where standard constant/modular checks return `MayAlias`, applies
+/// a wrap-safe `u128` interval disjointness proof (`c + sum(idx_i * stride_i) + size <= u64::MAX`,
+/// with sign-extension safety enforced on any index narrower than 64 bits).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alias_decomposed_with_bounds(
+    func: &Function,
+    escapes: &[EscapeKind],
+    param_safe: Option<&[bool]>,
+    bounds: Option<&KnownUnsignedBounds>,
+    d1: &PtrDecomp,
+    size1: u64,
+    d2: &PtrDecomp,
+    size2: u64,
+) -> AliasResult {
+    let base_res = alias_decomposed_inner(func, escapes, param_safe, d1, size1, d2, size2);
+    if base_res != AliasResult::MayAlias {
+        return base_res;
+    }
+    if d1.base != d2.base || !d1.exact_terms || !d2.exact_terms || size1 == 0 || size2 == 0 {
+        return AliasResult::MayAlias;
+    }
+
+    // Cancel identical variable terms present in both `d1.terms` and `d2.terms` (adding the
+    // same `base + common_terms` modulo 2^64 is a bijection on `Z / 2^64 Z`).
+    let (rem1, rem2) = strip_common_terms(&d1.terms, &d2.terms);
+    if let Some((lo1, end1)) =
+        decomposed_offset_interval(func, bounds, d1.const_off, &rem1, size1)
+        && let Some((lo2, end2)) =
+            decomposed_offset_interval(func, bounds, d2.const_off, &rem2, size2)
+        && (end1 <= lo2 || end2 <= lo1)
+    {
+        return AliasResult::NoAlias;
+    }
+    AliasResult::MayAlias
+}
+
+/// Queries aliasing between `[p1, p1 + size1)` and `[p2, p2 + size2)` using optional
+/// dominating-guard [`KnownUnsignedBounds`] for wrap-safe same-base interval disambiguation.
+#[allow(clippy::too_many_arguments)]
+pub fn alias_with_bounds(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    bounds: Option<&KnownUnsignedBounds>,
+    p1: ValueId,
+    size1: u64,
+    p2: ValueId,
+    size2: u64,
+) -> AliasResult {
+    if p1 == p2 {
+        return AliasResult::MustAlias;
+    }
+    let d1 = decompose_ptr(func, module, p1);
+    let d2 = decompose_ptr(func, module, p2);
+    alias_decomposed_with_bounds(func, escapes, None, bounds, &d1, size1, &d2, size2)
+}
+
+fn strip_common_terms(
+    t1: &[(ValueId, i128)],
+    t2: &[(ValueId, i128)],
+) -> (Vec<(ValueId, i128)>, Vec<(ValueId, i128)>) {
+    let mut r1 = Vec::with_capacity(t1.len());
+    let mut r2 = Vec::with_capacity(t2.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < t1.len() && j < t2.len() {
+        if t1[i].0 < t2[j].0 {
+            r1.push(t1[i]);
+            i += 1;
+        } else if t2[j].0 < t1[i].0 {
+            r2.push(t2[j]);
+            j += 1;
+        } else {
+            if t1[i].1 != t2[j].1 {
+                r1.push(t1[i]);
+                r2.push(t2[j]);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    r1.extend_from_slice(&t1[i..]);
+    r2.extend_from_slice(&t2[j..]);
+    (r1, r2)
+}
+
+/// Computes a wrap-free half-open byte-offset interval `[lo, end)` in `u128` for
+/// `const_off + sum(v_i * coeff_i)` with access width `size`, verifying:
+/// 1. `const_off >= 0`, `size > 0`, and every `coeff_i > 0`.
+/// 2. Every variable `v_i` has a known `UnsignedRange [min_i, max_i]` and, if narrower
+///    than 64 bits, is provably non-negative under `PtrOffset` sign-extension
+///    (`max_i <= 2^(w-1) - 1` and `hi <= 2^(w-1) - 1`).
+/// 3. `end <= u64::MAX as u128` (strictly `< 2^64`), guaranteeing zero 64-bit pointer
+///    wraparound despite WzIR `PtrOffset` carrying no `inbounds` flag.
+fn decomposed_offset_interval(
+    func: &Function,
+    bounds: Option<&KnownUnsignedBounds>,
+    const_off: i128,
+    terms: &[(ValueId, i128)],
+    size: u64,
+) -> Option<(u128, u128)> {
+    if const_off < 0 || size == 0 {
+        return None;
+    }
+    let mut lo = u128::try_from(const_off).ok()?;
+    let mut hi = lo;
+    let u64_max = u128::from(u64::MAX);
+
+    for &(v, coeff) in terms {
+        if coeff <= 0 {
+            return None;
+        }
+        let stride = u128::try_from(coeff).ok()?;
+        let width = func.value_type(v)?.int_bits()?;
+        let range = query_unsigned_range(func, bounds, v)?;
+
+        if width == 64 {
+            // Full 64-bit unsigned value; no sign-extension occurs.
+        } else if (2..64).contains(&width) {
+            // Narrower `PtrOffset` indices are sign-extended to 64 bits; require proven
+            // non-negative (`sign bit == 0`) so sign-extension equals zero-extension.
+            let smax = UnsignedRange::signed_max_for_width(width)?;
+            if range.max > smax {
+                return None;
+            }
+            let max_scaled = u128::from(range.max).checked_mul(stride)?;
+            if max_scaled > u128::from(smax) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+
+        let term_lo = u128::from(range.min).checked_mul(stride)?;
+        let term_hi = u128::from(range.max).checked_mul(stride)?;
+        lo = lo.checked_add(term_lo)?;
+        hi = hi.checked_add(term_hi)?;
+        if hi > u64_max {
+            return None;
+        }
+    }
+
+    let end = hi.checked_add(u128::from(size))?;
+    if end > u64_max {
+        return None;
+    }
+    Some((lo, end))
+}
+
 /// Queries aliasing given pre-decomposed pointers `d1` and `d2` plus precomputed `NO_ALIAS`
 /// non-captured parameter safety flags.
 pub(crate) fn alias_decomposed_with_param_safe(
@@ -1770,6 +2452,19 @@ pub(crate) struct PtrDecomp {
     const_off: i128,
     terms: Vec<(ValueId, i128)>,
     exact_terms: bool,
+}
+
+impl PtrDecomp {
+    /// Returns `Some((base, const_off_u64))` when this pointer decomposes cleanly to an
+    /// exact constant byte offset modulo `2^64` with zero variable terms.
+    #[inline]
+    pub(crate) fn exact_const_offset(&self) -> Option<(BaseObj, u64)> {
+        if self.exact_terms && self.terms.is_empty() {
+            Some((self.base, self.const_off as u64))
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn decompose_ptr(
@@ -3583,6 +4278,58 @@ mod tests {
     }
 
     #[test]
+    fn classify_rdl_default_allocator_symbols() {
+        assert_eq!(classify_allocator_symbol("__rdl_alloc"), Some(AllocatorKind::Alloc));
+        assert_eq!(classify_allocator_symbol("___rdl_alloc"), Some(AllocatorKind::Alloc));
+        assert_eq!(
+            classify_allocator_symbol("_RNvCsc4aNUjb6LIV_7___rustc11___rdl_alloc"),
+            Some(AllocatorKind::Alloc)
+        );
+        assert_eq!(
+            classify_allocator_symbol("__RNvCsc4aNUjb6LIV_7___rustc11___rdl_alloc"),
+            Some(AllocatorKind::Alloc)
+        );
+
+        assert_eq!(
+            classify_allocator_symbol("__rdl_alloc_zeroed"),
+            Some(AllocatorKind::AllocZeroed)
+        );
+        assert_eq!(
+            classify_allocator_symbol("___rdl_alloc_zeroed"),
+            Some(AllocatorKind::AllocZeroed)
+        );
+        assert_eq!(
+            classify_allocator_symbol("_RNvCsc4aNUjb6LIV_7___rustc18___rdl_alloc_zeroed"),
+            Some(AllocatorKind::AllocZeroed)
+        );
+
+        assert_eq!(classify_allocator_symbol("__rdl_realloc"), Some(AllocatorKind::Realloc));
+        assert_eq!(classify_allocator_symbol("___rdl_realloc"), Some(AllocatorKind::Realloc));
+        assert_eq!(
+            classify_allocator_symbol("_RNvCsc4aNUjb6LIV_7___rustc13___rdl_realloc"),
+            Some(AllocatorKind::Realloc)
+        );
+
+        assert_eq!(classify_allocator_symbol("__rdl_dealloc"), Some(AllocatorKind::Dealloc));
+        assert_eq!(classify_allocator_symbol("___rdl_dealloc"), Some(AllocatorKind::Dealloc));
+        assert_eq!(
+            classify_allocator_symbol("_RNvCsc4aNUjb6LIV_7___rustc13___rdl_dealloc"),
+            Some(AllocatorKind::Dealloc)
+        );
+
+        // OOM handlers and high-level `Global as Allocator` methods have different ABIs/contracts
+        // and must NOT be classified as raw `AllocatorKind` hooks.
+        assert_eq!(classify_allocator_symbol("__rdl_oom"), None);
+        assert_eq!(classify_allocator_symbol("___rdl_oom"), None);
+        assert_eq!(
+            classify_allocator_symbol(
+                "_RNvXs1_NtCs0Y9qVIp3Wl0_5alloc5allocNtB5_6GlobalNtNtCsjccnkZYuDsx_4core5alloc9Allocator4grow"
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn decompose_offset_diamond_dag_respects_node_budget_soundly() {
         let mut mb = ModuleBuilder::new(test_target());
         let fid = mb.declare_function(
@@ -4026,5 +4773,235 @@ mod tests {
         let effects_none = compute_module_effects(&module, &cg);
         assert!(!effects_none[&ext_nw].nounwind);
         assert!(!effects_none[&caller_nw].nounwind);
+    }
+
+    #[test]
+    fn guarded_range_alias_disambiguates_movelist_and_rejects_overlap_wrap_and_signed_i32() {
+        use wz_ir::{ICmpPred, ModuleBuilder};
+        use wz_target::{CallingConv, TargetSpec};
+
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function(
+            "test_guarded_alias",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I32, TypeId::I8, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (
+            bb_ult_256,
+            bb_ule_body,
+            bb_wrap_body,
+            bb_sneg_body,
+            bb_signed_pos,
+            bb_low_disjoint,
+            p_len,
+            p_arr_ult,
+            p_arr_ule,
+            p_arr_wrap,
+            p_arr_i32_neg,
+            p_arr_i32_pos,
+            p_arr_mask,
+            p_arr_zext_u8,
+            p_arr_ctz,
+            p_arr_low,
+            p_base0,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let bb_case_ult = fb.create_block();
+            bb_ult_256 = fb.create_block();
+            let bb_case_ule = fb.create_block();
+            bb_ule_body = fb.create_block();
+            let bb_case_wrap = fb.create_block();
+            bb_wrap_body = fb.create_block();
+            let bb_case_sneg = fb.create_block();
+            bb_sneg_body = fb.create_block();
+            let bb_case_spos = fb.create_block();
+            let bb_spos_mid = fb.create_block();
+            bb_signed_pos = fb.create_block();
+            let bb_case_low = fb.create_block();
+            let bb_low_mid = fb.create_block();
+            bb_low_disjoint = fb.create_block();
+            let bb_exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let base = fb.param(0);
+            let idx64 = fb.param(1);
+            let idx32 = fb.param(2);
+            let idx8 = fb.param(3);
+            let sel = fb.param(4);
+
+            let c512 = fb.const_int(TypeId::I64, 512);
+            let c256 = fb.const_int(TypeId::I64, 256);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c256_32 = fb.const_int(TypeId::I32, 256);
+            let c0_32 = fb.const_int(TypeId::I32, 0);
+            p_len = fb.ptr_offset(base, c512);
+            p_base0 = fb.ptr_offset(base, c0);
+
+            // Intrinsic bounds: `and(idx64, 63)` -> `[0, 63]` -> `[0, 128)` disjoint from `512`.
+            let c63 = fb.const_int(TypeId::I64, 63);
+            let masked = fb.binop(Opcode::And, InstFlags::NONE, idx64, c63);
+            let masked_off = fb.binop(Opcode::Shl, InstFlags::NONE, masked, c1);
+            p_arr_mask = fb.ptr_offset(base, masked_off);
+
+            // Intrinsic bounds: `zext(i8 -> i64)` -> `[0, 255]` -> `idx*2` in `[0, 512)` disjoint from `512`.
+            let z8 = fb.cast(Opcode::ZExt, idx8, TypeId::I64);
+            let z8_off = fb.binop(Opcode::Shl, InstFlags::NONE, z8, c1);
+            p_arr_zext_u8 = fb.ptr_offset(base, z8_off);
+
+            // Intrinsic bounds: `ctz(i64)` -> `[0, 64]` -> `ctz*2` in `[0, 130)` disjoint from `512`.
+            let ctz_v = fb.unop(Opcode::Ctz, InstFlags::NONE, idx64);
+            let ctz_off = fb.binop(Opcode::Shl, InstFlags::NONE, ctz_v, c1);
+            p_arr_ctz = fb.ptr_offset(base, ctz_off);
+
+            fb.switch(
+                sel,
+                bb_exit,
+                vec![
+                    (0, bb_case_ult),
+                    (1, bb_case_ule),
+                    (2, bb_case_wrap),
+                    (3, bb_case_sneg),
+                    (4, bb_case_spos),
+                    (5, bb_case_low),
+                ],
+            );
+
+            // Case 0: `idx64 < 256` -> `idx64 * 2 + 2 <= 512` -> NoAlias with `base + 512`.
+            fb.switch_to_block(bb_case_ult);
+            let cond_ult = fb.icmp(ICmpPred::Ult, idx64, c256);
+            fb.branch(cond_ult, bb_ult_256, bb_exit);
+            fb.switch_to_block(bb_ult_256);
+            let off_ult = fb.binop(Opcode::Shl, InstFlags::NONE, idx64, c1);
+            p_arr_ult = fb.ptr_offset(base, off_ult);
+            fb.jump(bb_exit);
+
+            // Case 1 (Negative): `idx64 <= 256` -> `256 * 2 = 512` overlaps `base + 512`.
+            fb.switch_to_block(bb_case_ule);
+            let cond_ule = fb.icmp(ICmpPred::Ule, idx64, c256);
+            fb.branch(cond_ule, bb_ule_body, bb_exit);
+            fb.switch_to_block(bb_ule_body);
+            let off_ule = fb.binop(Opcode::Shl, InstFlags::NONE, idx64, c1);
+            p_arr_ule = fb.ptr_offset(base, off_ule);
+            fb.jump(bb_exit);
+
+            // Case 2 (Negative): 64-bit wraparound (`idx64 < (1 << 63) + 1`, stride 2 -> wraps past 2^64).
+            fb.switch_to_block(bb_case_wrap);
+            let wrap_lim = fb.const_int(TypeId::I64, (1u128 << 63) + 1);
+            let cond_wrap = fb.icmp(ICmpPred::Ult, idx64, wrap_lim);
+            fb.branch(cond_wrap, bb_wrap_body, bb_exit);
+            fb.switch_to_block(bb_wrap_body);
+            let off_wrap = fb.binop(Opcode::Shl, InstFlags::NONE, idx64, c1);
+            p_arr_wrap = fb.ptr_offset(base, off_wrap);
+            fb.jump(bb_exit);
+
+            // Case 3 (Negative): signed `i32` with `slt idx32, 256` only (can be negative `-1`!).
+            fb.switch_to_block(bb_case_sneg);
+            let cond_slt = fb.icmp(ICmpPred::Slt, idx32, c256_32);
+            fb.branch(cond_slt, bb_sneg_body, bb_exit);
+            fb.switch_to_block(bb_sneg_body);
+            p_arr_i32_neg = fb.ptr_offset(base, idx32);
+            fb.jump(bb_exit);
+
+            // Case 4 (Positive): signed `i32` with `sge idx32, 0` AND `slt idx32, 256` -> `[0, 255]`.
+            fb.switch_to_block(bb_case_spos);
+            let cond_sge0 = fb.icmp(ICmpPred::Sge, idx32, c0_32);
+            fb.branch(cond_sge0, bb_spos_mid, bb_exit);
+            fb.switch_to_block(bb_spos_mid);
+            let cond_slt2 = fb.icmp(ICmpPred::Slt, idx32, c256_32);
+            fb.branch(cond_slt2, bb_signed_pos, bb_exit);
+            fb.switch_to_block(bb_signed_pos);
+            p_arr_i32_pos = fb.ptr_offset(base, idx32);
+            fb.jump(bb_exit);
+
+            // Case 5 (Positive): lower-bound disjointness (`260 <= idx64 < 512`, `idx64*2 >= 520 >= 512`).
+            fb.switch_to_block(bb_case_low);
+            let c260 = fb.const_int(TypeId::I64, 260);
+            let cond_uge260 = fb.icmp(ICmpPred::Uge, idx64, c260);
+            fb.branch(cond_uge260, bb_low_mid, bb_exit);
+            fb.switch_to_block(bb_low_mid);
+            let cond_ult512 = fb.icmp(ICmpPred::Ult, idx64, c512);
+            fb.branch(cond_ult512, bb_low_disjoint, bb_exit);
+            fb.switch_to_block(bb_low_disjoint);
+            let off_low = fb.binop(Opcode::Shl, InstFlags::NONE, idx64, c1);
+            p_arr_low = fb.ptr_offset(base, off_low);
+            fb.jump(bb_exit);
+
+            fb.switch_to_block(bb_exit);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let func = &module.functions[0];
+        let cfg = CfgInfo::compute(func);
+        let dom = DomTree::compute(func, &cfg);
+        let escapes = compute_escape_map(func, None);
+
+        // 1. `idx64 < 256` -> `base + idx64*2` (size 2) vs `base + 512` (size 8) => NoAlias.
+        let b_ult = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_ult_256);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_ult), p_len, 8, p_arr_ult, 2),
+            AliasResult::NoAlias
+        );
+        // Without bounds, it remains MayAlias (wrapping PtrOffset).
+        assert_eq!(
+            alias(func, &escapes, p_len, 8, p_arr_ult, 2),
+            AliasResult::MayAlias
+        );
+
+        // 2. Intrinsic bounds (entry block, empty dominating guard map): And/ZExt/Ctz => NoAlias.
+        let empty = KnownUnsignedBounds::default();
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&empty), p_len, 8, p_arr_mask, 2),
+            AliasResult::NoAlias
+        );
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&empty), p_len, 8, p_arr_zext_u8, 2),
+            AliasResult::NoAlias
+        );
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&empty), p_len, 8, p_arr_ctz, 2),
+            AliasResult::NoAlias
+        );
+
+        // 3. Negative: `idx64 <= 256` overlaps `base + 512` => MayAlias.
+        let b_ule = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_ule_body);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_ule), p_len, 8, p_arr_ule, 2),
+            AliasResult::MayAlias
+        );
+
+        // 4. Negative: 64-bit wraparound overflow (`idx64 < 2^63 + 1`, stride 2) => MayAlias.
+        let b_wrap = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_wrap_body);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_wrap), p_len, 8, p_arr_wrap, 2),
+            AliasResult::MayAlias
+        );
+
+        // 5. Negative: signed `i32` with only `slt 256` (could be negative!) => MayAlias.
+        let b_sneg = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_sneg_body);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_sneg), p_len, 8, p_arr_i32_neg, 2),
+            AliasResult::MayAlias
+        );
+
+        // 6. Positive: signed `i32` with `sge 0` AND `slt 256` => `[0, 255]` => NoAlias with `512`.
+        let b_spos = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_signed_pos);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_spos), p_len, 8, p_arr_i32_pos, 2),
+            AliasResult::NoAlias
+        );
+
+        // 7. Positive: lower-bound disjointness (`260 <= idx64 < 512`, `idx64*2 >= 520` vs `[0, 512)`).
+        let b_low = collect_dominating_unsigned_bounds(func, &cfg, &dom, bb_low_disjoint);
+        assert_eq!(
+            alias_with_bounds(func, Some(&module), &escapes, Some(&b_low), p_base0, 512, p_arr_low, 2),
+            AliasResult::NoAlias
+        );
     }
 }

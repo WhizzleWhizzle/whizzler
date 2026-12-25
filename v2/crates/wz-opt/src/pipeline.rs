@@ -941,8 +941,8 @@ impl OptPipeline {
     /// Creates the canonical pipeline for `(level, target)` (`06-wz-opt.md` §1.3).
     pub fn for_level(level: OptLevel, target: TargetSpec) -> Self {
         use crate::passes::{
-            CfgSimplifyPass, DseAdcePass, GvnPass, InlinePass, InstCombinePass, InvokeToCallPass,
-            SroaMem2RegPass,
+            CfgSimplifyPass, DseAdcePass, GvnPass, HotFastPathSplitPass, InlinePass,
+            InstCombinePass, InvokeToCallPass, SroaMem2RegPass,
         };
 
         let mut pipe = Self::empty(OptPipelineConfig::for_level(level, target));
@@ -962,6 +962,12 @@ impl OptPipeline {
                 pipe.add_function_pass(InstCombinePass);
                 pipe.add_function_pass(GvnPass);
                 pipe.add_function_pass(DseAdcePass);
+                if level == OptLevel::Aggressive {
+                    pipe.add_module_then_cleanup(
+                        HotFastPathSplitPass,
+                        vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+                    );
+                }
                 // Interprocedural bottom-up SCC inliner (Round 1); only functions modified
                 // by inlining need immediate re-SROA / re-InstCombine before TailRec/SCCP.
                 pipe.add_module_then_cleanup(
@@ -1022,8 +1028,9 @@ impl OptPipeline {
 
     fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
         use crate::passes::{
-            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass, InlinePass,
-            InstCombinePass, InvokeToCallPass, SccpPass, SroaMem2RegPass, TailRecPass,
+            CfgSimplifyPass, ConstSpecializePass, DseAdcePass, FillMemsetPass, GvnPass,
+            HotFastPathSplitPass, InlinePass, InstCombinePass, InvokeToCallPass, OnceLockCsePass,
+            SccpPass, SroaMem2RegPass, TailRecPass,
         };
 
         // `for_pre_lto` already ran early canonicalization (`CfgSimplify`, `Sroa`,
@@ -1039,6 +1046,12 @@ impl OptPipeline {
                 Box::new(DseAdcePass),
             ],
         );
+        if level == OptLevel::Aggressive {
+            pipe.add_module_then_cleanup(
+                HotFastPathSplitPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
+        }
         pipe.add_module_then_cleanup(
             InlinePass,
             vec![
@@ -1062,6 +1075,12 @@ impl OptPipeline {
                 Box::new(CfgSimplifyPass),
             ],
         );
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_then_cleanup(
+                OnceLockCsePass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
+        }
         if level == OptLevel::Aggressive {
             pipe.add_module_then_cleanup(
                 ConstSpecializePass,
@@ -1075,6 +1094,22 @@ impl OptPipeline {
                     Box::new(CfgSimplifyPass),
                     Box::new(DseAdcePass),
                 ],
+            );
+            pipe.add_module_if_prev_changed_then_cleanup(
+                InlinePass,
+                vec![
+                    Box::new(SroaMem2RegPass),
+                    Box::new(InstCombinePass),
+                    Box::new(SccpPass),
+                    Box::new(CfgSimplifyPass),
+                    Box::new(DseAdcePass),
+                    Box::new(SroaMem2RegPass),
+                ],
+            );
+            pipe.add_module_pass(InvokeToCallPass);
+            pipe.add_module_then_cleanup(
+                HotFastPathSplitPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_module_if_prev_changed_then_cleanup(
                 InlinePass,
@@ -1155,11 +1190,12 @@ impl OptPipeline {
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
-            ColdSlotPromotePass, DseAdcePass, FillMemsetPass, GvnPass, HeapOptPass,
-            InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass, MultiversionX86Pass,
-            NarrowCopiesPass, NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass,
-            SccpPass, SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
-            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
+            ColdSlotPromotePass, DseAdcePass, FillMemsetPass, FuseProducerConsumerPass, GvnPass,
+            HeapOptPass, InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass,
+            MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
+            PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass, SimdLoopVecPass,
+            SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass,
+            SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
         };
 
         if level == OptLevel::Aggressive {
@@ -1175,6 +1211,12 @@ impl OptPipeline {
                 ],
             );
             pipe.add_function_pass(TailRecPass);
+        }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_then_cleanup(
+                OnceLockCsePass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
         }
         // Main function optimization loop + Tier C specs (loop passes check allow_loop_expansion)
         pipe.add_function_pass(ReassocPass);
@@ -1226,6 +1268,18 @@ impl OptPipeline {
                     Box::new(DseAdcePass),
                 ],
             );
+            if level == OptLevel::Aggressive {
+                pipe.add_module_then_cleanup(
+                    FuseProducerConsumerPass,
+                    vec![
+                        Box::new(CfgSimplifyPass),
+                        Box::new(SroaMem2RegPass),
+                        Box::new(InstCombinePass),
+                        Box::new(GvnPass),
+                        Box::new(DseAdcePass),
+                    ],
+                );
+            }
             pipe.add_function_then_cleanup(
                 SimdLoopVecPass,
                 vec![
@@ -3176,8 +3230,8 @@ mod tests {
             ))
             .count();
         assert_eq!(
-            inline_rounds, 2,
-            "post-LTO -O3 must run post-import inline before ConstSpecialize plus round-2 inline"
+            inline_rounds, 3,
+            "post-LTO -O3 must run post-import inline, conditional post-ConstSpecialize inline, and conditional post-HotFastPathSplit inline"
         );
 
         let has_switch_lut_cleanup = post.stages.iter().any(|s| match s {

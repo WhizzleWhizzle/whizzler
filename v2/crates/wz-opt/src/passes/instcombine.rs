@@ -25,15 +25,364 @@ pub struct InstCombinePass;
 struct KnownBits {
     zero: Vec<u128>,
     one: Vec<u128>,
+    /// `Ctz`/`Clz` instructions whose input is provably non-zero at the instruction's block
+    /// via a dominating unique-predecessor branch guard (e.g. `br (bb == 0), exit, body`).
+    nonzero_ctz_clz: rustc_hash::FxHashSet<InstId>,
+}
+
+/// Returns `true` if branch condition `cond` taking edge `taken_true` proves `x != 0`.
+fn cond_proves_nonzero(func: &Function, mut cond: ValueId, mut taken_true: bool, x: ValueId) -> bool {
+    for _ in 0..4 {
+        let Some(cdef) = defining_inst(func, cond) else {
+            return false;
+        };
+        if cdef.op == Opcode::Not {
+            let Some(&inner) = func.inst_raw_operands(&cdef).first() else {
+                return false;
+            };
+            cond = ValueId::new(inner);
+            taken_true = !taken_true;
+            continue;
+        }
+        if cdef.op != Opcode::ICmp {
+            return false;
+        }
+        let Some(raw_pred) = ICmpPred::from_u16(cdef.aux) else {
+            return false;
+        };
+        let cops = func.inst_raw_operands(&cdef);
+        if cops.len() < 2 {
+            return false;
+        }
+        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+        let (pred, rhs) = if cl == x {
+            (raw_pred, cr)
+        } else if cr == x {
+            (swap_icmp_pred(raw_pred), cl)
+        } else {
+            return false;
+        };
+        let Some((c_raw, c_bits)) = const_int_of(func, rhs) else {
+            return false;
+        };
+        let mask = mask_bits(u128::MAX, c_bits);
+        let c_u = c_raw & mask;
+        let eff_pred = if taken_true {
+            pred
+        } else {
+            invert_icmp_pred(pred)
+        };
+        return match eff_pred {
+            ICmpPred::Ne => c_u == 0,
+            ICmpPred::Ugt => true,
+            ICmpPred::Uge => c_u >= 1,
+            ICmpPred::Sgt => sign_extend_bits(c_u, c_bits) >= 0,
+            ICmpPred::Sge => sign_extend_bits(c_u, c_bits) >= 1,
+            ICmpPred::Slt => sign_extend_bits(c_u, c_bits) <= 0,
+            ICmpPred::Sle => sign_extend_bits(c_u, c_bits) < 0,
+            _ => false,
+        };
+    }
+    false
+}
+
+/// Checks whether SSA integer value `x` is provably non-zero at `bb` via a dominating
+/// unique-predecessor `Branch` edge (e.g. `bb_hdr: br (x == 0), exit, body`).
+fn is_known_nonzero_at_block(
+    func: &Function,
+    cfg: &crate::analysis::CfgInfo,
+    dom: &crate::analysis::DomTree,
+    bb: BlockId,
+    x: ValueId,
+) -> bool {
+    let mut cur = bb;
+    for _ in 0..16 {
+        let preds = cfg.preds(cur);
+        if preds.len() == 1 {
+            let p = preds[0];
+            let term = func.blocks[p.index()].last_inst;
+            if term.is_valid() && func.insts[term.index()].op == Opcode::Branch {
+                let bops = func.inst_raw_operands(&func.insts[term.index()]);
+                if bops.len() >= 3 {
+                    let cond = ValueId::new(bops[0]);
+                    let t_bb = BlockId::new(bops[1]);
+                    let f_bb = BlockId::new(bops[2]);
+                    if t_bb != f_bb {
+                        let taken = if cur == t_bb {
+                            Some(true)
+                        } else if cur == f_bb {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let Some(taken_true) = taken
+                            && cond_proves_nonzero(func, cond, taken_true, x)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if cur == BlockId::new(0) {
+            break;
+        }
+        let Some(idom) = dom.idom(cur) else {
+            break;
+        };
+        if idom.is_invalid() || idom == cur {
+            break;
+        }
+        cur = idom;
+    }
+    false
+}
+
+/// Returns `Some(hi)` (inclusive unsigned upper bound `x <= hi` at width `bits`) if branch
+/// condition `cond` taking edge `taken_true` proves `x <= hi`.
+fn cond_proves_uupper(
+    func: &Function,
+    mut cond: ValueId,
+    mut taken_true: bool,
+    x: ValueId,
+    bits: u8,
+    exclude_iid: InstId,
+) -> Option<u128> {
+    for _ in 0..4 {
+        let vm = func.value_meta(cond)?;
+        if vm.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let c_iid = InstId::new(vm.def);
+        if c_iid == exclude_iid {
+            return None;
+        }
+        let cdef = *func.insts.get(c_iid.index())?;
+        if cdef.op == Opcode::Not {
+            let &inner = func.inst_raw_operands(&cdef).first()?;
+            cond = ValueId::new(inner);
+            taken_true = !taken_true;
+            continue;
+        }
+        if cdef.op != Opcode::ICmp {
+            return None;
+        }
+        let raw_pred = ICmpPred::from_u16(cdef.aux)?;
+        let cops = func.inst_raw_operands(&cdef);
+        if cops.len() < 2 {
+            return None;
+        }
+        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+        let (pred, rhs) = if cl == x {
+            (raw_pred, cr)
+        } else if cr == x {
+            (swap_icmp_pred(raw_pred), cl)
+        } else {
+            return None;
+        };
+        let (c_raw, c_bits) = const_int_of(func, rhs)?;
+        if c_bits != bits {
+            return None;
+        }
+        let c_u = c_raw & mask_bits(u128::MAX, bits);
+        let eff_pred = if taken_true {
+            pred
+        } else {
+            invert_icmp_pred(pred)
+        };
+        return match eff_pred {
+            ICmpPred::Ult => c_u.checked_sub(1),
+            ICmpPred::Ule | ICmpPred::Eq => Some(c_u),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Folds an unsigned `ICmp(Ult|Ule|Ugt|Uge, lhs, C)` (or swapped) where `lhs` is `x` or
+/// `Add(x, K)` when a dominating unique-predecessor branch proves `x <= hi` and `hi + K`
+/// cannot wrap modulo `2^bits`.
+#[allow(clippy::too_many_arguments)]
+fn try_fold_icmp_by_dom_uupper(
+    func: &Function,
+    cfg: &crate::analysis::CfgInfo,
+    dom: &crate::analysis::DomTree,
+    iid: InstId,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+    op_ty: TypeId,
+    bits: u8,
+    mask: u128,
+) -> Option<bool> {
+    let (lhs, eff_pred, c_u) = if let Some((c_raw, c_bits)) = const_int_of(func, b)
+        && c_bits == bits
+    {
+        (a, pred, c_raw & mask)
+    } else if let Some((c_raw, c_bits)) = const_int_of(func, a)
+        && c_bits == bits
+    {
+        (b, swap_icmp_pred(pred), c_raw & mask)
+    } else {
+        return None;
+    };
+    if !matches!(
+        eff_pred,
+        ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge
+    ) {
+        return None;
+    }
+
+    // Match `lhs` as `Add(x, k_u)` (or `Add(k_u, x)`) with same bit width, or `x` with `k_u = 0`.
+    let (x, k_u) = if let Some(ldef) = defining_inst(func, lhs)
+        && ldef.op == Opcode::Add
+    {
+        let lops = func.inst_raw_operands(&ldef);
+        if lops.len() >= 2 {
+            let (l0, l1) = (ValueId::new(lops[0]), ValueId::new(lops[1]));
+            if let Some((k_raw, k_bits)) = const_int_of(func, l1)
+                && k_bits == bits
+                && func.value_type(l0) == Some(op_ty)
+            {
+                (l0, k_raw & mask)
+            } else if let Some((k_raw, k_bits)) = const_int_of(func, l0)
+                && k_bits == bits
+                && func.value_type(l1) == Some(op_ty)
+            {
+                (l1, k_raw & mask)
+            } else {
+                (lhs, 0)
+            }
+        } else {
+            (lhs, 0)
+        }
+    } else {
+        (lhs, 0)
+    };
+
+    let bb = func.inst_links[iid.index()].block;
+    if bb.is_invalid() {
+        return None;
+    }
+    let mut best_hi: Option<u128> = None;
+    let mut cur = bb;
+    for _ in 0..8 {
+        let preds = cfg.preds(cur);
+        if preds.len() == 1 {
+            let p = preds[0];
+            let term = func.blocks[p.index()].last_inst;
+            if term.is_valid() && func.insts[term.index()].op == Opcode::Branch {
+                let bops = func.inst_raw_operands(&func.insts[term.index()]);
+                if bops.len() >= 3 {
+                    let cond = ValueId::new(bops[0]);
+                    let t_bb = BlockId::new(bops[1]);
+                    let f_bb = BlockId::new(bops[2]);
+                    if t_bb != f_bb {
+                        let taken = if cur == t_bb {
+                            Some(true)
+                        } else if cur == f_bb {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let Some(taken_true) = taken
+                            && let Some(hi) =
+                                cond_proves_uupper(func, cond, taken_true, x, bits, iid)
+                        {
+                            best_hi = Some(best_hi.map_or(hi, |prev| prev.min(hi)));
+                        }
+                    }
+                }
+            }
+        }
+        if cur == BlockId::new(0) {
+            break;
+        }
+        let Some(idom) = dom.idom(cur) else {
+            break;
+        };
+        if idom.is_invalid() || idom == cur {
+            break;
+        }
+        cur = idom;
+    }
+
+    let hi = best_hi?;
+    // Require `hi + k_u <= mask` so `x + k_u` cannot wrap modulo `2^bits`, giving
+    // exact range `lhs in [k_u, sum_hi]`.
+    let sum_hi = hi.checked_add(k_u)?;
+    if sum_hi > mask {
+        return None;
+    }
+    match eff_pred {
+        ICmpPred::Ult => {
+            if sum_hi < c_u {
+                Some(true)
+            } else if c_u <= k_u {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ule => {
+            if sum_hi <= c_u {
+                Some(true)
+            } else if c_u < k_u {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Uge => {
+            if sum_hi < c_u {
+                Some(false)
+            } else if c_u <= k_u {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        ICmpPred::Ugt => {
+            if sum_hi <= c_u {
+                Some(false)
+            } else if c_u < k_u {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 impl KnownBits {
-    fn recompute(&mut self, func: &Function, rpo: &[BlockId], removed_vr: &[bool]) {
+    fn recompute(
+        &mut self,
+        func: &Function,
+        rpo: &[BlockId],
+        cfg_dom: Option<(&crate::analysis::CfgInfo, &crate::analysis::DomTree)>,
+        removed_vr: &[bool],
+    ) {
         let n = func.values.len();
         self.zero.clear();
         self.zero.resize(n, 0);
         self.one.clear();
         self.one.resize(n, 0);
+        self.nonzero_ctz_clz.clear();
+
+        if let Some((cfg, dom)) = cfg_dom {
+            for &bb in rpo {
+                for iid in func.block_insts(bb) {
+                    let inst = func.insts[iid.index()];
+                    if matches!(inst.op, Opcode::Ctz | Opcode::Clz)
+                        && let Some(&x_raw) = func.inst_raw_operands(&inst).first()
+                        && is_known_nonzero_at_block(func, cfg, dom, bb, ValueId::new(x_raw))
+                    {
+                        self.nonzero_ctz_clz.insert(iid);
+                    }
+                }
+            }
+        }
 
         // Seed from `value_ranges` metadata (skipping any entries invalidated earlier in this pass).
         for &(vid, range) in &func.value_ranges {
@@ -66,7 +415,7 @@ impl KnownBits {
                     let Some(bits) = func.values[res.index()].ty.int_bits() else {
                         continue;
                     };
-                    let (nz, no) = self.eval_inst(func, &inst, bits);
+                    let (nz, no) = self.eval_inst(func, iid, &inst, bits);
                     if self.merge_refine(res, nz, no, bits) {
                         changed = true;
                     }
@@ -78,7 +427,7 @@ impl KnownBits {
         }
     }
 
-    fn eval_inst(&self, func: &Function, inst: &Inst, bits: u8) -> (u128, u128) {
+    fn eval_inst(&self, func: &Function, iid: InstId, inst: &Inst, bits: u8) -> (u128, u128) {
         let mask = mask_bits(u128::MAX, bits);
         let ops = func.inst_raw_operands(inst);
         match inst.op {
@@ -198,6 +547,50 @@ impl KnownBits {
                 let (bz, bo) = self.get(ValueId::new(ops[1]), mask);
                 known_bits_add(az, ao, bz, bo, mask)
             }
+            Opcode::Popcnt if !ops.is_empty() && bits >= 8 => {
+                let (az, ao) = self.get(ValueId::new(ops[0]), mask);
+                let min_v = u128::from(ao.count_ones());
+                let max_v = u128::from(((!az) & mask).count_ones());
+                known_bits_from_range(min_v, max_v, bits)
+            }
+            Opcode::Ctz if !ops.is_empty() && bits >= 8 => {
+                let (az, ao) = self.get(ValueId::new(ops[0]), mask);
+                let possible = (!az) & mask;
+                let min_v = possible.trailing_zeros().min(u32::from(bits));
+                let max_v = if ao != 0 {
+                    ao.trailing_zeros().min(u32::from(bits) - 1)
+                } else if self.nonzero_ctz_clz.contains(&iid) {
+                    u32::from(bits) - 1
+                } else {
+                    u32::from(bits)
+                };
+                if min_v <= max_v {
+                    known_bits_from_range(u128::from(min_v), u128::from(max_v), bits)
+                } else {
+                    (0, 0)
+                }
+            }
+            Opcode::Clz if !ops.is_empty() && bits >= 8 => {
+                let (az, ao) = self.get(ValueId::new(ops[0]), mask);
+                let possible = (!az) & mask;
+                let min_v = if possible == 0 {
+                    u32::from(bits)
+                } else {
+                    u32::from(bits).saturating_sub(128 - possible.leading_zeros())
+                };
+                let max_v = if ao != 0 {
+                    u32::from(bits).saturating_sub(128 - ao.leading_zeros())
+                } else if self.nonzero_ctz_clz.contains(&iid) {
+                    u32::from(bits) - 1
+                } else {
+                    u32::from(bits)
+                };
+                if min_v <= max_v {
+                    known_bits_from_range(u128::from(min_v), u128::from(max_v), bits)
+                } else {
+                    (0, 0)
+                }
+            }
             Opcode::Phi => {
                 let mut z = mask;
                 let mut o = mask;
@@ -279,7 +672,7 @@ impl KnownBits {
             let Some(bits) = func.values[res.index()].ty.int_bits() else {
                 continue;
             };
-            let (nz, no) = self.eval_inst(func, &inst, bits);
+            let (nz, no) = self.eval_inst(func, iid, &inst, bits);
             if self.merge_refine(res, nz, no, bits) && res.index() < users.len() {
                 for &u_iid in &users[res.index()] {
                     if func.inst_links[u_iid.index()].block.is_valid() {
@@ -324,6 +717,7 @@ struct LazyKnownBits<'a> {
     kb: &'a mut KnownBits,
     computed: &'a mut bool,
     rpo: &'a [BlockId],
+    cfg_dom: Option<(&'a crate::analysis::CfgInfo, &'a crate::analysis::DomTree)>,
     removed_vr: &'a [bool],
 }
 
@@ -331,7 +725,8 @@ impl<'a> LazyKnownBits<'a> {
     #[inline]
     fn get(&mut self, func: &Function, v: ValueId, mask: u128) -> (u128, u128) {
         if !*self.computed {
-            self.kb.recompute(func, self.rpo, self.removed_vr);
+            self.kb
+                .recompute(func, self.rpo, self.cfg_dom, self.removed_vr);
             *self.computed = true;
         }
         self.kb.get(v, mask)
@@ -555,6 +950,7 @@ impl InstCombineScratch {
         self.next_dirty.clear();
         self.touched_buf.clear();
         self.sibling_vals_buf.clear();
+        self.kb_storage.nonzero_ctz_clz.clear();
 
         const MAX_KEEP: usize = 8192;
         if self.kb_storage.zero.capacity() > MAX_KEEP {
@@ -689,10 +1085,54 @@ impl FunctionPass for InstCombinePass {
         );
 
         let single_rpo = [BlockId::new(0)];
-        let rpo: &[BlockId] = if func.blocks.len() == 1 {
-            &single_rpo
+        let need_dom = func.blocks.len() > 1
+            && matches!(
+                cfg.level,
+                wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+            )
+            && (0..func.blocks.len()).any(|bi| {
+                func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+                    let inst = &func.insts[iid.index()];
+                    if matches!(inst.op, Opcode::Ctz | Opcode::Clz) {
+                        return true;
+                    }
+                    if inst.op == Opcode::ICmp
+                        && matches!(
+                            ICmpPred::from_u16(inst.aux),
+                            Some(ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge)
+                        )
+                    {
+                        let ops = func.inst_raw_operands(inst);
+                        if ops.len() >= 2 {
+                            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                            let other = if const_int_of(func, b).is_some() {
+                                Some(a)
+                            } else if const_int_of(func, a).is_some() {
+                                Some(b)
+                            } else {
+                                None
+                            };
+                            if let Some(lhs) = other
+                                && defining_inst(func, lhs)
+                                    .is_some_and(|d| d.op == Opcode::Add)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+            });
+        let (rpo, cfg_dom): (
+            &[BlockId],
+            Option<(&crate::analysis::CfgInfo, &crate::analysis::DomTree)>,
+        ) = if func.blocks.len() == 1 {
+            (&single_rpo, None)
+        } else if need_dom {
+            let (c, d) = analyses.cfg_and_dom(func);
+            (c.rpo(), Some((c, d)))
         } else {
-            analyses.cfg(func).rpo()
+            (analyses.cfg(func).rpo(), None)
         };
         let mut any_changed = false;
         let mut kb_computed = false;
@@ -757,6 +1197,7 @@ impl FunctionPass for InstCombinePass {
                         kb: kb_storage,
                         computed: kb_computed,
                         rpo,
+                        cfg_dom,
                         removed_vr,
                     };
                     try_combine_inst(
@@ -1792,7 +2233,7 @@ fn try_combine_inst(
     use_stamp: &mut u32,
     ptr_int_ty: TypeId,
     is_little_endian: bool,
-    _iid: InstId,
+    iid: InstId,
     inst: &Inst,
 ) -> Option<Action> {
     if inst.op == Opcode::Memcpy {
@@ -2983,96 +3424,6 @@ fn try_combine_inst(
                             u128::from(pred == ICmpPred::Ne),
                         ));
                     }
-                    // `ICmp(Eq|Ne, Select(cond, arm_t, C), C)` where `cond` is an unsigned
-                    // upper bound proving `arm_t != C` (e.g. `cond = ICmp(Ult, x, 6)` and
-                    // `arm_t` is `x`/`Trunc(x)`/`ZExt(x)` with `C == 0xff >= 6`, Rust's
-                    // `Option<Enum>` niche check): `Eq` folds to `Not(cond)`, `Ne` to `cond`.
-                    let match_niche_select_cmp = |sel_v: ValueId, c_v: ValueId| -> Option<Action> {
-                        let (c_val, _) = const_int_of(func, c_v)?;
-                        let c_masked = c_val & mask;
-                        let sdef = defining_inst(func, sel_v)?;
-                        if sdef.op != Opcode::Select {
-                            return None;
-                        }
-                        let sops = func.inst_raw_operands(&sdef);
-                        if sops.len() < 3 {
-                            return None;
-                        }
-                        let scond = ValueId::new(sops[0]);
-                        let st = ValueId::new(sops[1]);
-                        let sf = ValueId::new(sops[2]);
-                        let cdef = defining_inst(func, scond)?;
-                        if cdef.op != Opcode::ICmp {
-                            return None;
-                        }
-                        let cpred = ICmpPred::from_u16(cdef.aux)?;
-                        let cops = func.inst_raw_operands(&cdef);
-                        if cops.len() < 2 {
-                            return None;
-                        }
-                        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-                        // Match `cl <u K` / `cl <=u (K-1)` (or swapped `K >u cr` / `(K-1) >=u cr`)
-                        // as well as inverted `cl >=u K` / `cl >u (K-1)` (`K <=u cr` / `(K-1) <u cr`).
-                        let (bounded_x, upper_excl, in_range_is_true) = match (
-                            cpred,
-                            const_int_of(func, cl),
-                            const_int_of(func, cr),
-                        ) {
-                            (ICmpPred::Ult, None, Some((k, _))) => (cl, k, true),
-                            (ICmpPred::Ule, None, Some((k, _))) => (cl, k.checked_add(1)?, true),
-                            (ICmpPred::Ugt, Some((k, _)), None) => (cr, k, true),
-                            (ICmpPred::Uge, Some((k, _)), None) => (cr, k.checked_add(1)?, true),
-                            (ICmpPred::Uge, None, Some((k, _))) => (cl, k, false),
-                            (ICmpPred::Ugt, None, Some((k, _))) => (cl, k.checked_add(1)?, false),
-                            (ICmpPred::Ule, Some((k, _)), None) => (cr, k, false),
-                            (ICmpPred::Ult, Some((k, _)), None) => (cr, k.checked_add(1)?, false),
-                            _ => return None,
-                        };
-                        if upper_excl > c_masked || upper_excl > mask {
-                            return None;
-                        }
-                        let (in_range_arm, niche_arm) =
-                            if in_range_is_true { (st, sf) } else { (sf, st) };
-                        // Check `niche_arm == C` and `in_range_arm` matches `bounded_x`
-                        // (either directly, via `Trunc`/`ZExt(bounded_x)`, or `bounded_x = ZExt(in_range_arm)`).
-                        if !const_int_of(func, niche_arm)
-                            .is_some_and(|(fc, _)| (fc & mask) == c_masked)
-                        {
-                            return None;
-                        }
-                        let arm_matches = in_range_arm == bounded_x
-                            || defining_inst(func, in_range_arm).is_some_and(|d| {
-                                matches!(d.op, Opcode::Trunc | Opcode::ZExt)
-                                    && func
-                                        .inst_raw_operands(&d)
-                                        .first()
-                                        .is_some_and(|&r| ValueId::new(r) == bounded_x)
-                            })
-                            || defining_inst(func, bounded_x).is_some_and(|d| {
-                                d.op == Opcode::ZExt
-                                    && func
-                                        .inst_raw_operands(&d)
-                                        .first()
-                                        .is_some_and(|&r| ValueId::new(r) == in_range_arm)
-                            });
-                        if !arm_matches {
-                            return None;
-                        }
-                        let returns_scond = (pred == ICmpPred::Ne) == in_range_is_true;
-                        if returns_scond {
-                            Some(Action::ReplaceWithValue(scond))
-                        } else {
-                            Some(Action::RewriteUnary {
-                                op: Opcode::Not,
-                                src: scond,
-                            })
-                        }
-                    };
-                    if let Some(act) =
-                        match_niche_select_cmp(a, b).or_else(|| match_niche_select_cmp(b, a))
-                    {
-                        return Some(act);
-                    }
                     // `ICmp(Eq|Ne, SExt(x, wide), C)` -> `ICmp(Eq|Ne, x, C_narrow)` when `C` is
                     // an exact sign-extension of `C_narrow` (otherwise always false/true).
                     let try_fold_sext_cmp = |val: ValueId, const_side: ValueId| -> Option<Action> {
@@ -3203,6 +3554,15 @@ fn try_combine_inst(
                     }
                 }
                 _ => {}
+            }
+            if matches!(
+                pred,
+                ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge
+            ) && let Some((cfg, dom)) = kb.cfg_dom
+                && let Some(res) =
+                    try_fold_icmp_by_dom_uupper(func, cfg, dom, iid, pred, a, b, op_ty, bits, mask)
+            {
+                return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
             }
             // Unconditional mod-2^N identity (`Vec::push` / `reserve(1)` capacity checks):
             // `(a - b) <u 1` <=> `(a - b) == 0` <=> `a == b`, and
@@ -3335,6 +3695,21 @@ fn try_combine_inst(
             {
                 return Some(act);
             }
+            // Fold `ICmp(Eq|Ne|Ult|Ule|Ugt|Uge, [ZExt|Trunc](Select(cond, arm_t, niche_C)), C)`
+            // where `cond` is an unsigned upper bound `x <u K` proving `arm_t <u K` (Rust's
+            // `Option<Enum>` niche check and bounds checks on niche-selected values).
+            if matches!(
+                pred,
+                ICmpPred::Eq
+                    | ICmpPred::Ne
+                    | ICmpPred::Ult
+                    | ICmpPred::Ule
+                    | ICmpPred::Ugt
+                    | ICmpPred::Uge
+            ) && let Some(act) = try_fold_niche_select_cmp(func, pred, a, b, bits)
+            {
+                return Some(act);
+            }
             // Fold relational `ICmp(pred, Select(cond, tv, fv), C)` when both arms resolve
             // against `C` via constants or `KnownBits` (e.g. `select cond, -1, (zext b) <s 0 -> cond`).
             if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
@@ -3449,10 +3824,12 @@ fn try_combine_inst(
                 && tdef.op == Opcode::Select
             {
                 let tops = func.inst_raw_operands(&tdef);
-                if tops.len() >= 3 && ValueId::new(tops[0]) == cond {
+                if tops.len() >= 3
+                    && let Some(same) = cond_relation(func, cond, ValueId::new(tops[0]))
+                {
                     return Some(Action::RewriteSelect {
                         cond,
-                        t_val: ValueId::new(tops[1]),
+                        t_val: ValueId::new(if same { tops[1] } else { tops[2] }),
                         f_val,
                     });
                 }
@@ -3461,17 +3838,20 @@ fn try_combine_inst(
                 && fdef.op == Opcode::Select
             {
                 let fops = func.inst_raw_operands(&fdef);
-                if fops.len() >= 3 && ValueId::new(fops[0]) == cond {
+                if fops.len() >= 3
+                    && let Some(same) = cond_relation(func, cond, ValueId::new(fops[0]))
+                {
                     return Some(Action::RewriteSelect {
                         cond,
                         t_val,
-                        f_val: ValueId::new(fops[2]),
+                        f_val: ValueId::new(if same { fops[2] } else { fops[1] }),
                     });
                 }
             }
-            // `Select(cond, ZExt(Select(cond, x, _)), f)` -> `Select(cond, existing_zext, f)`
-            // when `cond` is an `ICmp` that already holds `existing_zext = ZExt(x)` with the
-            // same result type (collapses Rust `Kind::ALL.get(b as usize).map_or(0, |k| k.idx())`).
+            // `Select(cond, ZExt(Select(cond2, x, _)), f)` -> `Select(cond, existing_zext, f)`
+            // when `cond` and `cond2` are equivalent or inverted `ICmp`s and `cond` already holds
+            // `existing_zext = ZExt(x)` with the same result type (collapses Rust
+            // `Kind::ALL.get(b as usize).map_or(0, |k| k.idx())`).
             let match_zext_nested_select = |arm: ValueId, take_true_arm: bool| -> Option<ValueId> {
                 let arm_ty = func.value_type(arm)?;
                 let zdef = defining_inst(func, arm)?;
@@ -3484,10 +3864,12 @@ fn try_combine_inst(
                     return None;
                 }
                 let sops = func.inst_raw_operands(&sdef);
-                if sops.len() < 3 || ValueId::new(sops[0]) != cond {
+                if sops.len() < 3 {
                     return None;
                 }
-                let x = ValueId::new(if take_true_arm { sops[1] } else { sops[2] });
+                let same = cond_relation(func, cond, ValueId::new(sops[0]))?;
+                let pick_true = take_true_arm == same;
+                let x = ValueId::new(if pick_true { sops[1] } else { sops[2] });
                 let cdef = defining_inst(func, cond)?;
                 if cdef.op != Opcode::ICmp {
                     return None;
@@ -5966,6 +6348,216 @@ fn try_fold_shifted_exp_is_finite(
     })
 }
 
+fn cond_relation(func: &Function, c1: ValueId, c2: ValueId) -> Option<bool> {
+    if c1 == c2 {
+        return Some(true);
+    }
+    let unwrap_not = |mut v: ValueId| -> (ValueId, bool) {
+        let mut flipped = false;
+        for _ in 0..2 {
+            if let Some(d) = defining_inst(func, v)
+                && d.op == Opcode::Not
+                && let Some(&inner) = func.inst_raw_operands(&d).first()
+            {
+                v = ValueId::new(inner);
+                flipped = !flipped;
+            } else {
+                break;
+            }
+        }
+        (v, flipped)
+    };
+    let (u1, f1) = unwrap_not(c1);
+    let (u2, f2) = unwrap_not(c2);
+    if u1 == u2 {
+        return Some(f1 == f2);
+    }
+    let d1 = defining_inst(func, u1)?;
+    let d2 = defining_inst(func, u2)?;
+    if d1.op != Opcode::ICmp || d2.op != Opcode::ICmp {
+        return None;
+    }
+    let p1 = ICmpPred::from_u16(d1.aux)?;
+    let p2 = ICmpPred::from_u16(d2.aux)?;
+    let ops1 = func.inst_raw_operands(&d1);
+    let ops2 = func.inst_raw_operands(&d2);
+    if ops1.len() < 2 || ops2.len() < 2 {
+        return None;
+    }
+    let (a1, b1) = (ValueId::new(ops1[0]), ValueId::new(ops1[1]));
+    let (a2, b2) = (ValueId::new(ops2[0]), ValueId::new(ops2[1]));
+    let eff_p2 = if a1 == a2 && b1 == b2 {
+        p2
+    } else if a1 == b2 && b1 == a2 {
+        swap_icmp_pred(p2)
+    } else {
+        return None;
+    };
+    if p1 == eff_p2 {
+        Some(f1 == f2)
+    } else if p1 == invert_icmp_pred(eff_p2) {
+        Some(f1 != f2)
+    } else {
+        None
+    }
+}
+
+/// Folds `ICmp(Eq|Ne|Ult|Ule|Ugt|Uge, [ZExt|Trunc](Select(scond, arm, niche_C)), C)` where
+/// `scond` proves an unsigned upper bound `arm <u K` and `niche_C` is a constant (Rust
+/// `Option<Enum>` niche discriminants and bounds checks).
+fn try_fold_niche_select_cmp(
+    func: &Function,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+    bits: u8,
+) -> Option<Action> {
+    let (val, c_raw, eff_pred) = if let Some((c, _)) = const_int_of(func, b) {
+        (a, c, pred)
+    } else if let Some((c, _)) = const_int_of(func, a) {
+        (b, c, swap_icmp_pred(pred))
+    } else {
+        return None;
+    };
+    let mask = mask_bits(u128::MAX, bits);
+    let c_masked = c_raw & mask;
+
+    // Peel optional `ZExt` or `Trunc` around `Select`.
+    let (sel_v, wrap_op) = if let Some(d) = defining_inst(func, val)
+        && matches!(d.op, Opcode::ZExt | Opcode::Trunc)
+        && let Some(&inner) = func.inst_raw_operands(&d).first()
+    {
+        (ValueId::new(inner), Some(d.op))
+    } else {
+        (val, None)
+    };
+    let sel_bits = func.value_type(sel_v)?.int_bits()?;
+    let sel_mask = mask_bits(u128::MAX, sel_bits);
+
+    let sdef = defining_inst(func, sel_v)?;
+    if sdef.op != Opcode::Select {
+        return None;
+    }
+    let sops = func.inst_raw_operands(&sdef);
+    if sops.len() < 3 {
+        return None;
+    }
+    let scond = ValueId::new(sops[0]);
+    let st = ValueId::new(sops[1]);
+    let sf = ValueId::new(sops[2]);
+    let cdef = defining_inst(func, scond)?;
+    if cdef.op != Opcode::ICmp {
+        return None;
+    }
+    let cpred = ICmpPred::from_u16(cdef.aux)?;
+    let cops = func.inst_raw_operands(&cdef);
+    if cops.len() < 2 {
+        return None;
+    }
+    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    let (bounded_x, upper_excl, in_range_is_true) = match (
+        cpred,
+        const_int_of(func, cl),
+        const_int_of(func, cr),
+    ) {
+        (ICmpPred::Ult, None, Some((k, _))) => (cl, k, true),
+        (ICmpPred::Ule, None, Some((k, _))) => (cl, k.checked_add(1)?, true),
+        (ICmpPred::Ugt, Some((k, _)), None) => (cr, k, true),
+        (ICmpPred::Uge, Some((k, _)), None) => (cr, k.checked_add(1)?, true),
+        (ICmpPred::Uge, None, Some((k, _))) => (cl, k, false),
+        (ICmpPred::Ugt, None, Some((k, _))) => (cl, k.checked_add(1)?, false),
+        (ICmpPred::Ule, Some((k, _)), None) => (cr, k, false),
+        (ICmpPred::Ult, Some((k, _)), None) => (cr, k.checked_add(1)?, false),
+        _ => return None,
+    };
+    if upper_excl == 0 {
+        return None;
+    }
+    // Ensure `in_range_arm` cannot wrap when truncated to `sel_bits` or to `bits`.
+    let max_no_wrap = |w: u8| -> Option<u128> {
+        if w >= 128 {
+            None
+        } else {
+            Some(1u128 << w)
+        }
+    };
+    if let Some(lim) = max_no_wrap(sel_bits)
+        && upper_excl > lim
+    {
+        return None;
+    }
+    if wrap_op == Some(Opcode::Trunc)
+        && let Some(lim) = max_no_wrap(bits)
+        && upper_excl > lim
+    {
+        return None;
+    }
+
+    let (in_range_arm, niche_arm) = if in_range_is_true { (st, sf) } else { (sf, st) };
+    let (niche_raw, _) = const_int_of(func, niche_arm)?;
+    let niche_val = match wrap_op {
+        Some(Opcode::ZExt) => niche_raw & sel_mask,
+        Some(Opcode::Trunc) => niche_raw & mask,
+        _ => niche_raw & mask,
+    };
+    let arm_matches = in_range_arm == bounded_x
+        || defining_inst(func, in_range_arm).is_some_and(|d| {
+            matches!(d.op, Opcode::Trunc | Opcode::ZExt)
+                && func
+                    .inst_raw_operands(&d)
+                    .first()
+                    .is_some_and(|&r| ValueId::new(r) == bounded_x)
+        })
+        || defining_inst(func, bounded_x).is_some_and(|d| {
+            d.op == Opcode::ZExt
+                && func
+                    .inst_raw_operands(&d)
+                    .first()
+                    .is_some_and(|&r| ValueId::new(r) == in_range_arm)
+        });
+    if !arm_matches {
+        return None;
+    }
+
+    let niche_res = eval_icmp(eff_pred, niche_val, c_masked, bits);
+    let in_range_res = match eff_pred {
+        ICmpPred::Eq if c_masked >= upper_excl => Some(false),
+        ICmpPred::Ne if c_masked >= upper_excl => Some(true),
+        ICmpPred::Ult if c_masked >= upper_excl => Some(true),
+        ICmpPred::Ult if c_masked == 0 => Some(false),
+        ICmpPred::Ule if c_masked >= upper_excl - 1 => Some(true),
+        ICmpPred::Ugt if c_masked >= upper_excl - 1 => Some(false),
+        ICmpPred::Uge if c_masked >= upper_excl => Some(false),
+        ICmpPred::Uge if c_masked == 0 => Some(true),
+        _ => None,
+    }?;
+
+    match (in_range_res, niche_res) {
+        (true, true) => Some(Action::ReplaceWithConst(TypeId::I1, 1)),
+        (false, false) => Some(Action::ReplaceWithConst(TypeId::I1, 0)),
+        (true, false) => {
+            if in_range_is_true {
+                Some(Action::ReplaceWithValue(scond))
+            } else {
+                Some(Action::RewriteUnary {
+                    op: Opcode::Not,
+                    src: scond,
+                })
+            }
+        }
+        (false, true) => {
+            if in_range_is_true {
+                Some(Action::RewriteUnary {
+                    op: Opcode::Not,
+                    src: scond,
+                })
+            } else {
+                Some(Action::ReplaceWithValue(scond))
+            }
+        }
+    }
+}
+
 fn eval_icmp_known_const(
     func: &Function,
     kb: &mut LazyKnownBits<'_>,
@@ -5974,10 +6566,83 @@ fn eval_icmp_known_const(
     ck: u128,
     bits: u8,
 ) -> Option<bool> {
+    eval_icmp_known_const_depth(func, kb, pred, val, ck, bits, 0)
+}
+
+fn eval_icmp_known_const_depth(
+    func: &Function,
+    kb: &mut LazyKnownBits<'_>,
+    pred: ICmpPred,
+    val: ValueId,
+    ck: u128,
+    bits: u8,
+    depth: u8,
+) -> Option<bool> {
     let mask = mask_bits(u128::MAX, bits);
     let ck_m = ck & mask;
     if let Some((cv, _)) = const_int_of(func, val) {
         return Some(eval_icmp(pred, cv & mask, ck_m, bits));
+    }
+    if depth < 4
+        && let Some(def) = defining_inst(func, val)
+    {
+        if def.op == Opcode::Select {
+            let ops = func.inst_raw_operands(&def);
+            if ops.len() >= 3
+                && let Some(tr) = eval_icmp_known_const_depth(
+                    func,
+                    kb,
+                    pred,
+                    ValueId::new(ops[1]),
+                    ck_m,
+                    bits,
+                    depth + 1,
+                )
+                && let Some(fr) = eval_icmp_known_const_depth(
+                    func,
+                    kb,
+                    pred,
+                    ValueId::new(ops[2]),
+                    ck_m,
+                    bits,
+                    depth + 1,
+                )
+                && tr == fr
+            {
+                return Some(tr);
+            }
+        } else if def.op == Opcode::ZExt
+            && matches!(
+                pred,
+                ICmpPred::Eq
+                    | ICmpPred::Ne
+                    | ICmpPred::Ult
+                    | ICmpPred::Ule
+                    | ICmpPred::Ugt
+                    | ICmpPred::Uge
+            )
+            && let Some(&inner_raw) = func.inst_raw_operands(&def).first()
+        {
+            let inner = ValueId::new(inner_raw);
+            if let Some(in_bits) = func.value_type(inner).and_then(TypeId::int_bits)
+                && in_bits < bits
+            {
+                let in_mask = mask_bits(u128::MAX, in_bits);
+                if ck_m <= in_mask
+                    && let Some(r) = eval_icmp_known_const_depth(
+                        func,
+                        kb,
+                        pred,
+                        inner,
+                        ck_m,
+                        in_bits,
+                        depth + 1,
+                    )
+                {
+                    return Some(r);
+                }
+            }
+        }
     }
     let (vz, vo) = kb.get(func, val, mask);
     let umin = vo;
@@ -6108,7 +6773,27 @@ fn try_fold_select_cmp_const(
     } else {
         return None;
     };
-    let def = defining_inst(func, val)?;
+    let (sel_val, sel_bits) = if let Some(d) = defining_inst(func, val)
+        && d.op == Opcode::ZExt
+        && matches!(
+            eff_pred,
+            ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Ugt | ICmpPred::Uge
+        )
+        && let Some(&inner_raw) = func.inst_raw_operands(&d).first()
+    {
+        let inner = ValueId::new(inner_raw);
+        let in_bits = func.value_type(inner)?.int_bits()?;
+        let in_mask = mask_bits(u128::MAX, in_bits);
+        let ck_m = ck & mask_bits(u128::MAX, bits);
+        if ck_m <= in_mask {
+            (inner, in_bits)
+        } else {
+            (val, bits)
+        }
+    } else {
+        (val, bits)
+    };
+    let def = defining_inst(func, sel_val)?;
     if def.op != Opcode::Select {
         return None;
     }
@@ -6119,8 +6804,8 @@ fn try_fold_select_cmp_const(
     let cond = ValueId::new(ops[0]);
     let tv = ValueId::new(ops[1]);
     let fv = ValueId::new(ops[2]);
-    let t_res = eval_icmp_known_const(func, kb, eff_pred, tv, ck, bits)?;
-    let f_res = eval_icmp_known_const(func, kb, eff_pred, fv, ck, bits)?;
+    let t_res = eval_icmp_known_const(func, kb, eff_pred, tv, ck, sel_bits)?;
+    let f_res = eval_icmp_known_const(func, kb, eff_pred, fv, ck, sel_bits)?;
     match (t_res, f_res) {
         (true, true) => Some(Action::ReplaceWithConst(TypeId::I1, 1)),
         (false, false) => Some(Action::ReplaceWithConst(TypeId::I1, 0)),
@@ -10744,5 +11429,365 @@ mod tests {
             .block_insts(BlockId::new(0))
             .any(|iid| after_sel.defined_func(f_sel).unwrap().insts[iid.index()].op == Opcode::Select);
         assert!(!has_select, "Select over equivalent i1 ICmps must fold away");
+    }
+
+    #[test]
+    fn instcombine_folds_nonzero_ctz_and_clz_bounds_checks_but_keeps_unguarded() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe =
+            crate::OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+
+        let mut mb = ModuleBuilder::new(target);
+        // 1. Guarded `ctz(x)` where `x != 0`: `zext(trunc(ctz(x), i8), i64) <u 64` -> true,
+        //    and `trunc(ctz(x), i8) & 63` -> `trunc(ctz(x), i8)`.
+        let f_guarded = mb.declare_function(
+            "ctz_nonzero_bounds",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_guarded);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            let bb_zero = fb.create_block();
+            let bb_nz = fb.create_block();
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let is_z = fb.icmp(ICmpPred::Eq, x, c0);
+            fb.branch(is_z, bb_zero, bb_nz);
+
+            fb.switch_to_block(bb_zero);
+            fb.ret(&[c0]);
+
+            fb.switch_to_block(bb_nz);
+            let tz = fb.unop(Opcode::Ctz, InstFlags::NONE, x);
+            let sq = fb.cast(Opcode::Trunc, tz, TypeId::I8);
+            let sq64 = fb.cast(Opcode::ZExt, sq, TypeId::I64);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let in_bounds = fb.icmp(ICmpPred::Ult, sq64, c64);
+            let c63 = fb.const_int(TypeId::I8, 63);
+            let masked = fb.binop(Opcode::And, InstFlags::NONE, sq, c63);
+            let masked64 = fb.cast(Opcode::ZExt, masked, TypeId::I64);
+            let in_b64 = fb.cast(Opcode::ZExt, in_bounds, TypeId::I64);
+            let out = fb.binop(Opcode::Add, InstFlags::NONE, masked64, in_b64);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        // 2. Unguarded `ctz(x)` where `x` may be 0: `ctz(0) == 64`, so `<u 64` MUST NOT fold!
+        let f_unguarded = mb.declare_function(
+            "ctz_maybe_zero_bounds",
+            vec![TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_unguarded);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let tz = fb.unop(Opcode::Ctz, InstFlags::NONE, x);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let in_bounds = fb.icmp(ICmpPred::Ult, tz, c64);
+            fb.ret(&[in_bounds]);
+            fb.finish();
+        }
+        // 3. Guarded `clz(x)` where `x != 0`: `clz(x) <u 64` -> true.
+        let f_clz = mb.declare_function(
+            "clz_nonzero_bounds",
+            vec![TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_clz);
+            let x = fb.param(0);
+            let bb0 = fb.create_block();
+            let bb_zero = fb.create_block();
+            let bb_nz = fb.create_block();
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let nz = fb.icmp(ICmpPred::Ne, x, c0);
+            fb.branch(nz, bb_nz, bb_zero);
+
+            fb.switch_to_block(bb_zero);
+            let f_val = fb.const_int(TypeId::I1, 0);
+            fb.ret(&[f_val]);
+
+            fb.switch_to_block(bb_nz);
+            let lz = fb.unop(Opcode::Clz, InstFlags::NONE, x);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let ok = fb.icmp(ICmpPred::Ult, lz, c64);
+            fb.ret(&[ok]);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        for v in [0u64, 1, 8, 1u64 << 63, u64::MAX] {
+            let after_g = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_guarded,
+                &[InterpValue::i64(v as i64)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let bb_nz = BlockId::new(2);
+            let f = after_g.defined_func(f_guarded).unwrap();
+            let has_icmp = f
+                .block_insts(bb_nz)
+                .any(|iid| f.insts[iid.index()].op == Opcode::ICmp);
+            let has_and = f
+                .block_insts(bb_nz)
+                .any(|iid| f.insts[iid.index()].op == Opcode::And);
+            assert!(!has_icmp, "ctz(non_zero) <u 64 must fold to const true");
+            assert!(!has_and, "trunc(ctz(non_zero)) & 63 must fold away");
+
+            let after_u = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_unguarded,
+                &[InterpValue::i64(v as i64)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let fu = after_u.defined_func(f_unguarded).unwrap();
+            assert!(
+                fu.block_insts(BlockId::new(0))
+                    .any(|iid| fu.insts[iid.index()].op == Opcode::ICmp),
+                "unguarded ctz(x) <u 64 must NOT fold when x may be 0"
+            );
+
+            let after_c = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_clz,
+                &[InterpValue::i64(v as i64)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let fc = after_c.defined_func(f_clz).unwrap();
+            assert!(
+                !fc.block_insts(BlockId::new(2))
+                    .any(|iid| fc.insts[iid.index()].op == Opcode::ICmp),
+                "clz(non_zero) <u 64 must fold to const true"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_niche_zext_select_and_nested_const_select_bounds() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe =
+            crate::OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+
+        let mut mb = ModuleBuilder::new(target);
+        // 1. `ICmp(Ult, ZExt(Select(x <u 6, b, 255i8), i64), 6)` -> `x <u 6`
+        //    and `Select(x >=u 6, 0, ZExt(Select(x <u 6, b, 255i8), i64))` -> `Select(x >=u 6, 0, x)`.
+        let f_niche = mb.declare_function(
+            "niche_zext_select_fold",
+            vec![TypeId::I8],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_niche);
+            let b = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let x = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let c6 = fb.const_int(TypeId::I64, 6);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c255 = fb.const_int(TypeId::I8, 255);
+            let c255_64 = fb.const_int(TypeId::I64, 255);
+            let in_range = fb.icmp(ICmpPred::Ult, x, c6);
+            let opt = fb.select(in_range, b, c255);
+            let opt64 = fb.cast(Opcode::ZExt, opt, TypeId::I64);
+            let is_some = fb.icmp(ICmpPred::Ne, opt64, c255_64);
+            let in_bounds = fb.icmp(ICmpPred::Ult, opt64, c6);
+            let out_of_range = fb.icmp(ICmpPred::Uge, x, c6);
+            let val = fb.select(out_of_range, c0, opt64);
+            let flag = fb.binop(Opcode::And, InstFlags::NONE, is_some, in_bounds);
+            let flag64 = fb.cast(Opcode::ZExt, flag, TypeId::I64);
+            let res = fb.binop(Opcode::Add, InstFlags::NONE, val, flag64);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        // 2. Nested constant `Select` chain `[1, 2, 3, 4] <u 6` -> const true.
+        let f_chain = mb.declare_function(
+            "const_select_chain_bounds",
+            vec![TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_chain);
+            let idx = fb.param(0);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let v1 = fb.const_int(TypeId::I8, 1);
+            let v2 = fb.const_int(TypeId::I8, 2);
+            let v3 = fb.const_int(TypeId::I8, 3);
+            let v4 = fb.const_int(TypeId::I8, 4);
+            let eq0 = fb.icmp(ICmpPred::Eq, idx, c0);
+            let eq1 = fb.icmp(ICmpPred::Eq, idx, c1);
+            let eq2 = fb.icmp(ICmpPred::Eq, idx, c2);
+            let s2 = fb.select(eq2, v3, v4);
+            let s1 = fb.select(eq1, v2, s2);
+            let s0 = fb.select(eq0, v1, s1);
+            let s0_64 = fb.cast(Opcode::ZExt, s0, TypeId::I64);
+            let c6 = fb.const_int(TypeId::I64, 6);
+            let ok = fb.icmp(ICmpPred::Ult, s0_64, c6);
+            fb.ret(&[ok]);
+            fb.finish();
+        }
+        let module = mb.finish();
+
+        for b in [0u8, 1, 5, 6, 7, 255] {
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_niche,
+                &[InterpValue::int(u128::from(b), 8)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(f_niche).unwrap();
+            let selects = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Select)
+                .count();
+            assert_eq!(
+                selects, 1,
+                "redundant niche Select must collapse to a single Select"
+            );
+        }
+
+        for idx in [0i64, 1, 2, 3, 99] {
+            let after = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_chain,
+                &[InterpValue::i64(idx)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(f_chain).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(0))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "ZExt(Select(1,2,3,4)) <u 6 must fold to const true"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_dominating_ult_guard_on_add_offset() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // Positive case: `if x < 4 { return (x + 34) < 41; }` -> folds to `true`!
+        let f_ok = mb.declare_function(
+            "dom_ult_add_ok",
+            vec![TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_ok);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let c34 = fb.const_int(TypeId::I64, 34);
+            let c41 = fb.const_int(TypeId::I64, 41);
+            let f_val = fb.const_int(TypeId::I1, 0);
+            let lt4 = fb.icmp(ICmpPred::Ult, x, c4);
+            fb.branch(lt4, b1, b2);
+            fb.switch_to_block(b1);
+            let sum = fb.binop(Opcode::Add, InstFlags::NONE, x, c34);
+            let lt41 = fb.icmp(ICmpPred::Ult, sum, c41);
+            fb.ret(&[lt41]);
+            fb.switch_to_block(b2);
+            fb.ret(&[f_val]);
+            fb.finish();
+        }
+
+        // Negative case (wrap-around): `if x < 4 { return (x + (u64::MAX - 1)) < 10; }`
+        // When `x == 0`, `sum = u64::MAX - 1 >= 10` (false); when `x == 2`, `sum = 0 < 10` (true).
+        // Must NOT fold!
+        let f_wrap = mb.declare_function(
+            "dom_ult_add_wrap",
+            vec![TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f_wrap);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let c_big = fb.const_int(TypeId::I64, u128::from(u64::MAX - 1));
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let f_val = fb.const_int(TypeId::I1, 0);
+            let lt4 = fb.icmp(ICmpPred::Ult, x, c4);
+            fb.branch(lt4, b1, b2);
+            fb.switch_to_block(b1);
+            let sum = fb.binop(Opcode::Add, InstFlags::NONE, x, c_big);
+            let lt10 = fb.icmp(ICmpPred::Ult, sum, c10);
+            fb.ret(&[lt10]);
+            fb.switch_to_block(b2);
+            fb.ret(&[f_val]);
+            fb.finish();
+        }
+
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+
+        for x in [0i64, 1, 2, 3, 4, 100] {
+            let after_ok = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_ok,
+                &[InterpValue::i64(x)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after_ok.defined_func(f_ok).unwrap();
+            assert!(
+                !f.block_insts(BlockId::new(1))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::ICmp),
+                "dominating `x < 4` must fold `(x + 34) < 41` to const true"
+            );
+
+            let after_wrap = crate::fuzz::diff_check_pipeline(
+                &module,
+                &pipe,
+                f_wrap,
+                &[InterpValue::i64(x)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let fw = after_wrap.defined_func(f_wrap).unwrap();
+            assert!(
+                fw.block_insts(BlockId::new(1))
+                    .any(|iid| fw.insts[iid.index()].op == Opcode::ICmp),
+                "wrapping `x + (u64::MAX - 1) < 10` must NOT fold"
+            );
+        }
     }
 }

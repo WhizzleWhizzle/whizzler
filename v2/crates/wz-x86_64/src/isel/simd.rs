@@ -490,13 +490,54 @@ fn lower_vec_sad_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
 fn lower_vec_dot(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     let (width, _, _) = vec_type_info(ctx.result_ty(inst), ctx.features, true)?;
+    let dst = ctx.val_reg(inst.result)?;
+    let is_signed = inst.op == Opcode::VecSDot;
+    let a_val = ValueId::new(if ops.len() == 3 { ops[1] } else { ops[0] });
+    if is_signed && matches!(ctx.val_ty(a_val).vec_info(), Some((_, LaneType::I16, _))) {
+        if width != VecWidth::V128 && width != VecWidth::V256 {
+            return Err(CodegenError::unsupported("V512 VecMaddWD"));
+        }
+        let use_vex = ctx.features.supports_avx2()
+            || (width == VecWidth::V128 && ctx.features.supports_avx());
+        if ops.len() == 3 {
+            let acc = ctx.val_reg(ValueId::new(ops[0]))?;
+            let a = ctx.val_reg(ValueId::new(ops[1]))?;
+            let b = ctx.val_reg(ValueId::new(ops[2]))?;
+            let d = if use_vex {
+                def_any(dst)
+            } else {
+                def_tied(dst, 0)
+            };
+            ctx.vcode.push_inst(
+                MKind::VecMaddWD {
+                    width,
+                    accumulate: true,
+                },
+                &[use_any(acc), use_any(a), use_any(b), d],
+            );
+        } else {
+            let a = ctx.val_reg(ValueId::new(ops[0]))?;
+            let b = ctx.val_reg(ValueId::new(ops[1]))?;
+            let d = if use_vex {
+                def_any(dst)
+            } else {
+                def_tied(dst, 0)
+            };
+            ctx.vcode.push_inst(
+                MKind::VecMaddWD {
+                    width,
+                    accumulate: false,
+                },
+                &[use_any(a), use_any(b), d],
+            );
+        }
+        return Ok(());
+    }
     let rc = match width {
         VecWidth::V128 => RegClass::Vec128,
         VecWidth::V256 => RegClass::Vec256,
         VecWidth::V512 => RegClass::Vec512,
     };
-    let dst = ctx.val_reg(inst.result)?;
-    let is_signed = inst.op == Opcode::VecSDot;
     let t1 = ctx.vcode.new_vreg(rc);
     let t2 = ctx.vcode.new_vreg(rc);
     if ops.len() == 3 {

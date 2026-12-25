@@ -7,7 +7,10 @@ use wz_ir::{
 };
 
 use crate::analysis::alias::{
-    alias_with_module_and_param_safe, compute_noalias_param_safe, ptr_base_safe_noalias_param,
+    BaseObj, KnownUnsignedBounds, PtrDecomp, alias_decomposed_with_bounds,
+    alias_decomposed_with_param_safe, alias_with_module_and_param_safe,
+    collect_dominating_unsigned_bounds, compute_noalias_param_safe, decompose_ptr,
+    ptr_base_safe_noalias_param,
 };
 use crate::analysis::{
     AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, FnEffectSummary,
@@ -126,6 +129,8 @@ impl FunctionPass for LicmPass {
                                     && load_is_loop_memory_invariant(
                                         func,
                                         module,
+                                        &cfg_info,
+                                        &dom,
                                         effects,
                                         readonly_funcs,
                                         &escapes,
@@ -174,6 +179,7 @@ impl FunctionPass for LicmPass {
                 &escapes,
                 &param_safe,
                 ptr_bytes,
+                cfg.allow_uninit_memcpy_scalarize,
                 &mut cfg_changed,
             ) {
                 changed = true;
@@ -571,6 +577,33 @@ fn is_inbounds_stack_slot(func: &Function, ptr: ValueId, size: u64) -> bool {
     }
 }
 
+/// Canonical structural identity for a loop-invariant constant-offset field pointer,
+/// merging un-CSE'd `PtrOffset` derivations that provably `MustAlias`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum FieldAddrKey {
+    /// Exact `(base, const_off_u64)` when `PtrDecomp` has `exact_terms && terms.is_empty()`.
+    Decomposed(BaseObj, u64),
+    /// Fallback exact SSA `ValueId` when pointer cannot be decomposed to a constant offset.
+    ExactVal(ValueId),
+}
+
+#[inline]
+fn field_addr_key(
+    func: &Function,
+    module: Option<&Module>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    ptr: ValueId,
+) -> FieldAddrKey {
+    let d = decomp_cache
+        .entry(ptr)
+        .or_insert_with(|| decompose_ptr(func, module, ptr));
+    if let Some((base, off)) = d.exact_const_offset() {
+        FieldAddrKey::Decomposed(base, off)
+    } else {
+        FieldAddrKey::ExactVal(ptr)
+    }
+}
+
 /// Promotes non-aliasing loop-invariant address load+store pairs in innermost DAG-body loops
 /// into SSA loop-carried values with writeback stores on loop exits.
 #[allow(clippy::too_many_arguments)]
@@ -588,6 +621,7 @@ fn try_promote_loop_fields(
     escapes: &[EscapeKind],
     param_safe: &[bool],
     ptr_bytes: u32,
+    allow_uninit_memcpy_scalarize: bool,
     cfg_changed: &mut bool,
 ) -> bool {
     const MAX_PROMOTED_PER_LOOP: usize = 16;
@@ -617,11 +651,16 @@ fn try_promote_loop_fields(
         return false;
     }
 
-    // Collect distinct candidate `(ptr, ty)` pairs that have both Load and Store in `lp.blocks`.
-    let mut load_seen: FxHashMap<ValueId, TypeId> = FxHashMap::default();
-    let mut store_seen: FxHashSet<ValueId> = FxHashSet::default();
-    let mut candidates: Vec<(ValueId, TypeId, u64)> = Vec::new();
-    let mut bad_ptrs: FxHashSet<ValueId> = FxHashSet::default();
+    // Collect distinct candidate structural `(FieldAddrKey, ty)` groups that have both Load
+    // and Store in `lp.blocks` and at least one loop-invariant representative pointer `rep_ptr`
+    // (merging un-CSE'd `PtrOffset` instructions that share exact `(BaseObj, const_off)`).
+    let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
+    let mut load_seen: FxHashMap<FieldAddrKey, TypeId> = FxHashMap::default();
+    let mut store_seen: FxHashSet<FieldAddrKey> = FxHashSet::default();
+    let mut key_rep_ptr: FxHashMap<FieldAddrKey, ValueId> = FxHashMap::default();
+    let mut key_matching_ptrs: FxHashMap<FieldAddrKey, FxHashSet<ValueId>> = FxHashMap::default();
+    let mut bad_keys: FxHashSet<FieldAddrKey> = FxHashSet::default();
+    let mut store_order: Vec<FieldAddrKey> = Vec::new();
     for &bb in &topo {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
@@ -629,66 +668,65 @@ fn try_promote_loop_fields(
             match inst.op {
                 Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
                     let p = ValueId::new(ops[0]);
-                    if !is_ptr_loop_invariant(func, p, loop_blocks) {
-                        continue;
+                    let key = field_addr_key(func, module, &mut decomp_cache, p);
+                    if is_ptr_loop_invariant(func, p, loop_blocks) {
+                        key_rep_ptr.entry(key).or_insert(p);
                     }
+                    key_matching_ptrs.entry(key).or_default().insert(p);
                     let Some(ty) = func.value_type(inst.result) else {
-                        bad_ptrs.insert(p);
+                        bad_keys.insert(key);
                         continue;
                     };
                     if ty.is_token() || ty.is_pair() || ty.byte_size(ptr_bytes).is_none() {
-                        bad_ptrs.insert(p);
+                        bad_keys.insert(key);
                         continue;
                     }
-                    if let Some(&prev_ty) = load_seen.get(&p) {
+                    if let Some(&prev_ty) = load_seen.get(&key) {
                         if prev_ty != ty {
-                            bad_ptrs.insert(p);
+                            bad_keys.insert(key);
                         }
                     } else {
-                        load_seen.insert(p, ty);
+                        load_seen.insert(key, ty);
                     }
                 }
                 Opcode::Store if !inst.flags.contains(InstFlags::VOLATILE) && ops.len() >= 2 => {
                     let p = ValueId::new(ops[0]);
-                    if !is_ptr_loop_invariant(func, p, loop_blocks) {
-                        continue;
+                    let key = field_addr_key(func, module, &mut decomp_cache, p);
+                    if is_ptr_loop_invariant(func, p, loop_blocks) {
+                        key_rep_ptr.entry(key).or_insert(p);
                     }
+                    key_matching_ptrs.entry(key).or_default().insert(p);
                     let Some(ty) = func.value_type(ValueId::new(ops[1])) else {
-                        bad_ptrs.insert(p);
+                        bad_keys.insert(key);
                         continue;
                     };
                     if ty.is_token() || ty.is_pair() || ty.byte_size(ptr_bytes).is_none() {
-                        bad_ptrs.insert(p);
+                        bad_keys.insert(key);
                         continue;
                     }
-                    if let Some(&prev_ty) = load_seen.get(&p) {
+                    if let Some(&prev_ty) = load_seen.get(&key) {
                         if prev_ty != ty {
-                            bad_ptrs.insert(p);
+                            bad_keys.insert(key);
                         }
                     } else {
-                        load_seen.insert(p, ty);
+                        load_seen.insert(key, ty);
                     }
-                    store_seen.insert(p);
+                    if store_seen.insert(key) {
+                        store_order.push(key);
+                    }
                 }
                 _ => {}
             }
         }
     }
-    for &bb in &topo {
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            let ops = func.inst_raw_operands(&inst);
-            if inst.op == Opcode::Store && ops.len() >= 2 {
-                let p = ValueId::new(ops[0]);
-                if !bad_ptrs.contains(&p)
-                    && store_seen.contains(&p)
-                    && let Some(&ty) = load_seen.get(&p)
-                    && let Some(sz) = ty.byte_size(ptr_bytes)
-                    && !candidates.iter().any(|&(cp, _, _)| cp == p)
-                {
-                    candidates.push((p, ty, u64::from(sz)));
-                }
-            }
+    let mut candidates: Vec<(FieldAddrKey, ValueId, TypeId, u64)> = Vec::new();
+    for key in store_order {
+        if !bad_keys.contains(&key)
+            && let Some(&rep_ptr) = key_rep_ptr.get(&key)
+            && let Some(&ty) = load_seen.get(&key)
+            && let Some(sz) = ty.byte_size(ptr_bytes)
+        {
+            candidates.push((key, rep_ptr, ty, u64::from(sz)));
         }
     }
     if candidates.is_empty() {
@@ -696,13 +734,17 @@ fn try_promote_loop_fields(
     }
 
     let mut cur_cfg = cfg_info.clone();
+    let mut block_bounds_cache: FxHashMap<BlockId, KnownUnsignedBounds> = FxHashMap::default();
     let mut promoted_count = 0usize;
     let mut any_promoted = false;
 
-    for (ptr, ty, sz) in candidates {
+    for (key, ptr, ty, sz) in candidates {
         if promoted_count >= MAX_PROMOTED_PER_LOOP {
             break;
         }
+        let Some(matching_ptrs) = key_matching_ptrs.get(&key) else {
+            continue;
+        };
         let Some(info) = check_field_promotable(
             func,
             module,
@@ -710,6 +752,7 @@ fn try_promote_loop_fields(
             dom,
             loops,
             lp,
+            ph,
             &topo,
             loop_blocks,
             &inner_loop_blocks,
@@ -717,9 +760,13 @@ fn try_promote_loop_fields(
             escapes,
             param_safe,
             ptr,
+            matching_ptrs,
+            &mut decomp_cache,
+            &mut block_bounds_cache,
             ty,
             sz,
             ptr_bytes,
+            allow_uninit_memcpy_scalarize,
         ) else {
             continue;
         };
@@ -778,7 +825,10 @@ fn try_promote_loop_fields(
                     for iid in func.block_insts(bb) {
                         let inst = func.insts[iid.index()];
                         if inst.op == Opcode::Store
-                            && func.inst_raw_operands(&inst).first() == Some(&ptr.raw())
+                            && func
+                                .inst_raw_operands(&inst)
+                                .first()
+                                .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r)))
                         {
                             cur = DirtyState::True;
                         } else if barriers.contains(&iid) {
@@ -956,12 +1006,20 @@ fn try_promote_loop_fields(
                 let inst = func.insts[iid.index()];
                 let ops = func.inst_raw_operands(&inst);
                 match inst.op {
-                    Opcode::Load if ops.first() == Some(&ptr.raw()) => {
+                    Opcode::Load
+                        if ops
+                            .first()
+                            .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r))) =>
+                    {
                         val_subst.insert(inst.result, cur_val);
                         to_unlink.push(iid);
                         any_load = true;
                     }
-                    Opcode::Store if ops.first() == Some(&ptr.raw()) => {
+                    Opcode::Store
+                        if ops
+                            .first()
+                            .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r))) =>
+                    {
                         let raw_v = ValueId::new(ops[1]);
                         let mut resolved = raw_v;
                         while let Some(&next) = val_subst.get(&resolved) {
@@ -1159,6 +1217,7 @@ fn try_promote_loop_fields(
         }
         if split_any {
             cur_cfg = CfgInfo::compute(func);
+            block_bounds_cache.clear();
         }
     }
 
@@ -1175,7 +1234,8 @@ struct FieldPromoteInfo {
     read_only_fallback: bool,
 }
 
-/// Validates that `(ptr, ty)` can be soundly promoted to an SSA loop-carried value in `lp`.
+/// Validates that `(ptr, ty)` (and all structurally `MustAlias` pointers in `matching_ptrs`)
+/// can be soundly promoted to an SSA loop-carried value in `lp`.
 /// Returns `Some(FieldPromoteInfo)` if legal.
 #[allow(clippy::too_many_arguments)]
 fn check_field_promotable(
@@ -1185,6 +1245,7 @@ fn check_field_promotable(
     dom: &DomTree,
     loops: &LoopForest,
     lp: &LoopInfo,
+    ph: BlockId,
     topo: &[BlockId],
     loop_blocks: &FxHashSet<BlockId>,
     inner_loop_blocks: &FxHashSet<BlockId>,
@@ -1192,14 +1253,51 @@ fn check_field_promotable(
     escapes: &[EscapeKind],
     param_safe: &[bool],
     ptr: ValueId,
+    matching_ptrs: &FxHashSet<ValueId>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    block_bounds_cache: &mut FxHashMap<BlockId, KnownUnsignedBounds>,
     ty: TypeId,
     size: u64,
     ptr_bytes: u32,
+    allow_uninit_memcpy_scalarize: bool,
 ) -> Option<FieldPromoteInfo> {
     let is_noescape_slot = ptr_base_noescape_slot(func, escapes, ptr).is_some();
     let is_argescape_slot = ptr_base_slot(func, ptr)
         .is_some_and(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape));
     let is_safe_noalias_param = ptr_base_safe_noalias_param(func, param_safe, ptr).is_some();
+    let d_ptr = decomp_cache
+        .entry(ptr)
+        .or_insert_with(|| decompose_ptr(func, module, ptr))
+        .clone();
+
+    let mut alias_at = |bb: BlockId, other: ValueId, other_size: u64| -> AliasResult {
+        if matching_ptrs.contains(&other) {
+            return AliasResult::MustAlias;
+        }
+        let d_other = decomp_cache
+            .entry(other)
+            .or_insert_with(|| decompose_ptr(func, module, other));
+        let quick = alias_decomposed_with_param_safe(
+            func, escapes, param_safe, &d_ptr, size, d_other, other_size,
+        );
+        if quick != AliasResult::MayAlias || d_ptr.base != d_other.base {
+            return quick;
+        }
+        let bounds = block_bounds_cache
+            .entry(bb)
+            .or_insert_with(|| collect_dominating_unsigned_bounds(func, cfg_info, dom, bb));
+        alias_decomposed_with_bounds(
+            func,
+            escapes,
+            Some(param_safe),
+            Some(bounds),
+            &d_ptr,
+            size,
+            d_other,
+            other_size,
+        )
+    };
+
     let mut has_load = false;
     let mut has_store = false;
     let mut min_load_align = u32::MAX;
@@ -1234,7 +1332,7 @@ fn check_field_promotable(
                     }
                     let lp_val = ValueId::new(ops[0]);
                     let lty = func.value_type(inst.result)?;
-                    if lp_val == ptr {
+                    if matching_ptrs.contains(&lp_val) {
                         if lty != ty {
                             return None;
                         }
@@ -1248,13 +1346,26 @@ fn check_field_promotable(
                             )
                         {
                             has_guaranteed_initial_load = true;
+                        } else if !has_guaranteed_initial_load
+                            && (is_noescape_slot || is_safe_noalias_param)
+                            && load_provably_safe_at_preheader(
+                                func,
+                                module,
+                                cfg_info,
+                                dom,
+                                ph,
+                                iid,
+                                ptr_bytes,
+                                effects,
+                                escapes,
+                                allow_uninit_memcpy_scalarize,
+                            )
+                        {
+                            has_guaranteed_initial_load = true;
                         }
                     } else {
                         let lsz = u64::from(lty.byte_size(ptr_bytes)?);
-                        if alias_with_module_and_param_safe(
-                            func, module, escapes, param_safe, ptr, size, lp_val, lsz,
-                        ) != AliasResult::NoAlias
-                        {
+                        if alias_at(bb, lp_val, lsz) != AliasResult::NoAlias {
                             // Keep `Store(val, ptr)` in place so the aliasing read sees
                             // exact updated memory, while still promoting `Load(ptr)`.
                             has_aliasing_other_load = true;
@@ -1268,10 +1379,10 @@ fn check_field_promotable(
                     let sp_val = ValueId::new(ops[0]);
                     let sv_val = ValueId::new(ops[1]);
                     let sty = func.value_type(sv_val)?;
-                    if sv_val == ptr {
+                    if matching_ptrs.contains(&sv_val) {
                         return None;
                     }
-                    if sp_val == ptr {
+                    if matching_ptrs.contains(&sp_val) {
                         if sty != ty || in_inner_loop {
                             return None;
                         }
@@ -1281,10 +1392,7 @@ fn check_field_promotable(
                         min_store_align = min_store_align.min(align);
                     } else {
                         let ssz = u64::from(sty.byte_size(ptr_bytes)?);
-                        if alias_with_module_and_param_safe(
-                            func, module, escapes, param_safe, ptr, size, sp_val, ssz,
-                        ) != AliasResult::NoAlias
-                        {
+                        if alias_at(bb, sp_val, ssz) != AliasResult::NoAlias {
                             return None;
                         }
                     }
@@ -1297,14 +1405,10 @@ fn check_field_promotable(
                     let src = ValueId::new(ops[1]);
                     let len = const_int_of(func, ValueId::new(ops[2]))
                         .and_then(|(c, _)| u64::try_from(c).ok())?;
-                    if dst == ptr
-                        || src == ptr
-                        || alias_with_module_and_param_safe(
-                            func, module, escapes, param_safe, ptr, size, dst, len,
-                        ) != AliasResult::NoAlias
-                        || alias_with_module_and_param_safe(
-                            func, module, escapes, param_safe, ptr, size, src, len,
-                        ) != AliasResult::NoAlias
+                    if matching_ptrs.contains(&dst)
+                        || matching_ptrs.contains(&src)
+                        || alias_at(bb, dst, len) != AliasResult::NoAlias
+                        || alias_at(bb, src, len) != AliasResult::NoAlias
                     {
                         return None;
                     }
@@ -1316,16 +1420,16 @@ fn check_field_promotable(
                     let dst = ValueId::new(ops[0]);
                     let len = const_int_of(func, ValueId::new(ops[2]))
                         .and_then(|(c, _)| u64::try_from(c).ok())?;
-                    if dst == ptr
-                        || alias_with_module_and_param_safe(
-                            func, module, escapes, param_safe, ptr, size, dst, len,
-                        ) != AliasResult::NoAlias
+                    if matching_ptrs.contains(&dst)
+                        || alias_at(bb, dst, len) != AliasResult::NoAlias
                     {
                         return None;
                     }
                 }
                 Opcode::Call => {
-                    let uses_ptr = safe_inst_value_uses(func, &inst).contains(&ptr);
+                    let uses_ptr = safe_inst_value_uses(func, &inst)
+                        .iter()
+                        .any(|v| matching_ptrs.contains(v));
                     let callee_sum = func
                         .aux_calls
                         .get(inst.aux as usize)
@@ -1333,6 +1437,11 @@ fn check_field_promotable(
                             CallTarget::Direct(callee) => effects.and_then(|m| m.get(&callee)),
                             _ => None,
                         });
+                    let all_ptr_args_noalias = ops.iter().all(|&w| {
+                        let av = ValueId::new(w);
+                        func.value_type(av) != Some(TypeId::PTR)
+                            || alias_at(bb, av, 0) == AliasResult::NoAlias
+                    });
                     let safe_call = !uses_ptr
                         && callee_sum.is_some_and(|s| {
                             s.nounwind
@@ -1340,47 +1449,36 @@ fn check_field_promotable(
                                 && (s.readnone
                                     || is_noescape_slot
                                     || ((is_argescape_slot || is_safe_noalias_param)
-                                        && ops.iter().all(|&w| {
-                                            let av = ValueId::new(w);
-                                            func.value_type(av) != Some(TypeId::PTR)
-                                                || alias_with_module_and_param_safe(
-                                                    func, module, escapes, param_safe, ptr, size,
-                                                    av, 0,
-                                                ) == AliasResult::NoAlias
-                                        })))
+                                        && all_ptr_args_noalias))
                         });
                     if !safe_call {
-                        // A `nounwind` + `willreturn` call that cannot write `ptr` — either
-                        // `readonly` or with bounded `param_write_end` disjointness on an
-                        // `ArgEscape` slot / safe `NO_ALIAS` param — may still read `ptr`.
-                        // Route it through `read_only_fallback` so `Load(ptr)` is promoted
-                        // while every `Store(val, ptr)` remains in place for the call to see.
+                        // A `nounwind` call that cannot write `ptr` — either `readonly`
+                        // (even with `!s.willreturn`, since `read_only_fallback` keeps every
+                        // `Store(val, ptr)` in place inside the loop) or a `willreturn` call
+                        // with bounded `param_write_end` disjointness on an `ArgEscape` slot /
+                        // safe `NO_ALIAS` param — may still read `ptr`.
                         let read_only_call = callee_sum.is_some_and(|s| {
-                            s.nounwind
-                                && s.willreturn
-                                && (s.readonly
-                                    || ((is_argescape_slot || is_safe_noalias_param)
-                                        && ops.iter().enumerate().all(|(idx, &w)| {
-                                            let av = ValueId::new(w);
-                                            if func.value_type(av) != Some(TypeId::PTR) {
-                                                return true;
-                                            }
-                                            match s.param_write_end.get(idx).copied().flatten() {
-                                                Some(0) => true,
-                                                Some(w_end) => {
-                                                    alias_with_module_and_param_safe(
-                                                        func, module, escapes, param_safe, ptr,
-                                                        size, av, w_end,
-                                                    ) == AliasResult::NoAlias
-                                                }
-                                                None => {
-                                                    alias_with_module_and_param_safe(
-                                                        func, module, escapes, param_safe, ptr,
-                                                        size, av, 0,
-                                                    ) == AliasResult::NoAlias
-                                                }
-                                            }
-                                        })))
+                            if !s.nounwind {
+                                return false;
+                            }
+                            if s.readonly {
+                                return true;
+                            }
+                            s.willreturn
+                                && (is_argescape_slot || is_safe_noalias_param)
+                                && ops.iter().enumerate().all(|(idx, &w)| {
+                                    let av = ValueId::new(w);
+                                    if func.value_type(av) != Some(TypeId::PTR) {
+                                        return true;
+                                    }
+                                    match s.param_write_end.get(idx).copied().flatten() {
+                                        Some(0) => true,
+                                        Some(w_end) => {
+                                            alias_at(bb, av, w_end) == AliasResult::NoAlias
+                                        }
+                                        None => alias_at(bb, av, 0) == AliasResult::NoAlias,
+                                    }
+                                })
                         });
                         if read_only_call {
                             has_aliasing_other_load = true;
@@ -1412,12 +1510,19 @@ fn check_field_promotable(
                         .aux_asm
                         .get(inst.aux as usize)
                         .is_some_and(|a| !a.options.may_unwind && !a.options.noreturn && a.options.nomem);
-                    if !safe_asm || safe_inst_value_uses(func, &inst).contains(&ptr) {
+                    if !safe_asm
+                        || safe_inst_value_uses(func, &inst)
+                            .iter()
+                            .any(|v| matching_ptrs.contains(v))
+                    {
                         return None;
                     }
                 }
                 Opcode::UDiv | Opcode::URem => {
-                    if safe_inst_value_uses(func, &inst).contains(&ptr) {
+                    if safe_inst_value_uses(func, &inst)
+                        .iter()
+                        .any(|v| matching_ptrs.contains(v))
+                    {
                         return None;
                     }
                     let non_zero_const = ops
@@ -1429,7 +1534,10 @@ fn check_field_promotable(
                     }
                 }
                 Opcode::SDiv | Opcode::SRem => {
-                    if safe_inst_value_uses(func, &inst).contains(&ptr) {
+                    if safe_inst_value_uses(func, &inst)
+                        .iter()
+                        .any(|v| matching_ptrs.contains(v))
+                    {
                         return None;
                     }
                     let safe_const = ops
@@ -1443,6 +1551,14 @@ fn check_field_promotable(
                         return None;
                     }
                 }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                    let Some(&slot_raw) = ops.first() else {
+                        return None;
+                    };
+                    if !load_disjoint_from_slot(func, escapes, ptr, SlotId::new(slot_raw)) {
+                        return None;
+                    }
+                }
                 Opcode::IndirectCall
                 | Opcode::TailCall
                 | Opcode::AtomicLoad
@@ -1452,8 +1568,6 @@ fn check_field_promotable(
                 | Opcode::Fence
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd
                 | Opcode::Trap
                 | Opcode::Unreachable
                 | Opcode::LandingPad
@@ -1466,7 +1580,10 @@ fn check_field_promotable(
                 | Opcode::FPToSI
                 | Opcode::FPToUI => return None,
                 _ => {
-                    if safe_inst_value_uses(func, &inst).contains(&ptr) {
+                    if safe_inst_value_uses(func, &inst)
+                        .iter()
+                        .any(|v| matching_ptrs.contains(v))
+                    {
                         return None;
                     }
                 }
@@ -2619,6 +2736,8 @@ fn load_provably_safe_at_preheader(
 fn load_is_loop_memory_invariant(
     func: &Function,
     module: Option<&Module>,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     readonly_funcs: Option<&FxHashSet<FuncId>>,
     escapes: &[EscapeKind],
@@ -2648,6 +2767,7 @@ fn load_is_loop_memory_invariant(
     let load_safe_noalias_param =
         ptr_base_safe_noalias_param(func, param_safe, load_ptr).is_some();
     let load_is_heap = ptr_is_heap_alloc(func, module, load_ptr);
+    let mut load_decomp: Option<PtrDecomp> = None;
 
     for &bb in &lp.blocks {
         for iid in func.block_insts(bb) {
@@ -2672,7 +2792,7 @@ fn load_is_loop_memory_invariant(
                     let Some(st_size) = st_ty.byte_size(ptr_bytes) else {
                         return false;
                     };
-                    if alias_with_module_and_param_safe(
+                    let quick = alias_with_module_and_param_safe(
                         func,
                         module,
                         escapes,
@@ -2681,9 +2801,28 @@ fn load_is_loop_memory_invariant(
                         load_size,
                         st_ptr,
                         u64::from(st_size),
-                    ) != AliasResult::NoAlias
-                    {
-                        return false;
+                    );
+                    if quick != AliasResult::NoAlias {
+                        let d_load =
+                            load_decomp.get_or_insert_with(|| decompose_ptr(func, module, load_ptr));
+                        let d_st = decompose_ptr(func, module, st_ptr);
+                        if quick != AliasResult::MayAlias || d_load.base != d_st.base {
+                            return false;
+                        }
+                        let bounds = collect_dominating_unsigned_bounds(func, cfg_info, dom, bb);
+                        if alias_decomposed_with_bounds(
+                            func,
+                            escapes,
+                            Some(param_safe),
+                            Some(&bounds),
+                            d_load,
+                            load_size,
+                            &d_st,
+                            u64::from(st_size),
+                        ) != AliasResult::NoAlias
+                        {
+                            return false;
+                        }
                     }
                 }
                 Opcode::Load => {
@@ -5840,6 +5979,527 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn promote_loop_field_across_guarded_array_store_uncsed_ptroffset_and_readonly_call() {
+        use wz_ir::{InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, TrapCode};
+        use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+
+        // `readonly + nounwind + willreturn` helper (models a `NoAlias` board query).
+        let helper_fid = mb.declare_function(
+            "readonly_willreturn_helper",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper_fid);
+            let board = fb.param(0);
+            let sq = fb.param(1);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let v = fb.load(board, TypeId::I64, 8);
+            let res = fb.add(v, sq);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        // Loop pushing `n` moves into `MoveList { moves: [u16; 256], len: usize }` (`len` at +512)
+        // with:
+        // - THREE un-CSE'd `ptr_offset %list, 512` instructions,
+        // - Guarded store `list.moves[len] = mv` (`icmp.ult len, 256`),
+        // - Disjoint local slot `lifetime_start`/`lifetime_end`,
+        // - `readonly + nounwind + !willreturn` `NoAlias` call `helper(board, i)`.
+        let gen_fid = mb.declare_function(
+            "push_moves_loop",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, hdr, check_bb, push_bb);
+        {
+            let mut fb = mb.build_function(gen_fid);
+            let board = fb.param(0);
+            let list = fb.param(1);
+            let n = fb.param(2);
+            let entry = fb.create_block();
+            ph = fb.create_block();
+            hdr = fb.create_block();
+            check_bb = fb.create_block();
+            push_bb = fb.create_block();
+            let cold_oob = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let tmp_slot = fb.create_slot(2, 2);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c256 = fb.const_int(TypeId::I64, 256);
+            let c512 = fb.const_int(TypeId::I64, 512);
+            fb.jump(ph);
+
+            fb.switch_to_block(ph);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let done = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(done, exit, check_bb);
+
+            fb.switch_to_block(check_bb);
+            fb.lifetime_start(tmp_slot);
+            let hval = fb
+                .call(helper_fid, &[board, i], TypeId::I64, None, None)
+                .unwrap();
+            let mv = fb.cast(Opcode::Trunc, hval, TypeId::I16);
+            let p_len_1 = fb.ptr_offset(list, c512);
+            let len_v = fb.load(p_len_1, TypeId::I64, 8);
+            let in_cap = fb.icmp(ICmpPred::Ult, len_v, c256);
+            fb.branch(in_cap, push_bb, cold_oob);
+
+            fb.switch_to_block(push_bb);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, len_v, c1);
+            let elem_ptr = fb.ptr_offset(list, off);
+            fb.store(elem_ptr, mv, 2);
+            // Un-CSE'd second and third `ptr_offset(list, 512)`!
+            let p_len_2 = fb.ptr_offset(list, c512);
+            let p_len_3 = fb.ptr_offset(list, c512);
+            let len_v2 = fb.load(p_len_3, TypeId::I64, 8);
+            let next_len = fb.add(len_v2, c1);
+            fb.store(p_len_2, next_len, 8);
+            fb.lifetime_end(tmp_slot);
+            let next_i = fb.add(i, c1);
+            fb.add_phi_incoming(i_phi, push_bb, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(cold_oob);
+            fb.trap(TrapCode::BoundsCheck);
+
+            fb.switch_to_block(exit);
+            let p_len_exit = fb.ptr_offset(list, c512);
+            let final_len = fb.load(p_len_exit, TypeId::I64, 8);
+            fb.ret(&[final_len]);
+            fb.finish();
+        }
+
+        // Driver function to test exact interpreter parity before & after LICM.
+        let driver_fid = mb.declare_function(
+            "driver",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver_fid);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let board_slot = fb.create_slot(8, 8);
+            let list_slot = fb.create_slot(520, 8);
+            let board_p = fb.addr_of_slot(board_slot);
+            let list_p = fb.addr_of_slot(list_slot);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c512 = fb.const_int(TypeId::I64, 512);
+            fb.store(board_p, c10, 8);
+            let len_p = fb.ptr_offset(list_p, c512);
+            fb.store(len_p, c0, 8);
+            let res_len = fb
+                .call(gen_fid, &[board_p, list_p, n], TypeId::I64, None, None)
+                .unwrap();
+            // Also read back moves[2] to verify array writes stayed exact.
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let m2_p = fb.ptr_offset(list_p, c4);
+            let m2 = fb.load(m2_p, TypeId::I16, 2);
+            let m2_64 = fb.cast(Opcode::ZExt, m2, TypeId::I64);
+            let c1000 = fb.const_int(TypeId::I64, 1000);
+            let shifted = fb.mul(res_len, c1000);
+            let combined = fb.add(shifted, m2_64);
+            fb.ret(&[combined]);
+            fb.finish();
+        }
+
+        let mut m = mb.finish();
+        {
+            let gf = m.defined_func_mut(gen_fid).unwrap();
+            let p0 = gf.params[0];
+            let p1 = gf.params[1];
+            gf.values[p0.index()].flags = ValueFlags(gf.values[p0.index()].flags.raw() | ValueFlags::NO_ALIAS.raw());
+            gf.values[p1.index()].flags = ValueFlags(gf.values[p1.index()].flags.raw() | ValueFlags::NO_ALIAS.raw());
+            gf.param_deref.push((1, 520, 8));
+        }
+        wz_ir::verify_module(&m).unwrap();
+
+        let mut interp_before = Interpreter::new(&m, InterpConfig::default());
+        let before = interp_before
+            .run(driver_fid, &[InterpValue::i64(5)])
+            .unwrap();
+
+        let mut mod_cache = crate::pipeline::AnalysisCache::new();
+        let eff = mod_cache.effects_arc(&m);
+        assert!(eff[&helper_fid].readonly);
+        assert!(eff[&helper_fid].nounwind);
+        assert!(eff[&helper_fid].willreturn);
+
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_module_effects(Some(eff));
+        LicmPass
+            .run(m.defined_func_mut(gen_fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        // Verify `list.len` was promoted out of the loop!
+        let gf = m.defined_func(gen_fid).unwrap();
+        assert_eq!(
+            gf.block_insts(ph)
+                .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1,
+            "initial Load(list.len) must be hoisted into preheader"
+        );
+        let loop_loads = gf
+            .block_insts(check_bb)
+            .chain(gf.block_insts(push_bb))
+            .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(
+            loop_loads, 0,
+            "all in-loop Loads of list.len (across un-CSE'd PtrOffsets) must be eliminated"
+        );
+        let loop_stores = gf
+            .block_insts(check_bb)
+            .chain(gf.block_insts(push_bb))
+            .filter(|&iid| gf.insts[iid.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(
+            loop_stores, 1,
+            "only the array element Store(list.moves[len]) should remain inside the loop"
+        );
+
+        let mut interp_after = Interpreter::new(&m, InterpConfig::default());
+        let after = interp_after
+            .run(driver_fid, &[InterpValue::i64(5)])
+            .unwrap();
+        assert_eq!(
+            before.status, after.status,
+            "interpreter output must match identically"
+        );
+        assert_eq!(
+            after.status,
+            InterpStatus::Returned(vec![InterpValue::i64(5012)])
+        );
+    }
+
+    #[test]
+    fn promote_loop_field_read_side_across_readonly_non_willreturn_call() {
+        use wz_ir::{InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, TrapCode};
+        use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+
+        // `readonly + nounwind + !willreturn` helper (cold trap path, like `attackers_to`).
+        let helper_fid = mb.declare_function(
+            "readonly_helper_cold_trap",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(helper_fid);
+            let board = fb.param(0);
+            let sq = fb.param(1);
+            let entry = fb.create_block();
+            let ok_bb = fb.create_block();
+            let trap_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let in_bounds = fb.icmp(ICmpPred::Ult, sq, c64);
+            fb.branch(in_bounds, ok_bb, trap_bb);
+
+            fb.switch_to_block(ok_bb);
+            let v = fb.load(board, TypeId::I64, 8);
+            let res = fb.add(v, sq);
+            fb.ret(&[res]);
+
+            fb.switch_to_block(trap_bb);
+            fb.trap(TrapCode::BoundsCheck);
+            fb.finish();
+        }
+
+        let gen_fid = mb.declare_function(
+            "push_moves_with_trap_helper",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, check_bb, push_bb);
+        {
+            let mut fb = mb.build_function(gen_fid);
+            let board = fb.param(0);
+            let list = fb.param(1);
+            let n = fb.param(2);
+            let entry = fb.create_block();
+            ph = fb.create_block();
+            let hdr = fb.create_block();
+            check_bb = fb.create_block();
+            push_bb = fb.create_block();
+            let cold_oob = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c256 = fb.const_int(TypeId::I64, 256);
+            let c512 = fb.const_int(TypeId::I64, 512);
+            fb.jump(ph);
+
+            fb.switch_to_block(ph);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let done = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(done, exit, check_bb);
+
+            fb.switch_to_block(check_bb);
+            let hval = fb
+                .call(helper_fid, &[board, i], TypeId::I64, None, None)
+                .unwrap();
+            let mv = fb.cast(Opcode::Trunc, hval, TypeId::I16);
+            let p_len_1 = fb.ptr_offset(list, c512);
+            let len_v = fb.load(p_len_1, TypeId::I64, 8);
+            let in_cap = fb.icmp(ICmpPred::Ult, len_v, c256);
+            fb.branch(in_cap, push_bb, cold_oob);
+
+            fb.switch_to_block(push_bb);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, len_v, c1);
+            let elem_ptr = fb.ptr_offset(list, off);
+            fb.store(elem_ptr, mv, 2);
+            let p_len_2 = fb.ptr_offset(list, c512);
+            let len_v2 = fb.load(p_len_2, TypeId::I64, 8);
+            let next_len = fb.add(len_v2, c1);
+            fb.store(p_len_2, next_len, 8);
+            let next_i = fb.add(i, c1);
+            fb.add_phi_incoming(i_phi, push_bb, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(cold_oob);
+            fb.trap(TrapCode::BoundsCheck);
+
+            fb.switch_to_block(exit);
+            let p_len_exit = fb.ptr_offset(list, c512);
+            let final_len = fb.load(p_len_exit, TypeId::I64, 8);
+            fb.ret(&[final_len]);
+            fb.finish();
+        }
+
+        let driver_fid = mb.declare_function(
+            "driver_trap_helper",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(driver_fid);
+            let n = fb.param(0);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let board_slot = fb.create_slot(8, 8);
+            let list_slot = fb.create_slot(520, 8);
+            let board_p = fb.addr_of_slot(board_slot);
+            let list_p = fb.addr_of_slot(list_slot);
+            let c10 = fb.const_int(TypeId::I64, 10);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c512 = fb.const_int(TypeId::I64, 512);
+            fb.store(board_p, c10, 8);
+            let len_p = fb.ptr_offset(list_p, c512);
+            fb.store(len_p, c0, 8);
+            let res_len = fb
+                .call(gen_fid, &[board_p, list_p, n], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[res_len]);
+            fb.finish();
+        }
+
+        let mut m = mb.finish();
+        {
+            let gf = m.defined_func_mut(gen_fid).unwrap();
+            let p0 = gf.params[0];
+            let p1 = gf.params[1];
+            gf.values[p0.index()].flags =
+                ValueFlags(gf.values[p0.index()].flags.raw() | ValueFlags::NO_ALIAS.raw());
+            gf.values[p1.index()].flags =
+                ValueFlags(gf.values[p1.index()].flags.raw() | ValueFlags::NO_ALIAS.raw());
+            gf.param_deref.push((1, 520, 8));
+        }
+        wz_ir::verify_module(&m).unwrap();
+
+        let mut interp_before = Interpreter::new(&m, InterpConfig::default());
+        let before = interp_before
+            .run(driver_fid, &[InterpValue::i64(4)])
+            .unwrap();
+
+        let mut mod_cache = crate::pipeline::AnalysisCache::new();
+        let eff = mod_cache.effects_arc(&m);
+        assert!(eff[&helper_fid].readonly);
+        assert!(eff[&helper_fid].nounwind);
+        assert!(!eff[&helper_fid].willreturn);
+
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        fc.set_module_effects(Some(eff));
+        LicmPass
+            .run(m.defined_func_mut(gen_fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        // Read-side promotion must eliminate ALL in-loop `Load(list.len)` instructions while
+        // keeping `Store(list.len)` in place before the `!willreturn` call!
+        let gf = m.defined_func(gen_fid).unwrap();
+        assert_eq!(
+            gf.block_insts(ph)
+                .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1
+        );
+        let loop_loads = gf
+            .block_insts(check_bb)
+            .chain(gf.block_insts(push_bb))
+            .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(
+            loop_loads, 0,
+            "all in-loop Loads of list.len must be eliminated via read-side promotion"
+        );
+        let loop_stores = gf
+            .block_insts(check_bb)
+            .chain(gf.block_insts(push_bb))
+            .filter(|&iid| gf.insts[iid.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(
+            loop_stores, 2,
+            "Store(list.len) must stay in place before !willreturn call (read_only_fallback)"
+        );
+
+        let mut interp_after = Interpreter::new(&m, InterpConfig::default());
+        let after = interp_after
+            .run(driver_fid, &[InterpValue::i64(4)])
+            .unwrap();
+        assert_eq!(before.status, after.status);
+        assert_eq!(
+            after.status,
+            InterpStatus::Returned(vec![InterpValue::i64(4)])
+        );
+    }
+
+    #[test]
+    fn promote_loop_field_rejects_overlapping_ule_256_guard() {
+        use wz_ir::{ModuleBuilder, TrapCode};
+        use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let gen_fid = mb.declare_function(
+            "push_moves_ule_overlap",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, check_bb, push_bb);
+        {
+            let mut fb = mb.build_function(gen_fid);
+            let list = fb.param(0);
+            let n = fb.param(1);
+            let entry = fb.create_block();
+            ph = fb.create_block();
+            let hdr = fb.create_block();
+            check_bb = fb.create_block();
+            push_bb = fb.create_block();
+            let cold_oob = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c256 = fb.const_int(TypeId::I64, 256);
+            let c512 = fb.const_int(TypeId::I64, 512);
+            let mv = fb.const_int(TypeId::I16, 42);
+            fb.jump(ph);
+
+            fb.switch_to_block(ph);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let done = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(done, exit, check_bb);
+
+            fb.switch_to_block(check_bb);
+            let p_len = fb.ptr_offset(list, c512);
+            let len_v = fb.load(p_len, TypeId::I64, 8);
+            // Off-by-one `ule 256` permits `len_v == 256` -> `256 * 2 == 512` (overlaps `list.len`!).
+            let in_cap = fb.icmp(ICmpPred::Ule, len_v, c256);
+            fb.branch(in_cap, push_bb, cold_oob);
+
+            fb.switch_to_block(push_bb);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, len_v, c1);
+            let elem_ptr = fb.ptr_offset(list, off);
+            fb.store(elem_ptr, mv, 2);
+            let next_len = fb.add(len_v, c1);
+            fb.store(p_len, next_len, 8);
+            let next_i = fb.add(i, c1);
+            fb.add_phi_incoming(i_phi, push_bb, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(cold_oob);
+            fb.trap(TrapCode::BoundsCheck);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+
+        let mut m = mb.finish();
+        {
+            let gf = m.defined_func_mut(gen_fid).unwrap();
+            let p0 = gf.params[0];
+            gf.values[p0.index()].flags = ValueFlags(gf.values[p0.index()].flags.raw() | ValueFlags::NO_ALIAS.raw());
+            gf.param_deref.push((0, 520, 8));
+        }
+        wz_ir::verify_module(&m).unwrap();
+        let m_ro = m.clone();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(gen_fid).unwrap(), Some(&m_ro), &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let gf = m.defined_func(gen_fid).unwrap();
+        assert_eq!(
+            gf.block_insts(ph)
+                .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "overlapping `ule 256` guard must NOT allow promoting `list.len` at offset 512"
+        );
+        assert_eq!(
+            gf.block_insts(check_bb)
+                .filter(|&iid| gf.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            1
+        );
+        assert_eq!(
+            gf.block_insts(push_bb)
+                .filter(|&iid| gf.insts[iid.index()].op == Opcode::Store)
+                .count(),
+            2
         );
     }
 }

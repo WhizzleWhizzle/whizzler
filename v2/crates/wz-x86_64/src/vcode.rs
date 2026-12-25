@@ -803,6 +803,8 @@ pub enum MKind {
     VecUDot { width: VecWidth, accumulate: bool },
     /// Signed 4-way `i8*i8 -> i32` dot product.
     VecSDot { width: VecWidth, accumulate: bool },
+    /// Signed 2-way `i16*i16 -> i32` multiply-add dot product (`pmaddwd`/`vpmaddwd` + optional `paddd`/`vpaddd`).
+    VecMaddWD { width: VecWidth, accumulate: bool },
     /// Horizontal unsigned 8-byte-group sum of `u8` lanes into `u64` lanes
     /// (`psadbw(x, 0)` + optional `paddq`).
     VecSadZero { width: VecWidth, accumulate: bool },

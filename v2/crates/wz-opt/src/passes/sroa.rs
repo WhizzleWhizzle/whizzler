@@ -104,7 +104,17 @@ impl FunctionPass for SroaMem2RegPass {
         } else {
             (FxHashMap::default(), vec![true; func.slots.len()])
         };
-        if traced.0.is_empty() && !can_try_sret {
+        let has_small_dyn_slot = matches!(
+            cfg.level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && has_noescape
+            && func.slots.iter().enumerate().any(|(i, s)| {
+                traced.1[i]
+                    && escapes[i] == EscapeKind::NoEscape
+                    && s.size > 0
+                    && s.size <= 64
+            });
+        if traced.0.is_empty() && !can_try_sret && !has_small_dyn_slot {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -180,7 +190,17 @@ impl FunctionPass for SroaMem2RegPass {
                     .union(PreservedAnalyses::EFFECTS));
             }
         }
-        if !has_noescape || traced.0.is_empty() {
+        let has_small_dyn_slot = matches!(
+            cfg.level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && has_noescape
+            && func.slots.iter().enumerate().any(|(i, s)| {
+                traced.1[i]
+                    && escapes[i] == EscapeKind::NoEscape
+                    && s.size > 0
+                    && s.size <= 64
+            });
+        if !has_noescape || (traced.0.is_empty() && !has_small_dyn_slot) {
             return Ok(if changed {
                 PreservedAnalyses::CFG_ONLY
                     .union(PreservedAnalyses::CALL_GRAPH)
@@ -260,6 +280,21 @@ impl FunctionPass for SroaMem2RegPass {
             cfg.target.target.arch,
             wz_target::Arch::AArch64 | wz_target::Arch::X86_64
         );
+        if matches!(
+            cfg.level,
+            wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+        ) && promote_small_dyn_array_loads(
+            func,
+            ptr_bytes,
+            analyses,
+            &live_insts,
+            &escapes,
+            &traced.1,
+        ) {
+            changed = true;
+            collect_live_insts_into(func, &mut live_insts);
+            traced = trace_slot_pointers(func, &live_insts, &escapes, scratch);
+        }
         if split_const_prefix_before_dyn_tail(
             func,
             ptr_bytes,
@@ -4136,6 +4171,1042 @@ fn forward_same_block_slot_subloads(
     if !dead_stores.is_empty() {
         batch_unlink_insts_clean(func, &dead_stores);
     }
+    true
+}
+
+fn insert_icmp_before(
+    func: &mut Function,
+    before: InstId,
+    pred: ICmpPred,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> ValueId {
+    let next_id = func.insts.len() as u32;
+    let val = func.alloc_value(next_id, TypeId::I1, ValueFlags::NONE);
+    let (ops_start, ops_len) = func.push_operands(&[lhs.raw(), rhs.raw()]);
+    func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::ICmp,
+            flags: InstFlags::NONE,
+            result: val,
+            ops_start,
+            ops_len,
+            aux: pred as u16,
+        },
+    );
+    val
+}
+
+fn insert_select_before(
+    func: &mut Function,
+    before: InstId,
+    cond: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+    ty: TypeId,
+) -> ValueId {
+    let next_id = func.insts.len() as u32;
+    let val = func.alloc_value(next_id, ty, ValueFlags::NONE);
+    let (ops_start, ops_len) = func.push_operands(&[cond.raw(), t_val.raw(), f_val.raw()]);
+    func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::Select,
+            flags: InstFlags::NONE,
+            result: val,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+    val
+}
+
+/// Returns `true` if `sv` computes `x + 1` (either `Add(x, 1)` or unsigned
+/// `ExtractResult(AddOverflow(x, 1), 0)`) for some `x` in `base_vals`.
+fn is_step_one_of_vals(func: &Function, sv: ValueId, base_vals: &FxHashSet<ValueId>) -> bool {
+    let Some(m) = func.value_meta(sv) else {
+        return false;
+    };
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(si) = func.insts.get(m.def as usize) else {
+        return false;
+    };
+    let check_pair = |ops: &[u32]| -> bool {
+        ops.len() >= 2
+            && ((base_vals.contains(&ValueId::new(ops[0]))
+                && const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| c == 1))
+                || (base_vals.contains(&ValueId::new(ops[1]))
+                    && const_int_of(func, ValueId::new(ops[0])).is_some_and(|(c, _)| c == 1)))
+    };
+    match si.op {
+        Opcode::Add => check_pair(func.inst_raw_operands(si)),
+        Opcode::ExtractResult if si.aux == 0 => {
+            let Some(&pair_raw) = func.inst_raw_operands(si).first() else {
+                return false;
+            };
+            let pair = ValueId::new(pair_raw);
+            let Some(pm) = func.value_meta(pair) else {
+                return false;
+            };
+            if pm.flags.contains(ValueFlags::IS_PARAM) {
+                return false;
+            }
+            let Some(pi) = func.insts.get(pm.def as usize) else {
+                return false;
+            };
+            pi.op == Opcode::AddOverflow
+                && !pi.flags.contains(InstFlags::SIGNED)
+                && check_pair(func.inst_raw_operands(pi))
+        }
+        _ => false,
+    }
+}
+
+/// Promotes read-only dynamically indexed loads from small (`<= 64B`) `NoEscape` stack slots
+/// whose element index is provably bounded to `0..N` (`2 <= N <= 4`, e.g. `[a, b][idx]`,
+/// `IntoIter<[T; 2]>`, `Enumerate<IntoIter<[T; 2]>>`, or `[T; 4]` with a 0..4 loop counter)
+/// into constant-offset scalar `Load`s + an `ICmp`/`Select` chain whenever all `N` elements
+/// are provably initialized on every path reaching the load. Eliminating the dynamic
+/// `PtrOffset` unblocks full `run_sroa` + `run_mem2reg` promotion of the entire aggregate
+/// (including `Enumerate::count` and `IntoIter` cursors) into SSA registers.
+fn promote_small_dyn_array_loads(
+    func: &mut Function,
+    ptr_bytes: u32,
+    analyses: &mut FunctionAnalysisCache,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    base_dq: &[bool],
+) -> bool {
+    let num_slots = func.slots.len();
+    let mut cand_slots: Vec<usize> = Vec::new();
+    for s in 0..num_slots {
+        if base_dq[s]
+            && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
+            && func.slots[s].size > 0
+            && func.slots[s].size <= 64
+        {
+            cand_slots.push(s);
+        }
+    }
+    if cand_slots.is_empty() {
+        return false;
+    }
+
+    let mut is_cand = vec![false; num_slots];
+    for &s in &cand_slots {
+        is_cand[s] = true;
+    }
+
+    // Trace exact constant-offset pointers and single-step dynamic pointers for candidate slots.
+    let mut const_ptrs: FxHashMap<ValueId, (usize, i128)> = FxHashMap::default();
+    // dyn_ptrs[v] = (slot_idx, base_off, idx_val, ptr_offset_iid)
+    let mut dyn_ptrs: FxHashMap<ValueId, (usize, i128, ValueId, InstId)> = FxHashMap::default();
+    let mut dq = vec![false; num_slots];
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op == Opcode::AddrOfSlot
+            && inst.result.is_valid()
+            && let Some(&sraw) = func.inst_raw_operands(&inst).first()
+        {
+            let s = SlotId::new(sraw).index();
+            if s < num_slots && is_cand[s] {
+                const_ptrs.insert(inst.result, (s, 0));
+            }
+        }
+    }
+    if const_ptrs.is_empty() {
+        return false;
+    }
+    for _ in 0..4 {
+        let mut progressed = false;
+        for &iid in live_insts {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::PtrOffset || !inst.result.is_valid() {
+                continue;
+            }
+            if const_ptrs.contains_key(&inst.result) || dyn_ptrs.contains_key(&inst.result) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let base = ValueId::new(ops[0]);
+            let off_v = ValueId::new(ops[1]);
+            if let Some(&(s, boff)) = const_ptrs.get(&base) {
+                if let Some((c, w)) = const_int_of(func, off_v) {
+                    if let Some(total) = boff.checked_add(sign_extend_bits(c, w)) {
+                        const_ptrs.insert(inst.result, (s, total));
+                        progressed = true;
+                    } else {
+                        dq[s] = true;
+                    }
+                } else {
+                    dyn_ptrs.insert(inst.result, (s, boff, off_v, iid));
+                    progressed = true;
+                }
+            } else if let Some(&(s, _, _, _)) = dyn_ptrs.get(&base) {
+                dq[s] = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    if dyn_ptrs.is_empty() {
+        return false;
+    }
+
+    #[derive(Copy, Clone)]
+    struct DynLoadSite {
+        load_iid: InstId,
+        boff: u32,
+        elem_ty: TypeId,
+        elem_sz: u32,
+        load_align: u32,
+        idx_v: ValueId,
+        po_iid: InstId,
+    }
+
+    // `(iid, off, size, is_load, val_if_store)`
+    let mut const_acc: FxHashMap<usize, Vec<(InstId, u32, u32, bool, Option<ValueId>)>> =
+        FxHashMap::default();
+    // Constant-range `Memset` writes `(off, len)` (with `len > 0`) on candidate slots.
+    let mut slot_memsets: FxHashMap<usize, Vec<(u32, u32)>> = FxHashMap::default();
+    let mut dyn_loads: FxHashMap<usize, Vec<DynLoadSite>> = FxHashMap::default();
+    let mut slot_has_non_entry_lifetime = vec![false; num_slots];
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::AddrOfSlot | Opcode::PtrOffset => {}
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                if let Some(&sraw) = ops.first() {
+                    let s = SlotId::new(sraw).index();
+                    if s < num_slots
+                        && is_cand[s]
+                        && func.inst_links[iid.index()].block != BlockId::new(0)
+                    {
+                        slot_has_non_entry_lifetime[s] = true;
+                    }
+                }
+            }
+            Opcode::Load if ops.len() >= 2 && inst.result.is_valid() => {
+                let ptr = ValueId::new(ops[0]);
+                if let Some(&(s, off)) = const_ptrs.get(&ptr) {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(sz) = func
+                        .value_type(inst.result)
+                        .and_then(|t| t.byte_size(ptr_bytes))
+                    else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if off < 0 || off + i128::from(sz) > i128::from(func.slots[s].size) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    const_acc
+                        .entry(s)
+                        .or_default()
+                        .push((iid, off as u32, sz, true, None));
+                } else if let Some(&(s, boff, idx_v, po_iid)) = dyn_ptrs.get(&ptr) {
+                    if inst.flags.contains(InstFlags::VOLATILE)
+                        || boff < 0
+                        || boff >= i128::from(func.slots[s].size)
+                    {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(elem_ty) = func.value_type(inst.result) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if !matches!(
+                        elem_ty,
+                        TypeId::I8
+                            | TypeId::I16
+                            | TypeId::I32
+                            | TypeId::I64
+                            | TypeId::F32
+                            | TypeId::F64
+                            | TypeId::PTR
+                    ) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(elem_sz) = elem_ty.byte_size(ptr_bytes) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if !matches!(elem_sz, 1 | 2 | 4 | 8) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    dyn_loads.entry(s).or_default().push(DynLoadSite {
+                        load_iid: iid,
+                        boff: boff as u32,
+                        elem_ty,
+                        elem_sz,
+                        load_align: ops[1].max(1),
+                        idx_v,
+                        po_iid,
+                    });
+                }
+            }
+            Opcode::Store if ops.len() >= 3 => {
+                let ptr = ValueId::new(ops[0]);
+                let val = ValueId::new(ops[1]);
+                if let Some(&(s, _)) = const_ptrs.get(&val) {
+                    dq[s] = true;
+                }
+                if let Some(&(s, _, _, _)) = dyn_ptrs.get(&val) {
+                    dq[s] = true;
+                }
+                if let Some(&(s, off)) = const_ptrs.get(&ptr) {
+                    if inst.flags.contains(InstFlags::VOLATILE) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    let Some(sz) = func.value_type(val).and_then(|t| t.byte_size(ptr_bytes)) else {
+                        dq[s] = true;
+                        continue;
+                    };
+                    if off < 0 || off + i128::from(sz) > i128::from(func.slots[s].size) {
+                        dq[s] = true;
+                        continue;
+                    }
+                    const_acc
+                        .entry(s)
+                        .or_default()
+                        .push((iid, off as u32, sz, false, Some(val)));
+                } else if let Some(&(s, _, _, _)) = dyn_ptrs.get(&ptr) {
+                    dq[s] = true;
+                }
+            }
+            Opcode::Memset if ops.len() >= 4 => {
+                let dst = ValueId::new(ops[0]);
+                let fill = ValueId::new(ops[1]);
+                let len = ValueId::new(ops[2]);
+                for v in [fill, len] {
+                    if let Some(&(s, _)) = const_ptrs.get(&v) {
+                        dq[s] = true;
+                    }
+                    if let Some(&(s, _, _, _)) = dyn_ptrs.get(&v) {
+                        dq[s] = true;
+                    }
+                }
+                if let Some(&(s, off)) = const_ptrs.get(&dst) {
+                    let slot_sz = i128::from(func.slots[s].size);
+                    if inst.flags.contains(InstFlags::VOLATILE) || const_int_of(func, fill).is_none()
+                    {
+                        dq[s] = true;
+                    } else if let Some((lb, _)) = const_int_of(func, len)
+                        && let Ok(l) = u32::try_from(lb)
+                        && off >= 0
+                        && off + i128::from(l) <= slot_sz
+                    {
+                        if l > 0 {
+                            slot_memsets.entry(s).or_default().push((off as u32, l));
+                        }
+                    } else {
+                        dq[s] = true;
+                    }
+                } else if let Some(&(s, _, _, _)) = dyn_ptrs.get(&dst) {
+                    dq[s] = true;
+                }
+            }
+            _ => {
+                for_each_inst_value_use(func, &inst, |u| {
+                    if let Some(&(s, _)) = const_ptrs.get(&u) {
+                        dq[s] = true;
+                    }
+                    if let Some(&(s, _, _, _)) = dyn_ptrs.get(&u) {
+                        dq[s] = true;
+                    }
+                });
+            }
+        }
+    }
+
+    let eligible_slots: Vec<usize> = cand_slots
+        .iter()
+        .copied()
+        .filter(|&s| !dq[s] && dyn_loads.get(&s).is_some_and(|v| !v.is_empty()))
+        .collect();
+    if eligible_slots.is_empty() {
+        return false;
+    }
+
+    // Build `SlotPtrInfo` map for constant pointers on eligible slots so we can query
+    // `slot_bytes_dom_init_mask` / `slot_bytes_cfg_init_mask`.
+    let mut const_ptr_map: FxHashMap<ValueId, SlotPtrInfo> = FxHashMap::default();
+    for (&v, &(s, off)) in &const_ptrs {
+        if !dq[s] {
+            const_ptr_map.insert(
+                v,
+                SlotPtrInfo {
+                    slot: SlotId::from_usize(s),
+                    offset: off,
+                },
+            );
+        }
+    }
+
+    struct PlannedDynLoad {
+        slot: SlotId,
+        site: DynLoadSite,
+        raw_idx: ValueId,
+        raw_idx_ty: TypeId,
+        bound_n: u32,
+    }
+
+    let mut planned: Vec<PlannedDynLoad> = Vec::new();
+    {
+        let (cfg_info, dom) = analyses.cfg_and_dom(func);
+        let mut loop_forest: Option<crate::analysis::LoopForest> = None;
+
+        for &s in &eligible_slots {
+            let dloads = &dyn_loads[&s];
+            let caccs = const_acc.get(&s).map(Vec::as_slice).unwrap_or(&[]);
+            let smemsets = slot_memsets.get(&s).map(Vec::as_slice).unwrap_or(&[]);
+            let slot_size = func.slots[s].size;
+            let slot_id = SlotId::from_usize(s);
+            let memsets_overlap = |start: u32, len: u32| -> bool {
+                let end = start.saturating_add(len);
+                smemsets
+                    .iter()
+                    .any(|&(mo, ml)| ml > 0 && mo < end && mo.saturating_add(ml) > start)
+            };
+
+            let mut slot_plan: Vec<PlannedDynLoad> = Vec::with_capacity(dloads.len());
+            let mut slot_ok = true;
+
+            for &site in dloads {
+                let tail_avail = slot_size.saturating_sub(site.boff);
+                let max_elems_fit = tail_avail / site.elem_sz;
+                if max_elems_fit < 2 {
+                    slot_ok = false;
+                    break;
+                }
+
+                // Peel `Shl(raw_idx, log2(elem_sz))` or `Mul(raw_idx, elem_sz)` when `elem_sz > 1`.
+                let raw_idx = if site.elem_sz == 1 {
+                    site.idx_v
+                } else if let Some(im) = func.value_meta(site.idx_v)
+                    && !im.flags.contains(ValueFlags::IS_PARAM)
+                    && let Some(ii) = func.insts.get(im.def as usize)
+                {
+                    let iops = func.inst_raw_operands(ii);
+                    match ii.op {
+                        Opcode::Shl
+                            if iops.len() >= 2
+                                && const_int_of(func, ValueId::new(iops[1])).is_some_and(
+                                    |(sh, _)| sh == u128::from(site.elem_sz.trailing_zeros()),
+                                ) =>
+                        {
+                            ValueId::new(iops[0])
+                        }
+                        Opcode::Mul if iops.len() >= 2 => {
+                            if const_int_of(func, ValueId::new(iops[1]))
+                                .is_some_and(|(m, _)| m == u128::from(site.elem_sz))
+                            {
+                                ValueId::new(iops[0])
+                            } else if const_int_of(func, ValueId::new(iops[0]))
+                                .is_some_and(|(m, _)| m == u128::from(site.elem_sz))
+                            {
+                                ValueId::new(iops[1])
+                            } else {
+                                slot_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            slot_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    slot_ok = false;
+                    break;
+                };
+
+                let Some(raw_idx_ty) = func.value_type(raw_idx) else {
+                    slot_ok = false;
+                    break;
+                };
+                if !raw_idx_ty.is_int() {
+                    slot_ok = false;
+                    break;
+                }
+
+                let resolve_const_bound = |v: ValueId| -> Option<u128> {
+                    if let Some((c, _)) = const_int_of(func, v) {
+                        return Some(c);
+                    }
+                    let vm = func.value_meta(v)?;
+                    if vm.flags.contains(ValueFlags::IS_PARAM) {
+                        return None;
+                    }
+                    let v_iid = InstId::new(vm.def);
+                    let &(_, bo, bsz, _, _) =
+                        caccs.iter().find(|&&(ci, _, _, is_ld, _)| ci == v_iid && is_ld)?;
+                    if bsz != 8 || memsets_overlap(bo, 8) {
+                        return None;
+                    }
+                    let mut only_c: Option<u128> = None;
+                    for &(_, o, sz, is_ld, sval) in caccs {
+                        if is_ld || o >= bo.saturating_add(8) || o.saturating_add(sz) <= bo {
+                            continue;
+                        }
+                        if o != bo || sz != 8 {
+                            return None;
+                        }
+                        let (c, _) = const_int_of(func, sval?)?;
+                        if only_c.is_some_and(|prev| prev != c) {
+                            return None;
+                        }
+                        only_c = Some(c);
+                    }
+                    only_c
+                };
+
+                let is_loop_exit_monotonic_zero_step_one =
+                    |idx: ValueId,
+                     arr_end: u32,
+                     pb: BlockId,
+                     cur_bb: BlockId,
+                     eq_target: BlockId,
+                     lf: &crate::analysis::LoopForest|
+                     -> bool {
+                        let Some(rm) = func.value_meta(idx) else {
+                            return false;
+                        };
+                        if rm.flags.contains(ValueFlags::IS_PARAM) {
+                            return false;
+                        }
+                        let r_iid = InstId::new(rm.def);
+                        let r_inst = func.insts[r_iid.index()];
+                        let r_bb = func.inst_links[r_iid.index()].block;
+                        if r_bb.is_invalid() || pb == cur_bb {
+                            return false;
+                        }
+                        if r_inst.op == Opcode::Phi {
+                            let Some(lid) = lf.block_loop.get(r_bb.index()).copied().flatten()
+                            else {
+                                return false;
+                            };
+                            let lp = lf.get(lid);
+                            if lp.header != r_bb || lp.latches.len() != 1 {
+                                return false;
+                            }
+                            let latch = lp.latches[0];
+                            // The `idx == bc` branch target must strictly exit the loop AND the
+                            // `idx != bc` branch must dominate the latch so execution can never
+                            // increment past `bc` (e.g. via a non-exit `if i != 2` or `continue`).
+                            if !lp.blocks.contains(&pb)
+                                || lp.blocks.contains(&eq_target)
+                                || !dom.dominates(cur_bb, latch)
+                            {
+                                return false;
+                            }
+                            let incs = func.phi_incomings(&r_inst);
+                            if incs.len() != 2 {
+                                return false;
+                            }
+                            let mut self_set = FxHashSet::default();
+                            self_set.insert(idx);
+                            let ((p0, v0), (p1, v1)) = (incs[0], incs[1]);
+                            return (!lp.blocks.contains(&p0)
+                                && p1 == latch
+                                && const_int_of(func, v0).is_some_and(|(c, _)| c == 0)
+                                && is_step_one_of_vals(func, v1, &self_set))
+                                || (!lp.blocks.contains(&p1)
+                                    && p0 == latch
+                                    && const_int_of(func, v1).is_some_and(|(c, _)| c == 0)
+                                    && is_step_one_of_vals(func, v0, &self_set));
+                        }
+                        let Some(&(_, f_off, f_sz, true, _)) =
+                            caccs.iter().find(|&&(ci, _, _, is_ld, _)| ci == r_iid && is_ld)
+                        else {
+                            return false;
+                        };
+                        if f_sz != 8
+                            || (f_off < arr_end && f_off.saturating_add(8) > site.boff)
+                            || memsets_overlap(f_off, 8)
+                        {
+                            return false;
+                        }
+                        // Find an enclosing natural loop `L` containing both the counter load
+                        // (`r_bb`) and the guard (`pb`) that `eq_target` strictly exits.
+                        let mut found_lid = None;
+                        let mut walk = lf.block_loop.get(pb.index()).copied().flatten();
+                        while let Some(lid) = walk {
+                            let lp = lf.get(lid);
+                            if !lp.blocks.contains(&eq_target) && lp.blocks.contains(&r_bb) {
+                                found_lid = Some(lid);
+                                break;
+                            }
+                            walk = lp.parent;
+                        }
+                        let Some(lid) = found_lid else {
+                            return false;
+                        };
+                        let mut f_init_zero = false;
+                        let mut step_store: Option<(InstId, ValueId)> = None;
+                        for &(st_iid, o, sz, is_ld, sval) in caccs {
+                            if is_ld || o >= f_off.saturating_add(8) || o.saturating_add(sz) <= f_off
+                            {
+                                continue;
+                            }
+                            if o != f_off || sz != 8 {
+                                return false;
+                            }
+                            let Some(sv) = sval else {
+                                return false;
+                            };
+                            if const_int_of(func, sv).is_some_and(|(c, _)| c == 0) {
+                                f_init_zero = true;
+                                continue;
+                            }
+                            // Allow at most ONE `+1` store to the counter field so no path can
+                            // step twice and skip over `bc`.
+                            if step_store.is_some() {
+                                return false;
+                            }
+                            step_store = Some((st_iid, sv));
+                        }
+                        if !f_init_zero {
+                            return false;
+                        }
+                        // Ensure the counter field is initialized (necessarily to 0 on first entry)
+                        // along all paths reaching the load `r_iid`.
+                        let f_init_mask = if slot_has_non_entry_lifetime[s] {
+                            slot_bytes_cfg_init_mask(
+                                func,
+                                cfg_info,
+                                &const_ptr_map,
+                                slot_id,
+                                f_off,
+                                8,
+                                r_iid,
+                                ptr_bytes,
+                            )
+                        } else {
+                            let dm = slot_bytes_dom_init_mask(
+                                func,
+                                dom,
+                                &const_ptr_map,
+                                slot_id,
+                                f_off,
+                                8,
+                                r_iid,
+                                ptr_bytes,
+                            );
+                            if (dm & 0xFF) == 0xFF {
+                                dm
+                            } else {
+                                slot_bytes_cfg_init_mask(
+                                    func,
+                                    cfg_info,
+                                    &const_ptr_map,
+                                    slot_id,
+                                    f_off,
+                                    8,
+                                    r_iid,
+                                    ptr_bytes,
+                                )
+                            }
+                        };
+                        if (f_init_mask & 0xFF) != 0xFF {
+                            return false;
+                        }
+                        if let Some((step_iid, sv)) = step_store {
+                            let step_bb = func.inst_links[step_iid.index()].block;
+                            // The single `+1` store must execute strictly inside `L` (not inside a
+                            // nested child loop) and ONLY on the `idx != bc` path (`cur_bb` dominates
+                            // `step_bb`). Combined with `eq_target` exiting `L`, this maintains the
+                            // global invariant `slot[f_off] <= bc`.
+                            if step_bb.is_invalid()
+                                || lf.block_loop.get(step_bb.index()).copied().flatten()
+                                    != Some(lid)
+                                || !dom.dominates(cur_bb, step_bb)
+                            {
+                                return false;
+                            }
+                            let mut valid_bases = FxHashSet::default();
+                            valid_bases.insert(idx);
+                            for &(ci, o, sz, is_ld, _) in caccs {
+                                if is_ld
+                                    && o == f_off
+                                    && sz == 8
+                                    && func.inst_links[ci.index()].block == step_bb
+                                    && func
+                                        .block_insts(step_bb)
+                                        .take_while(|&x| x != step_iid)
+                                        .any(|x| x == ci)
+                                {
+                                    valid_bases.insert(func.insts[ci.index()].result);
+                                }
+                            }
+                            if !is_step_one_of_vals(func, sv, &valid_bases) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+
+                // Prove `raw_idx < bound_n` with `2 <= bound_n <= 4` and `bound_n <= max_elems_fit`.
+                let mut bound_n: Option<u32> = None;
+
+                // 1. Direct `value_ranges` metadata.
+                if let Some(&(_, r)) = func.value_ranges.iter().find(|&&(rv, _)| rv == raw_idx)
+                    && r.hi < 4
+                {
+                    let n = ((r.hi as u32) + 1).max(2);
+                    if n <= max_elems_fit {
+                        bound_n = Some(n);
+                    }
+                }
+
+                // 2. Structural bitmask / `ZExt(i1)` / constant `Select`.
+                if bound_n.is_none()
+                    && let Some(rm) = func.value_meta(raw_idx)
+                    && !rm.flags.contains(ValueFlags::IS_PARAM)
+                    && let Some(ri) = func.insts.get(rm.def as usize)
+                {
+                    let rops = func.inst_raw_operands(ri);
+                    match ri.op {
+                        Opcode::ZExt if !rops.is_empty() => {
+                            if func.value_type(ValueId::new(rops[0])) == Some(TypeId::I1) {
+                                bound_n = Some(2);
+                            }
+                        }
+                        Opcode::And if rops.len() >= 2 => {
+                            let c = const_int_of(func, ValueId::new(rops[1]))
+                                .or_else(|| const_int_of(func, ValueId::new(rops[0])));
+                            if let Some((mask_c, _)) = c
+                                && (1..=3).contains(&mask_c)
+                            {
+                                let n = (mask_c as u32 + 1).max(2);
+                                if n <= max_elems_fit {
+                                    bound_n = Some(n);
+                                }
+                            }
+                        }
+                        Opcode::Select if rops.len() >= 3 => {
+                            if let (Some((c1, _)), Some((c2, _))) = (
+                                const_int_of(func, ValueId::new(rops[1])),
+                                const_int_of(func, ValueId::new(rops[2])),
+                            ) && c1 < 4
+                                && c2 < 4
+                            {
+                                let n = ((c1.max(c2) as u32) + 1).max(2);
+                                if n <= max_elems_fit {
+                                    bound_n = Some(n);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 3. Dominating branch guard along `dom.idom` chain (via unique-predecessor branch edges).
+                if bound_n.is_none() {
+                    let load_bb = func.inst_links[site.load_iid.index()].block;
+                    if load_bb.is_valid() {
+                        let mut cur = load_bb;
+                        for _ in 0..8 {
+                            let preds = cfg_info.preds(cur);
+                            if preds.len() == 1 {
+                                let pb = preds[0];
+                                let p_last = func.blocks[pb.index()].last_inst;
+                                if p_last.is_valid()
+                                    && func.insts[p_last.index()].op == Opcode::Branch
+                                {
+                                    let pops = func.inst_raw_operands(&func.insts[p_last.index()]);
+                                    if pops.len() >= 3 {
+                                        let cond_v = ValueId::new(pops[0]);
+                                        let pt = BlockId::new(pops[1]);
+                                        let pf = BlockId::new(pops[2]);
+                                        let taken_true = if pt == cur && pf != cur {
+                                            Some(true)
+                                        } else if pf == cur && pt != cur {
+                                            Some(false)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(is_true) = taken_true
+                                            && let Some(cm) = func.value_meta(cond_v)
+                                            && !cm.flags.contains(ValueFlags::IS_PARAM)
+                                            && let Some(ci) = func.insts.get(cm.def as usize)
+                                            && ci.op == Opcode::ICmp
+                                            && let Some(cpred) = ICmpPred::from_u16(ci.aux)
+                                        {
+                                            let cops = func.inst_raw_operands(ci);
+                                            if cops.len() >= 2 {
+                                                let (cl, cr) =
+                                                    (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                                                let other = if cl == raw_idx {
+                                                    Some((cr, cpred))
+                                                } else if cr == raw_idx {
+                                                    let sw = match cpred {
+                                                        ICmpPred::Eq => Some(ICmpPred::Eq),
+                                                        ICmpPred::Ne => Some(ICmpPred::Ne),
+                                                        ICmpPred::Ult => Some(ICmpPred::Ugt),
+                                                        ICmpPred::Ule => Some(ICmpPred::Uge),
+                                                        ICmpPred::Ugt => Some(ICmpPred::Ult),
+                                                        ICmpPred::Uge => Some(ICmpPred::Ule),
+                                                        _ => None,
+                                                    };
+                                                    sw.map(|p| (cl, p))
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some((bval, pred)) = other
+                                                    && let Some(bc) = resolve_const_bound(bval)
+                                                {
+                                                    let cand_n = match (pred, is_true) {
+                                                        (ICmpPred::Ult, true)
+                                                        | (ICmpPred::Uge, false)
+                                                            if (2..=4).contains(&bc) =>
+                                                        {
+                                                            Some(bc as u32)
+                                                        }
+                                                        (ICmpPred::Ule, true)
+                                                        | (ICmpPred::Ugt, false)
+                                                            if (1..=3).contains(&bc) =>
+                                                        {
+                                                            Some((bc as u32) + 1)
+                                                        }
+                                                        (ICmpPred::Ne, true)
+                                                        | (ICmpPred::Eq, false)
+                                                            if (2..=4).contains(&bc)
+                                                                && (bc as u32) <= max_elems_fit =>
+                                                        {
+                                                            let eq_target =
+                                                                if is_true { pf } else { pt };
+                                                            let lf = loop_forest.get_or_insert_with(
+                                                                || {
+                                                                    crate::analysis::LoopForest::compute(
+                                                                        func, cfg_info, dom,
+                                                                    )
+                                                                },
+                                                            );
+                                                            if is_loop_exit_monotonic_zero_step_one(
+                                                                raw_idx,
+                                                                site.boff
+                                                                    + (bc as u32) * site.elem_sz,
+                                                                pb,
+                                                                cur,
+                                                                eq_target,
+                                                                lf,
+                                                            ) {
+                                                                Some(bc as u32)
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    if let Some(n) = cand_n
+                                                        && n <= max_elems_fit
+                                                    {
+                                                        bound_n = Some(n);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if cur == BlockId::new(0) {
+                                break;
+                            }
+                            let Some(idom) = dom.idom(cur) else {
+                                break;
+                            };
+                            if idom.is_invalid() || idom == cur {
+                                break;
+                            }
+                            cur = idom;
+                        }
+                    }
+                }
+
+                let Some(n) = bound_n else {
+                    slot_ok = false;
+                    break;
+                };
+                // Code-size / profitability gate: keep emitted select chains tight.
+                let max_sites = match n {
+                    2 => 4,
+                    3 => 2,
+                    4 => 1,
+                    _ => 0,
+                };
+                if dloads.len() > max_sites {
+                    slot_ok = false;
+                    break;
+                }
+
+                // Soundness: every byte of `[boff .. boff + n * elem_sz)` must be provably
+                // initialized along all paths to `load_iid` so speculative scalar loads
+                // cannot trap on uninitialized stack memory.
+                let arr_len = n * site.elem_sz;
+                let need_mask: u128 = if arr_len >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << arr_len) - 1
+                };
+                let init_mask = if slot_has_non_entry_lifetime[s] {
+                    slot_bytes_cfg_init_mask(
+                        func,
+                        cfg_info,
+                        &const_ptr_map,
+                        slot_id,
+                        site.boff,
+                        arr_len,
+                        site.load_iid,
+                        ptr_bytes,
+                    )
+                } else {
+                    let dom_m = slot_bytes_dom_init_mask(
+                        func,
+                        dom,
+                        &const_ptr_map,
+                        slot_id,
+                        site.boff,
+                        arr_len,
+                        site.load_iid,
+                        ptr_bytes,
+                    );
+                    if (dom_m & need_mask) == need_mask {
+                        dom_m
+                    } else {
+                        slot_bytes_cfg_init_mask(
+                            func,
+                            cfg_info,
+                            &const_ptr_map,
+                            slot_id,
+                            site.boff,
+                            arr_len,
+                            site.load_iid,
+                            ptr_bytes,
+                        )
+                    }
+                };
+                if (init_mask & need_mask) != need_mask {
+                    slot_ok = false;
+                    break;
+                }
+
+                slot_plan.push(PlannedDynLoad {
+                    slot: slot_id,
+                    site,
+                    raw_idx,
+                    raw_idx_ty,
+                    bound_n: n,
+                });
+            }
+
+            if slot_ok && !slot_plan.is_empty() {
+                planned.extend(slot_plan);
+            }
+        }
+    }
+
+    if planned.is_empty() {
+        return false;
+    }
+
+    let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead_loads: Vec<InstId> = Vec::with_capacity(planned.len());
+    let mut candidate_po_iids: FxHashSet<InstId> = FxHashSet::default();
+
+    for pl in planned {
+        let load_iid = pl.site.load_iid;
+        let old_res = func.insts[load_iid.index()].result;
+        let slot_align = func.slots[pl.slot.index()].align.max(1);
+        let mut elem_vals: Vec<ValueId> = Vec::with_capacity(pl.bound_n as usize);
+        for k in 0..pl.bound_n {
+            let elem_off = pl.site.boff + k * pl.site.elem_sz;
+            let base_p = insert_addr_of_slot_before(func, load_iid, pl.slot);
+            let elem_p = if elem_off == 0 {
+                base_p
+            } else {
+                insert_ptr_offset_const_before(func, load_iid, base_p, elem_off)
+            };
+            let off_align = if elem_off == 0 {
+                slot_align
+            } else {
+                1u32 << elem_off.trailing_zeros().min(4)
+            };
+            let align = pl.site.load_align.min(slot_align).min(off_align).max(1);
+            let v_k = insert_load_before(func, load_iid, elem_p, pl.site.elem_ty, align);
+            elem_vals.push(v_k);
+        }
+
+        let mut acc = *elem_vals.last().unwrap();
+        for k in (0..pl.bound_n - 1).rev() {
+            let c_k = insert_const_int_before(func, load_iid, pl.raw_idx_ty, u128::from(k));
+            let cmp_k = insert_icmp_before(func, load_iid, ICmpPred::Eq, pl.raw_idx, c_k);
+            acc = insert_select_before(
+                func,
+                load_iid,
+                cmp_k,
+                elem_vals[k as usize],
+                acc,
+                pl.site.elem_ty,
+            );
+        }
+
+        replacements.insert(old_res, acc);
+        dead_loads.push(load_iid);
+        candidate_po_iids.insert(pl.site.po_iid);
+    }
+
+    batch_replace_uses(func, &replacements);
+    batch_unlink_insts_clean(func, &dead_loads);
+
+    // Unlink any now-unused dynamic `PtrOffset` instructions so `trace_slot_pointers`
+    // immediately un-disqualifies the slot for `run_sroa` + `run_mem2reg` in this pass.
+    let mut po_vals: FxHashSet<ValueId> = FxHashSet::default();
+    for &po_iid in &candidate_po_iids {
+        let r = func.insts[po_iid.index()].result;
+        if r.is_valid() {
+            po_vals.insert(r);
+        }
+    }
+    let mut still_used: FxHashSet<ValueId> = FxHashSet::default();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            for_each_inst_value_use(func, &inst, |u| {
+                if po_vals.contains(&u) {
+                    still_used.insert(u);
+                }
+            });
+        }
+    }
+    let dead_pos: Vec<InstId> = candidate_po_iids
+        .into_iter()
+        .filter(|&po_iid| !still_used.contains(&func.insts[po_iid.index()].result))
+        .collect();
+    if !dead_pos.is_empty() {
+        batch_unlink_insts_clean(func, &dead_pos);
+    }
+
     true
 }
 
@@ -8054,6 +9125,563 @@ mod tests {
             assert_ne!(
                 sret_arg, f.params[0],
                 "CallerSret must NOT be forwarded across Invoke when unwind path catches and returns"
+            );
+        }
+    }
+
+    #[test]
+    fn sroa_promotes_enumerate_into_iter_2_element_array_to_ssa() {
+        // Models Rust's `for (i, v) in [a, b].into_iter().enumerate()` layout on a 32-byte slot:
+        //   [0..8]  alive.start (i64, starts 0, increments +1)
+        //   [8..16] alive.end   (i64, constant 2)
+        //   [16..18] data       ([i8; 2] dynamic runtime values a, b)
+        //   [24..32] count      (i64, starts 0, increments +1)
+        // Promoting the bounded dynamic byte load to `Select(idx == 0, v0, v1)` must allow
+        // SROA + mem2reg to eliminate ALL stack loads/stores on the 32-byte slot in one pass.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "iter_enum_2",
+            vec![TypeId::I8, TypeId::I8],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let a = fb.param(0);
+            let b = fb.param(1);
+            let iter_slot = fb.create_slot(32, 8);
+            let acc_slot = fb.create_slot(8, 8);
+            let bb0 = fb.create_block();
+            let bb_hdr = fb.create_block();
+            let bb_body = fb.create_block();
+            let bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c17 = fb.const_int(TypeId::I64, 17);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            fb.lifetime_start(iter_slot);
+            let sp = fb.addr_of_slot(iter_slot);
+            fb.store(sp, c0, 8);
+            let p_end = fb.ptr_offset(sp, c8);
+            fb.store(p_end, c2, 8);
+            let p_d0 = fb.ptr_offset(sp, c16);
+            fb.store(p_d0, a, 1);
+            let p_d1 = fb.ptr_offset(sp, c17);
+            fb.store(p_d1, b, 1);
+            let p_cnt = fb.ptr_offset(sp, c24);
+            fb.store(p_cnt, c0, 8);
+            let ap = fb.addr_of_slot(acc_slot);
+            fb.store(ap, c0, 8);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let sp_h = fb.addr_of_slot(iter_slot);
+            let start = fb.load(sp_h, TypeId::I64, 8);
+            let p_end_h = fb.ptr_offset(sp_h, c8);
+            let end = fb.load(p_end_h, TypeId::I64, 8);
+            let has_more = fb.icmp(ICmpPred::Ult, start, end);
+            fb.branch(has_more, bb_body, bb_exit);
+
+            fb.switch_to_block(bb_body);
+            let next_start = fb.add(start, c1);
+            fb.store(sp_h, next_start, 8);
+            let data_base = fb.ptr_offset(sp_h, c16);
+            let elem_ptr = fb.ptr_offset(data_base, start);
+            let elem = fb.load(elem_ptr, TypeId::I8, 1);
+            let p_cnt_b = fb.ptr_offset(sp_h, c24);
+            let cnt = fb.load(p_cnt_b, TypeId::I64, 8);
+            let next_cnt = fb.add(cnt, c1);
+            fb.store(p_cnt_b, next_cnt, 8);
+            let elem64 = fb.cast(Opcode::ZExt, elem, TypeId::I64);
+            let weighted = fb.add(elem64, cnt);
+            let cur_acc = fb.load(ap, TypeId::I64, 8);
+            let new_acc = fb.add(cur_acc, weighted);
+            fb.store(ap, new_acc, 8);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_exit);
+            fb.lifetime_end(iter_slot);
+            let res = fb.load(ap, TypeId::I64, 8);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let before = wz_ir::interp::Interpreter::new(&m, wz_ir::interp::InterpConfig::default())
+            .run(
+                fid,
+                &[
+                    wz_ir::interp::InterpValue::int(10, 8),
+                    wz_ir::interp::InterpValue::int(20, 8),
+                ],
+            )
+            .unwrap();
+        let mut pipe = crate::pipeline::OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            target,
+        ));
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.run_module(&mut m, None).unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let after = wz_ir::interp::Interpreter::new(&m, wz_ir::interp::InterpConfig::default())
+            .run(
+                fid,
+                &[
+                    wz_ir::interp::InterpValue::int(10, 8),
+                    wz_ir::interp::InterpValue::int(20, 8),
+                ],
+            )
+            .unwrap();
+        assert_eq!(before.status, after.status);
+        assert_eq!(
+            after.status,
+            wz_ir::interp::InterpStatus::Returned(vec![wz_ir::interp::InterpValue::i64(31)])
+        );
+        let f = m.defined_func(fid).unwrap();
+        let live_mem: usize = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| matches!(f.insts[iid.index()].op, Opcode::Load | Opcode::Store))
+            .count();
+        assert_eq!(
+            live_mem, 0,
+            "Enumerate<IntoIter<[i8; 2]>> must promote completely to SSA with zero Load/Store"
+        );
+    }
+
+    #[test]
+    fn sroa_skips_small_dyn_array_promotion_when_element_uninit() {
+        // Soundness test: if element [1] is uninitialized on a path reaching the dynamic load,
+        // `promote_small_dyn_array_loads` must NOT speculate a load of element [1].
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "uninit_elem_neg",
+            vec![TypeId::I8, TypeId::I1],
+            vec![TypeId::I8],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let a = fb.param(0);
+            let cond = fb.param(1);
+            let slot = fb.create_slot(2, 1);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let sp = fb.addr_of_slot(slot);
+            // Only initialize byte 0; byte 1 is uninitialized!
+            fb.store(sp, a, 1);
+            let idx = fb.cast(Opcode::ZExt, cond, TypeId::I64);
+            let p = fb.ptr_offset(sp, idx);
+            let v = fb.load(p, TypeId::I8, 1);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut pipe = crate::pipeline::OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            target,
+        ));
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.run_module(&mut m, None).unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        // Executing with cond = false (index 0) must still succeed without trapping on byte 1.
+        let out = wz_ir::interp::Interpreter::new(&m, wz_ir::interp::InterpConfig::default())
+            .run(
+                fid,
+                &[
+                    wz_ir::interp::InterpValue::int(42, 8),
+                    wz_ir::interp::InterpValue::bool_val(false),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            out.status,
+            wz_ir::interp::InterpStatus::Returned(vec![wz_ir::interp::InterpValue::int(42, 8)])
+        );
+        let f = m.defined_func(fid).unwrap();
+        let loads: usize = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(loads, 1, "must not speculate load of uninitialized element [1]");
+    }
+
+    #[test]
+    fn sroa_dyn_array_load_does_not_miscompile_non_exit_ne_guard() {
+        // Soundness test for `i != bc` non-exit guard:
+        //   for i in 0..4 { if i != 2 { sum += arr[i]; } }
+        // `i` is `Phi(0, i + 1)` and `arr[i]` is dominated by `i != 2`, which does NOT exit
+        // the loop. `promote_small_dyn_array_loads` must NOT infer `i < 2` (which would
+        // silently miscompile `arr[3]` as `arr[1]`).
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // Case 1: Phi induction counter with inner `if i != 2 { sum += arr[i]; }`.
+        let phi_fid = mb.declare_function(
+            "non_exit_ne_phi",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(phi_fid);
+            let a0 = fb.param(0);
+            let a1 = fb.param(1);
+            let a2 = fb.param(2);
+            let a3 = fb.param(3);
+            let slot = fb.create_slot(32, 8);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let load_bb = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let sp = fb.addr_of_slot(slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            fb.store(sp, a0, 8);
+            let p1 = fb.ptr_offset(sp, c8);
+            fb.store(p1, a1, 8);
+            let p2 = fb.ptr_offset(sp, c16);
+            fb.store(p2, a2, 8);
+            let p3 = fb.ptr_offset(sp, c24);
+            fb.store(p3, a3, 8);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_id, i_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let (s_id, s_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let in_range = fb.icmp(ICmpPred::Ult, i_val, c4);
+            fb.branch(in_range, body, exit);
+
+            fb.switch_to_block(body);
+            let ne2 = fb.icmp(ICmpPred::Ne, i_val, c2);
+            fb.branch(ne2, load_bb, latch);
+
+            fb.switch_to_block(load_bb);
+            let byte_off = fb.binop(Opcode::Shl, InstFlags::NONE, i_val, c3);
+            let elem_p = fb.ptr_offset(sp, byte_off);
+            let elem = fb.load(elem_p, TypeId::I64, 8);
+            let s_added = fb.binop(Opcode::Add, InstFlags::NONE, s_val, elem);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, s_next) = fb.phi(TypeId::I64, &[(body, s_val), (load_bb, s_added)]);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, c1);
+            fb.jump(hdr);
+            fb.add_phi_incoming(i_id, latch, i_next);
+            fb.add_phi_incoming(s_id, latch, s_next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[s_val]);
+            fb.finish();
+        }
+
+        // Case 2: `if cond { continue; } if i == 2 { break; } sum += arr[i];`
+        // Even though `i == 2` exits the loop, the `continue` path bypasses it and steps `i`
+        // to `3`, so `i < 2` is NOT guaranteed at `arr[i]`.
+        let cont_fid = mb.declare_function(
+            "continue_bypass_ne_phi",
+            vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(cont_fid);
+            let a0 = fb.param(0);
+            let a1 = fb.param(1);
+            let a2 = fb.param(2);
+            let a3 = fb.param(3);
+            let slot = fb.create_slot(32, 8);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let check_skip = fb.create_block();
+            let check_break = fb.create_block();
+            let load_bb = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let sp = fb.addr_of_slot(slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            fb.store(sp, a0, 8);
+            let p1 = fb.ptr_offset(sp, c8);
+            fb.store(p1, a1, 8);
+            let p2 = fb.ptr_offset(sp, c16);
+            fb.store(p2, a2, 8);
+            let p3 = fb.ptr_offset(sp, c24);
+            fb.store(p3, a3, 8);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_id, i_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let (s_id, s_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let in_range = fb.icmp(ICmpPred::Ult, i_val, c4);
+            fb.branch(in_range, check_skip, exit);
+
+            fb.switch_to_block(check_skip);
+            // Skip directly to latch when `i == 2`, bypassing `check_break`.
+            let is_two = fb.icmp(ICmpPred::Eq, i_val, c2);
+            fb.branch(is_two, latch, check_break);
+
+            fb.switch_to_block(check_break);
+            let ne2 = fb.icmp(ICmpPred::Ne, i_val, c2);
+            fb.branch(ne2, load_bb, exit);
+
+            fb.switch_to_block(load_bb);
+            let byte_off = fb.binop(Opcode::Shl, InstFlags::NONE, i_val, c3);
+            let elem_p = fb.ptr_offset(sp, byte_off);
+            let elem = fb.load(elem_p, TypeId::I64, 8);
+            let s_added = fb.binop(Opcode::Add, InstFlags::NONE, s_val, elem);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, s_next) = fb.phi(TypeId::I64, &[(check_skip, s_val), (load_bb, s_added)]);
+            let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, c1);
+            fb.jump(hdr);
+            fb.add_phi_incoming(i_id, latch, i_next);
+            fb.add_phi_incoming(s_id, latch, s_next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[s_val]);
+            fb.finish();
+        }
+
+        let m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let args = [
+            wz_ir::interp::InterpValue::i64(10),
+            wz_ir::interp::InterpValue::i64(20),
+            wz_ir::interp::InterpValue::i64(300),
+            wz_ir::interp::InterpValue::i64(4000),
+        ];
+        // Expected: arr[0] + arr[1] + arr[3] = 10 + 20 + 4000 = 4030 (NOT 10 + 20 + 20 = 50!).
+        for fid in [phi_fid, cont_fid] {
+            let mut m_opt = m.clone();
+            let before =
+                wz_ir::interp::Interpreter::new(&m_opt, wz_ir::interp::InterpConfig::default())
+                    .run(fid, &args)
+                    .unwrap();
+            assert_eq!(
+                before.status,
+                wz_ir::interp::InterpStatus::Returned(vec![wz_ir::interp::InterpValue::i64(4030)])
+            );
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m_opt, None).unwrap();
+            wz_ir::verify_module(&m_opt).unwrap();
+            let after =
+                wz_ir::interp::Interpreter::new(&m_opt, wz_ir::interp::InterpConfig::default())
+                    .run(fid, &args)
+                    .unwrap();
+            assert_eq!(
+                before.status, after.status,
+                "SROA must not miscompile non-exit `i != 2` or `continue`-bypassed guard"
+            );
+        }
+    }
+
+    #[test]
+    fn sroa_dyn_array_load_rejects_memset_overwriting_counter_or_bound() {
+        // Soundness test: `Memset` overwriting the `end` bound field (Case 1) or the `start`
+        // counter field (Case 2) must invalidate `resolve_const_bound` / monotonic counter
+        // proofs in `promote_small_dyn_array_loads`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // Case 1: Slot layout `{ start: u64 @0, end: u64 @8, data: [i8; 4] @16 }`.
+        // Store `end = 2`, then `memset(&end, 3, 1)` -> on little-endian, `end` becomes `3`!
+        // Loop `while start != end` reads `data[0..3]`. If `Memset` were ignored, SROA would
+        // think `end == 2` and miscompile `data[2]` as `data[1]`.
+        let bound_fid = mb.declare_function(
+            "memset_overwrites_bound",
+            vec![TypeId::I8, TypeId::I8, TypeId::I8, TypeId::I8],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(bound_fid);
+            let a0 = fb.param(0);
+            let a1 = fb.param(1);
+            let a2 = fb.param(2);
+            let a3 = fb.param(3);
+            let slot = fb.create_slot(24, 8);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let sp = fb.addr_of_slot(slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c17 = fb.const_int(TypeId::I64, 17);
+            let c18 = fb.const_int(TypeId::I64, 18);
+            let c19 = fb.const_int(TypeId::I64, 19);
+            let fill3 = fb.const_int(TypeId::I8, 3);
+            fb.store(sp, c0, 8);
+            let end_p = fb.ptr_offset(sp, c8);
+            fb.store(end_p, c2, 8);
+            // Overwrite low byte of `end` with 3 via `Memset` -> `end` becomes 3!
+            fb.memset(end_p, fill3, c1, 1, false);
+            let d0 = fb.ptr_offset(sp, c16);
+            fb.store(d0, a0, 1);
+            let d1 = fb.ptr_offset(sp, c17);
+            fb.store(d1, a1, 1);
+            let d2 = fb.ptr_offset(sp, c18);
+            fb.store(d2, a2, 1);
+            let d3 = fb.ptr_offset(sp, c19);
+            fb.store(d3, a3, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (acc_id, acc_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let cur_s = fb.load(sp, TypeId::I64, 8);
+            let cur_e = fb.load(end_p, TypeId::I64, 8);
+            let done = fb.icmp(ICmpPred::Eq, cur_s, cur_e);
+            fb.branch(done, exit, body);
+
+            fb.switch_to_block(body);
+            let next_s = fb.binop(Opcode::Add, InstFlags::NONE, cur_s, c1);
+            fb.store(sp, next_s, 8);
+            let elem_p = fb.ptr_offset(d0, cur_s);
+            let b = fb.load(elem_p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let acc_next = fb.binop(Opcode::Add, InstFlags::NONE, acc_val, b64);
+            fb.jump(hdr);
+            fb.add_phi_incoming(acc_id, body, acc_next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_val]);
+            fb.finish();
+        }
+
+        // Case 2: `Memset` overwrites `start` with `3` before checking `start != 2` (with
+        // secondary exit `start < 4`), so the loop reads `data[3]`. If `Memset` were ignored,
+        // `is_loop_exit_monotonic_zero_step_one` would think `start < 2` and miscompile `data[3]`.
+        let ctr_fid = mb.declare_function(
+            "memset_overwrites_counter",
+            vec![TypeId::I8, TypeId::I8, TypeId::I8, TypeId::I8],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(ctr_fid);
+            let a0 = fb.param(0);
+            let a1 = fb.param(1);
+            let a2 = fb.param(2);
+            let a3 = fb.param(3);
+            let slot = fb.create_slot(24, 8);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let guard = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let sp = fb.addr_of_slot(slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c4 = fb.const_int(TypeId::I64, 4);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c17 = fb.const_int(TypeId::I64, 17);
+            let c18 = fb.const_int(TypeId::I64, 18);
+            let c19 = fb.const_int(TypeId::I64, 19);
+            let fill3 = fb.const_int(TypeId::I8, 3);
+            fb.store(sp, c0, 8);
+            // Overwrite low byte of `start` with 3 via `Memset` -> `start` starts at 3!
+            fb.memset(sp, fill3, c1, 1, false);
+            let d0 = fb.ptr_offset(sp, c16);
+            fb.store(d0, a0, 1);
+            let d1 = fb.ptr_offset(sp, c17);
+            fb.store(d1, a1, 1);
+            let d2 = fb.ptr_offset(sp, c18);
+            fb.store(d2, a2, 1);
+            let d3 = fb.ptr_offset(sp, c19);
+            fb.store(d3, a3, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (acc_id, acc_val) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let cur_s = fb.load(sp, TypeId::I64, 8);
+            let in_bounds = fb.icmp(ICmpPred::Ult, cur_s, c4);
+            fb.branch(in_bounds, guard, exit);
+
+            fb.switch_to_block(guard);
+            let is_two = fb.icmp(ICmpPred::Eq, cur_s, c2);
+            fb.branch(is_two, exit, body);
+
+            fb.switch_to_block(body);
+            let next_s = fb.binop(Opcode::Add, InstFlags::NONE, cur_s, c1);
+            fb.store(sp, next_s, 8);
+            let elem_p = fb.ptr_offset(d0, cur_s);
+            let b = fb.load(elem_p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let acc_next = fb.binop(Opcode::Add, InstFlags::NONE, acc_val, b64);
+            fb.jump(hdr);
+            fb.add_phi_incoming(acc_id, body, acc_next);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc_val]);
+            fb.finish();
+        }
+
+        let m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let args = [
+            wz_ir::interp::InterpValue::int(5, 8),
+            wz_ir::interp::InterpValue::int(11, 8),
+            wz_ir::interp::InterpValue::int(29, 8),
+            wz_ir::interp::InterpValue::int(73, 8),
+        ];
+        // Case 1 expected: 5 + 11 + 29 = 45. Case 2 expected: 73.
+        for (fid, expected) in [(bound_fid, 45i64), (ctr_fid, 73i64)] {
+            let mut m_opt = m.clone();
+            let before =
+                wz_ir::interp::Interpreter::new(&m_opt, wz_ir::interp::InterpConfig::default())
+                    .run(fid, &args)
+                    .unwrap();
+            assert_eq!(
+                before.status,
+                wz_ir::interp::InterpStatus::Returned(vec![wz_ir::interp::InterpValue::i64(
+                    expected
+                )])
+            );
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(SroaMem2RegPass);
+            pipe.run_module(&mut m_opt, None).unwrap();
+            wz_ir::verify_module(&m_opt).unwrap();
+            let after =
+                wz_ir::interp::Interpreter::new(&m_opt, wz_ir::interp::InterpConfig::default())
+                    .run(fid, &args)
+                    .unwrap();
+            assert_eq!(
+                before.status, after.status,
+                "Memset overwriting counter/bound field must not cause miscompilation"
             );
         }
     }
