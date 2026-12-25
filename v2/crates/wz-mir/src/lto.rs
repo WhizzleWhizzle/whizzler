@@ -1168,6 +1168,94 @@ pub fn internalize_thin_module_with_keep(
     }
 }
 
+/// Marks non-exported `External`, `WeakOdr`, and `LinkOnceOdr` defined symbols in a final
+/// pure-executable LTO output as [`Visibility::Hidden`] (`N_PEXT` on Mach-O, `STV_HIDDEN` on
+/// ELF, ignored on COFF).
+///
+/// Symbols keep their original linkage (`Global`/`Weak`) so the static linker still resolves
+/// cross-object references from native archive members (e.g. pre-compiled `libstd` objects or
+/// `compiler_builtins`), while keeping internal Rust-mangled symbols out of the Mach-O
+/// `LC_DYLD_EXPORTS_TRIE` and ELF `.dynsym`.
+///
+/// Callers MUST invoke this **only** for `pure_exe` builds (never `dylib`/`cdylib`/`proc-macro`/
+/// `rlib`/`staticlib`) and pass `public_exports` containing entry points, runtime/EH/allocator
+/// symbols, and explicit C-ABI exports.
+pub fn hide_non_exported_exe_symbols(
+    ir: &mut Module,
+    meta: &mut WzModuleMeta,
+    public_exports: &HashSet<String>,
+) -> usize {
+    let mut exp_exports = public_exports.clone();
+    expand_root_name_variants(&mut exp_exports);
+    let mut used: FxHashSet<&str> = FxHashSet::default();
+    for sym in &meta.used_symbols {
+        used.extend(root_name_variants(sym));
+    }
+    let keep_default = |name: &str| {
+        root_name_variants(name).any(|v| used.contains(v) || exp_exports.contains(v))
+    };
+    let hideable =
+        |linkage: Linkage| matches!(linkage, Linkage::External | Linkage::WeakOdr | Linkage::LinkOnceOdr);
+
+    let mut hidden_count = 0usize;
+    for func in &mut ir.functions {
+        if hideable(func.meta.linkage)
+            && func.meta.visibility != Visibility::Hidden
+            && !keep_default(&func.name)
+            && !meta
+                .fn_link_sections
+                .get(&func.id)
+                .is_some_and(|s| is_root_link_section(s))
+        {
+            func.meta.visibility = Visibility::Hidden;
+            hidden_count += 1;
+        }
+    }
+    for alias in &mut ir.aliases {
+        if hideable(alias.linkage)
+            && alias.visibility != Visibility::Hidden
+            && !keep_default(&alias.name)
+        {
+            alias.visibility = Visibility::Hidden;
+            hidden_count += 1;
+        }
+    }
+    let mut data_alias_indices: FxHashMap<DataId, usize> = FxHashMap::default();
+    for (idx, &(aid, _, _, _)) in meta.data_aliases.iter().enumerate() {
+        data_alias_indices.insert(aid, idx);
+    }
+    for (di, d) in ir.data_objects.iter_mut().enumerate() {
+        let did = DataId::from_usize(di);
+        if let Some(&a_idx) = data_alias_indices.get(&did) {
+            let alias_link = meta.data_aliases[a_idx].2;
+            let alias_vis = meta.data_aliases[a_idx].3;
+            if hideable(alias_link)
+                && alias_vis != Visibility::Hidden
+                && !keep_default(&d.name)
+            {
+                meta.data_aliases[a_idx].3 = Visibility::Hidden;
+                hidden_count += 1;
+            }
+            continue;
+        }
+        if meta.extern_data.contains(&did) {
+            continue;
+        }
+        if hideable(d.linkage)
+            && d.visibility != Visibility::Hidden
+            && !keep_default(&d.name)
+            && !meta
+                .data_link_sections
+                .get(&did)
+                .is_some_and(|s| is_root_link_section(s))
+        {
+            d.visibility = Visibility::Hidden;
+            hidden_count += 1;
+        }
+    }
+    hidden_count
+}
+
 /// Applies cross-partition ThinLTO internalization to both functions and data objects,
 /// internalizing `External`, `LinkOnceOdr`, and `WeakOdr` items that are neither rooted,
 /// nor referenced by any sibling partition, nor marked `keep_external`.
@@ -11352,5 +11440,92 @@ mod tests {
         assert_eq!(live_op_count(Opcode::Resume), 0);
         assert_eq!(live_op_count(Opcode::Store), 0);
         assert_eq!(main_fn.meta.personality, None);
+    }
+
+    #[test]
+    fn hide_non_exported_exe_symbols_hides_only_non_exported_strong_and_odr_defs() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut ir = Module::new(target);
+        let sig = Signature::new(Vec::new(), Vec::new(), CallingConv::C);
+
+        let add_fn = |m: &mut Module, name: &str, linkage: Linkage| -> FuncId {
+            let fid = m.define_function(name, sig.clone(), None);
+            let f = m.defined_func_mut(fid).unwrap();
+            f.meta.linkage = linkage;
+            f.meta.visibility = Visibility::Default;
+            let mut b = FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.ret(&[]);
+            b.finish();
+            fid
+        };
+
+        let f_main = add_fn(&mut ir, "_main", Linkage::External);
+        let f_export = add_fn(&mut ir, "blake3_hash_many_neon", Linkage::External);
+        let f_alloc = add_fn(&mut ir, "__rust_alloc", Linkage::External);
+        let f_std = add_fn(&mut ir, "__RINvNtCs4core3fmt5write", Linkage::External);
+        let f_odr = add_fn(&mut ir, "__RNvCs4core4drop", Linkage::LinkOnceOdr);
+        let f_weak_any = add_fn(&mut ir, "interposable_hook", Linkage::WeakAny);
+        let f_used = add_fn(&mut ir, "kept_used_fn", Linkage::External);
+        let f_sec = add_fn(&mut ir, "init_hook_fn", Linkage::External);
+        let _f_ext = ir.declare_extern_func("extern_libc_fn", sig.clone());
+
+        ir.add_alias("__RNvCs4core5alias", f_std, Linkage::External, Visibility::Default);
+        ir.add_alias("exported_alias", f_export, Linkage::External, Visibility::Default);
+
+        let d_std = ir.add_data_object("__RNvCs4core6STATIC", 8, DataSection::Rodata, vec![1; 8]);
+        ir.data_objects[d_std.index()].linkage = Linkage::External;
+        let d_exp = ir.add_data_object("public_sym_data", 8, DataSection::Rodata, vec![2; 8]);
+        ir.data_objects[d_exp.index()].linkage = Linkage::External;
+        let d_ext = ir.add_data_object("ext_data_sym", 8, DataSection::Rodata, Vec::new());
+        ir.data_objects[d_ext.index()].linkage = Linkage::External;
+        let d_alias = ir.add_data_object("__RNvCs4core9DATAALIAS", 8, DataSection::Rodata, Vec::new());
+        ir.data_objects[d_alias.index()].linkage = Linkage::External;
+
+        let mut meta = WzModuleMeta::default();
+        meta.used_symbols.push("kept_used_fn".to_owned());
+        meta.fn_link_sections
+            .insert(f_sec, "__DATA,__mod_init_func".to_owned());
+        meta.extern_data.insert(d_ext);
+        meta.extern_data.insert(d_alias);
+        meta.data_aliases
+            .push((d_alias, d_std, Linkage::External, Visibility::Default));
+
+        let public_exports: HashSet<String> = [
+            "main".to_owned(),
+            "blake3_hash_many_neon".to_owned(),
+            "__rust_alloc".to_owned(),
+            "exported_alias".to_owned(),
+            "public_sym_data".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+
+        let hidden = hide_non_exported_exe_symbols(&mut ir, &mut meta, &public_exports);
+        assert_eq!(hidden, 5, "expected std fn, odr fn, fn alias, std data, and data alias hidden");
+
+        // Linkage stays Global/Weak so ld64 resolves cross-object refs from native archives.
+        assert_eq!(ir.defined_func(f_std).unwrap().meta.linkage, Linkage::External);
+        assert_eq!(ir.defined_func(f_std).unwrap().meta.visibility, Visibility::Hidden);
+        assert_eq!(ir.defined_func(f_odr).unwrap().meta.linkage, Linkage::LinkOnceOdr);
+        assert_eq!(ir.defined_func(f_odr).unwrap().meta.visibility, Visibility::Hidden);
+
+        // Public exports, entry points, runtime symbols, interposable symbols, used, and init sections stay Default.
+        assert_eq!(ir.defined_func(f_main).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.defined_func(f_export).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.defined_func(f_alloc).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.defined_func(f_weak_any).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.defined_func(f_used).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.defined_func(f_sec).unwrap().meta.visibility, Visibility::Default);
+        assert_eq!(ir.extern_funcs[0].visibility, Visibility::Default);
+
+        assert_eq!(ir.aliases[0].visibility, Visibility::Hidden);
+        assert_eq!(ir.aliases[1].visibility, Visibility::Default);
+
+        assert_eq!(ir.data_objects[d_std.index()].visibility, Visibility::Hidden);
+        assert_eq!(ir.data_objects[d_exp.index()].visibility, Visibility::Default);
+        assert_eq!(ir.data_objects[d_ext.index()].visibility, Visibility::Default);
+        assert_eq!(meta.data_aliases[0].3, Visibility::Hidden);
     }
 }

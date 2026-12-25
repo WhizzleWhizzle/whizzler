@@ -1580,6 +1580,22 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             (sret_info, sd.fixed_arg_count, sd.logical_ret_ty, direct)
         };
 
+        // 0b. Fast path for AArch64 NEON scalar-splat helpers (`vdup_n_*` / `vdupq_n_*`)
+        //     when left un-inlined at MIR-lowering time so downstream `simd_shr` emits
+        //     `ushr #imm`, `sqdmulh`/`mla` match indexed `.s[idx]` lanes, and 64-bit
+        //     `SoftVec` ops avoid opaque `I64` splat round-trips.
+        if self.cx.target.arch == wz_target::Arch::AArch64
+            && !is_tail
+            && invoke_targets.is_none()
+            && synthetic_sret_info.is_none()
+            && !matches!(return_slot, ReturnSlot::Indirect(_))
+            && args.len() == 1
+            && let Some(inst) = callee_instance
+            && let Some(splat) = self.try_lower_aarch64_vdup_n_call(inst, args[0], logical_ret_ty)
+        {
+            return splat;
+        }
+
         // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
         let synthetic_sret_buf = synthetic_sret_info.map(|(size, align)| {
             let sz = Size::from_bytes(size);
@@ -4503,6 +4519,83 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
+    fn try_lower_aarch64_vdup_n_call(
+        &mut self,
+        inst: Instance<'tcx>,
+        scalar_arg: WzValue,
+        logical_ret_ty: WzType,
+    ) -> Option<WzValue> {
+        let def_id = inst.def_id();
+        let tcx = self.tcx();
+        if !matches!(
+            tcx.def_kind(def_id),
+            rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+        ) {
+            return None;
+        }
+        let item_name = tcx.item_name(def_id);
+        let name = item_name.as_str();
+        let is_q = match name {
+            "vdup_n_s8" | "vdup_n_u8" | "vdup_n_s16" | "vdup_n_u16" | "vdup_n_s32"
+            | "vdup_n_u32" => false,
+            "vdupq_n_s8" | "vdupq_n_u8" | "vdupq_n_s16" | "vdupq_n_u16" | "vdupq_n_s32"
+            | "vdupq_n_u32" | "vdupq_n_s64" | "vdupq_n_u64" => true,
+            _ => return None,
+        };
+        if tcx.crate_name(def_id.krate).as_str() != "core"
+            || !rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(def_id))
+                .contains("::neon::")
+        {
+            return None;
+        }
+        if is_q {
+            let WzType::Ir(vty) = logical_ret_ty else {
+                return None;
+            };
+            let (width, lane, _) = vty.vec_info()?;
+            if width != wz_ir::VecWidth::V128 {
+                return None;
+            }
+            let elem = match lane {
+                wz_ir::LaneType::I8 => TypeId::I8,
+                wz_ir::LaneType::I16 => TypeId::I16,
+                wz_ir::LaneType::I32 => TypeId::I32,
+                wz_ir::LaneType::I64 => TypeId::I64,
+                _ => return None,
+            };
+            let s = self.ensure_scalar(scalar_arg, elem);
+            let v = self.emit_inst(Opcode::VecSplat, vty, &[s.raw()], 0, InstFlags::NONE);
+            return Some(self.ssa(v, vty));
+        }
+        let WzType::Agg(agg_id) = logical_ret_ty else {
+            return None;
+        };
+        let (elem, count) = match self.cx.state.borrow().agg_types.get(agg_id.0 as usize) {
+            Some(&AggTypeDef::SoftVec { elem, count })
+                if matches!(elem, TypeId::I8 | TypeId::I16 | TypeId::I32)
+                    && elem.byte_size(8).map(|b| u64::from(b) * count) == Some(8) =>
+            {
+                (elem, count as usize)
+            }
+            _ => return None,
+        };
+        let elem_val = if matches!(scalar_arg, WzValue::Const(_))
+            && self.cx.val_ty(scalar_arg) == WzType::Ir(elem)
+        {
+            scalar_arg
+        } else {
+            let s = self.ensure_scalar(scalar_arg, elem);
+            self.ssa(s, elem)
+        };
+        let elems = vec![elem_val; count];
+        Some(
+            self.cx
+                .state
+                .borrow_mut()
+                .intern_agg_val(logical_ret_ty, elems),
+        )
+    }
+
     fn load_with_flags(
         &mut self,
         ty: WzType,

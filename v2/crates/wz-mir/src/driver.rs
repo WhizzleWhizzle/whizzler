@@ -94,7 +94,7 @@ use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
     LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
     dedup_identical_functions, dedup_identical_partition_functions_with_max_rounds,
-    gc_and_reinternalize_partitions, gc_dead_module_items,
+    gc_and_reinternalize_partitions, gc_dead_module_items, hide_non_exported_exe_symbols,
     import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
     internalize_thin_module_with_keep, is_object_member_name,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
@@ -7915,6 +7915,77 @@ fn select_reachable_rlib_members<'a>(
     live.split_off(n_local)
 }
 
+fn is_rust_mangled_symbol(name: &str) -> bool {
+    let s = name.strip_prefix('\x01').unwrap_or(name);
+    let s = s.strip_prefix("__").or_else(|| s.strip_prefix('_')).unwrap_or("");
+    s.starts_with("ZN")
+        || (s.starts_with('R')
+            && matches!(
+                s.as_bytes().get(1),
+                Some(b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' | b'B' | b'0'..=b'9')
+            ))
+}
+
+fn collect_pure_exe_public_exports(
+    crate_info: &CrateInfo,
+    lto_inputs: &[LtoInputModule],
+) -> HashSet<String> {
+    let mut pub_exp = HashSet::new();
+    add_standard_runtime_roots(&mut pub_exp);
+    for name in &crate_info.exported_symbols_for_lto {
+        if !is_rust_mangled_symbol(name) {
+            pub_exp.insert(name.clone());
+        }
+    }
+    for &ct in &crate_info.crate_types {
+        if let Some(exports) = crate_info.exported_symbols.get(&ct) {
+            for sym in exports {
+                if !is_rust_mangled_symbol(&sym.name) {
+                    pub_exp.insert(sym.name.clone());
+                }
+                if let Some(ref ln) = sym.link_name
+                    && !is_rust_mangled_symbol(ln)
+                {
+                    pub_exp.insert(ln.clone());
+                }
+            }
+        }
+        if let Some(linked) = crate_info.linked_symbols.get(&ct) {
+            for (name, _) in linked {
+                if !is_rust_mangled_symbol(name) {
+                    pub_exp.insert(name.clone());
+                }
+            }
+        }
+    }
+    for im in lto_inputs {
+        if !im.is_local {
+            continue;
+        }
+        for f in &im.ir.functions {
+            if f.meta.linkage == IrLinkage::External && !is_rust_mangled_symbol(&f.name) {
+                pub_exp.insert(f.name.clone());
+            }
+        }
+        for a in &im.ir.aliases {
+            if a.linkage == IrLinkage::External && !is_rust_mangled_symbol(&a.name) {
+                pub_exp.insert(a.name.clone());
+            }
+        }
+        for (di, d) in im.ir.data_objects.iter().enumerate() {
+            let did = DataId::from_usize(di);
+            if !im.meta.extern_data.contains(&did)
+                && d.linkage == IrLinkage::External
+                && !is_rust_mangled_symbol(&d.name)
+            {
+                pub_exp.insert(d.name.clone());
+            }
+        }
+    }
+    crate::lto::expand_root_name_variants(&mut pub_exp);
+    pub_exp
+}
+
 fn add_standard_runtime_roots(roots: &mut HashSet<String>) {
     let mut keep = |name: &str| {
         roots.insert(name.to_owned());
@@ -8235,15 +8306,10 @@ fn materialize_cross_crate_lto(
             .crate_types
             .iter()
             .all(|ct| *ct == rustc_structures::CrateType::Executable);
-    let is_rust_mangled = |name: &str| {
-        let s = name.strip_prefix('\x01').unwrap_or(name);
-        let s = s.strip_prefix("__").or_else(|| s.strip_prefix('_')).unwrap_or("");
-        s.starts_with("ZN")
-            || (s.starts_with('R')
-                && matches!(
-                    s.as_bytes().get(1),
-                    Some(b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' | b'B' | b'0'..=b'9')
-                ))
+    let public_exe_exports: Option<HashSet<String>> = if is_pure_exe {
+        Some(collect_pure_exe_public_exports(crate_info, &lto_inputs))
+    } else {
+        None
     };
 
     if is_pure_exe {
@@ -8254,12 +8320,12 @@ fn materialize_cross_crate_lto(
                 continue;
             }
             for f in &im.ir.functions {
-                if f.meta.linkage == IrLinkage::External && !is_rust_mangled(&f.name) {
+                if f.meta.linkage == IrLinkage::External && !is_rust_mangled_symbol(&f.name) {
                     external_roots.insert(f.name.clone());
                 }
             }
             for a in &im.ir.aliases {
-                if a.linkage == IrLinkage::External && !is_rust_mangled(&a.name) {
+                if a.linkage == IrLinkage::External && !is_rust_mangled_symbol(&a.name) {
                     external_roots.insert(a.name.clone());
                 }
             }
@@ -8267,7 +8333,7 @@ fn materialize_cross_crate_lto(
                 let did = DataId::from_usize(di);
                 if !im.meta.extern_data.contains(&did)
                     && d.linkage == IrLinkage::External
-                    && !is_rust_mangled(&d.name)
+                    && !is_rust_mangled_symbol(&d.name)
                 {
                     external_roots.insert(d.name.clone());
                 }
@@ -8568,7 +8634,18 @@ fn materialize_cross_crate_lto(
         // upstream code in balanced parallel partitions without optimization.
         let target_parts = (total_live_funcs / 250).clamp(1, num_cpus.clamp(1, 16));
         let parts = partition_modules_balanced_disambiguated(reachable, target_parts)?;
-        emit_partitions_parallel(&krate, "wz_lazy_p", tm, &opts, outputs, parts, None, None, false)?
+        emit_partitions_parallel(
+            &krate,
+            "wz_lazy_p",
+            tm,
+            &opts,
+            outputs,
+            parts,
+            None,
+            None,
+            false,
+            public_exe_exports.as_ref(),
+        )?
     } else if (mode == WzLtoMode::Fat && total_live_funcs <= 6000)
         || (mode == WzLtoMode::Auto && total_live_funcs <= 4000)
     {
@@ -8606,6 +8683,11 @@ fn materialize_cross_crate_lto(
         post_meta.apply_to(&mut wz_mod);
 
         demote_available_externally_in_place(&mut wz_mod.ir);
+        if let Some(ref pub_exp) = public_exe_exports {
+            let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+            hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
+            vis_meta.apply_to(&mut wz_mod);
+        }
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
         write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, true)
             .map_err(|e| format!("FatLTO emission failed: {e}"))?;
@@ -8705,6 +8787,7 @@ fn materialize_cross_crate_lto(
             Some((&thin_data, &external_roots, &cross_refs)),
             None,
             merge_post_late,
+            public_exe_exports.as_ref(),
         )?
     };
     log_lto(format!(
@@ -9264,6 +9347,7 @@ fn emit_partitions_parallel(
     thin_ctx: Option<(&WzThinData, &HashSet<String>, &HashSet<String>)>,
     exact_roots_post_dce: Option<&HashSet<String>>,
     merge_post_late: bool,
+    public_exe_exports: Option<&HashSet<String>>,
 ) -> Result<Vec<CompiledModule>, String> {
     let n = partitions.len();
     if n == 0 {
@@ -9763,16 +9847,19 @@ fn emit_partitions_parallel(
             }
             let ext_roots_set: HashSet<String> = ext_roots_fx.iter().cloned().collect();
             let merged_name = format!("{krate}.{prefix}0");
-            let (merged_ir, merged_meta) = merge_and_icf_post_late_partitions(
+            let (mut merged_ir, mut merged_meta) = merge_and_icf_post_late_partitions(
                 post_late,
                 &ext_roots_set,
                 ext_roots_fx,
                 tm.opt_level,
                 total_budget,
             )?;
+            demote_available_externally_in_place(&mut merged_ir);
+            if let Some(pub_exp) = public_exe_exports {
+                hide_non_exported_exe_symbols(&mut merged_ir, &mut merged_meta, pub_exp);
+            }
             let mut wz_mod = WzModule::from_ir(merged_name.clone(), merged_ir);
             merged_meta.apply_to(&mut wz_mod);
-            demote_available_externally_in_place(&mut wz_mod.ir);
             let out_path = outputs.temp_path_for_cgu(OutputType::Object, &merged_name);
             write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path, true)
                 .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
@@ -9833,6 +9920,11 @@ fn emit_partitions_parallel(
                             let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
                             meta.apply_to(&mut wz_mod);
                             demote_available_externally_in_place(&mut wz_mod.ir);
+                            if let Some(pub_exp) = public_exe_exports {
+                                let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+                                hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
+                                vis_meta.apply_to(&mut wz_mod);
+                            }
                             write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
                                 .map_err(|e| {
                                     format!("partition `{part_name}` emission failed: {e}")
@@ -9908,6 +10000,11 @@ fn emit_partitions_parallel(
                                 post_meta.apply_to(&mut wz_mod);
                             }
                             demote_available_externally_in_place(&mut wz_mod.ir);
+                            if let Some(pub_exp) = public_exe_exports {
+                                let mut vis_meta = WzModuleMeta::take_from_module(&mut wz_mod);
+                                hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
+                                vis_meta.apply_to(&mut wz_mod);
+                            }
                             write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
                                 .map_err(|e| {
                                     format!("partition `{part_name}` emission failed: {e}")
@@ -13074,5 +13171,124 @@ mod tests {
                 .windows(expected_sentinel.len())
                 .any(|w| w == expected_sentinel.as_bytes())
         );
+    }
+
+    #[test]
+    fn map_defined_linkage_visibility_and_pure_exe_object_emission() {
+        assert_eq!(
+            map_defined_linkage_visibility(IrLinkage::External, IrVisibility::Hidden),
+            (ObjLinkage::Global, ObjVisibility::Hidden)
+        );
+        assert_eq!(
+            map_defined_linkage_visibility(IrLinkage::External, IrVisibility::Default),
+            (ObjLinkage::Global, ObjVisibility::Default)
+        );
+        assert_eq!(
+            map_defined_linkage_visibility(IrLinkage::LinkOnceOdr, IrVisibility::Hidden),
+            (ObjLinkage::Weak, ObjVisibility::Hidden)
+        );
+        assert_eq!(
+            map_defined_linkage_visibility(IrLinkage::Internal, IrVisibility::Hidden),
+            (ObjLinkage::Local, ObjVisibility::Default)
+        );
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut ir = IrModule::new(target);
+        let sig = IrSignature::new(Vec::new(), Vec::new(), wz_target::CallingConv::C);
+        let add_fn = |m: &mut IrModule, name: &str| {
+            let fid = m.define_function(name, sig.clone(), None);
+            let f = m.defined_func_mut(fid).unwrap();
+            f.meta.linkage = IrLinkage::External;
+            f.meta.visibility = IrVisibility::Default;
+            let mut b = wz_ir::FunctionBuilder::new(f);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            b.ret(&[]);
+            b.finish();
+            fid
+        };
+        let f_main = add_fn(&mut ir, "_main");
+        let f_std = add_fn(&mut ir, "__RINvNtCs4core3fmt5write");
+        let f_blake = add_fn(&mut ir, "_blake3_hash_many_neon");
+
+        let mut meta = WzModuleMeta::default();
+        let mut pub_exp = HashSet::new();
+        pub_exp.insert("main".to_owned());
+        pub_exp.insert("blake3_hash_many_neon".to_owned());
+
+        let opts = EmitOptions::default();
+        let extern_data = FxHashSet::default();
+        let empty_fn_sec = FxHashMap::default();
+        let empty_data_sec = FxHashMap::default();
+        let empty_aligns = FxHashMap::default();
+        let empty_aliases = Vec::new();
+        let empty_used = Vec::new();
+        let link_meta = WzLinkMeta {
+            fn_link_sections: &empty_fn_sec,
+            data_link_sections: &empty_data_sec,
+            fn_aligns: &empty_aligns,
+            data_aliases: &empty_aliases,
+            used_symbols: &empty_used,
+        };
+
+        // Non-pure-exe (`dylib`/`cdylib`): leave all symbols Default.
+        let dylib_obj = build_object_module_with_meta(
+            &ir,
+            &extern_data,
+            &target,
+            &opts,
+            None,
+            Some(&link_meta),
+        )
+        .unwrap();
+        for f in &dylib_obj.functions {
+            assert_eq!(f.symbol.linkage, ObjLinkage::Global);
+            assert_eq!(f.symbol.visibility, ObjVisibility::Default);
+        }
+
+        // Pure executable: hide non-exported Rust-mangled symbol while keeping Global linkage.
+        assert!(is_rust_mangled_symbol("__RINvNtCs4core3fmt5write"));
+        assert!(!is_rust_mangled_symbol("_main"));
+        assert!(!is_rust_mangled_symbol("_blake3_hash_many_neon"));
+        assert!(!is_rust_mangled_symbol("__rust_alloc"));
+        let hidden = hide_non_exported_exe_symbols(&mut ir, &mut meta, &pub_exp);
+        assert_eq!(hidden, 1);
+        assert_eq!(
+            ir.defined_func(f_main).unwrap().meta.visibility,
+            IrVisibility::Default
+        );
+        assert_eq!(
+            ir.defined_func(f_blake).unwrap().meta.visibility,
+            IrVisibility::Default
+        );
+        assert_eq!(
+            ir.defined_func(f_std).unwrap().meta.visibility,
+            IrVisibility::Hidden
+        );
+
+        let exe_obj = build_object_module_with_meta(
+            &ir,
+            &extern_data,
+            &target,
+            &opts,
+            None,
+            Some(&link_meta),
+        )
+        .unwrap();
+        let find_sym = |needle: &str| {
+            exe_obj
+                .functions
+                .iter()
+                .find(|f| f.symbol.name.contains(needle))
+                .expect("symbol emitted")
+        };
+        assert_eq!(find_sym("main").symbol.visibility, ObjVisibility::Default);
+        assert_eq!(
+            find_sym("blake3_hash_many_neon").symbol.visibility,
+            ObjVisibility::Default
+        );
+        let std_sym = &find_sym("RINvNtCs4core3fmt5write").symbol;
+        assert_eq!(std_sym.linkage, ObjLinkage::Global);
+        assert_eq!(std_sym.visibility, ObjVisibility::Hidden);
     }
 }
