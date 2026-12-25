@@ -550,7 +550,14 @@ fn inline_into_caller(
             let CallTarget::Direct(cid) = cd.target else {
                 return false;
             };
-            if cid == caller_id || (!allow_same_scc && scc_of.get(&cid) == caller_scc) {
+            let is_same_scc = scc_of.get(&cid) == caller_scc;
+            if cid == caller_id || (is_same_scc && !allow_same_scc) {
+                return false;
+            }
+            let Some(callee) = module.defined_func(cid) else {
+                return false;
+            };
+            if !is_same_scc && !callee.meta.always_inline && recursive_funcs.contains(&cid) {
                 return false;
             }
             get_callee_summary(module, cid, callee_summaries).is_some_and(|s| s.basic_ok)
@@ -626,7 +633,7 @@ fn inline_into_caller(
             && hot_drop_followup_added >= 256
             && tiny_leaf_followup_added >= 512
             && always_inline_followup_added >= 1200
-            && single_caller_hot_followup_added >= 1400
+            && (caller_is_recursive || single_caller_hot_followup_added >= 1400)
         {
             break;
         }
@@ -681,6 +688,12 @@ fn inline_into_caller(
             let Some(callee) = module.defined_func(callee_id) else {
                 continue;
             };
+            if !is_same_scc
+                && !callee.meta.always_inline
+                && recursive_funcs.contains(&callee_id)
+            {
+                continue;
+            }
             if !is_callee_inlinable_with_summary(
                 caller,
                 callee,
@@ -749,7 +762,7 @@ fn inline_into_caller(
                 && !summary.is_drop_glue
                 && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
                 && ((caller_site_count_early == 1
-                    && callee_inst_count <= 480
+                    && callee_inst_count <= if caller_is_recursive { 220 } else { 480 }
                     && (!caller_is_recursive || callee_stack_bytes <= 512))
                     || (!caller_is_recursive
                         && caller_site_count_early <= 2
@@ -784,7 +797,8 @@ fn inline_into_caller(
                 && !used_tiny_followup
                 && is_always_inline_non_cold
                 && always_inline_followup_added + callee_inst_count <= 1200;
-            let used_single_hot_followup = added_insts + callee_inst_count > caller_inlined_cap
+            let used_single_hot_followup = !caller_is_recursive
+                && added_insts + callee_inst_count > caller_inlined_cap
                 && !used_tiny_followup
                 && !used_always_followup
                 && (is_single_caller_hot_candidate || is_small_non_fp_default_early)
@@ -894,31 +908,6 @@ fn inline_into_caller(
                     && !is_same_scc
                     && !summary.is_drop_glue
                     && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private);
-                let is_rec_hint_helper = caller_is_recursive
-                    && !is_same_scc
-                    && !recursive_funcs.contains(&callee_id)
-                    && !caller.meta.cold
-                    && call_site_tier != Tier::Cold
-                    && !summary.is_drop_glue
-                    && !is_cold_heavy
-                    && callee.meta.inline_hint
-                    && caller_site_count <= 3
-                    && non_cold_insts <= 250
-                    && callee_inst_count <= 480;
-                // Tighten self-recursive callers against inflating frame size and CSR count
-                // by inlining large non-loop callees that contain non-cold calls (e.g.
-                // `serialize_entry` / `format_escaped_str_contents` inside `Value::serialize`),
-                // while preserving small helpers and `#[inline]` hint helpers (`Number::serialize`).
-                let is_small_non_fp_default_helper = is_small_non_fp_default_early
-                    && non_cold_insts <= 95;
-                if caller_is_self_recursive
-                    && call_site_tier != Tier::Hot
-                    && callee_inst_count >= 80
-                    && has_non_cold_calls
-                    && !is_rec_hint_helper
-                {
-                    continue;
-                }
                 // Disallow huge recursive-caller bonuses on looping, call+switch, or >200-inst
                 // callees (e.g. `BTreeMap` serialization inside `Value::serialize`), and keep
                 // large non-hint looping callees (e.g. `Board::check_info`) out of tiny
@@ -958,6 +947,32 @@ fn inline_into_caller(
                 {
                     continue;
                 }
+                let is_rec_hint_helper = caller_is_recursive
+                    && !is_same_scc
+                    && !recursive_funcs.contains(&callee_id)
+                    && !caller.meta.cold
+                    && call_site_tier != Tier::Cold
+                    && !summary.is_drop_glue
+                    && !is_cold_heavy
+                    && callee.meta.inline_hint
+                    && caller_site_count <= 3
+                    && non_cold_insts <= 250
+                    && callee_inst_count <= 480
+                    && !(callee_has_loop && callee_inst_count > 160);
+                // Tighten self-recursive callers against inflating frame size and CSR count
+                // by inlining large non-loop callees that contain non-cold calls (e.g.
+                // `serialize_entry` / `format_escaped_str_contents` inside `Value::serialize`),
+                // while preserving small helpers and `#[inline]` hint helpers (`Number::serialize`).
+                let is_small_non_fp_default_helper = is_small_non_fp_default_early
+                    && non_cold_insts <= 95;
+                if caller_is_self_recursive
+                    && call_site_tier != Tier::Hot
+                    && callee_inst_count >= 80
+                    && has_non_cold_calls
+                    && !is_rec_hint_helper
+                {
+                    continue;
+                }
                 let callee_is_rec_safe = if caller_is_recursive {
                     !callee_has_loop
                         && !(summary.has_calls && summary.has_switch)
@@ -971,7 +986,12 @@ fn inline_into_caller(
                 // (`attacks::piece`) inline cleanly without inflating recursive FP CSR saves
                 // (keeping float+libm `Pruning::reduction` out-of-line) and without pulling
                 // looping callees into recursive callers.
+                let is_huge_cold_panic_single_caller = callee_inst_count > 280
+                    && has_non_cold_calls
+                    && summary.cold_panic_blocks >= 3
+                    && is_cold_heavy;
                 let is_single_caller_hot_internal = is_single_caller_hot_candidate
+                    && !is_huge_cold_panic_single_caller
                     && (!has_non_cold_calls || (caller_site_count == 1 && !summary.has_fp_ops))
                     && (!caller_is_recursive || !callee_has_loop);
                 if used_single_hot_followup
@@ -988,8 +1008,9 @@ fn inline_into_caller(
                             && callee_is_rec_safe
                             && non_cold_insts <= 160
                             && callee_inst_count <= 320));
-                let is_single_caller_hot_large_ptr =
-                    is_single_caller_hot_large_ptr_early && non_cold_insts <= 900;
+                let is_single_caller_hot_large_ptr = is_single_caller_hot_large_ptr_early
+                    && !is_huge_cold_panic_single_caller
+                    && non_cold_insts <= 900;
                 let single_caller_internal_ok = if call_site_tier == Tier::Hot {
                     (non_cold_insts <= 750 && callee_inst_count <= 1100)
                         || is_single_caller_hot_large_ptr
@@ -1023,6 +1044,7 @@ fn inline_into_caller(
                     && (!caller_is_recursive || callee_is_rec_safe);
                 let is_single_caller_internal_eligible = cfg.level == OptLevel::Aggressive
                     && is_single_caller_internal
+                    && !is_huge_cold_panic_single_caller
                     && allow_single_caller_internal_bonus
                     && single_caller_internal_ok;
                 // A local indirect result plus constant inputs exposes the initialized
@@ -1124,9 +1146,14 @@ fn inline_into_caller(
                     && !summary.has_invoke_or_dealloc
                     && ((non_cold_insts <= 80 && caller_site_count <= 4 && callee_inst_count <= 450)
                         || (non_cold_insts <= 35 && callee_inst_count <= 140));
+                let is_huge_cold_panic_hot_callee = callee_inst_count > 260
+                    && is_cold_heavy
+                    && summary.cold_panic_blocks >= 4
+                    && has_non_cold_calls;
                 // Penalize switch/jump-table and panic-dense callees (preserving `#[inline]`
                 // helpers at `Tier::Hot` so hot-loop parsers such as serde's `parse_str`
-                // and `Vec::deserialize` do not lose cold-error discounting).
+                // do not lose cold-error discounting, except huge cold-heavy panic-dense
+                // helpers with non-cold calls such as `deserialize_struct` / `serialize_entry`).
                 let is_large_switch_callee = caller_site_count >= 2
                     && call_site_tier != Tier::Hot
                     && !is_rec_hint_helper
@@ -1134,7 +1161,10 @@ fn inline_into_caller(
                         || (summary.has_switch && callee_inst_count > 120));
                 let is_panic_dense_callee = !is_rec_hint_helper
                     && !is_dual_caller_cold_call_leaf
-                    && !(call_site_tier == Tier::Hot && callee.meta.inline_hint)
+                    && !(call_site_tier == Tier::Hot
+                        && callee.meta.inline_hint
+                        && !is_huge_cold_panic_hot_callee
+                        && !is_huge_cold_panic_single_caller)
                     && !(call_site_tier == Tier::Hot
                         && !has_non_cold_calls
                         && !summary.is_drop_glue
@@ -1150,7 +1180,10 @@ fn inline_into_caller(
                             && call_site_tier != Tier::Hot
                             && !callee.meta.inline_hint
                             && summary.cold_panic_blocks >= 4
-                            && callee_inst_count > 100));
+                            && callee_inst_count > 100)
+                        || (caller_site_count == 1
+                            && call_site_tier == Tier::Hot
+                            && is_huge_cold_panic_single_caller));
                 let is_bloat_callee = is_large_switch_callee || is_panic_dense_callee;
                 let callee_is_nounwind = if invoke_targets.is_some()
                     && !is_bloat_callee
@@ -1179,6 +1212,9 @@ fn inline_into_caller(
                 let no_cold_discount = is_bloat_callee
                     || crate::optimize_for_size(cfg.level)
                     || (invoke_targets.is_some() && !callee_is_nounwind && !allow_rec_hint_discount)
+                    || (call_site_tier == Tier::Hot
+                        && (is_huge_cold_panic_hot_callee || is_huge_cold_panic_single_caller)
+                        && !(is_single_caller_internal && callee_inst_count <= 280))
                     || (!allow_rec_hint_discount
                         && !is_tiny_cold_call_leaf
                         && ((callee_inst_count > 200 && call_site_tier != Tier::Hot)
@@ -1221,6 +1257,8 @@ fn inline_into_caller(
                 } else if cfg.level == OptLevel::Aggressive
                     && allow_aggressive_bonus
                     && callee_is_rec_safe
+                    && !is_huge_cold_panic_single_caller
+                    && !(call_site_tier == Tier::Hot && is_huge_cold_panic_hot_callee)
                     && caller_site_count == 1
                     && matches!(
                         callee.meta.linkage,
@@ -1559,6 +1597,7 @@ fn inline_into_caller(
                         }
                         if check_hot_followups
                             && scc_of.get(&target_fid) != scc_of.get(&caller_id)
+                            && !recursive_funcs.contains(&target_fid)
                         {
                             newly_exposed_hot_calls.push((new_iid, target_fid));
                         }
@@ -7288,6 +7327,496 @@ mod tests {
             count_calls(hot_caller, big_fmt),
             0,
             "Tier::Hot loop call to Debug::fmt must NOT be blocked by thunk guard"
+        );
+    }
+
+    #[test]
+    fn inline_blocks_cross_scc_recursive_callee_and_hot_followup_reenqueue() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let ext_tick = mb.declare_extern(
+            "ext_tick_17a",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+
+        // Non-`always_inline` self-recursive callee in its own SCC with `inline_hint`.
+        let mut med_meta = FunctionMeta::new(target.features);
+        med_meta.inline_hint = true;
+        let median3_rec = mb.declare_function_with_meta(
+            "median3_rec_like",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            med_meta,
+        );
+        {
+            let mut fb = mb.build_function(median3_rec);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(b0);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let is_z = fb.icmp(ICmpPred::Eq, x, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            fb.ret(&[x]);
+            fb.switch_to_block(rec);
+            let xm1 = fb.sub(x, one);
+            let r = fb.call(median3_rec, &[xm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        // `always_inline` self-recursive callee in its own SCC; wrapper peels it once,
+        // and `newly_exposed_hot_calls` must NOT re-enqueue it inside the caller's hot loop.
+        let mut ai_rec_meta = FunctionMeta::new(target.features);
+        ai_rec_meta.always_inline = true;
+        let always_inline_rec = mb.declare_function_with_meta(
+            "always_inline_rec_17a",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            ai_rec_meta,
+        );
+        {
+            let mut fb = mb.build_function(always_inline_rec);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(b0);
+            let t = fb.call(ext_tick, &[x], TypeId::I64, None, None).unwrap();
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let is_z = fb.icmp(ICmpPred::Eq, t, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            fb.ret(&[t]);
+            fb.switch_to_block(rec);
+            let tm1 = fb.sub(t, one);
+            let r = fb
+                .call(always_inline_rec, &[tm1], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let mut wrap_meta = FunctionMeta::new(target.features);
+        wrap_meta.always_inline = true;
+        let non_rec_wrapper = mb.declare_function_with_meta(
+            "non_rec_wrapper_17a",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            wrap_meta,
+        );
+        {
+            let mut fb = mb.build_function(non_rec_wrapper);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let r = fb
+                .call(always_inline_rec, &[x], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let quicksort_like = mb.declare_function(
+            "quicksort_like_caller_17a",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(quicksort_like);
+            let n = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(ph);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let m = fb.call(median3_rec, &[acc], TypeId::I64, None, None).unwrap();
+            let w = fb
+                .call(non_rec_wrapper, &[m], TypeId::I64, None, None)
+                .unwrap();
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, w);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(quicksort_like, median3_rec),
+            1,
+            "non-always_inline self-recursive callee from another SCC must NOT be inlined"
+        );
+        assert_eq!(
+            count_calls(quicksort_like, non_rec_wrapper),
+            0,
+            "non-recursive wrapper should inline into hot loop"
+        );
+        assert_eq!(
+            count_calls(quicksort_like, ext_tick),
+            1,
+            "newly_exposed_hot_calls must NOT re-enqueue recursive always_inline callee"
+        );
+        assert_eq!(
+            count_calls(quicksort_like, always_inline_rec),
+            1,
+            "remaining recursive call to always_inline_rec must stay un-peeled in hot loop"
+        );
+    }
+
+    #[test]
+    fn inline_blocks_huge_cold_heavy_panic_dense_inline_hint_at_hot_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let ext_work = mb.declare_extern(
+            "ext_work_17a",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+        let panic_fn = mb.declare_extern(
+            "core::panicking::panic_fmt_17a",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+
+        let build_cold_panic_hint =
+            |mb: &mut ModuleBuilder, name: &str, linkage: Linkage, cold_adds_each: usize| {
+                let mut meta = FunctionMeta::new(target.features);
+                meta.inline_hint = true;
+                meta.linkage = linkage;
+                let fid = mb.declare_function_with_meta(
+                    name,
+                    Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+                    meta,
+                );
+                let mut fb = mb.build_function(fid);
+                let mut acc = fb.param(0);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let one = fb.const_int(TypeId::I64, 1);
+                // 4 non-cold segments totaling 69 cost insts (> 55) including 1 non-cold call,
+                // paired with 4 cold panic blocks ending in `Unreachable`.
+                for i in 0u128..4 {
+                    let pbb = fb.create_block();
+                    let next = fb.create_block();
+                    fb.set_block_cold(pbb, true);
+                    for _ in 0..15 {
+                        acc = fb.add(acc, one);
+                    }
+                    if i == 0 {
+                        acc = fb.call(ext_work, &[acc], TypeId::I64, None, None).unwrap();
+                    }
+                    let lim = fb.const_int(TypeId::I64, i + 100);
+                    let bad = fb.icmp(ICmpPred::Eq, acc, lim);
+                    fb.branch(bad, pbb, next);
+                    fb.switch_to_block(pbb);
+                    let mut p_acc = acc;
+                    for _ in 0..cold_adds_each {
+                        p_acc = fb.add(p_acc, one);
+                    }
+                    let _ = p_acc;
+                    fb.call(panic_fn, &[], TypeId::VOID, None, None);
+                    fb.unreachable();
+                    fb.switch_to_block(next);
+                }
+                fb.ret(&[acc]);
+                fb.finish();
+                fid
+            };
+
+        // ~74 non-cold live + 4 * 52 cold live => >= 282 live insts (> 260, > 280),
+        // 4 cold panic blocks, cold_insts = 208 > non_cold_insts = 69, has_non_cold_calls = true.
+        let huge_multi = build_cold_panic_hint(
+            &mut mb,
+            "deserialize_struct_like_17a",
+            Linkage::LinkOnceOdr,
+            50,
+        );
+        let huge_single_internal = build_cold_panic_hint(
+            &mut mb,
+            "ser_compound_single_internal_17a",
+            Linkage::Internal,
+            50,
+        );
+        let huge_single_linkonce = build_cold_panic_hint(
+            &mut mb,
+            "vec_deserialize_single_linkonce_17a",
+            Linkage::LinkOnceOdr,
+            50,
+        );
+        // ~74 non-cold live + 4 * 22 cold live => ~162 live insts (<= 200 and <= 260).
+        let small_hot = build_cold_panic_hint(
+            &mut mb,
+            "small_hot_inline_helper_17a",
+            Linkage::LinkOnceOdr,
+            20,
+        );
+
+        let caller = mb.declare_function(
+            "vec_deserialize_hot_loop_17a",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let n = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(ph);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let a = fb.call(huge_multi, &[acc], TypeId::I64, None, None).unwrap();
+            let b = fb.call(huge_multi, &[a], TypeId::I64, None, None).unwrap();
+            let c = fb
+                .call(huge_single_internal, &[b], TypeId::I64, None, None)
+                .unwrap();
+            let c2 = fb
+                .call(huge_single_linkonce, &[c], TypeId::I64, None, None)
+                .unwrap();
+            let d = fb.call(small_hot, &[c2], TypeId::I64, None, None).unwrap();
+            let e = fb.call(small_hot, &[d], TypeId::I64, None, None).unwrap();
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, e);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(huge_multi),
+            2,
+            "huge (>260 inst) cold-heavy panic-dense inline_hint callee must NOT inline into Tier::Hot loop"
+        );
+        assert_eq!(
+            count_calls(huge_single_internal),
+            1,
+            "huge (>280 inst) cold-heavy panic-dense single-caller Internal callee must NOT bypass threshold"
+        );
+        assert_eq!(
+            count_calls(huge_single_linkonce),
+            1,
+            "huge (>280 inst) cold-heavy panic-dense single-caller LinkOnceOdr callee must NOT bypass threshold"
+        );
+        assert_eq!(
+            count_calls(small_hot),
+            0,
+            "smaller (<=200 inst) hot inline_hint helper must still inline into Tier::Hot loop"
+        );
+    }
+
+    #[test]
+    fn inline_recursive_caller_rejects_looping_helpers_keeps_loop_free_hint() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let ext_fmt = mb.declare_extern(
+            "ext_num_fmt_17a",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+        );
+
+        // Single-caller Internal `#[inline]` helper with a natural loop and >220 insts
+        // (`small_sort_general_with_scratch` / `drift::sort` shape).
+        let mut sort_meta = FunctionMeta::new(target.features);
+        sort_meta.linkage = Linkage::Internal;
+        sort_meta.inline_hint = true;
+        let small_sort_like = mb.declare_function_with_meta(
+            "small_sort_like_loop_230",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            sort_meta,
+        );
+        {
+            let mut fb = mb.build_function(small_sort_like);
+            let x = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(ph);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, x)]);
+            let more = fb.icmp(ICmpPred::Ult, i, x);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let mut v = acc;
+            for _ in 0..230 {
+                v = fb.add(v, one);
+            }
+            let ni = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, ni);
+            fb.add_phi_incoming(acc_phi, body, v);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        // Loop-free `#[inline]` helper (~182 live insts, >160 and <=250 non-cold insts)
+        // (`Number::serialize` shape).
+        let mut num_meta = FunctionMeta::new(target.features);
+        num_meta.inline_hint = true;
+        let num_ser_like = mb.declare_function_with_meta(
+            "number_serialize_loop_free_180",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            num_meta,
+        );
+        {
+            let mut fb = mb.build_function(num_ser_like);
+            let mut acc = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let one = fb.const_int(TypeId::I64, 1);
+            for _ in 0..180 {
+                acc = fb.add(acc, one);
+            }
+            let r = fb.call(ext_fmt, &[acc], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let rec_caller = mb.declare_function(
+            "rec_caller_sort_vs_num_17a",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(rec_caller);
+            let n = fb.param(0);
+            let ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            let base = fb.create_block();
+            let rec = fb.create_block();
+            fb.switch_to_block(ph);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(ph, z)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let v = fb
+                .call(small_sort_like, &[acc], TypeId::I64, None, None)
+                .unwrap();
+            let ni = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, ni);
+            fb.add_phi_incoming(acc_phi, body, v);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            let is_z = fb.icmp(ICmpPred::Eq, n, z);
+            fb.branch(is_z, base, rec);
+            fb.switch_to_block(base);
+            let r = fb
+                .call(num_ser_like, &[acc], TypeId::I64, None, None)
+                .unwrap();
+            fb.ret(&[r]);
+            fb.switch_to_block(rec);
+            let nm1 = fb.sub(n, one);
+            let rr = fb.call(rec_caller, &[nm1], TypeId::I64, None, None).unwrap();
+            fb.ret(&[rr]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |target_fid: FuncId| -> usize {
+            let cf = module.defined_func(rec_caller).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(small_sort_like),
+            1,
+            "recursive caller must reject looping >220-inst single-caller helper"
+        );
+        assert_eq!(
+            count_calls(num_ser_like),
+            0,
+            "recursive caller must still inline loop-free >160-inst inline_hint helper"
         );
     }
 }
