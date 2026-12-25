@@ -2,6 +2,10 @@
 
 These rules apply to every AI agent and contributor making changes in this repository.
 
+## Optimization Priority Policy
+- **Release profiles (`release`, `bench`, `-O2`/`-O3`):** Compile-time optimizations must **never** regress generated-code runtime optimizations. Speed up release builds only via algorithmic/data-structure improvements, caching/parallelism, or eliminating wasted host/driver work—never by weakening or skipping target runtime optimizations.
+- **Debug profiles (`dev`, `test`, `-O0`):** Compile-time optimizations take higher priority. Minor debug runtime tradeoffs are acceptable when they meaningfully improve debug compile speed, but never introduce severe debug runtime regressions.
+
 ## Mandatory Pre-Push Benchmark & Parity Gate
 
 Local commits do **not** require running the benchmark or parity gate. Before **pushing** any change to compiler optimization, lowering, LTO, codegen, object emission (`v2/crates/*`), or the build conductor / depot / daemon (`crates/*`), you **must** rebuild and deploy the local binaries and run the benchmark and parity checks below to prove there are **zero runtime, compile-time, or correctness regressions**:
