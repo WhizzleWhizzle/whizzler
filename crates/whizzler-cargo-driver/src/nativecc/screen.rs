@@ -428,10 +428,11 @@ fn has_clang_module_pragma(bytes: &[u8]) -> bool {
                 if ident == b"_Pragma" && matches_pragma_operator_clang_module(bytes, i) {
                     return true;
                 }
-                if matches!(ident, b"R" | b"LR" | b"uR" | b"UR" | b"u8R") && bytes.get(i) == Some(&b'"') {
-                    if let Some((_, end)) = parse_raw_string_literal(bytes, i) {
-                        i = end;
-                    }
+                if matches!(ident, b"R" | b"LR" | b"uR" | b"UR" | b"u8R")
+                    && bytes.get(i) == Some(&b'"')
+                    && let Some((_, end)) = parse_raw_string_literal(bytes, i)
+                {
+                    i = end;
                 }
             }
             _ => {

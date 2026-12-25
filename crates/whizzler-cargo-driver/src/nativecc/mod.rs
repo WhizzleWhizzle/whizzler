@@ -351,12 +351,8 @@ fn maybe_bypass_apple_cc_shim(
         return false;
     }
     let has_valid_sdkroot = match env.present_value(names::SDKROOT) {
-        Some(sdk) => {
-            if !is_valid_macos_sdk_dir(Path::new(sdk)) {
-                return false;
-            }
-            true
-        }
+        Some(sdk) if is_valid_macos_sdk_dir(Path::new(sdk)) => true,
+        Some(_) => return false,
         None => false,
     };
     let Some(linker) = env.present_value(names::MACOS_LINKER).map(PathBuf::from) else {
@@ -860,6 +856,7 @@ pub(crate) fn prepare_with_layers(
     ctx: &Ctx,
     depot: Option<&whizzler_depot::Depot>,
     env: &mut ConductorEnv,
+    #[cfg_attr(not(unix), allow(unused_variables))]
     layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
 ) {
     #[cfg(unix)]

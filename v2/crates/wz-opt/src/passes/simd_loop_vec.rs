@@ -883,8 +883,7 @@ fn emit_unrolled_tiny_ptr_loop(func: &mut Function, p: &TinyPtrLoopPlan) {
             clone_inst_with_map(func, cur_bb, iid, &mut vmap);
         }
 
-        for chain_idx in 1..p.chain.len() {
-            let src_bb = p.chain[chain_idx];
+        for (chain_idx, &src_bb) in p.chain.iter().enumerate().skip(1) {
             let src_insts: Vec<InstId> = func.block_insts(src_bb).collect();
             for iid in src_insts {
                 let op = func.insts[iid.index()].op;
@@ -966,6 +965,9 @@ pub struct SimdLoopVecPass;
 // (e.g., `Skip::next` checking `skip.n != 0` where `skip.n = phi [init, 0]`)
 // =========================================================================
 
+type ExitPhiUseList = Vec<(ValueId, TypeId, Vec<InstId>)>;
+type MergedExitPhiUses = Vec<(BlockId, Vec<BlockId>, ExitPhiUseList)>;
+
 struct PeelConstBackedgePlan {
     ph: BlockId,
     hdr: BlockId,
@@ -977,19 +979,19 @@ struct PeelConstBackedgePlan {
     /// Per-exit-block LCSSA PHIs to insert for directly escaping non-PHI loop values
     /// (supports any exit block in `exit_set` whose preds are all in `loop_set` as well
     /// as a unique normal exit block).
-    direct_outside_uses: Vec<(BlockId, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
+    direct_outside_uses: Vec<(BlockId, ExitPhiUseList)>,
     /// Per-exit-block LCSSA PHIs for outside PHIs whose incoming predecessor is a direct
     /// exit trampoline block `exit_pred` (`preds(exit_pred) ⊆ loop_set`), e.g. `RangeInclusive`
     /// `exhausted -> bb10 -> exit_ret` or `Table::put`'s `bb5/bb8 -> bb12`.
-    phi_exit_trampolines: Vec<(BlockId, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
+    phi_exit_trampolines: Vec<(BlockId, ExitPhiUseList)>,
     /// Non-PHI outside uses in a merge block `merge_bb` whose predecessors are all either
     /// in `loop_set` or exit blocks in `exit_set` with `preds(e) ⊆ loop_set` (e.g.
     /// `quiet_history`'s `bb12` reached from `bb9` directly and `bb1 -> bb10 -> bb12`).
-    merged_exit_uses: Vec<(BlockId, Vec<BlockId>, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
+    merged_exit_uses: MergedExitPhiUses,
     /// Outside PHIs whose incoming predecessor `merge_pred` is itself a merged exit block
     /// (all preds of `merge_pred` in `loop_set ∪ pure_exits`, e.g. `Searcher::order`'s
     /// inlined `quiet_history` return merge feeding `Searcher::order`'s shared return PHI).
-    phi_merged_trampolines: Vec<(BlockId, Vec<BlockId>, Vec<(ValueId, TypeId, Vec<InstId>)>)>,
+    phi_merged_trampolines: MergedExitPhiUses,
     /// True for tiny (`1..=4` trip) constant-init loops where peeling should continue.
     repeat_peel: bool,
     /// True for tiny constant-init loops (including the final `0`-trip exit peel) where
@@ -1264,10 +1266,9 @@ fn analyze_peel_const_backedge_loop(
     let mut per_exit: FxHashMap<BlockId, FxHashMap<ValueId, Vec<InstId>>> = FxHashMap::default();
     let mut per_trampoline: FxHashMap<BlockId, FxHashMap<ValueId, Vec<InstId>>> =
         FxHashMap::default();
-    let mut per_merged: FxHashMap<BlockId, (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>)> =
-        FxHashMap::default();
-    let mut per_phi_merged: FxHashMap<BlockId, (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>)> =
-        FxHashMap::default();
+    type MergedExitUsers = (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>);
+    let mut per_merged: FxHashMap<BlockId, MergedExitUsers> = FxHashMap::default();
+    let mut per_phi_merged: FxHashMap<BlockId, MergedExitUsers> = FxHashMap::default();
 
     for (v, users) in direct_uses {
         for (ubb, uid) in users {
@@ -2288,6 +2289,7 @@ struct CountedLoopBase {
 /// Extracts a counted `i64` loop stepping `+1` from `iv_start` to `iv_end`, supporting both:
 /// - top-tested chains `hdr -> body0 -> ... -> latch -> hdr`, and
 /// - bottom-tested single/multi-block chains `hdr -> ... -> latch -> {hdr, exit}`,
+///
 /// with any number of cold panic bounds-check side exits `icmp.ult(iv_phi, len_k) -> next else cold`.
 fn match_counted_i64_loop(
     func: &Function,
@@ -2887,43 +2889,43 @@ impl LaneDagBuilder {
         };
 
         // Pattern 1: `select(v < lo, lo, smin(v, hi))` with `lo <= hi` -> `select(fv < lo, lo, fv)`
-        if matches!(pred, ICmpPred::Slt | ICmpPred::Sle) && tv == *cb {
-            if let (Some(lo), Some((v, hi))) = (const_s(*cb), as_smin_const(fv))
-                && *ca == v
-                && lo <= hi
-            {
-                *ca = fv;
-                return;
-            }
+        if matches!(pred, ICmpPred::Slt | ICmpPred::Sle)
+            && tv == *cb
+            && let (Some(lo), Some((v, hi))) = (const_s(*cb), as_smin_const(fv))
+            && *ca == v
+            && lo <= hi
+        {
+            *ca = fv;
+            return;
         }
         // Pattern 2: `select(v > lo, smin(v, hi), lo)` with `lo <= hi` -> `select(tv > lo, tv, lo)`
-        if matches!(pred, ICmpPred::Sgt | ICmpPred::Sge) && fv == *cb {
-            if let (Some(lo), Some((v, hi))) = (const_s(*cb), as_smin_const(tv))
-                && *ca == v
-                && lo <= hi
-            {
-                *ca = tv;
-                return;
-            }
+        if matches!(pred, ICmpPred::Sgt | ICmpPred::Sge)
+            && fv == *cb
+            && let (Some(lo), Some((v, hi))) = (const_s(*cb), as_smin_const(tv))
+            && *ca == v
+            && lo <= hi
+        {
+            *ca = tv;
+            return;
         }
         // Pattern 3: `select(v > hi, hi, smax(v, lo))` with `lo <= hi` -> `select(fv > hi, hi, fv)`
-        if matches!(pred, ICmpPred::Sgt | ICmpPred::Sge) && tv == *cb {
-            if let (Some(hi), Some((v, lo))) = (const_s(*cb), as_smax_const(fv))
-                && *ca == v
-                && lo <= hi
-            {
-                *ca = fv;
-                return;
-            }
+        if matches!(pred, ICmpPred::Sgt | ICmpPred::Sge)
+            && tv == *cb
+            && let (Some(hi), Some((v, lo))) = (const_s(*cb), as_smax_const(fv))
+            && *ca == v
+            && lo <= hi
+        {
+            *ca = fv;
+            return;
         }
         // Pattern 4: `select(v < hi, smax(v, lo), hi)` with `lo <= hi` -> `select(tv < hi, tv, hi)`
-        if matches!(pred, ICmpPred::Slt | ICmpPred::Sle) && fv == *cb {
-            if let (Some(hi), Some((v, lo))) = (const_s(*cb), as_smax_const(tv))
-                && *ca == v
-                && lo <= hi
-            {
-                *ca = tv;
-            }
+        if matches!(pred, ICmpPred::Slt | ICmpPred::Sle)
+            && fv == *cb
+            && let (Some(hi), Some((v, lo))) = (const_s(*cb), as_smax_const(tv))
+            && *ca == v
+            && lo <= hi
+        {
+            *ca = tv;
         }
     }
 }
@@ -3062,6 +3064,7 @@ fn eval_lane_dag_quad(
     vals
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_lane_dag_pair(
     func: &mut Function,
     bb: BlockId,
@@ -3211,6 +3214,7 @@ fn eval_lane_dag_pair(
     (vals_a, vals_b)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_lane_dag_chunk(
     func: &mut Function,
     bb: BlockId,
@@ -3497,10 +3501,8 @@ fn match_packed_i64_dual_acc(
     let (na, nb) = (ValueId::new(nops[0]), ValueId::new(nops[1]));
     let (hi_new, lo_part) = if let Some(h) = match_hi_shl(na) {
         (h, nb)
-    } else if let Some(h) = match_hi_shl(nb) {
-        (h, na)
     } else {
-        return None;
+        (match_hi_shl(nb)?, na)
     };
 
     // `lo_part` is either `ZExt(lo_new)` or `And(mid, LO_MASK)` where `mid` updated `lo`.
@@ -3873,6 +3875,7 @@ fn emit_wide_accum_from_vals(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_wide_step(
     func: &mut Function,
     bb: BlockId,
@@ -4238,8 +4241,8 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
 
     // `vec4_merge`: combine `streams` into 1 `V256(I32)` per accumulator, jump to `vec1_check`.
     let mut v4_merged = Vec::with_capacity(n_acc);
-    for ai in 0..n_acc {
-        let mut cur = v4_acc_cur[ai][0];
+    for acc_streams in &v4_acc_cur[..n_acc] {
+        let mut cur = acc_streams[0];
         if streams == 4 {
             let p01 = append_val_inst(
                 func,
@@ -4247,7 +4250,7 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
                 Opcode::Add,
                 InstFlags::NONE,
                 vty_i32,
-                &[v4_acc_cur[ai][0].raw(), v4_acc_cur[ai][1].raw()],
+                &[acc_streams[0].raw(), acc_streams[1].raw()],
                 0,
             );
             let p23 = append_val_inst(
@@ -4256,7 +4259,7 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
                 Opcode::Add,
                 InstFlags::NONE,
                 vty_i32,
-                &[v4_acc_cur[ai][2].raw(), v4_acc_cur[ai][3].raw()],
+                &[acc_streams[2].raw(), acc_streams[3].raw()],
                 0,
             );
             cur = append_val_inst(
@@ -4269,14 +4272,14 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
                 0,
             );
         } else {
-            for s in 1..streams {
+            for &acc_s in &acc_streams[1..streams] {
                 cur = append_val_inst(
                     func,
                     vec4_merge,
                     Opcode::Add,
                     InstFlags::NONE,
                     vty_i32,
-                    &[cur.raw(), v4_acc_cur[ai][s].raw()],
+                    &[cur.raw(), acc_s.raw()],
                     0,
                 );
             }
@@ -4300,12 +4303,12 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
         &[(vec4_check, p.base.iv_start), (vec4_merge, vec4_end)],
     );
     let mut v1_init_accs = Vec::with_capacity(n_acc);
-    for ai in 0..n_acc {
+    for &merged in &v4_merged[..n_acc] {
         let (_, pv) = append_phi(
             func,
             vec1_check,
             vty_i32,
-            &[(vec4_check, zero_v), (vec4_merge, v4_merged[ai])],
+            &[(vec4_check, zero_v), (vec4_merge, merged)],
         );
         v1_init_accs.push(pv);
     }
@@ -4332,8 +4335,8 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan) {
         append_phi(func, vec1_hdr, TypeId::I64, &[(vec1_check, v1_init_iv)]);
     let mut v1_acc_phi_ids = Vec::with_capacity(n_acc);
     let mut v1_acc_cur = Vec::with_capacity(n_acc);
-    for ai in 0..n_acc {
-        let (pid, pv) = append_phi(func, vec1_hdr, vty_i32, &[(vec1_check, v1_init_accs[ai])]);
+    for &init_acc in &v1_init_accs[..n_acc] {
+        let (pid, pv) = append_phi(func, vec1_hdr, vty_i32, &[(vec1_check, init_acc)]);
         v1_acc_phi_ids.push(pid);
         v1_acc_cur.push(pv);
     }
@@ -5316,11 +5319,11 @@ fn emit_elem_map(func: &mut Function, p: &ElemMapPlan) {
             quads[3][p.root_node],
         ];
         let mut dst_ptrs = [v4_dst_base; 4];
-        for u in 0..4usize {
+        for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
             let off = base_off + (u as u64) * 16;
             if off > 0 {
                 let d = append_const_int(func, vec4_hdr, TypeId::I64, u128::from(off));
-                dst_ptrs[u] = append_val_inst(
+                *dst_ptr = append_val_inst(
                     func,
                     vec4_hdr,
                     Opcode::PtrOffset,
@@ -5633,7 +5636,7 @@ fn match_byte_load_at(func: &Function, v: ValueId, base_ptr: ValueId) -> Option<
                     return Some(0);
                 }
                 let d = match_ptr_const_delta(func, ptr, base_ptr)?;
-                return (d >= 0 && d < 8).then_some(d as u64);
+                return (0..8).contains(&d).then_some(d as u64);
             }
             Opcode::ZExt => {
                 cur = ValueId::new(*func.inst_raw_operands(&inst).first()?);
@@ -6397,20 +6400,15 @@ fn analyze_le_slice_copy(
             let inst = func.insts[iid.index()];
             let mut bad = false;
             for_each_inst_value_use(func, &inst, |u| {
-                if loop_defs.contains_key(&u) {
-                    if !allowed_escapes.contains(&u) {
-                        bad = true;
-                    } else if inst.op != Opcode::Phi {
-                        if (u == idx_phi || u == src_phi || ran_flag_phi == Some(u))
-                            && !end_single_pred
-                        {
-                            bad = true;
-                        } else if (u == idx_next || u == src_next_latch || u == src_next_raw)
-                            && !take_single_pred
-                        {
-                            bad = true;
-                        }
-                    }
+                if loop_defs.contains_key(&u)
+                    && (!allowed_escapes.contains(&u)
+                        || (inst.op != Opcode::Phi
+                            && (((u == idx_phi || u == src_phi || ran_flag_phi == Some(u))
+                                && !end_single_pred)
+                                || ((u == idx_next || u == src_next_latch || u == src_next_raw)
+                                    && !take_single_pred))))
+                {
+                    bad = true;
                 }
             });
             if bad {
@@ -7455,7 +7453,7 @@ mod tests {
             .sum();
 
         for &n in &[0i64, 1, 7, 8, 9, 31, 32, 33, 256] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_v = mb.add_data("v", 2, DataSection::Rodata, i16_bytes(&vs));
             let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&ws));
             let k = mb.declare_function(
@@ -7526,7 +7524,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let after_mod =
                 diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                     .expect("widening reduction must match interpreter");
@@ -7552,7 +7550,7 @@ mod tests {
         let s: Vec<i16> = (0..100).map(|i| (i * 5 - 30) as i16).collect();
 
         for &n in &[0i64, 1, 7, 8, 9, 31, 32, 33, 100] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
             let d_s = mb.add_data("s", 2, DataSection::Rodata, i16_bytes(&s));
@@ -7633,7 +7631,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                 .expect("elem_map must match interpreter");
         }
@@ -7653,7 +7651,7 @@ mod tests {
             )
         });
 
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_v = mb.add_data("v", 2, DataSection::Rodata, i16_bytes(&vs));
         let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&ws0));
         let d_b = mb.add_data("b", 2, DataSection::Rodata, i16_bytes(&ws1));
@@ -7740,7 +7738,7 @@ mod tests {
             fb.finish();
         }
         let m = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let after_mod =
             diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                 .expect("dual-acc widening reduction must match interpreter");
@@ -7771,7 +7769,7 @@ mod tests {
                     )
                 });
 
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_v = mb.add_data("v", 2, DataSection::Rodata, i16_bytes(&vs));
         let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&ws0));
         let d_b = mb.add_data("b", 2, DataSection::Rodata, i16_bytes(&ws1));
@@ -7863,7 +7861,7 @@ mod tests {
             fb.finish();
         }
         let m = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let after_mod =
             diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                 .expect("packed i64 dual-acc widening reduction must match interpreter");
@@ -7888,7 +7886,7 @@ mod tests {
     fn elem_map_overlapping_buffers_falls_back_cleanly() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let init: Vec<i16> = (0..64).map(|i| (i * 3 + 1) as i16).collect();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_init = mb.add_data("init", 2, DataSection::Rodata, i16_bytes(&init));
         let k = mb.declare_function(
             "shift_add",
@@ -7960,7 +7958,7 @@ mod tests {
             fb.finish();
         }
         let m = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
             .expect("overlapping elem_map must fall back to exact scalar execution");
     }
@@ -7970,7 +7968,7 @@ mod tests {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let src_vals: Vec<i16> = (0..64).map(|i| (i * 113 - 2000) as i16).collect();
         for &(avail_n, take_n) in &[(64i64, 64i64), (64, 32), (32, 64), (16, 16), (15, 15), (64, 1)] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_src = mb.add_data("src", 1, DataSection::Rodata, i16_bytes(&src_vals));
             let k = mb.declare_function(
                 "decode_i16_take",
@@ -8094,7 +8092,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let mut m2 = m.clone();
             let mut cache = FunctionAnalysisCache::new();
             SimdLoopVecPass
@@ -8115,7 +8113,7 @@ mod tests {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let vals: Vec<i16> = (0..16).map(|i| ((i * 7 + 3) % 50) as i16).collect();
         for &skip_n in &[0i64, 1, 5, 15] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_arr = mb.add_data("arr", 2, DataSection::Rodata, i16_bytes(&vals));
             let k = mb.declare_function(
                 "skip_max",
@@ -8193,7 +8191,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let mut m2 = m.clone();
             let mut cache = FunctionAnalysisCache::new();
             TinyConstLoopUnrollPass
@@ -8218,7 +8216,7 @@ mod tests {
     #[test]
     fn tiny_ptr_loop_unroll_eliminates_zero_trip_loop() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let k = mb.declare_function(
             "zero_trip_ptr_loop",
             vec![TypeId::I32],

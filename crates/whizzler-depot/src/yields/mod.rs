@@ -160,7 +160,9 @@ mod run {
     }
 
     /// Maximum bytes read from `<real>.wzid`.
+    #[cfg(unix)]
     const WZID_LIMIT_BYTES: u64 = 1024;
+    #[cfg(unix)]
     const WZID_HEAD: &str = "wzid 1";
 
     /// Reuses `<real>.wzid`'s SHA-256 `HexKey` when `<real>` is a regular file and all

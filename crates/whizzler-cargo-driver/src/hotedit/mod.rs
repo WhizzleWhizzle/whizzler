@@ -1726,13 +1726,13 @@ fn validate_hot_state(
         if path.extension().is_none_or(|e| e != "rs") {
             return miss(format!("non-Rust input changed: {}", shown(ctx, path)));
         }
-        if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p)) {
-            if !verified_open.contains(package) {
-                if !verify_open_package_script(state, package) {
-                    return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
-                }
-                verified_open.insert(package.clone());
+        if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p))
+            && !verified_open.contains(package)
+        {
+            if !verify_open_package_script(state, package) {
+                return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
             }
+            verified_open.insert(package.clone());
         }
         if can_refresh && state.open_packages.iter().any(|pkg| path_starts_with(path, pkg)) {
             can_refresh = false;

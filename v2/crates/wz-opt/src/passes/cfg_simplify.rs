@@ -316,8 +316,9 @@ impl FunctionPass for CfgSimplifyPass {
             // `CfgInfo`/`DomTree`/`ValUses` multiple times on a dirty unpruned CFG.
             let mut heavy_cfg_mutated = false;
 
-            if func.blocks.len() > 2 && flags.has_non_const_branch {
-                if fold_sequential_range_and_dup_branches(
+            if func.blocks.len() > 2
+                && flags.has_non_const_branch
+                && (fold_sequential_range_and_dup_branches(
                     func,
                     &mut shared_cfg,
                     &mut shared_val_uses,
@@ -328,16 +329,16 @@ impl FunctionPass for CfgSimplifyPass {
                     &mut shared_val_uses,
                     &mut dirty_bw,
                     &mut dirty_vr,
-                ) {
-                    shared_cfg = None;
-                    shared_dom = None;
-                    shared_val_uses.invalidate();
-                    cfg_dirty = true;
-                    cfg_shape_changed = true;
-                    flags_dirty = true;
-                    round_changed = true;
-                    heavy_cfg_mutated = true;
-                }
+                ))
+            {
+                shared_cfg = None;
+                shared_dom = None;
+                shared_val_uses.invalidate();
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                flags_dirty = true;
+                round_changed = true;
+                heavy_cfg_mutated = true;
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
@@ -8424,6 +8425,7 @@ fn is_bounded_u64_at(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_provably_nonnull_int_rec(
     func: &Function,
     cfg: &CfgInfo,
@@ -8541,6 +8543,7 @@ fn is_provably_nonnull_int_rec(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_provably_nonnull_ptr_rec(
     func: &Function,
     cfg: &CfgInfo,
@@ -10327,14 +10330,17 @@ fn merge_parametric_cold_panic_blocks(
 /// Factors groups of `>= 2` reachable non-entry Itanium EH `Resume(exc)` blocks in the same
 /// region into a single cold `Phi + Resume` block while keeping every `LandingPad` intact at
 /// the head of its original unwind block.
+type SehBlockColor = Option<Option<ValueId>>;
+
 fn merge_shared_resume_blocks(
     func: &mut Function,
     cfg: &CfgInfo,
-    seh_colors: &Option<Vec<Option<Option<ValueId>>>>,
+    seh_colors: &Option<Vec<SehBlockColor>>,
 ) -> bool {
-    let mut groups: FxHashMap<(RegionId, u16, u16), Vec<(BlockId, InstId, ValueId)>> =
-        FxHashMap::default();
-    let mut order: Vec<(RegionId, u16, u16)> = Vec::new();
+    type ResumeGroupKey = (RegionId, u16, u16);
+    type ResumeSite = (BlockId, InstId, ValueId);
+    let mut groups: FxHashMap<ResumeGroupKey, Vec<ResumeSite>> = FxHashMap::default();
+    let mut order: Vec<ResumeGroupKey> = Vec::new();
 
     for bi in 1..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
@@ -11098,10 +11104,19 @@ fn ptr_nullness_along_pred(
             }
             _ => {}
         }
-    } else if inst.op == Opcode::Bitcast && !ops.is_empty() {
-        if let Some(n) = ptr_nullness_along_pred(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1, false) {
-            return Some(n);
-        }
+    } else if inst.op == Opcode::Bitcast
+        && !ops.is_empty()
+        && let Some(n) = ptr_nullness_along_pred(
+            func,
+            m,
+            pred,
+            p_term,
+            ValueId::new(ops[0]),
+            depth + 1,
+            false,
+        )
+    {
+        return Some(n);
     }
     branch_arm_ptr_nullness_for(func, m, p_term, v)
 }

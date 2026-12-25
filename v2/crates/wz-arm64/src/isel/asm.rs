@@ -3405,24 +3405,24 @@ fn parse_mem_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmGpr, i64), Code
 fn parse_prfop(tok: &str, slots: &[ArgSlot]) -> Result<u8, CodegenError> {
     let norm = tok.trim().to_ascii_lowercase();
     let named = match norm.as_str() {
-        "pldl1keep" => Some(0b00_00_0),
-        "pldl1strm" => Some(0b00_00_1),
-        "pldl2keep" => Some(0b00_01_0),
-        "pldl2strm" => Some(0b00_01_1),
-        "pldl3keep" => Some(0b00_10_0),
-        "pldl3strm" => Some(0b00_10_1),
-        "plil1keep" => Some(0b01_00_0),
-        "plil1strm" => Some(0b01_00_1),
-        "plil2keep" => Some(0b01_01_0),
-        "plil2strm" => Some(0b01_01_1),
-        "plil3keep" => Some(0b01_10_0),
-        "plil3strm" => Some(0b01_10_1),
-        "pstl1keep" => Some(0b10_00_0),
-        "pstl1strm" => Some(0b10_00_1),
-        "pstl2keep" => Some(0b10_01_0),
-        "pstl2strm" => Some(0b10_01_1),
-        "pstl3keep" => Some(0b10_10_0),
-        "pstl3strm" => Some(0b10_10_1),
+        "pldl1keep" => Some(0b0_0000),
+        "pldl1strm" => Some(0b0_0001),
+        "pldl2keep" => Some(0b0_0010),
+        "pldl2strm" => Some(0b0_0011),
+        "pldl3keep" => Some(0b0_0100),
+        "pldl3strm" => Some(0b0_0101),
+        "plil1keep" => Some(0b0_1000),
+        "plil1strm" => Some(0b0_1001),
+        "plil2keep" => Some(0b0_1010),
+        "plil2strm" => Some(0b0_1011),
+        "plil3keep" => Some(0b0_1100),
+        "plil3strm" => Some(0b0_1101),
+        "pstl1keep" => Some(0b1_0000),
+        "pstl1strm" => Some(0b1_0001),
+        "pstl2keep" => Some(0b1_0010),
+        "pstl2strm" => Some(0b1_0011),
+        "pstl3keep" => Some(0b1_0100),
+        "pstl3strm" => Some(0b1_0101),
         _ => None,
     };
     if let Some(op) = named {
@@ -3512,8 +3512,10 @@ mod tests {
         let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile prfm/prfum asm");
         let words: Vec<u32> = compiled.functions[0]
             .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         for expected in [
             0xf980_0000u32, // prfm pldl1keep, [x0]
@@ -3575,8 +3577,10 @@ mod tests {
         let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile widening smlal");
         let words: Vec<u32> = compiled.functions[0]
             .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         // smlal.4s mask:  (word & 0xffe0_fc00) == 0x0e60_8000
         // smlal2.4s mask: (word & 0xffe0_fc00) == 0x4e60_8000

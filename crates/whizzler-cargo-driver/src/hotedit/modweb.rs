@@ -219,6 +219,7 @@ fn feed_delim_group(gs: &[(Grain, usize)], start: usize, hash: &mut u64) -> Opti
 ///   leave this digest unchanged while any change to macro definitions, names, bodies,
 ///   enclosing brace depth, or `#[macro_export]`/`#[macro_use]` attributes changes it.
 /// - `Err(())`: malformed or unbalanced macro syntax (fail closed).
+#[allow(clippy::result_unit_err)]
 pub fn macro_definitions_digest(src: &str) -> Result<Option<u64>, ()> {
     if !src.contains("macro") {
         return Ok(None);

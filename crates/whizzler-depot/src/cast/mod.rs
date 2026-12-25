@@ -3100,6 +3100,8 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    #[cfg(windows)]
+    use std::time::Duration;
     use std::time::Instant;
 
     use super::fixture::{git, scene, MAIN_RS};

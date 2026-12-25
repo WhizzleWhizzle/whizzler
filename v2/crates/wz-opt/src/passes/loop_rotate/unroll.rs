@@ -272,6 +272,7 @@ fn expand_scan(
     set_inputs(f, acc, pre, acc.initial, latch, next);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_checked(
     f: &mut Function,
     pre: BlockId,

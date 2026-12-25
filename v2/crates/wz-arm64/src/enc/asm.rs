@@ -1939,6 +1939,7 @@ impl Assembler {
     ///   and immediately followed by `cnt vC.8b, vS.8b`, uses `vC` (or allocator scratch `v31`
     ///   when no `PinnedWord` references register 31) as the mask temporary.
     /// - `fmov xN, dS; fmov dU, xN` (with `xN` dead) -> `fmov dU, dS`.
+    ///
     /// All rewrites are bit-for-bit identical across all 128 bits of every affected vector reg.
     pub fn peephole_neon_popcnt_mask(&mut self) {
         use super::bitmask::decode_bitmask;
@@ -3323,7 +3324,7 @@ impl Assembler {
                     }
                     _ => None,
                 }
-            } else if (w & 0x3C00_0000) == 0x2C00_0000 && matches!((w >> 23) & 7, 1 | 2 | 3) {
+            } else if (w & 0x3C00_0000) == 0x2C00_0000 && matches!((w >> 23) & 7, 1..=3) {
                 let is_load = ((w >> 22) & 1) != 0;
                 if !is_load {
                     return; // stp s/d/q leaves FP regs intact

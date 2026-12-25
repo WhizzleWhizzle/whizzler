@@ -344,6 +344,7 @@ fn run_dse(
 /// lookup tables `[0, 1, 2, 3][idx]` emitted inside `Table::get`'s hot loop).
 /// - Identity tables (`c[k] == k`) fold directly to `Trunc(idx, I8)`.
 /// - General constant byte tables fold to `Trunc(LShr(packed_u64, Shl(idx, 3)), I8)`.
+///
 /// Subsequent unread-slot DSE immediately deletes the stack stores and eliminates the
 /// store-to-load forwarding stall.
 fn fold_const_small_stack_byte_luts(
@@ -361,8 +362,8 @@ fn fold_const_small_stack_byte_luts(
 
     // Fast pre-check: require at least one small (2..=8 byte) NoEscape slot.
     let mut has_small = false;
-    for s in 0..num_slots {
-        let sz = func.slots[s].size;
+    for (s, slot) in func.slots.iter().enumerate() {
+        let sz = slot.size;
         if (2..=8).contains(&sz) && escapes.get(s).copied() == Some(EscapeKind::NoEscape) {
             has_small = true;
             break;
@@ -634,8 +635,8 @@ fn fold_const_small_stack_byte_luts(
                                             Some(rv)
                                         } else if idx_ty == Some(TypeId::I64) {
                                             let mut packed = 0u64;
-                                            for k in 0..sz {
-                                                packed |= u64::from(bytes[k]) << (k * 8);
+                                            for (k, &b) in bytes[..sz].iter().enumerate() {
+                                                packed |= u64::from(b) << (k * 8);
                                             }
                                             let c_pack = insert_const_int_before(
                                                 func,
@@ -826,6 +827,7 @@ fn invalidate_written_slot_content(
 /// - `Memcpy(s, orig, sz); Memcpy(dst, s, sz)` -> `Memcpy(dst, orig, sz)` (when `dst` and `orig`
 ///   are provably `NoAlias` and `orig` was not modified in between)
 /// - `Memcpy(s, orig, sz); Memcpy(orig, s, sz)` -> delete redundant roundtrip copy!
+///
 /// Chained copies (`orig -> s0 -> s1 -> dst`) collapse in a single forward pass so subsequent DSE
 /// deletes all redundant large temporary stack copies and initializations.
 fn forward_noescape_slot_copies(
@@ -950,18 +952,16 @@ fn forward_noescape_slot_copies(
                             && let slot_sz = u64::from(func.slots[s.index()].size)
                             && slot_sz > 0
                             && len_c == slot_sz
+                            && (slot_content[s.index()].is_some()
+                                || dirty_slots.len() < MAX_DIRTY_SLOTS)
                         {
-                            if slot_content[s.index()].is_some()
-                                || dirty_slots.len() < MAX_DIRTY_SLOTS
-                            {
-                                if slot_content[s.index()].is_none() {
-                                    dirty_slots.push(s.index());
-                                }
-                                slot_content[s.index()] = Some(SlotContent::Fill {
-                                    byte: byte_v,
-                                    sz: slot_sz,
-                                });
+                            if slot_content[s.index()].is_none() {
+                                dirty_slots.push(s.index());
                             }
+                            slot_content[s.index()] = Some(SlotContent::Fill {
+                                byte: byte_v,
+                                sz: slot_sz,
+                            });
                         }
                     }
                 }
@@ -1235,10 +1235,10 @@ fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> 
                         slot_addrs.push((iid, inst.result));
                     }
                 }
-                Opcode::LifetimeStart | Opcode::LifetimeEnd => {
-                    if func.inst_raw_operands(&inst).first().copied() == Some(slot.raw()) {
-                        dead_insts.push(iid);
-                    }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd
+                    if func.inst_raw_operands(&inst).first().copied() == Some(slot.raw()) =>
+                {
+                    dead_insts.push(iid);
                 }
                 _ => {}
             }
