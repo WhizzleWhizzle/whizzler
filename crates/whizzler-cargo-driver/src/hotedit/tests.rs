@@ -1776,3 +1776,60 @@ fn meta_changed_at_or_after_catches_mid_build_same_size_mtime_edit_via_ctime() {
         "ctime >= build_started must catch mid-build same-size-mtime edits"
     );
 }
+
+#[test]
+fn source_stamp_and_macro_digest_single_read_matches_two_step() {
+    let dir = crate::chores::burrow::scratch_den("hotedit-single-read");
+    let macro_rs = dir.join("macros.rs");
+    let plain_rs = dir.join("plain.rs");
+    let invalid_utf8_rs = dir.join("bad_utf8.rs");
+    let data_txt = dir.join("data.txt");
+
+    let macro_src = "macro_rules! greet { () => { 42 }; }\npub fn f() -> u32 { greet!() }\n";
+    let plain_src = "pub fn plain() -> u32 { 7 }\n";
+    let bad_utf8: &[u8] = b"pub const X: &[u8] = b\"\xff\xfe\";\n";
+    let data_bytes = b"not rust source\n";
+
+    std::fs::write(&macro_rs, macro_src).unwrap();
+    std::fs::write(&plain_rs, plain_src).unwrap();
+    std::fs::write(&invalid_utf8_rs, bad_utf8).unwrap();
+    std::fs::write(&data_txt, data_bytes).unwrap();
+
+    // Macro-defining `.rs`: matches separate stamp hash + macro digest.
+    let meta = std::fs::metadata(&macro_rs).unwrap();
+    let modified = meta.modified().unwrap();
+    let (stamp, macro_digest) = source_stamp_and_macro_digest(&macro_rs, &meta, modified).unwrap();
+    let expected_stamp = source_stamp_from_meta(&macro_rs, &meta, modified, None).unwrap();
+    assert_eq!(stamp, expected_stamp);
+    assert_eq!(macro_digest, modweb::macro_definitions_digest(macro_src).unwrap());
+    assert!(macro_digest.is_some());
+
+    // Plain `.rs`: matches stamp hash and produces no macro digest.
+    let meta = std::fs::metadata(&plain_rs).unwrap();
+    let modified = meta.modified().unwrap();
+    let (stamp, macro_digest) = source_stamp_and_macro_digest(&plain_rs, &meta, modified).unwrap();
+    assert_eq!(stamp, source_stamp_from_meta(&plain_rs, &meta, modified, None).unwrap());
+    assert_eq!(macro_digest, None);
+
+    // Invalid UTF-8 `.rs`: still hashes raw bytes and skips macro digest cleanly.
+    let meta = std::fs::metadata(&invalid_utf8_rs).unwrap();
+    let modified = meta.modified().unwrap();
+    let (stamp, macro_digest) = source_stamp_and_macro_digest(&invalid_utf8_rs, &meta, modified).unwrap();
+    assert_eq!(stamp, source_stamp_from_meta(&invalid_utf8_rs, &meta, modified, None).unwrap());
+    assert_eq!(macro_digest, None);
+
+    // Non-`.rs`: keeps `source_stamp_from_meta` path and produces no macro digest.
+    let meta = std::fs::metadata(&data_txt).unwrap();
+    let modified = meta.modified().unwrap();
+    let (stamp, macro_digest) = source_stamp_and_macro_digest(&data_txt, &meta, modified).unwrap();
+    assert_eq!(stamp, source_stamp_from_meta(&data_txt, &meta, modified, None).unwrap());
+    assert_eq!(macro_digest, None);
+
+    // Removed `.rs` file: returns stamp with `content_hash == None` and no macro digest.
+    let gone_rs = dir.join("gone.rs");
+    let (stamp, macro_digest) = source_stamp_and_macro_digest(&gone_rs, &meta, modified).unwrap();
+    assert_eq!(stamp.content_hash, None);
+    assert_eq!(macro_digest, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -182,7 +182,7 @@ pub(crate) fn clone_dir_or_fail(_src: &Path, _dst: &Path) -> io::Result<()> {
 /// out children inside a shared parent directory), applies the root mode after
 /// workers finish, and atomically publishes `dst` via `renamex_np(RENAME_EXCL)`.
 /// Never modifies or erases an already-existing `dst`.
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 enum CloneDirPlan {
     Sequential,
     Parallel {
@@ -191,7 +191,7 @@ enum CloneDirPlan {
     },
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn plan_clone_dir_tasks(src: &Path, src_meta: &std::fs::Metadata, staging: &Path) -> io::Result<CloneDirPlan> {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -221,7 +221,7 @@ fn plan_clone_dir_tasks(src: &Path, src_meta: &std::fs::Metadata, staging: &Path
     Ok(CloneDirPlan::Parallel { src_mode, tasks })
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn clone_dir_parallel_or_fail(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

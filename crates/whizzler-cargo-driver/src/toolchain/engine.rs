@@ -96,6 +96,10 @@ pub(super) trait EngineFacts {
     fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String>;
     fn marker(&self, plugin: &Path) -> Option<VersionMarker>;
     fn engine_id(&self, plugin: &Path) -> Option<String>;
+    /// The 64-char lowercase hex BLAKE3 digest already held by the engine memo.
+    fn blake3(&self, _plugin: &Path) -> Option<String> {
+        None
+    }
     /// The installed toolchain that provides a `rustc_driver-<hash>` tag (for the mismatch hint).
     fn name_of_driver(&self, _tag: &str) -> Option<String> {
         None
@@ -136,6 +140,9 @@ impl EngineFacts for DiskFacts<'_> {
     }
     fn engine_id(&self, plugin: &Path) -> Option<String> {
         self.known(plugin).map(Recall::engine_id)
+    }
+    fn blake3(&self, plugin: &Path) -> Option<String> {
+        self.known(plugin).map(|r| r.blake3.clone())
     }
     fn name_of_driver(&self, tag: &str) -> Option<String> {
         crate::toolfacts::rustup::toolchain_for_driver(tag, std::time::Duration::from_secs(10))
@@ -198,7 +205,7 @@ pub(super) fn rule_engine(
         return refuse(lines::reason_mismatch(&plugin_tc, &pick.display_name()), Some(lines::hint_mismatch(&plugin_tc)));
     }
     match facts.engine_id(plugin) {
-        Some(engine_id) => EngineVerdict::Ready { plugin: plugin.to_path_buf(), engine_id, untrusted },
+        Some(engine_id) => EngineVerdict::Ready { plugin: plugin.to_path_buf(), engine_id, blake3: facts.blake3(plugin), untrusted },
         None => refuse(lines::reason_no_plugin(&[plugin.to_path_buf()]), None),
     }
 }
@@ -574,6 +581,7 @@ mod tests {
         sysroot_tags: Vec<String>,
         marker: Option<VersionMarker>,
         id: Option<String>,
+        blake3: Option<String>,
         asked_for_id: Cell<bool>,
     }
 
@@ -585,6 +593,7 @@ mod tests {
                 sysroot_tags: vec!["rustc_driver-0011223344".into()],
                 marker: Some(marker_for("nightly-2026-11-13", Some("abc"))),
                 id: Some("whizzler-v2:blake3-00".into()),
+                blake3: Some("c".repeat(64)),
                 asked_for_id: Cell::new(false),
             }
         }
@@ -607,6 +616,9 @@ mod tests {
             self.asked_for_id.set(true);
             self.id.clone()
         }
+        fn blake3(&self, _: &Path) -> Option<String> {
+            self.blake3.clone()
+        }
     }
 
     fn stance(host: &str) -> Stance<'_> {
@@ -621,7 +633,12 @@ mod tests {
         let verdict = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick_with("/tc", Some("abc")), Some(Path::new(PLUGIN)), &[]);
         assert_eq!(
             verdict,
-            EngineVerdict::Ready { plugin: PathBuf::from(PLUGIN), engine_id: "whizzler-v2:blake3-00".into(), untrusted: None }
+            EngineVerdict::Ready {
+                plugin: PathBuf::from(PLUGIN),
+                engine_id: "whizzler-v2:blake3-00".into(),
+                blake3: Some("c".repeat(64)),
+                untrusted: None,
+            }
         );
     }
 
@@ -890,5 +907,39 @@ mod tests {
             sysroot_tags_for(&sysroot, &loaded2, Remember::No, far_later),
             vec!["rustc_driver-0123456789abcdef".to_string()]
         );
+    }
+
+    #[test]
+    fn rule_engine_hands_back_disk_memo_blake3_directly() {
+        let dir = scratch("disk-blake3");
+        let home = dir.join("home");
+        let sysroot = dir.join("tc");
+        let plugin = dir.join("plugin.dylib");
+        std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        std::fs::write(&plugin, b"plugin payload for blake3 handoff").unwrap();
+        let canonical = std::fs::canonicalize(&plugin).unwrap();
+        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let slot = memo_slot(&home, &canonical);
+        let sentinel = "e".repeat(64);
+        let planted = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
+            blake3: sentinel.clone(),
+            driver: None,
+        };
+        whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
+
+        let facts = DiskFacts { home: &home, plugin: Some(&plugin), memo: OnceCell::new() };
+        let mut st = stance("aarch64-apple-darwin");
+        st.allow_untrusted = true;
+        let verdict = rule_engine(&facts, &st, &pick_with(sysroot.to_str().unwrap(), Some("abc")), Some(&plugin), &[]);
+        match verdict {
+            EngineVerdict::Ready { plugin: got_plugin, engine_id, blake3, .. } => {
+                assert_eq!(got_plugin, plugin);
+                assert_eq!(engine_id, planted.engine_id());
+                assert_eq!(blake3, Some(sentinel));
+            }
+            other => panic!("expected Ready with memoized blake3, got {other:?}"),
+        }
     }
 }

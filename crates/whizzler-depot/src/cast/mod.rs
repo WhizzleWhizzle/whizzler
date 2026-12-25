@@ -1880,9 +1880,10 @@ impl Depot {
         Ok(record.artifacts.len())
     }
 
-    /// Writes a cast record under `LatchKind::Cast`, and—only after acquiring the latch
-    /// and committing the cast record—writes its companion bundle so concurrent writers
-    /// never race and failed/`Busy` writes never leave orphan companions.
+    /// Writes a cast record under `LatchKind::Cast`, staging the record first, capturing
+    /// its companion bundle and whole-`<shelf>` macOS snapshot while holding the latch,
+    /// and atomically renaming the cast record into place last so no reader can ever
+    /// observe a cast record before its companion and snapshot are ready for replay 1.
     fn write_cast_with_companion(
         &self,
         key: &HexKey,
@@ -1901,14 +1902,12 @@ impl Depot {
         self.ready_dir(&[AREA_CASTS, key.shard()])?;
         let staging = self.dock_path("cast")?;
         let dest = sharded_path(&self.base(), AREA_CASTS, key);
-        let written = (|| {
+        let staged = (|| {
             let mut file = mint_owner_file(&staging)?;
             file.write_all(text.as_bytes())?;
-            file.flush()?;
-            drop(file);
-            std::fs::rename(&staging, &dest)
+            file.flush()
         })();
-        if let Err(e) = written {
+        if let Err(e) = staged {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("publish", &dest, e));
         }
@@ -1940,6 +1939,10 @@ impl Depot {
                 };
                 let _ = self.record_cast_snapshot(key, record, &record_digest, &scene_plan, true);
             }
+        }
+        if let Err(e) = std::fs::rename(&staging, &dest) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(DepotError::io("publish", &dest, e));
         }
         Ok(())
     }
@@ -2259,12 +2262,15 @@ impl Depot {
             return false;
         }
         if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
+            trace("whole-shelf snapshot skipped: shelf contains delta/splice state");
             return false;
         }
         let Some((snap_key, snapshot_safe, _)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
+            trace("whole-shelf snapshot skipped: companion state digest unavailable");
             return false;
         };
         if !snapshot_safe {
+            trace("whole-shelf snapshot skipped: companion state is not snapshot-safe");
             return false;
         }
         // Write-once: if this key already has a valid directory and `.meta`, do not touch it.
@@ -2276,13 +2282,16 @@ impl Depot {
             return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
         }
         let Some(trim_paths) = self.snapshot_companion_trim_paths(cast_key, plan) else {
+            trace("whole-shelf snapshot skipped: companion trim-paths unavailable");
             return false;
         };
         let has_trees = self.companion_trees_present(cast_key);
         if record.artifacts.is_empty() && trim_paths.is_empty() && !has_trees {
+            trace("whole-shelf snapshot skipped: no artifacts, trim-paths, or trees");
             return false;
         }
         let Ok((bare_root, _)) = self.check_cast_artifacts(&record.artifacts, false) else {
+            trace("whole-shelf snapshot skipped: bare artifacts check failed");
             return false;
         };
         let Ok(shard_dir) = self.ready_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap_key.shard()]) else {
@@ -2371,12 +2380,12 @@ impl Depot {
             _ => return SnapshotOutcome::Fallback,
         }
         // Refuse symlinked yard or intermediate target/<triple> directories before hashing or writing.
-        let yard_checked_missing_or_dir = match std::fs::symlink_metadata(&plan.yard) {
+        let (yard_checked_missing_or_dir, yard_existed_as_dir) = match std::fs::symlink_metadata(&plan.yard) {
             Ok(m) if !m.is_dir() => {
                 return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
             }
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => (true, true),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound, false),
         };
         if let Some(parent) = plan.shelf.parent()
             && parent != plan.yard
@@ -2448,7 +2457,9 @@ impl Depot {
         // `(cast_key, record_digest)` metadata; restoring clones `snapshot_dir` directly
         // without reading `AREA_BARE`, so avoid redundant `lstat`s on bare objects here.
         if let Some(parent) = plan.shelf.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+            if !(yard_existed_as_dir && parent == plan.yard)
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
                 return SnapshotOutcome::Refused(format!("restore failed: {} ({e})", parent.display()));
             }
             if !std::fs::symlink_metadata(&plan.yard).is_ok_and(|m| m.is_dir()) {
@@ -2458,11 +2469,7 @@ impl Depot {
                 return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
             }
         }
-        match std::fs::symlink_metadata(&plan.shelf) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return SnapshotOutcome::Fallback,
-        }
-        if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
+        if crate::cow::clone_dir_parallel_or_fail(&snapshot_dir, &plan.shelf).is_err() {
             return SnapshotOutcome::Fallback;
         }
         let t_after_clone = tracing.then(Instant::now);
@@ -3984,6 +3991,30 @@ mod tests {
         ));
         std::fs::remove_file(&snap_dir).unwrap();
         std::fs::rename(s.scratch.join("real-snap"), &snap_dir).unwrap();
+
+        // First replay after `record_cast` hits whole-shelf clonefile immediately (no fallback).
+        let s_first = scene("cast-snapshot-first-replay");
+        let plan_first = s_first.plan().expect("plans");
+        let listing_first = s_first.fake_build(plan_first.shelf(), b"\x7fELF first-replay");
+        crate::testkit::sow_files(
+            plan_first.shelf(),
+            &[
+                (".fingerprint/app-1111/invoked.timestamp", b""),
+                (".fingerprint/app-1111/bin-app", b"fp"),
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+            ],
+        );
+        assert!(matches!(s_first.depot.record_cast(&plan_first, &listing_first), CastRecording::Recorded { artifacts: 1 }));
+        std::fs::remove_dir_all(plan_first.shelf()).unwrap();
+        let replay_first = s_first.plan().expect("first replay plans");
+        assert!(matches!(
+            s_first.depot.try_restore_cast_snapshot(&replay_first, replay_first.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, .. }
+        ));
+        assert_eq!(std::fs::read(plan_first.shelf().join("app")).unwrap(), b"\x7fELF first-replay");
+        assert!(plan_first.shelf().join(".fingerprint/app-1111/bin-app").is_file());
+        assert!(plan_first.shelf().join("build/app/1111aaaa/fingerprint/bin-app").is_file());
 
         // Presence of `.whizzler-delta/` disables snapshot creation for that build.
         let s_delta = scene("cast-snapshot-delta");

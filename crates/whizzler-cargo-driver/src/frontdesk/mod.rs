@@ -190,7 +190,7 @@ fn xcode_clang_cache_key(env: &ConductorEnv, xcode_select_link: &Path, xcode_def
 /// and `/usr/bin/cc` (`xcrun`). Returns `None` when a custom `cc` sits ahead of `/usr/bin/cc`
 /// on `PATH` or when resolution fails, letting `rustc` fall back cleanly to default `cc`.
 #[cfg(target_os = "macos")]
-fn resolve_macos_linker_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_macos_linker_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
     let real_cc = crate::nativecc::alias::seek_real_tool("cc", env, self_exe)?;
     if real_cc != Path::new("/usr/bin/cc") {
         return None;
@@ -844,16 +844,18 @@ impl BuildErrand<'_> {
 
         let v2 = self.flags.codegen == Some(Backend::WhizzlerV2);
         let mut plugin = None;
+        let mut plugin_blake3: Option<String> = None;
         let mut engine_id = LLVM_ENGINE.to_string();
         if self.flags.codegen != Some(Backend::Llvm) {
             match crate::toolchain::judge_engine(ctx, v2, &env, &self.pick, self.found.as_deref(), &self.searched) {
-                EngineVerdict::Ready { plugin: path, engine_id: id, untrusted } => {
+                EngineVerdict::Ready { plugin: path, engine_id: id, blake3, untrusted } => {
                     if let Some(why) = untrusted
                         && voice.once("untrusted-plugin")
                     {
                         voice.say_warn(&lines::untrusted_plugin_allowed(&path, &why));
                     }
                     plugin = Some(path);
+                    plugin_blake3 = blake3;
                     engine_id = id;
                 }
                 EngineVerdict::Unavailable { reason, hint } if v2 => {
@@ -986,7 +988,7 @@ impl BuildErrand<'_> {
         match (&plugin, codegen_class) {
             (Some(p), true) => {
                 env.set(names::GEN_DYLIB, p);
-                if let Some(b3) = plugin_blake3_hex(p, &engine_id, &ctx.home) {
+                if let Some(b3) = plugin_blake3.or_else(|| plugin_blake3_hex(p, &engine_id, &ctx.home)) {
                     env.set(names::BACKEND_BLAKE3, b3);
                 } else {
                     env.remove(names::BACKEND_BLAKE3);

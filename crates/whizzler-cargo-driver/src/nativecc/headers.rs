@@ -398,6 +398,9 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
         .collect();
     let missing: Vec<LadderDir> = facts.ladder.missing.iter().map(|d| plain(d)).collect();
     let sealed_set: HashSet<&str> = facts.sealed_dirs.iter().map(String::as_str).collect();
+    let seen_includers: HashSet<&str> = includers.iter().map(|d| d.dir.as_str()).collect();
+    let rung_dirs: HashSet<(&str, bool)> =
+        facts.ladder.rungs.iter().map(|r| (r.dir.as_str(), r.framework)).collect();
     let mut collapser = PrefixCollapser::new(cwd);
     let mut leaf_shadows = BTreeSet::new();
 
@@ -432,7 +435,11 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
         let clean_rel = is_clean_relative(&probe.name);
         let dirs = includers.iter().chain(&missing).chain(&facts.ladder.rungs).chain(&project);
         for dir in dirs {
-            if !probe.quoted && includers.contains(dir) && !facts.ladder.rungs.contains(dir) {
+            if !probe.quoted
+                && !dir.framework
+                && seen_includers.contains(dir.dir.as_str())
+                && !rung_dirs.contains(&(dir.dir.as_str(), dir.framework))
+            {
                 continue;
             }
             if clean_rel && sealed_set.contains(dir.dir.as_str()) {
@@ -459,19 +466,27 @@ pub fn collapsed_shadow_marks(facts: &ShadowFacts<'_>, cwd: &Path) -> CollapsedM
 /// existence answers a `__has_include`. Both sorted, without repeats.
 pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
     // Includer directories: `-include` files are found from the working directory,
-    // quoted includes from the includer's directory first.
-    let mut includers: Vec<LadderDir> = vec![plain("."), plain(&parent_text(facts.source))];
-    for h in facts.headers.iter().filter(|h| !h.sealed) {
-        includers.push(plain(&parent_text(&h.path)));
+    // quoted includes from the includer's directory first. Preserve first-seen order
+    // while truly deduplicating (plain `Vec::dedup` leaves alternating dirs duplicated).
+    let mut seen_includers: HashSet<String> = HashSet::new();
+    let mut includers: Vec<LadderDir> = Vec::new();
+    for dir in std::iter::once(".".to_string())
+        .chain(std::iter::once(parent_text(facts.source)))
+        .chain(facts.headers.iter().filter(|h| !h.sealed).map(|h| parent_text(&h.path)))
+    {
+        if seen_includers.insert(dir.clone()) {
+            includers.push(plain(&dir));
+        }
     }
-    includers.dedup();
     let project: Vec<LadderDir> = facts
         .roots
         .iter()
         .map(|r| LadderDir { dir: r.dir.clone(), framework: r.kind == RungFlavor::Framework })
         .collect();
     let missing: Vec<LadderDir> = facts.ladder.missing.iter().map(|d| plain(d)).collect();
-    let is_sealed_dir = |dir: &LadderDir| facts.sealed_dirs.iter().any(|s| s == &dir.dir);
+    let rung_dirs: HashSet<(&str, bool)> = facts.ladder.rungs.iter().map(|r| (r.dir.as_str(), r.framework)).collect();
+    let sealed_dir_set: HashSet<&str> = facts.sealed_dirs.iter().map(String::as_str).collect();
+    let is_sealed_dir = |dir: &LadderDir| sealed_dir_set.contains(dir.dir.as_str());
     let mut shadows = BTreeSet::new();
     for header in facts.headers {
         for (at, rung) in facts.ladder.rungs.iter().enumerate() {
@@ -500,7 +515,11 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
         let clean_rel = is_clean_relative(&probe.name);
         let dirs = includers.iter().chain(&missing).chain(&facts.ladder.rungs).chain(&project);
         for dir in dirs {
-            if !probe.quoted && includers.contains(dir) && !facts.ladder.rungs.contains(dir) {
+            if !probe.quoted
+                && !dir.framework
+                && seen_includers.contains(dir.dir.as_str())
+                && !rung_dirs.contains(&(dir.dir.as_str(), dir.framework))
+            {
                 continue;
             }
             if clean_rel && is_sealed_dir(dir) {
@@ -780,5 +799,36 @@ End of search list.\n";
         assert!(collapsed.leaf_shadows.contains(&format!("{inc_str}/sys/a.h")), "{collapsed:?}");
         assert!(collapsed.leaf_shadows.contains(&format!("{inc_str}/reg/b.h")), "{collapsed:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_shadow_marks_deduplicates_alternating_includers_and_matches_angle_vs_quoted_rules() {
+        let verbose = "clang -cc1\n\
+#include \"...\" search starts here:\n\
+#include <...> search starts here:\n \
+inc\n \
+/sys/include\n\
+End of search list.\n";
+        let ladder = read_ladder(verbose).unwrap();
+        let roots = vec![LineRoot { dir: "inc".into(), kind: RungFlavor::Angle }];
+        let headers = vec![
+            HeaderSeen { path: "inc/a.h".into(), sealed: false },
+            HeaderSeen { path: "src/b.h".into(), sealed: false },
+            HeaderSeen { path: "inc/c.h".into(), sealed: false },
+            HeaderSeen { path: "src/d.h".into(), sealed: false },
+            HeaderSeen { path: "/sys/include/sys.h".into(), sealed: false },
+        ];
+        let probes = vec![
+            IncludeProbe { name: "ang.h".into(), quoted: false },
+            IncludeProbe { name: "quo.h".into(), quoted: true },
+        ];
+        let facts = ShadowFacts { ladder: &ladder, roots: &roots, source: "src/tu.c", headers: &headers, probes: &probes, sealed_dirs: &[] };
+        let (shadows, asked) = shadow_marks(&facts);
+        // No duplicates and exact angle vs quoted handling when `inc` is both an includer and a rung.
+        assert_eq!(shadows.iter().filter(|s| s.as_str() == "src/sys.h").count(), 1);
+        assert!(asked.contains(&"inc/ang.h".to_string()));
+        assert!(!asked.contains(&"src/ang.h".to_string()));
+        assert!(asked.contains(&"src/quo.h".to_string()));
+        assert!(asked.contains(&"inc/quo.h".to_string()));
     }
 }

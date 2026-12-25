@@ -206,12 +206,12 @@ pub fn has_quiesced(meta: &Metadata, reference: SystemTime) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn fine_guard() -> Duration {
+pub(crate) fn fine_guard() -> Duration {
     Duration::ZERO
 }
 
 #[cfg(not(target_os = "macos"))]
-fn fine_guard() -> Duration {
+pub(crate) fn fine_guard() -> Duration {
     Duration::from_millis(FINE_GUARD_MS)
 }
 
