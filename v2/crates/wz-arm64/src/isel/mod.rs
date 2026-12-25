@@ -953,6 +953,24 @@ impl<'a> Lower<'a> {
                         }
                     }
                     Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                        if matches!(inst.op, Opcode::Or | Opcode::And)
+                            && inst.result.is_valid()
+                            && self.ty(inst.result) == TypeId::I1
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), inst)
+                        {
+                            if bm.mask_reg.is_none() {
+                                let full_span_mask = if bm.exclusive_span {
+                                    u64::MAX >> (64 - bm.span)
+                                } else {
+                                    u64::MAX >> (63 - bm.span)
+                                };
+                                if bm.mask != full_span_mask {
+                                    let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                    record_imm(eff_mask, Size::X, true);
+                                }
+                            }
+                            continue;
+                        }
                         for &raw in &ops[..2] {
                             let v = ValueId::new(raw);
                             if let Some(c) = self.ir_const_int(v) {
@@ -1080,9 +1098,45 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
+                    Opcode::Branch if !ops.is_empty() => {
+                        let cond = ValueId::new(ops[0]);
+                        if self.is_fused(cond)
+                            && let Some(cdef) = self.def_inst(cond)
+                            && matches!(cdef.op, Opcode::Or | Opcode::And)
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
+                            && bm.mask_reg.is_none()
+                        {
+                            let full_span_mask = if bm.exclusive_span {
+                                u64::MAX >> (64 - bm.span)
+                            } else {
+                                u64::MAX >> (63 - bm.span)
+                            };
+                            if bm.mask != full_span_mask {
+                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                record_imm(eff_mask, Size::X, true);
+                            }
+                        }
+                    }
                     Opcode::Select if ops.len() >= 3 => {
                         note_if_reg_const(ValueId::new(ops[1]), false, false);
                         note_if_reg_const(ValueId::new(ops[2]), false, false);
+                        let cond = ValueId::new(ops[0]);
+                        if self.is_fused(cond)
+                            && let Some(cdef) = self.def_inst(cond)
+                            && matches!(cdef.op, Opcode::Or | Opcode::And)
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
+                            && bm.mask_reg.is_none()
+                        {
+                            let full_span_mask = if bm.exclusive_span {
+                                u64::MAX >> (64 - bm.span)
+                            } else {
+                                u64::MAX >> (63 - bm.span)
+                            };
+                            if bm.mask != full_span_mask {
+                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                record_imm(eff_mask, Size::X, true);
+                            }
+                        }
                     }
                     Opcode::Store if ops.len() >= 2 => {
                         note_if_reg_const(ValueId::new(ops[1]), false, false);
@@ -5920,20 +5974,29 @@ mod tests {
                     })
                 )
             });
+            let ws_mask_shifted = (1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23)) << 9;
             let has_mask_const = lowered.vcode.insts.iter().any(|vi| {
+                matches!(vi.kind, MKind::Const { bits } if bits == ws_mask_shifted)
+            });
+            let has_sub_9 = lowered.vcode.insts.iter().any(|vi| {
                 matches!(
                     vi.kind,
-                    MKind::Const { bits } if bits == (1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23))
+                    MKind::Real(A64Inst::AddSubImm {
+                        op: AddSubOp::Sub,
+                        imm12: 9,
+                        ..
+                    })
                 )
             });
             assert!(has_lsrv, "expected `lsrv` for Or-chain bitmask: {:?}", lowered.vcode.insts);
             assert!(has_and1, "expected `and #1` for Or-chain bitmask: {:?}", lowered.vcode.insts);
             assert!(has_ccmp, "expected `ccmp w, #0, #4, ls`: {:?}", lowered.vcode.insts);
-            assert!(has_mask_const, "expected whitespace bitmask 0x0080_0013");
+            assert!(has_mask_const, "expected shifted whitespace bitmask 0x1_0000_2600");
+            assert!(!has_sub_9, "shifted bitmask with min_k=0 must eliminate `sub #9`");
 
-            let min_k = 9u32;
-            let span = 23u32;
-            let mask: u64 = 1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23);
+            let min_k = 0u32;
+            let span = 32u32;
+            let mask: u64 = ws_mask_shifted;
             let eval = |x: u8| -> bool {
                 let diff = u32::from(x).wrapping_sub(min_k);
                 let bit = (mask >> (diff & 63)) & 1;
@@ -5990,6 +6053,104 @@ mod tests {
                 )),
                 "fused Or-chain branch must not emit cset"
             );
+        }
+
+        // Part C: `normalize_or_bitmask` overflow guard (`min_k + span == 64` must not shift).
+        {
+            let ov = int::OrBitmaskMatch {
+                x: ValueId::new(0),
+                bits: 64,
+                min_k: 1,
+                span: 63,
+                mask: (1u64 << 63) | 1,
+                mask_reg: None,
+                exclusive_span: false,
+                fused: Vec::new(),
+            };
+            assert_eq!(Lower::normalize_or_bitmask(&ov), (1, 63, (1u64 << 63) | 1));
+            let ok = int::OrBitmaskMatch {
+                x: ValueId::new(0),
+                bits: 8,
+                min_k: 9,
+                span: 23,
+                mask: 0x0080_0013,
+                mask_reg: None,
+                exclusive_span: false,
+                fused: Vec::new(),
+            };
+            assert_eq!(Lower::normalize_or_bitmask(&ok), (0, 32, 0x1_0000_2600));
+        }
+
+        // Part D: `parse_whitespace`-shaped loop hoists shifted mask `0x1_0000_2600` to preheader
+        // with zero `sub #9` and zero mask materialization inside the loop.
+        {
+            const WS_SHIFTED: u64 = 0x1_0000_2600;
+            let mut m = Module::new(target);
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::AppleAapcs64,
+            );
+            let fid = m.define_function(
+                "hoist_ws_bitmask",
+                sig,
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let [entry, loop_bb, exit_bb] = [f.create_block(), f.create_block(), f.create_block()];
+                let (ptr, n) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let z = fb.const_int(TypeId::I64, 0);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.jump(loop_bb);
+
+                fb.switch_to_block(loop_bb);
+                let (i_phi, i_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+                let elem_ptr = fb.ptr_offset(ptr, i_val);
+                let ch = fb.load(elem_ptr, TypeId::I8, 1);
+                let is_ws = build_ws_or_chain(&mut fb, ch);
+                let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, one);
+                let in_bounds = fb.icmp(ICmpPred::Ult, i_next, n);
+                let keep_going = fb.binop(Opcode::And, InstFlags::NONE, is_ws, in_bounds);
+                fb.add_phi_incoming(i_phi, loop_bb, i_next);
+                fb.branch(keep_going, loop_bb, exit_bb);
+
+                fb.switch_to_block(exit_bb);
+                fb.ret(&[i_val]);
+            }
+            let (lowered, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+            let pre_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth == 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == WS_SHIFTED))
+            });
+            let loop_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth > 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == WS_SHIFTED))
+            });
+            assert!(pre_has_mask, "expected shifted whitespace mask {WS_SHIFTED:#x} hoisted to preheader");
+            assert!(!loop_has_mask, "shifted whitespace mask {WS_SHIFTED:#x} must not stay in loop body");
+            let loop_has_sub_9 = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth > 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| {
+                            matches!(
+                                vi.kind,
+                                MKind::Real(A64Inst::AddSubImm {
+                                    op: AddSubOp::Sub,
+                                    imm12: 9,
+                                    ..
+                                })
+                            )
+                        })
+            });
+            assert!(!loop_has_sub_9, "shifted whitespace mask must eliminate `sub #9` in loop body");
         }
     }
 

@@ -2845,6 +2845,24 @@ impl Assembler {
             }
             None
         };
+        let is_fmov_self = |w: u32| -> Option<(bool, usize)> {
+            let m = w & 0xFFFF_FC00;
+            if m != 0x1E20_4000 && m != 0x1E60_4000 {
+                return None;
+            }
+            let rd = (w & 0x1F) as usize;
+            let rn = ((w >> 5) & 0x1F) as usize;
+            (rd == rn).then_some((m == 0x1E60_4000, rd))
+        };
+        let is_cmp_word = |w: u32| -> bool {
+            // `cmp`/`cmn` immediate, shifted register, or extended register (`rd == 31`).
+            (w & 0x7F80_001F) == 0x7100_001F
+                || (w & 0x7F80_001F) == 0x3100_001F
+                || (w & 0x7F20_001F) == 0x6B00_001F
+                || (w & 0x7FE0_001F) == 0x6B20_001F
+                || (w & 0x7F20_001F) == 0x2B00_001F
+                || (w & 0x7FE0_001F) == 0x2B20_001F
+        };
         // Fast pre-scan: exit immediately when nothing can match.
         let has_cand = self.items.iter().any(|it| match *it {
             Item::Word(w) => {
@@ -2853,6 +2871,8 @@ impl Assembler {
                     || is_tst_1(w).is_some()
                     || is_mov_w_self(w).is_some()
                     || is_mov_x_self(w)
+                    || is_fmov_self(w).is_some()
+                    || is_cmp_word(w)
             }
             _ => false,
         });
@@ -2865,9 +2885,96 @@ impl Assembler {
         let mut new_items: Vec<Item> = Vec::with_capacity(n);
         let mut bool_mask = 0u32;
         let mut zext32_mask = 0u32;
+        let mut zext_fp_s_mask = 0u32;
+        let mut zext_fp_d_mask = 0u32;
         let mut last_word_src: Option<usize> = None;
+        let mut last_cmp_word: Option<u32> = None;
         let mut i = 0usize;
         let mut changed = false;
+
+        let update_fp_zext_masks = |w: u32, zext_s: &mut u32, zext_d: &mut u32| {
+            let rd = (w & 0x1F) as usize;
+            let scalar_dst_is_d: Option<bool> = if (w & 0xFF20_7C00) == 0x1E20_4000 {
+                let src_ftype = (w >> 22) & 3;
+                let opc = (w >> 15) & 0x3F;
+                if (0b000100..=0b000111).contains(&opc) {
+                    match opc & 3 {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    }
+                } else {
+                    match src_ftype {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    }
+                }
+            } else if (w & 0xFF20_0C00) == 0x1E20_0800
+                || (w & 0xFF20_0C00) == 0x1E20_0C00
+                || (w & 0xFF20_1FE0) == 0x1E20_1000
+                || (w & 0xFF00_0000) == 0x1F00_0000
+            {
+                match (w >> 22) & 3 {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                }
+            } else if (w & 0x7F20_FC00) == 0x1E20_0000 {
+                let opc = (w >> 16) & 7;
+                let rmode = (w >> 19) & 3;
+                if matches!(opc, 0b010 | 0b011) || (opc == 0b111 && rmode == 0) {
+                    match (w >> 22) & 3 {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    }
+                } else if opc == 0b111 {
+                    // `fmov vD.d[1], xN` writes upper 64 bits of `vD`.
+                    *zext_s &= !(1u32 << rd);
+                    *zext_d &= !(1u32 << rd);
+                    return;
+                } else if matches!(opc, 0b000 | 0b001 | 0b110) {
+                    // `fcvtzs`/`fcvtzu`/`fmov` to GPR: leaves FP regs intact.
+                    return;
+                } else {
+                    *zext_s = 0;
+                    *zext_d = 0;
+                    return;
+                }
+            } else if (w & 0xFF20_FC07) == 0x1E20_2000 {
+                return;
+            } else if (w & 0xBFC0_0000) == 0xBD40_0000
+                || (w & 0xBFE0_0C00) == 0xBC40_0000
+                || (w & 0xBFE0_0C00) == 0xBC40_0400
+                || (w & 0xBFE0_0C00) == 0xBC40_0C00
+                || (w & 0xBFE0_0C00) == 0xBC60_0800
+            {
+                Some((w >> 30) == 3)
+            } else {
+                let is_pure_int = w == 0xD503_201F
+                    || ((w & 0x0400_0000) == 0 && written_gpr_mask_for_cse(w) != u32::MAX);
+                if !is_pure_int {
+                    *zext_s = 0;
+                    *zext_d = 0;
+                }
+                return;
+            };
+            match scalar_dst_is_d {
+                Some(false) => {
+                    *zext_s |= 1u32 << rd;
+                    *zext_d |= 1u32 << rd;
+                }
+                Some(true) => {
+                    *zext_s &= !(1u32 << rd);
+                    *zext_d |= 1u32 << rd;
+                }
+                None => {
+                    *zext_s = 0;
+                    *zext_d = 0;
+                }
+            }
+        };
 
         let update_masks = |w: u32, bool_mask: &mut u32, zext32_mask: &mut u32| {
             let rd = (w & 0x1F) as usize;
@@ -2982,7 +3089,10 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                zext_fp_s_mask = 0;
+                zext_fp_d_mask = 0;
                 last_word_src = None;
+                last_cmp_word = None;
                 changed = true;
                 i += 3;
                 continue;
@@ -3017,7 +3127,10 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                zext_fp_s_mask = 0;
+                zext_fp_d_mask = 0;
                 last_word_src = None;
+                last_cmp_word = None;
                 changed = true;
                 i += 2;
                 continue;
@@ -3045,7 +3158,9 @@ impl Assembler {
                             }
                             new_items.push(Item::Word(fused));
                             update_masks(fused, &mut bool_mask, &mut zext32_mask);
+                            update_fp_zext_masks(fused, &mut zext_fp_s_mask, &mut zext_fp_d_mask);
                             last_word_src = None;
+                            last_cmp_word = None;
                             changed = true;
                             i += 2;
                             continue;
@@ -3081,7 +3196,10 @@ impl Assembler {
                             });
                             bool_mask = 0;
                             zext32_mask = 0;
+                            zext_fp_s_mask = 0;
+                            zext_fp_d_mask = 0;
                             last_word_src = None;
+                            last_cmp_word = None;
                             changed = true;
                             i += 2;
                             continue;
@@ -3119,7 +3237,44 @@ impl Assembler {
                 });
                 bool_mask = 0;
                 zext32_mask = 0;
+                zext_fp_s_mask = 0;
+                zext_fp_d_mask = 0;
                 last_word_src = None;
+                last_cmp_word = None;
+                changed = true;
+                i += 2;
+                continue;
+            }
+            // 4b. Fold `and {w,x}D, {w,x}N, #1; tst {w,x}D, #1`:
+            //     emit `tst {w,x}N, #1` if `D` is dead, else `ands {w,x}D, {w,x}N, #1`.
+            if i + 1 < n
+                && let Item::Word(w_and) = self.items[i]
+                && let Some((rd, rn)) = is_and_1(w_and)
+                && let Item::Word(w_tst) = self.items[i + 1]
+                && let Some((_tst_sz, tst_rn)) = is_tst_1(w_tst)
+                && tst_rn == rd
+            {
+                let and_sz = if (w_and >> 31) != 0 { Size::X } else { Size::W };
+                let dst = if reg_dead_at(&self.items, i + 2, rd, 12) {
+                    Gpr::ZR
+                } else {
+                    Gpr::new(rd as u8)
+                };
+                let fused = encode(
+                    &A64Inst::logic_imm(LogicImmOp::Ands, and_sz, dst, Gpr::new(rn as u8), 1)
+                        .expect("1 is a bitmask"),
+                );
+                if has_anchors {
+                    idx_map[i + 1] = new_items.len() as u32;
+                }
+                new_items.push(Item::Word(fused));
+                update_masks(fused, &mut bool_mask, &mut zext32_mask);
+                if !dst.is_zr() {
+                    bool_mask |= 1u32 << rd;
+                }
+                update_fp_zext_masks(fused, &mut zext_fp_s_mask, &mut zext_fp_d_mask);
+                last_word_src = None;
+                last_cmp_word = None;
                 changed = true;
                 i += 2;
                 continue;
@@ -3133,6 +3288,7 @@ impl Assembler {
                 {
                     if rd == rn {
                         last_word_src = None;
+                        last_cmp_word = None;
                         changed = true;
                         i += 1;
                         continue;
@@ -3154,6 +3310,7 @@ impl Assembler {
                         zext32_mask &= !(1u32 << rn);
                         update_masks(new_cset, &mut bool_mask, &mut zext32_mask);
                         last_word_src = None;
+                        last_cmp_word = None;
                         changed = true;
                         i += 1;
                         continue;
@@ -3166,6 +3323,7 @@ impl Assembler {
                     update_masks(mov_w, &mut bool_mask, &mut zext32_mask);
                     new_items.push(Item::Word(mov_w));
                     last_word_src = None;
+                    last_cmp_word = None;
                     changed = true;
                     i += 1;
                     continue;
@@ -3173,6 +3331,7 @@ impl Assembler {
                 // 6. Drop stray `mov xD, xD`.
                 if is_mov_x_self(w) {
                     last_word_src = None;
+                    last_cmp_word = None;
                     changed = true;
                     i += 1;
                     continue;
@@ -3181,6 +3340,7 @@ impl Assembler {
                 if let Some(target) = is_mov_w_self(w) {
                     if ((zext32_mask >> target) & 1) != 0 {
                         last_word_src = None;
+                        last_cmp_word = None;
                         changed = true;
                         i += 1;
                         continue;
@@ -3188,12 +3348,54 @@ impl Assembler {
                     zext32_mask |= 1u32 << target;
                     new_items.push(Item::Word(w));
                     last_word_src = Some(i);
+                    last_cmp_word = None;
+                    i += 1;
+                    continue;
+                }
+                // 8. Elide no-op `fmov sN, sN` / `fmov dN, dN` when upper vector bits are already zero.
+                if let Some((is_d, rd)) = is_fmov_self(w) {
+                    let mask = if is_d { zext_fp_d_mask } else { zext_fp_s_mask };
+                    if ((mask >> rd) & 1) != 0 {
+                        last_word_src = None;
+                        last_cmp_word = None;
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    if is_d {
+                        zext_fp_s_mask &= !(1u32 << rd);
+                        zext_fp_d_mask |= 1u32 << rd;
+                    } else {
+                        zext_fp_s_mask |= 1u32 << rd;
+                        zext_fp_d_mask |= 1u32 << rd;
+                    }
+                    new_items.push(Item::Word(w));
+                    last_word_src = Some(i);
+                    last_cmp_word = None;
+                    i += 1;
+                    continue;
+                }
+                // 9. Drop identical consecutive `cmp`/`cmn` separated only by `b.cond`.
+                if is_cmp_word(w) {
+                    if last_cmp_word == Some(w) {
+                        last_word_src = None;
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    update_masks(w, &mut bool_mask, &mut zext32_mask);
+                    update_fp_zext_masks(w, &mut zext_fp_s_mask, &mut zext_fp_d_mask);
+                    new_items.push(Item::Word(w));
+                    last_word_src = Some(i);
+                    last_cmp_word = Some(w);
                     i += 1;
                     continue;
                 }
                 update_masks(w, &mut bool_mask, &mut zext32_mask);
+                update_fp_zext_masks(w, &mut zext_fp_s_mask, &mut zext_fp_d_mask);
                 new_items.push(Item::Word(w));
                 last_word_src = Some(i);
+                last_cmp_word = None;
                 i += 1;
                 continue;
             }
@@ -3211,11 +3413,34 @@ impl Assembler {
                             zext32_mask &= !(1u32 << g.index());
                         }
                     }
-                    PoolDst::S(_) | PoolDst::D(_) | PoolDst::Q(_) => {}
+                    PoolDst::S(v) => {
+                        zext_fp_s_mask |= 1u32 << v.hw();
+                        zext_fp_d_mask |= 1u32 << v.hw();
+                    }
+                    PoolDst::D(v) => {
+                        zext_fp_s_mask &= !(1u32 << v.hw());
+                        zext_fp_d_mask |= 1u32 << v.hw();
+                    }
+                    PoolDst::Q(v) => {
+                        zext_fp_s_mask &= !(1u32 << v.hw());
+                        zext_fp_d_mask &= !(1u32 << v.hw());
+                    }
                 }
+                last_cmp_word = None;
             } else {
                 bool_mask = 0;
                 zext32_mask = 0;
+                zext_fp_s_mask = 0;
+                zext_fp_d_mask = 0;
+                if !matches!(
+                    self.items[i],
+                    Item::Branch {
+                        kind: BranchKind::BCond(_),
+                        ..
+                    }
+                ) {
+                    last_cmp_word = None;
+                }
             }
             last_word_src = None;
             new_items.push(self.items[i].clone());
@@ -6080,5 +6305,90 @@ mod debug_anchor_tests {
             encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x9, 1).unwrap())
         );
         assert_eq!(ws_b2[2], encode(&A64Inst::BCond { cond: Cond::Eq, offset: 8 }));
+    }
+
+    #[test]
+    fn peephole_elides_fmov_self_folds_and_tst_and_drops_dup_cmp() {
+        use crate::enc::inst::{FpUnaryOp, LogicImmOp};
+        use crate::enc::{FpSize, VReg};
+
+        let (x0, x1, x9) = (Gpr::new(0), Gpr::new(1), Gpr::new(9));
+        let (v0, v2, v3, v4) = (VReg::new(0), VReg::new(2), VReg::new(3), VReg::new(4));
+
+        // 1. `fmov dN, dN` / `fmov sN, sN`: elide after scalar producer, preserve for param & high insert.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::D, rd: v0, rn: v0 }); // keep (param)
+        a.emit(A64Inst::FmovFromGpr { size: FpSize::D, int_size: Size::X, rd: v2, rn: x0 });
+        a.emit(A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::D, rd: v2, rn: v2 }); // drop
+        a.emit(A64Inst::FmovFromGpr { size: FpSize::S, int_size: Size::W, rd: v3, rn: x0 });
+        a.emit(A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::S, rd: v3, rn: v3 }); // drop
+        a.emit(A64Inst::FmovFromGprHigh { rd: v4, rn: x0 });
+        a.emit(A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::D, rd: v4, rn: v4 }); // keep
+        a.emit(A64Inst::ret());
+        a.peephole_size_and_bool_cleanup();
+        let ws_a: Vec<u32> = a
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_a.len(), 6, "expected 2 redundant fmov self-copies dropped: {ws_a:#x?}");
+        assert_eq!(ws_a[0], encode(&A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::D, rd: v0, rn: v0 }));
+        assert_eq!(ws_a[4], encode(&A64Inst::FpUnary { op: FpUnaryOp::Fmov, size: FpSize::D, rd: v4, rn: v4 }));
+
+        // 2. `and w9, w0, #1; tst w9, #1`: `tst w0, #1` when dead, `ands w9, w0, #1` when live.
+        let mut b = Assembler::new();
+        b.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x9, x0, 1).unwrap());
+        b.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x9, 1).unwrap());
+        b.emit(A64Inst::MovWide { op: crate::enc::MovWideOp::Movz, size: Size::W, rd: x9, imm16: 0, shift: 0 });
+        b.emit(A64Inst::logic_imm(LogicImmOp::And, Size::W, x9, x0, 1).unwrap());
+        b.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x9, 1).unwrap());
+        b.emit(A64Inst::add_reg(AddSubOp::Add, Size::W, x1, x1, x9));
+        b.emit(A64Inst::ret());
+        b.peephole_size_and_bool_cleanup();
+        let ws_b: Vec<u32> = b
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ws_b.len(), 5, "expected both and+tst pairs folded: {ws_b:#x?}");
+        assert_eq!(ws_b[0], encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, x0, 1).unwrap()));
+        assert_eq!(ws_b[2], encode(&A64Inst::logic_imm(LogicImmOp::Ands, Size::W, x9, x0, 1).unwrap()));
+
+        // 3. Duplicate consecutive `cmp` across `b.cond`: drop second; keep across `Bind` or write.
+        let mut c = Assembler::new();
+        let l_out = c.new_label();
+        let l_mid = c.new_label();
+        c.emit(A64Inst::cmp(Size::X, x0, x1));
+        c.b_cond(Cond::Lo, l_out);
+        c.emit(A64Inst::cmp(Size::X, x0, x1)); // drop
+        c.b_cond(Cond::Hi, l_out);
+        c.bind(l_mid);
+        c.emit(A64Inst::cmp(Size::X, x0, x1)); // keep (after Bind)
+        c.b_cond(Cond::Eq, l_out);
+        c.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x0, 1));
+        c.emit(A64Inst::cmp(Size::X, x0, x1)); // keep (after write to x0)
+        c.bind(l_out);
+        c.emit(A64Inst::ret());
+        c.peephole_size_and_bool_cleanup();
+        let ws_c: Vec<u32> = c
+            .finish()
+            .unwrap()
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let cmp_w = encode(&A64Inst::cmp(Size::X, x0, x1));
+        assert_eq!(ws_c.len(), 8, "expected exactly 1 duplicate cmp dropped: {ws_c:#x?}");
+        assert_eq!(ws_c.iter().filter(|&&w| w == cmp_w).count(), 3);
     }
 }

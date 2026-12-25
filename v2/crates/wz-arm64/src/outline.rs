@@ -1017,11 +1017,18 @@ fn outline_module_tails_impl<S1: std::hash::BuildHasher, S2: std::hash::BuildHas
         if let Some(lsda_min_cut) = lsda_min_cut_bytes(&cf.unwind, meta.code_end, cold_tails_only) {
             let is_epilogue = (!cold_tails_only || meta.is_cold) && words[n - 1] == RET_WORD;
             let ends_with_bl_trap = n >= 2 && is_noreturn_trap(words[n - 1]) && is_bl(words[n - 2]);
+            let is_noreturn_bl_no_stack_args = ends_with_bl_trap
+                && reloc_by_word[n - 2].is_some_and(|ri| {
+                    ri != usize::MAX
+                        && cf.relocs[ri].kind == RelocKind::Arm64Call26
+                        && no_stack_arg_syms.contains(&cf.relocs[ri].symbol.0)
+                        && cf.relocs[ri].addend == 0
+                });
             let is_noreturn = !is_epilogue
                 && ends_with_bl_trap
                 && (!cold_tails_only
-                    || (!meta.has_out_args
-                        && matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)));
+                    || (matches!(format, ObjectFormat::MachO | ObjectFormat::Elf)
+                        && (!meta.has_out_args || is_noreturn_bl_no_stack_args)));
             let is_trap_tail = cold_tails_only
                 && !is_noreturn
                 && !ends_with_bl_trap
@@ -3031,6 +3038,59 @@ mod tests {
             )
             .is_empty(),
             "has_out_args caller must reject callee not proven stack-arg-free"
+        );
+
+        // 5. Trailing `is_noreturn` (`...; bl sym; brk #1`) aligns with interior outlining:
+        //    allowed when `has_out_args = true` and callee is in `no_stack_arg_syms`, rejected otherwise.
+        //    4 sites of a 4-inst tail (16B -> 8B replacement): gross 32B > stub cost (16B + 8B = 24B).
+        let trailing_words = [nop, mov_x0_1, mov_x0_1, bl_word, brk_1];
+        let trailing_relocs = vec![Relocation {
+            offset: 12,
+            symbol: panic_sym,
+            kind: RelocKind::Arm64Call26,
+            addend: 0,
+        }];
+        let mut trailing_ok: Vec<CompiledFunction> = (0..4)
+            .map(|id| mk_fn(id, &trailing_words, trailing_relocs.clone(), None))
+            .collect();
+        let trailing_metas = vec![
+            OutlineFuncMeta {
+                code_end: 20,
+                prolog_end: 4,
+                has_out_args: true,
+                ..OutlineFuncMeta::default()
+            };
+            4
+        ];
+        let trailing_out = outline_module_cold_tails_with_syms(
+            &mut trailing_ok,
+            &trailing_metas,
+            ObjectFormat::MachO,
+            &mut next_sym,
+            0,
+            &noreturn_syms,
+            &no_stack_args,
+        );
+        assert_eq!(
+            trailing_out.len(),
+            1,
+            "trailing noreturn tail in has_out_args fn must outline when callee has no stack args"
+        );
+        let mut trailing_blocked: Vec<CompiledFunction> = (0..4)
+            .map(|id| mk_fn(id, &trailing_words, trailing_relocs.clone(), None))
+            .collect();
+        assert!(
+            outline_module_cold_tails_with_syms(
+                &mut trailing_blocked,
+                &trailing_metas,
+                ObjectFormat::MachO,
+                &mut next_sym,
+                0,
+                &noreturn_syms,
+                &empty_no_stack,
+            )
+            .is_empty(),
+            "trailing noreturn tail in has_out_args fn must reject callee not proven stack-arg-free"
         );
     }
 }

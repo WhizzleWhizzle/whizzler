@@ -3574,23 +3574,55 @@ impl Lower<'_> {
         try_match(a, b).or_else(|| try_match(b, a))
     }
 
+    /// Returns `(min_k, span, mask)` for a non-contiguous constant [`OrBitmaskMatch`],
+    /// shifting `mask << min_k` so `min_k == 0` whenever the shifted span stays within
+    /// `0..=63` without overflowing `u64` (eliminating `sub diff, x, #min_k`).
+    pub(crate) fn normalize_or_bitmask(bm: &OrBitmaskMatch) -> (u64, u64, u64) {
+        if bm.mask_reg.is_none()
+            && bm.min_k > 0
+            && bm.min_k < 64
+            && bm.span < 64
+            && let Some(shifted_span) = bm.min_k.checked_add(bm.span)
+            && shifted_span <= 63
+            && (bm.mask >> (64 - bm.min_k)) == 0
+        {
+            (0, shifted_span, bm.mask << bm.min_k)
+        } else {
+            (bm.min_k, bm.span, bm.mask)
+        }
+    }
+
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
     ///
     /// - Contiguous constant range (`mask == full_span_mask`):
     ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
-    /// - Sparse constant or register bitmask:
-    ///   `diff = x - min_k; bit = lsrv(mask, diff); tmp = bit & 1;`
-    ///   `cmp diff, #span; ccmp tmp, #0, #0b0100 (Z=1), lo/ls` -> `Cond::Ne`.
+    /// - Sparse constant or register bitmask (shifted to `min_k = 0` when `min_k + span <= 63`):
+    ///   `diff = x - eff_min_k; bit = lsrv(eff_mask, diff); tmp = bit & 1;`
+    ///   `cmp diff, #eff_span; ccmp tmp, #0, #0b0100 (Z=1), lo/ls` -> `Cond::Ne`.
     ///   When `diff` is out of range, `ccmp` forces `Z=1` so `Cond::Ne` is false
     ///   even if `lsrv` wrapped `diff mod 64` onto a set bit.
     pub(crate) fn emit_or_bitmask_flags(&mut self, bm: &OrBitmaskMatch) -> Result<Cond, CodegenError> {
         let rx = self.reg(bm.x)?;
         let size = sz(bm.bits);
-        let diff = if bm.min_k == 0 {
+        let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
+        let is_full_span = bm.mask_reg.is_none() && {
+            let full_span_mask = if bm.exclusive_span {
+                u64::MAX >> (64 - bm.span)
+            } else {
+                u64::MAX >> (63 - bm.span)
+            };
+            bm.mask == full_span_mask
+        };
+        let (eff_min_k, eff_span, eff_mask) = if is_full_span {
+            (bm.min_k, bm.span, bm.mask)
+        } else {
+            Self::normalize_or_bitmask(bm)
+        };
+        let diff = if eff_min_k == 0 {
             rx
         } else {
             let d = self.new_g();
-            if let Some((imm12, lsl12)) = addsub_imm(bm.min_k) {
+            if let Some((imm12, lsl12)) = addsub_imm(eff_min_k) {
                 self.real(|o| A64Inst::AddSubImm {
                     op: AddSubOp::Sub,
                     size,
@@ -3600,29 +3632,21 @@ impl Lower<'_> {
                     lsl12,
                 });
             } else {
-                let k = self.iconst(bm.min_k);
+                let k = self.iconst(eff_min_k);
                 self.real(|o| A64Inst::add_reg(AddSubOp::Sub, size, o.dg(d), o.ug(rx), o.ug(k)));
             }
             d
         };
 
-        let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
-        if bm.mask_reg.is_none() {
-            let full_span_mask = if bm.exclusive_span {
-                u64::MAX >> (64 - bm.span)
-            } else {
-                u64::MAX >> (63 - bm.span)
-            };
-            if bm.mask == full_span_mask {
-                self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
-                return Ok(cmp_cond);
-            }
+        if is_full_span {
+            self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), eff_span as u16));
+            return Ok(cmp_cond);
         }
 
         // Materialize bit extraction BEFORE setting NZCV so nothing intervenes between `cmp` and `ccmp`.
         let rmask = match bm.mask_reg {
             Some(mv) => self.reg(mv)?,
-            None => self.iconst(bm.mask),
+            None => self.iconst(eff_mask),
         };
         let bit = self.rrr(
             |d, n, m| A64Inst::shift_reg(Shift::Lsr, Size::X, d, n, m),
@@ -3633,7 +3657,7 @@ impl Lower<'_> {
             |d, n| A64Inst::logic_imm(LogicImmOp::And, Size::W, d, n, 1).expect("1 is a bitmask"),
             bit,
         );
-        self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
+        self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), eff_span as u16));
         self.real(|o| A64Inst::CondCompare {
             op: CondCmpOp::Ccmp,
             size: Size::W,
