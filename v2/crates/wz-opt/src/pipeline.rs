@@ -1156,7 +1156,8 @@ impl OptPipeline {
         use crate::passes::{
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
             ColdSlotPromotePass, DseAdcePass, FillMemsetPass, GvnPass, HeapOptPass,
-            InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass, MultiversionX86Pass,
+            InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass, MergeColdPanicsPass,
+            MultiversionX86Pass,
             NarrowCopiesPass, NarrowLoopArrayPass, PrefixScanPass, ReassocPass, ScanUnrollPass,
             SccpPass, SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
             SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
@@ -1316,6 +1317,7 @@ impl OptPipeline {
             SwitchLutPass,
             vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
         );
+        pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);

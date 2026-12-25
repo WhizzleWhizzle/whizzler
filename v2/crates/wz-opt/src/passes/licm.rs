@@ -45,11 +45,17 @@ impl FunctionPass for LicmPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let has_jump_preheader = analyses.loop_forest(func).loops.iter().any(|lp| {
+        let has_eligible_preheader = analyses.loop_forest(func).loops.iter().any(|lp| {
             lp.preheader
                 .is_some_and(|ph| preheader_jump_terminator(func, ph, lp.header).is_some())
-        });
-        if !has_jump_preheader {
+        }) || {
+            let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
+            loops
+                .loops
+                .iter()
+                .any(|lp| splittable_branch_preheader(func, cfg_info, dom, lp).is_some())
+        };
+        if !has_eligible_preheader {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -68,12 +74,19 @@ impl FunctionPass for LicmPass {
         // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
         // so inner loops hoist into their preheaders before enclosing outer loops run.
         for lp in loops.loops.iter().rev() {
-            let Some(ph) = lp.preheader else {
-                continue;
+            let orig_ph = lp.preheader.and_then(|ph| {
+                preheader_jump_terminator(func, ph, lp.header).map(|ph_term| (ph, ph_term))
+            });
+            let split_branch = if orig_ph.is_none() {
+                splittable_branch_preheader(func, &cfg_info, &dom, lp)
+            } else {
+                None
             };
-            let Some(ph_term) = preheader_jump_terminator(func, ph, lp.header) else {
+            if orig_ph.is_none() && split_branch.is_none() {
                 continue;
-            };
+            }
+            let mut active_ph = orig_ph;
+            let had_orig_ph = orig_ph.is_some();
 
             let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
 
@@ -111,18 +124,21 @@ impl FunctionPass for LicmPass {
                             EffectKind::ReadOnly if inst.op == Opcode::Load => {
                                 !inst.flags.contains(InstFlags::VOLATILE)
                                     && (guaranteed
-                                        || load_provably_safe_at_preheader(
-                                            func,
-                                            module,
-                                            &cfg_info,
-                                            &dom,
-                                            ph,
-                                            inst_id,
-                                            ptr_bytes,
-                                            effects,
-                                            &escapes,
-                                            cfg.allow_uninit_memcpy_scalarize,
-                                        ))
+                                        || (had_orig_ph
+                                            && active_ph.is_some_and(|(ph, _)| {
+                                                load_provably_safe_at_preheader(
+                                                    func,
+                                                    module,
+                                                    &cfg_info,
+                                                    &dom,
+                                                    ph,
+                                                    inst_id,
+                                                    ptr_bytes,
+                                                    effects,
+                                                    &escapes,
+                                                    cfg.allow_uninit_memcpy_scalarize,
+                                                )
+                                            })))
                                     && load_is_loop_memory_invariant(
                                         func,
                                         module,
@@ -142,6 +158,23 @@ impl FunctionPass for LicmPass {
                             continue;
                         }
 
+                        let (_, ph_term) = match active_ph {
+                            Some(pair) => pair,
+                            None => {
+                                let (outside_pred, branch_iid) = split_branch.unwrap();
+                                let new_ph = materialize_split_preheader(
+                                    func,
+                                    outside_pred,
+                                    branch_iid,
+                                    lp.header,
+                                );
+                                let pair = (new_ph, func.blocks[new_ph.index()].last_inst);
+                                active_ph = Some(pair);
+                                cfg_changed = true;
+                                pair
+                            }
+                        };
+
                         // Drop poison-generating wrap/exact flags when hoisting speculatively.
                         if !guaranteed && effect == EffectKind::Pure {
                             drop_speculative_flags(&mut func.insts[inst_id.index()]);
@@ -156,6 +189,14 @@ impl FunctionPass for LicmPass {
                     break;
                 }
             }
+
+            if !had_orig_ph {
+                if cfg_changed {
+                    break;
+                }
+                continue;
+            }
+            let (ph, ph_term) = orig_ph.unwrap();
 
             // Promote non-aliasing loop-invariant address load+store pairs (e.g. parser
             // cursor fields `self.pos`, `&mut Vec` `len`/`cap`) into SSA loop-carried
@@ -2033,6 +2074,96 @@ fn preheader_jump_terminator(func: &Function, ph: BlockId, header: BlockId) -> O
     if target == header { Some(last) } else { None }
 }
 
+/// Identifies a unique reachable outside `Branch` predecessor of `lp.header` whose
+/// edge `(outside_pred -> lp.header)` can safely be split into a dedicated preheader
+/// block on demand when a loop has at least one hoistable invariant.
+fn splittable_branch_preheader(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
+    lp: &LoopInfo,
+) -> Option<(BlockId, InstId)> {
+    if lp.preheader.is_some() || lp.header == BlockId::new(0) {
+        return None;
+    }
+    let header_first = func
+        .block_insts(lp.header)
+        .find(|&iid| func.insts[iid.index()].op != Opcode::Phi)?;
+    let hop = func.insts[header_first.index()].op;
+    if hop.is_eh_pad() || hop == Opcode::CatchSwitch {
+        return None;
+    }
+    let mut outside_pred: Option<BlockId> = None;
+    for &p in cfg_info.preds(lp.header) {
+        if !cfg_info.is_reachable(p) || lp.blocks.contains(&p) {
+            continue;
+        }
+        if outside_pred.is_some() {
+            return None;
+        }
+        outside_pred = Some(p);
+    }
+    let pred = outside_pred?;
+    if !dom.dominates(pred, lp.header)
+        || func.blocks[pred.index()].region != func.blocks[lp.header.index()].region
+    {
+        return None;
+    }
+    let last = func.blocks[pred.index()].last_inst;
+    if last.is_invalid() || last.index() >= func.insts.len() {
+        return None;
+    }
+    let term = func.insts[last.index()];
+    if term.op != Opcode::Branch {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&term);
+    if ops.len() < 3 || ops[1] == ops[2] {
+        return None;
+    }
+    let t_bb = BlockId::new(ops[1]);
+    let f_bb = BlockId::new(ops[2]);
+    if t_bb != lp.header && f_bb != lp.header {
+        return None;
+    }
+    Some((pred, last))
+}
+
+fn materialize_split_preheader(
+    func: &mut Function,
+    outside_pred: BlockId,
+    branch_iid: InstId,
+    header: BlockId,
+) -> BlockId {
+    let new_ph = func.create_block();
+    func.blocks[new_ph.index()].region = func.blocks[header.index()].region;
+    let (j_start, j_len) = func.push_operands(&[header.raw()]);
+    func.append_inst(
+        new_ph,
+        Inst {
+            op: Opcode::Jump,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start: j_start,
+            ops_len: j_len,
+            aux: 0,
+        },
+    );
+    let b_inst = func.insts[branch_iid.index()];
+    let start = if b_inst.ops_len == u16::MAX {
+        b_inst.ops_start as usize + 1
+    } else {
+        b_inst.ops_start as usize
+    };
+    if BlockId::new(func.operand_pool[start + 1]) == header {
+        func.operand_pool[start + 1] = new_ph.raw();
+    } else if BlockId::new(func.operand_pool[start + 2]) == header {
+        func.operand_pool[start + 2] = new_ph.raw();
+    }
+    rename_phi_pred(func, header, outside_pred, new_ph);
+    new_ph
+}
+
 fn is_hoist_candidate(func: &Function, inst: &Inst) -> bool {
     if inst.result.is_invalid() || inst.op.is_terminator() || inst.op.is_eh_pad() {
         return false;
@@ -2348,7 +2479,7 @@ fn inst_may_invalidate_deref(
         Opcode::InlineAsm => !func
             .aux_asm
             .get(inst.aux as usize)
-            .is_some_and(|a| !a.options.may_unwind && a.options.nomem),
+            .is_some_and(|a| !a.options.may_unwind && !a.options.noreturn && (a.options.nomem || a.options.readonly)),
         _ => false,
     }
 }
@@ -5840,6 +5971,83 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn licm_splits_unique_branch_preheader_for_invariant_sub_and_readonly_asm() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "split_branch_ph_sub",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let end = fb.param(0);
+            let start = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let enter = fb.icmp(ICmpPred::Uge, end, c64);
+            fb.branch(enter, bb_hdr, bb_exit);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, start)]);
+            let limit = fb.sub(end, c64);
+            let ro_asm = wz_ir::AsmData {
+                template: "nop".to_string(),
+                operands: vec![],
+                clobbers: vec![],
+                options: wz_ir::AsmOptions {
+                    readonly: true,
+                    ..wz_ir::AsmOptions::default()
+                },
+            };
+            let _ = fb.inline_asm(ro_asm, TypeId::VOID);
+            let next_i = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, limit);
+            fb.add_phi_incoming(i_phi, bb_hdr, next_i);
+            fb.branch(cont, bb_hdr, bb_exit);
+
+            fb.switch_to_block(bb_exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(bb0, start), (bb_hdr, next_i)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(bb_hdr)
+                .any(|iid| f.insts[iid.index()].op == Opcode::Sub),
+            "invariant Sub(end, 64) must hoist out of loop via split branch preheader"
+        );
+        // `wz_ir::Interpreter` returns `Err(UnsupportedInlineAsm)` on `InlineAsm`, so
+        // assert directly on the materialized split preheader block.
+        let split_ph = (0..f.blocks.len())
+            .map(BlockId::from_usize)
+            .find(|&bb| {
+                bb != bb_hdr
+                    && bb != bb_exit
+                    && bb != BlockId::new(0)
+                    && f.block_insts(bb)
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Sub)
+            });
+        assert!(
+            split_ph.is_some(),
+            "hoisted Sub(end, 64) must reside in a newly materialized split preheader block"
         );
     }
 }

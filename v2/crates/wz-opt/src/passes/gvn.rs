@@ -4,7 +4,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
-    InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, TypeId, ValueFlags, ValueId,
+    InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, SlotId, TypeId, ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
@@ -86,12 +86,21 @@ enum ExprKey {
     },
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemConst {
+    /// Every byte in `[ptr, ptr + size)` equals `byte` (e.g. `ConstZero`, `ConstInt(_, 0)`, `Memset`).
+    FillByte(u8),
+    /// Exact little-endian bytes of a byte-aligned `ConstInt` store (`size` in `1..=16`).
+    Int { bits: u128, size: u8 },
+}
+
 #[derive(Copy, Clone, Debug)]
 struct MemEntry {
     ptr: ValueId,
     size: u64,
     ty: TypeId,
     val: ValueId,
+    const_mem: Option<MemConst>,
 }
 
 enum EdgeFact {
@@ -664,6 +673,7 @@ impl FunctionPass for GvnPass {
                             intersect_pred_mem_states(
                                 func,
                                 dom,
+                                decomp_cache,
                                 bb,
                                 preds,
                                 mem_states,
@@ -686,7 +696,10 @@ impl FunctionPass for GvnPass {
                                         *single_ph,
                                     );
                                     inherited.retain(|entry| {
-                                        val_dominates_block(func, dom, entry.val, bb)
+                                        ((entry.val.is_valid()
+                                            && val_dominates_block(func, dom, entry.val, bb))
+                                            || (entry.val.is_invalid()
+                                                && entry.const_mem.is_some()))
                                             && val_dominates_block(func, dom, entry.ptr, bb)
                                     });
                                     inherited
@@ -694,6 +707,7 @@ impl FunctionPass for GvnPass {
                                     intersect_pred_mem_states(
                                         func,
                                         dom,
+                                        decomp_cache,
                                         bb,
                                         &preheaders,
                                         mem_states,
@@ -710,7 +724,10 @@ impl FunctionPass for GvnPass {
                     let mut outgoing_branch: Option<(ValueId, BlockId, BlockId)> = None;
                     let mut outgoing_switch: Option<(ValueId, TypeId, BlockId, u16)> = None;
 
-                    for inst_id in func.block_insts(bb) {
+                    let mut next_inst = func.blocks[bb.index()].first_inst;
+                    while next_inst.is_valid() {
+                        let inst_id = next_inst;
+                        next_inst = func.inst_links[inst_id.index()].next;
                         let inst = func.insts[inst_id.index()];
 
                         // 1. Fold trivial Phi nodes whose resolved incomings agree on one dominating value
@@ -835,7 +852,8 @@ impl FunctionPass for GvnPass {
                                         ensure_decomp(decomp_cache, func, module, ptr);
                                     }
                                     if let Some(found) = mem_state.iter().rev().find(|e| {
-                                        e.ty == res_ty
+                                        e.val.is_valid()
+                                            && e.ty == res_ty
                                             && ((e.ptr == ptr && e.size == size_u64)
                                                 || alias_cached(
                                                     func,
@@ -851,6 +869,20 @@ impl FunctionPass for GvnPass {
                                     }) {
                                         replacements[inst.result.index()] = Some(found.val);
                                         dead_insts.push(inst_id);
+                                    } else if let Some(new_val) = try_forward_mem_const(
+                                        func,
+                                        decomp_cache,
+                                        inst_id,
+                                        ptr,
+                                        res_ty,
+                                        size_u64,
+                                        &mem_state,
+                                    ) {
+                                        if replacements.len() < func.values.len() {
+                                            replacements.resize(func.values.len(), None);
+                                        }
+                                        replacements[inst.result.index()] = Some(new_val);
+                                        dead_insts.push(inst_id);
                                     } else {
                                         ensure_decomp(decomp_cache, func, module, ptr);
                                         if mem_state.len() >= MAX_MEM_STATE {
@@ -861,6 +893,7 @@ impl FunctionPass for GvnPass {
                                             size: size_u64,
                                             ty: res_ty,
                                             val: inst.result,
+                                            const_mem: None,
                                         });
                                     }
                                 }
@@ -902,6 +935,7 @@ impl FunctionPass for GvnPass {
                                             size: size_u64,
                                             ty: val_ty,
                                             val,
+                                            const_mem: mem_const_of(func, val, size_u64),
                                         });
                                     } else {
                                         mem_state.clear();
@@ -1184,11 +1218,15 @@ impl FunctionPass for GvnPass {
                                     mem_state.clear();
                                 } else {
                                     let dst = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let len = const_int_of(func, ValueId::new(ops[2]))
-                                        .map_or(0, |(c, _)| u64::try_from(c).unwrap_or(0));
-                                    if !mem_state.is_empty() {
-                                        ensure_decomp(decomp_cache, func, module, dst);
+                                    let len_v = resolve_val(&replacements, ValueId::new(ops[2]));
+                                    let len_const = const_int_of(func, len_v);
+                                    if len_const.is_some_and(|(c, _)| c == 0) {
+                                        continue;
                                     }
+                                    let len_opt =
+                                        len_const.and_then(|(c, _)| u64::try_from(c).ok());
+                                    let len_alias = len_opt.unwrap_or(0);
+                                    ensure_decomp(decomp_cache, func, module, dst);
                                     mem_state.retain(|e| {
                                         alias_cached(
                                             func,
@@ -1197,15 +1235,57 @@ impl FunctionPass for GvnPass {
                                             &param_safe,
                                             &decomp_cache,
                                             dst,
-                                            len,
+                                            len_alias,
                                             e.ptr,
                                             e.size,
                                         ) == AliasResult::NoAlias
                                     });
+                                    if inst.op == Opcode::Memset
+                                        && let Some(len_u64) = len_opt
+                                        && len_u64 > 0
+                                        && let Some((fill_bits, _)) = const_int_of(
+                                            func,
+                                            resolve_val(&replacements, ValueId::new(ops[1])),
+                                        )
+                                    {
+                                        if mem_state.len() >= MAX_MEM_STATE {
+                                            mem_state.drain(..MAX_MEM_STATE / 4);
+                                        }
+                                        mem_state.push(MemEntry {
+                                            ptr: dst,
+                                            size: len_u64,
+                                            ty: TypeId::VOID,
+                                            val: ValueId::INVALID,
+                                            const_mem: Some(MemConst::FillByte(
+                                                (fill_bits & 0xFF) as u8,
+                                            )),
+                                        });
+                                    }
                                 }
                                 continue;
                             }
-                            Opcode::InlineAsm if is_pure_nomem_inline_asm(func, &inst) => {
+                            Opcode::InlineAsm if is_readonly_no_unwind_inline_asm(func, &inst) => {
+                                continue;
+                            }
+                            Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                                if let Some(&slot_raw) = func.inst_raw_operands(&inst).first() {
+                                    let s = SlotId::new(slot_raw);
+                                    mem_state.retain(|e| {
+                                        let Some(d) = decomp_cache.get(&e.ptr) else {
+                                            return false;
+                                        };
+                                        match d.base {
+                                            BaseObj::Slot(es) => es != s,
+                                            BaseObj::GlobalData(_)
+                                            | BaseObj::GlobalFunc(_)
+                                            | BaseObj::Param(_)
+                                            | BaseObj::HeapAlloc(_) => true,
+                                            BaseObj::Value(_) => false,
+                                        }
+                                    });
+                                } else {
+                                    mem_state.clear();
+                                }
                                 continue;
                             }
                             Opcode::AtomicLoad
@@ -1214,9 +1294,7 @@ impl FunctionPass for GvnPass {
                             | Opcode::AtomicCmpXchg
                             | Opcode::Fence
                             | Opcode::VecMaskedStore
-                            | Opcode::InlineAsm
-                            | Opcode::LifetimeStart
-                            | Opcode::LifetimeEnd => {
+                            | Opcode::InlineAsm => {
                                 mem_state.clear();
                                 continue;
                             }
@@ -1615,9 +1693,146 @@ fn take_or_clone_mem_state(
     }
 }
 
+fn mem_const_of(func: &Function, val: ValueId, size: u64) -> Option<MemConst> {
+    let meta = func.value_meta(val)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    match inst.op {
+        Opcode::ConstZero => Some(MemConst::FillByte(0)),
+        Opcode::ConstInt => {
+            let sz = usize::try_from(size).ok()?;
+            if sz == 0 || sz > 16 {
+                return None;
+            }
+            let bits = meta.ty.int_bits()?;
+            let ConstData::Int(raw) = *func.aux_consts.get(inst.ops_start as usize)? else {
+                return None;
+            };
+            let masked = mask_bits(raw, bits);
+            if masked == 0 {
+                return Some(MemConst::FillByte(0));
+            }
+            if usize::from(bits) != sz * 8 {
+                return None;
+            }
+            let le = masked.to_le_bytes();
+            let first = le[0];
+            if le[1..sz].iter().all(|&b| b == first) {
+                Some(MemConst::FillByte(first))
+            } else {
+                Some(MemConst::Int {
+                    bits: masked,
+                    size: sz as u8,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_forward_mem_const(
+    func: &mut Function,
+    decomp_cache: &FxHashMap<ValueId, PtrDecomp>,
+    load_iid: InstId,
+    load_ptr: ValueId,
+    res_ty: TypeId,
+    load_size: u64,
+    mem_state: &[MemEntry],
+) -> Option<ValueId> {
+    if load_size == 0 {
+        return None;
+    }
+    let d_load = decomp_cache.get(&load_ptr)?;
+    for e in mem_state.iter().rev() {
+        let Some(mc) = e.const_mem else {
+            continue;
+        };
+        if e.size == 0 {
+            continue;
+        }
+        let Some(d_store) = decomp_cache.get(&e.ptr) else {
+            continue;
+        };
+        if d_load.base != d_store.base
+            || !d_load.exact_terms
+            || !d_store.exact_terms
+            || d_load.terms != d_store.terms
+        {
+            continue;
+        }
+        let Some(rel_i128) = d_load.const_off.checked_sub(d_store.const_off) else {
+            continue;
+        };
+        let Ok(rel) = u64::try_from(rel_i128) else {
+            continue;
+        };
+        let Some(end) = rel.checked_add(load_size) else {
+            continue;
+        };
+        if end > e.size {
+            continue;
+        }
+        match mc {
+            MemConst::FillByte(0) => {
+                if res_ty.is_int() {
+                    return Some(insert_const_int_before(func, load_iid, res_ty, 0));
+                }
+                if res_ty == TypeId::PTR || res_ty.is_float() {
+                    let next_id = func.insts.len() as u32;
+                    let v = func.alloc_value(next_id, res_ty, ValueFlags::NONE);
+                    func.insert_inst_before(
+                        load_iid,
+                        Inst {
+                            op: Opcode::ConstZero,
+                            flags: InstFlags::NONE,
+                            result: v,
+                            ops_start: 0,
+                            ops_len: 0,
+                            aux: 0,
+                        },
+                    );
+                    return Some(v);
+                }
+            }
+            MemConst::FillByte(b) => {
+                if load_size <= 16
+                    && let Some(res_bits) = res_ty.int_bits()
+                    && u64::from(res_bits) == load_size * 8
+                {
+                    let mut le = [0u8; 16];
+                    for byte in &mut le[..load_size as usize] {
+                        *byte = b;
+                    }
+                    let val = mask_bits(u128::from_le_bytes(le), res_bits);
+                    return Some(insert_const_int_before(func, load_iid, res_ty, val));
+                }
+            }
+            MemConst::Int { bits, size } => {
+                if load_size <= 16
+                    && end <= u64::from(size)
+                    && let Some(res_bits) = res_ty.int_bits()
+                    && u64::from(res_bits) == load_size * 8
+                {
+                    let src_le = bits.to_le_bytes();
+                    let mut dst_le = [0u8; 16];
+                    let r = rel as usize;
+                    let sz = load_size as usize;
+                    dst_le[..sz].copy_from_slice(&src_le[r..r + sz]);
+                    let val = mask_bits(u128::from_le_bytes(dst_le), res_bits);
+                    return Some(insert_const_int_before(func, load_iid, res_ty, val));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn intersect_pred_mem_states(
     func: &Function,
     dom: &DomTree,
+    decomp_cache: &FxHashMap<ValueId, PtrDecomp>,
     bb: BlockId,
     preds: &[BlockId],
     mem_states: &mut [Option<Vec<MemEntry>>],
@@ -1631,23 +1846,75 @@ fn intersect_pred_mem_states(
         let start = first.len().saturating_sub(MAX_MERGE_MEM_STATE);
         let mut common = Vec::new();
         for &entry in &first[start..] {
-            if !val_dominates_block(func, dom, entry.val, bb)
-                || !val_dominates_block(func, dom, entry.ptr, bb)
-            {
+            if !val_dominates_block(func, dom, entry.ptr, bb) {
                 continue;
             }
+            let val_dom =
+                entry.val.is_valid() && val_dominates_block(func, dom, entry.val, bb);
+            if !val_dom && entry.const_mem.is_none() {
+                continue;
+            }
+            let d_entry = decomp_cache.get(&entry.ptr);
+            let mut all_exact = val_dom;
             let in_all = preds[1..].iter().all(|&p| {
-                mem_states[p.index()].as_deref().is_some_and(|other| {
-                    other.iter().any(|o| {
-                        o.ptr == entry.ptr
+                let Some(other) = mem_states[p.index()].as_deref() else {
+                    return false;
+                };
+                if all_exact
+                    && other.iter().any(|o| {
+                        let same_ptr = o.ptr == entry.ptr
+                            || (d_entry.is_some()
+                                && decomp_cache.get(&o.ptr).is_some_and(|d_o| {
+                                    let d_e = d_entry.unwrap();
+                                    d_o.base == d_e.base
+                                        && d_o.exact_terms
+                                        && d_e.exact_terms
+                                        && d_o.terms.is_empty()
+                                        && d_e.terms.is_empty()
+                                        && d_o.const_off == d_e.const_off
+                                }));
+                        same_ptr
                             && o.size == entry.size
                             && o.ty == entry.ty
+                            && o.val.is_valid()
                             && o.val == entry.val
                     })
-                })
+                {
+                    return true;
+                }
+                if let Some(mc) = entry.const_mem
+                    && other.iter().any(|o| {
+                        let same_ptr = o.ptr == entry.ptr
+                            || (d_entry.is_some()
+                                && decomp_cache.get(&o.ptr).is_some_and(|d_o| {
+                                    let d_e = d_entry.unwrap();
+                                    d_o.base == d_e.base
+                                        && d_o.exact_terms
+                                        && d_e.exact_terms
+                                        && d_o.terms.is_empty()
+                                        && d_e.terms.is_empty()
+                                        && d_o.const_off == d_e.const_off
+                                }));
+                        same_ptr && o.size == entry.size && o.const_mem == Some(mc)
+                    })
+                {
+                    all_exact = false;
+                    return true;
+                }
+                false
             });
             if in_all {
-                common.push(entry);
+                if all_exact {
+                    common.push(entry);
+                } else {
+                    common.push(MemEntry {
+                        ptr: entry.ptr,
+                        size: entry.size,
+                        ty: TypeId::VOID,
+                        val: ValueId::INVALID,
+                        const_mem: entry.const_mem,
+                    });
+                }
             }
         }
         common
@@ -1667,6 +1934,17 @@ fn intersect_pred_mem_states(
         }
     }
     intersected
+}
+
+/// Returns `true` when `inst` is a non-unwinding, non-diverging `InlineAsm` that
+/// cannot write memory (`nomem` or `readonly`), preserving GVN's `mem_state` across it.
+#[inline]
+fn is_readonly_no_unwind_inline_asm(func: &Function, inst: &Inst) -> bool {
+    func.aux_asm.get(inst.aux as usize).is_some_and(|asm| {
+        !asm.options.may_unwind
+            && !asm.options.noreturn
+            && (asm.options.nomem || asm.options.readonly)
+    })
 }
 
 /// Returns `true` when `inst` is a side-effect-free `InlineAsm` that neither reads nor
@@ -5112,5 +5390,261 @@ mod tests {
                 .any(|iid| cf.insts[iid.index()].op == Opcode::Load),
             "InlineAsm with clobbers must block GVN preheader Load(p) forwarding"
         );
+    }
+
+    #[test]
+    fn gvn_sret_narrow_const_memset_lifetime_and_readonly_asm_forwarding() {
+        use wz_ir::{AsmData, AsmOptions, ParamAttrs, Signature};
+
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+        // 1. Positive: sret zero store -> I64 + narrow I8/I32 loads across unrelated Lifetime
+        //    markers and a readonly (non-pure_asm) InlineAsm all forward to 0.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let sig = Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust)
+                .with_param_attrs(vec![ParamAttrs::SRET]);
+            let fid = mb.declare_function_with_meta(
+                "sret_zero_fwd",
+                sig,
+                wz_ir::FunctionMeta::new(target.features),
+            );
+            let caller = mb.declare_function(
+                "sret_zero_caller",
+                vec![],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let other_slot = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let z64 = fb.const_zero(TypeId::I64);
+                let off4 = fb.const_int(TypeId::I64, 4);
+                fb.store(out, z64, 8);
+                fb.lifetime_start(other_slot);
+                fb.lifetime_end(other_slot);
+                let ro_asm = AsmData {
+                    template: "nop".to_string(),
+                    operands: vec![],
+                    clobbers: vec!["cc".to_string()],
+                    options: AsmOptions {
+                        readonly: true,
+                        ..AsmOptions::default()
+                    },
+                };
+                let _ = fb.inline_asm(ro_asm, TypeId::VOID);
+                let l64 = fb.load(out, TypeId::I64, 8);
+                let l8 = fb.load(out, TypeId::I8, 1);
+                let p4 = fb.ptr_offset(out, off4);
+                let l32 = fb.load(p4, TypeId::I32, 4);
+                let l8_64 = fb.cast(Opcode::ZExt, l8, TypeId::I64);
+                let l32_64 = fb.cast(Opcode::ZExt, l32, TypeId::I64);
+                let s1 = fb.add(l64, l8_64);
+                let s2 = fb.add(s1, l32_64);
+                fb.ret(&[s2]);
+                fb.finish();
+            }
+            {
+                let mut fb = mb.build_function(caller);
+                let s = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let p = fb.addr_of_slot(s);
+                let r = fb.call(fid, &[p], TypeId::I64, None, None).unwrap();
+                fb.ret(&[r]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let loads = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(loads, 0, "all sret zero/narrow loads must forward across unrelated lifetime + readonly asm");
+            // `wz_ir::Interpreter` returns `Err(UnsupportedInlineAsm)` on `InlineAsm`,
+            // so soundness is checked via `verify_module` + IR assertions above (non-asm
+            // forwarding subtests below run differential checks under `Interpreter`).
+            let _ = caller;
+        }
+
+        // 2. Positive: little-endian narrow load from ConstInt store & Memset(0xff, 8) & 2-pred merge.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "le_const_and_memset_fwd",
+                vec![TypeId::I1],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_merge;
+            {
+                let mut fb = mb.build_function(fid);
+                let flag = fb.param(0);
+                let slot_a = fb.create_slot(8, 8);
+                let slot_b = fb.create_slot(8, 8);
+                let slot_c = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                let bb_t = fb.create_block();
+                let bb_f = fb.create_block();
+                bb_merge = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let pa = fb.addr_of_slot(slot_a);
+                let pb = fb.addr_of_slot(slot_b);
+                let pc = fb.addr_of_slot(slot_c);
+                let off1 = fb.const_int(TypeId::I64, 1);
+                let c_magic = fb.const_int(TypeId::I64, 0x0102_0304_0506_0708);
+                fb.store(pa, c_magic, 8);
+                let pa1 = fb.ptr_offset(pa, off1);
+                let b1 = fb.load(pa1, TypeId::I8, 1);
+                let b1_64 = fb.cast(Opcode::ZExt, b1, TypeId::I64);
+                let cff = fb.const_int(TypeId::I8, 0xff);
+                let c8 = fb.const_int(TypeId::I64, 8);
+                fb.memset(pb, cff, c8, 8, false);
+                let m8 = fb.load(pb, TypeId::I8, 1);
+                let m8_64 = fb.cast(Opcode::ZExt, m8, TypeId::I64);
+                let sum0 = fb.add(b1_64, m8_64);
+                fb.branch(flag, bb_t, bb_f);
+
+                fb.switch_to_block(bb_t);
+                let z_t = fb.const_zero(TypeId::I64);
+                fb.store(pc, z_t, 8);
+                fb.jump(bb_merge);
+
+                fb.switch_to_block(bb_f);
+                let zb = fb.const_zero(TypeId::I8);
+                fb.memset(pc, zb, c8, 8, false);
+                fb.jump(bb_merge);
+
+                fb.switch_to_block(bb_merge);
+                let mc = fb.load(pc, TypeId::I64, 8);
+                let out = fb.add(sum0, mc);
+                fb.ret(&[out]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let total_loads: usize = (0..f.blocks.len())
+                .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(total_loads, 0, "LE sub-slice, memset(0xff), and merged zero loads must all forward");
+            for flag in [true, false] {
+                let res = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default())
+                    .run(fid, &[wz_ir::InterpValue::bool_val(flag)])
+                    .unwrap();
+                assert_eq!(
+                    res.status,
+                    wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(0x07 + 0xff)]),
+                    "unexpected value for flag={flag}"
+                );
+            }
+        }
+
+        // 3. Negative: aliasing partial Store, matching LifetimeEnd, and writable InlineAsm
+        //    must each block forwarding.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_forwarding_blockers",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let slot = fb.create_slot(8, 8);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let z64 = fb.const_zero(TypeId::I64);
+                let off2 = fb.const_int(TypeId::I64, 2);
+                let c5 = fb.const_int(TypeId::I8, 5);
+                fb.store(out, z64, 8);
+                let o2 = fb.ptr_offset(out, off2);
+                fb.store(o2, c5, 1);
+                let l_alias = fb.load(out, TypeId::I64, 8);
+
+                let sp = fb.addr_of_slot(slot);
+                fb.store(sp, z64, 8);
+                fb.lifetime_end(slot);
+                let l_life = fb.load(sp, TypeId::I64, 8);
+
+                fb.store(out, z64, 8);
+                let rw_asm = AsmData {
+                    template: "nop".to_string(),
+                    operands: vec![],
+                    clobbers: vec![],
+                    options: AsmOptions::default(),
+                };
+                let _ = fb.inline_asm(rw_asm, TypeId::VOID);
+                let l_asm = fb.load(out, TypeId::I64, 8);
+
+                let s1 = fb.add(l_alias, l_life);
+                let s2 = fb.add(s1, l_asm);
+                fb.ret(&[s2]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg.clone());
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let loads = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(loads, 3, "partial aliasing store, matching LifetimeEnd, and rw InlineAsm must block forwarding");
+        }
+
+        // 4. Negative: negative relative offset (d_load.const_off < d_store.const_off) must NOT
+        //    underflow/wrap and forward from a store at a higher offset.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "neg_negative_rel_offset",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let out = fb.param(0);
+                let bb0 = fb.create_block();
+                fb.switch_to_block(bb0);
+                let off8 = fb.const_int(TypeId::I64, 8);
+                let p8 = fb.ptr_offset(out, off8);
+                let c_magic = fb.const_int(TypeId::I64, 0x1122_3344_5566_7788);
+                fb.store(p8, c_magic, 8);
+                let b0 = fb.load(out, TypeId::I8, 1);
+                let res = fb.cast(Opcode::ZExt, b0, TypeId::I64);
+                fb.ret(&[res]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let loads = f
+                .block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(loads, 1, "load before stored offset must NOT wrap-forward");
+        }
     }
 }

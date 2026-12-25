@@ -114,7 +114,7 @@ impl FunctionPass for SinkColdDefsPass {
             if has_exit_candidate
                 && crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
             {
-                for _ in 0..4 {
+                for _ in 0..16 {
                     let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                     if loops.loops.is_empty() {
                         break;
@@ -820,6 +820,7 @@ fn sink_loop_exit_only_defs(
         // Collect unique single-predecessor non-EH exit blocks.
         let mut single_pred_exits: Vec<(BlockId, BlockId)> = Vec::new();
         let mut has_any_branch_exit = false;
+        let mut has_any_non_eh_exit = false;
         for &bb in &lp.blocks {
             let term_id = func.blocks[bb.index()].last_inst;
             if term_id.is_invalid() {
@@ -840,6 +841,7 @@ fn sink_loop_exit_only_defs(
                 if !is_non_eh_block(func, succ) {
                     continue;
                 }
+                has_any_non_eh_exit = true;
                 if is_split_branch {
                     has_any_branch_exit = true;
                 }
@@ -851,7 +853,7 @@ fn sink_loop_exit_only_defs(
                 }
             }
         }
-        if single_pred_exits.is_empty() && !has_any_branch_exit {
+        if single_pred_exits.is_empty() && !has_any_branch_exit && !has_any_non_eh_exit {
             continue;
         }
 
@@ -946,10 +948,54 @@ fn sink_loop_exit_only_defs(
             op_buf.clear();
             for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
 
-            // Shape 1: single-predecessor exit dominating every live use (including Phi preds).
+            // Shape 0 & 1: sink directly into a dominating non-EH exit block outside the loop
+            // (LCA covers multi-predecessor exits with non-Phi uses, e.g. `memchr` match-exit
+            // blocks where `hdr` dominates `found`; single-pred fallback preserves prior behavior).
             let no_in_loop_phi_pred = sites
                 .iter()
                 .all(|&(dom_bb, _, _, _)| !loop_blocks.contains(&dom_bb));
+            if no_in_loop_phi_pred {
+                let mut lca = sites[0].0;
+                for &(dom_bb, _, _, _) in &sites[1..] {
+                    lca = dom_lca(dom, lca, dom_bb);
+                    if lca.is_invalid() {
+                        break;
+                    }
+                }
+                if lca.is_valid()
+                    && lca != def_bb
+                    && !loop_blocks.contains(&lca)
+                    && loops.loop_depth(lca) < lp.depth
+                    && is_non_eh_block(func, lca)
+                    && dom.dominates(def_bb, lca)
+                    && sites.iter().all(|&(dom_bb, inst_bb, _, is_phi)| {
+                        !(is_phi && inst_bb == lca) && dom.dominates(lca, dom_bb)
+                    })
+                    && let Some(insert_before) = find_insert_point(func, lca, res)
+                    && insert_before != iid
+                    && inst_operands_dominate_block(
+                        func,
+                        dom,
+                        &op_buf,
+                        lca,
+                        Some(insert_before),
+                    )
+                {
+                    move_inst_before(func, iid, insert_before);
+                    for &op in &op_buf {
+                        if let Some(op_sites) = use_sites.get_mut(&op) {
+                            for site in op_sites.iter_mut() {
+                                if site.2 == iid && !site.3 {
+                                    site.0 = lca;
+                                    site.1 = lca;
+                                }
+                            }
+                        }
+                    }
+                    moved_any = true;
+                    continue;
+                }
+            }
             if no_in_loop_phi_pred && !single_pred_exits.is_empty() {
                 let mut target_exit: Option<BlockId> = None;
                 for &(_, exit_bb) in &single_pred_exits {
@@ -1936,16 +1982,76 @@ mod tests {
             fb.finish();
         }
         let mut multi_mod = mb.finish();
-        let before_multi = block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr);
         let mut analyses = FunctionAnalysisCache::default();
         SinkColdDefsPass
             .run(multi_mod.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
             .unwrap();
         verify_module(&multi_mod).unwrap();
+        let mf = multi_mod.defined_func(fid).unwrap();
+        assert!(
+            !block_ops(mf, bb_hdr).contains(&Opcode::Sub),
+            "dominated multi-predecessor exit should receive sunk exit-only defs via Shape 0 LCA"
+        );
+        assert!(
+            block_ops(mf, bb_exit).contains(&Opcode::Sub),
+            "sunk Sub must land in dominated multi-pred bb_exit"
+        );
+
+        // Non-dominated multi-predecessor exit (`bb0 -> bb_exit` bypasses `bb_hdr`):
+        // defs inside `bb_hdr` MUST NOT sink into `bb_exit`.
+        let mut mb_nd = ModuleBuilder::new(target);
+        let fid_nd = mb_nd.declare_function(
+            "no_sink_nondom_exit",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let hdr_nd;
+        {
+            let mut fb = mb_nd.build_function(fid_nd);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            hdr_nd = fb.create_block();
+            let bb_latch = fb.create_block();
+            let bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let has_iters = fb.icmp(ICmpPred::Ne, n, zero);
+            fb.branch(has_iters, hdr_nd, bb_exit);
+
+            fb.switch_to_block(hdr_nd);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, zero)]);
+            let p_cur = fb.ptr_offset(p, i);
+            let b = fb.load(p_cur, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let exit_add = fb.add(i, one);
+            fb.switch(b64, bb_latch, vec![(0, bb_exit)]);
+
+            fb.switch_to_block(bb_latch);
+            let next_i = fb.add(i, one);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+            fb.add_phi_incoming(i_phi, bb_latch, next_i);
+            fb.branch(cont, hdr_nd, bb_exit);
+
+            fb.switch_to_block(bb_exit);
+            let (_, val) = fb.phi(TypeId::I64, &[(bb0, zero), (hdr_nd, exit_add), (bb_latch, next_i)]);
+            fb.ret(&[val]);
+            fb.finish();
+        }
+        let mut nd_mod = mb_nd.finish();
+        let before_nd = block_ops(nd_mod.defined_func(fid_nd).unwrap(), hdr_nd);
+        let mut analyses_nd = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(nd_mod.defined_func_mut(fid_nd).unwrap(), None, &cfg, &mut analyses_nd)
+            .unwrap();
+        verify_module(&nd_mod).unwrap();
         assert_eq!(
-            block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr),
-            before_multi,
-            "multi-predecessor exit must NOT receive sunk defs"
+            block_ops(nd_mod.defined_func(fid_nd).unwrap(), hdr_nd),
+            before_nd,
+            "non-dominated multi-predecessor exit (with pre-loop bb0 -> bb_exit edge and Switch exit) must NOT sink defs from hdr_nd"
         );
 
         // Single-predecessor exit block: pure exit-only chain MUST sink into `bb_exit`.
@@ -2256,5 +2362,83 @@ mod tests {
         assert!(!match_ops.contains(&Opcode::Shl) && !match_ops.contains(&Opcode::Or));
         let pack_ops = block_ops(f, bb_pack);
         assert!(pack_ops.contains(&Opcode::Shl) && pack_ops.contains(&Opcode::Or));
+    }
+
+    #[test]
+    fn sink_loop_exit_only_add_into_multi_pred_exit_lca() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sink_add_to_multi_pred_exit",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_found);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_chk = fb.create_block();
+            let bb_latch = fb.create_block();
+            bb_found = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            let cold_off = fb.add(i, c16);
+            let p = fb.ptr_offset(base, i);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let hit0 = fb.icmp(ICmpPred::Eq, b64, c1);
+            fb.branch(hit0, bb_found, bb_chk);
+
+            fb.switch_to_block(bb_chk);
+            let hit1 = fb.icmp(ICmpPred::Eq, b64, c16);
+            fb.branch(hit1, bb_found, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let i_next = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(bb_found);
+            let out = fb.add(cold_off, c1);
+            fb.ret(&[out]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !block_ops(f, bb_hdr).contains(&Opcode::Add),
+            "exit-only Add must sink out of loop header into multi-pred exit LCA"
+        );
+        assert_eq!(
+            block_ops(f, bb_found)
+                .iter()
+                .filter(|&&op| op == Opcode::Add)
+                .count(),
+            2,
+            "sunk Add must land in bb_found before its user"
+        );
     }
 }

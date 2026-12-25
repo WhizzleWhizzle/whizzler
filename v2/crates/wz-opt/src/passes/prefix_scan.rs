@@ -2984,12 +2984,29 @@ fn analyze_guarded_dp_prefix_scan(
                         return None;
                     };
                 let cold_last = func.blocks[cold_arm.index()].last_inst;
-                if cold_last.is_invalid()
-                    || !matches!(
-                        func.insts[cold_last.index()].op,
-                        Opcode::Unreachable | Opcode::Trap
-                    )
-                {
+                if cold_last.is_invalid() {
+                    return None;
+                }
+                let cold_is_trap = match func.insts[cold_last.index()].op {
+                    Opcode::Unreachable | Opcode::Trap => true,
+                    Opcode::Jump => func
+                        .inst_raw_operands(&func.insts[cold_last.index()])
+                        .first()
+                        .copied()
+                        .map(BlockId::new)
+                        .is_some_and(|tgt| {
+                            !loop_blocks.contains(&tgt) && {
+                                let tgt_last = func.blocks[tgt.index()].last_inst;
+                                tgt_last.is_valid()
+                                    && matches!(
+                                        func.insts[tgt_last.index()].op,
+                                        Opcode::Unreachable | Opcode::Trap
+                                    )
+                            }
+                        }),
+                    _ => false,
+                };
+                if !cold_is_trap {
                     return None;
                 }
                 raw_guards.push((stage_idx, gcond, cont_on_true));

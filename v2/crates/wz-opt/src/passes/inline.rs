@@ -210,6 +210,11 @@ fn contains_mangled_drop_ident(name: &str) -> bool {
     false
 }
 
+fn is_fmt_debug_display_name(name: &str) -> bool {
+    name.contains("::fmt::")
+        || ((name.contains("Debug") || name.contains("Display")) && name.contains("fmt"))
+}
+
 fn is_drop_glue_name(name: &str) -> bool {
     if name.contains("drop_glue")
         || name.contains("drop_in_place")
@@ -838,6 +843,16 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             if !callee.meta.always_inline {
+                // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
+                // instead of duplicating large formatters into every reference-impl wrapper.
+                if call_site_tier != Tier::Hot
+                    && caller_non_cold_insts <= 12
+                    && callee_inst_count > 80
+                    && !summary.is_drop_glue
+                    && is_fmt_debug_display_name(&callee.name)
+                {
+                    continue;
+                }
                 let caller_site_count = total_callers.get(&callee_id).copied().unwrap_or(0);
                 let mut threshold =
                     cfg.target
@@ -7133,6 +7148,136 @@ mod tests {
             count_calls(worker_run, large_ptr_callee),
             0,
             "single-caller internal Tier::Hot callee with 144B slot arg (<=1200 insts) must inline"
+        );
+    }
+
+    #[test]
+    fn fmt_debug_display_thunk_guard_blocks_large_non_loop_only() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let build_fmt = |mb: &mut ModuleBuilder, name: &str, n_adds: usize| -> FuncId {
+            let fid = mb.declare_function(
+                name,
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let mut x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let one = fb.const_int(TypeId::I64, 1);
+            for _ in 0..n_adds {
+                x = fb.add(x, one);
+            }
+            fb.ret(&[x]);
+            fb.finish();
+            fid
+        };
+
+        let big_fmt = build_fmt(&mut mb, "<ItemBody as core::fmt::Debug>::fmt", 90);
+        let small_fmt = build_fmt(&mut mb, "<Small as core::fmt::Debug>::fmt", 40);
+
+        let ref_thunk_big = mb.declare_function(
+            "<&ItemBody as core::fmt::Debug>::fmt",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(ref_thunk_big);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r = fb.call(big_fmt, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let ref_thunk_small = mb.declare_function(
+            "<&Small as core::fmt::Debug>::fmt",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(ref_thunk_small);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let r = fb.call(small_fmt, &[x], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let hot_caller = mb.declare_function(
+            "hot_fmt_loop_caller",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(hot_caller);
+            let n = fb.param(0);
+            let bb0 = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(bb0);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(bb0, z)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(bb0, z)]);
+            let cont = fb.icmp(wz_ir::ICmpPred::Ult, i, n);
+            fb.branch(cont, body, exit);
+            fb.switch_to_block(body);
+            let next_a = fb.call(big_fmt, &[acc], TypeId::I64, None, None).unwrap();
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(ip, body, next_i);
+            fb.add_phi_incoming(ap, body, next_a);
+            fb.jump(hdr);
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = AnalysisCache::new();
+        InlinePass.run(&mut module, &cfg, &mut cache, None).unwrap();
+        verify_module(&module).unwrap();
+
+        let count_calls = |caller_fid: FuncId, target_fid: FuncId| -> usize {
+            let cf = module.defined_func(caller_fid).unwrap();
+            (0..cf.blocks.len())
+                .flat_map(|bi| cf.block_insts(BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = cf.insts[iid.index()];
+                    inst.op == Opcode::Call
+                        && matches!(
+                            cf.aux_calls[inst.aux as usize].target,
+                            CallTarget::Direct(cid) if cid == target_fid
+                        )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_calls(ref_thunk_big, big_fmt),
+            1,
+            "tiny non-loop Debug/Display forwarding thunk must NOT inline >80-inst formatter"
+        );
+        assert_eq!(
+            count_calls(ref_thunk_small, small_fmt),
+            0,
+            "tiny forwarding thunk may still inline small <=60-inst formatter"
+        );
+        assert_eq!(
+            count_calls(hot_caller, big_fmt),
+            0,
+            "Tier::Hot loop call to Debug::fmt must NOT be blocked by thunk guard"
         );
     }
 }
