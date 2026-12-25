@@ -92,15 +92,16 @@ use crate::cx::{WzCodegenCx, WzModule};
 use crate::debuginfo::{COVERAGE_UNSUPPORTED_MSG, DebugUnitInfo};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::{
-    LtoInputModule, WzThinData, compute_cross_partition_refs, dedup_cross_partition_rodata,
-    dedup_identical_functions, dedup_identical_partition_functions_with_max_rounds,
-    gc_and_reinternalize_partitions, gc_dead_module_items, hide_non_exported_exe_symbols,
-    import_immutable_rodata_into_partitions, import_thin_functions, internalize_partition_module,
-    internalize_thin_module_with_keep, is_object_member_name,
-    mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
-    merge_and_icf_post_late_partitions, merge_lto_modules, module_inst_weight,
-    partition_modules_balanced_disambiguated, recompute_partitions_extern_nounwind,
-    select_reachable_modules, select_reachable_modules_with_dedup,
+    LtoInputModule, ThinImportBudget, WzThinData, compute_cross_partition_refs,
+    dedup_cross_partition_rodata, dedup_identical_functions,
+    dedup_identical_partition_functions_with_max_rounds, gc_and_reinternalize_partitions,
+    gc_dead_module_items, hide_non_exported_exe_symbols, import_immutable_rodata_into_partitions,
+    import_thin_functions, internalize_partition_module, internalize_thin_module_with_keep,
+    is_object_member_name, mark_non_addr_taken_functions_unnamed_addr,
+    mark_partition_non_addr_taken_unnamed_addr, merge_and_icf_post_late_partitions,
+    merge_lto_modules, module_inst_weight, partition_modules_balanced_disambiguated,
+    recompute_partitions_extern_nounwind, select_reachable_modules,
+    select_reachable_modules_with_dedup,
 };
 use crate::pre_lto::{
     ModuleSymbolSummary, WzModuleBuffer, WzModuleMeta, WzSymbolSummary, decode_wzlt_bundle_full,
@@ -8763,7 +8764,12 @@ fn materialize_cross_crate_lto(
                 .collect()
         };
         let roots_vec: Vec<String> = external_roots.iter().cloned().collect();
-        let thin_data = WzThinData::build_with_imports(
+        let import_budget = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
+            ThinImportBudget::for_fat_cgu1(tm.opt_level)
+        } else {
+            ThinImportBudget::for_opt_level(tm.opt_level)
+        };
+        let thin_data = WzThinData::build_with_imports_budget(
             &roots_vec,
             summaries,
             |idx| {
@@ -8772,6 +8778,7 @@ fn materialize_cross_crate_lto(
                     .map(|(ir, meta)| (ir, &meta.extern_data, &meta.fn_link_sections, &meta.data_link_sections))
             },
             tm.opt_level,
+            import_budget,
         );
         log_lto(format!(
             "[wz-lto] krate={krate} branch=thin-part parts={} merge_post_late={merge_post_late} part_ms={part_ms}",
@@ -9725,7 +9732,7 @@ fn emit_partitions_parallel(
                         }
                     }
                 }
-                recompute_partitions_extern_nounwind(&post_early, &[], 3)
+                recompute_partitions_extern_nounwind(&post_early, &[], 6)
             } else {
                 pre_early_nounwind
             };
