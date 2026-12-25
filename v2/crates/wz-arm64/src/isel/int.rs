@@ -8,7 +8,7 @@ use crate::CodegenError;
 use crate::enc::{
     A64Inst, AddSubOp, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp, DataProc1Op, DataProc2Op,
     DataProc3Op, ElemSize, Extend, FpSize, Gpr, LogicImmOp, LogicOp, Shift, Size, VArr,
-    VecAcrossOp, VecUnOp,
+    VecAcrossOp, VecBinOp, VecUnOp,
 };
 use crate::regs::px;
 use crate::vcode::{MKind, OpList};
@@ -982,6 +982,30 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
+        // Avoid GPR<->NEON round-trips when `Popcnt(I64)` consumes a value already in a
+        // SIMD `D` register (optionally masked by a repeating byte constant such as
+        // `0x8888_8888_8888_8888` from `shrn.8b` + `and` + `popcnt`).
+        if op == Opcode::Popcnt
+            && bits == 64
+            && let Some((src, is_vec_extract, mask_byte)) = self.match_popcnt_neon_src(a)
+        {
+            let v = if is_vec_extract {
+                self.regs(src)?[0]
+            } else {
+                self.reg(src)?
+            };
+            let masked = if let Some(b) = mask_byte {
+                let mv = self.vconst([b; 16]);
+                let t = self.new_f();
+                self.real(|o| A64Inst::vec(VecBinOp::And, VArr::B8, o.dv(t), o.uv(v), o.uv(mv)));
+                t
+            } else {
+                v
+            };
+            let out = self.popcnt_v64(masked);
+            self.set1(res, out);
+            return Ok(());
+        }
         let size = sz(bits);
         let skip_zext = self.is_low_bits_only(res);
         let ra = self.reg(a)?;
@@ -1032,6 +1056,69 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// Matches a 64-bit `Popcnt` operand of the form `v64` or `And(v64, repeating_byte_mask)`
+    /// where `v64` is already in a NEON/FP register (`Bitcast(F64 -> I64)` or lane-0
+    /// `VecExtractLane` of `I64`). Returns `(src_val, is_vec_extract, optional_mask_byte)`.
+    fn match_popcnt_neon_src(&self, mut a: ValueId) -> Option<(ValueId, bool, Option<u8>)> {
+        let mut mask_byte = None;
+        if let Some(def) = self.def_inst(a)
+            && def.op == Opcode::And
+        {
+            let ops = self.f.inst_raw_operands(def);
+            if ops.len() == 2 {
+                let (x, y) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let try_mask = |v: ValueId, k: ValueId| -> Option<(ValueId, u8)> {
+                    let c = self.const_int(k)? as u64;
+                    let b = (c & 0xff) as u8;
+                    (b != 0 && b != 0xff && c == u64::from(b) * 0x0101_0101_0101_0101)
+                        .then_some((v, b))
+                };
+                if let Some((v, b)) = try_mask(x, y).or_else(|| try_mask(y, x))
+                    && !self.is_fused(v)
+                {
+                    a = v;
+                    mask_byte = Some(b);
+                }
+            }
+        }
+        let def = self.def_inst(a)?;
+        match def.op {
+            Opcode::Bitcast => {
+                let inner = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                (self.ty(inner) == TypeId::F64 && !self.is_fused(inner))
+                    .then_some((inner, false, mask_byte))
+            }
+            Opcode::VecExtractLane if def.aux == 0 => {
+                let vec = ValueId::new(*self.f.inst_raw_operands(def).first()?);
+                matches!(self.ty(vec).vec_info(), Some((_, wz_ir::LaneType::I64, _)))
+                    .then_some(())?;
+                (!self.is_fused(vec)).then_some((vec, true, mask_byte))
+            }
+            _ => None,
+        }
+    }
+
+    /// Population count of the low 64 bits of a vector/FP register via NEON `cnt`/`addv`.
+    fn popcnt_v64(&mut self, src: VReg) -> VReg {
+        let c = self.new_f();
+        self.real(|o| A64Inst::vec_un(VecUnOp::Cnt, VArr::B8, o.dv(c), o.uv(src)));
+        let s = self.new_f();
+        self.real(|o| A64Inst::VecAcross {
+            op: VecAcrossOp::Addv,
+            arr: VArr::B8,
+            rd: o.dv(s),
+            rn: o.uv(c),
+        });
+        let d = self.new_g();
+        self.real(|o| A64Inst::VecUmov {
+            elem: ElemSize::B,
+            rd: o.dg(d),
+            rn: o.uv(s),
+            index: 0,
+        });
+        d
+    }
+
     /// Population count of one or two 64-bit registers via NEON `cnt`/`addv`.
     fn popcnt(&mut self, regs: &[VReg]) -> VReg {
         let v = self.new_f();
@@ -1042,33 +1129,31 @@ impl Lower<'_> {
             rd: o.dv(v),
             rn: o.ug(lo),
         });
-        let (src, arr) = if regs.len() == 2 {
-            let hi = regs[1];
-            let v2 = self.new_f();
-            // Insert into lane 1 (tied: read-modify-write of the vector register).
-            let mut o = crate::vcode::OpList::default();
-            let rd = crate::enc::VReg::new(o.raw(wz_regalloc::Operand::Def(v2, wz_regalloc::Constraint::Tied(1))));
-            let _src = o.uv(v);
-            let rn = o.ug(hi);
-            self.emit(
-                crate::vcode::MKind::Real(A64Inst::VecInsGpr {
-                    elem: ElemSize::D,
-                    rd,
-                    index: 1,
-                    rn,
-                }),
-                o,
-            );
-            (v2, VArr::B16)
-        } else {
-            (v, VArr::B8)
-        };
+        if regs.len() != 2 {
+            return self.popcnt_v64(v);
+        }
+        let hi = regs[1];
+        let v2 = self.new_f();
+        // Insert into lane 1 (tied: read-modify-write of the vector register).
+        let mut o = crate::vcode::OpList::default();
+        let rd = crate::enc::VReg::new(o.raw(wz_regalloc::Operand::Def(v2, wz_regalloc::Constraint::Tied(1))));
+        let _src = o.uv(v);
+        let rn = o.ug(hi);
+        self.emit(
+            crate::vcode::MKind::Real(A64Inst::VecInsGpr {
+                elem: ElemSize::D,
+                rd,
+                index: 1,
+                rn,
+            }),
+            o,
+        );
         let c = self.new_f();
-        self.real(|o| A64Inst::vec_un(VecUnOp::Cnt, arr, o.dv(c), o.uv(src)));
+        self.real(|o| A64Inst::vec_un(VecUnOp::Cnt, VArr::B16, o.dv(c), o.uv(v2)));
         let s = self.new_f();
         self.real(|o| A64Inst::VecAcross {
             op: VecAcrossOp::Addv,
-            arr,
+            arr: VArr::B16,
             rd: o.dv(s),
             rn: o.uv(c),
         });
@@ -3574,23 +3659,55 @@ impl Lower<'_> {
         try_match(a, b).or_else(|| try_match(b, a))
     }
 
+    /// Returns `(min_k, span, mask)` for a non-contiguous constant [`OrBitmaskMatch`],
+    /// shifting `mask << min_k` so `min_k == 0` whenever the shifted span stays within
+    /// `0..=63` without overflowing `u64` (eliminating `sub diff, x, #min_k`).
+    pub(crate) fn normalize_or_bitmask(bm: &OrBitmaskMatch) -> (u64, u64, u64) {
+        if bm.mask_reg.is_none()
+            && bm.min_k > 0
+            && bm.min_k < 64
+            && bm.span < 64
+            && let Some(shifted_span) = bm.min_k.checked_add(bm.span)
+            && shifted_span <= 63
+            && (bm.mask >> (64 - bm.min_k)) == 0
+        {
+            (0, shifted_span, bm.mask << bm.min_k)
+        } else {
+            (bm.min_k, bm.span, bm.mask)
+        }
+    }
+
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
     ///
     /// - Contiguous constant range (`mask == full_span_mask`):
     ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
-    /// - Sparse constant or register bitmask:
-    ///   `diff = x - min_k; bit = lsrv(mask, diff); tmp = bit & 1;`
-    ///   `cmp diff, #span; ccmp tmp, #0, #0b0100 (Z=1), lo/ls` -> `Cond::Ne`.
+    /// - Sparse constant or register bitmask (shifted to `min_k = 0` when `min_k + span <= 63`):
+    ///   `diff = x - eff_min_k; bit = lsrv(eff_mask, diff); tmp = bit & 1;`
+    ///   `cmp diff, #eff_span; ccmp tmp, #0, #0b0100 (Z=1), lo/ls` -> `Cond::Ne`.
     ///   When `diff` is out of range, `ccmp` forces `Z=1` so `Cond::Ne` is false
     ///   even if `lsrv` wrapped `diff mod 64` onto a set bit.
     pub(crate) fn emit_or_bitmask_flags(&mut self, bm: &OrBitmaskMatch) -> Result<Cond, CodegenError> {
         let rx = self.reg(bm.x)?;
         let size = sz(bm.bits);
-        let diff = if bm.min_k == 0 {
+        let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
+        let is_full_span = bm.mask_reg.is_none() && {
+            let full_span_mask = if bm.exclusive_span {
+                u64::MAX >> (64 - bm.span)
+            } else {
+                u64::MAX >> (63 - bm.span)
+            };
+            bm.mask == full_span_mask
+        };
+        let (eff_min_k, eff_span, eff_mask) = if is_full_span {
+            (bm.min_k, bm.span, bm.mask)
+        } else {
+            Self::normalize_or_bitmask(bm)
+        };
+        let diff = if eff_min_k == 0 {
             rx
         } else {
             let d = self.new_g();
-            if let Some((imm12, lsl12)) = addsub_imm(bm.min_k) {
+            if let Some((imm12, lsl12)) = addsub_imm(eff_min_k) {
                 self.real(|o| A64Inst::AddSubImm {
                     op: AddSubOp::Sub,
                     size,
@@ -3600,29 +3717,21 @@ impl Lower<'_> {
                     lsl12,
                 });
             } else {
-                let k = self.iconst(bm.min_k);
+                let k = self.iconst(eff_min_k);
                 self.real(|o| A64Inst::add_reg(AddSubOp::Sub, size, o.dg(d), o.ug(rx), o.ug(k)));
             }
             d
         };
 
-        let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
-        if bm.mask_reg.is_none() {
-            let full_span_mask = if bm.exclusive_span {
-                u64::MAX >> (64 - bm.span)
-            } else {
-                u64::MAX >> (63 - bm.span)
-            };
-            if bm.mask == full_span_mask {
-                self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
-                return Ok(cmp_cond);
-            }
+        if is_full_span {
+            self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), eff_span as u16));
+            return Ok(cmp_cond);
         }
 
         // Materialize bit extraction BEFORE setting NZCV so nothing intervenes between `cmp` and `ccmp`.
         let rmask = match bm.mask_reg {
             Some(mv) => self.reg(mv)?,
-            None => self.iconst(bm.mask),
+            None => self.iconst(eff_mask),
         };
         let bit = self.rrr(
             |d, n, m| A64Inst::shift_reg(Shift::Lsr, Size::X, d, n, m),
@@ -3633,7 +3742,7 @@ impl Lower<'_> {
             |d, n| A64Inst::logic_imm(LogicImmOp::And, Size::W, d, n, 1).expect("1 is a bitmask"),
             bit,
         );
-        self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), bm.span as u16));
+        self.real(|o| A64Inst::cmp_imm(size, o.ug(diff), eff_span as u16));
         self.real(|o| A64Inst::CondCompare {
             op: CondCmpOp::Ccmp,
             size: Size::W,
@@ -4710,6 +4819,68 @@ mod bitfield_tests {
             !real_ops.iter().any(|i| matches!(i, A64Inst::LogicalShifted { op: LogicOp::Eor, .. })),
             "i128 eq must not emit eor+eor: {real_ops:?}"
         );
+    }
+
+    #[test]
+    fn popcnt_of_masked_v64_stays_in_neon_without_fmov_roundtrip() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = wz_ir::Module::new(target);
+        let fid = m.define_function(
+            "popcnt_shrn_mask",
+            wz_ir::Signature::new(
+                vec![TypeId::V128_I64],
+                vec![TypeId::I64],
+                wz_target::CallingConv::C,
+            ),
+            None,
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let mut fb = wz_ir::FunctionBuilder::new(f);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let v = fb.param(0);
+            let lane = fb.vec_extract_lane(v, 0);
+            let mask = fb.const_int(TypeId::I64, 0x8888_8888_8888_8888);
+            let masked = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, lane, mask);
+            let cnt = fb.unop(Opcode::Popcnt, wz_ir::InstFlags::NONE, masked);
+            fb.ret(&[cnt]);
+        }
+        let func_syms: Vec<crate::enc::SymRef> =
+            (0..m.func_index.len() as u32).map(crate::enc::SymRef).collect();
+        let ctx = crate::ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled =
+            crate::compile_module_with_opt(&m, &ctx, wz_target::OptLevel::Default).unwrap();
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let fmov_x_d = |w: u32| (w & 0xFFFF_FC00) == 0x9E66_0000;
+        let fmov_d_x = |w: u32| (w & 0xFFFF_FC00) == 0x9E67_0000;
+        let and_8b = |w: u32| (w & 0xFFE0_FC00) == 0x0E20_1C00;
+        let cnt_8b = |w: u32| (w & 0xFFFF_FC00) == 0x0E20_5800;
+        let movi_88 = |w: u32| (w & 0xBFE0_FC00) == 0x0F00_E400;
+        assert!(
+            !ws.iter().any(|&w| fmov_x_d(w)) && !ws.iter().any(|&w| fmov_d_x(w)),
+            "must not emit cross-domain fmov x,d / fmov d,x: {ws:#x?}"
+        );
+        assert!(ws.iter().any(|&w| movi_88(w)), "expected movi #0x88: {ws:#x?}");
+        assert!(ws.iter().any(|&w| and_8b(w)), "expected and.8b: {ws:#x?}");
+        assert!(ws.iter().any(|&w| cnt_8b(w)), "expected cnt.8b: {ws:#x?}");
     }
 }
 

@@ -235,7 +235,7 @@ impl<'a> Allocator<'a> {
             .collect();
         let mut hint: Vec<Option<PReg>> = a.vregs.iter().map(|v| v.hint).collect();
         let mut hint_w: Vec<u64> = a.vregs.iter().map(|v| v.hint_weight).collect();
-        let const_remat: Vec<bool> = a
+        let mut const_remat: Vec<bool> = a
             .vregs
             .iter()
             .map(|v| {
@@ -250,6 +250,27 @@ impl<'a> Allocator<'a> {
                 )
             })
             .collect();
+        let mut const_01: Vec<bool> = a
+            .vregs
+            .iter()
+            .map(|v| matches!(v.remat, Some(RematKind::ConstInt(0 | 1))))
+            .collect();
+        let range_non_loop_call_free = |rs: &[VRange]| -> bool {
+            rs.iter().all(|r| {
+                let b_lo = a.block_of_point(r.from);
+                let b_hi = a.block_of_point(r.to.saturating_sub(1).max(r.from));
+                if b_lo > b_hi || !(b_lo..=b_hi).all(|bi| a.depth[bi] == 0) {
+                    return false;
+                }
+                let k = a.calls.partition_point(|&c| 2 * c < r.from);
+                !(k < a.calls.len() && 2 * a.calls[k] + 2 <= r.to)
+            })
+        };
+        let is_single_block = |rs: &[VRange]| -> bool {
+            rs.len() == 1
+                && a.block_of_point(rs[0].from)
+                    == a.block_of_point(rs[0].to.saturating_sub(1).max(rs[0].from))
+        };
 
         let mut merge = |x: VReg, y: VReg, force: bool, edge_w: u64, parent: &mut Vec<u32>| -> bool {
             let rx = find(parent, x.0);
@@ -263,8 +284,18 @@ impl<'a> Allocator<'a> {
             }
             // Never destroy a cheap constant's rematerializability by coalescing it into a
             // non-remat phi/copy bundle (which would pin a callee-saved register across loops).
+            // Conservatively allow single-block, non-loop, call-free `ConstInt(0 | 1)` to
+            // coalesce into a non-loop, call-free copy/phi bundle outside loops (`edge_w == 1`).
             if !force && const_remat[ix] != const_remat[iy] {
-                return false;
+                let (c_root, v_root) = if const_remat[ix] { (ix, iy) } else { (iy, ix) };
+                let allow_const01 = edge_w == 1
+                    && const_01[c_root]
+                    && is_single_block(&rr[c_root])
+                    && range_non_loop_call_free(&rr[c_root])
+                    && range_non_loop_call_free(&rr[v_root]);
+                if !allow_const01 {
+                    return false;
+                }
             }
             if !force && matches!((hint[ix], hint[iy]), (Some(p), Some(q)) if p != q) {
                 // Allow a strictly hotter loop edge to override a colder fixed hint,
@@ -280,6 +311,8 @@ impl<'a> Allocator<'a> {
             let merged = merge_sorted(&rr[ix], &rr[iy]);
             rr[ix] = merged;
             rr[iy] = Vec::new();
+            const_remat[ix] = const_remat[ix] && const_remat[iy];
+            const_01[ix] = const_01[ix] && const_01[iy];
             match (hint[ix], hint[iy]) {
                 (Some(_), Some(_)) => {
                     if hint_w[iy] > hint_w[ix] {
@@ -538,6 +571,29 @@ impl<'a> Allocator<'a> {
         }
     }
 
+    fn is_trivial_remat_no_loop_uses(&self, id: u32) -> bool {
+        let a = self.a;
+        let b = &self.bundles[id as usize];
+        !b.ranges.is_empty()
+            && b.ranges.iter().all(|r| {
+                let vi = &a.vregs[r.vreg as usize];
+                let cheap = match vi.remat {
+                    Some(RematKind::ConstInt(v)) => v <= 0xffff || (!v) <= 0xffff,
+                    Some(RematKind::ConstF32(0) | RematKind::ConstF64(0)) => true,
+                    Some(RematKind::ConstVecByte(_)) => true,
+                    _ => false,
+                };
+                if !cheap {
+                    return false;
+                }
+                let s = vi.occ.partition_point(|o| o.0 < r.from);
+                let e = vi.occ.partition_point(|o| o.0 < r.to);
+                vi.occ[s..e]
+                    .iter()
+                    .all(|o| a.depth[a.block_of_point(o.0)] == 0)
+            })
+    }
+
     fn assign(&mut self, id: u32, p: PReg) {
         let b = &mut self.bundles[id as usize];
         b.state = BState::Reg(p);
@@ -557,6 +613,11 @@ impl<'a> Allocator<'a> {
         if let BState::Reg(p) = b.state {
             for r in &b.ranges {
                 self.bmap[p.index()].remove(r.from);
+            }
+            // Clear sticky dirty mark once no bundle occupies this CSR so evicted
+            // high CSRs (e.g. x27/x28) do not stay preferred over lower CSRs (x19..x26).
+            if self.info.callee_saved.contains(p) && self.bmap[p.index()].0.is_empty() {
+                self.dirty_callee.remove(p);
             }
             if self.group_reg[g] == Some(p) {
                 self.group_reg[g] = None;
@@ -615,6 +676,16 @@ impl<'a> Allocator<'a> {
                     }
                     continue;
                 }
+            }
+            // Avoid burning callee-saved registers on single-instruction constants
+            // (e.g. small imm16 / 0.0 / byte-splat) that cross a call outside loops.
+            if !self.fast_o0
+                && !self.bundles[id as usize].minimal
+                && self.crosses_call(id)
+                && self.is_trivial_remat_no_loop_uses(id)
+            {
+                self.spill(id);
+                continue;
             }
             if let Some(&p) = cands.iter().find(|&&p| self.is_free(id, p)) {
                 self.assign(id, p);
@@ -1493,5 +1564,149 @@ mod tests {
             "loop-used GlobalAddr must not be evicted/rematerialized inside loop: {:?}",
             out.edits
         );
+    }
+
+    #[test]
+    fn const_zero_one_coalescing_allows_non_loop_call_free_and_blocks_loop_or_call() {
+        // 1. Positive: non-loop, call-free `ConstInt(0)` coalesces into copy target.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let c0 = t.remat_vreg(Gpr64, RematKind::ConstInt(0));
+        let v = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(c0, AnyReg)]);
+        t.mov(b0, v, c0);
+        t.inst(b0, vec![Use(v, Fixed(PReg(0)))]);
+        let f = t.finish();
+        let bs = bundles_of(&f);
+        assert!(bs.contains(&vec![c0.0, v.0]), "non-loop call-free ConstInt(0) should coalesce: {bs:?}");
+        let env = test_env();
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+
+        // 2. Positive: non-loop, call-free `ConstInt(1)` coalesces into merge phi.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let b1 = t.block(0);
+        let b2 = t.block(0);
+        let b3 = t.block(0);
+        let c1 = t.remat_vreg(Gpr64, RematKind::ConstInt(1));
+        let y = t.vreg(Gpr64);
+        let p = t.vreg(Gpr64);
+        t.inst(b0, vec![]);
+        t.inst(b1, vec![Def(c1, AnyReg)]);
+        t.inst(b1, vec![]);
+        t.inst(b2, vec![Def(y, AnyReg)]);
+        t.inst(b2, vec![]);
+        t.inst(b3, vec![Use(p, Fixed(PReg(0)))]);
+        t.inst(b3, vec![]);
+        t.edge(b0, b1);
+        t.edge(b0, b2);
+        t.edge(b1, b3);
+        t.edge(b2, b3);
+        t.phi(b3, p, &[c1, y]);
+        let f = t.finish();
+        let bs = bundles_of(&f);
+        assert!(
+            bs.iter().any(|b| b.contains(&c1.0) && b.contains(&p.0)),
+            "non-loop call-free ConstInt(1) phi should coalesce: {bs:?}"
+        );
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+
+        // 3. Negative: `ConstInt(0)` must NOT coalesce into a loop-carried phi.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let b1 = t.block(1);
+        let b2 = t.block(1);
+        let b3 = t.block(0);
+        let c0 = t.remat_vreg(Gpr64, RematKind::ConstInt(0));
+        let p = t.vreg(Gpr64);
+        let p_next = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(c0, AnyReg)]);
+        t.inst(b0, vec![]);
+        t.inst(b1, vec![Use(p, AnyReg)]);
+        t.inst(b1, vec![]);
+        t.inst(b2, vec![Def(p_next, AnyReg)]);
+        t.inst(b2, vec![]);
+        t.inst(b3, vec![Use(p, AnyReg)]);
+        t.inst(b3, vec![]);
+        t.edge(b0, b1);
+        t.edge(b1, b2);
+        t.edge(b1, b3);
+        t.edge(b2, b1);
+        t.phi(b1, p, &[c0, p_next]);
+        let bs = bundles_of(&t.finish());
+        assert!(bs.contains(&vec![c0.0]), "ConstInt(0) must not coalesce into loop phi: {bs:?}");
+
+        // 4. Negative: `ConstInt(0)` crossing a call must NOT coalesce.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let c0 = t.remat_vreg(Gpr64, RematKind::ConstInt(0));
+        let v = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(c0, AnyReg)]);
+        t.call(b0, vec![]);
+        t.mov(b0, v, c0);
+        t.inst(b0, vec![Use(v, AnyReg)]);
+        let bs = bundles_of(&t.finish());
+        assert_eq!(bs, vec![vec![c0.0], vec![v.0]], "ConstInt(0) crossing call must not coalesce: {bs:?}");
+
+        // 5. Negative: non-0/1 constant must NOT coalesce into non-remat copy target.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let c42 = t.remat_vreg(Gpr64, RematKind::ConstInt(42));
+        let v = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(c42, AnyReg)]);
+        t.mov(b0, v, c42);
+        t.inst(b0, vec![Use(v, AnyReg)]);
+        let bs = bundles_of(&t.finish());
+        assert_eq!(bs, vec![vec![c42.0], vec![v.0]], "ConstInt(42) must not coalesce: {bs:?}");
+    }
+
+    #[test]
+    fn non_loop_trivial_const_crossing_call_avoids_csr_and_unassign_clears_dirty_csr() {
+        // 1. Non-loop `ConstInt(5)` live across a call must rematerialize without dirtying a CSR.
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let c5 = t.remat_vreg(Gpr64, RematKind::ConstInt(5));
+        t.inst(b0, vec![Def(c5, AnyReg)]);
+        t.call(b0, vec![]);
+        t.inst(b0, vec![Use(c5, Fixed(PReg(0)))]);
+        t.call(b0, vec![]);
+        t.inst(b0, vec![Use(c5, Fixed(PReg(0)))]);
+        let f = t.finish();
+        let env = test_env();
+        let out = crate::allocate(&f, &env).unwrap();
+        crate::verify::verify(&f, &env, &out).unwrap();
+        assert!(
+            out.clobbered_callee_saved.is_empty(),
+            "non-loop trivial const crossing call must not allocate a CSR: {:?}",
+            out.clobbered_callee_saved
+        );
+
+        // 2. Unassigning the sole bundle on a high CSR clears `dirty_callee` so later
+        //    call-crossing bundles pack compactly from `callee[0]`.
+        let info = EnvInfo::new(&env);
+        let mut t2 = TFunc::new();
+        let b = t2.block(0);
+        let v = t2.vreg(Gpr64);
+        t2.inst(b, vec![Def(v, AnyReg)]);
+        t2.call(b, vec![]);
+        t2.inst(b, vec![Use(v, AnyReg)]);
+        let f2 = t2.finish();
+        let a2 = analyze(&f2, &info).unwrap();
+        let mut al = Allocator::new(&a2, &info).unwrap();
+        let high_csr = *info.callee[RegClass::Gpr64.index()].last().unwrap();
+        let low_csr = info.callee[RegClass::Gpr64.index()][0];
+        assert_ne!(high_csr, low_csr);
+        al.assign(0, high_csr);
+        assert!(al.dirty_callee.contains(high_csr));
+        al.unassign(0);
+        assert!(
+            !al.dirty_callee.contains(high_csr),
+            "evicting sole bundle on high CSR must clear dirty_callee"
+        );
+        let mut cands = Vec::new();
+        al.candidates_into(0, &mut cands);
+        assert_eq!(cands[0], low_csr, "call-crossing bundle must prefer lowest CSR: {cands:?}");
     }
 }

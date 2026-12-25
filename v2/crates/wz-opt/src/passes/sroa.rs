@@ -3136,7 +3136,7 @@ fn insert_same_size_cast_before(
 // dominated unrolled blocks while `[+0..8]` is updated per block).
 // ---------------------------------------------------------------------------
 
-const MAX_CONST_SLOT_BYTES: usize = 32;
+const MAX_CONST_SLOT_BYTES: usize = 64;
 
 fn fold_const_init_slot_loads(
     func: &mut Function,
@@ -3149,8 +3149,8 @@ fn fold_const_init_slot_loads(
     let mut disqualified = base_dq.to_vec();
 
     let num_slots = func.slots.len();
-    // Map qualifying slots (`<= 32B` and not base-disqualified) to a compact dense index so
-    // per-byte writer tracking stays O(qualifying_slots) instead of allocating 32*num_slots.
+    // Map qualifying slots (`<= 64B` and not base-disqualified) to a compact dense index so
+    // per-byte writer tracking stays O(qualifying_slots) instead of allocating 64*num_slots.
     let mut slot_to_cand = vec![u32::MAX; num_slots];
     let mut cand_slots: Vec<usize> = Vec::new();
     for (s_idx, slot) in func.slots.iter().enumerate() {
@@ -3168,7 +3168,7 @@ fn fold_const_init_slot_loads(
     let num_cands = cand_slots.len();
     let mut byte_write_bb: Vec<[Option<BlockId>; MAX_CONST_SLOT_BYTES]> =
         vec![[None; MAX_CONST_SLOT_BYTES]; num_cands];
-    let mut byte_multi_write: Vec<u32> = vec![0; num_cands];
+    let mut byte_multi_write: Vec<u64> = vec![0; num_cands];
     let mut cand_write_blocks: Vec<FxHashSet<BlockId>> = vec![FxHashSet::default(); num_cands];
     let mut cand_load_blocks: Vec<FxHashSet<BlockId>> = vec![FxHashSet::default(); num_cands];
     let mut slot_has_load = vec![false; num_slots];
@@ -3178,7 +3178,7 @@ fn fold_const_init_slot_loads(
                         slot_size: usize,
                         off_opt: Option<(usize, usize)>,
                         byte_write_bb: &mut [[Option<BlockId>; MAX_CONST_SLOT_BYTES]],
-                        byte_multi_write: &mut [u32],
+                        byte_multi_write: &mut [u64],
                         cand_write_blocks: &mut [FxHashSet<BlockId>]| {
         cand_write_blocks[c].insert(bb);
         if let Some((off, len)) = off_opt
@@ -3188,14 +3188,14 @@ fn fold_const_init_slot_loads(
             for k in off..off + len {
                 if let Some(prev) = byte_write_bb[c][k] {
                     if prev != bb {
-                        byte_multi_write[c] |= 1u32 << k;
+                        byte_multi_write[c] |= 1u64 << k;
                     }
                 } else {
                     byte_write_bb[c][k] = Some(bb);
                 }
             }
         } else {
-            byte_multi_write[c] = u32::MAX;
+            byte_multi_write[c] = u64::MAX;
         }
     };
 
@@ -3307,7 +3307,7 @@ fn fold_const_init_slot_loads(
             }
         }
         for k in 0..slot_size {
-            if (byte_multi_write[c] & (1u32 << k)) == 0
+            if (byte_multi_write[c] & (1u64 << k)) == 0
                 && let Some(wb) = byte_write_bb[c][k]
                 && cand_load_blocks[c].iter().any(|&lb| lb != wb)
             {
@@ -3485,7 +3485,7 @@ fn fold_const_init_slot_loads(
                 let mut exported = slot_bytes[local_i];
                 let mut any_some = false;
                 for k in 0..slot_size {
-                    if (byte_multi_write[c] & (1u32 << k)) != 0 || byte_write_bb[c][k] != Some(bb) {
+                    if (byte_multi_write[c] & (1u64 << k)) != 0 || byte_write_bb[c][k] != Some(bb) {
                         exported[k] = None;
                     } else if exported[k].is_some() {
                         any_some = true;
@@ -9684,5 +9684,58 @@ mod tests {
                 "Memset overwriting counter/bound field must not cause miscompilation"
             );
         }
+    }
+
+    #[test]
+    fn fold_const_init_slot_loads_handles_64_byte_slot() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "const_init_64b_slot",
+            vec![],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let slot = fb.create_slot(64, 16);
+            let bb0 = fb.create_block();
+            fb.switch_to_block(bb0);
+            let sp = fb.addr_of_slot(slot);
+            let zb = fb.const_zero(TypeId::I8);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let off32 = fb.const_int(TypeId::I64, 32);
+            let val = fb.const_int(TypeId::I8, 0x5a);
+            fb.memset(sp, zb, c64, 16, false);
+            let p32 = fb.ptr_offset(sp, off32);
+            fb.store(p32, val, 1);
+            let l0 = fb.load(sp, TypeId::I64, 8);
+            let l32 = fb.load(p32, TypeId::I8, 1);
+            let l32_64 = fb.cast(Opcode::ZExt, l32, TypeId::I64);
+            let sum = fb.add(l0, l32_64);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut pipe = crate::pipeline::OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            target,
+        ));
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.run_module(&mut m, None).unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        let loads = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(loads, 0, "64B const-init slot loads must fold to constants");
+        let res = wz_ir::Interpreter::new(&m, wz_ir::InterpConfig::default())
+            .run(fid, &[])
+            .unwrap();
+        assert_eq!(
+            res.status,
+            wz_ir::InterpStatus::Returned(vec![wz_ir::InterpValue::i64(0x5a)])
+        );
     }
 }

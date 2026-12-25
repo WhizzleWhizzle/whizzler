@@ -16,7 +16,7 @@ use crate::enc::{A64Inst, Gpr, Size, SymRef, SysReg, VReg as PhysVReg};
 use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
 use crate::enc::{AtomicPairOp, DataProc2Op, LdStOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
 use crate::enc::{Crypto2Op, Crypto3Op, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
-use crate::enc::{VArr, VecBinOp, VecShiftOp, VecUnOp};
+use crate::enc::{VArr, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp};
 
 /// Machine block index (equals the `wz-regalloc` block id).
 pub type MBlock = u32;
@@ -123,6 +123,8 @@ pub enum AsmStep {
     AddSub { op: AddSubOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
     Logic { op: LogicOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
     VecBin(VecBinOp, VArr, AsmFpr, AsmFpr, AsmFpr),
+    VecIndexed(VecIndexedOp, VArr, AsmFpr, AsmFpr, AsmFpr, u8),
+    VecDupElem(VArr, AsmFpr, AsmFpr, u8),
     Shift { shift: Shift, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
     Cmp { is_cmn: bool, size: Size, rn: AsmGpr, rhs: AsmRhs },
     Tst { size: Size, rn: AsmGpr, rhs: AsmRhs },
@@ -783,6 +785,7 @@ fn is_dce_safe_a64_vec(inst: &A64Inst) -> bool {
     if matches!(
         *inst,
         A64Inst::VecBinary { .. }
+            | A64Inst::VecIndexed { .. }
             | A64Inst::VecUnary { .. }
             | A64Inst::VecAcross { .. }
             | A64Inst::VecShiftImm { .. }
@@ -878,6 +881,15 @@ impl OpList {
     #[inline]
     fn len(&self) -> usize {
         self.inline_len as usize + self.overflow.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<Operand> {
+        if idx < self.inline_len as usize {
+            Some(self.inline[idx])
+        } else {
+            self.overflow.get(idx - self.inline_len as usize).copied()
+        }
     }
 
     #[inline]
@@ -1081,7 +1093,10 @@ pub fn map_regs(inst: &A64Inst, g: &dyn Fn(Gpr) -> Gpr, v: &dyn Fn(PhysVReg) -> 
             *rd = v(*rd);
             *rn = gm(*rn);
         }
-        I::VecBinary { rd, rn, rm, .. } | I::VecExt { rd, rn, rm, .. } | I::VecTbl { rd, rn, rm, .. } => {
+        I::VecBinary { rd, rn, rm, .. }
+        | I::VecIndexed { rd, rn, rm, .. }
+        | I::VecExt { rd, rn, rm, .. }
+        | I::VecTbl { rd, rn, rm, .. } => {
             *rd = v(*rd);
             *rn = v(*rn);
             *rm = v(*rm);

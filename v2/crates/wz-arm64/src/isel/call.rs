@@ -64,6 +64,43 @@ impl Lower<'_> {
         let args: Vec<ValueId> = arg_words.iter().map(|&w| ValueId::new(w)).collect();
         let fixed = cd.fixed_arg_count.map_or(sig.params.len(), usize::from);
         let arg_tys: Vec<TypeId> = args.iter().map(|&a| self.ty(a)).collect();
+        // Inline direct non-weak extern `memcpy(dst, src, const_len <= 16)` calls at -O2/-O3
+        // (e.g. `Value::serialize` copying 4B `"true"` / 5B `"false"`).
+        if !is_invoke
+            && inst.op == Opcode::Call
+            && !sig.variadic
+            && sig.params.len() == 3
+            && args.len() == 3
+            && matches!(
+                self.opt_level,
+                wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+            )
+            && matches!(
+                self.f.meta.opt_level,
+                wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive
+            )
+            && matches!(arg_tys[0], TypeId::PTR)
+            && matches!(arg_tys[1], TypeId::PTR)
+            && arg_tys[2] == TypeId::I64
+            && (sig.returns.is_empty() || sig.returns.as_slice() == [TypeId::PTR])
+            && (0..3).all(|i| matches!(sig.param_attr(i).kind, ParamKind::Plain))
+            && let CallTarget::Direct(fid) = &tgt
+            && let Some(wz_ir::FuncEntry::Extern(ei)) = self.mi.m.func_index.get(fid.index())
+            && let Some(ext) = self.mi.m.extern_funcs.get(*ei as usize)
+            && !matches!(
+                ext.linkage,
+                wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny | wz_ir::Linkage::Common
+            )
+            && ext.name == "memcpy"
+            && let Some(n) = self.const_int(args[2])
+            && n <= 16
+        {
+            self.lower_memcpy(false, args[0], args[1], args[2], false)?;
+            if inst.result.is_valid() && !sig.returns.is_empty() {
+                self.alias(inst.result, args[0])?;
+            }
+            return Ok(());
+        }
         let plan = abi::plan_args_for_os(self.mi.m.target.os, sig, &arg_tys, fixed)?;
         let rets = abi::plan_rets(&sig.returns)?;
 
@@ -82,6 +119,12 @@ impl Lower<'_> {
                         let mut o = OpList::default();
                         o.raw(Operand::Use(tmp, Constraint::AnyReg));
                         o.raw(Operand::Use(regs[0], Constraint::AnyReg));
+                        if size >= 32 {
+                            for _ in 0..2 {
+                                let q = self.new_f();
+                                o.raw(Operand::EarlyClobber(q, Constraint::AnyReg));
+                            }
+                        }
                         self.emit(MKind::InlineCopy { len: size, overlap: false }, o);
                     } else {
                         let len = self.iconst(u64::from(size));

@@ -63,8 +63,10 @@ pub const fn allow_loop_expansion(
 ) -> bool {
     if optimize_for_size(level) || matches!(block_tier, Tier::Cold) {
         new_est_bytes <= orig_est_bytes
-    } else {
+    } else if matches!(block_tier, Tier::Hot) {
         true
+    } else {
+        new_est_bytes <= orig_est_bytes.saturating_add(64)
     }
 }
 
@@ -269,8 +271,9 @@ const CLEAN_CARRIED_VALUES: u32 = 1 << 9;
 const CLEAN_NARROW_COPIES: u32 = 1 << 10;
 const CLEAN_SINK_COLD_DEFS: u32 = 1 << 11;
 const CLEAN_SWITCH_BIT_TEST: u32 = 1 << 12;
+const CLEAN_LICM: u32 = 1 << 13;
 
-const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN;
+const CLEAN_EFFECTS_MASK: u32 = CLEAN_SROA | CLEAN_DSE_ADCE | CLEAN_GVN | CLEAN_LICM;
 const CLEAN_FUNC_SIGS_MASK: u32 = CLEAN_TAIL_REC | CLEAN_SROA;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -308,6 +311,9 @@ fn clean_pass_bit(name: &str, func: &Function, module: &Module) -> u32 {
         "narrow-copies" => CLEAN_NARROW_COPIES,
         "sink-cold-defs" => CLEAN_SINK_COLD_DEFS,
         "switch-bit-test" => CLEAN_SWITCH_BIT_TEST,
+        // `LicmPass` can inspect direct defined callees via `readonly_funcs`; only cache
+        // clean state when the function has no direct calls to defined functions.
+        "licm" if !func_has_direct_defined_call(func, module) => CLEAN_LICM,
         _ => 0,
     }
 }
@@ -1095,7 +1101,7 @@ impl OptPipeline {
                     Box::new(DseAdcePass),
                 ],
             );
-            pipe.add_module_if_prev_changed_then_cleanup(
+            pipe.add_module_then_cleanup(
                 InlinePass,
                 vec![
                     Box::new(SroaMem2RegPass),
@@ -1192,10 +1198,10 @@ impl OptPipeline {
             BisimulationIcfPass, ByteReductionsPass, CarriedValuesPass, CfgSimplifyPass,
             ColdSlotPromotePass, DseAdcePass, FillMemsetPass, FuseProducerConsumerPass, GvnPass,
             HeapOptPass, InstCombinePass, InvokeToCallPass, LicmPass, LoopRotatePass,
-            MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
-            PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass, SimdLoopVecPass,
-            SinkColdDefsPass, SroaMem2RegPass, StackColoringPass, SwitchBitTestPass,
-            SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
+            MergeColdPanicsPass, MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass,
+            OnceLockCsePass, PrefixScanPass, ReassocPass, ScanUnrollPass, SccpPass,
+            SimdLoopVecPass, SinkColdDefsPass, SroaMem2RegPass, StackColoringPass,
+            SwitchBitTestPass, SwitchLutPass, TailRecPass, TinyConstLoopUnrollPass,
         };
 
         if level == OptLevel::Aggressive {
@@ -1370,6 +1376,7 @@ impl OptPipeline {
             SwitchLutPass,
             vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
         );
+        pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);

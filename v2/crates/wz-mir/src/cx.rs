@@ -183,6 +183,11 @@ pub struct ModuleState {
 
     pub data_by_name: FxHashMap<String, DataId>,
     pub static_by_def_id: FxHashMap<DefId, DataId>,
+    /// Verified immutable non-writable non-TLS `External` `.rodata` statics whose
+    /// payload exceeded `avail_rodata`'s 512-byte inline limit, enabling on-demand
+    /// 16-byte `ConstVec` window reads (e.g. `zmij::STATIC_DATA`) without cloning the
+    /// entire static payload into `DataObject::bytes`.
+    pub rodata_static_def: FxHashMap<DataId, DefId>,
     pub extern_data: FxHashSet<DataId>,
     pub rodata_dedup: FxHashMap<[u8; 32], DataId>,
     pub anon_counter: u64,
@@ -220,6 +225,7 @@ impl ModuleState {
             defined_body_started: FxHashSet::default(),
             data_by_name: FxHashMap::default(),
             static_by_def_id: FxHashMap::default(),
+            rodata_static_def: FxHashMap::default(),
             extern_data: FxHashSet::default(),
             rodata_dedup: FxHashMap::default(),
             anon_counter: 0,
@@ -1344,6 +1350,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
         // `serde_json::ser::ESCAPE`), materialize small fully-initialized reloc-free payloads
         // as `AvailableExternally` so optimization passes can inspect their bytes while keeping
         // the symbol in `extern_data` (demoted back to empty `External` before emission).
+        let mut large_rodata_def = None;
         let avail_rodata = if self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
             && !is_nested
             && !self.tcx.is_foreign_item(def_id)
@@ -1376,6 +1383,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
                     auth_align.max(1),
                 ))
             } else {
+                if !auth_writable && inner.len() >= 16 {
+                    large_rodata_def = Some(def_id);
+                }
                 None
             }
         } else {
@@ -1402,8 +1412,78 @@ impl<'tcx> WzCodegenCx<'tcx> {
         st.extern_data.insert(did);
         st.data_by_name.insert(symbol_name.to_owned(), did);
         st.static_by_def_id.insert(def_id, did);
+        if let Some(ro_def_id) = large_rodata_def {
+            st.rodata_static_def.insert(did, ro_def_id);
+        }
         did
     }
+}
+
+/// Reads a strictly bounds-checked, initialized, provenance-free 16-byte window from an
+/// immutable cross-CGU/cross-crate `static` registered in [`ModuleState::rodata_static_def`]
+/// without materializing the entire allocation in `DataObject::bytes`.
+///
+/// Pure over `tcx` (never borrows [`WzCodegenCx::state`]).
+pub(crate) fn read_verified_rodata_v128_window(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    load_off: i64,
+    elem_bytes: i64,
+    ptr_bytes: u64,
+) -> Option<([u8; 16], u32)> {
+    if tcx.is_foreign_item(def_id)
+        || tcx.is_thread_local_static(def_id)
+        || tcx.is_mutable_static(def_id)
+        || matches!(
+            tcx.def_kind(def_id),
+            rustc_hir::def::DefKind::Static { nested: true, .. }
+        )
+    {
+        return None;
+    }
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if attrs.link_section.is_some()
+        || matches!(
+            attrs.linkage.map(linkage_from_rustc),
+            Some(l) if l != Linkage::External
+        )
+    {
+        return None;
+    }
+    let typing_env = rustc_middle::ty::TypingEnv::fully_monomorphized();
+    let ty = tcx.normalize_erasing_regions(typing_env, tcx.type_of(def_id).instantiate_identity());
+    if !ty.is_freeze(tcx, typing_env) {
+        return None;
+    }
+    let alloc = tcx.eval_static_initializer(def_id).ok()?;
+    let inner = alloc.inner();
+    if inner.mutability != rustc_ast::Mutability::Not || inner.len() < 16 {
+        return None;
+    }
+    let bound_len = i64::try_from(inner.len()).ok()?;
+    let (win_start, idx) =
+        crate::simd::find_safe_v128_window(load_off, elem_bytes, bound_len, |start| {
+            let ws = start as u64;
+            let we = ws + 16;
+            if inner.provenance().ptrs().iter().any(|&(off, _)| {
+                let rs = off.bytes();
+                let re = rs.saturating_add(ptr_bytes);
+                rs < we && re > ws
+            }) {
+                return false;
+            }
+            inner
+                .init_mask()
+                .is_range_initialized(rustc_middle::mir::interpret::AllocRange {
+                    start: rustc_abi::Size::from_bytes(ws),
+                    size: rustc_abi::Size::from_bytes(16),
+                })
+                .is_ok()
+        })?;
+    let ws = win_start as usize;
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&inner.inspect_with_uninit_and_ptr_outside_interpreter(ws..ws + 16));
+    Some((bytes, idx))
 }
 
 impl<'tcx> BackendTypes for WzCodegenCx<'tcx> {

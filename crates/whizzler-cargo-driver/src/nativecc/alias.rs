@@ -19,54 +19,87 @@ pub fn shim_den_path(home: &Path, self_exe: &Path) -> PathBuf {
     home.join("cache").join(format!("{ALIAS_DIR_PREFIX}{}", &hex_of(identity.as_bytes())[..16]))
 }
 
-/// True for a directory whizzler made for its aliases (never searched for a real tool).
-pub fn is_shim_den(dir: &Path, env: &ConductorEnv) -> bool {
+fn is_shim_den_with(dir: &Path, native_wrappers: Option<&OsStr>) -> bool {
     if dir.file_name().and_then(OsStr::to_str).is_some_and(|n| n.starts_with(ALIAS_DIR_PREFIX)) {
         return true;
     }
-    env.present_value(names::NATIVE_WRAPPERS).is_some_and(|marked| Path::new(marked) == dir)
+    native_wrappers.filter(|v| !v.is_empty()).is_some_and(|marked| Path::new(marked) == dir)
+}
+
+/// True for a directory whizzler made for its aliases (never searched for a real tool).
+pub fn is_shim_den(dir: &Path, env: &ConductorEnv) -> bool {
+    is_shim_den_with(dir, env.get(names::NATIVE_WRAPPERS))
+}
+
+/// The first `name` on `PATH` that is neither in an alias directory nor whizzler itself.
+/// Accepts raw env slices so bypassed compiler probes avoid building `ConductorEnv`.
+pub fn seek_real_tool_in(
+    name: &str,
+    path_var: Option<&OsStr>,
+    pathext: Option<&OsStr>,
+    native_wrappers: Option<&OsStr>,
+    self_exe: &Path,
+) -> Option<PathBuf> {
+    let path_var = path_var?;
+    #[cfg(unix)]
+    let mut self_id: Option<Option<(u64, u64)>> = None;
+    #[cfg(not(unix))]
+    let mut me: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let _ = pathext;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || is_shim_den_with(&dir, native_wrappers) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let candidate = dir.join(name);
+            let m = match std::fs::metadata(&candidate) {
+                Ok(m) if m.is_file() && (m.permissions().mode() & 0o111 != 0) => m,
+                _ => continue,
+            };
+            let me_id = *self_id.get_or_insert_with(|| std::fs::metadata(self_exe).ok().map(|sm| (sm.dev(), sm.ino())));
+            if me_id.is_some_and(|id| id == (m.dev(), m.ino())) {
+                continue;
+            }
+            return Some(candidate);
+        }
+        #[cfg(not(unix))]
+        {
+            let one = std::env::join_paths([&dir]).ok()?;
+            let Some(found) = crate::toolfacts::run::find_on_path(name, Some(&one), pathext) else {
+                continue;
+            };
+            let me_canon = me.get_or_insert_with(|| std::fs::canonicalize(self_exe).unwrap_or_else(|_| self_exe.to_path_buf()));
+            if std::fs::canonicalize(&found).is_ok_and(|c| c == *me_canon) {
+                continue;
+            }
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The first `name` on `PATH` that is neither in an alias directory nor whizzler itself.
 pub fn seek_real_tool(name: &str, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
-    let path_var = env.get(names::PATH)?;
-    let mut me: Option<PathBuf> = None;
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() || is_shim_den(&dir, env) {
-            continue;
-        }
-        #[cfg(unix)]
-        let found = {
-            use std::os::unix::fs::PermissionsExt as _;
-            let candidate = dir.join(name);
-            match std::fs::metadata(&candidate) {
-                Ok(m) if m.is_file() && (m.permissions().mode() & 0o111 != 0) => candidate,
-                _ => continue,
-            }
-        };
-        #[cfg(not(unix))]
-        let found = {
-            let one = std::env::join_paths([&dir]).ok()?;
-            let Some(found) = crate::toolfacts::run::find_on_path(name, Some(&one), env.get(names::PATHEXT)) else {
-                continue;
-            };
-            found
-        };
-        let me_canon = me.get_or_insert_with(|| std::fs::canonicalize(self_exe).unwrap_or_else(|_| self_exe.to_path_buf()));
-        if std::fs::canonicalize(&found).is_ok_and(|c| c == *me_canon) {
-            continue;
-        }
-        return Some(found);
-    }
-    None
+    seek_real_tool_in(name, env.get(names::PATH), env.get(names::PATHEXT), env.get(names::NATIVE_WRAPPERS), self_exe)
+}
+
+/// `PATH` without whizzler's alias directories, using raw env slices.
+pub fn path_past_shim_dens_in(path_var: Option<&OsStr>, native_wrappers: Option<&OsStr>) -> Option<std::ffi::OsString> {
+    let path_var = path_var?;
+    std::env::join_paths(
+        std::env::split_paths(path_var).filter(|dir| dir.as_os_str().is_empty() || !is_shim_den_with(dir, native_wrappers)),
+    )
+    .ok()
 }
 
 /// `PATH` without whizzler's alias directories, for the real tool behind an alias.
 /// Another tool's compiler shim (kache, for one) that looks on `PATH` for the next
 /// `cc` would otherwise find the alias again, and the two would run each other forever.
 pub fn path_past_shim_dens(env: &ConductorEnv) -> Option<std::ffi::OsString> {
-    let path_var = env.get(names::PATH)?;
-    std::env::join_paths(std::env::split_paths(path_var).filter(|dir| dir.as_os_str().is_empty() || !is_shim_den(dir, env))).ok()
+    path_past_shim_dens_in(env.get(names::PATH), env.get(names::NATIVE_WRAPPERS))
 }
 
 /// Creates (or refreshes) the alias directory: one symlink to whizzler per alias name.

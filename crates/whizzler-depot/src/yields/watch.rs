@@ -237,19 +237,63 @@ impl Scene {
         lexical_normalise(&if path.is_absolute() { path } else { self.manifest_dir.join(path) })
     }
 
-    /// The manifest-directory fingerprint used when nothing was declared.
-    pub(super) fn manifest_print(&self) -> Result<HexKey, Refusal> {
-        let out_rels: Vec<String> = self
-            .out_forms
+    fn manifest_out_rels(&self) -> Vec<String> {
+        self.out_forms
             .iter()
             .flat_map(|out| self.manifest_forms.iter().filter_map(move |m| Path::new(out).strip_prefix(m).ok()))
             .filter_map(|rel| rel.to_str().map(str::to_string))
             .filter(|rel| !rel.is_empty())
-            .collect();
-        let skip = |rel: &str, name: &OsStr| {
-            SKIPPED_NAMES.iter().any(|s| name == OsStr::new(s))
-                || out_rels.iter().any(|out| rel == out || rel.strip_prefix(out.as_str()).is_some_and(|r| r.starts_with('/')))
-        };
+            .collect()
+    }
+
+    fn should_skip_manifest_entry(out_rels: &[String], rel: &str, name: &OsStr) -> bool {
+        SKIPPED_NAMES.iter().any(|s| name == OsStr::new(s))
+            || out_rels.iter().any(|out| rel == out || rel.strip_prefix(out.as_str()).is_some_and(|r| r.starts_with('/')))
+    }
+
+    /// Returns `true` as soon as the manifest tree (excluding `target`, `.git`, and
+    /// `OUT_DIR` when nested inside the manifest) exceeds `max_files` regular files or
+    /// `max_bytes` total file bytes. Returns `false` on any I/O error so callers fall
+    /// back to `manifest_print()`'s normal refusal handling.
+    pub(super) fn manifest_exceeds_small_cap(&self, max_files: u64, max_bytes: u64) -> bool {
+        let out_rels = self.manifest_out_rels();
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        let mut stack: Vec<(PathBuf, String)> = vec![(self.manifest_dir.clone(), String::new())];
+        while let Some((dir, rel_dir)) = stack.pop() {
+            let Ok(listing) = std::fs::read_dir(&dir) else { return false };
+            for entry in listing {
+                let Ok(entry) = entry else { return false };
+                let name = entry.file_name();
+                let name_text = name.to_string_lossy();
+                let rel = if rel_dir.is_empty() { name_text.to_string() } else { format!("{rel_dir}/{name_text}") };
+                if Self::should_skip_manifest_entry(&out_rels, &rel, &name) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    stack.push((path, rel));
+                } else if file_type.is_file() {
+                    files = files.saturating_add(1);
+                    bytes = bytes.saturating_add(meta.len());
+                    if files > max_files || bytes > max_bytes {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The manifest-directory fingerprint used when nothing was declared.
+    pub(super) fn manifest_print(&self) -> Result<HexKey, Refusal> {
+        let out_rels = self.manifest_out_rels();
+        let skip = |rel: &str, name: &OsStr| Self::should_skip_manifest_entry(&out_rels, rel, name);
         fingerprint_tree(&self.manifest_dir, &skip, MANIFEST_TREE_CAP).map_err(|_| Refusal::Fingerprint)
     }
 

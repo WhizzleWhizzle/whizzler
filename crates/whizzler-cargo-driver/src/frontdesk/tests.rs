@@ -84,9 +84,9 @@ fn shelf_is_cold_distinguishes_cast_restores_from_warm_cargo_state() {
 #[test]
 fn macro_opt_for_profile_isolates_debug_and_release_setup_prints() {
     assert_eq!(macro_opt_for_profile(false), "0");
-    assert_eq!(macro_opt_for_profile(true), "1");
+    assert_eq!(macro_opt_for_profile(true), "0");
     let env = ConductorEnv::default();
-    let dev = setup_print(&SetupFacts {
+    let opt0 = setup_print(&SetupFacts {
         engine_id: "whizzler-v2:aa",
         landing_pads: false,
         landing_pads_msvc: false,
@@ -97,18 +97,18 @@ fn macro_opt_for_profile_isolates_debug_and_release_setup_prints() {
         relocate: true,
         env: &env,
     });
-    let rel = setup_print(&SetupFacts {
+    let opt1 = setup_print(&SetupFacts {
         engine_id: "whizzler-v2:aa",
         landing_pads: false,
         landing_pads_msvc: false,
         foreign: false,
         macro_epoch: Some(MACRO_EPOCH),
-        macro_opt: Some(macro_opt_for_profile(true)),
+        macro_opt: Some("1"),
         tier: Some("dev"),
         relocate: true,
         env: &env,
     });
-    assert_ne!(dev, rel, "setup_print must isolate macro_opt=0 from macro_opt=1");
+    assert_ne!(opt0, opt1, "setup_print must isolate macro_opt=0 from macro_opt=1");
 }
 
 #[cfg(unix)]
@@ -130,17 +130,17 @@ fn apply_native_alias_path_prepends_and_dedups_without_touching_disk() {
     let expected = crate::nativecc::alias::shim_den_path(&home, &self_exe);
     let initial = std::env::join_paths([PathBuf::from("/usr/bin"), expected.clone(), PathBuf::from("/bin")]).unwrap();
     let mut env = ConductorEnv::seeded_with([(OsString::from(names::PATH), initial)]);
-    apply_native_alias_path(&mut env, &ctx, Some(&depot));
+    apply_native_alias_path(&mut env, &ctx, Some(&depot), None);
     let dirs: Vec<PathBuf> = std::env::split_paths(env.get(names::PATH).unwrap()).collect();
     assert_eq!(dirs, vec![expected.clone(), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
     assert!(!expected.exists(), "early alias PATH shaping must not create alias dirs on disk");
 
     // No-op without a depot or when cc_off is enabled.
     let mut no_depot = ConductorEnv::seeded_with([(OsString::from(names::PATH), OsString::from("/usr/bin"))]);
-    apply_native_alias_path(&mut no_depot, &ctx, None);
+    apply_native_alias_path(&mut no_depot, &ctx, None, None);
     assert_eq!(no_depot.text(names::PATH), Some("/usr/bin"));
     let off_ctx = Ctx { knobs: crate::envplan::knobs::Knobs { cc_off: true, ..crate::envplan::knobs::Knobs::default() }, ..ctx };
-    apply_native_alias_path(&mut no_depot, &off_ctx, Some(&depot));
+    apply_native_alias_path(&mut no_depot, &off_ctx, Some(&depot), None);
     assert_eq!(no_depot.text(names::PATH), Some("/usr/bin"));
 
     let _ = std::fs::remove_dir_all(&base);

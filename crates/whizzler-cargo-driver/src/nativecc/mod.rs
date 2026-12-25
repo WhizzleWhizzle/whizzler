@@ -38,10 +38,6 @@ fn driver_leaf(argv0: &OsString) -> String {
     Path::new(argv0).file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_else(|| "cc".into())
 }
 
-fn own_exe() -> PathBuf {
-    std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default()
-}
-
 /// Replaces this process with `program pre… args…` (Unix), or runs it and returns its code.
 fn hand_over(program: &Path, pre: &[OsString], args: &[OsString], env: &ConductorEnv) -> RunCode {
     let mut cmd = Command::new(program);
@@ -113,14 +109,27 @@ fn is_probe_output(out: &str) -> bool {
 }
 
 /// True when an invocation must bypass the C/C++ object cache before SDK pinning,
-/// depot setup, or `ready_call`: non-`-c` calls, probe/preprocess/asm-only flags
-/// (`-v`, `--version`, `-E`, `-S`, `-M`, `-MM`, `-dumpversion`, `-dumpmachine`,
-/// `-dumpspecs`, `-fsyntax-only`, `-print-*`), throwaway outputs (`-o -`,
-/// `-o /dev/null`, `-o a.out`, `-o conftest*`), stdin (`-`) or `/dev/null` inputs,
-/// autoconf probes (`conftest`, `conftest.*`), and CMake probes (`testCCompiler.*`,
-/// `testCXXCompiler.*`, `CMakeTmp`, `CMakeScratch`).
-#[cfg(unix)]
+/// depot setup, or `ready_call`: non-`-c` calls, probe/preprocess/asm-only/codegen-only
+/// flags (`-v`, `-V`, `--version`, `-qversion`, `-E`, `-S`, `-M`, `-MM`, `-MMD`,
+/// `-dumpversion`, `-dumpfullversion`, `-dumpmachine`, `-dumpspecs`, `-fsyntax-only`,
+/// `-print-*`, `--print-*`, `-Wp,*`, `-Wl,*`, `-Wa,*`, `-save-temps*`, `-flto`, `-flto=*`,
+/// `-fsanitize=*`, `-fprofile-*`, `-include-pch`, `-march=native`), throwaway outputs
+/// (`-o -`, `-o /dev/null`, `-o a.out`, `-o conftest*`), stdin (`-`) or `/dev/null`
+/// inputs, autoconf/cc-rs probes (`conftest`, `conftest.*`, `probe.{c,cc,cpp,cxx,m,mm}`,
+/// `flag_check.c`), and CMake probes (`testCCompiler.*`, `testCXXCompiler.*`, `CMakeTmp`,
+/// `CMakeScratch`).
+#[cfg(all(test, unix))]
 fn should_bypass_cache(args: &[OsString]) -> bool {
+    should_bypass_cache_for(args, false)
+}
+
+/// When `ccache_active` is true, only bypass invocations that `ccache` itself cannot cache
+/// (non-`-c`, info/preprocess/asm probes, throwaway outputs, stdin/`/dev/null`, autoconf/CMake
+/// probes). Built-in-only exclusions (`-MMD`, `-Wp,*`, `-Wl,*`, `-Wa,*`, `-save-temps*`,
+/// `-flto*`, `-fsanitize=*`, `-fprofile-*`, `-include-pch*`, `-march=native`, `probe.*`,
+/// `flag_check.c`) are bypassed only when the built-in cache handles the call.
+#[cfg(unix)]
+fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) -> bool {
     let mut saw_compile = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -154,16 +163,33 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
             }
             if matches!(
                 word,
-                "-v" | "--version"
+                "-v" | "-V"
+                    | "--version"
+                    | "-qversion"
                     | "-E"
                     | "-S"
                     | "-M"
                     | "-MM"
                     | "-dumpversion"
+                    | "-dumpfullversion"
                     | "-dumpmachine"
                     | "-dumpspecs"
                     | "-fsyntax-only"
             ) || word.starts_with("-print-")
+                || word.starts_with("--print-")
+            {
+                return true;
+            }
+            if !ccache_active
+                && (matches!(word, "-MMD" | "-flto" | "-include-pch" | "-march=native")
+                    || word.starts_with("-Wp,")
+                    || word.starts_with("-Wl,")
+                    || word.starts_with("-Wa,")
+                    || word.starts_with("-save-temps")
+                    || word.starts_with("-flto=")
+                    || word.starts_with("-fsanitize=")
+                    || word.starts_with("-fprofile-")
+                    || word.starts_with("-include-pch="))
             {
                 return true;
             }
@@ -180,7 +206,18 @@ fn should_bypass_cache(args: &[OsString]) -> bool {
             && (name == "conftest"
                 || name.starts_with("conftest.")
                 || name.starts_with("testCCompiler.")
-                || name.starts_with("testCXXCompiler."))
+                || name.starts_with("testCXXCompiler.")
+                || (!ccache_active
+                    && matches!(
+                        name,
+                        "probe.c"
+                            | "probe.cc"
+                            | "probe.cpp"
+                            | "probe.cxx"
+                            | "probe.m"
+                            | "probe.mm"
+                            | "flag_check.c"
+                    )))
         {
             return true;
         }
@@ -354,6 +391,23 @@ fn maybe_bypass_apple_cc_shim(
     true
 }
 
+#[cfg(target_os = "macos")]
+fn bypass_apple_cc_shim_if_safe(
+    driver: &str,
+    real: &mut PathBuf,
+    args: &[OsString],
+    env: &mut ConductorEnv,
+) -> bool {
+    maybe_bypass_apple_cc_shim(
+        driver,
+        real,
+        args,
+        env,
+        Path::new("/usr/local/include"),
+        Some(Path::new("/var/db/xcode_select_link")),
+    )
+}
+
 /// Records an uncacheable passthrough note when `WHIZZLER_EXPLAIN=1` is set.
 #[cfg(unix)]
 fn murmur_passthrough(env: &ConductorEnv, args: &[OsString], why: &str) {
@@ -398,8 +452,8 @@ fn precheck_cacheable(
 }
 
 /// Attempts to serve a cacheable C/C++ compile call through `root` (lazily pinning
-/// the macOS SDK first). Returns `None` when the call should bypass caching and run
-/// the real compiler directly.
+/// the macOS SDK first if not already pre-resolved by `nativecc::prepare`). Returns
+/// `None` when the call should bypass caching and run the real compiler directly.
 #[cfg(all(test, unix))]
 fn try_serve_cached(
     call: &mut workbench::CcCall,
@@ -421,9 +475,9 @@ fn try_serve_cached_line(
     streams: &mut workbench::CcStreams<'_>,
 ) -> Option<RunCode> {
     // Resolve and cache the macOS SDK lazily only when a cacheable C/C++ compile
-    // actually runs, avoiding `xcrun` startup overhead on pure-Rust builds and
-    // probe/configure calls, and skipping cache checks when already pinned in `env`.
-    if !sdk_already_pinned(&call.env) {
+    // actually runs, `TOOLCHAINS` is unset, and `nativecc::prepare` did not already
+    // pin it in `env`.
+    if call.env.present_value("TOOLCHAINS").is_none() && !sdk_already_pinned(&call.env) {
         let home = call
             .env
             .present_value(names::HOME)
@@ -432,24 +486,100 @@ fn try_serve_cached_line(
         pin_sdk_cached(&home, &mut call.env);
     }
     #[cfg(target_os = "macos")]
-    maybe_bypass_apple_cc_shim(
-        &call.driver,
-        &mut call.real,
-        &call.args,
-        &mut call.env,
-        Path::new("/usr/local/include"),
-        Some(Path::new("/var/db/xcode_select_link")),
-    );
+    bypass_apple_cc_shim_if_safe(&call.driver, &mut call.real, &call.args, &mut call.env);
     let depot = whizzler_depot::Depot::natives_at(root);
     serve_cached_with_line(call, Some(line), &depot, streams)
+}
+
+#[cfg(target_os = "macos")]
+fn is_apple_cc_shim(driver: &str, real: &Path) -> bool {
+    (matches!(driver, "cc" | "clang") && matches!(real.to_str(), Some("/usr/bin/cc" | "/usr/bin/clang")))
+        || (matches!(driver, "c++" | "clang++") && matches!(real.to_str(), Some("/usr/bin/c++" | "/usr/bin/clang++")))
+}
+
+/// Replaces this process directly while inheriting the parent environment and applying
+/// only optional `PATH`/`SDKROOT` overrides (zero full-env clone for bypassed probes).
+#[cfg(unix)]
+fn hand_over_with_overrides(
+    program: &Path,
+    args: &[OsString],
+    path_override: Option<&std::ffi::OsStr>,
+    sdkroot_override: Option<&std::ffi::OsStr>,
+) -> RunCode {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(path) = path_override {
+        cmd.env(names::PATH, path);
+    }
+    if let Some(sdk) = sdkroot_override {
+        cmd.env(names::SDKROOT, sdk);
+    }
+    let err = cmd.exec();
+    Voice::for_stderr().say_error(&lines::compiler_unrunnable(program, &err.to_string()));
+    RunCode::TOOL_MISSING
 }
 
 /// The compiler role: find the real compiler, then ccache, the built-in cache, or
 /// the real compiler unchanged.
 pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
     let driver = driver_leaf(&argv0);
+    let me = std::env::current_exe().unwrap_or_default();
+    #[cfg(unix)]
+    if should_bypass_cache_for(
+        &args,
+        std::env::var_os(names::CC_CCACHE).as_deref().is_some_and(|v| !v.is_empty()),
+    ) {
+        // Non-`-c` calls, probes, stdin/devnull, throwaway outputs (`a.out`, `/dev/null`),
+        // and autoconf/cc-rs/CMake probes bypass `ConductorEnv::inherit()`, ccache, SDK
+        // pinning, depot open, and cache-line parsing—still bypassing the macOS `/usr/bin/cc`
+        // (`xcrun`) shim whenever safe so `./configure` probes hit direct Xcode `clang`.
+        let path_var = std::env::var_os(names::PATH);
+        let native_wrappers = std::env::var_os(names::NATIVE_WRAPPERS);
+        let Some(real) = alias::seek_real_tool_in(
+            &driver,
+            path_var.as_deref(),
+            None,
+            native_wrappers.as_deref(),
+            &me,
+        ) else {
+            Voice::for_stderr().say_error(&lines::real_tool_missing(&driver));
+            return RunCode::TOOL_MISSING;
+        };
+        let past_path = alias::path_past_shim_dens_in(path_var.as_deref(), native_wrappers.as_deref());
+        let path_override = past_path.as_deref().filter(|p| path_var.as_deref() != Some(*p));
+        #[cfg(target_os = "macos")]
+        let (real, sdkroot_override): (PathBuf, Option<OsString>) = if is_apple_cc_shim(&driver, &real) {
+            let mut real = real;
+            let orig_sdkroot = std::env::var_os(names::SDKROOT);
+            let mut mini_env = ConductorEnv::seeded_with(
+                [
+                    names::DEVELOPER_DIR,
+                    "TOOLCHAINS",
+                    names::CC_DEVDIR,
+                    names::SDKROOT,
+                    names::MACOS_LINKER,
+                    names::CC_SDK,
+                ]
+                .into_iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
+            );
+            let sdkroot = if bypass_apple_cc_shim_if_safe(&driver, &mut real, &args, &mut mini_env)
+                && orig_sdkroot.as_deref().is_none_or(std::ffi::OsStr::is_empty)
+            {
+                mini_env.present_value(names::SDKROOT).map(OsString::from)
+            } else {
+                None
+            };
+            (real, sdkroot)
+        } else {
+            (real, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let sdkroot_override: Option<OsString> = None;
+        return hand_over_with_overrides(&real, &args, path_override, sdkroot_override.as_deref());
+    }
     let mut env = ConductorEnv::inherit();
-    let me = own_exe();
     let Some(real) = alias::seek_real_tool(&driver, &env, &me) else {
         Voice::for_stderr().say_error(&lines::real_tool_missing(&driver));
         return RunCode::TOOL_MISSING;
@@ -460,12 +590,6 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
     }
     #[cfg(unix)]
     {
-        // Non-`-c` calls, probes, stdin/devnull, throwaway outputs (`a.out`, `/dev/null`),
-        // and autoconf/CMake probes pass straight through to the real compiler without
-        // ccache, SDK pinning, depot open, or cache-line parsing.
-        if should_bypass_cache(&args) {
-            return hand_over(&real, &[], &args, &env);
-        }
         if let Some(ccache) = env.present_value(names::CC_CCACHE).map(PathBuf::from) {
             let same = std::fs::canonicalize(&real).ok() == std::fs::canonicalize(&ccache).ok();
             if !same && ccache.is_file() {
@@ -476,6 +600,13 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
             let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
             let Some(line) = precheck_cacheable(&driver, &args, &env, stderr_tty) else {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut real = real;
+                    bypass_apple_cc_shim_if_safe(&driver, &mut real, &args, &mut env);
+                    return hand_over(&real, &[], &args, &env);
+                }
+                #[cfg(not(target_os = "macos"))]
                 return hand_over(&real, &[], &args, &env);
             };
             let mut call = workbench::CcCall {
@@ -687,11 +818,31 @@ fn sdk_already_pinned(env: &ConductorEnv) -> bool {
     env.present_value(names::CC_SDK).is_some() && env.get(names::CC_DEVDIR).is_some()
 }
 
+/// Cache key for `<home>/cache/sdk-pin.v1` (`None` when `TOOLCHAINS` is set).
+#[cfg(unix)]
+fn sdk_pin_cache_key(env: &ConductorEnv) -> Option<String> {
+    if env.present_value("TOOLCHAINS").is_some() {
+        return None;
+    }
+    let devdir = env.get(names::DEVELOPER_DIR).map(OsString::from).unwrap_or_default();
+    let mut h = wz_runtime::conductor::sha256::Sha256::new();
+    h.field(devdir.as_encoded_bytes());
+    if devdir.is_empty() {
+        let link = Path::new("/var/db/xcode_select_link");
+        match std::fs::read_link(link) {
+            Ok(target) => h.field(target.as_os_str().as_encoded_bytes()),
+            Err(_) => h.field("no-xcode-select-link"),
+        }
+        h.field(crate::pool::berth::inode_stamp(link));
+    }
+    Some(h.hex())
+}
+
 /// Resolves and caches `xcrun --show-sdk-path` on macOS under `<home>/cache/sdk-pin.v1`
 /// keyed by `DEVELOPER_DIR` (and `/var/db/xcode_select_link` when `DEVELOPER_DIR` is
 /// unset so `xcode-select -s` invalidates immediately). Skips reading/writing the cache
-/// when `TOOLCHAINS` is set, falling back to a live `xcrun` lookup. Only invoked lazily
-/// inside `nativecc::run` when a C/C++ compiler wrapper actually runs.
+/// when `TOOLCHAINS` is set, falling back to a live `xcrun` lookup. Pre-resolved once in
+/// `nativecc::prepare` so child `cc` processes never race on `xcrun` or `xcode-select`.
 #[cfg(unix)]
 fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
     if sdk_already_pinned(env)
@@ -702,19 +853,7 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
         return;
     }
     let devdir = env.get(names::DEVELOPER_DIR).map(OsString::from).unwrap_or_default();
-    let cache_key = env.present_value("TOOLCHAINS").is_none().then(|| {
-        let mut h = wz_runtime::conductor::sha256::Sha256::new();
-        h.field(devdir.as_encoded_bytes());
-        if devdir.is_empty() {
-            let link = Path::new("/var/db/xcode_select_link");
-            match std::fs::read_link(link) {
-                Ok(target) => h.field(target.as_os_str().as_encoded_bytes()),
-                Err(_) => h.field("no-xcode-select-link"),
-            }
-            h.field(crate::pool::berth::inode_stamp(link));
-        }
-        h.hex()
-    });
+    let cache_key = sdk_pin_cache_key(env);
     let reprobe = wz_runtime::conductor::env_registry::flag_is_on(env.get(names::REPROBE));
     let cache_path = home.join("cache").join("sdk-pin.v1");
     if !reprobe
@@ -729,7 +868,7 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
             return;
         }
     }
-    let mut cmd = Command::new("xcrun");
+    let mut cmd = Command::new(if cfg!(target_os = "macos") { "/usr/bin/xcrun" } else { "xcrun" });
     cmd.arg("--show-sdk-path");
     env.apply(&mut cmd);
     let Ok(out) = crate::toolfacts::run::run_bounded(&mut cmd, FRONT_PROBE_WAIT) else { return };
@@ -747,11 +886,63 @@ fn pin_sdk_cached(home: &Path, env: &mut ConductorEnv) {
     }
 }
 
+/// Known external C/C++ caching or distributed compiler wrappers.
+#[cfg(unix)]
+const EXTERNAL_CC_WRAPPERS: &[&str] = &["kache", "sccache", "ccache", "distcc", "icecc"];
+
+/// True when `env` (or Cargo's `[env]` config layers) already configures an external
+/// C/C++ caching wrapper via `CC_KNOWN_WRAPPER_CUSTOM` or the leading token of
+/// `CC`/`HOST_CC`/`CXX`/`HOST_CXX`/`TARGET_CC`/`TARGET_CXX`, so installing `cc-alias`
+/// would double-wrap (`kache cc -> whizzler-cc -> clang`).
+#[cfg(all(unix, test))]
+pub(crate) fn external_cc_wrapper_configured(env: &ConductorEnv) -> bool {
+    external_cc_wrapper_configured_with_layers(env, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn external_cc_wrapper_configured_with_layers(
+    env: &ConductorEnv,
+    layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
+) -> bool {
+    let lookup = |name: &str| -> Option<String> {
+        if let Some(layers) = layers {
+            layers.effective_env_value(name, env)
+        } else {
+            env.get(name).map(|v| v.to_string_lossy().into_owned())
+        }
+    };
+    if lookup("CC_KNOWN_WRAPPER_CUSTOM").is_some_and(|s| !s.trim().is_empty()) {
+        return true;
+    }
+    ["CC", "HOST_CC", "CXX", "HOST_CXX", "TARGET_CC", "TARGET_CXX"].iter().any(|name| {
+        lookup(name).is_some_and(|val| {
+            val.split_whitespace().next().is_some_and(|first| {
+                Path::new(first)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|leaf| EXTERNAL_CC_WRAPPERS.contains(&leaf))
+            })
+        })
+    })
+}
+
 /// Sets up the C/C++ aliases for a Cargo-driving build (§2.2, §3.2.5).
 pub fn prepare(ctx: &Ctx, depot: Option<&whizzler_depot::Depot>, env: &mut ConductorEnv) {
+    prepare_with_layers(ctx, depot, env, None);
+}
+
+/// Like [`prepare`], also honouring `[env]` entries declared in Cargo configuration layers.
+pub(crate) fn prepare_with_layers(
+    ctx: &Ctx,
+    depot: Option<&whizzler_depot::Depot>,
+    env: &mut ConductorEnv,
+    layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
+) {
     #[cfg(unix)]
     {
-        if ctx.knobs.cc_off {
+        if ctx.knobs.cc_off
+            || (!ctx.knobs.cc_builtin && external_cc_wrapper_configured_with_layers(env, layers))
+        {
             return;
         }
         let Some(depot) = depot else { return };
@@ -784,6 +975,15 @@ pub fn prepare(ctx: &Ctx, depot: Option<&whizzler_depot::Depot>, env: &mut Condu
         env.set(names::CC_OBJDIR, root.as_os_str());
         env.remove(names::CC_SDK);
         env.remove(names::CC_DEVDIR);
+        #[cfg(target_os = "macos")]
+        if env.present_value("TOOLCHAINS").is_none() {
+            if env.present_value(names::MACOS_LINKER).is_none()
+                && let Some(clang) = crate::frontdesk::resolve_macos_linker_cached(&ctx.home, env, &ctx.self_exe)
+            {
+                env.set(names::MACOS_LINKER, clang);
+            }
+            pin_sdk_cached(&ctx.home, env);
+        }
         match mode {
             ccache::CcMode::Ccache(path) => {
                 env.set(names::CC_CCACHE, path.as_os_str());
@@ -1489,7 +1689,7 @@ exit 0\n",
         );
 
         // 4. Real host compiler verification (when Clang/GCC is installed): `-O0 -g` lands on Shared shelf
-        //    and passes `put_file_digest_if_clean` byte scan across two distinct checkout directories.
+        //    and passes `put_file_digest_with_clean_check` byte scan across two distinct checkout directories.
         let mut host_env = ConductorEnv::inherit();
         for name in screen::UNSEEN_COMPILER_VARS {
             host_env.remove(name);
@@ -1529,6 +1729,261 @@ exit 0\n",
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nativecc_bypass_cache_probes_and_sdk_pin_pre_resolution() {
+        let dir = std::env::temp_dir().join(format!("wz-bypass-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_dev = dir.join("xcode");
+        let fake_bin = fake_dev.join("bin");
+        let fake_sdk = dir.join("MacOSX.sdk");
+        let absent_usr_local = dir.join("no_usr_local_include");
+        let home = dir.join("home");
+        for d in [&fake_bin, &fake_sdk, &home] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(fake_sdk.join("SDKSettings.json"), b"{\"Version\":\"1\"}").unwrap();
+        let fake_clang = fake_bin.join("clang");
+        let fake_clangxx = fake_bin.join("clang++");
+        std::fs::write(&fake_clang, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&fake_clang, &fake_clangxx).unwrap();
+        let xcode_link = dir.join("xcode_select_link");
+        std::os::unix::fs::symlink(&fake_dev, &xcode_link).unwrap();
+
+        // `sdk_pin_cache_key` invalidates on `DEVELOPER_DIR` change and disables caching on `TOOLCHAINS`.
+        let mut dev_a = ConductorEnv::seeded_with([(OsString::from(names::DEVELOPER_DIR), OsString::from("/dev/a"))]);
+        let key_a = sdk_pin_cache_key(&dev_a).expect("key for dev_a");
+        let mut dev_b = ConductorEnv::seeded_with([(OsString::from(names::DEVELOPER_DIR), OsString::from("/dev/b"))]);
+        assert_ne!(Some(key_a.as_str()), sdk_pin_cache_key(&dev_b).as_deref());
+        dev_b.set("TOOLCHAINS", "custom");
+        assert_eq!(sdk_pin_cache_key(&dev_b), None);
+
+        // Pre-seeded `sdk-pin.v1` populates `CC_SDK` and `CC_DEVDIR` without invoking `xcrun`.
+        let cache_file = home.join("cache/sdk-pin.v1");
+        std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+        std::fs::write(&cache_file, format!("{key_a}\n{}\n", fake_sdk.display())).unwrap();
+        pin_sdk_cached(&home, &mut dev_a);
+        assert_eq!(dev_a.text(names::CC_SDK), fake_sdk.to_str());
+        assert_eq!(dev_a.text(names::CC_DEVDIR), Some("/dev/a"));
+        assert!(sdk_already_pinned(&dev_a));
+
+        // `./configure` probe invocations that hit `should_bypass_cache` also bypass `/usr/bin/cc`
+        // directly to Xcode `clang` while preserving all safety guards.
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        let base_env = ConductorEnv::seeded_with([
+            (OsString::from(names::MACOS_LINKER), fake_clang.clone().into_os_string()),
+            (OsString::from(names::CC_SDK), fake_sdk.clone().into_os_string()),
+            (OsString::from(names::CC_DEVDIR), OsString::from("")),
+        ]);
+        for probe in [
+            &["conftest.c", "-o", "conftest"][..],
+            &["-c", "conftest.c", "-o", "a.out"],
+            &["-E", "conftest.c"],
+            &["-v"],
+            &["-M", "src/a.c"],
+            &["-dumpversion"],
+        ] {
+            let probe_args = os(probe);
+            assert!(should_bypass_cache(&probe_args), "expected bypass for {probe:?}");
+            let mut real = PathBuf::from("/usr/bin/cc");
+            let mut env = base_env.clone();
+            assert!(maybe_bypass_apple_cc_shim("cc", &mut real, &probe_args, &mut env, &absent_usr_local, Some(&xcode_link)));
+            assert_eq!(real, fake_clang, "probe {probe:?} must bypass /usr/bin/cc");
+            assert_eq!(env.text(names::SDKROOT), fake_sdk.to_str());
+        }
+        // C++ (`c++`/`clang++`) probe calls select sibling `clang++` on `should_bypass_cache`.
+        for (driver, shim, probe) in [
+            ("c++", "/usr/bin/c++", &["-E", "conftest.cpp"][..]),
+            ("clang++", "/usr/bin/clang++", &["-dumpversion"][..]),
+        ] {
+            let probe_args = os(probe);
+            assert!(should_bypass_cache(&probe_args), "expected bypass for {driver} {probe:?}");
+            let mut real = PathBuf::from(shim);
+            let mut env = base_env.clone();
+            assert!(maybe_bypass_apple_cc_shim(driver, &mut real, &probe_args, &mut env, &absent_usr_local, Some(&xcode_link)));
+            assert_eq!(real, fake_clangxx, "{driver} probe {probe:?} must select sibling clang++");
+            assert_eq!(env.text(names::SDKROOT), fake_sdk.to_str());
+        }
+        // Non-Xcode compilers and unsafe flags still refuse the bypass on probe calls.
+        let mut custom_real = PathBuf::from("/opt/homebrew/bin/gcc");
+        let mut env = base_env.clone();
+        assert!(!maybe_bypass_apple_cc_shim("cc", &mut custom_real, &os(&["-dumpversion"]), &mut env, &absent_usr_local, Some(&xcode_link)));
+        assert_eq!(custom_real, PathBuf::from("/opt/homebrew/bin/gcc"));
+        let mut shim_real = PathBuf::from("/usr/bin/cc");
+        let mut bad_sdk_env = base_env.clone();
+        bad_sdk_env.set(names::SDKROOT, "macosx");
+        assert!(!maybe_bypass_apple_cc_shim("cc", &mut shim_real, &os(&["-E", "conftest.c"]), &mut bad_sdk_env, &absent_usr_local, Some(&xcode_link)));
+        assert_eq!(shim_real, PathBuf::from("/usr/bin/cc"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nativecc_prepare_skips_sdk_pin_when_toolchains_is_set() {
+        let dir = std::env::temp_dir().join(format!("wz-prepare-tc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let depot_root = dir.join("depot");
+        let self_exe = dir.join("bin/whizzler");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(self_exe.parent().unwrap()).unwrap();
+        std::fs::write(&self_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&self_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = whizzler_depot::Depot::natives_at(&depot_root);
+        let ctx = Ctx {
+            voice: Voice::for_stderr(),
+            knobs: crate::envplan::knobs::Knobs { cc_builtin: true, ..crate::envplan::knobs::Knobs::default() },
+            home: home.clone(),
+            cwd: dir.clone(),
+            self_exe,
+            toolchain_arg: None,
+        };
+        let mut env = ConductorEnv::seeded_with([
+            (OsString::from(names::PATH), OsString::from("/usr/bin:/bin")),
+            (OsString::from("TOOLCHAINS"), OsString::from("custom.toolchain")),
+            (OsString::from(names::CC_SDK), OsString::from("/stale/sdk")),
+            (OsString::from(names::CC_DEVDIR), OsString::from("/stale/devdir")),
+        ]);
+        prepare(&ctx, Some(&depot), &mut env);
+        assert_eq!(env.get(names::CC_SDK), None, "TOOLCHAINS must prevent CC_SDK pinning in prepare");
+        assert_eq!(env.get(names::CC_DEVDIR), None, "TOOLCHAINS must clear stale CC_DEVDIR in prepare");
+        assert_eq!(env.get(names::MACOS_LINKER), None, "TOOLCHAINS must prevent MACOS_LINKER pinning in prepare");
+        assert!(!home.join("cache/sdk-pin.v1").exists(), "TOOLCHAINS must not write sdk-pin.v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_should_bypass_cache_catches_cc_rs_probes_and_non_cacheable_flags() {
+        let os = |words: &[&str]| -> Vec<OsString> { words.iter().map(OsString::from).collect() };
+        for bypassed in [
+            &["-c", "probe.c", "-o", "probe.o"][..],
+            &["-c", "/tmp/cc/probe.cc", "-o", "/tmp/cc/probe.o"],
+            &["-c", "/tmp/cc/probe.cpp", "-o", "/tmp/cc/probe.o"],
+            &["-c", "/tmp/cc/probe.cxx", "-o", "/tmp/cc/probe.o"],
+            &["-c", "/tmp/cc/probe.m", "-o", "/tmp/cc/probe.o"],
+            &["-c", "/tmp/cc/probe.mm", "-o", "/tmp/cc/probe.o"],
+            &["-c", "/tmp/cc/flag_check.c", "-o", "/tmp/cc/flag_check.o"],
+            &["-c", "-MMD", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-V", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-qversion", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-dumpfullversion", "src/a.c", "-o", "out/a.o"],
+            &["-c", "--print-search-dirs", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-Wp,-MD,out/a.d", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-Wl,--as-needed", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-Wa,--noexecstack", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-save-temps", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-save-temps=obj", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-flto", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-flto=thin", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-fsanitize=address", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-fprofile-generate", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-include-pch", "pre.pch", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-include-pch=pre.pch", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-march=native", "src/a.c", "-o", "out/a.o"],
+        ] {
+            assert!(should_bypass_cache(&os(bypassed)), "expected bypass for {bypassed:?}");
+        }
+        for cacheable in [
+            &["-c", "foo.c", "-o", "foo.o"][..],
+            &["-O2", "-Iinc", "-c", "src/parser.c", "-o", "out/parser.o"],
+            &["-c", "-D", "-MMD", "foo.c", "-o", "foo.o"],
+        ] {
+            assert!(!should_bypass_cache(&os(cacheable)), "expected cacheable for {cacheable:?}");
+        }
+    }
+
+    #[test]
+    fn nativecc_prepare_skips_alias_install_when_external_wrapper_is_configured() {
+        let env_of = |pairs: &[(&str, &str)]| {
+            ConductorEnv::seeded_with(pairs.iter().map(|&(k, v)| (OsString::from(k), OsString::from(v))))
+        };
+        for wrapped in [
+            &[("CC_KNOWN_WRAPPER_CUSTOM", "kache")][..],
+            &[("HOST_CC", "kache cc")],
+            &[("CC", "/opt/homebrew/bin/sccache clang")],
+            &[("CXX", "ccache clang++")],
+            &[("HOST_CXX", "distcc g++")],
+            &[("CC", "icecc cc")],
+        ] {
+            assert!(external_cc_wrapper_configured(&env_of(wrapped)), "expected wrapper detection for {wrapped:?}");
+        }
+        for unwrapped in [
+            &[][..],
+            &[("CC_KNOWN_WRAPPER_CUSTOM", "")],
+            &[("CC_KNOWN_WRAPPER_CUSTOM", "   ")],
+            &[("CC", "clang")],
+            &[("HOST_CC", "/usr/bin/cc")],
+            &[("CC", "my-ccache cc")],
+        ] {
+            assert!(!external_cc_wrapper_configured(&env_of(unwrapped)), "unexpected wrapper detection for {unwrapped:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("wz-prepare-extwrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let depot_root = dir.join("depot");
+        let self_exe = dir.join("bin/whizzler");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(self_exe.parent().unwrap()).unwrap();
+        std::fs::write(&self_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&self_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = whizzler_depot::Depot::natives_at(&depot_root);
+
+        let default_ctx = Ctx {
+            voice: Voice::for_stderr(),
+            knobs: crate::envplan::knobs::Knobs::default(),
+            home: home.clone(),
+            cwd: dir.clone(),
+            self_exe: self_exe.clone(),
+            toolchain_arg: None,
+        };
+        let mut env = env_of(&[
+            (names::PATH, "/usr/bin:/bin"),
+            ("TOOLCHAINS", "test"),
+            ("CC_KNOWN_WRAPPER_CUSTOM", "kache"),
+            ("HOST_CC", "kache cc"),
+        ]);
+        prepare(&default_ctx, Some(&depot), &mut env);
+        assert_eq!(env.text(names::PATH), Some("/usr/bin:/bin"), "must not prepend cc-alias when external wrapper is active");
+        assert_eq!(env.get(names::ROLE_CC), None);
+        assert_eq!(env.get(names::NATIVE_WRAPPERS), None);
+        assert_eq!(env.get(names::CC_OBJDIR), None);
+
+        // Cargo `[env]` config layer (e.g. `$CARGO_HOME/config.toml` setting `HOST_CC = "kache cc"`)
+        // must also skip `cc-alias` unless overridden by process env.
+        let cfg_home = dir.join("cargo-home");
+        std::fs::create_dir_all(&cfg_home).unwrap();
+        std::fs::write(
+            cfg_home.join("config.toml"),
+            "[env]\nHOST_CC = \"kache cc\"\nCC_KNOWN_WRAPPER_CUSTOM = \"kache\"\n",
+        )
+        .unwrap();
+        let layers = crate::frontdesk::config_layers::ConfigLayers::gather(&dir, Some(&cfg_home), &[]);
+        let mut cfg_env = env_of(&[(names::PATH, "/usr/bin:/bin"), ("TOOLCHAINS", "test")]);
+        assert!(external_cc_wrapper_configured_with_layers(&cfg_env, Some(&layers)));
+        prepare_with_layers(&default_ctx, Some(&depot), &mut cfg_env, Some(&layers));
+        assert_eq!(cfg_env.text(names::PATH), Some("/usr/bin:/bin"));
+        assert_eq!(cfg_env.get(names::ROLE_CC), None);
+        // Process env overriding both keys clears the external wrapper.
+        let cleared_env = env_of(&[("HOST_CC", "cc"), ("CC_KNOWN_WRAPPER_CUSTOM", "")]);
+        assert!(!external_cc_wrapper_configured_with_layers(&cleared_env, Some(&layers)));
+
+        // Explicit WHIZZLER_CC_BUILTIN=1 overrides the external wrapper guard.
+        let forced_ctx = Ctx {
+            knobs: crate::envplan::knobs::Knobs { cc_builtin: true, ..crate::envplan::knobs::Knobs::default() },
+            ..default_ctx
+        };
+        prepare(&forced_ctx, Some(&depot), &mut env);
+        assert_eq!(env.text(names::ROLE_CC), Some("1"));
+        assert!(env.get(names::NATIVE_WRAPPERS).is_some());
+        assert!(env.text(names::PATH).is_some_and(|p| p.contains(alias::ALIAS_DIR_PREFIX)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,7 @@ const FLAG_ASSUME_VALID: u16 = 1 << 15;
 const FLAG_EXTENDED: u16 = 1 << 14;
 const EXT_SKIP_WORKTREE: u16 = 1 << 14;
 const EXT_INTENT_TO_ADD: u16 = 1 << 13;
-const PARALLEL_FROM_COUNT: usize = 1024;
+const PARALLEL_FROM_COUNT: usize = 384;
 const OVERLAP_WALK_FROM_COUNT: usize = 200;
 const SYMLINK_DIR_MAX_ENTRIES: usize = 64;
 const SYMLINK_DIR_MAX_DEPTH: usize = 8;
@@ -648,14 +648,21 @@ fn save_merged_blob_cache(
 }
 
 fn meta_is_quiesced_2s(meta: &std::fs::Metadata, now: SystemTime) -> bool {
-    let since_epoch = |secs: i64, nsec: i64| -> Option<SystemTime> {
+    let since_epoch = |secs: i64, nsec: i64| -> Option<(SystemTime, u32)> {
         let ns = u32::try_from(nsec).ok()?;
         if secs < 0 || ns >= 1_000_000_000 {
             return None;
         }
-        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, ns))
+        Some((SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs as u64, ns))?, ns))
     };
-    let settled = |t: SystemTime| t.checked_add(INDEX_QUIESCENCE).is_some_and(|ready| ready <= now);
+    let settled = |(t, ns): (SystemTime, u32)| {
+        let guard = if cfg!(target_os = "macos") && ns != 0 {
+            crate::fsguard::fine_guard()
+        } else {
+            INDEX_QUIESCENCE
+        };
+        t.checked_add(guard).is_some_and(|ready| ready < now)
+    };
     let Some(mtime) = since_epoch(meta.mtime(), meta.mtime_nsec()) else { return false };
     let Some(ctime) = since_epoch(meta.ctime(), meta.ctime_nsec()) else { return false };
     settled(mtime) && settled(ctime)
@@ -1786,8 +1793,10 @@ pub(crate) mod tests {
 
     #[test]
     fn index_worker_pool_caps_threads_by_entry_count() {
-        assert_eq!(PARALLEL_FROM_COUNT, 1024);
+        assert_eq!(PARALLEL_FROM_COUNT, 384);
         assert_eq!(OVERLAP_WALK_FROM_COUNT, 200);
+        assert_eq!(worker_thread_count(384, 16), 4);
+        assert_eq!(worker_thread_count(384, 2), 2);
         assert_eq!(worker_thread_count(1024, 16), 4);
         assert_eq!(worker_thread_count(1024, 2), 2);
         assert_eq!(worker_thread_count(4095, 16), 4);
@@ -2072,12 +2081,35 @@ pub(crate) mod tests {
         let index_path = place.git_dir.join("index");
         let (sidecar_path, _) = index_sidecar_path(&depot_base, &place.git_dir);
 
-        // Fresh index (< 2s quiescence): never writes or hits sidecar.
+        // Unsettled reference instant (before index timestamp): never writes or hits sidecar.
         let now = SystemTime::now();
-        let (o0, hit0, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
+        let (o0, hit0, _) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, SystemTime::UNIX_EPOCH);
         assert!(matches!(o0.verdict, IndexVerdict::Clean { .. }));
         assert!(!hit0);
         assert!(!sidecar_path.exists());
+
+        // Coarse (nsec == 0) index younger than 2s stays unsettled even on macOS.
+        let coarse_time = SystemTime::UNIX_EPOCH + Duration::from_secs(now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        crate::fsguard::set_mtime_unfollowed(&index_path, coarse_time).unwrap();
+        let coarse_meta = std::fs::symlink_metadata(&index_path).unwrap();
+        if coarse_meta.mtime_nsec() == 0 {
+            assert!(!meta_is_quiesced_2s(&coarse_meta, coarse_time + Duration::from_millis(500)));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let fine_file = top.join("fine-ts-check");
+            std::fs::write(&fine_file, b"ok").unwrap();
+            let fine_meta = std::fs::symlink_metadata(&fine_file).unwrap();
+            let max_ns = meta_mtime_ns(&fine_meta)
+                .max(i128::from(fine_meta.ctime()) * 1_000_000_000 + i128::from(fine_meta.ctime_nsec()));
+            let just_after = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(max_ns).unwrap() + 1);
+            if fine_meta.mtime_nsec() != 0 && fine_meta.ctime_nsec() != 0 {
+                assert!(meta_is_quiesced_2s(&fine_meta, just_after), "macOS nanosecond timestamps quiesce without a 2s wait");
+                let at_stamp = SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::try_from(max_ns).unwrap());
+                assert!(!meta_is_quiesced_2s(&fine_meta, at_stamp), "timestamp equal to now is not yet quiesced");
+            }
+            std::fs::remove_file(&fine_file).unwrap();
+        }
 
         // Legacy v1 magic (`WZIS\x01\0\0\0`) misses cleanly without error.
         let mut legacy = [0u8; INDEX_STAT_CACHE_BYTES];
@@ -2158,9 +2190,9 @@ pub(crate) mod tests {
         // mimicking copied checkouts where `.git/index` has stale ino/ctime.
         crate::fsguard::set_mtime_unfollowed(&index_path, past - Duration::from_secs(60)).unwrap();
 
-        // Unsettled (< 2s quiescence): never writes or hits `.blobs`.
+        // Unsettled reference instant (before file timestamps): never writes or hits `.blobs`.
         let now = SystemTime::now();
-        let (o_young, _, hits_young) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, now);
+        let (o_young, _, hits_young) = check_index_inner(Some(&depot_base), &place, &yard, &tree, false, SystemTime::UNIX_EPOCH);
         assert_eq!(o_young.verdict, IndexVerdict::Clean { hashed: 2 });
         assert_eq!(hits_young, 0);
         assert!(!blobs_path.exists());

@@ -267,6 +267,22 @@ impl FrameLayout {
             && self.locals_size == 0
             && self.realign == 0
     }
+
+    /// Whether a unified non-Windows epilogue can restore `x29`/`x30` directly from
+    /// `[sp, #(locals_size + csr_size)]` and tear down the frame with
+    /// `add sp, sp, #(16 + locals_size + csr_size)` instead of `mov sp, x29`
+    /// (requires `realign == 0`, `!needs_probe()`, and `locals_size + csr_size <= 496`
+    /// so `sp` stays fixed at `x29 - csr_size - locals_size` with no inline asm).
+    pub fn can_restore_fp_via_sp_offset(&self) -> bool {
+        self.os != Os::Windows
+            && !self.frameless
+            && self.realign == 0
+            && !self.needs_probe()
+            && self.locals_size > 0
+            && self.locals_size.is_multiple_of(8)
+            && self.csr_size.is_multiple_of(8)
+            && self.locals_size.saturating_add(u64::from(self.csr_size)) <= 496
+    }
 }
 
 fn compute_shrink_wrap(vc: &VCode, alloc: &AllocOutput) -> Option<ShrinkWrapPlan> {

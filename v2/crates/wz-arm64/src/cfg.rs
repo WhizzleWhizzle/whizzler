@@ -520,11 +520,240 @@ pub fn build_with_opt_and_scratch(
     // Because `keep_early` is closed under `idom` and every non-entry `keep_early` block
     // has a strictly earlier `keep_early` predecessor in the initial RPO, the smallest
     // unplaced `keep_early` block is always ready — so the loop can never deadlock.
-    let early_count = scratch.keep_early.iter().filter(|&&k| k).count();
-    let has_loops = out.blocks.iter().any(|b| b.loop_depth > 0);
     let blocks_ref = &out.blocks;
+    let keep_early = &scratch.keep_early;
+    let edge_weights = &scratch.edge_weights;
+    let early_count = keep_early.iter().filter(|&&k| k).count();
+    let has_loops = blocks_ref.iter().any(|b| b.loop_depth > 0);
+    let mut is_loop_header = vec![false; mcount];
+    for (u, blk) in blocks_ref.iter().enumerate() {
+        for &s in &blk.succs {
+            if dominates(&idom, s, u as u32) {
+                is_loop_header[s as usize] = true;
+            }
+        }
+    }
+    let enters_deeper_loop: Vec<bool> = (0..mcount)
+        .map(|b| {
+            let d = blocks_ref[b].loop_depth;
+            blocks_ref[b].succs.iter().any(|&t| {
+                let ti = t as usize;
+                blocks_ref[ti].loop_depth > d
+                    || (blocks_ref[ti].ir.is_none()
+                        && blocks_ref[ti].succs.len() == 1
+                        && blocks_ref[blocks_ref[ti].succs[0] as usize].loop_depth > d)
+            })
+        })
+        .collect();
+    let ir_has_call: Vec<bool> = (0..mcount)
+        .map(|b| {
+            blocks_ref[b].ir.is_some_and(|ir| {
+                f.block_insts(ir).any(|iid| {
+                    matches!(
+                        f.insts[iid.index()].op,
+                        Opcode::Call | Opcode::IndirectCall | Opcode::Invoke
+                    )
+                })
+            })
+        })
+        .collect();
+    let ir_is_small: Vec<bool> = (0..mcount)
+        .map(|b| {
+            blocks_ref[b]
+                .ir
+                .is_none_or(|ir| f.block_insts(ir).take(9).count() <= 8)
+        })
+        .collect();
+    let is_split_to_same_depth_backedge = |u: usize, d: u32| -> bool {
+        blocks_ref[u].ir.is_none()
+            && blocks_ref[u].succs.len() == 1
+            && blocks_ref[u].loop_depth == d
+            && dominates(&idom, blocks_ref[u].succs[0], u as u32)
+            && blocks_ref[blocks_ref[u].succs[0] as usize].loop_depth == d
+    };
+    let has_same_depth_backedge = |u: usize, d: u32| -> bool {
+        blocks_ref[u].succs.iter().any(|&t| {
+            let ti = t as usize;
+            (dominates(&idom, t, u as u32) && blocks_ref[ti].loop_depth == d)
+                || is_split_to_same_depth_backedge(ti, d)
+        })
+    };
+    let is_direct_backedge_or_latch: Vec<bool> = (0..mcount)
+        .map(|b| {
+            let d = blocks_ref[b].loop_depth;
+            if d == 0 || blocks_ref[b].cold || ir_has_call[b] || enters_deeper_loop[b] {
+                return false;
+            }
+            if has_same_depth_backedge(b, d) {
+                return true;
+            }
+            if blocks_ref[b].succs.len() == 1 && ir_is_small[b] {
+                let sole = blocks_ref[b].succs[0] as usize;
+                return blocks_ref[sole].loop_depth == d
+                    && !blocks_ref[sole].cold
+                    && !ir_has_call[sole]
+                    && !enters_deeper_loop[sole]
+                    && has_same_depth_backedge(sole, d);
+            }
+            false
+        })
+        .collect();
+    let raw_exit_or_call: Vec<bool> = (0..mcount)
+        .map(|b| {
+            let d = blocks_ref[b].loop_depth;
+            if d == 0 {
+                return false;
+            }
+            ir_has_call[b]
+                || enters_deeper_loop[b]
+                || blocks_ref[b].succs.iter().any(|&t| {
+                    let ti = t as usize;
+                    blocks_ref[ti].cold
+                        || (!is_direct_backedge_or_latch[b] && blocks_ref[ti].loop_depth < d)
+                })
+        })
+        .collect();
+    let mut has_loop_exit_or_call: Vec<bool> = (0..mcount)
+        .map(|b| {
+            let d = blocks_ref[b].loop_depth;
+            if d == 0 {
+                return false;
+            }
+            raw_exit_or_call[b]
+                || (blocks_ref[b].ir.is_none()
+                    && blocks_ref[b].succs.len() == 1
+                    && raw_exit_or_call[blocks_ref[b].succs[0] as usize])
+        })
+        .collect();
+    // Propagate exit/call detour status backward through non-header, non-latch blocks
+    // at the same or deeper loop depth in O(B + E) time so multi-block candidate-verify
+    // detours (like `memchr::searcher_kind_neon`) lose to direct fast latches at the header.
+    let mut detour_wl: Vec<usize> = (0..mcount)
+        .filter(|&b| {
+            blocks_ref[b].loop_depth > 0
+                && has_loop_exit_or_call[b]
+                && !is_loop_header[b]
+                && !is_direct_backedge_or_latch[b]
+        })
+        .collect();
+    while let Some(ti) = detour_wl.pop() {
+        let td = blocks_ref[ti].loop_depth;
+        for &p in &blocks_ref[ti].preds {
+            let pi = p as usize;
+            let pd = blocks_ref[pi].loop_depth;
+            if pd > 0
+                && td >= pd
+                && !has_loop_exit_or_call[pi]
+                && !is_loop_header[pi]
+                && !is_direct_backedge_or_latch[pi]
+            {
+                has_loop_exit_or_call[pi] = true;
+                detour_wl.push(pi);
+            }
+        }
+    }
+    let max_in_weight = |b: usize| -> u32 {
+        blocks_ref[b]
+            .preds
+            .iter()
+            .filter_map(|&p| edge_weights.get(&(p, b as u32)).copied())
+            .max()
+            .unwrap_or(0)
+    };
     let is_leaf_exit =
         |b: usize| has_loops && blocks_ref[b].loop_depth == 0 && blocks_ref[b].succs.is_empty();
+    let is_ret_exit = |b: usize| -> bool {
+        blocks_ref[b].loop_depth == 0
+            && blocks_ref[b].succs.is_empty()
+            && !blocks_ref[b].cold
+            && blocks_ref[b].ir.is_some_and(|ir| {
+                let last = f.blocks[ir.index()].last_inst;
+                last.is_valid() && f.insts[last.index()].op == Opcode::Return
+            })
+    };
+    let is_deferred_merge = |s: usize, cur_b: usize, placed: &[bool]| -> bool {
+        let d = blocks_ref[s].loop_depth;
+        if blocks_ref[s].cold
+            || is_loop_header[s]
+            || enters_deeper_loop[s]
+            || d > blocks_ref[cur_b].loop_depth
+        {
+            return false;
+        }
+        // Keep inner-loop exit fallthrough intact when leaving a deeper loop via a split edge.
+        if blocks_ref[cur_b].ir.is_none()
+            && blocks_ref[cur_b].preds.len() == 1
+            && blocks_ref[blocks_ref[cur_b].preds[0] as usize].loop_depth > d
+        {
+            return false;
+        }
+        // Do not defer a direct loop latch behind unplaced call/exit/nested-loop detours,
+        // otherwise a split fast-edge stays inline while the latch gets pushed after the detour.
+        if d > 0
+            && is_direct_backedge_or_latch[s]
+            && blocks_ref[s].preds.iter().all(|&p| {
+                let pi = p as usize;
+                pi == cur_b
+                    || placed[pi]
+                    || has_loop_exit_or_call[pi]
+                    || blocks_ref[pi].loop_depth > d
+                    || (blocks_ref[pi].ir.is_none()
+                        && blocks_ref[pi].preds.len() == 1
+                        && (has_loop_exit_or_call[blocks_ref[pi].preds[0] as usize]
+                            || blocks_ref[blocks_ref[pi].preds[0] as usize].loop_depth > d))
+            })
+        {
+            return false;
+        }
+        // Keep a compact direct fast latch adjacent to its loop header (including across a
+        // critical-edge split block `hdr -> S_fast -> fast_latch`) even when a multi-block
+        // candidate-verify detour's mismatch tail also merges into `fast_latch`.
+        let header_for_cur = if is_loop_header[cur_b] {
+            Some(cur_b)
+        } else if blocks_ref[cur_b].ir.is_none()
+            && blocks_ref[cur_b].preds.len() == 1
+            && is_loop_header[blocks_ref[cur_b].preds[0] as usize]
+        {
+            Some(blocks_ref[cur_b].preds[0] as usize)
+        } else {
+            None
+        };
+        if d > 0
+            && is_direct_backedge_or_latch[s]
+            && ir_is_small[s]
+            && let Some(h) = header_for_cur
+            && blocks_ref[h].loop_depth == d
+            && blocks_ref[h].succs.len() >= 2
+            && blocks_ref[h].succs.iter().all(|&alt| {
+                let ai = alt as usize;
+                ai == cur_b
+                    || ai == s
+                    || (!is_direct_backedge_or_latch[ai]
+                        && !(blocks_ref[ai].preds.len() == 1
+                            && blocks_ref[ai].succs.len() == 1
+                            && blocks_ref[ai].succs[0] == s as u32
+                            && ir_is_small[ai]
+                            && !has_loop_exit_or_call[ai]))
+            })
+        {
+            return false;
+        }
+        let cur_in_w = if cur_b == s { 0 } else { max_in_weight(cur_b) };
+        let mut warm_preds_at_depth = 0usize;
+        let mut has_unplaced = false;
+        for &p in &blocks_ref[s].preds {
+            let pi = p as usize;
+            if pi == s || !keep_early[pi] || blocks_ref[pi].cold || blocks_ref[pi].loop_depth != d
+            {
+                continue;
+            }
+            warm_preds_at_depth += 1;
+            if !placed[pi] && (cur_in_w == 0 || max_in_weight(pi) >= cur_in_w) {
+                has_unplaced = true;
+            }
+        }
+        warm_preds_at_depth > 1 && has_unplaced
+    };
     scratch.placed.clear();
     scratch.placed.resize(mcount, false);
     scratch.new_order.clear();
@@ -548,10 +777,13 @@ pub fn build_with_opt_and_scratch(
         let has_ready_in_cur_loop = cur_depth > 0
             && (1..mcount)
                 .any(|b| blocks_ref[b].loop_depth >= cur_depth && is_ready(b, &scratch.placed));
+        let has_ready_warm_non_exit = (1..mcount)
+            .any(|b| is_ready(b, &scratch.placed) && !blocks_ref[b].cold && !is_ret_exit(b));
 
         // 1. Try to extend the current hot trace through a ready successor of `cur`,
-        //    deferring non-loop leaf `ret` exit blocks until after loops so compact loops
-        //    do not pay extra jumps over early returns.
+        //    deferring non-loop `ret` exit blocks while warm non-exit work remains and
+        //    deferring unweighted non-loop-header merge blocks until sibling warm arms
+        //    at the same loop depth are placed so arms jump forward into the merge.
         let next_on_trace = blocks_ref[cur]
             .succs
             .iter()
@@ -559,12 +791,10 @@ pub fn build_with_opt_and_scratch(
             .filter(|&s| is_ready(s, &scratch.placed))
             .filter(|&s| !(has_ready_in_cur_loop && blocks_ref[s].loop_depth < cur_depth))
             .max_by_key(|&s| {
-                let w = scratch
-                    .edge_weights
-                    .get(&(cur as u32, s as u32))
-                    .copied()
-                    .unwrap_or(0);
+                let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
                 let in_loop = cur_depth > 0 && blocks_ref[s].loop_depth >= cur_depth;
+                let defer_merge = w == 0 && is_deferred_merge(s, cur, &scratch.placed);
+                let defer_ret = w == 0 && has_ready_warm_non_exit && is_ret_exit(s);
                 // For an unweighted triangle `cur -> {arm, merge}` where `arm` is a
                 // single-predecessor block jumping straight to `merge`, place `arm`
                 // inline before `merge` so the `arm` path executes with 0 taken branches
@@ -573,15 +803,38 @@ pub fn build_with_opt_and_scratch(
                     && blocks_ref[s].succs.len() == 1
                     && blocks_ref[s].succs[0] != cur as u32
                     && blocks_ref[cur].succs.contains(&blocks_ref[s].succs[0]);
+                // For unweighted in-loop branches, keep the direct latch inline ahead of
+                // nested-loop, call, or loop-exit detours so the hot path stays 1 taken branch.
+                let in_loop_unweighted = w == 0 && in_loop;
+                let exits_past_cur = blocks_ref[s].loop_depth > cur_depth
+                    && blocks_ref[s]
+                        .succs
+                        .iter()
+                        .any(|&t| blocks_ref[t as usize].loop_depth < cur_depth);
+                let loop_detour =
+                    in_loop_unweighted && (has_loop_exit_or_call[s] || exits_past_cur);
+                let loop_latch = in_loop_unweighted
+                    && blocks_ref[s].loop_depth == cur_depth
+                    && is_direct_backedge_or_latch[s];
                 (
                     !blocks_ref[s].cold,
                     w,
                     in_loop,
+                    !defer_ret,
+                    !defer_merge,
                     !is_leaf_exit(s),
+                    !loop_detour,
                     blocks_ref[s].loop_depth,
+                    loop_latch,
                     is_triangle_arm,
                     std::cmp::Reverse(s),
                 )
+            })
+            .filter(|&s| {
+                let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
+                w > 0
+                    || (!is_deferred_merge(s, cur, &scratch.placed)
+                        && !(has_ready_warm_non_exit && is_ret_exit(s)))
             });
 
         let chosen = if let Some(s) = next_on_trace {
@@ -603,8 +856,9 @@ pub fn build_with_opt_and_scratch(
                 None
             };
             // 2. Trace ended: pick the highest-priority ready seed in `keep_early`,
-            //    staying within the current loop nesting depth while work remains and
-            //    placing loops before non-loop leaf `ret` exits.
+            //    staying within the current loop nesting depth while work remains,
+            //    placing sibling arms before deferred merges, and placing non-exit
+            //    work before non-loop `ret` exits.
             (1..mcount)
                 .filter(|&b| is_ready(b, &scratch.placed))
                 .max_by_key(|&b| {
@@ -618,11 +872,15 @@ pub fn build_with_opt_and_scratch(
                         .filter_map(|&p| scratch.edge_weights.get(&(p, b as u32)).copied())
                         .max()
                         .unwrap_or(0);
+                    let defer_merge = max_in_w == 0 && is_deferred_merge(b, b, &scratch.placed);
+                    let defer_ret = max_in_w == 0 && is_ret_exit(b);
                     (
                         stay_in_loop,
                         !blocks_ref[b].cold,
                         is_latch_exit,
                         max_in_w,
+                        !defer_ret,
+                        !defer_merge,
                         !is_leaf_exit(b),
                         blocks_ref[b].loop_depth,
                         std::cmp::Reverse(b),
@@ -1085,6 +1343,333 @@ mod tests {
             assert!(
                 cfg.blocks[b].ir.is_none(),
                 "unexpected real IR block {b} placed between inner loop ({m_inner}) and its exit ({m_inner_exit})"
+            );
+        }
+    }
+
+    #[test]
+    fn diamond_defers_merge_until_all_warm_arms_placed() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("unweighted_diamond", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let arm_a = f.create_block();
+        let arm_b = f.create_block();
+        let arm_b2 = f.create_block();
+        let merge = f.create_block();
+        let [cond, x] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let ya = fb.binop(Opcode::Add, InstFlags::NONE, x, c1);
+            fb.jump(merge);
+
+            fb.switch_to_block(arm_b);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let t = fb.binop(Opcode::Add, InstFlags::NONE, x, c2);
+            fb.jump(arm_b2);
+
+            fb.switch_to_block(arm_b2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let yb = fb.binop(Opcode::Add, InstFlags::NONE, t, c3);
+            fb.jump(merge);
+
+            fb.switch_to_block(merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(arm_a, ya), (arm_b2, yb)]);
+            fb.ret(&[res]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_arm_a = cfg.ir_to_m[arm_a.index()].unwrap();
+        let m_arm_b = cfg.ir_to_m[arm_b.index()].unwrap();
+        let m_arm_b2 = cfg.ir_to_m[arm_b2.index()].unwrap();
+        let m_merge = cfg.ir_to_m[merge.index()].unwrap();
+        assert!(m_arm_a < m_merge, "arm_a ({m_arm_a}) must precede merge ({m_merge})");
+        assert!(m_arm_b < m_merge, "arm_b ({m_arm_b}) must precede merge ({m_merge})");
+        assert!(m_arm_b2 < m_merge, "arm_b2 ({m_arm_b2}) must precede merge ({m_merge})");
+    }
+
+    #[test]
+    fn acyclic_layout_defers_early_ret_until_after_work() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I1, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("acyclic_early_ret", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let early_ret = f.create_block();
+        let work = f.create_block();
+        let work2 = f.create_block();
+        let [cond, x] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            fb.branch(cond, early_ret, work);
+
+            fb.switch_to_block(early_ret);
+            let z = fb.const_int(TypeId::I64, 0);
+            fb.ret(&[z]);
+
+            fb.switch_to_block(work);
+            let one = fb.const_int(TypeId::I64, 1);
+            let y = fb.binop(Opcode::Add, InstFlags::NONE, x, one);
+            fb.jump(work2);
+
+            fb.switch_to_block(work2);
+            let two = fb.const_int(TypeId::I64, 2);
+            let res = fb.binop(Opcode::Add, InstFlags::NONE, y, two);
+            fb.ret(&[res]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_early = cfg.ir_to_m[early_ret.index()].unwrap();
+        let m_work = cfg.ir_to_m[work.index()].unwrap();
+        let m_work2 = cfg.ir_to_m[work2.index()].unwrap();
+        assert_eq!(m_work, 1, "work block must follow entry ahead of early return");
+        assert_eq!(m_work2, 2, "work2 must follow work ahead of early return");
+        assert!(m_early > m_work2, "early return ({m_early}) must be placed after work2 ({m_work2})");
+    }
+
+    #[test]
+    fn loop_layout_prefers_fast_latch_over_nested_verify_detour() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Reproduces `memchr::searcher_kind_neon`: `hdr` checks mask!=0 with the nested
+        // verify loop detour as `then` (smaller RPO) and `fast_latch` as `else`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("memchr_neon_layout", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let hdr = f.create_block();
+        let verify_pre = f.create_block();
+        let verify_hdr = f.create_block();
+        let fast_latch = f.create_block();
+        let exit = f.create_block();
+        let [n, mask] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let hit = fb.icmp(ICmpPred::Ne, mask, zero);
+            fb.branch(hit, verify_pre, fast_latch);
+
+            fb.switch_to_block(verify_pre);
+            fb.jump(verify_hdr);
+
+            fb.switch_to_block(verify_hdr);
+            let (v_phi, v) = fb.phi(TypeId::I64, &[(verify_pre, zero)]);
+            let v_next = fb.binop(Opcode::Add, InstFlags::NONE, v, one);
+            let v_more = fb.icmp(ICmpPred::Slt, v_next, n);
+            fb.branch(v_more, verify_hdr, fast_latch);
+            fb.add_phi_incoming(v_phi, verify_hdr, v_next);
+
+            fb.switch_to_block(fast_latch);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(i_phi, fast_latch, next_i);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[next_i]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_latch = cfg.ir_to_m[fast_latch.index()].unwrap();
+        let m_verify_pre = cfg.ir_to_m[verify_pre.index()].unwrap();
+        let m_verify_hdr = cfg.ir_to_m[verify_hdr.index()].unwrap();
+        assert!(
+            m_latch < m_verify_pre && m_latch < m_verify_hdr,
+            "fast_latch ({m_latch}) must precede verify detour ({m_verify_pre}, {m_verify_hdr})"
+        );
+        for b in (m_hdr as usize + 1)..(m_latch as usize) {
+            assert!(
+                cfg.blocks[b].ir.is_none(),
+                "unexpected real IR block {b} placed between hdr ({m_hdr}) and fast_latch ({m_latch})"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_layout_prefers_fast_latch_over_overflow_exit_detour() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Reproduces `Deserializer::parse_integer`: `hdr` branches to `overflow_check`
+        // (smaller RPO, 2 succs: `call_long_exit` and `fast_latch`) vs `fast_latch`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let ext_fid = m.declare_extern_func("parse_long_integer", ext_sig);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("parse_int_layout", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let hdr = f.create_block();
+        let overflow_check = f.create_block();
+        let call_long_exit = f.create_block();
+        let fast_latch = f.create_block();
+        let exit = f.create_block();
+        let [n, lim] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let maybe_ov = fb.icmp(ICmpPred::Sge, i, lim);
+            fb.branch(maybe_ov, overflow_check, fast_latch);
+
+            fb.switch_to_block(overflow_check);
+            let really_ov = fb.icmp(ICmpPred::Sgt, i, lim);
+            fb.branch(really_ov, call_long_exit, fast_latch);
+
+            fb.switch_to_block(call_long_exit);
+            let long_res = fb
+                .call(ext_fid, &[i], TypeId::I64, None, None)
+                .expect("call returns i64");
+            fb.ret(&[long_res]);
+
+            fb.switch_to_block(fast_latch);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(i_phi, fast_latch, next_i);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[next_i]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_latch = cfg.ir_to_m[fast_latch.index()].unwrap();
+        let m_ov = cfg.ir_to_m[overflow_check.index()].unwrap();
+        assert!(
+            m_latch < m_ov,
+            "fast_latch ({m_latch}) must precede overflow_check ({m_ov})"
+        );
+        for b in (m_hdr as usize + 1)..(m_latch as usize) {
+            assert!(
+                cfg.blocks[b].ir.is_none(),
+                "unexpected real IR block {b} placed between hdr ({m_hdr}) and fast_latch ({m_latch})"
+            );
+        }
+    }
+
+    #[test]
+    fn searcher_kind_neon_multi_block_verify_places_fast_latch_adjacent_to_header() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Reproduces `memchr::memmem::searcher::searcher_kind_neon`:
+        // `hdr` branches to `verify_pre` (which jumps to `verify_check` -> `{match_ret,
+        // verify_mismatch -> fast_latch}`) vs `fast_latch` (via split edge).
+        // `verify_mismatch` does not itself exit or call, yet `fast_latch` must still be
+        // laid out immediately adjacent to `hdr` so the hot no-hit loop stays in 1 cache line.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("searcher_kind_neon_layout", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let hdr = f.create_block();
+        let verify_pre = f.create_block();
+        let verify_check = f.create_block();
+        let verify_mismatch = f.create_block();
+        let match_ret = f.create_block();
+        let fast_latch = f.create_block();
+        let exit = f.create_block();
+        let [n, mask] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let sixteen = fb.const_int(TypeId::I64, 16);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+            let hit = fb.icmp(ICmpPred::Ne, mask, zero);
+            fb.branch(hit, verify_pre, fast_latch);
+
+            fb.switch_to_block(verify_pre);
+            let v1 = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            fb.jump(verify_check);
+
+            fb.switch_to_block(verify_check);
+            let found = fb.icmp(ICmpPred::Eq, v1, n);
+            fb.branch(found, match_ret, verify_mismatch);
+
+            fb.switch_to_block(match_ret);
+            fb.ret(&[v1]);
+
+            fb.switch_to_block(verify_mismatch);
+            let _v2 = fb.binop(Opcode::Add, InstFlags::NONE, v1, one);
+            fb.jump(fast_latch);
+
+            fb.switch_to_block(fast_latch);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, i, sixteen);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(i_phi, fast_latch, next_i);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[zero]);
+        }
+
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let m_hdr = cfg.ir_to_m[hdr.index()].unwrap();
+        let m_latch = cfg.ir_to_m[fast_latch.index()].unwrap();
+        let m_vp = cfg.ir_to_m[verify_pre.index()].unwrap();
+        let m_vc = cfg.ir_to_m[verify_check.index()].unwrap();
+        let m_vm = cfg.ir_to_m[verify_mismatch.index()].unwrap();
+        assert!(
+            m_latch < m_vp && m_latch < m_vc && m_latch < m_vm,
+            "fast_latch ({m_latch}) must precede verify detour ({m_vp}, {m_vc}, {m_vm})"
+        );
+        for b in (m_hdr as usize + 1)..(m_latch as usize) {
+            assert!(
+                cfg.blocks[b].ir.is_none(),
+                "unexpected real IR block {b} placed between hdr ({m_hdr}) and fast_latch ({m_latch})"
             );
         }
     }

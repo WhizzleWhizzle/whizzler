@@ -54,7 +54,7 @@ use crate::fsguard::{
 };
 use crate::hexkey::{HexKey, STREAM_CHUNK_BYTES};
 use crate::latch::LatchKind;
-use crate::layout::{sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_DOCK, AREA_WZ};
+use crate::layout::{dock_shard, sharded_path, Depot, AREA_BARE, AREA_CASTS, AREA_DOCK, AREA_WZ};
 use crate::notices::{
     cast_not_applicable, cast_not_recorded, cast_planned_by_index, cast_planned_by_status, cast_recorded, cast_refused_env,
     cast_refused_input, cast_refused_object, cast_refused_symlink, say_cast_restored, say_cast_trace,
@@ -78,8 +78,11 @@ const CAST_SNAPSHOT_META_MAGIC: &[u8; 8] = b"WZSS\x01\0\0\0";
 pub(crate) const CAST_SNAPSHOT_META_BYTES: usize = 96;
 const RESTORE_PARALLEL_FROM_COUNT: usize = 16;
 const RESTORE_THREADS_COUNT: usize = 8;
-const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 384;
-const INPUT_CHECK_THREADS_COUNT: usize = 4;
+const ARTIFACT_CHECK_PARALLEL_FROM_COUNT: usize = 48;
+const ARTIFACT_CHECK_THREADS_COUNT: usize = 8;
+const ARTIFACT_CHECK_MIN_PER_THREAD: usize = 16;
+const INPUT_CHECK_PARALLEL_FROM_COUNT: usize = 128;
+const INPUT_CHECK_THREADS_COUNT: usize = 8;
 const LOCK_LEAF: &str = "Cargo.lock";
 const DEFAULT_YARD_LEAF: &str = "target";
 const BUILD_WORDS: [&str; 2] = ["build", "b"];
@@ -1036,27 +1039,110 @@ impl Depot {
             Ok(Some(dir)) => dir,
             Ok(None) | Err(_) => return Err(cast_refused_object(artifacts[0].key.as_str())),
         };
-        let mut bare_shards: HashMap<&str, Option<PathBuf>> = HashMap::with_capacity(artifacts.len().min(4096));
-        for artifact in artifacts {
-            let shard = artifact.key.shard();
-            let shard_dir = bare_shards
-                .entry(shard)
-                .or_insert_with(|| {
-                    let candidate = bare_root.join(shard);
-                    std::fs::symlink_metadata(&candidate)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                        .then_some(candidate)
-                })
-                .as_ref();
-            let sound = shard_dir.is_some_and(|dir| {
-                std::fs::symlink_metadata(dir.join(artifact.key.as_str()))
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == artifact.size)
-            }) && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
-            if !sound {
-                return Err(cast_refused_object(artifact.key.as_str()));
+        let workers = if artifacts.len() >= ARTIFACT_CHECK_PARALLEL_FROM_COUNT {
+            let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+            cpus.min(ARTIFACT_CHECK_THREADS_COUNT)
+                .min(artifacts.len().div_ceil(ARTIFACT_CHECK_MIN_PER_THREAD))
+        } else {
+            1
+        };
+        if workers <= 1 {
+            let mut bare_shards: HashMap<&str, Option<PathBuf>> = HashMap::with_capacity(artifacts.len().min(4096));
+            for artifact in artifacts {
+                let shard = artifact.key.shard();
+                let shard_dir = bare_shards
+                    .entry(shard)
+                    .or_insert_with(|| {
+                        let candidate = bare_root.join(shard);
+                        std::fs::symlink_metadata(&candidate)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                            .then_some(candidate)
+                    })
+                    .as_ref();
+                let sound = shard_dir.is_some_and(|dir| {
+                    std::fs::symlink_metadata(dir.join(artifact.key.as_str()))
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == artifact.size)
+                }) && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok());
+                if !sound {
+                    return Err(cast_refused_object(artifact.key.as_str()));
+                }
             }
+            return Ok((bare_root, bare_shards.len()));
         }
-        Ok((bare_root, bare_shards.len()))
+        let mut shard_indices: HashMap<&str, usize> = HashMap::with_capacity(artifacts.len().min(4096));
+        for artifact in artifacts {
+            let next_idx = shard_indices.len();
+            shard_indices.entry(artifact.key.shard()).or_insert(next_idx);
+        }
+        let shard_count = shard_indices.len();
+        let shard_states: Vec<OnceLock<bool>> = (0..shard_count).map(|_| OnceLock::new()).collect();
+        let chunk_size = artifacts.len().div_ceil(workers);
+        let min_failed_idx = AtomicUsize::new(usize::MAX);
+        let mut panicked = false;
+        let errs = std::thread::scope(|scope| {
+            let handles: Vec<_> = artifacts
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let base_idx = chunk_idx * chunk_size;
+                    let bare_root = &bare_root;
+                    let shard_indices = &shard_indices;
+                    let shard_states = &shard_states;
+                    let min_failed_idx = &min_failed_idx;
+                    scope.spawn(move || -> Option<(usize, String)> {
+                        let mut path_buf = bare_root.clone();
+                        for (offset, artifact) in chunk.iter().enumerate() {
+                            let idx = base_idx + offset;
+                            if idx >= min_failed_idx.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let shard = artifact.key.shard();
+                            let shard_idx = shard_indices[shard];
+                            let shard_ok = *shard_states[shard_idx].get_or_init(|| {
+                                let candidate = bare_root.join(shard);
+                                std::fs::symlink_metadata(&candidate)
+                                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                            });
+                            let sound = if shard_ok {
+                                path_buf.push(shard);
+                                path_buf.push(artifact.key.as_str());
+                                let meta_ok = std::fs::symlink_metadata(&path_buf).is_ok_and(|m| {
+                                    !m.file_type().is_symlink() && m.is_file() && m.len() == artifact.size
+                                });
+                                path_buf.pop();
+                                path_buf.pop();
+                                meta_ok && (!verify || self.check_bare(&artifact.key, Some(artifact.size)).is_ok())
+                            } else {
+                                false
+                            };
+                            if !sound {
+                                min_failed_idx.fetch_min(idx, Ordering::Relaxed);
+                                return Some((idx, cast_refused_object(artifact.key.as_str())));
+                            }
+                        }
+                        None
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(err) => out.push(err),
+                    Err(_) => {
+                        min_failed_idx.store(0, Ordering::Relaxed);
+                        panicked = true;
+                    }
+                }
+            }
+            out
+        });
+        if let Some((_, msg)) = errs.into_iter().flatten().min_by_key(|(idx, _)| *idx) {
+            return Err(msg);
+        }
+        if panicked || min_failed_idx.load(Ordering::Relaxed) != usize::MAX {
+            return Err(cast_refused_object(artifacts[0].key.as_str()));
+        }
+        Ok((bare_root, shard_count))
     }
 
     /// Every check of §11.8.5 first, then publication. `Err` carries the trace text.
@@ -1717,7 +1803,7 @@ impl Depot {
             return Ok(Stored { artifacts: Vec::new(), bound: false });
         }
         let dock_dir = self
-            .ready_dir(&[AREA_DOCK])
+            .ready_dir(&[AREA_DOCK, dock_shard()])
             .map_err(|e| CaptureStop::NotRecorded(e.to_string()))?;
         let bare_root = self
             .ready_dir(&[AREA_BARE])
@@ -1789,7 +1875,7 @@ impl Depot {
         Ok(Stored { artifacts, bound })
     }
 
-    /// Copies (or, on macOS/Linux, clones) `src` into `dock/castcopy.*` while hashing it and
+    /// Copies (or, on macOS/Linux, clones) `src` into `dock/<xx>/castcopy.*` while hashing it and
     /// looking for the work-tree root, then publishes it as a bare object.
     fn stage_object(
         &self,
@@ -1880,9 +1966,10 @@ impl Depot {
         Ok(record.artifacts.len())
     }
 
-    /// Writes a cast record under `LatchKind::Cast`, and—only after acquiring the latch
-    /// and committing the cast record—writes its companion bundle so concurrent writers
-    /// never race and failed/`Busy` writes never leave orphan companions.
+    /// Writes a cast record under `LatchKind::Cast`, staging the record first, capturing
+    /// its companion bundle and whole-`<shelf>` macOS snapshot while holding the latch,
+    /// and atomically renaming the cast record into place last so no reader can ever
+    /// observe a cast record before its companion and snapshot are ready for replay 1.
     fn write_cast_with_companion(
         &self,
         key: &HexKey,
@@ -1901,14 +1988,12 @@ impl Depot {
         self.ready_dir(&[AREA_CASTS, key.shard()])?;
         let staging = self.dock_path("cast")?;
         let dest = sharded_path(&self.base(), AREA_CASTS, key);
-        let written = (|| {
+        let staged = (|| {
             let mut file = mint_owner_file(&staging)?;
             file.write_all(text.as_bytes())?;
-            file.flush()?;
-            drop(file);
-            std::fs::rename(&staging, &dest)
+            file.flush()
         })();
-        if let Err(e) = written {
+        if let Err(e) = staged {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("publish", &dest, e));
         }
@@ -1940,6 +2025,10 @@ impl Depot {
                 };
                 let _ = self.record_cast_snapshot(key, record, &record_digest, &scene_plan, true);
             }
+        }
+        if let Err(e) = std::fs::rename(&staging, &dest) {
+            let _ = std::fs::remove_file(&staging);
+            return Err(DepotError::io("publish", &dest, e));
         }
         Ok(())
     }
@@ -2259,12 +2348,15 @@ impl Depot {
             return false;
         }
         if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
+            trace("whole-shelf snapshot skipped: shelf contains delta/splice state");
             return false;
         }
         let Some((snap_key, snapshot_safe, _)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
+            trace("whole-shelf snapshot skipped: companion state digest unavailable");
             return false;
         };
         if !snapshot_safe {
+            trace("whole-shelf snapshot skipped: companion state is not snapshot-safe");
             return false;
         }
         // Write-once: if this key already has a valid directory and `.meta`, do not touch it.
@@ -2276,13 +2368,16 @@ impl Depot {
             return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
         }
         let Some(trim_paths) = self.snapshot_companion_trim_paths(cast_key, plan) else {
+            trace("whole-shelf snapshot skipped: companion trim-paths unavailable");
             return false;
         };
         let has_trees = self.companion_trees_present(cast_key);
         if record.artifacts.is_empty() && trim_paths.is_empty() && !has_trees {
+            trace("whole-shelf snapshot skipped: no artifacts, trim-paths, or trees");
             return false;
         }
         let Ok((bare_root, _)) = self.check_cast_artifacts(&record.artifacts, false) else {
+            trace("whole-shelf snapshot skipped: bare artifacts check failed");
             return false;
         };
         let Ok(shard_dir) = self.ready_dir(&[AREA_WZ, CAST_SNAPSHOTS_DIR, snap_key.shard()]) else {
@@ -2371,12 +2466,12 @@ impl Depot {
             _ => return SnapshotOutcome::Fallback,
         }
         // Refuse symlinked yard or intermediate target/<triple> directories before hashing or writing.
-        let yard_checked_missing_or_dir = match std::fs::symlink_metadata(&plan.yard) {
+        let (yard_checked_missing_or_dir, yard_existed_as_dir) = match std::fs::symlink_metadata(&plan.yard) {
             Ok(m) if !m.is_dir() => {
                 return SnapshotOutcome::Refused(cast_refused_symlink(&plan.yard.to_string_lossy()));
             }
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(_) => (true, true),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound, false),
         };
         if let Some(parent) = plan.shelf.parent()
             && parent != plan.yard
@@ -2448,7 +2543,9 @@ impl Depot {
         // `(cast_key, record_digest)` metadata; restoring clones `snapshot_dir` directly
         // without reading `AREA_BARE`, so avoid redundant `lstat`s on bare objects here.
         if let Some(parent) = plan.shelf.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
+            if !(yard_existed_as_dir && parent == plan.yard)
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
                 return SnapshotOutcome::Refused(format!("restore failed: {} ({e})", parent.display()));
             }
             if !std::fs::symlink_metadata(&plan.yard).is_ok_and(|m| m.is_dir()) {
@@ -2458,11 +2555,7 @@ impl Depot {
                 return SnapshotOutcome::Refused(cast_refused_symlink(&parent.to_string_lossy()));
             }
         }
-        match std::fs::symlink_metadata(&plan.shelf) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return SnapshotOutcome::Fallback,
-        }
-        if crate::cow::clone_dir_or_fail(&snapshot_dir, &plan.shelf).is_err() {
+        if crate::cow::clone_dir_parallel_or_fail(&snapshot_dir, &plan.shelf).is_err() {
             return SnapshotOutcome::Fallback;
         }
         let t_after_clone = tracing.then(Instant::now);
@@ -3818,6 +3911,75 @@ mod tests {
     }
 
     #[test]
+    fn cast_check_artifacts_parallel_passes_and_fails_closed() {
+        let s = scene("cast-check-artifacts-parallel");
+        let base = s.depot.base();
+        let count = 64usize;
+        assert!(count >= ARTIFACT_CHECK_PARALLEL_FROM_COUNT);
+        let mut artifacts = Vec::with_capacity(count);
+        let mut expected_shards = HashSet::new();
+        for i in 0..count {
+            let body = format!("parallel-artifact-{i:03}");
+            let key = crate::hexkey::hash_of_bytes(body.as_bytes());
+            expected_shards.insert(key.shard().to_string());
+            let dir = base.join(AREA_BARE).join(key.shard());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(key.as_str()), body.as_bytes()).unwrap();
+            artifacts.push(CastArtifact {
+                rel: format!("deps/art-{i:03}"),
+                key,
+                size: body.len() as u64,
+                executable: i % 2 == 0,
+            });
+        }
+        // All valid artifacts pass for both fast metadata check and full verify mode.
+        let (root, probed) = s.depot.check_cast_artifacts(&artifacts, false).expect("parallel valid");
+        assert_eq!(root, base.join(AREA_BARE));
+        assert_eq!(probed, expected_shards.len());
+        let (_, verified_probed) = s.depot.check_cast_artifacts(&artifacts, true).expect("parallel verified");
+        assert_eq!(verified_probed, expected_shards.len());
+
+        // Single size mismatch fails closed and names the offending artifact.
+        let mut wrong_size = artifacts.clone();
+        wrong_size[19].size += 1;
+        let err = s.depot.check_cast_artifacts(&wrong_size, false).unwrap_err();
+        assert!(err.contains(wrong_size[19].key.as_str()), "unexpected error: {err}");
+
+        // Single missing object fails closed and names the missing artifact.
+        let missing_key = artifacts[47].key;
+        let missing_path = base.join(AREA_BARE).join(missing_key.shard()).join(missing_key.as_str());
+        let saved_body = std::fs::read(&missing_path).unwrap();
+        std::fs::remove_file(&missing_path).unwrap();
+        let err = s.depot.check_cast_artifacts(&artifacts, false).unwrap_err();
+        assert!(err.contains(missing_key.as_str()), "unexpected error: {err}");
+
+        // Multiple bad artifacts deterministically report the lowest-index failure.
+        let mut both_bad = artifacts.clone();
+        both_bad[5].size += 1;
+        let err = s.depot.check_cast_artifacts(&both_bad, false).unwrap_err();
+        assert!(err.contains(both_bad[5].key.as_str()), "unexpected error: {err}");
+        std::fs::write(&missing_path, saved_body).unwrap();
+
+        // Symlinked shard directory in the parallel path fails closed.
+        #[cfg(unix)]
+        {
+            let target_shard = artifacts[50].key.shard().to_string();
+            let orig_shard = base.join(AREA_BARE).join(&target_shard);
+            let real_shard = s.scratch.join("real-parallel-shard");
+            std::fs::rename(&orig_shard, &real_shard).unwrap();
+            std::os::unix::fs::symlink(&real_shard, &orig_shard).unwrap();
+            let first_in_shard = artifacts
+                .iter()
+                .find(|a| a.key.shard() == target_shard)
+                .expect("artifact in target shard");
+            let err = s.depot.check_cast_artifacts(&artifacts, false).unwrap_err();
+            assert!(err.contains(first_in_shard.key.as_str()), "unexpected error: {err}");
+            std::fs::remove_file(&orig_shard).unwrap();
+            std::fs::rename(&real_shard, &orig_shard).unwrap();
+        }
+    }
+
+    #[test]
     fn cast_restore_env_map_handles_duplicates_and_non_utf8() {
         let s = scene("cast-env-map");
         let mut plan = s.plan().expect("clean tree plans");
@@ -3984,6 +4146,30 @@ mod tests {
         ));
         std::fs::remove_file(&snap_dir).unwrap();
         std::fs::rename(s.scratch.join("real-snap"), &snap_dir).unwrap();
+
+        // First replay after `record_cast` hits whole-shelf clonefile immediately (no fallback).
+        let s_first = scene("cast-snapshot-first-replay");
+        let plan_first = s_first.plan().expect("plans");
+        let listing_first = s_first.fake_build(plan_first.shelf(), b"\x7fELF first-replay");
+        crate::testkit::sow_files(
+            plan_first.shelf(),
+            &[
+                (".fingerprint/app-1111/invoked.timestamp", b""),
+                (".fingerprint/app-1111/bin-app", b"fp"),
+                ("build/app/1111aaaa/fingerprint/invoked.timestamp", b""),
+                ("build/app/1111aaaa/fingerprint/bin-app", b"fp"),
+            ],
+        );
+        assert!(matches!(s_first.depot.record_cast(&plan_first, &listing_first), CastRecording::Recorded { artifacts: 1 }));
+        std::fs::remove_dir_all(plan_first.shelf()).unwrap();
+        let replay_first = s_first.plan().expect("first replay plans");
+        assert!(matches!(
+            s_first.depot.try_restore_cast_snapshot(&replay_first, replay_first.found.as_ref().unwrap()),
+            SnapshotOutcome::Restored { artifacts: 1, .. }
+        ));
+        assert_eq!(std::fs::read(plan_first.shelf().join("app")).unwrap(), b"\x7fELF first-replay");
+        assert!(plan_first.shelf().join(".fingerprint/app-1111/bin-app").is_file());
+        assert!(plan_first.shelf().join("build/app/1111aaaa/fingerprint/bin-app").is_file());
 
         // Presence of `.whizzler-delta/` disables snapshot creation for that build.
         let s_delta = scene("cast-snapshot-delta");

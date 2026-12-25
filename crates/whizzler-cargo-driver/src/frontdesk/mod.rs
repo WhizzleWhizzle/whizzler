@@ -48,8 +48,9 @@ const LAYOUT_WAIT: Duration = Duration::from_secs(60);
 const LISTING_WAIT: Duration = Duration::from_secs(300);
 /// The host-macro generation exported while host macros are on.
 const MACRO_EPOCH: &str = "1";
-/// The host-macro optimisation level for release-like profiles.
-const MACRO_OPT: &str = "1";
+/// The host-macro optimisation level for release-like profiles (matches stock Cargo's
+/// `[profile.release.build-override] opt-level = 0`).
+const MACRO_OPT: &str = "0";
 /// The host-macro optimisation level for debug/dev profiles.
 const MACRO_OPT_DEBUG: &str = "0";
 
@@ -102,7 +103,7 @@ fn xcode_clang_cache_key(env: &ConductorEnv, xcode_select_link: &Path, xcode_def
 /// and `/usr/bin/cc` (`xcrun`). Returns `None` when a custom `cc` sits ahead of `/usr/bin/cc`
 /// on `PATH` or when resolution fails, letting `rustc` fall back cleanly to default `cc`.
 #[cfg(target_os = "macos")]
-fn resolve_macos_linker_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_macos_linker_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
     let real_cc = crate::nativecc::alias::seek_real_tool("cc", env, self_exe)?;
     if real_cc != Path::new("/usr/bin/cc") {
         return None;
@@ -215,10 +216,19 @@ fn resolve_macos_ld_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> 
 /// Prepends whizzler's native C/C++ alias dir to `PATH` without touching disk,
 /// matching `nativecc::prepare`'s `PATH` shaping so the early whole-tree replay key
 /// matches recordings captured after `nativecc::prepare`.
-fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Depot>) {
+fn apply_native_alias_path(
+    env: &mut ConductorEnv,
+    ctx: &Ctx,
+    depot: Option<&Depot>,
+    layers: Option<&ConfigLayers>,
+) {
     #[cfg(unix)]
     {
-        if ctx.knobs.cc_off || depot.is_none() {
+        if ctx.knobs.cc_off
+            || depot.is_none()
+            || (!ctx.knobs.cc_builtin
+                && crate::nativecc::external_cc_wrapper_configured_with_layers(env, layers))
+        {
             return;
         }
         let aliases = crate::nativecc::alias::shim_den_path(&ctx.home, &ctx.self_exe);
@@ -232,7 +242,7 @@ fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Dep
     }
     #[cfg(not(unix))]
     {
-        let _ = (env, ctx, depot);
+        let _ = (env, ctx, depot, layers);
     }
 }
 
@@ -1204,7 +1214,7 @@ impl BuildErrand<'_> {
         {
             let started = Instant::now();
             let saved_path = plan.env.get(names::PATH).map(OsString::from);
-            apply_native_alias_path(&mut plan.env, ctx, Some(depot));
+            apply_native_alias_path(&mut plan.env, ctx, Some(depot), layers.as_ref());
             let request = CastRequest {
                 cargo_words: &plan.cargo_words,
                 subcommand: &sub,
@@ -1353,7 +1363,7 @@ impl BuildErrand<'_> {
                         None => plan.env.remove(names::PATH),
                     }
                 } else {
-                    apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref());
+                    apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref(), layers.as_ref());
                 }
                 let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
                 let (outcome, kept_candidate, unchanged_clean) = crate::hotedit::attempt_and_capture_fast(ctx, &plan, &early_cue, preloaded);
@@ -1402,7 +1412,13 @@ impl BuildErrand<'_> {
                 plan.env.set(names::MACOS_LD, ld);
             }
         }
-        crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);
+        if layers.is_none() && plan.depot.is_some() && !ctx.knobs.cc_off && !ctx.knobs.cc_builtin {
+            layers = Some(match raw_facts.discovered_for(&ctx.cwd) {
+                Some(discovered) => ConfigLayers::from_discovered(&ctx.cwd, discovered, &words),
+                None => ConfigLayers::gather(&ctx.cwd, cargo_home.as_deref(), &words),
+            });
+        }
+        crate::nativecc::prepare_with_layers(ctx, plan.depot.as_ref(), &mut plan.env, layers.as_ref());
 
         // Refresh the cast plan with the final environment Cargo will receive only when
         // a deferred ccache-watching record is pending, `nativecc::prepare` altered `PATH`,

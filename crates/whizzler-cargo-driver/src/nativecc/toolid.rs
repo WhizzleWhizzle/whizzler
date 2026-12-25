@@ -300,8 +300,21 @@ fn apple_shim_like(invoked: &Path, canonical: &Path) -> bool {
             || canonical.starts_with("/Library/Developer/CommandLineTools/"))
 }
 
+/// Returns the inherited `__WHIZZLER_CC_SDK` pin only when `TOOLCHAINS` is unset
+/// and `DEVELOPER_DIR` still matches `__WHIZZLER_CC_DEVDIR`.
+fn pinned_sdk_for_env(env: &ConductorEnv) -> Option<PathBuf> {
+    if env.present_value("TOOLCHAINS").is_some() {
+        return None;
+    }
+    let devdir_now = env.get(names::DEVELOPER_DIR).unwrap_or_default();
+    let devdir_pinned = env.get(names::CC_DEVDIR).unwrap_or_default();
+    (devdir_now == devdir_pinned)
+        .then(|| env.present_value(names::CC_SDK).map(PathBuf::from))
+        .flatten()
+}
+
 /// The SDK the compile uses: the command line, `SDKROOT`, the front end's pin (while
-/// `DEVELOPER_DIR` still matches it), then `xcrun --show-sdk-path`.
+/// `TOOLCHAINS` is unset and `DEVELOPER_DIR` still matches it), then `xcrun --show-sdk-path`.
 fn pick_sdk(env: &ConductorEnv, sysroot_word: Option<&str>, cwd: &Path, seen: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
     if let Some(word) = sysroot_word {
         return Ok(cwd.join(word));
@@ -309,12 +322,8 @@ fn pick_sdk(env: &ConductorEnv, sysroot_word: Option<&str>, cwd: &Path, seen: &m
     if let Some(sdk) = env.present_value(names::SDKROOT) {
         return Ok(cwd.join(sdk));
     }
-    let devdir_now = env.get(names::DEVELOPER_DIR).unwrap_or_default();
-    let devdir_pinned = env.get(names::CC_DEVDIR).unwrap_or_default();
-    if let Some(pin) = env.present_value(names::CC_SDK)
-        && devdir_now == devdir_pinned
-    {
-        return Ok(PathBuf::from(pin));
+    if let Some(pin) = pinned_sdk_for_env(env) {
+        return Ok(pin);
     }
     let mut cmd = Command::new("xcrun");
     cmd.arg("--show-sdk-path");
@@ -697,5 +706,40 @@ exit 1\n",
         let msvc = print("/tools/clang/cl.exe", "Microsoft (R) C/C++ Optimizing Compiler Version 19.38", false);
         assert!(!msvc.is_clang());
         assert!(!msvc.is_gcc_or_clang());
+    }
+
+    #[test]
+    fn nativecc_pick_sdk_ignores_inherited_cc_sdk_when_toolchains_is_set() {
+        let root = std::env::temp_dir().join(format!("wz-pick-sdk-tc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut env = ConductorEnv::seeded_with([
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/usr/bin:/bin")),
+            (std::ffi::OsString::from(names::CC_SDK), std::ffi::OsString::from("/parent/default/sdk")),
+            (std::ffi::OsString::from(names::CC_DEVDIR), std::ffi::OsString::from("")),
+        ]);
+        // Without `TOOLCHAINS`, the inherited pin is reused directly (no `xcrun` spawn).
+        assert_eq!(pinned_sdk_for_env(&env), Some(PathBuf::from("/parent/default/sdk")));
+        assert_eq!(
+            pick_sdk(&env, None, &root, &mut Vec::new()),
+            Ok(PathBuf::from("/parent/default/sdk"))
+        );
+
+        // With `TOOLCHAINS` set, the inherited `CC_SDK` pin is ignored and `pick_sdk`
+        // must query `xcrun --show-sdk-path` live instead of returning `/parent/default/sdk`.
+        env.set("TOOLCHAINS", "wz.nonexistent.toolchain");
+        assert_eq!(pinned_sdk_for_env(&env), None);
+        assert_ne!(
+            pick_sdk(&env, None, &root, &mut Vec::new()),
+            Ok(PathBuf::from("/parent/default/sdk"))
+        );
+
+        // Mismatched `DEVELOPER_DIR` also invalidates the inherited pin.
+        env.remove("TOOLCHAINS");
+        env.set(names::DEVELOPER_DIR, "/other/developer/dir");
+        assert_eq!(pinned_sdk_for_env(&env), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

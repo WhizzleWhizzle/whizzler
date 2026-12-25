@@ -57,8 +57,9 @@ const HDR_MEMO_QUIESCE_SECS: u64 = 2;
 /// Maximum serialized byte size of one header memo record.
 const HDR_MEMO_MAX_BYTES: u64 = 1024 * 1024;
 /// Headers at or below this byte length are read, tainted, and hashed directly in memory
-/// instead of touching `depot/hdr-memo` on disk (avoiding APFS contention under parallel cc).
-const HDR_MEMO_MIN_BYTES: u64 = 32 * 1024;
+/// instead of touching `depot/hdr-memo` on disk. Set low enough (1 KiB) that repeated
+/// crate headers such as `oniguruma`'s 4-30 KiB headers hit the memo across TUs.
+const HDR_MEMO_MIN_BYTES: u64 = 1024;
 /// Minimum candidate probes in one parent directory before `PresenceCache` runs `read_dir`.
 const PRESENCE_CACHE_LOAD_THRESHOLD: usize = 4;
 /// The output's name inside an entry.
@@ -285,10 +286,12 @@ fn m_flag_inert_for_search_dirs(word: &str) -> bool {
         || word.starts_with("-mretpoline")
 }
 
-/// The words of the search-list probe: the call's words without the source and flags
-/// that never move a search directory (`-D`, `-U`, `-O`, `-g`, `-W`, `-f*`, allowlisted
-/// search-inert `-m*`, `-std=*`, `--param`, `-Qunused-arguments`, `-pipe`, `-pthread`,
-/// `-ansi`, `-pedantic*`, `-w`, `-undef`, `-integrated-as`, `-no-integrated-as`;
+/// The words of the search-list probe: the call's words without the source, forced
+/// includes (`-include`, `-imacros`, which never alter search directories and would
+/// force `-E -v` to preprocess whole preamble headers), and flags that never move a
+/// search directory (`-D`, `-U`, `-O`, `-g`, `-W`, `-f*`, allowlisted search-inert
+/// `-m*`, `-std=*`, `--param`, `-Qunused-arguments`, `-pipe`, `-pthread`, `-ansi`,
+/// `-pedantic*`, `-w`, `-undef`, `-integrated-as`, `-no-integrated-as`;
 /// `-Wl,`/`-Wp,`/`-Wa,` are already rejected by `read_cc_line`), so the files of one
 /// build share a single `.ladder` memo per language and include-flag set.
 fn ladder_words(line: &CcLine) -> Vec<String> {
@@ -302,6 +305,14 @@ fn ladder_words(line: &CcLine) -> Vec<String> {
             i += 1;
             continue;
         }
+        if matches!(w.as_str(), "-include" | "-imacros") {
+            i += if line.probe_words.get(i + 1).is_some() { 2 } else { 1 };
+            continue;
+        }
+        if (w.starts_with("-include") && !w.starts_with("-include-pch")) || w.starts_with("-imacros") {
+            i += 1;
+            continue;
+        }
         if matches!(
             w.as_str(),
             "-isystem"
@@ -309,8 +320,6 @@ fn ladder_words(line: &CcLine) -> Vec<String> {
                 | "-idirafter"
                 | "-isysroot"
                 | "-iframework"
-                | "-include"
-                | "-imacros"
                 | "-x"
                 | "-target"
                 | "-arch"
@@ -437,6 +446,16 @@ fn presence(path: &Path) -> Option<bool> {
     }
 }
 
+enum DirDigestState {
+    /// Directory is a symlink (ineligible for `dir:<blake3>` collapsing).
+    Ineligible,
+    /// Raw child entry names captured during `read_dir`, hashed lazily only when
+    /// the directory reaches `DIR_COLLAPSE_THRESHOLD` absent shadow leaves.
+    Pending(Vec<Vec<u8>>),
+    /// Cached canonical BLAKE3 hex digest of the sorted raw child entry names.
+    Ready(String),
+}
+
 enum DirState {
     /// `read_dir` returned `NotFound`: no child path under this directory exists.
     Missing,
@@ -445,10 +464,9 @@ enum DirState {
     Fallback,
     /// ASCII-lowercased directory entry leaf names, safe max child filename length
     /// computed from the directory's canonical path against `PATH_MAX` and `NAME_MAX`,
-    /// and optional BLAKE3 digest of raw child entry names when `dir` itself is a real
-    /// non-symlink directory (allowing `>= DIR_COLLAPSE_THRESHOLD` absent shadow marks
-    /// in `dir` to collapse into one `dir:<digest>` ledger row).
-    Entries { entries: HashSet<Vec<u8>>, max_name_len: usize, dir_digest: Option<String> },
+    /// and lazy BLAKE3 digest state for collapsing `>= DIR_COLLAPSE_THRESHOLD` absent
+    /// shadow marks in a real non-symlink directory into one `dir:<digest>` ledger row.
+    Entries { entries: HashSet<Vec<u8>>, max_name_len: usize, digest: DirDigestState },
 }
 
 fn dir_entry_key(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -473,49 +491,54 @@ fn dir_contains(entries: &HashSet<Vec<u8>>, raw: &[u8]) -> Option<bool> {
     }
 }
 
-fn lookup_dir_state<'a>(
-    state: &'a DirState,
+fn lookup_dir_state(
+    state: &DirState,
     path: &Path,
     raw_path: &[u8],
     file_bytes: &[u8],
-) -> (Option<bool>, Option<&'a str>) {
+) -> (Option<bool>, bool) {
     let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
     match state {
         DirState::Missing => {
             if raw_path.len() >= path_max / 2 {
-                return (presence(path), None);
+                return (presence(path), false);
             }
-            (Some(false), None)
+            (Some(false), false)
         }
-        DirState::Fallback => (presence(path), None),
-        DirState::Entries { entries, max_name_len, dir_digest } => {
+        DirState::Fallback => (presence(path), false),
+        DirState::Entries { entries, max_name_len, digest } => {
             if file_bytes.len() > *max_name_len {
-                return (presence(path), None);
+                return (presence(path), false);
             }
             match dir_contains(entries, file_bytes) {
-                Some(false) => (Some(false), dir_digest.as_deref()),
+                Some(false) => (Some(false), !matches!(digest, DirDigestState::Ineligible)),
                 // Confirm hits and non-ASCII lookups via `symlink_metadata` + `metadata` so
                 // case-sensitive volumes, casefold/VirtioFS mounts, and symlinks stay exact.
-                Some(true) | None => (presence(path), None),
+                Some(true) | None => (presence(path), false),
             }
         }
     }
 }
 
-/// Returns the canonical byte length of `dir` without invoking `canonicalize(dir)` when
-/// `dir` is a clean non-symlink descendant of an already-canonical `canon_cwd`.
-fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
+/// Returns `(canonical_len, known_real_dir)` for `dir` without invoking `canonicalize(dir)`
+/// when `dir` is a clean non-symlink descendant of `raw_cwd` or an already-canonical
+/// `canon_cwd`. `known_real_dir` is `Some(true)` only when `dir` itself was verified via
+/// `symlink_metadata` as a non-symlink directory along that walk.
+fn canonical_dir_len(dir: &Path, raw_cwd: Option<&Path>, canon_cwd: Option<&Path>) -> Option<(usize, Option<bool>)> {
     if let Some(base) = canon_cwd
-        && let Ok(rel) = dir.strip_prefix(base)
+        && let Some(rel) = dir.strip_prefix(base).ok().or_else(|| raw_cwd.and_then(|raw| dir.strip_prefix(raw).ok()))
     {
         let mut clean = true;
+        let mut saw_normal = false;
         let mut cur = base.to_path_buf();
         for comp in rel.components() {
             match comp {
                 std::path::Component::Normal(part) => {
                     cur.push(part);
                     match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                            saw_normal = true;
+                        }
                         _ => {
                             clean = false;
                             break;
@@ -530,10 +553,12 @@ fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
             }
         }
         if clean {
-            return Some(cur.as_os_str().as_encoded_bytes().len());
+            return Some((cur.as_os_str().as_encoded_bytes().len(), saw_normal.then_some(true)));
         }
     }
-    std::fs::canonicalize(dir).ok().map(|c| c.as_os_str().as_encoded_bytes().len())
+    std::fs::canonicalize(dir)
+        .ok()
+        .map(|c| (c.as_os_str().as_encoded_bytes().len(), None))
 }
 
 /// Per-TU directory-entry cache that avoids calling `symlink_metadata` for absent shadow
@@ -541,30 +566,40 @@ fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
 #[derive(Default)]
 struct PresenceCache {
     dirs: HashMap<PathBuf, DirState>,
-    canon_cwd: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    canon_cwd: Option<Option<PathBuf>>,
     hot_dirs: Option<HashSet<PathBuf>>,
 }
 
 impl PresenceCache {
     fn for_probes(cwd: &Path, shadows: &[String], asked: &[String]) -> Self {
-        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
         for spot in shadows.iter().chain(asked.iter()) {
-            let full = cwd.join(spot);
-            if let Some(parent) = full.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                *counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+            if spot.is_empty() {
+                continue;
+            }
+            if let Some(parent) = Path::new(spot).parent() {
+                *counts.entry(parent).or_insert(0) += 1;
             }
         }
         let hot_dirs: HashSet<PathBuf> = counts
             .into_iter()
-            .filter_map(|(dir, n)| (n >= PRESENCE_CACHE_LOAD_THRESHOLD).then_some(dir))
+            .filter_map(|(parent, n)| {
+                if n < PRESENCE_CACHE_LOAD_THRESHOLD {
+                    return None;
+                }
+                let full_parent = if parent.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else {
+                    cwd.join(parent)
+                };
+                (!full_parent.as_os_str().is_empty()).then_some(full_parent)
+            })
             .collect();
-        let canon_cwd = std::fs::canonicalize(cwd).ok();
-        Self { dirs: HashMap::new(), canon_cwd, hot_dirs: Some(hot_dirs) }
+        Self { dirs: HashMap::new(), cwd: Some(cwd.to_path_buf()), canon_cwd: None, hot_dirs: Some(hot_dirs) }
     }
 
-    fn load_dir(dir: &Path, canon_cwd: Option<&Path>) -> DirState {
+    fn load_dir(dir: &Path, cwd: &Option<PathBuf>, canon_cwd: &mut Option<Option<PathBuf>>) -> DirState {
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirState::Missing,
@@ -574,13 +609,17 @@ impl PresenceCache {
         if std::fs::symlink_metadata(dir.join(".")).is_err() {
             return DirState::Fallback;
         }
-        let Some(canon_len) = canonical_dir_len(dir, canon_cwd) else {
+        let canon = canon_cwd
+            .get_or_insert_with(|| cwd.as_deref().and_then(|c| std::fs::canonicalize(c).ok()))
+            .as_deref();
+        let Some((canon_len, known_real_dir)) = canonical_dir_len(dir, cwd.as_deref(), canon) else {
             return DirState::Fallback;
         };
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
-        let real_dir = std::fs::symlink_metadata(dir)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        let real_dir = known_real_dir.unwrap_or_else(|| {
+            std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        });
         let mut entries = HashSet::new();
         let mut raw_names = Vec::new();
         for entry in rd {
@@ -597,38 +636,62 @@ impl PresenceCache {
             }
             entries.insert(key);
         }
-        let dir_digest = real_dir.then(|| hash_dir_entry_names(&mut raw_names));
-        DirState::Entries { entries, max_name_len, dir_digest }
+        let digest = if real_dir {
+            DirDigestState::Pending(raw_names)
+        } else {
+            DirDigestState::Ineligible
+        };
+        DirState::Entries { entries, max_name_len, digest }
     }
 
     fn presence(&mut self, path: &Path) -> Option<bool> {
-        self.presence_with_dir_digest(path).0
+        self.presence_and_dir_eligible(path).0
     }
 
-    fn presence_with_dir_digest(&mut self, path: &Path) -> (Option<bool>, Option<&str>) {
+    /// Returns `(present, dir_eligible_for_collapse)` without eagerly sorting or
+    /// BLAKE3-hashing directory entries.
+    fn presence_and_dir_eligible(&mut self, path: &Path) -> (Option<bool>, bool) {
         let raw_path = path.as_os_str().as_encoded_bytes();
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         if raw_path.ends_with(b"/") || raw_path.len() >= path_max.saturating_sub(1) {
-            return (presence(path), None);
+            return (presence(path), false);
         }
         let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
-            return (presence(path), None);
+            return (presence(path), false);
         };
         let file_bytes = file_name.as_encoded_bytes();
         if parent.as_os_str().is_empty() || file_bytes.len() > 255 || file_bytes.contains(&0) {
-            return (presence(path), None);
+            return (presence(path), false);
         }
         if let Some(ref hot) = self.hot_dirs
             && !hot.contains(parent)
         {
-            return (presence(path), None);
+            return (presence(path), false);
         }
-        if !self.dirs.contains_key(parent) {
-            let loaded = Self::load_dir(parent, self.canon_cwd.as_deref());
-            self.dirs.insert(parent.to_path_buf(), loaded);
+        if let Some(state) = self.dirs.get(parent) {
+            return lookup_dir_state(state, path, raw_path, file_bytes);
         }
-        let state = self.dirs.get(parent).expect("just inserted");
-        lookup_dir_state(state, path, raw_path, file_bytes)
+        let loaded = Self::load_dir(parent, &self.cwd, &mut self.canon_cwd);
+        let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
+        self.dirs.insert(parent.to_path_buf(), loaded);
+        result
+    }
+
+    /// Lazily computes and caches the canonical BLAKE3 entry digest for `dir`
+    /// once it reaches `DIR_COLLAPSE_THRESHOLD` absent shadow leaves.
+    fn dir_digest(&mut self, dir: &Path) -> Option<&str> {
+        let Some(DirState::Entries { digest, .. }) = self.dirs.get_mut(dir) else {
+            return None;
+        };
+        if matches!(digest, DirDigestState::Pending(_))
+            && let DirDigestState::Pending(mut raw) = std::mem::replace(digest, DirDigestState::Ineligible)
+        {
+            *digest = DirDigestState::Ready(hash_dir_entry_names(&mut raw));
+        }
+        match digest {
+            DirDigestState::Ready(s) => Some(s.as_str()),
+            DirDigestState::Ineligible | DirDigestState::Pending(_) => None,
+        }
     }
 }
 
@@ -792,13 +855,26 @@ fn hdr_memo_path(memo_root: &Path, header_path: &Path) -> PathBuf {
     memo_root.join(&key.as_str()[..2]).join(key.as_str())
 }
 
-fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
-    let path = hdr_memo_path(memo_root, header_path);
-    let file = whizzler_depot::open_unfollowed(&path).ok()?;
-    let meta = file.metadata().ok()?;
+/// Opens a regular file without following a final symlink or blocking on a FIFO,
+/// skipping the two `fcntl(F_GETFL/F_SETFL)` syscalls of `open_unfollowed` since
+/// regular files never return `EAGAIN` and `fstat().is_file()` rejects non-regular files.
+fn open_regular_unfollowed(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((file, meta))
+}
+
+fn read_hdr_memo_at(path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
+    let (file, meta) = open_regular_unfollowed(path).ok()?;
     // SAFETY: `geteuid` has no preconditions.
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
+    if meta.uid() != unsafe { libc::geteuid() }
         || meta.mode() & 0o077 != 0
         || meta.len() > HDR_MEMO_MAX_BYTES
     {
@@ -810,14 +886,52 @@ fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStam
     (memo.stamp == expected).then_some(memo)
 }
 
-fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
-    let Some(bytes) = encode_hdr_memo(memo) else { return };
-    let path = hdr_memo_path(memo_root, header_path);
-    if let Some(parent) = path.parent()
-        && whizzler_depot::mint_owner_dirs(parent).is_ok()
+#[cfg(test)]
+fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
+    read_hdr_memo_at(&hdr_memo_path(memo_root, header_path), expected)
+}
+
+fn existing_memo_matches(path: &Path, expected_bytes: &[u8]) -> bool {
+    let Ok((file, meta)) = open_regular_unfollowed(path) else { return false };
+    // SAFETY: `geteuid` has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() != expected_bytes.len() as u64
     {
-        let _ = whizzler_depot::swap_in_owner_note(&path, &bytes);
+        return false;
     }
+    let mut existing = Vec::with_capacity(expected_bytes.len());
+    file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut existing).is_ok()
+        && existing == expected_bytes
+}
+
+/// Writes `memo` to `path`, creating its shard parent only once per `ensured_dirs`
+/// set. When `check_existing` is true, skips rewriting if an owner-only regular file
+/// with identical bytes already exists at `path`. Returns `true` if the file was written.
+fn write_hdr_memo_cached(
+    path: &Path,
+    memo: &HeaderMemo,
+    ensured_dirs: &mut HashSet<PathBuf>,
+    check_existing: bool,
+) -> bool {
+    let Some(bytes) = encode_hdr_memo(memo) else { return false };
+    if check_existing && existing_memo_matches(path, &bytes) {
+        return false;
+    }
+    let Some(parent) = path.parent() else { return false };
+    if !ensured_dirs.contains(parent) {
+        if whizzler_depot::mint_owner_dirs(parent).is_err() {
+            return false;
+        }
+        ensured_dirs.insert(parent.to_path_buf());
+    }
+    whizzler_depot::swap_in_owner_note(path, &bytes).is_ok()
+}
+
+#[cfg(test)]
+fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
+    let mut ensured = HashSet::new();
+    let _ = write_hdr_memo_cached(&hdr_memo_path(memo_root, header_path), memo, &mut ensured, false);
 }
 
 fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeStamp> {
@@ -829,8 +943,9 @@ fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeS
     stamp_quiesced(stamp, epoch).then_some(stamp)
 }
 
-/// Classifies an object as `Shared` or `Exact` and ingests it directly from disk via
-/// `put_file_digest_if_clean` / `put_file_digest` without heap-buffering the whole `.o`.
+/// Classifies an object as `Shared` or `Exact` and ingests it directly from disk in a
+/// single pass via `put_file_digest_with_clean_check` / `put_file_digest` without
+/// double-hashing or heap-buffering the whole `.o`.
 fn select_shelf_and_store(
     depot: &Depot,
     masks: &PathMasks,
@@ -847,13 +962,11 @@ fn select_shelf_and_store(
         return Ok((ShelfKind::Exact, receipt));
     }
     let needles: Vec<&[u8]> = masks.marks().iter().map(String::as_bytes).collect();
-    match depot.put_file_digest_if_clean(object_path, &needles).map_err(|e| e.to_string())? {
-        Some(receipt) => Ok((ShelfKind::Shared, receipt)),
-        None => {
-            let receipt = depot.put_file_digest(object_path).map_err(|e| e.to_string())?;
-            Ok((ShelfKind::Exact, receipt))
-        }
-    }
+    let (receipt, clean) = depot
+        .put_file_digest_with_clean_check(object_path, &needles)
+        .map_err(|e| e.to_string())?;
+    let kind = if clean { ShelfKind::Shared } else { ShelfKind::Exact };
+    Ok((kind, receipt))
 }
 
 /// Stores a successful compile (§2.2 items 4-5). `Err` says why nothing was stored.
@@ -899,6 +1012,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     let hdr_memo_root = depot.root().join(HDR_MEMO_DIR);
     let verify_reads = whizzler_depot::verify_on_read_requested();
     let mut sealed_parent_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut ensured_memo_dirs: HashSet<PathBuf> = HashSet::new();
     for input in depfile_inputs(&dep_text) {
         if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
             continue;
@@ -928,10 +1042,12 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             } else {
                 None
             };
+            let memo_path = before_stamp.map(|_| hdr_memo_path(&hdr_memo_root, &real));
             let memo_hit = if !verify_reads
                 && let Some(stamp) = before_stamp
+                && let Some(ref path) = memo_path
             {
-                read_hdr_memo(&hdr_memo_root, &real, stamp)
+                read_hdr_memo_at(path, stamp)
             } else {
                 None
             };
@@ -951,12 +1067,14 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                 if let Some(taint) = text_taint(&bytes, false) {
                     if !memo_was_tainted
                         && let Some(stamp) = before_stamp
+                        && let Some(ref path) = memo_path
                         && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
                     {
-                        write_hdr_memo(
-                            &hdr_memo_root,
-                            &real,
+                        write_hdr_memo_cached(
+                            path,
                             &HeaderMemo { stamp, sha256: [0u8; 32], tainted: true, probes: Vec::new() },
+                            &mut ensured_memo_dirs,
+                            verify_reads,
                         );
                     }
                     return Err(format!("{input} uses {taint}"));
@@ -976,13 +1094,15 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                 let sha = hash_of_bytes(&bytes);
                 if after_regular
                     && let Some(stamp) = before_stamp
+                    && let Some(ref path) = memo_path
                     && HeaderInodeStamp::from_meta(&after_link_meta) == stamp
                 {
                     let encoded_probes = hdr_probes.iter().map(encode_probe).collect();
-                    write_hdr_memo(
-                        &hdr_memo_root,
-                        &real,
+                    write_hdr_memo_cached(
+                        path,
                         &HeaderMemo { stamp, sha256: sha.digest(), tainted: false, probes: encoded_probes },
+                        &mut ensured_memo_dirs,
+                        verify_reads,
                     );
                 }
                 probes.extend(hdr_probes);
@@ -1026,20 +1146,21 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             collapsed.leaf_shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
         let mut presence_cache = PresenceCache::for_probes(cwd, &collapsed.leaf_shadows, &collapsed.leaf_asked);
-        let mut dir_absent: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        let mut dir_absent: HashMap<String, (PathBuf, Vec<String>)> = HashMap::new();
         for spot in collapsed.leaf_shadows {
             let full = cwd.join(&spot);
-            let (present, dir_digest) = presence_cache.presence_with_dir_digest(&full);
+            let (present, eligible) = presence_cache.presence_and_dir_eligible(&full);
             match present {
                 Some(false) => {
                     if !spot.contains(MASK_MARK)
-                        && let Some(digest) = dir_digest
+                        && eligible
+                        && let Some(parent) = full.parent()
                         && let Some(dir_mark) = dir_mark_for_shadow_leaf(&spot)
                         && !dir_mark.contains(MASK_MARK)
                     {
                         let entry = dir_absent
                             .entry(dir_mark)
-                            .or_insert_with(|| (digest.to_string(), Vec::new()));
+                            .or_insert_with(|| (parent.to_path_buf(), Vec::new()));
                         if entry.1.len() < DIR_COLLAPSE_THRESHOLD && !entry.1.contains(&spot) {
                             entry.1.push(spot);
                         }
@@ -1052,8 +1173,10 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             }
         }
         let mut collapsed_dirs: HashSet<String> = HashSet::new();
-        for (dir_mark, (digest, spots)) in dir_absent {
-            if spots.len() >= DIR_COLLAPSE_THRESHOLD {
+        for (dir_mark, (parent, spots)) in dir_absent {
+            if spots.len() >= DIR_COLLAPSE_THRESHOLD
+                && let Some(digest) = presence_cache.dir_digest(&parent)
+            {
                 records.push((dir_mark.clone(), format!("{DIR_ENTRIES_PREFIX}{digest}")));
                 collapsed_dirs.insert(dir_mark);
             } else {
@@ -1267,6 +1390,66 @@ mod tests {
         }
         assert!(plain.iter().any(|w| w == "-Iinc") && plain.iter().any(|w| w == "sys"), "{plain:?}");
         assert!(!plain.iter().any(|w| w == "f0.c"));
+    }
+
+    #[test]
+    fn nativecc_ladder_words_strips_include_and_imacros_separated_and_joined() {
+        let parsed = read_cc_line(
+            "cc",
+            &["-Iinc", "-include", "preamble.h", "-imacros", "defs.h", "-includeglued.h", "-imacrosglued.h", "-c", "tu.c", "-o", "tu.o"]
+                .map(OsString::from),
+        )
+        .unwrap();
+        let stripped = ladder_words(&parsed);
+        assert!(stripped.iter().any(|w| w == "-Iinc"), "{stripped:?}");
+        for drop in ["-include", "preamble.h", "-imacros", "defs.h", "glued.h"] {
+            assert!(!stripped.iter().any(|w| w == drop), "{drop} leaked into {stripped:?}");
+        }
+        // Also cover joined `-include...` / `-imacros...` spellings passed directly in `probe_words`.
+        let mut joined = parsed;
+        joined.probe_words = ["-Iinc", "-includepre.h", "-imacrosmac.h", "tu.c"].map(String::from).to_vec();
+        let stripped_joined = ladder_words(&joined);
+        assert_eq!(stripped_joined, vec!["-Iinc", "-E", "-v", "-x", "c", "-o", "/dev/null", "/dev/null"]);
+    }
+
+    #[test]
+    fn nativecc_presence_cache_lazy_dir_digest_matches_eager_hash() {
+        let dir = bench_dir("presence-lazy-digest");
+        let real_dir = dir.join("hot");
+        let link_dir = dir.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        for name in ["alpha.h", "MixedCase.h", "gamma.h"] {
+            std::fs::write(real_dir.join(name), b"").unwrap();
+        }
+        let shadows = vec![
+            "hot/a.h".to_string(),
+            "hot/b.h".to_string(),
+            "hot/c.h".to_string(),
+            "hot/d.h".to_string(),
+            "link/a.h".to_string(),
+            "link/b.h".to_string(),
+            "link/c.h".to_string(),
+            "link/d.h".to_string(),
+        ];
+        let mut cache = PresenceCache::for_probes(&dir, &shadows, &[]);
+        assert!(cache.canon_cwd.is_none(), "for_probes must not eagerly canonicalize cwd");
+        assert_eq!(cache.presence_and_dir_eligible(&real_dir.join("a.h")), (Some(false), true));
+        assert!(
+            matches!(cache.dirs.get(&real_dir), Some(DirState::Entries { digest: DirDigestState::Pending(_), .. })),
+            "load_dir must defer sorting and BLAKE3 hashing"
+        );
+        let eager = dir_entries_digest(&real_dir).expect("eager digest");
+        let lazy = cache.dir_digest(&real_dir).expect("lazy digest").to_string();
+        assert_eq!(lazy, eager);
+        assert!(
+            matches!(cache.dirs.get(&real_dir), Some(DirState::Entries { digest: DirDigestState::Ready(d), .. }) if d == &eager),
+            "computed digest must be cached"
+        );
+        assert_eq!(cache.dir_digest(&real_dir), Some(eager.as_str()));
+        assert_eq!(cache.presence_and_dir_eligible(&link_dir.join("a.h")), (Some(false), false));
+        assert_eq!(cache.dir_digest(&link_dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1554,6 +1737,57 @@ mod tests {
     }
 
     #[test]
+    fn nativecc_hdr_memo_caches_ensured_dirs_and_skips_identical_rewrite() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = bench_dir("hdr-memo-dedup");
+        let memo_root = dir.join("hdr-memo");
+        let shard = memo_root.join("aa");
+        let path = shard.join("aa00");
+        let stamp = HeaderInodeStamp {
+            dev: 1,
+            ino: 2,
+            len: 2048,
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 10,
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 20,
+        };
+        let memo = HeaderMemo { stamp, sha256: [0x11; 32], tainted: false, probes: Vec::new() };
+        let mut ensured = HashSet::new();
+
+        // First write creates the shard dir once and writes the memo.
+        assert!(write_hdr_memo_cached(&path, &memo, &mut ensured, true));
+        assert!(ensured.contains(&shard));
+        assert_eq!(ensured.len(), 1);
+        let first_meta = std::fs::symlink_metadata(&path).unwrap();
+        let first_id = (first_meta.dev(), first_meta.ino());
+
+        // Identical write with check_existing=true skips temp+rename completely.
+        assert!(!write_hdr_memo_cached(&path, &memo, &mut ensured, true));
+        let second_meta = std::fs::symlink_metadata(&path).unwrap();
+        assert_eq!((second_meta.dev(), second_meta.ino()), first_id);
+
+        // Changed content rewrites atomically.
+        let updated = HeaderMemo { sha256: [0x22; 32], ..memo.clone() };
+        assert!(write_hdr_memo_cached(&path, &updated, &mut ensured, true));
+        assert_eq!(read_hdr_memo_at(&path, stamp), Some(updated.clone()));
+
+        // A second memo in the same shard reuses `ensured` without adding entries.
+        let sibling = shard.join("aa01");
+        assert!(write_hdr_memo_cached(&sibling, &updated, &mut ensured, false));
+        assert_eq!(ensured.len(), 1);
+        assert_eq!(read_hdr_memo_at(&sibling, stamp), Some(updated.clone()));
+
+        // World-readable identical file is NOT skipped; it is replaced with 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_hdr_memo_cached(&path, &updated, &mut ensured, true));
+        assert_eq!(std::fs::symlink_metadata(&path).unwrap().mode() & 0o077, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn nativecc_select_shelf_and_store_streams_object_and_classifies_marks() {
         let dir = bench_dir("shelf-stream");
         let depot_root = dir.join("depot");
@@ -1722,13 +1956,22 @@ exit 0\n",
             std::fs::create_dir_all(d).unwrap();
         }
         let small_hdr = inc.join("small.h");
+        let medium_hdr = inc.join("medium.h");
         let large_hdr = inc.join("large.h");
         std::fs::write(&small_hdr, b"#define SMALL_VAL 1\n").unwrap();
+        let mut medium_body = String::from("#define MEDIUM_VAL 3\n");
+        medium_body.push_str(&"// medium header padding line\n".repeat(120));
+        assert!(medium_body.len() as u64 > HDR_MEMO_MIN_BYTES && (medium_body.len() as u64) < 32 * 1024);
+        std::fs::write(&medium_hdr, &medium_body).unwrap();
         let mut large_body = String::from("#define LARGE_VAL 2\n");
         large_body.push_str(&"// padding line for header memo threshold\n".repeat(1000));
         assert!(large_body.len() as u64 > HDR_MEMO_MIN_BYTES);
         std::fs::write(&large_hdr, &large_body).unwrap();
-        std::fs::write(src.join("a.c"), b"#include \"small.h\"\n#include \"large.h\"\nint f(void){return SMALL_VAL+LARGE_VAL;}\n").unwrap();
+        std::fs::write(
+            src.join("a.c"),
+            b"#include \"small.h\"\n#include \"medium.h\"\n#include \"large.h\"\nint f(void){return SMALL_VAL+MEDIUM_VAL+LARGE_VAL;}\n",
+        )
+        .unwrap();
         let cc = dir.join("cc");
         let script = format!(
             "#!/bin/sh\n\
@@ -1740,7 +1983,7 @@ if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: /nonexistent/\\npr
 out=\"\"; dep=\"\"; prev=\"\"\n\
 for w in \"$@\"; do case \"$prev\" in -o) out=\"$w\" ;; -MF) dep=\"$w\" ;; esac; prev=\"$w\"; done\n\
 printf 'obj\\n' > \"$out\"\n\
-if [ -n \"$dep\" ]; then printf '%s: src/a.c inc/small.h inc/large.h\\n' \"$out\" > \"$dep\"; fi\n\
+if [ -n \"$dep\" ]; then printf '%s: src/a.c inc/small.h inc/medium.h inc/large.h\\n' \"$out\" > \"$dep\"; fi\n\
 exit 0\n",
             inc.display()
         );
@@ -1767,8 +2010,9 @@ exit 0\n",
         let res = drive_quietly(&call, &depot);
         assert!(matches!(res, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{res:?}");
         let memo_root = depot_root.join(HDR_MEMO_DIR);
-        assert!(!hdr_memo_path(&memo_root, &small_hdr).exists(), "small header must bypass hdr-memo on disk");
-        assert!(hdr_memo_path(&memo_root, &large_hdr).exists(), "large header (>32 KiB) must be stored in hdr-memo");
+        assert!(!hdr_memo_path(&memo_root, &small_hdr).exists(), "small header (<=1 KiB) must bypass hdr-memo on disk");
+        assert!(hdr_memo_path(&memo_root, &medium_hdr).exists(), "medium header (>1 KiB) must be stored in hdr-memo");
+        assert!(hdr_memo_path(&memo_root, &large_hdr).exists(), "large header (>1 KiB) must be stored in hdr-memo");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1789,6 +2033,10 @@ exit 0\n",
             "hot/d.h".into(),
             "cold/x.h".into(),
             "cold/y.h".into(),
+            "a.h".into(),
+            "b.h".into(),
+            "c.h".into(),
+            "d.h".into(),
         ];
         let mut cache = PresenceCache::for_probes(&dir, &shadows, &[]);
         for s in &shadows {
@@ -1796,6 +2044,7 @@ exit 0\n",
             assert_eq!(cache.presence(&full), presence(&full));
         }
         assert!(matches!(cache.dirs.get(&hot), Some(DirState::Entries { .. })));
+        assert!(matches!(cache.dirs.get(&dir), Some(DirState::Entries { .. })), "bare leaf probes map to cwd without trailing slash");
         assert!(!cache.dirs.contains_key(&cold), "cold dir (<4 probes) should skip read_dir");
         let _ = std::fs::remove_dir_all(&dir);
     }

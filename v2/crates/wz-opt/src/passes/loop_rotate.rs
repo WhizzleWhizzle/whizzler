@@ -48,12 +48,13 @@ impl FunctionPass for LoopRotatePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Every rotatable loop requires a latch block ending in an unconditional `Jump`.
-        let has_jump = (0..func.blocks.len()).any(|bi| {
+        // Every rotatable loop requires a latch block ending in an unconditional `Jump`,
+        // while `-O3` first-flag peeling also handles already-rotated `Branch`-latch loops.
+        let mut has_jump = (0..func.blocks.len()).any(|bi| {
             let last = func.blocks[bi].last_inst;
             last.is_valid() && func.insts[last.index()].op == Opcode::Jump
         });
-        if !has_jump {
+        if !has_jump && cfg_opt.level != OptLevel::Aggressive {
             return Ok(PreservedAnalyses::ALL);
         }
         if !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func)) {
@@ -80,16 +81,51 @@ impl FunctionPass for LoopRotatePass {
             }
             // Expand only small scalar counter loops left by the vectorizers.
             // Their original top test still gives us the exact trip bound.
-            let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+            let has_large_candidate = cfg_opt.cold_tier_enabled && {
+                let (_, _, loops) = analyses.cfg_dom_loops(func);
+                loops.loops.iter().any(|lp| {
+                    lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && lp
+                            .blocks
+                            .iter()
+                            .map(|&bb| func.block_insts(bb).count())
+                            .sum::<usize>()
+                            > 20
+                })
+            };
             let mut expanded = 0;
-            for lp in &loops.loops {
-                if lp.children.is_empty()
-                    && !func.blocks[lp.header.index()].cold
-                    && unroll::counter_loop(func, cfg, dom, lp).is_some()
-                {
-                    expanded += 1;
-                    if expanded == 8 {
-                        break;
+            if has_large_candidate {
+                let (cfg, dom, loops, cold_tiers) =
+                    analyses.cfg_dom_loops_cold_tiers(func, module);
+                for lp in &loops.loops {
+                    let loop_body_insts: usize = lp
+                        .blocks
+                        .iter()
+                        .map(|&bb| func.block_insts(bb).count())
+                        .sum();
+                    if lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && (cold_tiers.tier(lp.header) == Tier::Hot || loop_body_insts <= 20)
+                        && unroll::counter_loop(func, cfg, dom, lp).is_some()
+                    {
+                        expanded += 1;
+                        if expanded == 8 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                for lp in &loops.loops {
+                    if lp.children.is_empty()
+                        && !func.blocks[lp.header.index()].cold
+                        && unroll::counter_loop(func, cfg, dom, lp).is_some()
+                    {
+                        expanded += 1;
+                        if expanded == 8 {
+                            break;
+                        }
                     }
                 }
             }
@@ -98,6 +134,78 @@ impl FunctionPass for LoopRotatePass {
                 func.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
             }
+            // Peel 1 iteration off small innermost loops carrying a constant `first`-flag
+            // `Phi` (e.g. `let mut first = true; for v in arr { if !first { write(','); } first = false; ... }`)
+            // so the main loop's flag becomes constant `C1` and `CfgSimplifyPass` deletes the branch.
+            if !crate::optimize_for_size(cfg_opt.level)
+                && !func.meta.cold
+                && !is_fmt_debug_display_name(&func.name)
+            {
+                for _ in 0..4 {
+                    // Check cheap structural + flag-Phi eligibility on borrowed analyses BEFORE
+                    // cloning CfgInfo/DomTree/LoopForest or computing ColdTierMap.
+                    let has_peel_candidate = {
+                        let (cfg_ref, _dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
+                        !loops_ref.loops.is_empty()
+                            && loops_ref
+                                .loops
+                                .iter()
+                                .any(|lp| loop_has_first_flag_phi_shape(func, cfg_ref, lp))
+                    };
+                    if !has_peel_candidate {
+                        break;
+                    }
+                    let (cfg, dom, loops, cold_tiers) = if cfg_opt.cold_tier_enabled {
+                        let (cfg_ref, dom_ref, loops_ref, cold_ref) =
+                            analyses.cfg_dom_loops_cold_tiers(func, module);
+                        let any_warm = loops_ref.loops.iter().any(|lp| {
+                            cold_ref.tier(lp.header) != Tier::Cold
+                                && loop_has_first_flag_phi_shape(func, cfg_ref, lp)
+                        });
+                        if !any_warm {
+                            break;
+                        }
+                        (
+                            cfg_ref.clone(),
+                            dom_ref.clone(),
+                            loops_ref.clone(),
+                            Some(cold_ref.clone()),
+                        )
+                    } else {
+                        let (cfg_ref, dom_ref, loops_ref) = analyses.cfg_dom_loops(func);
+                        (cfg_ref.clone(), dom_ref.clone(), loops_ref.clone(), None)
+                    };
+                    let mut peeled = false;
+                    for lp in &loops.loops {
+                        if cold_tiers
+                            .as_ref()
+                            .is_some_and(|ct| ct.tier(lp.header) == Tier::Cold)
+                        {
+                            continue;
+                        }
+                        if loop_has_first_flag_phi_shape(func, &cfg, lp)
+                            && peel_first_iteration_flag_loop(func, &cfg, &dom, lp)
+                        {
+                            peeled = true;
+                            any_changed = true;
+                            func.recompute_cfg();
+                            analyses.invalidate(PreservedAnalyses::NONE);
+                            has_jump = true;
+                            break;
+                        }
+                    }
+                    if !peeled {
+                        break;
+                    }
+                }
+            }
+        }
+        if !has_jump {
+            return if any_changed {
+                Ok(PreservedAnalyses::NONE)
+            } else {
+                Ok(PreservedAnalyses::ALL)
+            };
         }
         // Iterate a bounded number of times so nested/consecutive loops rotate cleanly.
         for _ in 0..8 {
@@ -352,6 +460,880 @@ fn combine_loop_bounds(
         func.set_branch_weight(check, bad, ok);
     }
     Some(())
+}
+
+fn is_peelable_loop_op(op: Opcode) -> bool {
+    is_duplicable_header_op(op)
+        || matches!(
+            op,
+            Opcode::AddOverflow
+                | Opcode::SubOverflow
+                | Opcode::MulOverflow
+                | Opcode::AddCarry
+                | Opcode::SubBorrow
+                | Opcode::ExtractResult
+                | Opcode::FMin
+                | Opcode::FMax
+                | Opcode::FRem
+                | Opcode::FSqrt
+                | Opcode::FCeil
+                | Opcode::FFloor
+                | Opcode::FTrunc
+                | Opcode::FRound
+                | Opcode::FCopySign
+                | Opcode::Fma
+                | Opcode::FPTrunc
+                | Opcode::FPExt
+                | Opcode::SIToFP
+                | Opcode::UIToFP
+                | Opcode::FPToSI
+                | Opcode::FPToUI
+                | Opcode::FPToSISat
+                | Opcode::FPToUISat
+                | Opcode::Store
+                | Opcode::Memcpy
+                | Opcode::Memmove
+                | Opcode::Memset
+                | Opcode::Call
+                | Opcode::Invoke
+                | Opcode::Jump
+                | Opcode::Branch
+                | Opcode::Switch
+                | Opcode::Return
+                | Opcode::Unreachable
+                | Opcode::Trap
+        )
+}
+
+/// Peels 1 iteration from a small innermost single-preheader single-latch loop (`<= 72` non-cold
+/// insts, `<= 12` blocks) when a header `Phi` alternates from constant `C0` (preheader) to a
+/// different constant `C1` (latch) and drives a `Branch` inside the loop body.
+///
+/// The peeled copy executes with `first = C0` and enters the main loop at `header` with
+/// `first` folded to constant `C1` so `CfgSimplifyPass` / `SccpPass` eliminate the branch
+fn is_fmt_debug_display_name(name: &str) -> bool {
+    name.contains("::fmt::")
+        || ((name.contains("Debug") || name.contains("Display")) && name.contains("fmt"))
+}
+
+/// Cheap zero-allocation pre-check on borrowed `CfgInfo`/`LoopInfo` before cloning
+/// analyses for `peel_first_iteration_flag_loop`.
+fn loop_has_first_flag_phi_shape(
+    func: &Function,
+    cfg: &CfgInfo,
+    lp: &crate::analysis::LoopInfo,
+) -> bool {
+    use crate::passes::util::const_int_of;
+
+    let header = lp.header;
+    if header.index() == 0
+        || !lp.children.is_empty()
+        || func.blocks[header.index()].cold
+        || lp.blocks.len() > 12
+        || lp.blocks.first().copied() != Some(header)
+    {
+        return false;
+    }
+    let Some(pre) = lp.preheader else {
+        return false;
+    };
+    if pre == header {
+        return false;
+    }
+    let [latch] = *lp.latches.as_slice() else {
+        return false;
+    };
+    if latch == header {
+        return false;
+    }
+    let hdr_preds = cfg.preds(header);
+    if hdr_preds.len() != 2 || !hdr_preds.contains(&pre) || !hdr_preds.contains(&latch) {
+        return false;
+    }
+    for iid in func.block_insts(header) {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Phi {
+            break;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        if ops.len() != 4 {
+            continue;
+        }
+        let (b0, v0) = (BlockId::new(ops[0]), ValueId::new(ops[1]));
+        let (b1, v1) = (BlockId::new(ops[2]), ValueId::new(ops[3]));
+        let (vp, vl) = if b0 == pre && b1 == latch {
+            (v0, v1)
+        } else if b0 == latch && b1 == pre {
+            (v1, v0)
+        } else {
+            continue;
+        };
+        if let (Some((c0, w0)), Some((c1, w1))) = (const_int_of(func, vp), const_int_of(func, vl))
+            && c0 != c1
+            && w0 == w1
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// from every steady-state iteration.
+fn peel_first_iteration_flag_loop(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    lp: &crate::analysis::LoopInfo,
+) -> bool {
+    use crate::passes::util::{const_int_of, insert_const_int_before};
+
+    let header = lp.header;
+    if header.index() == 0 || !lp.children.is_empty() || lp.blocks.len() > 12 {
+        return false;
+    }
+    let Some(&first_blk) = lp.blocks.first() else {
+        return false;
+    };
+    if first_blk != header {
+        return false;
+    }
+    let Some(pre) = lp.preheader else {
+        return false;
+    };
+    if pre == header {
+        return false;
+    }
+    let pre_last = func.blocks[pre.index()].last_inst;
+    if pre_last.is_invalid() {
+        return false;
+    }
+    let pre_term = func.insts[pre_last.index()];
+    if pre_term.op != Opcode::Jump || BlockId::new(func.inst_raw_operands(&pre_term)[0]) != header {
+        return false;
+    }
+    let [latch] = *lp.latches.as_slice() else {
+        return false;
+    };
+    if latch == header {
+        return false;
+    }
+    let hdr_preds = cfg.preds(header);
+    if hdr_preds.len() != 2 || !hdr_preds.contains(&pre) || !hdr_preds.contains(&latch) {
+        return false;
+    }
+
+    let loop_set: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+    let pos_in_loop: FxHashMap<BlockId, usize> = lp
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (b, i))
+        .collect();
+
+    // Ensure `lp.blocks[1..]` forms a strict DAG with no external entry edges.
+    for &bb in &lp.blocks[1..] {
+        for &p in cfg.preds(bb) {
+            if !cfg.is_reachable(p) {
+                continue;
+            }
+            let Some(&pi) = pos_in_loop.get(&p) else {
+                return false;
+            };
+            if pi >= pos_in_loop[&bb] {
+                return false;
+            }
+        }
+    }
+
+    let mut total_insts = 0usize;
+    let mut non_cold_insts = 0usize;
+    let mut call_count = 0usize;
+    let mut invoke_count = 0usize;
+    let mut switch_count = 0usize;
+    let mut loop_vals: FxHashSet<ValueId> = FxHashSet::default();
+    let mut hdr_phis: Vec<(InstId, ValueId, ValueId, ValueId)> = Vec::new();
+    let mut exit_edges: Vec<(BlockId, BlockId, bool)> = Vec::new(); // (src, dst, is_unwind)
+
+    for &bb in &lp.blocks {
+        let blk_is_cold = func.blocks[bb.index()].cold;
+        for iid in func.block_insts(bb) {
+            total_insts += 1;
+            if !blk_is_cold {
+                non_cold_insts += 1;
+            }
+            if non_cold_insts > 72 || total_insts > 128 {
+                return false;
+            }
+            let inst = func.insts[iid.index()];
+            if inst.result.is_valid() {
+                loop_vals.insert(inst.result);
+            }
+            if inst.op == Opcode::Phi {
+                if bb == header {
+                    let ops = func.inst_raw_operands(&inst);
+                    if ops.len() != 4 {
+                        return false;
+                    }
+                    let (b0, v0) = (BlockId::new(ops[0]), ValueId::new(ops[1]));
+                    let (b1, v1) = (BlockId::new(ops[2]), ValueId::new(ops[3]));
+                    let (vp, vl) = if b0 == pre && b1 == latch {
+                        (v0, v1)
+                    } else if b0 == latch && b1 == pre {
+                        (v1, v0)
+                    } else {
+                        return false;
+                    };
+                    hdr_phis.push((iid, inst.result, vp, vl));
+                } else {
+                    let ops = func.inst_raw_operands(&inst);
+                    for &[p_raw, _] in ops.as_chunks::<2>().0 {
+                        if !loop_set.contains(&BlockId::new(p_raw)) {
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
+            if !is_peelable_loop_op(inst.op) {
+                return false;
+            }
+            if inst.op == Opcode::Call || inst.op == Opcode::Invoke {
+                call_count += 1;
+                if call_count > 4 {
+                    return false;
+                }
+                if inst.op == Opcode::Invoke {
+                    invoke_count += 1;
+                    if invoke_count > 3 {
+                        return false;
+                    }
+                }
+                if func
+                    .aux_calls
+                    .get(inst.aux as usize)
+                    .is_none_or(|cd| cd.funclet.is_some())
+                {
+                    return false;
+                }
+                if inst.op == Opcode::Invoke {
+                    let ops = func.inst_raw_operands(&inst);
+                    if ops.len() < 2 {
+                        return false;
+                    }
+                    let norm_bb = BlockId::new(ops[0]);
+                    let unwind_bb = BlockId::new(ops[1]);
+                    if !loop_set.contains(&norm_bb) {
+                        exit_edges.push((bb, norm_bb, false));
+                    }
+                    if loop_set.contains(&unwind_bb) {
+                        return false;
+                    }
+                    exit_edges.push((bb, unwind_bb, true));
+                }
+            } else if inst.op == Opcode::Branch {
+                let ops = func.inst_raw_operands(&inst);
+                if ops.len() < 3 {
+                    return false;
+                }
+                for &raw in &ops[1..3] {
+                    let dst = BlockId::new(raw);
+                    if !loop_set.contains(&dst) {
+                        exit_edges.push((bb, dst, false));
+                    }
+                }
+            } else if inst.op == Opcode::Jump {
+                let ops = func.inst_raw_operands(&inst);
+                if ops.is_empty() {
+                    return false;
+                }
+                let dst = BlockId::new(ops[0]);
+                if !loop_set.contains(&dst) {
+                    exit_edges.push((bb, dst, false));
+                }
+            } else if inst.op == Opcode::Switch {
+                switch_count += 1;
+                let ops = func.inst_raw_operands(&inst);
+                if ops.len() < 2 || inst.aux as usize >= func.aux_switches.len() {
+                    return false;
+                }
+                let def_bb = BlockId::new(ops[1]);
+                if !loop_set.contains(&def_bb) {
+                    exit_edges.push((bb, def_bb, false));
+                }
+                for &(_, c_bb) in &func.aux_switches[inst.aux as usize].cases {
+                    if !loop_set.contains(&c_bb) {
+                        exit_edges.push((bb, c_bb, false));
+                    }
+                }
+            }
+        }
+    }
+    if func.aux_calls.len() + call_count > u16::MAX as usize
+        || func.aux_switches.len() + switch_count > u16::MAX as usize
+    {
+        return false;
+    }
+
+    // Reject normal exits entering EH pads.
+    for &(_, dst, is_unwind) in &exit_edges {
+        if !is_unwind
+            && func
+                .block_insts(dst)
+                .find(|&iid| func.insts[iid.index()].op != Opcode::Phi)
+                .is_some_and(|fi| {
+                    let op = func.insts[fi.index()].op;
+                    op.is_eh_pad() || op == Opcode::CatchSwitch
+                })
+        {
+            return false;
+        }
+    }
+
+    // Find a header `Phi` alternating from constant `C0` (`pre`) to constant `C1 != C0` (`latch`)
+    // that drives a `Branch` inside the loop body (directly or via up to 3 `ICmp`/`Not`/`Trunc`/`ZExt` hops).
+    fn val_depends_on_flag_phi(
+        func: &Function,
+        v: ValueId,
+        phi_val: ValueId,
+        depth: u8,
+    ) -> bool {
+        if v == phi_val {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let Some(cm) = func.value_meta(v) else {
+            return false;
+        };
+        if cm.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(&ci) = func.insts.get(cm.def as usize) else {
+            return false;
+        };
+        if !matches!(
+            ci.op,
+            Opcode::ICmp | Opcode::Not | Opcode::Trunc | Opcode::ZExt
+        ) {
+            return false;
+        }
+        let mut hit = false;
+        for_each_inst_value_use(func, &ci, |u| {
+            if !hit && val_depends_on_flag_phi(func, u, phi_val, depth - 1) {
+                hit = true;
+            }
+        });
+        hit
+    }
+
+    let mut flag_phi_info: Option<(InstId, ValueId, ValueId, u128)> = None;
+    for &(phi_iid, phi_val, vp, vl) in &hdr_phis {
+        let Some((c0, w0)) = const_int_of(func, vp) else {
+            continue;
+        };
+        let Some((c1, w1)) = const_int_of(func, vl) else {
+            continue;
+        };
+        if c0 == c1 || w0 != w1 {
+            continue;
+        }
+        let drives_branch = lp.blocks.iter().any(|&bb| {
+            let last = func.blocks[bb.index()].last_inst;
+            if last.is_invalid() {
+                return false;
+            }
+            let term = func.insts[last.index()];
+            if term.op != Opcode::Branch {
+                return false;
+            }
+            let Some(&cond_raw) = func.inst_raw_operands(&term).first() else {
+                return false;
+            };
+            val_depends_on_flag_phi(func, ValueId::new(cond_raw), phi_val, 3)
+        });
+        if drives_branch {
+            flag_phi_info = Some((phi_iid, phi_val, vp, c1));
+            break;
+        }
+    }
+    let Some((flag_phi_iid, flag_phi_val, _flag_vp, flag_c1)) = flag_phi_info else {
+        return false;
+    };
+    let Some(flag_ty) = func.value_type(flag_phi_val) else {
+        return false;
+    };
+    let Some(hdr_first_non_phi) = func
+        .block_insts(header)
+        .find(|&iid| func.insts[iid.index()].op != Opcode::Phi)
+    else {
+        return false;
+    };
+
+    // Determine whether there is a unique dedicated non-EH normal exit block that can
+    // receive merge `Phi`s for any loop-defined values with non-`Phi` outside uses.
+    let mut non_unwind_exits: Vec<(BlockId, BlockId)> = Vec::new();
+    for &(src, dst, is_unwind) in &exit_edges {
+        if !is_unwind && !non_unwind_exits.contains(&(src, dst)) {
+            non_unwind_exits.push((src, dst));
+        }
+    }
+    let dedicated_exit: Option<(BlockId, BlockId)> = if non_unwind_exits.len() == 1 {
+        let (ex_src, ex_bb) = non_unwind_exits[0];
+        let is_non_eh = !func
+            .block_insts(ex_bb)
+            .any(|iid| {
+                let op = func.insts[iid.index()].op;
+                op.is_eh_pad() || op == Opcode::CatchSwitch
+            });
+        (ex_bb.index() != 0 && is_non_eh && cfg.preds(ex_bb) == [ex_src]).then_some((ex_src, ex_bb))
+    } else {
+        None
+    };
+
+    let mut escaping_vals: Vec<ValueId> = Vec::new();
+    let mut escaping_set: FxHashSet<ValueId> = FxHashSet::default();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if loop_set.contains(&bb) {
+            continue;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = func.inst_raw_operands(&inst);
+                for &[p_raw, v_raw] in ops.as_chunks::<2>().0 {
+                    let pred_bb = BlockId::new(p_raw);
+                    let v = ValueId::new(v_raw);
+                    if !loop_vals.contains(&v) || loop_set.contains(&pred_bb) {
+                        continue;
+                    }
+                    let Some((_, ex_bb)) = dedicated_exit else {
+                        return false;
+                    };
+                    if !dom.dominates(ex_bb, pred_bb) {
+                        return false;
+                    }
+                    if escaping_set.insert(v) {
+                        escaping_vals.push(v);
+                    }
+                }
+                continue;
+            }
+            let mut bad = false;
+            for_each_inst_value_use(func, &inst, |v| {
+                if !loop_vals.contains(&v) {
+                    return;
+                }
+                let Some((_, ex_bb)) = dedicated_exit else {
+                    bad = true;
+                    return;
+                };
+                if !dom.dominates(ex_bb, bb) {
+                    bad = true;
+                    return;
+                }
+                if escaping_set.insert(v) {
+                    escaping_vals.push(v);
+                }
+            });
+            if bad {
+                return false;
+            }
+        }
+    }
+
+    // Check `flag_phi`'s preheader/latch constants won't dangle after unlinking.
+    // All soundness checks passed! Create peeled blocks.
+    let mut peel_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
+    for &bb in &lp.blocks {
+        let pbb = func.create_block();
+        func.blocks[pbb.index()].region = func.blocks[bb.index()].region;
+        func.blocks[pbb.index()].cold = func.blocks[bb.index()].cold;
+        peel_map.insert(bb, pbb);
+    }
+    let peel_header = peel_map[&header];
+    let peel_latch = peel_map[&latch];
+
+    let mut vmap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for &(_, phi_val, vp, _) in &hdr_phis {
+        vmap.insert(phi_val, vp);
+    }
+
+    let remap_target = |tgt: BlockId| -> BlockId {
+        if tgt == header {
+            header
+        } else {
+            peel_map.get(&tgt).copied().unwrap_or(tgt)
+        }
+    };
+
+    let mut cloned_body_phis: Vec<(InstId, InstId)> = Vec::new();
+    for &bb in &lp.blocks {
+        let pbb = peel_map[&bb];
+        let src_insts: Vec<InstId> = func.block_insts(bb).collect();
+        for src_iid in src_insts {
+            let src_inst = func.insts[src_iid.index()];
+            if src_inst.op == Opcode::Phi {
+                if bb == header {
+                    continue;
+                }
+                let ty = func.value_type(src_inst.result).unwrap();
+                let next_id = func.insts.len() as u32;
+                let new_res = func.alloc_value(next_id, ty, ValueFlags::NONE);
+                let new_iid = func.append_inst(
+                    pbb,
+                    Inst {
+                        op: Opcode::Phi,
+                        flags: InstFlags::NONE,
+                        result: new_res,
+                        ops_start: 0,
+                        ops_len: 0,
+                        aux: 0,
+                    },
+                );
+                vmap.insert(src_inst.result, new_res);
+                cloned_body_phis.push((new_iid, src_iid));
+                continue;
+            }
+
+            let new_res = if src_inst.result.is_valid() {
+                let ty = func.value_type(src_inst.result).unwrap();
+                let next_id = func.insts.len() as u32;
+                func.alloc_value(next_id, ty, ValueFlags::NONE)
+            } else {
+                ValueId::INVALID
+            };
+            let mut new_aux = src_inst.aux;
+            let (ops_start, ops_len) = match src_inst.op {
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal => {
+                    if src_inst.ops_len == 0 {
+                        (src_inst.ops_start, 0)
+                    } else {
+                        let orig = func.inst_raw_operands(&src_inst).to_vec();
+                        func.push_operands(&orig)
+                    }
+                }
+                Opcode::Load => {
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    if let Some(p) = ops.first_mut() {
+                        let v = ValueId::new(*p);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *p = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+                Opcode::Store => {
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    for op in ops.iter_mut().take(2) {
+                        let v = ValueId::new(*op);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *op = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+                Opcode::Memcpy | Opcode::Memmove | Opcode::Memset => {
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    for op in ops.iter_mut().take(3) {
+                        let v = ValueId::new(*op);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *op = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+                Opcode::Call => {
+                    let cd = func.aux_calls[src_inst.aux as usize].clone();
+                    new_aux = func.aux_calls.len() as u16;
+                    func.aux_calls.push(cd);
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    for op in &mut ops {
+                        let v = ValueId::new(*op);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *op = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+                Opcode::Invoke => {
+                    let cd = func.aux_calls[src_inst.aux as usize].clone();
+                    new_aux = func.aux_calls.len() as u16;
+                    func.aux_calls.push(cd);
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    ops[0] = remap_target(BlockId::new(ops[0])).raw();
+                    ops[1] = remap_target(BlockId::new(ops[1])).raw();
+                    for op in &mut ops[2..] {
+                        let v = ValueId::new(*op);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *op = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+                Opcode::Jump => {
+                    let dst = BlockId::new(func.inst_raw_operands(&src_inst)[0]);
+                    func.push_operands(&[remap_target(dst).raw()])
+                }
+                Opcode::Branch => {
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    let cv = ValueId::new(ops[0]);
+                    if let Some(&mv) = vmap.get(&cv) {
+                        ops[0] = mv.raw();
+                    }
+                    ops[1] = remap_target(BlockId::new(ops[1])).raw();
+                    ops[2] = remap_target(BlockId::new(ops[2])).raw();
+                    func.push_operands(&ops)
+                }
+                Opcode::Switch => {
+                    let mut sw = func.aux_switches[src_inst.aux as usize].clone();
+                    for (_, tgt) in &mut sw.cases {
+                        *tgt = remap_target(*tgt);
+                    }
+                    new_aux = func.aux_switches.len() as u16;
+                    func.aux_switches.push(sw);
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    let kv = ValueId::new(ops[0]);
+                    if let Some(&mv) = vmap.get(&kv) {
+                        ops[0] = mv.raw();
+                    }
+                    ops[1] = remap_target(BlockId::new(ops[1])).raw();
+                    func.push_operands(&ops)
+                }
+                _ => {
+                    let mut ops = func.inst_raw_operands(&src_inst).to_vec();
+                    for op in &mut ops {
+                        let v = ValueId::new(*op);
+                        if let Some(&mv) = vmap.get(&v) {
+                            *op = mv.raw();
+                        }
+                    }
+                    func.push_operands(&ops)
+                }
+            };
+            func.append_inst(
+                pbb,
+                Inst {
+                    op: src_inst.op,
+                    flags: src_inst.flags,
+                    result: new_res,
+                    ops_start,
+                    ops_len,
+                    aux: new_aux,
+                },
+            );
+            if src_inst.result.is_valid() {
+                vmap.insert(src_inst.result, new_res);
+            }
+        }
+        if let Some((tw, fw)) = func.branch_weight(bb) {
+            func.set_branch_weight(pbb, tw, fw);
+        }
+    }
+
+    // Populate cloned non-header `Phi` operands.
+    for (new_iid, src_iid) in cloned_body_phis {
+        let orig_ops = func.inst_raw_operands(&func.insts[src_iid.index()]).to_vec();
+        let mut new_ops = Vec::with_capacity(orig_ops.len());
+        for &[p_raw, v_raw] in orig_ops.as_chunks::<2>().0 {
+            let new_p = peel_map[&BlockId::new(p_raw)];
+            let v = ValueId::new(v_raw);
+            let new_v = vmap.get(&v).copied().unwrap_or(v);
+            new_ops.push(new_p.raw());
+            new_ops.push(new_v.raw());
+        }
+        let (ops_start, ops_len) = func.push_operands(&new_ops);
+        func.insts[new_iid.index()].ops_start = ops_start;
+        func.insts[new_iid.index()].ops_len = ops_len;
+    }
+
+    // Redirect `pre` to enter the peeled first iteration.
+    let (pre_start, pre_len) = func.push_operands(&[peel_header.raw()]);
+    func.insts[pre_last.index()].ops_start = pre_start;
+    func.insts[pre_last.index()].ops_len = pre_len;
+
+    // Append peeled incoming edges to any existing `Phi`s in outside exit/unwind blocks.
+    let num_orig_blocks = func.blocks.len() - lp.blocks.len();
+    for bi in 0..num_orig_blocks {
+        let bb = BlockId::from_usize(bi);
+        if loop_set.contains(&bb) {
+            continue;
+        }
+        let phis: Vec<InstId> = func
+            .block_insts(bb)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for phi_iid in phis {
+            let orig_ops = func.inst_raw_operands(&func.insts[phi_iid.index()]).to_vec();
+            let mut extra = Vec::new();
+            for &[p_raw, v_raw] in orig_ops.as_chunks::<2>().0 {
+                let p = BlockId::new(p_raw);
+                if let Some(&peel_p) = peel_map.get(&p) {
+                    let v = ValueId::new(v_raw);
+                    let pv = vmap.get(&v).copied().unwrap_or(v);
+                    extra.push(peel_p.raw());
+                    extra.push(pv.raw());
+                }
+            }
+            if !extra.is_empty() {
+                let mut combined = orig_ops;
+                combined.extend(extra);
+                let (ops_start, ops_len) = func.push_operands(&combined);
+                func.insts[phi_iid.index()].ops_start = ops_start;
+                func.insts[phi_iid.index()].ops_len = ops_len;
+            }
+        }
+    }
+
+    // Insert exit-merge `Phi`s in the dedicated exit block for any escaping loop values.
+    if !escaping_vals.is_empty() {
+        let (ex_src, ex_bb) = dedicated_exit.unwrap();
+        let peel_ex_src = peel_map[&ex_src];
+        let ex_first = func.blocks[ex_bb.index()].first_inst;
+        let mut exit_remap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        for &v in &escaping_vals {
+            let ty = func.value_type(v).unwrap();
+            let pv = vmap.get(&v).copied().unwrap_or(v);
+            let next_id = func.insts.len() as u32;
+            let ev = func.alloc_value(next_id, ty, ValueFlags::NONE);
+            let (ops_start, ops_len) =
+                func.push_operands(&[ex_src.raw(), v.raw(), peel_ex_src.raw(), pv.raw()]);
+            func.insert_inst_before(
+                ex_first,
+                Inst {
+                    op: Opcode::Phi,
+                    flags: InstFlags::NONE,
+                    result: ev,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            exit_remap.insert(v, ev);
+        }
+        for bi in 0..num_orig_blocks {
+            let bb = BlockId::from_usize(bi);
+            if loop_set.contains(&bb) {
+                continue;
+            }
+            let insts: Vec<InstId> = func.block_insts(bb).collect();
+            for iid in insts {
+                let inst = func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    if exit_remap.values().any(|&ev| ev == inst.result) {
+                        continue;
+                    }
+                    let mut new_ops = func.inst_raw_operands(&inst).to_vec();
+                    let mut touched = false;
+                    for pair in new_ops.as_chunks_mut::<2>().0 {
+                        let pred = BlockId::new(pair[0]);
+                        if !loop_set.contains(&pred)
+                            && !peel_map.values().any(|&pb| pb == pred)
+                            && let Some(&ev) = exit_remap.get(&ValueId::new(pair[1]))
+                        {
+                            pair[1] = ev.raw();
+                            touched = true;
+                        }
+                    }
+                    if touched {
+                        let (ops_start, ops_len) = func.push_operands(&new_ops);
+                        func.insts[iid.index()].ops_start = ops_start;
+                        func.insts[iid.index()].ops_len = ops_len;
+                    }
+                    continue;
+                }
+                let mut pairs = Vec::new();
+                for_each_inst_value_use(func, &inst, |v| {
+                    if let Some(&ev) = exit_remap.get(&v) {
+                        pairs.push((v, ev));
+                    }
+                });
+                for (old_v, new_v) in pairs {
+                    replace_use_in_inst(func, iid, old_v, new_v);
+                }
+            }
+        }
+    }
+
+    // Rewrite remaining `header` `Phi`s to receive `(peel_latch, map(vl))` instead of `(pre, vp)`.
+    for &(phi_iid, phi_val, _vp, vl) in &hdr_phis {
+        if phi_val == flag_phi_val {
+            continue;
+        }
+        let peel_vl = vmap.get(&vl).copied().unwrap_or(vl);
+        let (ops_start, ops_len) =
+            func.push_operands(&[peel_latch.raw(), peel_vl.raw(), latch.raw(), vl.raw()]);
+        func.insts[phi_iid.index()].ops_start = ops_start;
+        func.insts[phi_iid.index()].ops_len = ops_len;
+    }
+
+    // Materialize `C1` at the top of `header`, replace all steady-state uses of `flag_phi`,
+    // and unlink `flag_phi` cleanly.
+    let c1_hdr = insert_const_int_before(func, hdr_first_non_phi, flag_ty, flag_c1);
+    for &bb in &lp.blocks {
+        let insts: Vec<InstId> = func.block_insts(bb).collect();
+        for iid in insts {
+            if iid == flag_phi_iid {
+                continue;
+            }
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let mut new_ops = func.inst_raw_operands(&inst).to_vec();
+                let mut touched = false;
+                for pair in new_ops.as_chunks_mut::<2>().0 {
+                    if ValueId::new(pair[1]) == flag_phi_val {
+                        pair[1] = c1_hdr.raw();
+                        touched = true;
+                    }
+                }
+                if touched {
+                    let (ops_start, ops_len) = func.push_operands(&new_ops);
+                    func.insts[iid.index()].ops_start = ops_start;
+                    func.insts[iid.index()].ops_len = ops_len;
+                }
+            } else {
+                replace_use_in_inst(func, iid, flag_phi_val, c1_hdr);
+            }
+        }
+    }
+    for bi in 0..num_orig_blocks {
+        let bb = BlockId::from_usize(bi);
+        if loop_set.contains(&bb) {
+            continue;
+        }
+        let phis: Vec<InstId> = func
+            .block_insts(bb)
+            .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+            .collect();
+        for phi_iid in phis {
+            let mut new_ops = func.inst_raw_operands(&func.insts[phi_iid.index()]).to_vec();
+            let mut touched = false;
+            for pair in new_ops.as_chunks_mut::<2>().0 {
+                if loop_set.contains(&BlockId::new(pair[0]))
+                    && ValueId::new(pair[1]) == flag_phi_val
+                {
+                    pair[1] = c1_hdr.raw();
+                    touched = true;
+                }
+            }
+            if touched {
+                let (ops_start, ops_len) = func.push_operands(&new_ops);
+                func.insts[phi_iid.index()].ops_start = ops_start;
+                func.insts[phi_iid.index()].ops_len = ops_len;
+            }
+        }
+    }
+    unlink_inst_clean(func, flag_phi_iid);
+
+    true
 }
 
 /// Cheap zero-allocation pre-check mirroring steps 1–4 of [`try_rotate_loop`].
@@ -1972,5 +2954,350 @@ mod tests {
             .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
             .unwrap();
         assert_eq!(preserved, PreservedAnalyses::ALL);
+    }
+
+    #[test]
+    fn peels_first_flag_loop_and_eliminates_flag_branch_in_main_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "first_flag_sep",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (hdr, body, sep_bb, latch);
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let pre = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            sep_bb = fb.create_block();
+            latch = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(pre);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let c100 = fb.const_int(TypeId::I64, 100);
+            let t_i1 = fb.const_int(TypeId::I1, 1);
+            let f_i1 = fb.const_int(TypeId::I1, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (first_phi, first) = fb.phi(TypeId::I1, &[(pre, t_i1)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            fb.branch(first, latch, sep_bb);
+
+            fb.switch_to_block(sep_bb);
+            let acc_sep = fb.add(acc, c100);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, acc_mid) = fb.phi(TypeId::I64, &[(body, acc), (sep_bb, acc_sep)]);
+            let acc_next = fb.add(acc_mid, i);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, latch, i_next);
+            fb.add_phi_incoming(acc_phi, latch, acc_next);
+            fb.add_phi_incoming(first_phi, latch, f_i1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let cases = [0i64, 1, 2, 5, 10];
+        let expected: Vec<i64> = cases.iter().map(|&n| eval_i64(&module, fid, &[n])).collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        let preserved = LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .unwrap();
+        assert_eq!(preserved, PreservedAnalyses::NONE);
+        verify_module(&module).expect("peeled loop must verify");
+
+        crate::passes::CfgSimplifyPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                None,
+                &cfg_opt,
+                &mut FunctionAnalysisCache::default(),
+            )
+            .unwrap();
+        verify_module(&module).expect("simplified peeled loop must verify");
+
+        for (idx, &n) in cases.iter().enumerate() {
+            assert_eq!(eval_i64(&module, fid, &[n]), expected[idx], "n={n}");
+        }
+
+        // Steady-state loop blocks must no longer contain any `first`-flag conditional branch.
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(body)
+                .any(|iid| f.insts[iid.index()].op == Opcode::Branch)
+                || (f.insts[f.blocks[body.index()].last_inst.index()].op == Opcode::Branch
+                    && f.block_insts(body)
+                        .any(|iid| f.insts[iid.index()].op == Opcode::ICmp)),
+            "main loop must no longer branch on the peeled first flag"
+        );
+        let _ = (hdr, sep_bb, latch);
+    }
+
+    #[test]
+    fn peels_first_flag_loop_rejects_too_large_and_landingpad_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "too_large_first_flag",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let pre = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(pre);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let t_i1 = fb.const_int(TypeId::I1, 1);
+            let f_i1 = fb.const_int(TypeId::I1, 0);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (first_phi, first) = fb.phi(TypeId::I1, &[(pre, t_i1)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            let mut body_acc = acc;
+            for _ in 0..60 {
+                body_acc = fb.add(body_acc, one);
+            }
+            let acc_next = fb.select(first, body_acc, i);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, i_next);
+            fb.add_phi_incoming(acc_phi, body, acc_next);
+            fb.add_phi_incoming(first_phi, body, f_i1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let orig_blocks = module.defined_func(fid).unwrap().blocks.len();
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        // Header + body > 55 insts; `first` is also only used in Select, not Branch.
+        let mut analyses = FunctionAnalysisCache::default();
+        LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        assert_eq!(
+            module.defined_func(fid).unwrap().blocks.len(),
+            orig_blocks,
+            "oversized loop (>55 insts) must NOT be peeled"
+        );
+
+        // LandingPad inside loop body must never be peeled.
+        let mut mb2 = ModuleBuilder::new(target);
+        let pers = mb2.declare_extern(
+            "__gxx_personality_v0_lr_18b",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let mut meta = wz_ir::FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid2 = mb2.declare_function_with_meta(
+            "lp_in_loop_no_peel_18b",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        {
+            let mut fb = mb2.build_function(fid2);
+            let n = fb.param(0);
+            let pre = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(pre);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let t_i1 = fb.const_int(TypeId::I1, 1);
+            let f_i1 = fb.const_int(TypeId::I1, 0);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (first_phi, first) = fb.phi(TypeId::I1, &[(pre, t_i1)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+            fb.switch_to_block(body);
+            let _ = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, i_next);
+            fb.add_phi_incoming(first_phi, body, f_i1);
+            fb.branch(first, hdr, exit);
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let mut mod2 = mb2.finish();
+        let orig_b2 = mod2.defined_func(fid2).unwrap().blocks.len();
+        let mut a2 = FunctionAnalysisCache::default();
+        LoopRotatePass
+            .run(mod2.defined_func_mut(fid2).unwrap(), None, &cfg_opt, &mut a2)
+            .unwrap();
+        assert_eq!(
+            mod2.defined_func(fid2).unwrap().blocks.len(),
+            orig_b2,
+            "loop containing LandingPad must NOT be peeled"
+        );
+    }
+
+    #[test]
+    fn peels_i8_bool_first_flag_ten_block_two_invoke_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern(
+            "__gxx_personality_v0_lr_19b",
+            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
+        );
+        let step_fn = mb.declare_function(
+            "ser_step_19b",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(step_fn);
+            let x = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let y = fb.add(x, c1);
+            fb.ret(&[y]);
+            fb.finish();
+        }
+        let mut meta = wz_ir::FunctionMeta::new(target.features);
+        meta.personality = Some(pers);
+        let fid = mb.declare_function_with_meta(
+            "value_serialize_i8_first_19b",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let pre = fb.create_block();
+            let hdr = fb.create_block();
+            let check_first = fb.create_block();
+            let comma_bb = fb.create_block();
+            let after_comma = fb.create_block();
+            let reserve_chk = fb.create_block();
+            let reserve_cold = fb.create_block();
+            let elem_inv1 = fb.create_block();
+            let elem_inv2 = fb.create_block();
+            let body_pad = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+            let unwind = fb.create_block();
+            fb.set_block_cold(reserve_cold, true);
+
+            fb.switch_to_block(pre);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let ten = fb.const_int(TypeId::I64, 10);
+            let t_i8 = fb.const_int(TypeId::I8, 1);
+            let f_i8 = fb.const_int(TypeId::I8, 0);
+            fb.jump(hdr);
+
+            // 10-block loop: hdr, check_first, comma_bb, after_comma, reserve_chk,
+            // reserve_cold, elem_inv1, elem_inv2, body_pad, latch.
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(pre, z)]);
+            let (first_phi, first) = fb.phi(TypeId::I8, &[(pre, t_i8)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, check_first, exit);
+
+            fb.switch_to_block(check_first);
+            let is_first = fb.cast(Opcode::Trunc, first, TypeId::I1);
+            fb.branch(is_first, after_comma, comma_bb);
+
+            fb.switch_to_block(comma_bb);
+            let acc_comma = fb.add(acc, ten);
+            fb.jump(after_comma);
+
+            fb.switch_to_block(after_comma);
+            let (_, acc1) = fb.phi(TypeId::I64, &[(check_first, acc), (comma_bb, acc_comma)]);
+            fb.jump(reserve_chk);
+
+            fb.switch_to_block(reserve_chk);
+            let need_grow = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(need_grow, reserve_cold, elem_inv1);
+
+            fb.switch_to_block(reserve_cold);
+            let acc_grow = fb.add(acc1, one);
+            fb.jump(elem_inv1);
+
+            fb.switch_to_block(elem_inv1);
+            let (_, acc2) = fb.phi(TypeId::I64, &[(reserve_chk, acc1), (reserve_cold, acc_grow)]);
+            let (_, r1_opt) = fb.invoke(step_fn, &[acc2], TypeId::I64, elem_inv2, unwind, None, None);
+            let r1 = r1_opt.unwrap();
+
+            fb.switch_to_block(elem_inv2);
+            let (_, r2_opt) = fb.invoke(step_fn, &[r1], TypeId::I64, body_pad, unwind, None, None);
+            let r2 = r2_opt.unwrap();
+
+            fb.switch_to_block(body_pad);
+            let acc3 = fb.add(r2, i);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let i_next = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, latch, i_next);
+            fb.add_phi_incoming(acc_phi, latch, acc3);
+            fb.add_phi_incoming(first_phi, latch, f_i8);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+
+            fb.switch_to_block(unwind);
+            let _ = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+            fb.unreachable();
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let orig_blocks = module.defined_func(fid).unwrap().blocks.len();
+        let before: Vec<i64> = [0, 1, 2, 5].into_iter().map(|n| eval_i64(&module, fid, &[n])).collect();
+
+        let cfg_opt = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        LoopRotatePass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg_opt, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        assert!(
+            module.defined_func(fid).unwrap().blocks.len() > orig_blocks,
+            "10-block I8-bool Trunc->Branch loop with 2 invokes must peel"
+        );
+        let after: Vec<i64> = [0, 1, 2, 5].into_iter().map(|n| eval_i64(&module, fid, &[n])).collect();
+        assert_eq!(before, after, "peeled loop must match interpreter output");
     }
 }

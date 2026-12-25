@@ -48,163 +48,243 @@ impl FunctionPass for LicmPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let has_jump_preheader = analyses.loop_forest(func).loops.iter().any(|lp| {
+        let has_eligible_preheader = analyses.loop_forest(func).loops.iter().any(|lp| {
             lp.preheader
                 .is_some_and(|ph| preheader_jump_terminator(func, ph, lp.header).is_some())
-        });
-        if !has_jump_preheader {
+        }) || {
+            let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
+            loops
+                .loops
+                .iter()
+                .any(|lp| splittable_branch_preheader(func, cfg_info, dom, lp).is_some())
+        };
+        if !has_eligible_preheader {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let cfg_info = analyses.cfg(func).clone();
-        let dom = analyses.dom_tree(func).clone();
-        let loops = analyses.loop_forest(func).clone();
+        let mut cfg_info = analyses.cfg(func).clone();
+        let mut dom = analyses.dom_tree(func).clone();
+        let mut loops = analyses.loop_forest(func).clone();
 
         let effects = analyses.module_effects();
         let readonly_funcs = analyses.readonly_funcs();
-        let escapes = compute_escape_map(func, effects);
-        let param_safe = compute_noalias_param_safe(func, effects);
+        let mut escapes = compute_escape_map(func, effects);
+        let mut param_safe = compute_noalias_param_safe(func, effects);
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut changed = false;
         let mut cfg_changed = false;
 
-        // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
-        // so inner loops hoist into their preheaders before enclosing outer loops run.
-        for lp in loops.loops.iter().rev() {
-            let Some(ph) = lp.preheader else {
-                continue;
-            };
-            let Some(ph_term) = preheader_jump_terminator(func, ph, lp.header) else {
-                continue;
-            };
+        for _split_round in 0..2 {
+            let mut created_phs: Vec<BlockId> = Vec::new();
+            let mut split_created_ph = false;
+            // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
+            // so inner loops hoist into their preheaders before enclosing outer loops run.
+            for lp in loops.loops.iter().rev() {
+                let orig_ph = lp.preheader.and_then(|ph| {
+                    preheader_jump_terminator(func, ph, lp.header).map(|ph_term| (ph, ph_term))
+                });
+                let split_branch = if orig_ph.is_none() {
+                    splittable_branch_preheader(func, &cfg_info, &dom, lp)
+                } else {
+                    None
+                };
+                if orig_ph.is_none() && split_branch.is_none() {
+                    continue;
+                }
+                let mut active_ph = orig_ph;
+                let had_orig_ph = orig_ph.is_some();
 
-            let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+                let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
 
-            // Fixed-point hoisting in RPO order (`lp.blocks` is already sorted in RPO).
-            loop {
-                let mut hoisted_any = false;
-                for &bb in &lp.blocks {
-                    let insts: Vec<InstId> = func.block_insts(bb).collect();
-                    for inst_id in insts {
-                        let inst = func.insts[inst_id.index()];
-                        if !is_hoist_candidate(func, &inst) {
-                            continue;
-                        }
-                        if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
-                            continue;
-                        }
-
-                        let guaranteed = block_guaranteed_to_execute(&dom, lp, bb)
-                            && !has_trapping_or_diverging_before(
-                                func,
-                                &cfg_info,
-                                &loops,
-                                lp,
-                                bb,
-                                inst_id,
-                                effects,
-                            );
-
-                        let effect = classify_inst_effect(func, &inst, effects);
-                        let can_hoist = match effect {
-                            EffectKind::Pure => {
-                                // Never speculatively hoist trapping FP-to-int conversions if not guaranteed.
-                                guaranteed || !matches!(inst.op, Opcode::FPToSI | Opcode::FPToUI)
+                // Fixed-point hoisting in RPO order (`lp.blocks` is already sorted in RPO).
+                loop {
+                    let mut hoisted_any = false;
+                    for &bb in &lp.blocks {
+                        let insts: Vec<InstId> = func.block_insts(bb).collect();
+                        for inst_id in insts {
+                            let inst = func.insts[inst_id.index()];
+                            if !is_hoist_candidate(func, &inst) {
+                                continue;
                             }
-                            EffectKind::ReadOnly if inst.op == Opcode::Load => {
-                                !inst.flags.contains(InstFlags::VOLATILE)
-                                    && (guaranteed
-                                        || load_provably_safe_at_preheader(
+                            if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
+                                continue;
+                            }
+
+                            let guaranteed = block_guaranteed_to_execute(&dom, lp, bb)
+                                && !has_trapping_or_diverging_before(
+                                    func,
+                                    &cfg_info,
+                                    &loops,
+                                    lp,
+                                    bb,
+                                    inst_id,
+                                    effects,
+                                );
+
+                            let effect = classify_inst_effect(func, &inst, effects);
+                            let can_hoist = match effect {
+                                EffectKind::Pure => {
+                                    // Never speculatively hoist trapping FP-to-int conversions if not guaranteed.
+                                    guaranteed || !matches!(inst.op, Opcode::FPToSI | Opcode::FPToUI)
+                                }
+                                EffectKind::ReadOnly if inst.op == Opcode::Load => {
+                                    // Always anchor `load_provably_safe_at_preheader` at the pre-split
+                                    // block (`orig_ph` or `split_branch.pred`), which is in-bounds of
+                                    // `cfg_info`/`dom` and dominates `new_ph` immediately before entry.
+                                    let safety_anchor_bb = orig_ph
+                                        .map(|(ph, _)| ph)
+                                        .or_else(|| split_branch.map(|(pred, _)| pred));
+                                    !inst.flags.contains(InstFlags::VOLATILE)
+                                        && (guaranteed
+                                            || safety_anchor_bb.is_some_and(|ph| {
+                                                load_provably_safe_at_preheader(
+                                                    func,
+                                                    module,
+                                                    &cfg_info,
+                                                    &dom,
+                                                    ph,
+                                                    inst_id,
+                                                    ptr_bytes,
+                                                    effects,
+                                                    &escapes,
+                                                    &param_safe,
+                                                    cfg.allow_uninit_memcpy_scalarize,
+                                                )
+                                            }))
+                                        && load_is_loop_memory_invariant(
                                             func,
                                             module,
                                             &cfg_info,
                                             &dom,
-                                            ph,
+                                            effects,
+                                            readonly_funcs,
+                                            &escapes,
+                                            &param_safe,
+                                            lp,
                                             inst_id,
                                             ptr_bytes,
-                                            effects,
-                                            &escapes,
-                                            cfg.allow_uninit_memcpy_scalarize,
-                                        ))
-                                    && load_is_loop_memory_invariant(
-                                        func,
-                                        module,
-                                        &cfg_info,
-                                        &dom,
-                                        effects,
-                                        readonly_funcs,
-                                        &escapes,
-                                        &param_safe,
-                                        lp,
-                                        inst_id,
-                                        ptr_bytes,
-                                    )
+                                        )
+                                }
+                                _ => false,
+                            };
+
+                            if !can_hoist {
+                                continue;
                             }
-                            _ => false,
-                        };
 
-                        if !can_hoist {
-                            continue;
+                            let (_, ph_term) = match active_ph {
+                                Some(pair) => pair,
+                                None => {
+                                    let (outside_pred, branch_iid) = split_branch.unwrap();
+                                    let new_ph = materialize_split_preheader(
+                                        func,
+                                        outside_pred,
+                                        branch_iid,
+                                        lp.header,
+                                    );
+                                    let pair = (new_ph, func.blocks[new_ph.index()].last_inst);
+                                    active_ph = Some(pair);
+                                    created_phs.push(new_ph);
+                                    split_created_ph = true;
+                                    cfg_changed = true;
+                                    pair
+                                }
+                            };
+
+                            // Drop poison-generating wrap/exact flags when hoisting speculatively.
+                            if !guaranteed && effect == EffectKind::Pure {
+                                drop_speculative_flags(&mut func.insts[inst_id.index()]);
+                            }
+
+                            move_inst_before(func, inst_id, ph_term);
+                            hoisted_any = true;
+                            changed = true;
                         }
-
-                        // Drop poison-generating wrap/exact flags when hoisting speculatively.
-                        if !guaranteed && effect == EffectKind::Pure {
-                            drop_speculative_flags(&mut func.insts[inst_id.index()]);
-                        }
-
-                        move_inst_before(func, inst_id, ph_term);
-                        hoisted_any = true;
-                        changed = true;
+                    }
+                    if !hoisted_any {
+                        break;
                     }
                 }
-                if !hoisted_any {
-                    break;
-                }
-            }
 
-            // Promote non-aliasing loop-invariant address load+store pairs (e.g. parser
-            // cursor fields `self.pos`, `&mut Vec` `len`/`cap`) into SSA loop-carried
-            // values with exit writebacks and cold-call flush/reload barriers.
-            if try_promote_loop_fields(
-                func,
-                module,
-                &cfg_info,
-                &dom,
-                &loops,
-                lp,
-                ph,
-                ph_term,
-                &loop_blocks,
-                effects,
-                &escapes,
-                &param_safe,
-                ptr_bytes,
-                cfg.allow_uninit_memcpy_scalarize,
-                &mut cfg_changed,
-            ) {
-                changed = true;
-                if cfg_changed {
-                    break;
+                if !had_orig_ph {
+                    if split_created_ph {
+                        break;
+                    }
+                    continue;
                 }
-            }
+                let (ph, ph_term) = orig_ph.unwrap();
 
-            // Delete provably-terminating empty pure counted loops (e.g., ZST slice
-            // `for idx in 0..usize::MAX {}` comparisons) by bypassing directly from
-            // `preheader` to the unique `exit` block.
-            if !cfg_changed
-                && lp.children.is_empty()
-                && try_delete_empty_counted_loop(
+                // Promote non-aliasing loop-invariant address load+store pairs (e.g. parser
+                // cursor fields `self.pos`, `&mut Vec` `len`/`cap`) into SSA loop-carried
+                // values with exit writebacks and cold-call flush/reload barriers.
+                if try_promote_loop_fields(
                     func,
+                    module,
                     &cfg_info,
                     &dom,
+                    &loops,
                     lp,
                     ph,
+                    ph_term,
                     &loop_blocks,
-                    (ptr_bytes * 8) as u8,
-                )
-            {
-                changed = true;
-                cfg_changed = true;
+                    effects,
+                    &escapes,
+                    &param_safe,
+                    ptr_bytes,
+                    cfg.allow_uninit_memcpy_scalarize,
+                    &mut cfg_changed,
+                ) {
+                    changed = true;
+                    if cfg_changed {
+                        break;
+                    }
+                }
+
+                // Delete provably-terminating empty pure counted loops (e.g., ZST slice
+                // `for idx in 0..usize::MAX {}` comparisons) by bypassing directly from
+                // `preheader` to the unique `exit` block.
+                if !cfg_changed
+                    && lp.children.is_empty()
+                    && try_delete_empty_counted_loop(
+                        func,
+                        &cfg_info,
+                        &dom,
+                        lp,
+                        ph,
+                        &loop_blocks,
+                        (ptr_bytes * 8) as u8,
+                    )
+                {
+                    changed = true;
+                    cfg_changed = true;
+                    break;
+                }
+            }
+
+            if split_created_ph && !cfg_changed {
+                break;
+            }
+            if split_created_ph && _split_round + 1 < 2 {
+                func.recompute_cfg();
+                let next_cfg = CfgInfo::compute(func);
+                let next_dom = DomTree::compute(func, &next_cfg);
+                let next_loops = LoopForest::compute(func, &next_cfg, &next_dom);
+                let has_more = next_loops.loops.iter().any(|lp| {
+                    (lp.preheader.is_none()
+                        && splittable_branch_preheader(func, &next_cfg, &next_dom, lp).is_some())
+                        || (!lp.children.is_empty()
+                            && lp.preheader.is_some()
+                            && lp.blocks.iter().any(|b| created_phs.contains(b)))
+                });
+                if !has_more {
+                    break;
+                }
+                cfg_info = next_cfg;
+                dom = next_dom;
+                loops = next_loops;
+                escapes = compute_escape_map(func, effects);
+                param_safe = compute_noalias_param_safe(func, effects);
+            } else {
                 break;
             }
         }
@@ -1358,6 +1438,7 @@ fn check_field_promotable(
                                 ptr_bytes,
                                 effects,
                                 escapes,
+                                param_safe,
                                 allow_uninit_memcpy_scalarize,
                             )
                         {
@@ -2150,6 +2231,96 @@ fn preheader_jump_terminator(func: &Function, ph: BlockId, header: BlockId) -> O
     if target == header { Some(last) } else { None }
 }
 
+/// Identifies a unique reachable outside `Branch` predecessor of `lp.header` whose
+/// edge `(outside_pred -> lp.header)` can safely be split into a dedicated preheader
+/// block on demand when a loop has at least one hoistable invariant.
+fn splittable_branch_preheader(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
+    lp: &LoopInfo,
+) -> Option<(BlockId, InstId)> {
+    if lp.preheader.is_some() || lp.header == BlockId::new(0) {
+        return None;
+    }
+    let header_first = func
+        .block_insts(lp.header)
+        .find(|&iid| func.insts[iid.index()].op != Opcode::Phi)?;
+    let hop = func.insts[header_first.index()].op;
+    if hop.is_eh_pad() || hop == Opcode::CatchSwitch {
+        return None;
+    }
+    let mut outside_pred: Option<BlockId> = None;
+    for &p in cfg_info.preds(lp.header) {
+        if !cfg_info.is_reachable(p) || lp.blocks.contains(&p) {
+            continue;
+        }
+        if outside_pred.is_some() {
+            return None;
+        }
+        outside_pred = Some(p);
+    }
+    let pred = outside_pred?;
+    if !dom.dominates(pred, lp.header)
+        || func.blocks[pred.index()].region != func.blocks[lp.header.index()].region
+    {
+        return None;
+    }
+    let last = func.blocks[pred.index()].last_inst;
+    if last.is_invalid() || last.index() >= func.insts.len() {
+        return None;
+    }
+    let term = func.insts[last.index()];
+    if term.op != Opcode::Branch {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&term);
+    if ops.len() < 3 || ops[1] == ops[2] {
+        return None;
+    }
+    let t_bb = BlockId::new(ops[1]);
+    let f_bb = BlockId::new(ops[2]);
+    if t_bb != lp.header && f_bb != lp.header {
+        return None;
+    }
+    Some((pred, last))
+}
+
+fn materialize_split_preheader(
+    func: &mut Function,
+    outside_pred: BlockId,
+    branch_iid: InstId,
+    header: BlockId,
+) -> BlockId {
+    let new_ph = func.create_block();
+    func.blocks[new_ph.index()].region = func.blocks[header.index()].region;
+    let (j_start, j_len) = func.push_operands(&[header.raw()]);
+    func.append_inst(
+        new_ph,
+        Inst {
+            op: Opcode::Jump,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start: j_start,
+            ops_len: j_len,
+            aux: 0,
+        },
+    );
+    let b_inst = func.insts[branch_iid.index()];
+    let start = if b_inst.ops_len == u16::MAX {
+        b_inst.ops_start as usize + 1
+    } else {
+        b_inst.ops_start as usize
+    };
+    if BlockId::new(func.operand_pool[start + 1]) == header {
+        func.operand_pool[start + 1] = new_ph.raw();
+    } else if BlockId::new(func.operand_pool[start + 2]) == header {
+        func.operand_pool[start + 2] = new_ph.raw();
+    }
+    rename_phi_pred(func, header, outside_pred, new_ph);
+    new_ph
+}
+
 fn is_hoist_candidate(func: &Function, inst: &Inst) -> bool {
     if inst.result.is_invalid() || inst.op.is_terminator() || inst.op.is_eh_pad() {
         return false;
@@ -2406,27 +2577,93 @@ fn is_in_bounds_immutable_rodata(
         && end <= obj.bytes.len() as i128
 }
 
+struct DerefTarget<'a> {
+    module: Option<&'a Module>,
+    escapes: &'a [EscapeKind],
+    param_safe: &'a [bool],
+    base: DerefBase,
+    ptr: ValueId,
+    size: u64,
+}
+
+/// Returns `true` iff `call_inst` passes no pointer argument aliasing `(load_ptr, load_size)`
+/// (or only passes arguments whose effect summary proves zero write across that range).
+#[allow(clippy::too_many_arguments)]
+fn call_avoids_load_ptr(
+    func: &Function,
+    module: Option<&Module>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    call_inst: &Inst,
+    load_ptr: ValueId,
+    load_size: u64,
+) -> bool {
+    let callee_sum = func
+        .aux_calls
+        .get(call_inst.aux as usize)
+        .and_then(|cd| match cd.target {
+            CallTarget::Direct(callee) => effects.and_then(|m| m.get(&callee)),
+            _ => None,
+        });
+    let may_free = callee_sum.is_some_and(|s| {
+        matches!(
+            s.alloc_kind,
+            Some(AllocatorKind::Dealloc | AllocatorKind::Realloc)
+        )
+    });
+    let ops = func.inst_raw_operands(call_inst);
+    let args = if call_inst.op == Opcode::Invoke {
+        ops.get(2..).unwrap_or(&[])
+    } else {
+        ops
+    };
+    args.iter().enumerate().all(|(idx, &w)| {
+        let av = ValueId::new(w);
+        if func.value_type(av) != Some(TypeId::PTR) {
+            return true;
+        }
+        if !may_free
+            && let Some(sum) = callee_sum
+        {
+            match sum.param_write_end.get(idx).copied().flatten() {
+                Some(0) => return true,
+                Some(w_end) => {
+                    return alias_with_module_and_param_safe(
+                        func, module, escapes, param_safe, load_ptr, load_size, av, w_end,
+                    ) == AliasResult::NoAlias;
+                }
+                None => {}
+            }
+        }
+        alias_with_module_and_param_safe(
+            func, module, escapes, param_safe, load_ptr, load_size, av, 0,
+        ) == AliasResult::NoAlias
+    })
+}
+
 fn inst_may_invalidate_deref(
     func: &Function,
     inst: &Inst,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    target: Option<(&[EscapeKind], DerefBase)>,
+    target: Option<&DerefTarget<'_>>,
 ) -> bool {
     if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
-        let Some((escapes, base)) = target else {
+        let Some(t) = target else {
             return true;
         };
         let Some(&slot_raw) = func.inst_raw_operands(inst).first() else {
             return true;
         };
-        return !base_disjoint_from_slot(func, escapes, base, SlotId::new(slot_raw));
+        return !base_disjoint_from_slot(func, t.escapes, t.base, SlotId::new(slot_raw));
     }
     // Strictly non-escaping local stack slots cannot be freed, unmapped, or concurrently
     // mutated by any callee or other thread; only matching LifetimeStart/LifetimeEnd above
     // affects their lifetime. Writable globals and escaped stack slots remain subject to
     // release/fence/call invalidation checks so speculative hoisting never introduces data races.
-    if let Some((escapes, DerefBase::Slot(s))) = target
-        && escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
+    if let Some(t) = target
+        && let DerefBase::Slot(s) = t.base
+        && t.escapes.get(s.index()).copied() == Some(EscapeKind::NoEscape)
     {
         return false;
     }
@@ -2460,12 +2697,38 @@ fn inst_may_invalidate_deref(
                             )
                         )
                 });
-            !safe_call
+            if safe_call {
+                return false;
+            }
+            if let Some(t) = target {
+                let is_argescape = matches!(
+                    t.base,
+                    DerefBase::Slot(s)
+                        if t.escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape)
+                );
+                let is_safe_noalias_param =
+                    ptr_base_safe_noalias_param(func, t.param_safe, t.ptr).is_some();
+                if (is_argescape || is_safe_noalias_param)
+                    && call_avoids_load_ptr(
+                        func,
+                        t.module,
+                        effects,
+                        t.escapes,
+                        t.param_safe,
+                        inst,
+                        t.ptr,
+                        t.size,
+                    )
+                {
+                    return false;
+                }
+            }
+            true
         }
         Opcode::InlineAsm => !func
             .aux_asm
             .get(inst.aux as usize)
-            .is_some_and(|a| !a.options.may_unwind && a.options.nomem),
+            .is_some_and(|a| !a.options.may_unwind && !a.options.noreturn && (a.options.nomem || a.options.readonly)),
         _ => false,
     }
 }
@@ -2477,7 +2740,7 @@ fn no_deref_invalidation_from_entry(
     cfg_info: &CfgInfo,
     ph: BlockId,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    target: Option<(&[EscapeKind], DerefBase)>,
+    target: Option<&DerefTarget<'_>>,
 ) -> bool {
     if !cfg_info.is_reachable(ph) {
         return false;
@@ -2521,6 +2784,7 @@ fn load_provably_safe_at_preheader(
     ptr_bytes: u32,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     escapes: &[EscapeKind],
+    param_safe: &[bool],
     allow_uninit_memcpy_scalarize: bool,
 ) -> bool {
     let inst = func.insts[load_id.index()];
@@ -2536,6 +2800,14 @@ fn load_provably_safe_at_preheader(
     let (target_base, target_off) = strip_ptr_const_offset(func, ptr);
     let Some(target_end) = target_off.checked_add(i128::from(size)) else {
         return false;
+    };
+    let deref_target = DerefTarget {
+        module,
+        escapes,
+        param_safe,
+        base: target_base,
+        ptr,
+        size: u64::from(size),
     };
 
     // Immutable in-bounds `.rodata` loads (including V128 constants) never fault,
@@ -2579,7 +2851,7 @@ fn load_provably_safe_at_preheader(
             cfg_info,
             ph,
             effects,
-            Some((escapes, target_base)),
+            Some(&deref_target),
         )
     {
         return true;
@@ -2665,7 +2937,7 @@ fn load_provably_safe_at_preheader(
                 func,
                 &i,
                 effects,
-                Some((escapes, target_base)),
+                Some(&deref_target),
             ) {
                 proven_here = false;
                 invalidated_here = true;
@@ -2713,7 +2985,7 @@ fn load_provably_safe_at_preheader(
                 func,
                 &func.insts[iid.index()],
                 effects,
-                Some((escapes, target_base)),
+                Some(&deref_target),
             ) {
                 return false;
             }
@@ -2841,41 +3113,16 @@ fn load_is_loop_memory_invariant(
                             CallTarget::Direct(callee) => effects.and_then(|m| m.get(&callee)),
                             _ => None,
                         });
-                    if load_argescape_slot.is_some() || load_safe_noalias_param {
+                    if (load_argescape_slot.is_some() || load_safe_noalias_param)
+                        && call_avoids_load_ptr(
+                            func, module, effects, escapes, param_safe, &other, load_ptr, load_size,
+                        )
+                    {
                         // An `ArgEscape` slot or non-captured `NO_ALIAS` parameter was never
                         // stored to memory, cast to int, returned, or passed to a capturing call.
                         // A call that passes no pointer aliasing this address (or whose bounded
                         // `param_write_end` range is disjoint) cannot modify it.
-                        let ops = func.inst_raw_operands(&other);
-                        let args = if other.op == Opcode::Invoke {
-                            ops.get(2..).unwrap_or(&[])
-                        } else {
-                            ops
-                        };
-                        let call_avoids_ptr = args.iter().enumerate().all(|(idx, &w)| {
-                            let av = ValueId::new(w);
-                            if func.value_type(av) != Some(TypeId::PTR) {
-                                return true;
-                            }
-                            if let Some(sum) = callee_sum {
-                                match sum.param_write_end.get(idx).copied().flatten() {
-                                    Some(0) => return true,
-                                    Some(w_end) => {
-                                        return alias_with_module_and_param_safe(
-                                            func, module, escapes, param_safe, load_ptr, load_size,
-                                            av, w_end,
-                                        ) == AliasResult::NoAlias;
-                                    }
-                                    None => {}
-                                }
-                            }
-                            alias_with_module_and_param_safe(
-                                func, module, escapes, param_safe, load_ptr, load_size, av, 0,
-                            ) == AliasResult::NoAlias
-                        });
-                        if call_avoids_ptr {
-                            continue;
-                        }
+                        continue;
                     }
                     if let Some(sum) = callee_sum {
                         if sum.readonly {
@@ -6400,6 +6647,83 @@ mod tests {
     }
 
     #[test]
+    fn licm_splits_unique_branch_preheader_for_invariant_sub_and_readonly_asm() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "split_branch_ph_sub",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let end = fb.param(0);
+            let start = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let enter = fb.icmp(ICmpPred::Uge, end, c64);
+            fb.branch(enter, bb_hdr, bb_exit);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, start)]);
+            let limit = fb.sub(end, c64);
+            let ro_asm = wz_ir::AsmData {
+                template: "nop".to_string(),
+                operands: vec![],
+                clobbers: vec![],
+                options: wz_ir::AsmOptions {
+                    readonly: true,
+                    ..wz_ir::AsmOptions::default()
+                },
+            };
+            let _ = fb.inline_asm(ro_asm, TypeId::VOID);
+            let next_i = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, limit);
+            fb.add_phi_incoming(i_phi, bb_hdr, next_i);
+            fb.branch(cont, bb_hdr, bb_exit);
+
+            fb.switch_to_block(bb_exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(bb0, start), (bb_hdr, next_i)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(bb_hdr)
+                .any(|iid| f.insts[iid.index()].op == Opcode::Sub),
+            "invariant Sub(end, 64) must hoist out of loop via split branch preheader"
+        );
+        // `wz_ir::Interpreter` returns `Err(UnsupportedInlineAsm)` on `InlineAsm`, so
+        // assert directly on the materialized split preheader block.
+        let split_ph = (0..f.blocks.len())
+            .map(BlockId::from_usize)
+            .find(|&bb| {
+                bb != bb_hdr
+                    && bb != bb_exit
+                    && bb != BlockId::new(0)
+                    && f.block_insts(bb)
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Sub)
+            });
+        assert!(
+            split_ph.is_some(),
+            "hoisted Sub(end, 64) must reside in a newly materialized split preheader block"
+        );
+    }
+
+    #[test]
     fn promote_loop_field_rejects_overlapping_ule_256_guard() {
         use wz_ir::{ModuleBuilder, TrapCode};
         use wz_target::{CallingConv, OptLevel, TargetSpec};
@@ -6500,6 +6824,264 @@ mod tests {
                 .filter(|&iid| gf.insts[iid.index()].op == Opcode::Store)
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn licm_hoists_non_guaranteed_load_via_split_branch_preheader() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "split_ph_non_guaranteed_load",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_body, bb_exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            bb_body = fb.create_block();
+            bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            // Proves `*p` is dereferenceable & aligned before entering the loop.
+            let init_v = fb.load(p, TypeId::I64, 8);
+            let enter = fb.icmp(ICmpPred::Ult, z, n);
+            fb.branch(enter, bb_hdr, bb_exit);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(bb0, init_v)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, bb_body, bb_exit);
+
+            // Non-guaranteed body block loads invariant `*p`.
+            fb.switch_to_block(bb_body);
+            let inv = fb.load(p, TypeId::I64, 8);
+            let next_acc = fb.add(acc, inv);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, bb_body, next_i);
+            fb.add_phi_incoming(acc_phi, bb_body, next_acc);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(bb0, init_v), (bb_hdr, acc)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        assert_eq!(
+            f.block_insts(bb_body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count(),
+            0,
+            "non-guaranteed invariant load must hoist out of bb_body via split branch preheader"
+        );
+        let split_ph_has_load = (0..f.blocks.len())
+            .map(BlockId::from_usize)
+            .any(|bb| {
+                bb != BlockId::new(0)
+                    && bb != bb_hdr
+                    && bb != bb_body
+                    && bb != bb_exit
+                    && f.block_insts(bb)
+                        .any(|iid| f.insts[iid.index()].op == Opcode::Load)
+            });
+        assert!(split_ph_has_load, "hoisted load must move into split preheader");
+    }
+
+    #[test]
+    fn licm_hoists_inner_noalias_param_load_past_outer_call_and_keeps_plain_param() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let build = |mark_noalias: bool| {
+            let mut mb = ModuleBuilder::new(target);
+            let ext_fn = mb.declare_extern(
+                "outer_mut_18b",
+                wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+            );
+            let fid = mb.declare_function(
+                "nested_dfa_like_18b",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let (entry, inner_ph, inner_body);
+            {
+                let mut fb = mb.build_function(fid);
+                let ro_p = fb.param(0);
+                let other_p = fb.param(1);
+                let n = fb.param(2);
+                if mark_noalias {
+                    fb.add_value_flags(ro_p, ValueFlags::NO_ALIAS);
+                }
+                entry = fb.create_block();
+                let outer_hdr = fb.create_block();
+                inner_ph = fb.create_block();
+                let inner_hdr = fb.create_block();
+                inner_body = fb.create_block();
+                let outer_latch = fb.create_block();
+                let exit = fb.create_block();
+
+                fb.switch_to_block(entry);
+                let z = fb.const_zero(TypeId::I64);
+                let one = fb.const_int(TypeId::I64, 1);
+                let init_v = fb.load(ro_p, TypeId::I64, 8);
+                fb.jump(outer_hdr);
+
+                fb.switch_to_block(outer_hdr);
+                let (o_phi, o) = fb.phi(TypeId::I64, &[(entry, z)]);
+                let (acc_o_phi, acc_o) = fb.phi(TypeId::I64, &[(entry, init_v)]);
+                // Outer loop performs a mutating call on an unrelated pointer.
+                fb.call(ext_fn, &[other_p], TypeId::VOID, None, None);
+                fb.jump(inner_ph);
+
+                fb.switch_to_block(inner_ph);
+                fb.jump(inner_hdr);
+
+                fb.switch_to_block(inner_hdr);
+                let (i_phi, i) = fb.phi(TypeId::I64, &[(inner_ph, z)]);
+                let (acc_i_phi, acc_i) = fb.phi(TypeId::I64, &[(inner_ph, acc_o)]);
+                let more_i = fb.icmp(ICmpPred::Ult, i, n);
+                fb.branch(more_i, inner_body, outer_latch);
+
+                fb.switch_to_block(inner_body);
+                let inv = fb.load(ro_p, TypeId::I64, 8);
+                let next_acc_i = fb.add(acc_i, inv);
+                let next_i = fb.add(i, one);
+                fb.add_phi_incoming(i_phi, inner_body, next_i);
+                fb.add_phi_incoming(acc_i_phi, inner_body, next_acc_i);
+                fb.jump(inner_hdr);
+
+                fb.switch_to_block(outer_latch);
+                let next_o = fb.add(o, one);
+                let more_o = fb.icmp(ICmpPred::Ult, next_o, n);
+                fb.add_phi_incoming(o_phi, outer_latch, next_o);
+                fb.add_phi_incoming(acc_o_phi, outer_latch, acc_i);
+                fb.branch(more_o, outer_hdr, exit);
+
+                fb.switch_to_block(exit);
+                fb.ret(&[acc_i]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut fc = FunctionAnalysisCache::new();
+            LicmPass
+                .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut fc)
+                .unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let entry_loads = f
+                .block_insts(entry)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            let ph_loads = f
+                .block_insts(inner_ph)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            let body_loads = f
+                .block_insts(inner_body)
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+                .count();
+            (entry_loads, ph_loads, body_loads)
+        };
+
+        let (na_entry, na_ph, na_body) = build(true);
+        assert_eq!(
+            na_entry + na_ph,
+            2,
+            "NO_ALIAS param load must hoist out of inner_body past outer call (entry={na_entry}, inner_ph={na_ph})"
+        );
+        assert_eq!(na_body, 0, "inner_body must be load-free after hoisting");
+
+        let (pl_entry, pl_ph, pl_body) = build(false);
+        assert_eq!(pl_entry, 1, "plain possibly-aliasing param load must NOT hoist past outer call into entry");
+        assert_eq!(pl_ph, 0, "plain possibly-aliasing param load must NOT hoist when deref is invalidated by outer call");
+        assert_eq!(pl_body, 1);
+    }
+
+    #[test]
+    fn licm_split_preheader_hoists_non_guaranteed_load_after_hoisted_gep() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "split_ph_gep_then_load_18b",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (entry, hdr, body, done);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            body = fb.create_block();
+            done = fb.create_block();
+
+            // `entry` loads `base + 8` (proving dereferenceability) then branches directly
+            // to `hdr` (no pre-existing preheader, so LICM materializes a split preheader).
+            fb.switch_to_block(entry);
+            let z = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let off8 = fb.const_int(TypeId::I64, 8);
+            let p_entry = fb.ptr_offset(base, off8);
+            let init = fb.load(p_entry, TypeId::I64, 8);
+            let nonzero = fb.icmp(ICmpPred::Ugt, n, z);
+            fb.branch(nonzero, hdr, done);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(entry, init)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, done);
+
+            // Non-guaranteed body: first hoists pure `PtrOffset` (creating `new_ph`), then
+            // must STILL prove `Load(p_loop)` safe using pre-split `entry` as anchor!
+            fb.switch_to_block(body);
+            let p_loop = fb.ptr_offset(base, off8);
+            let v = fb.load(p_loop, TypeId::I64, 8);
+            let next_acc = fb.add(acc, v);
+            let next_i = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.add_phi_incoming(acc_phi, body, next_acc);
+            fb.jump(hdr);
+
+            fb.switch_to_block(done);
+            let (_, res) = fb.phi(TypeId::I64, &[(entry, init), (hdr, acc)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+
+        let mut m = mb.finish();
+        let mut fc = FunctionAnalysisCache::new();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), None, &cfg, &mut fc)
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        let body_loads = f
+            .block_insts(body)
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(
+            body_loads, 0,
+            "non-guaranteed load after hoisted PtrOffset in split-preheader leaf loop must hoist"
         );
     }
 }

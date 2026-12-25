@@ -948,4 +948,39 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rule_engine_hands_back_disk_memo_blake3_directly() {
+        let dir = scratch("disk-blake3");
+        let home = dir.join("home");
+        let sysroot = dir.join("tc");
+        let plugin = dir.join("plugin.dylib");
+        std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        std::fs::write(&plugin, b"plugin payload for blake3 handoff").unwrap();
+        let canonical = std::fs::canonicalize(&plugin).unwrap();
+        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let slot = memo_slot(&home, &canonical);
+        let sentinel = "e".repeat(64);
+        let planted = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "a".repeat(64)),
+            blake3: sentinel.clone(),
+            driver: None,
+        };
+        whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
+
+        let facts = DiskFacts { home: &home, plugin: Some(&plugin), memo: OnceCell::new() };
+        let mut st = stance("aarch64-apple-darwin");
+        st.allow_untrusted = true;
+        let verdict = rule_engine(&facts, &st, &pick_with(sysroot.to_str().unwrap(), Some("abc")), Some(&plugin), &[]);
+        match verdict {
+            EngineVerdict::Ready { plugin: got_plugin, engine_id, blake3_hex, .. } => {
+                assert_eq!(got_plugin, plugin);
+                assert_eq!(engine_id, planted.engine_id());
+                assert_eq!(blake3_hex, sentinel);
+            }
+            other => panic!("expected Ready with memoized blake3, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

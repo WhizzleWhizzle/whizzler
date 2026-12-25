@@ -69,8 +69,9 @@ pub(crate) const V2_PREFIX: &str = "whizzler-v2:";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineVerdict {
     /// `engine_id` is `whizzler-v2:<digest>`, `blake3_hex` is the 64-char lowercase hex
-    /// BLAKE3 digest of the plugin file; `untrusted` carries the trust failure when
-    /// `WHIZZLER_PLUGIN_ALLOW_UNTRUSTED` let it through (the caller warns).
+    /// BLAKE3 digest of the plugin file already read/computed with the memo; `untrusted`
+    /// carries the trust failure when `WHIZZLER_PLUGIN_ALLOW_UNTRUSTED` let it through
+    /// (the caller warns).
     Ready { plugin: PathBuf, engine_id: String, blake3_hex: String, untrusted: Option<String> },
     /// The whole-build LLVM note: reason and optional hint (texts from `voice::lines`).
     Unavailable { reason: String, hint: Option<String> },

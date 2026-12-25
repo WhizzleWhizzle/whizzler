@@ -602,7 +602,7 @@ impl Depot {
         write_head_mark(&plan.shelf, &plan.head);
         let seen = snapshot_shelf(&plan.shelf, plan.test_mode);
         let job = CastJob::from_plan(&self.real_root(), plan, lister, seen, done)?;
-        let mut path = self.dock_path(JOB_KIND).map_err(|e| e.to_string())?.into_os_string();
+        let mut path = self.dock_flat_path(JOB_KIND).map_err(|e| e.to_string())?.into_os_string();
         path.push(JOB_EXT);
         let path = PathBuf::from(path);
         let text = job.encode();

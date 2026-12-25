@@ -40,18 +40,67 @@ impl FunctionPass for SinkColdDefsPass {
 
         // Fast pre-scan: skip CfgInfo/DomTree/LoopForest computation when no sinkable
         // address materialization, conditional pure ALU def, or loop-exit-only pure
-        // candidate exists in the function.
+        // candidate exists in the function, or when the CFG is too small/acyclic.
         let mut has_addr_candidate = false;
         let mut has_exit_candidate = false;
         let mut has_cond_pure_candidate = false;
         let mut has_cond_branch = false;
+        let mut has_multi_succ = false;
+        let mut has_cold_block = false;
+        let mut has_ptr_offset = false;
+        let mut has_synth_back_edge = false;
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
+            if func.blocks[bi].cold {
+                has_cold_block = true;
+            }
             let last = func.blocks[bi].last_inst;
             if last.is_valid() {
                 let term = &func.insts[last.index()];
-                if matches!(term.op, Opcode::Branch | Opcode::Switch) {
-                    has_cond_branch = true;
+                let tops = func.inst_raw_operands(term);
+                match term.op {
+                    Opcode::Jump => {
+                        if tops.first().is_some_and(|&r| BlockId::new(r).index() <= bi) {
+                            has_synth_back_edge = true;
+                        }
+                    }
+                    Opcode::Branch => {
+                        if tops.len() >= 3 && tops[1] != tops[2] {
+                            has_cond_branch = true;
+                            has_multi_succ = true;
+                        }
+                        if (tops.len() >= 2 && BlockId::new(tops[1]).index() <= bi)
+                            || (tops.len() >= 3 && BlockId::new(tops[2]).index() <= bi)
+                        {
+                            has_synth_back_edge = true;
+                        }
+                    }
+                    Opcode::Switch => {
+                        has_cond_branch = true;
+                        has_multi_succ = true;
+                        if (tops.len() >= 2 && BlockId::new(tops[1]).index() <= bi)
+                            || func
+                                .aux_switches
+                                .get(term.aux as usize)
+                                .is_none_or(|sw| sw.cases.iter().any(|&(_, b)| b.index() <= bi))
+                        {
+                            has_synth_back_edge = true;
+                        }
+                    }
+                    Opcode::Invoke => {
+                        if tops.len() >= 2 && tops[0] != tops[1] {
+                            has_multi_succ = true;
+                        }
+                        if (!tops.is_empty() && BlockId::new(tops[0]).index() <= bi)
+                            || (tops.len() >= 2 && BlockId::new(tops[1]).index() <= bi)
+                        {
+                            has_synth_back_edge = true;
+                        }
+                    }
+                    Opcode::CatchSwitch | Opcode::CatchRet | Opcode::CleanupRet => {
+                        has_synth_back_edge = true;
+                    }
+                    _ => {}
                 }
             }
             for iid in func.block_insts(bb) {
@@ -60,7 +109,12 @@ impl FunctionPass for SinkColdDefsPass {
                     continue;
                 }
                 match inst.op {
-                    Opcode::AddrOfGlobal | Opcode::AddrOfSlot | Opcode::PtrOffset => {
+                    Opcode::PtrOffset => {
+                        has_addr_candidate = true;
+                        has_exit_candidate = true;
+                        has_ptr_offset = true;
+                    }
+                    Opcode::AddrOfGlobal | Opcode::AddrOfSlot => {
                         has_addr_candidate = true;
                         has_exit_candidate = true;
                     }
@@ -83,23 +137,27 @@ impl FunctionPass for SinkColdDefsPass {
                     _ => {}
                 }
             }
-            if has_addr_candidate && has_cond_pure_candidate && has_cond_branch {
-                break;
-            }
         }
+        let may_run_cfg = func.blocks.len() >= 2
+            && (func.blocks.len() >= 3 || has_cold_block || has_synth_back_edge);
+        let want_addr_sink =
+            may_run_cfg && has_addr_candidate && (has_cold_block || has_multi_succ);
+        let want_exit_sink = may_run_cfg && has_exit_candidate && has_synth_back_edge;
         let want_cond_pure = matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive)
             && func.blocks.len() >= 3
             && has_cond_pure_candidate
             && has_cond_branch;
-        if !has_addr_candidate && !want_cond_pure && (func.blocks.len() < 2 || !has_exit_candidate) {
+        let want_post_inc =
+            matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive) && has_ptr_offset;
+        if !want_addr_sink && !want_exit_sink && !want_cond_pure && !want_post_inc {
             return Ok(PreservedAnalyses::ALL);
         }
 
         let mut any_changed = false;
         let mut split_any_edge = false;
 
-        if func.blocks.len() >= 2 {
-            if has_addr_candidate {
+        if may_run_cfg {
+            if want_addr_sink {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                 // Up to 4 rounds so constant-offset `PtrOffset` children sink first and allow
                 // their `AddrOfGlobal`/`AddrOfSlot` base producers to follow on the next round.
@@ -111,10 +169,10 @@ impl FunctionPass for SinkColdDefsPass {
                 }
             }
 
-            if has_exit_candidate
+            if want_exit_sink
                 && crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
             {
-                for _ in 0..4 {
+                for _ in 0..16 {
                     let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                     if loops.loops.is_empty() {
                         break;
@@ -145,9 +203,7 @@ impl FunctionPass for SinkColdDefsPass {
             }
         }
 
-        if matches!(opt_cfg.level, OptLevel::Default | OptLevel::Aggressive)
-            && sink_ptr_offsets_past_loads(func)
-        {
+        if want_post_inc && sink_ptr_offsets_past_loads(func) {
             any_changed = true;
         }
 
@@ -802,14 +858,15 @@ fn is_non_eh_block(func: &Function, bb: BlockId) -> bool {
 /// 2. Onto exiting `Branch -> Phi` critical edges (for multi-predecessor match-exit blocks
 ///    like `memchr`/`memchr2`/`memchr3` NEON scan loops, creating at most 1 cold edge block
 ///    per `(pred, exit_bb)` and cloning cheap pure defs across `<= 4` edges).
-/// 3. Cloning cheap `PtrOffset`/`Add`/`Sub` defs into `2..=4` disjoint single-predecessor
-///    exit blocks when no single exit dominates every use.
+/// 3. Cloning cheap `PtrOffset`/`Add`/`Sub`/`Select`/cast defs into `2..=4` disjoint
+///    single-predecessor exit blocks when no single exit dominates every use.
 fn sink_loop_exit_only_defs(
     func: &mut Function,
     cfg: &CfgInfo,
     dom: &DomTree,
     loops: &LoopForest,
 ) -> ExitSinkOutcome {
+    let num_orig_blocks = func.blocks.len();
     let mut moved_any = false;
     let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
     let mut edge_blocks: FxHashMap<(BlockId, BlockId), BlockId> = FxHashMap::default();
@@ -820,6 +877,7 @@ fn sink_loop_exit_only_defs(
         // Collect unique single-predecessor non-EH exit blocks.
         let mut single_pred_exits: Vec<(BlockId, BlockId)> = Vec::new();
         let mut has_any_branch_exit = false;
+        let mut has_any_non_eh_exit = false;
         for &bb in &lp.blocks {
             let term_id = func.blocks[bb.index()].last_inst;
             if term_id.is_invalid() {
@@ -840,6 +898,7 @@ fn sink_loop_exit_only_defs(
                 if !is_non_eh_block(func, succ) {
                     continue;
                 }
+                has_any_non_eh_exit = true;
                 if is_split_branch {
                     has_any_branch_exit = true;
                 }
@@ -851,7 +910,7 @@ fn sink_loop_exit_only_defs(
                 }
             }
         }
-        if single_pred_exits.is_empty() && !has_any_branch_exit {
+        if single_pred_exits.is_empty() && !has_any_branch_exit && !has_any_non_eh_exit {
             continue;
         }
 
@@ -946,10 +1005,64 @@ fn sink_loop_exit_only_defs(
             op_buf.clear();
             for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
 
-            // Shape 1: single-predecessor exit dominating every live use (including Phi preds).
+            // If an earlier Shape 2 split in this round moved a consumer into a brand-new
+            // block not yet present in `dom`, defer this producer to the next recomputed round.
+            if split_in_loop
+                && sites.iter().any(|&(db, ib, _, _)| {
+                    db.index() >= num_orig_blocks || ib.index() >= num_orig_blocks
+                })
+            {
+                continue;
+            }
+
+            // Shape 0 & 1: sink directly into a dominating non-EH exit block outside the loop
+            // (LCA covers multi-predecessor exits with non-Phi uses, e.g. `memchr` match-exit
+            // blocks where `hdr` dominates `found`; single-pred fallback preserves prior behavior).
             let no_in_loop_phi_pred = sites
                 .iter()
                 .all(|&(dom_bb, _, _, _)| !loop_blocks.contains(&dom_bb));
+            if no_in_loop_phi_pred {
+                let mut lca = sites[0].0;
+                for &(dom_bb, _, _, _) in &sites[1..] {
+                    lca = dom_lca(dom, lca, dom_bb);
+                    if lca.is_invalid() {
+                        break;
+                    }
+                }
+                if lca.is_valid()
+                    && lca != def_bb
+                    && !loop_blocks.contains(&lca)
+                    && loops.loop_depth(lca) < lp.depth
+                    && is_non_eh_block(func, lca)
+                    && dom.dominates(def_bb, lca)
+                    && sites.iter().all(|&(dom_bb, inst_bb, _, is_phi)| {
+                        !(is_phi && inst_bb == lca) && dom.dominates(lca, dom_bb)
+                    })
+                    && let Some(insert_before) = find_insert_point(func, lca, res)
+                    && insert_before != iid
+                    && inst_operands_dominate_block(
+                        func,
+                        dom,
+                        &op_buf,
+                        lca,
+                        Some(insert_before),
+                    )
+                {
+                    move_inst_before(func, iid, insert_before);
+                    for &op in &op_buf {
+                        if let Some(op_sites) = use_sites.get_mut(&op) {
+                            for site in op_sites.iter_mut() {
+                                if site.2 == iid && !site.3 {
+                                    site.0 = lca;
+                                    site.1 = lca;
+                                }
+                            }
+                        }
+                    }
+                    moved_any = true;
+                    continue;
+                }
+            }
             if no_in_loop_phi_pred && !single_pred_exits.is_empty() {
                 let mut target_exit: Option<BlockId> = None;
                 for &(_, exit_bb) in &single_pred_exits {
@@ -990,9 +1103,18 @@ fn sink_loop_exit_only_defs(
                     continue;
                 }
 
-                // Shape 3: clone cheap `PtrOffset`/`Add`/`Sub` across 2..=4 disjoint single-pred exits.
-                if matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
-                    && single_pred_exits.len() >= 2
+                // Shape 3: clone cheap `PtrOffset`/`Add`/`Sub`/`Select`/cast across 2..=4 disjoint single-pred exits.
+                if matches!(
+                    inst.op,
+                    Opcode::PtrOffset
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Select
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Trunc
+                        | Opcode::Bitcast
+                ) && single_pred_exits.len() >= 2
                 {
                     let mut site_targets: Vec<BlockId> = Vec::with_capacity(sites.len());
                     let mut needed: Vec<BlockId> = Vec::new();
@@ -1072,12 +1194,15 @@ fn sink_loop_exit_only_defs(
 
             // Shape 2: every use is a `Phi` incoming on a non-EH exiting `Branch` edge
             // `pred -> exit_bb` outside the loop. Split the critical edge(s) (`<= 4`) so
-            // `PtrOffset`/`Add`/`Sub` (and pure exit-only casts) move completely out of the loop.
+            // `PtrOffset`/`Add`/`Sub`/`Select`/`ICmp` (and pure exit-only casts) move
+            // completely out of the loop.
             if matches!(
                 inst.op,
                 Opcode::PtrOffset
                     | Opcode::Add
                     | Opcode::Sub
+                    | Opcode::Select
+                    | Opcode::ICmp
                     | Opcode::ZExt
                     | Opcode::SExt
                     | Opcode::Trunc
@@ -1131,11 +1256,235 @@ fn sink_loop_exit_only_defs(
                         edges.push((pred, exit_bb));
                     }
                 }
-                if !all_exiting_phi || edges.is_empty() || edges.len() > 4 {
+                let max_edges = if matches!(
+                    inst.op,
+                    Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::Select
+                ) {
+                    6
+                } else {
+                    4
+                };
+                if !all_exiting_phi || edges.is_empty() || edges.len() > max_edges {
+                    // Shape 4: mixed exiting-edge `Phi` + direct non-loop exit uses for cheap
+                    // `PtrOffset`/`Add`/`Sub`/`Select` (e.g. `memchr` NEON scan `add p, 16/32/48`).
+                    if matches!(
+                        inst.op,
+                        Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::Select
+                    ) {
+                        #[derive(Copy, Clone, PartialEq, Eq)]
+                        enum MixTarget {
+                            Edge(BlockId, BlockId),
+                            Block(BlockId),
+                        }
+                        let mut mix_targets: Vec<MixTarget> = Vec::new();
+                        let mut site_target_idx: Vec<usize> = Vec::with_capacity(sites.len());
+                        let mut has_edge = false;
+                        let mut has_block = false;
+                        let mut mix_ok = true;
+                        for &(dom_bb, inst_bb, _, is_phi) in sites {
+                            let tgt = if is_phi && loop_blocks.contains(&dom_bb) {
+                                let pred = dom_bb;
+                                let exit_bb = inst_bb;
+                                let pred_term = func.blocks[pred.index()].last_inst;
+                                if loop_blocks.contains(&exit_bb)
+                                    || loops.loop_depth(exit_bb) >= lp.depth
+                                    || !is_non_eh_block(func, exit_bb)
+                                    || !dom.dominates(def_bb, pred)
+                                    || pred_term.is_invalid()
+                                    || !inst_operands_dominate_block(
+                                        func,
+                                        dom,
+                                        &op_buf,
+                                        pred,
+                                        Some(pred_term),
+                                    )
+                                {
+                                    mix_ok = false;
+                                    break;
+                                }
+                                if !edge_blocks.contains_key(&(pred, exit_bb)) {
+                                    let term = &func.insts[pred_term.index()];
+                                    if term.op != Opcode::Branch {
+                                        mix_ok = false;
+                                        break;
+                                    }
+                                    let tops = func.inst_raw_operands(term);
+                                    if tops.len() < 3
+                                        || tops[1] == tops[2]
+                                        || (BlockId::new(tops[1]) != exit_bb
+                                            && BlockId::new(tops[2]) != exit_bb)
+                                    {
+                                        mix_ok = false;
+                                        break;
+                                    }
+                                }
+                                has_edge = true;
+                                MixTarget::Edge(pred, exit_bb)
+                            } else {
+                                if loop_blocks.contains(&dom_bb)
+                                    || loops.loop_depth(dom_bb) >= lp.depth
+                                    || !is_non_eh_block(func, dom_bb)
+                                    || !dom.dominates(def_bb, dom_bb)
+                                    || (is_phi && inst_bb == dom_bb)
+                                    || !find_insert_point(func, dom_bb, res).is_some_and(|ib| {
+                                        ib != iid
+                                            && inst_operands_dominate_block(
+                                                func,
+                                                dom,
+                                                &op_buf,
+                                                dom_bb,
+                                                Some(ib),
+                                            )
+                                    })
+                                {
+                                    mix_ok = false;
+                                    break;
+                                }
+                                has_block = true;
+                                MixTarget::Block(dom_bb)
+                            };
+                            let idx = if let Some(pos) =
+                                mix_targets.iter().position(|&t| t == tgt)
+                            {
+                                pos
+                            } else {
+                                let pos = mix_targets.len();
+                                mix_targets.push(tgt);
+                                pos
+                            };
+                            site_target_idx.push(idx);
+                        }
+                        let direct_bbs: Vec<BlockId> = mix_targets
+                            .iter()
+                            .filter_map(|&t| match t {
+                                MixTarget::Block(b) => Some(b),
+                                MixTarget::Edge(_, _) => None,
+                            })
+                            .collect();
+                        let direct_disjoint = direct_bbs.iter().enumerate().all(|(i, &a)| {
+                            direct_bbs
+                                .iter()
+                                .enumerate()
+                                .all(|(j, &b)| i == j || !dom.dominates(a, b))
+                        });
+                        if mix_ok
+                            && has_edge
+                            && has_block
+                            && mix_targets.len() <= 6
+                            && direct_bbs.len() <= 4
+                            && direct_disjoint
+                        {
+                            let sites_snapshot = sites.clone();
+                            let mut target_bbs: Vec<BlockId> =
+                                Vec::with_capacity(mix_targets.len());
+                            for &t in &mix_targets {
+                                match t {
+                                    MixTarget::Edge(pred, exit_bb) => {
+                                        let ebb =
+                                            if let Some(&existing) =
+                                                edge_blocks.get(&(pred, exit_bb))
+                                            {
+                                                existing
+                                            } else {
+                                                let ebb = func.create_block();
+                                                let (j_start, j_len) =
+                                                    func.push_operands(&[exit_bb.raw()]);
+                                                func.append_inst(
+                                                    ebb,
+                                                    Inst {
+                                                        op: Opcode::Jump,
+                                                        flags: InstFlags::NONE,
+                                                        result: ValueId::INVALID,
+                                                        ops_start: j_start,
+                                                        ops_len: j_len,
+                                                        aux: 0,
+                                                    },
+                                                );
+                                                let term_id = func.blocks[pred.index()].last_inst;
+                                                let start =
+                                                    crate::passes::util::operand_pool_span(
+                                                        func,
+                                                        &func.insts[term_id.index()],
+                                                    )
+                                                    .0;
+                                                if BlockId::new(func.operand_pool[start + 1])
+                                                    == exit_bb
+                                                {
+                                                    func.operand_pool[start + 1] = ebb.raw();
+                                                } else if BlockId::new(
+                                                    func.operand_pool[start + 2],
+                                                ) == exit_bb
+                                                {
+                                                    func.operand_pool[start + 2] = ebb.raw();
+                                                }
+                                                rename_all_phi_preds(func, exit_bb, pred, ebb);
+                                                edge_blocks.insert((pred, exit_bb), ebb);
+                                                ebb
+                                            };
+                                        target_bbs.push(ebb);
+                                    }
+                                    MixTarget::Block(b) => target_bbs.push(b),
+                                }
+                            }
+                            let first_bb = target_bbs[0];
+                            let first_before = find_insert_point(func, first_bb, res)
+                                .unwrap_or_else(|| func.blocks[first_bb.index()].last_inst);
+                            move_inst_before(func, iid, first_before);
+                            for &op in &op_buf {
+                                if let Some(op_sites) = use_sites.get_mut(&op) {
+                                    for site in op_sites.iter_mut() {
+                                        if site.2 == iid && !site.3 {
+                                            site.0 = first_bb;
+                                            site.1 = first_bb;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut cloned_vals: Vec<ValueId> = vec![ValueId::INVALID; target_bbs.len()];
+                            cloned_vals[0] = res;
+                            for (ti, &tbb) in target_bbs.iter().enumerate().skip(1) {
+                                let before = find_insert_point(func, tbb, res)
+                                    .unwrap_or_else(|| func.blocks[tbb.index()].last_inst);
+                                let clone_v = clone_pure_inst_before(func, inst, before);
+                                let clone_iid = InstId::new(func.values[clone_v.index()].def);
+                                cloned_vals[ti] = clone_v;
+                                for &op in &op_buf {
+                                    if let Some(op_sites) = use_sites.get_mut(&op) {
+                                        op_sites.push((tbb, tbb, clone_iid, false));
+                                    }
+                                }
+                            }
+                            for (&(s_dom, _, use_iid, is_phi), &ti) in
+                                sites_snapshot.iter().zip(&site_target_idx)
+                            {
+                                if ti == 0 {
+                                    continue;
+                                }
+                                let clone_v = cloned_vals[ti];
+                                if is_phi {
+                                    let pred_bb = match mix_targets[ti] {
+                                        MixTarget::Edge(_, _) => target_bbs[ti],
+                                        MixTarget::Block(_) => s_dom,
+                                    };
+                                    replace_phi_incoming_val(func, use_iid, pred_bb, res, clone_v);
+                                } else {
+                                    crate::passes::util::replace_use_in_inst(
+                                        func, use_iid, res, clone_v,
+                                    );
+                                }
+                            }
+                            split_in_loop = true;
+                            moved_any = true;
+                        }
+                    }
                     continue;
                 }
-                // Only clone multi-edge defs when cheap single-op address/arithmetic math.
-                if edges.len() > 1 && !matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
+                // Only clone multi-edge defs when cheap single-op address/arithmetic/select math.
+                if edges.len() > 1
+                    && !matches!(
+                        inst.op,
+                        Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::Select
+                    )
                 {
                     continue;
                 }
@@ -1160,7 +1509,11 @@ fn sink_loop_exit_only_defs(
                             },
                         );
                         let term_id = func.blocks[pred.index()].last_inst;
-                        let start = func.insts[term_id.index()].ops_start as usize;
+                        let start = crate::passes::util::operand_pool_span(
+                            func,
+                            &func.insts[term_id.index()],
+                        )
+                        .0;
                         if BlockId::new(func.operand_pool[start + 1]) == exit_bb {
                             func.operand_pool[start + 1] = ebb.raw();
                         } else if BlockId::new(func.operand_pool[start + 2]) == exit_bb {
@@ -1174,8 +1527,9 @@ fn sink_loop_exit_only_defs(
                 }
 
                 let first_edge_bb = created_edge_bbs[0];
-                let first_jump = func.blocks[first_edge_bb.index()].last_inst;
-                move_inst_before(func, iid, first_jump);
+                let first_before = find_insert_point(func, first_edge_bb, res)
+                    .unwrap_or_else(|| func.blocks[first_edge_bb.index()].last_inst);
+                move_inst_before(func, iid, first_before);
                 for &op in &op_buf {
                     if let Some(op_sites) = use_sites.get_mut(&op) {
                         for site in op_sites.iter_mut() {
@@ -1188,8 +1542,9 @@ fn sink_loop_exit_only_defs(
                 }
                 for (edge_idx, &(pred, exit_bb)) in edges.iter().enumerate().skip(1) {
                     let ebb = created_edge_bbs[edge_idx];
-                    let jump_id = func.blocks[ebb.index()].last_inst;
-                    let clone_v = clone_pure_inst_before(func, inst, jump_id);
+                    let before = find_insert_point(func, ebb, res)
+                        .unwrap_or_else(|| func.blocks[ebb.index()].last_inst);
+                    let clone_v = clone_pure_inst_before(func, inst, before);
                     let clone_iid = InstId::new(func.values[clone_v.index()].def);
                     for &(s_pred, s_exit, phi_iid, is_phi) in &sites_snapshot {
                         if is_phi && s_pred == pred && s_exit == exit_bb {
@@ -1936,16 +2291,76 @@ mod tests {
             fb.finish();
         }
         let mut multi_mod = mb.finish();
-        let before_multi = block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr);
         let mut analyses = FunctionAnalysisCache::default();
         SinkColdDefsPass
             .run(multi_mod.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
             .unwrap();
         verify_module(&multi_mod).unwrap();
+        let mf = multi_mod.defined_func(fid).unwrap();
+        assert!(
+            !block_ops(mf, bb_hdr).contains(&Opcode::Sub),
+            "dominated multi-predecessor exit should receive sunk exit-only defs via Shape 0 LCA"
+        );
+        assert!(
+            block_ops(mf, bb_exit).contains(&Opcode::Sub),
+            "sunk Sub must land in dominated multi-pred bb_exit"
+        );
+
+        // Non-dominated multi-predecessor exit (`bb0 -> bb_exit` bypasses `bb_hdr`):
+        // defs inside `bb_hdr` MUST NOT sink into `bb_exit`.
+        let mut mb_nd = ModuleBuilder::new(target);
+        let fid_nd = mb_nd.declare_function(
+            "no_sink_nondom_exit",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let hdr_nd;
+        {
+            let mut fb = mb_nd.build_function(fid_nd);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            hdr_nd = fb.create_block();
+            let bb_latch = fb.create_block();
+            let bb_exit = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let has_iters = fb.icmp(ICmpPred::Ne, n, zero);
+            fb.branch(has_iters, hdr_nd, bb_exit);
+
+            fb.switch_to_block(hdr_nd);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, zero)]);
+            let p_cur = fb.ptr_offset(p, i);
+            let b = fb.load(p_cur, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let exit_add = fb.add(i, one);
+            fb.switch(b64, bb_latch, vec![(0, bb_exit)]);
+
+            fb.switch_to_block(bb_latch);
+            let next_i = fb.add(i, one);
+            let cont = fb.icmp(ICmpPred::Ult, next_i, n);
+            fb.add_phi_incoming(i_phi, bb_latch, next_i);
+            fb.branch(cont, hdr_nd, bb_exit);
+
+            fb.switch_to_block(bb_exit);
+            let (_, val) = fb.phi(TypeId::I64, &[(bb0, zero), (hdr_nd, exit_add), (bb_latch, next_i)]);
+            fb.ret(&[val]);
+            fb.finish();
+        }
+        let mut nd_mod = mb_nd.finish();
+        let before_nd = block_ops(nd_mod.defined_func(fid_nd).unwrap(), hdr_nd);
+        let mut analyses_nd = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(nd_mod.defined_func_mut(fid_nd).unwrap(), None, &cfg, &mut analyses_nd)
+            .unwrap();
+        verify_module(&nd_mod).unwrap();
         assert_eq!(
-            block_ops(multi_mod.defined_func(fid).unwrap(), bb_hdr),
-            before_multi,
-            "multi-predecessor exit must NOT receive sunk defs"
+            block_ops(nd_mod.defined_func(fid_nd).unwrap(), hdr_nd),
+            before_nd,
+            "non-dominated multi-predecessor exit (with pre-loop bb0 -> bb_exit edge and Switch exit) must NOT sink defs from hdr_nd"
         );
 
         // Single-predecessor exit block: pure exit-only chain MUST sink into `bb_exit`.
@@ -2256,5 +2671,335 @@ mod tests {
         assert!(!match_ops.contains(&Opcode::Shl) && !match_ops.contains(&Opcode::Or));
         let pack_ops = block_ops(f, bb_pack);
         assert!(pack_ops.contains(&Opcode::Shl) && pack_ops.contains(&Opcode::Or));
+    }
+
+    #[test]
+    fn sink_loop_exit_only_add_into_multi_pred_exit_lca() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sink_add_to_multi_pred_exit",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_found);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_chk = fb.create_block();
+            let bb_latch = fb.create_block();
+            bb_found = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            fb.jump(bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            let cold_off = fb.add(i, c16);
+            let p = fb.ptr_offset(base, i);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let hit0 = fb.icmp(ICmpPred::Eq, b64, c1);
+            fb.branch(hit0, bb_found, bb_chk);
+
+            fb.switch_to_block(bb_chk);
+            let hit1 = fb.icmp(ICmpPred::Eq, b64, c16);
+            fb.branch(hit1, bb_found, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let i_next = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(bb_found);
+            let out = fb.add(cold_off, c1);
+            fb.ret(&[out]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[c0]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        assert!(
+            !block_ops(f, bb_hdr).contains(&Opcode::Add),
+            "exit-only Add must sink out of loop header into multi-pred exit LCA"
+        );
+        assert_eq!(
+            block_ops(f, bb_found)
+                .iter()
+                .filter(|&&op| op == Opcode::Add)
+                .count(),
+            2,
+            "sunk Add must land in bb_found before its user"
+        );
+    }
+
+    #[test]
+    fn sink_loop_exit_only_select_and_three_ptr_offsets_on_cold_exit_edge() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sink_neon_replace_bytes_offsets",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_found);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_latch = fb.create_block();
+            bb_found = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let c48 = fb.const_int(TypeId::I64, 48);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let zero_p = fb.const_zero(TypeId::PTR);
+            let pre_hit = fb.icmp(ICmpPred::Eq, n, c0);
+            fb.branch(pre_hit, bb_found, bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (p_phi, p) = fb.phi(TypeId::PTR, &[(bb0, base)]);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            // Three cold-exit-only PtrOffsets feeding a Select pushed to a multi-pred exit Phi.
+            let p16 = fb.ptr_offset(p, c16);
+            let p32 = fb.ptr_offset(p, c32);
+            let p48 = fb.ptr_offset(p, c48);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let m1 = fb.icmp(ICmpPred::Eq, b64, c1);
+            let m2 = fb.icmp(ICmpPred::Eq, b64, c2);
+            let sel_a = fb.select(m1, p16, p32);
+            let sel_b = fb.select(m2, p48, sel_a);
+            let hit = fb.icmp(ICmpPred::Ne, b64, c0);
+            fb.branch(hit, bb_found, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let p_next = fb.ptr_offset(p, c64);
+            let i_next = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(p_phi, bb_latch, p_next);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(bb_found);
+            let (_, out_p) = fb.phi(TypeId::PTR, &[(bb0, zero_p), (bb_hdr, sel_b)]);
+            fb.ret(&[out_p]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[zero_p]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let hdr_ops = block_ops(f, bb_hdr);
+        assert!(
+            !hdr_ops.contains(&Opcode::PtrOffset),
+            "all 3 cold-exit PtrOffsets must sink out of hot loop header, got {hdr_ops:?}"
+        );
+        assert!(
+            !hdr_ops.contains(&Opcode::Select),
+            "cold-exit Select chain must sink out of hot loop header, got {hdr_ops:?}"
+        );
+        let _ = bb_found;
+    }
+
+    #[test]
+    fn sink_loop_exit_only_add_offsets_mixed_and_five_edge_exits() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        // 1. Mixed exiting-edge Phi + direct single-pred exit use for 3 `add p, 16/32/48` defs.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "sink_memchr_mixed_adds",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_hdr;
+            {
+                let mut fb = mb.build_function(fid);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                let bb0 = fb.create_block();
+                bb_hdr = fb.create_block();
+                let bb_c1 = fb.create_block();
+                let bb_c2 = fb.create_block();
+                let bb_latch = fb.create_block();
+                let bb_found = fb.create_block();
+                let bb_alt = fb.create_block();
+                let bb_done = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let c0 = fb.const_zero(TypeId::I64);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c16 = fb.const_int(TypeId::I64, 16);
+                let c32 = fb.const_int(TypeId::I64, 32);
+                let c48 = fb.const_int(TypeId::I64, 48);
+                let c64 = fb.const_int(TypeId::I64, 64);
+                let pre_hit = fb.icmp(ICmpPred::Eq, n, c0);
+                fb.branch(pre_hit, bb_found, bb_hdr);
+
+                fb.switch_to_block(bb_hdr);
+                let (p_phi, p) = fb.phi(TypeId::I64, &[(bb0, base)]);
+                let p16 = fb.add(p, c16);
+                let p32 = fb.add(p, c32);
+                let p48 = fb.add(p, c48);
+                let h0 = fb.icmp(ICmpPred::Eq, p, c0);
+                fb.branch(h0, bb_found, bb_c1);
+
+                fb.switch_to_block(bb_c1);
+                let h1 = fb.icmp(ICmpPred::Eq, p, c1);
+                fb.branch(h1, bb_alt, bb_c2);
+
+                fb.switch_to_block(bb_c2);
+                let h2 = fb.icmp(ICmpPred::Eq, p, n);
+                fb.branch(h2, bb_found, bb_latch);
+
+                fb.switch_to_block(bb_latch);
+                let p_next = fb.add(p, c64);
+                let cont = fb.icmp(ICmpPred::Ult, p_next, n);
+                fb.add_phi_incoming(p_phi, bb_latch, p_next);
+                fb.branch(cont, bb_hdr, bb_done);
+
+                fb.switch_to_block(bb_found);
+                let (_, found_v) = fb.phi(TypeId::I64, &[(bb0, c0), (bb_hdr, p16), (bb_c2, p32)]);
+                fb.ret(&[found_v]);
+
+                fb.switch_to_block(bb_alt);
+                let sum = fb.add(p16, p32);
+                let sum2 = fb.add(sum, p48);
+                fb.ret(&[sum2]);
+
+                fb.switch_to_block(bb_done);
+                fb.ret(&[c0]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            let hdr_ops = block_ops(f, bb_hdr);
+            assert!(
+                !hdr_ops.contains(&Opcode::Add),
+                "all 3 mixed-exit Add offsets must sink out of bb_hdr, got {hdr_ops:?}"
+            );
+        }
+
+        // 2. Five exiting Branch edges sharing one `add p, 16` into a multi-pred exit Phi.
+        {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "sink_five_edge_add",
+                vec![TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let bb_hdr;
+            {
+                let mut fb = mb.build_function(fid);
+                let base = fb.param(0);
+                let n = fb.param(1);
+                let bb0 = fb.create_block();
+                bb_hdr = fb.create_block();
+                let cs: [BlockId; 4] = std::array::from_fn(|_| fb.create_block());
+                let bb_latch = fb.create_block();
+                let bb_found = fb.create_block();
+                let bb_done = fb.create_block();
+
+                fb.switch_to_block(bb0);
+                let c0 = fb.const_zero(TypeId::I64);
+                let c16 = fb.const_int(TypeId::I64, 16);
+                let c64 = fb.const_int(TypeId::I64, 64);
+                let pre = fb.icmp(ICmpPred::Eq, n, c0);
+                fb.branch(pre, bb_found, bb_hdr);
+
+                fb.switch_to_block(bb_hdr);
+                let (p_phi, p) = fb.phi(TypeId::I64, &[(bb0, base)]);
+                let p16 = fb.add(p, c16);
+                let k0 = fb.const_int(TypeId::I64, 1);
+                let h0 = fb.icmp(ICmpPred::Eq, p, k0);
+                fb.branch(h0, bb_found, cs[0]);
+
+                for idx in 0..4 {
+                    fb.switch_to_block(cs[idx]);
+                    let k = fb.const_int(TypeId::I64, (idx + 2) as u128);
+                    let h = fb.icmp(ICmpPred::Eq, p, k);
+                    let next = if idx < 3 { cs[idx + 1] } else { bb_latch };
+                    fb.branch(h, bb_found, next);
+                }
+
+                fb.switch_to_block(bb_latch);
+                let p_next = fb.add(p, c64);
+                let cont = fb.icmp(ICmpPred::Ult, p_next, n);
+                fb.add_phi_incoming(p_phi, bb_latch, p_next);
+                fb.branch(cont, bb_hdr, bb_done);
+
+                fb.switch_to_block(bb_found);
+                let (_, found_v) = fb.phi(
+                    TypeId::I64,
+                    &[
+                        (bb0, c0),
+                        (bb_hdr, p16),
+                        (cs[0], p16),
+                        (cs[1], p16),
+                        (cs[2], p16),
+                        (cs[3], p16),
+                    ],
+                );
+                fb.ret(&[found_v]);
+
+                fb.switch_to_block(bb_done);
+                fb.ret(&[c0]);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            let mut analyses = FunctionAnalysisCache::default();
+            SinkColdDefsPass
+                .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+                .unwrap();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            assert!(
+                !block_ops(f, bb_hdr).contains(&Opcode::Add),
+                "5-edge exit-only Add must sink out of bb_hdr"
+            );
+        }
     }
 }

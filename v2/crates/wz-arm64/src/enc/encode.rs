@@ -344,6 +344,65 @@ fn enc_vec_binary(c: &mut Chk, op: VecBinOp, arr: VArr, rd: VReg, rn: VReg, rm: 
     0x0E80_9400 | (q << 30) | (u << 29) | (rm.hw() << 16) | (rn.hw() << 5) | rd.hw()
 }
 
+fn enc_vec_indexed(
+    c: &mut Chk,
+    op: VecIndexedOp,
+    arr: VArr,
+    rd: VReg,
+    rn: VReg,
+    rm: VReg,
+    index: u8,
+) -> u32 {
+    use VecIndexedOp::*;
+    let (u, opcode, is_fp) = match op {
+        Mul => (0u32, 0b1000u32, false),
+        Mla => (1, 0b0000, false),
+        Mls => (1, 0b0100, false),
+        Sqdmulh => (0, 0b1100, false),
+        Sqrdmulh => (0, 0b1101, false),
+        Fmul => (0, 0b1001, true),
+        Fmla => (0, 0b0001, true),
+        Fmls => (0, 0b0101, true),
+    };
+    let q = arr.q();
+    let (size, l, m, rm4, h) = match arr {
+        VArr::H4 | VArr::H8 if !is_fp => {
+            c.req(rm.hw() < 16, "halfword indexed vector operand requires v0..=v15");
+            c.req(index < 8, "halfword vector element index out of 0..=7");
+            let idx = u32::from(index);
+            // ARMv8-A `index = H:L:M` (`idx[2]:idx[1]:idx[0]`).
+            (1u32, (idx >> 1) & 1, idx & 1, rm.hw() & 0xf, (idx >> 2) & 1)
+        }
+        VArr::S2 | VArr::S4 => {
+            c.req(index < 4, "singleword vector element index out of 0..=3");
+            let idx = u32::from(index);
+            // ARMv8-A `index = H:L` (`idx[1]:idx[0]`), `M = rm[4]`.
+            (2u32, idx & 1, (rm.hw() >> 4) & 1, rm.hw() & 0xf, (idx >> 1) & 1)
+        }
+        VArr::D2 if is_fp => {
+            c.req(index < 2, "doubleword vector element index out of 0..=1");
+            let idx = u32::from(index);
+            // ARMv8-A `size = 11, L = 0, H = idx[0], M = rm[4]`.
+            (3u32, 0u32, (rm.hw() >> 4) & 1, rm.hw() & 0xf, idx & 1)
+        }
+        _ => {
+            c.fail("unsupported arrangement for indexed vector operation");
+            return 0;
+        }
+    };
+    0x0F00_0000
+        | (q << 30)
+        | (u << 29)
+        | (size << 22)
+        | (l << 21)
+        | (m << 20)
+        | (rm4 << 16)
+        | (opcode << 12)
+        | (h << 11)
+        | (rn.hw() << 5)
+        | rd.hw()
+}
+
 fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32 {
     use VecUnOp::*;
     let q = arr.q();
@@ -1171,6 +1230,14 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
 
         // ---------------------------------------------------------- NEON
         VecBinary { op, arr, rd, rn, rm } => enc_vec_binary(c, op, arr, rd, rn, rm),
+        VecIndexed {
+            op,
+            arr,
+            rd,
+            rn,
+            rm,
+            index,
+        } => enc_vec_indexed(c, op, arr, rd, rn, rm, index),
         VecUnary { op, arr, rd, rn } => enc_vec_unary(c, op, arr, rd, rn),
         VecAcross { op, arr, rd, rn } => {
             let (u, opcode) = match op {

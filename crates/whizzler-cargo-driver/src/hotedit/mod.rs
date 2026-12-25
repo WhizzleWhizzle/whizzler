@@ -385,15 +385,7 @@ fn hash_source_file(path: &Path, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
     Some(hasher.finish())
 }
 
-/// Builds a [`SourceStamp`] from an already-fetched `std::fs::Metadata` and `modified`
-/// time so callers checking mtime avoid a redundant `stat` syscall. When `prior` matches
-/// all Unix inode fields and already carries a `content_hash`, reuses it without re-reading.
-fn source_stamp_from_meta(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    modified: SystemTime,
-    prior: Option<SourceStamp>,
-) -> Option<SourceStamp> {
+fn stamp_fields_from_meta(meta: &std::fs::Metadata, modified: SystemTime) -> Option<(u64, u128, u64, u64, u128)> {
     let len = meta.len();
     let mod_ns = modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     #[cfg(unix)]
@@ -405,6 +397,19 @@ fn source_stamp_from_meta(
     };
     #[cfg(not(unix))]
     let (dev, ino, ctime_ns) = (0u64, 0u64, 0u128);
+    Some((len, mod_ns, dev, ino, ctime_ns))
+}
+
+/// Builds a [`SourceStamp`] from an already-fetched `std::fs::Metadata` and `modified`
+/// time so callers checking mtime avoid a redundant `stat` syscall. When `prior` matches
+/// all Unix inode fields and already carries a `content_hash`, reuses it without re-reading.
+fn source_stamp_from_meta(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    modified: SystemTime,
+    prior: Option<SourceStamp>,
+) -> Option<SourceStamp> {
+    let (len, mod_ns, dev, ino, ctime_ns) = stamp_fields_from_meta(meta, modified)?;
     if let Some(prev) = prior {
         let has_inode_meta = prev.dev != 0 || prev.ino != 0 || prev.ctime_ns != 0;
         if has_inode_meta
@@ -420,6 +425,35 @@ fn source_stamp_from_meta(
     }
     let content_hash = hash_source_file(path, meta);
     Some(SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash })
+}
+
+/// Computes `(SourceStamp, macro_definitions_digest)` for `record_baseline`.
+/// `.rs` inputs are read once into memory so SHA-256 and `modweb::macro_definitions_digest`
+/// share the same bytes (matching raw-byte hashing even for non-UTF-8 `.rs` files).
+/// Non-`.rs` inputs keep `source_stamp_from_meta` and its in-process memo fast-path.
+fn source_stamp_and_macro_digest(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    modified: SystemTime,
+) -> Option<(SourceStamp, Option<u64>)> {
+    if !path.extension().is_some_and(|e| e == "rs") {
+        let stamp = source_stamp_from_meta(path, meta, modified, None)?;
+        return Some((stamp, None));
+    }
+    let (len, mod_ns, dev, ino, ctime_ns) = stamp_fields_from_meta(meta, modified)?;
+    let (content_hash, macro_digest) = match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
+            hasher.update(&bytes);
+            let content_hash = Some(hasher.finish());
+            let macro_digest = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|src| modweb::macro_definitions_digest(src).ok().flatten());
+            (content_hash, macro_digest)
+        }
+        Err(_) => (None, None),
+    };
+    Some((SourceStamp { len, mod_ns, dev, ino, ctime_ns, content_hash }, macro_digest))
 }
 
 /// Records one unit's baseline recipe after its full compile finishes.
@@ -447,11 +481,8 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
         if modified > started {
             return None;
         }
-        let stamp = source_stamp_from_meta(&path, &meta, modified, None)?;
-        if path.extension().is_some_and(|e| e == "rs")
-            && let Ok(src) = std::fs::read_to_string(&path)
-            && let Ok(Some(digest)) = modweb::macro_definitions_digest(&src)
-        {
+        let (stamp, macro_digest) = source_stamp_and_macro_digest(&path, &meta, modified)?;
+        if let Some(digest) = macro_digest {
             macro_hashes.insert(path.clone(), digest);
         }
         base_stamps.insert(path, stamp);

@@ -291,8 +291,9 @@ pub(crate) struct Lower<'a> {
     pub is_o0: bool,
     /// Per-block cache of lazily materialized `FrameAddr`/`SymAddr` vregs at `-O0`.
     block_remat_cache: Vec<(ValueId, VReg)>,
-    /// Per-block CSE cache of `VConst` 16-byte vector constants (cleared on block switch and calls).
-    block_vconst_cache: Vec<([u8; 16], VReg)>,
+    /// Per-block CSE cache of `VConst` 16-byte vector constants (cleared on block switch, calls,
+    /// and vec-clobbering inline asm).
+    pub(super) block_vconst_cache: Vec<([u8; 16], VReg)>,
     vals: Vec<ValState>,
     uses: Vec<u32>,
     /// `ICmp` results consumed only by the branch that ends their own block.
@@ -320,10 +321,11 @@ pub(crate) struct Lower<'a> {
     /// strictly dominated by `def_mblock`).
     hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
     /// Loop-invariant constant 16-byte vector patterns (`ConstVec` / `VecSplat(const)`)
-    /// keyed by dominating machine block where each constant should be hoisted.
-    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<[u8; 16]>>,
-    /// Pre-materialized hoisted vector constants `[u8; 16] -> (def_mblock, VReg)`.
-    hoisted_vconsts: FxHashMap<[u8; 16], (MBlock, VReg)>,
+    /// keyed by dominating machine block where each constant should be hoisted, along with
+    /// the exact verified vec-clobber-free loop `use_blocks`.
+    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<([u8; 16], Vec<MBlock>)>>,
+    /// Pre-materialized hoisted vector constants `[u8; 16] -> [(def_mblock, VReg, use_blocks)]`.
+    hoisted_vconsts: FxHashMap<[u8; 16], Vec<(MBlock, VReg, Vec<MBlock>)>>,
     pub frame_objs: Vec<FrameObj>,
     pub out_args: u32,
     ret_regs: Vec<Vec<PReg>>,
@@ -376,8 +378,8 @@ pub struct LowerScratch {
     shrn_movemask_vals: Vec<bool>,
     hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
     hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
-    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<[u8; 16]>>,
-    hoisted_vconsts: FxHashMap<[u8; 16], (MBlock, VReg)>,
+    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<([u8; 16], Vec<MBlock>)>>,
+    hoisted_vconsts: FxHashMap<[u8; 16], Vec<(MBlock, VReg, Vec<MBlock>)>>,
     frame_objs: Vec<FrameObj>,
     entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
     lp_direct: FxHashMap<u32, (VReg, VReg)>,
@@ -897,7 +899,7 @@ impl<'a> Lower<'a> {
                         Opcode::Memmove,
                         wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive,
                     ) => 64,
-                    (Opcode::Memmove, _) => 16,
+                    (Opcode::Memmove, _) => 32,
                     (
                         Opcode::Memcpy | Opcode::Memset,
                         wz_ir::OptLevel::Default | wz_ir::OptLevel::Aggressive,
@@ -986,6 +988,24 @@ impl<'a> Lower<'a> {
                         }
                     }
                     Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                        if matches!(inst.op, Opcode::Or | Opcode::And)
+                            && inst.result.is_valid()
+                            && self.ty(inst.result) == TypeId::I1
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), inst)
+                        {
+                            if bm.mask_reg.is_none() {
+                                let full_span_mask = if bm.exclusive_span {
+                                    u64::MAX >> (64 - bm.span)
+                                } else {
+                                    u64::MAX >> (63 - bm.span)
+                                };
+                                if bm.mask != full_span_mask {
+                                    let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                    record_imm(eff_mask, Size::X, true);
+                                }
+                            }
+                            continue;
+                        }
                         for &raw in &ops[..2] {
                             let v = ValueId::new(raw);
                             if let Some(c) = self.ir_const_int(v) {
@@ -1113,9 +1133,45 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
+                    Opcode::Branch if !ops.is_empty() => {
+                        let cond = ValueId::new(ops[0]);
+                        if self.is_fused(cond)
+                            && let Some(cdef) = self.def_inst(cond)
+                            && matches!(cdef.op, Opcode::Or | Opcode::And)
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
+                            && bm.mask_reg.is_none()
+                        {
+                            let full_span_mask = if bm.exclusive_span {
+                                u64::MAX >> (64 - bm.span)
+                            } else {
+                                u64::MAX >> (63 - bm.span)
+                            };
+                            if bm.mask != full_span_mask {
+                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                record_imm(eff_mask, Size::X, true);
+                            }
+                        }
+                    }
                     Opcode::Select if ops.len() >= 3 => {
                         note_if_reg_const(ValueId::new(ops[1]), false, false);
                         note_if_reg_const(ValueId::new(ops[2]), false, false);
+                        let cond = ValueId::new(ops[0]);
+                        if self.is_fused(cond)
+                            && let Some(cdef) = self.def_inst(cond)
+                            && matches!(cdef.op, Opcode::Or | Opcode::And)
+                            && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
+                            && bm.mask_reg.is_none()
+                        {
+                            let full_span_mask = if bm.exclusive_span {
+                                u64::MAX >> (64 - bm.span)
+                            } else {
+                                u64::MAX >> (63 - bm.span)
+                            };
+                            if bm.mask != full_span_mask {
+                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
+                                record_imm(eff_mask, Size::X, true);
+                            }
+                        }
                     }
                     Opcode::Store if ops.len() >= 2 => {
                         note_if_reg_const(ValueId::new(ops[1]), false, false);
@@ -1353,51 +1409,91 @@ impl<'a> Lower<'a> {
                 .map(|(bytes, ubs)| (ubs.len(), bytes, ubs))
                 .collect();
             vcands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            let any_calls = block_has_call.iter().any(|&c| c);
-            let v_cap = if any_calls { 4 } else { 6 };
-            let mut v_placed = 0usize;
-            let mut try_find_dom = |ubs: &[MBlock]| -> Option<MBlock> {
-                let dom = dom_outside_loops(ubs)?;
-                if block_has_vec_clobber[dom as usize]
-                    || path_has_flag(&block_has_vec_clobber, dom, ubs)
-                {
-                    return None;
-                }
-                Some(dom)
+            let v_cap_per_dom = 4usize;
+            let v_total_cap = 12usize;
+            let mut v_placed_per_dom: FxHashMap<MBlock, usize> = FxHashMap::default();
+            let mut v_total_placed = 0usize;
+            let mut is_clobber_free = |dom: MBlock, ubs: &[MBlock]| -> bool {
+                !block_has_vec_clobber[dom as usize]
+                    && !path_has_flag(&block_has_vec_clobber, dom, ubs)
             };
             for (_nblocks, bytes, use_blocks) in vcands {
-                if v_placed >= v_cap {
+                if v_total_placed >= v_total_cap {
                     break;
                 }
                 if use_blocks.is_empty() {
                     continue;
                 }
-                let dom_opt = try_find_dom(&use_blocks).or_else(|| {
-                    let max_depth = use_blocks
-                        .iter()
-                        .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                        .max()
-                        .unwrap_or(0);
-                    let min_depth = use_blocks
-                        .iter()
-                        .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
-                        .min()
-                        .unwrap_or(0);
-                    if max_depth <= min_depth {
-                        return None;
+                let direct_opt = dom_outside_loops(&use_blocks)
+                    .filter(|&d| is_clobber_free(d, &use_blocks))
+                    .map(|dom| (dom, use_blocks.clone()))
+                    .or_else(|| {
+                        let max_depth = use_blocks
+                            .iter()
+                            .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                            .max()
+                            .unwrap_or(0);
+                        let min_depth = use_blocks
+                            .iter()
+                            .map(|&ub| self.cfg.blocks[ub as usize].loop_depth)
+                            .min()
+                            .unwrap_or(0);
+                        if max_depth <= min_depth {
+                            return None;
+                        }
+                        let deepest: Vec<MBlock> = use_blocks
+                            .iter()
+                            .copied()
+                            .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
+                            .collect();
+                        dom_outside_loops(&deepest)
+                            .filter(|&d| is_clobber_free(d, &deepest))
+                            .map(|dom| (dom, deepest))
+                    });
+                if let Some((dom, target_blocks)) = direct_opt {
+                    let dom_used = v_placed_per_dom.get(&dom).copied().unwrap_or(0);
+                    if dom_used < v_cap_per_dom {
+                        self.hoisted_vconsts_plan
+                            .entry(dom)
+                            .or_default()
+                            .push((bytes, target_blocks));
+                        *v_placed_per_dom.entry(dom).or_insert(0) += 1;
+                        v_total_placed += 1;
                     }
-                    let deepest: Vec<MBlock> = use_blocks
-                        .iter()
-                        .copied()
-                        .filter(|&ub| self.cfg.blocks[ub as usize].loop_depth == max_depth)
-                        .collect();
-                    try_find_dom(&deepest)
-                });
-                let Some(dom) = dom_opt else {
                     continue;
-                };
-                self.hoisted_vconsts_plan.entry(dom).or_default().push(bytes);
-                v_placed += 1;
+                }
+                // Fallback for sibling or disjoint loops where one loop (or intervening path)
+                // clobbers vector registers: hoist independently into each clobber-free loop.
+                let mut by_dom: Vec<(MBlock, Vec<MBlock>)> = Vec::new();
+                for &ub in &use_blocks {
+                    let Some(ldom) = dom_outside_loops(&[ub]) else {
+                        continue;
+                    };
+                    if let Some((_, group)) = by_dom.iter_mut().find(|(d, _)| *d == ldom) {
+                        group.push(ub);
+                    } else {
+                        by_dom.push((ldom, vec![ub]));
+                    }
+                }
+                by_dom.sort_by_key(|(d, _)| *d);
+                for (ldom, group) in by_dom {
+                    if v_total_placed >= v_total_cap {
+                        break;
+                    }
+                    let dom_used = v_placed_per_dom.get(&ldom).copied().unwrap_or(0);
+                    if dom_used >= v_cap_per_dom {
+                        continue;
+                    }
+                    if !is_clobber_free(ldom, &group) {
+                        continue;
+                    }
+                    self.hoisted_vconsts_plan
+                        .entry(ldom)
+                        .or_default()
+                        .push((bytes, group));
+                    *v_placed_per_dom.entry(ldom).or_insert(0) += 1;
+                    v_total_placed += 1;
+                }
             }
         }
     }
@@ -2087,7 +2183,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(vplan) = self.hoisted_vconsts_plan.remove(&mb) {
-            for bytes in vplan {
+            for (bytes, target_blocks) in vplan {
                 let d = self.new_f();
                 // Leave `remat` as `None` so `wz-regalloc` keeps hoisted vector constants
                 // pinned across the loop instead of rematerializing `movi` inside the loop.
@@ -2095,7 +2191,10 @@ impl<'a> Lower<'a> {
                 o.dv(d);
                 let idx = self.vc.push_vconst(bytes);
                 self.emit(MKind::VConst { idx }, o);
-                self.hoisted_vconsts.insert(bytes, (mb, d));
+                self.hoisted_vconsts
+                    .entry(bytes)
+                    .or_default()
+                    .push((mb, d, target_blocks));
             }
         }
     }
@@ -4141,6 +4240,7 @@ fn a64_preserves_nzcv(inst: &A64Inst) -> bool {
         | A64Inst::FpToInt { .. }
         | A64Inst::IntToFp { .. }
         | A64Inst::VecBinary { .. }
+        | A64Inst::VecIndexed { .. }
         | A64Inst::VecUnary { .. }
         | A64Inst::VecAcross { .. }
         | A64Inst::VecShiftImm { .. }
@@ -4235,7 +4335,7 @@ fn for_each_value_operand(f: &Function, inst: &Inst, mut cb: impl FnMut(ValueId)
 /// rejecting anything that is not `pure + nomem + nostack`, non-unwinding, returning,
 /// empty-clobber, register-class-only, and free of literal physical vector register names
 /// in its template outside `{...}` operand placeholders).
-fn inline_asm_may_clobber_vec(asm: &wz_ir::AsmData) -> bool {
+pub(super) fn inline_asm_may_clobber_vec(asm: &wz_ir::AsmData) -> bool {
     if !asm.options.pure_asm
         || !asm.options.nomem
         || !asm.options.nostack
@@ -5918,20 +6018,29 @@ mod tests {
                     })
                 )
             });
+            let ws_mask_shifted = (1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23)) << 9;
             let has_mask_const = lowered.vcode.insts.iter().any(|vi| {
+                matches!(vi.kind, MKind::Const { bits } if bits == ws_mask_shifted)
+            });
+            let has_sub_9 = lowered.vcode.insts.iter().any(|vi| {
                 matches!(
                     vi.kind,
-                    MKind::Const { bits } if bits == (1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23))
+                    MKind::Real(A64Inst::AddSubImm {
+                        op: AddSubOp::Sub,
+                        imm12: 9,
+                        ..
+                    })
                 )
             });
             assert!(has_lsrv, "expected `lsrv` for Or-chain bitmask: {:?}", lowered.vcode.insts);
             assert!(has_and1, "expected `and #1` for Or-chain bitmask: {:?}", lowered.vcode.insts);
             assert!(has_ccmp, "expected `ccmp w, #0, #4, ls`: {:?}", lowered.vcode.insts);
-            assert!(has_mask_const, "expected whitespace bitmask 0x0080_0013");
+            assert!(has_mask_const, "expected shifted whitespace bitmask 0x1_0000_2600");
+            assert!(!has_sub_9, "shifted bitmask with min_k=0 must eliminate `sub #9`");
 
-            let min_k = 9u32;
-            let span = 23u32;
-            let mask: u64 = 1u64 | (1u64 << 1) | (1u64 << 4) | (1u64 << 23);
+            let min_k = 0u32;
+            let span = 32u32;
+            let mask: u64 = ws_mask_shifted;
             let eval = |x: u8| -> bool {
                 let diff = u32::from(x).wrapping_sub(min_k);
                 let bit = (mask >> (diff & 63)) & 1;
@@ -5988,6 +6097,104 @@ mod tests {
                 )),
                 "fused Or-chain branch must not emit cset"
             );
+        }
+
+        // Part C: `normalize_or_bitmask` overflow guard (`min_k + span == 64` must not shift).
+        {
+            let ov = int::OrBitmaskMatch {
+                x: ValueId::new(0),
+                bits: 64,
+                min_k: 1,
+                span: 63,
+                mask: (1u64 << 63) | 1,
+                mask_reg: None,
+                exclusive_span: false,
+                fused: Vec::new(),
+            };
+            assert_eq!(Lower::normalize_or_bitmask(&ov), (1, 63, (1u64 << 63) | 1));
+            let ok = int::OrBitmaskMatch {
+                x: ValueId::new(0),
+                bits: 8,
+                min_k: 9,
+                span: 23,
+                mask: 0x0080_0013,
+                mask_reg: None,
+                exclusive_span: false,
+                fused: Vec::new(),
+            };
+            assert_eq!(Lower::normalize_or_bitmask(&ok), (0, 32, 0x1_0000_2600));
+        }
+
+        // Part D: `parse_whitespace`-shaped loop hoists shifted mask `0x1_0000_2600` to preheader
+        // with zero `sub #9` and zero mask materialization inside the loop.
+        {
+            const WS_SHIFTED: u64 = 0x1_0000_2600;
+            let mut m = Module::new(target);
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::AppleAapcs64,
+            );
+            let fid = m.define_function(
+                "hoist_ws_bitmask",
+                sig,
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = m.defined_func_mut(fid).unwrap();
+                let [entry, loop_bb, exit_bb] = [f.create_block(), f.create_block(), f.create_block()];
+                let (ptr, n) = (f.params[0], f.params[1]);
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(entry);
+                let z = fb.const_int(TypeId::I64, 0);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.jump(loop_bb);
+
+                fb.switch_to_block(loop_bb);
+                let (i_phi, i_val) = fb.phi(TypeId::I64, &[(entry, z)]);
+                let elem_ptr = fb.ptr_offset(ptr, i_val);
+                let ch = fb.load(elem_ptr, TypeId::I8, 1);
+                let is_ws = build_ws_or_chain(&mut fb, ch);
+                let i_next = fb.binop(Opcode::Add, InstFlags::NONE, i_val, one);
+                let in_bounds = fb.icmp(ICmpPred::Ult, i_next, n);
+                let keep_going = fb.binop(Opcode::And, InstFlags::NONE, is_ws, in_bounds);
+                fb.add_phi_incoming(i_phi, loop_bb, i_next);
+                fb.branch(keep_going, loop_bb, exit_bb);
+
+                fb.switch_to_block(exit_bb);
+                fb.ret(&[i_val]);
+            }
+            let (lowered, _, _) = compile_and_lower_with_opt(&m, OptLevel::Default);
+            let pre_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth == 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == WS_SHIFTED))
+            });
+            let loop_has_mask = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth > 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Const { bits } if bits == WS_SHIFTED))
+            });
+            assert!(pre_has_mask, "expected shifted whitespace mask {WS_SHIFTED:#x} hoisted to preheader");
+            assert!(!loop_has_mask, "shifted whitespace mask {WS_SHIFTED:#x} must not stay in loop body");
+            let loop_has_sub_9 = lowered.vcode.blocks.iter().any(|blk| {
+                blk.loop_depth > 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| {
+                            matches!(
+                                vi.kind,
+                                MKind::Real(A64Inst::AddSubImm {
+                                    op: AddSubOp::Sub,
+                                    imm12: 9,
+                                    ..
+                                })
+                            )
+                        })
+            });
+            assert!(!loop_has_sub_9, "shifted whitespace mask must eliminate `sub #9` in loop body");
         }
     }
 
@@ -8839,6 +9046,219 @@ mod tests {
         assert!(
             !pre_consts.contains(&MASK_7F),
             "cost-1 MASK_7F in call-containing loop must NOT hoist: {pre_consts:?}"
+        );
+    }
+
+    #[test]
+    fn hoisted_vconsts_sibling_loops_and_intrablock_dedup() {
+        use wz_ir::{AsmData, AsmOperandKind, AsmOptions};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let ext_sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let ext_fn = m.declare_extern_func("escape_vec_stub", ext_sig);
+        let fid = m.define_function(
+            "sibling_vec_loops_hoist",
+            Signature::new(
+                vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Aapcs64,
+            ),
+            Some(FunctionMeta::new(target.features)),
+        );
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let call_pre = f.create_block();
+            let call_hdr = f.create_block();
+            let fast_pre = f.create_block();
+            let fast_hdr = f.create_block();
+            let exit = f.create_block();
+            let (ptr, len, flag) = (f.params[0], f.params[1], f.params[2]);
+            let mut fb = FunctionBuilder::new(f);
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let c0_16 = fb.const_int(TypeId::I16, 0);
+            let go_call = fb.icmp(ICmpPred::Eq, flag, c0);
+            fb.branch(go_call, call_pre, fast_pre);
+
+            // Sibling loop 1: WITH a call (must NOT hoist 0x22 or 0x5c into `call_pre`).
+            fb.switch_to_block(call_pre);
+            fb.jump(call_hdr);
+            fb.switch_to_block(call_hdr);
+            let (p_ci, ci) = fb.phi(TypeId::I64, &[(call_pre, c0)]);
+            let cp = fb.ptr_offset(ptr, ci);
+            let cv = fb.load(cp, TypeId::V128_I8, 1);
+            let cq1 = fb.const_int(TypeId::I8, 0x22);
+            let cvq1 = fb.vec_splat(cq1, TypeId::V128_I8);
+            let ceq1 = fb.icmp(ICmpPred::Eq, cv, cvq1);
+            let cmm1 = fb.vec_movemask(ceq1, TypeId::I16);
+            let cmm64 = fb.cast(Opcode::ZExt, cmm1, TypeId::I64);
+            let crv = fb.call(ext_fn, &[cmm64], TypeId::I64, None, None).unwrap();
+            let cni = fb.add(ci, c16);
+            let cdone = fb.icmp(ICmpPred::Uge, cni, len);
+            fb.add_phi_incoming(p_ci, call_hdr, cni);
+            fb.branch(cdone, exit, call_hdr);
+
+            // Sibling loop 2: call-free 32B scan using 0x22 twice and 0x5c twice (BOTH must hoist
+            // into `fast_pre` and leave 0 VConst instructions inside `fast_hdr`).
+            fb.switch_to_block(fast_pre);
+            fb.jump(fast_hdr);
+            fb.switch_to_block(fast_hdr);
+            let (p_fi, fi) = fb.phi(TypeId::I64, &[(fast_pre, c0)]);
+            let fp0 = fb.ptr_offset(ptr, fi);
+            let fp1 = fb.ptr_offset(fp0, c16);
+            let fv0 = fb.load(fp0, TypeId::V128_I8, 1);
+            let fv1 = fb.load(fp1, TypeId::V128_I8, 1);
+            let q = fb.const_int(TypeId::I8, 0x22);
+            let bs = fb.const_int(TypeId::I8, 0x5c);
+            let vq_a = fb.vec_splat(q, TypeId::V128_I8);
+            let vq_b = fb.vec_splat(q, TypeId::V128_I8);
+            let vb_a = fb.vec_splat(bs, TypeId::V128_I8);
+            let vb_b = fb.vec_splat(bs, TypeId::V128_I8);
+            let eq0_q = fb.icmp(ICmpPred::Eq, fv0, vq_a);
+            let eq0_b = fb.icmp(ICmpPred::Eq, fv0, vb_a);
+            let m0 = fb.binop(Opcode::Or, InstFlags::NONE, eq0_q, eq0_b);
+            let eq1_q = fb.icmp(ICmpPred::Eq, fv1, vq_b);
+            let eq1_b = fb.icmp(ICmpPred::Eq, fv1, vb_b);
+            let m1 = fb.binop(Opcode::Or, InstFlags::NONE, eq1_q, eq1_b);
+            let both = fb.binop(Opcode::Or, InstFlags::NONE, m0, m1);
+            let mm = fb.vec_movemask(both, TypeId::I16);
+            let fni = fb.add(fi, c32);
+            let hit = fb.icmp(ICmpPred::Ne, mm, c0_16);
+            let oob = fb.icmp(ICmpPred::Uge, fni, len);
+            let stop = fb.binop(Opcode::Or, InstFlags::NONE, hit, oob);
+            fb.add_phi_incoming(p_fi, fast_hdr, fni);
+            fb.branch(stop, exit, fast_hdr);
+
+            fb.switch_to_block(exit);
+            let (_, ret_v) = fb.phi(TypeId::I64, &[(call_hdr, crv), (fast_hdr, fni)]);
+            fb.ret(&[ret_v]);
+        }
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0), SymRef(1)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 2,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Default)
+            .expect("lower sibling_vec_loops_hoist");
+        let count_blk = |blk: &crate::vcode::VBlock, byte: u8| {
+            lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                .iter()
+                .filter(|vi| {
+                    matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == [byte; 16])
+                })
+                .count()
+        };
+        let fast_hdr_blk = lowered
+            .vcode
+            .blocks
+            .iter()
+            .find(|blk| {
+                blk.loop_depth > 0
+                    && !lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
+            })
+            .expect("fast_hdr block");
+        assert_eq!(count_blk(fast_hdr_blk, 0x22), 0, "0x22 must hoist out of call-free sibling loop");
+        assert_eq!(count_blk(fast_hdr_blk, 0x5c), 0, "0x5c must hoist out of call-free sibling loop");
+        let call_hdr_blk = lowered
+            .vcode
+            .blocks
+            .iter()
+            .find(|blk| {
+                blk.loop_depth > 0
+                    && lowered.vcode.insts[blk.start as usize..blk.end as usize]
+                        .iter()
+                        .any(|vi| matches!(vi.kind, MKind::Call { .. }))
+            })
+            .expect("call_hdr block");
+        assert_eq!(count_blk(call_hdr_blk, 0x22), 1, "0x22 in call-containing sibling loop stays inside loop");
+
+        // Intra-block dedup: 0x22 twice with pure asm between -> 1 VConst; with clobbering asm -> 2 VConsts.
+        let build_dedup = |clobbers: Vec<String>| -> usize {
+            let mut dm = Module::new(target);
+            let dfid = dm.define_function(
+                "vconst_asm_dedup",
+                Signature::new(vec![TypeId::V128_I8], vec![TypeId::V128_I8], CallingConv::Aapcs64),
+                Some(FunctionMeta::new(target.features)),
+            );
+            {
+                let f = dm.defined_func_mut(dfid).unwrap();
+                let b0 = f.create_block();
+                let v = f.params[0];
+                let mut fb = FunctionBuilder::new(f);
+                fb.switch_to_block(b0);
+                let pat = [0x22u8; 16];
+                let k1 = fb.const_vec(TypeId::V128_I8, &pat);
+                let t1 = fb.add(v, k1);
+                let t2 = fb
+                    .inline_asm(
+                        AsmData {
+                            template: "umaxp ${0:v}.16b, ${1:v}.16b, ${1:v}.16b".to_owned(),
+                            operands: vec![
+                                AsmOperandKind::LateOut {
+                                    constraint: "vreg".to_owned(),
+                                    ty: TypeId::V128_I8,
+                                },
+                                AsmOperandKind::In {
+                                    constraint: "vreg".to_owned(),
+                                    value: t1,
+                                },
+                            ],
+                            clobbers,
+                            options: AsmOptions {
+                                pure_asm: true,
+                                nomem: true,
+                                nostack: true,
+                                ..AsmOptions::default()
+                            },
+                        },
+                        TypeId::V128_I8,
+                    )
+                    .unwrap();
+                let k2 = fb.const_vec(TypeId::V128_I8, &pat);
+                let out = fb.add(t2, k2);
+                fb.ret(&[out]);
+            }
+            let dmi = ModuleInfo::new(&dm, &ModuleCtx {
+                func_syms: &[SymRef(0)],
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: false,
+                force_dwarf_unwind: false,
+                patchable_min_prefix: 0,
+                outline_size_opt: false,
+            });
+            let dl = lower_function_with_opt(&dmi, &dm.functions[0], OptLevel::Default).unwrap();
+            dl.vcode
+                .insts
+                .iter()
+                .filter(|vi| {
+                    matches!(vi.kind, MKind::VConst { idx } if dl.vcode.vconsts[idx as usize] == [0x22u8; 16])
+                })
+                .count()
+        };
+        assert_eq!(build_dedup(Vec::new()), 1, "pure vreg asm must preserve intra-block VConst cache");
+        assert_eq!(
+            build_dedup(vec!["v0".to_owned()]),
+            2,
+            "vec-clobbering asm must invalidate intra-block VConst cache"
         );
     }
 }

@@ -34,7 +34,7 @@ pub mod util;
 
 pub use byte_reductions::ByteReductionsPass;
 pub use carried_values::CarriedValuesPass;
-pub use cfg_simplify::{CfgSimplifyPass, SwitchBitTestPass};
+pub use cfg_simplify::{CfgSimplifyPass, MergeColdPanicsPass, SwitchBitTestPass};
 pub use const_specialize::ConstSpecializePass;
 pub use dce_dse::DseAdcePass;
 pub use fill_memset::FillMemsetPass;

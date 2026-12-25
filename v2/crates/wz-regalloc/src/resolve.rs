@@ -283,14 +283,92 @@ pub(crate) fn resolve(
         }
     }
 
+    let loc_of = |v: usize, pt: u32| -> Option<Loc> {
+        let ps = &pieces[v];
+        let i = ps.partition_point(|p| p.to <= pt);
+        ps.get(i).filter(|p| p.from <= pt).map(|p| p.loc)
+    };
     let mut lazy_spill = vec![false; nv];
     for v in 0..nv {
-        if vslot[v] == NONE || pieces[v].is_empty() {
+        if vslot[v] == NONE || pieces[v].is_empty() || !matches!(pieces[v][0].loc, Loc::Reg(_)) {
             continue;
         }
         let def_b = a.block_of_point(pieces[v][0].from);
         let def_depth = a.depth[def_b];
-        if def_depth == 0 || !matches!(pieces[v][0].loc, Loc::Reg(_)) {
+        if def_depth == 0 {
+            // For depth-0 definitions, enable `lazy_spill` only when:
+            // (a) every `Loc::Stack` piece lies in non-entry blocks outside `def_b`, and
+            // (b) there is exactly one spill-insertion site (at depth 0, non-critical edge,
+            //     or even intra-block point), so `STR [sp]` is never duplicated while hot
+            //     entry/early-exit paths skip the store.
+            let mut valid = true;
+            let mut spill_sites = 0usize;
+            for (pi, p) in pieces[v].iter().enumerate() {
+                if !matches!(p.loc, Loc::Stack(_)) || p.from >= p.to {
+                    continue;
+                }
+                let b_start = a.block_of_point(p.from);
+                let b_end = a.block_of_point(p.to.saturating_sub(1));
+                for b in b_start..=b_end {
+                    if b == 0 || b == def_b {
+                        valid = false;
+                        break;
+                    }
+                    if b == b_start && p.from > a.block_start_pt(b) {
+                        if pi == 0
+                            || pieces[v][pi - 1].to != p.from
+                            || !matches!(pieces[v][pi - 1].loc, Loc::Reg(_))
+                            || p.from % 2 != 0
+                            || a.depth[b] != 0
+                        {
+                            valid = false;
+                            break;
+                        }
+                        spill_sites += 1;
+                    } else {
+                        if !a.liveness.live_in[b].contains(v) || a.preds[b].is_empty() {
+                            valid = false;
+                            break;
+                        }
+                        for &pred in &a.preds[b] {
+                            let pred_i = pred as usize;
+                            let pend = a.block_end_pt(pred_i) - 1;
+                            match loc_of(v, pend) {
+                                Some(Loc::Reg(_)) => {
+                                    // Reject critical edges (no EdgeIn/EdgeOut insertion site).
+                                    if a.preds[b].len() > 1 && a.succs[pred_i].len() > 1 {
+                                        valid = false;
+                                        break;
+                                    }
+                                    // Keep the inserted store outside loops.
+                                    if a.depth[pred_i] != 0
+                                        && !(a.preds[b].len() == 1 && a.depth[b] == 0)
+                                    {
+                                        valid = false;
+                                        break;
+                                    }
+                                    spill_sites += 1;
+                                }
+                                Some(Loc::Stack(_)) => {}
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !valid || spill_sites > 1 {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if valid && spill_sites == 1 {
+                lazy_spill[v] = true;
+            }
             continue;
         }
         let mut all_stack_colder = true;
@@ -637,4 +715,84 @@ pub(crate) fn clobbered_callee_saved<F: crate::MachineFunc>(f: &F, callee: PRegS
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::ClassRegs;
+    use crate::testing::{TFunc, caller_saved_set};
+    use crate::types::Constraint::AnyReg;
+    use crate::types::Operand::{CallClobberSet, Def, Use};
+    use crate::types::RegClass::Gpr64;
+
+    fn single_reg_env() -> MachineEnv {
+        let mut env = MachineEnv::empty();
+        env.classes[Gpr64.index()] = ClassRegs {
+            preferred_caller_saved: vec![PReg(0)],
+            non_preferred_callee_saved: Vec::new(),
+            scratch: vec![PReg(8)],
+        };
+        env.reserved = PRegSet::empty().with(PReg(31));
+        env
+    }
+
+    #[test]
+    fn lazy_spill_def_depth_zero_single_cold_site_only() {
+        let env = single_reg_env();
+        let clob = caller_saved_set(&env);
+
+        // Case 1: single cold branch spills `v` -> `Edit::Spill` moves out of entry `b0`
+        // into `b2`'s `EdgeIn` (exactly 1 spill site total).
+        let mut t = TFunc::new();
+        let b0 = t.block(0);
+        let b1 = t.block(0);
+        let b2 = t.block(0);
+        let v = t.vreg(Gpr64);
+        t.inst(b0, vec![Def(v, AnyReg)]); // i0
+        t.inst(b0, vec![Use(v, AnyReg)]); // i1
+        t.inst(b1, vec![Use(v, AnyReg)]); // i2 (hot path, no call)
+        t.call(b2, vec![CallClobberSet(clob)]); // i3 (cold path call clobbers p0)
+        t.inst(b2, vec![Use(v, AnyReg)]); // i4
+        t.edge(b0, b1);
+        t.edge(b0, b2);
+        let f = t.finish();
+        let out = crate::allocate(&f, &env).expect("single cold site allocate");
+        crate::verify(&f, &env, &out).expect("single cold site verify");
+        let spills: Vec<_> = out
+            .edits
+            .iter()
+            .filter(|e| matches!(e.edit, Edit::Spill { .. }))
+            .collect();
+        assert_eq!(spills.len(), 1, "expected exactly 1 spill edit: {:?}", out.edits);
+        assert_eq!(spills[0].point, InstPoint(6), "spill should move to b2 head: {:?}", out.edits);
+        assert_eq!(spills[0].phase(), EditPhase::EdgeIn);
+
+        // Case 2: two cold branches both require spilling `v` -> `lazy_spill` stays off so
+        // `STR [sp]` is emitted once in `b0` (`DefSpill`) and never duplicated.
+        let mut t2 = TFunc::new();
+        let c0 = t2.block(0);
+        let c1 = t2.block(0);
+        let c2 = t2.block(0);
+        let v2 = t2.vreg(Gpr64);
+        t2.inst(c0, vec![Def(v2, AnyReg)]); // i0
+        t2.inst(c0, vec![Use(v2, AnyReg)]); // i1
+        t2.call(c1, vec![CallClobberSet(clob)]); // i2
+        t2.inst(c1, vec![Use(v2, AnyReg)]); // i3
+        t2.call(c2, vec![CallClobberSet(clob)]); // i4
+        t2.inst(c2, vec![Use(v2, AnyReg)]); // i5
+        t2.edge(c0, c1);
+        t2.edge(c0, c2);
+        let f2 = t2.finish();
+        let out2 = crate::allocate(&f2, &env).expect("two cold sites allocate");
+        crate::verify(&f2, &env, &out2).expect("two cold sites verify");
+        let spills2: Vec<_> = out2
+            .edits
+            .iter()
+            .filter(|e| matches!(e.edit, Edit::Spill { .. }))
+            .collect();
+        assert_eq!(spills2.len(), 1, "spill must never be duplicated: {:?}", out2.edits);
+        assert_eq!(spills2[0].point, InstPoint(1), "spill must remain eager at def: {:?}", out2.edits);
+        assert_eq!(spills2[0].phase(), EditPhase::DefSpill);
+    }
 }

@@ -46,6 +46,18 @@ pub(crate) fn ledger_file(base: &Path, primary: &HexKey, variant: &HexKey) -> Pa
     ledger_key_dir(base, primary).join(variant.as_str())
 }
 
+/// Two-hex-char per-process shard under `dock/` (`00`..`ff`) to avoid
+/// single-directory APFS vnode write-lock contention across concurrent jobs.
+pub(crate) fn dock_shard() -> &'static str {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    static SHARD: OnceLock<[u8; 2]> = OnceLock::new();
+    let bytes = SHARD.get_or_init(|| {
+        let byte = (std::process::id().wrapping_mul(0x9e37_79b1) >> 24) as u8;
+        [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]]
+    });
+    std::str::from_utf8(bytes).expect("ascii hex")
+}
+
 /// The exact plugin relation (D3.8): object path from the __WHIZZLER_LTO_CACHE value and a hash.
 pub fn plugin_object_path(fusion_dir: &Path, key: &HexKey) -> PathBuf {
     let parent = fusion_dir.parent().unwrap_or_else(|| Path::new(""));
@@ -64,6 +76,7 @@ pub(crate) struct DepotInner {
     pub(crate) opts: DepotOptions,
     pub(crate) real_root: OnceLock<PathBuf>,
     pub(crate) claimed: OnceLock<()>,
+    pub(crate) depot_dev: OnceLock<u64>,
     pub(crate) clone_memo: CloneMemo,
     pub(crate) exdev_noted: AtomicBool,
     pub(crate) upstream: OnceLock<Option<Upstream>>,
@@ -98,6 +111,7 @@ impl Depot {
                 opts,
                 real_root: OnceLock::new(),
                 claimed: OnceLock::new(),
+                depot_dev: OnceLock::new(),
                 clone_memo: CloneMemo::default(),
                 exdev_noted: AtomicBool::new(false),
                 upstream: OnceLock::new(),
@@ -240,8 +254,14 @@ impl Depot {
         Ok(anchor_walk(&real, &sub, false)?.then(|| real.join(sub)))
     }
 
-    /// A fresh staging path in `dock/` (the directory is created).
+    /// A fresh staging path in a per-process sharded `dock/<xx>/` directory (created as needed).
     pub(crate) fn dock_path(&self, kind: &str) -> DepotResult<PathBuf> {
+        Ok(self.ready_dir(&[AREA_DOCK, dock_shard()])?.join(dock_leaf(kind)))
+    }
+
+    /// A fresh staging path directly in `dock/` (used by detached cast recorder jobs
+    /// whose path is vetted by `vet_job` against `ed1/dock/<job>`).
+    pub(crate) fn dock_flat_path(&self, kind: &str) -> DepotResult<PathBuf> {
         Ok(self.ready_dir(&[AREA_DOCK])?.join(dock_leaf(kind)))
     }
 
@@ -299,5 +319,17 @@ mod tests {
         assert!(!root.exists());
         assert!(matches!(depot.ready_dir(&[AREA_DOCK]), Err(DepotError::NotADepot { .. })));
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn layout_dock_path_shards_by_two_hex_chars_and_flat_stays_in_dock() {
+        let (_root, depot) = crate::testkit::scratch_depot("layout-dock-shard");
+        let shard = dock_shard();
+        assert_eq!(shard.len(), 2);
+        assert!(shard.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "bad shard: {shard}");
+        let sharded = depot.dock_path("ingest").unwrap();
+        assert_eq!(sharded.parent(), Some(depot.base().join(AREA_DOCK).join(shard).as_path()));
+        let flat = depot.dock_flat_path("castjob").unwrap();
+        assert_eq!(flat.parent(), Some(depot.base().join(AREA_DOCK).as_path()));
     }
 }

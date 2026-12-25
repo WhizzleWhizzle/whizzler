@@ -3040,6 +3040,33 @@ fn try_combine_inst(
             }
             None
         }
+        Opcode::VecInsertLane if is_little_endian && res_ty == TypeId::V128_I64 && ops.len() >= 2 => {
+            if inst.aux == 0
+                && let Some(dst_def) = defining_inst(func, ValueId::new(ops[0]))
+                && (dst_def.op == Opcode::ConstZero
+                    || (dst_def.op == Opcode::ConstVec
+                        && matches!(
+                            func.aux_consts.get(dst_def.ops_start as usize),
+                            Some(ConstData::Vec { bytes, len: 16 })
+                                if bytes[..16].iter().all(|&b| b == 0)
+                        )))
+                && let Some(ext_def) = defining_inst(func, ValueId::new(ops[1]))
+                && ext_def.op == Opcode::VecExtractLane
+                && ext_def.aux == 0
+                && let Some(&ext_vec_raw) = func.inst_raw_operands(&ext_def).first()
+            {
+                let ext_vec = ValueId::new(ext_vec_raw);
+                if func.value_type(ext_vec) == Some(TypeId::V128_I64)
+                    && let Some(bc_def) = defining_inst(func, ext_vec)
+                    && bc_def.op == Opcode::Bitcast
+                    && let Some(&inner_raw) = func.inst_raw_operands(&bc_def).first()
+                    && vec_upper64_provably_zero(func, ValueId::new(inner_raw), 8)
+                {
+                    return Some(Action::ReplaceWithValue(ext_vec));
+                }
+            }
+            None
+        }
         Opcode::Trunc if res_ty.is_int() && !ops.is_empty() => {
             let dst_w = res_ty.int_bits()?;
             let src = ValueId::new(ops[0]);
@@ -4209,6 +4236,66 @@ fn try_fold_identity_byte_reassembly(
         common_src
     } else {
         None
+    }
+}
+
+/// Returns `true` when `v` is a 128-bit vector whose upper 64 bits (little-endian bytes `8..16`)
+/// are provably all zero.
+fn vec_upper64_provably_zero(func: &Function, v: ValueId, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(ty) = func.value_type(v) else {
+        return false;
+    };
+    if !ty.is_vec() || ty.byte_size(8) != Some(16) {
+        return false;
+    }
+    let Some(def) = defining_inst(func, v) else {
+        return false;
+    };
+    let ops = func.inst_raw_operands(&def);
+    match def.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstVec => match func.aux_consts.get(def.ops_start as usize) {
+            Some(ConstData::Vec { bytes, len }) => {
+                *len == 16 && bytes[8..16].iter().all(|&b| b == 0)
+            }
+            _ => false,
+        },
+        Opcode::Bitcast => ops
+            .first()
+            .is_some_and(|&r| vec_upper64_provably_zero(func, ValueId::new(r), depth - 1)),
+        Opcode::VecSplat => ops
+            .first()
+            .is_some_and(|&r| const_int_of(func, ValueId::new(r)).is_some_and(|(c, _)| c == 0)),
+        Opcode::VecInsertLane if ops.len() >= 2 => {
+            let Some((_, lane, _)) = ty.vec_info() else {
+                return false;
+            };
+            let lane_bytes = u32::from(lane.bytes());
+            let start = u32::from(def.aux).saturating_mul(lane_bytes);
+            let end = start.saturating_add(lane_bytes);
+            let prev = ValueId::new(ops[0]);
+            let scalar = ValueId::new(ops[1]);
+            if end <= 8 {
+                vec_upper64_provably_zero(func, prev, depth - 1)
+            } else if start >= 8 {
+                const_int_of(func, scalar).is_some_and(|(c, _)| c == 0)
+                    && vec_upper64_provably_zero(func, prev, depth - 1)
+            } else {
+                false
+            }
+        }
+        Opcode::And if ops.len() >= 2 => {
+            vec_upper64_provably_zero(func, ValueId::new(ops[0]), depth - 1)
+                || vec_upper64_provably_zero(func, ValueId::new(ops[1]), depth - 1)
+        }
+        Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+            vec_upper64_provably_zero(func, ValueId::new(ops[0]), depth - 1)
+                && vec_upper64_provably_zero(func, ValueId::new(ops[1]), depth - 1)
+        }
+        _ => false,
     }
 }
 
@@ -11787,6 +11874,175 @@ mod tests {
                 fw.block_insts(BlockId::new(1))
                     .any(|iid| fw.insts[iid.index()].op == Opcode::ICmp),
                 "wrapping `x + (u64::MAX - 1) < 10` must NOT fold"
+            );
+        }
+    }
+
+    #[test]
+    fn instcombine_folds_vec_insert_zero_extract_bitcast_only_when_upper64_zero() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        // Positive 1: `v = VecInsertLane(ConstZero: V128_I8, b, 0)` has provably zero upper 64 bits.
+        let fid_pos_insert = mb.declare_function(
+            "pos_vec_insert_lo_byte",
+            vec![TypeId::I8],
+            vec![TypeId::V128_I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_pos_insert);
+            let b = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let z8 = fb.const_zero(TypeId::V128_I8);
+            let v = fb.vec_insert_lane(z8, 0, b);
+            let bc = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
+            let lo = fb.vec_extract_lane(bc, 0);
+            let z64 = fb.const_zero(TypeId::V128_I64);
+            let out = fb.vec_insert_lane(z64, 0, lo);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Positive 2: `ConstVec` with bytes 8..16 all zero.
+        let mut cvec_zero_hi = [0u8; 16];
+        cvec_zero_hi[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let fid_pos_const = mb.declare_function(
+            "pos_const_vec_zero_hi",
+            vec![],
+            vec![TypeId::V128_I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_pos_const);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let v = fb.const_vec(TypeId::V128_I8, &cvec_zero_hi);
+            let bc = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
+            let lo = fb.vec_extract_lane(bc, 0);
+            let z64 = fb.const_zero(TypeId::V128_I64);
+            let out = fb.vec_insert_lane(z64, 0, lo);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Negative 1: parameter vector has unknown upper 64 bits -> MUST NOT fold.
+        let fid_neg_param = mb.declare_function(
+            "neg_param_vec",
+            vec![TypeId::V128_I8],
+            vec![TypeId::V128_I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_neg_param);
+            let v = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let bc = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
+            let lo = fb.vec_extract_lane(bc, 0);
+            let z64 = fb.const_zero(TypeId::V128_I64);
+            let out = fb.vec_insert_lane(z64, 0, lo);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        // Negative 2: `ConstVec` with nonzero byte in upper 64 bits -> MUST NOT fold.
+        let mut cvec_nonzero_hi = cvec_zero_hi;
+        cvec_nonzero_hi[11] = 0x7f;
+        let fid_neg_const = mb.declare_function(
+            "neg_const_vec_nonzero_hi",
+            vec![],
+            vec![TypeId::V128_I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid_neg_const);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let v = fb.const_vec(TypeId::V128_I8, &cvec_nonzero_hi);
+            let bc = fb.cast(Opcode::Bitcast, v, TypeId::V128_I64);
+            let lo = fb.vec_extract_lane(bc, 0);
+            let z64 = fb.const_zero(TypeId::V128_I64);
+            let out = fb.vec_insert_lane(z64, 0, lo);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+
+        let before = mb.finish();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, target);
+        let mut pipe = crate::pipeline::OptPipeline::empty(cfg);
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut after, None).unwrap();
+        wz_ir::verify_module(&after).unwrap();
+
+        let count_op = |fid, op: Opcode| {
+            let f = after.defined_func(fid).unwrap();
+            f.block_insts(BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == op)
+                .count()
+        };
+        assert_eq!(
+            count_op(fid_pos_insert, Opcode::VecExtractLane),
+            0,
+            "zero-upper-64 inserted vector must drop VecExtractLane"
+        );
+        assert_eq!(
+            count_op(fid_pos_insert, Opcode::VecInsertLane),
+            1,
+            "outer VecInsertLane must fold away, keeping only the inner byte insert"
+        );
+        assert_eq!(
+            count_op(fid_pos_const, Opcode::VecExtractLane),
+            0,
+            "zero-upper-64 ConstVec must drop VecExtractLane"
+        );
+        assert_eq!(
+            count_op(fid_pos_const, Opcode::VecInsertLane),
+            0,
+            "zero-upper-64 ConstVec must drop outer VecInsertLane"
+        );
+        assert_eq!(
+            count_op(fid_neg_param, Opcode::VecExtractLane),
+            1,
+            "unknown-upper-64 param vector must NOT fold"
+        );
+        assert_eq!(
+            count_op(fid_neg_param, Opcode::VecInsertLane),
+            1,
+            "unknown-upper-64 param vector must keep outer VecInsertLane"
+        );
+        assert_eq!(
+            count_op(fid_neg_const, Opcode::VecExtractLane),
+            1,
+            "nonzero-upper-64 ConstVec must NOT fold"
+        );
+        assert_eq!(
+            count_op(fid_neg_const, Opcode::VecInsertLane),
+            1,
+            "nonzero-upper-64 ConstVec must keep outer VecInsertLane"
+        );
+
+        let mut param_bytes = [0u8; 64];
+        param_bytes[..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        let param_vec = InterpValue::Vec {
+            bytes: param_bytes,
+            width: wz_ir::VecWidth::V128,
+            lane: wz_ir::LaneType::I8,
+        };
+        for (fid, args) in [
+            (fid_pos_insert, vec![InterpValue::Int { bits: 0x5a, width: 8 }]),
+            (fid_pos_const, vec![]),
+            (fid_neg_param, vec![param_vec]),
+            (fid_neg_const, vec![]),
+        ] {
+            let mut ib = wz_ir::Interpreter::new(&before, InterpConfig::default());
+            let mut ia = wz_ir::Interpreter::new(&after, InterpConfig::default());
+            assert_eq!(
+                ib.run(fid, &args).unwrap().status,
+                ia.run(fid, &args).unwrap().status
             );
         }
     }

@@ -2449,9 +2449,9 @@ pub(crate) enum BaseObj {
 #[derive(Clone, Debug)]
 pub(crate) struct PtrDecomp {
     pub(crate) base: BaseObj,
-    const_off: i128,
-    terms: Vec<(ValueId, i128)>,
-    exact_terms: bool,
+    pub(crate) const_off: i128,
+    pub(crate) terms: Vec<(ValueId, i128)>,
+    pub(crate) exact_terms: bool,
 }
 
 impl PtrDecomp {

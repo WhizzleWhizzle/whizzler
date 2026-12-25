@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
@@ -84,6 +84,9 @@ const TREE_DISCOVER_PARALLEL_FROM: usize = 16;
 /// Minimum number of independent companion directory trees before restoring in parallel.
 const TREE_RESTORE_PARALLEL_FROM: usize = 4;
 const TREE_RESTORE_MAX_THREADS: usize = 8;
+/// Minimum number of companion/splice blob restores before restoring in parallel.
+const COMPANION_BLOB_PARALLEL_FROM: usize = 16;
+const COMPANION_BLOB_MAX_THREADS: usize = 8;
 /// Minimum number of restored files before stamping mtimes in parallel.
 const MTIME_PARALLEL_FROM: usize = 128;
 const MTIME_MIN_PER_THREAD: usize = 64;
@@ -3646,33 +3649,56 @@ impl Depot {
         let mut hot_state_restored = false;
         let mut hot_shape: Option<String> = None;
 
-        // Step 1: Always atomically overwrite/clone companion binary blobs so stale files
-        // from earlier builds are never stamped as valid.
-        for blob in &bundle.blobs {
-            let dest = ensure_safe_parent_dirs(&plan.shelf, &blob.rel)?;
-            let src = self.companion_blob_path(&blob.key);
-            if !src.is_file() {
-                return Err(format!("missing companion blob {}", blob.key));
-            }
-            let parent = dest.parent().ok_or_else(|| "missing blob parent".to_string())?;
-            let leaf = dest.file_name().and_then(|l| l.to_str()).unwrap_or("blob");
-            let temp = parent.join(format!(".{leaf}.wz~{}.{}", std::process::id(), next_seq()));
-            let placed = (|| {
-                duplicate_into(&src, &temp)?;
-                chmod_path(&temp, if blob.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
-                std::fs::rename(&temp, &dest)
-            })();
-            if let Err(e) = placed {
-                let _ = std::fs::remove_file(&temp);
-                return Err(format!("companion blob restore failed: {} ({e})", dest.display()));
-            }
-            written_files.push(dest);
-            restored += 1;
+        struct BlobRestoreJob {
+            src: PathBuf,
+            dest: PathBuf,
+            key: HexKey,
+            executable: bool,
+            is_splice: bool,
+        }
+        struct SpliceMeta {
+            splice_dir_rel: String,
+            links_templated: String,
+            snap_path: Option<PathBuf>,
+            has_prepared: bool,
         }
 
-        // Step 2: Restore `.wz-splice/<new_tag>/` directories with native-separator
-        // path reconstruction and dynamically recomputed tags.
+        // Pre-validate paths and create/verify each unique parent directory once (without
+        // following symlinks) before restoring companion and `.wz-splice/<tag>/` blobs.
+        let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+        let total_blobs_hint = bundle.blobs.len() + bundle.splices.iter().map(|s| s.blobs.len()).sum::<usize>();
+        let mut blob_jobs: Vec<BlobRestoreJob> = Vec::with_capacity(total_blobs_hint);
+        // Case-fold relative paths so case-insensitive filesystems (macOS APFS / Windows)
+        // never race two case-colliding entries across parallel restore workers.
+        let mut seen_dests: HashSet<String> = HashSet::with_capacity(total_blobs_hint);
+        let mut has_dup_dest = false;
+
+        let resolve_dest = |rel: &str, verified: &mut HashSet<PathBuf>| -> Result<PathBuf, String> {
+            if !companion_rel_is_safe(rel) {
+                return Err(format!("unsafe companion path: {rel}"));
+            }
+            match rel.rsplit_once('/') {
+                Some((parent_rel, leaf)) => Ok(ensure_safe_dir_cached(&plan.shelf, parent_rel, verified)?.join(leaf)),
+                None => Ok(plan.shelf.join(rel)),
+            }
+        };
+
+        for blob in &bundle.blobs {
+            let dest = resolve_dest(&blob.rel, &mut verified_dirs)?;
+            if !seen_dests.insert(blob.rel.to_ascii_lowercase()) {
+                has_dup_dest = true;
+            }
+            blob_jobs.push(BlobRestoreJob {
+                src: self.companion_blob_path(&blob.key),
+                dest,
+                key: blob.key,
+                executable: blob.executable,
+                is_splice: false,
+            });
+        }
+
         let mut tag_map: HashMap<String, String> = HashMap::new();
+        let mut splice_meta: Vec<SpliceMeta> = Vec::with_capacity(bundle.splices.len());
         for splice in &bundle.splices {
             if !companion_rel_is_safe(&splice.output_rel) {
                 continue;
@@ -3683,46 +3709,160 @@ impl Depot {
             let splice_dir_rel = format!("{SPLICE_DIR}/{new_tag}");
 
             let mut snap_path: Option<PathBuf> = None;
-            let mut prepared_path: Option<PathBuf> = None;
+            let mut has_prepared = false;
             for blob in &splice.blobs {
                 let rel = format!("{splice_dir_rel}/{}", blob.rel);
-                let dest = ensure_safe_parent_dirs(&plan.shelf, &rel)?;
-                let src = self.companion_blob_path(&blob.key);
-                if !src.is_file() {
-                    return Err(format!("missing splice blob {}", blob.key));
-                }
-                let parent = dest.parent().ok_or_else(|| "missing splice parent".to_string())?;
-                let temp = parent.join(format!(".{}.wz~{}.{}", blob.rel, std::process::id(), next_seq()));
-                let placed = (|| {
-                    duplicate_into(&src, &temp)?;
-                    chmod_path(&temp, if blob.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
-                    std::fs::rename(&temp, &dest)
-                })();
-                if let Err(e) = placed {
-                    let _ = std::fs::remove_file(&temp);
-                    return Err(format!("splice blob restore failed: {} ({e})", dest.display()));
+                let dest = resolve_dest(&rel, &mut verified_dirs)?;
+                if !seen_dests.insert(rel.to_ascii_lowercase()) {
+                    has_dup_dest = true;
                 }
                 if blob.rel == "image.snap" {
                     snap_path = Some(dest.clone());
                 } else if blob.rel == "image.prepared" {
-                    prepared_path = Some(dest.clone());
+                    has_prepared = true;
                 }
-                written_files.push(dest);
+                blob_jobs.push(BlobRestoreJob {
+                    src: self.companion_blob_path(&blob.key),
+                    dest,
+                    key: blob.key,
+                    executable: blob.executable,
+                    is_splice: true,
+                });
+            }
+            splice_meta.push(SpliceMeta {
+                splice_dir_rel,
+                links_templated: splice.links_templated.clone(),
+                snap_path,
+                has_prepared,
+            });
+        }
+
+        let pid = std::process::id();
+        let restore_one_blob = |job_idx: usize, job: &BlobRestoreJob| -> Result<(), String> {
+            let src_ok = std::fs::symlink_metadata(&job.src)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            if !src_ok {
+                let kind = if job.is_splice { "splice" } else { "companion" };
+                return Err(format!("missing {kind} blob {}", job.key));
+            }
+            let parent = job.dest.parent().ok_or_else(|| {
+                if job.is_splice { "missing splice parent" } else { "missing blob parent" }.to_string()
+            })?;
+            let leaf = job.dest.file_name().and_then(|l| l.to_str()).unwrap_or("blob");
+            let temp = parent.join(format!(".{leaf}.wz~{pid}.{job_idx}.{}", next_seq()));
+            struct TempGuard<'a> {
+                path: &'a Path,
+                armed: bool,
+            }
+            impl Drop for TempGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = std::fs::remove_file(self.path);
+                    }
+                }
+            }
+            let mut temp_guard = TempGuard { path: &temp, armed: true };
+            let placed = (|| {
+                duplicate_into(&job.src, &temp)?;
+                chmod_path(&temp, if job.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                std::fs::rename(&temp, &job.dest)
+            })();
+            if let Err(e) = placed {
+                drop(temp_guard);
+                let kind = if job.is_splice { "splice" } else { "companion" };
+                return Err(format!("{kind} blob restore failed: {} ({e})", job.dest.display()));
+            }
+            temp_guard.armed = false;
+            Ok(())
+        };
+
+        // Step 1 & Step 2 blobs: Always atomically overwrite/clone companion and splice
+        // binary blobs so stale files from earlier builds are never stamped as valid.
+        let workers = if blob_jobs.len() >= COMPANION_BLOB_PARALLEL_FROM && !has_dup_dest {
+            let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+            cpus.min(COMPANION_BLOB_MAX_THREADS).min(blob_jobs.len())
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for (idx, job) in blob_jobs.iter().enumerate() {
+                restore_one_blob(idx, job)?;
+                written_files.push(job.dest.clone());
                 restored += 1;
             }
+        } else {
+            // Track committed destinations per job outside the worker thread stack so even
+            // if a worker panics mid-batch, every previously renamed file is rolled back.
+            let written_flags: Vec<AtomicBool> = (0..blob_jobs.len()).map(|_| AtomicBool::new(false)).collect();
+            let cursor = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let mut panicked = false;
+            let errs = std::thread::scope(|scope| {
+                let blob_jobs = &blob_jobs;
+                let written_flags = &written_flags;
+                let restore_one_blob = &restore_one_blob;
+                let cursor = &cursor;
+                let failed = &failed;
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || -> Option<(usize, String)> {
+                            while !failed.load(Ordering::Relaxed) {
+                                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                                if idx >= blob_jobs.len() {
+                                    break;
+                                }
+                                match restore_one_blob(idx, &blob_jobs[idx]) {
+                                    Ok(()) => written_flags[idx].store(true, Ordering::Relaxed),
+                                    Err(msg) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Some((idx, msg));
+                                    }
+                                }
+                            }
+                            None
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.join() {
+                        Ok(err) => out.push(err),
+                        Err(_) => {
+                            failed.store(true, Ordering::Relaxed);
+                            panicked = true;
+                        }
+                    }
+                }
+                out
+            });
+            for (idx, flag) in written_flags.iter().enumerate() {
+                if flag.load(Ordering::Relaxed) {
+                    written_files.push(blob_jobs[idx].dest.clone());
+                    restored += 1;
+                }
+            }
+            if let Some((_, msg)) = errs.into_iter().flatten().min_by_key(|(idx, _)| *idx) {
+                return Err(msg);
+            }
+            if panicked || failed.load(Ordering::Relaxed) {
+                return Err("companion blob restore worker panicked".to_string());
+            }
+        }
 
-            if let (Some(snap), Some(_prep)) = (&snap_path, &prepared_path)
+        // Finish Step 2 metadata files after all companion and splice blobs are on disk.
+        for meta in &splice_meta {
+            let splice_dir = ensure_safe_dir_cached(&plan.shelf, &meta.splice_dir_rel, &mut verified_dirs)?;
+            if let (Some(snap), true) = (&meta.snap_path, meta.has_prepared)
                 && let Some(stamp) = prepared_src_stamp(snap)
             {
-                let src_stamp_dest = ensure_safe_parent_dirs(&plan.shelf, &format!("{splice_dir_rel}/image.prepared.src"))?;
-                write_atomic_bytes(&src_stamp_dest, stamp.as_bytes()).map_err(|e| e.to_string())?;
+                let src_stamp_dest = splice_dir.join("image.prepared.src");
+                write_atomic_bytes_existing(&src_stamp_dest, stamp.as_bytes()).map_err(|e| e.to_string())?;
                 written_files.push(src_stamp_dest);
                 restored += 1;
             }
-
-            let refreshed_links = refresh_image_links_json(&splice.links_templated, plan, snap_path.as_deref());
-            let links_dest = ensure_safe_parent_dirs(&plan.shelf, &format!("{splice_dir_rel}/image.links"))?;
-            write_atomic_bytes(&links_dest, refreshed_links.as_bytes()).map_err(|e| e.to_string())?;
+            let refreshed_links = refresh_image_links_json(&meta.links_templated, plan, meta.snap_path.as_deref());
+            let links_dest = splice_dir.join("image.links");
+            write_atomic_bytes_existing(&links_dest, refreshed_links.as_bytes()).map_err(|e| e.to_string())?;
             written_files.push(links_dest);
             restored += 1;
         }
@@ -5976,5 +6116,168 @@ mod tests {
         assert!(std::fs::metadata(&fp_ts).unwrap().modified().unwrap() > old_time);
         assert!(std::fs::metadata(&unit_ts).unwrap().modified().unwrap() > old_time);
         assert!(std::fs::metadata(&unit_out).unwrap().modified().unwrap() > old_time);
+    }
+
+    #[test]
+    fn restore_companion_parallel_blobs_preserves_parity_and_rolls_back_cleanly() {
+        fn collect_temp_files(root: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(root) else { return };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_dir() {
+                        collect_temp_files(&path, out);
+                    } else if entry.file_name().to_string_lossy().contains(".wz~") {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+
+        let s = scene("cast-companion-parallel-blobs");
+        let plan = s.plan().expect("clean tree plans");
+        let shelf = plan.shelf();
+        std::fs::create_dir_all(shelf).unwrap();
+        let cast_key = plan.portable;
+
+        let mut blobs = Vec::new();
+        let mut expected_files: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        for i in 0..18usize {
+            let body = format!("companion-blob-body-{i:02}\n").into_bytes();
+            let key = crate::hexkey::hash_of_bytes(&body);
+            let blob_path = s.depot.companion_blob_path(&key);
+            std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+            std::fs::write(&blob_path, &body).unwrap();
+            let rel = match i % 3 {
+                0 => format!("deps/sub/blob-{i:02}.bin"),
+                1 => format!(".whizzler-delta/shared/blob-{i:02}.rlib"),
+                _ => format!("top-blob-{i:02}.dat"),
+            };
+            let executable = i % 2 == 0;
+            expected_files.push((rel.clone(), body.clone(), executable));
+            blobs.push(CompanionBlob {
+                rel,
+                key,
+                size: body.len() as u64,
+                executable,
+            });
+        }
+        assert!(blobs.len() >= COMPANION_BLOB_PARALLEL_FROM);
+
+        let snap_bytes = b"\x7fELF splice-snap-parallel".to_vec();
+        let snap_key = crate::hexkey::hash_of_bytes(&snap_bytes);
+        let prep_bytes = b"\x7fELF splice-prep-parallel".to_vec();
+        let prep_key = crate::hexkey::hash_of_bytes(&prep_bytes);
+        for (k, body) in [(snap_key, snap_bytes.as_slice()), (prep_key, prep_bytes.as_slice())] {
+            let blob_path = s.depot.companion_blob_path(&k);
+            std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+            std::fs::write(&blob_path, body).unwrap();
+        }
+        let output_rel = "deps/app-parallel";
+        let expected_tag = hex_of(join_rel_native(shelf, output_rel).as_os_str().as_encoded_bytes())[..16].to_string();
+        let splice_dir_rel = format!("{SPLICE_DIR}/{expected_tag}");
+        let links_templated = json!({
+            "links": 1,
+            "output": format!("{PLACEHOLDER_SHELF}/{output_rel}"),
+            "rlibs": [],
+            "snap_stamp": "stale"
+        })
+        .to_string();
+        let bundle = CompanionBundle {
+            splices: vec![SpliceEntry {
+                output_rel: output_rel.to_string(),
+                old_tag: "0123456789abcdef".to_string(),
+                links_templated,
+                blobs: vec![
+                    CompanionBlob {
+                        rel: "image.snap".to_string(),
+                        key: snap_key,
+                        size: snap_bytes.len() as u64,
+                        executable: true,
+                    },
+                    CompanionBlob {
+                        rel: "image.prepared".to_string(),
+                        key: prep_key,
+                        size: prep_bytes.len() as u64,
+                        executable: false,
+                    },
+                ],
+            }],
+            blobs,
+            texts: Vec::new(),
+        };
+        let manifest_path = s.depot.companion_manifest_path(&cast_key);
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        std::fs::write(&manifest_path, bundle.encode()).unwrap();
+
+        // Full parallel restore matches exact bytes, executable modes, and splice metadata.
+        let done = s.depot.restore_companion(&cast_key, &plan).expect("parallel companion restore");
+        let snap_dest = shelf.join(format!("{splice_dir_rel}/image.snap"));
+        let prep_dest = shelf.join(format!("{splice_dir_rel}/image.prepared"));
+        let links_dest = shelf.join(format!("{splice_dir_rel}/image.links"));
+        let src_stamp_dest = shelf.join(format!("{splice_dir_rel}/image.prepared.src"));
+        assert!(done.restored >= expected_files.len() + 3);
+        for (rel, expected_body, expected_exec) in &expected_files {
+            let path = shelf.join(rel);
+            assert_eq!(std::fs::read(&path).unwrap(), *expected_body, "mismatch at {rel}");
+            #[cfg(not(unix))]
+            let _ = expected_exec;
+            #[cfg(unix)]
+            assert_eq!(
+                has_exec_bit(&std::fs::symlink_metadata(&path).unwrap()),
+                *expected_exec,
+                "mode mismatch at {rel}"
+            );
+        }
+        assert_eq!(std::fs::read(&snap_dest).unwrap(), snap_bytes);
+        assert_eq!(std::fs::read(&prep_dest).unwrap(), prep_bytes);
+        #[cfg(unix)]
+        {
+            assert!(has_exec_bit(&std::fs::symlink_metadata(&snap_dest).unwrap()));
+            assert!(!has_exec_bit(&std::fs::symlink_metadata(&prep_dest).unwrap()));
+        }
+        assert!(links_dest.is_file());
+        if prepared_src_stamp(&snap_dest).is_some() {
+            assert!(src_stamp_dest.is_file());
+        }
+        let mut temps = Vec::new();
+        collect_temp_files(shelf, &mut temps);
+        assert!(temps.is_empty(), "leftover temp files after success: {temps:?}");
+
+        // Clear shelf and remove one source blob: restore fails closed, rolls back all
+        // written files, and leaves zero `.wz~` temp files behind.
+        std::fs::remove_dir_all(shelf).unwrap();
+        std::fs::create_dir_all(shelf).unwrap();
+        let missing_key = bundle.blobs[14].key;
+        let missing_blob_path = s.depot.companion_blob_path(&missing_key);
+        let saved_missing = std::fs::read(&missing_blob_path).unwrap();
+        std::fs::remove_file(&missing_blob_path).unwrap();
+        let err = match s.depot.restore_companion(&cast_key, &plan) {
+            Ok(_) => panic!("missing companion blob must fail closed"),
+            Err(err) => err,
+        };
+        assert!(err.contains(missing_key.as_str()), "unexpected error: {err}");
+        for (rel, _, _) in &expected_files {
+            assert!(!shelf.join(rel).exists(), "partial file not rolled back: {rel}");
+        }
+        assert!(!snap_dest.exists());
+        assert!(!prep_dest.exists());
+        assert!(!links_dest.exists());
+        assert!(!src_stamp_dest.exists());
+        temps.clear();
+        collect_temp_files(shelf, &mut temps);
+        assert!(temps.is_empty(), "leftover temp files after rollback: {temps:?}");
+
+        // Duplicate destination paths fall back cleanly to the serial path.
+        std::fs::write(&missing_blob_path, saved_missing).unwrap();
+        let mut dup_bundle = bundle;
+        let dup_clone = dup_bundle.blobs[0].clone();
+        dup_bundle.blobs.push(dup_clone);
+        std::fs::write(&manifest_path, dup_bundle.encode()).unwrap();
+        s.depot.restore_companion(&cast_key, &plan).expect("duplicate dest serial fallback");
+        assert_eq!(std::fs::read(shelf.join(&expected_files[0].0)).unwrap(), expected_files[0].1);
+        temps.clear();
+        collect_temp_files(shelf, &mut temps);
+        assert!(temps.is_empty(), "leftover temp files after dup fallback: {temps:?}");
     }
 }
