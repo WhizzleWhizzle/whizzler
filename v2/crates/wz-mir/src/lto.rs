@@ -4880,6 +4880,20 @@ pub fn merge_post_late_partitions(
     Ok((merged_ir, merged_meta))
 }
 
+/// Counts `Opcode::Invoke` terminators in `f`, fast-skipping functions without any calls.
+#[inline]
+fn count_function_invokes(f: &Function) -> usize {
+    if f.aux_calls.is_empty() {
+        return 0;
+    }
+    f.blocks
+        .iter()
+        .filter(|b| {
+            !b.last_inst.is_invalid() && f.insts[b.last_inst.index()].op == Opcode::Invoke
+        })
+        .count()
+}
+
 /// Runs [`merge_post_late_partitions`] followed by a single whole-program
 /// `BisimulationIcfPass` (preserving `used_symbols`, `fn_link_sections`, and `fn_aligns`)
 /// and whole-program GC / re-internalization across the merged FatLTO module.
@@ -4926,66 +4940,135 @@ pub fn merge_and_icf_post_late_partitions(
             use wz_opt::pipeline::{
                 FunctionAnalysisCache, FunctionPass, ModulePass, PreservedAnalyses,
             };
-            // Track functions with `Invoke` terminators so post-`InvokeToCall` CFG/DSE/ADCE
-            // cleanup runs strictly on dirty functions where at least one `Invoke` was
-            // rewritten to `Call`, eliminating dead landing pads, cleanup stores, and stale
-            // LSDA/unwind metadata before `BisimulationIcfPass`.
-            let invoke_counts: Vec<(usize, FuncId, usize)> = merged_ir
-                .functions
-                .iter()
-                .enumerate()
-                .filter_map(|(fi, f)| {
-                    let count = f
-                        .blocks
-                        .iter()
-                        .filter(|b| {
-                            !b.last_inst.is_invalid()
-                                && f.insts[b.last_inst.index()].op == Opcode::Invoke
+            // Track functions with `Invoke` terminators (fast-skipping call-free functions)
+            // so post-`InvokeToCall` CFG/DSE/ADCE cleanup runs in parallel strictly on dirty
+            // functions where at least one `Invoke` was rewritten to `Call`, eliminating dead
+            // landing pads, cleanup stores, and stale LSDA/unwind metadata before
+            // `BisimulationIcfPass`.
+            let n_funcs = merged_ir.functions.len();
+            let cleanup_workers = threads.clamp(1, 8).min(n_funcs.max(1));
+            let use_par = cleanup_workers > 1 && n_funcs >= 256;
+            let invoke_counts: Vec<(FuncId, usize)> = if use_par {
+                let chunk_size = n_funcs.div_ceil(cleanup_workers);
+                let funcs_ref = merged_ir.functions.as_slice();
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = funcs_ref
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|f| (f.id, count_function_invokes(f)))
+                                    .collect::<Vec<_>>()
+                            })
                         })
-                        .count();
-                    (count > 0).then_some((fi, f.id, count))
+                        .collect();
+                    let mut out = Vec::with_capacity(n_funcs);
+                    for h in handles {
+                        out.extend(h.join().expect("invoke count worker panicked"));
+                    }
+                    out
                 })
-                .collect();
+            } else {
+                merged_ir
+                    .functions
+                    .iter()
+                    .map(|f| (f.id, count_function_invokes(f)))
+                    .collect()
+            };
+            let has_any_invokes = invoke_counts.iter().any(|&(_, c)| c > 0);
             wz_opt::passes::InvokeToCallPass
                 .run(&mut merged_ir, &icf_cfg, &mut cache, None)
                 .and_then(|preserved| {
                     cache.invalidate_module(preserved);
-                    if !invoke_counts.is_empty() {
-                        let mut any_dirty = false;
-                        for (fi, fid, prev_invokes) in invoke_counts {
-                            let Some(func) = merged_ir.functions.get_mut(fi) else {
-                                continue;
-                            };
-                            if func.id != fid {
-                                continue;
+                    if has_any_invokes {
+                        let run_chunk = |funcs: &mut [Function], prev: &[(FuncId, usize)]| -> Result<bool, String> {
+                            let mut chunk_dirty = false;
+                            for (func, &(fid, prev_invokes)) in funcs.iter_mut().zip(prev.iter()) {
+                                if prev_invokes == 0 || func.id != fid {
+                                    continue;
+                                }
+                                let cur_invokes = count_function_invokes(func);
+                                if cur_invokes >= prev_invokes {
+                                    continue;
+                                }
+                                chunk_dirty = true;
+                                let mut fn_cache = FunctionAnalysisCache::new();
+                                let p1 = wz_opt::passes::CfgSimplifyPass.run(
+                                    func,
+                                    None,
+                                    &icf_cfg,
+                                    &mut fn_cache,
+                                )?;
+                                fn_cache.invalidate(p1);
+                                let _p2 = wz_opt::passes::DseAdcePass.run(
+                                    func,
+                                    None,
+                                    &icf_cfg,
+                                    &mut fn_cache,
+                                )?;
                             }
-                            let cur_invokes = func
-                                .blocks
-                                .iter()
-                                .filter(|b| {
-                                    !b.last_inst.is_invalid()
-                                        && func.insts[b.last_inst.index()].op == Opcode::Invoke
-                                })
-                                .count();
-                            if cur_invokes >= prev_invokes {
-                                continue;
+                            Ok(chunk_dirty)
+                        };
+                        let any_dirty = if use_par && merged_ir.functions.len() == invoke_counts.len() {
+                            let chunk_size = merged_ir.functions.len().div_ceil(cleanup_workers);
+                            let cfg_ref = &icf_cfg;
+                            let prev_ref = invoke_counts.as_slice();
+                            let chunk_results: Vec<Result<bool, String>> =
+                                std::thread::scope(|scope| {
+                                    let handles: Vec<_> = merged_ir
+                                        .functions
+                                        .chunks_mut(chunk_size)
+                                        .zip(prev_ref.chunks(chunk_size))
+                                        .map(|(f_chunk, p_chunk)| {
+                                            scope.spawn(move || {
+                                                let mut chunk_dirty = false;
+                                                for (func, &(fid, prev_invokes)) in
+                                                    f_chunk.iter_mut().zip(p_chunk.iter())
+                                                {
+                                                    if prev_invokes == 0 || func.id != fid {
+                                                        continue;
+                                                    }
+                                                    let cur_invokes = count_function_invokes(func);
+                                                    if cur_invokes >= prev_invokes {
+                                                        continue;
+                                                    }
+                                                    chunk_dirty = true;
+                                                    let mut fn_cache =
+                                                        FunctionAnalysisCache::new();
+                                                    let p1 = wz_opt::passes::CfgSimplifyPass.run(
+                                                        func,
+                                                        None,
+                                                        cfg_ref,
+                                                        &mut fn_cache,
+                                                    )?;
+                                                    fn_cache.invalidate(p1);
+                                                    let _p2 = wz_opt::passes::DseAdcePass.run(
+                                                        func,
+                                                        None,
+                                                        cfg_ref,
+                                                        &mut fn_cache,
+                                                    )?;
+                                                }
+                                                Ok(chunk_dirty)
+                                            })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .map(|h| {
+                                            h.join().expect("invoke cleanup worker panicked")
+                                        })
+                                        .collect()
+                                });
+                            let mut dirty = false;
+                            for res in chunk_results {
+                                dirty |= res?;
                             }
-                            any_dirty = true;
-                            let mut fn_cache = FunctionAnalysisCache::new();
-                            let p1 = wz_opt::passes::CfgSimplifyPass.run(
-                                func,
-                                None,
-                                &icf_cfg,
-                                &mut fn_cache,
-                            )?;
-                            fn_cache.invalidate(p1);
-                            let _p2 = wz_opt::passes::DseAdcePass.run(
-                                func,
-                                None,
-                                &icf_cfg,
-                                &mut fn_cache,
-                            )?;
-                        }
+                            dirty
+                        } else {
+                            run_chunk(&mut merged_ir.functions, &invoke_counts)?
+                        };
                         if any_dirty {
                             cache.invalidate_module(PreservedAnalyses::NONE);
                         }

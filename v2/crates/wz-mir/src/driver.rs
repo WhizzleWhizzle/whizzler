@@ -436,6 +436,32 @@ pub trait CodegenEmitter: Send + Sync {
         self.emit_wz_object_with_mono_and_threads_demoted(module, target, opts, wzir, mono, threads)
     }
 
+    /// Same as [`Self::emit_wz_object_with_mono_threads_demoted_and_patchable`], allowing
+    /// callers to forward a cross-partition `extern_nounwind` symbol set to emitters that
+    /// prune unreachable unwind metadata/LSDAs.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        patchable_o0: bool,
+        _extern_nounwind: Option<&FxHashSet<String>>,
+    ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_threads_demoted_and_patchable(
+            module,
+            target,
+            opts,
+            wzir,
+            mono,
+            threads,
+            patchable_o0,
+        )
+    }
+
     fn emit_assembly(
         &self,
         _module: &IrModule,
@@ -2264,6 +2290,7 @@ impl Arm64Emitter {
         mono_info: Option<&MonoEmitInfo>,
         already_demoted: bool,
         patchable_o0: bool,
+        extern_nounwind: Option<&FxHashSet<String>>,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -2328,16 +2355,24 @@ impl Arm64Emitter {
         };
         let mono_hook = mono_info
             .zip(mono_cache_handle.as_deref())
-            .map(|(info, cache)| WzMonoBodyHook {
-                cache,
-                info,
-                target: *target,
-                opt_level: opts.opt_level,
-                min_insts: mono_cache_min_insts(opts.opt_level),
-                local_hits: AtomicU64::new(0),
-                local_misses: AtomicU64::new(0),
-                local_stores: AtomicU64::new(0),
-                local_skips: AtomicU64::new(0),
+            .map(|(info, cache)| {
+                let arm64_nounwind_by_fid = (!matches!(
+                    opts.opt_level,
+                    OptLevel::None | OptLevel::Less
+                ))
+                .then(|| wz_arm64::compute_nounwind_by_func_id(module, extern_nounwind));
+                WzMonoBodyHook {
+                    cache,
+                    info,
+                    target: *target,
+                    opt_level: opts.opt_level,
+                    min_insts: mono_cache_min_insts(opts.opt_level),
+                    arm64_nounwind_by_fid,
+                    local_hits: AtomicU64::new(0),
+                    local_misses: AtomicU64::new(0),
+                    local_stores: AtomicU64::new(0),
+                    local_skips: AtomicU64::new(0),
+                }
             });
         let inst_loc_index =
             active_debug.map(|dbg| ModuleInstLocIndex::build(dbg, module.func_index.len()));
@@ -2365,12 +2400,13 @@ impl Arm64Emitter {
             let hook_ref = mono_hook
                 .as_ref()
                 .map(|h| h as &dyn wz_arm64::MonoBodyHook);
-            let compiled = wz_arm64::compile_module_with_opt_mono_cache_and_threads(
+            let compiled = wz_arm64::compile_module_with_opt_mono_cache_threads_and_nounwind(
                 module,
                 &ctx,
                 opts.opt_level,
                 hook_ref,
                 threads,
+                extern_nounwind,
             )
             .map_err(|e| e.to_string())?;
             let mut functions: Vec<Option<MachineFunctionCode>> =
@@ -2545,6 +2581,7 @@ impl CodegenEmitter for Arm64Emitter {
             None,
             false,
             true,
+            None,
         )
     }
 
@@ -2590,6 +2627,7 @@ impl CodegenEmitter for Arm64Emitter {
             mono,
             false,
             true,
+            None,
         )
     }
 
@@ -2617,6 +2655,29 @@ impl CodegenEmitter for Arm64Emitter {
         threads: usize,
         patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+            module,
+            target,
+            opts,
+            wzir,
+            mono,
+            threads,
+            patchable_o0,
+            None,
+        )
+    }
+
+    fn emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        patchable_o0: bool,
+        extern_nounwind: Option<&FxHashSet<String>>,
+    ) -> Result<Vec<u8>, String> {
         let meta = WzLinkMeta::from_module(module);
         self.emit_with_debug(
             &module.ir,
@@ -2630,6 +2691,7 @@ impl CodegenEmitter for Arm64Emitter {
             mono,
             true,
             patchable_o0,
+            extern_nounwind,
         )
     }
 }
@@ -2807,6 +2869,11 @@ struct WzMonoBodyHook<'a> {
     target: TargetSpec,
     opt_level: OptLevel,
     min_insts: usize,
+    /// Per-`FuncId` ARM64 `nounwind` bitvec matching `wz_arm64::compute_nounwind_by_func_id`
+    /// (covering both transitively proved local callees and `extern_nounwind` with `_`-stripping).
+    /// Folded per canonical `ConcreteSymbolKind::Func` binding (plus `func.id` itself) into
+    /// `WFC6_NS_MONO_BODY` keys so cached LSDAs never go stale across callee unwind changes.
+    arm64_nounwind_by_fid: Option<Vec<bool>>,
     local_hits: AtomicU64,
     local_misses: AtomicU64,
     local_stores: AtomicU64,
@@ -2842,7 +2909,12 @@ impl<'a> WzMonoBodyHook<'a> {
             extern_data: sym_ctx.extern_data,
             fn_align_override: None,
         };
-        mono_cache::canonicalize_defined_function(sym_ctx.module, func, &ctx)
+        let mut canon = mono_cache::canonicalize_defined_function(sym_ctx.module, func, &ctx)?;
+        if let Some(nw_bits) = self.arm64_nounwind_by_fid.as_deref() {
+            canon.cache_key =
+                fold_arm64_nounwind_bits(canon.cache_key, func.id, &canon.bindings, nw_bits);
+        }
+        Some(canon)
     }
 
     fn classify_sym(
@@ -3655,7 +3727,12 @@ impl WzMonoBodyHook<'_> {
             extern_data: sym_ctx.extern_data,
             fn_align_override: None,
         };
-        mono_cache::canonicalize_defined_function(sym_ctx.module, func, &ctx)
+        let mut canon = mono_cache::canonicalize_defined_function(sym_ctx.module, func, &ctx)?;
+        if let Some(nw_bits) = self.arm64_nounwind_by_fid.as_deref() {
+            canon.cache_key =
+                fold_arm64_nounwind_bits(canon.cache_key, func.id, &canon.bindings, nw_bits);
+        }
+        Some(canon)
     }
 
     fn resolve_target_arm64(
@@ -3868,6 +3945,7 @@ impl X86_64Emitter {
         mono_info: Option<&MonoEmitInfo>,
         already_demoted: bool,
         patchable_o0: bool,
+        _extern_nounwind: Option<&FxHashSet<String>>,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -3940,6 +4018,7 @@ impl X86_64Emitter {
                 target: *target,
                 opt_level: opts.opt_level,
                 min_insts: mono_cache_min_insts(opts.opt_level),
+                arm64_nounwind_by_fid: None,
                 local_hits: AtomicU64::new(0),
                 local_misses: AtomicU64::new(0),
                 local_stores: AtomicU64::new(0),
@@ -4147,6 +4226,7 @@ impl CodegenEmitter for X86_64Emitter {
             None,
             false,
             true,
+            None,
         )
     }
 
@@ -4192,6 +4272,7 @@ impl CodegenEmitter for X86_64Emitter {
             mono,
             false,
             true,
+            None,
         )
     }
 
@@ -4219,6 +4300,29 @@ impl CodegenEmitter for X86_64Emitter {
         threads: usize,
         patchable_o0: bool,
     ) -> Result<Vec<u8>, String> {
+        self.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+            module,
+            target,
+            opts,
+            wzir,
+            mono,
+            threads,
+            patchable_o0,
+            None,
+        )
+    }
+
+    fn emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+        &self,
+        module: &WzModule,
+        target: &TargetSpec,
+        opts: &EmitOptions,
+        wzir: Option<&[u8]>,
+        mono: Option<&MonoEmitInfo>,
+        threads: usize,
+        patchable_o0: bool,
+        extern_nounwind: Option<&FxHashSet<String>>,
+    ) -> Result<Vec<u8>, String> {
         let meta = WzLinkMeta::from_module(module);
         self.emit_with_debug(
             &module.ir,
@@ -4232,6 +4336,7 @@ impl CodegenEmitter for X86_64Emitter {
             mono,
             true,
             patchable_o0,
+            extern_nounwind,
         )
     }
 }
@@ -5674,6 +5779,60 @@ fn hash_debug_unit_info(h: &mut blake3::Hasher, dbg: &DebugUnitInfo) {
     }
 }
 
+/// Returns the sorted, deduplicated subset of `extern_nounwind` symbols present in
+/// `module` (covering every defined and declared function symbol in `module`, matching
+/// `wz-arm64::is_extern_nounwind` with exact unprefixed IR symbol names).
+fn relevant_extern_nounwind_for_module<'a>(
+    module: &'a IrModule,
+    extern_nounwind: Option<&FxHashSet<String>>,
+) -> Vec<&'a str> {
+    let Some(nw) = extern_nounwind else {
+        return Vec::new();
+    };
+    if nw.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<&'a str> = module
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(module.extern_funcs.iter().map(|e| e.name.as_str()))
+        .filter(|name| nw.contains(*name))
+        .collect();
+    if hits.len() > 1 {
+        hits.sort_unstable();
+        hits.dedup();
+    }
+    hits
+}
+
+/// Folds the 1-bit ARM64 `nounwind` status of `func_id` and every canonicalized
+/// `ConcreteSymbolKind::Func` binding into a `WFC6_NS_MONO_BODY` cache key so cached
+/// LSDAs never go stale across direct or transitive callee unwind changes.
+fn fold_arm64_nounwind_bits(
+    cache_key: [u8; 32],
+    func_id: FuncId,
+    bindings: &[mono_cache::ConcreteSymbol],
+    nw_bits: &[bool],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    hash_field(&mut h, b"WFC6-MONO-NW-BITS-v1");
+    hash_field(&mut h, &cache_key);
+    hash_u8(
+        &mut h,
+        u8::from(nw_bits.get(func_id.index()).copied().unwrap_or(false)),
+    );
+    for binding in bindings {
+        if let ConcreteSymbolKind::Func(fid) = binding.kind {
+            hash_u8(
+                &mut h,
+                u8::from(nw_bits.get(fid.index()).copied().unwrap_or(false)),
+            );
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 /// Content-addressed `WFC6_NS_OBJECT` key distinguishing native-only, native+`.wzir`,
 /// and lazy stub+`.wzir` object artifacts.
 #[allow(clippy::too_many_arguments)]
@@ -5697,6 +5856,35 @@ pub fn object_cache_key_with_kind(
         artifact_kind,
         wzir_bytes,
         false,
+        None,
+    )
+}
+
+/// Same as [`object_cache_key_with_kind`], additionally hashing any module-relevant
+/// symbols in `extern_nounwind` so `WFC6_NS_OBJECT` never serves stale unwind metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn object_cache_key_with_kind_and_nounwind(
+    build_id: &[u8; 32],
+    settings: &SessionCodegenSettings,
+    target: &TargetSpec,
+    emitter: &dyn CodegenEmitter,
+    opts: &EmitOptions,
+    module: &WzModule,
+    artifact_kind: ObjectArtifactKind,
+    wzir_bytes: Option<&[u8]>,
+    extern_nounwind: Option<&FxHashSet<String>>,
+) -> [u8; 32] {
+    object_cache_key_with_kind_inner(
+        build_id,
+        settings,
+        target,
+        emitter,
+        opts,
+        module,
+        artifact_kind,
+        wzir_bytes,
+        false,
+        extern_nounwind,
     )
 }
 
@@ -5711,6 +5899,7 @@ fn object_cache_key_with_kind_inner(
     artifact_kind: ObjectArtifactKind,
     wzir_bytes: Option<&[u8]>,
     wzir_matches_module: bool,
+    extern_nounwind: Option<&FxHashSet<String>>,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     hash_field(&mut h, b"WFC6-OBJ-v3");
@@ -5796,6 +5985,18 @@ fn object_cache_key_with_kind_inner(
         hash_debug_unit_info(&mut h, &module.debug);
     } else {
         hash_u8(&mut h, 0);
+    }
+
+    let relevant_nw = relevant_extern_nounwind_for_module(&module.ir, extern_nounwind);
+    if relevant_nw.is_empty() {
+        hash_u8(&mut h, 0);
+    } else {
+        hash_u8(&mut h, 1);
+        hash_field(&mut h, b"WFC6-OBJ-EXT-NW-v1");
+        hash_u64(&mut h, relevant_nw.len() as u64);
+        for sym in relevant_nw {
+            hash_str(&mut h, sym);
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -6964,8 +7165,17 @@ fn module_codegen(
         predefine_mono_item(&mut cx, mono_item, data);
     }
 
+    // Define statics before functions so same-CGU immutable `.rodata` statics (e.g.
+    // `zmij::STATIC_DATA`) already have their concrete bytes populated during MIR/SIMD lowering.
     for &(mono_item, _) in &cgu_items {
-        define_mono_item(&mut cx, mono_item);
+        if matches!(mono_item, MonoItem::Static(_)) {
+            define_mono_item(&mut cx, mono_item);
+        }
+    }
+    for &(mono_item, _) in &cgu_items {
+        if !matches!(mono_item, MonoItem::Static(_)) {
+            define_mono_item(&mut cx, mono_item);
+        }
     }
 
     // If this CGU holds the Rust entry point (or is the primary CGU for an
@@ -7086,6 +7296,7 @@ fn emit_module_artifacts(
     threads: usize,
     artifact_kind: ObjectArtifactKind,
     wzir_bytes: Option<&[u8]>,
+    extern_nounwind: Option<&FxHashSet<String>>,
 ) -> CompiledModule {
     let emitter = tm.emitter.as_ref();
     maybe_dump_ir_module(&module.name, &module.ir);
@@ -7205,6 +7416,7 @@ fn emit_module_artifacts(
                     artifact_kind,
                     eff_wzir,
                     wzir_from_current_module,
+                    extern_nounwind,
                 );
                 if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
                     let mut kh = blake3::Hasher::new();
@@ -7246,7 +7458,7 @@ fn emit_module_artifacts(
                     emit_lazy_stub_object(&module.name, &module.ir.target, payload)
                 }
                 ObjectArtifactKind::NativeWithWzir => emitter
-                    .emit_wz_object_with_mono_threads_demoted_and_patchable(
+                    .emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
                         module,
                         &module.ir.target,
                         opts,
@@ -7254,9 +7466,10 @@ fn emit_module_artifacts(
                         mono_info.as_ref(),
                         threads,
                         tm.patchable_o0,
+                        extern_nounwind,
                     ),
                 ObjectArtifactKind::NativeOnly => emitter
-                    .emit_wz_object_with_mono_threads_demoted_and_patchable(
+                    .emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
                         module,
                         &module.ir.target,
                         opts,
@@ -7264,6 +7477,7 @@ fn emit_module_artifacts(
                         mono_info.as_ref(),
                         threads,
                         tm.patchable_o0,
+                        extern_nounwind,
                     ),
             };
             match emit_res {
@@ -8705,7 +8919,7 @@ fn materialize_cross_crate_lto(
             vis_meta.apply_to(&mut wz_mod);
         }
         let path = outputs.temp_path_for_cgu(OutputType::Object, &saved_name);
-        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, true)
+        write_native_object_cached(tm, &opts, &wz_mod, fat_threads, &path, true, None)
             .map_err(|e| format!("FatLTO emission failed: {e}"))?;
         vec![CompiledModule {
             name: saved_name,
@@ -8868,6 +9082,7 @@ fn write_native_object_cached(
     threads: usize,
     out_path: &Path,
     is_post_lto_partition: bool,
+    extern_nounwind: Option<&FxHashSet<String>>,
 ) -> Result<(), String> {
     let emitter = tm.emitter.as_ref();
     let obj_cache = if opts.opt_level == OptLevel::None || is_post_lto_partition {
@@ -8883,7 +9098,7 @@ fn write_native_object_cached(
     };
     let cache_key = obj_cache.as_ref().and_then(|_| {
         build_id.map(|bid| {
-            let mut k = object_cache_key_with_kind(
+            let mut k = object_cache_key_with_kind_and_nounwind(
                 &bid,
                 &tm.settings,
                 &wz_mod.ir.target,
@@ -8892,6 +9107,7 @@ fn write_native_object_cached(
                 wz_mod,
                 ObjectArtifactKind::NativeOnly,
                 None,
+                extern_nounwind,
             );
             if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
                 let mut kh = blake3::Hasher::new();
@@ -8929,7 +9145,7 @@ fn write_native_object_cached(
     } else {
         None
     };
-    let obj_bytes = emitter.emit_wz_object_with_mono_threads_demoted_and_patchable(
+    let obj_bytes = emitter.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
         wz_mod,
         &wz_mod.ir.target,
         opts,
@@ -8937,6 +9153,7 @@ fn write_native_object_cached(
         mono_info.as_ref(),
         threads.max(1),
         tm.patchable_o0,
+        extern_nounwind,
     )?;
     if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
         let shared: Arc<[u8]> = obj_bytes.into();
@@ -9897,8 +10114,16 @@ fn emit_partitions_parallel(
             let mut wz_mod = WzModule::from_ir(merged_name.clone(), merged_ir);
             merged_meta.apply_to(&mut wz_mod);
             let out_path = outputs.temp_path_for_cgu(OutputType::Object, &merged_name);
-            write_native_object_cached(tm, opts, &wz_mod, total_budget, &out_path, true)
-                .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
+            write_native_object_cached(
+                tm,
+                opts,
+                &wz_mod,
+                total_budget,
+                &out_path,
+                true,
+                None,
+            )
+            .map_err(|e| format!("post-late FatLTO emission failed: {e}"))?;
             drop(wz_mod);
             drop(lease);
             return Ok(vec![CompiledModule {
@@ -9912,6 +10137,15 @@ fn emit_partitions_parallel(
                 global_asm_object: None,
             }]);
         }
+
+        // Refresh `extern_nounwind` after `late` opt, cross-partition dedup, and GC so
+        // `wz-arm64` sees every newly collapsed `Invoke -> Call` callee before emission.
+        let post_late_nounwind: Option<Arc<FxHashSet<String>>> = if n >= 2 {
+            recompute_partitions_extern_nounwind(&post_late, &[], 6)
+        } else {
+            post_early_nounwind
+        };
+        let post_late_nw_ref = post_late_nounwind.as_deref();
 
         // B2b: schedule post-dedup partitions largest-first for final demotion and emission.
         let mut emit_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_late
@@ -9961,10 +10195,18 @@ fn emit_partitions_parallel(
                                 hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
                                 vis_meta.apply_to(&mut wz_mod);
                             }
-                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
-                                .map_err(|e| {
-                                    format!("partition `{part_name}` emission failed: {e}")
-                                })?;
+                            write_native_object_cached(
+                                tm,
+                                opts,
+                                &wz_mod,
+                                intra_threads,
+                                &out_path,
+                                true,
+                                post_late_nw_ref,
+                            )
+                            .map_err(|e| {
+                                format!("partition `{part_name}` emission failed: {e}")
+                            })?;
                             drop(wz_mod);
                             Ok(CompiledModule {
                                 name: part_name,
@@ -9994,6 +10236,7 @@ fn emit_partitions_parallel(
         );
         let active_workers = AtomicUsize::new(worker_count);
         let dispatch_else = AtomicUsize::new(0);
+        let post_early_nw_ref = post_early_nounwind.as_deref();
 
         std::thread::scope(|scope| {
             for _ in 0..worker_count {
@@ -10041,10 +10284,18 @@ fn emit_partitions_parallel(
                                 hide_non_exported_exe_symbols(&mut wz_mod.ir, &mut vis_meta, pub_exp);
                                 vis_meta.apply_to(&mut wz_mod);
                             }
-                            write_native_object_cached(tm, opts, &wz_mod, intra_threads, &out_path, true)
-                                .map_err(|e| {
-                                    format!("partition `{part_name}` emission failed: {e}")
-                                })?;
+                            write_native_object_cached(
+                                tm,
+                                opts,
+                                &wz_mod,
+                                intra_threads,
+                                &out_path,
+                                true,
+                                post_early_nw_ref,
+                            )
+                            .map_err(|e| {
+                                format!("partition `{part_name}` emission failed: {e}")
+                            })?;
                             drop(wz_mod);
                             Ok(CompiledModule {
                                 name: part_name,
@@ -10306,6 +10557,7 @@ impl WriteBackendMethods for WzCodegenBackend {
             cg_threads,
             artifact_kind,
             pre_lto_wzir.as_deref(),
+            None,
         );
         drop(cg_lease);
         compiled
@@ -10465,6 +10717,7 @@ impl WriteBackendMethods for WzCodegenBackend {
             &opts,
             cg_threads,
             ObjectArtifactKind::NativeOnly,
+            None,
             None,
         );
         drop(cg_lease);
@@ -10675,6 +10928,7 @@ impl WriteBackendMethods for WzCodegenBackend {
                 1,
                 ObjectArtifactKind::LazyStubWithWzir,
                 None,
+                None,
             );
         }
 
@@ -10760,6 +11014,7 @@ impl WriteBackendMethods for WzCodegenBackend {
             cg_threads,
             artifact_kind,
             pre_lto_wzir.as_deref(),
+            thin.shared.data.extern_nounwind.as_deref(),
         );
         drop(cg_lease);
         compiled
@@ -11723,6 +11978,7 @@ mod tests {
             target: win_target,
             opt_level: OptLevel::None,
             min_insts: 0,
+            arm64_nounwind_by_fid: None,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -11836,6 +12092,7 @@ mod tests {
             target: win_target,
             opt_level: OptLevel::None,
             min_insts: 0,
+            arm64_nounwind_by_fid: None,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -12128,6 +12385,7 @@ mod tests {
             target: win_target,
             opt_level: OptLevel::None,
             min_insts: MONO_CACHE_O0_MIN_INSTS,
+            arm64_nounwind_by_fid: None,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -12218,6 +12476,7 @@ mod tests {
             target: arm_target,
             opt_level: OptLevel::None,
             min_insts: 0,
+            arm64_nounwind_by_fid: None,
             local_hits: AtomicU64::new(0),
             local_misses: AtomicU64::new(0),
             local_stores: AtomicU64::new(0),
@@ -13000,6 +13259,7 @@ mod tests {
             ObjectArtifactKind::NativeOnly,
             None,
             false,
+            None,
         );
         let k_with_relro = object_cache_key_with_kind_inner(
             &[3; 32],
@@ -13011,6 +13271,7 @@ mod tests {
             ObjectArtifactKind::NativeOnly,
             None,
             false,
+            None,
         );
         assert_ne!(k_no_relro, k_with_relro, "fold_relro must affect cache key");
 
@@ -13027,6 +13288,7 @@ mod tests {
             ObjectArtifactKind::NativeWithWzir,
             Some(&wzir_a),
             true,
+            None,
         );
         let k_wzir_b = object_cache_key_with_kind_inner(
             &[3; 32],
@@ -13038,6 +13300,7 @@ mod tests {
             ObjectArtifactKind::NativeWithWzir,
             Some(&wzir_b),
             true,
+            None,
         );
         assert_ne!(k_wzir_a, k_wzir_b, "distinct matching WZLT bytes must change cache key");
     }
@@ -13356,5 +13619,116 @@ mod tests {
         assert!(!is_mono_cache_enabled_with(Some("1"), Some("1"), Some("1")));
         assert!(!is_mono_cache_enabled_with(None, None, Some("0")));
         assert!(is_mono_cache_enabled_with(None, Some(""), None));
+    }
+
+    #[test]
+    fn extern_nounwind_hashes_relevant_subset_into_object_and_mono_keys() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let ext_a = mb.declare_extern(
+            "ext_callee_a",
+            IrSignature::new(vec![], vec![], wz_target::CallingConv::C),
+        );
+        let ext_b = mb.declare_extern(
+            "ext_callee_b",
+            IrSignature::new(vec![], vec![], wz_target::CallingConv::C),
+        );
+        let fid_local_wrap = mb.declare_function(
+            "local_wrap",
+            vec![],
+            vec![],
+            wz_target::CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid_local_wrap);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(ext_a, &[], wz_ir::TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let fid_caller = mb.declare_function(
+            "caller_fn",
+            vec![],
+            vec![],
+            wz_target::CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid_caller);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(fid_local_wrap, &[], wz_ir::TypeId::VOID, None, None);
+            let _ = ext_b;
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let ir = mb.finish();
+        let wz_mod = WzModule::from_ir("nw_key_mod".to_owned(), ir);
+        let st = settings();
+        let opts = EmitOptions::default();
+
+        let nw_empty: FxHashSet<String> = FxHashSet::default();
+        let nw_unrelated: FxHashSet<String> = ["unrelated_sym".to_owned()].into_iter().collect();
+        let nw_a: FxHashSet<String> = ["ext_callee_a".to_owned()].into_iter().collect();
+        let nw_b: FxHashSet<String> = ["ext_callee_b".to_owned()].into_iter().collect();
+        let nw_ab: FxHashSet<String> = ["ext_callee_a".to_owned(), "ext_callee_b".to_owned()]
+            .into_iter()
+            .collect();
+
+        let obj_key = |nw: Option<&FxHashSet<String>>| {
+            object_cache_key_with_kind_and_nounwind(
+                &[9; 32],
+                &st,
+                &target,
+                &Arm64Emitter,
+                &opts,
+                &wz_mod,
+                ObjectArtifactKind::NativeOnly,
+                None,
+                nw,
+            )
+        };
+        let k_none = obj_key(None);
+        assert_eq!(k_none, obj_key(Some(&nw_empty)));
+        assert_eq!(k_none, obj_key(Some(&nw_unrelated)));
+        let k_a = obj_key(Some(&nw_a));
+        let k_b = obj_key(Some(&nw_b));
+        let k_ab = obj_key(Some(&nw_ab));
+        assert_ne!(k_none, k_a);
+        assert_ne!(k_none, k_b);
+        assert_ne!(k_a, k_b);
+        assert_ne!(k_a, k_ab);
+
+        // Per-function mono key folds transitive ARM64 `nounwind` bits for `caller_fn`
+        // and its bound callee `local_wrap` (whose nounwind status depends transitively
+        // on `ext_callee_a` even though `caller_fn` never references `ext_callee_a` directly).
+        let base_key = [0x42u8; 32];
+        let bindings = [mono_cache::ConcreteSymbol {
+            kind: ConcreteSymbolKind::Func(fid_local_wrap),
+            abi_sig_hash: [0u8; 32],
+            rodata_content_hash: None,
+        }];
+        let mono_key = |nw: Option<&FxHashSet<String>>| {
+            let bits = wz_arm64::compute_nounwind_by_func_id(&wz_mod.ir, nw);
+            fold_arm64_nounwind_bits(base_key, fid_caller, &bindings, &bits)
+        };
+        let mk_none = mono_key(None);
+        assert_eq!(mk_none, mono_key(Some(&nw_empty)));
+        assert_eq!(mk_none, mono_key(Some(&nw_unrelated)));
+        assert_eq!(
+            mk_none,
+            mono_key(Some(&nw_b)),
+            "uncalled `ext_callee_b` must not perturb caller's mono key"
+        );
+        let mk_a = mono_key(Some(&nw_a));
+        let mk_ab = mono_key(Some(&nw_ab));
+        assert_ne!(
+            mk_none, mk_a,
+            "transitive local callee becoming nounwind via `ext_callee_a` must change mono key"
+        );
+        assert_eq!(
+            mk_a, mk_ab,
+            "uncalled `ext_callee_b` must not perturb caller's mono key when `ext_callee_a` is nounwind"
+        );
     }
 }
