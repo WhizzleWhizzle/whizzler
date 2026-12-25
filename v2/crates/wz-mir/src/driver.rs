@@ -2698,16 +2698,32 @@ fn mono_stats_logging_enabled() -> bool {
         || flag_on("WHIZZLER_OPT_TIME")
 }
 
-fn is_mono_cache_enabled() -> bool {
-    let disable = std::env::var("WHIZZLER_DISABLE_CACHE").ok();
-    if disable.as_deref().is_some_and(wz_runtime::keyword_flag_is_on) {
+fn is_mono_cache_enabled_with(
+    disable: Option<&str>,
+    generic_cache: Option<&str>,
+    enable_mono: Option<&str>,
+) -> bool {
+    if disable.is_some_and(wz_runtime::keyword_flag_is_on) {
         return false;
     }
-    let enable_mono = std::env::var("WHIZZLER_ENABLE_MONO_CACHE").ok();
-    match enable_mono.as_deref() {
+    if generic_cache.is_some_and(wz_runtime::keyword_flag_is_off) {
+        return false;
+    }
+    match enable_mono {
         Some(v) => wz_runtime::keyword_flag_default_on(v),
         None => true,
     }
+}
+
+fn is_mono_cache_enabled() -> bool {
+    let disable = std::env::var("WHIZZLER_DISABLE_CACHE").ok();
+    let generic_cache = std::env::var("WHIZZLER_GENERIC_CACHE").ok();
+    let enable_mono = std::env::var("WHIZZLER_ENABLE_MONO_CACHE").ok();
+    is_mono_cache_enabled_with(
+        disable.as_deref(),
+        generic_cache.as_deref(),
+        enable_mono.as_deref(),
+    )
 }
 
 /// At `-O0`, disable `mono_cache` by default (avoiding canonicalize/BLAKE3/cache-lock
@@ -8647,13 +8663,12 @@ fn materialize_cross_crate_lto(
             false,
             public_exe_exports.as_ref(),
         )?
-    } else if (mode == WzLtoMode::Fat && total_live_funcs <= 6000)
-        || (mode == WzLtoMode::Auto && total_live_funcs <= 4000)
-    {
+    } else if should_use_whole_module_fat_lto(mode, total_live_funcs) {
         // Whole-program FatLTO for small-to-medium reachable graphs (e.g. serde_json).
-        // Larger graphs (> 6000 funcs in Fat, > 4000 in Auto) automatically switch to
-        // parallel partitioned cross-crate ThinLTO to saturate all cores and stay well
-        // below the 65,279 COFF section limit.
+        // Larger graphs (> 6_000 funcs in Fat, > 4_000 in Auto) automatically switch to
+        // parallel partitioned cross-crate ThinLTO to saturate all cores, avoid single-module
+        // cross-crate inlining bloat on `just`/`bat`/`helix`, and stay well below the 65,279
+        // COFF section limit.
         let (merged_ir, merged_meta) =
             merge_lto_modules(reachable, Some(&external_roots))?;
         let mut wz_mod = WzModule::from_ir(format!("{krate}.wz_lto_p0"), merged_ir);
@@ -8824,6 +8839,20 @@ fn materialize_cross_crate_lto(
     }
 
     Ok(())
+}
+
+/// Returns `true` when the reachable call graph fits within the whole-module FatLTO
+/// budget for `mode`.
+///
+/// Graphs above `6_000` live functions in `Fat` (e.g. `just`, `bat`, `helix`) or `4_000`
+/// in `Auto` use parallel partitioned cross-crate ThinLTO to keep multi-core scaling,
+/// avoid cross-crate single-caller bloat, and stay below Windows' 65,279 COFF section limit.
+fn should_use_whole_module_fat_lto(mode: WzLtoMode, total_live_funcs: usize) -> bool {
+    match mode {
+        WzLtoMode::Fat => total_live_funcs <= 6_000,
+        WzLtoMode::Auto => total_live_funcs <= 4_000,
+        WzLtoMode::Thin | WzLtoMode::Off => false,
+    }
 }
 
 /// Emits or fetches from `WFC6_NS_OBJECT` a native-only object for an LTO partition
@@ -13297,5 +13326,35 @@ mod tests {
         let std_sym = &find_sym("RINvNtCs4core3fmt5write").symbol;
         assert_eq!(std_sym.linkage, ObjLinkage::Global);
         assert_eq!(std_sym.visibility, ObjVisibility::Hidden);
+    }
+
+    #[test]
+    fn whole_module_fat_lto_threshold_respects_mode_caps() {
+        assert!(should_use_whole_module_fat_lto(WzLtoMode::Fat, 4_900));
+        assert!(should_use_whole_module_fat_lto(WzLtoMode::Fat, 6_000));
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Fat, 6_001));
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Fat, 6_290));
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Fat, 7_986));
+
+        assert!(should_use_whole_module_fat_lto(WzLtoMode::Auto, 4_000));
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Auto, 4_001));
+
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Thin, 100));
+        assert!(!should_use_whole_module_fat_lto(WzLtoMode::Off, 100));
+    }
+
+    #[test]
+    fn mono_cache_enabled_honors_generic_cache_disable_keywords() {
+        assert!(is_mono_cache_enabled_with(None, None, None));
+        assert!(is_mono_cache_enabled_with(None, Some("1"), None));
+        assert!(is_mono_cache_enabled_with(None, Some("/tmp/wz-generic"), None));
+        assert!(!is_mono_cache_enabled_with(None, Some("0"), None));
+        assert!(!is_mono_cache_enabled_with(None, Some("false"), None));
+        assert!(!is_mono_cache_enabled_with(None, Some(" OFF "), None));
+        assert!(!is_mono_cache_enabled_with(None, Some("no"), None));
+        assert!(!is_mono_cache_enabled_with(None, Some("0"), Some("1")));
+        assert!(!is_mono_cache_enabled_with(Some("1"), Some("1"), Some("1")));
+        assert!(!is_mono_cache_enabled_with(None, None, Some("0")));
+        assert!(is_mono_cache_enabled_with(None, Some(""), None));
     }
 }

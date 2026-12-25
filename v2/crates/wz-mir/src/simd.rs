@@ -2261,22 +2261,27 @@ fn lower_simd_binop<'a, 'tcx>(
             }
         }
         if bx.cx().target.arch == wz_target::Arch::AArch64
-            && vty == TypeId::V128_I16
             && op == Opcode::Mul
+            && let Some((arr, elem_suffix, elem_ty, indexed_constraint)) = match vty {
+                TypeId::V128_I16 => Some(("8h", "h", TypeId::I16, "vreg_low16")),
+                TypeId::V128_I32 => Some(("4s", "s", TypeId::I32, "vreg")),
+                _ => None,
+            }
         {
             let indexed =
-                match_aarch64_lane_src_from_wz_val(bx, rhs, shape, TypeId::I16)
+                match_aarch64_lane_src_from_wz_val(bx, rhs, shape, elem_ty)
                     .map(|(src, idx)| (lhs, src, idx))
                     .or_else(|| {
-                        match_aarch64_lane_src_from_wz_val(bx, lhs, shape, TypeId::I16)
+                        match_aarch64_lane_src_from_wz_val(bx, lhs, shape, elem_ty)
                             .map(|(src, idx)| (rhs, src, idx))
                     });
             if let Some((vec_in, lane_src, idx)) = indexed {
                 let va = bx.ensure_scalar(vec_in, vty);
                 let vb = materialize_matched_lane_src(bx, lane_src);
-                let tmpl = format!("mul {{0:v}}.8h, {{1:v}}.8h, {{2:v}}.h[{idx}]");
+                let tmpl =
+                    format!("mul {{0:v}}.{arr}, {{1:v}}.{arr}, {{2:v}}.{elem_suffix}[{idx}]");
                 if let Some(res) =
-                    emit_aarch64_vreg_indexed_binop(bx, tmpl, va, vb, vty, "vreg_low16")
+                    emit_aarch64_vreg_indexed_binop(bx, tmpl, va, vb, vty, indexed_constraint)
                 {
                     return bx.ssa(res, vty);
                 }
@@ -4627,6 +4632,7 @@ fn find_safe_v128_window(
 fn is_immutable_rodata_object(obj: &wz_ir::DataObject) -> bool {
     !obj.writable
         && obj.section == wz_ir::DataSection::Rodata
+        && !obj.bytes.is_empty()
         && !matches!(
             obj.linkage,
             Linkage::WeakAny | Linkage::WeakOdr | Linkage::LinkOnceAny | Linkage::Common
@@ -4887,6 +4893,285 @@ fn lane_match_shape(elem_ty: TypeId) -> Option<(LaneType, u32, u32, u32, TypeId,
     }
 }
 
+/// Matches a lane of width `elem_ty` at byte offset `sub_byte` within a non-volatile
+/// `Opcode::Load` instruction `load_iid` of size `load_bytes`, without speculatively
+/// widening any stack/param/unknown load.
+fn match_aarch64_lane_src_from_load(
+    f: &wz_ir::Function,
+    m: Option<&wz_ir::Module>,
+    load_iid: wz_ir::InstId,
+    load_inst: &wz_ir::Inst,
+    load_bytes: i64,
+    sub_byte: i64,
+    elem_ty: TypeId,
+    depth: u8,
+) -> Option<(MatchedLaneSrc, u32)> {
+    if depth == 0 || load_inst.op != Opcode::Load || load_inst.flags.contains(InstFlags::VOLATILE) {
+        return None;
+    }
+    let (_, elem_bytes, _, max_lane, _, _, _) = lane_match_shape(elem_ty)?;
+    let elem_bytes_i64 = i64::from(elem_bytes);
+    if sub_byte < 0
+        || sub_byte % elem_bytes_i64 != 0
+        || sub_byte.checked_add(elem_bytes_i64)? > load_bytes
+    {
+        return None;
+    }
+    let ptr_v = ValueId::new(*f.inst_raw_operands(load_inst).first()?);
+    let (root, _, load_off) = match_ptr_root_and_const_offset(f, ptr_v, depth - 1)?;
+    let lane_off = load_off.checked_add(sub_byte)?;
+
+    // 1. Same-block stack-slot store-to-load forwarding (zero widening, no STLF stall).
+    if let PtrRoot::Slot(slot_raw) = root
+        && let Some((sv_id, delta)) =
+            find_same_block_slot_store(f, load_iid, slot_raw, load_off, load_bytes)
+        && delta >= 0
+    {
+        let sv_ty = f.value_type(sv_id)?;
+        let byte_pos = delta.checked_add(sub_byte)?;
+        if sv_ty.vec_info().is_some_and(|(w, _, _)| w == VecWidth::V128)
+            && byte_pos % elem_bytes_i64 == 0
+        {
+            let idx = u32::try_from(byte_pos / elem_bytes_i64).ok()?;
+            if idx <= max_lane {
+                return Some((MatchedLaneSrc::Vec(sv_id), idx));
+            }
+        } else if sv_ty == TypeId::I64
+            && delta.checked_add(load_bytes)? <= 8
+            && byte_pos % elem_bytes_i64 == 0
+            && let Some(inner_v128) = unwrap_v128_extract_lane0(f, sv_id)
+        {
+            let idx = u32::try_from(byte_pos / elem_bytes_i64).ok()?;
+            if idx <= max_lane {
+                return Some((MatchedLaneSrc::Vec(inner_v128), idx));
+            }
+        } else if sv_ty == elem_ty && delta == 0 && sub_byte == 0 && load_bytes == elem_bytes_i64 {
+            return match_aarch64_lane_src_from_ssa_depth(f, m, sv_id, elem_ty, depth - 1);
+        } else if let Some(sv_bits) = sv_ty.int_bits()
+            && (sv_bits == 32 || sv_bits == 64)
+            && delta.checked_add(load_bytes)? <= i64::from(sv_bits / 8)
+            && depth > 1
+            && let Some(sm) = f.value_meta(sv_id)
+            && !sm.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+            && let Some(si) = f.insts.get(wz_ir::InstId::new(sm.def).index())
+            && si.op == Opcode::Load
+        {
+            return match_aarch64_lane_src_from_load(
+                f,
+                m,
+                wz_ir::InstId::new(sm.def),
+                si,
+                i64::from(sv_bits / 8),
+                byte_pos,
+                elem_ty,
+                depth - 1,
+            );
+        }
+    }
+
+    // 2. Reuse an already-present same-block `Load(V128)` covering this lane.
+    let is_immutable_global = matches!(root, PtrRoot::GlobalData(did)
+        if m.and_then(|mod_| mod_.data_object(did))
+            .is_some_and(|obj| {
+                is_immutable_rodata_object(obj)
+                    && lane_off >= 0
+                    && lane_off
+                        .checked_add(elem_bytes_i64)
+                        .is_some_and(|end| (end as usize) <= obj.bytes.len())
+            }));
+    if let Some(hit) = find_same_block_v128_load(
+        f,
+        load_iid,
+        root,
+        lane_off,
+        elem_bytes_i64,
+        is_immutable_global,
+    ) {
+        return Some((MatchedLaneSrc::Vec(hit.0), hit.1));
+    }
+
+    // 3. Strictly bounds-checked immutable global `Rodata` `DataObject` -> hoisted `ConstVec`.
+    if let PtrRoot::GlobalData(did) = root
+        && let Some(module) = m
+        && let Some(hit) =
+            match_global_const_v128_window(module, did, lane_off, elem_bytes_i64, elem_ty)
+    {
+        return Some(hit);
+    }
+    None
+}
+
+fn match_aarch64_lane_src_from_i64_subbyte(
+    f: &wz_ir::Function,
+    m: Option<&wz_ir::Module>,
+    val_i64: ValueId,
+    sub_byte: i64,
+    elem_ty: TypeId,
+    depth: u8,
+) -> Option<(MatchedLaneSrc, u32)> {
+    if depth == 0 {
+        return None;
+    }
+    let (_, elem_bytes, _, max_lane, _, _, _) = lane_match_shape(elem_ty)?;
+    let elem_bytes_i64 = i64::from(elem_bytes);
+    if sub_byte < 0
+        || sub_byte % elem_bytes_i64 != 0
+        || sub_byte.checked_add(elem_bytes_i64)? > 8
+    {
+        return None;
+    }
+    let mut cur = val_i64;
+    let mut rem = depth;
+    while rem > 0 {
+        rem -= 1;
+        let meta = f.value_meta(cur)?;
+        if meta.ty != TypeId::I64 || meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let iid = wz_ir::InstId::new(meta.def);
+        let inst = f.insts.get(iid.index())?;
+        if inst.op == Opcode::Bitcast {
+            cur = ValueId::new(*f.inst_raw_operands(inst).first()?);
+            continue;
+        }
+        if inst.op == Opcode::VecExtractLane
+            && let Some(&src_raw) = f.inst_raw_operands(inst).first()
+            && f.value_type(ValueId::new(src_raw)) == Some(TypeId::V128_I64)
+        {
+            let k = u32::from(inst.aux);
+            if k <= 1 {
+                let idx = k * (8 / elem_bytes) + u32::try_from(sub_byte / elem_bytes_i64).ok()?;
+                if idx <= max_lane {
+                    return resolve_v128_lane_src(f, m, ValueId::new(src_raw), idx, elem_ty, rem);
+                }
+            }
+            return None;
+        }
+        if let Some(inner) = unwrap_v128_extract_lane0(f, cur) {
+            let idx = u32::try_from(sub_byte / elem_bytes_i64).ok()?;
+            if idx <= max_lane {
+                return resolve_v128_lane_src(f, m, inner, idx, elem_ty, rem);
+            }
+            return None;
+        }
+        if inst.op == Opcode::Load {
+            return match_aarch64_lane_src_from_load(f, m, iid, inst, 8, sub_byte, elem_ty, rem);
+        }
+        if let Some(splat_s) = match_packed_i64_uniform_splat(f, cur, elem_ty) {
+            return match_aarch64_lane_src_from_ssa_depth(f, m, splat_s, elem_ty, rem);
+        }
+        return None;
+    }
+    None
+}
+
+/// Peels `Bitcast`, `VecInsertLane`, and `VecSplat` wrappers around `(v, idx)` so lane
+/// consumers (`VecExtractLane`, `VecShuffle`, `dup`, indexed `mul`/`mla`/`sqdmulh`)
+/// bypass intermediate `VecInsertLane(zero, Load(I64, rodata + off), 0)` packing and share
+/// a single hoisted `GlobalConstVec` or existing `V128` load.
+fn resolve_v128_lane_src(
+    f: &wz_ir::Function,
+    m: Option<&wz_ir::Module>,
+    v: ValueId,
+    idx: u32,
+    elem_ty: TypeId,
+    depth: u8,
+) -> Option<(MatchedLaneSrc, u32)> {
+    let (_, elem_bytes, _, max_lane, expected_vty, _, _) = lane_match_shape(elem_ty)?;
+    if idx > max_lane {
+        return None;
+    }
+    let elem_bytes_i64 = i64::from(elem_bytes);
+    let byte_off = i64::from(idx) * elem_bytes_i64;
+    let mut cur = v;
+    let mut rem = depth;
+    while rem > 0 {
+        rem -= 1;
+        let Some(meta) = f.value_meta(cur) else {
+            break;
+        };
+        if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+            break;
+        }
+        let Some(inst) = f.insts.get(wz_ir::InstId::new(meta.def).index()) else {
+            break;
+        };
+        let ops = f.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::Bitcast => {
+                let Some(&src_raw) = ops.first() else {
+                    break;
+                };
+                let src = ValueId::new(src_raw);
+                if f.value_type(src)
+                    .and_then(|t| t.vec_info())
+                    .is_some_and(|(w, _, _)| w == VecWidth::V128)
+                {
+                    cur = src;
+                    continue;
+                }
+                break;
+            }
+            Opcode::VecInsertLane if meta.ty == TypeId::V128_I64 && ops.len() >= 2 => {
+                let half = i64::from(inst.aux);
+                if half <= 1
+                    && byte_off >= half * 8
+                    && byte_off + elem_bytes_i64 <= half * 8 + 8
+                {
+                    let sub_byte = byte_off - half * 8;
+                    if let Some(hit) = match_aarch64_lane_src_from_i64_subbyte(
+                        f,
+                        m,
+                        ValueId::new(ops[1]),
+                        sub_byte,
+                        elem_ty,
+                        rem,
+                    ) {
+                        return Some(hit);
+                    }
+                    break;
+                } else if half <= 1 {
+                    cur = ValueId::new(ops[0]);
+                    continue;
+                }
+                break;
+            }
+            Opcode::VecInsertLane if meta.ty == expected_vty && ops.len() >= 2 => {
+                if u32::from(inst.aux) == idx {
+                    if let Some(hit) = match_aarch64_lane_src_from_ssa_depth(
+                        f,
+                        m,
+                        ValueId::new(ops[1]),
+                        elem_ty,
+                        rem,
+                    ) {
+                        return Some(hit);
+                    }
+                    break;
+                }
+                cur = ValueId::new(ops[0]);
+            }
+            Opcode::VecSplat if meta.ty == expected_vty => {
+                let Some(&s_raw) = ops.first() else {
+                    break;
+                };
+                if let Some(hit) = match_aarch64_lane_src_from_ssa_depth(
+                    f,
+                    m,
+                    ValueId::new(s_raw),
+                    elem_ty,
+                    rem,
+                ) {
+                    return Some(hit);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    Some((MatchedLaneSrc::Vec(v), idx))
+}
+
 /// Recognizes an `I32` or `I16` scalar backed by lane `0..=3` (`.s[idx]`) or `0..=7`
 /// (`.h[idx]`) of a `V128` register, a same-block slot store / `V128` load, or a strictly
 /// bounds-checked immutable `Rodata` `DataObject` 16-byte window.
@@ -4898,7 +5183,7 @@ fn match_aarch64_lane_src_from_ssa(
     scalar: ValueId,
     elem_ty: TypeId,
 ) -> Option<(MatchedLaneSrc, u32)> {
-    match_aarch64_lane_src_from_ssa_depth(f, m, scalar, elem_ty, 6)
+    match_aarch64_lane_src_from_ssa_depth(f, m, scalar, elem_ty, 8)
 }
 
 fn match_aarch64_lane_src_from_ssa_depth(
@@ -4931,7 +5216,7 @@ fn match_aarch64_lane_src_from_ssa_depth(
             if matches!(src_ty.vec_info(), Some((VecWidth::V128, lane, _)) if lane == expected_lane)
                 && idx <= max_lane
             {
-                Some((MatchedLaneSrc::Vec(src), idx))
+                resolve_v128_lane_src(f, m, src, idx, elem_ty, depth - 1)
             } else {
                 None
             }
@@ -4947,7 +5232,7 @@ fn match_aarch64_lane_src_from_ssa_depth(
                 return None;
             }
             let si = f.insts.get(wz_ir::InstId::new(sm.def).index())?;
-            let (base, shift_bits) = if matches!(si.op, Opcode::LShr | Opcode::AShr) {
+            let (mut base, shift_bits) = if matches!(si.op, Opcode::LShr | Opcode::AShr) {
                 let [base_raw, sh_raw] = f.inst_raw_operands(si) else {
                     return None;
                 };
@@ -4960,7 +5245,22 @@ fn match_aarch64_lane_src_from_ssa_depth(
                 (src, 0)
             };
             let sub_lane = shift_bits / elem_bits;
-            let bm = f.value_meta(base)?;
+            let mut bm = f.value_meta(base)?;
+            for _ in 0..4 {
+                if bm.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                    return None;
+                }
+                let bi_tmp = f.insts.get(wz_ir::InstId::new(bm.def).index())?;
+                if bi_tmp.op == Opcode::Bitcast
+                    && let Some(&next_raw) = f.inst_raw_operands(bi_tmp).first()
+                    && f.value_type(ValueId::new(next_raw)) == Some(sm.ty)
+                {
+                    base = ValueId::new(next_raw);
+                    bm = f.value_meta(base)?;
+                } else {
+                    break;
+                }
+            }
             if bm.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
                 return None;
             }
@@ -4976,101 +5276,34 @@ fn match_aarch64_lane_src_from_ssa_depth(
                 {
                     let idx = k * (src_bits / elem_bits) + sub_lane;
                     if idx <= max_lane {
-                        return Some((MatchedLaneSrc::Vec(v), idx));
+                        return resolve_v128_lane_src(f, m, v, idx, elem_ty, depth - 1);
                     }
                 }
-            } else if bi.op == Opcode::Load
-                && !bi.flags.contains(InstFlags::VOLATILE)
-                && bm.ty == sm.ty
-                && let Some(&bp) = f.inst_raw_operands(bi).first()
-                && let Some((slot_raw, load_off)) =
-                    match_slot_and_const_offset(f, ValueId::new(bp), depth - 1)
-                && let Some((sv_id, delta)) = find_same_block_slot_store(
+            } else if bi.op == Opcode::Load && bm.ty == sm.ty {
+                return match_aarch64_lane_src_from_load(
                     f,
+                    m,
                     biid,
-                    slot_raw,
-                    load_off,
+                    bi,
                     i64::from(src_bits / 8),
-                )
-                && delta >= 0
-                && f.value_type(sv_id)
-                    .and_then(|t| t.vec_info())
-                    .is_some_and(|(w, _, _)| w == VecWidth::V128)
-            {
-                let byte_pos = delta + i64::from(shift_bits / 8);
-                if byte_pos % i64::from(elem_bytes) == 0 {
-                    let idx = (byte_pos / i64::from(elem_bytes)) as u32;
-                    if idx <= max_lane {
-                        return Some((MatchedLaneSrc::Vec(sv_id), idx));
-                    }
-                }
+                    i64::from(shift_bits / 8),
+                    elem_ty,
+                    depth - 1,
+                );
             }
             None
         }
-        Opcode::Load if meta.ty == elem_ty && !inst.flags.contains(InstFlags::VOLATILE) => {
-            let ptr_v = ValueId::new(*ops.first()?);
-            let (root, _, load_off) =
-                match_ptr_root_and_const_offset(f, ptr_v, depth - 1)?;
-            let elem_bytes_i64 = i64::from(elem_bytes);
-
-            // 1. Same-block stack-slot store-to-load forwarding (zero widening, no STLF stall).
-            if let PtrRoot::Slot(slot_raw) = root
-                && let Some((sv_id, delta)) =
-                    find_same_block_slot_store(f, iid, slot_raw, load_off, elem_bytes_i64)
-                && delta >= 0
-            {
-                let sv_ty = f.value_type(sv_id)?;
-                if sv_ty.vec_info().is_some_and(|(w, _, _)| w == VecWidth::V128)
-                    && delta % elem_bytes_i64 == 0
-                {
-                    let idx = (delta / elem_bytes_i64) as u32;
-                    if idx <= max_lane {
-                        return Some((MatchedLaneSrc::Vec(sv_id), idx));
-                    }
-                } else if sv_ty == TypeId::I64
-                    && delta + elem_bytes_i64 <= 8
-                    && delta % elem_bytes_i64 == 0
-                    && let Some(inner_v128) = unwrap_v128_extract_lane0(f, sv_id)
-                {
-                    let idx = (delta / elem_bytes_i64) as u32;
-                    if idx <= max_lane {
-                        return Some((MatchedLaneSrc::Vec(inner_v128), idx));
-                    }
-                } else if sv_ty == elem_ty && delta == 0 {
-                    return match_aarch64_lane_src_from_ssa_depth(
-                        f,
-                        m,
-                        sv_id,
-                        elem_ty,
-                        depth - 1,
-                    );
-                }
-            }
-
-            // 2. Reuse an already-present same-block `Load(V128)` covering this lane.
-            let is_immutable_global = matches!(root, PtrRoot::GlobalData(did)
-                if m.and_then(|mod_| mod_.data_object(did))
-                    .is_some_and(is_immutable_rodata_object));
-            if let Some(hit) = find_same_block_v128_load(
+        Opcode::Load if meta.ty == elem_ty => {
+            match_aarch64_lane_src_from_load(
                 f,
+                m,
                 iid,
-                root,
-                load_off,
-                elem_bytes_i64,
-                is_immutable_global,
-            ) {
-                return Some((MatchedLaneSrc::Vec(hit.0), hit.1));
-            }
-
-            // 3. Strictly bounds-checked immutable global `Rodata` `DataObject` -> hoisted `ConstVec`.
-            if let PtrRoot::GlobalData(did) = root
-                && let Some(module) = m
-                && let Some(hit) =
-                    match_global_const_v128_window(module, did, load_off, elem_bytes_i64, elem_ty)
-            {
-                return Some(hit);
-            }
-            None
+                inst,
+                i64::from(elem_bytes),
+                0,
+                elem_ty,
+                depth,
+            )
         }
         _ => None,
     }
@@ -5085,6 +5318,11 @@ fn match_aarch64_lane_src_from_v128_splat(
 ) -> Option<(MatchedLaneSrc, u32)> {
     let (_, _, _, max_lane, expected_vty, elem_suffix, arr_pair) = lane_match_shape(elem_ty)?;
     let expected_lanes = max_lane + 1;
+    let check_len = if low64_only {
+        (expected_lanes / 2) as usize
+    } else {
+        expected_lanes as usize
+    };
     let mut cur = vec_val;
     for _ in 0..6 {
         let meta = f.value_meta(cur)?;
@@ -5102,12 +5340,25 @@ fn match_aarch64_lane_src_from_v128_splat(
                 let s = ValueId::new(*ops.first()?);
                 return match_aarch64_lane_src_from_ssa(f, m, s, elem_ty);
             }
+            Opcode::VecInsertLane
+                if low64_only && meta.ty == TypeId::V128_I64 && inst.aux == 0 && ops.len() >= 2 =>
+            {
+                let s64 = ValueId::new(ops[1]);
+                if let Some(splat_s) = match_packed_i64_uniform_splat(f, s64, elem_ty) {
+                    return match_aarch64_lane_src_from_ssa(f, m, splat_s, elem_ty);
+                }
+                if let Some(inner) = unwrap_v128_extract_lane0(f, s64) {
+                    cur = inner;
+                    continue;
+                }
+                return None;
+            }
             Opcode::VecShuffle if meta.ty == expected_vty => {
                 let mask = f.aux_shuffles.get(inst.aux as usize)?.as_slice();
                 let &first = mask.first()?;
                 if mask.len() == expected_lanes as usize
                     && u32::from(first) < expected_lanes * 2
-                    && mask[1..].iter().all(|&x| x == first)
+                    && mask[1..check_len].iter().all(|&x| x == first)
                     && ops.len() >= 2
                 {
                     let (src_v, lane_idx) = if u32::from(first) < expected_lanes {
@@ -5119,7 +5370,7 @@ fn match_aarch64_lane_src_from_v128_splat(
                         .and_then(|t| t.vec_info())
                         .is_some_and(|(w, _, _)| w == VecWidth::V128)
                     {
-                        return Some((MatchedLaneSrc::Vec(src_v), lane_idx));
+                        return resolve_v128_lane_src(f, m, src_v, lane_idx, elem_ty, 6);
                     }
                 }
                 return None;
@@ -5133,7 +5384,7 @@ fn match_aarch64_lane_src_from_v128_splat(
                     max_lane,
                     low64_only,
                 ) {
-                    return Some((MatchedLaneSrc::Vec(src_v), lane_idx));
+                    return resolve_v128_lane_src(f, m, src_v, lane_idx, elem_ty, 6);
                 }
                 return None;
             }
@@ -5141,7 +5392,11 @@ fn match_aarch64_lane_src_from_v128_splat(
                 let ptr_v = ValueId::new(*ops.first()?);
                 let (slot_raw, load_off) = match_slot_and_const_offset(f, ptr_v, 5)?;
                 let (sv_id, delta) = find_same_block_slot_store(f, iid, slot_raw, load_off, 16)?;
-                if delta == 0 && f.value_type(sv_id) == Some(expected_vty) {
+                if delta == 0
+                    && f.value_type(sv_id)
+                        .and_then(|t| t.vec_info())
+                        .is_some_and(|(w, _, _)| w == VecWidth::V128)
+                {
                     cur = sv_id;
                 } else {
                     return None;
@@ -5294,7 +5549,9 @@ fn try_emit_aarch64_v128_mla_mls_indexed<'a, 'tcx>(
             match_mul_indexed_inline_asm(f, inst, arr, elem_suffix, max_lane)
             && f.value_type(vb) == Some(vty)
         {
-            (vb, MatchedLaneSrc::Vec(vsrc), i)
+            let (src, idx) = resolve_v128_lane_src(f, m, vsrc, i, elem_ty, 6)
+                .unwrap_or((MatchedLaneSrc::Vec(vsrc), i));
+            (vb, src, idx)
         } else if inst.op == Opcode::Mul {
             let [a_raw, b_raw] = f.inst_raw_operands(inst) else {
                 return None;
@@ -5374,7 +5631,7 @@ fn try_emit_aarch64_softvec_mla_mls<'a, 'tcx>(
         let st = bx.cx().state.borrow();
         let f = st.module.defined_func(bx.func)?;
         let m = Some(&st.module);
-        let pre_indexed = if let (WzValue::Ssa { val: mv, .. }, Some((_, elem_suffix, max_lane, constraint))) =
+        let pre_indexed = if let (WzValue::Ssa { val: mv, .. }, Some((elem_ty, elem_suffix, max_lane, constraint))) =
             (prod, indexed_info)
             && let Some(inner) = unwrap_v128_extract_lane0(f, mv)
             && let Some(im) = f.value_meta(inner)
@@ -5384,10 +5641,12 @@ fn try_emit_aarch64_softvec_mla_mls<'a, 'tcx>(
             && let Some((vb, vsrc, i)) =
                 match_mul_indexed_inline_asm(f, inst, arr, elem_suffix, max_lane)
         {
+            let (lane_src, idx) = resolve_v128_lane_src(f, m, vsrc, i, elem_ty, 6)
+                .unwrap_or((MatchedLaneSrc::Vec(vsrc), i));
             Some(SoftVecMlaMatch::Indexed {
                 vec_b: RecoveredVec64::V128(vb),
-                lane_src: MatchedLaneSrc::Vec(vsrc),
-                idx: i,
+                lane_src,
+                idx,
                 elem_suffix,
                 constraint,
             })
@@ -10376,6 +10635,402 @@ mod tests {
         assert_eq!(
             super::match_mul_indexed_inline_asm(f_dup, bad_mul_inst, "4h", "h", 7),
             None
+        );
+    }
+
+    #[test]
+    fn zmij_trunc_load_and_vec_insert_lane_coalesce_to_indexed_rodata() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let mut ro_bytes = vec![0u8; 64];
+        for i in 0u32..4 {
+            let start = 0x20 + (i * 4) as usize;
+            ro_bytes[start..start + 4].copy_from_slice(&(1000i32 + i as i32).to_le_bytes());
+        }
+        for i in 0u16..8 {
+            let start = 0x30 + (i * 2) as usize;
+            ro_bytes[start..start + 2].copy_from_slice(&(300i16 + i as i16).to_le_bytes());
+        }
+        let mut expect_m32 = [0u8; 16];
+        expect_m32.copy_from_slice(&ro_bytes[0x20..0x30]);
+        let mut expect_m16 = [0u8; 16];
+        expect_m16.copy_from_slice(&ro_bytes[0x30..0x40]);
+
+        let ro_id = mb.add_data("zmij_ro", 16, wz_ir::DataSection::Rodata, ro_bytes.clone());
+        let rw_id = mb.add_data("zmij_rw", 16, wz_ir::DataSection::Data, ro_bytes.clone());
+        let reloc_id = mb.add_data("zmij_reloc", 16, wz_ir::DataSection::Rodata, ro_bytes);
+        mb.add_data_reloc(reloc_id, 0x24, wz_ir::GlobalRef::Data(ro_id), 0);
+        // Opaque `extern "C" { static EXTERN_RO: [i32; 4]; }` (empty Rodata `bytes=[]`).
+        let ext_ro_id = mb.add_data("zmij_ext_ro_empty", 16, wz_ir::DataSection::Rodata, Vec::new());
+        let mut_fn = mb.declare_extern(
+            "c_mutate_ext_ro_18d",
+            wz_ir::Signature::new(vec![], vec![], CallingConv::C),
+        );
+
+        let fid = mb.declare_function(
+            "zmij_ro_trunc_indexed",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::V128_I32, TypeId::V128_I16],
+            vec![TypeId::V128_I16],
+            CallingConv::Rust,
+        );
+        let (
+            m32_0, m32_1, m32_2, m32_3, m16_0, m16_1,
+            dup_2s_ins, dup_4s_ins, mul_8h_ins,
+            shuf_low64, ins_splat_v64, ins_param_v64,
+            slot_fwd_hi, slot_fwd_clobbered,
+            vol_i64_lo, vol_i32_lo, rw_i64_lo, reloc_i64_lo,
+            deref_no_v128, deref_with_v128, deref_clobbered, deref_v128,
+            ext_ro_after_call,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.set_param_deref(0, 64, 16);
+            let deref_p = fb.param(0);
+            let unknown_p = fb.param(1);
+            let param_i64 = fb.param(2);
+            let v_in32 = fb.param(3);
+            let v_in16 = fb.param(4);
+
+            let ro_base = fb.addr_of_data(ro_id);
+            let off_20 = fb.const_int(TypeId::I64, 0x20);
+            let off_28 = fb.const_int(TypeId::I64, 0x28);
+            let off_30 = fb.const_int(TypeId::I64, 0x30);
+            let c16_32 = fb.const_int(TypeId::I32, 16);
+            let c32_64 = fb.const_int(TypeId::I64, 32);
+
+            let ro_p20 = fb.ptr_offset(ro_base, off_20);
+            let ro_p28 = fb.ptr_offset(ro_base, off_28);
+            let ro_p30 = fb.ptr_offset(ro_base, off_30);
+            let x13 = fb.load(ro_p20, TypeId::I64, 8);
+            let x10 = fb.load(ro_p28, TypeId::I64, 8);
+            let w10 = fb.load(ro_p30, TypeId::I32, 4);
+
+            m32_0 = fb.cast(Opcode::Trunc, x13, TypeId::I32);
+            let x13_hi = fb.binop(Opcode::LShr, InstFlags::NONE, x13, c32_64);
+            m32_1 = fb.cast(Opcode::Trunc, x13_hi, TypeId::I32);
+            m32_2 = fb.cast(Opcode::Trunc, x10, TypeId::I32);
+            let x10_hi = fb.binop(Opcode::LShr, InstFlags::NONE, x10, c32_64);
+            m32_3 = fb.cast(Opcode::Trunc, x10_hi, TypeId::I32);
+            m16_0 = fb.cast(Opcode::Trunc, w10, TypeId::I16);
+            let w10_hi = fb.binop(Opcode::LShr, InstFlags::NONE, w10, c16_32);
+            m16_1 = fb.cast(Opcode::Trunc, w10_hi, TypeId::I16);
+
+            // `VecInsertLane(zero, Load(I64, ro+off), 0)` feeding `dup` and indexed `mul`.
+            let z64 = fb.const_zero(TypeId::V128_I64);
+            let ins_20 = fb.vec_insert_lane(z64, 0, x13);
+            let ins_28 = fb.vec_insert_lane(z64, 0, x10);
+            let w10_64 = fb.load(ro_p30, TypeId::I64, 8);
+            let ins_30 = fb.vec_insert_lane(z64, 0, w10_64);
+            dup_2s_ins = fb
+                .inline_asm(
+                    AsmData {
+                        template: "dup {0:v}.2s, {1:v}.s[1]".to_owned(),
+                        operands: vec![
+                            AsmOperandKind::LateOut {
+                                constraint: "vreg".to_owned(),
+                                ty: TypeId::V128_I32,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: ins_20,
+                            },
+                        ],
+                        clobbers: Vec::new(),
+                        options: super::pure_asm_opts(),
+                    },
+                    TypeId::V128_I32,
+                )
+                .unwrap();
+            dup_4s_ins = fb
+                .inline_asm(
+                    AsmData {
+                        template: "dup {0:v}.4s, {1:v}.s[0]".to_owned(),
+                        operands: vec![
+                            AsmOperandKind::LateOut {
+                                constraint: "vreg".to_owned(),
+                                ty: TypeId::V128_I32,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: ins_28,
+                            },
+                        ],
+                        clobbers: Vec::new(),
+                        options: super::pure_asm_opts(),
+                    },
+                    TypeId::V128_I32,
+                )
+                .unwrap();
+            mul_8h_ins = fb
+                .inline_asm(
+                    AsmData {
+                        template: "mul {0:v}.8h, {1:v}.8h, {2:v}.h[1]".to_owned(),
+                        operands: vec![
+                            AsmOperandKind::LateOut {
+                                constraint: "vreg".to_owned(),
+                                ty: TypeId::V128_I16,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: v_in16,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg_low16".to_owned(),
+                                value: ins_30,
+                            },
+                        ],
+                        clobbers: Vec::new(),
+                        options: super::pure_asm_opts(),
+                    },
+                    TypeId::V128_I16,
+                )
+                .unwrap();
+
+            // Uniform low-64 `VecShuffle` (`[1, 1, 2, 3]`) and packed `VecInsertLane(V128_I64)`.
+            let ins_20_32 = fb.cast(Opcode::Bitcast, ins_20, TypeId::V128_I32);
+            shuf_low64 = fb.vec_shuffle(ins_20_32, v_in32, &[1, 1, 2, 3]);
+            let m32_0_64 = fb.cast(Opcode::ZExt, m32_0, TypeId::I64);
+            let m32_0_hi = fb.binop(Opcode::Shl, InstFlags::NONE, m32_0_64, c32_64);
+            let packed_m32_0 = fb.binop(Opcode::Or, InstFlags::NONE, m32_0_64, m32_0_hi);
+            ins_splat_v64 = fb.vec_insert_lane(z64, 0, packed_m32_0);
+            ins_param_v64 = fb.vec_insert_lane(z64, 0, param_i64);
+
+            // Same-block slot forwarding of an `I64` rodata load vs clobber barrier.
+            let slot = fb.create_slot(8, 8);
+            let sptr = fb.addr_of_slot(slot);
+            fb.store(sptr, x13, 8);
+            let s_reloaded = fb.load(sptr, TypeId::I64, 8);
+            let s_hi = fb.binop(Opcode::LShr, InstFlags::NONE, s_reloaded, c32_64);
+            slot_fwd_hi = fb.cast(Opcode::Trunc, s_hi, TypeId::I32);
+
+            // Negative cases: volatile, writable `.data`, overlapping reloc, unwidened `deref`.
+            let vol_x = fb.load_with_flags(ro_p20, TypeId::I64, 8, InstFlags::VOLATILE);
+            vol_i64_lo = fb.cast(Opcode::Trunc, vol_x, TypeId::I32);
+            let vol_w = fb.load_with_flags(ro_p30, TypeId::I32, 4, InstFlags::VOLATILE);
+            vol_i32_lo = fb.cast(Opcode::Trunc, vol_w, TypeId::I16);
+
+            let rw_base = fb.addr_of_data(rw_id);
+            let rw_p20 = fb.ptr_offset(rw_base, off_20);
+            let rw_x = fb.load(rw_p20, TypeId::I64, 8);
+            rw_i64_lo = fb.cast(Opcode::Trunc, rw_x, TypeId::I32);
+
+            let reloc_base = fb.addr_of_data(reloc_id);
+            let reloc_p20 = fb.ptr_offset(reloc_base, off_20);
+            let reloc_x = fb.load(reloc_p20, TypeId::I64, 8);
+            reloc_i64_lo = fb.cast(Opcode::Trunc, reloc_x, TypeId::I32);
+
+            let deref_p20 = fb.ptr_offset(deref_p, off_20);
+            let d_no = fb.load(deref_p20, TypeId::I64, 8);
+            deref_no_v128 = fb.cast(Opcode::Trunc, d_no, TypeId::I32);
+            deref_v128 = fb.load(deref_p20, TypeId::V128_I32, 16);
+            let d_yes = fb.load(deref_p20, TypeId::I64, 8);
+            let d_yes_hi = fb.binop(Opcode::LShr, InstFlags::NONE, d_yes, c32_64);
+            deref_with_v128 = fb.cast(Opcode::Trunc, d_yes_hi, TypeId::I32);
+
+            let zero32 = fb.const_int(TypeId::I32, 0);
+            fb.store(unknown_p, zero32, 4);
+            let s_clob = fb.load(sptr, TypeId::I64, 8);
+            slot_fwd_clobbered = fb.cast(Opcode::Trunc, s_clob, TypeId::I32);
+            let d_clob = fb.load(deref_p20, TypeId::I64, 8);
+            deref_clobbered = fb.cast(Opcode::Trunc, d_clob, TypeId::I32);
+
+            // Empty opaque `Rodata` `extern_data` must NOT reuse a `Load(V128)` across a `Call`.
+            let ext_ro_base = fb.addr_of_data(ext_ro_id);
+            let _ext_ro_v128 = fb.load(ext_ro_base, TypeId::V128_I32, 16);
+            fb.call(mut_fn, &[], TypeId::VOID, None, None);
+            let ext_ro_x = fb.load(ext_ro_base, TypeId::I64, 8);
+            let ext_ro_hi = fb.binop(Opcode::LShr, InstFlags::NONE, ext_ro_x, c32_64);
+            ext_ro_after_call = fb.cast(Opcode::Trunc, ext_ro_hi, TypeId::I32);
+
+            // Emit indexed `sqdmulh`/`mla` templates to verify constraint encoding.
+            let sq2 = fb
+                .inline_asm(
+                    AsmData {
+                        template: "sqdmulh {0:v}.2s, {1:v}.2s, {2:v}.s[0]".to_owned(),
+                        operands: vec![
+                            AsmOperandKind::LateOut {
+                                constraint: "vreg".to_owned(),
+                                ty: TypeId::V128_I32,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: v_in32,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: dup_2s_ins,
+                            },
+                        ],
+                        clobbers: Vec::new(),
+                        options: super::pure_asm_opts(),
+                    },
+                    TypeId::V128_I32,
+                )
+                .unwrap();
+            let _ = sq2;
+            let _ = dup_4s_ins;
+            let mla_h = fb
+                .inline_asm(
+                    AsmData {
+                        template: "mla {0:v}.8h, {1:v}.8h, {2:v}.h[1]".to_owned(),
+                        operands: vec![
+                            AsmOperandKind::InOut {
+                                constraint: "vreg".to_owned(),
+                                in_value: v_in16,
+                                out_ty: TypeId::V128_I16,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg".to_owned(),
+                                value: mul_8h_ins,
+                            },
+                            AsmOperandKind::In {
+                                constraint: "vreg_low16".to_owned(),
+                                value: v_in16,
+                            },
+                        ],
+                        clobbers: Vec::new(),
+                        options: super::pure_asm_opts(),
+                    },
+                    TypeId::V128_I16,
+                )
+                .unwrap();
+            fb.ret(&[mla_h]);
+            fb.finish();
+        }
+        let m = mb.finish();
+        wz_ir::verify_module(&m).expect("zmij trunc/load/insert_lane IR must verify");
+        let f = m.defined_func(fid).unwrap();
+
+        let expected_m32 = super::MatchedLaneSrc::GlobalConstVec {
+            bytes: expect_m32,
+            lane_ty: TypeId::I32,
+        };
+        let expected_m16 = super::MatchedLaneSrc::GlobalConstVec {
+            bytes: expect_m16,
+            lane_ty: TypeId::I16,
+        };
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m32_0, TypeId::I32),
+            Some((expected_m32, 0))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m32_1, TypeId::I32),
+            Some((expected_m32, 1))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m32_2, TypeId::I32),
+            Some((expected_m32, 2))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m32_3, TypeId::I32),
+            Some((expected_m32, 3))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m16_0, TypeId::I16),
+            Some((expected_m16, 0))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), m16_1, TypeId::I16),
+            Some((expected_m16, 1))
+        );
+
+        // `dup` and indexed `mul` unwrap `VecInsertLane(zero, Load(I64, ro+off), 0)`.
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(f, Some(&m), dup_2s_ins, TypeId::I32, true),
+            Some((expected_m32, 1))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(f, Some(&m), dup_4s_ins, TypeId::I32, false),
+            Some((expected_m32, 2))
+        );
+        let mul_inst =
+            &f.insts[wz_ir::InstId::new(f.value_meta(mul_8h_ins).unwrap().def).index()];
+        let (_, mul_vsrc, mul_idx) =
+            super::match_mul_indexed_inline_asm(f, mul_inst, "8h", "h", 7).unwrap();
+        assert_eq!(
+            super::resolve_v128_lane_src(f, Some(&m), mul_vsrc, mul_idx, TypeId::I16, 6),
+            Some((expected_m16, 1))
+        );
+
+        // `VecShuffle` low-64 uniform mask and `VecInsertLane(V128_I64)` uniform splat.
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(f, Some(&m), shuf_low64, TypeId::I32, false),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(f, Some(&m), shuf_low64, TypeId::I32, true),
+            Some((expected_m32, 1))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(
+                f,
+                Some(&m),
+                ins_splat_v64,
+                TypeId::I32,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_v128_splat(
+                f,
+                Some(&m),
+                ins_splat_v64,
+                TypeId::I32,
+                true
+            ),
+            Some((expected_m32, 0))
+        );
+        // Unknown param `i64` keeps its original `VecInsertLane` untouched.
+        assert_eq!(
+            super::resolve_v128_lane_src(f, Some(&m), ins_param_v64, 0, TypeId::I32, 6),
+            Some((super::MatchedLaneSrc::Vec(ins_param_v64), 0))
+        );
+
+        // Same-block forwarding + negative safety guards.
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), slot_fwd_hi, TypeId::I32),
+            Some((expected_m32, 1))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), slot_fwd_clobbered, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), vol_i64_lo, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), vol_i32_lo, TypeId::I16),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), rw_i64_lo, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), reloc_i64_lo, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), deref_no_v128, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), deref_with_v128, TypeId::I32),
+            Some((super::MatchedLaneSrc::Vec(deref_v128), 1))
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), deref_clobbered, TypeId::I32),
+            None
+        );
+        assert_eq!(
+            super::match_aarch64_lane_src_from_ssa(f, Some(&m), ext_ro_after_call, TypeId::I32),
+            None,
+            "empty opaque Rodata extern_data must never reuse Load(V128) across a Call"
         );
     }
 }
