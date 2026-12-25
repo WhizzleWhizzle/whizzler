@@ -235,7 +235,7 @@ fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) -> bool {
 }
 
 /// Classification of sysroot/response-file flags for macOS `/usr/bin/cc` bypass safety.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SysrootArgKind {
     /// No `-isysroot`, `--sysroot`, or `@response-file` in `args`.
@@ -249,7 +249,7 @@ enum SysrootArgKind {
 /// Scans `args` for `-isysroot`, `--sysroot`, and `@response-file` arguments.
 /// Response files (`@...`) are checked before flag parsing because Clang expands them
 /// before option processing; unrelated flag values (e.g. `-o -isysroot`) are skipped.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn scan_sysroot_args(args: &[OsString]) -> SysrootArgKind {
     if args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@")) {
         return SysrootArgKind::UnsafeToBypass;

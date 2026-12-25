@@ -155,7 +155,7 @@ impl SourceStamp {
             if hash_file(path) != Some(expected_hash) {
                 return StampCheck::Changed;
             }
-            return if has_live_delta() { StampCheck::Changed } else { StampCheck::Match };
+            return if has_inode_meta && has_live_delta() { StampCheck::Changed } else { StampCheck::Match };
         }
         if !has_inode_meta { StampCheck::Match } else { StampCheck::Changed }
     }
