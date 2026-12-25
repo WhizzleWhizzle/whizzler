@@ -802,14 +802,15 @@ fn is_non_eh_block(func: &Function, bb: BlockId) -> bool {
 /// 2. Onto exiting `Branch -> Phi` critical edges (for multi-predecessor match-exit blocks
 ///    like `memchr`/`memchr2`/`memchr3` NEON scan loops, creating at most 1 cold edge block
 ///    per `(pred, exit_bb)` and cloning cheap pure defs across `<= 4` edges).
-/// 3. Cloning cheap `PtrOffset`/`Add`/`Sub` defs into `2..=4` disjoint single-predecessor
-///    exit blocks when no single exit dominates every use.
+/// 3. Cloning cheap `PtrOffset`/`Add`/`Sub`/`Select`/cast defs into `2..=4` disjoint
+///    single-predecessor exit blocks when no single exit dominates every use.
 fn sink_loop_exit_only_defs(
     func: &mut Function,
     cfg: &CfgInfo,
     dom: &DomTree,
     loops: &LoopForest,
 ) -> ExitSinkOutcome {
+    let num_orig_blocks = func.blocks.len();
     let mut moved_any = false;
     let mut op_buf: Vec<ValueId> = Vec::with_capacity(4);
     let mut edge_blocks: FxHashMap<(BlockId, BlockId), BlockId> = FxHashMap::default();
@@ -948,6 +949,16 @@ fn sink_loop_exit_only_defs(
             op_buf.clear();
             for_each_safe_inst_use(func, &inst, |v| op_buf.push(v));
 
+            // If an earlier Shape 2 split in this round moved a consumer into a brand-new
+            // block not yet present in `dom`, defer this producer to the next recomputed round.
+            if split_in_loop
+                && sites.iter().any(|&(db, ib, _, _)| {
+                    db.index() >= num_orig_blocks || ib.index() >= num_orig_blocks
+                })
+            {
+                continue;
+            }
+
             // Shape 0 & 1: sink directly into a dominating non-EH exit block outside the loop
             // (LCA covers multi-predecessor exits with non-Phi uses, e.g. `memchr` match-exit
             // blocks where `hdr` dominates `found`; single-pred fallback preserves prior behavior).
@@ -1036,9 +1047,18 @@ fn sink_loop_exit_only_defs(
                     continue;
                 }
 
-                // Shape 3: clone cheap `PtrOffset`/`Add`/`Sub` across 2..=4 disjoint single-pred exits.
-                if matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
-                    && single_pred_exits.len() >= 2
+                // Shape 3: clone cheap `PtrOffset`/`Add`/`Sub`/`Select`/cast across 2..=4 disjoint single-pred exits.
+                if matches!(
+                    inst.op,
+                    Opcode::PtrOffset
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Select
+                        | Opcode::ZExt
+                        | Opcode::SExt
+                        | Opcode::Trunc
+                        | Opcode::Bitcast
+                ) && single_pred_exits.len() >= 2
                 {
                     let mut site_targets: Vec<BlockId> = Vec::with_capacity(sites.len());
                     let mut needed: Vec<BlockId> = Vec::new();
@@ -1118,12 +1138,15 @@ fn sink_loop_exit_only_defs(
 
             // Shape 2: every use is a `Phi` incoming on a non-EH exiting `Branch` edge
             // `pred -> exit_bb` outside the loop. Split the critical edge(s) (`<= 4`) so
-            // `PtrOffset`/`Add`/`Sub` (and pure exit-only casts) move completely out of the loop.
+            // `PtrOffset`/`Add`/`Sub`/`Select`/`ICmp` (and pure exit-only casts) move
+            // completely out of the loop.
             if matches!(
                 inst.op,
                 Opcode::PtrOffset
                     | Opcode::Add
                     | Opcode::Sub
+                    | Opcode::Select
+                    | Opcode::ICmp
                     | Opcode::ZExt
                     | Opcode::SExt
                     | Opcode::Trunc
@@ -1180,8 +1203,12 @@ fn sink_loop_exit_only_defs(
                 if !all_exiting_phi || edges.is_empty() || edges.len() > 4 {
                     continue;
                 }
-                // Only clone multi-edge defs when cheap single-op address/arithmetic math.
-                if edges.len() > 1 && !matches!(inst.op, Opcode::PtrOffset | Opcode::Add | Opcode::Sub)
+                // Only clone multi-edge defs when cheap single-op address/arithmetic/select math.
+                if edges.len() > 1
+                    && !matches!(
+                        inst.op,
+                        Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::Select
+                    )
                 {
                     continue;
                 }
@@ -1206,7 +1233,11 @@ fn sink_loop_exit_only_defs(
                             },
                         );
                         let term_id = func.blocks[pred.index()].last_inst;
-                        let start = func.insts[term_id.index()].ops_start as usize;
+                        let start = crate::passes::util::operand_pool_span(
+                            func,
+                            &func.insts[term_id.index()],
+                        )
+                        .0;
                         if BlockId::new(func.operand_pool[start + 1]) == exit_bb {
                             func.operand_pool[start + 1] = ebb.raw();
                         } else if BlockId::new(func.operand_pool[start + 2]) == exit_bb {
@@ -1220,8 +1251,9 @@ fn sink_loop_exit_only_defs(
                 }
 
                 let first_edge_bb = created_edge_bbs[0];
-                let first_jump = func.blocks[first_edge_bb.index()].last_inst;
-                move_inst_before(func, iid, first_jump);
+                let first_before = find_insert_point(func, first_edge_bb, res)
+                    .unwrap_or_else(|| func.blocks[first_edge_bb.index()].last_inst);
+                move_inst_before(func, iid, first_before);
                 for &op in &op_buf {
                     if let Some(op_sites) = use_sites.get_mut(&op) {
                         for site in op_sites.iter_mut() {
@@ -1234,8 +1266,9 @@ fn sink_loop_exit_only_defs(
                 }
                 for (edge_idx, &(pred, exit_bb)) in edges.iter().enumerate().skip(1) {
                     let ebb = created_edge_bbs[edge_idx];
-                    let jump_id = func.blocks[ebb.index()].last_inst;
-                    let clone_v = clone_pure_inst_before(func, inst, jump_id);
+                    let before = find_insert_point(func, ebb, res)
+                        .unwrap_or_else(|| func.blocks[ebb.index()].last_inst);
+                    let clone_v = clone_pure_inst_before(func, inst, before);
                     let clone_iid = InstId::new(func.values[clone_v.index()].def);
                     for &(s_pred, s_exit, phi_iid, is_phi) in &sites_snapshot {
                         if is_phi && s_pred == pred && s_exit == exit_bb {
@@ -2440,5 +2473,90 @@ mod tests {
             2,
             "sunk Add must land in bb_found before its user"
         );
+    }
+
+    #[test]
+    fn sink_loop_exit_only_select_and_three_ptr_offsets_on_cold_exit_edge() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sink_neon_replace_bytes_offsets",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        let (bb_hdr, bb_found);
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let n = fb.param(1);
+            let bb0 = fb.create_block();
+            bb_hdr = fb.create_block();
+            let bb_latch = fb.create_block();
+            bb_found = fb.create_block();
+            let bb_done = fb.create_block();
+
+            fb.switch_to_block(bb0);
+            let c0 = fb.const_zero(TypeId::I64);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let c32 = fb.const_int(TypeId::I64, 32);
+            let c48 = fb.const_int(TypeId::I64, 48);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let zero_p = fb.const_zero(TypeId::PTR);
+            let pre_hit = fb.icmp(ICmpPred::Eq, n, c0);
+            fb.branch(pre_hit, bb_found, bb_hdr);
+
+            fb.switch_to_block(bb_hdr);
+            let (p_phi, p) = fb.phi(TypeId::PTR, &[(bb0, base)]);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(bb0, c0)]);
+            // Three cold-exit-only PtrOffsets feeding a Select pushed to a multi-pred exit Phi.
+            let p16 = fb.ptr_offset(p, c16);
+            let p32 = fb.ptr_offset(p, c32);
+            let p48 = fb.ptr_offset(p, c48);
+            let b = fb.load(p, TypeId::I8, 1);
+            let b64 = fb.cast(Opcode::ZExt, b, TypeId::I64);
+            let m1 = fb.icmp(ICmpPred::Eq, b64, c1);
+            let m2 = fb.icmp(ICmpPred::Eq, b64, c2);
+            let sel_a = fb.select(m1, p16, p32);
+            let sel_b = fb.select(m2, p48, sel_a);
+            let hit = fb.icmp(ICmpPred::Ne, b64, c0);
+            fb.branch(hit, bb_found, bb_latch);
+
+            fb.switch_to_block(bb_latch);
+            let p_next = fb.ptr_offset(p, c64);
+            let i_next = fb.add(i, c64);
+            let cont = fb.icmp(ICmpPred::Ult, i_next, n);
+            fb.add_phi_incoming(p_phi, bb_latch, p_next);
+            fb.add_phi_incoming(i_phi, bb_latch, i_next);
+            fb.branch(cont, bb_hdr, bb_done);
+
+            fb.switch_to_block(bb_found);
+            let (_, out_p) = fb.phi(TypeId::PTR, &[(bb0, zero_p), (bb_hdr, sel_b)]);
+            fb.ret(&[out_p]);
+
+            fb.switch_to_block(bb_done);
+            fb.ret(&[zero_p]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        let mut analyses = FunctionAnalysisCache::default();
+        SinkColdDefsPass
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let hdr_ops = block_ops(f, bb_hdr);
+        assert!(
+            !hdr_ops.contains(&Opcode::PtrOffset),
+            "all 3 cold-exit PtrOffsets must sink out of hot loop header, got {hdr_ops:?}"
+        );
+        assert!(
+            !hdr_ops.contains(&Opcode::Select),
+            "cold-exit Select chain must sink out of hot loop header, got {hdr_ops:?}"
+        );
+        let _ = bb_found;
     }
 }
