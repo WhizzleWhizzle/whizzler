@@ -84,20 +84,22 @@ fn clear_splice_skip(artifact: &Path) {
 /// mid-build same-size, same-mtime edit from being misrecorded as clean.
 fn meta_changed_at_or_after(meta: &std::fs::Metadata, started: SystemTime) -> bool {
     let modified_after = meta.modified().map_or(true, |m| m >= started);
-    if modified_after {
-        return true;
-    }
     #[cfg(unix)]
     {
+        if modified_after {
+            return true;
+        }
         use std::os::unix::fs::MetadataExt;
         if let (Ok(secs), Ok(nsecs)) = (u64::try_from(meta.ctime()), u32::try_from(meta.ctime_nsec())) {
             let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
-            if ctime >= started {
-                return true;
-            }
+            return ctime >= started;
         }
+        false
     }
-    false
+    #[cfg(not(unix))]
+    {
+        modified_after
+    }
 }
 
 /// At most this many crates may be dirty (exactly one on the x86-64 leaf path).
