@@ -1075,6 +1075,10 @@ pub struct MachineModuleCode {
     /// Outlined machine-level functions emitted directly into the object module
     /// (e.g. Windows MSVC SEH `?catch$N`/`?dtor$N` funclets and outlined cold tails).
     pub extra_functions: Vec<ObjDefinedFunction>,
+    /// Functions assembled from module-level `global_asm!` blocks. Entries whose
+    /// `symbol.id` matches an existing `obj.extern_symbols` entry promote that
+    /// declaration in-place so intra-object calls resolve directly to the defined body.
+    pub global_asm_functions: Vec<ObjDefinedFunction>,
 }
 
 /// Callback producing machine code once object symbol ids are assigned.
@@ -1869,8 +1873,39 @@ fn build_object_module_with_meta(
                 }
             }
         }
+        for gfn in &mc.global_asm_functions {
+            let decl = &gfn.symbol;
+            let lname = decl.linker_name(obj_fmt);
+            if decl.id.0 < first_free_sym {
+                let Some(pos) = obj
+                    .extern_symbols
+                    .iter()
+                    .position(|ext| ext.id == decl.id && ext.linker_name(obj_fmt) == lname)
+                else {
+                    return Err(format!(
+                        "wz-mir: global_asm function `{}` (id {}) does not match an extern symbol",
+                        decl.name, decl.id.0
+                    ));
+                };
+                obj.extern_symbols.swap_remove(pos);
+            } else {
+                if !seen_extra_ids.insert(decl.id) {
+                    return Err(format!(
+                        "wz-mir: duplicate extra symbol id {} on global_asm function `{}`",
+                        decl.id.0, decl.name
+                    ));
+                }
+                if !seen_linker_names.insert(LinkerNameKey::from_linker_name(lname.clone())) {
+                    return Err(format!(
+                        "wz-mir: global_asm function `{}` collides with existing linker symbol `{lname}`",
+                        decl.name
+                    ));
+                }
+            }
+        }
         obj.extern_symbols.append(&mut mc.extra_externs);
         obj.functions.append(&mut mc.extra_functions);
+        obj.functions.append(&mut mc.global_asm_functions);
     }
 
     Ok(obj)
@@ -2397,7 +2432,7 @@ impl Arm64Emitter {
                     ..MachineFunctionCode::default()
                 });
             }
-            let extra_externs = compiled
+            let mut extra_externs: Vec<SymbolDecl> = compiled
                 .helper_externs
                 .into_iter()
                 .map(|h| {
@@ -2417,6 +2452,17 @@ impl Arm64Emitter {
                     }
                 })
                 .collect();
+            for ge in compiled.global_asm_externs {
+                extra_externs.push(SymbolDecl {
+                    id: ObjSymbolId(ge.sym.0),
+                    name: ge.name,
+                    linkage: ObjLinkage::External,
+                    visibility: ObjVisibility::Default,
+                    kind: SymbolKind::Function,
+                    weak_import: false,
+                    verbatim_name: true,
+                });
+            }
             let extra_functions = compiled
                 .outlined_functions
                 .into_iter()
@@ -2447,10 +2493,36 @@ impl Arm64Emitter {
                     }
                 })
                 .collect();
+            let global_asm_functions = compiled
+                .global_asm_functions
+                .into_iter()
+                .map(|gf| ObjDefinedFunction {
+                    symbol: SymbolDecl {
+                        id: ObjSymbolId(gf.sym.0),
+                        name: gf.name,
+                        linkage: gf.linkage,
+                        visibility: gf.visibility,
+                        kind: SymbolKind::Function,
+                        weak_import: false,
+                        verbatim_name: true,
+                    },
+                    bytes: gf.bytes,
+                    align: gf.align,
+                    relocs: gf.relocs,
+                    unwind: None,
+                    cold: false,
+                    address_significant: true,
+                    comdat: None,
+                    section_override: None,
+                    line_entries: Vec::new(),
+                    local_vars: Vec::new(),
+                })
+                .collect();
             Ok(MachineModuleCode {
                 functions,
                 extra_externs,
                 extra_functions,
+                global_asm_functions,
             })
         };
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
@@ -4037,6 +4109,7 @@ impl X86_64Emitter {
                 functions,
                 extra_externs,
                 extra_functions,
+                global_asm_functions: Vec::new(),
             })
         };
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
@@ -6115,6 +6188,16 @@ impl WzTargetMachine {
         self.remaining_cgus.load(AtomicOrdering::Acquire).max(1)
     }
 
+    #[inline]
+    pub(crate) fn remaining_cgus_counter(&self) -> &AtomicUsize {
+        self.remaining_cgus.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn optimizer_name(&self) -> &str {
+        self.optimizer.name()
+    }
+
     /// Configures lazy `.rlib`, `.wzir` embedding, and deferred local codegen flags
     /// from the resolved crate types and backend environment.
     pub fn with_lto_policy(
@@ -6163,7 +6246,7 @@ impl WzTargetMachine {
     pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
         let object_options = ObjectOptions {
             fold_identical: opt_level != OptLevel::None,
-            fold_rodata: true,
+            fold_rodata: opt_level != OptLevel::None,
             fold_relro: opt_level.is_optimized(),
             cold_section_split: matches!(
                 opt_level,
@@ -6492,6 +6575,11 @@ impl WzCodegenBackend {
         &self.env
     }
 
+    #[inline]
+    pub(crate) fn record_dispatched_cgu(&self) {
+        self.dispatched_cgus.0.fetch_add(1, AtomicOrdering::AcqRel);
+    }
+
     /// Identity of the emitter this backend will use.
     pub fn emitter_identity(&self) -> String {
         self.emitter.0.identity()
@@ -6596,23 +6684,27 @@ impl CodegenBackend for WzCodegenBackend {
         *PENDING_DIRECT_DRIVER_BASELINE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let actual_cgus = tcx
-            .collect_and_partition_mono_items(())
-            .codegen_units
-            .len()
-            .max(1);
+        let raw_cgu_count = tcx.collect_and_partition_mono_items(()).codegen_units.len();
+        let actual_cgus = raw_cgu_count.max(1);
         let remaining_cgus = Arc::new(AtomicUsize::new(actual_cgus));
         let dispatched_cgus = Arc::new(AtomicUsize::new(0));
         let mut backend = self.clone();
         backend.remaining_cgus = IntoDynSyncSend(Arc::clone(&remaining_cgus));
         backend.dispatched_cgus = IntoDynSyncSend(Arc::clone(&dispatched_cgus));
-        let ongoing = codegen_crate(backend, tcx);
-        // Any CGUs skipped by incremental reuse (`WorkProduct` green hits) never run
-        // `codegen`/`serialize_module`, so subtract them immediately so active red CGUs
-        // can burst across idle cores without waiting on ghost peers.
-        let dispatched = dispatched_cgus.load(AtomicOrdering::Acquire);
-        let skipped = actual_cgus.saturating_sub(dispatched);
-        saturating_sub_atomic(&remaining_cgus, skipped);
+        let ongoing_box: Box<dyn Any> =
+            if crate::parallel_cgu::can_use_parallel_fused_o0(&backend, tcx, raw_cgu_count) {
+                let parallel = crate::parallel_cgu::start_parallel_fused_codegen(backend, tcx);
+                Box::new(WzOngoingCodegen::ParallelFused(parallel))
+            } else {
+                let ongoing = codegen_crate(backend, tcx);
+                // Any CGUs skipped by incremental reuse (`WorkProduct` green hits) never run
+                // `codegen`/`serialize_module`, so subtract them immediately so active red CGUs
+                // can burst across idle cores without waiting on ghost peers.
+                let dispatched = dispatched_cgus.load(AtomicOrdering::Acquire);
+                let skipped = actual_cgus.saturating_sub(dispatched);
+                saturating_sub_atomic(&remaining_cgus, skipped);
+                Box::new(WzOngoingCodegen::Ssa(ongoing))
+            };
         let hook = POST_CODEGEN_TCX_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6627,7 +6719,7 @@ impl CodegenBackend for WzCodegenBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pending);
         }
-        Box::new(ongoing)
+        ongoing_box
     }
 
     fn join_codegen(
@@ -6635,13 +6727,16 @@ impl CodegenBackend for WzCodegenBackend {
         ongoing_codegen: Box<dyn Any>,
         sess: &Session,
         incr_comp_session: Option<&IncrCompSession>,
-        _outputs: &OutputFilenames,
+        outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
         let ongoing = ongoing_codegen
-            .downcast::<OngoingCodegen<Self>>()
-            .expect("ongoing_codegen must be OngoingCodegen<WzCodegenBackend>");
-        let result = ongoing.join(sess, incr_comp_session, crate_info);
+            .downcast::<WzOngoingCodegen>()
+            .expect("ongoing_codegen must be WzOngoingCodegen");
+        let result = match *ongoing {
+            WzOngoingCodegen::Ssa(ongoing) => ongoing.join(sess, incr_comp_session, crate_info),
+            WzOngoingCodegen::ParallelFused(parallel) => parallel.join(sess, outputs),
+        };
         let end_us = crate::timings::epoch_micros();
         let start_us = BACKEND_START_US.swap(0, AtomicOrdering::Relaxed);
         let krate = crate_info.local_crate_name.as_str();
@@ -6808,6 +6903,11 @@ fn direct_delta_baseline_path() -> Option<PathBuf> {
 }
 
 static BACKEND_START_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+enum WzOngoingCodegen {
+    Ssa(OngoingCodegen<WzCodegenBackend>),
+    ParallelFused(crate::parallel_cgu::ParallelFusedCodegen),
+}
 static PENDING_DIRECT_DRIVER_BASELINE: std::sync::Mutex<
     Option<crate::delta_compile::PendingDriverBaseline>,
 > = std::sync::Mutex::new(None);
@@ -6915,7 +7015,7 @@ impl ExtraBackendMethods for WzCodegenBackend {
     }
 }
 
-fn module_codegen(
+pub(crate) fn module_codegen(
     backend: &WzCodegenBackend,
     tcx: TyCtxt<'_>,
     cgu_name: Symbol,
@@ -7058,6 +7158,41 @@ pub fn emit_lazy_stub_object(
         .map_err(|e| format!("failed to emit lazy stub object for `{module_name}`: {e}"))
 }
 
+/// Minimal subset of `ModuleConfig` flags required by [`emit_module_artifacts_fallible`].
+#[derive(Clone, Copy)]
+pub(crate) struct EmitArtifactFlags {
+    pub emit_ir: bool,
+    pub emit_bc: bool,
+    pub emit_asm: bool,
+    pub emit_obj: EmitObj,
+}
+
+impl EmitArtifactFlags {
+    fn from_module_config(config: &ModuleConfig) -> Self {
+        Self {
+            emit_ir: config.emit_ir,
+            emit_bc: config.emit_bc,
+            emit_asm: config.emit_asm,
+            emit_obj: config.emit_obj,
+        }
+    }
+}
+
+pub(crate) fn resolve_artifact_kind(
+    module: &ModuleCodegen<WzModule>,
+    tm: &WzTargetMachine,
+) -> ObjectArtifactKind {
+    let regular_no_asm =
+        module.kind == ModuleKind::Regular && module.module_llvm.ir.global_asm.is_empty();
+    if regular_no_asm && (tm.lazy_rlib || tm.defer_local_codegen) {
+        ObjectArtifactKind::LazyStubWithWzir
+    } else if regular_no_asm && tm.embed_wzir {
+        ObjectArtifactKind::NativeWithWzir
+    } else {
+        ObjectArtifactKind::NativeOnly
+    }
+}
+
 fn emit_module_artifacts(
     cgcx: &CodegenContext,
     shared_emitter: &SharedEmitter,
@@ -7070,6 +7205,32 @@ fn emit_module_artifacts(
     artifact_kind: ObjectArtifactKind,
     wzir_bytes: Option<&[u8]>,
 ) -> CompiledModule {
+    emit_module_artifacts_fallible(
+        &cgcx.output_filenames,
+        module,
+        kind,
+        EmitArtifactFlags::from_module_config(config),
+        tm,
+        opts,
+        threads,
+        artifact_kind,
+        wzir_bytes,
+    )
+    .unwrap_or_else(|e| emit_shared_fatal(shared_emitter, e))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_module_artifacts_fallible(
+    output_filenames: &OutputFilenames,
+    module: &mut WzModule,
+    kind: ModuleKind,
+    flags: EmitArtifactFlags,
+    tm: &WzTargetMachine,
+    opts: &EmitOptions,
+    threads: usize,
+    artifact_kind: ObjectArtifactKind,
+    wzir_bytes: Option<&[u8]>,
+) -> Result<CompiledModule, String> {
     let emitter = tm.emitter.as_ref();
     maybe_dump_ir_module(&module.name, &module.ir);
 
@@ -7078,67 +7239,39 @@ fn emit_module_artifacts(
     let mut ir_path = None;
     let mut bytecode_path = None;
 
-    if config.emit_ir {
-        let path = cgcx
-            .output_filenames
-            .temp_path_for_cgu(OutputType::LlvmAssembly, &module.name);
+    if flags.emit_ir {
+        let path = output_filenames.temp_path_for_cgu(OutputType::LlvmAssembly, &module.name);
         let text = print_module(&module.ir);
-        if let Err(e) = fs::write(&path, text) {
-            emit_shared_fatal(
-                shared_emitter,
-                format!("failed to write wz-ir `{}`: {e}", path.display()),
-            );
-        }
+        fs::write(&path, text)
+            .map_err(|e| format!("failed to write wz-ir `{}`: {e}", path.display()))?;
         ir_path = Some(path);
     }
 
-    if config.emit_bc || config.emit_obj == EmitObj::Bitcode {
-        let path = cgcx
-            .output_filenames
-            .temp_path_for_cgu(OutputType::Bitcode, &module.name);
-        match encode_wzlt_bundle_full(module, true) {
-            Ok(bytes) => {
-                if let Err(e) = fs::write(&path, &bytes) {
-                    emit_shared_fatal(
-                        shared_emitter,
-                        format!("failed to write WZLT bitcode `{}`: {e}", path.display()),
-                    );
-                }
-                bytecode_path = Some(path);
-            }
-            Err(e) => emit_shared_fatal(shared_emitter, e),
-        }
+    if flags.emit_bc || flags.emit_obj == EmitObj::Bitcode {
+        let path = output_filenames.temp_path_for_cgu(OutputType::Bitcode, &module.name);
+        let bytes = encode_wzlt_bundle_full(module, true)?;
+        fs::write(&path, &bytes)
+            .map_err(|e| format!("failed to write WZLT bitcode `{}`: {e}", path.display()))?;
+        bytecode_path = Some(path);
     }
 
-    if config.emit_asm || matches!(config.emit_obj, EmitObj::ObjectCode(_)) {
+    if flags.emit_asm || matches!(flags.emit_obj, EmitObj::ObjectCode(_)) {
         // Demote `AvailableExternally` imports and GC unreachable ThinLTO clones in place
         // once before emission so backend emitters receive a clean module and avoid
         // cloning the entire `IrModule`.
         demote_available_externally_in_place(&mut module.ir);
     }
 
-    if config.emit_asm {
-        let path = cgcx
-            .output_filenames
-            .temp_path_for_cgu(OutputType::Assembly, &module.name);
-        match emitter.emit_assembly(&module.ir, &module.ir.target, opts) {
-            Ok(asm) => {
-                if let Err(e) = fs::write(&path, asm) {
-                    emit_shared_fatal(
-                        shared_emitter,
-                        format!("failed to write asm `{}`: {e}", path.display()),
-                    );
-                }
-                assembly_path = Some(path);
-            }
-            Err(e) => emit_shared_fatal(shared_emitter, e),
-        }
+    if flags.emit_asm {
+        let path = output_filenames.temp_path_for_cgu(OutputType::Assembly, &module.name);
+        let asm = emitter.emit_assembly(&module.ir, &module.ir.target, opts)?;
+        fs::write(&path, asm)
+            .map_err(|e| format!("failed to write asm `{}`: {e}", path.display()))?;
+        assembly_path = Some(path);
     }
 
-    if matches!(config.emit_obj, EmitObj::ObjectCode(_)) {
-        let path = cgcx
-            .output_filenames
-            .temp_path_for_cgu(OutputType::Object, &module.name);
+    if matches!(flags.emit_obj, EmitObj::ObjectCode(_)) {
+        let path = output_filenames.temp_path_for_cgu(OutputType::Object, &module.name);
 
         let computed_wzir: Option<Vec<u8>>;
         let wzir_from_current_module =
@@ -7149,13 +7282,8 @@ fn emit_module_artifacts(
             // Embedded `.rlib` `.wzir` bundles are consumed via `decode_wzlt_bundle_full`
             // and header-only `ReachSummary`, never `decode_wzlt_summary`, so omit the
             // duplicate JSON `ModuleSummary`.
-            match encode_wzlt_bundle_full(module, false) {
-                Ok(b) => {
-                    computed_wzir = Some(b);
-                    computed_wzir.as_deref()
-                }
-                Err(e) => emit_shared_fatal(shared_emitter, e),
-            }
+            computed_wzir = Some(encode_wzlt_bundle_full(module, false)?);
+            computed_wzir.as_deref()
         } else {
             None
         };
@@ -7223,10 +7351,10 @@ fn emit_module_artifacts(
         let write_res = if let Some(hit) = cached {
             fs::write(&path, hit.as_bytes())
         } else {
-            let emit_res = match artifact_kind {
+            let bytes = match artifact_kind {
                 ObjectArtifactKind::LazyStubWithWzir => {
                     let payload = eff_wzir.expect("LazyStubWithWzir always carries WZLT bytes");
-                    emit_lazy_stub_object(&module.name, &module.ir.target, payload)
+                    emit_lazy_stub_object(&module.name, &module.ir.target, payload)?
                 }
                 ObjectArtifactKind::NativeWithWzir => emitter
                     .emit_wz_object_with_mono_threads_demoted_and_patchable(
@@ -7237,7 +7365,7 @@ fn emit_module_artifacts(
                         mono_info.as_ref(),
                         threads,
                         tm.patchable_o0,
-                    ),
+                    )?,
                 ObjectArtifactKind::NativeOnly => emitter
                     .emit_wz_object_with_mono_threads_demoted_and_patchable(
                         module,
@@ -7247,32 +7375,22 @@ fn emit_module_artifacts(
                         mono_info.as_ref(),
                         threads,
                         tm.patchable_o0,
-                    ),
+                    )?,
             };
-            match emit_res {
-                Ok(bytes) => {
-                    if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
-                        let shared: Arc<[u8]> = bytes.into();
-                        c.put(WFC6_NS_OBJECT, k, Arc::clone(&shared));
-                        fs::write(&path, &*shared)
-                    } else {
-                        fs::write(&path, &bytes)
-                    }
-                }
-                Err(e) => emit_shared_fatal(shared_emitter, e),
+            if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
+                let shared: Arc<[u8]> = bytes.into();
+                c.put(WFC6_NS_OBJECT, k, Arc::clone(&shared));
+                fs::write(&path, &*shared)
+            } else {
+                fs::write(&path, &bytes)
             }
         };
 
-        if let Err(e) = write_res {
-            emit_shared_fatal(
-                shared_emitter,
-                format!("failed to write object `{}`: {e}", path.display()),
-            );
-        }
+        write_res.map_err(|e| format!("failed to write object `{}`: {e}", path.display()))?;
         object_path = Some(path);
     }
 
-    CompiledModule {
+    Ok(CompiledModule {
         name: module.name.clone(),
         kind,
         object: object_path,
@@ -7281,7 +7399,7 @@ fn emit_module_artifacts(
         assembly: assembly_path,
         llvm_ir: ir_path,
         global_asm_object: None,
-    }
+    })
 }
 
 /// Streams `!<arch>\n` member headers using `BufReader` + `Seek`, skipping symbol tables
@@ -9971,7 +10089,11 @@ fn config_opt_level(config: &ModuleConfig) -> OptLevel {
 /// `wz-x86_64` (`16` funcs, `1024` insts) to spawn intra-module worker threads. Skipping
 /// `cg-tokens` acquisition for tiny modules prevents them from holding cross-process tokens
 /// that larger concurrent CGUs can use.
-fn module_parallel_eligible(module: &IrModule, min_funcs: usize, min_insts: usize) -> bool {
+pub(crate) fn module_parallel_eligible(
+    module: &IrModule,
+    min_funcs: usize,
+    min_insts: usize,
+) -> bool {
     if module.functions.len() < min_funcs {
         return false;
     }
@@ -10006,12 +10128,12 @@ fn saturating_sub_atomic(counter: &AtomicUsize, n: usize) {
 
 /// RAII guard that decrements a crate's remaining-CGU counter when a CGU finishes
 /// `codegen`, `serialize_module`, or `optimize_and_codegen_thin`.
-struct RemainingCguGuard<'a> {
+pub(crate) struct RemainingCguGuard<'a> {
     counter: Option<&'a AtomicUsize>,
 }
 
 impl<'a> RemainingCguGuard<'a> {
-    fn new(counter: Option<&'a AtomicUsize>) -> Self {
+    pub(crate) fn new(counter: Option<&'a AtomicUsize>) -> Self {
         Self { counter }
     }
 }
@@ -10121,15 +10243,7 @@ impl WriteBackendMethods for WzCodegenBackend {
             (module.kind == ModuleKind::Regular).then_some(tm.remaining_cgus.as_ref()),
         );
         let opt_level = config_opt_level(config);
-        let regular_no_asm =
-            module.kind == ModuleKind::Regular && module.module_llvm.ir.global_asm.is_empty();
-        let artifact_kind = if regular_no_asm && (tm.lazy_rlib || tm.defer_local_codegen) {
-            ObjectArtifactKind::LazyStubWithWzir
-        } else if regular_no_asm && tm.embed_wzir {
-            ObjectArtifactKind::NativeWithWzir
-        } else {
-            ObjectArtifactKind::NativeOnly
-        };
+        let artifact_kind = resolve_artifact_kind(&module, &tm);
 
         let mut pre_lto_wzir: Option<Vec<u8>> = None;
         if artifact_kind == ObjectArtifactKind::NativeWithWzir {
@@ -12401,7 +12515,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_options_enables_fold_rodata_at_o0_and_keeps_icf_opt_only() {
+    fn emit_options_disables_fold_rodata_at_o0_and_keeps_icf_opt_only() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let tm = WzTargetMachine {
             target,
@@ -12422,7 +12536,7 @@ mod tests {
             settings: settings(),
         };
         let o0 = tm.emit_options(OptLevel::None);
-        assert!(o0.object_options.fold_rodata);
+        assert!(!o0.object_options.fold_rodata);
         assert!(!o0.object_options.fold_relro);
         assert!(!o0.object_options.fold_identical);
         let o2 = tm.emit_options(OptLevel::Default);

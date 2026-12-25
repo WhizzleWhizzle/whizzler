@@ -800,6 +800,7 @@ fn fast_edit_updates_cargo_example_in_examples_subdir() {
             .command(&whizzler)
             .args(build_args(&["--example", "my-demo"]))
             .env("WHIZZLER_HOTEDIT_EXPLAIN", "1")
+            .env("WHIZZLER_HOTEDIT_SYNC", "1")
             .env("WHIZZLER_DELTA_TRACE", "1")
             .current_dir(&ws)
             .output()
@@ -853,6 +854,7 @@ fn x86_64_patches_leaf_edits_and_recovers_after_fallback() {
     let check = |expected: &str, fast: bool, enabled: bool| {
         let out = scratch.command(&whizzler).arg("build")
             .env("WHIZZLER_HOTEDIT_EXPLAIN", "1")
+            .env("WHIZZLER_HOTEDIT_SYNC", "1")
             .env("WHIZZLER_DELTA_TRACE", "1")
             .env("WHIZZLER_HOTEDIT_OFF", if enabled { "0" } else { "1" })
             .current_dir(&ws).output().unwrap();

@@ -179,6 +179,18 @@ fn g_flag_allowed(word: &str) -> bool {
     !["split-dwarf", "modules", "record", "embed-source"].iter().any(|bad| word.contains(bad))
 }
 
+/// True when a `-Wa,…` word is a single validated `--debug-prefix-map=<from>=<to>`
+/// path mapping with no extra comma-separated assembler options smuggled alongside it.
+pub(crate) fn wa_flag_allowed(word: &str) -> bool {
+    let Some(mapping) = word.strip_prefix("-Wa,--debug-prefix-map=") else {
+        return false;
+    };
+    if mapping.contains(',') {
+        return false;
+    }
+    matches!(mapping.split_once('='), Some((from, _to)) if !from.is_empty())
+}
+
 /// True when `-O…` is an optimisation level.
 fn o_level(word: &str) -> bool {
     word.strip_prefix("-O").is_some_and(|rest| rest.len() <= 5 && rest.chars().all(|c| c.is_ascii_alphanumeric()))
@@ -331,7 +343,10 @@ pub fn read_cc_line(driver: &str, args: &[OsString]) -> Result<CcLine, String> {
                 line.debug = true;
             }
         } else if word.starts_with("-W") {
-            if ["-Wl,", "-Wp,", "-Wa,"].iter().any(|p| word.starts_with(p)) {
+            if word.starts_with("-Wl,")
+                || word.starts_with("-Wp,")
+                || (word.starts_with("-Wa,") && !wa_flag_allowed(&word))
+            {
                 return Err(format!("{word} passes options past the compiler"));
             }
         } else if word.starts_with("-f") {
@@ -360,6 +375,9 @@ pub fn read_cc_line(driver: &str, args: &[OsString]) -> Result<CcLine, String> {
     }
     if objects != 1 || line.object.is_empty() || line.object == "-" {
         return Err("not exactly one -o".into());
+    }
+    if [".gch", ".pch", ".pcm"].iter().any(|ext| line.object.ends_with(ext)) {
+        return Err("precompiled header output is not cacheable".into());
     }
     let [(source, lang_at)] = sources.as_slice() else {
         return Err("not exactly one source".into());
@@ -468,5 +486,30 @@ mod tests {
         let sys = line("cc", "-isysroot /sdk -include pre.h -c a.c -o a.o").unwrap();
         assert_eq!(sys.sysroot.as_deref(), Some("/sdk"));
         assert_eq!(sys.forced, vec!["pre.h".to_string()]);
+    }
+
+    #[test]
+    fn nativecc_allow_list_accepts_validated_wa_debug_prefix_map_and_rejects_other_wa() {
+        let empty_to = line("cc", "-Wa,--debug-prefix-map=/work/aws-lc-sys= -c asm/a.S -o out/a.o").unwrap();
+        assert_eq!(empty_to.lang, CcLang::AsmCpp);
+        assert!(empty_to.tokens.contains(&"-Wa,--debug-prefix-map=/work/aws-lc-sys=".to_string()));
+
+        let mapped_to = line("cc", "-Wa,--debug-prefix-map=/work/aws-lc-sys=/wz-src -c asm/a.S -o out/a.o").unwrap();
+        assert!(mapped_to.tokens.contains(&"-Wa,--debug-prefix-map=/work/aws-lc-sys=/wz-src".to_string()));
+
+        for bad in [
+            "-Wa,-alh -c a.S -o a.o",
+            "-Wa,--noexecstack -c a.S -o a.o",
+            "-Wa,--debug-prefix-map=/work=,-alh -c a.S -o a.o",
+            "-Wa,--debug-prefix-map=/work -c a.S -o a.o",
+            "-Wa,--debug-prefix-map==/wz -c a.S -o a.o",
+            "-Wa,--debug-prefix-map= -c a.S -o a.o",
+            "-Wa,--debug-prefix-map=/work=native -c a.S -o a.o",
+            "-c a.c -o a.pch",
+            "-c a.c -o a.gch",
+            "-c a.c -o a.pcm",
+        ] {
+            assert!(line("cc", bad).is_err(), "{bad} should be rejected");
+        }
     }
 }

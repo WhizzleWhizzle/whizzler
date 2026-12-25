@@ -19,7 +19,10 @@ use crate::nativecc::argscan::{read_cc_line, CcLang, CcLine};
 use crate::keys::Keyer;
 use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard_env, recall_answer_sheet, reprobe_wanted, AnswerSheet, PeekGrain};
 use crate::nativecc::headers::{collapsed_shadow_marks, depfile_inputs, header_placed, read_ladder, HeaderSeen, SearchLadder, ShadowFacts};
-use crate::nativecc::keying::{forge_keys, CcKeys, KeyFacts, PathMasks, ShelfKind, MASK_MARK};
+use crate::nativecc::keying::{
+    embeds_debug_comp_dir, forge_keys, plan_debug_remaps, CcKeys, DebugRemapPlan, KeyFacts, PathMasks, ShelfKind,
+    MASK_MARK,
+};
 use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, text_taint, IncludeProbe};
 use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
 use crate::seams::RunCode;
@@ -102,15 +105,19 @@ struct Readied {
     tool: ToolPrint,
     masks: PathMasks,
     keys: CcKeys,
+    debug_remaps: DebugRemapPlan,
     /// Taken before the source was read: inputs must have settled before it.
     epoch: SystemTime,
     probes: Vec<IncludeProbe>,
     identity: IdentitySpend,
 }
 
-fn ready_call(call: &CcCall) -> Result<Readied, String> {
+fn ready_call(call: &CcCall, preparsed: Option<CcLine>) -> Result<Readied, String> {
     let epoch = SystemTime::now();
-    let line = read_cc_line(&call.driver, &call.args)?;
+    let line = match preparsed {
+        Some(line) => line,
+        None => read_cc_line(&call.driver, &call.args)?,
+    };
     if call.stderr_tty {
         return Err("stderr is a terminal".into());
     }
@@ -137,7 +144,13 @@ fn ready_call(call: &CcCall) -> Result<Readied, String> {
     let sighting = sight_tool_print(&call.real, &call.env, line.sysroot.as_deref(), &call.cwd)?;
     let identity = IdentitySpend { spent_us: sighting.spent_us, recalled: sighting.recalled };
     let tool = sighting.print;
-    let masks = PathMasks::new(&call.cwd, call.env.text("PWD"), call.env.text(names::OUT_DIR));
+    let masks = PathMasks::with_manifest(
+        &call.cwd,
+        call.env.text("PWD"),
+        call.env.text(names::OUT_DIR),
+        call.env.text(names::CARGO_MANIFEST_DIR),
+    );
+    let debug_remaps = plan_debug_remaps(&line, &tool, &call.env, &call.cwd);
     let cwd = call.cwd.to_str().ok_or("the working directory is not UTF-8")?;
     let source_sha = hash_of_bytes(&source);
     let facts = KeyFacts {
@@ -147,9 +160,10 @@ fn ready_call(call: &CcCall) -> Result<Readied, String> {
         env_rows: &env_rows,
         cwd,
         source_sha: source_sha.as_str(),
+        debug_remap: &debug_remaps.key_tag,
     };
     let keys = forge_keys(&facts, &masks)?;
-    Ok(Readied { line, tool, masks, keys, epoch, probes, identity })
+    Ok(Readied { line, tool, masks, keys, debug_remaps, epoch, probes, identity })
 }
 
 /// True when every recorded input still matches.
@@ -815,34 +829,6 @@ fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeS
     stamp_quiesced(stamp, epoch).then_some(stamp)
 }
 
-/// True when `line` requests debug info without a prefix-map/comp-dir override, so
-/// `DW_AT_comp_dir` embeds `cwd` in the object file and `Shared` storage would always fail.
-fn embeds_debug_comp_dir(line: &CcLine) -> bool {
-    if !line.debug || line.lang == CcLang::Asm {
-        return false;
-    }
-    let mut debug_on = false;
-    for tok in &line.tokens {
-        if tok == "-g0" || tok == "-ggdb0" {
-            debug_on = false;
-        } else if tok == "-g"
-            || tok.starts_with("-gdwarf")
-            || tok.starts_with("-ggdb")
-            || tok.starts_with("-gline-tables-only")
-            || matches!(tok.as_str(), "-g1" | "-g2" | "-g3")
-        {
-            debug_on = true;
-        } else if tok.starts_with("-fdebug-prefix-map=")
-            || tok.starts_with("-ffile-prefix-map=")
-            || tok.starts_with("-fdebug-compilation-dir")
-            || tok.starts_with("-ffile-compilation-dir")
-        {
-            return false;
-        }
-    }
-    debug_on
-}
-
 /// Classifies an object as `Shared` or `Exact` and ingests it directly from disk via
 /// `put_file_digest_if_clean` / `put_file_digest` without heap-buffering the whole `.o`.
 fn select_shelf_and_store(
@@ -879,6 +865,9 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     }
     if own_depfile.is_some() && (memchr::memmem::find(&ran.stderr, b"-MD").is_some() || memchr::memmem::find(&ran.stderr, b"-MF").is_some()) {
         return Err("stderr mentions the added depfile flags".into());
+    }
+    if !ready.debug_remaps.flags.is_empty() && memchr::memmem::find(&ran.stderr, b"-fdebug-prefix-map").is_some() {
+        return Err("stderr mentions the added debug-prefix-map flags".into());
     }
     let object_path = cwd.join(&line.object);
     let obj_meta = std::fs::symlink_metadata(&object_path).map_err(|_| "the compile wrote no object".to_string())?;
@@ -1104,7 +1093,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         &object_path,
         &ran.stderr,
         caller_depfile.as_deref(),
-        embeds_debug_comp_dir(line),
+        embeds_debug_comp_dir(line) && ready.debug_remaps.flags.is_empty(),
     )?;
     let mut inputs = Vec::with_capacity(records.len());
     for (path, value) in records {
@@ -1148,7 +1137,17 @@ fn emit(streams: &mut CcStreams<'_>, stdout: &[u8], stderr: &[u8]) {
 /// Runs one call through the built-in cache. Nothing but the compiler's own output
 /// (or a hit's recorded output) is written to `streams`.
 pub fn drive_cached(call: &CcCall, depot: &Depot, streams: &mut CcStreams<'_>) -> CcOutcome {
-    let ready = match ready_call(call) {
+    drive_cached_with_line(call, None, depot, streams)
+}
+
+/// Like [`drive_cached`], reusing a pre-parsed `CcLine` when the caller already ran `read_cc_line`.
+pub(crate) fn drive_cached_with_line(
+    call: &CcCall,
+    preparsed: Option<CcLine>,
+    depot: &Depot,
+    streams: &mut CcStreams<'_>,
+) -> CcOutcome {
+    let ready = match ready_call(call, preparsed) {
         Ok(ready) => ready,
         Err(why) => return CcOutcome::Passthrough(why),
     };
@@ -1162,15 +1161,24 @@ pub fn drive_cached(call: &CcCall, depot: &Depot, streams: &mut CcStreams<'_>) -
     }
     let before = file_print(&call.cwd.join(&ready.line.object));
     let own_depfile = (ready.line.depfile.is_none() && ready.line.lang != CcLang::Asm).then(|| spare_depfile(&call.env));
-    let extra: Vec<OsString> = match &own_depfile {
-        Some(path) => vec!["-MD".into(), "-MF".into(), path.clone().into_os_string()],
-        None => Vec::new(),
-    };
+    let mut extra = ready.debug_remaps.flags.clone();
+    if let Some(path) = &own_depfile {
+        extra.extend(["-MD".into(), "-MF".into(), path.clone().into_os_string()]);
+    }
     let started = std::time::Instant::now();
     let ran = match spawn_true_compiler(call, &extra) {
         Ok(ran) => ran,
         Err(e) => return CcOutcome::Passthrough(format!("cannot run the compiler: {e}")),
     };
+    if !ran.status.success()
+        && !ready.debug_remaps.flags.is_empty()
+        && memchr::memmem::find(&ran.stderr, b"-fdebug-prefix-map").is_some()
+    {
+        if let Some(path) = &own_depfile {
+            let _ = std::fs::remove_file(path);
+        }
+        return CcOutcome::Passthrough("compiler rejected injected -fdebug-prefix-map".into());
+    }
     let compile_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     emit(streams, &ran.stdout, &ran.stderr);
     let code = RunCode::from_child_exit(ran.status);
@@ -1659,7 +1667,7 @@ exit 0\n",
         let first = drive_quietly(&make_call(), &depot);
         assert!(matches!(first, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{first:?}");
 
-        let ready = ready_call(&make_call()).expect("ready call");
+        let ready = ready_call(&make_call(), None).expect("ready call");
         let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
         let unmasked: Vec<(String, String)> = found
             .record
@@ -1868,7 +1876,7 @@ exit 0\n",
         assert!(matches!(first, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{first:?}");
 
         // Inspect stored entry: user.h is hashed, builtin stddef.h is NOT hashed, and inc/stddef.h is tracked as absent shadow.
-        let ready = ready_call(&make_call()).expect("ready call");
+        let ready = ready_call(&make_call(), None).expect("ready call");
         assert!(ready.tool.sdk_roots.contains(&res_inc), "sdk_roots={:?}", ready.tool.sdk_roots);
         let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
         let user_sha = digest_file(&user_hdr).unwrap().0.as_str().to_string();
@@ -1949,7 +1957,7 @@ exit 0\n",
             other => panic!("expected Compiled, got {other:?}"),
         }
 
-        let ready = ready_call(&make_call()).expect("ready call");
+        let ready = ready_call(&make_call(), None).expect("ready call");
         assert!(ready.identity.recalled, "second ready_call should recall cached ccid");
         let (_, found) = seek_entry(&depot, &ready, &dir).expect("stored unit");
         assert!(

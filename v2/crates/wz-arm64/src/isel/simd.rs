@@ -198,7 +198,8 @@ impl Lower<'_> {
         }
         let mut o = OpList::default();
         o.dv(d);
-        self.emit(MKind::VConst { bytes }, o);
+        let idx = self.vc.push_vconst(bytes);
+        self.emit(MKind::VConst { idx }, o);
         if !self.is_o0 {
             self.block_vconst_cache.push((bytes, d));
         }

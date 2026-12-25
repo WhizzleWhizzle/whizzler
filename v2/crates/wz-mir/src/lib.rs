@@ -38,6 +38,7 @@ pub mod fast_deps;
 pub mod intrinsics;
 pub(crate) mod llvm_intrinsics;
 pub mod lto;
+pub(crate) mod parallel_cgu;
 pub mod pre_lto;
 pub mod pruning_loader;
 pub mod repr;

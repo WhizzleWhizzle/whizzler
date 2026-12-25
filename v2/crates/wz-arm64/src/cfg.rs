@@ -21,7 +21,7 @@ pub struct MBlockInfo {
 }
 
 /// The machine CFG in reverse post-order (block 0 is the entry).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MachCfg {
     pub blocks: Vec<MBlockInfo>,
     /// IR block -> machine block (`None` if unreachable).
@@ -32,6 +32,30 @@ pub struct MachCfg {
     pub ir_preds: Vec<Vec<BlockId>>,
     /// Immediate dominator of each machine block (empty at `-O0`/`-O1`).
     pub idom: Vec<u32>,
+}
+
+/// Reusable per-worker scratch buffers for [`build_with_opt_and_scratch`].
+#[derive(Clone, Debug, Default)]
+pub struct CfgScratch {
+    succs: Vec<Vec<BlockId>>,
+    reach: Vec<bool>,
+    stack: Vec<BlockId>,
+    node_ir: Vec<Option<BlockId>>,
+    node_cold: Vec<bool>,
+    node_succs: Vec<Vec<usize>>,
+    edge_node: FxHashMap<(u32, u32), usize>,
+    visited: Vec<bool>,
+    post: Vec<usize>,
+    dfs_stack: Vec<(usize, usize)>,
+    order: Vec<u32>,
+    bw_by_ir: FxHashMap<u32, (u32, u32)>,
+    edge_weights: FxHashMap<(u32, u32), u32>,
+    keep_early: Vec<bool>,
+    placed: Vec<bool>,
+    new_order: Vec<usize>,
+    remap: Vec<u32>,
+    block_pool: Vec<MBlockInfo>,
+    ir_preds_pool: Vec<Vec<BlockId>>,
 }
 
 impl MachCfg {
@@ -69,36 +93,46 @@ impl MachCfg {
     }
 }
 
-/// Unique IR successors of `bb` in terminator order.
-pub fn ir_succs(f: &Function, bb: BlockId) -> Result<Vec<BlockId>, CodegenError> {
+/// Populates `out` with unique IR successors of `bb` in terminator order (zero allocs when `out` has capacity).
+pub fn ir_succs_into(
+    f: &Function,
+    bb: BlockId,
+    out: &mut Vec<BlockId>,
+) -> Result<(), CodegenError> {
+    out.clear();
     let last = f.blocks[bb.index()].last_inst;
     if last.is_invalid() {
         return Err(CodegenError::new(format!("block {bb:?} has no terminator")));
     }
     let inst = &f.insts[last.index()];
-    let mut out: Vec<BlockId> = Vec::new();
     match inst.op {
         Opcode::Jump | Opcode::Branch | Opcode::Switch => {
-            for t in f.terminator_succs(inst) {
+            f.for_each_terminator_succ(inst, |t| {
                 if !out.contains(&t) {
                     out.push(t);
                 }
-            }
+            });
         }
         Opcode::Invoke => {
-            let t = f.terminator_succs(inst);
-            if t.len() != 2 || t[0] == t[1] {
+            f.for_each_terminator_succ(inst, |t| out.push(t));
+            if out.len() != 2 || out[0] == out[1] {
                 return Err(CodegenError::new(format!(
                     "wz-arm64: invoke in {bb:?} must have distinct normal and unwind destinations"
                 )));
             }
-            out = t;
         }
         Opcode::Return | Opcode::Unreachable | Opcode::Trap | Opcode::TailCall | Opcode::Resume => {}
         other => {
             return Err(CodegenError::unsupported(other.as_str()));
         }
     }
+    Ok(())
+}
+
+/// Unique IR successors of `bb` in terminator order.
+pub fn ir_succs(f: &Function, bb: BlockId) -> Result<Vec<BlockId>, CodegenError> {
+    let mut out = Vec::new();
+    ir_succs_into(f, bb, &mut out)?;
     Ok(out)
 }
 
@@ -118,73 +152,111 @@ pub fn build_with_opts(f: &Function, fast_o0: bool) -> Result<MachCfg, CodegenEr
 }
 
 pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, CodegenError> {
+    let mut out = MachCfg::default();
+    let mut scratch = CfgScratch::default();
+    build_with_opt_and_scratch(f, opt_level, &mut out, &mut scratch)?;
+    Ok(out)
+}
+
+pub fn build_with_opt_and_scratch(
+    f: &Function,
+    opt_level: OptLevel,
+    out: &mut MachCfg,
+    scratch: &mut CfgScratch,
+) -> Result<(), CodegenError> {
     let fast_o0 = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let n = f.blocks.len();
     if n == 0 {
         return Err(CodegenError::new("function has no blocks".into()));
     }
-    let mut succs: Vec<Vec<BlockId>> = vec![Vec::new(); n];
-    let mut reach = vec![false; n];
-    let mut stack = vec![BlockId::new(0)];
-    reach[0] = true;
-    while let Some(b) = stack.pop() {
-        let s = ir_succs(f, b)?;
-        for &t in &s {
+
+    // Recycle previous `out` inner Vecs back into scratch pools.
+    scratch.block_pool.extend(out.blocks.drain(..));
+    out.ir_to_m.clear();
+    out.edge_target.clear();
+    out.idom.clear();
+
+    if scratch.succs.len() < n {
+        scratch.succs.resize_with(n, Vec::new);
+    }
+    scratch.reach.clear();
+    scratch.reach.resize(n, false);
+    scratch.stack.clear();
+    scratch.stack.push(BlockId::new(0));
+    scratch.reach[0] = true;
+    while let Some(b) = scratch.stack.pop() {
+        let bi = b.index();
+        ir_succs_into(f, b, &mut scratch.succs[bi])?;
+        for &t in &scratch.succs[bi] {
             if t.index() >= n {
                 return Err(CodegenError::new(format!("branch to invalid block {t:?}")));
             }
-            if !reach[t.index()] {
-                reach[t.index()] = true;
-                stack.push(t);
+            if !scratch.reach[t.index()] {
+                scratch.reach[t.index()] = true;
+                scratch.stack.push(t);
             }
         }
-        succs[b.index()] = s;
     }
-    let mut ir_preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+
+    if out.ir_preds.len() < n {
+        let need = n - out.ir_preds.len();
+        for _ in 0..need {
+            out.ir_preds
+                .push(scratch.ir_preds_pool.pop().unwrap_or_default());
+        }
+    } else if out.ir_preds.len() > n {
+        scratch.ir_preds_pool.extend(out.ir_preds.drain(n..));
+    }
+    for preds in &mut out.ir_preds {
+        preds.clear();
+    }
     for b in 0..n {
-        if !reach[b] {
+        if !scratch.reach[b] {
             continue;
         }
-        for &t in &succs[b] {
-            ir_preds[t.index()].push(BlockId::from_usize(b));
+        for &t in &scratch.succs[b] {
+            out.ir_preds[t.index()].push(BlockId::from_usize(b));
         }
     }
-    if !ir_preds[0].is_empty() {
+    if !out.ir_preds[0].is_empty() {
         return Err(CodegenError::new("entry block has predecessors".into()));
     }
 
     // Graph nodes: IR blocks (0..n) plus split blocks (n..).
-    let mut node_ir: Vec<Option<BlockId>> = (0..n).map(|b| Some(BlockId::from_usize(b))).collect();
-    let mut node_cold: Vec<bool> = (0..n)
-        .map(|b| {
-            if b == 0 {
-                return false;
-            }
-            if f.blocks[b].cold {
-                return true;
-            }
+    scratch.node_ir.clear();
+    scratch.node_ir.reserve(n);
+    scratch.node_cold.clear();
+    scratch.node_cold.reserve(n);
+    for b in 0..n {
+        scratch.node_ir.push(Some(BlockId::from_usize(b)));
+        let cold = if b == 0 {
+            false
+        } else if f.blocks[b].cold {
+            true
+        } else {
             let last = f.blocks[b].last_inst;
             last.is_valid()
                 && matches!(
                     f.insts[last.index()].op,
                     Opcode::Unreachable | Opcode::Trap | Opcode::Resume
                 )
-        })
-        .collect();
+        };
+        scratch.node_cold.push(cold);
+    }
 
     // Index `branch_weights` by IR block id when present so both coldness propagation
-    // and hot fallthrough layout can consult them in O(1).
-    let bw_by_ir: FxHashMap<u32, (u32, u32)> = f
-        .branch_weights
-        .iter()
-        .map(|&(bb, tw, fw)| (bb.raw(), (tw, fw)))
-        .collect();
-
-    // Propagate coldness across reachable IR blocks (matching wz-x86_64):
-    // - Forward: a non-entry block whose every incoming edge is from a cold block, an
-    //   `Invoke` unwind edge, or a conditional branch edge with < 1% weight is cold.
-    // - Backward: a non-entry block whose every successor is cold always terminates cold.
+    // and hot fallthrough layout can consult them in O(1). Skip completely at `-O0`/`-O1`.
     if !fast_o0 {
+        scratch.bw_by_ir.clear();
+        for &(bb, tw, fw) in &f.branch_weights {
+            scratch.bw_by_ir.insert(bb.raw(), (tw, fw));
+        }
+
+        // Propagate coldness across reachable IR blocks (matching wz-x86_64):
+        // - Forward: a non-entry block whose every incoming edge is from a cold block, an
+        //   `Invoke` unwind edge, or a conditional branch edge with < 1% weight is cold.
+        // - Backward: a non-entry block whose every successor is cold always terminates cold.
+        let bw_by_ir = &scratch.bw_by_ir;
         let is_cold_branch_edge = |pi: usize, target: usize| -> bool {
             let Some(&(tw, fw)) = bw_by_ir.get(&(pi as u32)) else {
                 return false;
@@ -224,127 +296,151 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         while cold_changed {
             cold_changed = false;
             for b in 1..n {
-                if !reach[b] || node_cold[b] {
+                if !scratch.reach[b] || scratch.node_cold[b] {
                     continue;
                 }
-                let all_succs_cold =
-                    !succs[b].is_empty() && succs[b].iter().all(|&s| node_cold[s.index()]);
-                let all_preds_cold = !ir_preds[b].is_empty()
-                    && ir_preds[b].iter().all(|&p| {
+                let all_succs_cold = !scratch.succs[b].is_empty()
+                    && scratch.succs[b].iter().all(|&s| scratch.node_cold[s.index()]);
+                let all_preds_cold = !out.ir_preds[b].is_empty()
+                    && out.ir_preds[b].iter().all(|&p| {
                         let pi = p.index();
-                        if node_cold[pi] {
+                        if scratch.node_cold[pi] {
                             return true;
                         }
                         let last = f.blocks[pi].last_inst;
                         if last.is_valid()
                             && f.insts[last.index()].op == Opcode::Invoke
-                            && succs[pi].len() == 2
-                            && succs[pi][1].index() == b
+                            && scratch.succs[pi].len() == 2
+                            && scratch.succs[pi][1].index() == b
                         {
                             return true;
                         }
                         is_cold_branch_edge(pi, b)
                     });
                 if all_succs_cold || all_preds_cold {
-                    node_cold[b] = true;
+                    scratch.node_cold[b] = true;
                     cold_changed = true;
                 }
             }
         }
     }
-    let mut node_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut edge_node: FxHashMap<(u32, u32), usize> = FxHashMap::default();
+
+    if scratch.node_succs.len() < n {
+        scratch.node_succs.resize_with(n, Vec::new);
+    }
+    for ns in scratch.node_succs.iter_mut().take(n) {
+        ns.clear();
+    }
+    scratch.edge_node.clear();
     for b in 0..n {
-        if !reach[b] {
+        if !scratch.reach[b] {
             continue;
         }
-        let multi = succs[b].len() > 1;
-        for &t in &succs[b] {
-            let tgt = if multi && ir_preds[t.index()].len() > 1 {
-                let id = node_ir.len();
-                node_ir.push(None);
-                node_cold.push(node_cold[b] || node_cold[t.index()]);
-                node_succs.push(vec![t.index()]);
+        let multi = scratch.succs[b].len() > 1;
+        for si in 0..scratch.succs[b].len() {
+            let t = scratch.succs[b][si];
+            let tgt = if multi && out.ir_preds[t.index()].len() > 1 {
+                let id = scratch.node_ir.len();
+                scratch.node_ir.push(None);
+                let is_cold = scratch.node_cold[b] || scratch.node_cold[t.index()];
+                scratch.node_cold.push(is_cold);
+                if id < scratch.node_succs.len() {
+                    scratch.node_succs[id].clear();
+                    scratch.node_succs[id].push(t.index());
+                } else {
+                    scratch.node_succs.push(vec![t.index()]);
+                }
                 id
             } else {
                 t.index()
             };
-            node_succs[b].push(tgt);
-            edge_node.insert((b as u32, t.raw()), tgt);
+            scratch.node_succs[b].push(tgt);
+            scratch.edge_node.insert((b as u32, t.raw()), tgt);
         }
     }
 
     // Reverse post-order by iterative DFS from the entry.
-    let total = node_ir.len();
-    let mut visited = vec![false; total];
-    let mut post: Vec<usize> = Vec::with_capacity(total);
-    let mut st: Vec<(usize, usize)> = vec![(0, 0)];
-    visited[0] = true;
-    while let Some(&mut (node, ref mut idx)) = st.last_mut() {
-        if *idx < node_succs[node].len() {
-            let s = node_succs[node][*idx];
+    let total = scratch.node_ir.len();
+    scratch.visited.clear();
+    scratch.visited.resize(total, false);
+    scratch.post.clear();
+    if scratch.post.capacity() < total {
+        scratch.post.reserve(total - scratch.post.len());
+    }
+    scratch.dfs_stack.clear();
+    scratch.dfs_stack.push((0, 0));
+    scratch.visited[0] = true;
+    while let Some(&mut (node, ref mut idx)) = scratch.dfs_stack.last_mut() {
+        if *idx < scratch.node_succs[node].len() {
+            let s = scratch.node_succs[node][*idx];
             *idx += 1;
-            if !visited[s] {
-                visited[s] = true;
-                st.push((s, 0));
+            if !scratch.visited[s] {
+                scratch.visited[s] = true;
+                scratch.dfs_stack.push((s, 0));
             }
         } else {
-            post.push(node);
-            st.pop();
+            scratch.post.push(node);
+            scratch.dfs_stack.pop();
         }
     }
-    post.reverse();
-    let mut order = vec![u32::MAX; total];
-    for (i, &node) in post.iter().enumerate() {
-        order[node] = i as u32;
+    scratch.post.reverse();
+    scratch.order.clear();
+    scratch.order.resize(total, u32::MAX);
+    for (i, &node) in scratch.post.iter().enumerate() {
+        scratch.order[node] = i as u32;
     }
-    let mut blocks: Vec<MBlockInfo> = post
-        .iter()
-        .map(|&node| MBlockInfo {
-            ir: node_ir[node],
-            succs: node_succs[node].iter().map(|&s| order[s]).collect(),
+
+    out.blocks.reserve(scratch.post.len());
+    for &node in &scratch.post {
+        let mut blk = scratch.block_pool.pop().unwrap_or_else(|| MBlockInfo {
+            ir: None,
+            succs: Vec::new(),
             preds: Vec::new(),
             loop_depth: 0,
-            cold: node_cold[node],
-        })
-        .collect();
-    for i in 0..blocks.len() {
-        for si in 0..blocks[i].succs.len() {
-            let s = blocks[i].succs[si];
-            blocks[s as usize].preds.push(i as u32);
+            cold: false,
+        });
+        blk.ir = scratch.node_ir[node];
+        blk.succs.clear();
+        blk.succs
+            .extend(scratch.node_succs[node].iter().map(|&s| scratch.order[s]));
+        blk.preds.clear();
+        blk.loop_depth = 0;
+        blk.cold = scratch.node_cold[node];
+        out.blocks.push(blk);
+    }
+    for i in 0..out.blocks.len() {
+        for si in 0..out.blocks[i].succs.len() {
+            let s = out.blocks[i].succs[si];
+            out.blocks[s as usize].preds.push(i as u32);
         }
     }
     if fast_o0 {
-        let mut ir_to_m = vec![None; n];
+        out.ir_to_m.resize(n, None);
         for b in 0..n {
-            if reach[b] {
-                ir_to_m[b] = Some(order[b]);
+            if scratch.reach[b] {
+                out.ir_to_m[b] = Some(scratch.order[b]);
             }
         }
-        let edge_target = edge_node
-            .into_iter()
-            .map(|(k, v)| (k, order[v]))
-            .collect();
-        return Ok(MachCfg {
-            blocks,
-            ir_to_m,
-            edge_target,
-            ir_preds,
-            idom: Vec::new(),
-        });
+        for (&k, &v) in &scratch.edge_node {
+            out.edge_target.insert(k, scratch.order[v]);
+        }
+        return Ok(());
     }
-    let mut idom = dominators(&blocks);
-    compute_loop_depth_with_idom(&mut blocks, &idom);
 
-    let mcount = blocks.len();
-    let mut remap: Vec<u32> = (0..mcount as u32).collect();
+    let mut idom = dominators(&out.blocks);
+    compute_loop_depth_with_idom(&mut out.blocks, &idom);
+
+    let mcount = out.blocks.len();
+    scratch.remap.clear();
+    scratch.remap.extend(0..mcount as u32);
 
     // Sink cold blocks that do not dominate any hot block to the end of the function,
     // while keeping any cold predecessor needed to preserve valid RPO (every non-entry block
     // retains at least one strictly earlier predecessor, and every dominator precedes all
     // blocks it dominates).
-    let mut keep_early = vec![false; mcount];
-    keep_early[0] = true;
+    scratch.keep_early.clear();
+    scratch.keep_early.resize(mcount, false);
+    scratch.keep_early[0] = true;
     let mark_dom_chain = |mut cur: usize, keep: &mut [bool], idom: &[u32]| {
         while !keep[cur] {
             keep[cur] = true;
@@ -354,34 +450,34 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             cur = idom[cur] as usize;
         }
     };
-    for (b, blk) in blocks.iter().enumerate().take(mcount) {
+    for (b, blk) in out.blocks.iter().enumerate().take(mcount) {
         if !blk.cold {
-            mark_dom_chain(b, &mut keep_early, &idom);
+            mark_dom_chain(b, &mut scratch.keep_early, &idom);
         }
     }
     for b in (1..mcount).rev() {
-        if keep_early[b] {
-            let has_earlier = blocks[b]
+        if scratch.keep_early[b] {
+            let has_earlier = out.blocks[b]
                 .preds
                 .iter()
-                .any(|&p| (p as usize) < b && keep_early[p as usize]);
+                .any(|&p| (p as usize) < b && scratch.keep_early[p as usize]);
             if !has_earlier
-                && let Some(p_min) = blocks[b]
+                && let Some(p_min) = out.blocks[b]
                     .preds
                     .iter()
                     .copied()
                     .filter(|&p| (p as usize) < b)
                     .min()
             {
-                mark_dom_chain(p_min as usize, &mut keep_early, &idom);
+                mark_dom_chain(p_min as usize, &mut scratch.keep_early, &idom);
             }
         }
     }
 
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
-    let mut edge_weights: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+    scratch.edge_weights.clear();
     for b in 0..n {
-        if !reach[b] {
+        if !scratch.reach[b] {
             continue;
         }
         let bb = BlockId::from_usize(b);
@@ -391,24 +487,24 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
         }
         let inst = &f.insts[last.index()];
         let ops = f.inst_raw_operands(inst);
-        let u = order[b];
+        let u = scratch.order[b];
         match inst.op {
             Opcode::Branch if ops.len() >= 3 => {
-                if let Some(&(tw, fw)) = bw_by_ir.get(&bb.raw()) {
-                    let tm = order[edge_node[&(b as u32, ops[1])]];
-                    let em = order[edge_node[&(b as u32, ops[2])]];
+                if let Some(&(tw, fw)) = scratch.bw_by_ir.get(&bb.raw()) {
+                    let tm = scratch.order[scratch.edge_node[&(b as u32, ops[1])]];
+                    let em = scratch.order[scratch.edge_node[&(b as u32, ops[2])]];
                     if tm != em {
-                        edge_weights.insert((u, tm), tw);
-                        edge_weights.insert((u, em), fw);
+                        scratch.edge_weights.insert((u, tm), tw);
+                        scratch.edge_weights.insert((u, em), fw);
                     }
                 }
             }
             Opcode::Invoke if ops.len() >= 2 => {
-                let nm = order[edge_node[&(b as u32, ops[0])]];
-                let um = order[edge_node[&(b as u32, ops[1])]];
+                let nm = scratch.order[scratch.edge_node[&(b as u32, ops[0])]];
+                let um = scratch.order[scratch.edge_node[&(b as u32, ops[1])]];
                 if nm != um {
-                    edge_weights.insert((u, nm), 1_000_000);
-                    edge_weights.insert((u, um), 1);
+                    scratch.edge_weights.insert((u, nm), 1_000_000);
+                    scratch.edge_weights.insert((u, um), 1);
                 }
             }
             _ => {}
@@ -424,54 +520,65 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
     // Because `keep_early` is closed under `idom` and every non-entry `keep_early` block
     // has a strictly earlier `keep_early` predecessor in the initial RPO, the smallest
     // unplaced `keep_early` block is always ready — so the loop can never deadlock.
-    let early_count = keep_early.iter().filter(|&&k| k).count();
-    let has_loops = blocks.iter().any(|b| b.loop_depth > 0);
+    let early_count = scratch.keep_early.iter().filter(|&&k| k).count();
+    let has_loops = out.blocks.iter().any(|b| b.loop_depth > 0);
+    let blocks_ref = &out.blocks;
     let is_leaf_exit =
-        |b: usize| has_loops && blocks[b].loop_depth == 0 && blocks[b].succs.is_empty();
-    let mut placed = vec![false; mcount];
-    let mut new_order: Vec<usize> = Vec::with_capacity(mcount);
-    placed[0] = true;
-    new_order.push(0);
+        |b: usize| has_loops && blocks_ref[b].loop_depth == 0 && blocks_ref[b].succs.is_empty();
+    scratch.placed.clear();
+    scratch.placed.resize(mcount, false);
+    scratch.new_order.clear();
+    if scratch.new_order.capacity() < mcount {
+        scratch.new_order.reserve(mcount - scratch.new_order.len());
+    }
+    scratch.placed[0] = true;
+    scratch.new_order.push(0);
     let mut cur = 0usize;
 
-    while new_order.len() < early_count {
-        let cur_depth = blocks[cur].loop_depth;
+    while scratch.new_order.len() < early_count {
+        let cur_depth = blocks_ref[cur].loop_depth;
+        let keep_early = &scratch.keep_early;
         let is_ready = |b: usize, placed: &[bool]| -> bool {
             keep_early[b]
                 && !placed[b]
                 && placed[idom[b] as usize]
-                && blocks[b].preds.iter().any(|&p| placed[p as usize])
+                && blocks_ref[b].preds.iter().any(|&p| placed[p as usize])
         };
 
         let has_ready_in_cur_loop = cur_depth > 0
-            && (1..mcount).any(|b| blocks[b].loop_depth >= cur_depth && is_ready(b, &placed));
+            && (1..mcount)
+                .any(|b| blocks_ref[b].loop_depth >= cur_depth && is_ready(b, &scratch.placed));
 
         // 1. Try to extend the current hot trace through a ready successor of `cur`,
         //    deferring non-loop leaf `ret` exit blocks until after loops so compact loops
         //    do not pay extra jumps over early returns.
-        let next_on_trace = blocks[cur]
+        let next_on_trace = blocks_ref[cur]
             .succs
             .iter()
             .map(|&s| s as usize)
-            .filter(|&s| is_ready(s, &placed))
-            .filter(|&s| !(has_ready_in_cur_loop && blocks[s].loop_depth < cur_depth))
+            .filter(|&s| is_ready(s, &scratch.placed))
+            .filter(|&s| !(has_ready_in_cur_loop && blocks_ref[s].loop_depth < cur_depth))
             .max_by_key(|&s| {
-                let w = edge_weights.get(&(cur as u32, s as u32)).copied().unwrap_or(0);
-                let in_loop = cur_depth > 0 && blocks[s].loop_depth >= cur_depth;
+                let w = scratch
+                    .edge_weights
+                    .get(&(cur as u32, s as u32))
+                    .copied()
+                    .unwrap_or(0);
+                let in_loop = cur_depth > 0 && blocks_ref[s].loop_depth >= cur_depth;
                 // For an unweighted triangle `cur -> {arm, merge}` where `arm` is a
                 // single-predecessor block jumping straight to `merge`, place `arm`
                 // inline before `merge` so the `arm` path executes with 0 taken branches
                 // and eliminates `arm`'s trailing unconditional `b merge`.
-                let is_triangle_arm = blocks[s].preds.len() == 1
-                    && blocks[s].succs.len() == 1
-                    && blocks[s].succs[0] != cur as u32
-                    && blocks[cur].succs.contains(&blocks[s].succs[0]);
+                let is_triangle_arm = blocks_ref[s].preds.len() == 1
+                    && blocks_ref[s].succs.len() == 1
+                    && blocks_ref[s].succs[0] != cur as u32
+                    && blocks_ref[cur].succs.contains(&blocks_ref[s].succs[0]);
                 (
-                    !blocks[s].cold,
+                    !blocks_ref[s].cold,
                     w,
                     in_loop,
                     !is_leaf_exit(s),
-                    blocks[s].loop_depth,
+                    blocks_ref[s].loop_depth,
                     is_triangle_arm,
                     std::cmp::Reverse(s),
                 )
@@ -486,12 +593,12 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             // no phi copies, `emit.rs` then sees the exit as `next_emitted[latch]` and folds
             // `b.eq exit; b header` into a single `b.ne header` fallthrough.
             let latch_pred = if cur_depth > 0
-                && blocks[cur].ir.is_none()
-                && blocks[cur].preds.len() == 1
-                && blocks[cur].succs.len() == 1
-                && placed[blocks[cur].succs[0] as usize]
+                && blocks_ref[cur].ir.is_none()
+                && blocks_ref[cur].preds.len() == 1
+                && blocks_ref[cur].succs.len() == 1
+                && scratch.placed[blocks_ref[cur].succs[0] as usize]
             {
-                Some(blocks[cur].preds[0] as usize)
+                Some(blocks_ref[cur].preds[0] as usize)
             } else {
                 None
             };
@@ -499,97 +606,90 @@ pub fn build_with_opt(f: &Function, opt_level: OptLevel) -> Result<MachCfg, Code
             //    staying within the current loop nesting depth while work remains and
             //    placing loops before non-loop leaf `ret` exits.
             (1..mcount)
-                .filter(|&b| is_ready(b, &placed))
+                .filter(|&b| is_ready(b, &scratch.placed))
                 .max_by_key(|&b| {
-                    let stay_in_loop = cur_depth > 0 && blocks[b].loop_depth >= cur_depth;
+                    let stay_in_loop = cur_depth > 0 && blocks_ref[b].loop_depth >= cur_depth;
                     let is_latch_exit = latch_pred
-                        .is_some_and(|lp| blocks[lp].succs.contains(&(b as u32)));
-                    let max_in_w = blocks[b]
+                        .is_some_and(|lp| blocks_ref[lp].succs.contains(&(b as u32)));
+                    let max_in_w = blocks_ref[b]
                         .preds
                         .iter()
-                        .filter(|&&p| placed[p as usize])
-                        .filter_map(|&p| edge_weights.get(&(p, b as u32)).copied())
+                        .filter(|&&p| scratch.placed[p as usize])
+                        .filter_map(|&p| scratch.edge_weights.get(&(p, b as u32)).copied())
                         .max()
                         .unwrap_or(0);
                     (
                         stay_in_loop,
-                        !blocks[b].cold,
+                        !blocks_ref[b].cold,
                         is_latch_exit,
                         max_in_w,
                         !is_leaf_exit(b),
-                        blocks[b].loop_depth,
+                        blocks_ref[b].loop_depth,
                         std::cmp::Reverse(b),
                     )
                 })
                 .expect("keep_early always has a ready unplaced block")
         };
 
-        placed[chosen] = true;
-        new_order.push(chosen);
+        scratch.placed[chosen] = true;
+        scratch.new_order.push(chosen);
         cur = chosen;
     }
 
     // Append all sinkable cold blocks at the tail in initial RPO order.
-    for (b, &keep) in keep_early.iter().enumerate().skip(1) {
+    for (b, &keep) in scratch.keep_early.iter().enumerate().skip(1) {
         if !keep {
-            new_order.push(b);
+            scratch.new_order.push(b);
         }
     }
 
-    let order_changed = new_order.iter().enumerate().any(|(i, &old)| i != old);
+    let order_changed = scratch.new_order.iter().enumerate().any(|(i, &old)| i != old);
     if order_changed {
-        let mut moved: Vec<Option<MBlockInfo>> = blocks.into_iter().map(Some).collect();
-        let mut new_blocks = Vec::with_capacity(mcount);
-        for (new_idx, old_b) in new_order.into_iter().enumerate() {
-            remap[old_b] = new_idx as u32;
-            new_blocks.push(moved[old_b].take().unwrap());
+        let mut moved: Vec<Option<MBlockInfo>> = out.blocks.drain(..).map(Some).collect();
+        for (new_idx, &old_b) in scratch.new_order.iter().enumerate() {
+            scratch.remap[old_b] = new_idx as u32;
+            out.blocks.push(moved[old_b].take().unwrap());
         }
-        for blk in &mut new_blocks {
+        for blk in &mut out.blocks {
             for s in &mut blk.succs {
-                *s = remap[*s as usize];
+                *s = scratch.remap[*s as usize];
             }
             blk.preds.clear();
         }
-        for i in 0..new_blocks.len() {
-            for si in 0..new_blocks[i].succs.len() {
-                let s = new_blocks[i].succs[si];
-                new_blocks[s as usize].preds.push(i as u32);
+        for i in 0..out.blocks.len() {
+            for si in 0..out.blocks[i].succs.len() {
+                let s = out.blocks[i].succs[si];
+                out.blocks[s as usize].preds.push(i as u32);
             }
         }
         debug_assert!(
-            (1..new_blocks.len())
-                .all(|b| new_blocks[b].preds.iter().any(|&p| (p as usize) < b)),
+            (1..out.blocks.len())
+                .all(|b| out.blocks[b].preds.iter().any(|&p| (p as usize) < b)),
             "hot-trace CFG layout must preserve valid RPO"
         );
         let mut new_idom = vec![0u32; mcount];
         for (old_b, &parent) in idom.iter().enumerate() {
-            new_idom[remap[old_b] as usize] = remap[parent as usize];
+            new_idom[scratch.remap[old_b] as usize] = scratch.remap[parent as usize];
         }
         idom = new_idom;
-        blocks = new_blocks;
     }
     debug_assert!(
-        (1..blocks.len()).all(|b| idom[b] < b as u32),
+        (1..out.blocks.len()).all(|b| idom[b] < b as u32),
         "idom must strictly precede dominated blocks in RPO"
     );
 
-    let mut ir_to_m = vec![None; n];
+    out.ir_to_m.resize(n, None);
     for b in 0..n {
-        if reach[b] {
-            ir_to_m[b] = Some(remap[order[b] as usize]);
+        if scratch.reach[b] {
+            out.ir_to_m[b] = Some(scratch.remap[scratch.order[b] as usize]);
         }
     }
-    let edge_target = edge_node
-        .into_iter()
-        .map(|(k, v)| (k, remap[order[v] as usize]))
-        .collect();
-    Ok(MachCfg {
-        blocks,
-        ir_to_m,
-        edge_target,
-        ir_preds,
-        idom,
-    })
+    for (&k, &v) in &scratch.edge_node {
+        out.edge_target
+            .insert(k, scratch.remap[scratch.order[v] as usize]);
+    }
+    out.idom = idom;
+    Ok(())
 }
 
 /// Iterative dominators (Cooper–Harvey–Kennedy) over RPO-numbered blocks.

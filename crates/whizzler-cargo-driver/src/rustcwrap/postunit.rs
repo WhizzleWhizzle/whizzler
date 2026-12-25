@@ -61,6 +61,18 @@ pub fn record_ids(outputs: &[(PathBuf, HexKey)], unit: Option<&HexKey>, complete
     }
 }
 
+/// Returns `true` when post-unit mutations require synchronous depot shelving before
+/// returning to Cargo:
+/// - `build_script_*` units (`shim_build_script` immediately renames `<exe>` to `.wz-inner`)
+/// - units emitting macOS frozen-exec artifacts (`.dylib` / `build-script-*` / `build_script_*`,
+///   which the depot hard-links and `chmod 0o555`s in place).
+pub fn requires_sync_shelve(job: &UnitJob<'_>, outputs: &[PathBuf]) -> bool {
+    job.line.is_setup_script()
+        || outputs
+            .iter()
+            .any(|p| whizzler_depot::frozen_exec_leaf(p.file_name().unwrap_or_default()))
+}
+
 #[cfg(unix)]
 fn pre_rename_identity(path: &Path) -> Option<(u64, u64, u64, i128)> {
     use std::os::unix::fs::MetadataExt;

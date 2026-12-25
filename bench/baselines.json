@@ -1,10 +1,10 @@
 {
   "version": "v1.0.4",
-  "updated_at": "2026-12-24",
+  "updated_at": "2026-12-25",
   "tolerance_pct": 10.0,
   "macos_arm64": {
     "assembly": {
-      "compile_ms": 44.18,
+      "compile_ms": 42.73,
       "max_compile_ms": 53.0,
       "required_checks": 30312,
       "required_simd_kernels": [
@@ -27,18 +27,18 @@
       }
     },
     "bfs_maze": {
-      "median_ms": 68.3,
+      "median_ms": 66.7,
       "max_median_ms": 76.0,
       "min_vs_llvm": 1.4
     },
     "levenshtein": {
-      "median_ms": 163.62,
+      "median_ms": 158.05,
       "max_median_ms": 182.0,
       "min_vs_llvm": 2.4
     },
     "helix_cold_release": {
-      "elapsed_s": 34.72,
-      "max_elapsed_s": 42.0,
+      "elapsed_s": 29.11,
+      "max_elapsed_s": 38.0,
       "max_llvm_fallbacks": 0
     },
     "flagship_crates": {

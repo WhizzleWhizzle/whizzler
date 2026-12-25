@@ -292,6 +292,7 @@ impl PRegSet {
     }
 
     /// Iterates registers in ascending order.
+    #[inline(always)]
     pub fn iter(&self) -> PRegSetIter {
         PRegSetIter { bits: self.bits }
     }
@@ -316,15 +317,19 @@ pub struct PRegSetIter {
 impl Iterator for PRegSetIter {
     type Item = PReg;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<PReg> {
-        for (w, word) in self.bits.iter_mut().enumerate() {
-            if *word != 0 {
-                let b = word.trailing_zeros();
-                *word &= *word - 1;
-                return Some(PReg((w as u32 * 64 + b) as u8));
-            }
+        if self.bits[0] != 0 {
+            let b = self.bits[0].trailing_zeros();
+            self.bits[0] &= self.bits[0] - 1;
+            Some(PReg(b as u8))
+        } else if self.bits[1] != 0 {
+            let b = self.bits[1].trailing_zeros();
+            self.bits[1] &= self.bits[1] - 1;
+            Some(PReg((64 + b) as u8))
+        } else {
+            None
         }
-        None
     }
 }
 

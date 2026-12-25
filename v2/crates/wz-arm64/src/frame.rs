@@ -108,6 +108,20 @@ impl FrameLayout {
         opt_level: wz_target::OptLevel,
         is_cold: bool,
     ) -> Self {
+        if l.is_naked {
+            return FrameLayout {
+                os,
+                gpr_pairs: Vec::new(),
+                fpr_pairs: Vec::new(),
+                csr_size: 0,
+                obj_offsets: vec![0; l.frame_objs.len()],
+                spill_base: 0,
+                locals_size: 0,
+                realign: 0,
+                frameless: true,
+                shrink_wrap: None,
+            };
+        }
         let cs = alloc.clobbered_callee_saved;
         let gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
             .iter()
@@ -373,7 +387,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(VInst {
@@ -381,7 +396,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(VInst {
@@ -389,7 +405,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
             ir_inst: None,
         });
         let _ = OpList::default();
@@ -403,6 +420,7 @@ mod tests {
             has_calls: true,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         }
     }
 
@@ -466,7 +484,8 @@ mod tests {
                 ops_start: 0,
                 ops_len: 0,
                 is_call: false,
-                is_move: None,
+                move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
                 ir_inst: None,
             });
         }
@@ -491,6 +510,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let alloc = AllocOutput {
             inst_op_start: vec![0, 0, 0, 0, 0],

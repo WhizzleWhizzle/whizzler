@@ -50,9 +50,94 @@ pub struct DressInputs<'a> {
     pub timings_tag: Option<&'a str>,
 }
 
-/// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off
-/// and the host-macro defaults.
-const FRONT_END_ONLY: [&str; 3] = [names::REMAP_OFF, names::MACRO_FORCE, names::MACRO_OFF];
+/// Environment override for direct `rustc` `-Zthreads` parallelism.
+pub const RUSTC_THREADS_ENV: &str = "WHIZZLER_RUSTC_THREADS";
+
+/// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off,
+/// the host-macro defaults, and driver-only cold-pool/threading/shelving switches.
+const FRONT_END_ONLY: [&str; 7] = [
+    names::REMAP_OFF,
+    names::MACRO_FORCE,
+    names::MACRO_OFF,
+    RUSTC_THREADS_ENV,
+    crate::pool::berth::POOL_WORKERS_ENV,
+    "WHIZZLER_ASYNC_SHELVE",
+    crate::frontdesk::shelf_worker::SHELF_SOCK_ENV,
+];
+
+fn explicit_zthreads_override(base: &ConductorEnv) -> Option<u32> {
+    base.text(RUSTC_THREADS_ENV)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            base.text(names::CPU_FRONTEND)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+}
+
+fn nightly_gate_allows(handoff: &Handoff, plugin_unit: bool) -> bool {
+    handoff.nightly == NightlyGate::Open || (plugin_unit && handoff.nightly == NightlyGate::PluginUnits)
+}
+
+/// Replaces any driver-injected `-Zthreads=...` entry in `flags` (preserving zero duplicates),
+/// appending `-Zthreads=<n>` when `n > 1` or removing it when `n <= 1`.
+pub fn set_injected_zthreads(flags: &mut Vec<String>, n: u32) {
+    flags.retain(|f| !f.starts_with("-Zthreads="));
+    if n > 1 {
+        flags.push(format!("-Zthreads={n}"));
+    }
+}
+
+/// Resolves the dynamic `-Zthreads` setting for a direct `rustc` invocation based on live
+/// `active_units` and `host_cpus`. Returns `None` when nightly flags are disallowed or the
+/// user explicitly passed `-Zthreads` on the command line (leaving Cargo's args untouched).
+pub fn resolve_direct_zthreads(
+    handoff: &Handoff,
+    line: &RustcLine,
+    base_env: &ConductorEnv,
+    plugin_unit: bool,
+    active_units: usize,
+    host_cpus: usize,
+) -> Option<u32> {
+    if !nightly_gate_allows(handoff, plugin_unit) || line.has_unstable("threads") {
+        return None;
+    }
+    if let Some(pinned) = explicit_zthreads_override(base_env) {
+        return Some(pinned);
+    }
+    if base_env.get(names::CPU_QOS).is_some() || handoff.zthreads.is_none() || handoff.zthreads == Some(1) {
+        return handoff.zthreads;
+    }
+    Some(crate::budget::dynamic_direct_zthreads(active_units, host_cpus))
+}
+
+/// Resolves the `-Zthreads` setting for a pooled `whizzlerd-v2` request so `Lane::Many`
+/// workers stay fixed at `2..=3` threads (matching prewarm) on cold wide bursts instead of
+/// initializing Rayon with 6..10 threads.
+pub fn resolve_pool_zthreads(
+    handoff: &Handoff,
+    line: &RustcLine,
+    base_env: &ConductorEnv,
+    plugin_unit: bool,
+) -> Option<u32> {
+    if !nightly_gate_allows(handoff, plugin_unit) || line.has_unstable("threads") {
+        return None;
+    }
+    if let Some(pinned) = explicit_zthreads_override(base_env) {
+        return Some(pinned);
+    }
+    let z = handoff.zthreads?;
+    if z <= 1 {
+        return Some(z);
+    }
+    let is_cold = base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some();
+    if is_cold {
+        Some(crate::budget::POOL_WIDE_ZTHREADS)
+    } else {
+        Some(z.clamp(2, 3))
+    }
+}
 
 /// True when §3.2.4 keeps this variable away from a plugin unit: a named front-end-only
 /// variable, or a registered binary-owned name the plugin neither reads nor knows (it
@@ -95,8 +180,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     if relocation.relocated {
         dress.tags.push("relocated");
     }
-    let nightly_ok = handoff.nightly == NightlyGate::Open || (plugin_unit && handoff.nightly == NightlyGate::PluginUnits);
-    if let Some(n) = handoff.zthreads.filter(|n| *n > 1)
+    let nightly_ok = nightly_gate_allows(handoff, plugin_unit);
+    let initial_zthreads = explicit_zthreads_override(base).or(handoff.zthreads);
+    if let Some(n) = initial_zthreads.filter(|n| *n > 1)
         && nightly_ok
         && !line.has_unstable("threads")
     {
@@ -1115,5 +1201,52 @@ mod tests {
         assert!(yard.join("libdy.dylib").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_direct_and_pool_zthreads_dedup_and_preserve_overrides() {
+        let h = handoff("aarch64-apple-darwin", &[("__WHIZZLER_CPU_ZTHREADS", "6")]);
+        let plain = read_rustc_line(vec!["--crate-name".into(), "demo".into(), "lib.rs".into(), "--crate-type".into(), "lib".into()]).unwrap();
+        let with_cli = read_rustc_line(vec!["--crate-name".into(), "demo".into(), "lib.rs".into(), "-Zthreads=3".into()]).unwrap();
+
+        // Dynamic direct scaling across active = 1, 2, 4, 14 on a 14-core host.
+        let empty = env_of(&[]);
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &empty, true, 1, 14), Some(8));
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &empty, true, 2, 14), Some(6));
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &empty, true, 4, 14), Some(6));
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &empty, true, 14, 14), Some(4));
+
+        // User CLI `-Zthreads` always wins (returns None so injected flags omit `-Zthreads`).
+        assert_eq!(resolve_direct_zthreads(&h, &with_cli, &empty, true, 1, 14), None);
+
+        // Explicit `WHIZZLER_RUSTC_THREADS` and `WHIZZLER_CPU_FRONTEND` overrides win over dynamic scaling.
+        let rustc_threads = env_of(&[(RUSTC_THREADS_ENV, "5")]);
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &rustc_threads, true, 1, 14), Some(5));
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &rustc_threads, true, 14, 14), Some(5));
+        let d_override = dress(&h, "--crate-name demo lib.rs --crate-type lib", true, false, &rustc_threads);
+        assert!(d_override.flags.contains(&"-Zthreads=5".to_string()));
+        assert_eq!(d_override.env.get(RUSTC_THREADS_ENV), None, "driver-only knob stripped from plugin env");
+
+        let cpu_frontend = env_of(&[(names::CPU_FRONTEND, "3")]);
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &cpu_frontend, true, 1, 14), Some(3));
+
+        // Quiet/battery QoS clamp keeps handoff value instead of widening.
+        let quiet = env_of(&[(names::CPU_QOS, "1")]);
+        let h_quiet = handoff("aarch64-apple-darwin", &[("__WHIZZLER_CPU_ZTHREADS", "1")]);
+        assert_eq!(resolve_direct_zthreads(&h_quiet, &plain, &quiet, true, 1, 14), Some(1));
+
+        // Cold pool keeps `Lane::Many` workers fixed at 2 threads even when cold handoff says 6.
+        let cold_env = env_of(&[(names::TREE_COLD, "1")]);
+        assert_eq!(resolve_pool_zthreads(&h, &plain, &cold_env, true), Some(2));
+        // Warm pool clamps to 2..=3.
+        assert_eq!(resolve_pool_zthreads(&h, &plain, &empty, true), Some(3));
+
+        // `set_injected_zthreads` deduplicates cleanly and removes when <= 1.
+        let mut flags = vec!["-Zcodegen-backend=/p/lib.dylib".into(), "-Zthreads=6".into(), "-Zthreads=4".into()];
+        set_injected_zthreads(&mut flags, 10);
+        assert_eq!(flags.iter().filter(|f| f.starts_with("-Zthreads=")).count(), 1);
+        assert_eq!(flags.last().map(String::as_str), Some("-Zthreads=10"));
+        set_injected_zthreads(&mut flags, 1);
+        assert!(!flags.iter().any(|f| f.starts_with("-Zthreads=")));
     }
 }

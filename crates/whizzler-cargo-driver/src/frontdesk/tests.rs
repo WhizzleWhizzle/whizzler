@@ -359,6 +359,18 @@ fn cast_env_unchanged_ignores_internal_handoff_markers_only() {
         ("CC", "cc"),
     ]);
     assert!(cast_env_unchanged(&base, &with_internal));
+    assert_eq!(cast_env_diff(&base, &with_internal), CastEnvDiff::Unchanged);
+
+    let with_ccache_hooks = pairs(&[
+        ("PATH", "/wz:/usr/bin"),
+        ("CC", "cc"),
+        ("RUSTFLAGS", "-Copt-level=3"),
+        ("CCACHE_NODIRECT", "1"),
+        ("CCACHE_COMPILERCHECK", "/wz/whizzler-cc-id %compiler%"),
+        (names::CC_CCACHE, "/opt/homebrew/bin/ccache"),
+    ]);
+    assert_eq!(cast_env_diff(&base, &with_ccache_hooks), CastEnvDiff::CcacheOnly);
+    assert!(!cast_env_unchanged(&base, &with_ccache_hooks));
 
     for changed in [
         pairs(&[("PATH", "/usr/bin"), ("CC", "cc"), ("RUSTFLAGS", "-Copt-level=3")]),
@@ -367,7 +379,7 @@ fn cast_env_unchanged_ignores_internal_handoff_markers_only() {
             ("PATH", "/wz:/usr/bin"),
             ("CC", "cc"),
             ("RUSTFLAGS", "-Copt-level=3"),
-            ("CCACHE_NODIRECT", "1"),
+            ("CCACHE_DIR", "/tmp/ccache"),
         ]),
         pairs(&[
             ("PATH", "/wz:/usr/bin"),
@@ -382,6 +394,7 @@ fn cast_env_unchanged_ignores_internal_handoff_markers_only() {
             (names::CARGO_INCREMENTAL, "0"),
         ]),
     ] {
+        assert_eq!(cast_env_diff(&base, &changed), CastEnvDiff::Other, "expected Other for {changed:?}");
         assert!(!cast_env_unchanged(&base, &changed), "expected change detected for {changed:?}");
     }
 }
@@ -402,72 +415,6 @@ fn has_git_ancestor_detects_git_dir_and_gitfile_and_skips_non_git() {
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(base.join("wt/.git"), b"gitdir: ../repo/.git/worktrees/wt\n").unwrap();
     assert!(has_git_ancestor(&wt));
-
-    let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn plugin_blake3_hex_reuses_x86_engine_id_or_engine_memo() {
-    let base = crate::chores::burrow::scratch_den("plugin-b3");
-    let home = base.join("home");
-    let plugin = base.join("libplugin.dylib");
-    std::fs::write(&plugin, b"fake plugin binary").unwrap();
-    let expected = wz_runtime::hash::blake3_hex(b"fake plugin binary");
-
-    // Fast path: x86-64 `whizzler-v2:blake3-<hex>` extracts directly without reading disk.
-    let fake_hex = "a".repeat(64);
-    assert_eq!(
-        plugin_blake3_hex(Path::new("/nonexistent"), &format!("whizzler-v2:blake3-{fake_hex}"), &home),
-        Some(fake_hex),
-    );
-
-    // Fallback when memo is absent hashes once and matches BLAKE3 of file bytes.
-    assert_eq!(plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home), Some(expected));
-
-    // Settled memo v3 hit returns the memoized BLAKE3 without re-hashing the file.
-    let canonical = std::fs::canonicalize(&plugin).unwrap();
-    let meta = std::fs::metadata(&canonical).unwrap();
-    #[cfg(unix)]
-    let (dev, ino, mod_ns, chg_ns) = {
-        use std::os::unix::fs::MetadataExt;
-        (
-            meta.dev(),
-            meta.ino(),
-            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-        )
-    };
-    #[cfg(not(unix))]
-    let (dev, ino, mod_ns, chg_ns) = (0u64, 0u64, 0i128, 0i128);
-    let sentinel = "b".repeat(64);
-    let mut sha = wz_runtime::conductor::sha256::Sha256::new();
-    sha.update(canonical.as_os_str().as_encoded_bytes());
-    let slot = home.join("cache/engine-memo").join(format!("{}.memo", &sha.hex()[..32]));
-    let algo = if cfg!(target_arch = "x86_64") { "blake3" } else { "sha256" };
-    let esc_path = memo_escape_path(&canonical);
-    let body = format!(
-        "wz-engine-memo 3\nalgo {algo}\npath {esc_path}\ndev {dev}\nino {ino}\nlen {}\nmod_ns {mod_ns}\nchg_ns {chg_ns}\ndigest {}\nblake3 {sentinel}\ndriver -\n",
-        meta.len(),
-        "0".repeat(64),
-    );
-    whizzler_depot::swap_in_owner_note(&slot, body.as_bytes()).unwrap();
-    #[cfg(unix)]
-    {
-        assert_eq!(plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home), Some(sentinel));
-        // Mismatched path or algo must reject the memo and fall back to hashing the file.
-        let bad_path = body.replace(&format!("path {esc_path}\n"), "path /wrong/plugin.dylib\n");
-        whizzler_depot::swap_in_owner_note(&slot, bad_path.as_bytes()).unwrap();
-        assert_eq!(
-            plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home),
-            Some(wz_runtime::hash::blake3_hex(b"fake plugin binary")),
-        );
-        let bad_algo = body.replace(&format!("algo {algo}\n"), "algo md5\n");
-        whizzler_depot::swap_in_owner_note(&slot, bad_algo.as_bytes()).unwrap();
-        assert_eq!(
-            plugin_blake3_hex(&plugin, "whizzler-v2:0000", &home),
-            Some(wz_runtime::hash::blake3_hex(b"fake plugin binary")),
-        );
-    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

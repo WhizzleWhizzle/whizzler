@@ -32,9 +32,10 @@ pub fn wears_shim(path: &Path) -> bool {
     shim::wears_shim(path)
 }
 
-/// Reads `(real_inner_exe, depot_root)` for a symlink build-script shim at `path`.
+/// Reads `(real_inner_exe, depot_root)` for a build-script shim at `path` (either a
+/// symlink sidecar or a freshly materialized regular `#!/bin/sh` shim).
 pub fn read_build_script_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    shim::read_symlink_shim(path)
+    shim::read_shim(path)
 }
 
 /// Replaces a macOS symlink build-script shim with a regular `#!/bin/sh` shim carrying

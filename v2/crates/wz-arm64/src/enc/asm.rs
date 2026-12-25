@@ -19,9 +19,9 @@
 //!
 //! Output is fully deterministic for a given sequence of calls.
 
-use std::collections::HashMap;
 use std::fmt;
 
+use crate::FxHashMap;
 use super::encode::{encode, try_encode};
 use super::inst::{A64Inst, AddSubOp, AddrMode, LdStOp, LitOp, RegExtend};
 use super::regs::{Cond, FpMemSize, Gpr, Size, VArr, VReg};
@@ -266,6 +266,44 @@ impl AsmOutput {
     }
 }
 
+/// Reusable per-worker scratch buffers for [`Assembler`] and [`Assembler::finish_with_scratch`].
+#[derive(Clone, Debug)]
+pub struct AsmScratch {
+    pub(crate) asm: Assembler,
+    relaxed: Vec<bool>,
+    label_offs: Vec<Option<u32>>,
+    entry_offs: Vec<u32>,
+    item_offs: Vec<u32>,
+}
+
+impl Default for AsmScratch {
+    fn default() -> Self {
+        Self {
+            asm: Assembler::new(),
+            relaxed: Vec::new(),
+            label_offs: Vec::new(),
+            entry_offs: Vec::new(),
+            item_offs: Vec::new(),
+        }
+    }
+}
+
+impl AsmScratch {
+    /// Creates an empty reusable assembler scratch buffer set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Recycles `AsmOutput`'s internal `labels` and `item_offs` buffers back into `self`
+    /// once all label/item offsets have been resolved.
+    pub fn recycle_output(&mut self, out: &mut AsmOutput) {
+        out.labels.clear();
+        self.label_offs = core::mem::take(&mut out.labels);
+        out.item_offs.clear();
+        self.item_offs = core::mem::take(&mut out.item_offs);
+    }
+}
+
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
@@ -274,7 +312,7 @@ pub struct Assembler {
     bound: Vec<bool>,
     entries: Vec<PoolEntry>,
     pending: Vec<u32>,
-    pending_map: HashMap<(u8, [u8; 16]), u32>,
+    pending_map: FxHashMap<(u8, [u8; 16]), u32>,
     pending_since: u32,
     pending_bytes: u32,
     nominal: u32,
@@ -291,6 +329,23 @@ impl Assembler {
             align: 4,
             ..Assembler::default()
         }
+    }
+
+    /// Resets the assembler for reuse on another function while keeping heap capacities.
+    pub fn reset(&mut self) {
+        self.items.clear();
+        self.labels = 0;
+        self.bound.clear();
+        self.entries.clear();
+        self.pending.clear();
+        self.pending_map.clear();
+        self.pending_since = 0;
+        self.pending_bytes = 0;
+        self.nominal = 0;
+        self.align = 4;
+        self.pool_islands = 0;
+        self.debug_anchors.clear();
+        self.pin_emits = false;
     }
 
     /// Creates a new, unbound label.
@@ -800,7 +855,7 @@ impl Assembler {
                 | Item::PoolLoad { .. }
                 | Item::Reloc { .. } => 4,
                 Item::Branch { .. } => {
-                    if relaxed[i] {
+                    if !relaxed.is_empty() && relaxed[i] {
                         8
                     } else {
                         4
@@ -830,14 +885,25 @@ impl Assembler {
 
     /// Lays out, relaxes and encodes the function.
     pub fn finish(mut self) -> Result<AsmOutput, AsmError> {
+        let mut scratch = AsmScratch::default();
+        self.finish_with_scratch(&mut scratch)
+    }
+
+    /// Lays out, relaxes and encodes the function using reusable scratch buffers.
+    pub fn finish_with_scratch(&mut self, scratch: &mut AsmScratch) -> Result<AsmOutput, AsmError> {
         // Remaining literals go at the end.
         self.emit_literal_pool();
 
         let n = self.items.len();
-        let mut relaxed = vec![false; n];
-        let mut label_offs = vec![None; self.labels as usize];
-        let mut entry_offs = vec![0u32; self.entries.len()];
-        let mut item_offs = Vec::with_capacity(n);
+        scratch.relaxed.clear();
+        scratch.label_offs.clear();
+        scratch.label_offs.resize(self.labels as usize, None);
+        scratch.entry_offs.clear();
+        scratch.entry_offs.resize(self.entries.len(), 0);
+        scratch.item_offs.clear();
+        if scratch.item_offs.capacity() < n {
+            scratch.item_offs.reserve(n - scratch.item_offs.len());
+        }
 
         // Unbound-label check.
         for item in &self.items {
@@ -858,22 +924,31 @@ impl Assembler {
 
         // Iterative fixed-point relaxation (monotone: only ever relaxes).
         // When `total < 32 KiB`, even the shortest branch (`Tbz`, ±32 KiB) is guaranteed
-        // in-range, so the first layout pass is already the fixed point.
+        // in-range, so the first layout pass is already the fixed point (skip allocating/zeroing `relaxed`).
         let mut total;
         loop {
-            total = self.layout(&relaxed, &mut label_offs, &mut entry_offs, &mut item_offs);
+            total = self.layout(
+                &scratch.relaxed,
+                &mut scratch.label_offs,
+                &mut scratch.entry_offs,
+                &mut scratch.item_offs,
+            );
             if total < 32 * 1024 {
                 break;
+            }
+            if scratch.relaxed.is_empty() {
+                scratch.relaxed.resize(n, false);
             }
             let mut changed = false;
             for (i, item) in self.items.iter().enumerate() {
                 if let Item::Branch { kind, target } = item
-                    && !relaxed[i]
+                    && !scratch.relaxed[i]
                     && kind.inverted().is_some()
                 {
-                    let disp = i64::from(label_offs[target.0 as usize].unwrap()) - i64::from(item_offs[i]);
+                    let disp = i64::from(scratch.label_offs[target.0 as usize].unwrap())
+                        - i64::from(scratch.item_offs[i]);
                     if !in_range(disp, kind.range_bits()) {
-                        relaxed[i] = true;
+                        scratch.relaxed[i] = true;
                         changed = true;
                     }
                 }
@@ -882,6 +957,11 @@ impl Assembler {
                 break;
             }
         }
+
+        let relaxed = &scratch.relaxed;
+        let label_offs = &scratch.label_offs;
+        let entry_offs = &scratch.entry_offs;
+        let item_offs = &scratch.item_offs;
 
         let mut code = Vec::with_capacity(total as usize);
         let mut relocs = Vec::new();
@@ -909,7 +989,8 @@ impl Assembler {
                 Item::Bind(_) => {}
                 Item::Branch { kind, target } => {
                     let t = i64::from(label_offs[target.0 as usize].unwrap());
-                    let (first, b_at) = if relaxed[i] {
+                    let is_relaxed = !relaxed.is_empty() && relaxed[i];
+                    let (first, b_at) = if is_relaxed {
                         let inv = kind.inverted().unwrap();
                         put(&mut code, encode(&inv.inst(8)));
                         (false, off + 4)
@@ -1039,17 +1120,22 @@ impl Assembler {
             pc_rel_targets.sort_unstable();
             pc_rel_targets.dedup();
         }
+        let relaxed_branches = if scratch.relaxed.is_empty() {
+            0
+        } else {
+            scratch.relaxed.iter().filter(|&&r| r).count()
+        };
         Ok(AsmOutput {
             code,
             relocs,
             align: self.align,
-            relaxed_branches: relaxed.iter().filter(|&&r| r).count(),
+            relaxed_branches,
             pool_islands: self.pool_islands,
             debug_offsets,
             non_code_ranges,
             pc_rel_targets,
-            labels: label_offs,
-            item_offs,
+            labels: core::mem::take(&mut scratch.label_offs),
+            item_offs: core::mem::take(&mut scratch.item_offs),
         })
     }
 
@@ -2929,7 +3015,7 @@ impl Assembler {
     /// instructions when `xB == xA`).
     pub fn peephole_adrp_add_ldst_and_cse<S: std::hash::BuildHasher>(
         &mut self,
-        sym_aligns: &HashMap<u32, u32, S>,
+        sym_aligns: &std::collections::HashMap<u32, u32, S>,
     ) {
         let n = self.items.len();
         if n < 3 {
@@ -3473,7 +3559,7 @@ impl Assembler {
             return;
         }
         // Map every `Bind(lbl)` immediately before a `ret` preceded by `mov x0, xN` -> `(mov_idx, mov_w)`.
-        let mut ret_map: HashMap<Label, (usize, u32)> = HashMap::new();
+        let mut ret_map: FxHashMap<Label, (usize, u32)> = FxHashMap::default();
         for i in 0..n {
             if !matches!(self.items[i], Item::Word(RET_WORD)) {
                 continue;
@@ -5405,7 +5491,7 @@ mod debug_anchor_tests {
 
     #[test]
     fn peephole_adrp_add_ldst_and_cse_enforces_alignment_and_cse() {
-        let mut aligns = HashMap::new();
+        let mut aligns = FxHashMap::default();
         aligns.insert(1u32, 8u32); // 8-byte aligned
         aligns.insert(2u32, 4u32); // 4-byte aligned (must NOT fuse 8B ldr)
         let (x0, x9, x10) = (Gpr::new(0), Gpr::new(9), Gpr::new(10));

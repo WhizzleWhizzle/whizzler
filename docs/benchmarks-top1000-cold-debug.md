@@ -13,11 +13,42 @@ Paired cold-debug compilation, binary linking, and undefined `llvm.*` symbol aud
 | Metric | Result |
 |---|---:|
 | Crates tested | **1002** (top 1,000 + graphics/SIMD extras) |
-| Host-compatible pass rate | **992 / 992 (100.0%)** (`10` skipped where stock Cargo fails on macOS) |
-| Failures / LLVM fallbacks / undefined `llvm.*` | **0 / 0 / 0** |
-| Aggregate Cold Debug time | **1067.11 s** vs Cargo **1448.80 s** (**1.36×**, **381.7 s saved**) |
+| Host-compatible pass rate (Wave 5 Cold Debug paired) | **992 / 992 (100.0%)** (`10` skipped where stock Cargo fails on macOS) |
+| Host-compatible pass rate (`TS-1569` Debug + Release strict sweep) | **1,988 / 1,988 (100.0%)** (`994/994` Debug, `994/994` Release; `16` skipped where stock Cargo fails) |
+| Failures / LLVM fallbacks / undefined `llvm.*` | **0 / 0 / 0** (`52,917` artifacts audited via `nm -u`) |
+| Aggregate Cold Debug time (Wave 5 paired) | **1067.11 s** vs Cargo **1448.80 s** (**1.36×**, **381.7 s saved**) |
 | Median crate speedup | **1.19×** |
 | Crates at `>= 1.00×` (faster or parity) | **992 / 992 (100.0%)** (**991 / 992** strictly faster) |
+
+## `TS-1569` Full Debug + Release Zero-Fallback Sweep & Spot-Checks (2026-12-25)
+
+After `TS-1569` (parallel `-O0` CGU lowering, direct Mach-O64 writer, 48-byte ARM64 `VInst`, hybrid cold pool, persistent async `ShelfWorker`, and lock-free materialized build-script shim resolution), all **1,002 crates** were re-verified across **both Debug and Release (`2,004` builds)** under `WHIZZLER_STRICT=1` (`tests/run_top500.py --profiles debug,release --depot-mode shared --jobs 4`, full linked executable + `nm -u` audit):
+
+- **Result:** **1,988 / 1,988 (100.0%)** host-compatible builds passed (**994/994** Debug, **994/994** Release; **0** LLVM fallbacks, **0** failures, **0** stray veto markers, **0** undefined `llvm.*` symbols across **52,917** scanned `.rlib`/`.o`/`.dylib`/binary artifacts; `8` crates / `16` builds skipped where stock Cargo fails on macOS: `derive_more`, `bincode`, `tiny-keccak`, `redox_users`, `libredox`, `winreg`, `inotify`, `moka`).
+
+### Paired Debug & Release Spot-Checks (`ring`, `tiny-skia`, TLS & SIMD — `warm-cache`, `--jobs 1`)
+
+| Crate | Debug (Whizzler vs Cargo) | Debug Speedup | Release (Whizzler vs Cargo) | Release Speedup | Fallbacks / `llvm.*` |
+|---|---:|---:|---:|---:|---:|
+| `ring@0.17.14` | **1.77 s** vs 2.22 s | **1.25×** | **2.46 s** vs 3.03 s | **1.23×** | **0 / 0** |
+| `tiny-skia@0.12.0` | **1.10 s** vs 1.67 s | **1.52×** | **1.23 s** vs 2.13 s | **1.74×** | **0 / 0** |
+| `rustls@0.23.49` | **5.84 s** vs 6.96 s | **1.19×** | **10.30 s** vs 12.26 s | **1.19×** | **0 / 0** |
+| `wide@1.8.0` | **1.67 s** vs 2.76 s | **1.65×** | **1.78 s** vs 3.41 s | **1.91×** | **0 / 0** |
+| `fearless_simd@1.2.0` | **1.21 s** vs 1.56 s | **1.29×** | **1.26 s** vs 1.71 s | **1.36×** | **0 / 0** |
+| **Total (10 builds)** | **11.59 s** vs 15.16 s | **1.31×** | **17.02 s** vs 22.54 s | **1.32×** | **0 / 0** |
+
+<sub>Runtime execution check: a combined binary exercising `ring@0.17.14` (SHA-256, HMAC-SHA256, AES-256-GCM seal/open) and `tiny-skia@0.12.0` (64×64 ARM64 NEON anti-aliased path fill, stroke, blend, PNG encode) produced bit-identical output to stock Cargo in both Debug and Release with `0` LLVM fallbacks.</sub>
+
+### `TS-1569` Cold Debug Heavy-Crate Improvements (`warm-cache`, `--jobs 1`)
+
+| Crate | Wave 5 Whizzler | `TS-1569` Whizzler | Delta vs Wave 5 | vs Stock Cargo |
+|---|---:|---:|---:|---:|
+| `bitflags@2.13.2` | 0.24 s | **0.19 s** | **-20.8%** | ~parity (`0.18 s` Cargo) |
+| `regex-automata@0.4.19` | 1.05 s | **0.96 s** | **-8.6%** | **2.16×** (`2.07 s` Cargo) |
+| `arrow@60.2.0` | 7.21 s | **6.49 s** | **-10.0%** | **1.63×** (`10.56 s` Cargo) |
+| `objc2-app-kit@0.3.2` | 7.74 s | **7.01 s** | **-9.4%** | **1.53×** (`10.71 s` Cargo) |
+| `aws-sdk-s3@1.167.0` | 17.21 s | **16.16 s** | **-6.1%** | **1.63×** (`26.35 s` Cargo) |
+| `aws-lc-sys@0.48.0` | 5.03 s | **5.38 s** | — | **1.10×** (`5.92 s` Cargo) |
 
 ## Breakdown by Crate Build Size
 

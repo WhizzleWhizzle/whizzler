@@ -137,7 +137,7 @@ fn scan_and_digest_reader(
     let finders: Vec<memmem::Finder<'_>> = needles
         .iter()
         .filter(|n| !n.is_empty())
-        .map(|n| memmem::Finder::new(n))
+        .map(memmem::Finder::new)
         .collect();
     let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
     let overlap = longest.saturating_sub(1);

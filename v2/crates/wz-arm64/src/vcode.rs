@@ -14,7 +14,7 @@ use wz_regalloc::{
 
 use crate::enc::{A64Inst, Gpr, Size, SymRef, SysReg, VReg as PhysVReg};
 use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
-use crate::enc::{AtomicPairOp, DataProc2Op, LdStOp, LogicOp, MemSize, PairOp, RegExtend, Shift};
+use crate::enc::{AtomicPairOp, DataProc2Op, LdStOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
 use crate::enc::{Crypto2Op, Crypto3Op, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
 use crate::enc::{VArr, VecBinOp, VecShiftOp, VecUnOp};
 
@@ -142,12 +142,20 @@ pub enum AsmStep {
     Crypto3(Crypto3Op, AsmFpr, AsmFpr, AsmFpr),
     LoadAcquire { size: MemSize, rt: AsmGpr, rn: AsmGpr },
     StoreRelease { size: MemSize, rt: AsmGpr, rn: AsmGpr },
-    LoadStorePair { op: PairOp, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr, offset: i16 },
+    LoadStorePair { op: PairOp, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr, mode: PairMode, offset: i16 },
+    LoadStorePairFp { load: bool, size: FpMemSize, rt: AsmFpr, rt2: AsmFpr, rn: AsmGpr, mode: PairMode, offset: i16 },
+    SysCache { base_word: u32, rt: AsmGpr },
+    /// Raw AArch64 vector instruction with 3 register slots (`Rd` bits 4:0, `Rn` bits 9:5, `Rm` bits 20:16).
+    /// When `rm_low16` is true, `Rm` is a 4-bit `v0..v15` register (bits 19:16) so bit 20 (`M`) is preserved.
+    RawVec3 { base_word: u32, rd: AsmFpr, rn: AsmFpr, rm: AsmFpr, rm_low16: bool },
     Label(u32),
     LoadExclusive { acquire: bool, size: MemSize, rt: AsmGpr, rn: AsmGpr },
     StoreExclusive { release: bool, size: MemSize, rs: AsmGpr, rt: AsmGpr, rn: AsmGpr },
     Branch { cond: Option<Cond>, label_slot: u32 },
+    Adr { rd: AsmGpr, label_slot: u32 },
     Ret(AsmGpr),
+    Br(AsmGpr),
+    Blr(AsmGpr),
     LoadExclusivePair { acquire: bool, size: Size, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
     StoreExclusivePair { release: bool, size: Size, rs: AsmGpr, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
     Bl { label_slot: u32 },
@@ -169,6 +177,23 @@ pub struct InlineAsmData {
     pub noreturn: bool,
 }
 
+/// Payload for [`MKind::JumpTable`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct JumpTableData {
+    pub bits: u8,
+    pub outliers: Vec<(u64, MBlock)>,
+    pub default: MBlock,
+    pub targets: Vec<MBlock>,
+}
+
+/// Payload for [`MKind::SwitchChain`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchChainData {
+    pub bits: u8,
+    pub cases: Vec<(u128, MBlock)>,
+    pub default: MBlock,
+}
+
 /// Instruction kinds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MKind {
@@ -178,8 +203,9 @@ pub enum MKind {
     Const { bits: u64 },
     /// `ops[0]` (def, FP) = floating constant.
     FConst { size: FpSize, bits: u64 },
-    /// `ops[0]` (def, Vec128) = 128-bit vector constant (emitted via `movi` or 16B literal pool).
-    VConst { bytes: [u8; 16] },
+    /// `ops[0]` (def, Vec128) = 128-bit vector constant (indexed into [`VCode::vconsts`];
+    /// emitted via `movi` or 16B literal pool).
+    VConst { idx: u32 },
     /// 2-register `tbl vd.16b, {vn.16b, vn+1.16b}, vm.16b`:
     /// `ops[0]` (def, Vec128) = dst, `ops[1]` (fixed `v28`) = table lo,
     /// `ops[2]` (fixed `v29`) = table hi, `ops[3]` (use, Vec128) = byte indices.
@@ -227,14 +253,9 @@ pub enum MKind {
     /// Bounds-checked jump table on `ops[1]` (64-bit index), with `0..=3` peeled
     /// sparse outlier comparisons against raw scrutinee `ops[0]` (width `bits`):
     /// `index >= targets.len()` goes to `default`.
-    JumpTable {
-        bits: u8,
-        outliers: Vec<(u64, MBlock)>,
-        default: MBlock,
-        targets: Vec<MBlock>,
-    },
+    JumpTable(Box<JumpTableData>),
     /// Compare chain on the scrutinee (`ops[0]`, plus `ops[1]` = high half for i128).
-    SwitchChain { bits: u8, cases: Vec<(u128, MBlock)>, default: MBlock },
+    SwitchChain(Box<SwitchChainData>),
     /// `brk #imm` (traps; never returns).
     Trap { imm: u16 },
     /// Unreachable marker lowered as `brk #imm`; unlike [`MKind::Trap`], may be elided
@@ -328,24 +349,47 @@ impl MKind {
                 | BrFlags { .. }
                 | BrZero { .. }
                 | BrBit { .. }
-                | JumpTable { .. }
-                | SwitchChain { .. }
+                | JumpTable(_)
+                | SwitchChain(_)
                 | Trap { .. }
                 | Unreachable { .. }
         )
     }
 }
 
-/// One machine instruction.
+/// One machine instruction (compact 48-byte layout).
 #[derive(Clone, Debug)]
 pub struct VInst {
     pub kind: MKind,
     pub ops_start: u32,
     pub ops_len: u16,
     pub is_call: bool,
-    pub is_move: Option<(VReg, VReg)>,
+    /// Move destination vreg when this instruction is a coalescable copy, or [`VInst::NO_MOVE`].
+    pub move_dst: VReg,
+    /// Move source vreg when `move_dst != VInst::NO_MOVE`.
+    pub move_src: VReg,
     /// Source `wz_ir::InstId::raw()` for debug line-table mapping, if any.
     pub ir_inst: Option<u32>,
+}
+
+impl VInst {
+    /// Sentinel value for `move_dst`/`move_src` indicating a non-move instruction.
+    pub const NO_MOVE: VReg = VReg(u32::MAX);
+
+    #[inline]
+    pub fn is_move(&self) -> Option<(VReg, VReg)> {
+        if self.move_dst == Self::NO_MOVE {
+            None
+        } else {
+            Some((self.move_dst, self.move_src))
+        }
+    }
+
+    #[inline]
+    pub fn set_move(&mut self, dst: VReg, src: VReg) {
+        self.move_dst = dst;
+        self.move_src = src;
+    }
 }
 
 /// One machine block.
@@ -381,6 +425,8 @@ pub struct VCode {
     pub classes: Vec<RegClass>,
     pub remat: Vec<Option<RematKind>>,
     pub remat_tables: RematTables,
+    /// Side table of 128-bit vector constants referenced by [`MKind::VConst`].
+    pub vconsts: Vec<[u8; 16]>,
 }
 
 impl VCode {
@@ -388,6 +434,13 @@ impl VCode {
         self.classes.push(class);
         self.remat.push(None);
         VReg(self.classes.len() as u32 - 1)
+    }
+
+    #[inline]
+    pub fn push_vconst(&mut self, bytes: [u8; 16]) -> u32 {
+        let idx = self.vconsts.len() as u32;
+        self.vconsts.push(bytes);
+        idx
     }
 
     pub fn inst_ops(&self, i: usize) -> &[Operand] {
@@ -784,7 +837,7 @@ impl MachineFunc for VCode {
         self.insts[inst.index()].is_call
     }
     fn is_move(&self, inst: Inst) -> Option<(VReg, VReg)> {
-        self.insts[inst.index()].is_move
+        self.insts[inst.index()].is_move()
     }
     fn loop_depth(&self, block: Block) -> u32 {
         let b = &self.blocks[block.index()];
@@ -1099,6 +1152,12 @@ mod dce_tests {
     use super::*;
 
     #[test]
+    fn vinst_size_is_compact() {
+        const { assert!(core::mem::size_of::<MKind>() <= 24) };
+        const { assert!(core::mem::size_of::<VInst>() <= 48) };
+    }
+
+    #[test]
     fn mark_sweep_drops_dead_const_symaddr_adrp_and_phi_cycles_but_keeps_roots() {
         let mut vc = VCode::default();
         let v_dead_const = vc.new_vreg(RegClass::Gpr64);
@@ -1118,7 +1177,8 @@ mod dce_tests {
                 ops_start: start,
                 ops_len: ops.len() as u16,
                 is_call: false,
-                is_move: None,
+                move_dst: VInst::NO_MOVE,
+                move_src: VInst::NO_MOVE,
                 ir_inst: None,
             });
         }

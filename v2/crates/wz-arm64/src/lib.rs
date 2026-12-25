@@ -22,11 +22,14 @@ pub mod cfg;
 mod emit;
 pub mod enc;
 pub mod frame;
+pub mod global_asm;
 mod isel;
 pub mod outline;
 pub mod regs;
 pub mod unwind;
 pub mod vcode;
+
+pub use global_asm::{GlobalAsmExtern, GlobalAsmFunction};
 
 use std::cmp::Reverse;
 use std::fmt;
@@ -280,6 +283,10 @@ pub struct CompiledModule {
     pub helper_externs: Vec<HelperExtern>,
     /// Backend-outlined local functions emitted under `outline_size_opt` or cold-tail outlining at `-O2`/`-O3`.
     pub outlined_functions: Vec<OutlinedFunction>,
+    /// Functions assembled from module-level `global_asm!` blocks.
+    pub global_asm_functions: Vec<GlobalAsmFunction>,
+    /// Additional external symbols referenced solely by `global_asm!` (`verbatim_name: true`).
+    pub global_asm_externs: Vec<GlobalAsmExtern>,
 }
 
 pub use isel::Helper as HelperEntry;
@@ -388,9 +395,6 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
     if ctx.func_syms.len() < module.func_index.len() || ctx.data_syms.len() < module.data_objects.len() {
         return Err(CodegenError::new("wz-arm64: symbol tables shorter than the module".into()));
     }
-    if module.global_asm.iter().any(|s| !s.trim().is_empty()) {
-        return Err(CodegenError::unsupported("module-level global_asm"));
-    }
     let mi = isel::ModuleInfo::new(module, ctx);
     let skip_nounwind = matches!(opt_level, OptLevel::None | OptLevel::Less);
     let nounwind_syms = if skip_nounwind {
@@ -458,7 +462,8 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         |f: &wz_ir::Function,
          alloc: &mut wz_regalloc::AllocOutput,
          o0_scratch: &mut wz_regalloc::O0Scratch,
-         lower_scratch: &mut isel::LowerScratch|
+         lower_scratch: &mut isel::LowerScratch,
+         asm_scratch: &mut enc::asm::AsmScratch|
          -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
             let miss_token = if let Some(hook) = active_hook {
                 match hook.lookup(&sym_ctx, f) {
@@ -481,6 +486,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 alloc,
                 o0_scratch,
                 lower_scratch,
+                asm_scratch,
             )
             .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
@@ -493,8 +499,15 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         let mut alloc = wz_regalloc::AllocOutput::default();
         let mut o0_scratch = wz_regalloc::O0Scratch::default();
         let mut lower_scratch = isel::LowerScratch::default();
+        let mut asm_scratch = enc::asm::AsmScratch::default();
         for f in &module.functions {
-            let (cf, meta) = compile_or_cached(f, &mut alloc, &mut o0_scratch, &mut lower_scratch)?;
+            let (cf, meta) = compile_or_cached(
+                f,
+                &mut alloc,
+                &mut o0_scratch,
+                &mut lower_scratch,
+                &mut asm_scratch,
+            )?;
             functions.push(cf);
             outline_metas.push(meta);
         }
@@ -518,6 +531,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                     let mut alloc = wz_regalloc::AllocOutput::default();
                     let mut o0_scratch = wz_regalloc::O0Scratch::default();
                     let mut lower_scratch = isel::LowerScratch::default();
+                    let mut asm_scratch = enc::asm::AsmScratch::default();
                     loop {
                         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                         if pos >= work_ref.len() {
@@ -525,7 +539,13 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                         }
                         let fi = work_ref[pos];
                         let f = &module.functions[fi];
-                        let res = compile_ref(f, &mut alloc, &mut o0_scratch, &mut lower_scratch);
+                        let res = compile_ref(
+                            f,
+                            &mut alloc,
+                            &mut o0_scratch,
+                            &mut lower_scratch,
+                            &mut asm_scratch,
+                        );
                         local.push((fi, res));
                     }
                     local
@@ -536,6 +556,7 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
             let mut alloc = wz_regalloc::AllocOutput::default();
             let mut o0_scratch = wz_regalloc::O0Scratch::default();
             let mut lower_scratch = isel::LowerScratch::default();
+            let mut asm_scratch = enc::asm::AsmScratch::default();
             loop {
                 let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                 if pos >= work_ref.len() {
@@ -543,7 +564,13 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
                 }
                 let fi = work_ref[pos];
                 let f = &module.functions[fi];
-                let res = compile_ref(f, &mut alloc, &mut o0_scratch, &mut lower_scratch);
+                let res = compile_ref(
+                    f,
+                    &mut alloc,
+                    &mut o0_scratch,
+                    &mut lower_scratch,
+                    &mut asm_scratch,
+                );
                 local.push((fi, res));
             }
 
@@ -636,6 +663,13 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         outlined_functions.push(stub);
     }
 
+    let (global_asm_functions, global_asm_externs) = global_asm::assemble_global_asm(
+        module,
+        ctx.func_syms,
+        ctx.data_syms,
+        &mut next_sym,
+    )?;
+
     let mut used_helper_mask = 0u64;
     let helper_base = ctx.first_free_sym;
     let helper_end = mi.next_free_sym;
@@ -684,6 +718,11 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         }
         mark_unwind(&mut used_helper_mask, &o.unwind);
     }
+    for g in &global_asm_functions {
+        for r in &g.relocs {
+            mark_sym(&mut used_helper_mask, r.symbol.0);
+        }
+    }
     let mut helper_externs = Vec::new();
     for h in mi.helpers.iter() {
         if h.declared_by_module {
@@ -702,6 +741,8 @@ pub fn compile_module_with_opt_mono_cache_and_threads(
         functions,
         helper_externs,
         outlined_functions,
+        global_asm_functions,
+        global_asm_externs,
     })
 }
 
@@ -1184,6 +1225,7 @@ fn compile_one(
     alloc: &mut wz_regalloc::AllocOutput,
     o0_scratch: &mut wz_regalloc::O0Scratch,
     lower_scratch: &mut isel::LowerScratch,
+    asm_scratch: &mut enc::asm::AsmScratch,
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
@@ -1204,7 +1246,7 @@ fn compile_one(
         opt_level,
         f.meta.cold,
     );
-    let emitted = emit::emit_function_with_opt_and_nounwind(
+    let emitted = emit::emit_function_with_opt_nounwind_and_scratch(
         mi,
         &lowered,
         alloc,
@@ -1213,6 +1255,7 @@ fn compile_one(
         ctx.patchable_min_prefix,
         opt_level,
         nounwind_syms,
+        asm_scratch,
     )?;
 
     let (lsda, personality) = if !emitted.invoke_sites.is_empty()
@@ -1252,16 +1295,20 @@ fn compile_one(
         unwind,
         inst_offsets: emitted.inst_offsets,
     };
-    let meta = outline::OutlineFuncMeta {
-        code_end: emitted.code_end,
-        prolog_end: emitted.prolog_end,
-        has_jump_table: emitted.has_jump_table,
-        has_shrink_wrap: emitted.has_shrink_wrap,
-        has_literal_pool: emitted.has_literal_pool,
-        has_out_args: lowered.out_args > 0,
-        is_cold: f.meta.cold,
-        non_code_ranges: emitted.asm.non_code_ranges,
-        pc_rel_targets: emitted.asm.pc_rel_targets,
+    let meta = if lowered.is_naked {
+        outline::OutlineFuncMeta::default()
+    } else {
+        outline::OutlineFuncMeta {
+            code_end: emitted.code_end,
+            prolog_end: emitted.prolog_end,
+            has_jump_table: emitted.has_jump_table,
+            has_shrink_wrap: emitted.has_shrink_wrap,
+            has_literal_pool: emitted.has_literal_pool,
+            has_out_args: lowered.out_args > 0,
+            is_cold: f.meta.cold,
+            non_code_ranges: emitted.asm.non_code_ranges,
+            pc_rel_targets: emitted.asm.pc_rel_targets,
+        }
     };
     lower_scratch.recycle(lowered);
     Ok((cf, meta))

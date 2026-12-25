@@ -484,12 +484,13 @@ pub(crate) fn emit_function_detailed(
             emit_order.get(emit_pos + 1).map(|&b| b as MBlock)
         };
 
+        let mut edit_cursor = alloc.edit_cursor_at(InstPoint::use_pt(Inst(blk.start)));
         for inst_idx in blk.start..blk.end {
             let inst_id = Inst(inst_idx);
             emit_edits(
                 &mut asm,
                 vcode,
-                alloc.edits_at(InstPoint::use_pt(inst_id)),
+                alloc.edits_from(&mut edit_cursor, InstPoint::use_pt(inst_id)),
                 frame,
                 cfg,
             )?;
@@ -525,7 +526,9 @@ pub(crate) fn emit_function_detailed(
             if inst_idx + 1 == blk.end
                 && !is_fast_ret_block
                 && !shrink_wrap.is_some()
-                && alloc.edits_at(InstPoint::def_pt(inst_id)).is_empty()
+                && alloc
+                    .peek_edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id))
+                    .is_empty()
                 && let Some((latch_inc, hdr_target)) = tail_dup_latch[bi]
                 && let Some((hdr_cmp, hdr_jcc, cc, taken, not_taken)) =
                     rotatable_header[hdr_target as usize]
@@ -592,7 +595,9 @@ pub(crate) fn emit_function_detailed(
             } else if inst_idx + 1 == blk.end
                 && !is_fast_ret_block
                 && !shrink_wrap.is_some()
-                && alloc.edits_at(InstPoint::def_pt(inst_id)).is_empty()
+                && alloc
+                    .peek_edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id))
+                    .is_empty()
                 && let MKind::Jmp { target } = *kind_ref
                 && (target as usize) < bi
                 && let Some((hdr_cmp, hdr_jcc, cc, taken, not_taken)) =
@@ -739,7 +744,7 @@ pub(crate) fn emit_function_detailed(
             emit_edits(
                 &mut asm,
                 vcode,
-                alloc.edits_at(InstPoint::def_pt(inst_id)),
+                alloc.edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id)),
                 frame,
                 cfg,
             )?;

@@ -110,6 +110,40 @@ pub struct ToolPrint {
     pub gnu: bool,
 }
 
+impl ToolPrint {
+    /// True when the recorded `-v` banner identifies Clang (Apple Clang or LLVM Clang).
+    pub fn is_clang(&self) -> bool {
+        !self.gnu
+            && self.banner_text().is_some_and(|banner| {
+                let lower = banner.to_ascii_lowercase();
+                lower.contains("clang version") || lower.contains("apple clang")
+            })
+    }
+
+    /// True when the recorded `-v` banner identifies GCC or Clang (both support
+    /// `-fdebug-prefix-map=old=new`).
+    pub fn is_gcc_or_clang(&self) -> bool {
+        self.gnu || self.is_clang()
+    }
+
+    fn banner_text(&self) -> Option<&str> {
+        let (_, rest) = self.text.split_once("\nbanner\n")?;
+        let mut offset = 0usize;
+        for line in rest.lines() {
+            if line.starts_with("config ")
+                || line.starts_with("installed ")
+                || line.starts_with("part ")
+                || line.starts_with("sdk ")
+                || line.starts_with("resource-include ")
+            {
+                return Some(&rest[..offset]);
+            }
+            offset += line.len() + 1;
+        }
+        Some(rest)
+    }
+}
+
 /// `stat` line fields of a file, following symlinks.
 fn stat_line(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
@@ -634,5 +668,34 @@ exit 1\n",
         assert_eq!(memo.print.text, fresh.print.text);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nativecc_tool_print_detects_gcc_and_clang_only_from_banner() {
+        let print = |invoked: &str, banner: &str, gnu: bool| ToolPrint {
+            text: format!("invoked {invoked}\nresolved {invoked}\nstat 0\nbanner\n{banner}\npart as absent\n"),
+            sdk_roots: Vec::new(),
+            gnu,
+        };
+        let apple = print("/usr/bin/clang", "Apple clang version 17.0.0 (clang-1700.6.4.2)\nTarget: arm64-apple-darwin", false);
+        assert!(apple.is_clang());
+        assert!(apple.is_gcc_or_clang());
+
+        let llvm = print("/usr/bin/clang", "Ubuntu clang version 18.1.3\nTarget: x86_64-pc-linux-gnu", false);
+        assert!(llvm.is_clang());
+        assert!(llvm.is_gcc_or_clang());
+
+        let gcc = print("/usr/bin/gcc", "gcc version 13.2.0 (Ubuntu 13.2.0)\nTarget: x86_64-linux-gnu", true);
+        assert!(!gcc.is_clang());
+        assert!(gcc.is_gcc_or_clang());
+
+        // Fake or MSVC banners must never be misclassified, even if the binary path mentions `clang`.
+        let fake = print("/tmp/clang-dir/bin/cc", "fake cc version 1.0\nTarget: wz-fake", false);
+        assert!(!fake.is_clang());
+        assert!(!fake.is_gcc_or_clang());
+
+        let msvc = print("/tools/clang/cl.exe", "Microsoft (R) C/C++ Optimizing Compiler Version 19.38", false);
+        assert!(!msvc.is_clang());
+        assert!(!msvc.is_gcc_or_clang());
     }
 }

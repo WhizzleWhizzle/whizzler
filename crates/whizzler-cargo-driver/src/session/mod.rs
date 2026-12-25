@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use crate::seams::{ClockRow, JournalEntry};
 
-pub use rundir::{RunDir, session_tmp_dir, sweep_crash_leftovers, RUN_DIR_PREFIX};
+pub use rundir::{
+    RunDir, session_tmp_dir, spawn_crash_leftover_sweep, sweep_crash_leftovers, RUN_DIR_PREFIX,
+};
 pub use signals::InterruptGuard;
 
 /// One parsed session-log record (owned), including the plugin's and depot's lines.

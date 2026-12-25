@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::CpuPlan;
@@ -25,18 +26,24 @@ use crate::envplan::names;
 /// The scheduler directory under `$WHIZZLER_HOME`.
 pub const SCHEDULER_LEAF: &str = "coord";
 const SETS_LEAF: &str = "sets";
+const UNITS_LEAF: &str = "units";
 const WAITLIST_LEAF: &str = "waitlist";
 const DOOR_LEAF: &str = "door.lock";
 const HOLDER_LEAF: &str = "holder";
 const LANES_LEAF: &str = "lanes";
 const SEAT_LOCK_SUFFIX: &str = ".lock";
 const SET_FILE_SUFFIX: &str = ".seats";
+const UNIT_FILE_SUFFIX: &str = ".u";
 /// Seat counts above this are treated as this (bounds the lock-file scan).
 pub const SEAT_LIMIT_COUNT: u32 = 1024;
 /// The door is tried this many times, 2 ms apart, before the bookkeeping is skipped.
 const DOOR_TRIES_COUNT: u32 = 25;
 /// Stale set and waitlist files examined per board open.
 const BOARD_SCAN_LIMIT_COUNT: usize = 256;
+/// Active-unit presence entries examined per `active_unit_count` probe.
+const UNIT_SCAN_LIMIT_COUNT: usize = 512;
+/// Monotonic per-process sequence so multiple active units in one process get unique files.
+static NEXT_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Poll interval bounds while waiting for a seat.
 const SEAT_POLL_FIRST: Duration = Duration::from_millis(5);
 const SEAT_POLL_LAST: Duration = Duration::from_millis(100);
@@ -86,6 +93,7 @@ impl SeatBoard {
         let dir = home.join(SCHEDULER_LEAF);
         whizzler_depot::mint_owner_dirs(&dir.join(LANES_LEAF)).ok()?;
         whizzler_depot::mint_owner_dirs(&dir.join(SETS_LEAF)).ok()?;
+        whizzler_depot::mint_owner_dirs(&dir.join(UNITS_LEAF)).ok()?;
         whizzler_depot::mint_owner_dirs(&dir.join(WAITLIST_LEAF)).ok()?;
         let build = crate::session::mint_token_hex();
         let seats = plan.seats.clamp(1, SEAT_LIMIT_COUNT);
@@ -103,9 +111,22 @@ impl SeatBoard {
             set_file,
             waitlist_entry,
         };
-        board.tidy_behind_the_door();
-        board.active_builds = Self::active_build_count(home).max(1);
+        board.active_builds = board
+            .tidy_behind_the_door()
+            .unwrap_or_else(|| Self::active_build_count(home).max(1));
         Some(board)
+    }
+
+    /// Registers one active compile unit under `<coord_dir>/units/` without acquiring any
+    /// seat lock. Dropping the returned [`ActiveUnitGuard`] unregisters the unit.
+    pub fn register_active_unit(coord_dir: &Path) -> Option<ActiveUnitGuard> {
+        register_active_unit(coord_dir)
+    }
+
+    /// Lock-free count of live active compile units registered under `<coord_dir>/units/`
+    /// (always `>= 1`), opportunistically reaping stale entries whose owner PID is gone.
+    pub fn active_unit_count(coord_dir: &Path) -> usize {
+        active_unit_count(coord_dir)
     }
 
     /// Sets the `__WHIZZLER_SLOT_*` context for the wrappers and clamps an
@@ -127,25 +148,122 @@ impl SeatBoard {
         }
     }
 
-    /// Under the door lock: records this build as the holder and removes set and waitlist
-    /// files left by builds whose front end is gone. Skipped when the door stays busy.
-    fn tidy_behind_the_door(&self) {
-        let Some(_door) = take_door(&self.dir) else { return };
+    /// Under the door lock: records this build as the holder, removes set and waitlist
+    /// files left by builds whose front end is gone, and returns the live build count
+    /// (`>= 1`) from the same scan. Returns `None` when the door stays busy or unreadable.
+    fn tidy_behind_the_door(&self) -> Option<usize> {
+        let _door = take_door(&self.dir)?;
         let holder = format!("{}\t{}\n", std::process::id(), self.build);
         let _ = whizzler_depot::swap_in_owner_note(&self.dir.join(HOLDER_LEAF), holder.as_bytes());
-        let Ok(entries) = std::fs::read_dir(self.dir.join(SETS_LEAF)) else { return };
+        let entries = std::fs::read_dir(self.dir.join(SETS_LEAF)).ok()?;
+        let mut live = 0usize;
         for entry in entries.take(BOARD_SCAN_LIMIT_COUNT).flatten() {
             let path = entry.path();
             let Some(build) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(SET_FILE_SUFFIX))
             else {
                 continue;
             };
-            if build != self.build && set_owner_gone(&path) {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::remove_file(self.dir.join(WAITLIST_LEAF).join(build));
+            if build == self.build {
+                live += 1;
+                continue;
+            }
+            match probe_owner_state(&path) {
+                OwnerState::Alive => live += 1,
+                OwnerState::Gone => {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(self.dir.join(WAITLIST_LEAF).join(build));
+                }
+                OwnerState::Unknown => {}
             }
         }
+        Some(live.max(1))
     }
+}
+
+/// RAII presence guard for one active compile unit under `<coord_dir>/units/`.
+/// Dropping it removes the presence file without panicking.
+#[must_use = "dropping ActiveUnitGuard unregisters the active compile unit"]
+pub struct ActiveUnitGuard {
+    path: PathBuf,
+}
+
+impl ActiveUnitGuard {
+    /// Path of the presence file held by this guard.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ActiveUnitGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn create_unit_presence_file(path: &Path) -> io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Registers an active compile unit under `<coord_dir>/units/<pid>-<seq>.u` without
+/// touching any seat lock. Returns `None` if the directory cannot be used; never panics.
+pub fn register_active_unit(coord_dir: &Path) -> Option<ActiveUnitGuard> {
+    let units_dir = coord_dir.join(UNITS_LEAF);
+    let pid = std::process::id();
+    let mut ensured_dir = false;
+    for _ in 0..8 {
+        let seq = NEXT_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = units_dir.join(format!("{pid}-{seq}{UNIT_FILE_SUFFIX}"));
+        match create_unit_presence_file(&path) {
+            Ok(_) => return Some(ActiveUnitGuard { path }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !ensured_dir => {
+                whizzler_depot::mint_owner_dirs(&units_dir).ok()?;
+                ensured_dir = true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn parse_unit_pid(name: &std::ffi::OsStr) -> Option<u32> {
+    let stem = name.to_str()?.strip_suffix(UNIT_FILE_SUFFIX)?;
+    let pid_part = stem.split_once('-').map_or(stem, |(pid, _)| pid);
+    pid_part.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Lock-free count of live active compile units under `<coord_dir>/units/` (always `>= 1`),
+/// reaping stale presence files whose owner PID no longer runs. Never creates directories
+/// or acquires locks.
+pub fn active_unit_count(coord_dir: &Path) -> usize {
+    let units_dir = coord_dir.join(UNITS_LEAF);
+    let Ok(entries) = std::fs::read_dir(&units_dir) else { return 1 };
+    let self_pid = std::process::id();
+    let mut live = 0usize;
+    for entry in entries.take(UNIT_SCAN_LIMIT_COUNT).flatten() {
+        let Some(pid) = parse_unit_pid(&entry.file_name()) else {
+            continue;
+        };
+        if pid == self_pid {
+            live += 1;
+            continue;
+        }
+        match probe_pid_state(pid) {
+            OwnerState::Alive => live += 1,
+            OwnerState::Gone => {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            OwnerState::Unknown => {}
+        }
+    }
+    live.max(1)
 }
 
 impl Drop for SeatBoard {
@@ -168,10 +286,7 @@ fn parse_owner_pid(set_file: &Path) -> Option<u32> {
     second.parse::<u32>().ok().filter(|n| *n > 0)
 }
 
-fn probe_owner_state(set_file: &Path) -> OwnerState {
-    let Some(owner_pid) = parse_owner_pid(set_file) else {
-        return OwnerState::Unknown;
-    };
+fn probe_pid_state(owner_pid: u32) -> OwnerState {
     #[cfg(unix)]
     {
         let Ok(raw_pid) = i32::try_from(owner_pid) else {
@@ -198,14 +313,16 @@ fn probe_owner_state(set_file: &Path) -> OwnerState {
     }
 }
 
+fn probe_owner_state(set_file: &Path) -> OwnerState {
+    let Some(owner_pid) = parse_owner_pid(set_file) else {
+        return OwnerState::Unknown;
+    };
+    probe_pid_state(owner_pid)
+}
+
 /// True when a set file names a front-end pid that is currently alive.
 fn set_owner_alive(set_file: &Path) -> bool {
     probe_owner_state(set_file) == OwnerState::Alive
-}
-
-/// True when a set file names a front-end pid that no longer runs.
-fn set_owner_gone(set_file: &Path) -> bool {
-    probe_owner_state(set_file) == OwnerState::Gone
 }
 
 #[cfg(windows)]
@@ -632,6 +749,88 @@ mod tests {
 
         drop((b1, b2, b3, b4, b5));
         assert_eq!(SeatBoard::active_build_count(&home), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn active_unit_presence_tracks_concurrent_guards_raii_drop_and_stale_pids() {
+        let home = scratch("active-units");
+        let coord = home.join(SCHEDULER_LEAF);
+
+        // Missing coord/units dir returns floor 1 without creating directories.
+        assert_eq!(SeatBoard::active_unit_count(&coord), 1);
+        assert!(!coord.exists());
+
+        // Single guard creates presence file; count is 1.
+        let g1 = SeatBoard::register_active_unit(&coord).expect("g1 registered");
+        let p1 = g1.path().to_path_buf();
+        assert!(p1.is_file());
+        assert_eq!(SeatBoard::active_unit_count(&coord), 1);
+
+        // Concurrent guards increment count cleanly.
+        let g2 = register_active_unit(&coord).expect("g2 registered");
+        let g3 = SeatBoard::register_active_unit(&coord).expect("g3 registered");
+        let p2 = g2.path().to_path_buf();
+        let p3 = g3.path().to_path_buf();
+        assert_ne!(p1, p2);
+        assert_ne!(p2, p3);
+        assert_eq!(active_unit_count(&coord), 3);
+
+        // Plant stale dead-PID entries (both `<pid>-<seq>.u` and `<pid>.u`) plus a malformed file.
+        #[cfg(unix)]
+        let mut gone = Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut gone = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let dead_pid = gone.id();
+        gone.wait().unwrap();
+        let units_dir = coord.join(UNITS_LEAF);
+        let stale_seq = units_dir.join(format!("{dead_pid}-0{UNIT_FILE_SUFFIX}"));
+        let stale_plain = units_dir.join(format!("{dead_pid}{UNIT_FILE_SUFFIX}"));
+        let ignored = units_dir.join("not-a-pid.u");
+        std::fs::write(&stale_seq, b"").unwrap();
+        std::fs::write(&stale_plain, b"").unwrap();
+        std::fs::write(&ignored, b"").unwrap();
+
+        // Count ignores malformed entries, reaps stale dead PIDs, and returns exact live count.
+        assert_eq!(SeatBoard::active_unit_count(&coord), 3);
+        assert!(!stale_seq.exists(), "stale <pid>-<seq>.u must be reaped");
+        assert!(!stale_plain.exists(), "stale <pid>.u must be reaped");
+        assert!(ignored.exists(), "malformed entry left untouched");
+
+        // RAII drop removes each guard's file and decrements count.
+        drop(g2);
+        assert!(!p2.exists());
+        assert_eq!(SeatBoard::active_unit_count(&coord), 2);
+        drop((g1, g3));
+        assert!(!p1.exists());
+        assert!(!p3.exists());
+        assert_eq!(SeatBoard::active_unit_count(&coord), 1, "empty dir still returns >= 1 floor");
+
+        // Multi-threaded concurrent register + count + drop stays consistent and panic-free.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = coord.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let guard = SeatBoard::register_active_unit(&c).expect("thread guard");
+                b.wait();
+                let seen = SeatBoard::active_unit_count(&c);
+                assert!(seen >= 4, "all 4 threads registered at barrier, saw {seen}");
+                b.wait();
+                drop(guard);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let remaining_u: usize = std::fs::read_dir(&units_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| parse_unit_pid(&e.file_name()).is_some())
+            .count();
+        assert_eq!(remaining_u, 0, "all thread guards cleaned up on drop");
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -95,7 +95,8 @@ pub(super) trait EngineFacts {
     fn linked_driver(&self, plugin: &Path) -> Option<String>;
     fn sysroot_drivers(&self, sysroot: &Path) -> Vec<String>;
     fn marker(&self, plugin: &Path) -> Option<VersionMarker>;
-    fn engine_id(&self, plugin: &Path) -> Option<String>;
+    /// Returns `(engine_id, blake3_hex)` for the plugin.
+    fn engine_identity(&self, plugin: &Path) -> Option<(String, String)>;
     /// The installed toolchain that provides a `rustc_driver-<hash>` tag (for the mismatch hint).
     fn name_of_driver(&self, _tag: &str) -> Option<String> {
         None
@@ -134,8 +135,8 @@ impl EngineFacts for DiskFacts<'_> {
     fn marker(&self, plugin: &Path) -> Option<VersionMarker> {
         read_vv_marker(plugin)
     }
-    fn engine_id(&self, plugin: &Path) -> Option<String> {
-        self.known(plugin).map(Recall::engine_id)
+    fn engine_identity(&self, plugin: &Path) -> Option<(String, String)> {
+        self.known(plugin).map(|r| (r.engine_id(), r.blake3.clone()))
     }
     fn name_of_driver(&self, tag: &str) -> Option<String> {
         crate::toolfacts::rustup::toolchain_for_driver(tag, std::time::Duration::from_secs(10))
@@ -197,8 +198,10 @@ pub(super) fn rule_engine(
         let plugin_tc = if plugin_tc.starts_with("rustc_driver-") { facts.name_of_driver(&plugin_tc).unwrap_or(plugin_tc) } else { plugin_tc };
         return refuse(lines::reason_mismatch(&plugin_tc, &pick.display_name()), Some(lines::hint_mismatch(&plugin_tc)));
     }
-    match facts.engine_id(plugin) {
-        Some(engine_id) => EngineVerdict::Ready { plugin: plugin.to_path_buf(), engine_id, untrusted },
+    match facts.engine_identity(plugin) {
+        Some((engine_id, blake3_hex)) => {
+            EngineVerdict::Ready { plugin: plugin.to_path_buf(), engine_id, blake3_hex, untrusted }
+        }
         None => refuse(lines::reason_no_plugin(&[plugin.to_path_buf()]), None),
     }
 }
@@ -574,6 +577,7 @@ mod tests {
         sysroot_tags: Vec<String>,
         marker: Option<VersionMarker>,
         id: Option<String>,
+        blake3: String,
         asked_for_id: Cell<bool>,
     }
 
@@ -585,6 +589,7 @@ mod tests {
                 sysroot_tags: vec!["rustc_driver-0011223344".into()],
                 marker: Some(marker_for("nightly-2026-11-13", Some("abc"))),
                 id: Some("whizzler-v2:blake3-00".into()),
+                blake3: "a".repeat(64),
                 asked_for_id: Cell::new(false),
             }
         }
@@ -603,9 +608,9 @@ mod tests {
         fn marker(&self, _: &Path) -> Option<VersionMarker> {
             self.marker.clone()
         }
-        fn engine_id(&self, _: &Path) -> Option<String> {
+        fn engine_identity(&self, _: &Path) -> Option<(String, String)> {
             self.asked_for_id.set(true);
-            self.id.clone()
+            self.id.clone().map(|id| (id, self.blake3.clone()))
         }
     }
 
@@ -621,7 +626,12 @@ mod tests {
         let verdict = rule_engine(&facts, &stance("aarch64-apple-darwin"), &pick_with("/tc", Some("abc")), Some(Path::new(PLUGIN)), &[]);
         assert_eq!(
             verdict,
-            EngineVerdict::Ready { plugin: PathBuf::from(PLUGIN), engine_id: "whizzler-v2:blake3-00".into(), untrusted: None }
+            EngineVerdict::Ready {
+                plugin: PathBuf::from(PLUGIN),
+                engine_id: "whizzler-v2:blake3-00".into(),
+                blake3_hex: "a".repeat(64),
+                untrusted: None,
+            }
         );
     }
 
@@ -890,5 +900,52 @@ mod tests {
             sysroot_tags_for(&sysroot, &loaded2, Remember::No, far_later),
             vec!["rustc_driver-0123456789abcdef".to_string()]
         );
+    }
+
+    #[test]
+    fn disk_facts_carries_blake3_hex_directly_from_single_memo_load() {
+        let dir = scratch("disk-facts-b3");
+        let home = dir.join("home");
+        let sysroot = dir.join("sysroot");
+        std::fs::create_dir_all(sysroot.join("lib")).unwrap();
+        std::fs::write(sysroot.join("lib").join("librustc_driver-0011223344.so"), b"drv").unwrap();
+        let plugin = dir.join("libplugin.dylib");
+        let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe];
+        bytes.extend_from_slice(b"rustc_driver-0011223344.dylib");
+        std::fs::write(&plugin, &bytes).unwrap();
+        let expected_b3 = wz_runtime::hash::blake3_hex(&bytes);
+
+        // Fresh unsettled plugin returns exact blake3_hex directly on EngineVerdict::Ready.
+        let pick = pick_with(sysroot.to_str().unwrap(), Some("abc"));
+        let facts = DiskFacts { home: &home, plugin: Some(&plugin), memo: OnceCell::new() };
+        let mut st = stance("aarch64-apple-darwin");
+        st.allow_untrusted = true;
+        let verdict = rule_engine(&facts, &st, &pick, Some(&plugin), &[]);
+        match verdict {
+            EngineVerdict::Ready { blake3_hex, engine_id, .. } => {
+                assert_eq!(blake3_hex, expected_b3);
+                assert!(engine_id.starts_with(super::super::V2_PREFIX));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        // Planted memo v3 returns memoized blake3 without re-hashing the file.
+        let canonical = std::fs::canonicalize(&plugin).unwrap();
+        let mark = FileMark::of(&std::fs::metadata(&canonical).unwrap());
+        let slot = memo_slot(&home, &canonical);
+        let sentinel = "f".repeat(64);
+        let planted = Recall {
+            digest: format!("{}{}", if DIGEST_ALGO == "blake3" { "blake3-" } else { "" }, "e".repeat(64)),
+            blake3: sentinel.clone(),
+            driver: Some("rustc_driver-0011223344".into()),
+        };
+        whizzler_depot::swap_in_owner_note(&slot, memo_text(&canonical, &mark, &planted).as_bytes()).unwrap();
+        let facts2 = DiskFacts { home: &home, plugin: Some(&plugin), memo: OnceCell::new() };
+        let verdict2 = rule_engine(&facts2, &st, &pick, Some(&plugin), &[]);
+        match verdict2 {
+            EngineVerdict::Ready { blake3_hex, .. } => assert_eq!(blake3_hex, sentinel),
+            other => panic!("expected Ready from memo, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

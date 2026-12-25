@@ -9,7 +9,7 @@ use wz_runtime::conductor::sha256::Sha256;
 use crate::cast::inputs::{fingerprint_tree, TreeCap};
 use crate::hexkey::{digest_file, HexKey};
 
-const YIELD_KEY_LABEL: &str = "whizzler-yield/k1";
+const YIELD_KEY_LABEL: &str = "whizzler-yield/k2";
 const ENV_PREFIX_FEATURE: &str = "CARGO_FEATURE_";
 const ENV_PREFIX_CFG: &str = "CARGO_CFG_";
 const ENV_PREFIX_PKG: &str = "CARGO_PKG_";
@@ -38,7 +38,13 @@ const ENV_OPENSSL_STATIC: &str = "OPENSSL_STATIC";
 const ENV_LIBSQLITE3_SYS_USE_PKG_CONFIG: &str = "LIBSQLITE3_SYS_USE_PKG_CONFIG";
 const ENV_CMAKE_GENERATOR: &str = "CMAKE_GENERATOR";
 const ENV_CMAKE_TOOLCHAIN_FILE: &str = "CMAKE_TOOLCHAIN_FILE";
-const KEY_EXACT: [&str; 23] = [
+const ENV_CMAKE_BUILD_TYPE: &str = "CMAKE_BUILD_TYPE";
+const ENV_CMAKE_C_COMPILER: &str = "CMAKE_C_COMPILER";
+const ENV_CMAKE_CXX_COMPILER: &str = "CMAKE_CXX_COMPILER";
+const ENV_CMAKE_ASM_COMPILER: &str = "CMAKE_ASM_COMPILER";
+const ENV_WHIZZLER_MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
+const ENV_WHIZZLER_CC_TOOLID: &str = "WHIZZLER_CC_TOOLID";
+const KEY_EXACT: [&str; 29] = [
     ENV_TARGET,
     ENV_HOST,
     ENV_OPT_LEVEL,
@@ -62,6 +68,20 @@ const KEY_EXACT: [&str; 23] = [
     ENV_LIBSQLITE3_SYS_USE_PKG_CONFIG,
     ENV_CMAKE_GENERATOR,
     ENV_CMAKE_TOOLCHAIN_FILE,
+    ENV_CMAKE_BUILD_TYPE,
+    ENV_CMAKE_C_COMPILER,
+    ENV_CMAKE_CXX_COMPILER,
+    ENV_CMAKE_ASM_COMPILER,
+    ENV_WHIZZLER_MACOS_LINKER,
+    ENV_WHIZZLER_CC_TOOLID,
+];
+const COMPILER_PATH_VARS: [&str; 6] = [
+    ENV_CC,
+    ENV_CXX,
+    ENV_CMAKE_C_COMPILER,
+    ENV_CMAKE_CXX_COMPILER,
+    ENV_CMAKE_ASM_COMPILER,
+    ENV_WHIZZLER_MACOS_LINKER,
 ];
 /// A `DEP_*` path is hashed by content within these limits, else by its text.
 const DEP_TREE_CAP: TreeCap = TreeCap { entries: 200, bytes: 32 << 20, files_only: true };
@@ -100,6 +120,34 @@ fn dep_content(value: &OsStr) -> Option<HexKey> {
     None
 }
 
+/// Lightweight `stat` stamp for an existing absolute compiler path (no subprocesses).
+#[cfg(unix)]
+fn compiler_file_stamp(value: &OsStr) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then(|| {
+        format!(
+            "{}:{}:{}:{}.{}:{}.{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn compiler_file_stamp(_value: &OsStr) -> Option<String> {
+    None
+}
+
 /// SHA-256 field chain: tag, the real executable's hash, then the key set sorted by
 /// name as `field(name)`, `field(value)`.
 pub(super) fn yield_key(real_sha: &HexKey, vars: impl IntoIterator<Item = (OsString, OsString)>) -> HexKey {
@@ -116,6 +164,12 @@ pub(super) fn yield_key(real_sha: &HexKey, vars: impl IntoIterator<Item = (OsStr
         match name.starts_with(ENV_PREFIX_DEP).then(|| dep_content(value)).flatten() {
             Some(content) => hasher.field(content.as_str()),
             None => hasher.field(os_bytes(value)),
+        }
+        if COMPILER_PATH_VARS.contains(&name.as_str())
+            && let Some(stamp) = compiler_file_stamp(value)
+        {
+            hasher.field("tool-stamp");
+            hasher.field(stamp);
         }
     }
     HexKey::from_digest(&hasher.finish())
@@ -162,5 +216,43 @@ mod tests {
         assert_ne!(key_of(&one), key_of(&two));
         let plain = |v: &str| yield_key(&real, vars(&[("DEP_Z_ROOT", v)]));
         assert_ne!(plain("/no/such/dir/a"), plain("/no/such/dir/b"));
+    }
+
+    #[test]
+    fn yields_key_tracks_cmake_and_host_compiler_identity() {
+        let real = hash_of_bytes(b"script");
+        let base = [("TARGET", "aarch64-apple-darwin"), ("PROFILE", "release")];
+        let k_base = yield_key(&real, vars(&base));
+
+        for (var, a, b) in [
+            ("CMAKE_BUILD_TYPE", "Debug", "Release"),
+            ("CMAKE_C_COMPILER", "/usr/bin/clang", "/usr/bin/gcc"),
+            ("CMAKE_CXX_COMPILER", "/usr/bin/clang++", "/usr/bin/g++"),
+            ("CMAKE_ASM_COMPILER", "/usr/bin/clang", "/usr/bin/as"),
+            ("__WHIZZLER_MACOS_LINKER", "/xcode-16/clang", "/xcode-17/clang"),
+            ("WHIZZLER_CC_TOOLID", "clang-17", "clang-18"),
+            ("MACOSX_DEPLOYMENT_TARGET", "13.0", "14.0"),
+            ("SDKROOT", "/sdks/MacOSX14.sdk", "/sdks/MacOSX15.sdk"),
+        ] {
+            let mut va = base.to_vec();
+            va.push((var, a));
+            let mut vb = base.to_vec();
+            vb.push((var, b));
+            let ka = yield_key(&real, vars(&va));
+            let kb = yield_key(&real, vars(&vb));
+            assert_ne!(ka, k_base, "{var}={a} must affect yield key");
+            assert_ne!(ka, kb, "changing {var} from {a} to {b} must change yield key");
+        }
+
+        // In-place update to an existing compiler binary changes the key without spawning subprocesses.
+        let dir = scratch_dir("yields-key-tool-stamp");
+        let fake_cc = dir.join("cc");
+        std::fs::write(&fake_cc, b"#!/bin/sh\necho v1\n").unwrap();
+        let cc_str = fake_cc.to_str().unwrap();
+        let before = yield_key(&real, vars(&[("__WHIZZLER_MACOS_LINKER", cc_str)]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&fake_cc, b"#!/bin/sh\necho v2-longer\n").unwrap();
+        let after = yield_key(&real, vars(&[("__WHIZZLER_MACOS_LINKER", cc_str)]));
+        assert_ne!(before, after, "updating the host compiler binary must invalidate yield key");
     }
 }

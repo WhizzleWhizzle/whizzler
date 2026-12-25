@@ -85,9 +85,53 @@ pub const LEFTOVER_AGE_SECS: u64 = 60;
 pub const SWEEP_SCAN_LIMIT_COUNT: usize = 4096;
 /// …and removes no more than this many leftovers per run.
 pub const SWEEP_REMOVE_LIMIT_COUNT: usize = 64;
+/// Minimum interval between automatic `$TMPDIR` crash-leftover sweeps.
+pub const SWEEP_INTERVAL_SECS: u64 = 600;
+/// Rate-limit stamp file under `$WHIZZLER_HOME/cache/`.
+const SWEEP_STAMP_LEAF: &str = "tmp-sweep.stamp";
 /// Without a liveness check (non-Unix) a leftover must be this old.
 #[cfg(not(unix))]
 const LEFTOVER_AGE_NO_PID_SECS: u64 = 24 * 3600;
+
+fn sweep_stamp_path(home: &Path) -> PathBuf {
+    home.join("cache").join(SWEEP_STAMP_LEAF)
+}
+
+/// True when the last `$TMPDIR` leftover sweep is missing or older than [`SWEEP_INTERVAL_SECS`].
+pub fn sweep_is_due(home: &Path, now: SystemTime) -> bool {
+    let stamp = sweep_stamp_path(home);
+    !std::fs::metadata(stamp)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age < Duration::from_secs(SWEEP_INTERVAL_SECS))
+}
+
+/// Updates the rate-limit stamp under `<home>/cache/tmp-sweep.stamp`.
+fn touch_sweep_stamp(home: &Path) {
+    let stamp = sweep_stamp_path(home);
+    if let Some(parent) = stamp.parent()
+        && whizzler_depot::mint_owner_dirs(parent).is_ok()
+    {
+        let _ = whizzler_depot::swap_in_owner_note(&stamp, b"");
+    }
+}
+
+/// Runs [`sweep_crash_leftovers`] off the startup critical path on a lightweight background
+/// thread, rate-limited to at most once every [`SWEEP_INTERVAL_SECS`] (10 minutes) via
+/// `<home>/cache/tmp-sweep.stamp`. Returns `None` when skipped or thread spawn fails.
+pub fn spawn_crash_leftover_sweep(tmp: PathBuf, home: PathBuf) -> Option<std::thread::JoinHandle<()>> {
+    if !sweep_is_due(&home, SystemTime::now()) {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("wz-tmp-sweep".into())
+        .spawn(move || {
+            touch_sweep_stamp(&home);
+            sweep_crash_leftovers(&tmp);
+        })
+        .ok()
+}
 
 /// Removes `wz-run-*` directories left by crashed builds of this user (owner gone).
 pub fn sweep_crash_leftovers(tmp: &Path) {
@@ -240,5 +284,32 @@ mod tests {
         assert!(other.exists(), "foreign name kept");
         assert!(target.exists() && tmp.join("wz-run-link000000000000").symlink_metadata().is_ok(), "symlink not followed");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rundir_background_sweep_is_throttled_by_stamp_file() {
+        let base = scratch("sweep-throttle");
+        let tmp = base.join("tmp");
+        let home = base.join("home");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let now = SystemTime::now();
+        assert!(sweep_is_due(&home, now), "missing stamp means sweep is due");
+
+        // First call spawns a background sweep and writes the stamp file.
+        let handle = spawn_crash_leftover_sweep(tmp.clone(), home.clone()).expect("first sweep spawns");
+        handle.join().unwrap();
+        let stamp = sweep_stamp_path(&home);
+        assert!(stamp.is_file(), "stamp file written under <home>/cache/");
+        assert!(!sweep_is_due(&home, SystemTime::now()), "recent stamp suppresses immediate re-sweep");
+        assert!(
+            spawn_crash_leftover_sweep(tmp.clone(), home.clone()).is_none(),
+            "second call within SWEEP_INTERVAL_SECS skips spawning a thread"
+        );
+
+        // Once the stamp ages past SWEEP_INTERVAL_SECS, sweep becomes due again.
+        let future = SystemTime::now() + Duration::from_secs(SWEEP_INTERVAL_SECS + 5);
+        assert!(sweep_is_due(&home, future), "expired stamp makes sweep due again");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,6 +1,6 @@
 > [!NOTE]
 > **[We’re still in Beta]**
-> LLVM intrinsic porting in progress. While our native backend compiles Rust workspaces end-to-end without LLVM across major crates and the standard library, we are still actively porting remaining LLVM and target-specific intrinsics (SIMD, vendor, and niche platform intrinsics) to eliminate fallbacks completely. Version 1.1 will target this.
+> On `main`, Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 stdarch intrinsics** and passes **1,988 / 1,988 host-compatible Top-1,000 crates.io + graphics/SIMD builds across Debug & Release with `0` LLVM fallbacks** (including `ring`, `rustls`, `tiny-skia`, `wide`, and `fearless_simd`). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.4: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
@@ -108,7 +108,7 @@ Whizzler takes the cheapest exact path on every build:
 ![Native SIMD auto-vectorization comparison table across 6 fastest kernels on macOS ARM64 and Windows x86-64, 12/12 paired wins and 30,312/30,312 bit-identical checks](docs/assets/table-simd-kernels.png)
 
 - **Sweeps all 7/7 vectorized kernels (12/12 paired wins):** Up to **27.9× faster** than LLVM on Apple M4 Pro (`wz_find` 27.9×, `wz_count` 15.4×, `wz_delimiters` 13.3×, `wz_digits` 10.6×, `wz_min_plus` 7.0×, `wz_sum` 4.1×) and up to **71.4× faster** on Windows x86-64.
-- **Faster compiles, smaller code:** Builds the 9-kernel library **1.35× faster** than LLVM on Apple M4 Pro (`46.07 ms` vs `62.24 ms`, **1.44×** on Windows) with smaller machine code (`2,540 B` vs `2,564 B`).
+- **Faster compiles, smaller code:** Builds the 9-kernel library **1.35× faster** than LLVM on `v1.0.4` (`46.07 ms` vs `62.24 ms`; **`42.73 ms`** on `main`, **1.44×** on Windows) with smaller machine code (`2,540 B` vs `2,564 B`).
 - **Bit-exact verification:** Checks all 30,312 edge-case inputs against LLVM 23.1.5 for identical byte output.
 
 ---
@@ -119,8 +119,8 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Track A 4-way cold release and debug build table on Apple M4 Pro: Whizzler v1.0.4 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
 
-- **4/4 faster than Cargo in cold release:** Beats Cargo across every release tier — `helix` (358 crates) in **34.72 s** vs Cargo's **42.56 s** (**1.23× faster**, **59% less CPU**, **45% less RAM**, **3.91× faster** than v1.0.3), `just` in **10.64 s** vs **39.90 s** (**3.75× faster**), `ripgrep` in **5.59 s** vs **7.24 s** (**1.29× faster**, matching Cargo's 6.46 MB binary size at **6.48 MB**), and `omp-diff` in **1.40 s** vs **1.47 s**, with zero LLVM fallbacks.
-- **Faster cold debug with lower CPU & disk:** Beats/matches Cargo across all 4 cold-debug tiers (`helix` **18.61 s** vs 21.84 s with **-35% peak RAM** / **-41% CPU** / **-30% APFS disk**, `just` **6.47 s** vs 7.38 s, `omp-diff` **1.33 s** vs 1.50 s, `ripgrep` **3.70 s** with **-39% CPU**).
+- **4/4 faster than Cargo in cold release:** Beats Cargo across every release tier — `helix` (358 crates) in **34.72 s** on `v1.0.4` (**29.11 s** on `main`, **1.46×** vs Cargo's **42.56 s**, **59% less CPU**, **45% less RAM**, **3.91× faster** than v1.0.3), `just` in **10.64 s** vs **39.90 s** (**3.75× faster**), `ripgrep` in **5.59 s** vs **7.24 s** (**1.29× faster**, matching Cargo's 6.46 MB binary size at **6.48 MB**), and `omp-diff` in **1.40 s** vs **1.47 s**, with zero LLVM fallbacks.
+- **Faster cold debug with lower CPU & disk:** Beats Cargo across all 4 cold-debug tiers (`helix` **18.61 s** vs 21.84 s with **-35% peak RAM** / **-41% CPU** / **-30% APFS disk**, `just` **6.47 s** vs 7.38 s, `omp-diff` **0.90 s** on `main` vs 1.50 s, `ripgrep` **2.30 s** on `main` with **-39% CPU**) and beats/matches Cargo on **992 / 992 (100%)** host-compatible [Top 1,000 crates.io crates](docs/benchmarks-top1000-cold-debug.md) (**1.36×** aggregate, `1,067.11 s` vs `1,448.80 s`).
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
 Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md) · [Top 1,000 Crates Cold Debug](docs/benchmarks-top1000-cold-debug.md)
@@ -215,6 +215,8 @@ Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`
 ## Proven Correct
 
 ![Upstream Rust verification bento card: 7,029/7,029 stdlib (100%), 497/497 Top 500 crates (0 fallbacks), 21,867/21,970 rustc tests/ui (99.53%), self-hosted rustc 1.60x startup with 0 MB libLLVM, plus macOS ARM64 and Windows x86-64 gate totals](docs/assets/table-verification.png)
+
+- **Top 1,000 crates.io + graphics/SIMD strict gate (`main`, macOS ARM64):** **1,988 / 1,988 (100.0%)** host-compatible Debug & Release builds pass under `WHIZZLER_STRICT=1` with **0 LLVM fallbacks**, **0 failures**, and **0 unresolved `llvm.*` symbols** across **52,917** scanned `.rlib`/`.o`/`.dylib`/binary artifacts — including **`ring 0.17.14`** (`1.25×` Debug / `1.23×` Release) and **`tiny-skia 0.12.0`** (`1.52×` Debug / `1.74×` Release) with bit-identical crypto and NEON runtime parity ([full report](docs/benchmarks-top1000-cold-debug.md)).
 
 Full per-suite breakdown and reproducibility scripts: [docs/verification.md](docs/verification.md).
 

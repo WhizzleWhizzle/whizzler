@@ -155,6 +155,7 @@ impl<'e, 's> SlotAlloc<'e, 's> {
 
 struct RegFile<'a, 's> {
     alias_masks: &'a [PRegSet],
+    has_aliases: bool,
     reg_vreg: [u32; PReg::NUM],
     vreg_reg: &'s mut Vec<u8>,
     occupied_mask: PRegSet,
@@ -164,6 +165,7 @@ struct RegFile<'a, 's> {
 impl<'a, 's> RegFile<'a, 's> {
     fn new(
         alias_masks: &'a [PRegSet],
+        has_aliases: bool,
         nv: usize,
         vreg_reg: &'s mut Vec<u8>,
         occupied_regs: &'s mut Vec<PReg>,
@@ -176,6 +178,7 @@ impl<'a, 's> RegFile<'a, 's> {
         }
         Self {
             alias_masks,
+            has_aliases,
             reg_vreg: [NONE; PReg::NUM],
             vreg_reg,
             occupied_mask: PRegSet::empty(),
@@ -183,14 +186,18 @@ impl<'a, 's> RegFile<'a, 's> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn alias(&self, p: PReg) -> PRegSet {
         self.alias_masks[p.index()]
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_free(&self, p: PReg) -> bool {
-        !self.alias_masks[p.index()].intersects(&self.occupied_mask)
+        if !self.has_aliases {
+            !self.occupied_mask.contains(p)
+        } else {
+            !self.alias_masks[p.index()].intersects(&self.occupied_mask)
+        }
     }
 
     #[inline]
@@ -203,7 +210,7 @@ impl<'a, 's> RegFile<'a, 's> {
         self.occupied_regs.push(p);
     }
 
-    #[inline]
+    #[inline(always)]
     fn release_reg(&mut self, p: PReg) {
         let v = self.reg_vreg[p.index()];
         if v != NONE {
@@ -379,15 +386,21 @@ fn run_inner<F: MachineFunc>(
         a
     };
     let local_alias_masks: [PRegSet; PReg::NUM];
-    let alias_masks: &[PRegSet] = if let Some(ei) = info {
-        &ei.alias_masks
+    let (alias_masks, has_aliases): (&[PRegSet], bool) = if let Some(ei) = info {
+        (&ei.alias_masks, ei.has_aliases)
     } else {
         let mut m = [PRegSet::empty(); PReg::NUM];
+        let mut any_alias = false;
         for (i, slot) in m.iter_mut().enumerate() {
-            *slot = env.alias_mask(PReg(i as u8));
+            let p = PReg(i as u8);
+            let mask = env.alias_mask(p);
+            if mask != PRegSet::empty().with(p) {
+                any_alias = true;
+            }
+            *slot = mask;
         }
         local_alias_masks = m;
-        &local_alias_masks
+        (&local_alias_masks, any_alias)
     };
 
     let O0Scratch {
@@ -611,7 +624,7 @@ fn run_inner<F: MachineFunc>(
     }
 
     // ---- Pass 2: single-pass per-block local register allocation. ----
-    let mut rf = RegFile::new(alias_masks, nv, vreg_reg, occupied_regs);
+    let mut rf = RegFile::new(alias_masks, has_aliases, nv, vreg_reg, occupied_regs);
     pmoves.clear();
     if pmoves.capacity() < 16 {
         pmoves.reserve(16);
@@ -706,17 +719,27 @@ fn run_inner<F: MachineFunc>(
                         let class = f.vreg_class(d);
                         let r = rf.vreg_reg[u.index()];
                         let src = if r != NONE8 {
-                            let cand = used_reg_srcs.union(rf.alias(PReg(r)));
+                            let cand = if !has_aliases {
+                                used_reg_srcs.with(PReg(r))
+                            } else {
+                                used_reg_srcs.union(rf.alias(PReg(r)))
+                            };
                             let leaves_temp = RegClass::ALL.iter().all(|&c2| {
                                 let ci = c2.index();
-                                env.class(c2)
-                                    .scratch
-                                    .iter()
-                                    .any(|&s| !rf.alias(s).intersects(&cand))
-                                    || allocatable[ci].is_empty()
-                                    || allocatable[ci]
+                                if !has_aliases {
+                                    env.class(c2).scratch.iter().any(|&s| !cand.contains(s))
+                                        || allocatable[ci].is_empty()
+                                        || !allocatable[ci].difference(cand).is_empty()
+                                } else {
+                                    env.class(c2)
+                                        .scratch
                                         .iter()
-                                        .any(|q| !rf.alias(q).intersects(&cand))
+                                        .any(|&s| !rf.alias(s).intersects(&cand))
+                                        || allocatable[ci].is_empty()
+                                        || allocatable[ci]
+                                            .iter()
+                                            .any(|q| !rf.alias(q).intersects(&cand))
+                                }
                             });
                             if leaves_temp {
                                 used_reg_srcs = cand;
@@ -772,8 +795,12 @@ fn run_inner<F: MachineFunc>(
             for (k, op) in ops.iter().enumerate() {
                 match *op {
                     Operand::CallClobberSet(mask) => {
-                        for p in mask.iter() {
-                            call_clobbers = call_clobbers.union(rf.alias(p));
+                        if !has_aliases {
+                            call_clobbers = call_clobbers.union(mask);
+                        } else {
+                            for p in mask.iter() {
+                                call_clobbers = call_clobbers.union(rf.alias(p));
+                            }
                         }
                     }
                     Operand::Use(v, _) => {
@@ -809,17 +836,26 @@ fn run_inner<F: MachineFunc>(
                     if !allocatable[f.vreg_class(v).index()].contains(p) {
                         return false;
                     }
-                    for q in rf.alias(p).iter() {
-                        if q == p {
-                            if use_exact_vreg[p.index()] != NONE && use_exact_vreg[p.index()] != v.0 {
-                                return false;
-                            }
-                        } else if use_exact_vreg[q.index()] != NONE {
+                    if !has_aliases {
+                        let cur_u = use_exact_vreg[p.index()];
+                        if cur_u != NONE && cur_u != v.0 {
                             return false;
                         }
+                        use_exact_vreg[p.index()] = v.0;
+                        assigned_use_regs.insert(p);
+                    } else {
+                        for q in rf.alias(p).iter() {
+                            if q == p {
+                                if use_exact_vreg[p.index()] != NONE && use_exact_vreg[p.index()] != v.0 {
+                                    return false;
+                                }
+                            } else if use_exact_vreg[q.index()] != NONE {
+                                return false;
+                            }
+                        }
+                        use_exact_vreg[p.index()] = v.0;
+                        assigned_use_regs = assigned_use_regs.union(rf.alias(p));
                     }
-                    use_exact_vreg[p.index()] = v.0;
-                    assigned_use_regs = assigned_use_regs.union(rf.alias(p));
                     out.allocs[base + k] = p;
                 } else if matches!(op, Operand::Use(_, Constraint::Tied(_))) {
                     return false;
@@ -829,31 +865,58 @@ fn run_inner<F: MachineFunc>(
             for (k, op) in ops.iter().enumerate() {
                 match *op {
                     Operand::Def(v, Constraint::Fixed(p)) => {
-                        if !allocatable[f.vreg_class(v).index()].contains(p)
-                            || rf.alias(p).intersects(&assigned_def_regs)
-                        {
-                            return false;
+                        if !has_aliases {
+                            if !allocatable[f.vreg_class(v).index()].contains(p)
+                                || assigned_def_regs.contains(p)
+                            {
+                                return false;
+                            }
+                            assigned_def_regs.insert(p);
+                        } else {
+                            if !allocatable[f.vreg_class(v).index()].contains(p)
+                                || rf.alias(p).intersects(&assigned_def_regs)
+                            {
+                                return false;
+                            }
+                            assigned_def_regs = assigned_def_regs.union(rf.alias(p));
                         }
-                        assigned_def_regs = assigned_def_regs.union(rf.alias(p));
                         out.allocs[base + k] = p;
                     }
                     Operand::EarlyClobber(v, Constraint::Fixed(p)) => {
-                        if !allocatable[f.vreg_class(v).index()].contains(p)
-                            || rf.alias(p).intersects(&assigned_def_regs)
-                            || rf.alias(p).intersects(&assigned_use_regs)
-                        {
-                            return false;
+                        if !has_aliases {
+                            if !allocatable[f.vreg_class(v).index()].contains(p)
+                                || assigned_def_regs.contains(p)
+                                || assigned_use_regs.contains(p)
+                            {
+                                return false;
+                            }
+                            assigned_def_regs.insert(p);
+                            ec_regs.insert(p);
+                        } else {
+                            if !allocatable[f.vreg_class(v).index()].contains(p)
+                                || rf.alias(p).intersects(&assigned_def_regs)
+                                || rf.alias(p).intersects(&assigned_use_regs)
+                            {
+                                return false;
+                            }
+                            assigned_def_regs = assigned_def_regs.union(rf.alias(p));
+                            ec_regs = ec_regs.union(rf.alias(p));
                         }
-                        assigned_def_regs = assigned_def_regs.union(rf.alias(p));
-                        ec_regs = ec_regs.union(rf.alias(p));
                         out.allocs[base + k] = p;
                     }
                     Operand::Def(_, Constraint::Tied(t)) => {
                         if let Operand::Use(_, Constraint::Fixed(p)) = ops[t] {
-                            if rf.alias(p).intersects(&assigned_def_regs) {
-                                return false;
+                            if !has_aliases {
+                                if assigned_def_regs.contains(p) {
+                                    return false;
+                                }
+                                assigned_def_regs.insert(p);
+                            } else {
+                                if rf.alias(p).intersects(&assigned_def_regs) {
+                                    return false;
+                                }
+                                assigned_def_regs = assigned_def_regs.union(rf.alias(p));
                             }
-                            assigned_def_regs = assigned_def_regs.union(rf.alias(p));
                             out.allocs[base + k] = p;
                         }
                     }
@@ -863,20 +926,28 @@ fn run_inner<F: MachineFunc>(
 
             // Helper: check whether `r` can be assigned to a `Use(v, _)`.
             let use_reg_ok = |r: PReg, v: VReg, forbid: PRegSet, use_exact: &[u32; PReg::NUM]| -> bool {
-                let am = rf.alias(r);
-                if am.intersects(&forbid) {
-                    return false;
-                }
-                for q in am.iter() {
-                    if q == r {
-                        if use_exact[r.index()] != NONE && use_exact[r.index()] != v.0 {
-                            return false;
-                        }
-                    } else if use_exact[q.index()] != NONE {
+                if !has_aliases {
+                    if forbid.contains(r) {
                         return false;
                     }
+                    let ue = use_exact[r.index()];
+                    ue == NONE || ue == v.0
+                } else {
+                    let am = rf.alias(r);
+                    if am.intersects(&forbid) {
+                        return false;
+                    }
+                    for q in am.iter() {
+                        if q == r {
+                            if use_exact[r.index()] != NONE && use_exact[r.index()] != v.0 {
+                                return false;
+                            }
+                        } else if use_exact[q.index()] != NONE {
+                            return false;
+                        }
+                    }
+                    true
                 }
-                true
             };
 
             // Helper: pick best register of `class` satisfying `ok`, caller-saved first.
@@ -893,36 +964,60 @@ fn run_inner<F: MachineFunc>(
                     for &r in pool {
                         let valid = match use_exact {
                             Some((v, ue)) => use_reg_ok(r, v, forbid, ue),
-                            None => !rf.alias(r).intersects(&forbid),
+                            None => {
+                                if !has_aliases {
+                                    !forbid.contains(r)
+                                } else {
+                                    !rf.alias(r).intersects(&forbid)
+                                }
+                            }
                         };
                         if !valid {
                             continue;
                         }
                         let score = if rf.is_free(r) {
-                            if !avoid.is_empty() && rf.alias(r).intersects(&avoid) {
-                                2
-                            } else {
-                                0
-                            }
+                            let conflicts_avoid = !avoid.is_empty()
+                                && if !has_aliases {
+                                    avoid.contains(r)
+                                } else {
+                                    rf.alias(r).intersects(&avoid)
+                                };
+                            if conflicts_avoid { 2 } else { 0 }
                         } else {
                             // Inspect occupants of `alias(r)`.
                             let mut all_dying = prefer_dying;
                             let mut all_spilled = true;
                             let mut any_used_here = false;
-                            for q in rf.alias(r).iter() {
-                                let w = rf.reg_vreg[q.index()];
-                                if w == NONE {
-                                    continue;
+                            if !has_aliases {
+                                let w = rf.reg_vreg[r.index()];
+                                if w != NONE {
+                                    let wu = w as usize;
+                                    if cross_block[wu] || local_last_use[wu] != i {
+                                        all_dying = false;
+                                    }
+                                    if home_slot[wu] == NONE && !is_remat[wu] {
+                                        all_spilled = false;
+                                    }
+                                    if use_gen[wu] == cur_gen {
+                                        any_used_here = true;
+                                    }
                                 }
-                                let wu = w as usize;
-                                if cross_block[wu] || local_last_use[wu] != i {
-                                    all_dying = false;
-                                }
-                                if home_slot[wu] == NONE && !is_remat[wu] {
-                                    all_spilled = false;
-                                }
-                                if use_gen[wu] == cur_gen {
-                                    any_used_here = true;
+                            } else {
+                                for q in rf.alias(r).iter() {
+                                    let w = rf.reg_vreg[q.index()];
+                                    if w == NONE {
+                                        continue;
+                                    }
+                                    let wu = w as usize;
+                                    if cross_block[wu] || local_last_use[wu] != i {
+                                        all_dying = false;
+                                    }
+                                    if home_slot[wu] == NONE && !is_remat[wu] {
+                                        all_spilled = false;
+                                    }
+                                    if use_gen[wu] == cur_gen {
+                                        any_used_here = true;
+                                    }
                                 }
                             }
                             if all_dying {
@@ -974,8 +1069,14 @@ fn run_inner<F: MachineFunc>(
                 out.allocs[base + k] = r;
                 out.allocs[base + def_k] = r;
                 use_exact_vreg[r.index()] = v.0;
-                assigned_use_regs = assigned_use_regs.union(rf.alias(r));
-                assigned_def_regs = assigned_def_regs.union(rf.alias(r));
+                if !has_aliases {
+                    assigned_use_regs.insert(r);
+                    assigned_def_regs.insert(r);
+                } else {
+                    let am = rf.alias(r);
+                    assigned_use_regs = assigned_use_regs.union(am);
+                    assigned_def_regs = assigned_def_regs.union(am);
+                }
             }
 
             // ---- Step 3: Assign untied `Use(v, AnyReg)` operands. ----
@@ -990,10 +1091,17 @@ fn run_inner<F: MachineFunc>(
                     if j != k
                         && matches!(*o2, Operand::Use(v2, _) if v2 == v)
                         && out.allocs[base + j].is_valid()
-                        && !rf.alias(out.allocs[base + j]).intersects(&ec_regs)
                     {
-                        chosen = Some(out.allocs[base + j]);
-                        break;
+                        let rj = out.allocs[base + j];
+                        let ok = if !has_aliases {
+                            !ec_regs.contains(rj)
+                        } else {
+                            !rf.alias(rj).intersects(&ec_regs)
+                        };
+                        if ok {
+                            chosen = Some(rj);
+                            break;
+                        }
                     }
                 }
                 let r = if let Some(r) = chosen {
@@ -1017,7 +1125,11 @@ fn run_inner<F: MachineFunc>(
                 };
                 out.allocs[base + k] = r;
                 use_exact_vreg[r.index()] = v.0;
-                assigned_use_regs = assigned_use_regs.union(rf.alias(r));
+                if !has_aliases {
+                    assigned_use_regs.insert(r);
+                } else {
+                    assigned_use_regs = assigned_use_regs.union(rf.alias(r));
+                }
             }
 
             // ---- Step 4: Assign `EarlyClobber(v, AnyReg)` and `Def(v, AnyReg)` operands. ----
@@ -1028,8 +1140,14 @@ fn run_inner<F: MachineFunc>(
                     return false;
                 };
                 out.allocs[base + k] = r;
-                assigned_def_regs = assigned_def_regs.union(rf.alias(r));
-                ec_regs = ec_regs.union(rf.alias(r));
+                if !has_aliases {
+                    assigned_def_regs.insert(r);
+                    ec_regs.insert(r);
+                } else {
+                    let am = rf.alias(r);
+                    assigned_def_regs = assigned_def_regs.union(am);
+                    ec_regs = ec_regs.union(am);
+                }
             }
 
             let move_hint = f.is_move(inst);
@@ -1042,8 +1160,13 @@ fn run_inner<F: MachineFunc>(
                     for (j, o2) in ops.iter().enumerate() {
                         if matches!(*o2, Operand::Use(u, _) if u == ms) {
                             let sr = out.allocs[base + j];
+                            let free_def = if !has_aliases {
+                                !assigned_def_regs.contains(sr)
+                            } else {
+                                !rf.alias(sr).intersects(&assigned_def_regs)
+                            };
                             if sr.is_valid()
-                                && !rf.alias(sr).intersects(&assigned_def_regs)
+                                && free_def
                                 && (cross_block[ms.index()]
                                     || local_last_use[ms.index()] == i
                                     || home_slot[ms.index()] != NONE
@@ -1063,7 +1186,11 @@ fn run_inner<F: MachineFunc>(
                     },
                 };
                 out.allocs[base + k] = r;
-                assigned_def_regs = assigned_def_regs.union(rf.alias(r));
+                if !has_aliases {
+                    assigned_def_regs.insert(r);
+                } else {
+                    assigned_def_regs = assigned_def_regs.union(rf.alias(r));
+                }
             }
 
             // ---- Step 5: Spill surviving unbacked values in any clobbered register. ----
@@ -1072,16 +1199,17 @@ fn run_inner<F: MachineFunc>(
                 if let Operand::Use(v, _) = *op {
                     let dst = out.allocs[base + k];
                     if rf.vreg_reg[v.index()] != dst.0 {
-                        clobbered_by_inst = clobbered_by_inst.union(rf.alias(dst));
+                        if !has_aliases {
+                            clobbered_by_inst.insert(dst);
+                        } else {
+                            clobbered_by_inst = clobbered_by_inst.union(rf.alias(dst));
+                        }
                     }
                 }
             }
 
             let mut trans_seq = 0u32;
-            for p in rf.occupied_mask.iter() {
-                if !rf.alias(p).intersects(&clobbered_by_inst) {
-                    continue;
-                }
+            for p in rf.occupied_mask.intersection(clobbered_by_inst).iter() {
                 let w = rf.reg_vreg[p.index()];
                 if w == NONE {
                     continue;
@@ -1154,7 +1282,7 @@ fn run_inner<F: MachineFunc>(
             }
 
             // ---- Step 7: Update register cache for clobbers, dead uses, and defs. ----
-            for p in clobbered_by_inst.iter() {
+            for p in rf.occupied_mask.intersection(clobbered_by_inst).iter() {
                 rf.release_reg(p);
             }
 
@@ -1170,7 +1298,12 @@ fn run_inner<F: MachineFunc>(
                     }
                 } else if rf.vreg_reg[vu] == NONE8 {
                     let dst = out.allocs[base + k];
-                    if !rf.alias(dst).intersects(&post_inst_clobbers) && rf.is_free(dst) {
+                    let not_clobbered = if !has_aliases {
+                        !post_inst_clobbers.contains(dst)
+                    } else {
+                        !rf.alias(dst).intersects(&post_inst_clobbers)
+                    };
+                    if not_clobbered && rf.is_free(dst) {
                         rf.place(v, dst);
                     }
                 }

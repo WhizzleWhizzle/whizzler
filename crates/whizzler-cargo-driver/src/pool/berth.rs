@@ -19,9 +19,14 @@ pub fn lane_for(args: &[String]) -> Lane {
     if wants_parallel_frontend(args) { Lane::Many } else { Lane::One }
 }
 
-/// Maximum automatic workers per lane (matches `budget::plan_cpu`'s unreserved
-/// logical-core ceiling on 10-core hosts like Apple M1 Max).
+/// Maximum automatic workers per lane on warm builds (matches `budget::plan_cpu`'s
+/// unreserved logical-core ceiling on 10-core hosts like Apple M1 Max).
 pub const MAX_AUTO_BERTHS: usize = 10;
+/// Maximum automatic workers per lane on cold wide bursts when host RAM permits
+/// (e.g. 14 workers on a 14-core 24-36+ GiB machine).
+pub const MAX_COLD_AUTO_BERTHS: usize = 14;
+/// Environment variable alias allowing explicit override of pool worker count.
+pub const POOL_WORKERS_ENV: &str = "WHIZZLER_POOL_WORKERS";
 
 /// Workers per lane: the knob (1–32), else the CPU count (capped by active build
 /// seats when known) clamped to 2–10 so workers match Cargo's logical concurrency
@@ -31,6 +36,37 @@ pub fn berth_count(knob: Option<u32>, cpus: Option<usize>, seats: Option<usize>)
         Some(n) => n.clamp(1, u32::from(BERTH_LIMIT_COUNT)) as u8,
         None => cpus.unwrap_or(2).min(seats.unwrap_or(usize::MAX)).clamp(2, MAX_AUTO_BERTHS) as u8,
     }
+}
+
+/// Effective workers per lane, allowing cold wide bursts to scale with `SeatBoard` /
+/// host cores up to [`MAX_COLD_AUTO_BERTHS`] (14) when physical RAM permits (`>= 24 GiB`),
+/// scaling conservatively on 8–16 GiB hosts, and always respecting explicit worker overrides.
+pub fn effective_berth_count(
+    knob: Option<u32>,
+    cpus: Option<usize>,
+    seats: Option<usize>,
+    cold: bool,
+    total_ram_mib: Option<u64>,
+) -> u8 {
+    if let Some(n) = knob {
+        return n.clamp(1, u32::from(BERTH_LIMIT_COUNT)) as u8;
+    }
+    if !cold {
+        return berth_count(None, cpus, seats);
+    }
+    let ram_cap = match total_ram_mib {
+        Some(ram) if ram >= 32 * 1024 => MAX_COLD_AUTO_BERTHS,
+        Some(ram) if ram >= 24 * 1024 => MAX_AUTO_BERTHS,
+        Some(ram) if ram >= 16 * 1024 => 8,
+        Some(ram) => {
+            let agg_mib = (ram.saturating_mul(40)) / 100;
+            usize::try_from(agg_mib / 360).unwrap_or(2).clamp(2, 6)
+        }
+        None => MAX_AUTO_BERTHS,
+    };
+    cpus.unwrap_or(2)
+        .min(seats.unwrap_or(usize::MAX))
+        .clamp(2, ram_cap) as u8
 }
 
 /// Effective CPU ceiling for automatic berth sizing: prefers `perf_cores` when
@@ -650,6 +686,23 @@ mod tests {
         assert_eq!(berth_count(None, Some(16), Some(16)), 10);
         assert_eq!(berth_count(Some(99), Some(4), Some(2)), 32);
         assert_eq!(berth_count(Some(1), Some(4), Some(8)), 1);
+    }
+
+    #[test]
+    fn effective_berth_count_scales_cold_wide_bursts_with_ram_and_respects_override() {
+        // Cold wide bursts scale to 14 workers on >= 32 GiB hosts, 10 on 24 GiB (keeping
+        // >= 1024 MiB soft RSS/worker within ~42% RAM), 8 on 16 GiB, and <= 6 on <= 8 GiB.
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(36 * 1024)), 14);
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(24 * 1024)), 10);
+        assert_eq!(effective_berth_count(None, Some(20), Some(20), true, Some(64 * 1024)), 14);
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(16 * 1024)), 8);
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(8 * 1024)), 6);
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(4 * 1024)), 4);
+        // Warm builds keep the MAX_AUTO_BERTHS (10) ceiling.
+        assert_eq!(effective_berth_count(None, Some(14), Some(14), false, Some(36 * 1024)), 10);
+        // Explicit override always wins.
+        assert_eq!(effective_berth_count(Some(6), Some(14), Some(14), true, Some(36 * 1024)), 6);
+        assert_eq!(effective_berth_count(Some(16), Some(14), Some(14), true, Some(8 * 1024)), 16);
     }
 
     #[test]

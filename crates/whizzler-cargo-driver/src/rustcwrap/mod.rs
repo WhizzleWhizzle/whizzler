@@ -18,7 +18,9 @@ use crate::keys::LLVM_ENGINE;
 use crate::rustcwrap::backend_choice::{host_side, pick_backend, unit_target, UnitPlace};
 use crate::rustcwrap::compile::{run_verbatim, spawn_compiler, CompileLine, CompileVerdict, DiagRelay};
 use crate::rustcwrap::depot_route::{reap_outputs, gather_variant, key_unit, resolve_link_unit, restore_hit, seek_hit, shelve_unit, Harvest};
-use crate::rustcwrap::inject::{dress_unit, DressInputs, UnitDress};
+use crate::rustcwrap::inject::{
+    dress_unit, resolve_direct_zthreads, resolve_pool_zthreads, set_injected_zthreads, DressInputs, UnitDress,
+};
 use crate::rustcwrap::invocation::{drop_incremental, read_rustc_line, split_programs, unfold_response_files, ProgramWords, RustcLine};
 use crate::rustcwrap::remap::{plan_relocation, UnitRelocation, UnitRoots};
 use crate::rustcwrap::route::{choose_route, read_handoff, Handoff, UnitRoute};
@@ -226,26 +228,100 @@ fn journal(entry: &JournalEntry<'_>) {
     }
 }
 
-/// True when a cold (`TREE_COLD` or `TREE_FRESH`) build should skip the `whizzlerd`
-/// pool and run direct `rustc` (avoiding cold daemon spawn storms and RSS bloat unless
-/// the user explicitly pinned `WHIZZLER_POOL_SIZE` or opted in via `WHIZZLER_POOL_COLD=1`).
-fn should_skip_pool_for_cold(base_env: &ConductorEnv) -> bool {
-    (base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some())
-        && base_env.present_value(names::POOL_SIZE).is_none()
-        && !flag_is_on(base_env.get(names::POOL_COLD))
+/// Minimum `--extern` count at which a narrow-neck or tail (`active <= 4`) cold debug unit
+/// bypasses the fixed-2-thread cold pool for wide direct `-Zthreads`.
+const COLD_TAIL_DIRECT_MIN_EXTERNS: usize = 2;
+/// Minimum active concurrent units to treat a cold build phase as a wide burst suited to
+/// fixed-2-thread cold pool workers.
+const COLD_WIDE_BURST_MIN_ACTIVE: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColdPoolKnob {
+    Disabled,
+    Forced,
+    Auto,
+}
+
+fn cold_pool_knob(base_env: &ConductorEnv) -> ColdPoolKnob {
+    match base_env.get(names::POOL_COLD).and_then(|v| v.to_str()).map(str::trim) {
+        None | Some("") => ColdPoolKnob::Auto,
+        Some("0") => ColdPoolKnob::Disabled,
+        Some(_) => ColdPoolKnob::Forced,
+    }
+}
+
+fn resolve_coord_dir(env: &ConductorEnv) -> Option<PathBuf> {
+    // Only join active-unit coordination when frontdesk handed off `SeatBoard`'s
+    // `SLOT_DIR`; standalone `rustcwrap` invocations must never create directories
+    // under `WHIZZLER_HOME` or the default home base.
+    env.present_value(names::SLOT_DIR).map(PathBuf::from)
+}
+
+fn host_logical_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Hybrid cold-pool routing decision for cold (`TREE_COLD` or `TREE_FRESH`) builds:
+/// - Respects explicit `WHIZZLER_POOL_COLD=0` (skip pool) and `WHIZZLER_POOL_COLD=1` /
+///   `WHIZZLER_POOL_SIZE` / `WHIZZLER_POOL_WORKERS` (use pool).
+/// - Cold release/optimized units (`opt-level != 0`) bypass the pool for direct `rustc`
+///   with dynamic `-Zthreads`.
+/// - Cold debug/dev wide bursts (`active_units > 2`) route into the `Wide` cold pool
+///   (workers fixed at 2 threads) to eliminate repeated `rustc` spawn + dylib init.
+/// - Cold debug/dev solo/pair tails (`active_units <= 2`): heavy crates (`extern_count >= 4`
+///   or bin/proc-macro with deps) bypass the 2-thread pool for wide direct `-Zthreads=8..10`
+///   (`active == 1`) / `6` (`active == 2`), while tiny leaf crates (`extern_count < 4`, e.g.
+///   `bitflags`) reuse the warm pool.
+fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_units: usize) -> bool {
+    let is_cold = base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some();
+    if !is_cold {
+        return false;
+    }
+    match cold_pool_knob(base_env) {
+        ColdPoolKnob::Disabled => return true,
+        ColdPoolKnob::Forced => return false,
+        ColdPoolKnob::Auto => {}
+    }
+    if base_env.present_value(names::POOL_SIZE).is_some()
+        || base_env.present_value(crate::pool::berth::POOL_WORKERS_ENV).is_some()
+    {
+        return false;
+    }
+    if line.opt_level().is_some_and(|o| o != "0") {
+        return true;
+    }
+    if active_units >= COLD_WIDE_BURST_MIN_ACTIVE {
+        return false;
+    }
+    let extern_count = line.externs.len();
+    extern_count >= COLD_TAIL_DIRECT_MIN_EXTERNS
+        || ((line.yields_exe() || line.makes_macro_lib()) && extern_count > 0)
 }
 
 /// Runs one compile: the pool when it takes the unit, else a spawned compiler.
-fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &ConductorEnv, keep: bool) -> (CompileVerdict, bool) {
+fn run_compile(
+    job: &UnitJob<'_>,
+    words: &[OsString],
+    route: UnitRoute,
+    env: &ConductorEnv,
+    keep: bool,
+    active_units: usize,
+) -> (CompileVerdict, bool) {
     let mut relay = DiagRelay::new(keep);
-    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env);
+    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, job.line, active_units);
     let poolable = job.plugin_unit
         && job.programs.len() == 1
         && !job.line.wants_whole_lto()
         && !job.handoff.pool_off
         && !skip_pool_for_cold;
     if poolable && let Some(plugin) = job.handoff.plugin.as_deref() {
-        let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();
+        let mut pool_flags = job.dress.flags.clone();
+        if let Some(pool_z) = resolve_pool_zthreads(job.handoff, job.line, job.base_env, job.plugin_unit) {
+            set_injected_zthreads(&mut pool_flags, pool_z);
+        }
+        let args: Vec<String> = job.line.words.iter().cloned().chain(pool_flags.iter().cloned()).collect();
         let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
         let ask = CompileAsk {
             rustc: &job.programs[0],
@@ -276,11 +352,22 @@ fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &Co
         // with the same backend, without repeating what Cargo already saw.
         relay.rerun_after_pool();
     }
+    let mut direct_flags = job.dress.flags.clone();
+    if let Some(direct_z) = resolve_direct_zthreads(
+        job.handoff,
+        job.line,
+        job.base_env,
+        job.plugin_unit,
+        active_units,
+        host_logical_cpus(),
+    ) {
+        set_injected_zthreads(&mut direct_flags, direct_z);
+    }
     if job.plugin_unit
         && job.programs.len() == 1
         && let Some(plugin) = job.handoff.plugin.as_deref()
     {
-        let args: Vec<String> = job.line.words.iter().cloned().chain(job.dress.flags.iter().cloned()).collect();
+        let args: Vec<String> = job.line.words.iter().cloned().chain(direct_flags.iter().cloned()).collect();
         let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
         let ask = CompileAsk {
             rustc: &job.programs[0],
@@ -305,11 +392,9 @@ fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &Co
         let extra_appended: Vec<String>;
         let replaced_words: Vec<OsString>;
         let (spawn_words, spawn_extra): (&[OsString], &[String]) = if shaped.args == args {
-            (words, &job.dress.flags)
+            (words, &direct_flags)
         } else if shaped.args.len() > args.len() && shaped.args[..args.len()] == args[..] {
-            extra_appended = job
-                .dress
-                .flags
+            extra_appended = direct_flags
                 .iter()
                 .chain(&shaped.args[args.len()..])
                 .cloned()
@@ -333,7 +418,7 @@ fn run_compile(job: &UnitJob<'_>, words: &[OsString], route: UnitRoute, env: &Co
         }
         return (outcome, false);
     }
-    let line = CompileLine { programs: job.programs, words, extra: &job.dress.flags, extra_os: &job.dress.os_flags, cwd: None };
+    let line = CompileLine { programs: job.programs, words, extra: &direct_flags, extra_os: &job.dress.os_flags, cwd: None };
     (spawn_compiler(&line, env, &mut relay, None), false)
 }
 
@@ -419,6 +504,26 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let tag = timings_tag.unwrap_or_default();
     let start_us = crate::session::epoch_micros();
 
+    // If a linking unit (`bin`, `proc-macro`, `dylib`, `test`) sees an `.rlib` extern whose
+    // `.wzid` sidecar is still pending on the persistent frontdesk shelf worker, flush once
+    // before keying so every upstream `.rlib.wzid` is present on disk.
+    if route == UnitRoute::Depot
+        && depot.is_some()
+        && job.line.links_artifact()
+        && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+    {
+        let missing_rlib_wzid = job.line.externs.iter().any(|(_, path)| {
+            path.as_deref().is_some_and(|rel| {
+                let abs = job.cwd.join(rel);
+                abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+                    && !crate::rustcwrap::wzid::wzid_path(&abs).is_file()
+            })
+        });
+        if missing_rlib_wzid {
+            crate::frontdesk::shelf_worker::flush_pending(Path::new(sock));
+        }
+    }
+
     let key = match (route, depot.as_ref()) {
         (UnitRoute::Depot, Some(_)) => match key_unit(&job) {
             Ok(key) => Some(key),
@@ -466,14 +571,18 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         }
     }
 
+    let coord_dir = resolve_coord_dir(env);
+    let active_guard = coord_dir.as_deref().and_then(crate::budget::register_active_unit);
+    let active_units = coord_dir.as_deref().map(crate::budget::active_unit_count).unwrap_or(1);
     let seat = crate::budget::take_seat(env, SEAT_WAIT_LIMIT);
     let mut child_env = job.dress.env.clone();
     if let Some(seat) = &seat {
         seat.pass_to_child(&mut child_env);
     }
     let started = SystemTime::now();
-    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit);
+    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, key.is_some() || job.plugin_unit, active_units);
     drop(seat);
+    drop(active_guard);
     say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));
     if let Some(err) = &outcome.spawn_error {
         voice.say_error(&lines::rustc_spawn_failed(&split.programs[0], err));
@@ -510,6 +619,69 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                 outputs: &produced,
                 compile_ms: outcome.millis,
             };
+            let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
+            if depot_route::can_async_shelve(&job, &harvest)
+                && !(active_units <= 2 && job.line.links_artifact())
+            {
+                // Synchronously hash & write `.wzid` ONLY for tiny `.rmeta` outputs (needed
+                // immediately by pipelined downstream libraries). Defer heavy `.rlib` hashing
+                // and `.rlib.wzid` writes to the shelf worker so `.rlib` is hashed ONCE off
+                // the critical path; linking units flush the shelf worker if a `.rlib.wzid`
+                // has not landed yet.
+                let (sync_wzids, deferred_wzids): (Vec<PathBuf>, Vec<PathBuf>) = produced
+                    .iter()
+                    .cloned()
+                    .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta")));
+                let (rmeta_ids, _) = raw_ids(&sync_wzids);
+                postunit::record_ids(&rmeta_ids, unit.as_ref(), complete);
+                let total_len: u64 = produced
+                    .iter()
+                    .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                match depot_route::try_async_shelve(
+                    depot,
+                    &job,
+                    &harvest,
+                    unit.as_ref(),
+                    complete,
+                    &deferred_wzids,
+                ) {
+                    Ok(true) => {
+                        stored = true;
+                        bytes = total_len;
+                        return Ok(());
+                    }
+                    Ok(false) => {
+                        // Fall through to synchronous single-pass shelving + remaining `.wzid`s.
+                        match shelve_unit(depot, &job, &harvest) {
+                            Ok(Some(shelved)) => {
+                                stored = true;
+                                bytes = shelved.bytes;
+                                postunit::record_ids(&shelved.identities, unit.as_ref(), complete);
+                            }
+                            Ok(None) => {
+                                let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
+                                postunit::record_ids(&ids, unit.as_ref(), complete);
+                                bytes = harvested_bytes;
+                            }
+                            Err(why) => {
+                                say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
+                                let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
+                                postunit::record_ids(&ids, unit.as_ref(), complete);
+                                bytes = harvested_bytes;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    Err(why) => {
+                        say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
+                        let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
+                        postunit::record_ids(&ids, unit.as_ref(), complete);
+                        bytes = harvested_bytes;
+                        return Ok(());
+                    }
+                }
+            }
             let stored_ids = shelve_unit(depot, &job, &harvest);
             let (ids, harvested_bytes) = match stored_ids {
                 Ok(Some(shelved)) => {
@@ -523,7 +695,6 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                 }
             };
             bytes = harvested_bytes;
-            let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
             postunit::record_ids(&ids, unit.as_ref(), complete);
             Ok(())
         })();
@@ -696,29 +867,63 @@ mod tests {
     }
 
     #[test]
-    fn cold_builds_skip_pool_unless_pinned() {
+    fn hybrid_cold_pool_routes_bursts_tails_tiny_leaves_and_overrides() {
+        let line = |s: &str| read_rustc_line(s.split_whitespace().map(str::to_string).collect()).unwrap();
+        let tiny_leaf = line("--crate-name bitflags src/lib.rs --crate-type lib");
+        let heavy_tail = line(
+            "--crate-name aws_sdk_s3 src/lib.rs --crate-type lib \
+             --extern a=a.rlib --extern b=b.rlib --extern c=c.rlib --extern d=d.rlib",
+        );
+        let bin_with_dep = line("--crate-name app src/main.rs --crate-type bin --extern dep=dep.rlib");
+        let release_unit = line("--crate-name helix src/lib.rs --crate-type lib -C opt-level=3");
+
+        // Warm builds always allow the pool regardless of active count or externs.
         let warm = ConductorEnv::seeded_with([]);
-        assert!(!should_skip_pool_for_cold(&warm));
+        assert!(!should_skip_pool_for_cold(&warm, &heavy_tail, 1));
+        assert!(!should_skip_pool_for_cold(&warm, &release_unit, 1));
 
-        let cold = ConductorEnv::seeded_with([(names::TREE_FRESH.into(), "1".into())]);
-        assert!(should_skip_pool_for_cold(&cold));
+        // Cold debug builds: wide bursts (`active >= 5`) route to the hybrid cold pool.
+        let cold = ConductorEnv::seeded_with([(names::TREE_COLD.into(), "1".into())]);
+        assert!(!should_skip_pool_for_cold(&cold, &heavy_tail, 5));
+        assert!(!should_skip_pool_for_cold(&cold, &heavy_tail, 12));
+        assert!(!should_skip_pool_for_cold(&cold, &bin_with_dep, 5));
 
-        let cold_sized = ConductorEnv::seeded_with([
-            (names::TREE_FRESH.into(), "1".into()),
-            (names::POOL_SIZE.into(), "4".into()),
-        ]);
-        assert!(!should_skip_pool_for_cold(&cold_sized));
+        // Cold debug narrow neck & tails (`active <= 4`): heavy crates (`extern >= 2`) bypass
+        // the 2-thread pool for wide direct `-Zthreads=4..8`.
+        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 1));
+        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 2));
+        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 4));
+        assert!(should_skip_pool_for_cold(&cold, &bin_with_dep, 1));
 
-        let cold_opt_in = ConductorEnv::seeded_with([
-            (names::TREE_FRESH.into(), "1".into()),
-            (names::POOL_COLD.into(), "1".into()),
-        ]);
-        assert!(!should_skip_pool_for_cold(&cold_opt_in));
+        // Cold debug tiny leaf crates (`extern_count < 2`, e.g. `bitflags`) reuse the warm pool.
+        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 1));
+        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 2));
+        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 4));
 
+        // Cold release units bypass the cold pool by default.
+        assert!(should_skip_pool_for_cold(&cold, &release_unit, 8));
+        assert!(should_skip_pool_for_cold(&cold, &release_unit, 1));
+
+        // Explicit `WHIZZLER_POOL_COLD=0` disables cold pooling even for wide bursts & tiny leaves.
         let cold_opt_out = ConductorEnv::seeded_with([
             (names::TREE_FRESH.into(), "1".into()),
             (names::POOL_COLD.into(), "0".into()),
         ]);
-        assert!(should_skip_pool_for_cold(&cold_opt_out));
+        assert!(should_skip_pool_for_cold(&cold_opt_out, &heavy_tail, 8));
+        assert!(should_skip_pool_for_cold(&cold_opt_out, &tiny_leaf, 1));
+
+        // Explicit `WHIZZLER_POOL_COLD=1`, `WHIZZLER_POOL_SIZE`, or `WHIZZLER_POOL_WORKERS` force cold pooling.
+        for forced_pair in [
+            (names::POOL_COLD, "1"),
+            (names::POOL_SIZE, "4"),
+            (crate::pool::berth::POOL_WORKERS_ENV, "8"),
+        ] {
+            let env = ConductorEnv::seeded_with([
+                (names::TREE_COLD.into(), "1".into()),
+                (forced_pair.0.into(), forced_pair.1.into()),
+            ]);
+            assert!(!should_skip_pool_for_cold(&env, &heavy_tail, 1), "override {forced_pair:?}");
+            assert!(!should_skip_pool_for_cold(&env, &release_unit, 1), "override {forced_pair:?}");
+        }
     }
 }

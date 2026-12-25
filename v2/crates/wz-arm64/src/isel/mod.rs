@@ -12,7 +12,7 @@
 //!
 //! Anything else (SIMD vectors, `f16`/`f128`, EH, inline asm, ...) fails closed.
 
-mod asm;
+pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
 mod call;
@@ -36,7 +36,9 @@ use crate::enc::{
     A64Inst, AddSubOp, CarryOp, Cond, CondSelOp, FpSize, Gpr, LogicImmOp, LogicOp, Size, SymRef,
 };
 use crate::unwind::ItaniumLpDesc;
-use crate::vcode::{MBlock, MKind, OpList, VBlock, VCode, VInst, def_fixed};
+use crate::vcode::{
+    JumpTableData, MBlock, MKind, OpList, SwitchChainData, VBlock, VCode, VInst, def_fixed,
+};
 use crate::{CodegenError, FxHashMap, ModuleCtx};
 
 /// A frame object (IR stack slot or backend temporary).
@@ -66,6 +68,9 @@ pub struct Lowered {
     pub has_inline_asm: bool,
     /// `true` if a frame pointer is forced for this function.
     pub force_fp: bool,
+    /// `true` if this function uses `CallingConv::Naked` (no prologue, epilogue,
+    /// entry arg lowering, patchable padding, or trailing `unreachable` trap).
+    pub is_naked: bool,
 }
 
 /// Work performed at the head of a machine block before its IR instructions.
@@ -357,6 +362,8 @@ pub(crate) struct Lower<'a> {
 /// Reusable per-worker scratch buffers for instruction selection (`Lower` + `Lowered`).
 #[derive(Default)]
 pub struct LowerScratch {
+    cfg: MachCfg,
+    cfg_scratch: cfg::CfgScratch,
     vc: VCode,
     block_remat_cache: Vec<(ValueId, VReg)>,
     block_vconst_cache: Vec<([u8; 16], VReg)>,
@@ -390,6 +397,7 @@ impl LowerScratch {
         lowered.vcode.remat.clear();
         lowered.vcode.remat_tables.frame.clear();
         lowered.vcode.remat_tables.sym.clear();
+        lowered.vcode.vconsts.clear();
         self.vc = lowered.vcode;
         lowered.frame_objs.clear();
         self.frame_objs = lowered.frame_objs;
@@ -452,8 +460,20 @@ pub fn lower_function_with_opt_and_scratch(
         }
     };
     let fast_o0 = matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less);
-    let cfg = cfg::build_with_opt(f, opt_level)?;
-    let ret_regs = abi::plan_rets(&f.sig.returns)?;
+    let mut cfg = std::mem::take(&mut scratch.cfg);
+    if let Err(err) =
+        cfg::build_with_opt_and_scratch(f, opt_level, &mut cfg, &mut scratch.cfg_scratch)
+    {
+        scratch.cfg = cfg;
+        return Err(err);
+    }
+    let ret_regs = match abi::plan_rets(&f.sig.returns) {
+        Ok(r) => r,
+        Err(err) => {
+            scratch.cfg = cfg;
+            return Err(err);
+        }
+    };
     let nv = if fast_o0 { 0 } else { f.values.len() };
 
     let mut vc = std::mem::take(&mut scratch.vc);
@@ -464,6 +484,18 @@ pub fn lower_function_with_opt_and_scratch(
     vc.remat.clear();
     vc.remat_tables.frame.clear();
     vc.remat_tables.sym.clear();
+    vc.vconsts.clear();
+    let est_insts = f.insts.len().saturating_mul(2).max(16);
+    if vc.insts.capacity() < est_insts {
+        vc.insts.reserve(est_insts);
+    }
+    let est_ops = est_insts.saturating_mul(3);
+    if vc.ops.capacity() < est_ops {
+        vc.ops.reserve(est_ops);
+    }
+    if vc.blocks.capacity() < cfg.blocks.len() {
+        vc.blocks.reserve(cfg.blocks.len());
+    }
 
     let mut block_remat_cache = std::mem::take(&mut scratch.block_remat_cache);
     block_remat_cache.clear();
@@ -561,6 +593,7 @@ pub fn lower_function_with_opt_and_scratch(
         l.count_uses();
     }
     let lower_res = l.lower_all();
+    scratch.cfg = l.cfg;
     scratch.block_remat_cache = l.block_remat_cache;
     scratch.block_vconst_cache = l.block_vconst_cache;
     scratch.vals = l.vals;
@@ -604,6 +637,8 @@ pub fn lower_function_with_opt_and_scratch(
         has_calls,
         has_inline_asm,
         force_fp: false,
+        is_naked: l.f.meta.calling_conv == wz_target::CallingConv::Naked
+            || l.f.sig.calling_conv == wz_target::CallingConv::Naked,
     })
 }
 
@@ -1992,7 +2027,8 @@ impl<'a> Lower<'a> {
             ops_start: start,
             ops_len: len as u16,
             is_call,
-            is_move: None,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
             ir_inst: self.cur_ir_inst,
         });
     }
@@ -2014,7 +2050,7 @@ impl<'a> Lower<'a> {
             A64Inst::vmov(o.dv(dst), o.uv(src))
         };
         self.emit(MKind::Real(inst), o);
-        self.vc.insts.last_mut().unwrap().is_move = Some((dst, src));
+        self.vc.insts.last_mut().unwrap().set_move(dst, src);
     }
 
     /// A fresh GPR holding the 64-bit constant `bits` (rematerializable), reusing
@@ -2057,7 +2093,8 @@ impl<'a> Lower<'a> {
                 // pinned across the loop instead of rematerializing `movi` inside the loop.
                 let mut o = OpList::default();
                 o.dv(d);
-                self.emit(MKind::VConst { bytes }, o);
+                let idx = self.vc.push_vconst(bytes);
+                self.emit(MKind::VConst { idx }, o);
                 self.hoisted_vconsts.insert(bytes, (mb, d));
             }
         }
@@ -2478,6 +2515,11 @@ impl<'a> Lower<'a> {
 
     /// Entry: incoming arguments.
     fn lower_entry(&mut self) -> Result<(), CodegenError> {
+        if self.f.meta.calling_conv == wz_target::CallingConv::Naked
+            || self.f.sig.calling_conv == wz_target::CallingConv::Naked
+        {
+            return Ok(());
+        }
         let f = self.f;
         let n = f.sig.params.len();
         let plan = abi::plan_args_for_os(self.mi.m.target.os, &f.sig, &f.sig.params, n)?;
@@ -3325,12 +3367,12 @@ impl<'a> Lower<'a> {
                 o.raw(Operand::Use(regs[0], Constraint::AnyReg));
                 o.raw(Operand::Use(idx, Constraint::AnyReg));
                 self.emit(
-                    MKind::JumpTable {
+                    MKind::JumpTable(Box::new(JumpTableData {
                         bits,
                         outliers,
                         default: dm,
                         targets,
-                    },
+                    })),
                     o,
                 );
                 return Ok(());
@@ -3341,11 +3383,11 @@ impl<'a> Lower<'a> {
             o.raw(Operand::Use(r, Constraint::AnyReg));
         }
         self.emit(
-            MKind::SwitchChain {
+            MKind::SwitchChain(Box::new(SwitchChainData {
                 bits,
                 cases: mcases,
                 default: dm,
-            },
+            })),
             o,
         );
         Ok(())
@@ -4986,8 +5028,8 @@ mod tests {
         assert!(
             lowered.vcode.insts.iter().any(|vi| matches!(
                 &vi.kind,
-                MKind::JumpTable { outliers, targets, .. }
-                    if outliers.len() == 1 && outliers[0].0 == 10000 && targets.len() == 8
+                MKind::JumpTable(jt)
+                    if jt.outliers.len() == 1 && jt.outliers[0].0 == 10000 && jt.targets.len() == 8
             )),
             "expected distant outlier 10000 to be peeled from dense [10..=17] JumpTable"
         );
@@ -5518,7 +5560,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                .any(|vi| matches!(vi.kind, MKind::SwitchChain(_))),
             "non-loop byte dispatch [9..=125] with 16 cases (13.7%) must emit SwitchChain at -O2"
         );
 
@@ -5528,7 +5570,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                .any(|vi| matches!(vi.kind, MKind::SwitchChain(_))),
             "-O0 must retain the tighter jump-table threshold and emit SwitchChain"
         );
 
@@ -5581,7 +5623,7 @@ mod tests {
         assert!(
             lowered_loop.vcode.insts.iter().any(|vi| matches!(
                 &vi.kind,
-                MKind::JumpTable { targets, .. } if targets.len() == 117
+                MKind::JumpTable(jt) if jt.targets.len() == 117
             )),
             "hot-loop byte dispatch [9..=125] with 16 cases must emit JumpTable at -O2"
         );
@@ -5623,7 +5665,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable(_))),
                 "sparse switch with {} cases across span 84 must not emit JumpTable",
                 keys.len()
             );
@@ -5687,7 +5729,9 @@ mod tests {
             .vcode
             .insts
             .iter()
-            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22u8; 16]))
+            .filter(|vi| {
+                matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == [0x22u8; 16])
+            })
             .count();
         assert_eq!(
             vconsts, 3,
@@ -5730,7 +5774,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain(_))),
                 "single-target whitespace switch must use SwitchChain bitmask, not JumpTable"
             );
             let expected_lsrv = crate::enc::encode(&A64Inst::shift_reg(
@@ -5791,7 +5835,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { .. })),
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain(_))),
                 "sparse switch must emit SwitchChain"
             );
             assert!(
@@ -6927,7 +6971,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable(_))),
                 "6-arm dense enum must use SwitchChain (binary search) at {opt:?}"
             );
             assert!(
@@ -6935,7 +6979,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::SwitchChain { ref cases, .. } if cases.len() == 6)),
+                    .any(|vi| matches!(vi.kind, MKind::SwitchChain(ref sc) if sc.cases.len() == 6)),
                 "6-arm dense enum must emit SwitchChain at {opt:?}"
             );
         }
@@ -6946,7 +6990,7 @@ mod tests {
                     .vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 6)),
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable(ref jt) if jt.targets.len() == 6)),
                 "6-arm enum must keep JumpTable at {opt:?}"
             );
         }
@@ -6959,7 +7003,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 4)),
+                .any(|vi| matches!(vi.kind, MKind::JumpTable(ref jt) if jt.targets.len() == 4)),
             "4-arm dense enum must emit JumpTable at OptLevel::MinSize"
         );
 
@@ -6971,7 +7015,7 @@ mod tests {
                 l_8.vcode
                     .insts
                     .iter()
-                    .any(|vi| matches!(vi.kind, MKind::JumpTable { ref targets, .. } if targets.len() == 8)),
+                    .any(|vi| matches!(vi.kind, MKind::JumpTable(ref jt) if jt.targets.len() == 8)),
                 "8-arm dense enum must emit JumpTable at {opt:?}"
             );
         }
@@ -6984,7 +7028,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                .any(|vi| matches!(vi.kind, MKind::JumpTable(_))),
             "5-arm dense switch must use SwitchChain at OptLevel::Default"
         );
 
@@ -6996,7 +7040,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                .any(|vi| matches!(vi.kind, MKind::JumpTable(_))),
             "5-arm sparse switch must use SwitchChain at OptLevel::Default"
         );
 
@@ -7009,7 +7053,7 @@ mod tests {
                 .vcode
                 .insts
                 .iter()
-                .any(|vi| matches!(vi.kind, MKind::JumpTable { .. })),
+                .any(|vi| matches!(vi.kind, MKind::JumpTable(_))),
             "huge sparse switch (span > 256, cases * 3 < span) must use SwitchChain at -O2"
         );
     }
@@ -8284,7 +8328,9 @@ mod tests {
         let count_vconst = |blk: &crate::vcode::VBlock, byte: u8| {
             lowered.vcode.insts[blk.start as usize..blk.end as usize]
                 .iter()
-                .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [byte; 16]))
+                .filter(|vi| {
+                    matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == [byte; 16])
+                })
                 .count()
         };
         assert_eq!(count_vconst(entry_blk, 0x22), 1, "0x22 must be hoisted into entry");
@@ -8434,7 +8480,12 @@ mod tests {
         let inner_hdr_vconsts = lowered.vcode.insts[lowered.vcode.blocks[inner_hdr_m].start as usize
             ..lowered.vcode.blocks[inner_hdr_m].end as usize]
             .iter()
-            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16] || bytes == [0x5c; 16]))
+            .filter(|vi| {
+                matches!(vi.kind, MKind::VConst { idx } if {
+                    let b = lowered.vcode.vconsts[idx as usize];
+                    b == [0x22; 16] || b == [0x5c; 16]
+                })
+            })
             .count();
         assert_eq!(
             inner_hdr_vconsts, 0,
@@ -8444,7 +8495,12 @@ mod tests {
             .vcode
             .insts
             .iter()
-            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16] || bytes == [0x5c; 16]))
+            .filter(|vi| {
+                matches!(vi.kind, MKind::VConst { idx } if {
+                    let b = lowered.vcode.vconsts[idx as usize];
+                    b == [0x22; 16] || b == [0x5c; 16]
+                })
+            })
             .count();
         assert_eq!(total_vconsts, 2, "expected exactly 1 hoisted VConst each for 0x22 and 0x5c");
 
@@ -8499,7 +8555,9 @@ mod tests {
         let entry_bad = &l_bad.vcode.blocks[0];
         let hoisted_bad = l_bad.vcode.insts[entry_bad.start as usize..entry_bad.end as usize]
             .iter()
-            .filter(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == [0x22; 16]))
+            .filter(|vi| {
+                matches!(vi.kind, MKind::VConst { idx } if l_bad.vcode.vconsts[idx as usize] == [0x22; 16])
+            })
             .count();
         assert_eq!(hoisted_bad, 0, "call on inner backedge must block VConst hoisting");
     }
@@ -8598,7 +8656,9 @@ mod tests {
                 blk.loop_depth == 0
                     && lowered.vcode.insts[blk.start as usize..blk.end as usize]
                         .iter()
-                        .any(|vi| matches!(vi.kind, MKind::VConst { bytes } if bytes == want))
+                        .any(|vi| {
+                            matches!(vi.kind, MKind::VConst { idx } if lowered.vcode.vconsts[idx as usize] == want)
+                        })
             })
         };
         let pure_opts = AsmOptions {

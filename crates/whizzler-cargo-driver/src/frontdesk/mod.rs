@@ -7,6 +7,7 @@ pub mod config_layers;
 pub mod install_fast;
 pub mod plan;
 pub mod retry;
+pub mod shelf_worker;
 pub mod summary;
 
 use std::{
@@ -21,7 +22,7 @@ use std::{
 use wz_runtime::conductor::env_registry::flag_is_on;
 use whizzler_depot::{CastRequest, CastTry, Depot, DepotError, Lister};
 
-use crate::budget::{choose_budget, plan_cpu, plan_cpu_for_build, read_host_load, SeatBoard};
+use crate::budget::{choose_budget, plan_cpu, plan_cpu_for_build, read_host_load_in, SeatBoard};
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::frontdesk::aliases::{cargo_home_of, classify_subcommand, untangle_alias, ErrandKind, ResolvedCommand};
@@ -37,7 +38,7 @@ use crate::frontdesk::retry::{failed_crates, next_retry, note_retry, RetryCause,
 use crate::keys::{setup_print, wholelib_name, SetupFacts, LLVM_ENGINE};
 use crate::rustcwrap::route::{nightly_gate_value, NightlyGate};
 use crate::seams::{Backend, BuildFlags, BuildPlan, CargoRun, ClockLog, ClockRow, Ctx, HotOutcome, RunCode};
-use crate::session::{read_journal, session_tmp_dir, sweep_crash_leftovers, InterruptGuard, RunDir};
+use crate::session::{read_journal, session_tmp_dir, spawn_crash_leftover_sweep, InterruptGuard, RunDir};
 use crate::toolchain::{EngineVerdict, ToolchainPick};
 use crate::voice::lines;
 
@@ -56,10 +57,6 @@ fn macro_opt_for_profile(release: bool) -> &'static str {
     if release { MACRO_OPT } else { MACRO_OPT_DEBUG }
 }
 
-fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Fast check whether any ancestor of `start` holds a `.git` entry (directory or gitfile),
 /// letting non-Git crates skip `ConfigLayers` / `plan_cast` work immediately.
 fn has_git_ancestor(start: &Path) -> bool {
@@ -71,91 +68,6 @@ fn has_git_ancestor(start: &Path) -> bool {
         cursor = dir.parent();
     }
     false
-}
-
-/// Resolves the 64-char lowercase hex BLAKE3 digest of `plugin` from `engine_id` (x86-64)
-/// or from `<home>/cache/engine-memo/<key>.memo` written by `judge_engine`, falling back
-/// to hashing the file once if the memo was skipped for an unsettled plugin binary.
-fn plugin_blake3_hex(plugin: &Path, engine_id: &str, home: &Path) -> Option<String> {
-    if let Some(hex) = engine_id
-        .strip_prefix(crate::toolchain::V2_PREFIX)
-        .and_then(|rest| rest.strip_prefix("blake3-"))
-        && is_lower_hex_64(hex)
-    {
-        return Some(hex.to_string());
-    }
-    let canonical = std::fs::canonicalize(plugin).ok()?;
-    let meta = std::fs::metadata(&canonical).ok()?;
-    let slot = {
-        let mut sha = wz_runtime::conductor::sha256::Sha256::new();
-        sha.update(canonical.as_os_str().as_encoded_bytes());
-        home.join("cache").join("engine-memo").join(format!("{}.memo", &sha.hex()[..32]))
-    };
-    if let Ok(text) = std::fs::read_to_string(&slot)
-        && let Some(hex) = read_memo_blake3(&text, &canonical, &meta)
-    {
-        return Some(hex);
-    }
-    wz_runtime::hash::blake3_file(&canonical)
-        .ok()
-        .map(|digest| wz_runtime::hash::hex_of(&digest))
-}
-
-fn memo_escape_path(path: &Path) -> String {
-    let mut out = String::new();
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte == b'%' || !(0x20..0x7f).contains(&byte) {
-            out.push_str(&format!("%{byte:02X}"));
-        } else {
-            out.push(byte as char);
-        }
-    }
-    out
-}
-
-fn read_memo_blake3(text: &str, canonical: &Path, meta: &std::fs::Metadata) -> Option<String> {
-    let mut lines = text.lines();
-    if lines.next()? != "wz-engine-memo 3" {
-        return None;
-    }
-    #[cfg(target_arch = "x86_64")]
-    const EXPECTED_ALGO: &str = "blake3";
-    #[cfg(not(target_arch = "x86_64"))]
-    const EXPECTED_ALGO: &str = "sha256";
-    #[cfg(unix)]
-    let (dev, ino, len, mod_ns, chg_ns) = {
-        use std::os::unix::fs::MetadataExt;
-        (
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-        )
-    };
-    #[cfg(not(unix))]
-    let (dev, ino, len, mod_ns, chg_ns) = {
-        let since = |t: std::io::Result<SystemTime>| {
-            t.ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i128)
-        };
-        let m = since(meta.modified());
-        (0u64, 0u64, meta.len(), m, m)
-    };
-    let mut next_val = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
-    if next_val("algo")? != EXPECTED_ALGO || next_val("path")? != memo_escape_path(canonical) {
-        return None;
-    }
-    if next_val("dev")?.parse::<u64>().ok()? != dev
-        || next_val("ino")?.parse::<u64>().ok()? != ino
-        || next_val("len")?.parse::<u64>().ok()? != len
-        || next_val("mod_ns")?.parse::<i128>().ok()? != mod_ns
-        || next_val("chg_ns")?.parse::<i128>().ok()? != chg_ns
-    {
-        return None;
-    }
-    let _digest = next_val("digest")?;
-    let blake3 = next_val("blake3")?.trim();
-    is_lower_hex_64(blake3).then(|| blake3.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -324,10 +236,29 @@ fn apply_native_alias_path(env: &mut ConductorEnv, ctx: &Ctx, depot: Option<&Dep
     }
 }
 
-/// Returns `true` when every non-internal (`__WHIZZLER_*`) environment entry matches
-/// between two `ConductorEnv::pairs()` snapshots, ignoring order. Used to avoid a
-/// redundant second `depot.plan_cast` when only internal handoff markers changed.
-fn cast_env_unchanged(before: &[(OsString, OsString)], after: &[(OsString, OsString)]) -> bool {
+/// Classification of non-internal (`!__WHIZZLER_*`) environment differences between the
+/// early `plan_cast` snapshot and the post-`nativecc::prepare` environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CastEnvDiff {
+    /// Every non-internal environment entry is identical.
+    Unchanged,
+    /// Only `nativecc::prepare`'s ccache hook variables (`CCACHE_NODIRECT`,
+    /// `CCACHE_COMPILERCHECK`) changed, which do not enter the cast portable/bound key.
+    CcacheOnly,
+    /// At least one other non-internal environment entry changed.
+    Other,
+}
+
+fn is_ccache_hook_var(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if cfg!(windows) {
+        bytes.eq_ignore_ascii_case(b"CCACHE_NODIRECT") || bytes.eq_ignore_ascii_case(b"CCACHE_COMPILERCHECK")
+    } else {
+        bytes == b"CCACHE_NODIRECT" || bytes == b"CCACHE_COMPILERCHECK"
+    }
+}
+
+fn cast_env_diff(before: &[(OsString, OsString)], after: &[(OsString, OsString)]) -> CastEnvDiff {
     fn collect_visible(pairs: &[(OsString, OsString)]) -> Vec<(&OsStr, &OsStr)> {
         let prefix = names::HANDOFF_FAMILY.as_bytes();
         let mut visible: Vec<(&OsStr, &OsStr)> = pairs
@@ -346,7 +277,55 @@ fn cast_env_unchanged(before: &[(OsString, OsString)], after: &[(OsString, OsStr
         visible.sort_unstable();
         visible
     }
-    collect_visible(before) == collect_visible(after)
+    let a = collect_visible(before);
+    let b = collect_visible(after);
+    if a == b {
+        return CastEnvDiff::Unchanged;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if a[i].0 == b[j].0 {
+            if !is_ccache_hook_var(a[i].0) {
+                return CastEnvDiff::Other;
+            }
+            i += 1;
+            j += 1;
+        } else if a[i].0 < b[j].0 {
+            if !is_ccache_hook_var(a[i].0) {
+                return CastEnvDiff::Other;
+            }
+            i += 1;
+        } else {
+            if !is_ccache_hook_var(b[j].0) {
+                return CastEnvDiff::Other;
+            }
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        if !is_ccache_hook_var(a[i].0) {
+            return CastEnvDiff::Other;
+        }
+        i += 1;
+    }
+    while j < b.len() {
+        if !is_ccache_hook_var(b[j].0) {
+            return CastEnvDiff::Other;
+        }
+        j += 1;
+    }
+    CastEnvDiff::CcacheOnly
+}
+
+/// Returns `true` when every non-internal (`__WHIZZLER_*`) environment entry matches
+/// between two `ConductorEnv::pairs()` snapshots, ignoring order.
+#[cfg(test)]
+fn cast_env_unchanged(before: &[(OsString, OsString)], after: &[(OsString, OsString)]) -> bool {
+    cast_env_diff(before, after) == CastEnvDiff::Unchanged
 }
 
 fn builtin_subcommand_name(word: &str) -> Option<&'static str> {
@@ -813,8 +792,17 @@ fn yard_is_cold(yard: &Path) -> bool {
 /// The shelf is cold when the yard is empty, the shelf does not exist yet, or Cargo
 /// has no fingerprint/incremental state in the shelf (for example right after a
 /// portable `cast` restore that only places build outputs and `.whizzler-cast-head`).
+#[cfg(test)]
 fn shelf_is_cold(yard: &Path, shelf: &Path) -> bool {
-    if yard_is_cold(yard) || !shelf.is_dir() {
+    if !shelf.is_dir() {
+        return true;
+    }
+    shelf_is_cold_existing(yard, shelf)
+}
+
+/// Like [`shelf_is_cold`] when the caller already verified `shelf.is_dir()`.
+fn shelf_is_cold_existing(yard: &Path, shelf: &Path) -> bool {
+    if !shelf.starts_with(yard) && yard_is_cold(yard) {
         return true;
     }
     if shelf.join(".fingerprint").is_dir() || shelf.join("incremental").is_dir() {
@@ -822,9 +810,12 @@ fn shelf_is_cold(yard: &Path, shelf: &Path) -> bool {
     }
     if let Ok(pkgs) = std::fs::read_dir(shelf.join("build")) {
         for pkg in pkgs.flatten() {
+            if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
             if let Ok(hashes) = std::fs::read_dir(pkg.path()) {
                 for hash in hashes.flatten() {
-                    if hash.path().join("fingerprint").is_dir() {
+                    if hash.file_type().is_ok_and(|t| t.is_dir()) && hash.path().join("fingerprint").is_dir() {
                         return false;
                     }
                 }
@@ -844,16 +835,18 @@ impl BuildErrand<'_> {
 
         let v2 = self.flags.codegen == Some(Backend::WhizzlerV2);
         let mut plugin = None;
+        let mut plugin_blake3 = None;
         let mut engine_id = LLVM_ENGINE.to_string();
         if self.flags.codegen != Some(Backend::Llvm) {
             match crate::toolchain::judge_engine(ctx, v2, &env, &self.pick, self.found.as_deref(), &self.searched) {
-                EngineVerdict::Ready { plugin: path, engine_id: id, untrusted } => {
+                EngineVerdict::Ready { plugin: path, engine_id: id, blake3_hex, untrusted } => {
                     if let Some(why) = untrusted
                         && voice.once("untrusted-plugin")
                     {
                         voice.say_warn(&lines::untrusted_plugin_allowed(&path, &why));
                     }
                     plugin = Some(path);
+                    plugin_blake3 = Some(blake3_hex);
                     engine_id = id;
                 }
                 EngineVerdict::Unavailable { reason, hint } if v2 => {
@@ -986,7 +979,7 @@ impl BuildErrand<'_> {
         match (&plugin, codegen_class) {
             (Some(p), true) => {
                 env.set(names::GEN_DYLIB, p);
-                if let Some(b3) = plugin_blake3_hex(p, &engine_id, &ctx.home) {
+                if let Some(b3) = plugin_blake3.as_deref().filter(|s| !s.is_empty()) {
                     env.set(names::BACKEND_BLAKE3, b3);
                 } else {
                     env.remove(names::BACKEND_BLAKE3);
@@ -1245,7 +1238,7 @@ impl BuildErrand<'_> {
                 }
                 clock_build(build_started_us, 0);
                 if !release && !cfg!(test) && !knobs.pool_off && plan.plugin.is_some() {
-                    let warm_cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load(&plan.env));
+                    let warm_cpu = plan_cpu(choose_budget(self.flags.cpu, knobs), knobs, &read_host_load_in(&plan.env, &ctx.home));
                     let warm_lane = if warm_cpu.frontend_threads > 1 {
                         crate::poolmap::Lane::Many
                     } else {
@@ -1255,9 +1248,11 @@ impl BuildErrand<'_> {
                 }
                 return RunCode::OK;
             }
-            // Only snapshot the shaped replay env and PATH once early replay misses.
+            // Only snapshot the shaped replay env and PATH once early replay misses and a plan exists.
             let shaped_path = plan.env.get(names::PATH).map(OsString::from);
-            early_cast_env = Some(plan.env.pairs());
+            if cast.is_some() {
+                early_cast_env = Some(plan.env.pairs());
+            }
             if shaped_path != saved_path {
                 match saved_path {
                     Some(p) => plan.env.set(names::PATH, p),
@@ -1275,7 +1270,8 @@ impl BuildErrand<'_> {
         }
 
         // Deferred until early replay misses so warm replays skip the `build/` scan.
-        let cold = shelf_is_cold(&plan.yard, &plan.shelf);
+        let shelf_exists = plan.shelf.is_dir();
+        let cold = !shelf_exists || shelf_is_cold_existing(&plan.yard, &plan.shelf);
         let need_incremental_check = cold
             && !knobs.cold_incremental
             && plan.env.get(names::CARGO_INCREMENTAL).is_none()
@@ -1312,7 +1308,7 @@ impl BuildErrand<'_> {
         // Plan CPU budget early (fast sysctl/env check) so both early fast-patch and normal
         // builds share consistent `CPU_ZTHREADS` / `--cpu` scaling.
         let budget = choose_budget(self.flags.cpu, knobs);
-        let host_load = read_host_load(&plan.env);
+        let host_load = read_host_load_in(&plan.env, &ctx.home);
         let warm_cpu = plan_cpu(budget, knobs, &host_load);
         let warm_lane = if warm_cpu.frontend_threads > 1 {
             crate::poolmap::Lane::Many
@@ -1375,7 +1371,9 @@ impl BuildErrand<'_> {
         }
 
         let tmp = session_tmp_dir(&plan.env);
-        sweep_crash_leftovers(&tmp);
+        // Run the $TMPDIR crash-leftover scan off the startup critical path (background
+        // thread, rate-limited to once per 10 minutes via `<home>/cache/tmp-sweep.stamp`).
+        let _ = spawn_crash_leftover_sweep(tmp.clone(), ctx.home.clone());
         let rundir = match RunDir::open(&tmp) {
             Ok(dir) => Some(dir),
             Err(e) => {
@@ -1407,9 +1405,13 @@ impl BuildErrand<'_> {
         crate::nativecc::prepare(ctx, plan.depot.as_ref(), &mut plan.env);
 
         // Refresh the cast plan with the final environment Cargo will receive only when
-        // a deferred ccache-watching record is pending, `nativecc::prepare` altered `PATH`
-        // or enabled ccache mode, or any non-internal (`__WHIZZLER_*`) environment entry
-        // changed since the early `plan_cast` call.
+        // a deferred ccache-watching record is pending, `nativecc::prepare` altered `PATH`,
+        // or a non-internal environment variable outside ccache's hook pair changed.
+        // When only `CCACHE_NODIRECT`/`CCACHE_COMPILERCHECK` changed and no deferred
+        // ccache-watching record exists, skip the pre-build `plan_cast`/`try_cast` (those
+        // variables do not enter the cast key) and only refresh after a successful build if
+        // a build script actually watched a `CCACHE_*` variable.
+        let mut ccache_only_cast_env_diff = false;
         if early_cast_planned
             && cast.is_some()
             && let Some(depot) = &plan.depot
@@ -1418,15 +1420,16 @@ impl BuildErrand<'_> {
             let path_changed = replay_env_path
                 .as_ref()
                 .is_some_and(|before| plan.env.get(names::PATH).map(OsString::from) != *before);
-            let ccache_active = plan.env.get(names::CC_CCACHE).is_some();
-            let mut handed = plan.env.pairs();
-            if incremental_hinted {
-                handed.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
-            }
-            let env_unchanged = early_cast_env
+            let filtered_handed = (incremental_hinted && plan.env.get(names::CARGO_INCREMENTAL).is_some()).then(|| {
+                let mut pairs = plan.env.pairs();
+                pairs.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
+                pairs
+            });
+            let handed_slice = filtered_handed.as_deref().unwrap_or_else(|| plan.env.as_pairs());
+            let env_diff = early_cast_env
                 .as_deref()
-                .is_some_and(|before| cast_env_unchanged(before, &handed));
-            if deferred_ccache_cast || path_changed || ccache_active || !env_unchanged {
+                .map_or(CastEnvDiff::Other, |before| cast_env_diff(before, handed_slice));
+            if deferred_ccache_cast || path_changed || env_diff == CastEnvDiff::Other {
                 let started = Instant::now();
                 let request = CastRequest {
                     cargo_words: &user_words,
@@ -1438,7 +1441,7 @@ impl BuildErrand<'_> {
                     timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
                     compiler_banner: &plan.compiler_banner,
                     setup_print: &plan.setup_print,
-                    handed_env: &handed,
+                    handed_env: handed_slice,
                     flag_files,
                     cwd: &ctx.cwd,
                     facts: &facts,
@@ -1464,6 +1467,8 @@ impl BuildErrand<'_> {
                     }
                     return RunCode::OK;
                 }
+            } else if env_diff == CastEnvDiff::CcacheOnly {
+                ccache_only_cast_env_diff = true;
             }
         }
 
@@ -1473,6 +1478,9 @@ impl BuildErrand<'_> {
                     plan.env.set(names::DELTA, "refresh");
                 }
                 (cue, candidate, outcome)
+            }
+            None if !shelf_exists && !knobs.hotedit_explain => {
+                (crate::hotedit::HotCue { shape: None, started: SystemTime::now() }, None, HotOutcome::Skipped)
             }
             None => {
                 let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
@@ -1503,7 +1511,7 @@ impl BuildErrand<'_> {
                             candidate = kept;
                         }
                     }
-                } else {
+                } else if !cold {
                     crate::hotedit::invalidate_spoofed_fingerprints_if_present(&plan.shelf);
                 }
                 (cue, candidate, outcome)
@@ -1518,6 +1526,16 @@ impl BuildErrand<'_> {
         let hot_units_log = rundir.as_ref().map(|d| crate::hotedit::hot_units_log(&d.layout));
         let hot_units_failed = rundir.as_ref().map(|d| crate::hotedit::hot_units_failed_marker(&d.layout));
         let delta_dropped = rundir.as_ref().map(|d| d.layout.delta_dropped.clone());
+        let mut shelf_worker = if plan.depot.is_some() && shelf_worker::async_shelve_enabled(&plan.env) {
+            rundir
+                .as_ref()
+                .and_then(|dir| shelf_worker::ShelfWorker::start(&dir.layout.dir))
+        } else {
+            None
+        };
+        if let Some(worker) = &shelf_worker {
+            plan.env.set(shelf_worker::SHELF_SOCK_ENV, worker.sock_path());
+        }
         let mut ledger = RetryLedger::default();
         let mut warned: Vec<String> = Vec::new();
         let (code, records) = loop {
@@ -1597,6 +1615,12 @@ impl BuildErrand<'_> {
             }
         };
 
+        // Drain the persistent async shelf worker right after child Cargo finishes and
+        // strictly BEFORE cast replay recording and `drop(rundir)`.
+        if let Some(worker) = shelf_worker.take() {
+            worker.drain();
+        }
+        plan.env.remove(shelf_worker::SHELF_SOCK_ENV);
         if code == RunCode::OK {
             summary::speak_digest(voice, &summary::digest_records(&records), quiet, &warned);
         }
@@ -1639,6 +1663,40 @@ impl BuildErrand<'_> {
         } else {
             None
         };
+        if code == RunCode::OK
+            && ccache_only_cast_env_diff
+            && cast.as_ref().is_some_and(|c| !c.is_suppressed())
+            && let (Some(depot), Some(flag_files)) = (&plan.depot, &flag_files)
+            && whizzler_depot::build_env_names(&plan.shelf)
+                .ok()
+                .is_some_and(|names_seen| names_seen.iter().any(|n| n.starts_with("CCACHE_")))
+        {
+            let filtered_handed = (incremental_hinted && plan.env.get(names::CARGO_INCREMENTAL).is_some()).then(|| {
+                let mut pairs = plan.env.pairs();
+                pairs.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
+                pairs
+            });
+            let handed_slice = filtered_handed.as_deref().unwrap_or_else(|| plan.env.as_pairs());
+            let request = CastRequest {
+                cargo_words: &user_words,
+                subcommand: &sub,
+                profile: &profile,
+                targets: &targets,
+                quiet,
+                uncached: self.flags.uncached,
+                timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
+                compiler_banner: &plan.compiler_banner,
+                setup_print: &plan.setup_print,
+                handed_env: handed_slice,
+                flag_files,
+                cwd: &ctx.cwd,
+                facts: &facts,
+                cargo_config_paths: config_paths_for_cast.as_deref(),
+                cargo_config_contents: config_contents_for_cast.as_deref(),
+                canonical_cwd: canon_cwd_for_cast.as_deref(),
+            };
+            cast = depot.plan_cast(&request);
+        }
         if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {

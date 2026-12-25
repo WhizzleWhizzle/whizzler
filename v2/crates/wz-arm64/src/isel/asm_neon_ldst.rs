@@ -740,12 +740,20 @@ mod tests {
 
     fn encode_one(stmt: &str) -> u32 {
         use crate::enc::try_encode;
-        use crate::vcode::AsmFpr;
+        use crate::vcode::{AsmFpr, AsmGpr};
         let steps = parse_template_for_test(stmt)
             .unwrap_or_else(|e| panic!("failed to parse `{stmt}`: {e:?}"));
         assert_eq!(steps.len(), 1, "expected 1 step for `{stmt}`");
         match steps[0] {
-            AsmStep::Raw(A64Inst::RawWord(w)) => w,
+            AsmStep::Raw(inst) => try_encode(&inst).unwrap(),
+            AsmStep::Mrs {
+                rt: AsmGpr::Fixed(rt),
+                reg,
+            } => try_encode(&A64Inst::Mrs { rt, reg }).unwrap(),
+            AsmStep::Msr {
+                reg,
+                rt: AsmGpr::Fixed(rt),
+            } => try_encode(&A64Inst::Msr { reg, rt }).unwrap(),
             AsmStep::FpBinary {
                 op,
                 size,
@@ -759,7 +767,24 @@ mod tests {
                 rd: AsmFpr::Fixed(rd),
                 rn: AsmFpr::Fixed(rn),
             } => try_encode(&A64Inst::FpUnary { op, size, rd, rn }).unwrap(),
-            ref other => panic!("expected RawWord/Fp for `{stmt}`, got {other:?}"),
+            AsmStep::VecBin(
+                op,
+                arr,
+                AsmFpr::Fixed(rd),
+                AsmFpr::Fixed(rn),
+                AsmFpr::Fixed(rm),
+            ) => try_encode(&A64Inst::vec(op, arr, rd, rn, rm)).unwrap(),
+            AsmStep::RawVec3 {
+                base_word,
+                rd: AsmFpr::Fixed(rd),
+                rn: AsmFpr::Fixed(rn),
+                rm: AsmFpr::Fixed(rm),
+                rm_low16,
+            } => {
+                let rm_bits = if rm_low16 { rm.hw() & 0xF } else { rm.hw() };
+                base_word | (rm_bits << 16) | (rn.hw() << 5) | rd.hw()
+            }
+            ref other => panic!("expected RawWord/Fp/Mrs for `{stmt}`, got {other:?}"),
         }
     }
 

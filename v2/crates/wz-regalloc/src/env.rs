@@ -142,6 +142,8 @@ pub(crate) struct EnvInfo {
     /// Alias lists (including the register itself), indexed by `PReg`.
     pub aliases: Vec<Vec<PReg>>,
     pub alias_masks: Vec<PRegSet>,
+    /// `true` iff any register aliases another register (false on ARM64, true on x86-64).
+    pub has_aliases: bool,
     pub caller: [Vec<PReg>; RegClass::COUNT],
     pub callee: [Vec<PReg>; RegClass::COUNT],
 }
@@ -165,8 +167,13 @@ impl EnvInfo {
         }
         let mut alias_masks = Vec::with_capacity(PReg::NUM);
         let mut aliases = Vec::with_capacity(PReg::NUM);
+        let mut has_aliases = false;
         for i in 0..PReg::NUM {
-            let m = env.alias_mask(PReg(i as u8));
+            let p = PReg(i as u8);
+            let m = env.alias_mask(p);
+            if m != PRegSet::empty().with(p) {
+                has_aliases = true;
+            }
             aliases.push(m.iter().collect());
             alias_masks.push(m);
         }
@@ -177,6 +184,7 @@ impl EnvInfo {
             scratch,
             aliases,
             alias_masks,
+            has_aliases,
             caller,
             callee,
         }

@@ -18,6 +18,7 @@ mod elf;
 mod fold;
 mod leb128;
 mod macho;
+mod macho_writer;
 mod model;
 mod validate;
 

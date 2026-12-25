@@ -635,6 +635,7 @@ fn strip_asm_comments(template: &str) -> Result<String, CodegenError> {
     Ok(out)
 }
 
+#[derive(Debug, PartialEq)]
 enum ParsedStmt {
     Step(AsmStep),
     Branch {
@@ -650,6 +651,11 @@ enum ParsedStmt {
         size: Size,
         nonzero: bool,
         rt: AsmGpr,
+        label_num: u32,
+        forward: bool,
+    },
+    Adr {
+        rd: AsmGpr,
         label_num: u32,
         forward: bool,
     },
@@ -724,6 +730,28 @@ fn parse_template(template: &str, slots: &[ArgSlot]) -> Result<(Vec<AsmStep>, u3
                 "inline asm directive `{stmt}`"
             )));
         }
+        if first.len() > 5
+            && first[..5].eq_ignore_ascii_case(".cfi_")
+            && matches!(
+                first.to_ascii_lowercase().as_str(),
+                ".cfi_startproc"
+                    | ".cfi_endproc"
+                    | ".cfi_def_cfa"
+                    | ".cfi_def_cfa_offset"
+                    | ".cfi_def_cfa_register"
+                    | ".cfi_offset"
+                    | ".cfi_restore"
+                    | ".cfi_rel_offset"
+                    | ".cfi_adjust_cfa_offset"
+                    | ".cfi_escape"
+                    | ".cfi_remember_state"
+                    | ".cfi_restore_state"
+                    | ".cfi_undefined"
+                    | ".cfi_same_value"
+            )
+        {
+            continue;
+        }
         match parse_statement(stmt, slots)? {
             ParsedStmt::Step(step) => {
                 validate_asm_step(&step, stmt)?;
@@ -768,6 +796,17 @@ fn parse_template(template: &str, slots: &[ArgSlot]) -> Result<(Vec<AsmStep>, u3
                 steps.push(step);
                 pending_branches.push((idx, label_num, forward));
             }
+            ParsedStmt::Adr {
+                rd,
+                label_num,
+                forward,
+            } => {
+                let step = AsmStep::Adr { rd, label_slot: 0 };
+                validate_asm_step(&step, stmt)?;
+                let idx = steps.len();
+                steps.push(step);
+                pending_branches.push((idx, label_num, forward));
+            }
         }
     }
 
@@ -793,7 +832,8 @@ fn parse_template(template: &str, slots: &[ArgSlot]) -> Result<(Vec<AsmStep>, u3
         match &mut steps[step_idx] {
             AsmStep::Branch { label_slot, .. }
             | AsmStep::Bl { label_slot }
-            | AsmStep::Cbz { label_slot, .. } => {
+            | AsmStep::Cbz { label_slot, .. }
+            | AsmStep::Adr { label_slot, .. } => {
                 *label_slot = slot;
             }
             _ => unreachable!(),
@@ -893,15 +933,33 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             forward,
         });
     }
+    if mnemonic == "adr" && ops.len() == 2 {
+        let (rd, size) = parse_gpr_operand(ops[0], slots)?;
+        if size != Size::X {
+            return Err(CodegenError::unsupported(
+                "inline asm `adr` requires 64-bit destination register",
+            ));
+        }
+        let (label_num, forward) = parse_numeric_label_ref(ops[1])?;
+        return Ok(ParsedStmt::Adr {
+            rd,
+            label_num,
+            forward,
+        });
+    }
 
     let step = match mnemonic.as_str() {
-        ".inst" if ops.len() == 1 => {
-            let imm = parse_imm(ops[0], slots)?;
-            let word = u32::try_from(imm).map_err(|_| {
-                CodegenError::unsupported(&format!(
-                    "inline asm `.inst` value `{imm:#x}` out of u32 range"
-                ))
-            })?;
+        ".inst" | ".word" | ".4byte" | ".long" if ops.len() == 1 => {
+            let imm = parse_const_expr(ops[0], slots)?;
+            let word = if let Ok(u) = u32::try_from(imm) {
+                u
+            } else if let Ok(s) = i32::try_from(imm) {
+                s as u32
+            } else {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` value `{imm:#x}` out of 32-bit range"
+                )));
+            };
             Ok(AsmStep::Raw(A64Inst::RawWord(word)))
         }
         // 0-operand / hint / barrier / system instructions
@@ -915,12 +973,75 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             }
             Ok(AsmStep::Ret(rn))
         }
+        "br" if ops.len() == 1 => {
+            let (rn, sz) = parse_gpr_operand(ops[0], slots)?;
+            if sz != Size::X {
+                return Err(CodegenError::unsupported(
+                    "inline asm `br` requires 64-bit register",
+                ));
+            }
+            Ok(AsmStep::Br(rn))
+        }
+        "blr" if ops.len() == 1 => {
+            let (rn, sz) = parse_gpr_operand(ops[0], slots)?;
+            if sz != Size::X {
+                return Err(CodegenError::unsupported(
+                    "inline asm `blr` requires 64-bit register",
+                ));
+            }
+            Ok(AsmStep::Blr(rn))
+        }
         "nop" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Nop)),
         "yield" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 1 })),
         "wfe" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 2 })),
         "wfi" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 3 })),
         "sev" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 4 })),
         "sevl" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 5 })),
+        "dgh" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 6 })),
+        "xpaclri" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 7 })),
+        "pacia1716" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 8 })),
+        "pacib1716" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 10 })),
+        "autia1716" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 12 })),
+        "autib1716" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 14 })),
+        "esb" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 16 })),
+        "psb" if ops.len() == 1 && ops[0].trim().eq_ignore_ascii_case("csync") => {
+            Ok(AsmStep::Raw(A64Inst::Hint { imm: 17 }))
+        }
+        "tsb" if ops.len() == 1 && ops[0].trim().eq_ignore_ascii_case("csync") => {
+            Ok(AsmStep::Raw(A64Inst::Hint { imm: 18 }))
+        }
+        "csdb" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 20 })),
+        "paciaz" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 24 })),
+        "paciasp" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 25 })),
+        "pacibz" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 26 })),
+        "pacibsp" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 27 })),
+        "autiaz" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 28 })),
+        "autiasp" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 29 })),
+        "autibz" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 30 })),
+        "autibsp" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 31 })),
+        "bti" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Hint { imm: 32 })),
+        "bti" if ops.len() == 1 => {
+            let imm = match ops[0].trim().to_ascii_lowercase().as_str() {
+                "c" => 34,
+                "j" => 36,
+                "jc" => 38,
+                other => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `bti` target `{other}`"
+                    )));
+                }
+            };
+            Ok(AsmStep::Raw(A64Inst::Hint { imm }))
+        }
+        "hint" if ops.len() == 1 => {
+            let imm = parse_imm(ops[0], slots)?;
+            if !(0..=127).contains(&imm) {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `hint` immediate `{imm}` out of 7-bit range"
+                )));
+            }
+            Ok(AsmStep::Raw(A64Inst::Hint { imm: imm as u8 }))
+        }
         "clrex" if ops.is_empty() => Ok(AsmStep::Raw(A64Inst::Clrex)),
         "isb" if ops.is_empty() || (ops.len() == 1 && ops[0].eq_ignore_ascii_case("sy")) => {
             Ok(AsmStep::Raw(A64Inst::Isb))
@@ -960,6 +1081,46 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 CodegenError::unsupported(&format!("inline asm `udf` immediate `{imm}` out of u16 range"))
             })?;
             Ok(AsmStep::Raw(A64Inst::Udf { imm: imm16 }))
+        }
+        "dc" if ops.len() == 2 => {
+            let (rt, sz) = parse_gpr_operand(ops[1], slots)?;
+            if sz != Size::X {
+                return Err(CodegenError::unsupported(
+                    "inline asm `dc` requires 64-bit register",
+                ));
+            }
+            let base_word = match ops[0].trim().to_ascii_lowercase().as_str() {
+                "zva" => 0xD50B_7420u32,
+                "ivac" => 0xD508_7620u32,
+                "cvac" => 0xD50B_7A20u32,
+                "cvau" => 0xD50B_7B20u32,
+                "cvap" => 0xD50B_7C20u32,
+                "cvadp" => 0xD50B_7D20u32,
+                "civac" => 0xD50B_7E20u32,
+                other => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `dc` op `{other}`"
+                    )));
+                }
+            };
+            Ok(AsmStep::SysCache { base_word, rt })
+        }
+        "ic" if ops.len() == 2 => {
+            let (rt, sz) = parse_gpr_operand(ops[1], slots)?;
+            if sz != Size::X {
+                return Err(CodegenError::unsupported(
+                    "inline asm `ic` requires 64-bit register",
+                ));
+            }
+            let base_word = match ops[0].trim().to_ascii_lowercase().as_str() {
+                "ivau" => 0xD50B_7520u32,
+                other => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `ic` op `{other}`"
+                    )));
+                }
+            };
+            Ok(AsmStep::SysCache { base_word, rt })
         }
         "mrs" if ops.len() == 2 => {
             let (rt, sz) = parse_gpr_operand(ops[0], slots)?;
@@ -1836,17 +1997,104 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             })
         }
         "fadd" | "fsub" | "fmul" | "fdiv" | "fmax" | "fmin" | "fmaxnm" | "fminnm" | "fnmul"
-        | "frecps" | "frsqrts" | "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp"
+        | "frecps" | "frsqrts" | "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp" | "fmla"
+        | "fmls" | "fmulx"
             if ops.len() == 3 =>
         {
             if ops[0].contains('.') {
                 let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
                 let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
-                let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
-                if a0 != a1 || a0 != a2 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) {
+                if a0 != a1 {
                     return Err(CodegenError::unsupported(&format!(
-                        "inline asm vector `{mnemonic}` requires matching 2s/4s/2d arrangements"
+                        "inline asm vector `{mnemonic}` operand arrangement mismatch"
                     )));
+                }
+                if ops[2].contains('[')
+                    && matches!(mnemonic.as_str(), "fmla" | "fmls" | "fmul" | "fmulx")
+                {
+                    let (rm, elem_ch, idx) = parse_vec_elem_operand(ops[2], slots)?;
+                    let (u, op4) = match mnemonic.as_str() {
+                        "fmla" => (0u32, 0b0001u32),
+                        "fmls" => (0, 0b0101),
+                        "fmul" => (0, 0b1001),
+                        "fmulx" => (1, 0b1001),
+                        _ => unreachable!(),
+                    };
+                    let (base_word, rm_low16) = match (a0, elem_ch) {
+                        (VArr::H4 | VArr::H8, 'h') if idx < 8 => {
+                            let h = ((idx >> 2) & 1) as u32;
+                            let l = ((idx >> 1) & 1) as u32;
+                            let m = (idx & 1) as u32;
+                            (
+                                0x0f00_0000
+                                    | (a0.q() << 30)
+                                    | (u << 29)
+                                    | (l << 21)
+                                    | (m << 20)
+                                    | (op4 << 12)
+                                    | (h << 11),
+                                true,
+                            )
+                        }
+                        (VArr::S2 | VArr::S4, 's') if idx < 4 => {
+                            let h = ((idx >> 1) & 1) as u32;
+                            let l = (idx & 1) as u32;
+                            (
+                                0x0f80_0000
+                                    | (a0.q() << 30)
+                                    | (u << 29)
+                                    | (l << 21)
+                                    | (op4 << 12)
+                                    | (h << 11),
+                                false,
+                            )
+                        }
+                        (VArr::D2, 'd') if idx < 2 => {
+                            let h = (idx & 1) as u32;
+                            (
+                                0x4fc0_0000 | (u << 29) | (op4 << 12) | (h << 11),
+                                false,
+                            )
+                        }
+                        _ => {
+                            return Err(CodegenError::unsupported(&format!(
+                                "inline asm indexed `{mnemonic}` unsupported arrangement/lane `{}`",
+                                ops[2]
+                            )));
+                        }
+                    };
+                    return Ok(ParsedStmt::Step(AsmStep::RawVec3 {
+                        base_word,
+                        rd,
+                        rn,
+                        rm,
+                        rm_low16,
+                    }));
+                }
+                let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
+                if a0 != a2
+                    || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2)
+                {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm vector `{mnemonic}` requires matching 4h/8h/2s/4s/2d arrangements"
+                    )));
+                }
+                if mnemonic == "fmulx" {
+                    let base_word = match a0 {
+                        VArr::H4 | VArr::H8 => 0x0e40_1c00 | (a0.q() << 30),
+                        VArr::S2 | VArr::S4 | VArr::D2 => {
+                            let sz = u32::from(a0 == VArr::D2);
+                            0x0e20_dc00 | (a0.q() << 30) | (sz << 22)
+                        }
+                        _ => unreachable!(),
+                    };
+                    return Ok(ParsedStmt::Step(AsmStep::RawVec3 {
+                        base_word,
+                        rd,
+                        rn,
+                        rm,
+                        rm_low16: false,
+                    }));
                 }
                 let op = match mnemonic.as_str() {
                     "fadd" => VecBinOp::Fadd,
@@ -1864,6 +2112,8 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                     "faddp" => VecBinOp::Faddp,
                     "frecps" => VecBinOp::Frecps,
                     "frsqrts" => VecBinOp::Frsqrts,
+                    "fmla" => VecBinOp::Fmla,
+                    "fmls" => VecBinOp::Fmls,
                     _ => {
                         return Err(CodegenError::unsupported(&format!(
                             "inline asm vector `{mnemonic}` is not supported"
@@ -1874,7 +2124,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             }
             if matches!(
                 mnemonic.as_str(),
-                "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp"
+                "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp" | "faddp" | "fmla" | "fmls" | "fmulx"
             ) {
                 return Err(CodegenError::unsupported(&format!(
                     "inline asm scalar `{mnemonic}` is not supported"
@@ -1908,6 +2158,103 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 rd,
                 rn,
                 rm,
+            })
+        }
+        "fcadd" | "fcmla" if ops.len() == 4 => {
+            let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
+            if a0 != a1 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` operand arrangement mismatch"
+                )));
+            }
+            let rot = parse_const_expr(ops[3], slots)?;
+            if mnemonic == "fcmla" && ops[2].contains('[') {
+                let (rm, elem_ch, idx) = parse_vec_elem_operand(ops[2], slots)?;
+                let rot_bits = match rot {
+                    0 => 0u32,
+                    90 => 1,
+                    180 => 2,
+                    270 => 3,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm `fcmla` rotation `{rot}` must be 0/90/180/270"
+                        )));
+                    }
+                };
+                let (base_word, rm_low16) = match (a0, elem_ch) {
+                    (VArr::H4 | VArr::H8, 'h') if idx < 4 => {
+                        let h = ((idx >> 1) & 1) as u32;
+                        let l = (idx & 1) as u32;
+                        (
+                            0x2f40_1000
+                                | (a0.q() << 30)
+                                | (l << 21)
+                                | (rot_bits << 13)
+                                | (h << 11),
+                            true,
+                        )
+                    }
+                    (VArr::S4, 's') if idx < 2 => {
+                        let h = (idx & 1) as u32;
+                        (0x6f80_1000 | (rot_bits << 13) | (h << 11), false)
+                    }
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm indexed `fcmla` unsupported arrangement/lane `{}`",
+                            ops[2]
+                        )));
+                    }
+                };
+                return Ok(ParsedStmt::Step(AsmStep::RawVec3 {
+                    base_word,
+                    rd,
+                    rn,
+                    rm,
+                    rm_low16,
+                }));
+            }
+            let (rm, a2) = parse_vec_arranged_operand(ops[2], slots)?;
+            if a0 != a2
+                || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2)
+            {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{mnemonic}` requires matching 4h/8h/2s/4s/2d arrangements"
+                )));
+            }
+            let q = a0.q();
+            let sz = a0.size();
+            let base_word = if mnemonic == "fcadd" {
+                let rot_bit = match rot {
+                    90 => 0u32,
+                    270 => 1,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm `fcadd` rotation `{rot}` must be 90 or 270"
+                        )));
+                    }
+                };
+                0x2e00_e400 | (q << 30) | (sz << 22) | (rot_bit << 12)
+            } else {
+                let rot_bits = match rot {
+                    0 => 0u32,
+                    90 => 1,
+                    180 => 2,
+                    270 => 3,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm `fcmla` rotation `{rot}` must be 0/90/180/270"
+                        )));
+                    }
+                };
+                0x2e00_c400 | (q << 30) | (sz << 22) | (rot_bits << 11)
+            };
+            Ok(AsmStep::RawVec3 {
+                base_word,
+                rd,
+                rn,
+                rm,
+                rm_low16: false,
             })
         }
         "fmadd" | "fmsub" | "fnmadd" | "fnmsub" if ops.len() == 4 => {
@@ -2002,16 +2349,62 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             };
             Ok(AsmStep::StoreRelease { size, rt, rn })
         }
-        "ldp" | "stp" | "ldpsw" if ops.len() == 3 => {
-            let (rt, sz0) = parse_gpr_operand(ops[0], slots)?;
-            let (rt2, sz1) = parse_gpr_operand(ops[1], slots)?;
-            check_same_size(sz0, sz1, &mnemonic)?;
-            let (rn, off) = parse_mem_operand(ops[2], slots)?;
+        "ldp" | "stp" | "ldpsw" if ops.len() == 3 || ops.len() == 4 => {
+            let (rn, mode, off) = if ops.len() == 4 {
+                let rn = parse_zero_mem_operand(ops[2], slots)?;
+                let imm = parse_imm(ops[3], slots)?;
+                let off64 = i64::try_from(imm).map_err(|_| {
+                    CodegenError::unsupported(&format!(
+                        "inline asm `{mnemonic}` post-index offset `{imm}` out of range"
+                    ))
+                })?;
+                (rn, PairMode::PostIndex, off64)
+            } else if let Some(pre) = ops[2].trim().strip_suffix('!') {
+                let (rn, off64) = parse_mem_operand(pre, slots)?;
+                (rn, PairMode::PreIndex, off64)
+            } else {
+                let (rn, off64) = parse_mem_operand(ops[2], slots)?;
+                (rn, PairMode::Offset, off64)
+            };
             let offset = i16::try_from(off).map_err(|_| {
                 CodegenError::unsupported(&format!(
                     "inline asm `{mnemonic}` offset `{off}` out of range"
                 ))
             })?;
+            if mnemonic != "ldpsw"
+                && let (Ok((rt, m0)), Ok((rt2, m1))) = (
+                    parse_vec_operand(ops[0], slots),
+                    parse_vec_operand(ops[1], slots),
+                )
+            {
+                if m0 != m1 {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm `{mnemonic}` FP operand width mismatch"
+                    )));
+                }
+                let size = match m0 {
+                    VecMod::S => FpMemSize::S,
+                    VecMod::D => FpMemSize::D,
+                    VecMod::Q => FpMemSize::Q,
+                    _ => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm `{mnemonic}` FP pair requires s/d/q registers"
+                        )));
+                    }
+                };
+                return Ok(ParsedStmt::Step(AsmStep::LoadStorePairFp {
+                    load: mnemonic == "ldp",
+                    size,
+                    rt,
+                    rt2,
+                    rn,
+                    mode,
+                    offset,
+                }));
+            }
+            let (rt, sz0) = parse_gpr_operand(ops[0], slots)?;
+            let (rt2, sz1) = parse_gpr_operand(ops[1], slots)?;
+            check_same_size(sz0, sz1, &mnemonic)?;
             let op = match (mnemonic.as_str(), sz0) {
                 ("ldp", Size::X) => PairOp::LdpX,
                 ("ldp", Size::W) => PairOp::LdpW,
@@ -2029,6 +2422,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                 rt,
                 rt2,
                 rn,
+                mode,
                 offset,
             })
         }
@@ -2322,8 +2716,33 @@ fn parse_barrier_opt(tok: &str) -> Result<BarrierOpt, CodegenError> {
     }
 }
 
+fn parse_generic_sysreg(low: &str) -> Option<SysReg> {
+    // Format: `s<op0>_<op1>_c<crn>_c<crm>_<op2>` (`op0 in 2..=3`, `op1/op2 in 0..=7`, `crn/crm in 0..=15`).
+    let rest = low.strip_prefix('s')?;
+    let mut parts = rest.split('_');
+    let op0: u8 = parts.next()?.parse().ok()?;
+    let op1: u8 = parts.next()?.parse().ok()?;
+    let crn: u8 = parts.next()?.strip_prefix('c')?.parse().ok()?;
+    let crm: u8 = parts.next()?.strip_prefix('c')?.parse().ok()?;
+    let op2: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(2..=3).contains(&op0) || op1 > 7 || crn > 15 || crm > 15 || op2 > 7 {
+        return None;
+    }
+    Some(SysReg::Raw {
+        op0,
+        op1,
+        crn,
+        crm,
+        op2,
+    })
+}
+
 fn parse_sysreg(tok: &str) -> Result<SysReg, CodegenError> {
-    match tok.trim().to_ascii_lowercase().as_str() {
+    let low = tok.trim().to_ascii_lowercase();
+    match low.as_str() {
         "cntvct_el0" => Ok(SysReg::CntvctEl0),
         "cntfrq_el0" => Ok(SysReg::CntfrqEl0),
         "tpidr_el0" => Ok(SysReg::TpidrEl0),
@@ -2332,9 +2751,33 @@ fn parse_sysreg(tok: &str) -> Result<SysReg, CodegenError> {
         "dit" => Ok(SysReg::Dit),
         "fpcr" => Ok(SysReg::Fpcr),
         "fpsr" => Ok(SysReg::Fpsr),
-        other => Err(CodegenError::unsupported(&format!(
-            "inline asm system register `{other}`"
-        ))),
+        "rndr" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 2, crm: 4, op2: 0 }),
+        "rndrrs" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 2, crm: 4, op2: 1 }),
+        "id_aa64pfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 0 }),
+        "id_aa64pfr1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 1 }),
+        "id_aa64zfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 4, op2: 4 }),
+        "id_aa64isar0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 0 }),
+        "id_aa64isar1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 1 }),
+        "id_aa64isar2_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 6, op2: 2 }),
+        "id_aa64mmfr0_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 0 }),
+        "id_aa64mmfr1_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 1 }),
+        "id_aa64mmfr2_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 7, op2: 2 }),
+        "midr_el1" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 0, crm: 0, op2: 0 }),
+        "ctr_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 0, crm: 0, op2: 1 }),
+        "dczid_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 0, crm: 0, op2: 7 }),
+        "cntpct_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 14, crm: 0, op2: 1 }),
+        "pmccntr_el0" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 9, crm: 13, op2: 0 }),
+        "currentel" => Ok(SysReg::Raw { op0: 3, op1: 0, crn: 4, crm: 2, op2: 2 }),
+        "daif" => Ok(SysReg::Raw { op0: 3, op1: 3, crn: 4, crm: 2, op2: 1 }),
+        other => {
+            if let Some(reg) = parse_generic_sysreg(other) {
+                Ok(reg)
+            } else {
+                Err(CodegenError::unsupported(&format!(
+                    "inline asm system register `{other}`"
+                )))
+            }
+        }
     }
 }
 
@@ -2522,6 +2965,271 @@ fn parse_vec_mov_pair(a: &str, b: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, As
     Ok((rd, rn))
 }
 
+fn parse_vec_elem_operand(
+    tok: &str,
+    slots: &[ArgSlot],
+) -> Result<(AsmFpr, char, u8), CodegenError> {
+    let t = tok.trim();
+    let Some((base, suffix)) = t.split_once('.') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm vector element operand `{tok}` requires `.elem[idx]`"
+        )));
+    };
+    let Some((elem_s, rest)) = suffix.split_once('[') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm vector element operand `{tok}` missing `[idx]`"
+        )));
+    };
+    let Some(idx_s) = rest.trim().strip_suffix(']') else {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm vector element operand `{tok}` missing closing `]`"
+        )));
+    };
+    let elem_ch = match elem_s.trim().to_ascii_lowercase().as_str() {
+        "b" => 'b',
+        "h" => 'h',
+        "s" => 's',
+        "d" => 'd',
+        other => {
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm vector element type `.{other}`"
+            )));
+        }
+    };
+    let idx_val = parse_const_expr(idx_s, slots)?;
+    let idx = u8::try_from(idx_val).map_err(|_| {
+        CodegenError::unsupported(&format!(
+            "inline asm vector lane index `{idx_val}` out of range"
+        ))
+    })?;
+    if let Some((op_idx_num, modifier)) = parse_placeholder(base) {
+        let Some(&slot) = slots.get(op_idx_num) else {
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm operand index `{op_idx_num}` out of bounds"
+            )));
+        };
+        if let ArgSlot::Vec { op_idx, .. } = slot {
+            return match modifier {
+                None | Some("v" | "V") => Ok((AsmFpr::Op(op_idx), elem_ch, idx)),
+                Some(m) => Err(CodegenError::unsupported(&format!(
+                    "inline asm vector element modifier `:{m}` requires `:v`"
+                ))),
+            };
+        }
+    }
+    let low = base.to_ascii_lowercase();
+    if let Some((n, VecMod::V)) = parse_vec_reg_name(&low) {
+        return Ok((AsmFpr::Fixed(PhysVReg::new(n)), elem_ch, idx));
+    }
+    Err(CodegenError::unsupported(&format!(
+        "inline asm vector element operand `{tok}`"
+    )))
+}
+
+struct ConstExprParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+    slots: &'a [ArgSlot],
+}
+
+impl<'a> ConstExprParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.src.get(self.pos).copied()
+    }
+
+    fn eat_str(&mut self, s: &[u8]) -> bool {
+        self.skip_ws();
+        if self.src[self.pos..].starts_with(s) {
+            self.pos += s.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_bitor(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.eat_str(b"|") {
+            let rhs = self.parse_bitxor()?;
+            lhs |= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat_str(b"^") {
+            let rhs = self.parse_bitand()?;
+            lhs ^= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_shift()?;
+        while self.eat_str(b"&") {
+            let rhs = self.parse_shift()?;
+            lhs &= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_addsub()?;
+        loop {
+            if self.eat_str(b"<<") {
+                let rhs = self.parse_addsub()?;
+                let sh = u32::try_from(rhs).ok().filter(|&s| s < 128).ok_or_else(|| {
+                    CodegenError::unsupported(&format!(
+                        "inline asm shift count `{rhs}` out of range"
+                    ))
+                })?;
+                lhs = lhs.wrapping_shl(sh);
+            } else if self.eat_str(b">>") {
+                let rhs = self.parse_addsub()?;
+                let sh = u32::try_from(rhs).ok().filter(|&s| s < 128).ok_or_else(|| {
+                    CodegenError::unsupported(&format!(
+                        "inline asm shift count `{rhs}` out of range"
+                    ))
+                })?;
+                lhs = lhs.wrapping_shr(sh);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_addsub(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_muldiv()?;
+        loop {
+            if self.eat_str(b"+") {
+                lhs = lhs.wrapping_add(self.parse_muldiv()?);
+            } else if self.eat_str(b"-") {
+                lhs = lhs.wrapping_sub(self.parse_muldiv()?);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_muldiv(&mut self) -> Result<i128, CodegenError> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            if self.eat_str(b"*") {
+                lhs = lhs.wrapping_mul(self.parse_unary()?);
+            } else if self.eat_str(b"/") {
+                let rhs = self.parse_unary()?;
+                if rhs == 0 {
+                    return Err(CodegenError::unsupported("inline asm division by zero"));
+                }
+                lhs = lhs.wrapping_div(rhs);
+            } else if self.eat_str(b"%") {
+                let rhs = self.parse_unary()?;
+                if rhs == 0 {
+                    return Err(CodegenError::unsupported("inline asm modulo by zero"));
+                }
+                lhs = lhs.wrapping_rem(rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<i128, CodegenError> {
+        if self.eat_str(b"+") {
+            self.parse_unary()
+        } else if self.eat_str(b"-") {
+            Ok(self.parse_unary()?.wrapping_neg())
+        } else if self.eat_str(b"~") {
+            Ok(!self.parse_unary()?)
+        } else {
+            self.parse_atom()
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<i128, CodegenError> {
+        self.skip_ws();
+        if self.eat_str(b"(") {
+            let v = self.parse_bitor()?;
+            if !self.eat_str(b")") {
+                return Err(CodegenError::unsupported("inline asm unclosed `(` in constant expression"));
+            }
+            return Ok(v);
+        }
+        // Placeholder `${N}` or `{N}`
+        if self.src[self.pos..].starts_with(b"${") || self.src[self.pos..].starts_with(b"{") {
+            let start = self.pos;
+            while self.pos < self.src.len() && self.src[self.pos] != b'}' {
+                self.pos += 1;
+            }
+            if self.pos >= self.src.len() {
+                return Err(CodegenError::unsupported("inline asm unclosed placeholder in constant expression"));
+            }
+            self.pos += 1;
+            let tok = std::str::from_utf8(&self.src[start..self.pos])
+                .map_err(|_| CodegenError::unsupported("inline asm invalid utf8"))?;
+            if let Some((idx, None)) = parse_placeholder(tok)
+                && let Some(ArgSlot::Const(v)) = self.slots.get(idx)
+            {
+                return Ok(*v);
+            }
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm constant expression placeholder `{tok}` is not a Const operand"
+            )));
+        }
+        let start = self.pos;
+        while self.pos < self.src.len()
+            && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            let rem = std::str::from_utf8(&self.src[self.pos..]).unwrap_or("");
+            return Err(CodegenError::unsupported(&format!(
+                "inline asm invalid constant expression near `{rem}`"
+            )));
+        }
+        let tok = std::str::from_utf8(&self.src[start..self.pos])
+            .map_err(|_| CodegenError::unsupported("inline asm invalid utf8"))?;
+        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            i128::from_str_radix(hex, 16)
+        } else if let Some(bin) = tok.strip_prefix("0b").or_else(|| tok.strip_prefix("0B")) {
+            i128::from_str_radix(bin, 2)
+        } else if let Some(oct) = tok.strip_prefix("0o").or_else(|| tok.strip_prefix("0O")) {
+            i128::from_str_radix(oct, 8)
+        } else {
+            tok.parse::<i128>()
+        }
+        .map_err(|_| CodegenError::unsupported(&format!("inline asm invalid integer literal `{tok}`")))
+    }
+}
+
+pub(super) fn parse_const_expr(tok: &str, slots: &[ArgSlot]) -> Result<i128, CodegenError> {
+    let t = tok.trim().strip_prefix('#').unwrap_or(tok.trim());
+    let mut p = ConstExprParser {
+        src: t.as_bytes(),
+        pos: 0,
+        slots,
+    };
+    let val = p.parse_bitor()?;
+    if p.peek().is_some() {
+        return Err(CodegenError::unsupported(&format!(
+            "inline asm trailing tokens in constant expression `{tok}`"
+        )));
+    }
+    Ok(val)
+}
+
 pub(super) fn parse_imm(tok: &str, slots: &[ArgSlot]) -> Result<i128, CodegenError> {
     let t = tok.trim().strip_prefix('#').unwrap_or(tok.trim());
     if let Some((idx, None)) = parse_placeholder(t) {
@@ -2616,6 +3324,24 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
     };
     match *step {
         AsmStep::Raw(inst) => check(&inst),
+        AsmStep::RawVec3 {
+            base_word,
+            rd,
+            rn,
+            rm,
+            rm_low16,
+        } => {
+            let rm_v = dummy_f(rm);
+            if rm_low16 && rm_v.hw() >= 16 {
+                return Err(CodegenError::unsupported(&format!(
+                    "inline asm `{stmt}`: indexed .h operand requires v0..v15"
+                )));
+            }
+            let rm_bits = if rm_low16 { rm_v.hw() & 0xF } else { rm_v.hw() };
+            check(&A64Inst::RawWord(
+                base_word | (rm_bits << 16) | (dummy_f(rn).hw() << 5) | dummy_f(rd).hw(),
+            ))
+        }
         AsmStep::Mrs { rt, reg } => check(&A64Inst::Mrs { rt: dummy_g(rt), reg }),
         AsmStep::Msr { reg, rt } => check(&A64Inst::Msr { reg, rt: dummy_g(rt) }),
         AsmStep::Mov { size, rd, src } => {
@@ -2911,6 +3637,7 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
             rt,
             rt2,
             rn,
+            mode,
             offset,
         } => {
             let r1 = dummy_g(rt);
@@ -2924,14 +3651,57 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
                 }
                 AsmGpr::Fixed(g) => g,
             };
+            let base = match rn {
+                AsmGpr::Op(_) => Gpr::new(3),
+                AsmGpr::Fixed(g) => g,
+            };
             check(&A64Inst::LoadStorePair {
                 op,
                 rt: r1,
                 rt2: r2,
-                rn: dummy_g(rn),
-                mode: PairMode::Offset,
+                rn: base,
+                mode,
                 offset,
             })
+        }
+        AsmStep::LoadStorePairFp {
+            load,
+            size,
+            rt,
+            rt2,
+            rn,
+            mode,
+            offset,
+        } => {
+            let v1 = dummy_f(rt);
+            let v2 = match rt2 {
+                AsmFpr::Op(_) => {
+                    if v1 == PhysVReg::new(1) {
+                        PhysVReg::new(2)
+                    } else {
+                        PhysVReg::new(1)
+                    }
+                }
+                AsmFpr::Fixed(v) => v,
+            };
+            check(&A64Inst::LoadStorePairFp {
+                load,
+                size,
+                rt: v1,
+                rt2: v2,
+                rn: dummy_g(rn),
+                mode,
+                offset,
+            })
+        }
+        AsmStep::SysCache { base_word, rt } => {
+            let rt = dummy_g(rt);
+            if rt.is_sp() {
+                return Err(CodegenError::unsupported(
+                    "inline asm cache op cannot use SP",
+                ));
+            }
+            check(&A64Inst::RawWord(base_word | if rt.is_zr() { 31 } else { rt.hw() }))
         }
         AsmStep::LoadExclusive {
             acquire,
@@ -3058,8 +3828,49 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
             rt: dummy_g(rt),
             offset: 0,
         }),
+        AsmStep::Adr { rd, .. } => check(&A64Inst::Adr {
+            rd: dummy_g(rd),
+            offset: 0,
+        }),
         AsmStep::Ret(rn) => check(&A64Inst::Ret { rn: dummy_g(rn) }),
+        AsmStep::Br(rn) => check(&A64Inst::Br { rn: dummy_g(rn) }),
+        AsmStep::Blr(rn) => check(&A64Inst::Blr { rn: dummy_g(rn) }),
     }
+}
+
+/// Parses a single register-concrete AArch64 assembly statement (used by `global_asm!`).
+pub(crate) fn parse_fixed_asm_statement(stmt: &str) -> Result<AsmStep, CodegenError> {
+    match parse_statement(stmt, &[])? {
+        ParsedStmt::Step(step) => Ok(step),
+        ParsedStmt::Branch { .. }
+        | ParsedStmt::Bl { .. }
+        | ParsedStmt::Cbz { .. }
+        | ParsedStmt::Adr { .. } => {
+            Err(CodegenError::unsupported(&format!(
+                "global_asm numeric branch `{stmt}`"
+            )))
+        }
+    }
+}
+
+/// Parses a fixed (non-placeholder) AArch64 GPR name (`x0..x30`, `w0..w30`, `sp`, `wsp`, `xzr`, `wzr`, `fp`, `lr`).
+pub(crate) fn parse_fixed_gpr(tok: &str) -> Result<(Gpr, Size), CodegenError> {
+    match parse_gpr_operand(tok, &[])? {
+        (AsmGpr::Fixed(g), sz) => Ok((g, sz)),
+        (AsmGpr::Op(_), _) => Err(CodegenError::unsupported(&format!(
+            "global_asm placeholder operand `{tok}`"
+        ))),
+    }
+}
+
+/// Parses an AArch64 condition code (`eq`, `ne`, `cs`/`hs`, `cc`/`lo`, ...).
+pub(crate) fn parse_cond_code(s: &str) -> Option<Cond> {
+    parse_cond_opt(s)
+}
+
+/// Splits an assembly operand list on top-level commas (outside `[...]`).
+pub(crate) fn split_asm_operands(s: &str) -> Vec<&str> {
+    split_operands(s)
 }
 
 fn parse_ldst_mem_operand(
@@ -3326,6 +4137,124 @@ mod tests {
             assert!(
                 words.contains(&expected),
                 "missing expected prfm word {expected:#010x} in {words:#010x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xpaclri_generic_sysregs_pac_bti_br_and_fp_pairs_encode_exact_words() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::PTR, TypeId::PTR],
+            vec![],
+            CallingConv::AppleAapcs64,
+        );
+        let fid = m.define_function("asm_pac_sysreg_fp_pair", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let p0 = f.params[0];
+        let p1 = f.params[1];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        b.inline_asm(
+            AsmData {
+                template: concat!(
+                    "xpaclri\n",
+                    "mrs x0, S3_3_C2_C4_0\n",
+                    "mrs x1, S3_3_C2_C4_1\n",
+                    "mrs x2, ID_AA64ISAR0_EL1\n",
+                    "mrs x3, CTR_EL0\n",
+                    "stp d8, d9, [{0}, #112]\n",
+                    "ldp d14, d15, [{1}, #160]\n",
+                    "bti c\n",
+                    "bti j\n",
+                    "bti jc\n",
+                    "paciasp\n",
+                    "autiasp\n",
+                    "stp x29, x30, [sp, -16]!\n",
+                    "stp d8, d9, [sp, -16]!\n",
+                    "ldp d8, d9, [sp], 16\n",
+                    "ldp x29, x30, [sp], 16\n",
+                    "dc cvau, x0\n",
+                    "ic ivau, x1\n",
+                    "dc civac, x2\n",
+                    "dc zva, x3\n",
+                    ".cfi_startproc simple\n",
+                    ".cfi_endproc\n",
+                    "adr x3, 2f\n",
+                    "br x30\n",
+                    "2:"
+                )
+                .to_owned(),
+                operands: vec![
+                    AsmOperandKind::In {
+                        constraint: "x0".to_owned(),
+                        value: p0,
+                    },
+                    AsmOperandKind::In {
+                        constraint: "x1".to_owned(),
+                        value: p1,
+                    },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions {
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                },
+            },
+            TypeId::VOID,
+        );
+        b.ret(&[]);
+        verify_module(&m).expect("asm must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile new asm ops");
+        let words: Vec<u32> = compiled.functions[0]
+            .bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for expected in [
+            0xd503_20ffu32, // xpaclri
+            0xd53b_2400u32, // mrs x0, S3_3_C2_C4_0 (RNDR)
+            0xd53b_2421u32, // mrs x1, S3_3_C2_C4_1 (RNDRRS)
+            0xd538_0602u32, // mrs x2, ID_AA64ISAR0_EL1
+            0xd53b_0023u32, // mrs x3, CTR_EL0
+            0x6d07_2408u32, // stp d8, d9, [x0, #112]
+            0x6d4a_3c2eu32, // ldp d14, d15, [x1, #160]
+            0xd503_245fu32, // bti c
+            0xd503_249fu32, // bti j
+            0xd503_24dfu32, // bti jc
+            0xd503_233fu32, // paciasp
+            0xd503_23bfu32, // autiasp
+            0xa9bf_7bfdu32, // stp x29, x30, [sp, #-16]!
+            0x6dbf_27e8u32, // stp d8, d9, [sp, #-16]!
+            0x6cc1_27e8u32, // ldp d8, d9, [sp], #16
+            0xa8c1_7bfdu32, // ldp x29, x30, [sp], #16
+            0xd50b_7b20u32, // dc cvau, x0
+            0xd50b_7521u32, // ic ivau, x1
+            0xd50b_7e22u32, // dc civac, x2
+            0xd50b_7423u32, // dc zva, x3
+            0x1000_0043u32, // adr x3, #8 (skips adr + br -> 2:)
+            0xd61f_03c0u32, // br x30
+        ] {
+            assert!(
+                words.contains(&expected),
+                "missing expected word {expected:#010x} in {words:#010x?}"
             );
         }
     }
@@ -5216,5 +6145,170 @@ mod tests {
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5EE1_D800), "missing scalar frecpe d");
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E21_A800), "missing scalar fcvtns s");
         assert!(ws.iter().any(|&w| (w & 0xFFFF_FC00) == 0x5E61_A800), "missing scalar fcvtns d");
+    }
+
+    #[test]
+    fn naked_function_emits_exact_asm_without_prologue_epilogue_or_brk() {
+        use wz_ir::{AsmData, AsmOptions, FunctionBuilder, ModuleBuilder, verify_module};
+        use wz_target::{CallingConv, TargetSpec};
+
+        use crate::{ModuleCtx, compile_module};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        // Include both pointer and narrow integer params to ensure naked lowering
+        // emits zero parameter canonicalization (`zext_from`) instructions.
+        let fid = mb.declare_function(
+            "naked_fiber_switch",
+            vec![TypeId::PTR, TypeId::I8],
+            vec![],
+            CallingConv::Naked,
+        );
+        let mut m = mb.finish();
+        let f = m.defined_func_mut(fid).unwrap();
+        let entry = f.create_block();
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(entry);
+        let data = AsmData {
+            template: "\
+                .cfi_startproc simple\n\
+                .cfi_def_cfa_offset 0\n\
+                stp x29, x30, [sp, #-16]!\n\
+                stp d8, d9, [sp, #-16]!\n\
+                ldp d8, d9, [sp], #16\n\
+                ldp x29, x30, [sp], #16\n\
+                ret\n\
+                .cfi_endproc"
+                .into(),
+            operands: Vec::new(),
+            clobbers: Vec::new(),
+            options: AsmOptions {
+                noreturn: true,
+                ..AsmOptions::default()
+            },
+        };
+        let _ = b.inline_asm(data, TypeId::VOID);
+        b.unreachable();
+        verify_module(&m).expect("naked_asm module must verify");
+
+        let func_syms = [crate::enc::SymRef(0)];
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 1,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            // Non-zero patchable_min_prefix must NOT inject NOPs or prologues into naked fns.
+            patchable_min_prefix: 4,
+            outline_size_opt: true,
+        };
+        let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile naked_asm function");
+        let ws: Vec<u32> = compiled.functions[0]
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(
+            ws,
+            vec![
+                0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+                0x6DBF_27E8, // stp d8, d9, [sp, #-16]!
+                0x6CC1_27E8, // ldp d8, d9, [sp], #16
+                0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+                0xD65F_03C0, // ret
+            ],
+            "naked function must emit exact body with zero prologue/epilogue/NOP/brk"
+        );
+    }
+
+    #[test]
+    fn word_const_expr_fcmla_and_fp16_indexed_fmla_match_clang() {
+        use super::{
+            A64Inst, ArgSlot, AsmStep, ParsedStmt, PhysVReg, VecMod, parse_statement, try_encode,
+        };
+        let slots = [
+            ArgSlot::Vec { op_idx: 0, default_mod: VecMod::V },
+            ArgSlot::Vec { op_idx: 1, default_mod: VecMod::V },
+            ArgSlot::Vec { op_idx: 2, default_mod: VecMod::V },
+            ArgSlot::Const(12),
+        ];
+        // 1. Apple AMX `.word` constant expressions (from gemm-common)
+        assert_eq!(
+            parse_statement(".word (0x201000 + (17 << 5) + 0)", &slots).unwrap(),
+            ParsedStmt::Step(AsmStep::Raw(A64Inst::RawWord(0x0020_1220)))
+        );
+        assert_eq!(
+            parse_statement(".word (0x201000 + (17 << 5) + 1)", &slots).unwrap(),
+            ParsedStmt::Step(AsmStep::Raw(A64Inst::RawWord(0x0020_1221)))
+        );
+        assert_eq!(
+            parse_statement(".word (0x201000 + ({3} << 5))", &slots).unwrap(),
+            ParsedStmt::Step(AsmStep::Raw(A64Inst::RawWord(0x0020_1180)))
+        );
+
+        let enc_raw = |stmt: &str, rd: u32, rn: u32, rm: u32| -> u32 {
+            match parse_statement(stmt, &slots).unwrap() {
+                ParsedStmt::Step(AsmStep::RawVec3 { base_word, .. }) => {
+                    base_word | (rm << 16) | (rn << 5) | rd
+                }
+                ParsedStmt::Step(AsmStep::VecBin(op, arr, _, _, _)) => {
+                    try_encode(&A64Inst::vec(
+                        op,
+                        arr,
+                        PhysVReg::new(rd as u8),
+                        PhysVReg::new(rn as u8),
+                        PhysVReg::new(rm as u8),
+                    ))
+                    .unwrap()
+                }
+                other => panic!("unexpected step for `{stmt}`: {other:?}"),
+            }
+        };
+
+        // 2. Dynamic-slot `fcmla` & `fcadd` (bare & `#`-prefixed rotations, vector & indexed)
+        assert_eq!(enc_raw("fcmla ${0:v}.4s, ${1:v}.4s, ${2:v}.4s, 0", 0, 1, 2), 0x6E82_C420);
+        assert_eq!(enc_raw("fcmla ${0:v}.4s, ${1:v}.4s, ${2:v}.4s, 90", 0, 1, 2), 0x6E82_CC20);
+        assert_eq!(enc_raw("fcmla ${0:v}.4s, ${1:v}.4s, ${2:v}.4s, 180", 0, 1, 2), 0x6E82_D420);
+        assert_eq!(enc_raw("fcmla ${0:v}.4s, ${1:v}.4s, ${2:v}.4s, 270", 0, 1, 2), 0x6E82_DC20);
+        assert_eq!(enc_raw("fcmla ${0:v}.2d, ${1:v}.2d, ${2:v}.2d, 0", 0, 1, 2), 0x6EC2_C420);
+        assert_eq!(enc_raw("fcmla ${0:v}.2d, ${1:v}.2d, ${2:v}.2d, #90", 0, 1, 2), 0x6EC2_CC20);
+        assert_eq!(enc_raw("fcmla ${0:v}.2d, ${1:v}.2d, ${2:v}.2d, 270", 0, 1, 2), 0x6EC2_DC20);
+        assert_eq!(enc_raw("fcmla ${0:v}.8h, ${1:v}.8h, ${2:v}.8h, 90", 0, 1, 2), 0x6E42_CC20);
+        assert_eq!(enc_raw("fcmla ${0:v}.4h, ${1:v}.4h, ${2:v}.4h, 180", 0, 1, 2), 0x2E42_D420);
+        assert_eq!(enc_raw("fcmla ${0:v}.4h, ${1:v}.4h, ${2:v}.h[1], 90", 0, 1, 2), 0x2F62_3020);
+        assert_eq!(enc_raw("fcmla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[3], 270", 0, 1, 2), 0x6F62_7820);
+        assert_eq!(enc_raw("fcmla ${0:v}.4s, ${1:v}.4s, ${2:v}.s[1], 270", 0, 1, 2), 0x6F82_7820);
+        assert_eq!(enc_raw("fcadd ${0:v}.4s, ${1:v}.4s, ${2:v}.4s, #90", 0, 1, 2), 0x6E82_E420);
+        assert_eq!(enc_raw("fcadd ${0:v}.2d, ${1:v}.2d, ${2:v}.2d, 270", 0, 1, 2), 0x6EC2_F420);
+
+        // 3. FP16 vector + indexed `fadd`/`fmul`/`fmla`/`fmls`/`fmulx`
+        assert_eq!(enc_raw("fadd ${0:v}.8h, ${1:v}.8h, ${2:v}.8h", 0, 1, 2), 0x4E42_1420);
+        assert_eq!(enc_raw("fmul ${0:v}.8h, ${1:v}.8h, ${2:v}.8h", 0, 1, 2), 0x6E42_1C20);
+        assert_eq!(enc_raw("fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.8h", 0, 1, 2), 0x4E42_0C20);
+        assert_eq!(enc_raw("fmla ${0:v}.4h, ${1:v}.4h, ${2:v}.4h", 0, 1, 2), 0x0E42_0C20);
+        assert_eq!(enc_raw("fmls ${0:v}.8h, ${1:v}.8h, ${2:v}.8h", 0, 1, 2), 0x4EC2_0C20);
+        assert_eq!(enc_raw("fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[0]", 0, 1, 2), 0x4F02_1020);
+        assert_eq!(enc_raw("fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[1]", 0, 1, 2), 0x4F12_1020);
+        assert_eq!(enc_raw("fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[4]", 0, 1, 2), 0x4F02_1820);
+        assert_eq!(enc_raw("fmla ${0:v}.8h, ${1:v}.8h, ${2:v}.h[7]", 0, 1, 2), 0x4F32_1820);
+        assert_eq!(enc_raw("fmla ${0:v}.4h, ${1:v}.4h, ${2:v}.h[3]", 0, 1, 2), 0x0F32_1020);
+        assert_eq!(enc_raw("fmls ${0:v}.8h, ${1:v}.8h, ${2:v}.h[5]", 0, 1, 2), 0x4F12_5820);
+        assert_eq!(enc_raw("fmul ${0:v}.8h, ${1:v}.8h, ${2:v}.h[2]", 0, 1, 2), 0x4F22_9020);
+        assert_eq!(enc_raw("fmulx ${0:v}.8h, ${1:v}.8h, ${2:v}.h[6]", 0, 1, 2), 0x6F22_9820);
+        assert_eq!(enc_raw("fmla ${0:v}.4s, ${1:v}.4s, ${2:v}.s[0]", 0, 1, 2), 0x4F82_1020);
+        assert_eq!(enc_raw("fmla ${0:v}.4s, ${1:v}.4s, ${2:v}.s[3]", 0, 1, 2), 0x4FA2_1820);
+        assert_eq!(enc_raw("fmla ${0:v}.2s, ${1:v}.2s, ${2:v}.s[1]", 0, 1, 2), 0x0FA2_1020);
+        assert_eq!(enc_raw("fmla ${0:v}.2d, ${1:v}.2d, ${2:v}.d[0]", 0, 1, 2), 0x4FC2_1020);
+        assert_eq!(enc_raw("fmla ${0:v}.2d, ${1:v}.2d, ${2:v}.d[1]", 0, 1, 2), 0x4FC2_1820);
+        assert_eq!(enc_raw("fmls ${0:v}.4s, ${1:v}.4s, ${2:v}.s[2]", 0, 1, 2), 0x4F82_5820);
+        assert_eq!(enc_raw("fmul ${0:v}.4s, ${1:v}.4s, ${2:v}.s[1]", 0, 1, 2), 0x4FA2_9020);
+        assert_eq!(enc_raw("fmul ${0:v}.2d, ${1:v}.2d, ${2:v}.d[1]", 0, 1, 2), 0x4FC2_9820);
+        // Reject v16..v31 in 4-bit indexed .h operand
+        assert!(parse_statement("fmla v0.8h, v1.8h, v16.h[0]", &slots).is_err());
     }
 }

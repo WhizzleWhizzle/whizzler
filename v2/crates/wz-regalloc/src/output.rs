@@ -209,10 +209,60 @@ impl AllocOutput {
     }
 
     /// Edits placed at `point`, in execution order.
+    #[inline]
     pub fn edits_at(&self, point: InstPoint) -> &[PlacedEdit] {
+        if self.edits.is_empty() {
+            return &[];
+        }
         let s = self.edits.partition_point(|e| e.point < point);
-        let e = self.edits.partition_point(|e| e.point <= point);
+        let e = s + self.edits[s..].partition_point(|e| e.point <= point);
         &self.edits[s..e]
+    }
+
+    /// Returns the starting cursor index for monotonically scanning edits from `point`.
+    #[inline]
+    pub fn edit_cursor_at(&self, point: InstPoint) -> usize {
+        if self.edits.is_empty() {
+            return 0;
+        }
+        self.edits.partition_point(|e| e.point < point)
+    }
+
+    /// Returns edits placed at `point` using a monotonically advancing `cursor`,
+    /// advancing `*cursor` past the returned slice.
+    #[inline]
+    pub fn edits_from(&self, cursor: &mut usize, point: InstPoint) -> &[PlacedEdit] {
+        let edits = &self.edits;
+        let len = edits.len();
+        let mut i = *cursor;
+        while i < len && edits[i].point < point {
+            i += 1;
+        }
+        let start = i;
+        while i < len && edits[i].point == point {
+            i += 1;
+        }
+        *cursor = i;
+        &edits[start..i]
+    }
+
+    /// Returns edits placed at `point` using a monotonically advancing `cursor`,
+    /// leaving `*cursor` positioned at the start of `point` so repeated queries at
+    /// the same `point` are idempotent.
+    #[inline]
+    pub fn peek_edits_from(&self, cursor: &mut usize, point: InstPoint) -> &[PlacedEdit] {
+        let edits = &self.edits;
+        let len = edits.len();
+        let mut i = *cursor;
+        while i < len && edits[i].point < point {
+            i += 1;
+        }
+        let start = i;
+        while i < len && edits[i].point == point {
+            i += 1;
+        }
+        *cursor = start;
+        &edits[start..i]
     }
 
     /// Declared entry locations of `block`.

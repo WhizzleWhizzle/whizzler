@@ -354,10 +354,53 @@ fn maybe_bypass_apple_cc_shim(
     true
 }
 
+/// Records an uncacheable passthrough note when `WHIZZLER_EXPLAIN=1` is set.
+#[cfg(unix)]
+fn murmur_passthrough(env: &ConductorEnv, args: &[OsString], why: &str) {
+    if !wz_runtime::conductor::env_registry::flag_is_on(env.get(names::EXPLAIN)) {
+        return;
+    }
+    let file = args
+        .iter()
+        .rev()
+        .map(|a| a.to_string_lossy())
+        .find(|a| !a.starts_with('-'))
+        .unwrap_or_default();
+    murmur_to_session(env, &file, &format!("uncacheable ({why})"));
+}
+
+/// Checks pure in-memory cacheability before SDK pinning, depot setup, or `ready_call`.
+/// Immediately rejects uncacheable flags (`-flto`, `-flto=thin`, unsupported `-Wa,`,
+/// `.pch`/`.gch`, opaque env vars, tty stderr) so direct compiler exec pays near-zero overhead.
+#[cfg(unix)]
+fn precheck_cacheable(
+    driver: &str,
+    args: &[OsString],
+    env: &ConductorEnv,
+    stderr_tty: bool,
+) -> Option<argscan::CcLine> {
+    let line = match argscan::read_cc_line(driver, args) {
+        Ok(line) => line,
+        Err(why) => {
+            murmur_passthrough(env, args, &why);
+            return None;
+        }
+    };
+    if stderr_tty {
+        murmur_passthrough(env, args, "stderr is a terminal");
+        return None;
+    }
+    if let Some(name) = screen::opaque_env_hit(env) {
+        murmur_passthrough(env, args, &format!("{name} is set"));
+        return None;
+    }
+    Some(line)
+}
+
 /// Attempts to serve a cacheable C/C++ compile call through `root` (lazily pinning
 /// the macOS SDK first). Returns `None` when the call should bypass caching and run
 /// the real compiler directly.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn try_serve_cached(
     call: &mut workbench::CcCall,
     root: &Path,
@@ -366,6 +409,17 @@ fn try_serve_cached(
     if should_bypass_cache(&call.args) {
         return None;
     }
+    let line = precheck_cacheable(&call.driver, &call.args, &call.env, call.stderr_tty)?;
+    try_serve_cached_line(call, line, root, streams)
+}
+
+#[cfg(unix)]
+fn try_serve_cached_line(
+    call: &mut workbench::CcCall,
+    line: argscan::CcLine,
+    root: &Path,
+    streams: &mut workbench::CcStreams<'_>,
+) -> Option<RunCode> {
     // Resolve and cache the macOS SDK lazily only when a cacheable C/C++ compile
     // actually runs, avoiding `xcrun` startup overhead on pure-Rust builds and
     // probe/configure calls, and skipping cache checks when already pinned in `env`.
@@ -387,7 +441,7 @@ fn try_serve_cached(
         Some(Path::new("/var/db/xcode_select_link")),
     );
     let depot = whizzler_depot::Depot::natives_at(root);
-    serve_cached(call, &depot, streams)
+    serve_cached_with_line(call, Some(line), &depot, streams)
 }
 
 /// The compiler role: find the real compiler, then ccache, the built-in cache, or
@@ -420,16 +474,22 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
             return hand_over(&real, &[], &args, &env);
         }
         if let Some(root) = env.present_value(names::CC_OBJDIR).map(PathBuf::from) {
+            let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            let Some(line) = precheck_cacheable(&driver, &args, &env, stderr_tty) else {
+                return hand_over(&real, &[], &args, &env);
+            };
             let mut call = workbench::CcCall {
                 driver,
                 real: real.clone(),
                 args: args.clone(),
                 env,
                 cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                stderr_tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+                stderr_tty,
             };
             let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-            if let Some(code) = try_serve_cached(&mut call, &root, &mut workbench::CcStreams { out: &mut out, err: &mut err }) {
+            if let Some(code) =
+                try_serve_cached_line(&mut call, line, &root, &mut workbench::CcStreams { out: &mut out, err: &mut err })
+            {
                 return code;
             }
             return hand_over(&call.real, &[], &call.args, &call.env);
@@ -441,12 +501,21 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
 /// One call through the built-in cache: `Some(exit code)` when it was served, `None`
 /// when the real compiler must run unchanged. `streams` get the compiler's own
 /// output and nothing else.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn serve_cached(call: &workbench::CcCall, depot: &whizzler_depot::Depot, streams: &mut workbench::CcStreams<'_>) -> Option<RunCode> {
-    match workbench::drive_cached(call, depot, streams) {
+    serve_cached_with_line(call, None, depot, streams)
+}
+
+#[cfg(unix)]
+fn serve_cached_with_line(
+    call: &workbench::CcCall,
+    line: Option<argscan::CcLine>,
+    depot: &whizzler_depot::Depot,
+    streams: &mut workbench::CcStreams<'_>,
+) -> Option<RunCode> {
+    match workbench::drive_cached_with_line(call, line, depot, streams) {
         workbench::CcOutcome::Passthrough(why) => {
-            let file = call.args.iter().rev().map(|a| a.to_string_lossy()).find(|a| !a.starts_with('-')).unwrap_or_default();
-            murmur_to_session(&call.env, &file, &format!("uncacheable ({why})"));
+            murmur_passthrough(&call.env, &call.args, &why);
             None
         }
         outcome => Some(log_outcome(&call.env, outcome)),
@@ -1271,6 +1340,195 @@ exit 0
                 assert!(work.join(obj_file).is_file());
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nativecc_try_serve_cached_short_circuits_uncacheable_flags_before_sdk_and_depot() {
+        let bench = fake_bench("shortcircuit");
+        let fresh_depot = bench.dir.join("empty-depot");
+        std::fs::create_dir_all(&fresh_depot).unwrap();
+
+        for case in [
+            vec!["-O3", "-flto", "-c", "src/a.c", "-o", "out/a.o"],
+            vec!["-O3", "-flto=thin", "-c", "src/a.c", "-o", "out/a.o"],
+            vec!["-O2", "-Wa,-alh", "-c", "src/a.c", "-o", "out/a.o"],
+            vec!["-include-pch", "foo.pch", "-c", "src/a.c", "-o", "out/a.o"],
+            vec!["-c", "src/a.c", "-o", "out/a.pch"],
+            vec!["-c", "src/a.c", "-o", "out/a.gch"],
+            vec!["-fsanitize=address", "-c", "src/a.c", "-o", "out/a.o"],
+            vec!["-march=native", "-c", "src/a.c", "-o", "out/a.o"],
+        ] {
+            let mut call = workbench::CcCall {
+                driver: "cc".into(),
+                real: bench.cc.clone(),
+                args: case.into_iter().map(OsString::from).collect(),
+                env: bench.env.clone(),
+                cwd: bench.dir.clone(),
+                stderr_tty: false,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let verdict = try_serve_cached(&mut call, &fresh_depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+            assert_eq!(verdict, None, "expected immediate bypass for {:?}", call.args);
+            assert!(out.is_empty() && err.is_empty());
+        }
+        assert!(
+            std::fs::read_dir(&fresh_depot).unwrap().next().is_none(),
+            "uncacheable invocations must not touch or initialize depot"
+        );
+        assert!(
+            !bench.dir.join("home/cache/sdk-pin.v1").exists(),
+            "uncacheable invocations must short-circuit before pin_sdk_cached"
+        );
+        assert!(
+            !bench.log.exists(),
+            "uncacheable invocations must not invoke compiler probes before passthrough"
+        );
+        let _ = std::fs::remove_dir_all(&bench.dir);
+    }
+
+    #[test]
+    fn nativecc_debug_compile_remaps_to_shared_shelf_and_respects_remap_off() {
+        let dir = std::env::temp_dir().join(format!("wz-cc-dbg-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::canonicalize(&dir).unwrap()
+        };
+        let bin = dir.join("bin");
+        let sys = dir.join("sys");
+        let home = dir.join("home");
+        let depot_root = dir.join("depot");
+        let tree_a = dir.join("tree-a");
+        let tree_b = dir.join("tree-b");
+        for d in [&bin, &sys, &home, &tree_a.join("src"), &tree_a.join("out"), &tree_b.join("src"), &tree_b.join("out")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = whizzler_depot::Depot::natives_at(&depot_root);
+
+        // Fake Clang that embeds `DW_AT_comp_dir=<cwd>` unless `-fdebug-prefix-map=<cwd>=<to>` remaps it.
+        let cc = bin.join("clang");
+        let script = format!(
+            "#!/bin/sh\n\
+case \" $* \" in\n\
+  *\" -E \"*) printf 'clang -cc1\\n#include \"...\" search starts here:\\n#include <...> search starts here:\\n {}\\nEnd of search list.\\n' >&2; exit 0 ;;\n\
+esac\n\
+if [ \"$*\" = \"-v\" ]; then printf 'clang version 17.0.0\\nTarget: wz-fake\\n' >&2; exit 0; fi\n\
+if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: /nonexistent-wz/\\nprograms: =/nonexistent-wz/bin\\n'; exit 0; fi\n\
+if [ \"$*\" = \"-print-resource-dir\" ]; then printf '/nonexistent-wz/res\\n'; exit 0; fi\n\
+out=\"\"; dep=\"\"; prev=\"\"; src=\"\"; comp_dir=\"$(pwd)\"\n\
+for word in \"$@\"; do\n\
+  case \"$prev\" in -o) out=\"$word\" ;; -MF) dep=\"$word\" ;; esac\n\
+  case \"$word\" in\n\
+    *.c) src=\"$word\" ;;\n\
+    -fdebug-prefix-map=*)\n\
+      rest=\"${{word#-fdebug-prefix-map=}}\"\n\
+      from=\"${{rest%%=*}}\"\n\
+      to=\"${{rest#*=}}\"\n\
+      if [ \"$from\" = \"$comp_dir\" ]; then comp_dir=\"$to\"; fi\n\
+      ;;\n\
+  esac\n\
+  prev=\"$word\"\n\
+done\n\
+printf 'DW_AT_comp_dir=%s\\n' \"$comp_dir\" > \"$out\"\n\
+if [ -n \"$dep\" ]; then printf '%s: %s\\n' \"$out\" \"$src\" > \"$dep\"; fi\n\
+exit 0\n",
+            sys.display()
+        );
+        std::fs::write(&cc, script).unwrap();
+        std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for tree in [&tree_a, &tree_b] {
+            std::fs::write(tree.join("src/a.c"), b"int wz_dbg(void) { return 42; }\n").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1100));
+
+        let env = ConductorEnv::seeded_with([
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from(names::HOME), home.clone().into_os_string()),
+        ]);
+        let make_call = |cwd: &Path, env: &ConductorEnv| workbench::CcCall {
+            driver: "cc".into(),
+            real: cc.clone(),
+            args: ["-O0", "-g", "-c", "src/a.c", "-o", "out/a.o"].map(OsString::from).to_vec(),
+            env: env.clone(),
+            cwd: cwd.to_path_buf(),
+            stderr_tty: false,
+        };
+
+        // 1. Default: `-g` without user `-fdebug-prefix-map` gets remapped and lands on Shared shelf.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let first = workbench::drive_cached(&make_call(&tree_a, &env), &depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+        assert!(
+            matches!(first, workbench::CcOutcome::Compiled { code: RunCode::OK, stored: Ok(keying::ShelfKind::Shared), .. }),
+            "expected Shared store for remapped -g compile, got: {first:?}"
+        );
+        assert_eq!(std::fs::read_to_string(tree_a.join("out/a.o")).unwrap(), "DW_AT_comp_dir=/wz-cwd\n");
+
+        // 2. A second checkout in a different directory hits the Shared shelf cleanly!
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let second = workbench::drive_cached(&make_call(&tree_b, &env), &depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+        assert!(
+            matches!(second, workbench::CcOutcome::Hit { kind: keying::ShelfKind::Shared, .. }),
+            "expected cross-checkout Shared hit, got: {second:?}"
+        );
+
+        // 3. `WHIZZLER_REMAP_OFF=1` disables injection: raw cwd is embedded and unit lands on Exact shelf.
+        let mut opt_out_env = env.clone();
+        opt_out_env.set(names::REMAP_OFF, "1");
+        std::fs::remove_file(tree_a.join("out/a.o")).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let third = workbench::drive_cached(&make_call(&tree_a, &opt_out_env), &depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+        assert!(
+            matches!(third, workbench::CcOutcome::Compiled { code: RunCode::OK, stored: Ok(keying::ShelfKind::Exact), .. }),
+            "expected Exact store with WHIZZLER_REMAP_OFF=1, got: {third:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tree_a.join("out/a.o")).unwrap(),
+            format!("DW_AT_comp_dir={}\n", tree_a.display())
+        );
+
+        // 4. Real host compiler verification (when Clang/GCC is installed): `-O0 -g` lands on Shared shelf
+        //    and passes `put_file_digest_if_clean` byte scan across two distinct checkout directories.
+        let mut host_env = ConductorEnv::inherit();
+        for name in screen::UNSEEN_COMPILER_VARS {
+            host_env.remove(name);
+        }
+        host_env.remove(names::OUT_DIR);
+        host_env.remove(names::CARGO_MANIFEST_DIR);
+        host_env.remove(names::REMAP_OFF);
+        host_env.remove(names::TREE_REMAP);
+        host_env.set(names::HOME, home.into_os_string());
+        if let Some(real_cc) = std::env::current_exe().ok().and_then(|me| alias::seek_real_tool("cc", &host_env, &me))
+            && let Ok(sight) = toolid::sight_tool_print(&real_cc, &host_env, None, &tree_a)
+            && sight.print.is_gcc_or_clang()
+        {
+            let real_depot_root = dir.join("real-depot");
+            whizzler_depot::claim_root_dir(&real_depot_root).unwrap();
+            let real_depot = whizzler_depot::Depot::natives_at(&real_depot_root);
+            let real_call = |cwd: &Path, env: &ConductorEnv| workbench::CcCall {
+                driver: "cc".into(),
+                real: real_cc.clone(),
+                args: ["-O0", "-g", "-c", "src/a.c", "-o", "out/real.o"].map(OsString::from).to_vec(),
+                env: env.clone(),
+                cwd: cwd.to_path_buf(),
+                stderr_tty: false,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let r1 = workbench::drive_cached(&real_call(&tree_a, &host_env), &real_depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+            assert!(
+                matches!(r1, workbench::CcOutcome::Compiled { code: RunCode::OK, stored: Ok(keying::ShelfKind::Shared), .. }),
+                "real host -O0 -g compile should land on Shared shelf: {r1:?}, stderr={}",
+                String::from_utf8_lossy(&err)
+            );
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let r2 = workbench::drive_cached(&real_call(&tree_b, &host_env), &real_depot, &mut workbench::CcStreams { out: &mut out, err: &mut err });
+            assert!(
+                matches!(r2, workbench::CcOutcome::Hit { kind: keying::ShelfKind::Shared, .. }),
+                "real host -O0 -g compile in tree-b should hit Shared shelf: {r2:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

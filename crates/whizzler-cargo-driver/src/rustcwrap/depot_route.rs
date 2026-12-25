@@ -416,7 +416,14 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
         } else if id.complete
             && let Some(unit) = id.unit
         {
+            // Bind BOTH the transitive `unit` ID and the exact artifact `sha` (which commits
+            // to the crate's 16-byte rustc SVH). Two concurrent builds sharing a depot can
+            // compile the same upstream proc-macro `.dylib` or `.rlib` with the same `unit`
+            // ID but different SVHs (e.g. `whizzlerd-v2` pool vs direct `rustc -Zcodegen-backend`,
+            // or different plugin paths); keying on `unit` alone causes a poisoned hit whose
+            // `.rmeta` expects the other SVH, triggering `E0463` in downstream crates.
             keyer.field("extern-unit", unit.as_str());
+            keyer.field("extern-sha", id.sha.as_str());
         } else {
             keyer.field("extern-sha", id.sha.as_str());
             complete = false;
@@ -445,6 +452,12 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
     for (name, value) in job.base_env.pairs() {
         let Some(name) = name.to_str() else { continue };
         if name.starts_with("WHIZZLER_") {
+            if matches!(
+                name,
+                "WHIZZLER_ASYNC_SHELVE" | "WHIZZLER_RUSTC_THREADS" | "WHIZZLER_POOL_WORKERS"
+            ) {
+                continue;
+            }
             match class_of(name) {
                 None => return Err(format!("the unregistered variable {name} is set")),
                 Some(EnvClass::AffectsCodegen) => {}
@@ -789,9 +802,32 @@ pub struct ShelvedUnit {
     pub bytes: u64,
 }
 
-/// Stores a fresh compile. `Ok(None)` when another writer held the entry; `Err` says
-/// why nothing may be stored. Returns the output identities and total byte size when stored.
-pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<ShelvedUnit>, String> {
+/// One output file ready for depot ingestion (either from `out_dir` synchronously or from
+/// a CoW-cloned dock staging directory in the background shelf worker).
+#[derive(Clone, Debug)]
+pub struct StagedOutput {
+    pub source_path: PathBuf,
+    pub rel_path: String,
+    pub executable: bool,
+}
+
+/// Validated, self-contained inputs for storing one compiled unit into a [`Depot`].
+#[derive(Clone, Debug)]
+pub struct StagedUnit {
+    pub primary: HexKey,
+    pub variant: HexKey,
+    pub label: String,
+    pub compile_ms: u64,
+    pub inputs: Vec<(String, String)>,
+    pub env: Vec<(String, Option<String>)>,
+    pub depinfo_name: String,
+    pub depinfo_text: String,
+    pub stderr_text: String,
+    pub leak_needles: Vec<String>,
+    pub outputs: Vec<StagedOutput>,
+}
+
+fn prepare_staged_unit(job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<StagedUnit, String> {
     let t = &job.relocation.templates;
     let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
     if !harvest.variant.settled {
@@ -801,9 +837,9 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
         return Err("the compiler wrote to stdout".into());
     }
     let stderr = std::str::from_utf8(harvest.stderr).map_err(|_| "stderr is not UTF-8".to_string())?;
-    let stderr = t.apply(stderr);
-    let depinfo = t.apply(harvest.depinfo_text);
-    if job.relocation.relocated && (t.mentions_any(stderr.as_bytes()) || t.mentions_any(depinfo.as_bytes())) {
+    let stderr_text = t.apply(stderr);
+    let depinfo_text = t.apply(harvest.depinfo_text);
+    if job.relocation.relocated && (t.mentions_any(stderr_text.as_bytes()) || t.mentions_any(depinfo_text.as_bytes())) {
         return Err("diagnostics name a path that cannot be relocated".into());
     }
     let depinfo_name = harvest
@@ -813,53 +849,89 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
         .and_then(Path::to_str)
         .ok_or("the dep-info file is outside the output directory")?
         .to_string();
-    let leak_needles: Vec<&[u8]> = if job.relocation.relocated {
+    let leak_needles: Vec<String> = if job.relocation.relocated {
         job.relocation
             .leak_marks
             .iter()
-            .map(String::as_bytes)
             .filter(|m| !m.is_empty())
+            .cloned()
             .collect()
     } else {
         Vec::new()
     };
-    let output_metas: Vec<(&PathBuf, Metadata)> = harvest
-        .outputs
-        .iter()
-        .map(|path| std::fs::metadata(path).map(|meta| (path, meta)).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let total_bytes: u64 = output_metas.iter().fold(0u64, |acc, (_, meta)| acc.saturating_add(meta.len()));
-    let ingest_one = |(path, meta): (&PathBuf, &Metadata)| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
-        // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
-        // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
-        // same single streaming pass that hashes and stores the object.
-        let is_pdb = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
-        let receipt = if !leak_needles.is_empty() && !is_pdb {
-            match depot.put_file_digest_if_clean(path, &leak_needles).map_err(|e| e.to_string())? {
-                Some(r) => r,
-                None => return Err(format!("{} embeds the workspace path", path.display())),
-            }
-        } else {
-            depot.put_file_digest(path).map_err(|e| e.to_string())?
-        };
+    let mut outputs = Vec::with_capacity(harvest.outputs.len());
+    for path in harvest.outputs {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         let rel_path = path
             .strip_prefix(out_dir)
             .ok()
             .and_then(Path::to_str)
             .ok_or("an output is outside the output directory")?;
-        let out = UnitOutput {
+        outputs.push(StagedOutput {
+            source_path: path.clone(),
             rel_path: rel_path.replace('\\', "/"),
+            executable: executable(&meta),
+        });
+    }
+    Ok(StagedUnit {
+        primary: harvest.key.primary,
+        variant: harvest.variant.key(),
+        label: job.krate.clone(),
+        compile_ms: harvest.compile_ms,
+        inputs: harvest.variant.inputs.clone(),
+        env: harvest.variant.env.clone(),
+        depinfo_name,
+        depinfo_text,
+        stderr_text,
+        leak_needles,
+        outputs,
+    })
+}
+
+/// Core unit shelving shared identically by synchronous [`shelve_unit`] and the persistent
+/// background [`crate::frontdesk::shelf_worker`] so both paths produce bit-identical depot records.
+pub fn shelve_staged_unit(depot: &Depot, unit: &StagedUnit) -> Result<Option<ShelvedUnit>, String> {
+    let leak_needles: Vec<&[u8]> = unit
+        .leak_needles
+        .iter()
+        .map(String::as_bytes)
+        .filter(|m| !m.is_empty())
+        .collect();
+    let output_metas: Vec<(&StagedOutput, Metadata)> = unit
+        .outputs
+        .iter()
+        .map(|out| std::fs::metadata(&out.source_path).map(|meta| (out, meta)).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let total_bytes: u64 = output_metas.iter().fold(0u64, |acc, (_, meta)| acc.saturating_add(meta.len()));
+    let ingest_one = |(out, _meta): (&StagedOutput, &Metadata)| -> Result<(UnitOutput, (PathBuf, HexKey), u64), String> {
+        // MSVC `.pdb` symbol sidecars always embed their own output path in DBI headers;
+        // `.exe`/`.dll`/`.rlib` outputs remain strictly scanned for workspace leaks in the
+        // same single streaming pass that hashes and stores the object.
+        let is_pdb = out.source_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdb"));
+        let receipt = if !leak_needles.is_empty() && !is_pdb {
+            match depot
+                .put_file_digest_if_clean(&out.source_path, &leak_needles)
+                .map_err(|e| e.to_string())?
+            {
+                Some(r) => r,
+                None => return Err(format!("{} embeds the workspace path", out.source_path.display())),
+            }
+        } else {
+            depot.put_file_digest(&out.source_path).map_err(|e| e.to_string())?
+        };
+        let rec_out = UnitOutput {
+            rel_path: out.rel_path.clone(),
             key: receipt.key,
             size: receipt.size,
-            executable: executable(meta),
+            executable: out.executable,
         };
-        Ok((out, (path.clone(), receipt.key), receipt.size))
+        Ok((rec_out, (out.source_path.clone(), receipt.key), receipt.size))
     };
     let ingested: Vec<(UnitOutput, (PathBuf, HexKey), u64)> = if should_parallel_shelve(output_metas.len(), total_bytes) {
         std::thread::scope(|s| {
             let handles: Vec<_> = output_metas
                 .iter()
-                .map(|(path, meta)| s.spawn(move || ingest_one((path, meta))))
+                .map(|(out, meta)| s.spawn(move || ingest_one((out, meta))))
                 .collect();
             handles
                 .into_iter()
@@ -869,7 +941,7 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
     } else {
         output_metas
             .iter()
-            .map(|(path, meta)| ingest_one((path, meta)))
+            .map(|(out, meta)| ingest_one((out, meta)))
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut outputs = Vec::with_capacity(ingested.len());
@@ -881,20 +953,159 @@ pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> R
         bytes += size;
     }
     let record = UnitRecord {
-        label: job.krate.clone(),
+        label: unit.label.clone(),
         created_secs: whizzler_depot::unix_now(),
-        compile_ms: harvest.compile_ms,
-        inputs: harvest.variant.inputs.clone(),
-        env: harvest.variant.env.clone(),
+        compile_ms: unit.compile_ms,
+        inputs: unit.inputs.clone(),
+        env: unit.env.clone(),
         outputs,
-        depinfo: Some((depinfo_name, depot.payload_from(depinfo.as_bytes()).map_err(|e| e.to_string())?)),
-        stderr: depot.payload_from(stderr.as_bytes()).map_err(|e| e.to_string())?,
+        depinfo: Some((
+            unit.depinfo_name.clone(),
+            depot.payload_from(unit.depinfo_text.as_bytes()).map_err(|e| e.to_string())?,
+        )),
+        stderr: depot.payload_from(unit.stderr_text.as_bytes()).map_err(|e| e.to_string())?,
         stdout: whizzler_depot::Payload::Empty,
     };
-    match depot.write_unit_unsynced(&harvest.key.primary, &harvest.variant.key(), &record).map_err(|e| e.to_string())? {
+    match depot
+        .write_unit_unsynced(&unit.primary, &unit.variant, &record)
+        .map_err(|e| e.to_string())?
+    {
         WriteOutcome::Written => Ok(Some(ShelvedUnit { identities, bytes })),
         WriteOutcome::SkippedBusy => Ok(None),
     }
+}
+
+/// Returns `true` when this unit may be staged via APFS `clonefile` / copy into
+/// `$depot/ed1/dock/` and shelved asynchronously by the persistent frontdesk worker.
+///
+/// Build scripts (`build_script_*`), `.dylib` / frozen-exec outputs (which hard-link and
+/// `chmod 0o555`), unsettled inputs, stdout-writing compiles, non-Unix platforms, and
+/// `WHIZZLER_ASYNC_SHELVE=0` remain strictly synchronous.
+pub fn can_async_shelve(job: &UnitJob<'_>, harvest: &Harvest<'_>) -> bool {
+    if !crate::frontdesk::shelf_worker::async_shelve_enabled(job.base_env) {
+        return false;
+    }
+    if job
+        .base_env
+        .present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+        .is_none()
+    {
+        return false;
+    }
+    if !harvest.variant.settled || !harvest.stdout.is_empty() {
+        return false;
+    }
+    if crate::rustcwrap::postunit::requires_sync_shelve(job, harvest.outputs) {
+        return false;
+    }
+    true
+}
+
+/// Synchronously stages compiled outputs into `$depot/ed1/dock/stage-<pid>-<seq>/` using
+/// zero-copy APFS `clonefile` (or `FICLONE` / byte-copy fallback) and enqueues shelving
+/// with the persistent frontdesk worker.
+///
+/// Any path in `deferred_wzids` has its `<orig_path>.wzid` sidecar written by the shelf
+/// worker right after single-pass `shelve_staged_unit` finishes (avoiding double-hashing
+/// large `.rlib` archives synchronously on the caller thread).
+///
+/// - `Ok(true)`: enqueued and ownership of `stage_dir` transferred to the shelf worker.
+/// - `Ok(false)`: staging or socket enqueue failed (`stage_dir` already removed); caller
+///   should fall back cleanly to synchronous [`shelve_unit`].
+/// - `Err(why)`: unit failed static cacheability validation (no need to retry sync).
+pub fn try_async_shelve(
+    depot: &Depot,
+    job: &UnitJob<'_>,
+    harvest: &Harvest<'_>,
+    unit_id: Option<&HexKey>,
+    complete: bool,
+    deferred_wzids: &[PathBuf],
+) -> Result<bool, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Some(sock_path) = job
+        .base_env
+        .present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+        .map(PathBuf::from)
+    else {
+        return Ok(false);
+    };
+    let prepared = prepare_staged_unit(job, harvest)?;
+
+    struct StageDirGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    let dock_root = depot.base().join("dock");
+    if whizzler_depot::mint_owner_dirs(&dock_root).is_err() {
+        return Ok(false);
+    }
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = dock_root.join(format!("stage-{}-{seq}", std::process::id()));
+    if whizzler_depot::mint_owner_dirs(&stage_dir).is_err() {
+        return Ok(false);
+    }
+    let mut guard = StageDirGuard { path: stage_dir.clone(), armed: true };
+
+    let mut staged_outputs = Vec::with_capacity(prepared.outputs.len());
+    let mut wzid_targets = Vec::with_capacity(deferred_wzids.len());
+    for out in &prepared.outputs {
+        let dest = stage_dir.join(&out.rel_path);
+        if let Some(parent) = dest.parent()
+            && parent != stage_dir
+            && whizzler_depot::mint_owner_dirs(parent).is_err()
+        {
+            return Ok(false);
+        }
+        if whizzler_depot::duplicate_into(&out.source_path, &dest).is_err() {
+            return Ok(false);
+        }
+        if deferred_wzids.iter().any(|p| p == &out.source_path) {
+            wzid_targets.push((out.rel_path.clone(), out.source_path.clone()));
+        }
+        staged_outputs.push((out.rel_path.clone(), out.executable));
+    }
+
+    let payload = crate::frontdesk::shelf_worker::ShelvePayload {
+        depot_root: depot.root().to_path_buf(),
+        stage_dir,
+        primary: prepared.primary,
+        variant: prepared.variant,
+        label: prepared.label,
+        compile_ms: prepared.compile_ms,
+        inputs: prepared.inputs,
+        env: prepared.env,
+        depinfo_name: prepared.depinfo_name,
+        depinfo_text: prepared.depinfo_text,
+        stderr_text: prepared.stderr_text,
+        leak_needles: prepared.leak_needles,
+        outputs: staged_outputs,
+        wzid_targets,
+        unit_id: unit_id.copied(),
+        complete,
+    };
+    if crate::frontdesk::shelf_worker::enqueue_shelve(&sock_path, &payload) {
+        guard.armed = false;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Stores a fresh compile. `Ok(None)` when another writer held the entry; `Err` says
+/// why nothing may be stored. Returns the output identities and total byte size when stored.
+pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<ShelvedUnit>, String> {
+    let prepared = prepare_staged_unit(job, harvest)?;
+    shelve_staged_unit(depot, &prepared)
 }
 
 /// The unit ID recorded next to this unit's outputs.
@@ -1352,6 +1563,66 @@ mod tests {
 
         crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b2), false);
         assert!(bench_c.with_job(key_unit).is_err(), "linking crate C must reject incomplete dependency wzid");
+    }
+
+    #[test]
+    fn extern_unit_key_binds_artifact_sha_to_prevent_svh_mismatch() {
+        // 1. Non-linking library depending on a proc-macro `.dylib` (e.g. `zerofrom` -> `zerofrom_derive`):
+        //    same logical `unit` ID but different `.dylib` bytes/SVH (e.g. pool vs direct compile)
+        //    must produce distinct depot keys while preserving `complete == true`.
+        let mut bench_lib = UnitBench::new("dylib-svh-bind");
+        bench_lib.write("deps/libpm-1.dylib", b"proc-macro payload svh-pool");
+        let pm_dylib = bench_lib.dir.join("deps/libpm-1.dylib");
+        for w in &mut bench_lib.words {
+            if *w == "dep=deps/libdep-1.rlib" {
+                *w = format!("pm={}", pm_dylib.display());
+            }
+        }
+        let shared_unit = whizzler_depot::hash_of_bytes(b"same-proc-macro-unit");
+        let (sha_pool, _) = digest_file(&pm_dylib).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&pm_dylib, &sha_pool, Some(&shared_unit), true);
+        let key_pool = bench_lib.with_job(key_unit).unwrap();
+        assert!(key_pool.complete);
+
+        // Same bytes + same unit must produce the exact same key (depot hit preserved).
+        assert_eq!(bench_lib.with_job(key_unit).unwrap().primary, key_pool.primary);
+
+        // Different bytes/SVH with the SAME `unit` ID must NOT collide in the shared depot.
+        std::thread::sleep(Duration::from_millis(15));
+        bench_lib.write("deps/libpm-1.dylib", b"proc-macro payload svh-direct");
+        let (sha_direct, _) = digest_file(&pm_dylib).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&pm_dylib, &sha_direct, Some(&shared_unit), true);
+        let key_direct = bench_lib.with_job(key_unit).unwrap();
+        assert!(key_direct.complete);
+        assert_ne!(
+            key_pool.primary, key_direct.primary,
+            "proc-macro `.dylib` SVH/SHA change must invalidate dependent depot key even when unit ID matches"
+        );
+
+        // 2. Linking crate depending on an `.rlib`: same `unit` ID with different `.rlib` bytes/SVH
+        //    must also produce distinct depot keys.
+        let mut bench_bin = UnitBench::new("rlib-svh-bind");
+        for w in &mut bench_bin.words {
+            if *w == "lib" {
+                *w = "bin".into();
+            }
+        }
+        let dep_rlib = bench_bin.dir.join("deps/libdep-1.rlib");
+        let (rsha1, _) = digest_file(&dep_rlib).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&dep_rlib, &rsha1, Some(&shared_unit), true);
+        let bkey1 = bench_bin.with_job(key_unit).unwrap();
+        assert!(bkey1.complete);
+
+        std::thread::sleep(Duration::from_millis(15));
+        bench_bin.write("deps/libdep-1.rlib", b"rlib bytes with different svh");
+        let (rsha2, _) = digest_file(&dep_rlib).unwrap();
+        crate::rustcwrap::wzid::write_wzid(&dep_rlib, &rsha2, Some(&shared_unit), true);
+        let bkey2 = bench_bin.with_job(key_unit).unwrap();
+        assert!(bkey2.complete);
+        assert_ne!(
+            bkey1.primary, bkey2.primary,
+            "linking crate `.rlib` SVH/SHA change must invalidate depot key even when unit ID matches"
+        );
     }
 
     #[test]

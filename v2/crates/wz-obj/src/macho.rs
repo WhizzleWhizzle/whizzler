@@ -1,18 +1,9 @@
 //! Clean-room Mach-O 64-bit relocatable object backend (`aarch64` & `x86_64`)
-//! built on `object::write::Object`.
+//! built on the direct zero-`SipHash` [`crate::macho_writer::MachoWriter`].
 
-use std::cmp::Reverse;
+use std::borrow::Cow;
 
-use object::endian::Endianness;
 use object::macho;
-use object::write::{
-    MachOBuildVersion, Mangling, Object, Relocation as ObjReloc, SectionId, StandardSection,
-    Symbol, SymbolId, SymbolSection,
-};
-use object::{
-    Architecture, BinaryFormat, RelocationFlags, SectionFlags, SectionKind as ObjSectionKind,
-    SymbolFlags, SymbolKind as ObjSymbolKind, SymbolScope,
-};
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_target::{Arch, ObjectFormat, TargetSpec};
 
@@ -21,9 +12,13 @@ use crate::eh_frame::{
     EhRelocKind, EhRelocTarget, FdeInput, build_eh_frame, build_itanium_lsda,
 };
 use crate::fold::PreparedModule;
+use crate::macho_writer::{
+    MachoRelocTarget, MachoSectionId, MachoSymScope, MachoSymbolId, MachoWriter, NamePrefix,
+    StdSection, macho_subtractor64, macho_unsigned64, macho_unwind_got_pcrel32, map_macho_reloc,
+};
 use crate::model::{
-    DebugFormat, Linkage, ObjSymbolId, ObjectError, ObjectOptions, RelocKind, SectionKind,
-    SymbolDecl, SymbolKind, UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_MASK, UNWIND_HAS_LSDA,
+    DebugFormat, Linkage, ObjSymbolId, ObjectError, ObjectOptions, SectionKind, SymbolDecl,
+    SymbolKind, UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_MASK, UNWIND_HAS_LSDA,
     UNWIND_X86_64_MODE_DWARF, UNWIND_X86_64_MODE_MASK, UnwindRecord, Visibility,
 };
 
@@ -34,58 +29,40 @@ const fn pack_macho_version(ver: (u16, u8, u8)) -> u32 {
     ((ver.0 as u32) << 16) | ((ver.1 as u32) << 8) | (ver.2 as u32)
 }
 
-/// Pending relocation queued per section so we can emit all Mach-O relocations
-/// in descending offset order with `(SUBTRACTOR, UNSIGNED)` pairs preserved.
-struct PendingMachoReloc {
-    offset: u64,
-    subtractor_first: bool,
-    reloc: ObjReloc,
-}
-
 /// Emits a complete Mach-O 64-bit relocatable object file for `target`.
-pub(crate) fn emit_macho(
+pub(crate) fn emit_macho<'a>(
     target: &TargetSpec,
-    module: &PreparedModule<'_>,
+    module: &'a PreparedModule<'a>,
     options: &ObjectOptions,
 ) -> Result<Vec<u8>, ObjectError> {
     let arch = target.arch;
-    let obj_arch = match arch {
-        Arch::AArch64 => Architecture::Aarch64,
-        Arch::X86_64 => Architecture::X86_64,
-    };
-
-    let mut obj = Object::new(BinaryFormat::MachO, obj_arch, Endianness::Little);
-    obj.set_subsections_via_symbols();
-    let mut build_ver = MachOBuildVersion::default();
-    build_ver.platform = macho::PLATFORM_MACOS;
-    build_ver.minos = options
+    let minos = options
         .macho_min_os
         .map_or(DEFAULT_MACHO_VERSION, pack_macho_version);
-    build_ver.sdk = options
+    let sdk = options
         .macho_sdk
         .map_or(DEFAULT_MACHO_VERSION, pack_macho_version);
-    obj.set_macho_build_version(build_ver);
 
-    let mut sym_map: FxHashMap<ObjSymbolId, SymbolId> = FxHashMap::default();
-    let mut custom_sections: FxHashMap<(Vec<u8>, Vec<u8>), SectionId> = FxHashMap::default();
-    let mut pending_relocs: FxHashMap<SectionId, Vec<PendingMachoReloc>> = FxHashMap::default();
+    let sym_hint = module.functions.len()
+        + module.function_aliases.len()
+        + module.data.len()
+        + module.data_aliases.len()
+        + module.extern_symbols.len();
+    let mut writer = MachoWriter::new(arch, minos, sdk, sym_hint);
 
-    let mut cold_text_sec: Option<SectionId> = None;
-    let mut lit4_sec: Option<SectionId> = None;
-    let mut lit8_sec: Option<SectionId> = None;
-    let mut lit16_sec: Option<SectionId> = None;
-    let mut init_sec: Option<SectionId> = None;
-    let mut fini_sec: Option<SectionId> = None;
+    let mut sym_map: FxHashMap<ObjSymbolId, MachoSymbolId> =
+        FxHashMap::with_capacity_and_hasher(sym_hint, Default::default());
+    let mut custom_sections: FxHashMap<(Vec<u8>, Vec<u8>), MachoSectionId> = FxHashMap::default();
 
     let retained_set: FxHashSet<ObjSymbolId> = module.retained_symbols.iter().copied().collect();
     let emit_debug = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
     let strip_local_symbols = options.strip_local_symbols;
     let mut reserved_l_names: FxHashSet<&str> = FxHashSet::default();
-    let mut emitted_l_names: FxHashSet<String> = FxHashSet::default();
-    let mut seed_decl = |decl: &SymbolDecl| {
+    let mut emitted_l_names: FxHashSet<Cow<'_, str>> = FxHashSet::default();
+    let mut seed_decl = |decl: &'a SymbolDecl| {
         let (raw, verbatim) = decl.raw_name_and_verbatim();
         if verbatim && let Some(rest) = raw.strip_prefix("l_") {
-            emitted_l_names.insert(rest.to_owned());
+            emitted_l_names.insert(Cow::Borrowed(rest));
         }
     };
     for func in module.functions.iter() {
@@ -114,36 +91,31 @@ pub(crate) fn emit_macho(
     }
 
     // 1. Emit defined functions.
-    let mut func_placements: FxHashMap<ObjSymbolId, (SectionId, u64, u64)> = FxHashMap::default();
+    let mut func_placements: FxHashMap<ObjSymbolId, (MachoSectionId, u64, u64)> =
+        FxHashMap::with_capacity_and_hasher(module.functions.len(), Default::default());
     for func in module.functions.iter() {
         let retained = retained_set.contains(&func.symbol.id);
         let sec_id = if let Some(ref ov) = func.section_override {
             let sid = get_or_create_custom_section(
-                &mut obj,
+                &mut writer,
                 &mut custom_sections,
                 ov,
-                b"__TEXT",
-                ObjSectionKind::Text,
-                None,
-            );
+                "__TEXT",
+                macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+                false,
+            )?;
             if retained {
-                mark_macho_section_no_dead_strip(&mut obj, sid, ObjSectionKind::Text);
+                writer.set_section_flags_or(sid, macho::S_ATTR_NO_DEAD_STRIP);
             }
             sid
         } else if options.cold_section_split && func.cold {
-            *cold_text_sec.get_or_insert_with(|| {
-                obj.add_section(
-                    b"__TEXT".to_vec(),
-                    b"__text_cold".to_vec(),
-                    ObjSectionKind::Text,
-                )
-            })
+            writer.standard_section(StdSection::TextCold)
         } else {
-            obj.section_id(StandardSection::Text)
+            writer.standard_section(StdSection::Text)
         };
 
         let sym_id = add_macho_symbol(
-            &mut obj,
+            &mut writer,
             &func.symbol,
             false,
             retained,
@@ -152,16 +124,16 @@ pub(crate) fn emit_macho(
             func.address_significant,
             &reserved_l_names,
             &mut emitted_l_names,
-        );
-        let offset = obj.add_symbol_data(sym_id, sec_id, &func.bytes, u64::from(func.align));
-        let size = obj.symbol(sym_id).size;
+        )?;
+        let (offset, size) =
+            writer.add_symbol_data(sym_id, sec_id, &func.bytes, u64::from(func.align))?;
         sym_map.insert(func.symbol.id, sym_id);
         func_placements.insert(func.symbol.id, (sec_id, offset, size));
     }
 
     // Emit function aliases from safe ICF at the exact surviving offset.
     for alias in module.function_aliases.iter() {
-        let &(sec_id, offset, size) = func_placements.get(&alias.target).ok_or_else(|| {
+        let &(sec_id, offset, _size) = func_placements.get(&alias.target).ok_or_else(|| {
             ObjectError::EmitError(format!(
                 "missing target placement for Mach-O function alias {:?}",
                 alias.target
@@ -169,7 +141,7 @@ pub(crate) fn emit_macho(
         })?;
         let retained = retained_set.contains(&alias.symbol.id);
         let sym_id = add_macho_symbol(
-            &mut obj,
+            &mut writer,
             &alias.symbol,
             false,
             retained,
@@ -178,130 +150,83 @@ pub(crate) fn emit_macho(
             true,
             &reserved_l_names,
             &mut emitted_l_names,
-        );
-        obj.set_symbol_data(sym_id, sec_id, offset, size);
+        )?;
+        writer.set_symbol_data(sym_id, sec_id, offset)?;
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
     // 2. Emit defined data objects.
-    let mut data_placements: FxHashMap<ObjSymbolId, (SectionId, u64, u64)> = FxHashMap::default();
-    let mut bss_sizes: FxHashMap<SectionId, u64> = FxHashMap::default();
+    let mut data_placements: FxHashMap<ObjSymbolId, (MachoSectionId, u64, u64)> =
+        FxHashMap::with_capacity_and_hasher(module.data.len(), Default::default());
     for data in module.data.iter() {
         let retained = retained_set.contains(&data.symbol.id);
         if data.symbol.linkage == Linkage::Common {
             let sym_id = add_macho_common_symbol(
-                &mut obj,
+                &mut writer,
                 &data.symbol,
                 data.zero_fill_len,
                 u64::from(data.align),
                 retained,
-            );
+            )?;
             sym_map.insert(data.symbol.id, sym_id);
             continue;
         }
 
         let sec_id = if let Some(ref ov) = data.section_override {
-            let kind = if data.section.is_bss() {
-                ObjSectionKind::UninitializedData
+            let is_bss = data.section.is_bss();
+            let default_flags = if is_bss {
+                macho::S_ZEROFILL
             } else {
-                ObjSectionKind::Data
+                macho::S_REGULAR
             };
             let sid = get_or_create_custom_section(
-                &mut obj,
+                &mut writer,
                 &mut custom_sections,
                 ov,
-                b"__DATA",
-                kind,
-                None,
-            );
+                "__DATA",
+                default_flags,
+                is_bss,
+            )?;
             if retained {
-                mark_macho_section_no_dead_strip(&mut obj, sid, kind);
+                writer.set_section_flags_or(sid, macho::S_ATTR_NO_DEAD_STRIP);
             }
             sid
         } else {
             match &data.section {
-                SectionKind::Literal4 => *lit4_sec.get_or_insert_with(|| {
-                    let id = obj.add_section(
-                        b"__TEXT".to_vec(),
-                        b"__literal4".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    );
-                    obj.section_mut(id).flags = SectionFlags::MachO {
-                        flags: macho::S_4BYTE_LITERALS,
-                    };
-                    id
-                }),
-                SectionKind::Literal8 => *lit8_sec.get_or_insert_with(|| {
-                    let id = obj.add_section(
-                        b"__TEXT".to_vec(),
-                        b"__literal8".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    );
-                    obj.section_mut(id).flags = SectionFlags::MachO {
-                        flags: macho::S_8BYTE_LITERALS,
-                    };
-                    id
-                }),
-                SectionKind::Literal16 => *lit16_sec.get_or_insert_with(|| {
-                    let id = obj.add_section(
-                        b"__TEXT".to_vec(),
-                        b"__literal16".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    );
-                    obj.section_mut(id).flags = SectionFlags::MachO {
-                        flags: macho::S_16BYTE_LITERALS,
-                    };
-                    id
-                }),
-                SectionKind::RodataCString => obj.section_id(StandardSection::ReadOnlyString),
-                SectionKind::Rodata => obj.section_id(StandardSection::ReadOnlyData),
-                SectionKind::DataRelRo => obj.section_id(StandardSection::ReadOnlyDataWithRel),
-                SectionKind::Data => obj.section_id(StandardSection::Data),
-                SectionKind::Bss => obj.section_id(StandardSection::UninitializedData),
-                SectionKind::TlsData => obj.section_id(StandardSection::Tls),
-                SectionKind::TlsBss => obj.section_id(StandardSection::UninitializedTls),
-                SectionKind::InitArray => *init_sec.get_or_insert_with(|| {
-                    let id = obj.add_section(
-                        b"__DATA".to_vec(),
-                        b"__mod_init_func".to_vec(),
-                        ObjSectionKind::Data,
-                    );
-                    obj.section_mut(id).flags = SectionFlags::MachO {
-                        flags: macho::S_MOD_INIT_FUNC_POINTERS,
-                    };
-                    id
-                }),
-                SectionKind::FiniArray => *fini_sec.get_or_insert_with(|| {
-                    let id = obj.add_section(
-                        b"__DATA".to_vec(),
-                        b"__mod_term_func".to_vec(),
-                        ObjSectionKind::Data,
-                    );
-                    obj.section_mut(id).flags = SectionFlags::MachO {
-                        flags: macho::S_MOD_TERM_FUNC_POINTERS,
-                    };
-                    id
-                }),
+                SectionKind::Literal4 => writer.standard_section(StdSection::Literal4),
+                SectionKind::Literal8 => writer.standard_section(StdSection::Literal8),
+                SectionKind::Literal16 => writer.standard_section(StdSection::Literal16),
+                SectionKind::RodataCString => writer.standard_section(StdSection::CString),
+                SectionKind::Rodata => writer.standard_section(StdSection::Rodata),
+                SectionKind::DataRelRo => writer.standard_section(StdSection::DataRelRo),
+                SectionKind::Data => writer.standard_section(StdSection::Data),
+                SectionKind::Bss => writer.standard_section(StdSection::Bss),
+                SectionKind::TlsData => writer.standard_section(StdSection::TlsData),
+                SectionKind::TlsBss => writer.standard_section(StdSection::TlsBss),
+                SectionKind::InitArray => writer.standard_section(StdSection::ModInitFunc),
+                SectionKind::FiniArray => writer.standard_section(StdSection::ModTermFunc),
                 SectionKind::Custom(name) => {
                     let sid = get_or_create_custom_section(
-                        &mut obj,
+                        &mut writer,
                         &mut custom_sections,
                         name,
-                        b"__DATA",
-                        ObjSectionKind::Data,
-                        None,
-                    );
+                        "__DATA",
+                        macho::S_REGULAR,
+                        false,
+                    )?;
                     if retained {
-                        mark_macho_section_no_dead_strip(&mut obj, sid, ObjSectionKind::Data);
+                        writer.set_section_flags_or(sid, macho::S_ATTR_NO_DEAD_STRIP);
                     }
                     sid
                 }
-                SectionKind::Text | SectionKind::TextCold => obj.section_id(StandardSection::Text),
+                SectionKind::Text | SectionKind::TextCold => {
+                    writer.standard_section(StdSection::Text)
+                }
             }
         };
 
         let sym_id = add_macho_symbol(
-            &mut obj,
+            &mut writer,
             &data.symbol,
             false,
             retained,
@@ -310,38 +235,19 @@ pub(crate) fn emit_macho(
             data.address_significant,
             &reserved_l_names,
             &mut emitted_l_names,
-        );
-        let offset = if data.section.is_bss() {
-            let effective_len = if data.zero_fill_len == 0 {
-                1
-            } else {
-                data.zero_fill_len
-            };
-            let align_u64 = u64::from(data.align);
-            let cur = bss_sizes.entry(sec_id).or_insert(0);
-            let mask = align_u64 - 1;
-            let aligned = if (*cur & mask) != 0 {
-                cur.checked_add(mask)
-                    .ok_or_else(|| ObjectError::EmitError("Mach-O BSS alignment overflow".into()))?
-                    & !mask
-            } else {
-                *cur
-            };
-            *cur = aligned
-                .checked_add(effective_len)
-                .ok_or_else(|| ObjectError::EmitError("Mach-O BSS size overflow".into()))?;
-            obj.add_symbol_bss(sym_id, sec_id, data.zero_fill_len, align_u64)
+        )?;
+        let (offset, size) = if data.section.is_bss() {
+            writer.add_symbol_bss(sym_id, sec_id, data.zero_fill_len, u64::from(data.align))?
         } else {
-            obj.add_symbol_data(sym_id, sec_id, &data.bytes, u64::from(data.align))
+            writer.add_symbol_data(sym_id, sec_id, &data.bytes, u64::from(data.align))?
         };
-        let size = obj.symbol(sym_id).size;
         sym_map.insert(data.symbol.id, sym_id);
         data_placements.insert(data.symbol.id, (sec_id, offset, size));
     }
 
     // Emit data aliases from fold_rodata.
     for alias in module.data_aliases.iter() {
-        let &(sec_id, offset, size) = data_placements.get(&alias.target).ok_or_else(|| {
+        let &(sec_id, offset, _size) = data_placements.get(&alias.target).ok_or_else(|| {
             ObjectError::EmitError(format!(
                 "missing target placement for Mach-O data alias {:?}",
                 alias.target
@@ -349,7 +255,7 @@ pub(crate) fn emit_macho(
         })?;
         let retained = retained_set.contains(&alias.symbol.id);
         let sym_id = add_macho_symbol(
-            &mut obj,
+            &mut writer,
             &alias.symbol,
             false,
             retained,
@@ -358,15 +264,15 @@ pub(crate) fn emit_macho(
             true,
             &reserved_l_names,
             &mut emitted_l_names,
-        );
-        obj.set_symbol_data(sym_id, sec_id, offset, size);
+        )?;
+        writer.set_symbol_data(sym_id, sec_id, offset)?;
         sym_map.insert(alias.symbol.id, sym_id);
     }
 
     // 3. Emit external symbol declarations.
     for ext in module.extern_symbols.iter() {
         let sym_id = add_macho_symbol(
-            &mut obj,
+            &mut writer,
             ext,
             true,
             false,
@@ -375,35 +281,25 @@ pub(crate) fn emit_macho(
             true,
             &reserved_l_names,
             &mut emitted_l_names,
-        );
+        )?;
         sym_map.insert(ext.id, sym_id);
     }
 
-    // 4. Queue relocations for functions and data.
+    // 4. Attach relocations for functions and data.
     for func in module.functions.iter() {
+        if func.relocs.is_empty() {
+            continue;
+        }
         let &(sec_id, base_off, _) = func_placements.get(&func.symbol.id).ok_or_else(|| {
             ObjectError::EmitError(format!("missing function placement {:?}", func.symbol.id))
         })?;
         for reloc in &func.relocs {
             let target_sym = resolve_sym(&sym_map, reloc.symbol)?;
-            let (flags, adj_addend) =
-                map_macho_reloc(func.symbol.id, arch, reloc.kind, reloc.addend)?;
+            let spec = map_macho_reloc(func.symbol.id, arch, reloc.kind, reloc.addend)?;
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("Mach-O function relocation offset overflow".into())
             })?;
-            pending_relocs
-                .entry(sec_id)
-                .or_default()
-                .push(PendingMachoReloc {
-                    offset: abs_off,
-                    subtractor_first: reloc.kind == RelocKind::Subtractor64,
-                    reloc: ObjReloc {
-                        offset: abs_off,
-                        symbol: target_sym,
-                        addend: adj_addend,
-                        flags,
-                    },
-                });
+            writer.add_relocation(sec_id, abs_off, MachoRelocTarget::Symbol(target_sym), spec)?;
         }
     }
 
@@ -416,38 +312,18 @@ pub(crate) fn emit_macho(
         })?;
         for reloc in &data.relocs {
             let target_sym = resolve_sym(&sym_map, reloc.symbol)?;
-            let (flags, adj_addend) =
-                map_macho_reloc(data.symbol.id, arch, reloc.kind, reloc.addend)?;
+            let spec = map_macho_reloc(data.symbol.id, arch, reloc.kind, reloc.addend)?;
             let abs_off = base_off.checked_add(u64::from(reloc.offset)).ok_or_else(|| {
                 ObjectError::EmitError("Mach-O data relocation offset overflow".into())
             })?;
-            pending_relocs
-                .entry(sec_id)
-                .or_default()
-                .push(PendingMachoReloc {
-                    offset: abs_off,
-                    subtractor_first: reloc.kind == RelocKind::Subtractor64,
-                    reloc: ObjReloc {
-                        offset: abs_off,
-                        symbol: target_sym,
-                        addend: adj_addend,
-                        flags,
-                    },
-                });
+            writer.add_relocation(sec_id, abs_off, MachoRelocTarget::Symbol(target_sym), spec)?;
         }
     }
 
     // 5. Emit Mach-O unwind tables (`__LD,__compact_unwind` + DWARF `__TEXT,__eh_frame` fallback
     //    + `__TEXT,__gcc_except_tab` LSDAs).
     if options.unwind_info {
-        emit_macho_unwind(
-            arch,
-            module,
-            &mut obj,
-            &sym_map,
-            &mut pending_relocs,
-            &mut emitted_l_names,
-        )?;
+        emit_macho_unwind(arch, module, &mut writer, &sym_map, &mut emitted_l_names)?;
     }
 
     // 6. Emit `__DWARF` debug sections if enabled.
@@ -460,43 +336,38 @@ pub(crate) fn emit_macho(
             &module.functions,
             single_text_range,
         );
-        let unsigned64_flags = macho_unsigned64_flags(arch);
         for dsec in built_dwarf.sections {
-            let sec_id = obj.add_section(
-                b"__DWARF".to_vec(),
-                dsec.kind.macho_name().to_vec(),
-                ObjSectionKind::Debug,
-            );
-            obj.append_section_data(sec_id, &dsec.bytes, 1);
+            let sec_id = writer.add_section(
+                b"__DWARF",
+                dsec.kind.macho_name(),
+                macho::S_ATTR_DEBUG,
+                false,
+            )?;
+            writer.append_section_data(sec_id, &dsec.bytes, 1)?;
             for r in dsec.relocs {
                 if let DwarfRelocTarget::CodeAddress { symbol, addend } = r.target {
-                    let (target_sym, reloc_addend) =
+                    let (target, reloc_addend) =
                         if let Some(&(func_sec_id, func_off, _)) = func_placements.get(&symbol) {
                             // Mach-O `__DWARF` addresses must use section-relative (`r_extern = 0`)
-                            // relocations so `object::write::macho` bakes each function's in-object
-                            // VM address directly into `__debug_info`/`__debug_line`/`__debug_ranges`
-                            // for `dsymutil` and `N_OSO` backtrace readers.
+                            // relocations with each function's in-section offset baked directly
+                            // into `__debug_info`/`__debug_line`/`__debug_ranges` for `dsymutil`
+                            // and `N_OSO` backtrace readers.
                             (
-                                obj.section_symbol(func_sec_id),
+                                MachoRelocTarget::Section(func_sec_id),
                                 (func_off as i64).wrapping_add(addend),
                             )
                         } else {
-                            (resolve_sym(&sym_map, symbol)?, addend)
+                            (
+                                MachoRelocTarget::Symbol(resolve_sym(&sym_map, symbol)?),
+                                addend,
+                            )
                         };
-                    let off = u64::from(r.offset);
-                    pending_relocs
-                        .entry(sec_id)
-                        .or_default()
-                        .push(PendingMachoReloc {
-                            offset: off,
-                            subtractor_first: false,
-                            reloc: ObjReloc {
-                                offset: off,
-                                symbol: target_sym,
-                                addend: reloc_addend,
-                                flags: unsigned64_flags,
-                            },
-                        });
+                    writer.add_relocation(
+                        sec_id,
+                        u64::from(r.offset),
+                        target,
+                        macho_unsigned64(arch, reloc_addend),
+                    )?;
                 }
             }
         }
@@ -506,85 +377,41 @@ pub(crate) fn emit_macho(
     if let Some(wzir) = module.embedded_wzir
         && !wzir.is_empty()
     {
-        let wzir_sec = obj.add_section(
-            b"__WZIR".to_vec(),
-            b"__wzir".to_vec(),
-            ObjSectionKind::Debug,
-        );
-        obj.section_mut(wzir_sec).flags = SectionFlags::MachO {
-            flags: macho::S_ATTR_DEBUG,
-        };
-        obj.append_section_data(wzir_sec, wzir, 1);
+        let wzir_sec = writer.add_section(b"__WZIR", b"__wzir", macho::S_ATTR_DEBUG, false)?;
+        writer.append_section_data(wzir_sec, wzir, 1)?;
     }
 
-    // 7. Flush all queued relocations in descending offset order (with SUBTRACTOR before UNSIGNED
-    //    at identical offsets) so `object::write::macho` preserves our exact pairing!
-    if !pending_relocs.is_empty() {
-        let mut section_ids: Vec<SectionId> = pending_relocs.keys().copied().collect();
-        section_ids.sort_unstable();
-        for sec_id in section_ids {
-            if let Some(mut list) = pending_relocs.remove(&sec_id) {
-                if list.len() > 1
-                    && !list.windows(2).all(|w| {
-                        (Reverse(w[0].offset), !w[0].subtractor_first)
-                            <= (Reverse(w[1].offset), !w[1].subtractor_first)
-                    })
-                {
-                    list.sort_by_key(|item| (Reverse(item.offset), !item.subtractor_first));
-                }
-                for item in list {
-                    obj.add_relocation(sec_id, item.reloc)
-                        .map_err(|e| ObjectError::EmitError(e.to_string()))?;
-                }
-            }
-        }
-    }
-
-    obj.write()
-        .map_err(|e| ObjectError::EmitError(e.to_string()))
+    writer.write()
 }
 
 fn emit_macho_unwind(
     arch: Arch,
     module: &PreparedModule<'_>,
-    obj: &mut Object<'_>,
-    sym_map: &FxHashMap<ObjSymbolId, SymbolId>,
-    pending_relocs: &mut FxHashMap<SectionId, Vec<PendingMachoReloc>>,
-    emitted_l_names: &mut FxHashSet<String>,
+    writer: &mut MachoWriter,
+    sym_map: &FxHashMap<ObjSymbolId, MachoSymbolId>,
+    emitted_l_names: &mut FxHashSet<Cow<'_, str>>,
 ) -> Result<(), ObjectError> {
     let (dwarf_mode, mode_mask) = match arch {
         Arch::AArch64 => (UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_MASK),
         Arch::X86_64 => (UNWIND_X86_64_MODE_DWARF, UNWIND_X86_64_MODE_MASK),
     };
-    let unsigned64_flags = macho_unsigned64_flags(arch);
-    let sub64_flags = macho_subtractor64_flags(arch);
-    let got_pcrel32_flags = match arch {
-        Arch::AArch64 => RelocationFlags::MachO {
-            r_type: macho::ARM64_RELOC_POINTER_TO_GOT,
-            r_pcrel: true,
-            r_length: 2,
-        },
-        Arch::X86_64 => RelocationFlags::MachO {
-            r_type: macho::X86_64_RELOC_GOT,
-            r_pcrel: true,
-            r_length: 2,
-        },
-    };
+    let unsigned64 = macho_unsigned64(arch, 0);
+    let sub64 = macho_subtractor64(arch);
 
     struct CompactEntryPlan {
-        func_sym: SymbolId,
+        func_sym: MachoSymbolId,
         func_len: u32,
         encoding: u32,
         fde_slot: Option<usize>,
-        personality: Option<SymbolId>,
-        lsda_sym: Option<SymbolId>,
+        personality: Option<MachoSymbolId>,
+        lsda_sym: Option<MachoSymbolId>,
     }
 
     let mut compact_plans: Vec<CompactEntryPlan> = Vec::new();
     let mut fde_inputs: Vec<FdeInput<'_>> = Vec::new();
-    let mut lsda_syms: Vec<SymbolId> = Vec::new();
-    let mut lsda_sec: Option<SectionId> = None;
-    let mut lsda_dedup: FxHashMap<Vec<u8>, (usize, SymbolId, u64)> = FxHashMap::default();
+    let mut lsda_syms: Vec<MachoSymbolId> = Vec::new();
+    let mut lsda_sec: Option<MachoSectionId> = None;
+    let mut lsda_dedup: FxHashMap<Vec<u8>, (usize, MachoSymbolId, u64)> = FxHashMap::default();
 
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(ref unwind) = func.unwind else {
@@ -599,8 +426,8 @@ fn emit_macho_unwind(
                 lsda,
                 personality,
             } => {
-                let is_dwarf_mode =
-                    (*encoding & mode_mask) == dwarf_mode || (*encoding == 0 && fallback_cfi.is_some());
+                let is_dwarf_mode = (*encoding & mode_mask) == dwarf_mode
+                    || (*encoding == 0 && fallback_cfi.is_some());
                 let pers = if lsda.is_some() {
                     (*personality).or(module.personality)
                 } else {
@@ -650,22 +477,34 @@ fn emit_macho_unwind(
             {
                 (Some(idx), Some(lsym))
             } else {
-                let sec_id = *lsda_sec.get_or_insert_with(|| {
-                    obj.add_section(
-                        b"__TEXT".to_vec(),
-                        b"__gcc_except_tab".to_vec(),
-                        ObjSectionKind::ReadOnlyData,
-                    )
-                });
+                let sec_id = match lsda_sec {
+                    Some(id) => id,
+                    None => {
+                        let id = writer.add_section(
+                            b"__TEXT",
+                            b"__gcc_except_tab",
+                            macho::S_REGULAR,
+                            false,
+                        )?;
+                        lsda_sec = Some(id);
+                        id
+                    }
+                };
                 let mut lsda_suffix = format!("wz_lsda_{func_idx}");
                 let mut disambig = 0u32;
-                while !emitted_l_names.insert(lsda_suffix.clone()) {
+                while !emitted_l_names.insert(Cow::Owned(lsda_suffix.clone())) {
                     disambig += 1;
                     lsda_suffix = format!("wz_lsda_{func_idx}_{disambig}");
                 }
-                let label_name = format!("l_{lsda_suffix}");
-                let lsym = add_macho_local_label(obj, &label_name);
-                let base_off = obj.add_symbol_data(lsym, sec_id, &built.bytes, lsda_align);
+                let lsym = writer.add_symbol(
+                    NamePrefix::LocalL,
+                    &lsda_suffix,
+                    MachoSymScope::Local,
+                    false,
+                    0,
+                )?;
+                let (base_off, _) =
+                    writer.add_symbol_data(lsym, sec_id, &built.bytes, lsda_align)?;
                 let is_reloc_free = built.relocs.is_empty();
                 for r in built.relocs {
                     if let EhRelocTarget::Symbol(sym_id) = r.target {
@@ -673,26 +512,12 @@ fn emit_macho_unwind(
                         let abs_off = base_off.checked_add(u64::from(r.offset)).ok_or_else(|| {
                             ObjectError::EmitError("Mach-O LSDA relocation offset overflow".into())
                         })?;
-                        // `object::write::Object::macho_adjust_addend` adds `+4` for x86-64
-                        // `r_pcrel = true`, writing the required `+4` implicit addend for
-                        // `DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4` when passed `r.addend` (`0`).
-                        let adj_addend = match arch {
-                            Arch::X86_64 => r.addend,
-                            Arch::AArch64 => 0,
-                        };
-                        pending_relocs
-                            .entry(sec_id)
-                            .or_default()
-                            .push(PendingMachoReloc {
-                                offset: abs_off,
-                                subtractor_first: false,
-                                reloc: ObjReloc {
-                                    offset: abs_off,
-                                    symbol: target_sym,
-                                    addend: adj_addend,
-                                    flags: got_pcrel32_flags,
-                                },
-                            });
+                        writer.add_relocation(
+                            sec_id,
+                            abs_off,
+                            MachoRelocTarget::Symbol(target_sym),
+                            macho_unwind_got_pcrel32(arch, r.addend),
+                        )?;
                     }
                 }
                 let idx = lsda_syms.len();
@@ -742,20 +567,21 @@ fn emit_macho_unwind(
     // Emit `__TEXT,__eh_frame` if any function required DWARF fallback.
     let fde_offsets = if !fde_inputs.is_empty() {
         let built_eh = build_eh_frame(arch, ObjectFormat::MachO, &fde_inputs);
-        let eh_sec = obj.add_section(
-            b"__TEXT".to_vec(),
-            b"__eh_frame".to_vec(),
-            ObjSectionKind::ReadOnlyData,
-        );
+        let eh_sec = writer.add_section(b"__TEXT", b"__eh_frame", macho::S_REGULAR, false)?;
         let mut eh_suffix = "wz_eh_frame_begin".to_owned();
         let mut disambig = 0u32;
-        while !emitted_l_names.insert(eh_suffix.clone()) {
+        while !emitted_l_names.insert(Cow::Owned(eh_suffix.clone())) {
             disambig += 1;
             eh_suffix = format!("wz_eh_frame_begin_{disambig}");
         }
-        let eh_label = format!("l_{eh_suffix}");
-        let eh_anchor = add_macho_local_label(obj, &eh_label);
-        obj.add_symbol_data(eh_anchor, eh_sec, &built_eh.bytes, 8);
+        let eh_anchor = writer.add_symbol(
+            NamePrefix::LocalL,
+            &eh_suffix,
+            MachoSymScope::Local,
+            false,
+            0,
+        )?;
+        writer.add_symbol_data(eh_anchor, eh_sec, &built_eh.bytes, 8)?;
 
         for r in built_eh.relocs {
             let target_sym = match r.target {
@@ -765,54 +591,26 @@ fn emit_macho_unwind(
             let off = u64::from(r.offset);
             match r.kind {
                 EhRelocKind::MachoPcRel64Sub => {
-                    pending_relocs
-                        .entry(eh_sec)
-                        .or_default()
-                        .push(PendingMachoReloc {
-                            offset: off,
-                            subtractor_first: true,
-                            reloc: ObjReloc {
-                                offset: off,
-                                symbol: eh_anchor,
-                                addend: 0,
-                                flags: sub64_flags,
-                            },
-                        });
-                    pending_relocs
-                        .entry(eh_sec)
-                        .or_default()
-                        .push(PendingMachoReloc {
-                            offset: off,
-                            subtractor_first: false,
-                            reloc: ObjReloc {
-                                offset: off,
-                                symbol: target_sym,
-                                addend: r.addend,
-                                flags: unsigned64_flags,
-                            },
-                        });
+                    writer.add_relocation(
+                        eh_sec,
+                        off,
+                        MachoRelocTarget::Symbol(eh_anchor),
+                        sub64,
+                    )?;
+                    writer.add_relocation(
+                        eh_sec,
+                        off,
+                        MachoRelocTarget::Symbol(target_sym),
+                        macho_unsigned64(arch, r.addend),
+                    )?;
                 }
                 EhRelocKind::MachoGotPcRel32 => {
-                    // `object::write::Object::macho_adjust_addend` adds `+4` for x86-64
-                    // `r_pcrel = true`, producing the required `+4` implicit addend for
-                    // `DW_EH_PE_INDIRECT | DW_EH_PE_PCREL | DW_EH_PE_SDATA4`.
-                    let adj_addend = match arch {
-                        Arch::X86_64 => r.addend,
-                        Arch::AArch64 => 0,
-                    };
-                    pending_relocs
-                        .entry(eh_sec)
-                        .or_default()
-                        .push(PendingMachoReloc {
-                            offset: off,
-                            subtractor_first: false,
-                            reloc: ObjReloc {
-                                offset: off,
-                                symbol: target_sym,
-                                addend: adj_addend,
-                                flags: got_pcrel32_flags,
-                            },
-                        });
+                    writer.add_relocation(
+                        eh_sec,
+                        off,
+                        MachoRelocTarget::Symbol(target_sym),
+                        macho_unwind_got_pcrel32(arch, r.addend),
+                    )?;
                 }
                 EhRelocKind::PcRel32 => {
                     return Err(ObjectError::EmitError(
@@ -828,14 +626,12 @@ fn emit_macho_unwind(
 
     // Emit 32-byte `__LD,__compact_unwind` entries.
     if !compact_plans.is_empty() {
-        let cu_sec = obj.add_section(
-            b"__LD".to_vec(),
-            b"__compact_unwind".to_vec(),
-            ObjSectionKind::ReadOnlyData,
-        );
-        obj.section_mut(cu_sec).flags = SectionFlags::MachO {
-            flags: macho::S_ATTR_DEBUG,
-        };
+        let cu_sec = writer.add_section(
+            b"__LD",
+            b"__compact_unwind",
+            macho::S_ATTR_DEBUG,
+            false,
+        )?;
 
         for plan in compact_plans {
             let encoding = if let Some(slot) = plan.fde_slot {
@@ -853,55 +649,34 @@ fn emit_macho_unwind(
             let mut entry = [0u8; 32];
             entry[8..12].copy_from_slice(&plan.func_len.to_le_bytes());
             entry[12..16].copy_from_slice(&encoding.to_le_bytes());
-            let entry_off = obj.append_section_data(cu_sec, &entry, 8);
+            let entry_off = writer.append_section_data(cu_sec, &entry, 8)?;
 
             // 0..8: start pointer
-            pending_relocs
-                .entry(cu_sec)
-                .or_default()
-                .push(PendingMachoReloc {
-                    offset: entry_off,
-                    subtractor_first: false,
-                    reloc: ObjReloc {
-                        offset: entry_off,
-                        symbol: plan.func_sym,
-                        addend: 0,
-                        flags: unsigned64_flags,
-                    },
-                });
+            writer.add_relocation(
+                cu_sec,
+                entry_off,
+                MachoRelocTarget::Symbol(plan.func_sym),
+                unsigned64,
+            )?;
 
             // 16..24: optional personality pointer
             if let Some(pers_sym) = plan.personality {
-                pending_relocs
-                    .entry(cu_sec)
-                    .or_default()
-                    .push(PendingMachoReloc {
-                        offset: entry_off + 16,
-                        subtractor_first: false,
-                        reloc: ObjReloc {
-                            offset: entry_off + 16,
-                            symbol: pers_sym,
-                            addend: 0,
-                            flags: unsigned64_flags,
-                        },
-                    });
+                writer.add_relocation(
+                    cu_sec,
+                    entry_off + 16,
+                    MachoRelocTarget::Symbol(pers_sym),
+                    unsigned64,
+                )?;
             }
 
             // 24..32: optional LSDA pointer
             if let Some(lsda_sym) = plan.lsda_sym {
-                pending_relocs
-                    .entry(cu_sec)
-                    .or_default()
-                    .push(PendingMachoReloc {
-                        offset: entry_off + 24,
-                        subtractor_first: false,
-                        reloc: ObjReloc {
-                            offset: entry_off + 24,
-                            symbol: lsda_sym,
-                            addend: 0,
-                            flags: unsigned64_flags,
-                        },
-                    });
+                writer.add_relocation(
+                    cu_sec,
+                    entry_off + 24,
+                    MachoRelocTarget::Symbol(lsda_sym),
+                    unsigned64,
+                )?;
             }
         }
     }
@@ -910,83 +685,60 @@ fn emit_macho_unwind(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_macho_symbol(
-    obj: &mut Object<'_>,
-    decl: &SymbolDecl,
+fn add_macho_symbol<'a>(
+    writer: &mut MachoWriter,
+    decl: &'a SymbolDecl,
     is_extern: bool,
     retained: bool,
     emit_debug: bool,
     strip_local_symbols: bool,
     address_significant: bool,
     reserved_l_names: &FxHashSet<&str>,
-    emitted_l_names: &mut FxHashSet<String>,
-) -> SymbolId {
+    emitted_l_names: &mut FxHashSet<Cow<'a, str>>,
+) -> Result<MachoSymbolId, ObjectError> {
     let (raw, verbatim) = decl.raw_name_and_verbatim();
-    let kind = match decl.kind {
-        SymbolKind::Function => ObjSymbolKind::Text,
-        SymbolKind::Data => ObjSymbolKind::Data,
-        SymbolKind::Tls => ObjSymbolKind::Tls,
-    };
     let scope = if is_extern {
-        SymbolScope::Dynamic
+        MachoSymScope::Extern
     } else {
         match (decl.linkage, decl.visibility) {
-            (Linkage::Local, _) => SymbolScope::Compilation,
-            (_, Visibility::Hidden) => SymbolScope::Linkage,
-            _ => SymbolScope::Dynamic,
+            (Linkage::Local, _) => MachoSymScope::Local,
+            (_, Visibility::Hidden) => MachoSymScope::PrivateExtern,
+            _ => MachoSymScope::Extern,
         }
     };
     let weak = matches!(decl.linkage, Linkage::Weak | Linkage::ExternalWeak) || decl.weak_import;
-    let flags = if retained {
-        let mut n_desc = macho::N_NO_DEAD_STRIP;
-        if weak {
-            n_desc |= if is_extern {
-                macho::N_WEAK_REF
-            } else {
-                macho::N_WEAK_DEF
-            };
-        }
-        SymbolFlags::MachO { n_desc }
+    let mut n_desc: u16 = 0;
+    if retained {
+        n_desc |= macho::N_NO_DEAD_STRIP;
+    }
+    if weak {
+        n_desc |= if is_extern {
+            macho::N_WEAK_REF
+        } else {
+            macho::N_WEAK_DEF
+        };
+    }
+
+    let (prefix, name) = if let Some(private_suffix) = macho_local_private_name_for_emit(
+        decl,
+        is_extern,
+        retained,
+        raw,
+        verbatim,
+        emit_debug,
+        strip_local_symbols,
+        address_significant,
+        reserved_l_names,
+        emitted_l_names,
+    ) {
+        (NamePrefix::LocalL, private_suffix)
+    } else if verbatim {
+        (NamePrefix::None, raw)
     } else {
-        SymbolFlags::None
+        (NamePrefix::Underscore, raw)
     };
 
-    let (emitted_name, suppress_mangling) = if let Some(private_name) =
-        macho_local_private_name_for_emit(
-            decl,
-            is_extern,
-            retained,
-            raw,
-            verbatim,
-            emit_debug,
-            strip_local_symbols,
-            address_significant,
-            reserved_l_names,
-            emitted_l_names,
-        )
-    {
-        (private_name, true)
-    } else {
-        (raw.as_bytes().to_vec(), verbatim)
-    };
-
-    if suppress_mangling {
-        obj.set_mangling(Mangling::None);
-    }
-    let sym_id = obj.add_symbol(Symbol {
-        name: emitted_name,
-        value: 0,
-        size: 0,
-        kind,
-        scope,
-        weak,
-        section: SymbolSection::Undefined,
-        flags,
-    });
-    if suppress_mangling {
-        obj.set_mangling(Mangling::MachO);
-    }
-    sym_id
+    writer.add_symbol(prefix, name, scope, decl.kind == SymbolKind::Tls, n_desc)
 }
 
 /// Returns `true` if `raw` matches a compiler-generated `alloc<digits>` or
@@ -1009,13 +761,6 @@ fn is_compiler_alloc_name(raw: &str) -> bool {
 #[inline]
 fn is_unwind_reserved_l_suffix(suffix: &str) -> bool {
     suffix == "wz_eh_frame_begin" || suffix.starts_with("wz_lsda_")
-}
-
-fn format_l_prefixed(raw: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + raw.len());
-    out.extend_from_slice(b"l_");
-    out.extend_from_slice(raw.as_bytes());
-    out
 }
 
 /// Backend-synthesized helper/stub functions with no user DWARF subprogram.
@@ -1148,18 +893,18 @@ fn macho_planned_private_l_suffix<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn macho_local_private_name_for_emit(
+fn macho_local_private_name_for_emit<'a>(
     decl: &SymbolDecl,
     is_extern: bool,
     retained: bool,
-    raw: &str,
+    raw: &'a str,
     verbatim: bool,
     emit_debug: bool,
     strip_local_symbols: bool,
     address_significant: bool,
     reserved_l_names: &FxHashSet<&str>,
-    emitted_l_names: &mut FxHashSet<String>,
-) -> Option<Vec<u8>> {
+    emitted_l_names: &mut FxHashSet<Cow<'a, str>>,
+) -> Option<&'a str> {
     let suffix = macho_planned_private_l_suffix(
         decl,
         is_extern,
@@ -1174,10 +919,10 @@ fn macho_local_private_name_for_emit(
     // Guard EVERY `l_` emission (including `l_`/`L_` and intrinsic rewrites) against
     // `emitted_l_names`, falling back to `_`-prefixed if already claimed so `emit_macho`
     // can never emit duplicate Mach-O symbols even when validation is skipped.
-    if !emitted_l_names.insert(suffix.to_owned()) {
+    if !emitted_l_names.insert(Cow::Borrowed(suffix)) {
         return None;
     }
-    Some(format_l_prefixed(suffix))
+    Some(suffix)
 }
 
 /// Zero-allocation canonical key `(prefix_tag, suffix)` for the exact Mach-O
@@ -1235,9 +980,9 @@ pub(crate) fn macho_emitted_name_from_key(key: (u8, &str)) -> String {
 /// emit `DW_AT_low_pc` + `DW_AT_high_pc` and omit `__DWARF,__debug_ranges`.
 fn compute_single_text_range(
     functions: &[crate::model::DefinedFunction],
-    placements: &FxHashMap<ObjSymbolId, (SectionId, u64, u64)>,
+    placements: &FxHashMap<ObjSymbolId, (MachoSectionId, u64, u64)>,
 ) -> Option<(ObjSymbolId, u32)> {
-    let mut shared_sec: Option<SectionId> = None;
+    let mut shared_sec: Option<MachoSectionId> = None;
     let mut min_off = u64::MAX;
     let mut first_sym: Option<ObjSymbolId> = None;
     let mut max_end = 0u64;
@@ -1265,368 +1010,65 @@ fn compute_single_text_range(
 }
 
 fn add_macho_common_symbol(
-    obj: &mut Object<'_>,
+    writer: &mut MachoWriter,
     decl: &SymbolDecl,
     size: u64,
     align: u64,
     retained: bool,
-) -> SymbolId {
+) -> Result<MachoSymbolId, ObjectError> {
     let (raw, verbatim) = decl.raw_name_and_verbatim();
     let scope = match decl.visibility {
-        Visibility::Hidden => SymbolScope::Linkage,
-        _ => SymbolScope::Dynamic,
+        Visibility::Hidden => MachoSymScope::PrivateExtern,
+        _ => MachoSymScope::Extern,
     };
-    let flags = if retained {
-        SymbolFlags::MachO {
-            n_desc: macho::N_NO_DEAD_STRIP,
-        }
+    let n_desc = if retained { macho::N_NO_DEAD_STRIP } else { 0 };
+    let prefix = if verbatim {
+        NamePrefix::None
     } else {
-        SymbolFlags::None
+        NamePrefix::Underscore
     };
-    if verbatim {
-        obj.set_mangling(Mangling::None);
-    }
-    let sym_id = obj.add_common_symbol(
-        Symbol {
-            name: raw.as_bytes().to_vec(),
-            value: 0,
-            size: 0,
-            kind: ObjSymbolKind::Data,
-            scope,
-            weak: false,
-            section: SymbolSection::Undefined,
-            flags,
-        },
-        size,
-        align,
-    );
-    if verbatim {
-        obj.set_mangling(Mangling::MachO);
-    }
-    sym_id
-}
-
-fn mark_macho_section_no_dead_strip(
-    obj: &mut Object<'_>,
-    sec_id: SectionId,
-    kind: ObjSectionKind,
-) {
-    let sec = obj.section_mut(sec_id);
-    let base = match sec.flags {
-        SectionFlags::MachO { flags } => flags,
-        _ => match kind {
-            ObjSectionKind::Text => macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
-            ObjSectionKind::UninitializedData => macho::S_ZEROFILL,
-            _ => macho::S_REGULAR,
-        },
-    };
-    sec.flags = SectionFlags::MachO {
-        flags: base | macho::S_ATTR_NO_DEAD_STRIP,
-    };
-}
-
-fn add_macho_local_label(obj: &mut Object<'_>, label: &str) -> SymbolId {
-    obj.set_mangling(Mangling::None);
-    let id = obj.add_symbol(Symbol {
-        name: label.as_bytes().to_vec(),
-        value: 0,
-        size: 0,
-        kind: ObjSymbolKind::Data,
-        scope: SymbolScope::Compilation,
-        weak: false,
-        section: SymbolSection::Undefined,
-        flags: SymbolFlags::None,
-    });
-    obj.set_mangling(Mangling::MachO);
-    id
+    let sym_id = writer.add_symbol(prefix, raw, scope, false, n_desc)?;
+    let sec_id = writer.standard_section(StdSection::Common);
+    writer.add_symbol_bss(sym_id, sec_id, size, align)?;
+    Ok(sym_id)
 }
 
 fn get_or_create_custom_section(
-    obj: &mut Object<'_>,
-    map: &mut FxHashMap<(Vec<u8>, Vec<u8>), SectionId>,
+    writer: &mut MachoWriter,
+    map: &mut FxHashMap<(Vec<u8>, Vec<u8>), MachoSectionId>,
     spec: &str,
-    default_seg: &[u8],
-    kind: ObjSectionKind,
-    explicit_flags: Option<u32>,
-) -> SectionId {
-    let default_seg_str = std::str::from_utf8(default_seg).unwrap_or("__DATA");
-    let (seg, sect, parsed_flags) =
-        match crate::validate::parse_macho_section_spec(spec, default_seg_str) {
-            Ok((s, n, f)) => (s.as_bytes().to_vec(), n.as_bytes().to_vec(), f),
-            Err(_) => match spec.split_once(',') {
-                Some((s, n)) => (s.as_bytes().to_vec(), n.as_bytes().to_vec(), None),
-                None => (default_seg.to_vec(), spec.as_bytes().to_vec(), None),
-            },
-        };
-    let key = (seg.clone(), sect.clone());
+    default_seg: &str,
+    default_flags: u32,
+    is_zerofill: bool,
+) -> Result<MachoSectionId, ObjectError> {
+    let (seg, sect, parsed_flags) = match crate::validate::parse_macho_section_spec(spec, default_seg)
+    {
+        Ok((s, n, f)) => (s.as_bytes(), n.as_bytes(), f),
+        Err(_) => match spec.split_once(',') {
+            Some((s, n)) => (s.as_bytes(), n.as_bytes(), None),
+            None => (default_seg.as_bytes(), spec.as_bytes(), None),
+        },
+    };
+    let key = (seg.to_vec(), sect.to_vec());
     if let Some(&id) = map.get(&key) {
-        return id;
+        return Ok(id);
     }
-    let id = obj.add_section(seg, sect, kind);
-    if let Some(flags) = explicit_flags.or(parsed_flags) {
-        obj.section_mut(id).flags = SectionFlags::MachO { flags };
-    }
+    let flags = parsed_flags.unwrap_or(default_flags);
+    let id = writer.add_section(seg, sect, flags, is_zerofill)?;
     map.insert(key, id);
-    id
+    Ok(id)
 }
 
 fn resolve_sym(
-    map: &FxHashMap<ObjSymbolId, SymbolId>,
+    map: &FxHashMap<ObjSymbolId, MachoSymbolId>,
     id: ObjSymbolId,
-) -> Result<SymbolId, ObjectError> {
+) -> Result<MachoSymbolId, ObjectError> {
     map.get(&id).copied().ok_or_else(|| {
         ObjectError::UnresolvedSymbol {
             symbol: id,
             context: "Mach-O relocation emission".into(),
         }
     })
-}
-
-fn macho_unsigned64_flags(arch: Arch) -> RelocationFlags {
-    match arch {
-        Arch::AArch64 => RelocationFlags::MachO {
-            r_type: macho::ARM64_RELOC_UNSIGNED,
-            r_pcrel: false,
-            r_length: 3,
-        },
-        Arch::X86_64 => RelocationFlags::MachO {
-            r_type: macho::X86_64_RELOC_UNSIGNED,
-            r_pcrel: false,
-            r_length: 3,
-        },
-    }
-}
-
-fn macho_subtractor64_flags(arch: Arch) -> RelocationFlags {
-    match arch {
-        Arch::AArch64 => RelocationFlags::MachO {
-            r_type: macho::ARM64_RELOC_SUBTRACTOR,
-            r_pcrel: false,
-            r_length: 3,
-        },
-        Arch::X86_64 => RelocationFlags::MachO {
-            r_type: macho::X86_64_RELOC_SUBTRACTOR,
-            r_pcrel: false,
-            r_length: 3,
-        },
-    }
-}
-
-fn map_macho_reloc(
-    owner: ObjSymbolId,
-    arch: Arch,
-    kind: RelocKind,
-    addend: i64,
-) -> Result<(RelocationFlags, i64), ObjectError> {
-    let sub_bias = |bias: i64| -> Result<i64, ObjectError> {
-        addend.checked_sub(bias).ok_or_else(|| {
-            ObjectError::InvalidRelocationAddend {
-                symbol: owner,
-                kind,
-                addend,
-                reason: format!("addend underflows when subtracting Mach-O PC-relative bias {bias}"),
-            }
-        })
-    };
-
-    let mapped = match (arch, kind) {
-        // ARM64 Mach-O relocations
-        (Arch::AArch64, RelocKind::Subtractor64) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_SUBTRACTOR,
-                r_pcrel: false,
-                r_length: 3,
-            },
-            0,
-        ),
-        (Arch::AArch64, RelocKind::Abs64) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_UNSIGNED,
-                r_pcrel: false,
-                r_length: 3,
-            },
-            addend,
-        ),
-        (Arch::AArch64, RelocKind::Abs32) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_UNSIGNED,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (Arch::AArch64, RelocKind::Arm64Branch26 | RelocKind::Arm64Call26) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_BRANCH26,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (Arch::AArch64, RelocKind::Arm64Page21) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_PAGE21,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (
-            Arch::AArch64,
-            RelocKind::Arm64PageOff12
-            | RelocKind::Arm64PageOff12LdSt1
-            | RelocKind::Arm64PageOff12LdSt2
-            | RelocKind::Arm64PageOff12LdSt4
-            | RelocKind::Arm64PageOff12LdSt8
-            | RelocKind::Arm64PageOff12LdSt16,
-        ) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_PAGEOFF12,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (Arch::AArch64, RelocKind::Arm64GotLoadPage21) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_GOT_LOAD_PAGE21,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            0,
-        ),
-        (Arch::AArch64, RelocKind::Arm64GotLoadPageOff12) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            0,
-        ),
-        (Arch::AArch64, RelocKind::Arm64PointerToGot) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_POINTER_TO_GOT,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            0,
-        ),
-        (Arch::AArch64, RelocKind::Arm64TlvpLoadPage21) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGE21,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            0,
-        ),
-        (Arch::AArch64, RelocKind::Arm64TlvpLoadPageOff12) => (
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            0,
-        ),
-
-        // x86-64 Mach-O relocations
-        // Note: `object::write::macho_adjust_addend` adds +4/+5/+6/+8 for r_pcrel=true,
-        // so semantic PC-relative relocs subtract that bias so implicit disp32 = `addend`.
-        (Arch::X86_64, RelocKind::Subtractor64) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_SUBTRACTOR,
-                r_pcrel: false,
-                r_length: 3,
-            },
-            0,
-        ),
-        (Arch::X86_64, RelocKind::Abs64) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_UNSIGNED,
-                r_pcrel: false,
-                r_length: 3,
-            },
-            addend,
-        ),
-        (Arch::X86_64, RelocKind::Abs32) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_UNSIGNED,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (Arch::X86_64, RelocKind::PcRel32) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_SIGNED,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            addend,
-        ),
-        (Arch::X86_64, RelocKind::PcRel32Off1) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_SIGNED_1,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(5)?,
-        ),
-        (Arch::X86_64, RelocKind::PcRel32Off2) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_SIGNED_2,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(6)?,
-        ),
-        (Arch::X86_64, RelocKind::PcRel32Off4) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_SIGNED_4,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(8)?,
-        ),
-        (Arch::X86_64, RelocKind::CallRel32) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_BRANCH,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(4)?,
-        ),
-        (Arch::X86_64, RelocKind::GotPcRel32) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_GOT,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(4)?,
-        ),
-        (Arch::X86_64, RelocKind::GotLoadPcRel32) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_GOT_LOAD,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(4)?,
-        ),
-        (Arch::X86_64, RelocKind::TlsTlvX86) => (
-            RelocationFlags::MachO {
-                r_type: macho::X86_64_RELOC_TLV,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            sub_bias(4)?,
-        ),
-
-        _ => {
-            return Err(ObjectError::EmitError(format!(
-                "unsupported Mach-O relocation {kind:?} on {arch}"
-            )));
-        }
-    };
-    Ok(mapped)
 }
 
 #[cfg(test)]

@@ -142,6 +142,81 @@ fn find_uplifted_sidecar(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Unquotes one POSIX single-quoted word produced by [`quote_sh`], returning
+/// `(unescaped_word, remaining_slice)`.
+fn unquote_sh(input: &str) -> Option<(String, &str)> {
+    let mut rest = input.strip_prefix('\'')?;
+    let mut out = String::new();
+    loop {
+        let quote_pos = rest.find('\'')?;
+        out.push_str(&rest[..quote_pos]);
+        rest = &rest[quote_pos + 1..];
+        if let Some(after_escape) = rest.strip_prefix("\\''") {
+            out.push('\'');
+            rest = after_escape;
+        } else {
+            return Some((out, rest));
+        }
+    }
+}
+
+/// Parses a regular `#!/bin/sh` build-script shim produced by [`shim_text`] into
+/// `(real_inner_exe, depot_root)`. Fail-closed: rejects unexpected headers, trailing
+/// text, empty paths, or embedded NUL bytes.
+fn parse_text_shim(bytes: &[u8]) -> Option<(PathBuf, PathBuf)> {
+    if !bytes.starts_with(SHIM_PREFIX) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "#!/bin/sh" {
+        return None;
+    }
+    let exec_line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let rest = exec_line.strip_prefix("exec ")?;
+    let (_me, rest) = unquote_sh(rest)?;
+    let rest = rest.strip_prefix(' ')?.strip_prefix(SHIM_MODE_ARG)?.strip_prefix(' ')?;
+    let (real, rest) = unquote_sh(rest)?;
+    let rest = rest.strip_prefix(' ')?;
+    let (root, rest) = unquote_sh(rest)?;
+    if rest != " \"$@\"" || real.is_empty() || root.is_empty() || real.contains('\0') || root.contains('\0') {
+        return None;
+    }
+    Some((PathBuf::from(real), PathBuf::from(root)))
+}
+
+/// Reads `(real, depot_root)` from a materialized regular `#!/bin/sh` shim at `path`.
+/// Never follows a symlink and enforces [`SHIM_LIMIT_BYTES`].
+fn read_text_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let file = open_unfollowed(path).ok()?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.len() <= SHIM_LIMIT_BYTES => {}
+        _ => return None,
+    }
+    let mut bytes = Vec::new();
+    if file.take(SHIM_LIMIT_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > SHIM_LIMIT_BYTES {
+        return None;
+    }
+    parse_text_shim(&bytes)
+}
+
+/// Reads `(real, depot_root)` for a build-script shim invoked via `argv[0]`.
+///
+/// Checks the symlink sidecar first (`<path>.wz-shim` or Cargo-uplifted sibling), then
+/// falls back to parsing the materialized regular `#!/bin/sh` shim at `path`. Because
+/// [`materialize_symlink_shim`] atomically renames the regular shim onto `path` strictly
+/// before removing `<path>.wz-shim`, a concurrent `run-build-script` process that was
+/// `execve`'d through the symlink just before materialization always resolves `(real, root)`.
+pub(super) fn read_shim(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    if let Some(pair) = read_symlink_shim(path) {
+        return Some(pair);
+    }
+    read_text_shim(path)
+}
+
 /// Reads `(real, depot_root)` from `<path>.wz-shim` when valid (falling back to the
 /// sibling sidecar for Cargo-uplifted `build-script-*` symlinks). Fail-closed: never
 /// follows a symlink, enforces the size cap, and checks the exact header.
@@ -437,6 +512,9 @@ mod tests {
             assert_eq!(mat_meta.modified().unwrap(), inner_mtime);
             assert!(wears_shim(&exe));
             assert!(!sidecar_path(&exe).unwrap().exists());
+            // A concurrent build-script process execve'd through the symlink before
+            // materialization still resolves `(real, root)` after `.wz-shim` is removed.
+            assert_eq!(read_shim(&exe), Some((got_real, got_root)));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -515,5 +593,29 @@ mod tests {
         let _ = std::fs::remove_file(&uplifted);
         std::os::unix::fs::symlink("/bin/whizzler", &uplifted).unwrap();
         assert_eq!(read_symlink_shim(&uplifted), Some((real, depot_root)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yields_read_shim_parses_materialized_text_shim_with_quotes() {
+        let dir = scratch_dir("yields-read-materialized");
+        let exe = dir.join("build_script_build");
+        let real = PathBuf::from("/tmp/it's here/build_script_build.wz-inner");
+        let root = PathBuf::from("/tmp/my 'depot' root/ed1");
+        let text = shim_text("/opt/it's/whizzler", real.to_str().unwrap(), root.to_str().unwrap());
+        std::fs::write(&exe, &text).unwrap();
+        assert_eq!(read_symlink_shim(&exe), None);
+        assert_eq!(read_shim(&exe), Some((real, root)));
+
+        // Non-shim or malformed files fail closed.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"\xcf\xfa\xed\xfe binary").unwrap();
+        assert_eq!(read_shim(&plain), None);
+        let extra_line = dir.join("extra");
+        std::fs::write(&extra_line, format!("{text}echo sneaky\n")).unwrap();
+        assert_eq!(read_shim(&extra_line), None);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        assert_eq!(read_shim(&link), None);
     }
 }

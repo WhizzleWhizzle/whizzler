@@ -18,7 +18,7 @@ use crate::envplan::names;
 use crate::seams::{CargoRun, CompileAsk, Ctx, DiagSink, JournalEntry, PoolVerdict, RunJournal};
 use berth::{
     CrewIdentity, acquire_berth_paced, affinity_key, badge_fingerprint, badge_text, berth_count,
-    berth_order, lane_for,
+    berth_order, effective_berth_count, lane_for, POOL_WORKERS_ENV,
 };
 use wire::{CrewLine, CrewOrder, FrameVerdict};
 
@@ -94,6 +94,53 @@ fn read_ram_cache_mb(env: &ConductorEnv) -> Option<usize> {
     raw.parse::<usize>().ok().filter(|mb| *mb > 0)
 }
 
+fn explicit_pool_workers(env: &ConductorEnv, knob_size: Option<u32>) -> Option<u32> {
+    if let Some(n) = knob_size {
+        return Some(n);
+    }
+    env.text(POOL_WORKERS_ENV)
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(u32::from(crate::poolmap::BERTH_LIMIT_COUNT)))
+}
+
+fn is_cold_tree_env(env: &ConductorEnv) -> bool {
+    env.get(names::TREE_FRESH).is_some() || env.get(names::TREE_COLD).is_some()
+}
+
+/// Computes per-request `(soft_rss_mb, max_rss_mb)` ceilings so `worker_cap * soft_rss_mb`
+/// stays within ~40% of physical host RAM while keeping `>= 1024 MiB` soft RSS on `>= 24 GiB`
+/// hosts (avoiding mid-build worker recycling on large cold builds).
+pub(crate) fn dynamic_request_rss_budget_mb(total_ram_mib: Option<u64>, worker_cap: usize) -> (u32, u32) {
+    let workers = worker_cap.max(1) as u64;
+    let Some(ram_mib) = total_ram_mib.filter(|&r| r > 0) else {
+        let fallback = worker_memory_budget_for_ram(None);
+        return (fallback.soft_rss_mb, fallback.max_rss_mb);
+    };
+    let aggregate_budget_mib = (ram_mib.saturating_mul(40)) / 100;
+    let per_worker_share = aggregate_budget_mib / workers;
+    let floor = if ram_mib >= RAM_TIER_HIGH_MIB { 1024 } else { 256 };
+    let soft = per_worker_share.clamp(floor, 1536) as u32;
+    let max = ((u64::from(soft).saturating_mul(3)) / 2).clamp(u64::from(soft) + 256, 2048) as u32;
+    (soft, max)
+}
+
+/// Injects dynamic per-request `WHIZZLER_WORKER_SOFT_RSS_MB` and `WHIZZLER_WORKER_MAX_RSS_MB`
+/// into a pool request's environment unless explicitly set by the user (preserving `"0"`).
+pub(crate) fn apply_request_rss_budget(
+    env: &mut ConductorEnv,
+    total_ram_mib: Option<u64>,
+    worker_cap: usize,
+) {
+    let (soft, max) = dynamic_request_rss_budget_mb(total_ram_mib, worker_cap);
+    if env.present_value(names::WORKER_SOFT_RSS_MB).is_none() {
+        env.set(names::WORKER_SOFT_RSS_MB, soft.to_string());
+    }
+    if env.present_value(names::WORKER_MAX_RSS_MB).is_none() {
+        env.set(names::WORKER_MAX_RSS_MB, max.to_string());
+    }
+}
+
 /// Offers one compile to the pool; `NotHandled` means the caller spawns rustc.
 pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
     if !crew_permitted() {
@@ -103,7 +150,9 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
     let self_exe = std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_default();
     // The pool knobs are the binary's own: they never reach the compiler's environment
     // (§3.2.4), so they come from this process.
-    let knobs = crate::envplan::knobs::Knobs::read(&ConductorEnv::inherit());
+    let proc_env = ConductorEnv::inherit();
+    let knobs = crate::envplan::knobs::Knobs::read(&proc_env);
+    let berths = explicit_pool_workers(&proc_env, knobs.pool_size);
     if ask.changed_files.is_empty() {
         let started = SystemTime::now();
         if let Some((artifact, verdict)) = crate::hotedit::try_in_cargo_exe_splice(ask, &home, &self_exe, &knobs, sink) {
@@ -112,7 +161,23 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
             return verdict;
         }
     }
-    let shaped = crate::hotedit::shape_request(ask);
+    let mut shaped = crate::hotedit::shape_request(ask);
+    let active_seats = shaped.env.text(names::SLOT_COUNT).and_then(|raw| {
+        let parsed = raw.trim().parse::<usize>().ok()?;
+        (parsed > 0).then_some(parsed)
+    });
+    let total_ram_mib = host_total_memory_mib();
+    let cold_tree = is_cold_tree_env(&shaped.env);
+    if cold_tree {
+        let worker_cap = usize::from(effective_berth_count(
+            berths,
+            berth::host_berth_cpus(),
+            active_seats,
+            true,
+            total_ram_mib,
+        ));
+        apply_request_rss_budget(&mut shaped.env, total_ram_mib, worker_cap);
+    }
     let ram_cache_mb = read_ram_cache_mb(&shaped.env);
     let force_vault = std::env::var_os("WHIZZLER_FORCE_PRUNE_VAULT").is_some_and(|v| v == "1");
     let order = CrewOrder {
@@ -131,7 +196,7 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
         home: &home,
         self_exe: &self_exe,
         explicit_exe: knobs.pool_exe.as_deref(),
-        berths: knobs.pool_size,
+        berths,
         rustc: ask.rustc,
         engine_id: ask.engine_id,
         plugin: ask.plugin,
@@ -209,7 +274,8 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
         (parsed > 0).then_some(parsed)
     });
     let host_cpus = berth::host_berth_cpus();
-    let count = berth_count(job.berths, host_cpus, active_seats);
+    let cold_tree = is_cold_tree_env(job.env);
+    let count = effective_berth_count(job.berths, host_cpus, active_seats, cold_tree, host_total_memory_mib());
     let key = affinity_key(job.krate, &job.order.args, job.order.delta_rlib.as_deref());
     let mark_for = |(whizzlerd, loaded): &(PathBuf, PathBuf)| {
         CrewIdentity {
@@ -231,20 +297,34 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
     } else {
         BUSY_WAIT_TIMEOUT
     };
-    let mut active_builds_cache: Option<usize> = None;
-    let Some((hold, mut spawn_gate)) = acquire_berth_paced(
-        job.home,
-        lane,
-        &order,
-        &mark,
-        job.order.prewarm,
-        busy_wait,
-        |live_count| {
-            let active_builds = *active_builds_cache
-                .get_or_insert_with(|| crate::budget::SeatBoard::active_build_count(job.home).max(1));
-            live_berth_wait_for(job, active_builds, live_count, usize::from(count))
-        },
-    ) else {
+    let cold_forced = job.berths.is_some()
+        || wz_runtime::conductor::env_registry::flag_is_on(job.env.get(names::POOL_COLD))
+        || wz_runtime::conductor::env_registry::flag_is_on(std::env::var_os(names::POOL_COLD).as_deref());
+    let cold_live_only = cold_tree && !job.order.prewarm && !cold_forced;
+    let Some((hold, mut spawn_gate)) = (if cold_live_only {
+        // Automatic cold pooling is opportunistic live-worker reuse only: claim an
+        // already-live idle worker immediately (zero spawn, zero wait, zero new RSS),
+        // else fall straight through to direct `rustc` so fresh cold builds never suffer
+        // cold daemon spawn storms or RSS bloat.
+        berth::try_claim_live_or_partition(job.home, lane, &order, &mark)
+            .ok()
+            .map(|h| (h, None))
+    } else {
+        let mut active_builds_cache: Option<usize> = None;
+        acquire_berth_paced(
+            job.home,
+            lane,
+            &order,
+            &mark,
+            job.order.prewarm,
+            busy_wait,
+            |live_count| {
+                let active_builds = *active_builds_cache
+                    .get_or_insert_with(|| crate::budget::SeatBoard::active_build_count(job.home).max(1));
+                live_berth_wait_for(job, active_builds, live_count, usize::from(count))
+            },
+        )
+    }) else {
         return Err(None);
     };
     let files = &hold.files;
@@ -311,18 +391,18 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
 /// How long a request waits for a busy live worker before cold-spawning a new
 /// `whizzlerd-v2` (~400-550 ms wall / ~2 s CPU / ~160 MB RSS per cold spawn).
 /// - Prewarm returns `Duration::ZERO`.
-/// - Warm / incremental builds (`TREE_FRESH` unset, including delta edits, single-edit
-///   Cargo fallbacks, and `parallel_4_edit`) wait 300 ms for a resident warm worker before
-///   ever paying a 500 ms / 2 s CPU cold spawn.
-/// - Cold (`TREE_FRESH`) builds start their initial `COLD_SPAWN_CONCURRENCY` workers
-///   immediately when `live_count == 0`, then wait 100 ms (`live_count < 4`) or 150 ms
-///   (`live_count >= 4` or `active_builds >= 2`) so small/medium workspaces reuse warm
-///   workers while large workspaces (`helix`) ramp cleanly to full concurrency.
+/// - Warm / incremental builds (`TREE_FRESH` and `TREE_COLD` unset, including delta edits,
+///   single-edit Cargo fallbacks, and `parallel_4_edit`) wait 300 ms for a resident warm
+///   worker before ever paying a 500 ms / 2 s CPU cold spawn.
+/// - Cold (`TREE_FRESH` or `TREE_COLD`) builds start their initial `COLD_SPAWN_CONCURRENCY`
+///   workers immediately when `live_count == 0`, then wait 100 ms (`live_count < 4`) or
+///   150 ms (`live_count >= 4` or `active_builds >= 2`) so small/medium workspaces reuse
+///   warm workers while large workspaces (`helix`) ramp cleanly to full concurrency.
 fn live_berth_wait_for(job: &CrewJob<'_>, active_builds: usize, live_count: usize, _cold_cap: usize) -> Duration {
     if job.order.prewarm {
         return Duration::ZERO;
     }
-    let cold_tree = job.env.get(names::TREE_FRESH).is_some();
+    let cold_tree = is_cold_tree_env(job.env);
     if !cold_tree || !job.order.changed_files.is_empty() {
         return Duration::from_millis(300);
     }
@@ -1233,6 +1313,65 @@ mod prewarm_tests {
             Duration::from_millis(150),
             "concurrent cold TREE_FRESH builds wait 150ms to avoid spawn storms"
         );
+
+        // Cold builds with TREE_COLD alone (e.g. incremental=true in Cargo.toml) must follow
+        // the exact same cold berth-wait policy as TREE_FRESH.
+        let cold_only = ConductorEnv::from_text_pairs(&[(names::TREE_COLD, "1")]);
+        assert_eq!(
+            live_berth_wait_for(&make_job(&cold_only, false, vec![]), 1, 0, 14),
+            Duration::ZERO,
+            "cold TREE_COLD builds boot initial workers immediately at live_count == 0"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&cold_only, false, vec![]), 1, 2, 14),
+            Duration::from_millis(100),
+            "cold TREE_COLD builds wait 100ms when 1..3 live workers exist"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&cold_only, false, vec![]), 1, 4, 14),
+            Duration::from_millis(150),
+            "cold TREE_COLD builds wait 150ms when >= 4 live workers exist"
+        );
+        assert_eq!(
+            live_berth_wait_for(&make_job(&cold_only, false, vec![]), 2, 1, 14),
+            Duration::from_millis(150),
+            "concurrent cold TREE_COLD builds wait 150ms"
+        );
+    }
+
+    #[test]
+    fn dynamic_request_rss_budget_scales_to_40_percent_host_ram_and_respects_overrides() {
+        // 36 GiB M4 Pro with 14 workers: 40% = 14745 MiB -> 1053 soft / 1579 max.
+        let (soft36, max36) = dynamic_request_rss_budget_mb(Some(36 * 1024), 14);
+        assert!((1024..=1280).contains(&soft36), "36 GiB / 14w soft={soft36}");
+        assert!(u64::from(soft36) * 14 <= (36 * 1024 * 40) / 100);
+        assert!((1536..=2048).contains(&max36), "36 GiB / 14w max={max36}");
+
+        // 24 GiB MBP with 10 workers: keeps >= 1024 MiB soft / 1536 MiB max to avoid mid-build recycles.
+        let (soft24, max24) = dynamic_request_rss_budget_mb(Some(24 * 1024), 10);
+        assert!(soft24 >= 1024 && max24 >= 1536, "24 GiB / 10w soft={soft24} max={max24}");
+
+        // 16 GiB with 8 workers & 8 GiB with 8 workers scale cleanly.
+        let (soft16, _) = dynamic_request_rss_budget_mb(Some(16 * 1024), 8);
+        let (soft8, _) = dynamic_request_rss_budget_mb(Some(8 * 1024), 8);
+        assert!(soft16 > soft8 && soft8 >= 360, "soft16={soft16} soft8={soft8}");
+
+        // Unknown RAM falls back cleanly to conservative floor.
+        assert_eq!(dynamic_request_rss_budget_mb(None, 10), (360, 576));
+
+        // `apply_request_rss_budget` injects defaults without clobbering explicit user overrides.
+        let mut auto_env = ConductorEnv::default();
+        apply_request_rss_budget(&mut auto_env, Some(36 * 1024), 14);
+        assert_eq!(auto_env.text(names::WORKER_SOFT_RSS_MB), Some(soft36.to_string().as_str()));
+        assert_eq!(auto_env.text(names::WORKER_MAX_RSS_MB), Some(max36.to_string().as_str()));
+
+        let mut pinned = ConductorEnv::from_text_pairs(&[
+            (names::WORKER_SOFT_RSS_MB, "0"),
+            (names::WORKER_MAX_RSS_MB, "4096"),
+        ]);
+        apply_request_rss_budget(&mut pinned, Some(36 * 1024), 14);
+        assert_eq!(pinned.text(names::WORKER_SOFT_RSS_MB), Some("0"));
+        assert_eq!(pinned.text(names::WORKER_MAX_RSS_MB), Some("4096"));
     }
 
     #[test]

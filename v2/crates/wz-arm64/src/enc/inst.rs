@@ -363,6 +363,15 @@ pub enum SysReg {
     Fpsr,
     CntvctEl0,
     CntfrqEl0,
+    /// Architectural/implementation-defined system register encoded directly via
+    /// `(op0, op1, CRn, CRm, op2)` (`S<op0>_<op1>_C<CRn>_C<CRm>_<op2>`, `op0 in 2..=3`).
+    Raw {
+        op0: u8,
+        op1: u8,
+        crn: u8,
+        crm: u8,
+        op2: u8,
+    },
 }
 
 impl SysReg {
@@ -377,6 +386,19 @@ impl SysReg {
             SysReg::Fpsr => (3, 3, 4, 4, 1),
             SysReg::CntvctEl0 => (3, 3, 14, 0, 2),
             SysReg::CntfrqEl0 => (3, 3, 14, 0, 0),
+            SysReg::Raw {
+                op0,
+                op1,
+                crn,
+                crm,
+                op2,
+            } => (
+                op0 as u32,
+                op1 as u32,
+                crn as u32,
+                crm as u32,
+                op2 as u32,
+            ),
         }
     }
 }

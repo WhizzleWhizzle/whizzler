@@ -13,14 +13,49 @@ use crate::envplan::knobs::Knobs;
 use crate::envplan::names;
 use crate::seams::CpuBudget;
 
-pub use seats::{clamp_child_qos, take_seat, SeatBoard, SeatHold, SCHEDULER_LEAF};
+pub use seats::{
+    active_unit_count, clamp_child_qos, register_active_unit, take_seat, ActiveUnitGuard, SeatBoard, SeatHold,
+    SCHEDULER_LEAF,
+};
 
 /// Most frontend threads the adaptive rule hands out on warm builds.
 pub const FRONTEND_THREADS_LIMIT: u32 = 4;
 /// Most frontend threads the adaptive rule hands out on solo cold direct-`rustc` builds.
 pub const COLD_FRONTEND_THREADS_LIMIT: u32 = 6;
+/// Upper bound for dynamic solo-tail direct-`rustc` `-Zthreads` scaling.
+/// Capped at 8 (matching Apple Silicon / workstation P-core sweet spot and avoiding
+/// the 5x `TyCtxt` `mir_lower` contention cliff seen at `-Zthreads=10`).
+pub const DYNAMIC_SOLO_ZTHREADS_LIMIT: u32 = 8;
+/// Upper bound for dynamic pair-tail (`active == 2`) direct-`rustc` `-Zthreads` scaling.
+pub const DYNAMIC_PAIR_ZTHREADS_LIMIT: u32 = 6;
+/// Fixed `-Zthreads` target for resident `whizzlerd-v2` `Lane::Many` workers on cold wide bursts
+/// (matching prewarm so workers never initialize Rayon at 6..8 threads).
+pub const POOL_WIDE_ZTHREADS: u32 = 2;
 /// The battery probe (`pmset`) gets at most this long.
 pub const BATTERY_PROBE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Dynamic `-Zthreads` selection for direct `rustc` invocations based on the number of
+/// concurrently active compile units (`active_units >= 1`) and logical host CPUs.
+///
+/// - Solo tail (`active == 1`): `min(host_cpus.saturating_sub(2).max(4), 8)` (capped to `host_cpus`).
+/// - Low/medium concurrency (`active == 2..=6`): `(host_cpus / 2).clamp(2, 6)` (keeping heavy
+///   mid-build crates on the proven cold-direct `-Zthreads=6` sweet spot even when short-lived
+///   leaf crates are still finishing at launch time).
+/// - Wide burst (`active >= 7`): `(host_cpus / 3).clamp(2, 4)` (capped to `host_cpus`)
+///   so `active * Zthreads` avoids 14×10 oversubscription without crippling crates to 2 threads.
+pub fn dynamic_direct_zthreads(active_units: usize, host_cpus: usize) -> u32 {
+    let cpus = host_cpus.max(1);
+    if cpus < 4 {
+        return 1;
+    }
+    let active = active_units.max(1);
+    let raw = match active {
+        1 => cpus.saturating_sub(2).max(4).min(DYNAMIC_SOLO_ZTHREADS_LIMIT as usize),
+        2..=6 => (cpus / 2).clamp(2, DYNAMIC_PAIR_ZTHREADS_LIMIT as usize),
+        _ => (cpus / 3).clamp(2, 4),
+    };
+    raw.min(cpus) as u32
+}
 
 /// The resolved budget for one build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,18 +155,23 @@ fn parse_explicit_jobs_from_args<'a>(args: impl IntoIterator<Item = &'a std::ffi
 /// The battery is only probed for an attended session: an unattended one gets the full
 /// machine whatever the power source.
 pub fn read_host_load(env: &ConductorEnv) -> HostLoad {
-    let logical_cores =
-        std::thread::available_parallelism().map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX)).unwrap_or(1);
-    let attended = someone_watching(env, cfg!(any(target_os = "macos", windows)));
-    let on_battery = attended && running_on_battery();
     let home = env
         .present_value(names::HOME)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(whizzler_depot::home_base);
+    read_host_load_in(env, &home)
+}
+
+/// Like [`read_host_load`], reusing a pre-resolved `$WHIZZLER_HOME` path.
+pub fn read_host_load_in(env: &ConductorEnv, home: &Path) -> HostLoad {
+    let logical_cores =
+        std::thread::available_parallelism().map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX)).unwrap_or(1);
+    let attended = someone_watching(env, cfg!(any(target_os = "macos", windows)));
+    let on_battery = attended && running_on_battery();
     let active_builds = if wz_runtime::conductor::env_registry::flag_is_on(env.get(names::CPU_SHARING_OFF)) {
         1
     } else {
-        SeatBoard::active_build_count(&home).saturating_add(1)
+        SeatBoard::active_build_count(home).saturating_add(1)
     };
     let cli_jobs = if cfg!(test) {
         None
@@ -709,5 +749,37 @@ mod tests {
         let explicit = Knobs { cpu_frontend: Some(2), ..Knobs::default() };
         let pinned = plan_cpu_for_build(CpuBudget::Adaptive, &explicit, &load(14, true, false), true);
         assert_eq!(pinned.frontend_threads, 2);
+    }
+
+    #[test]
+    fn dynamic_direct_zthreads_scales_solo_pair_and_wide_bursts() {
+        // 14-core Apple M4 Pro: solo=8, active 2..=6=6, wide burst >=7=4.
+        assert_eq!(dynamic_direct_zthreads(1, 14), 8);
+        assert_eq!(dynamic_direct_zthreads(2, 14), 6);
+        assert_eq!(dynamic_direct_zthreads(3, 14), 6);
+        assert_eq!(dynamic_direct_zthreads(6, 14), 6);
+        assert_eq!(dynamic_direct_zthreads(7, 14), 4);
+        assert_eq!(dynamic_direct_zthreads(14, 14), 4);
+
+        // 10-core Apple M1 Max: solo=8, active 2..=6=5, wide burst >=7=3.
+        assert_eq!(dynamic_direct_zthreads(1, 10), 8);
+        assert_eq!(dynamic_direct_zthreads(2, 10), 5);
+        assert_eq!(dynamic_direct_zthreads(4, 10), 5);
+        assert_eq!(dynamic_direct_zthreads(10, 10), 3);
+
+        // 8-core, 4-core, 32-core, and tiny <4-core hosts.
+        assert_eq!(dynamic_direct_zthreads(1, 8), 6);
+        assert_eq!(dynamic_direct_zthreads(2, 8), 4);
+        assert_eq!(dynamic_direct_zthreads(4, 8), 4);
+        assert_eq!(dynamic_direct_zthreads(8, 8), 2);
+        assert_eq!(dynamic_direct_zthreads(1, 4), 4);
+        assert_eq!(dynamic_direct_zthreads(2, 4), 2);
+        assert_eq!(dynamic_direct_zthreads(8, 4), 2);
+        assert_eq!(dynamic_direct_zthreads(1, 32), 8);
+        assert_eq!(dynamic_direct_zthreads(2, 32), 6);
+        assert_eq!(dynamic_direct_zthreads(4, 32), 6);
+        assert_eq!(dynamic_direct_zthreads(8, 32), 4);
+        assert_eq!(dynamic_direct_zthreads(1, 2), 1);
+        assert_eq!(dynamic_direct_zthreads(0, 14), 8);
     }
 }

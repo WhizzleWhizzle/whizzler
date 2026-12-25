@@ -14,6 +14,7 @@ use wz_regalloc::{
 use wz_target::{ObjectFormat, OptLevel, Os};
 
 use crate::{CodegenError, FxHashMap, NounwindSyms, OutlinedFunction};
+use crate::enc::asm::AsmScratch;
 use crate::enc::{
     A64Inst, AddSubOp, AddrMode, AsmOutput, Assembler, BarrierOpt, CarryOp, CcmpRhs, Cond,
     CondCmpOp, CondSelOp, DataProc1Op, Extend, FpMemSize, FpSize, Gpr, Label, LdStOp,
@@ -85,6 +86,7 @@ struct Emitter<'a> {
     copy_dyn_32_sym: Option<SymRef>,
     nounwind_syms: Option<&'a NounwindSyms>,
     has_inline_asm: bool,
+    is_naked: bool,
     dedup_traps: bool,
     opt_cache_enabled: bool,
     min_opt_offset: u32,
@@ -97,6 +99,8 @@ struct Emitter<'a> {
     x17_sp_base: Option<i64>,
     /// Per-block GPR immediate cache (`x0..=x30`) for immediate reuse and `xzr` zero stores.
     gpr_imm_cache: [Option<u64>; 31],
+    /// Monotonic cursor into `alloc.edits` for `O(1)` sequential `UsePt`/`DefPt` emission.
+    edit_cursor: usize,
 }
 
 #[allow(dead_code)]
@@ -151,8 +155,36 @@ pub fn emit_function_with_opt_and_nounwind(
     opt_level: OptLevel,
     nounwind_syms: Option<&NounwindSyms>,
 ) -> Result<EmitOutput, CodegenError> {
+    let mut asm_scratch = AsmScratch::default();
+    emit_function_with_opt_nounwind_and_scratch(
+        mi,
+        l,
+        alloc,
+        layout,
+        emit_debug,
+        patchable_min_prefix,
+        opt_level,
+        nounwind_syms,
+        &mut asm_scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_function_with_opt_nounwind_and_scratch(
+    mi: &ModuleInfo<'_>,
+    l: &Lowered,
+    alloc: &AllocOutput,
+    layout: &FrameLayout,
+    emit_debug: bool,
+    patchable_min_prefix: usize,
+    opt_level: OptLevel,
+    nounwind_syms: Option<&NounwindSyms>,
+    asm_scratch: &mut AsmScratch,
+) -> Result<EmitOutput, CodegenError> {
     let format = mi.m.target.object_format();
-    let skip_opts = matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0;
+    let patchable_min_prefix = if l.is_naked { 0 } else { patchable_min_prefix };
+    let skip_opts =
+        matches!(opt_level, OptLevel::None | OptLevel::Less) || patchable_min_prefix > 0 || l.is_naked;
     let min_bytes = patchable_min_prefix.next_multiple_of(4) as u32;
     let mut pi_plan = if skip_opts {
         PostIndexPlan {
@@ -181,6 +213,7 @@ pub fn emit_function_with_opt_and_nounwind(
     let mut resolved_target: Vec<usize> = (0..nb).collect();
     if !skip_opts {
         let mut empty_jump_target: Vec<Option<usize>> = vec![None; nb];
+        let mut empty_edit_cursor = 0usize;
         for (b, slot) in empty_jump_target.iter_mut().enumerate().skip(1) {
             if l.landing_pads.iter().any(|&(m, _)| m as usize == b) {
                 continue;
@@ -191,10 +224,11 @@ pub fn emit_function_with_opt_and_nounwind(
                 continue;
             }
             let blk = &l.vcode.blocks[b];
-            let edits_noop = |pt: InstPoint| {
-                alloc.edits_at(pt).iter().all(|pe| {
-                    matches!(pe.edit, Edit::Move { from, to, .. } if from == to)
-                })
+            let mut edits_noop = |pt: InstPoint| {
+                alloc
+                    .peek_edits_from(&mut empty_edit_cursor, pt)
+                    .iter()
+                    .all(|pe| matches!(pe.edit, Edit::Move { from, to, .. } if from == to))
             };
             if blk.end > blk.start {
                 let last_i = blk.end - 1;
@@ -474,8 +508,10 @@ pub fn emit_function_with_opt_and_nounwind(
         }
     }
 
+    let mut reused_asm = std::mem::take(&mut asm_scratch.asm);
+    reused_asm.reset();
     let mut e = Emitter {
-        a: Assembler::new(),
+        a: reused_asm,
         vc: &l.vcode,
         alloc,
         layout,
@@ -492,6 +528,7 @@ pub fn emit_function_with_opt_and_nounwind(
         copy_dyn_32_sym: mi.copy_dyn_32_sym,
         nounwind_syms,
         has_inline_asm: l.has_inline_asm,
+        is_naked: l.is_naked,
         dedup_traps: true,
         opt_cache_enabled: true,
         min_opt_offset: min_bytes,
@@ -501,12 +538,14 @@ pub fn emit_function_with_opt_and_nounwind(
         has_jump_table: false,
         x17_sp_base: None,
         gpr_imm_cache: [None; 31],
+        edit_cursor: 0,
     };
     let mut raw_labels: Vec<Label> = (0..nb).map(|_| e.a.new_label()).collect();
     let mut trap_tail_labels: Vec<Option<Label>> = vec![None; nb];
     if patchable_min_prefix == 0 {
         let mut prev_trap: Option<(usize, u16)> = None;
         let mut collapsed_any = false;
+        let mut trap_edit_cursor = 0usize;
         for b in 0..nb {
             if skip_block[b] {
                 continue;
@@ -522,13 +561,21 @@ pub fn emit_function_with_opt_and_nounwind(
                     let is_nop_or_dead = matches!(l.vcode.insts[pi as usize].kind, MKind::Nop)
                         || dead_remat.get(pi as usize).copied().unwrap_or(false);
                     is_nop_or_dead
-                        && alloc.edits_at(InstPoint::use_pt(Inst(pi))).is_empty()
-                        && alloc.edits_at(InstPoint::def_pt(Inst(pi))).is_empty()
+                        && alloc
+                            .peek_edits_from(&mut trap_edit_cursor, InstPoint::use_pt(Inst(pi)))
+                            .is_empty()
+                        && alloc
+                            .peek_edits_from(&mut trap_edit_cursor, InstPoint::def_pt(Inst(pi)))
+                            .is_empty()
                 });
                 if prefix_empty
                     && let Some(imm) = trap_imm(&l.vcode.insts[last_i as usize].kind)
-                    && alloc.edits_at(InstPoint::use_pt(Inst(last_i))).is_empty()
-                    && alloc.edits_at(InstPoint::def_pt(Inst(last_i))).is_empty()
+                    && alloc
+                        .peek_edits_from(&mut trap_edit_cursor, InstPoint::use_pt(Inst(last_i)))
+                        .is_empty()
+                    && alloc
+                        .peek_edits_from(&mut trap_edit_cursor, InstPoint::def_pt(Inst(last_i)))
+                        .is_empty()
                 {
                     Some(imm)
                 } else {
@@ -550,7 +597,9 @@ pub fn emit_function_with_opt_and_nounwind(
             prev_trap = if blk.end > blk.start {
                 let last_i = blk.end - 1;
                 if let Some(imm) = trap_imm(&l.vcode.insts[last_i as usize].kind)
-                    && alloc.edits_at(InstPoint::def_pt(Inst(last_i))).is_empty()
+                    && alloc
+                        .peek_edits_from(&mut trap_edit_cursor, InstPoint::def_pt(Inst(last_i)))
+                        .is_empty()
                 {
                     Some((b, imm))
                 } else {
@@ -571,6 +620,7 @@ pub fn emit_function_with_opt_and_nounwind(
         }
     }
     let mut last_code_block = 0usize;
+    let mut last_code_edit_cursor = 0usize;
     for (b, &skipped) in skip_block.iter().enumerate() {
         if skipped {
             continue;
@@ -581,9 +631,10 @@ pub fn emit_function_with_opt_and_nounwind(
             let has_edit = [InstPoint::use_pt(inst), InstPoint::def_pt(inst)]
                 .into_iter()
                 .any(|pt| {
-                    alloc.edits_at(pt).iter().any(|pe| {
-                        !matches!(pe.edit, Edit::Move { from, to, .. } if from == to)
-                    })
+                    alloc
+                        .peek_edits_from(&mut last_code_edit_cursor, pt)
+                        .iter()
+                        .any(|pe| !matches!(pe.edit, Edit::Move { from, to, .. } if from == to))
                 });
             if has_edit {
                 return true;
@@ -626,7 +677,8 @@ pub fn emit_function_with_opt_and_nounwind(
         prolog_end_lbl = Some(lbl);
     }
     let mut last_ir_inst: Option<u32> = None;
-    for (b, &skipped) in skip_block.iter().enumerate() {
+    let mut emit_loop_err: Option<CodegenError> = None;
+    'blocks: for (b, &skipped) in skip_block.iter().enumerate() {
         if skipped {
             continue;
         }
@@ -646,7 +698,10 @@ pub fn emit_function_with_opt_and_nounwind(
         let blk = &l.vcode.blocks[b];
         for i in blk.start..blk.end {
             let inst = Inst(i);
-            e.edits(InstPoint::use_pt(inst))?;
+            if let Err(err) = e.edits(InstPoint::use_pt(inst)) {
+                emit_loop_err = Some(err);
+                break 'blocks;
+            }
             if i + 1 == blk.end
                 && let Some(t_lbl) = trap_tail_labels[b]
             {
@@ -686,11 +741,15 @@ pub fn emit_function_with_opt_and_nounwind(
                         }
                     }
                     e.emit_a64(paired);
-                } else {
-                    e.inst(i as usize, b)?;
+                } else if let Err(err) = e.inst(i as usize, b) {
+                    emit_loop_err = Some(err);
+                    break 'blocks;
                 }
             }
-            e.edits(InstPoint::def_pt(inst))?;
+            if let Err(err) = e.edits(InstPoint::def_pt(inst)) {
+                emit_loop_err = Some(err);
+                break 'blocks;
+            }
         }
         if let Some(sw) = layout.shrink_wrap
             && b == sw.ret_bb as usize
@@ -700,13 +759,19 @@ pub fn emit_function_with_opt_and_nounwind(
             ret_bb_end_lbl = Some(lbl);
         }
     }
+    if let Some(err) = emit_loop_err {
+        asm_scratch.asm = e.a;
+        return Err(err);
+    }
 
     // Ensure patchable minimum prefix length (4-byte instruction granularity).
     while e.a.nominal_offset() < min_bytes {
         e.a.emit(A64Inst::Nop);
     }
 
-    e.a.peephole_zext_and_pair_ldst(min_bytes as usize);
+    if !skip_opts {
+        e.a.peephole_zext_and_pair_ldst(min_bytes as usize);
+    }
     if !skip_opts && patchable_min_prefix == 0 {
         e.a.peephole_ushr_xtn_to_shrn();
         e.a.peephole_elide_shrn_tst_0x8888_with_cfg(e.invoke_sites.is_empty());
@@ -740,10 +805,10 @@ pub fn emit_function_with_opt_and_nounwind(
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
     let has_jump_table = e.has_jump_table;
-    let mut asm = e
-        .a
-        .finish()
-        .map_err(|err| CodegenError::new(format!("wz-arm64: assembler error: {err:?}")))?;
+    let asm_res = e.a.finish_with_scratch(asm_scratch);
+    asm_scratch.asm = e.a;
+    let mut asm =
+        asm_res.map_err(|err| CodegenError::new(format!("wz-arm64: assembler error: {err:?}")))?;
 
     let code_end = asm.label_offset(code_end_lbl).unwrap_or(asm.code.len() as u32);
     let prolog_end = prolog_end_lbl
@@ -797,6 +862,7 @@ pub fn emit_function_with_opt_and_nounwind(
             slow_epilog_ranges,
         }
     });
+    asm_scratch.recycle_output(&mut asm);
 
     let has_literal_pool = asm.pool_islands > 0;
     Ok(EmitOutput {
@@ -1708,7 +1774,7 @@ impl Emitter<'_> {
     }
 
     fn edits(&mut self, pt: InstPoint) -> Result<(), CodegenError> {
-        let edits = self.alloc.edits_at(pt);
+        let edits = self.alloc.edits_from(&mut self.edit_cursor, pt);
         if !edits.is_empty() {
             self.last_trap_imm = None;
             self.last_was_call = false;
@@ -1880,9 +1946,10 @@ impl Emitter<'_> {
                 let d = vreg(self.op_reg(i, 0));
                 self.fconst(d, *size, *bits);
             }
-            MKind::VConst { bytes } => {
+            MKind::VConst { idx } => {
+                let bytes = self.vc.vconsts[*idx as usize];
                 let d = vreg(self.op_reg(i, 0));
-                if let Some((arr, imm8, shift, invert)) = crate::isel::match_vec_movi_bytes(*bytes) {
+                if let Some((arr, imm8, shift, invert)) = crate::isel::match_vec_movi_bytes(bytes) {
                     self.a.emit(A64Inst::VecMovi {
                         arr,
                         rd: d,
@@ -1891,7 +1958,7 @@ impl Emitter<'_> {
                         invert,
                     });
                 } else {
-                    self.a.load_literal(PoolDst::Q(d), u128::from_le_bytes(*bytes));
+                    self.a.load_literal(PoolDst::Q(d), u128::from_le_bytes(bytes));
                 }
             }
             MKind::VecTbl2 => {
@@ -2130,13 +2197,13 @@ impl Emitter<'_> {
                     self.jump(b, *not_taken);
                 }
             }
-            MKind::JumpTable { bits, outliers, default, targets } => {
+            MKind::JumpTable(jt) => {
                 self.x17_sp_base = None;
                 self.has_jump_table = true;
                 let scrut = gpr(self.op_reg(i, 0));
                 let idx = gpr(self.op_reg(i, 1));
-                let cmp_sz = if *bits <= 32 { Size::W } else { Size::X };
-                for &(k, t) in outliers {
+                let cmp_sz = if jt.bits <= 32 { Size::W } else { Size::X };
+                for &(k, t) in &jt.outliers {
                     if k < 4096 {
                         self.a.emit(A64Inst::cmp_imm(cmp_sz, scrut, k as u16));
                     } else {
@@ -2145,23 +2212,24 @@ impl Emitter<'_> {
                     }
                     self.a.b_cond(Cond::Eq, self.labels[t as usize]);
                 }
-                let n = targets.len() as u64;
+                let n = jt.targets.len() as u64;
                 if n < 4096 {
                     self.a.emit(A64Inst::cmp_imm(Size::X, idx, n as u16));
                 } else {
                     self.imm(X17, n);
                     self.a.emit(A64Inst::cmp(Size::X, idx, X17));
                 }
-                self.a.b_cond(Cond::Hs, self.labels[*default as usize]);
-                let labels: Vec<Label> = targets.iter().map(|&t| self.labels[t as usize]).collect();
+                self.a.b_cond(Cond::Hs, self.labels[jt.default as usize]);
+                let labels: Vec<Label> =
+                    jt.targets.iter().map(|&t| self.labels[t as usize]).collect();
                 self.a.jump_table(idx, X16, X17, &labels);
             }
-            MKind::SwitchChain { bits, cases, default } => {
+            MKind::SwitchChain(sc) => {
                 self.x17_sp_base = None;
                 let lo = gpr(self.op_reg(i, 0));
-                if *bits > 64 {
+                if sc.bits > 64 {
                     let h = gpr(self.op_reg(i, 1));
-                    for &(k, t) in cases {
+                    for &(k, t) in &sc.cases {
                         self.imm(X17, k as u64);
                         self.imm(X16, (k >> 64) as u64);
                         self.a.emit(A64Inst::cmp(Size::X, lo, X17));
@@ -2175,10 +2243,10 @@ impl Emitter<'_> {
                         });
                         self.a.b_cond(Cond::Eq, self.labels[t as usize]);
                     }
-                    self.jump(b, *default);
+                    self.jump(b, sc.default);
                 } else {
-                    let size = if *bits <= 32 { Size::W } else { Size::X };
-                    self.emit_switch_chain_u64(b, size, lo, cases, *default);
+                    let size = if sc.bits <= 32 { Size::W } else { Size::X };
+                    self.emit_switch_chain_u64(b, size, lo, &sc.cases, sc.default);
                 }
             }
             MKind::Trap { imm } => {
@@ -2190,7 +2258,9 @@ impl Emitter<'_> {
             }
             MKind::Unreachable { imm } => {
                 self.x17_sp_base = None;
-                if self.can_dedup_trap()
+                if self.is_naked {
+                    // Naked functions emit only their `naked_asm!` body (no trailing `brk`).
+                } else if self.can_dedup_trap()
                     && self.layout.shrink_wrap.is_none()
                     && prev_was_call
                     && b < self.last_code_block
@@ -3686,6 +3756,7 @@ impl Emitter<'_> {
                     rt,
                     rt2,
                     rn,
+                    mode,
                     offset,
                 } => {
                     let rt = self.resolve_asm_gpr(i, rt);
@@ -3696,9 +3767,54 @@ impl Emitter<'_> {
                         rt,
                         rt2,
                         rn,
-                        mode: PairMode::Offset,
+                        mode,
                         offset,
                     });
+                }
+                AsmStep::LoadStorePairFp {
+                    load,
+                    size,
+                    rt,
+                    rt2,
+                    rn,
+                    mode,
+                    offset,
+                } => {
+                    let rt = self.resolve_asm_fpr(i, rt);
+                    let rt2 = self.resolve_asm_fpr(i, rt2);
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::LoadStorePairFp {
+                        load,
+                        size,
+                        rt,
+                        rt2,
+                        rn,
+                        mode,
+                        offset,
+                    });
+                }
+                AsmStep::SysCache { base_word, rt } => {
+                    let rt = self.resolve_asm_gpr(i, rt);
+                    let rt_bits = if rt.is_zr() { 31u32 } else { rt.hw() };
+                    self.a.emit(A64Inst::RawWord(base_word | rt_bits));
+                }
+                AsmStep::RawVec3 {
+                    base_word,
+                    rd,
+                    rn,
+                    rm,
+                    rm_low16,
+                } => {
+                    let rd = self.resolve_asm_fpr(i, rd).hw();
+                    let rn = self.resolve_asm_fpr(i, rn).hw();
+                    let rm = self.resolve_asm_fpr(i, rm).hw();
+                    debug_assert!(
+                        !rm_low16 || rm < 16,
+                        "inline asm indexed .h operand requires v0..v15, got v{rm}"
+                    );
+                    let rm_bits = if rm_low16 { rm & 0xF } else { rm };
+                    self.a
+                        .emit(A64Inst::RawWord(base_word | (rm_bits << 16) | (rn << 5) | rd));
                 }
                 AsmStep::LoadExclusive {
                     acquire,
@@ -3828,6 +3944,11 @@ impl Emitter<'_> {
                         None => self.a.b(target),
                     }
                 }
+                AsmStep::Adr { rd, label_slot } => {
+                    let rd = self.resolve_asm_gpr(i, rd);
+                    let target = asm_labels[label_slot as usize];
+                    self.a.adr(rd, target);
+                }
                 AsmStep::Bl { label_slot } => {
                     let target = asm_labels[label_slot as usize];
                     self.record_non_invoke_call();
@@ -3850,6 +3971,15 @@ impl Emitter<'_> {
                 AsmStep::Ret(rn) => {
                     let rn = self.resolve_asm_gpr(i, rn);
                     self.a.emit(A64Inst::Ret { rn });
+                }
+                AsmStep::Br(rn) => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.a.emit(A64Inst::Br { rn });
+                }
+                AsmStep::Blr(rn) => {
+                    let rn = self.resolve_asm_gpr(i, rn);
+                    self.record_non_invoke_call();
+                    self.a.emit(A64Inst::Blr { rn });
                 }
             }
         }
@@ -4223,8 +4353,8 @@ fn is_post_index_barrier(kind: &MKind) -> bool {
             | MKind::BrFlags { .. }
             | MKind::BrZero { .. }
             | MKind::BrBit { .. }
-            | MKind::SwitchChain { .. }
-            | MKind::JumpTable { .. }
+            | MKind::SwitchChain(_)
+            | MKind::JumpTable(_)
             | MKind::Trap { .. }
             | MKind::Unreachable { .. }
             | MKind::InlineCopy { .. }
@@ -5589,7 +5719,8 @@ mod tests {
             ops_start: 0,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         let alloc = AllocOutput {
@@ -5714,6 +5845,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -5723,6 +5855,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
         e.edits(pt).expect("edits emission");
         let asm = e.a.finish().expect("asm finish");
@@ -5781,7 +5914,8 @@ mod tests {
                 ops_start: 0,
                 ops_len,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
         }
@@ -5821,6 +5955,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -5830,6 +5965,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
         for (i, &skipped) in pi_plan.skip_inst.iter().enumerate() {
             if !skipped {
@@ -6067,6 +6203,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -6076,6 +6213,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
         // 4 unaligned loads in [0x200..=0x2ff] plus 1 negative-delta load at 0x1f9 (0x1f9 - 0x200 = -7).
         for (reg, off) in [
@@ -6210,7 +6348,8 @@ mod tests {
             ops_start: ops_call,
             ops_len: 0,
             is_call: true,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -6238,6 +6377,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -6247,6 +6387,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
 
         // 1. Establish cache for 0x200.
@@ -6299,7 +6440,8 @@ mod tests {
             ops_start: 0,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.insts.push(crate::vcode::VInst {
@@ -6314,7 +6456,8 @@ mod tests {
             ops_start: 1,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.blocks.push(crate::vcode::VBlock {
@@ -6356,6 +6499,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let out_layout = FrameLayout {
             frameless: true,
@@ -6427,6 +6571,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -6436,6 +6581,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
         let setup_nops = prolog_e.prologue(SymRef(0));
         assert_eq!(setup_nops, 0);
@@ -6468,6 +6614,7 @@ mod tests {
             copy_dyn_32_sym: None,
             nounwind_syms: None,
             has_inline_asm: false,
+            is_naked: false,
             dedup_traps: true,
             opt_cache_enabled: true,
             min_opt_offset: 0,
@@ -6477,6 +6624,7 @@ mod tests {
             has_jump_table: false,
             x17_sp_base: None,
             gpr_imm_cache: [None; 31],
+            edit_cursor: 0,
         };
         epilog_e.epilogue(0);
         let e_words: Vec<u32> = epilog_e
@@ -6653,7 +6801,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: true,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(crate::vcode::VInst {
@@ -6666,7 +6815,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: true,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(crate::vcode::VInst {
@@ -6674,7 +6824,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: true,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(crate::vcode::VInst {
@@ -6682,7 +6833,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.insts.push(crate::vcode::VInst {
@@ -6690,7 +6842,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -6736,6 +6889,7 @@ mod tests {
             has_calls: true,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             frameless: true,
@@ -6781,7 +6935,8 @@ mod tests {
                 ops_start: s,
                 ops_len: l,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
         };
@@ -6804,9 +6959,10 @@ mod tests {
             vec![Operand::Def(v_live_const, Constraint::AnyReg)],
         );
         // i3: VConst(0) -> v16 (dead, never read)
+        let vc_idx = vc.push_vconst([0; 16]);
         push(
             &mut vc,
-            MKind::VConst { bytes: [0; 16] },
+            MKind::VConst { idx: vc_idx },
             vec![Operand::Def(v_dead_vconst, Constraint::AnyReg)],
         );
         // i4: Ret using x9 (live) and x10 (rematerialized at UsePt(4)!)
@@ -6858,7 +7014,8 @@ mod tests {
                 ops_start: 0,
                 ops_len: 0,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
         };
@@ -6900,6 +7057,7 @@ mod tests {
             has_calls: true,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
 
         // Non-Windows, csr=0, locals=0, realign=0: no `mov sp, x29` (0x9100_03BF) and only 1 `brk #1`!
@@ -6994,7 +7152,8 @@ mod tests {
                 ops_start: 0,
                 ops_len: 2,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
             let mut steps = vec![AsmStep::VecUn(
@@ -7020,7 +7179,8 @@ mod tests {
                 ops_start: 2,
                 ops_len: 2,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
             vc.insts.push(crate::vcode::VInst {
@@ -7028,7 +7188,8 @@ mod tests {
                 ops_start: 4,
                 ops_len: 0,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
             vc.blocks.push(crate::vcode::VBlock {
@@ -7051,6 +7212,7 @@ mod tests {
                 has_calls: false,
                 has_inline_asm: true,
                 force_fp: false,
+                is_naked: false,
             };
             (lowered, alloc)
         };
@@ -7113,7 +7275,8 @@ mod tests {
                 ops_start: 0,
                 ops_len: 0,
                 is_call,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: None,
             });
         };
@@ -7162,6 +7325,7 @@ mod tests {
             has_calls: true,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
@@ -7189,7 +7353,8 @@ mod tests {
             ops_start: 0,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         // 1: Duplicate Const 0 -> x0 (elided)
@@ -7199,7 +7364,8 @@ mod tests {
             ops_start: 1,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         // 2: Store x0 -> [x2, #0] (substitutes xzr!)
@@ -7217,7 +7383,8 @@ mod tests {
             ops_start: 2,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         // 3: Multi-inst Const 0x1234_5678 -> x0 (2 insts)
@@ -7227,7 +7394,8 @@ mod tests {
             ops_start: 4,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         // 4: Same Multi-inst Const 0x1234_5678 -> x1 (1 inst: mov x1, x0!)
@@ -7237,7 +7405,8 @@ mod tests {
             ops_start: 5,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         // 5: Ret (with 1 CSR pair and locals_size=0 -> pops [sp], #16 without mov sp, x29)
@@ -7246,7 +7415,8 @@ mod tests {
             ops_start: 6,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -7283,6 +7453,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
@@ -7331,7 +7502,8 @@ mod tests {
             ops_start: 0,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(1),
         });
         // 1: str x1, [x2, #8] (adjacent -> pairs into stp x0, x1, [x2, #0])
@@ -7349,7 +7521,8 @@ mod tests {
             ops_start: 2,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(2),
         });
         // 2: ret
@@ -7358,7 +7531,8 @@ mod tests {
             ops_start: 4,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(3),
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -7395,15 +7569,50 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
             frameless: true,
             ..FrameLayout::default()
         };
-        let em = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::None)
+        let em_o0 = emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::None)
             .expect("o0 emit");
-        let ws: Vec<u32> = em
+        let ws_o0: Vec<u32> = em_o0
+            .asm
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let str0 = encode(&A64Inst::ldst(
+            LdStOp::StrX,
+            Gpr::new(0),
+            Gpr::new(2),
+            AddrMode::Scaled(0),
+        ));
+        let str1 = encode(&A64Inst::ldst(
+            LdStOp::StrX,
+            Gpr::new(1),
+            Gpr::new(2),
+            AddrMode::Scaled(8),
+        ));
+        assert_eq!(
+            ws_o0,
+            vec![str0, str1, encode(&A64Inst::ret())],
+            "-O0 must skip peephole_zext_and_pair_ldst for compile speed"
+        );
+        assert!(
+            em_o0.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug offsets at -O0 must remain strictly increasing: {:?}",
+            em_o0.inst_offsets
+        );
+
+        let em_o2 =
+            emit_function_with_opt(&mi, &lowered, &alloc, &layout, true, 0, OptLevel::Default)
+                .expect("o2 emit");
+        let ws_o2: Vec<u32> = em_o2
             .asm
             .code
             .as_chunks::<4>()
@@ -7419,11 +7628,15 @@ mod tests {
             mode: PairMode::Offset,
             offset: 0,
         });
-        assert_eq!(ws, vec![stp, encode(&A64Inst::ret())]);
+        assert_eq!(
+            ws_o2,
+            vec![stp, encode(&A64Inst::ret())],
+            "-O2 must fuse adjacent stores into stp"
+        );
         assert!(
-            em.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
-            "debug offsets must remain strictly increasing: {:?}",
-            em.inst_offsets
+            em_o2.inst_offsets.windows(2).all(|w| w[0].1 < w[1].1),
+            "debug offsets at -O2 must remain strictly increasing: {:?}",
+            em_o2.inst_offsets
         );
         // When patchable_min_prefix > 0, peepholes stay off so prefix length is preserved.
         let em_patch =
@@ -7447,7 +7660,8 @@ mod tests {
                 ops_start: s,
                 ops_len: op_list.len() as u16,
                 is_call: false,
-                is_move: None,
+                move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
                 ir_inst: Some(ir),
             });
         };
@@ -7535,6 +7749,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
@@ -7589,7 +7804,8 @@ mod tests {
             ops_start: 0,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(1),
         });
         vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
@@ -7598,7 +7814,8 @@ mod tests {
             ops_start: 1,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(2),
         });
         vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
@@ -7615,7 +7832,8 @@ mod tests {
             ops_start: 2,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(3),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7625,7 +7843,8 @@ mod tests {
             ops_start: 4,
             ops_len: 0,
             is_call: true,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(4),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7633,7 +7852,8 @@ mod tests {
             ops_start: 4,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(5),
         });
         // b1: Multi-inst Const 0x1234_5678 -> x0, reuse -> x1 (mov x1, x0),
@@ -7644,7 +7864,8 @@ mod tests {
             ops_start: 4,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(6),
         });
         vc.ops.push(Operand::Def(x1, Constraint::Fixed(px(1))));
@@ -7653,7 +7874,8 @@ mod tests {
             ops_start: 5,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(7),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7661,7 +7883,8 @@ mod tests {
             ops_start: 6,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(8),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7669,7 +7892,8 @@ mod tests {
             ops_start: 6,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(9),
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -7711,6 +7935,7 @@ mod tests {
             has_calls: true,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
@@ -7764,7 +7989,8 @@ mod tests {
             ops_start: 0,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(1),
         });
         vc.ops.push(Operand::Use(x0, Constraint::Fixed(px(0))));
@@ -7781,7 +8007,8 @@ mod tests {
             ops_start: 1,
             ops_len: 2,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(2),
         });
         vc.ops.push(Operand::Def(x0, Constraint::Fixed(px(0))));
@@ -7790,7 +8017,8 @@ mod tests {
             ops_start: 3,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(3),
         });
         vc.ops.push(Operand::Def(x1, Constraint::Fixed(px(1))));
@@ -7799,7 +8027,8 @@ mod tests {
             ops_start: 4,
             ops_len: 1,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(4),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7807,7 +8036,8 @@ mod tests {
             ops_start: 5,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(5),
         });
         vc.insts.push(crate::vcode::VInst {
@@ -7815,7 +8045,8 @@ mod tests {
             ops_start: 5,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: Some(6),
         });
         vc.blocks.push(crate::vcode::VBlock {
@@ -7852,6 +8083,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let layout = FrameLayout {
             os: Os::MacOs,
@@ -7897,7 +8129,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.insts.push(crate::vcode::VInst {
@@ -7905,7 +8138,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.insts.push(crate::vcode::VInst {
@@ -7913,7 +8147,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.insts.push(crate::vcode::VInst {
@@ -7921,7 +8156,8 @@ mod tests {
             ops_start: 0,
             ops_len: 0,
             is_call: false,
-            is_move: None,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+        move_src: crate::vcode::VInst::NO_MOVE,
             ir_inst: None,
         });
         vc2.blocks.push(crate::vcode::VBlock { start: 0, end: 1, ..crate::vcode::VBlock::default() });
@@ -7950,6 +8186,7 @@ mod tests {
             has_calls: false,
             has_inline_asm: false,
             force_fp: false,
+            is_naked: false,
         };
         let em2 = emit_function_with_opt(&mi, &lowered2, &alloc2, &layout, false, 0, OptLevel::Default)
             .expect("trampoline emit");
@@ -7999,6 +8236,7 @@ mod tests {
                 copy_dyn_32_sym: None,
                 nounwind_syms: None,
                 has_inline_asm: false,
+                is_naked: false,
                 dedup_traps: true,
                 opt_cache_enabled: true,
                 min_opt_offset: 0,
@@ -8008,6 +8246,7 @@ mod tests {
                 has_jump_table: false,
                 x17_sp_base: None,
                 gpr_imm_cache: [None; 31],
+                edit_cursor: 0,
             };
             let _ = e.prologue(SymRef(42));
             let out = e.a.finish().expect("chkstk finish");
