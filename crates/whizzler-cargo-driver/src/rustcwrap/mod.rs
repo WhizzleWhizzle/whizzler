@@ -120,7 +120,36 @@ pub fn run(args: Vec<OsString>) -> RunCode {
     if line.asks_only() {
         return answer_probe(&split, &line, &env);
     }
+    if !line.emits_link() && line.depinfo_path().is_none() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        if is_build_script_metadata_probe(&line, &env, &cwd) {
+            return RunCode(run_verbatim(&split.programs, &split.rest));
+        }
+    }
     RunCode(drive_unit(&split, &line, &handoff, &env))
+}
+
+/// True when `line` is a metadata-only / check-only `build.rs` `$RUSTC` probe (no `link`
+/// emit, no `dep-info` emit, and either lacking `CARGO_PKG_NAME` or reading/writing inside
+/// `OUT_DIR`), so stock `rustc` runs directly without opening the depot, gathering
+/// relocation roots, injecting `-Zthreads`/remap flags, or acquiring a CPU seat.
+fn is_build_script_metadata_probe(line: &RustcLine, env: &ConductorEnv, cwd: &Path) -> bool {
+    if line.emits_link() || line.depinfo_path().is_some() {
+        return false;
+    }
+    if env.present_value(names::CARGO_PKG_NAME).is_none() {
+        return true;
+    }
+    let Some(out_dir) = env.present_value(names::OUT_DIR).map(PathBuf::from) else {
+        return false;
+    };
+    let out_dir_abs = if out_dir.is_absolute() { out_dir } else { cwd.join(out_dir) };
+    let in_out_dir = |raw: &Path| {
+        let abs = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
+        abs.starts_with(&out_dir_abs)
+    };
+    line.out_dir.as_deref().is_some_and(in_out_dir)
+        || line.input.as_deref().map(Path::new).is_some_and(in_out_dir)
 }
 
 /// Cargo put a user workspace wrapper first (`<wrapper> <rustc> args…`): run it as the
@@ -720,5 +749,64 @@ mod tests {
             (names::POOL_COLD.into(), "0".into()),
         ]);
         assert!(should_skip_pool_for_cold(&cold_opt_out));
+    }
+
+    #[test]
+    fn metadata_probe_detection_handles_out_dir_pkgless_and_preserves_check_builds() {
+        let parse = |s: &str| read_rustc_line(s.split_whitespace().map(str::to_string).collect()).unwrap();
+        let cwd = Path::new("/w/pkg");
+        let with_pkg = ConductorEnv::seeded_with([
+            (names::CARGO_PKG_NAME.into(), "anyhow".into()),
+            (names::OUT_DIR.into(), "/t/build/anyhow-1/out".into()),
+        ]);
+        let pkgless = ConductorEnv::seeded_with([]);
+
+        assert!(is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --emit=metadata --out-dir /t/build/anyhow-1/out /t/build/anyhow-1/out/probe.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --emit=metadata /t/build/anyhow-1/out/probe.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --emit=metadata probe.rs"),
+            &pkgless,
+            cwd,
+        ));
+        // Component-wise OUT_DIR check, cargo check/clippy (`dep-info`), unrelated out-dir, and linking builds stay on `drive_unit`.
+        assert!(!is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --emit=metadata --out-dir /t/build/anyhow-1/out_extra probe.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(!is_build_script_metadata_probe(
+            &parse("--crate-name anyhow --crate-type lib --emit=dep-info,metadata --out-dir /t/deps src/lib.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(!is_build_script_metadata_probe(
+            &parse("--crate-name anyhow --crate-type lib --emit=metadata --out-dir /t/deps src/lib.rs"),
+            &with_pkg,
+            cwd,
+        ));
+        assert!(!is_build_script_metadata_probe(
+            &parse("--crate-name probe --crate-type lib --out-dir /t/build/anyhow-1/out /t/build/anyhow-1/out/probe.rs"),
+            &with_pkg,
+            cwd,
+        ));
+
+        let plugin_env = ConductorEnv::seeded_with([
+            ("__WHIZZLER_GEN_ENGINE".into(), "whizzler-v2:aa".into()),
+            ("__WHIZZLER_GEN_DYLIB".into(), "/p/plugin".into()),
+            ("__WHIZZLER_TC_HOST".into(), "aarch64-apple-darwin".into()),
+            ("__WHIZZLER_GEN_MACRO_EPOCH".into(), "1".into()),
+        ]);
+        let h = read_handoff(&plugin_env).unwrap();
+        let meta_line = parse("--crate-name probe --crate-type lib --emit=metadata --out-dir /t/out /t/out/probe.rs");
+        let place = UnitPlace { target: unit_target(&h, &meta_line), host_side: host_side(&h, &meta_line) };
+        assert_eq!(pick_backend(&h, &meta_line, &place), Err(crate::rustcwrap::backend_choice::LlvmWhy::NoLink));
     }
 }

@@ -84,9 +84,9 @@ fn shelf_is_cold_distinguishes_cast_restores_from_warm_cargo_state() {
 #[test]
 fn macro_opt_for_profile_isolates_debug_and_release_setup_prints() {
     assert_eq!(macro_opt_for_profile(false), "0");
-    assert_eq!(macro_opt_for_profile(true), "1");
+    assert_eq!(macro_opt_for_profile(true), "0");
     let env = ConductorEnv::default();
-    let dev = setup_print(&SetupFacts {
+    let opt0 = setup_print(&SetupFacts {
         engine_id: "whizzler-v2:aa",
         landing_pads: false,
         landing_pads_msvc: false,
@@ -97,18 +97,18 @@ fn macro_opt_for_profile_isolates_debug_and_release_setup_prints() {
         relocate: true,
         env: &env,
     });
-    let rel = setup_print(&SetupFacts {
+    let opt1 = setup_print(&SetupFacts {
         engine_id: "whizzler-v2:aa",
         landing_pads: false,
         landing_pads_msvc: false,
         foreign: false,
         macro_epoch: Some(MACRO_EPOCH),
-        macro_opt: Some(macro_opt_for_profile(true)),
+        macro_opt: Some("1"),
         tier: Some("dev"),
         relocate: true,
         env: &env,
     });
-    assert_ne!(dev, rel, "setup_print must isolate macro_opt=0 from macro_opt=1");
+    assert_ne!(opt0, opt1, "setup_print must isolate macro_opt=0 from macro_opt=1");
 }
 
 #[cfg(unix)]

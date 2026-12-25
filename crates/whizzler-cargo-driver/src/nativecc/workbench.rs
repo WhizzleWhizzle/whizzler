@@ -54,8 +54,9 @@ const HDR_MEMO_QUIESCE_SECS: u64 = 2;
 /// Maximum serialized byte size of one header memo record.
 const HDR_MEMO_MAX_BYTES: u64 = 1024 * 1024;
 /// Headers at or below this byte length are read, tainted, and hashed directly in memory
-/// instead of touching `depot/hdr-memo` on disk (avoiding APFS contention under parallel cc).
-const HDR_MEMO_MIN_BYTES: u64 = 32 * 1024;
+/// instead of touching `depot/hdr-memo` on disk. Set low enough (1 KiB) that repeated
+/// crate headers such as `oniguruma`'s 4-30 KiB headers hit the memo across TUs.
+const HDR_MEMO_MIN_BYTES: u64 = 1024;
 /// Minimum candidate probes in one parent directory before `PresenceCache` runs `read_dir`.
 const PRESENCE_CACHE_LOAD_THRESHOLD: usize = 4;
 /// The output's name inside an entry.
@@ -505,20 +506,25 @@ fn lookup_dir_state(
     }
 }
 
-/// Returns the canonical byte length of `dir` without invoking `canonicalize(dir)` when
-/// `dir` is a clean non-symlink descendant of an already-canonical `canon_cwd`.
-fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
+/// Returns `(canonical_len, known_real_dir)` for `dir` without invoking `canonicalize(dir)`
+/// when `dir` is a clean non-symlink descendant of `raw_cwd` or an already-canonical
+/// `canon_cwd`. `known_real_dir` is `Some(true)` only when `dir` itself was verified via
+/// `symlink_metadata` as a non-symlink directory along that walk.
+fn canonical_dir_len(dir: &Path, raw_cwd: Option<&Path>, canon_cwd: Option<&Path>) -> Option<(usize, Option<bool>)> {
     if let Some(base) = canon_cwd
-        && let Ok(rel) = dir.strip_prefix(base)
+        && let Some(rel) = dir.strip_prefix(base).ok().or_else(|| raw_cwd.and_then(|raw| dir.strip_prefix(raw).ok()))
     {
         let mut clean = true;
+        let mut saw_normal = false;
         let mut cur = base.to_path_buf();
         for comp in rel.components() {
             match comp {
                 std::path::Component::Normal(part) => {
                     cur.push(part);
                     match std::fs::symlink_metadata(&cur) {
-                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                            saw_normal = true;
+                        }
                         _ => {
                             clean = false;
                             break;
@@ -533,10 +539,12 @@ fn canonical_dir_len(dir: &Path, canon_cwd: Option<&Path>) -> Option<usize> {
             }
         }
         if clean {
-            return Some(cur.as_os_str().as_encoded_bytes().len());
+            return Some((cur.as_os_str().as_encoded_bytes().len(), saw_normal.then_some(true)));
         }
     }
-    std::fs::canonicalize(dir).ok().map(|c| c.as_os_str().as_encoded_bytes().len())
+    std::fs::canonicalize(dir)
+        .ok()
+        .map(|c| (c.as_os_str().as_encoded_bytes().len(), None))
 }
 
 /// Per-TU directory-entry cache that avoids calling `symlink_metadata` for absent shadow
@@ -551,18 +559,28 @@ struct PresenceCache {
 
 impl PresenceCache {
     fn for_probes(cwd: &Path, shadows: &[String], asked: &[String]) -> Self {
-        let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+        let mut counts: HashMap<&Path, usize> = HashMap::new();
         for spot in shadows.iter().chain(asked.iter()) {
-            let full = cwd.join(spot);
-            if let Some(parent) = full.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                *counts.entry(parent.to_path_buf()).or_insert(0) += 1;
+            if spot.is_empty() {
+                continue;
+            }
+            if let Some(parent) = Path::new(spot).parent() {
+                *counts.entry(parent).or_insert(0) += 1;
             }
         }
         let hot_dirs: HashSet<PathBuf> = counts
             .into_iter()
-            .filter_map(|(dir, n)| (n >= PRESENCE_CACHE_LOAD_THRESHOLD).then_some(dir))
+            .filter_map(|(parent, n)| {
+                if n < PRESENCE_CACHE_LOAD_THRESHOLD {
+                    return None;
+                }
+                let full_parent = if parent.as_os_str().is_empty() {
+                    cwd.to_path_buf()
+                } else {
+                    cwd.join(parent)
+                };
+                (!full_parent.as_os_str().is_empty()).then_some(full_parent)
+            })
             .collect();
         Self { dirs: HashMap::new(), cwd: Some(cwd.to_path_buf()), canon_cwd: None, hot_dirs: Some(hot_dirs) }
     }
@@ -580,13 +598,14 @@ impl PresenceCache {
         let canon = canon_cwd
             .get_or_insert_with(|| cwd.as_deref().and_then(|c| std::fs::canonicalize(c).ok()))
             .as_deref();
-        let Some(canon_len) = canonical_dir_len(dir, canon) else {
+        let Some((canon_len, known_real_dir)) = canonical_dir_len(dir, cwd.as_deref(), canon) else {
             return DirState::Fallback;
         };
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
-        let real_dir = std::fs::symlink_metadata(dir)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+        let real_dir = known_real_dir.unwrap_or_else(|| {
+            std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        });
         let mut entries = HashSet::new();
         let mut raw_names = Vec::new();
         for entry in rd {
@@ -635,12 +654,13 @@ impl PresenceCache {
         {
             return (presence(path), false);
         }
-        if !self.dirs.contains_key(parent) {
-            let loaded = Self::load_dir(parent, &self.cwd, &mut self.canon_cwd);
-            self.dirs.insert(parent.to_path_buf(), loaded);
+        if let Some(state) = self.dirs.get(parent) {
+            return lookup_dir_state(state, path, raw_path, file_bytes);
         }
-        let state = self.dirs.get(parent).expect("just inserted");
-        lookup_dir_state(state, path, raw_path, file_bytes)
+        let loaded = Self::load_dir(parent, &self.cwd, &mut self.canon_cwd);
+        let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
+        self.dirs.insert(parent.to_path_buf(), loaded);
+        result
     }
 
     /// Lazily computes and caches the canonical BLAKE3 entry digest for `dir`
@@ -1833,13 +1853,22 @@ exit 0\n",
             std::fs::create_dir_all(d).unwrap();
         }
         let small_hdr = inc.join("small.h");
+        let medium_hdr = inc.join("medium.h");
         let large_hdr = inc.join("large.h");
         std::fs::write(&small_hdr, b"#define SMALL_VAL 1\n").unwrap();
+        let mut medium_body = String::from("#define MEDIUM_VAL 3\n");
+        medium_body.push_str(&"// medium header padding line\n".repeat(120));
+        assert!(medium_body.len() as u64 > HDR_MEMO_MIN_BYTES && (medium_body.len() as u64) < 32 * 1024);
+        std::fs::write(&medium_hdr, &medium_body).unwrap();
         let mut large_body = String::from("#define LARGE_VAL 2\n");
         large_body.push_str(&"// padding line for header memo threshold\n".repeat(1000));
         assert!(large_body.len() as u64 > HDR_MEMO_MIN_BYTES);
         std::fs::write(&large_hdr, &large_body).unwrap();
-        std::fs::write(src.join("a.c"), b"#include \"small.h\"\n#include \"large.h\"\nint f(void){return SMALL_VAL+LARGE_VAL;}\n").unwrap();
+        std::fs::write(
+            src.join("a.c"),
+            b"#include \"small.h\"\n#include \"medium.h\"\n#include \"large.h\"\nint f(void){return SMALL_VAL+MEDIUM_VAL+LARGE_VAL;}\n",
+        )
+        .unwrap();
         let cc = dir.join("cc");
         let script = format!(
             "#!/bin/sh\n\
@@ -1851,7 +1880,7 @@ if [ \"$*\" = \"-print-search-dirs\" ]; then printf 'install: /nonexistent/\\npr
 out=\"\"; dep=\"\"; prev=\"\"\n\
 for w in \"$@\"; do case \"$prev\" in -o) out=\"$w\" ;; -MF) dep=\"$w\" ;; esac; prev=\"$w\"; done\n\
 printf 'obj\\n' > \"$out\"\n\
-if [ -n \"$dep\" ]; then printf '%s: src/a.c inc/small.h inc/large.h\\n' \"$out\" > \"$dep\"; fi\n\
+if [ -n \"$dep\" ]; then printf '%s: src/a.c inc/small.h inc/medium.h inc/large.h\\n' \"$out\" > \"$dep\"; fi\n\
 exit 0\n",
             inc.display()
         );
@@ -1878,8 +1907,9 @@ exit 0\n",
         let res = drive_quietly(&call, &depot);
         assert!(matches!(res, CcOutcome::Compiled { code: RunCode::OK, stored: Ok(_), .. }), "{res:?}");
         let memo_root = depot_root.join(HDR_MEMO_DIR);
-        assert!(!hdr_memo_path(&memo_root, &small_hdr).exists(), "small header must bypass hdr-memo on disk");
-        assert!(hdr_memo_path(&memo_root, &large_hdr).exists(), "large header (>32 KiB) must be stored in hdr-memo");
+        assert!(!hdr_memo_path(&memo_root, &small_hdr).exists(), "small header (<=1 KiB) must bypass hdr-memo on disk");
+        assert!(hdr_memo_path(&memo_root, &medium_hdr).exists(), "medium header (>1 KiB) must be stored in hdr-memo");
+        assert!(hdr_memo_path(&memo_root, &large_hdr).exists(), "large header (>1 KiB) must be stored in hdr-memo");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1900,6 +1930,10 @@ exit 0\n",
             "hot/d.h".into(),
             "cold/x.h".into(),
             "cold/y.h".into(),
+            "a.h".into(),
+            "b.h".into(),
+            "c.h".into(),
+            "d.h".into(),
         ];
         let mut cache = PresenceCache::for_probes(&dir, &shadows, &[]);
         for s in &shadows {
@@ -1907,6 +1941,7 @@ exit 0\n",
             assert_eq!(cache.presence(&full), presence(&full));
         }
         assert!(matches!(cache.dirs.get(&hot), Some(DirState::Entries { .. })));
+        assert!(matches!(cache.dirs.get(&dir), Some(DirState::Entries { .. })), "bare leaf probes map to cwd without trailing slash");
         assert!(!cache.dirs.contains_key(&cold), "cold dir (<4 probes) should skip read_dir");
         let _ = std::fs::remove_dir_all(&dir);
     }

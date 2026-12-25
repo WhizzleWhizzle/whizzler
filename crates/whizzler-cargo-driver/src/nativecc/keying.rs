@@ -67,7 +67,13 @@ impl PathMasks {
         let cwd_raw = cwd.to_string_lossy().trim_end_matches('/').to_string();
         spellings(cwd);
         if let Some(pwd) = pwd.filter(|p| p.starts_with('/')) {
-            spellings(Path::new(pwd));
+            let mut cwd_trimmed = cwd.as_os_str().as_encoded_bytes();
+            while let Some(rest) = cwd_trimmed.strip_suffix(b"/") {
+                cwd_trimmed = rest;
+            }
+            if pwd.trim_end_matches('/').as_bytes() != cwd_trimmed {
+                spellings(Path::new(pwd));
+            }
         }
         if let Some(yard) = out_dir.and_then(|d| yard_of_out_dir(Path::new(d))) {
             spellings(&yard);

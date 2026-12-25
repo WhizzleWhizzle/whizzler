@@ -47,8 +47,9 @@ const LAYOUT_WAIT: Duration = Duration::from_secs(60);
 const LISTING_WAIT: Duration = Duration::from_secs(300);
 /// The host-macro generation exported while host macros are on.
 const MACRO_EPOCH: &str = "1";
-/// The host-macro optimisation level for release-like profiles.
-const MACRO_OPT: &str = "1";
+/// The host-macro optimisation level for release-like profiles (matches stock Cargo's
+/// `[profile.release.build-override] opt-level = 0`).
+const MACRO_OPT: &str = "0";
 /// The host-macro optimisation level for debug/dev profiles.
 const MACRO_OPT_DEBUG: &str = "0";
 

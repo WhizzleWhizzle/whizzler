@@ -103,6 +103,12 @@ mod run {
     pub(super) const ENV_CARGO_BUILD_TARGET_DIR: &str = "CARGO_BUILD_TARGET_DIR";
     /// The stored stdout may not exceed this.
     const PRINTOUT_LIMIT_BYTES: u64 = 64 << 20;
+    /// Open build scripts (no `rerun-if-changed` / `rerun-if-env-changed`) that finish
+    /// faster than this with an empty `OUT_DIR` skip `publish()` when their manifest
+    /// directory exceeds the small cap below, avoiding expensive `manifest_print()` hashing.
+    const FAST_OPEN_EXEC_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+    const FAST_OPEN_MANIFEST_MAX_FILES: u64 = 16;
+    const FAST_OPEN_MANIFEST_MAX_BYTES: u64 = 256 << 10;
 
     /// One cacheable invocation.
     struct Job {
@@ -282,7 +288,38 @@ mod run {
         }
     }
 
+    fn should_skip_fast_open_publish_within(
+        scene: &Scene,
+        stdout: &str,
+        exec_elapsed: std::time::Duration,
+        exec_max: std::time::Duration,
+    ) -> bool {
+        if exec_elapsed >= exec_max {
+            return false;
+        }
+        let directives = parse_directives(stdout);
+        if !directives.changed.is_empty() || !directives.env_changed.is_empty() {
+            return false;
+        }
+        let Ok(mut entries) = std::fs::read_dir(&scene.out_dir) else { return false };
+        if entries.next().is_some() {
+            return false;
+        }
+        scene.manifest_exceeds_small_cap(FAST_OPEN_MANIFEST_MAX_FILES, FAST_OPEN_MANIFEST_MAX_BYTES)
+    }
+
     fn cached(job: &Job, rest: &[OsString], out: &mut dyn Write, started: SystemTime, clock: Instant) -> i32 {
+        cached_with_fast_open_max(job, rest, out, started, clock, FAST_OPEN_EXEC_MAX)
+    }
+
+    fn cached_with_fast_open_max(
+        job: &Job,
+        rest: &[OsString],
+        out: &mut dyn Write,
+        started: SystemTime,
+        clock: Instant,
+        fast_open_max: std::time::Duration,
+    ) -> i32 {
         if let Some(printout) = try_hit(job) {
             clamp_outputs(&job.scene, &printout, started);
             record_open_script_receipt(job, &printout);
@@ -294,6 +331,7 @@ mod run {
             }
             return 0;
         }
+        let exec_started = Instant::now();
         let child = Command::new(&job.real).args(rest).stdout(Stdio::piped()).spawn();
         let mut child = match child {
             Ok(child) => child,
@@ -305,6 +343,7 @@ mod run {
         let mut stdout = Vec::new();
         let read = child.stdout.take().map(|mut pipe| pipe.read_to_end(&mut stdout));
         let Ok(status) = child.wait() else { return 1 };
+        let exec_elapsed = exec_started.elapsed();
         let forwarded = out.write_all(&stdout).and_then(|()| out.flush());
         if !status.success() {
             return status_number(status);
@@ -317,10 +356,14 @@ mod run {
         }
         let stdout_lossy = String::from_utf8_lossy(&stdout);
         clamp_outputs(&job.scene, &stdout_lossy, started);
-        if let Ok(stdout_utf8) = std::str::from_utf8(&stdout) {
-            record_open_script_receipt(job, stdout_utf8);
-        }
-        if publish(job, &stdout) && job.log {
+        let skip_publish = match std::str::from_utf8(&stdout) {
+            Ok(stdout_utf8) => {
+                record_open_script_receipt(job, stdout_utf8);
+                should_skip_fast_open_publish_within(&job.scene, stdout_utf8, exec_elapsed, fast_open_max)
+            }
+            Err(_) => false,
+        };
+        if !skip_publish && publish(job, &stdout) && job.log {
             say_yield_line(&line_yield_stored(&job.package, clock.elapsed().as_millis()));
         }
         0
@@ -676,6 +719,120 @@ mod run {
             let target_meta = std::fs::metadata(&link).unwrap();
             write_wzid_text(&base.join("link.wz-inner.wzid"), &sentinel, &target_meta);
             assert_eq!(read_wzid_sha(&link), None);
+        }
+
+        #[test]
+        fn yields_runner_skips_publish_for_fast_open_script_in_large_manifest() {
+            let base = scratch_dir("yields-fast-open-skip");
+            let (root, _depot) = scratch_depot("yields-fast-open-skip-depot");
+            let counter = base.join("runs");
+            let real = script(&base, &counter, "echo cargo:rustc-cfg=fast_open\n");
+
+            // 1. Deterministic threshold, directive, and OUT_DIR checks (no wall-clock race).
+            let (big_manifest, big_out) = checkout(&base, "big_bytes");
+            std::fs::write(big_manifest.join("tables.rs"), vec![b'a'; (256 << 10) + 1]).unwrap();
+            let big_scene = Scene::new(
+                big_out.as_os_str(),
+                big_manifest.as_os_str(),
+                &[],
+                &big_manifest,
+            )
+            .unwrap();
+            assert!(should_skip_fast_open_publish_within(
+                &big_scene,
+                "cargo:rustc-cfg=fast_open\n",
+                Duration::from_millis(10),
+                FAST_OPEN_EXEC_MAX,
+            ));
+            assert!(
+                !should_skip_fast_open_publish_within(
+                    &big_scene,
+                    "cargo:rustc-cfg=fast_open\n",
+                    FAST_OPEN_EXEC_MAX,
+                    FAST_OPEN_EXEC_MAX,
+                ),
+                "scripts at or above FAST_OPEN_EXEC_MAX must still publish"
+            );
+            assert!(
+                !should_skip_fast_open_publish_within(
+                    &big_scene,
+                    "cargo:rerun-if-changed=build.rs\n",
+                    Duration::from_millis(1),
+                    FAST_OPEN_EXEC_MAX,
+                ),
+                "explicit rerun-if-changed scripts must still publish"
+            );
+            assert!(
+                !should_skip_fast_open_publish_within(
+                    &big_scene,
+                    "cargo:rerun-if-env-changed=FOO\n",
+                    Duration::from_millis(1),
+                    FAST_OPEN_EXEC_MAX,
+                ),
+                "explicit rerun-if-env-changed scripts must still publish"
+            );
+            std::fs::write(big_out.join("gen.rs"), b"// generated\n").unwrap();
+            assert!(
+                !should_skip_fast_open_publish_within(
+                    &big_scene,
+                    "cargo:rustc-cfg=fast_open\n",
+                    Duration::from_millis(1),
+                    FAST_OPEN_EXEC_MAX,
+                ),
+                "scripts writing to OUT_DIR must still publish"
+            );
+            std::fs::remove_file(big_out.join("gen.rs")).unwrap();
+
+            // 2. End-to-end runner test with generous test budget: >256 KiB skips publish while forwarding stdout & writing receipt.
+            let mut printed = Vec::new();
+            {
+                let _env = scene_env(&big_out, &big_manifest);
+                let job = prepare(&real, &root).expect("prepare big_bytes");
+                assert_eq!(
+                    cached_with_fast_open_max(&job, &[], &mut printed, SystemTime::now(), Instant::now(), Duration::from_secs(30)),
+                    0
+                );
+            }
+            assert_eq!(String::from_utf8(printed).unwrap(), "cargo:rustc-cfg=fast_open\n");
+            let receipt_path = big_out.parent().unwrap().join(".wz-open-script.json");
+            assert!(receipt_path.is_file(), "open-script receipt must still be written");
+            let receipt_text = std::fs::read_to_string(&receipt_path).unwrap();
+            assert!(receipt_text.contains("cargo:rustc-cfg=fast_open"), "{receipt_text}");
+            assert_eq!(yield_entries(&root), 0, "fast open script over 256 KiB manifest must skip publish");
+
+            // 3. >16 small files in manifest dir also skips publish.
+            let (many_manifest, many_out) = checkout(&base, "many_files");
+            for n in 0..16 {
+                std::fs::write(many_manifest.join(format!("f{n}.rs")), b"// small\n").unwrap();
+            }
+            // checkout() already wrote build.rs, giving 17 regular files (>16).
+            let mut printed = Vec::new();
+            {
+                let _env = scene_env(&many_out, &many_manifest);
+                let job = prepare(&real, &root).expect("prepare many_files");
+                assert_eq!(
+                    cached_with_fast_open_max(&job, &[], &mut printed, SystemTime::now(), Instant::now(), Duration::from_secs(30)),
+                    0
+                );
+            }
+            assert_eq!(String::from_utf8(printed).unwrap(), "cargo:rustc-cfg=fast_open\n");
+            assert!(many_out.parent().unwrap().join(".wz-open-script.json").is_file());
+            assert_eq!(yield_entries(&root), 0, "fast open script over 16 files must skip publish");
+
+            // 4. Tiny manifest dir (<=16 files, <=256 KiB) still caches normally even when >256 KiB lives under target/.
+            let (tiny_manifest, tiny_out) = checkout(&base, "tiny_pkg");
+            std::fs::write(tiny_manifest.join("target/ignored.bin"), vec![0u8; 300 << 10]).unwrap();
+            let mut printed = Vec::new();
+            {
+                let _env = scene_env(&tiny_out, &tiny_manifest);
+                let job = prepare(&real, &root).expect("prepare tiny_pkg");
+                assert_eq!(
+                    cached_with_fast_open_max(&job, &[], &mut printed, SystemTime::now(), Instant::now(), Duration::from_secs(30)),
+                    0
+                );
+            }
+            assert_eq!(String::from_utf8(printed).unwrap(), "cargo:rustc-cfg=fast_open\n");
+            assert_eq!(yield_entries(&root), 1, "tiny manifest dir must still publish");
         }
     }
 }
