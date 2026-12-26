@@ -62,6 +62,9 @@ use rustc_span::Symbol;
 use rustc_target::spec::RelocModel;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+
+#[path = "driver_object_checks.rs"]
+mod driver_object_checks;
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, DataId, DataObject as IrDataObject,
     DataReloc as IrDataReloc, DataRelocKind as IrDataRelocKind, DataSection as IrDataSection,
@@ -1106,6 +1109,13 @@ pub struct MachineModuleCode {
     /// `symbol.id` matches an existing `obj.extern_symbols` entry promote that
     /// declaration in-place so intra-object calls resolve directly to the defined body.
     pub global_asm_functions: Vec<ObjDefinedFunction>,
+    /// Static data objects and zero-byte section anchors assembled from `global_asm!` blocks.
+    pub global_asm_data: Vec<ObjDataObject>,
+    /// Symbol IDs from `global_asm!` that must be added to `obj.retained_symbols`
+    /// (`no_dead_strip` on Mach-O, `SHF_GNU_RETAIN` on ELF).
+    pub global_asm_retained: Vec<ObjSymbolId>,
+    /// Existing IR extern symbol IDs marked `.weak`/`.weak_reference` by `global_asm!`.
+    pub global_asm_weak_externs: Vec<ObjSymbolId>,
 }
 
 /// Callback producing machine code once object symbol ids are assigned.
@@ -1678,7 +1688,7 @@ fn build_object_module_with_meta(
         let is_all_zero = d.bytes.iter().all(|&b| b == 0);
         let (section, sym_kind, bytes, zero_fill_len) = match d.section {
             IrDataSection::Tls => {
-                if is_all_zero && relocs.is_empty() && !d.bytes.is_empty() {
+                if is_all_zero && relocs.is_empty() && !d.bytes.is_empty() && section_override.is_none() {
                     (
                         SectionKind::TlsBss,
                         SymbolKind::Tls,
@@ -1694,12 +1704,19 @@ fn build_object_module_with_meta(
                     (SectionKind::TlsData, SymbolKind::Tls, b, 0)
                 }
             }
-            IrDataSection::Bss if is_all_zero && relocs.is_empty() && !d.bytes.is_empty() => (
-                SectionKind::Bss,
-                SymbolKind::Data,
-                Vec::new(),
-                d.bytes.len() as u64,
-            ),
+            IrDataSection::Bss
+                if is_all_zero
+                    && relocs.is_empty()
+                    && !d.bytes.is_empty()
+                    && section_override.is_none() =>
+            {
+                (
+                    SectionKind::Bss,
+                    SymbolKind::Data,
+                    Vec::new(),
+                    d.bytes.len() as u64,
+                )
+            }
             IrDataSection::Rodata if relocs.is_empty() => {
                 if !disallow_cstring[idx]
                     && is_c_string_rodata(
@@ -1930,135 +1947,55 @@ fn build_object_module_with_meta(
                 }
             }
         }
-        obj.extern_symbols.append(&mut mc.extra_externs);
-        obj.functions.append(&mut mc.extra_functions);
-        obj.functions.append(&mut mc.global_asm_functions);
-    }
-
-    prune_or_reject_llvm_extern_symbols(&mut obj)?;
-
-    Ok(obj)
-}
-
-fn is_llvm_intrinsic_extern_name(name: &str) -> bool {
-    name.trim_start_matches('\x01').starts_with("llvm.")
-}
-
-/// Ensures no undefined `llvm.*` intrinsic symbol can ever leak into an emitted object:
-/// - Unreferenced `llvm.*` extern declarations (e.g. left over from `get_fn` on an
-///   inlined/lowered intrinsic) are pruned cleanly.
-/// - Any `llvm.*` extern symbol actually referenced by a relocation, alias, unwind
-///   record, or `#[used]` entry fails closed immediately.
-fn prune_or_reject_llvm_extern_symbols(obj: &mut ObjectModule) -> Result<(), String> {
-    if !obj
-        .extern_symbols
-        .iter()
-        .any(|s| is_llvm_intrinsic_extern_name(&s.name))
-    {
-        return Ok(());
-    }
-
-    let mut referenced: FxHashSet<ObjSymbolId> = FxHashSet::default();
-    if let Some(p) = obj.personality {
-        referenced.insert(p);
-    }
-    for &id in &obj.retained_symbols {
-        referenced.insert(id);
-    }
-    for alias in &obj.function_aliases {
-        referenced.insert(alias.target);
-    }
-    for alias in &obj.data_aliases {
-        referenced.insert(alias.target);
-    }
-    for data in &obj.data {
-        for r in &data.relocs {
-            referenced.insert(r.symbol);
-        }
-    }
-    for func in &obj.functions {
-        for r in &func.relocs {
-            referenced.insert(r.symbol);
-        }
-        if let Some(ref unwind) = func.unwind {
-            let record_lsda = |lsda: &wz_obj::ItaniumLsda, refs: &mut FxHashSet<ObjSymbolId>| {
-                for sym in lsda.type_table.iter().flatten() {
-                    refs.insert(*sym);
-                }
-            };
-            let record_seh =
-                |seh: &wz_obj::MsvcSehFuncInfo, refs: &mut FxHashSet<ObjSymbolId>| {
-                    for u in &seh.unwind_map {
-                        if let Some(a) = u.action {
-                            refs.insert(a);
-                        }
-                    }
-                    for tb in &seh.try_blocks {
-                        for h in &tb.handlers {
-                            if let Some(td) = h.type_desc {
-                                refs.insert(td);
-                            }
-                            refs.insert(h.catch_handler);
-                        }
-                    }
+        for gd in &mc.global_asm_data {
+            let decl = &gd.symbol;
+            let lname = decl.linker_name(obj_fmt);
+            if decl.id.0 < first_free_sym {
+                let Some(pos) = obj
+                    .extern_symbols
+                    .iter()
+                    .position(|ext| ext.id == decl.id && ext.linker_name(obj_fmt) == lname)
+                else {
+                    return Err(format!(
+                        "wz-mir: global_asm data `{}` (id {}) does not match an extern symbol",
+                        decl.name, decl.id.0
+                    ));
                 };
-            match unwind {
-                wz_obj::UnwindRecord::DwarfCfi {
-                    lsda, personality, ..
+                obj.extern_symbols.swap_remove(pos);
+            } else {
+                if !seen_extra_ids.insert(decl.id) {
+                    return Err(format!(
+                        "wz-mir: duplicate extra symbol id {} on global_asm data `{}`",
+                        decl.id.0, decl.name
+                    ));
                 }
-                | wz_obj::UnwindRecord::MachoCompact {
-                    lsda, personality, ..
-                } => {
-                    if let Some(p) = personality {
-                        referenced.insert(*p);
-                    }
-                    if let Some(l) = lsda {
-                        record_lsda(l, &mut referenced);
-                    }
-                }
-                wz_obj::UnwindRecord::Win64Unwind {
-                    handler,
-                    seh_func_info,
-                    chained_parent,
-                    ..
-                } => {
-                    if let Some(h) = handler {
-                        referenced.insert(*h);
-                    }
-                    if let Some(p) = chained_parent {
-                        referenced.insert(*p);
-                    }
-                    if let Some(seh) = seh_func_info {
-                        record_seh(seh, &mut referenced);
-                    }
-                }
-                wz_obj::UnwindRecord::WinArm64Unwind {
-                    handler,
-                    seh_func_info,
-                    ..
-                } => {
-                    if let Some(h) = handler {
-                        referenced.insert(*h);
-                    }
-                    if let Some(seh) = seh_func_info {
-                        record_seh(seh, &mut referenced);
-                    }
+                if !seen_linker_names.insert(LinkerNameKey::from_linker_name(lname.clone())) {
+                    return Err(format!(
+                        "wz-mir: global_asm data `{}` collides with existing linker symbol `{lname}`",
+                        decl.name
+                    ));
                 }
             }
         }
+        if !mc.global_asm_weak_externs.is_empty() {
+            let weak_set: FxHashSet<ObjSymbolId> =
+                mc.global_asm_weak_externs.iter().copied().collect();
+            for ext in &mut obj.extern_symbols {
+                if weak_set.contains(&ext.id) {
+                    ext.weak_import = true;
+                }
+            }
+        }
+        obj.extern_symbols.append(&mut mc.extra_externs);
+        obj.functions.append(&mut mc.extra_functions);
+        obj.functions.append(&mut mc.global_asm_functions);
+        obj.data.append(&mut mc.global_asm_data);
+        obj.retained_symbols.append(&mut mc.global_asm_retained);
     }
 
-    for ext in &obj.extern_symbols {
-        if is_llvm_intrinsic_extern_name(&ext.name) && referenced.contains(&ext.id) {
-            return Err(format!(
-                "wz-mir: unresolved LLVM intrinsic `{}` escaped lowering",
-                ext.name
-            ));
-        }
-    }
-    obj.extern_symbols
-        .retain(|ext| !is_llvm_intrinsic_extern_name(&ext.name));
-    Ok(())
+    driver_object_checks::prune_or_reject_llvm_extern_symbols(&mut obj)?;
+
+    Ok(obj)
 }
 
 fn map_defined_linkage_visibility(
@@ -2619,7 +2556,7 @@ impl Arm64Emitter {
                     linkage: ObjLinkage::External,
                     visibility: ObjVisibility::Default,
                     kind: SymbolKind::Function,
-                    weak_import: false,
+                    weak_import: ge.weak_import,
                     verbatim_name: true,
                 });
             }
@@ -2673,16 +2610,55 @@ impl Arm64Emitter {
                     cold: false,
                     address_significant: true,
                     comdat: None,
-                    section_override: None,
+                    section_override: gf.section_override,
                     line_entries: Vec::new(),
                     local_vars: Vec::new(),
                 })
+                .collect();
+            let mut global_asm_retained = Vec::new();
+            let global_asm_data = compiled
+                .global_asm_data
+                .into_iter()
+                .map(|gd| {
+                    let sym_id = ObjSymbolId(gd.sym.0);
+                    if gd.retained {
+                        global_asm_retained.push(sym_id);
+                    }
+                    let address_significant = !gd.bytes.is_empty() || gd.zero_fill_len > 0;
+                    ObjDataObject {
+                        symbol: SymbolDecl {
+                            id: sym_id,
+                            name: gd.name,
+                            linkage: gd.linkage,
+                            visibility: gd.visibility,
+                            kind: SymbolKind::Data,
+                            weak_import: false,
+                            verbatim_name: true,
+                        },
+                        section: gd.section,
+                        bytes: gd.bytes,
+                        zero_fill_len: gd.zero_fill_len,
+                        align: gd.align,
+                        relocs: gd.relocs,
+                        address_significant,
+                        comdat: None,
+                        section_override: gd.section_override,
+                    }
+                })
+                .collect();
+            let global_asm_weak_externs = compiled
+                .global_asm_weak_externs
+                .into_iter()
+                .map(|s| ObjSymbolId(s.0))
                 .collect();
             Ok(MachineModuleCode {
                 functions,
                 extra_externs,
                 extra_functions,
                 global_asm_functions,
+                global_asm_data,
+                global_asm_retained,
+                global_asm_weak_externs,
             })
         };
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
@@ -4328,7 +4304,7 @@ impl X86_64Emitter {
                 functions,
                 extra_externs,
                 extra_functions,
-                global_asm_functions: Vec::new(),
+                ..MachineModuleCode::default()
             })
         };
         let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
@@ -13995,74 +13971,5 @@ mod tests {
             mk_a, mk_ab,
             "uncalled `ext_callee_b` must not perturb caller's mono key when `ext_callee_a` is nounwind"
         );
-    }
-
-    #[test]
-    fn prune_or_reject_llvm_extern_symbols_prunes_dead_and_rejects_live() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut obj = ObjectModule::new(target);
-        let dead_llvm = ObjSymbolId(0);
-        let normal_ext = ObjSymbolId(1);
-        obj.extern_symbols.push(SymbolDecl {
-            id: dead_llvm,
-            name: "llvm.aarch64.neon.st1x2.v16i8.p0".to_owned(),
-            linkage: ObjLinkage::External,
-            visibility: ObjVisibility::Default,
-            kind: SymbolKind::Function,
-            weak_import: false,
-            verbatim_name: false,
-        });
-        obj.extern_symbols.push(SymbolDecl {
-            id: normal_ext,
-            name: "my_c_helper".to_owned(),
-            linkage: ObjLinkage::External,
-            visibility: ObjVisibility::Default,
-            kind: SymbolKind::Function,
-            weak_import: false,
-            verbatim_name: false,
-        });
-        prune_or_reject_llvm_extern_symbols(&mut obj).expect("dead llvm extern must be pruned");
-        assert_eq!(obj.extern_symbols.len(), 1);
-        assert_eq!(obj.extern_symbols[0].name, "my_c_helper");
-
-        let live_llvm = ObjSymbolId(2);
-        obj.extern_symbols.push(SymbolDecl {
-            id: live_llvm,
-            name: "llvm.aarch64.neon.urhadd.v16i8".to_owned(),
-            linkage: ObjLinkage::External,
-            visibility: ObjVisibility::Default,
-            kind: SymbolKind::Function,
-            weak_import: false,
-            verbatim_name: false,
-        });
-        obj.functions.push(ObjDefinedFunction {
-            symbol: SymbolDecl {
-                id: ObjSymbolId(3),
-                name: "caller".to_owned(),
-                linkage: ObjLinkage::Global,
-                visibility: ObjVisibility::Default,
-                kind: SymbolKind::Function,
-                weak_import: false,
-                verbatim_name: false,
-            },
-            align: 4,
-            bytes: vec![0, 0, 0, 0],
-            relocs: vec![ObjRelocation {
-                offset: 0,
-                symbol: live_llvm,
-                kind: RelocKind::Arm64Branch26,
-                addend: 0,
-            }],
-            unwind: None,
-            cold: false,
-            section_override: None,
-            line_entries: Vec::new(),
-            local_vars: Vec::new(),
-            comdat: None,
-            address_significant: true,
-        });
-        let err = prune_or_reject_llvm_extern_symbols(&mut obj)
-            .expect_err("referenced llvm extern must fail closed");
-        assert!(err.contains("llvm.aarch64.neon.urhadd.v16i8"), "unexpected err: {err}");
     }
 }

@@ -14,7 +14,10 @@ use wz_regalloc::{
 
 use crate::enc::{A64Inst, Gpr, Size, SymRef, SysReg, VReg as PhysVReg};
 use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
-use crate::enc::{AtomicPairOp, DataProc2Op, LdStOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
+use crate::enc::{
+    AtomicPairOp, DataProc2Op, DataProc3Op, LdStOp, LogicOp, MemSize, PairMode, PairOp, RegExtend,
+    Shift,
+};
 use crate::enc::{Crypto2Op, Crypto3Op, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
 use crate::enc::{VArr, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp};
 
@@ -119,6 +122,7 @@ pub enum AsmStep {
     Msr { reg: SysReg, rt: AsmGpr },
     Mov { size: Size, rd: AsmGpr, src: AsmRhs },
     DataProc2(DataProc2Op, Size, AsmGpr, AsmGpr, AsmGpr),
+    DataProc3(DataProc3Op, Size, AsmGpr, AsmGpr, AsmGpr, AsmGpr),
     UnOp { op: AsmUnOp, size: Size, rd: AsmGpr, rn: AsmGpr },
     AddSub { op: AddSubOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },
     Logic { op: LogicOp, size: Size, rd: AsmGpr, rn: AsmGpr, rhs: AsmRhs },

@@ -42,6 +42,10 @@ use crate::rustc_compat::{
     atomic_order_from_rustc, atomic_rmw_op_from_rustc, fcmp_pred_from_rustc, icmp_pred_from_rustc,
 };
 
+#[path = "builder_call_helpers.rs"]
+mod call_helpers;
+use call_helpers::int_ty_for_bits;
+
 /// Stack-backed small buffer avoiding heap allocation on hot paths (call args, operand words).
 enum SmallBuf<T: Copy, const N: usize> {
     Inline { buf: [T; N], len: usize },
@@ -1566,17 +1570,12 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             } else {
                 None
             };
-            let direct = if let WzValue::Const(cid) = fn_val {
-                match st.consts[cid.0 as usize] {
-                    ConstDef::GlobalAddr {
-                        gref: GlobalRef::Func(fid),
-                        offset: 0,
-                    } => Some(fid),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let direct = call_helpers::resolve_direct_call_func(
+                fn_val,
+                self.func,
+                &st.consts,
+                &st.module,
+            );
             (sret_info, sd.fixed_arg_count, sd.logical_ret_ty, direct)
         };
 
@@ -5113,18 +5112,5 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 ty: target_ty,
             },
         }
-    }
-}
-
-#[inline]
-const fn int_ty_for_bits(bits: u32) -> Option<TypeId> {
-    match bits {
-        1 => Some(TypeId::I1),
-        8 => Some(TypeId::I8),
-        16 => Some(TypeId::I16),
-        32 => Some(TypeId::I32),
-        64 => Some(TypeId::I64),
-        128 => Some(TypeId::I128),
-        _ => None,
     }
 }

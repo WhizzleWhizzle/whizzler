@@ -16,7 +16,7 @@ use crate::CodegenError;
 use crate::abi::{Part, type_parts};
 use crate::enc::{A64Inst, Gpr, Size, SysReg, VReg as PhysVReg, materialize_imm64, try_encode};
 use crate::enc::{AddSubOp, AddrMode, CarryOp, CcmpRhs, Cond, CondCmpOp, CondSelOp};
-use crate::enc::{AtomicPairOp, BarrierKind, BarrierOpt, DataProc1Op, DataProc2Op, PstateField};
+use crate::enc::{AtomicPairOp, BarrierKind, BarrierOpt, DataProc1Op, PstateField};
 use crate::enc::{LdStOp, LogicImmOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
 use crate::enc::{Crypto2Op, Crypto3Op, ElemSize, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
 use crate::enc::{VArr, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp};
@@ -27,6 +27,9 @@ use crate::vcode::{
 };
 
 use super::Lower;
+
+#[path = "asm_dataproc.rs"]
+mod asm_dataproc;
 
 #[derive(Clone, Copy, Debug)]
 enum ParsedConstraint {
@@ -1612,28 +1615,11 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             Ok(AsmStep::UnOp { op, size: sz, rd, rn })
         }
         "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw"
-        | "crc32cx"
-            if ops.len() == 3 =>
+        | "crc32cx" | "madd" | "msub" | "mul" | "mneg" | "smaddl" | "smsubl" | "umaddl"
+        | "umsubl" | "smull" | "umull" | "smnegl" | "umnegl" | "smulh" | "umulh"
+            if asm_dataproc::matches_dataproc(&mnemonic, &ops) =>
         {
-            let (rd, sz0) = parse_gpr_operand(ops[0], slots)?;
-            let (rn, sz1) = parse_gpr_operand(ops[1], slots)?;
-            let (rm, sz2) = parse_gpr_operand(ops[2], slots)?;
-            let (op, size) = match mnemonic.as_str() {
-                "crc32b" => (DataProc2Op::Crc32b, Size::W),
-                "crc32h" => (DataProc2Op::Crc32h, Size::W),
-                "crc32w" => (DataProc2Op::Crc32w, Size::W),
-                "crc32x" => (DataProc2Op::Crc32x, Size::X),
-                "crc32cb" => (DataProc2Op::Crc32cb, Size::W),
-                "crc32ch" => (DataProc2Op::Crc32ch, Size::W),
-                "crc32cw" => (DataProc2Op::Crc32cw, Size::W),
-                _ => (DataProc2Op::Crc32cx, Size::X),
-            };
-            if sz0 != Size::W || sz1 != Size::W || sz2 != size {
-                return Err(CodegenError::unsupported(&format!(
-                    "inline asm `{mnemonic}` operand width mismatch"
-                )));
-            }
-            Ok(AsmStep::DataProc2(op, size, rd, rn, rm))
+            asm_dataproc::parse_dataproc(&mnemonic, &ops, slots)
         }
         "add" | "adds" | "sub" | "subs" if ops.len() == 3 => {
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
@@ -3548,6 +3534,14 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
             rd: dummy_g(rd),
             rn: dummy_g(rn),
             rm: dummy_g(rm),
+        }),
+        AsmStep::DataProc3(op, size, rd, rn, rm, ra) => check(&A64Inst::DataProc3 {
+            op,
+            size,
+            rd: dummy_g(rd),
+            rn: dummy_g(rn),
+            rm: dummy_g(rm),
+            ra: dummy_g(ra),
         }),
         AsmStep::AddSub { op, size, rd, rn, rhs } => {
             let rd = dummy_g(rd);

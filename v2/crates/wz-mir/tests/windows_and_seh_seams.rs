@@ -166,6 +166,7 @@ fn extra_functions_emit_win64_msvc_seh_parent_and_funclets_to_valid_coff() {
                 weak_import: false,
             }],
             extra_functions: vec![extra_func],
+            ..MachineModuleCode::default()
         })
     };
 
@@ -343,6 +344,7 @@ fn extra_symbols_reject_reserved_ids_duplicates_and_ir_name_collisions() {
                 line_entries: Vec::new(),
                 local_vars: Vec::new(),
             }],
+            ..MachineModuleCode::default()
         })
     };
     let err = build_object_module_with_options(&ir, &extern_data, &target, &opts, Some(&collide_name))
@@ -369,6 +371,7 @@ fn extra_symbols_reject_reserved_ids_duplicates_and_ir_name_collisions() {
                 weak_import: false,
             }],
             extra_functions: Vec::new(),
+            ..MachineModuleCode::default()
         })
     };
     let err = build_object_module_with_options(&ir, &extern_data, &target, &opts, Some(&reserved_id))
@@ -415,6 +418,7 @@ fn extra_symbols_reject_reserved_ids_duplicates_and_ir_name_collisions() {
                 line_entries: Vec::new(),
                 local_vars: Vec::new(),
             }],
+            ..MachineModuleCode::default()
         })
     };
     let err = build_object_module_with_options(&ir, &extern_data, &target, &opts, Some(&dup_id))
@@ -521,6 +525,7 @@ fn seh_funclet_without_chained_parent_attaches_to_weak_parent_comdat() {
                 weak_import: false,
             }],
             extra_functions: vec![funclet],
+            ..MachineModuleCode::default()
         })
     };
 

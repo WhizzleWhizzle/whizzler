@@ -236,8 +236,17 @@ pub(crate) fn emit_macho<'a>(
             &reserved_l_names,
             &mut emitted_l_names,
         )?;
-        let (offset, size) = if data.section.is_bss() {
+        let (offset, size) = if data.section.is_bss() && writer.section_is_zerofill(sec_id) {
             writer.add_symbol_bss(sym_id, sec_id, data.zero_fill_len, u64::from(data.align))?
+        } else if data.section.is_bss() {
+            let len = usize::try_from(data.zero_fill_len).map_err(|_| {
+                ObjectError::EmitError(format!(
+                    "Mach-O regular section `{}` zero-fill size {} exceeds addressable memory",
+                    data.symbol.name, data.zero_fill_len
+                ))
+            })?;
+            let zeros = vec![0u8; len];
+            writer.add_symbol_data(sym_id, sec_id, &zeros, u64::from(data.align))?
         } else {
             writer.add_symbol_data(sym_id, sec_id, &data.bytes, u64::from(data.align))?
         };
@@ -1039,7 +1048,7 @@ fn get_or_create_custom_section(
     spec: &str,
     default_seg: &str,
     default_flags: u32,
-    is_zerofill: bool,
+    _is_zerofill: bool,
 ) -> Result<MachoSectionId, ObjectError> {
     let (seg, sect, parsed_flags) = match crate::validate::parse_macho_section_spec(spec, default_seg)
     {
@@ -1054,7 +1063,12 @@ fn get_or_create_custom_section(
         return Ok(id);
     }
     let flags = parsed_flags.unwrap_or(default_flags);
-    let id = writer.add_section(seg, sect, flags, is_zerofill)?;
+    let sec_type = flags & macho::SECTION_TYPE;
+    let effective_zerofill = matches!(
+        sec_type,
+        macho::S_ZEROFILL | macho::S_GB_ZEROFILL | macho::S_THREAD_LOCAL_ZEROFILL
+    );
+    let id = writer.add_section(seg, sect, flags, effective_zerofill)?;
     map.insert(key, id);
     Ok(id)
 }

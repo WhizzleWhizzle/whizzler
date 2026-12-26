@@ -328,6 +328,10 @@ impl MachoWriter {
         self.sections[sec_id.0].flags |= flag_bits;
     }
 
+    pub(crate) fn section_is_zerofill(&self, sec_id: MachoSectionId) -> bool {
+        self.sections[sec_id.0].is_zerofill
+    }
+
     pub(crate) fn append_section_data(
         &mut self,
         sec_id: MachoSectionId,
@@ -1715,5 +1719,43 @@ mod tests {
             saw_fn_second_off,
             "expected section-relative __debug_info reloc with fn_second offset 8 baked into bytes"
         );
+    }
+
+    #[test]
+    fn custom_regular_section_with_bss_data_materializes_zero_bytes() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = ObjectModule::new(target);
+        m.data.push(DataObject {
+            symbol: sym(
+                1,
+                "ctor_guard",
+                Linkage::Local,
+                Visibility::Default,
+                SymbolKind::Data,
+            ),
+            section: SectionKind::Bss,
+            bytes: Vec::new(),
+            zero_fill_len: 1,
+            align: 1,
+            relocs: Vec::new(),
+            address_significant: true,
+            comdat: None,
+            section_override: Some("__DATA,_CTR0GR_ISIZE_FN,regular,no_dead_strip".to_owned()),
+        });
+        m.retained_symbols.push(ObjSymbolId(1));
+
+        let bytes = write_object(&target, &m, &ObjectOptions::default()).unwrap();
+        let parsed = object::File::parse(bytes.as_slice()).unwrap();
+        let sec = parsed
+            .section_by_name("_CTR0GR_ISIZE_FN")
+            .expect("missing custom _CTR0GR_ISIZE_FN section");
+        assert_eq!(sec.size(), 1);
+        assert_eq!(
+            sec.data().unwrap(),
+            &[0u8],
+            "regular custom section must materialize zero bytes rather than offset 0 (Mach-O header 0xcf)"
+        );
+        let (file_off, file_sz) = sec.file_range().expect("regular section must have file range");
+        assert!(file_off > 0 && file_sz == 1, "unexpected file range ({file_off}, {file_sz})");
     }
 }
