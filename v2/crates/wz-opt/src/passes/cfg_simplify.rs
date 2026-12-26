@@ -316,8 +316,9 @@ impl FunctionPass for CfgSimplifyPass {
             // `CfgInfo`/`DomTree`/`ValUses` multiple times on a dirty unpruned CFG.
             let mut heavy_cfg_mutated = false;
 
-            if func.blocks.len() > 2 && flags.has_non_const_branch {
-                if fold_sequential_range_and_dup_branches(
+            if func.blocks.len() > 2
+                && flags.has_non_const_branch
+                && (fold_sequential_range_and_dup_branches(
                     func,
                     &mut shared_cfg,
                     &mut shared_val_uses,
@@ -328,16 +329,16 @@ impl FunctionPass for CfgSimplifyPass {
                     &mut shared_val_uses,
                     &mut dirty_bw,
                     &mut dirty_vr,
-                ) {
-                    shared_cfg = None;
-                    shared_dom = None;
-                    shared_val_uses.invalidate();
-                    cfg_dirty = true;
-                    cfg_shape_changed = true;
-                    flags_dirty = true;
-                    round_changed = true;
-                    heavy_cfg_mutated = true;
-                }
+                ))
+            {
+                shared_cfg = None;
+                shared_dom = None;
+                shared_val_uses.invalidate();
+                cfg_dirty = true;
+                cfg_shape_changed = true;
+                flags_dirty = true;
+                round_changed = true;
+                heavy_cfg_mutated = true;
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
@@ -5204,8 +5205,8 @@ fn is_pure_branch_only_block(
             };
             let ops = func.inst_raw_operands(&inst);
             if ops.len() < 2
-                || !const_int_of(func, ValueId::new(ops[1]))
-                    .is_some_and(|(shift, _)| shift < u128::from(bits))
+                || const_int_of(func, ValueId::new(ops[1]))
+                    .is_none_or(|(shift, _)| shift >= u128::from(bits))
             {
                 return false;
             }
@@ -8424,6 +8425,7 @@ fn is_bounded_u64_at(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_provably_nonnull_int_rec(
     func: &Function,
     cfg: &CfgInfo,
@@ -8457,7 +8459,7 @@ fn is_provably_nonnull_int_rec(
             Opcode::PtrToInt => {
                 // Truncating `PtrToInt` (e.g. PTR -> i8/i32 on 64-bit) can map a non-null
                 // aligned pointer to 0; require destination integer width >= pointer width.
-                if !meta.ty.int_bits().is_some_and(|b| b >= ptr_bits) {
+                if meta.ty.int_bits().is_none_or(|b| b < ptr_bits) {
                     return false;
                 }
                 let ops = func.inst_raw_operands(&inst);
@@ -8541,6 +8543,7 @@ fn is_provably_nonnull_int_rec(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_provably_nonnull_ptr_rec(
     func: &Function,
     cfg: &CfgInfo,
@@ -8794,7 +8797,7 @@ fn match_select_null_test(
             };
             let ometa = func.value_meta(other)?;
             if ometa.flags.contains(ValueFlags::IS_PARAM)
-                || !ometa.ty.int_bits().is_some_and(|bits| bits >= ptr_bits)
+                || ometa.ty.int_bits().is_none_or(|bits| bits < ptr_bits)
             {
                 return None;
             }
@@ -10198,7 +10201,7 @@ fn merge_parametric_cold_panic_blocks(
             let num_args = key.calls[ci].arg_types.len();
             total_args += num_args;
             let mut call_needs_phi = vec![false; num_args];
-            for k in 0..num_args {
+            for (k, needs) in call_needs_phi.iter_mut().enumerate() {
                 let first = sites[0].calls[ci].args[k];
                 let all_same = sites.iter().all(|s| s.calls[ci].args[k] == first);
                 let dom_all = all_same
@@ -10211,7 +10214,7 @@ fn merge_parametric_cold_panic_blocks(
                         }
                     });
                 if !dom_all {
-                    call_needs_phi[k] = true;
+                    *needs = true;
                     total_diff += 1;
                 }
             }
@@ -10234,11 +10237,11 @@ fn merge_parametric_cold_panic_blocks(
         // Emit all Phi nodes before any Call instruction.
         let mut final_call_args: Vec<Vec<u32>> = Vec::with_capacity(num_calls);
         let mut phi_words = Vec::with_capacity(sites.len() * 2);
-        for ci in 0..num_calls {
+        for (ci, call_needs) in needs_phi.iter().enumerate() {
             let num_args = key.calls[ci].arg_types.len();
             let mut final_args = Vec::with_capacity(num_args);
-            for k in 0..num_args {
-                if needs_phi[ci][k] {
+            for (k, &need_phi) in call_needs.iter().enumerate() {
+                if need_phi {
                     phi_words.clear();
                     for s in sites {
                         phi_words.push(s.bb.raw());
@@ -10267,7 +10270,7 @@ fn merge_parametric_cold_panic_blocks(
             final_call_args.push(final_args);
         }
 
-        for ci in 0..num_calls {
+        for (ci, call_args) in final_call_args.iter().enumerate() {
             let template_call = func.insts[sites[0].calls[ci].call_iid.index()];
             let call_res = if template_call.result.is_valid() {
                 if let Some(ret_ty) = func.value_type(template_call.result) {
@@ -10279,7 +10282,7 @@ fn merge_parametric_cold_panic_blocks(
             } else {
                 ValueId::INVALID
             };
-            let (c_start, c_len) = func.push_operands(&final_call_args[ci]);
+            let (c_start, c_len) = func.push_operands(call_args);
             func.append_inst(
                 shared_bb,
                 Inst {
@@ -10327,14 +10330,17 @@ fn merge_parametric_cold_panic_blocks(
 /// Factors groups of `>= 2` reachable non-entry Itanium EH `Resume(exc)` blocks in the same
 /// region into a single cold `Phi + Resume` block while keeping every `LandingPad` intact at
 /// the head of its original unwind block.
+type SehBlockColor = Option<Option<ValueId>>;
+
 fn merge_shared_resume_blocks(
     func: &mut Function,
     cfg: &CfgInfo,
-    seh_colors: &Option<Vec<Option<Option<ValueId>>>>,
+    seh_colors: &Option<Vec<SehBlockColor>>,
 ) -> bool {
-    let mut groups: FxHashMap<(RegionId, u16, u16), Vec<(BlockId, InstId, ValueId)>> =
-        FxHashMap::default();
-    let mut order: Vec<(RegionId, u16, u16)> = Vec::new();
+    type ResumeGroupKey = (RegionId, u16, u16);
+    type ResumeSite = (BlockId, InstId, ValueId);
+    let mut groups: FxHashMap<ResumeGroupKey, Vec<ResumeSite>> = FxHashMap::default();
+    let mut order: Vec<ResumeGroupKey> = Vec::new();
 
     for bi in 1..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
@@ -11098,10 +11104,19 @@ fn ptr_nullness_along_pred(
             }
             _ => {}
         }
-    } else if inst.op == Opcode::Bitcast && !ops.is_empty() {
-        if let Some(n) = ptr_nullness_along_pred(func, m, pred, p_term, ValueId::new(ops[0]), depth + 1, false) {
-            return Some(n);
-        }
+    } else if inst.op == Opcode::Bitcast
+        && !ops.is_empty()
+        && let Some(n) = ptr_nullness_along_pred(
+            func,
+            m,
+            pred,
+            p_term,
+            ValueId::new(ops[0]),
+            depth + 1,
+            false,
+        )
+    {
+        return Some(n);
     }
     branch_arm_ptr_nullness_for(func, m, p_term, v)
 }

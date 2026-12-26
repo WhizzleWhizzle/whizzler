@@ -4894,9 +4894,8 @@ pub fn reset_daemon_state() {
         c.clear_ram();
     }
     let disk_cache = {
-        let mut guard = global_content_cache()
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut guard = global_content_cache().write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.dir.is_some() {
             #[cfg(unix)]
             {

@@ -2089,7 +2089,7 @@ fn clone_inst_cross_fn(
             dst.push_operands(&mapped)
         }
         Opcode::VecShuffle => {
-            let sh = src.aux_shuffles.get(inst.aux as usize)?.clone();
+            let sh = *src.aux_shuffles.get(inst.aux as usize)?;
             new_aux = dst.aux_shuffles.len() as u16;
             dst.aux_shuffles.push(sh);
             let ops = src.inst_raw_operands(&inst);
@@ -2172,10 +2172,10 @@ fn inline_non_eh_call(
         smap.insert(SlotId::from_usize(si), new_s);
     }
     let mut bmap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
-    for bi in 0..callee.blocks.len() {
+    for (bi, blk) in callee.blocks.iter().enumerate() {
         let old_b = BlockId::from_usize(bi);
         let new_b = caller.create_block();
-        caller.blocks[new_b.index()].cold = callee.blocks[bi].cold;
+        caller.blocks[new_b.index()].cold = blk.cold;
         bmap.insert(old_b, new_b);
     }
     let callee_entry = bmap[&BlockId::from_usize(0)];
@@ -2746,17 +2746,17 @@ fn synthesize_direct_fused_helper(
     //    splice `C_A` per-arm BEFORE `TinyConstLoopUnrollPass` can unroll the multi-arm diamond!
     // 3. Otherwise peel tiny straight-line 2-trip outer loops inside the private helper and retry
     //    straight-line interleaving (or single-arm loop-embedded splicing).
-    if try_interleave_two_halves(&mut helper, fast_bb, slow_bb_opt, cfg) {
-        run_local_cleanup(&mut helper, cfg);
-    } else if try_splice_consumer_into_two_half_producer_loop(
-        &mut helper,
-        module,
-        effects,
-        fast_bb,
-        slow_bb_opt,
-        cfg,
-        true,
-    ) {
+    if try_interleave_two_halves(&mut helper, fast_bb, slow_bb_opt, cfg)
+        || try_splice_consumer_into_two_half_producer_loop(
+            &mut helper,
+            module,
+            effects,
+            fast_bb,
+            slow_bb_opt,
+            cfg,
+            true,
+        )
+    {
         run_local_cleanup(&mut helper, cfg);
     } else {
         {
@@ -2764,17 +2764,17 @@ fn synthesize_direct_fused_helper(
             let _ = TinyConstLoopUnrollPass.run(&mut helper, None, cfg, &mut fcache);
         }
         run_local_cleanup(&mut helper, cfg);
-        if try_interleave_two_halves(&mut helper, fast_bb, slow_bb_opt, cfg) {
-            run_local_cleanup(&mut helper, cfg);
-        } else if try_splice_consumer_into_two_half_producer_loop(
-            &mut helper,
-            module,
-            effects,
-            fast_bb,
-            slow_bb_opt,
-            cfg,
-            false,
-        ) {
+        if try_interleave_two_halves(&mut helper, fast_bb, slow_bb_opt, cfg)
+            || try_splice_consumer_into_two_half_producer_loop(
+                &mut helper,
+                module,
+                effects,
+                fast_bb,
+                slow_bb_opt,
+                cfg,
+                false,
+            )
+        {
             run_local_cleanup(&mut helper, cfg);
         }
     }
@@ -3002,13 +3002,11 @@ fn classify_half_ptr(
                 }
                 if const_int_of(func, fv).is_some_and(|(v, _)| v == 0)
                     && match_linear_scale_of(func, tv, half_len) == Some(2)
+                    && let Some(cm) = func.value_meta(c)
+                    && !cm.flags.contains(ValueFlags::IS_PARAM)
+                    && func.insts[cm.def as usize].op == Opcode::Not
                 {
-                    if let Some(cm) = func.value_meta(c)
-                        && !cm.flags.contains(ValueFlags::IS_PARAM)
-                        && func.insts[cm.def as usize].op == Opcode::Not
-                    {
-                        return Some(HalfOffset::Dynamic);
-                    }
+                    return Some(HalfOffset::Dynamic);
                 }
                 return None;
             } else {
@@ -3311,15 +3309,15 @@ fn extract_01_bit_rec(func: &Function, v: ValueId, depth: usize) -> Option<(Valu
                                     })
                         })
                     };
-                    if is_shl8(b) {
-                        if let Some(r) = extract_01_bit_rec(func, a, depth + 1) {
-                            return Some(r);
-                        }
+                    if is_shl8(b)
+                        && let Some(r) = extract_01_bit_rec(func, a, depth + 1)
+                    {
+                        return Some(r);
                     }
-                    if is_shl8(a) {
-                        if let Some(r) = extract_01_bit_rec(func, b, depth + 1) {
-                            return Some(r);
-                        }
+                    if is_shl8(a)
+                        && let Some(r) = extract_01_bit_rec(func, b, depth + 1)
+                    {
+                        return Some(r);
                     }
                 }
                 if si.op == Opcode::LShr
@@ -3355,14 +3353,13 @@ fn extract_01_bit_rec(func: &Function, v: ValueId, depth: usize) -> Option<(Valu
                                     if sh_ops.len() >= 2
                                         && const_int_of(func, ValueId::new(sh_ops[1]))
                                             .is_some_and(|(c, _)| c == 8)
-                                    {
-                                        if let Some(r) = extract_01_bit_rec(
+                                        && let Some(r) = extract_01_bit_rec(
                                             func,
                                             ValueId::new(sh_ops[0]),
                                             depth + 1,
-                                        ) {
-                                            return Some(r);
-                                        }
+                                        )
+                                    {
+                                        return Some(r);
                                     }
                                 }
                             }
@@ -3453,13 +3450,15 @@ fn same_root_ptr(func: &Function, a: ValueId, b: ValueId) -> bool {
 /// containing ONLY Pure/ReadOnly/Phi/Jump/Branch/Lifetime instructions (zero stores, zero calls,
 /// zero non-cold side branches!). Returns `(path_blocks_excluding_target, cold_panic_checks)` where
 /// each `cold_panic_checks` item is `(cond_val, pass_on_true, check_bb, cold_bb)`.
+type ColdPanicCheck = (ValueId, bool, BlockId, BlockId);
+
 fn verify_linear_pure_path(
     func: &Function,
     cfg_info: &CfgInfo,
     start_bb: BlockId,
     target_bb: BlockId,
     allowed_initial_preds: Option<&FxHashSet<BlockId>>,
-) -> Option<(Vec<BlockId>, Vec<(ValueId, bool, BlockId, BlockId)>)> {
+) -> Option<(Vec<BlockId>, Vec<ColdPanicCheck>)> {
     let mut blocks = Vec::new();
     let mut cold_checks = Vec::new();
     let mut visited: FxHashSet<BlockId> = FxHashSet::default();
@@ -3705,7 +3704,7 @@ fn find_equiv_chunked_pair(
     cfg_info: &CfgInfo,
     dom: &DomTree,
     chunkeds: &[ChunkedWideReducePlan],
-) -> Option<(usize, usize, Vec<BlockId>, Vec<(ValueId, bool, BlockId, BlockId)>)> {
+) -> Option<(usize, usize, Vec<BlockId>, Vec<ColdPanicCheck>)> {
     for (ia, ca) in chunkeds.iter().enumerate() {
         for (ib, cb) in chunkeds.iter().enumerate() {
             if ia == ib {
@@ -4094,7 +4093,7 @@ fn hoist_readonly_consumer_bounds_guards(
     pre_ca_checks: &[(ValueId, bool, BlockId, BlockId)],
     mid_checks: &[(ValueId, bool, BlockId, BlockId)],
     proven_dst_len_fields: Option<&FxHashSet<(usize, i64)>>,
-) -> Option<(BlockId, Vec<(ValueId, bool, BlockId, BlockId)>)> {
+) -> Option<(BlockId, Vec<ColdPanicCheck>)> {
     if pre_ca_checks.is_empty() && mid_checks.is_empty() {
         return Some((fast_bb, Vec::new()));
     }
@@ -4337,14 +4336,16 @@ fn lp_proven_dst_len_fields(
         };
         let cops = func.inst_raw_operands(&ci);
         let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-        if pred == ICmpPred::Ule && is_view_half_off(cl) {
-            if let Some(len_off) = dst_len_load_off(cr) {
-                proven_off_le_len.push((cl, cr, len_off));
-            }
-        } else if pred == ICmpPred::Uge && is_view_half_off(cr) {
-            if let Some(len_off) = dst_len_load_off(cl) {
-                proven_off_le_len.push((cr, cl, len_off));
-            }
+        if pred == ICmpPred::Ule
+            && is_view_half_off(cl)
+            && let Some(len_off) = dst_len_load_off(cr)
+        {
+            proven_off_le_len.push((cl, cr, len_off));
+        } else if pred == ICmpPred::Uge
+            && is_view_half_off(cr)
+            && let Some(len_off) = dst_len_load_off(cl)
+        {
+            proven_off_le_len.push((cr, cl, len_off));
         }
     }
     if proven_off_le_len.is_empty() {
@@ -4505,7 +4506,8 @@ fn emit_deferred_mid_checks_at_ca_preheader(
     let mut slice_seen: FxHashSet<InstId> = FxHashSet::default();
     let mut slice_insts: Vec<InstId> = Vec::new();
     // (cond, pass_on_true, phi_substitutions, non_phi_cold_insts)
-    let mut cold_plans: Vec<(ValueId, bool, Vec<(ValueId, ValueId)>, Vec<InstId>)> = Vec::new();
+    type ColdPlan = (ValueId, bool, Vec<(ValueId, ValueId)>, Vec<InstId>);
+    let mut cold_plans: Vec<ColdPlan> = Vec::new();
 
     for &(cond, pass_on_true, check_bb, cold_bb) in deferred_mid_checks {
         if ca_all_set.contains(&cold_bb) || !is_cold_term(snap, cold_bb) {
@@ -4767,9 +4769,9 @@ fn callee_only_touches_args_or_alloc(
         return false;
     };
     let can_ret = fuse_pc_helpers::compute_blocks_reaching_return(cfn);
-    for bi in 0..cfn.blocks.len() {
+    for (bi, &reaches_ret) in can_ret.iter().enumerate().take(cfn.blocks.len()) {
         let bb = BlockId::from_usize(bi);
-        if !can_ret[bi] {
+        if !reaches_ret {
             continue;
         }
         for iid in cfn.block_insts(bb) {
@@ -5973,7 +5975,7 @@ fn try_splice_consumer_into_two_half_producer_loop(
             };
             if m.elem_bytes != 2
                 || m.dst_base != to_ptr
-                || !const_int_of(func, m.base.iv_start).is_some_and(|(c, _)| c == 0)
+                || const_int_of(func, m.base.iv_start).is_none_or(|(c, _)| c != 0)
                 || !same_readonly_val(func, m.base.iv_end, half_len)
             {
                 continue;
@@ -6383,7 +6385,8 @@ fn try_splice_consumer_into_two_half_producer_loop(
 
     // 6. Snapshot existing `L_P.header` PHIs (their per-latch backedge values), create
     //    `fallback_cons_bb` and `latch_merge_bb`, and thread `C`'s `i64` sum(s) as header PHIs!
-    let orig_hdr_phis: Vec<(InstId, TypeId, Vec<(BlockId, ValueId)>)> = func
+    type OrigHdrPhi = (InstId, TypeId, Vec<(BlockId, ValueId)>);
+    let orig_hdr_phis: Vec<OrigHdrPhi> = func
         .block_insts(cand.lp_hdr)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
         .filter_map(|pid| {
@@ -6520,7 +6523,7 @@ fn try_splice_consumer_into_two_half_producer_loop(
         for si in 0..init_sums.len() {
             merge_sum_incs[si].push((arm_post_bb, arm_sums[si]));
         }
-        for (pi, &(_, _, ref incs)) in orig_hdr_phis.iter().enumerate() {
+        for (pi, (_, _, incs)) in orig_hdr_phis.iter().enumerate() {
             let Some(&(_, v_for_latch)) = incs.iter().find(|&&(p, _)| p == *orig_latch_bb) else {
                 *func = func_snap;
                 return false;
@@ -6937,10 +6940,8 @@ fn verify_sync_post_call_noalias_with_consumer(
                         return true;
                     }
                     cur = bf;
-                } else if bt == sinfo.loop_hdr || bf == sinfo.loop_hdr {
-                    return true;
                 } else {
-                    return false;
+                    return bt == sinfo.loop_hdr || bf == sinfo.loop_hdr;
                 }
             }
             _ => return false,
@@ -7030,10 +7031,10 @@ fn synthesize_sync_fused_helper(
         smap.insert(SlotId::from_usize(si), helper.create_slot(slot.clone()));
     }
     let mut bmap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
-    for bi in 0..sync_fn.blocks.len() {
+    for (bi, blk) in sync_fn.blocks.iter().enumerate() {
         let ob = BlockId::from_usize(bi);
         let nb = helper.create_block();
-        helper.blocks[nb.index()].cold = sync_fn.blocks[bi].cold;
+        helper.blocks[nb.index()].cold = blk.cold;
         bmap.insert(ob, nb);
     }
     let mut vmap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
@@ -7536,9 +7537,9 @@ fn intervening_loads_safe_across_sync(
     let mut writes_globals = false;
 
     let sync_can_ret = fuse_pc_helpers::compute_blocks_reaching_return(sync_fn);
-    for bi in 0..sync_fn.blocks.len() {
+    for (bi, &reaches_ret) in sync_can_ret.iter().enumerate().take(sync_fn.blocks.len()) {
         let bb = BlockId::from_usize(bi);
-        if !sync_can_ret[bi] {
+        if !reaches_ret {
             continue;
         }
         for iid in sync_fn.block_insts(bb) {
@@ -8215,7 +8216,7 @@ mod tests {
     #[test]
     fn direct_pc_pair_fuses_and_vectorizes_bit_exact() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let (orig, _, entry) = build_direct_pc_module(target.clone(), 512, false, false);
+        let (orig, _, entry) = build_direct_pc_module(target, 512, false, false);
         let expected = run_interp(&orig, entry);
 
         let mut opt = orig.clone();
@@ -8242,7 +8243,7 @@ mod tests {
     #[test]
     fn direct_pc_pair_head_nonnull_fallback_preserves_exact_result() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let (orig, _, entry) = build_direct_pc_module(target.clone(), 512, true, false);
+        let (orig, _, entry) = build_direct_pc_module(target, 512, true, false);
         let expected = run_interp(&orig, entry);
 
         let mut opt = orig.clone();
@@ -8258,10 +8259,10 @@ mod tests {
     fn direct_pc_pair_negative_intervening_store_and_opt_level_gates() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         // 1. Intervening write to `dst` between call_1 and call_2 MUST reject fusion!
-        let (orig_store, _, entry_store) = build_direct_pc_module(target.clone(), 512, false, true);
+        let (orig_store, _, entry_store) = build_direct_pc_module(target, 512, false, true);
         let expected = run_interp(&orig_store, entry_store);
         let mut opt_store = orig_store.clone();
-        run_fuse_and_simd_pipeline(&mut opt_store, OptLevel::Aggressive, target.clone());
+        run_fuse_and_simd_pipeline(&mut opt_store, OptLevel::Aggressive, target);
         assert!(
             !opt_store
                 .functions
@@ -8272,10 +8273,10 @@ mod tests {
         assert_eq!(run_interp(&opt_store, entry_store), expected);
 
         // 2. Non-O3 (`OptLevel::Default`, `OptLevel::Size`) MUST skip immediately!
-        let (orig_clean, _, _) = build_direct_pc_module(target.clone(), 512, false, false);
+        let (orig_clean, _, _) = build_direct_pc_module(target, 512, false, false);
         for level in [OptLevel::Default, OptLevel::Size, OptLevel::MinSize] {
             let mut m = orig_clean.clone();
-            let cfg = OptPipelineConfig::for_level(level, target.clone());
+            let cfg = OptPipelineConfig::for_level(level, target);
             let mut analyses = AnalysisCache::new();
             let pres = FuseProducerConsumerPass
                 .run(&mut m, &cfg, &mut analyses, None)
@@ -8777,11 +8778,11 @@ mod tests {
         // AND BOTH perspective permutations (`stm = false` and `stm = true`)!
         for &known in &[ply, ply - 1, ply - 3] {
             for &stm in &[false, true] {
-                let (orig, entry) = build_sync_wrapper_2half_module(target.clone(), known, ply, stm);
+                let (orig, entry) = build_sync_wrapper_2half_module(target, known, ply, stm);
                 let expected = run_interp(&orig, entry);
 
                 let mut opt = orig.clone();
-                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
                 let actual = run_interp(&opt, entry);
                 assert_eq!(
                     actual, expected,
@@ -8847,7 +8848,7 @@ mod tests {
         let w1_data: Vec<i16> = (0..h).map(|i| ((i * 19) % 200) as i16 - 95).collect();
 
         for &stm in &[false, true] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from_data));
             let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add_data));
             let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub_data));
@@ -9148,7 +9149,7 @@ mod tests {
             }
             let expected = run_interp(&m, main_f);
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
             let actual = run_interp(&opt, main_f);
             assert_eq!(actual, expected, "Bug 1a: pointer-stepped end_ptr must be recomputed per half (stm={stm})");
             let fused = opt
@@ -9183,7 +9184,7 @@ mod tests {
         // Bug 1b regression: `C_A` clamps to [0, 255] while `C_B` clamps to [0, 127].
         // `try_interleave_two_halves` MUST NOT clone `C_A` for both halves!
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let (mut orig, entry) = build_sync_wrapper_2half_module(target.clone(), 3, 4, true);
+        let (mut orig, entry) = build_sync_wrapper_2half_module(target, 3, 4, true);
         // Mutate `net_score` (`cons`) so `C_B` uses clamp hi = 127 instead of 255!
         let cons_fid = orig.functions.iter().find(|f| f.name == "net_score").unwrap().id;
         {
@@ -9234,9 +9235,9 @@ mod tests {
             let iids: Vec<InstId> = f.block_insts(bb_b).collect();
             for iid in iids {
                 let (s, l) = operand_pool_span(f, &f.insts[iid.index()]);
-                for k in s..s + l {
-                    if ValueId::new(f.operand_pool[k]) == hi255 {
-                        f.operand_pool[k] = c127.raw();
+                for op in &mut f.operand_pool[s..s + l] {
+                    if ValueId::new(*op) == hi255 {
+                        *op = c127.raw();
                     }
                 }
             }
@@ -9254,7 +9255,7 @@ mod tests {
         // Bug 1c regression: a side-effecting `Store` sits in `mid` between `C_A` and `C_B`.
         // `try_interleave_two_halves` MUST NOT bypass/delete `mid`!
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let (mut orig, entry) = build_sync_wrapper_2half_module(target.clone(), 3, 4, false);
+        let (mut orig, entry) = build_sync_wrapper_2half_module(target, 3, 4, false);
         // Add a global side-effect flag written inside `mid` of `net_score` and read in `main`.
         let flag_did = orig.add_data_object("mid_flag", 8, DataSection::Data, 0i64.to_le_bytes().to_vec());
         let cons_fid = orig.functions.iter().find(|f| f.name == "net_score").unwrap().id;
@@ -9373,11 +9374,11 @@ mod tests {
     #[test]
     fn bug2a_sync_rejects_exclusive_range_and_accepts_range_inclusive_uadd_ovf() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
 
         // (a) Bug 2a: exclusive `0..ply` (`ICmpPred::Ult` on top-tested sync header) MUST be rejected!
         {
-            let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), 1, 4, false);
+            let (mut m, entry) = build_sync_wrapper_2half_module(target, 1, 4, false);
             let sync_fid = m.functions.iter().find(|f| f.name == "sync_accs").unwrap().id;
             {
                 let f = m.defined_func_mut(sync_fid).unwrap();
@@ -9399,7 +9400,7 @@ mod tests {
             );
             let expected = run_interp(&m, entry);
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
             assert_eq!(run_interp(&opt, entry), expected);
             assert!(
                 !opt.functions.iter().any(|f| f.name.contains(".__wz_sync_fused_")),
@@ -9411,7 +9412,7 @@ mod tests {
         //     + overflow exit branch) + zero-offset `PtrOffset(acc_arr, 0)` MUST classify & fuse bit-exact!
         for &known in &[4usize, 3, 1] {
             for &stm in &[false, true] {
-                let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), known, 4, stm);
+                let (mut m, entry) = build_sync_wrapper_2half_module(target, known, 4, stm);
                 let sync_fid = m.functions.iter().find(|f| f.name == "sync_accs").unwrap().id;
                 {
                     let f = m.defined_func_mut(sync_fid).unwrap();
@@ -9477,9 +9478,9 @@ mod tests {
                     // Replace uses of `orig_acc_arr` in `sync_body` with `zoff_v`.
                     for &iid in &body_iids {
                         let (s, l) = operand_pool_span(f, &f.insts[iid.index()]);
-                        for k in s..s + l {
-                            if ValueId::new(f.operand_pool[k]) == orig_acc_arr {
-                                f.operand_pool[k] = zoff_v.raw();
+                        for op in &mut f.operand_pool[s..s + l] {
+                            if ValueId::new(*op) == orig_acc_arr {
+                                *op = zoff_v.raw();
                             }
                         }
                     }
@@ -9540,7 +9541,7 @@ mod tests {
                 verify_module(&m).expect("Part B.3 RangeInclusive module valid");
                 let expected = run_interp(&m, entry);
                 let mut opt = m.clone();
-                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
                 assert_eq!(
                     run_interp(&opt, entry),
                     expected,
@@ -9557,11 +9558,11 @@ mod tests {
     #[test]
     fn bug2b_sync_rejects_post_loop_store_and_aliasing_bookkeeping() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
 
         // (a) Post-loop side-effecting store in `sync_accs` -> MUST be rejected!
         {
-            let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), 2, 4, false);
+            let (mut m, entry) = build_sync_wrapper_2half_module(target, 2, 4, false);
             let sync_fid = m.functions.iter().find(|f| f.name == "sync_accs").unwrap().id;
             {
                 let f = m.defined_func_mut(sync_fid).unwrap();
@@ -9611,14 +9612,14 @@ mod tests {
             );
             let expected = run_interp(&m, entry);
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
             assert_eq!(run_interp(&opt, entry), expected);
         }
 
         // (b) Consumer `C` also takes `ctx` (aliasing `ready[p] = 1` bookkeeping written AFTER `call P`!)
         //     -> MUST NOT synthesize `__wz_sync_fused_` with `ready[p] = 1` after `C`!
         {
-            let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), 3, 4, false);
+            let (mut m, entry) = build_sync_wrapper_2half_module(target, 3, 4, false);
             // Add `ctx_alias: ptr` as 4th param to `net_score` and read `*(ctx.ready + 4)` inside `net_score`!
             let cons_fid = m.functions.iter().find(|f| f.name == "net_score").unwrap().id;
             let caller_fid = m.functions.iter().find(|f| f.name == "search_eval").unwrap().id;
@@ -9710,7 +9711,7 @@ mod tests {
         // - `search_eval_alt` passes an external DIFFERENT `net_b` to `net_score`!
         // They MUST NOT share the same cached `__wz_sync_fused_` helper!
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), 3, 4, false);
+        let (mut m, entry) = build_sync_wrapper_2half_module(target, 3, 4, false);
         let sync_fid = m.functions.iter().find(|f| f.name == "sync_accs").unwrap().id;
         let cons_fid = m.functions.iter().find(|f| f.name == "net_score").unwrap().id;
         let caller1_fid = m.functions.iter().find(|f| f.name == "search_eval").unwrap().id;
@@ -9851,11 +9852,11 @@ mod tests {
     #[test]
     fn bug2d_nonvoid_producer_and_aliasing_intervening_load_rejected() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
 
         // (a) Non-void producer MUST be rejected by `classify_producer`!
         {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let p = mb.declare_function(
                 "nonvoid_prod",
                 vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
@@ -9905,7 +9906,7 @@ mod tests {
             let n = 64usize;
             let src_data: Vec<i16> = (0..n).map(|i| ((i * 11) % 200) as i16 - 50).collect();
             let w_data: Vec<i16> = (0..n).map(|i| ((i * 7) % 100) as i16 - 40).collect();
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_src = mb.add_data("src", 2, DataSection::Rodata, i16_bytes(&src_data));
             let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&w_data));
             let prod = mb.declare_function(
@@ -10060,7 +10061,7 @@ mod tests {
         //   between `call sync_accs` and `call net_score`!
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         for &(is_null_arc, stm) in &[(true, false), (false, false), (false, true)] {
-            let (mut m, entry) = build_sync_wrapper_2half_module(target.clone(), 2, 4, stm);
+            let (mut m, entry) = build_sync_wrapper_2half_module(target, 2, 4, stm);
             let sync_fid = m.functions.iter().find(|f| f.name == "sync_accs").unwrap().id;
             let cons_fid = m.functions.iter().find(|f| f.name == "net_score").unwrap().id;
             let caller_fid = m.functions.iter().find(|f| f.name == "search_eval").unwrap().id;
@@ -10251,7 +10252,7 @@ mod tests {
 
             let expected = run_interp(&m, entry);
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
             assert_eq!(
                 run_interp(&opt, entry),
                 expected,
@@ -10284,7 +10285,7 @@ mod tests {
 
         for &(arm0, arm1) in &[(0u64, 0u64), (1, 1), (0, 1), (0, 2), (2, 1), (2, 2)] {
             for &stm in &[false, true] {
-                let mut mb = ModuleBuilder::new(target.clone());
+                let mut mb = ModuleBuilder::new(target);
                 let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from_data));
                 let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add_data));
                 let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub_data));
@@ -10701,7 +10702,7 @@ mod tests {
                 }
                 let expected = run_interp(&m, main_f);
                 let mut opt = m.clone();
-                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+                run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
                 let actual = run_interp(&opt, main_f);
                 assert_eq!(
                     actual, expected,
@@ -10763,7 +10764,7 @@ mod tests {
         // Test BOTH `trigger_trap = false` (check passes -> exact value) and `trigger_trap = true`
         // (mid_cold_check `dst[0] > threshold` FAILS -> MUST still trap, NEVER silently dropped!).
         for &trigger_trap in &[false, true] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add));
             let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub));
@@ -11094,7 +11095,7 @@ mod tests {
             }
 
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
 
             let run_status = |mod_ref: &Module| {
                 let mut interp = Interpreter::new(
@@ -11140,7 +11141,7 @@ mod tests {
         // during view=1 (clobbering half 0 after C_A would have already read half 0!).
         // Case 1: `Memmove` inside `L_P` overwriting `dst[0..2]` from `dst[h..h+2]` during view=1!
         for &mode in &[0u8, 1u8] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add));
             let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub));
@@ -11465,7 +11466,7 @@ mod tests {
 
             let expected = run_interp(&m, main_f);
             let mut opt = m.clone();
-            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target.clone());
+            run_fuse_and_simd_pipeline(&mut opt, OptLevel::Aggressive, target);
             let actual = run_interp(&opt, main_f);
             assert_eq!(
                 actual, expected,
@@ -11600,7 +11601,7 @@ mod tests {
         let w0_vals: Vec<i16> = (0..h).map(|i| ((i * 17) % 120) as i16 - 60).collect();
         let w1_vals: Vec<i16> = (0..h).map(|i| ((i * 19) % 120) as i16 - 60).collect();
 
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_init = mb.add_data("init", 2, DataSection::Rodata, i16_bytes(&init_vals));
         let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add_vals));
         let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub_vals));
@@ -11892,7 +11893,7 @@ mod tests {
     fn regression_s5_single_block_bottom_tested_sync_loop_rejected() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         for &(pred, expect_classified) in &[(ICmpPred::Ule, false), (ICmpPred::Ult, true)] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let prod = mb.declare_function(
                 "prod_s5",
                 vec![TypeId::PTR, TypeId::I64],
@@ -11980,8 +11981,8 @@ mod tests {
             vec![],
             CallingConv::Rust,
         );
-        for f in [prod] {
-            let mut fb = mb.build_function(f);
+        {
+            let mut fb = mb.build_function(prod);
             let b = fb.create_block();
             fb.switch_to_block(b);
             fb.ret(&[]);
@@ -12166,7 +12167,7 @@ mod tests {
 
         // --- Minor #2: `extract_01_bit_rec` on Trunc to i16 vs Trunc to i8 ---
         {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let fid = mb.declare_function(
                 "extract_test",
                 vec![TypeId::I1, TypeId::I1],
@@ -12206,7 +12207,7 @@ mod tests {
 
         // --- Minor #1: `intervening_loads_safe_across_sync` V128 overlap & non-const memcpy ---
         for &mode in &[0u8, 1u8] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let sync = mb.declare_function(
                 "sync_m1",
                 vec![TypeId::PTR, TypeId::I64],
@@ -12335,7 +12336,7 @@ mod tests {
             let w0: Vec<i16> = (0..h).map(|i| ((i * 11) % 90) as i16 - 45).collect();
             let w1: Vec<i16> = (0..h).map(|i| ((i * 17) % 90) as i16 - 45).collect();
 
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_add = mb.add_data("add", 2, DataSection::Rodata, i16_bytes(&add));
             let d_sub = mb.add_data("sub", 2, DataSection::Rodata, i16_bytes(&sub));
@@ -12711,6 +12712,7 @@ mod tests {
     /// - extern `__rdl_alloc` / `___rdl_dealloc` / v0 `_RNv...7___rustc13___rdl_realloc` / `__rdl_oom`,
     /// - extern `alloc::alloc::Global as core::alloc::Allocator::grow` (v0 & legacy),
     /// - Fat-LTO defined `_RNv...7___rustc14___rust_dealloc` forwarding to extern `___rdl_dealloc`,
+    ///
     /// and rejects:
     /// - a defined custom `#[global_allocator]` wrapper writing a writable user global,
     /// - an unknown external function.
@@ -12842,7 +12844,7 @@ mod tests {
     #[test]
     fn regression_bugs_a_b_c_sync_post_call_slot_cache_and_writable_global() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
 
         // Helper: add an extra PTR param `extra_p` to `net_score` (and a dummy load from it)
         // so we can control what argument `caller` passes to `C`!
@@ -12869,7 +12871,7 @@ mod tests {
 
         // --- Bug A: escaping `slot_1` while `slot_0` is `NoEscape` MUST be rejected ---
         {
-            let (mut m, _entry) = build_sync_wrapper_2half_module(target.clone(), 2, 3, false);
+            let (mut m, _entry) = build_sync_wrapper_2half_module(target, 2, 3, false);
             let (prod_fid, sync_fid, cons_fid, caller_fid) = add_extra_c_param(&mut m);
             {
                 let f = m.defined_func_mut(caller_fid).unwrap();
@@ -12972,7 +12974,7 @@ mod tests {
 
         // --- Bug C: writable global with `ctx: NO_ALIAS` & `Some(store_off)` rejected; RO global accepted ---
         for &is_writable in &[true, false] {
-            let (mut m, _entry) = build_sync_wrapper_2half_module(target.clone(), 2, 3, false);
+            let (mut m, _entry) = build_sync_wrapper_2half_module(target, 2, 3, false);
             let (prod_fid, sync_fid, cons_fid, caller_fid) = add_extra_c_param(&mut m);
             let did = DataId::from_usize(m.data_objects.len());
             m.data_objects.push(wz_ir::DataObject {
@@ -13059,7 +13061,7 @@ mod tests {
 
         // --- Bug B: two callers sharing `sync_helper_cache` key; safe caller fuses, aliasing caller rejected ---
         {
-            let (mut m, _entry) = build_sync_wrapper_2half_module(target.clone(), 2, 3, false);
+            let (mut m, _entry) = build_sync_wrapper_2half_module(target, 2, 3, false);
             let (_prod_fid, sync_fid, cons_fid, caller_safe_fid) = add_extra_c_param(&mut m);
             // Add an extra PTR param `extra_p` to `caller_safe_fid` WITH `NO_ALIAS`, pass it to `cons_fid`.
             {
@@ -13137,9 +13139,9 @@ mod tests {
         // Mode 1: check loads `(dst_param=2, off=16)` (wrong offset on `dst_param`) -> REJECTED!
         // Mode 2: check loads `(other_mut=3, off=8)` (`state.w_len` on another param) -> REJECTED!
         for mode in 0..=2u8 {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let fid = mb.declare_function(
-                &format!("bug_d_mode_{mode}"),
+                format!("bug_d_mode_{mode}"),
                 vec![TypeId::PTR, TypeId::PTR, TypeId::PTR, TypeId::PTR],
                 vec![TypeId::I64],
                 CallingConv::Rust,

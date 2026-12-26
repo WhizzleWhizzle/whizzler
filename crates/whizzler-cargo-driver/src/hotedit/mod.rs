@@ -84,20 +84,22 @@ fn clear_splice_skip(artifact: &Path) {
 /// mid-build same-size, same-mtime edit from being misrecorded as clean.
 fn meta_changed_at_or_after(meta: &std::fs::Metadata, started: SystemTime) -> bool {
     let modified_after = meta.modified().map_or(true, |m| m >= started);
-    if modified_after {
-        return true;
-    }
     #[cfg(unix)]
     {
+        if modified_after {
+            return true;
+        }
         use std::os::unix::fs::MetadataExt;
         if let (Ok(secs), Ok(nsecs)) = (u64::try_from(meta.ctime()), u32::try_from(meta.ctime_nsec())) {
             let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsecs);
-            if ctime >= started {
-                return true;
-            }
+            return ctime >= started;
         }
+        false
     }
-    false
+    #[cfg(not(unix))]
+    {
+        modified_after
+    }
 }
 
 /// At most this many crates may be dirty (exactly one on the x86-64 leaf path).
@@ -1726,13 +1728,13 @@ fn validate_hot_state(
         if path.extension().is_none_or(|e| e != "rs") {
             return miss(format!("non-Rust input changed: {}", shown(ctx, path)));
         }
-        if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p)) {
-            if !verified_open.contains(package) {
-                if !verify_open_package_script(state, package) {
-                    return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
-                }
-                verified_open.insert(package.clone());
+        if let Some(package) = state.open_packages.iter().find(|p| path.starts_with(p))
+            && !verified_open.contains(package)
+        {
+            if !verify_open_package_script(state, package) {
+                return miss(format!("{} changed and the build script of {} reruns on any change", shown(ctx, path), shown(ctx, package)));
             }
+            verified_open.insert(package.clone());
         }
         if can_refresh && state.open_packages.iter().any(|pkg| path_starts_with(path, pkg)) {
             can_refresh = false;

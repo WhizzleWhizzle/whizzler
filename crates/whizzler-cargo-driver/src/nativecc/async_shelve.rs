@@ -633,10 +633,12 @@ mod tests {
         let hdr_file = dir.join("inc/big.h");
         std::fs::write(&src_file, b"#include \"big.h\"\nint f(void) { return 7; }\n").unwrap();
         std::fs::write(&hdr_file, format!("/* {} */\nint g(void);\n", "x".repeat(2048))).unwrap();
-        // Backdate mtime so files are quiesced (>2s old).
+        // Backdate mtime and wait for ctime quiesce (Linux FINE_GUARD_MS = 20ms).
         let old = filetime_secs(10);
         set_mtime(&src_file, old);
         set_mtime(&hdr_file, old);
+        wait_quiesced(&src_file);
+        wait_quiesced(&hdr_file);
 
         let worker = ShelfWorker::start(&dir.join("run")).expect("start shelf worker");
         let sock = worker.sock_path().to_path_buf();
@@ -747,6 +749,10 @@ mod tests {
         let src_file = build_src.join("unit.c");
         std::fs::write(&src_file, b"#include \"h1.h\"\n#include \"h2.h\"\n#include \"h3.h\"\n#include \"h4.h\"\n#include \"h5.h\"\nint x;\n").unwrap();
         set_mtime(&src_file, old);
+        wait_quiesced(&src_file);
+        for h in ["h1.h", "h2.h", "h3.h", "h4.h", "h5.h"] {
+            wait_quiesced(&inc_dir.join(h));
+        }
 
         whizzler_depot::claim_root_dir(&dir.join("depot")).expect("claim depot");
         let depot = Depot::natives_at(dir.join("depot"));
@@ -884,5 +890,16 @@ mod tests {
         // SAFETY: valid NUL-terminated path and two timespec entries.
         let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
         assert_eq!(rc, 0, "utimensat failed on {}", path.display());
+    }
+
+    fn wait_quiesced(path: &Path) {
+        for _ in 0..500 {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            if whizzler_depot::has_quiesced(&meta, SystemTime::now()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("file did not quiesce in time: {}", path.display());
     }
 }

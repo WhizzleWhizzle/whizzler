@@ -1667,10 +1667,7 @@ pub fn assemble_global_asm_full(
                 }
 
                 // Consume one or more leading labels on the same statement (`foo: ret`).
-                loop {
-                    let Some(colon) = stmt.find(':') else {
-                        break;
-                    };
+                while let Some(colon) = stmt.find(':') {
                     let head = stmt[..colon].trim();
                     if head.is_empty()
                         || head.contains(char::is_whitespace)
@@ -2831,20 +2828,12 @@ prefetch:
         assert_eq!(prefetch.name, "_prefetch");
         assert_eq!(prefetch.linkage, ObjLinkage::Global);
         assert_eq!(prefetch.visibility, ObjVisibility::Default);
-        let pf_words: Vec<u32> = prefetch
-            .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let pf_words: Vec<u32> = prefetch.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(pf_words, vec![0xf980_0000, 0xd65f_03c0]);
 
         let bootstrap = &compiled.global_asm_functions[1];
         assert_eq!(bootstrap.name, "_bootstrap_green_task");
-        let bs_words: Vec<u32> = bootstrap
-            .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let bs_words: Vec<u32> = bootstrap.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(bs_words.len(), 4);
         assert_eq!(bs_words[3], 0xd65f_02a0); // ret x21
 
@@ -2855,11 +2844,7 @@ prefetch:
             func_syms[swap_ext.index()],
             "matching extern_func declaration must reuse its exact SymRef"
         );
-        let sw_words: Vec<u32> = swap
-            .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let sw_words: Vec<u32> = swap.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(sw_words.len(), 26);
         assert!(sw_words.contains(&0x6d07_2408)); // stp d8, d9, [x0, #112]
         assert!(sw_words.contains(&0x6d4a_3c2e)); // ldp d14, d15, [x1, #160]
@@ -2899,7 +2884,7 @@ prefetch:
         };
 
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut m = Module::new(target.clone());
+        let mut m = Module::new(target);
         let anchor_id = m.add_data_object("ctor_ap_1_0_15", 8, DataSection::Data, Vec::new());
         // Two `#[ctor]` registrations in the same CGU (mirrors `opendal@0.60.0`).
         let ctor_block = concat!(
@@ -2940,7 +2925,7 @@ prefetch:
         }
 
         // Round-trip through `wz-obj` to confirm Mach-O section flags and relocations.
-        let mut obj = ObjectModule::new(target.clone());
+        let mut obj = ObjectModule::new(target);
         obj.extern_symbols.push(SymbolDecl {
             id: ObjSymbolId(data_syms[0].0),
             name: "ctor_ap_1_0_15".to_owned(),
@@ -3012,7 +2997,7 @@ prefetch:
         };
 
         let target = TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap();
-        let mut m = Module::new(target.clone());
+        let mut m = Module::new(target);
         let start_id = m.add_data_object(
             "__start__data_link_section_ctor",
             1,
@@ -3046,7 +3031,7 @@ prefetch:
         assert!(anchor.bytes.is_empty());
         assert!(anchor.retained);
 
-        let mut obj = ObjectModule::new(target.clone());
+        let mut obj = ObjectModule::new(target);
         obj.extern_symbols.push(SymbolDecl {
             id: ObjSymbolId(data_syms[0].0),
             name: "__start__data_link_section_ctor".to_owned(),

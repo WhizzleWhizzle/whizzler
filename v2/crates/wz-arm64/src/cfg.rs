@@ -171,7 +171,7 @@ pub fn build_with_opt_and_scratch(
     }
 
     // Recycle previous `out` inner Vecs back into scratch pools.
-    scratch.block_pool.extend(out.blocks.drain(..));
+    scratch.block_pool.append(&mut out.blocks);
     out.ir_to_m.clear();
     out.edge_target.clear();
     out.idom.clear();
@@ -1339,6 +1339,7 @@ mod tests {
             "inner loop exit ({m_inner_exit}) must precede deferred outer sibling arm ({deferred_arm}) right after inner ({m_inner})"
         );
         // Every block strictly between `m_inner` and `m_inner_exit` must be a split block (`ir.is_none()`).
+        #[allow(clippy::needless_range_loop)]
         for b in (m_inner as usize + 1)..(m_inner_exit as usize) {
             assert!(
                 cfg.blocks[b].ir.is_none(),
@@ -1511,6 +1512,7 @@ mod tests {
             m_latch < m_verify_pre && m_latch < m_verify_hdr,
             "fast_latch ({m_latch}) must precede verify detour ({m_verify_pre}, {m_verify_hdr})"
         );
+        #[allow(clippy::needless_range_loop)]
         for b in (m_hdr as usize + 1)..(m_latch as usize) {
             assert!(
                 cfg.blocks[b].ir.is_none(),
@@ -1583,6 +1585,7 @@ mod tests {
             m_latch < m_ov,
             "fast_latch ({m_latch}) must precede overflow_check ({m_ov})"
         );
+        #[allow(clippy::needless_range_loop)]
         for b in (m_hdr as usize + 1)..(m_latch as usize) {
             assert!(
                 cfg.blocks[b].ir.is_none(),
@@ -1666,6 +1669,7 @@ mod tests {
             m_latch < m_vp && m_latch < m_vc && m_latch < m_vm,
             "fast_latch ({m_latch}) must precede verify detour ({m_vp}, {m_vc}, {m_vm})"
         );
+        #[allow(clippy::needless_range_loop)]
         for b in (m_hdr as usize + 1)..(m_latch as usize) {
             assert!(
                 cfg.blocks[b].ir.is_none(),

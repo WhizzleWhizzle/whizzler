@@ -423,11 +423,11 @@ pub(super) fn emit_elem_map_groups(
                 quads[3][p.root_node],
             ];
             let mut dst_ptrs = [v4_dst_base; 4];
-            for u in 0..4usize {
+            for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
                 let off = base_off + (u as u64) * vec_bytes;
                 if off > 0 {
                     let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
-                    dst_ptrs[u] = append_val_inst(
+                    *dst_ptr = append_val_inst(
                         func,
                         bb,
                         Opcode::PtrOffset,
@@ -466,11 +466,11 @@ pub(super) fn emit_elem_map_groups(
             );
             let outs = [va[p.root_node], vb[p.root_node]];
             let mut dst_ptrs = [v4_dst_base; 2];
-            for u in 0..2usize {
+            for (u, dst_ptr) in dst_ptrs.iter_mut().enumerate() {
                 let off = base_off + (u as u64) * vec_bytes;
                 if off > 0 {
                     let d = append_const_int(func, bb, TypeId::I64, u128::from(off));
-                    dst_ptrs[u] = append_val_inst(
+                    *dst_ptr = append_val_inst(
                         func,
                         bb,
                         Opcode::PtrOffset,

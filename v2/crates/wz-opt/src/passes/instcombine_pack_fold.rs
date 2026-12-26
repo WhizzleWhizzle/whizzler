@@ -131,6 +131,7 @@ pub(super) fn try_fold_shift_pack(
 
 /// Collapses `(((v << k) +| c) >>u k)` (and `(v << k) >>u k`) to `v & (mask >> k)` (or `v` when
 /// its upper `k` bits are already known zero) whenever `0 <= c < (1 << k)` cannot carry into bit `k`.
+#[allow(clippy::too_many_arguments)]
 fn try_fold_lshr_shl_pack(
     func: &Function,
     kb: &mut LazyKnownBits<'_>,
@@ -326,7 +327,7 @@ mod tests {
     #[test]
     fn packed_i32_pair_in_i64_folds_completely_to_direct_lo_and_hi() {
         let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let fid = mb.declare_function(
             "unpack_pair",
             vec![TypeId::I32, TypeId::I32],
@@ -403,7 +404,7 @@ mod tests {
     #[test]
     fn shift_and_trunc_pack_folds_positive_and_negative_boundaries() {
         let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
 
         // 1. `lshr(zext(x: i16 -> i64), 16) -> 0`, while `lshr(zext(x: i16 -> i64), 15)` must NOT fold to 0.
         let f_zext_lshr = mb.declare_function(
@@ -498,7 +499,7 @@ mod tests {
         verify_module(&orig).unwrap();
         let mut opt = orig.clone();
         for fid in [f_zext_lshr, f_hi_extract, f_mid_lshr, f_neg_sh31] {
-            run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target.clone());
+            run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
         }
         verify_module(&opt).unwrap();
 

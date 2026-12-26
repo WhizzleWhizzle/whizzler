@@ -37,10 +37,12 @@ Use the pinned nightly toolchain (`nightly-2026-11-13`):
      Verify `helix` cold release does not regress (guard against `O(B×I)` quadratic scans in passes and LTO partition skew) and reports `fb=0` (`PASS`).
    - For **conductor, depot, cache, or daemon (`crates/*`)** changes, also run the `omp-diff` and `ripgrep` worktree workflows (`fresh_worktree`, `unchanged_test`, `single_edit`, `parallel_4_edit`, `same_size_mtime_edit`) and confirm `PASS` across every workflow.
 
-### 3. Required correctness & parity suites
-- `cargo test --manifest-path v2/crates/wz-opt/Cargo.toml --lib --tests` (unit tests, integration, `fuzz_10k`, `pipeline_and_size`)
-- `cargo test --manifest-path v2/crates/wz-mir/Cargo.toml --lib`
+### 3. Required correctness, lint, & CI gates
+- `cargo +stable clippy --workspace --all-targets --locked -- -D warnings` (zero warnings across all targets)
+- `cargo +stable test --workspace --locked` (unit, integration, `fuzz_10k`, `pipeline_and_size`, and `surface_gate`)
+- `cargo +nightly-2026-11-13 test --manifest-path v2/crates/wz-mir/Cargo.toml --locked --lib --bin whizzlerd-v2 --test subsystems_and_daemon`
 - `WHIZZLER_BACKEND_PLUGIN=... WHIZZLER_DAEMON_BIN=... cargo test -p whizzler-conductor --test llvm_diff_gate --locked`
+- **Post-push 3-OS CI verification:** After pushing to `main`, always verify the triggered `Cross-Platform CI` GitHub Actions run passes across macOS ARM64, Linux x86-64, and Windows x86-64 (`gh run list` / `gh run view`; if the shell overrides `HOME`/`XDG_CONFIG_HOME`, pass the user's `HOME` and `XDG_CONFIG_HOME` so `gh` uses the logged-in config).
 
 ### 4. Automated Git pre-push regression & docs freshness hook
 This repository ships an automated pre-push regression and documentation freshness gate in `.githooks/pre-push` backed by `scripts/bench_gate.py` and `bench/baselines.json` (commits are intentionally ungated):

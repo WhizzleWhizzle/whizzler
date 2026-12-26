@@ -990,7 +990,7 @@ pub(crate) fn shelve_staged_with_cache(
                 }
                 let sha = hash_of_bytes(&bytes);
                 let first = if after_regular && let Some(st) = ram_stamp && HeaderInodeStamp::from_meta(&after_link_meta) == st {
-                    cache.map_or(true, |c| c.insert_header(real.clone(), st, CachedHeader { sha256: sha.digest(), tainted: false, probes: hdr_probes.clone() }))
+                    cache.is_none_or(|c| c.insert_header(real.clone(), st, CachedHeader { sha256: sha.digest(), tainted: false, probes: hdr_probes.clone() }))
                 } else {
                     true
                 };

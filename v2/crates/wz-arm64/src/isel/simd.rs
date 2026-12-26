@@ -889,6 +889,7 @@ impl Lower<'_> {
     /// `Add/Sub(acc, Mul(SExt/ZExt(a), SExt/ZExt(b)))` where `a, b` are half-width integer
     /// vectors (`B16->H16`, `H8->S8`, `S4->D4`) extended into a `2*chunks` accumulator.
     /// Returns `(is_sub, signed, mul_v, ext1_v, ext2_v, a, b, acc, lo_arr, hi_arr)`.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn match_vec_widening_mla(
         &self,
         bb: BlockId,

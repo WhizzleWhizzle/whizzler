@@ -4,7 +4,9 @@
 #[cfg(unix)]
 use std::ffi::OsString;
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 use crate::envplan::child::ConductorEnv;
@@ -187,7 +189,7 @@ pub(super) fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) ->
 ///
 /// Appending `-g0` suppresses `dsymutil` while preserving Clang option validation of all
 /// preceding `-g*` flags (including under `-Werror=unused-command-line-argument`).
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(super) fn should_skip_probe_dsymutil(args: &[OsString]) -> bool {
     let mut has_source = false;
     let mut is_probe = false;
@@ -287,7 +289,7 @@ pub(super) fn should_skip_probe_dsymutil(args: &[OsString]) -> bool {
 }
 
 /// Classification of sysroot/response-file flags for macOS `/usr/bin/cc` bypass safety.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SysrootArgKind {
     /// No `-isysroot`, `--sysroot`, or `@response-file` in `args`.
@@ -299,7 +301,7 @@ pub(super) enum SysrootArgKind {
 }
 
 /// Scans `args` for `-isysroot`, `--sysroot`, and `@response-file` arguments.
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(super) fn scan_sysroot_args(args: &[OsString]) -> SysrootArgKind {
     if args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@")) {
         return SysrootArgKind::UnsafeToBypass;
@@ -398,12 +400,8 @@ pub(super) fn maybe_bypass_apple_cc_shim(
         return false;
     }
     let has_valid_sdkroot = match env.present_value(names::SDKROOT) {
-        Some(sdk) => {
-            if !is_valid_macos_sdk_dir(Path::new(sdk)) {
-                return false;
-            }
-            true
-        }
+        Some(sdk) if is_valid_macos_sdk_dir(Path::new(sdk)) => true,
+        Some(_) => return false,
         None => false,
     };
     let Some(linker) = env.present_value(names::MACOS_LINKER).map(PathBuf::from) else {

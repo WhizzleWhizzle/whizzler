@@ -803,12 +803,11 @@ fn inline_into_caller(
                 && !used_always_followup
                 && (is_single_caller_hot_candidate || is_small_non_fp_default_early)
                 && single_caller_hot_followup_added + callee_inst_count <= 1400;
-            if added_insts + callee_inst_count > caller_inlined_cap
-                && !(is_hot_small_drop_glue
-                    && hot_drop_followup_added + callee_inst_count <= 256)
-                && !used_tiny_followup
-                && !used_always_followup
-                && !used_single_hot_followup
+            if !(added_insts + callee_inst_count <= caller_inlined_cap
+                || (is_hot_small_drop_glue && hot_drop_followup_added + callee_inst_count <= 256)
+                || used_tiny_followup
+                || used_always_followup
+                || used_single_hot_followup)
             {
                 continue;
             }
@@ -979,14 +978,11 @@ fn inline_into_caller(
                 {
                     continue;
                 }
-                let callee_is_rec_safe = if caller_is_recursive {
-                    !callee_has_loop
-                        && !(summary.has_calls && summary.has_switch)
-                        && !(has_non_cold_calls && summary.has_fp_ops)
-                        && callee_inst_count <= 200
-                } else {
-                    true
-                };
+                let callee_is_rec_safe = !(caller_is_recursive
+                    && (callee_has_loop
+                        || (summary.has_calls && summary.has_switch)
+                        || (has_non_cold_calls && summary.has_fp_ops)
+                        || callee_inst_count > 200));
                 // Keep multi-caller or fmt/cold large jump tables out of `fmt`/cold callers
                 // (e.g. `ErrorCode::fmt` -> `Error::fmt`) without blocking single-caller
                 // non-fmt `Internal` helpers that disappear completely after inlining.
@@ -1212,13 +1208,12 @@ fn inline_into_caller(
                     && (summary.max_switch_cases >= 6
                         || (summary.has_switch && callee_inst_count > 120)))
                     || is_single_caller_large_switch;
-                let is_panic_dense_callee = !is_rec_hint_helper
-                    && !is_dual_caller_cold_call_leaf
-                    && !(call_site_tier == Tier::Hot
+                let is_panic_dense_callee = !(is_rec_hint_helper
+                    || is_dual_caller_cold_call_leaf
+                    || (call_site_tier == Tier::Hot
                         && callee.meta.inline_hint
-                        && !is_huge_cold_panic_hot_callee
-                        && !is_huge_cold_panic_single_caller)
-                    && !(call_site_tier == Tier::Hot
+                        && !(is_huge_cold_panic_hot_callee || is_huge_cold_panic_single_caller))
+                    || (call_site_tier == Tier::Hot
                         && !has_non_cold_calls
                         && !summary.is_drop_glue
                         && !summary.has_invoke_or_dealloc
@@ -1227,7 +1222,7 @@ fn inline_into_caller(
                             || (caller_site_count == 2
                                 && non_cold_insts <= 95
                                 && callee_inst_count <= 220)
-                            || (non_cold_insts <= 80 && callee_inst_count <= 160)))
+                            || (non_cold_insts <= 80 && callee_inst_count <= 160))))
                     && non_cold_insts > 55
                     && ((caller_site_count >= 2
                         && matches!(call_site_tier, Tier::Default | Tier::Hot)

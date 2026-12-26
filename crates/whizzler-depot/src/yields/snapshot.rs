@@ -46,7 +46,10 @@ fn make_symlink(_target: &str, _at: &Path) -> io::Result<()> {
 }
 
 /// Creates `path` exclusively (never through a symlink) with `mode` and returns the open file.
-fn create_new_file(path: &Path, mode: u32) -> io::Result<std::fs::File> {
+fn create_new_file(
+    path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

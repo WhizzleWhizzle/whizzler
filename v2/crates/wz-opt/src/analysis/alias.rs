@@ -1757,10 +1757,8 @@ pub fn alias_with_bounds(
     alias_decomposed_with_bounds(func, escapes, None, bounds, &d1, size1, &d2, size2)
 }
 
-fn strip_common_terms(
-    t1: &[(ValueId, i128)],
-    t2: &[(ValueId, i128)],
-) -> (Vec<(ValueId, i128)>, Vec<(ValueId, i128)>) {
+type TermList = Vec<(ValueId, i128)>;
+fn strip_common_terms(t1: &[(ValueId, i128)], t2: &[(ValueId, i128)]) -> (TermList, TermList) {
     let mut r1 = Vec::with_capacity(t1.len());
     let mut r2 = Vec::with_capacity(t2.len());
     let (mut i, mut j) = (0usize, 0usize);

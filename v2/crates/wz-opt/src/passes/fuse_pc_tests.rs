@@ -76,7 +76,7 @@ fn run_fuse_pipeline(m: &mut Module, target: TargetSpec) {
 fn audit_bug1_non_noalias_aliasing_prod_params_drop_readonly_and_block_guard_hoist() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let len = 16usize;
-    let mut mb = ModuleBuilder::new(target.clone());
+    let mut mb = ModuleBuilder::new(target);
     let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&vec![2; len]));
 
     // Producer: `p0[i] = p1[i] + 7` for `i in 0..n` (NO `NO_ALIAS` on `p0` or `p1`!).
@@ -287,7 +287,7 @@ fn audit_bug2_sync_select_and_phi_bypass_rejected() {
         (Mode::DistinctCtx, true),
         (Mode::DistinctCtx, false),
     ] {
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let prod = mb.declare_function(
             "p_write_dst",
             vec![TypeId::PTR, TypeId::I64],
@@ -506,7 +506,7 @@ fn audit_minor3_uadd_overflow_with_sle_rejected() {
 
     // Case 1: UnrotatedHeader (`hdr -> check_bb -> body -> hdr`) with `Sle` vs `Ule`.
     for &(pred, expect_some) in &[(ICmpPred::Sle, false), (ICmpPred::Ule, true)] {
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let f = mb.declare_function(
             "sync_unrot",
             vec![TypeId::I64, TypeId::I64],
@@ -576,7 +576,7 @@ fn audit_minor3_uadd_overflow_with_sle_rejected() {
         (ICmpPred::Slt, false, false),
         (ICmpPred::Ult, false, true),
     ] {
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let f = mb.declare_function(
             "sync_rot",
             vec![TypeId::I64, TypeId::I64],
@@ -631,7 +631,7 @@ fn audit_minor3_uadd_overflow_with_sle_rejected() {
 
     // Case 3: UnrotatedHeaderFolded (`And(!exhausted, iv <= idx)`) with `Sle` vs `Ule`.
     for &(pred, expect_some) in &[(ICmpPred::Sle, false), (ICmpPred::Ule, true)] {
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let f = mb.declare_function(
             "sync_folded",
             vec![TypeId::I64, TypeId::I64],

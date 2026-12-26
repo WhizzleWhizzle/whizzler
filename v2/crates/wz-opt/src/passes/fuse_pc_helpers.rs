@@ -1186,7 +1186,7 @@ mod tests {
             (1u64, 3u64, true, false),  // multi-trip, inverted header polarity (`icmp.eq ex, 0`)
             (1u64, 3u64, false, true),  // multi-trip, direct i1 exhausted phi
         ] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let delta: Vec<i16> = (0..len).map(|i| (i as i16) + 1).collect();
             let weights: Vec<i16> = (0..len).map(|i| ((i % 7) as i16) - 3).collect();
             let d_delta = mb.add_data("delta", 2, DataSection::Rodata, i16_bytes(&delta));
@@ -1345,7 +1345,7 @@ mod tests {
             verify_module(&m).unwrap();
 
             let before = run_interp(&m, entry);
-            run_fuse_pipeline(&mut m, target.clone());
+            run_fuse_pipeline(&mut m, target);
             let after = run_interp(&m, entry);
             assert_eq!(before, after, "unrotated RangeInclusive semantics mismatch");
             assert!(m.functions.iter().any(|f| f.name.contains(".__wz_sync_fused_")));
@@ -1364,7 +1364,7 @@ mod tests {
 
         // Part A: `callee_only_touches_args_or_alloc`
         for &cold_returns in &[true, false] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let g_wr = mb.add_data("g_mut", 8, DataSection::Data, vec![0u8; 8]);
             let abort_ext =
                 mb.declare_extern("abort_stub", Signature::new(vec![], vec![], CallingConv::C));
@@ -1401,7 +1401,7 @@ mod tests {
 
         // Part B: `intervening_loads_safe_across_sync` with returning `.cold` block mutating `ctx+8`
         {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let sync = mb.declare_function(
                 "sync_cold_store",
                 vec![TypeId::PTR, TypeId::I64],
@@ -1486,7 +1486,7 @@ mod tests {
 
         // Part C: `rewrite_caller_direct_pair` with returning `.cold` block in `P` mutating global
         {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let len = 16usize;
             let src_data: Vec<i16> = vec![1; len];
             let d_src = mb.add_data("src", 2, DataSection::Rodata, i16_bytes(&src_data));
@@ -1593,7 +1593,7 @@ mod tests {
     fn soundness_fix2_aliasing_direct_caller_strips_flags_and_separates_cache() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let len = 16usize;
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_src = mb.add_data("src", 2, DataSection::Rodata, i16_bytes(&vec![3; len]));
         let d_delta = mb.add_data("delta", 2, DataSection::Rodata, i16_bytes(&vec![4; len]));
         let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&vec![2; len]));
@@ -1749,7 +1749,7 @@ mod tests {
 
         // Part A: Indirect non-`ctx` post-call store
         {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let prod = mb.declare_function("p_noop", vec![TypeId::PTR], vec![], CallingConv::Rust);
             {
                 let mut fb = mb.build_function(prod);
@@ -1849,7 +1849,7 @@ mod tests {
 
         // Part B: Intervening writable-global load across a global-writing call in `sync_fn`
         for &(load_wr, callee_wr) in &[(true, true), (false, true), (true, false)] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let g_wr = mb.add_data("g_wr_b", 8, DataSection::Data, vec![0u8; 8]);
             let g_ro = mb.add_data("g_ro_b", 8, DataSection::Rodata, vec![5u8; 8]);
             let sub_p = mb.declare_function("sub_p", vec![TypeId::PTR], vec![], CallingConv::Rust);

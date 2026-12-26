@@ -54,6 +54,7 @@ impl FlagFileStamp {
     }
 }
 
+#[cfg(unix)]
 const FLAGFILE_MEMO_VER: &str = "v1";
 
 fn process_memo() -> &'static Mutex<HashMap<FlagFileStamp, HexKey>> {

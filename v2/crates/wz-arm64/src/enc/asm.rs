@@ -1063,7 +1063,7 @@ impl Assembler {
                     let pad = (align - off % align) % align;
                     let nop = encode(&A64Inst::Nop);
                     let mut p = 0;
-                    while p + 4 <= pad && off % 4 == 0 {
+                    while p + 4 <= pad && off.is_multiple_of(4) {
                         put(&mut code, nop);
                         p += 4;
                     }
@@ -2025,6 +2025,7 @@ impl Assembler {
     ///   and immediately followed by `cnt vC.8b, vS.8b`, uses `vC` (or allocator scratch `v31`
     ///   when no `PinnedWord` references register 31) as the mask temporary.
     /// - `fmov xN, dS; fmov dU, xN` (with `xN` dead) -> `fmov dU, dS`.
+    ///
     /// All rewrites are bit-for-bit identical across all 128 bits of every affected vector reg.
     pub fn peephole_neon_popcnt_mask(&mut self) {
         use super::bitmask::decode_bitmask;
@@ -3409,7 +3410,7 @@ impl Assembler {
                     }
                     _ => None,
                 }
-            } else if (w & 0x3C00_0000) == 0x2C00_0000 && matches!((w >> 23) & 7, 1 | 2 | 3) {
+            } else if (w & 0x3C00_0000) == 0x2C00_0000 && matches!((w >> 23) & 7, 1..=3) {
                 let is_load = ((w >> 22) & 1) != 0;
                 if !is_load {
                     return; // stp s/d/q leaves FP regs intact
@@ -4665,7 +4666,7 @@ impl Assembler {
         }
         let mut bind_before: Vec<Option<Label>> = vec![None; n];
         let mut redirects: Vec<Option<(Label, bool)>> = vec![None; n];
-        for j in 0..(n - 1) {
+        for (j, redirect) in redirects.iter_mut().enumerate().take(n - 1) {
             let Some((mov_w, target)) = (match (&self.items[j], &self.items[j + 1]) {
                 (
                     Item::Word(w),
@@ -4703,7 +4704,7 @@ impl Assembler {
                 bind_before[mov_idx] = Some(lbl);
                 lbl
             };
-            redirects[j] = Some((lbl, fallthrough));
+            *redirect = Some((lbl, fallthrough));
         }
         let has_anchors = !self.debug_anchors.is_empty();
         let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };

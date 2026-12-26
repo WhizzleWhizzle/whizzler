@@ -8,7 +8,9 @@ use whizzler_depot::HexKey;
 
 use crate::envplan::names;
 use crate::rustcwrap::depinfo::{add_env_deps, unremap_workspace};
-use crate::rustcwrap::wzid::{read_wzid, write_wzid, wzid_path, WzidStamp};
+use crate::rustcwrap::wzid::write_wzid;
+#[cfg(unix)]
+use crate::rustcwrap::wzid::{read_wzid, wzid_path, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::{ClockLog, ClockRow, UnitFacts};
 
@@ -167,6 +169,8 @@ pub fn shim_build_script(job: &UnitJob<'_>, depot_root: Option<&Path>) {
         remove_stale_shim_sidecars(dir, &stem);
         return;
     };
+    #[cfg(not(unix))]
+    let _ = root;
     if !default_on_flag_is_on(job.base_env.get(names::BUILD_SCRIPT_CACHE)) || is_trivial_build_script(job) {
         #[cfg(unix)]
         remove_stale_shim_sidecars(dir, &stem);

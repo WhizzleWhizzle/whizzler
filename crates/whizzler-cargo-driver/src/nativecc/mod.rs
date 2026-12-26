@@ -598,6 +598,7 @@ pub(crate) fn prepare_with_layers(
     ctx: &Ctx,
     depot: Option<&whizzler_depot::Depot>,
     env: &mut ConductorEnv,
+    #[cfg_attr(not(unix), allow(unused_variables))]
     layers: Option<&crate::frontdesk::config_layers::ConfigLayers>,
 ) {
     #[cfg(unix)]

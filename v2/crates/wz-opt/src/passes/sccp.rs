@@ -1991,16 +1991,12 @@ fn block_single_pred_proves_nonzero(func: &Function, bb: BlockId, val: ValueId) 
                                     let rhs = ValueId::new(cops[1]);
                                     let proved_rhs0 = lhs == val
                                         && const_int_of(func, rhs).is_some_and(|(c, _)| c == 0)
-                                        && ((p == ICmpPred::Ne && want_true)
-                                            || (p == ICmpPred::Eq && !want_true)
-                                            || (p == ICmpPred::Ugt && want_true)
-                                            || (p == ICmpPred::Ule && !want_true));
+                                        && matches!((p, want_true),
+                                            (ICmpPred::Ne | ICmpPred::Ugt, true) | (ICmpPred::Eq | ICmpPred::Ule, false));
                                     let proved_lhs0 = rhs == val
                                         && const_int_of(func, lhs).is_some_and(|(c, _)| c == 0)
-                                        && ((p == ICmpPred::Ne && want_true)
-                                            || (p == ICmpPred::Eq && !want_true)
-                                            || (p == ICmpPred::Ult && want_true)
-                                            || (p == ICmpPred::Uge && !want_true));
+                                        && matches!((p, want_true),
+                                            (ICmpPred::Ne | ICmpPred::Ult, true) | (ICmpPred::Eq | ICmpPred::Uge, false));
                                     if proved_rhs0 || proved_lhs0 {
                                         return true;
                                     }

@@ -1191,7 +1191,7 @@ fn inline_asm_barriers_mrs_alu_black_box_and_inout_aliasing() {
         b.switch_to_block(bb);
         b.inline_asm(
             AsmData {
-                template: "pacibsp".to_owned(),
+                template: "bogus_unsupported_mnemonic".to_owned(),
                 operands: Vec::new(),
                 clobbers: Vec::new(),
                 options: AsmOptions::default(),

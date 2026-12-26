@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::envplan::child::ConductorEnv;
+#[cfg(unix)]
 use crate::rustcwrap::depot_route::{StagedOutput, StagedUnit};
 use whizzler_depot::HexKey;
 
@@ -576,10 +577,6 @@ mod imp {
 
     pub fn flush_pending(_sock_path: &Path) {}
 
-    pub(crate) fn enqueue_raw_frame(_sock_path: &Path, _bytes: &[u8]) -> bool {
-        false
-    }
-
     pub fn enqueue_shelve(_sock_path: &Path, _req: &ShelvePayload) -> bool {
         false
     }
@@ -675,7 +672,7 @@ mod tests {
 
         assert!(can_async_shelve(&job, &harvest));
         let unit_id = Some(whizzler_depot::hash_of_bytes(b"unit-id"));
-        assert!(try_async_shelve(&depot, &job, &harvest, unit_id.as_ref(), true, &[(rlib.clone())]).unwrap());
+        assert!(try_async_shelve(&depot, &job, &harvest, unit_id.as_ref(), true, std::slice::from_ref(&rlib)).unwrap());
         flush_pending(&sock);
         assert!(
             crate::rustcwrap::wzid::read_wzid(&rlib).is_some(),

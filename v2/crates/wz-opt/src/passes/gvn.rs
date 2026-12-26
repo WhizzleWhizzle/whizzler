@@ -421,11 +421,11 @@ impl FunctionPass for GvnPass {
                     }
                 }
             }
-            if !has_div_rem
-                && !has_alloc_call
-                && non_trivial < 4
-                && !has_dup_or_store
-                && !(has_zero_or_one_const && has_alg_id_op)
+            if !(has_div_rem
+                || has_alloc_call
+                || non_trivial >= 4
+                || has_dup_or_store
+                || (has_zero_or_one_const && has_alg_id_op))
             {
                 return Ok(PreservedAnalyses::ALL);
             }
@@ -617,7 +617,7 @@ impl FunctionPass for GvnPass {
                             branch_eq_facts.clear();
                             extract_branch_eq_consts(
                                 func,
-                                &replacements,
+                                replacements,
                                 cond,
                                 truth,
                                 branch_eq_facts,
@@ -635,7 +635,7 @@ impl FunctionPass for GvnPass {
                             branch_eq_facts.clear();
                             push_peeled_ext_eq_const(
                                 func,
-                                &replacements,
+                                replacements,
                                 key,
                                 ty,
                                 case_val,
@@ -739,15 +739,15 @@ impl FunctionPass for GvnPass {
                                 dom,
                                 bb,
                                 &inst,
-                                &replacements,
-                                &expr_table,
+                                replacements,
+                                expr_table,
                             ) && inst.result.is_valid()
                             {
                                 replacements[inst.result.index()] = Some(unique);
                                 dead_insts.push(inst_id);
                             } else if !known_consts.is_empty() {
                                 func.for_each_phi_incoming(&inst, |inc_pred, raw_v| {
-                                    let vr = resolve_val(&replacements, raw_v);
+                                    let vr = resolve_val(replacements, raw_v);
                                     if let Some(&(dom_root, ty, c)) = known_consts.get(&vr)
                                         && dom.dominates(dom_root, inc_pred)
                                     {
@@ -762,7 +762,7 @@ impl FunctionPass for GvnPass {
                         // Record dominated `Switch`-case equality constant rewrites for non-Phi uses.
                         if !known_consts.is_empty() {
                             for_each_inst_value_use(func, &inst, |u| {
-                                let ur = resolve_val(&replacements, u);
+                                let ur = resolve_val(replacements, u);
                                 if let Some(&(dom_root, ty, c)) = known_consts.get(&ur) {
                                     eq_const_rewrites.push((inst_id, ur, dom_root, ty, c));
                                 }
@@ -773,17 +773,17 @@ impl FunctionPass for GvnPass {
                         if inst.op == Opcode::Select && inst.result.is_valid() {
                             let ops = func.inst_raw_operands(&inst);
                             if ops.len() >= 3 {
-                                let c = resolve_val(&replacements, ValueId::new(ops[0]));
+                                let c = resolve_val(replacements, ValueId::new(ops[0]));
                                 if let Some(truth) = lookup_known_bool(
                                     func,
-                                    &replacements,
+                                    replacements,
                                     c,
-                                    &known_bools,
-                                    &val_to_cmp_key,
-                                    &known_cmps,
+                                    known_bools,
+                                    val_to_cmp_key,
+                                    known_cmps,
                                 ) {
                                     let chosen = resolve_val(
-                                        &replacements,
+                                        replacements,
                                         ValueId::new(if truth { ops[1] } else { ops[2] }),
                                     );
                                     replacements[inst.result.index()] = Some(chosen);
@@ -795,16 +795,16 @@ impl FunctionPass for GvnPass {
                         if inst.op == Opcode::Branch {
                             let ops = func.inst_raw_operands(&inst);
                             if ops.len() >= 3 {
-                                let c = resolve_val(&replacements, ValueId::new(ops[0]));
+                                let c = resolve_val(replacements, ValueId::new(ops[0]));
                                 let then_bb = BlockId::new(ops[1]);
                                 let else_bb = BlockId::new(ops[2]);
                                 if let Some(truth) = lookup_known_bool(
                                     func,
-                                    &replacements,
+                                    replacements,
                                     c,
-                                    &known_bools,
-                                    &val_to_cmp_key,
-                                    &known_cmps,
+                                    known_bools,
+                                    val_to_cmp_key,
+                                    known_cmps,
                                 ) {
                                     let (taken, not_taken) = if truth {
                                         (then_bb, else_bb)
@@ -821,7 +821,7 @@ impl FunctionPass for GvnPass {
                         if inst.op == Opcode::Switch {
                             let ops = func.inst_raw_operands(&inst);
                             if ops.len() >= 2 {
-                                let key = resolve_val(&replacements, ValueId::new(ops[0]));
+                                let key = resolve_val(replacements, ValueId::new(ops[0]));
                                 let default_bb = BlockId::new(ops[1]);
                                 if const_int_of(func, key).is_none()
                                     && let Some(key_ty) = func.value_type(key)
@@ -846,7 +846,7 @@ impl FunctionPass for GvnPass {
                                     && let Some(res_ty) = func.value_type(inst.result)
                                     && let Some(size) = res_ty.byte_size(ptr_bytes)
                                 {
-                                    let ptr = resolve_val(&replacements, ValueId::new(ptr_raw));
+                                    let ptr = resolve_val(replacements, ValueId::new(ptr_raw));
                                     let size_u64 = u64::from(size);
                                     if !mem_state.is_empty() {
                                         ensure_decomp(decomp_cache, func, module, ptr);
@@ -860,7 +860,7 @@ impl FunctionPass for GvnPass {
                                                     module,
                                                     &escapes,
                                                     &param_safe,
-                                                    &decomp_cache,
+                                                    decomp_cache,
                                                     ptr,
                                                     size_u64,
                                                     e.ptr,
@@ -906,8 +906,8 @@ impl FunctionPass for GvnPass {
                                 }
                                 let ops = func.inst_raw_operands(&inst);
                                 if ops.len() >= 2 {
-                                    let ptr = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let val = resolve_val(&replacements, ValueId::new(ops[1]));
+                                    let ptr = resolve_val(replacements, ValueId::new(ops[0]));
+                                    let val = resolve_val(replacements, ValueId::new(ops[1]));
                                     if let Some(val_ty) = func.value_type(val)
                                         && let Some(size) = val_ty.byte_size(ptr_bytes)
                                     {
@@ -920,7 +920,7 @@ impl FunctionPass for GvnPass {
                                                     module,
                                                     &escapes,
                                                     &param_safe,
-                                                    &decomp_cache,
+                                                    decomp_cache,
                                                     ptr,
                                                     size_u64,
                                                     e.ptr,
@@ -974,14 +974,14 @@ impl FunctionPass for GvnPass {
                                             let key_ops = if raw_ops.len() <= 3 {
                                                 let mut arr = [ValueId::INVALID; 3];
                                                 for (k, &w) in raw_ops.iter().enumerate() {
-                                                    arr[k] = resolve_val(&replacements, ValueId::new(w));
+                                                    arr[k] = resolve_val(replacements, ValueId::new(w));
                                                 }
                                                 KeyOps::Inline(arr, raw_ops.len() as u8)
                                             } else {
                                                 KeyOps::Heap(
                                                     raw_ops
                                                         .iter()
-                                                        .map(|&w| resolve_val(&replacements, ValueId::new(w)))
+                                                        .map(|&w| resolve_val(replacements, ValueId::new(w)))
                                                         .collect(),
                                                 )
                                             };
@@ -1024,7 +1024,7 @@ impl FunctionPass for GvnPass {
                                         let arg0_idx = if inst.op == Opcode::Invoke { 2 } else { 0 };
                                         let freed_ptr = ops
                                             .get(arg0_idx)
-                                            .map(|&w| resolve_val(&replacements, ValueId::new(w)));
+                                            .map(|&w| resolve_val(replacements, ValueId::new(w)));
                                         if let Some(fp) = freed_ptr {
                                             ensure_decomp(decomp_cache, func, module, fp);
                                         }
@@ -1043,7 +1043,7 @@ impl FunctionPass for GvnPass {
                                                             module,
                                                             &escapes,
                                                             &param_safe,
-                                                            &decomp_cache,
+                                                            decomp_cache,
                                                             fp,
                                                             0,
                                                             e.ptr,
@@ -1060,7 +1060,7 @@ impl FunctionPass for GvnPass {
                                         };
                                         if !mem_state.is_empty() {
                                             for &w in args {
-                                                let av = resolve_val(&replacements, ValueId::new(w));
+                                                let av = resolve_val(replacements, ValueId::new(w));
                                                 if func.value_type(av) == Some(TypeId::PTR) {
                                                     ensure_decomp(decomp_cache, func, module, av);
                                                 }
@@ -1109,7 +1109,7 @@ impl FunctionPass for GvnPass {
                                                     || heap_esc == Some(EscapeKind::ArgEscape))
                                                     && args.iter().enumerate().all(|(idx, &w)| {
                                                         let av = resolve_val(
-                                                            &replacements,
+                                                            replacements,
                                                             ValueId::new(w),
                                                         );
                                                         if func.value_type(av) != Some(TypeId::PTR)
@@ -1129,7 +1129,7 @@ impl FunctionPass for GvnPass {
                                                                     module,
                                                                     &escapes,
                                                                     &param_safe,
-                                                                    &decomp_cache,
+                                                                    decomp_cache,
                                                                     e.ptr,
                                                                     e.size,
                                                                     av,
@@ -1142,7 +1142,7 @@ impl FunctionPass for GvnPass {
                                                                     module,
                                                                     &escapes,
                                                                     &param_safe,
-                                                                    &decomp_cache,
+                                                                    decomp_cache,
                                                                     e.ptr,
                                                                     e.size,
                                                                     av,
@@ -1162,7 +1162,7 @@ impl FunctionPass for GvnPass {
                                     };
                                     if !mem_state.is_empty() {
                                         for &w in args {
-                                            let av = resolve_val(&replacements, ValueId::new(w));
+                                            let av = resolve_val(replacements, ValueId::new(w));
                                             if func.value_type(av) == Some(TypeId::PTR) {
                                                 ensure_decomp(decomp_cache, func, module, av);
                                             }
@@ -1188,14 +1188,14 @@ impl FunctionPass for GvnPass {
                                                 || heap_esc == Some(EscapeKind::ArgEscape))
                                                 && args.iter().all(|&w| {
                                                     let av =
-                                                        resolve_val(&replacements, ValueId::new(w));
+                                                        resolve_val(replacements, ValueId::new(w));
                                                     func.value_type(av) != Some(TypeId::PTR)
                                                         || alias_cached(
                                                             func,
                                                             module,
                                                             &escapes,
                                                             &param_safe,
-                                                            &decomp_cache,
+                                                            decomp_cache,
                                                             e.ptr,
                                                             e.size,
                                                             av,
@@ -1217,8 +1217,8 @@ impl FunctionPass for GvnPass {
                                 if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
                                     mem_state.clear();
                                 } else {
-                                    let dst = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let len_v = resolve_val(&replacements, ValueId::new(ops[2]));
+                                    let dst = resolve_val(replacements, ValueId::new(ops[0]));
+                                    let len_v = resolve_val(replacements, ValueId::new(ops[2]));
                                     let len_const = const_int_of(func, len_v);
                                     if len_const.is_some_and(|(c, _)| c == 0) {
                                         continue;
@@ -1233,7 +1233,7 @@ impl FunctionPass for GvnPass {
                                             module,
                                             &escapes,
                                             &param_safe,
-                                            &decomp_cache,
+                                            decomp_cache,
                                             dst,
                                             len_alias,
                                             e.ptr,
@@ -1245,7 +1245,7 @@ impl FunctionPass for GvnPass {
                                         && len_u64 > 0
                                         && let Some((fill_bits, _)) = const_int_of(
                                             func,
-                                            resolve_val(&replacements, ValueId::new(ops[1])),
+                                            resolve_val(replacements, ValueId::new(ops[1])),
                                         )
                                     {
                                         if mem_state.len() >= MAX_MEM_STATE {
@@ -1308,8 +1308,8 @@ impl FunctionPass for GvnPass {
                             let ops = func.inst_raw_operands(&inst);
                             let simplified = match inst.op {
                                 Opcode::Add | Opcode::Or | Opcode::Xor if ops.len() == 2 => {
-                                    let l = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let r = resolve_val(&replacements, ValueId::new(ops[1]));
+                                    let l = resolve_val(replacements, ValueId::new(ops[0]));
+                                    let r = resolve_val(replacements, ValueId::new(ops[1]));
                                     if const_int_of(func, r).is_some_and(|(c, _)| c == 0) {
                                         Some(l)
                                     } else if const_int_of(func, l).is_some_and(|(c, _)| c == 0) {
@@ -1321,8 +1321,8 @@ impl FunctionPass for GvnPass {
                                 Opcode::Sub | Opcode::Shl | Opcode::LShr | Opcode::AShr
                                     if ops.len() == 2 =>
                                 {
-                                    let l = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let r = resolve_val(&replacements, ValueId::new(ops[1]));
+                                    let l = resolve_val(replacements, ValueId::new(ops[0]));
+                                    let r = resolve_val(replacements, ValueId::new(ops[1]));
                                     if const_int_of(func, r).is_some_and(|(c, _)| c == 0) {
                                         Some(l)
                                     } else {
@@ -1330,8 +1330,8 @@ impl FunctionPass for GvnPass {
                                     }
                                 }
                                 Opcode::Mul if ops.len() == 2 => {
-                                    let l = resolve_val(&replacements, ValueId::new(ops[0]));
-                                    let r = resolve_val(&replacements, ValueId::new(ops[1]));
+                                    let l = resolve_val(replacements, ValueId::new(ops[0]));
+                                    let r = resolve_val(replacements, ValueId::new(ops[1]));
                                     if const_int_of(func, r).is_some_and(|(c, _)| c == 1) {
                                         Some(l)
                                     } else if const_int_of(func, l).is_some_and(|(c, _)| c == 1) {
@@ -1360,7 +1360,7 @@ impl FunctionPass for GvnPass {
                             if ops.len() >= 2
                                 && let Some(res_ty) = func.value_type(inst.result)
                                 && let Some((c, bits)) =
-                                    const_int_of(func, resolve_val(&replacements, ValueId::new(ops[1])))
+                                    const_int_of(func, resolve_val(replacements, ValueId::new(ops[1])))
                             {
                                 let is_signed = matches!(inst.op, Opcode::SDiv | Opcode::SRem);
                                 let safe_const = if is_signed {
@@ -1370,7 +1370,7 @@ impl FunctionPass for GvnPass {
                                     c != 0 && !c.is_power_of_two()
                                 };
                                 if safe_const {
-                                    let lhs = resolve_val(&replacements, ValueId::new(ops[0]));
+                                    let lhs = resolve_val(replacements, ValueId::new(ops[0]));
                                     let dkey = (is_signed, res_ty, lhs, c);
                                     if matches!(inst.op, Opcode::UDiv | Opcode::SDiv) {
                                         if let Some(&leader) = div_table.get(&dkey) {
@@ -1392,7 +1392,7 @@ impl FunctionPass for GvnPass {
                         }
 
                         // 3. Pure expression value numbering.
-                        if let Some(key) = build_expr_key(func, &inst, &replacements)
+                        if let Some(key) = build_expr_key(func, &inst, replacements)
                             && inst.result.is_valid()
                         {
                             if inst.op == Opcode::ICmp {
@@ -1492,7 +1492,7 @@ impl FunctionPass for GvnPass {
         }
 
         for raw_div in divs_to_clear_exact.drain(..) {
-            let q = resolve_val(&replacements, raw_div);
+            let q = resolve_val(replacements, raw_div);
             if let Some(def_idx) = func
                 .value_meta(q)
                 .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
@@ -1506,8 +1506,8 @@ impl FunctionPass for GvnPass {
 
         // Materialize `rem(x, C) -> x - q * C` rewrites before applying replacements.
         for (rem_iid, ty, raw_x, raw_q, c) in rems_to_rewrite.drain(..) {
-            let x = resolve_val(&replacements, raw_x);
-            let q = resolve_val(&replacements, raw_q);
+            let x = resolve_val(replacements, raw_x);
+            let q = resolve_val(replacements, raw_q);
             // Soundness: clear `InstFlags::EXACT` on `q` so `x - q * C` cannot inherit
             // poison when `x % C != 0`.
             if let Some(def_idx) = func
@@ -1558,8 +1558,8 @@ impl FunctionPass for GvnPass {
 
         // Apply all canonical replacements safely (never modifying raw align/slot/block words).
         if !dead_insts.is_empty() {
-            apply_replacements(func, &replacements);
-            batch_unlink_insts_clean(func, &dead_insts);
+            apply_replacements(func, replacements);
+            batch_unlink_insts_clean(func, dead_insts);
         }
 
         // Apply dominator-scoped `Switch`-case constant replacements.
@@ -1579,7 +1579,7 @@ impl FunctionPass for GvnPass {
                 if func.inst_links[phi_iid.index()].block.is_invalid() {
                     continue;
                 }
-                let old_val = resolve_val(&replacements, raw_old_val);
+                let old_val = resolve_val(replacements, raw_old_val);
                 let inst = func.insts[phi_iid.index()];
                 let (start, len) = operand_pool_range(func, &inst);
                 let mut i = 0;

@@ -937,7 +937,7 @@ fn enc(inst: &A64Inst, c: &mut Chk) -> u32 {
         } => excl(0b10 | size.sf(), 0, 0, 1, c.zr(rs), u32::from(release), c.zr(rt2), c.sp(rn), c.zr(rt)),
         LoadAcquire { size, rt, rn } => excl(size.enc(), 1, 1, 0, 31, 1, 31, c.sp(rn), c.zr(rt)),
         LoadAcquireRcpc { size, rt, rn } => {
-            ((size.enc() as u32) << 30) | 0x38BF_C000 | ((c.sp(rn) as u32) << 5) | (c.zr(rt) as u32)
+            (size.enc() << 30) | 0x38BF_C000 | (c.sp(rn) << 5) | c.zr(rt)
         }
         StoreRelease { size, rt, rn } => excl(size.enc(), 1, 0, 0, 31, 1, 31, c.sp(rn), c.zr(rt)),
         Cas {

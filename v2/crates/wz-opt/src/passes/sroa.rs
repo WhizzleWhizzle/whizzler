@@ -2284,7 +2284,7 @@ fn scalarize_noescape_slot_memcpys(
                     let s = info.slot.index();
                     let slot_sz = i128::from(func.slots[s].size);
                     if inst.flags.contains(InstFlags::VOLATILE)
-                        || !const_int_of(func, fill).is_some_and(|(bits, _)| bits == 0)
+                        || const_int_of(func, fill).is_none_or(|(bits, _)| bits != 0)
                         || !const_int_of(func, len).is_some_and(|(lb, _)| {
                             u32::try_from(lb)
                                 .is_ok_and(|l| info.offset >= 0 && info.offset + i128::from(l) <= slot_sz)
@@ -3185,13 +3185,18 @@ fn fold_const_init_slot_loads(
             && len > 0
             && off.saturating_add(len) <= slot_size
         {
-            for k in off..off + len {
-                if let Some(prev) = byte_write_bb[c][k] {
+            for (k, slot_bb) in byte_write_bb[c]
+                .iter_mut()
+                .enumerate()
+                .take(off + len)
+                .skip(off)
+            {
+                if let Some(prev) = *slot_bb {
                     if prev != bb {
                         byte_multi_write[c] |= 1u64 << k;
                     }
                 } else {
-                    byte_write_bb[c][k] = Some(bb);
+                    *slot_bb = Some(bb);
                 }
             }
         } else {
@@ -3306,9 +3311,9 @@ fn fold_const_init_slot_loads(
                 wbs.insert(wb);
             }
         }
-        for k in 0..slot_size {
+        for (k, &wb_opt) in byte_write_bb[c][..slot_size].iter().enumerate() {
             if (byte_multi_write[c] & (1u64 << k)) == 0
-                && let Some(wb) = byte_write_bb[c][k]
+                && let Some(wb) = wb_opt
                 && cand_load_blocks[c].iter().any(|&lb| lb != wb)
             {
                 wbs.insert(wb);
@@ -4283,8 +4288,8 @@ fn promote_small_dyn_array_loads(
 ) -> bool {
     let num_slots = func.slots.len();
     let mut cand_slots: Vec<usize> = Vec::new();
-    for s in 0..num_slots {
-        if base_dq[s]
+    for (s, &is_dq) in base_dq.iter().enumerate().take(num_slots) {
+        if is_dq
             && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
             && func.slots[s].size > 0
             && func.slots[s].size <= 64
@@ -4374,8 +4379,8 @@ fn promote_small_dyn_array_loads(
     }
 
     // `(iid, off, size, is_load, val_if_store)`
-    let mut const_acc: FxHashMap<usize, Vec<(InstId, u32, u32, bool, Option<ValueId>)>> =
-        FxHashMap::default();
+    type ConstAccEntry = (InstId, u32, u32, bool, Option<ValueId>);
+    let mut const_acc: FxHashMap<usize, Vec<ConstAccEntry>> = FxHashMap::default();
     // Constant-range `Memset` writes `(off, len)` (with `len > 0`) on candidate slots.
     let mut slot_memsets: FxHashMap<usize, Vec<(u32, u32)>> = FxHashMap::default();
     let mut dyn_loads: FxHashMap<usize, Vec<DynLoadSite>> = FxHashMap::default();
@@ -5225,8 +5230,8 @@ fn split_const_prefix_before_dyn_tail(
 ) -> bool {
     let num_slots = func.slots.len();
     let mut cand_slots: Vec<usize> = Vec::new();
-    for s in 0..num_slots {
-        if base_dq[s]
+    for (s, &is_dq) in base_dq.iter().enumerate().take(num_slots) {
+        if is_dq
             && escapes.get(s).copied() == Some(EscapeKind::NoEscape)
             && (17..=64).contains(&func.slots[s].size)
         {
@@ -5300,8 +5305,8 @@ fn split_const_prefix_before_dyn_tail(
 
     // Collect all constant-offset accesses and validate every use of `const_ptrs` and `dyn_ptrs`.
     // `(iid, off, size, is_load, val_if_store)`
-    let mut const_acc: FxHashMap<usize, Vec<(InstId, u32, u32, bool, Option<ValueId>)>> =
-        FxHashMap::default();
+    type ConstSlotAccess = (InstId, u32, u32, bool, Option<ValueId>);
+    let mut const_acc: FxHashMap<usize, Vec<ConstSlotAccess>> = FxHashMap::default();
     // `(dyn_load_iid, base_off, elem_size, idx_val)`
     let mut dyn_loads: FxHashMap<usize, Vec<(InstId, u32, u32, ValueId)>> = FxHashMap::default();
     let mut dyn_ptr_insts: FxHashMap<usize, Vec<(InstId, u32)>> = FxHashMap::default();
@@ -6341,8 +6346,8 @@ fn run_mem2reg(
     scratch.slot_to_dense.clear();
     scratch.slot_to_dense.resize(num_slots, u32::MAX);
     scratch.active_slots.clear();
-    for s_idx in 0..num_slots {
-        if !base_dq[s_idx] {
+    for (s_idx, &is_dq) in base_dq.iter().enumerate().take(num_slots) {
+        if !is_dq {
             let d = scratch.active_slots.len() as u32;
             scratch.slot_to_dense[s_idx] = d;
             scratch.active_slots.push(s_idx);

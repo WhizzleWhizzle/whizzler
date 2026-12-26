@@ -1278,7 +1278,7 @@ impl FunctionPass for InstCombinePass {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
-                            kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                            kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                         }
@@ -1296,7 +1296,7 @@ impl FunctionPass for InstCombinePass {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
-                            kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                            kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                         }
@@ -1960,7 +1960,7 @@ impl FunctionPass for InstCombinePass {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                             if !touched_buf.is_empty() {
-                                kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                                kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                     push_dirty(ref_iid, next_dirty, dirty_stamp);
                                 });
                             }
@@ -3330,7 +3330,7 @@ fn try_combine_inst(
             // escape analysis keeps the underlying `StackSlot` `NoEscape` (unlocking SROA & NRVO).
             if op_ty == ptr_int_ty && matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
                 let ptr_zero = |cand: ValueId, other: ValueId| -> Option<ValueId> {
-                    if !const_int_of(func, other).is_some_and(|(c, _)| c == 0) {
+                    if const_int_of(func, other).is_none_or(|(c, _)| c != 0) {
                         return None;
                     }
                     let def = defining_inst(func, cand)?;
@@ -4275,7 +4275,7 @@ fn vec_upper64_provably_zero(func: &Function, v: ValueId, depth: u32) -> bool {
             let Some((_, lane, _)) = ty.vec_info() else {
                 return false;
             };
-            let lane_bytes = u32::from(lane.bytes());
+            let lane_bytes = lane.bytes();
             let start = u32::from(def.aux).saturating_mul(lane_bytes);
             let end = start.saturating_add(lane_bytes);
             let prev = ValueId::new(ops[0]);
@@ -6946,7 +6946,7 @@ fn is_definitely_non_zero(
         Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c != 0),
         Opcode::AddrOfSlot => true,
         Opcode::PtrToInt => {
-            if !meta.ty.int_bits().is_some_and(|w| w >= ptr_bits) {
+            if meta.ty.int_bits().is_none_or(|w| w < ptr_bits) {
                 return false;
             }
             let ops = func.inst_raw_operands(&def);
