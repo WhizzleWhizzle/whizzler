@@ -40,6 +40,7 @@ libc = "0.2"
 libmimalloc-sys = { version = "0.1.49", features = ["override", "extended"] }
 
 [profile.dev]
+opt-level = 1
 rpath = true
 
 [profile.release]

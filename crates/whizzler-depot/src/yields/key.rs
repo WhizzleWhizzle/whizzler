@@ -144,8 +144,22 @@ fn compiler_file_stamp(value: &OsStr) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn compiler_file_stamp(_value: &OsStr) -> Option<String> {
-    None
+fn compiler_file_stamp(value: &OsStr) -> Option<String> {
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(format!("{}:{}.{}", meta.len(), modified.0, modified.1))
 }
 
 /// SHA-256 field chain: tag, the real executable's hash, then the key set sorted by
