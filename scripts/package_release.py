@@ -144,6 +144,12 @@ def package_release(args: argparse.Namespace) -> pathlib.Path:
         (f"bin/{daemon_leaf}", daemon_path.read_bytes(), 0o755),
         ("manifest.json", manifest_bytes, 0o644),
     ]
+    if getattr(args, "whizzler_cc", None):
+        cc_path = pathlib.Path(args.whizzler_cc)
+        if not cc_path.is_file():
+            raise SystemExit(f"error: missing whizzler-cc artifact: {cc_path}")
+        cc_leaf = "whizzler-cc.exe" if whizzler_leaf.endswith(".exe") else "whizzler-cc"
+        entries.append((f"bin/{cc_leaf}", cc_path.read_bytes(), 0o755))
 
     repo_root = pathlib.Path(args.repo_root) if args.repo_root else pathlib.Path(__file__).resolve().parent.parent
     license_path = repo_root / "LICENSE"
@@ -210,18 +216,21 @@ def run_self_test() -> None:
     with tempfile.TemporaryDirectory(prefix="wz-pkg-selftest-") as td:
         root = pathlib.Path(td)
         fake_bin = root / "whizzler"
+        fake_cc = root / "whizzler-cc"
         fake_daemon = root / "whizzlerd-v2"
         fake_plugin = root / "librustc_codegen_whizzler_v2.so"
         fake_license = root / "LICENSE"
         fake_bin.write_bytes(b"ELF-whizzler")
+        fake_cc.write_bytes(b"ELF-whizzler-cc")
         fake_daemon.write_bytes(b"ELF-whizzlerd")
         fake_plugin.write_bytes(b"ELF-plugin")
         fake_license.write_bytes(b"Apache License 2.0\n")
         out1 = root / "out1"
         out2 = root / "out2"
+        out_cc = root / "out_cc"
         expected_epoch = 1797600000
 
-        def make_ns(out_dir: pathlib.Path, repo_root: pathlib.Path) -> argparse.Namespace:
+        def make_ns(out_dir: pathlib.Path, repo_root: pathlib.Path, whizzler_cc: str | None = None) -> argparse.Namespace:
             return argparse.Namespace(
                 tag="v2.0.0",
                 target="x86_64-unknown-linux-gnu",
@@ -229,6 +238,7 @@ def run_self_test() -> None:
                 sha="0123456789abcdef0123456789abcdef01234567",
                 toolchain="nightly-2026-11-13",
                 whizzler=str(fake_bin),
+                whizzler_cc=whizzler_cc,
                 whizzlerd=str(fake_daemon),
                 plugin=str(fake_plugin),
                 rustc_vv="rustc 1.102.0-nightly (8eb778d04 2026-11-12)\nhost: x86_64-unknown-linux-gnu",
@@ -240,6 +250,10 @@ def run_self_test() -> None:
 
         for out in (out1, out2):
             package_release(make_ns(out, root))
+        package_release(make_ns(out_cc, root, str(fake_cc)))
+        with tarfile.open(out_cc / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz", "r:gz") as tf:
+            assert "bin/whizzler-cc" in tf.getnames(), f"missing bin/whizzler-cc in {tf.getnames()}"
+            assert tf.getmember("bin/whizzler-cc").mode == 0o755
 
         a1 = out1 / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
         a2 = out2 / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
@@ -511,6 +525,7 @@ def main(argv: list[str]) -> int:
     pkg.add_argument("--sha", required=True)
     pkg.add_argument("--toolchain", required=True)
     pkg.add_argument("--whizzler", required=True)
+    pkg.add_argument("--whizzler-cc")
     pkg.add_argument("--whizzlerd", required=True)
     pkg.add_argument("--plugin", required=True)
     pkg.add_argument("--rustc-vv")

@@ -1,6 +1,6 @@
 {
-  "version": "v1.0.4",
-  "updated_at": "2026-12-25",
+  "version": "v1.0.5",
+  "updated_at": "2026-12-26",
   "tolerance_pct": 10.0,
   "macos_arm64": {
     "assembly": {

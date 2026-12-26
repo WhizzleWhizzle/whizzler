@@ -115,16 +115,19 @@ jobs:
           - runs_on: [self-hosted, Linux, X64, whizzler]
             target: x86_64-unknown-linux-gnu
             whizzler: whizzler
+            whizzler_cc: whizzler-cc
             daemon: whizzlerd-v2
             plugin: librustc_codegen_whizzler_v2.so
           - runs_on: [self-hosted, macOS, ARM64, whizzler]
             target: aarch64-apple-darwin
             whizzler: whizzler
+            whizzler_cc: whizzler-cc
             daemon: whizzlerd-v2
             plugin: librustc_codegen_whizzler_v2.dylib
           - runs_on: [self-hosted, Windows, X64, whizzler]
             target: x86_64-pc-windows-msvc
             whizzler: whizzler.exe
+            whizzler_cc: whizzler-cc.exe
             daemon: whizzlerd-v2.exe
             plugin: rustc_codegen_whizzler_v2.dll
     runs-on: ${{ matrix.runs_on }}
@@ -156,8 +159,8 @@ jobs:
           toolchain: nightly-2026-11-13
           components: rustc-dev, llvm-tools-preview
 
-      - name: Build whizzler conductor (release)
-        run: cargo build --release -p whizzler-conductor --locked
+      - name: Build whizzler conductor and whizzler-cc (release)
+        run: cargo build --release -p whizzler-conductor -p whizzler-cc --locked
 
       - name: Build wz-mir plugin and whizzlerd-v2 daemon (release)
         run: cargo +nightly-2026-11-13 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
@@ -168,6 +171,7 @@ jobs:
         run: |
           set -euo pipefail
           codesign --force --sign - "target/release/${{ matrix.whizzler }}"
+          codesign --force --sign - "target/release/${{ matrix.whizzler_cc }}"
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
 
@@ -215,6 +219,7 @@ jobs:
             --sha "${WHIZZLER_BUILD_SHA}" \
             --toolchain "${WHIZZLER_NIGHTLY_TOOLCHAIN}" \
             --whizzler "target/release/${{ matrix.whizzler }}" \
+            --whizzler-cc "target/release/${{ matrix.whizzler_cc }}" \
             --whizzlerd "v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \
             --plugin "v2/crates/wz-mir/target/release/${{ matrix.plugin }}" \
             --rustc-vv-file rustc-vv.txt \

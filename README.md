@@ -1,9 +1,9 @@
 > [!NOTE]
 > **[We’re still in Beta]**
-> On `main`, Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 stdarch intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** (including `ring`, `rustls`, `wasmtime`, `polars-sql`, `gemm`, `opendal`, `tiny-skia`, `wide`, and `fearless_simd`). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
+> In `v1.0.5`, Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 stdarch intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** (including `ring`, `rustls`, `wasmtime`, `polars-sql`, `gemm`, `opendal`, `tiny-skia`, `wide`, and `fearless_simd`). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
 
 <p align="center">
-  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.4: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
+  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
 </p>
 
 <p align="center">
@@ -11,12 +11,12 @@
   <img src="https://img.shields.io/badge/status-beta-e07a24.svg?style=flat-square" alt="Status: Beta" />
   <img src="https://img.shields.io/badge/rust-stable%20%7C%20nightly-orange.svg?style=flat-square" alt="Rust Stable &amp; Nightly" />
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-446da0.svg?style=flat-square" alt="Platforms" />
-  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/release-v1.0.4-303743.svg?style=flat-square" alt="Release v1.0.4" /></a>
+  <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/release-v1.0.5-303743.svg?style=flat-square" alt="Release v1.0.5" /></a>
 </p>
 
 <p align="center">
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
-  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4">Downloads (v1.0.4)</a>
+  &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5">Downloads (v1.0.5)</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks-top3000.md">Top 3,000 Crates</a>
   &nbsp;·&nbsp; <a href="#dont-trust-our-benchmarks-run-them-yourself">Run Them Yourself</a>
@@ -46,15 +46,15 @@ curl -fsSL https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/i
 irm https://github.com/WhizzleWhizzle/whizzler/releases/latest/download/install.ps1 | iex
 ```
 
-### Direct Binary Downloads (`v1.0.4`)
+### Direct Binary Downloads (`v1.0.5`)
 
 | Platform | Target | Archive |
 |---|---|---|
-| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.4-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.4/whizzler-v1.0.4-aarch64-apple-darwin.tar.gz) |
-| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.4-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.4/whizzler-v1.0.4-x86_64-unknown-linux-gnu.tar.gz) |
-| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.4-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.4/whizzler-v1.0.4-x86_64-pc-windows-msvc.tar.gz) |
+| **macOS Apple Silicon** | `aarch64-apple-darwin` | [whizzler-v1.0.5-aarch64-apple-darwin.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.5/whizzler-v1.0.5-aarch64-apple-darwin.tar.gz) |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | [whizzler-v1.0.5-x86_64-unknown-linux-gnu.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.5/whizzler-v1.0.5-x86_64-unknown-linux-gnu.tar.gz) |
+| **Windows x86-64 (MSVC)** | `x86_64-pc-windows-msvc` | [whizzler-v1.0.5-x86_64-pc-windows-msvc.tar.gz](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.5/whizzler-v1.0.5-x86_64-pc-windows-msvc.tar.gz) |
 
-Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.4/SHA256SUMS.txt) · [All v1.0.4 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.4).
+Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzler/releases/download/v1.0.5/SHA256SUMS.txt) · [All v1.0.5 release assets](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5).
 
 Run Whizzler in any existing Rust workspace — your `Cargo.toml` and `Cargo.lock` stay untouched:
 
@@ -108,7 +108,7 @@ Whizzler takes the cheapest exact path on every build:
 ![Native SIMD auto-vectorization comparison table across 6 fastest kernels on macOS ARM64 and Windows x86-64, 12/12 paired wins and 30,312/30,312 bit-identical checks](docs/assets/table-simd-kernels.png)
 
 - **Sweeps all 7/7 vectorized kernels (12/12 paired wins):** Up to **27.9× faster** than LLVM on Apple M4 Pro (`wz_find` 27.9×, `wz_count` 15.4×, `wz_delimiters` 13.3×, `wz_digits` 10.6×, `wz_min_plus` 7.0×, `wz_sum` 4.1×) and up to **71.4× faster** on Windows x86-64.
-- **Faster compiles, smaller code:** Builds the 9-kernel library **1.35× faster** than LLVM on `v1.0.4` (`46.07 ms` vs `62.24 ms`; **`42.73 ms`** on `main`, **1.44×** on Windows) with smaller machine code (`2,540 B` vs `2,564 B`).
+- **Faster compiles, smaller code:** Builds the 9-kernel library **1.35× faster** than LLVM on `v1.0.4` (`46.07 ms` vs `62.24 ms`; **`42.73 ms`** on `v1.0.5`, **1.44×** on Windows) with smaller machine code (`2,540 B` vs `2,564 B`).
 - **Bit-exact verification:** Checks all 30,312 edge-case inputs against LLVM 23.1.5 for identical byte output.
 
 ---
@@ -119,8 +119,8 @@ Whizzler takes the cheapest exact path on every build:
 
 ![Track A 4-way cold release and debug build table on Apple M4 Pro: Whizzler v1.0.4 vs Cargo, Kache 2.5.1, and Forge v0.2.3](docs/assets/table-cold-debug.png)
 
-- **4/4 faster than Cargo in cold release:** Beats Cargo across every release tier — `helix` (358 crates) in **34.72 s** on `v1.0.4` (**29.11 s** on `main`, **1.46×** vs Cargo's **42.56 s**, **59% less CPU**, **45% less RAM**, **3.91× faster** than v1.0.3), `just` in **10.64 s** vs **39.90 s** (**3.75× faster**), `ripgrep` in **5.59 s** vs **7.24 s** (**1.29× faster**, matching Cargo's 6.46 MB binary size at **6.48 MB**), and `omp-diff` in **1.40 s** vs **1.47 s**, with zero LLVM fallbacks.
-- **Faster cold debug with lower CPU & disk:** Beats Cargo across all 4 cold-debug tiers (`helix` **18.61 s** vs 21.84 s with **-35% peak RAM** / **-41% CPU** / **-30% APFS disk**, `just` **6.47 s** vs 7.38 s, `omp-diff` **0.90 s** on `main` vs 1.50 s, `ripgrep` **2.30 s** on `main` with **-39% CPU**) and passes **2,897 / 2,897 (100%)** host-compatible [Top 3,000 crates.io crates](docs/benchmarks-top3000.md) at **1.41×** aggregate Cold Debug (`4,625.69 s` vs `6,513.54 s`, **31.5 min saved**, **2,891 / 2,897 · 99.8%** at `>= 1.00×`) — plus **2.21×** aggregate Release across 17 flagship heavy crates (`polars-sql` **3.20×**, `datafusion-datasource-arrow` **3.23×**, `wasmtime` **2.53×**).
+- **4/4 faster than Cargo in cold release:** Beats Cargo across every release tier — `helix` (358 crates) in **29.11 s** on `v1.0.5` (**1.46×** vs Cargo's **42.56 s**, down from **34.72 s** on `v1.0.4`, **59% less CPU**, **45% less RAM**, **4.66× faster** than v1.0.3), `just` in **10.64 s** vs **39.90 s** (**3.75× faster**), `ripgrep` in **5.59 s** vs **7.24 s** (**1.29× faster**, matching Cargo's 6.46 MB binary size at **6.48 MB**), and `omp-diff` in **1.40 s** vs **1.47 s**, with zero LLVM fallbacks.
+- **Faster cold debug with lower CPU & disk:** Beats Cargo across all 4 cold-debug tiers (`helix` **18.61 s** vs 21.84 s with **-35% peak RAM** / **-41% CPU** / **-30% APFS disk**, `just` **6.47 s** vs 7.38 s, `omp-diff` **0.90 s** on `v1.0.5` vs 1.50 s, `ripgrep` **2.30 s** on `v1.0.5` with **-39% CPU**) and passes **2,897 / 2,897 (100%)** host-compatible [Top 3,000 crates.io crates](docs/benchmarks-top3000.md) at **1.41×** aggregate Cold Debug (`4,625.69 s` vs `6,513.54 s`, **31.5 min saved**, **2,891 / 2,897 · 99.8%** at `>= 1.00×`) — plus **2.21×** aggregate Release across 17 flagship heavy crates (`polars-sql` **3.20×**, `datafusion-datasource-arrow` **3.23×**, `wasmtime` **2.53×**).
 - **Accelerated native C/C++ (`whizzler-cc`):** A 380 KiB fast-path C/C++ launcher with flat-dock binary `WCC1` async shelving beats Cargo across cold C-sys builds without compromising release optimizations (`jemalloc-sys` **1.20×** Cold Debug / **1.17×** Cold Release with **189/189 · 100%** cross-target warm C hits and **0.40 s / 37.6×** full warm replay; `libgit2-sys` **1.03×** Cold Release with **223/223 · 100%** cross-target warm C hits at **1.94×**; `aws-lc-sys` **297/299 · 99.3%** cross-target warm C hits at **1.53×** and **0.31 s / 30.9×** full warm replay; `rdkafka-sys` **1.01×–1.02×** cold and **87/87 · 100%** clean-rebuild C hits).
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
@@ -217,7 +217,7 @@ Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`
 
 ![Upstream Rust verification bento card: 7,029/7,029 stdlib (100%), 497/497 Top 500 crates (0 fallbacks), 21,867/21,970 rustc tests/ui (99.53%), self-hosted rustc 1.60x startup with 0 MB libLLVM, plus macOS ARM64 and Windows x86-64 gate totals](docs/assets/table-verification.png)
 
-- **Top 3,000 crates.io strict gate (`main`, macOS ARM64):** **5,798 / 5,798 (100.0%)** host-compatible Debug & Release builds (`2,899` Debug + `2,899` Release across 3,000 unique crates) pass under `WHIZZLER_STRICT=1` with **0 LLVM fallbacks**, **0 failures**, and **0 unresolved `llvm.*` symbols** across **261,549** scanned `.rlib`/`.o`/`.dylib`/binary artifacts — including **`ring 0.17.14`** (`1.25×` Debug / `1.23×` Release), **`tiny-skia 0.12.0`** (`1.52×` Debug / `1.73×` Release), **`wasmtime 52.0.1`** (`1.57×` Debug / `2.53×` Release), **`polars-sql 0.55.2`** (`1.72×` Debug / `3.20×` Release), **`datafusion-datasource-arrow 56.0.0`** (`1.60×` Debug / `3.23×` Release), **`gemm 0.19.0`** (Apple AMX / NEON FCMA / FP16), and **`opendal 0.60.0`** (`ctor` `.pushsection`) with bit-identical runtime parity ([Top 3,000 Crates report](docs/benchmarks-top3000.md)).
+- **Top 3,000 crates.io strict gate (`v1.0.5`, macOS ARM64):** **5,798 / 5,798 (100.0%)** host-compatible Debug & Release builds (`2,899` Debug + `2,899` Release across 3,000 unique crates) pass under `WHIZZLER_STRICT=1` with **0 LLVM fallbacks**, **0 failures**, and **0 unresolved `llvm.*` symbols** across **261,549** scanned `.rlib`/`.o`/`.dylib`/binary artifacts — including **`ring 0.17.14`** (`1.25×` Debug / `1.23×` Release), **`tiny-skia 0.12.0`** (`1.52×` Debug / `1.73×` Release), **`wasmtime 52.0.1`** (`1.57×` Debug / `2.53×` Release), **`polars-sql 0.55.2`** (`1.72×` Debug / `3.20×` Release), **`datafusion-datasource-arrow 56.0.0`** (`1.60×` Debug / `3.23×` Release), **`gemm 0.19.0`** (Apple AMX / NEON FCMA / FP16), and **`opendal 0.60.0`** (`ctor` `.pushsection`) with bit-identical runtime parity ([Top 3,000 Crates report](docs/benchmarks-top3000.md)).
 
 Full per-suite breakdown and reproducibility scripts: [docs/verification.md](docs/verification.md).
 
