@@ -11,6 +11,8 @@ pub mod answerbook;
 #[cfg(unix)]
 pub mod argscan;
 #[cfg(unix)]
+pub(crate) mod async_shelve;
+#[cfg(unix)]
 pub mod ccache;
 #[cfg(unix)]
 pub mod headers;
@@ -19,9 +21,20 @@ pub mod keying;
 #[cfg(unix)]
 pub mod screen;
 #[cfg(unix)]
+mod shim;
+#[cfg(unix)]
 pub mod toolid;
 #[cfg(unix)]
 pub mod workbench;
+
+#[cfg(all(test, unix))]
+use self::shim::{scan_sysroot_args, should_bypass_cache, SysrootArgKind};
+#[cfg(target_os = "macos")]
+use self::shim::{bypass_apple_cc_shim_if_safe, is_apple_cc_shim, should_skip_probe_dsymutil};
+#[cfg(all(test, target_os = "macos"))]
+use self::shim::{is_executable_file, maybe_bypass_apple_cc_shim};
+#[cfg(unix)]
+use self::shim::should_bypass_cache_for;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -60,352 +73,6 @@ fn hand_over(program: &Path, pre: &[OsString], args: &[OsString], env: &Conducto
             }
         }
     }
-}
-
-/// True when `args` contains the standalone `-c` compile-to-object flag.
-/// True for standalone compiler flags that take the next argv word as their value.
-#[cfg(unix)]
-fn takes_next_arg(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-o" | "-MF"
-            | "-MT"
-            | "-MQ"
-            | "-x"
-            | "-I"
-            | "-F"
-            | "-D"
-            | "-U"
-            | "-include"
-            | "-imacros"
-            | "-isystem"
-            | "-iquote"
-            | "-idirafter"
-            | "-isysroot"
-            | "-iframework"
-            | "--sysroot"
-            | "-target"
-            | "-arch"
-            | "--param"
-            | "-Xclang"
-            | "-B"
-    )
-}
-
-/// True when an `-o` destination path is a non-cacheable probe/throwaway output
-/// (stdout `-`, `/dev/null`, `a.out`, or autoconf `conftest*`).
-#[cfg(unix)]
-fn is_probe_output(out: &str) -> bool {
-    if out == "-" || out == "/dev/null" {
-        return true;
-    }
-    let path = Path::new(out);
-    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && (name == "a.out" || name == "conftest" || name.starts_with("conftest."))
-    {
-        return true;
-    }
-    false
-}
-
-/// True when an invocation must bypass the C/C++ object cache before SDK pinning,
-/// depot setup, or `ready_call`: non-`-c` calls, probe/preprocess/asm-only/codegen-only
-/// flags (`-v`, `-V`, `--version`, `-qversion`, `-E`, `-S`, `-M`, `-MM`, `-MMD`,
-/// `-dumpversion`, `-dumpfullversion`, `-dumpmachine`, `-dumpspecs`, `-fsyntax-only`,
-/// `-print-*`, `--print-*`, `-Wp,*`, `-Wl,*`, `-Wa,*`, `-save-temps*`, `-flto`, `-flto=*`,
-/// `-fsanitize=*`, `-fprofile-*`, `-include-pch`, `-march=native`), throwaway outputs
-/// (`-o -`, `-o /dev/null`, `-o a.out`, `-o conftest*`), stdin (`-`) or `/dev/null`
-/// inputs, autoconf/cc-rs probes (`conftest`, `conftest.*`, `probe.{c,cc,cpp,cxx,m,mm}`,
-/// `flag_check.c`), and CMake probes (`testCCompiler.*`, `testCXXCompiler.*`, `CMakeTmp`,
-/// `CMakeScratch`).
-#[cfg(all(test, unix))]
-fn should_bypass_cache(args: &[OsString]) -> bool {
-    should_bypass_cache_for(args, false)
-}
-
-/// When `ccache_active` is true, only bypass invocations that `ccache` itself cannot cache
-/// (non-`-c`, info/preprocess/asm probes, throwaway outputs, stdin/`/dev/null`, autoconf/CMake
-/// probes). Built-in-only exclusions (`-MMD`, `-Wp,*`, `-Wl,*`, `-Wa,*`, `-save-temps*`,
-/// `-flto*`, `-fsanitize=*`, `-fprofile-*`, `-include-pch*`, `-march=native`, `probe.*`,
-/// `flag_check.c`) are bypassed only when the built-in cache handles the call.
-#[cfg(unix)]
-fn should_bypass_cache_for(args: &[OsString], ccache_active: bool) -> bool {
-    let mut saw_compile = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-" || arg == "/dev/null" {
-            return true;
-        }
-        if let Some(word) = arg.to_str() {
-            if word == "-c" {
-                saw_compile = true;
-                i += 1;
-                continue;
-            }
-            if let Some(out) = word.strip_prefix("-o") {
-                if !out.is_empty() {
-                    if is_probe_output(out) {
-                        return true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if args.get(i + 1).and_then(|v| v.to_str()).is_some_and(is_probe_output) {
-                    return true;
-                }
-                i += 2;
-                continue;
-            }
-            if takes_next_arg(word) {
-                i += 2;
-                continue;
-            }
-            if matches!(
-                word,
-                "-v" | "-V"
-                    | "--version"
-                    | "-qversion"
-                    | "-E"
-                    | "-S"
-                    | "-M"
-                    | "-MM"
-                    | "-dumpversion"
-                    | "-dumpfullversion"
-                    | "-dumpmachine"
-                    | "-dumpspecs"
-                    | "-fsyntax-only"
-            ) || word.starts_with("-print-")
-                || word.starts_with("--print-")
-            {
-                return true;
-            }
-            if !ccache_active
-                && (matches!(word, "-MMD" | "-flto" | "-include-pch" | "-march=native")
-                    || word.starts_with("-Wp,")
-                    || word.starts_with("-Wl,")
-                    || word.starts_with("-Wa,")
-                    || word.starts_with("-save-temps")
-                    || word.starts_with("-flto=")
-                    || word.starts_with("-fsanitize=")
-                    || word.starts_with("-fprofile-")
-                    || word.starts_with("-include-pch="))
-            {
-                return true;
-            }
-            if word.starts_with('-') {
-                i += 1;
-                continue;
-            }
-        } else if arg.as_encoded_bytes().starts_with(b"-") {
-            i += 1;
-            continue;
-        }
-        let path = Path::new(arg);
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && (name == "conftest"
-                || name.starts_with("conftest.")
-                || name.starts_with("testCCompiler.")
-                || name.starts_with("testCXXCompiler.")
-                || (!ccache_active
-                    && matches!(
-                        name,
-                        "probe.c"
-                            | "probe.cc"
-                            | "probe.cpp"
-                            | "probe.cxx"
-                            | "probe.m"
-                            | "probe.mm"
-                            | "flag_check.c"
-                    )))
-        {
-            return true;
-        }
-        if path.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::Normal(n) if n == "CMakeTmp" || n == "CMakeScratch"
-            )
-        }) {
-            return true;
-        }
-        i += 1;
-    }
-    !saw_compile
-}
-
-/// Classification of sysroot/response-file flags for macOS `/usr/bin/cc` bypass safety.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SysrootArgKind {
-    /// No `-isysroot`, `--sysroot`, or `@response-file` in `args`.
-    None,
-    /// Explicit `-isysroot` (standalone or glued) and no `--sysroot` or `@response-file`.
-    Isysroot,
-    /// `--sysroot` or `@response-file` present: never bypass `/usr/bin/cc`.
-    UnsafeToBypass,
-}
-
-/// Scans `args` for `-isysroot`, `--sysroot`, and `@response-file` arguments.
-/// Response files (`@...`) are checked before flag parsing because Clang expands them
-/// before option processing; unrelated flag values (e.g. `-o -isysroot`) are skipped.
-#[cfg(unix)]
-fn scan_sysroot_args(args: &[OsString]) -> SysrootArgKind {
-    if args.iter().any(|a| a.as_encoded_bytes().starts_with(b"@")) {
-        return SysrootArgKind::UnsafeToBypass;
-    }
-    let mut saw_isysroot = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        if let Some(word) = args[i].to_str() {
-            if word == "--sysroot" || word.starts_with("--sysroot=") {
-                return SysrootArgKind::UnsafeToBypass;
-            }
-            if word == "-isysroot" {
-                saw_isysroot = true;
-                i += 2;
-                continue;
-            }
-            if word.starts_with("-isysroot") {
-                saw_isysroot = true;
-                i += 1;
-                continue;
-            }
-            if takes_next_arg(word) {
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if saw_isysroot { SysrootArgKind::Isysroot } else { SysrootArgKind::None }
-}
-
-#[cfg(target_os = "macos")]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.is_absolute()
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-}
-
-#[cfg(target_os = "macos")]
-fn is_valid_macos_sdk_dir(path: &Path) -> bool {
-    path.is_absolute()
-        && path.is_dir()
-        && (path.join("SDKSettings.json").is_file() || path.join("SDKSettings.plist").is_file())
-}
-
-#[cfg(target_os = "macos")]
-fn linker_matches_xcode_select(linker: &Path, xcode_select_link: Option<&Path>) -> bool {
-    let Some(link_path) = xcode_select_link else {
-        return true;
-    };
-    match std::fs::read_link(link_path) {
-        Ok(target) => linker.starts_with(&target),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            linker.starts_with("/Applications/Xcode.app/Contents/Developer/")
-                || linker.starts_with("/Library/Developer/CommandLineTools/")
-        }
-        Err(_) => false,
-    }
-}
-
-/// On macOS, resolves `/usr/bin/{cc,clang,c++,clang++}` directly to the cached
-/// Xcode/CLT `clang` / `clang++` binary from `__WHIZZLER_MACOS_LINKER` to bypass
-/// `/usr/bin/cc` (`xcrun`) shim overhead (~5 ms/call).
-///
-/// Safety guards:
-/// - Only applies when `DEVELOPER_DIR`, `TOOLCHAINS`, and `__WHIZZLER_CC_DEVDIR` are unset/empty.
-/// - Rejects `--sysroot` and `@response-file` arguments.
-/// - Verifies `linker` matches the active default `xcode-select` prefix and is executable
-///   (or sibling `clang++` for C++).
-/// - Validates any explicit `SDKROOT` is an absolute SDK directory containing `SDKSettings.{json,plist}`;
-///   symbolic names like `SDKROOT=macosx` or missing paths fall back to `/usr/bin/cc`.
-/// - When neither valid `SDKROOT` nor `-isysroot` is present, switches only when
-///   `usr_local_include` does not exist and `__WHIZZLER_CC_SDK` is a valid SDK directory,
-///   setting `SDKROOT` in `env`.
-#[cfg(target_os = "macos")]
-fn maybe_bypass_apple_cc_shim(
-    driver: &str,
-    real: &mut PathBuf,
-    args: &[OsString],
-    env: &mut ConductorEnv,
-    usr_local_include: &Path,
-    xcode_select_link: Option<&Path>,
-) -> bool {
-    let is_c_shim = matches!(driver, "cc" | "clang")
-        && matches!(real.to_str(), Some("/usr/bin/cc" | "/usr/bin/clang"));
-    let is_cxx_shim = matches!(driver, "c++" | "clang++")
-        && matches!(real.to_str(), Some("/usr/bin/c++" | "/usr/bin/clang++"));
-    if !is_c_shim && !is_cxx_shim {
-        return false;
-    }
-    if env.present_value(names::DEVELOPER_DIR).is_some()
-        || env.present_value("TOOLCHAINS").is_some()
-        || env.present_value(names::CC_DEVDIR).is_some()
-    {
-        return false;
-    }
-    let arg_kind = scan_sysroot_args(args);
-    if arg_kind == SysrootArgKind::UnsafeToBypass {
-        return false;
-    }
-    let has_valid_sdkroot = match env.present_value(names::SDKROOT) {
-        Some(sdk) => {
-            if !is_valid_macos_sdk_dir(Path::new(sdk)) {
-                return false;
-            }
-            true
-        }
-        None => false,
-    };
-    let Some(linker) = env.present_value(names::MACOS_LINKER).map(PathBuf::from) else {
-        return false;
-    };
-    if !linker_matches_xcode_select(&linker, xcode_select_link) {
-        return false;
-    }
-    let candidate = if is_cxx_shim {
-        let Some(dir) = linker.parent() else { return false };
-        dir.join("clang++")
-    } else {
-        linker
-    };
-    if !is_executable_file(&candidate) {
-        return false;
-    }
-    let has_sdk = has_valid_sdkroot || arg_kind == SysrootArgKind::Isysroot;
-    if !has_sdk {
-        if usr_local_include.exists() {
-            return false;
-        }
-        let Some(sdk) = env.present_value(names::CC_SDK).map(OsString::from) else {
-            return false;
-        };
-        if !is_valid_macos_sdk_dir(Path::new(&sdk)) {
-            return false;
-        }
-        env.set(names::SDKROOT, sdk);
-    }
-    *real = candidate;
-    true
-}
-
-#[cfg(target_os = "macos")]
-fn bypass_apple_cc_shim_if_safe(
-    driver: &str,
-    real: &mut PathBuf,
-    args: &[OsString],
-    env: &mut ConductorEnv,
-) -> bool {
-    maybe_bypass_apple_cc_shim(
-        driver,
-        real,
-        args,
-        env,
-        Path::new("/usr/local/include"),
-        Some(Path::new("/var/db/xcode_select_link")),
-    )
 }
 
 /// Records an uncacheable passthrough note when `WHIZZLER_EXPLAIN=1` is set.
@@ -491,24 +158,22 @@ fn try_serve_cached_line(
     serve_cached_with_line(call, Some(line), &depot, streams)
 }
 
-#[cfg(target_os = "macos")]
-fn is_apple_cc_shim(driver: &str, real: &Path) -> bool {
-    (matches!(driver, "cc" | "clang") && matches!(real.to_str(), Some("/usr/bin/cc" | "/usr/bin/clang")))
-        || (matches!(driver, "c++" | "clang++") && matches!(real.to_str(), Some("/usr/bin/c++" | "/usr/bin/clang++")))
-}
-
 /// Replaces this process directly while inheriting the parent environment and applying
-/// only optional `PATH`/`SDKROOT` overrides (zero full-env clone for bypassed probes).
+/// only optional `PATH`/`SDKROOT` overrides and an optional trailing flag (e.g. `-g0`).
 #[cfg(unix)]
 fn hand_over_with_overrides(
     program: &Path,
     args: &[OsString],
+    extra_arg: Option<&str>,
     path_override: Option<&std::ffi::OsStr>,
     sdkroot_override: Option<&std::ffi::OsStr>,
 ) -> RunCode {
     use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if let Some(flag) = extra_arg {
+        cmd.arg(flag);
+    }
     if let Some(path) = path_override {
         cmd.env(names::PATH, path);
     }
@@ -530,10 +195,6 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
         &args,
         std::env::var_os(names::CC_CCACHE).as_deref().is_some_and(|v| !v.is_empty()),
     ) {
-        // Non-`-c` calls, probes, stdin/devnull, throwaway outputs (`a.out`, `/dev/null`),
-        // and autoconf/cc-rs/CMake probes bypass `ConductorEnv::inherit()`, ccache, SDK
-        // pinning, depot open, and cache-line parsing—still bypassing the macOS `/usr/bin/cc`
-        // (`xcrun`) shim whenever safe so `./configure` probes hit direct Xcode `clang`.
         let path_var = std::env::var_os(names::PATH);
         let native_wrappers = std::env::var_os(names::NATIVE_WRAPPERS);
         let Some(real) = alias::seek_real_tool_in(
@@ -549,35 +210,36 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
         let past_path = alias::path_past_shim_dens_in(path_var.as_deref(), native_wrappers.as_deref());
         let path_override = past_path.as_deref().filter(|p| path_var.as_deref() != Some(*p));
         #[cfg(target_os = "macos")]
-        let (real, sdkroot_override): (PathBuf, Option<OsString>) = if is_apple_cc_shim(&driver, &real) {
-            let mut real = real;
-            let orig_sdkroot = std::env::var_os(names::SDKROOT);
-            let mut mini_env = ConductorEnv::seeded_with(
-                [
-                    names::DEVELOPER_DIR,
-                    "TOOLCHAINS",
-                    names::CC_DEVDIR,
-                    names::SDKROOT,
-                    names::MACOS_LINKER,
-                    names::CC_SDK,
-                ]
-                .into_iter()
-                .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
-            );
-            let sdkroot = if bypass_apple_cc_shim_if_safe(&driver, &mut real, &args, &mut mini_env)
-                && orig_sdkroot.as_deref().is_none_or(std::ffi::OsStr::is_empty)
-            {
-                mini_env.present_value(names::SDKROOT).map(OsString::from)
+        let (real, sdkroot_override, extra_arg): (PathBuf, Option<OsString>, Option<&str>) =
+            if is_apple_cc_shim(&driver, &real) {
+                let mut real = real;
+                let orig_sdkroot = std::env::var_os(names::SDKROOT);
+                let mut mini_env = ConductorEnv::seeded_with(
+                    [
+                        names::DEVELOPER_DIR,
+                        "TOOLCHAINS",
+                        names::CC_DEVDIR,
+                        names::SDKROOT,
+                        names::MACOS_LINKER,
+                        names::CC_SDK,
+                    ]
+                    .into_iter()
+                    .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v))),
+                );
+                let bypassed = bypass_apple_cc_shim_if_safe(&driver, &mut real, &args, &mut mini_env);
+                let sdkroot = if bypassed && orig_sdkroot.as_deref().is_none_or(std::ffi::OsStr::is_empty) {
+                    mini_env.present_value(names::SDKROOT).map(OsString::from)
+                } else {
+                    None
+                };
+                let skip_dsym = (bypassed && should_skip_probe_dsymutil(&args)).then_some("-g0");
+                (real, sdkroot, skip_dsym)
             } else {
-                None
+                (real, None, None)
             };
-            (real, sdkroot)
-        } else {
-            (real, None)
-        };
         #[cfg(not(target_os = "macos"))]
-        let sdkroot_override: Option<OsString> = None;
-        return hand_over_with_overrides(&real, &args, path_override, sdkroot_override.as_deref());
+        let (sdkroot_override, extra_arg): (Option<OsString>, Option<&str>) = (None, None);
+        return hand_over_with_overrides(&real, &args, extra_arg, path_override, sdkroot_override.as_deref());
     }
     let mut env = ConductorEnv::inherit();
     let Some(real) = alias::seek_real_tool(&driver, &env, &me) else {
@@ -611,8 +273,8 @@ pub fn run(argv0: OsString, args: Vec<OsString>) -> RunCode {
             };
             let mut call = workbench::CcCall {
                 driver,
-                real: real.clone(),
-                args: args.clone(),
+                real,
+                args,
                 env,
                 cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 stderr_tty,
@@ -971,6 +633,7 @@ pub(crate) fn prepare_with_layers(
         env.set(names::PATH, path);
         env.set(names::NATIVE_WRAPPERS, aliases.as_os_str());
         env.set(names::ROLE_CC, "1");
+        env.set(names::CC_DRIVER, ctx.self_exe.as_os_str());
         let root = std::fs::canonicalize(depot.root()).unwrap_or_else(|_| depot.root().to_path_buf());
         env.set(names::CC_OBJDIR, root.as_os_str());
         env.remove(names::CC_SDK);
@@ -1876,7 +1539,7 @@ exit 0\n",
             &["-c", "--print-search-dirs", "src/a.c", "-o", "out/a.o"],
             &["-c", "-Wp,-MD,out/a.d", "src/a.c", "-o", "out/a.o"],
             &["-c", "-Wl,--as-needed", "src/a.c", "-o", "out/a.o"],
-            &["-c", "-Wa,--noexecstack", "src/a.c", "-o", "out/a.o"],
+            &["-c", "-Wa,-alh", "src/a.c", "-o", "out/a.o"],
             &["-c", "-save-temps", "src/a.c", "-o", "out/a.o"],
             &["-c", "-save-temps=obj", "src/a.c", "-o", "out/a.o"],
             &["-c", "-flto", "src/a.c", "-o", "out/a.o"],
@@ -1893,6 +1556,8 @@ exit 0\n",
             &["-c", "foo.c", "-o", "foo.o"][..],
             &["-O2", "-Iinc", "-c", "src/parser.c", "-o", "out/parser.o"],
             &["-c", "-D", "-MMD", "foo.c", "-o", "foo.o"],
+            &["-c", "-Wa,--noexecstack", "src/a.S", "-o", "out/a.o"],
+            &["-c", "-Wa,--debug-prefix-map=/src=.", "src/a.S", "-o", "out/a.o"],
         ] {
             assert!(!should_bypass_cache(&os(cacheable)), "expected cacheable for {cacheable:?}");
         }

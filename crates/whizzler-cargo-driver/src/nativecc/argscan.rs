@@ -179,9 +179,13 @@ fn g_flag_allowed(word: &str) -> bool {
     !["split-dwarf", "modules", "record", "embed-source"].iter().any(|bad| word.contains(bad))
 }
 
-/// True when a `-Wa,…` word is a single validated `--debug-prefix-map=<from>=<to>`
-/// path mapping with no extra comma-separated assembler options smuggled alongside it.
+/// True when a `-Wa,…` word is safe and deterministic to cache:
+/// `-Wa,--noexecstack` (empty non-exec stack note) or a single validated
+/// `-Wa,--debug-prefix-map=<from>=<to>` path mapping with no extra smuggled options.
 pub(crate) fn wa_flag_allowed(word: &str) -> bool {
+    if word == "-Wa,--noexecstack" {
+        return true;
+    }
     let Some(mapping) = word.strip_prefix("-Wa,--debug-prefix-map=") else {
         return false;
     };
@@ -189,6 +193,19 @@ pub(crate) fn wa_flag_allowed(word: &str) -> bool {
         return false;
     }
     matches!(mapping.split_once('='), Some((from, _to)) if !from.is_empty())
+}
+
+/// Derives GCC/Clang's default `-MD` depfile path when `-MF` is omitted:
+/// replaces the last extension of `object`'s filename with `.d` (or appends `.d`).
+fn default_md_depfile(object: &str) -> String {
+    let slash = object.rfind('/');
+    let leaf_start = slash.map_or(0, |idx| idx + 1);
+    let leaf = &object[leaf_start..];
+    if let Some(dot) = leaf.rfind('.').filter(|&pos| pos > 0) {
+        format!("{}.d", &object[..leaf_start + dot])
+    } else {
+        format!("{object}.d")
+    }
 }
 
 /// True when `-O…` is an optimisation level.
@@ -385,8 +402,11 @@ pub fn read_cc_line(driver: &str, args: &[OsString]) -> Result<CcLine, String> {
     if arches > 1 {
         return Err("a universal (multi -arch) build".into());
     }
-    if line.depfile.is_some() != md || (!md && !line.dep_shape.is_empty()) {
+    if !md && (line.depfile.is_some() || !line.dep_shape.is_empty()) {
         return Err("depfile flags are not consistent".into());
+    }
+    if md && line.depfile.is_none() {
+        line.depfile = Some(default_md_depfile(&line.object));
     }
     if line.depfile.as_deref() == Some(line.object.as_str()) || line.object == *source {
         return Err("outputs overlap".into());
@@ -453,7 +473,6 @@ mod tests {
             "-include-pch x.pch -c a.c -o a.o",
             "-MMD -MF a.d -c a.c -o a.o",
             "-MF a.d -c a.c -o a.o",
-            "-MD -c a.c -o a.o",
             "-MT x -c a.c -o a.o",
             "-M -c a.c -o a.o",
             "-E a.c -o a.o",
@@ -486,6 +505,13 @@ mod tests {
         let sys = line("cc", "-isysroot /sdk -include pre.h -c a.c -o a.o").unwrap();
         assert_eq!(sys.sysroot.as_deref(), Some("/sdk"));
         assert_eq!(sys.forced, vec!["pre.h".to_string()]);
+        let implicit_md = line("cc", "-MD -MP -c src/rdkafka.c -o out/rdkafka.o").unwrap();
+        assert_eq!(implicit_md.depfile.as_deref(), Some("out/rdkafka.d"));
+        assert_eq!(implicit_md.dep_shape, vec!["-MP".to_string()]);
+        let implicit_pic = line("cc", "-MD -c src/a.c -o out/a.pic.o").unwrap();
+        assert_eq!(implicit_pic.depfile.as_deref(), Some("out/a.pic.d"));
+        let implicit_noext = line("cc", "-MD -c src/a.c -o out/a_obj").unwrap();
+        assert_eq!(implicit_noext.depfile.as_deref(), Some("out/a_obj.d"));
     }
 
     #[test]
@@ -497,9 +523,11 @@ mod tests {
         let mapped_to = line("cc", "-Wa,--debug-prefix-map=/work/aws-lc-sys=/wz-src -c asm/a.S -o out/a.o").unwrap();
         assert!(mapped_to.tokens.contains(&"-Wa,--debug-prefix-map=/work/aws-lc-sys=/wz-src".to_string()));
 
+        let noexec = line("cc", "-Wa,--noexecstack -c asm/a.S -o out/a.o").unwrap();
+        assert!(noexec.tokens.contains(&"-Wa,--noexecstack".to_string()));
+
         for bad in [
             "-Wa,-alh -c a.S -o a.o",
-            "-Wa,--noexecstack -c a.S -o a.o",
             "-Wa,--debug-prefix-map=/work=,-alh -c a.S -o a.o",
             "-Wa,--debug-prefix-map=/work -c a.S -o a.o",
             "-Wa,--debug-prefix-map==/wz -c a.S -o a.o",

@@ -13,9 +13,41 @@ use crate::routing::{CC_ALIAS_LEAVES, IDENTITY_PROBE_ALIAS};
 /// Alias directories are named `cc-alias-<16 hex>`.
 pub const ALIAS_DIR_PREFIX: &str = "cc-alias-";
 
-/// `$WHIZZLER_HOME/cache/cc-alias-<first 16 hex of sha(self_exe identity)>/`.
+/// Prefers a tiny sibling `whizzler-cc` fast-path binary beside `self_exe` when present,
+/// falling back to `self_exe` (`whizzler`) when unbundled (e.g., dev/test binaries).
+#[cfg(unix)]
+pub fn resolve_cc_wrapper_exe(self_exe: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(dir) = self_exe.parent() {
+        let candidate = dir.join("whizzler-cc");
+        if std::fs::metadata(&candidate)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        {
+            return candidate;
+        }
+    }
+    self_exe.to_path_buf()
+}
+
+/// `$WHIZZLER_HOME/cache/cc-alias-<first 16 hex of sha(self_exe + wrapper identity)>/`.
 pub fn shim_den_path(home: &Path, self_exe: &Path) -> PathBuf {
-    let identity = format!("{}\n{}", self_exe.display(), crate::pool::berth::inode_stamp(self_exe));
+    #[cfg(unix)]
+    let wrapper_part = {
+        let wrapper = resolve_cc_wrapper_exe(self_exe);
+        if wrapper != self_exe {
+            format!("\n{}\n{}", wrapper.display(), crate::pool::berth::inode_stamp(&wrapper))
+        } else {
+            String::new()
+        }
+    };
+    #[cfg(not(unix))]
+    let wrapper_part = String::new();
+    let identity = format!(
+        "{}\n{}{}",
+        self_exe.display(),
+        crate::pool::berth::inode_stamp(self_exe),
+        wrapper_part
+    );
     home.join("cache").join(format!("{ALIAS_DIR_PREFIX}{}", &hex_of(identity.as_bytes())[..16]))
 }
 
@@ -102,18 +134,25 @@ pub fn path_past_shim_dens(env: &ConductorEnv) -> Option<std::ffi::OsString> {
     path_past_shim_dens_in(env.get(names::PATH), env.get(names::NATIVE_WRAPPERS))
 }
 
-/// Creates (or refreshes) the alias directory: one symlink to whizzler per alias name.
+/// Creates (or refreshes) the alias directory: symlinks compiler aliases to the thin
+/// sibling `whizzler-cc` launcher when present (else `self_exe`), and `whizzler-cc-id`
+/// directly to `self_exe`.
 #[cfg(unix)]
 pub fn ready_alias_dir(home: &Path, self_exe: &Path) -> std::io::Result<PathBuf> {
     let dir = shim_den_path(home, self_exe);
     whizzler_depot::mint_owner_dirs(&dir)?;
-    for leaf in CC_ALIAS_LEAVES.iter().chain([&IDENTITY_PROBE_ALIAS]) {
+    let wrapper = resolve_cc_wrapper_exe(self_exe);
+    for (leaf, target) in CC_ALIAS_LEAVES
+        .iter()
+        .map(|l| (*l, wrapper.as_path()))
+        .chain(std::iter::once((IDENTITY_PROBE_ALIAS, self_exe)))
+    {
         let link = dir.join(leaf);
-        if std::fs::read_link(&link).is_ok_and(|t| t == self_exe) {
+        if std::fs::read_link(&link).is_ok_and(|t| t == target) {
             continue;
         }
         let twin = whizzler_depot::scratch_twin(&link);
-        std::os::unix::fs::symlink(self_exe, &twin)?;
+        std::os::unix::fs::symlink(target, &twin)?;
         if let Err(e) = std::fs::rename(&twin, &link) {
             let _ = std::fs::remove_file(&twin);
             return Err(e);

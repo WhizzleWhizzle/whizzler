@@ -8,6 +8,7 @@
 [workspace]
 members = [
     "crates/whizzler-cargo-driver",
+    "crates/whizzler-cc",
     "crates/whizzler-depot",
     "v2/crates/wz-arm64",
     "v2/crates/wz-ir",

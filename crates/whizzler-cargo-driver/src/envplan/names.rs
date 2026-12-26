@@ -86,6 +86,8 @@ pub const CC_SDK: &str = "__WHIZZLER_CC_SDK";
 pub const CC_DEVDIR: &str = "__WHIZZLER_CC_DEVDIR";
 /// Part C (internal): ccache mode is on; the C/C++ aliases run this ccache in front of the real compiler.
 pub const CC_CCACHE: &str = "__WHIZZLER_CC_CCACHE";
+/// Part C (internal): absolute path to the `whizzler` driver binary for the thin `whizzler-cc` launcher.
+pub const CC_DRIVER: &str = "__WHIZZLER_CC_DRIVER";
 /// Part C (internal): the executable's own crate was compiled without Cargo incremental,
 /// so its snapshot comes from a cold link (§3.10 "rebuild after a dependency fast patch").
 pub const SPLICE_COLD: &str = "__WHIZZLER_SPLICE_COLD";

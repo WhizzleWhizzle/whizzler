@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use whizzler_depot::{digest_file, hash_of_bytes, Depot, FoundUnit, HexKey, Payload, PutReceipt, UnitOutput, UnitRecord, WriteOutcome};
@@ -18,20 +19,33 @@ use crate::keys::variant_key;
 use crate::nativecc::argscan::{read_cc_line, CcLang, CcLine};
 use crate::keys::Keyer;
 use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard_env, recall_answer_sheet, reprobe_wanted, AnswerSheet, PeekGrain};
+use crate::nativecc::async_shelve::{
+    records_hold_with_memo, try_enqueue_cc_shelve, CachedHeader, CachedStaticDir, CcShelfCache,
+};
 use crate::nativecc::headers::{collapsed_shadow_marks, depfile_inputs, header_placed, read_ladder, HeaderSeen, SearchLadder, ShadowFacts};
 use crate::nativecc::keying::{
-    embeds_debug_comp_dir, forge_keys, plan_debug_remaps, CcKeys, DebugRemapPlan, KeyFacts, PathMasks, ShelfKind,
-    MASK_MARK,
+    embeds_debug_comp_dir, forge_keys, plan_masks_and_remaps, CcKeys, DebugRemapPlan, KeyFacts,
+    PathMasks, ShelfKind, MASK_MARK,
 };
 use crate::nativecc::screen::{include_probes, keyed_env_rows, opaque_env_hit, text_taint, IncludeProbe};
 use crate::nativecc::toolid::{drain_pipes, sight_tool_print, tethered_output, ToolPrint};
 use crate::seams::RunCode;
 
+#[path = "hdr_memo.rs"]
+pub(crate) mod hdr_memo;
 #[path = "shadows.rs"]
-mod shadows;
+pub(crate) mod shadows;
+#[cfg(test)]
+use self::hdr_memo::{decode_hdr_memo, encode_hdr_memo, read_hdr_memo, write_hdr_memo};
+pub(crate) use self::hdr_memo::{
+    decode_probe, encode_probe, hdr_memo_path, read_hdr_memo_at, regular_quiesced_stamp,
+    stamp_quiesced, write_hdr_memo_cached, HeaderInodeStamp, HeaderMemo, HDR_MEMO_DIR,
+    HDR_MEMO_MIN_BYTES,
+};
 use self::shadows::{
     dir_entries_digest, dir_mark_for_shadow_leaf, hash_dir_entry_names, is_sealed_dir_cached,
-    is_sealed_header_cached, is_sealed_missing_dir, DIR_COLLAPSE_THRESHOLD, DIR_ENTRIES_PREFIX,
+    is_sealed_header_cached, is_sealed_missing_dir, is_volatile_artifact_name, VolatileBuildDirs,
+    DIR_COLLAPSE_THRESHOLD, DIR_ENTRIES_PREFIX,
 };
 
 /// Record value: the path must not exist.
@@ -48,18 +62,6 @@ const LADDER_WAIT: Duration = Duration::from_secs(120);
 const LADDER_MEMO_TAG: &str = "whizzler-cc-ladder-memo/k1";
 /// File kind of a search-list answer.
 const LADDER_SHEET_KIND: &str = "ladder";
-/// On-disk header scan/hash memo directory under `<cc_objdir>`.
-const HDR_MEMO_DIR: &str = "hdr-memo";
-/// Magic header + format version of a binary header memo record.
-const HDR_MEMO_MAGIC: &[u8; 8] = b"WZHM\x01\0\0\0";
-/// Minimum age on both `mtime` and `ctime` before a header may be memoized or recalled.
-const HDR_MEMO_QUIESCE_SECS: u64 = 2;
-/// Maximum serialized byte size of one header memo record.
-const HDR_MEMO_MAX_BYTES: u64 = 1024 * 1024;
-/// Headers at or below this byte length are read, tainted, and hashed directly in memory
-/// instead of touching `depot/hdr-memo` on disk. Set low enough (1 KiB) that repeated
-/// crate headers such as `oniguruma`'s 4-30 KiB headers hit the memo across TUs.
-const HDR_MEMO_MIN_BYTES: u64 = 1024;
 /// Minimum candidate probes in one parent directory before `PresenceCache` runs `read_dir`.
 const PRESENCE_CACHE_LOAD_THRESHOLD: usize = 4;
 /// The output's name inside an entry.
@@ -101,16 +103,16 @@ pub struct CcStreams<'a> {
 }
 
 /// Everything known before the compile.
-struct Readied {
-    line: CcLine,
-    tool: ToolPrint,
-    masks: PathMasks,
-    keys: CcKeys,
-    debug_remaps: DebugRemapPlan,
+pub(crate) struct Readied {
+    pub(crate) line: CcLine,
+    pub(crate) tool: ToolPrint,
+    pub(crate) masks: PathMasks,
+    pub(crate) keys: CcKeys,
+    pub(crate) debug_remaps: DebugRemapPlan,
     /// Taken before the source was read: inputs must have settled before it.
-    epoch: SystemTime,
-    probes: Vec<IncludeProbe>,
-    identity: IdentitySpend,
+    pub(crate) epoch: SystemTime,
+    pub(crate) probes: Vec<IncludeProbe>,
+    pub(crate) identity: IdentitySpend,
 }
 
 fn ready_call(call: &CcCall, preparsed: Option<CcLine>) -> Result<Readied, String> {
@@ -145,13 +147,7 @@ fn ready_call(call: &CcCall, preparsed: Option<CcLine>) -> Result<Readied, Strin
     let sighting = sight_tool_print(&call.real, &call.env, line.sysroot.as_deref(), &call.cwd)?;
     let identity = IdentitySpend { spent_us: sighting.spent_us, recalled: sighting.recalled };
     let tool = sighting.print;
-    let masks = PathMasks::with_manifest(
-        &call.cwd,
-        call.env.text("PWD"),
-        call.env.text(names::OUT_DIR),
-        call.env.text(names::CARGO_MANIFEST_DIR),
-    );
-    let debug_remaps = plan_debug_remaps(&line, &tool, &call.env, &call.cwd);
+    let (masks, debug_remaps) = plan_masks_and_remaps(&line, &tool, &call.env, &call.cwd);
     let cwd = call.cwd.to_str().ok_or("the working directory is not UTF-8")?;
     let source_sha = hash_of_bytes(&source);
     let facts = KeyFacts {
@@ -184,11 +180,17 @@ pub fn records_hold(records: &[(String, String)], masks: &PathMasks, cwd: &Path)
 }
 
 fn seek_entry(depot: &Depot, ready: &Readied, cwd: &Path) -> Option<(ShelfKind, FoundUnit)> {
+    if std::fs::symlink_metadata(depot.base().join("ledger")).is_err() {
+        return None;
+    }
     for (kind, key) in ready.keys.in_lookup_order() {
         let found = depot
             .scan_units(&key)
             .take(SCAN_LIMIT_COUNT)
-            .find(|f| f.record.outputs.len() == 1 && records_hold(&f.record.inputs, &ready.masks, cwd));
+            .find(|f| {
+                f.record.outputs.len() == 1
+                    && records_hold_with_memo(depot.root(), &f.record.inputs, &ready.masks, cwd, ready.epoch)
+            });
         if let Some(found) = found {
             return Some((kind, found));
         }
@@ -226,7 +228,7 @@ fn bring_back(depot: &Depot, found: &FoundUnit, line: &CcLine, cwd: &Path) -> Re
 }
 
 /// (dev, ino, len, mtime ns) from an already-fetched metadata value.
-fn meta_print(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
+pub(crate) fn meta_print(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
     (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
 }
 
@@ -410,16 +412,23 @@ fn sheet_from_ladder(verbose: &str, ladder: &SearchLadder, cwd: &Path, probe_sta
     Some(sheet)
 }
 
-/// The search list of this compile, from `-E -v` with the same words (memoized).
-fn fetch_ladder(call: &CcCall, tool: &ToolPrint, line: &CcLine) -> Result<SearchLadder, String> {
+/// The search list of this compile, from `-E -v` with the same words (RAM + disk memoized).
+fn fetch_ladder(call: &CcCall, tool: &ToolPrint, line: &CcLine, cache: Option<&CcShelfCache>) -> Result<SearchLadder, String> {
     let words = ladder_words(line);
     let key = ladder_memo_key(call, tool, &words);
-    let shelf = answer_shelf_of(&call.env);
-    if !reprobe_wanted(&call.env)
-        && let Some(ladder) = recall_answer_sheet(&shelf, &key, LADDER_SHEET_KIND).and_then(|sheet| read_ladder(&sheet.body))
-    {
-        return Ok(ladder);
+    if !reprobe_wanted(&call.env) {
+        if let Some(ladder) = cache.and_then(|c| c.lookup_ladder(&key)) {
+            return Ok(ladder);
+        }
+        let shelf = answer_shelf_of(&call.env);
+        if let Some(ladder) = recall_answer_sheet(&shelf, &key, LADDER_SHEET_KIND).and_then(|sheet| read_ladder(&sheet.body)) {
+            if let Some(c) = cache {
+                c.insert_ladder(key, ladder.clone());
+            }
+            return Ok(ladder);
+        }
     }
+    let shelf = answer_shelf_of(&call.env);
     let probe_started = SystemTime::now();
     let mut cmd = Command::new(&call.real);
     cmd.args(&words);
@@ -433,6 +442,9 @@ fn fetch_ladder(call: &CcCall, tool: &ToolPrint, line: &CcLine) -> Result<Search
     let ladder = read_ladder(&verbose).ok_or_else(|| "no search list".to_string())?;
     if let Some(sheet) = sheet_from_ladder(&verbose, &ladder, &call.cwd, probe_started) {
         file_answer_sheet(&shelf, &key, LADDER_SHEET_KIND, &sheet);
+    }
+    if let Some(c) = cache {
+        c.insert_ladder(key, ladder.clone());
     }
     Ok(ladder)
 }
@@ -467,6 +479,8 @@ enum DirState {
     /// and lazy BLAKE3 digest state for collapsing `>= DIR_COLLAPSE_THRESHOLD` absent
     /// shadow marks in a real non-symlink directory into one `dir:<digest>` ledger row.
     Entries { entries: HashSet<Vec<u8>>, max_name_len: usize, digest: DirDigestState },
+    /// Quiesced immutable directory snapshot shared via `CcShelfCache` across TUs in one build.
+    Shared(Arc<CachedStaticDir>),
 }
 
 fn dir_entry_key(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -517,14 +531,23 @@ fn lookup_dir_state(
                 Some(true) | None => (presence(path), false),
             }
         }
+        DirState::Shared(shared) => {
+            if file_bytes.len() > shared.max_name_len {
+                return (presence(path), false);
+            }
+            match dir_contains(&shared.entries, file_bytes) {
+                Some(false) => (Some(false), true),
+                Some(true) | None => (presence(path), false),
+            }
+        }
     }
 }
 
-/// Returns `(canonical_len, known_real_dir)` for `dir` without invoking `canonicalize(dir)`
+/// Returns `(canonical_path, known_real_dir)` for `dir` without invoking `canonicalize(dir)`
 /// when `dir` is a clean non-symlink descendant of `raw_cwd` or an already-canonical
 /// `canon_cwd`. `known_real_dir` is `Some(true)` only when `dir` itself was verified via
 /// `symlink_metadata` as a non-symlink directory along that walk.
-fn canonical_dir_len(dir: &Path, raw_cwd: Option<&Path>, canon_cwd: Option<&Path>) -> Option<(usize, Option<bool>)> {
+fn canonical_dir_path(dir: &Path, raw_cwd: Option<&Path>, canon_cwd: Option<&Path>) -> Option<(PathBuf, Option<bool>)> {
     if let Some(base) = canon_cwd
         && let Some(rel) = dir.strip_prefix(base).ok().or_else(|| raw_cwd.and_then(|raw| dir.strip_prefix(raw).ok()))
     {
@@ -553,12 +576,10 @@ fn canonical_dir_len(dir: &Path, raw_cwd: Option<&Path>, canon_cwd: Option<&Path
             }
         }
         if clean {
-            return Some((cur.as_os_str().as_encoded_bytes().len(), saw_normal.then_some(true)));
+            return Some((cur, saw_normal.then_some(true)));
         }
     }
-    std::fs::canonicalize(dir)
-        .ok()
-        .map(|c| (c.as_os_str().as_encoded_bytes().len(), None))
+    std::fs::canonicalize(dir).ok().map(|c| (c, None))
 }
 
 /// Per-TU directory-entry cache that avoids calling `symlink_metadata` for absent shadow
@@ -569,6 +590,7 @@ struct PresenceCache {
     cwd: Option<PathBuf>,
     canon_cwd: Option<Option<PathBuf>>,
     hot_dirs: Option<HashSet<PathBuf>>,
+    volatile_dirs: VolatileBuildDirs,
 }
 
 impl PresenceCache {
@@ -596,10 +618,49 @@ impl PresenceCache {
                 (!full_parent.as_os_str().is_empty()).then_some(full_parent)
             })
             .collect();
-        Self { dirs: HashMap::new(), cwd: Some(cwd.to_path_buf()), canon_cwd: None, hot_dirs: Some(hot_dirs) }
+        Self {
+            dirs: HashMap::new(),
+            cwd: Some(cwd.to_path_buf()),
+            canon_cwd: None,
+            hot_dirs: Some(hot_dirs),
+            volatile_dirs: VolatileBuildDirs::default(),
+        }
     }
 
-    fn load_dir(dir: &Path, cwd: &Option<PathBuf>, canon_cwd: &mut Option<Option<PathBuf>>) -> DirState {
+    fn with_volatile_dirs(mut self, volatile_dirs: VolatileBuildDirs) -> Self {
+        self.volatile_dirs = volatile_dirs;
+        self
+    }
+
+    fn load_dir(
+        dir: &Path,
+        cwd: &Option<PathBuf>,
+        canon_cwd: &mut Option<Option<PathBuf>>,
+        volatile_dirs: &VolatileBuildDirs,
+        shared_cache: Option<(&CcShelfCache, SystemTime, bool)>,
+    ) -> DirState {
+        // Fast path: reuse a quiesced immutable include-directory snapshot from `CcShelfCache`
+        // validated by a single `lstat` inode/mtime/ctime stamp (0 read_dir/canonicalize/BLAKE3).
+        let mut quiesced_stamp: Option<HeaderInodeStamp> = None;
+        if let Some((cache, epoch, verify_reads)) = shared_cache
+            && !verify_reads
+        {
+            match std::fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirState::Missing,
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    let st = HeaderInodeStamp::from_meta(&meta);
+                    if stamp_quiesced(st, epoch) {
+                        if let Some(shared) = cache.lookup_static_dir(dir, st)
+                            && !volatile_dirs.is_volatile(dir, &shared.canon_dir)
+                        {
+                            return DirState::Shared(shared);
+                        }
+                        quiesced_stamp = Some(st);
+                    }
+                }
+                _ => {}
+            }
+        }
         let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DirState::Missing,
@@ -612,14 +673,16 @@ impl PresenceCache {
         let canon = canon_cwd
             .get_or_insert_with(|| cwd.as_deref().and_then(|c| std::fs::canonicalize(c).ok()))
             .as_deref();
-        let Some((canon_len, known_real_dir)) = canonical_dir_len(dir, cwd.as_deref(), canon) else {
+        let Some((canon_dir, known_real_dir)) = canonical_dir_path(dir, cwd.as_deref(), canon) else {
             return DirState::Fallback;
         };
+        let canon_len = canon_dir.as_os_str().as_encoded_bytes().len();
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         let max_name_len = path_max.saturating_sub(1).saturating_sub(canon_len.saturating_add(1)).min(255);
         let real_dir = known_real_dir.unwrap_or_else(|| {
             std::fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
         });
+        let mut eligible_dir = real_dir && !volatile_dirs.is_volatile(dir, &canon_dir);
         let mut entries = HashSet::new();
         let mut raw_names = Vec::new();
         for entry in rd {
@@ -631,12 +694,29 @@ impl PresenceCache {
             let Some(key) = dir_entry_key(raw) else {
                 return DirState::Fallback;
             };
-            if real_dir {
-                raw_names.push(raw.to_vec());
+            if eligible_dir {
+                if is_volatile_artifact_name(raw) {
+                    eligible_dir = false;
+                    raw_names.clear();
+                } else {
+                    raw_names.push(raw.to_vec());
+                }
             }
             entries.insert(key);
         }
-        let digest = if real_dir {
+        if eligible_dir
+            && let Some((cache, _, false)) = shared_cache
+            && let Some(st) = quiesced_stamp
+            && std::fs::symlink_metadata(dir).ok().is_some_and(|m| {
+                !m.file_type().is_symlink() && m.is_dir() && HeaderInodeStamp::from_meta(&m) == st
+            })
+        {
+            let digest = hash_dir_entry_names(&mut raw_names);
+            let shared = Arc::new(CachedStaticDir { canon_dir, entries, max_name_len, digest });
+            cache.insert_static_dir(dir.to_path_buf(), st, Arc::clone(&shared));
+            return DirState::Shared(shared);
+        }
+        let digest = if eligible_dir {
             DirDigestState::Pending(raw_names)
         } else {
             DirDigestState::Ineligible
@@ -644,13 +724,27 @@ impl PresenceCache {
         DirState::Entries { entries, max_name_len, digest }
     }
 
+    #[cfg(test)]
     fn presence(&mut self, path: &Path) -> Option<bool> {
-        self.presence_and_dir_eligible(path).0
+        self.presence_and_dir_eligible_cached(path, None).0
+    }
+
+    fn presence_cached(&mut self, path: &Path, shared_cache: Option<(&CcShelfCache, SystemTime, bool)>) -> Option<bool> {
+        self.presence_and_dir_eligible_cached(path, shared_cache).0
     }
 
     /// Returns `(present, dir_eligible_for_collapse)` without eagerly sorting or
     /// BLAKE3-hashing directory entries.
+    #[cfg(test)]
     fn presence_and_dir_eligible(&mut self, path: &Path) -> (Option<bool>, bool) {
+        self.presence_and_dir_eligible_cached(path, None)
+    }
+
+    fn presence_and_dir_eligible_cached(
+        &mut self,
+        path: &Path,
+        shared_cache: Option<(&CcShelfCache, SystemTime, bool)>,
+    ) -> (Option<bool>, bool) {
         let raw_path = path.as_os_str().as_encoded_bytes();
         let path_max = usize::try_from(libc::PATH_MAX).unwrap_or(1024);
         if raw_path.ends_with(b"/") || raw_path.len() >= path_max.saturating_sub(1) {
@@ -671,7 +765,7 @@ impl PresenceCache {
         if let Some(state) = self.dirs.get(parent) {
             return lookup_dir_state(state, path, raw_path, file_bytes);
         }
-        let loaded = Self::load_dir(parent, &self.cwd, &mut self.canon_cwd);
+        let loaded = Self::load_dir(parent, &self.cwd, &mut self.canon_cwd, &self.volatile_dirs, shared_cache);
         let result = lookup_dir_state(&loaded, path, raw_path, file_bytes);
         self.dirs.insert(parent.to_path_buf(), loaded);
         result
@@ -680,267 +774,22 @@ impl PresenceCache {
     /// Lazily computes and caches the canonical BLAKE3 entry digest for `dir`
     /// once it reaches `DIR_COLLAPSE_THRESHOLD` absent shadow leaves.
     fn dir_digest(&mut self, dir: &Path) -> Option<&str> {
-        let Some(DirState::Entries { digest, .. }) = self.dirs.get_mut(dir) else {
-            return None;
-        };
-        if matches!(digest, DirDigestState::Pending(_))
-            && let DirDigestState::Pending(mut raw) = std::mem::replace(digest, DirDigestState::Ineligible)
-        {
-            *digest = DirDigestState::Ready(hash_dir_entry_names(&mut raw));
-        }
-        match digest {
-            DirDigestState::Ready(s) => Some(s.as_str()),
-            DirDigestState::Ineligible | DirDigestState::Pending(_) => None,
-        }
-    }
-}
-
-/// Full Unix inode stamp used to validate a memoized header scan without re-reading it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeaderInodeStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    ctime_sec: i64,
-    ctime_nsec: i64,
-}
-
-impl HeaderInodeStamp {
-    fn from_meta(meta: &std::fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime_sec: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
+        match self.dirs.get_mut(dir)? {
+            DirState::Shared(shared) => Some(shared.digest.as_str()),
+            DirState::Entries { digest, .. } => {
+                if matches!(digest, DirDigestState::Pending(_))
+                    && let DirDigestState::Pending(mut raw) = std::mem::replace(digest, DirDigestState::Ineligible)
+                {
+                    *digest = DirDigestState::Ready(hash_dir_entry_names(&mut raw));
+                }
+                match digest {
+                    DirDigestState::Ready(s) => Some(s.as_str()),
+                    DirDigestState::Ineligible | DirDigestState::Pending(_) => None,
+                }
+            }
+            DirState::Missing | DirState::Fallback => None,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HeaderMemo {
-    stamp: HeaderInodeStamp,
-    sha256: [u8; 32],
-    tainted: bool,
-    probes: Vec<String>,
-}
-
-fn stamp_time(sec: i64, nsec: i64) -> Option<SystemTime> {
-    let nsec = u32::try_from(nsec).ok().filter(|&n| n < 1_000_000_000)?;
-    if sec >= 0 {
-        SystemTime::UNIX_EPOCH.checked_add(Duration::new(sec as u64, nsec))
-    } else {
-        SystemTime::UNIX_EPOCH
-            .checked_sub(Duration::from_secs(sec.unsigned_abs()))?
-            .checked_add(Duration::from_nanos(u64::from(nsec)))
-    }
-}
-
-fn stamp_quiesced(stamp: HeaderInodeStamp, reference: SystemTime) -> bool {
-    let guard = Duration::from_secs(HDR_MEMO_QUIESCE_SECS);
-    let mtime_ok = stamp_time(stamp.mtime_sec, stamp.mtime_nsec)
-        .and_then(|t| t.checked_add(guard))
-        .is_some_and(|settled| settled < reference);
-    let ctime_ok = stamp_time(stamp.ctime_sec, stamp.ctime_nsec)
-        .and_then(|t| t.checked_add(guard))
-        .is_some_and(|settled| settled < reference);
-    mtime_ok && ctime_ok
-}
-
-fn encode_probe(probe: &IncludeProbe) -> String {
-    let tag = if probe.quoted { 'q' } else { 'a' };
-    let mut out = String::with_capacity(1 + probe.name.len());
-    out.push(tag);
-    out.push_str(&probe.name);
-    out
-}
-
-fn decode_probe(raw: &str) -> Option<IncludeProbe> {
-    let (quoted, name) = if let Some(name) = raw.strip_prefix('q') {
-        (true, name)
-    } else {
-        let name = raw.strip_prefix('a')?;
-        (false, name)
-    };
-    (!name.is_empty()).then(|| IncludeProbe { name: name.to_string(), quoted })
-}
-
-fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
-    let end = pos.checked_add(len)?;
-    let slice = buf.get(*pos..end)?;
-    *pos = end;
-    Some(slice)
-}
-
-fn read_u32_le(buf: &[u8], pos: &mut usize) -> Option<u32> {
-    let raw: [u8; 4] = take_slice(buf, pos, 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(raw))
-}
-
-fn read_u64_le(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let raw: [u8; 8] = take_slice(buf, pos, 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(raw))
-}
-
-fn read_i64_le(buf: &[u8], pos: &mut usize) -> Option<i64> {
-    let raw: [u8; 8] = take_slice(buf, pos, 8)?.try_into().ok()?;
-    Some(i64::from_le_bytes(raw))
-}
-
-fn encode_hdr_memo(memo: &HeaderMemo) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(HDR_MEMO_MAGIC.len() + 56 + 32 + 1 + 4);
-    out.extend_from_slice(HDR_MEMO_MAGIC);
-    out.extend_from_slice(&memo.stamp.dev.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.ino.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.len.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.mtime_sec.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.mtime_nsec.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.ctime_sec.to_le_bytes());
-    out.extend_from_slice(&memo.stamp.ctime_nsec.to_le_bytes());
-    out.extend_from_slice(&memo.sha256);
-    out.push(u8::from(memo.tainted));
-    out.extend_from_slice(&u32::try_from(memo.probes.len()).ok()?.to_le_bytes());
-    for probe in &memo.probes {
-        decode_probe(probe)?;
-        out.extend_from_slice(&u32::try_from(probe.len()).ok()?.to_le_bytes());
-        out.extend_from_slice(probe.as_bytes());
-        if u64::try_from(out.len()).ok()? > HDR_MEMO_MAX_BYTES {
-            return None;
-        }
-    }
-    (u64::try_from(out.len()).ok()? <= HDR_MEMO_MAX_BYTES).then_some(out)
-}
-
-fn decode_hdr_memo(bytes: &[u8]) -> Option<HeaderMemo> {
-    if u64::try_from(bytes.len()).ok()? > HDR_MEMO_MAX_BYTES {
-        return None;
-    }
-    let mut pos = 0usize;
-    if take_slice(bytes, &mut pos, HDR_MEMO_MAGIC.len())? != HDR_MEMO_MAGIC {
-        return None;
-    }
-    let stamp = HeaderInodeStamp {
-        dev: read_u64_le(bytes, &mut pos)?,
-        ino: read_u64_le(bytes, &mut pos)?,
-        len: read_u64_le(bytes, &mut pos)?,
-        mtime_sec: read_i64_le(bytes, &mut pos)?,
-        mtime_nsec: read_i64_le(bytes, &mut pos)?,
-        ctime_sec: read_i64_le(bytes, &mut pos)?,
-        ctime_nsec: read_i64_le(bytes, &mut pos)?,
-    };
-    let sha256: [u8; 32] = take_slice(bytes, &mut pos, 32)?.try_into().ok()?;
-    let tainted = match *take_slice(bytes, &mut pos, 1)?.first()? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let probe_count = read_u32_le(bytes, &mut pos)? as usize;
-    let remaining = bytes.len().saturating_sub(pos);
-    let mut probes = Vec::with_capacity(probe_count.min(remaining / 5));
-    for _ in 0..probe_count {
-        let len = read_u32_le(bytes, &mut pos)? as usize;
-        let raw = std::str::from_utf8(take_slice(bytes, &mut pos, len)?).ok()?;
-        decode_probe(raw)?;
-        probes.push(raw.to_string());
-    }
-    (pos == bytes.len()).then_some(HeaderMemo { stamp, sha256, tainted, probes })
-}
-
-fn hdr_memo_path(memo_root: &Path, header_path: &Path) -> PathBuf {
-    let key = hash_of_bytes(header_path.as_os_str().as_encoded_bytes());
-    memo_root.join(&key.as_str()[..2]).join(key.as_str())
-}
-
-/// Opens a regular file without following a final symlink or blocking on a FIFO,
-/// skipping the two `fcntl(F_GETFL/F_SETFL)` syscalls of `open_unfollowed` since
-/// regular files never return `EAGAIN` and `fstat().is_file()` rejects non-regular files.
-fn open_regular_unfollowed(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    Ok((file, meta))
-}
-
-fn read_hdr_memo_at(path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
-    let (file, meta) = open_regular_unfollowed(path).ok()?;
-    // SAFETY: `geteuid` has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0
-        || meta.len() > HDR_MEMO_MAX_BYTES
-    {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(HDR_MEMO_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    let memo = decode_hdr_memo(&bytes)?;
-    (memo.stamp == expected).then_some(memo)
-}
-
-#[cfg(test)]
-fn read_hdr_memo(memo_root: &Path, header_path: &Path, expected: HeaderInodeStamp) -> Option<HeaderMemo> {
-    read_hdr_memo_at(&hdr_memo_path(memo_root, header_path), expected)
-}
-
-fn existing_memo_matches(path: &Path, expected_bytes: &[u8]) -> bool {
-    let Ok((file, meta)) = open_regular_unfollowed(path) else { return false };
-    // SAFETY: `geteuid` has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0
-        || meta.len() != expected_bytes.len() as u64
-    {
-        return false;
-    }
-    let mut existing = Vec::with_capacity(expected_bytes.len());
-    file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut existing).is_ok()
-        && existing == expected_bytes
-}
-
-/// Writes `memo` to `path`, creating its shard parent only once per `ensured_dirs`
-/// set. When `check_existing` is true, skips rewriting if an owner-only regular file
-/// with identical bytes already exists at `path`. Returns `true` if the file was written.
-fn write_hdr_memo_cached(
-    path: &Path,
-    memo: &HeaderMemo,
-    ensured_dirs: &mut HashSet<PathBuf>,
-    check_existing: bool,
-) -> bool {
-    let Some(bytes) = encode_hdr_memo(memo) else { return false };
-    if check_existing && existing_memo_matches(path, &bytes) {
-        return false;
-    }
-    let Some(parent) = path.parent() else { return false };
-    if !ensured_dirs.contains(parent) {
-        if whizzler_depot::mint_owner_dirs(parent).is_err() {
-            return false;
-        }
-        ensured_dirs.insert(parent.to_path_buf());
-    }
-    whizzler_depot::swap_in_owner_note(path, &bytes).is_ok()
-}
-
-#[cfg(test)]
-fn write_hdr_memo(memo_root: &Path, header_path: &Path, memo: &HeaderMemo) {
-    let mut ensured = HashSet::new();
-    let _ = write_hdr_memo_cached(&hdr_memo_path(memo_root, header_path), memo, &mut ensured, false);
-}
-
-fn regular_quiesced_stamp(path: &Path, epoch: SystemTime) -> Option<HeaderInodeStamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let stamp = HeaderInodeStamp::from_meta(&meta);
-    stamp_quiesced(stamp, epoch).then_some(stamp)
 }
 
 /// Classifies an object as `Shared` or `Exact` and ingests it directly from disk in a
@@ -995,23 +844,53 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         Some(own) => Some(std::fs::read(own).map_err(|_| "the compiler wrote no depfile".to_string())?),
         None => None,
     };
-    let dep_bytes = match (own_depfile_bytes.as_deref(), caller_depfile.as_deref()) {
+    let source_meta = std::fs::metadata(cwd.join(&line.source)).map_err(|e| e.to_string())?;
+    if !whizzler_depot::has_quiesced(&source_meta, ready.epoch) {
+        return Err("the source changed during the compile".into());
+    }
+    shelve_staged_with_cache(
+        call,
+        ready,
+        depot,
+        &object_path,
+        &ran.stderr,
+        caller_depfile.as_deref(),
+        own_depfile_bytes.as_deref(),
+        compile_ms,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shelve_staged_with_cache(
+    call: &CcCall,
+    ready: &Readied,
+    depot: &Depot,
+    object_path: &Path,
+    stderr: &[u8],
+    caller_depfile: Option<&[u8]>,
+    own_depfile_bytes: Option<&[u8]>,
+    compile_ms: u64,
+    cache: Option<&CcShelfCache>,
+) -> Result<ShelfKind, String> {
+    let line = &ready.line;
+    let cwd = &call.cwd;
+    let dep_bytes = match (own_depfile_bytes, caller_depfile) {
         (Some(bytes), _) => Some(bytes),
         (None, Some(bytes)) => Some(bytes),
         (None, None) if line.lang == CcLang::Asm => None,
         (None, None) => return Err("no depfile".into()),
     };
-    let source_meta = std::fs::metadata(cwd.join(&line.source)).map_err(|e| e.to_string())?;
-    if !whizzler_depot::has_quiesced(&source_meta, ready.epoch) {
-        return Err("the source changed during the compile".into());
-    }
     let dep_text = dep_bytes.map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
     let mut records: Vec<(String, String)> = Vec::new();
     let mut headers = Vec::new();
     let mut probes = ready.probes.clone();
     let hdr_memo_root = depot.root().join(HDR_MEMO_DIR);
     let verify_reads = whizzler_depot::verify_on_read_requested();
-    let mut sealed_parent_cache: HashMap<PathBuf, bool> = HashMap::new();
+    let mut sealed_parent_cache: HashMap<PathBuf, bool> = cache
+        .map(|c| c.snapshot_sealed_parents(&ready.tool.sdk_roots))
+        .unwrap_or_default();
+    let initial_sealed_len = sealed_parent_cache.len();
     let mut ensured_memo_dirs: HashSet<PathBuf> = HashSet::new();
     for input in depfile_inputs(&dep_text) {
         if input == line.source || cwd.join(&input) == cwd.join(&line.source) {
@@ -1033,15 +912,25 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             {
                 return Err(format!("{input} changed during the compile"));
             }
-            let before_stamp = if before_regular
-                && let Some(ref meta) = before_meta
-                && meta.len() > HDR_MEMO_MIN_BYTES
-            {
-                let stamp = HeaderInodeStamp::from_meta(meta);
-                stamp_quiesced(stamp, ready.epoch).then_some(stamp)
+            let ram_stamp = if before_regular && let Some(ref meta) = before_meta {
+                let st = HeaderInodeStamp::from_meta(meta);
+                stamp_quiesced(st, ready.epoch).then_some(st)
             } else {
                 None
             };
+            if !verify_reads
+                && let Some(st) = ram_stamp
+                && let Some(hit) = cache.and_then(|c| c.lookup_header(&real, st))
+            {
+                if hit.tainted {
+                    return Err(format!("{input} uses a wall-clock macro"));
+                }
+                probes.extend(hit.probes);
+                records.push((input.clone(), HexKey::from_digest(&hit.sha256).as_str().to_string()));
+                headers.push(HeaderSeen { path: input, sealed });
+                continue;
+            }
+            let before_stamp = ram_stamp.filter(|st| st.len > HDR_MEMO_MIN_BYTES);
             let memo_path = before_stamp.map(|_| hdr_memo_path(&hdr_memo_root, &real));
             let memo_hit = if !verify_reads
                 && let Some(stamp) = before_stamp
@@ -1059,13 +948,21 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                     .map(|p| decode_probe(p))
                     .collect::<Option<Vec<_>>>()
             {
+                if let (Some(c), Some(st)) = (cache, ram_stamp) {
+                    c.insert_header(real.clone(), st, CachedHeader { sha256: memo.sha256, tainted: false, probes: decoded_probes.clone() });
+                }
                 probes.extend(decoded_probes);
                 records.push((input.clone(), HexKey::from_digest(&memo.sha256).as_str().to_string()));
             } else {
                 let memo_was_tainted = memo_hit.as_ref().is_some_and(|m| m.tainted);
                 let bytes = std::fs::read(&real).map_err(|e| format!("cannot read {input}: {e}"))?;
                 if let Some(taint) = text_taint(&bytes, false) {
-                    if !memo_was_tainted
+                    let first = match (cache, ram_stamp) {
+                        (Some(c), Some(st)) => c.insert_header(real.clone(), st, CachedHeader { sha256: [0u8; 32], tainted: true, probes: Vec::new() }),
+                        _ => true,
+                    };
+                    if first
+                        && !memo_was_tainted
                         && let Some(stamp) = before_stamp
                         && let Some(ref path) = memo_path
                         && regular_quiesced_stamp(&real, ready.epoch) == Some(stamp)
@@ -1092,7 +989,13 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
                     return Err(format!("{input} changed during the compile"));
                 }
                 let sha = hash_of_bytes(&bytes);
-                if after_regular
+                let first = if after_regular && let Some(st) = ram_stamp && HeaderInodeStamp::from_meta(&after_link_meta) == st {
+                    cache.map_or(true, |c| c.insert_header(real.clone(), st, CachedHeader { sha256: sha.digest(), tainted: false, probes: hdr_probes.clone() }))
+                } else {
+                    true
+                };
+                if first
+                    && after_regular
                     && let Some(stamp) = before_stamp
                     && let Some(ref path) = memo_path
                     && HeaderInodeStamp::from_meta(&after_link_meta) == stamp
@@ -1114,7 +1017,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     probes.sort();
     probes.dedup();
     if line.lang != CcLang::Asm {
-        let ladder = fetch_ladder(call, &ready.tool, line)?;
+        let ladder = fetch_ladder(call, &ready.tool, line, cache)?;
         if let Some(lost) = headers.iter().find(|h| !header_placed(&h.path, &ladder, &line.source)) {
             return Err(format!("cannot tell how {} was found", lost.path));
         }
@@ -1128,6 +1031,11 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             if is_sealed_missing_dir(Path::new(missing_dir), &ready.tool.sdk_roots, &mut sealed_parent_cache) {
                 sealed_dirs.push(missing_dir.clone());
             }
+        }
+        if let Some(c) = cache
+            && sealed_parent_cache.len() > initial_sealed_len
+        {
+            c.merge_sealed_parents(&ready.tool.sdk_roots, &sealed_parent_cache);
         }
         let facts = ShadowFacts {
             ladder: &ladder,
@@ -1145,11 +1053,19 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         if ready.tool.gnu {
             collapsed.leaf_shadows.extend(headers.iter().filter(|h| !h.sealed).map(|h| format!("{}.gch", h.path)));
         }
-        let mut presence_cache = PresenceCache::for_probes(cwd, &collapsed.leaf_shadows, &collapsed.leaf_asked);
+        let volatile_dirs = VolatileBuildDirs::from_compile(
+            cwd,
+            call.env.present_value(names::OUT_DIR).map(Path::new),
+            &line.object,
+            line.depfile.as_deref(),
+        );
+        let shared_dir_ctx = cache.map(|c| (c, ready.epoch, verify_reads));
+        let mut presence_cache = PresenceCache::for_probes(cwd, &collapsed.leaf_shadows, &collapsed.leaf_asked)
+            .with_volatile_dirs(volatile_dirs);
         let mut dir_absent: HashMap<String, (PathBuf, Vec<String>)> = HashMap::new();
         for spot in collapsed.leaf_shadows {
             let full = cwd.join(&spot);
-            let (present, eligible) = presence_cache.presence_and_dir_eligible(&full);
+            let (present, eligible) = presence_cache.presence_and_dir_eligible_cached(&full, shared_dir_ctx);
             match present {
                 Some(false) => {
                     if !spot.contains(MASK_MARK)
@@ -1195,7 +1111,7 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
             records.push((prefix, ABSENT.into()));
         }
         for spot in collapsed.leaf_asked {
-            match presence_cache.presence(&cwd.join(&spot)) {
+            match presence_cache.presence_cached(&cwd.join(&spot), shared_dir_ctx) {
                 Some(false) => records.push((spot, ABSENT.into())),
                 Some(true) => records.push((spot, PRESENT.into())),
                 None => return Err(format!("{spot} is a dangling link")),
@@ -1213,9 +1129,9 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
     let (kind, receipt) = select_shelf_and_store(
         depot,
         &ready.masks,
-        &object_path,
-        &ran.stderr,
-        caller_depfile.as_deref(),
+        object_path,
+        stderr,
+        caller_depfile,
         embeds_debug_comp_dir(line) && ready.debug_remaps.flags.is_empty(),
     )?;
     let mut inputs = Vec::with_capacity(records.len());
@@ -1233,11 +1149,11 @@ fn shelve(call: &CcCall, ready: &Readied, depot: &Depot, ran: &Ran, own_depfile:
         inputs,
         env: Vec::new(),
         outputs: vec![UnitOutput { rel_path: OBJECT_LEAF.into(), key: receipt.key, size: receipt.size, executable: false }],
-        depinfo: match &caller_depfile {
+        depinfo: match caller_depfile {
             Some(bytes) => Some((DEPFILE_LEAF.into(), depot.payload_from(bytes).map_err(|e| e.to_string())?)),
             None => None,
         },
-        stderr: depot.payload_from(&ran.stderr).map_err(|e| e.to_string())?,
+        stderr: depot.payload_from(stderr).map_err(|e| e.to_string())?,
         stdout: Payload::Empty,
     };
     match depot.write_unit_unsynced(&ready.keys.of(kind), &variant_key(&record.inputs, &[]), &record).map_err(|e| e.to_string())? {
@@ -1306,7 +1222,8 @@ pub(crate) fn drive_cached_with_line(
     emit(streams, &ran.stdout, &ran.stderr);
     let code = RunCode::from_child_exit(ran.status);
     let stored = if ran.status.success() {
-        shelve(call, &ready, depot, &ran, own_depfile.as_deref(), before, compile_ms)
+        try_enqueue_cc_shelve(call, &ready, depot, &ran.stdout, &ran.stderr, own_depfile.as_deref(), before, compile_ms)
+            .unwrap_or_else(|| shelve(call, &ready, depot, &ran, own_depfile.as_deref(), before, compile_ms))
     } else {
         Err(format!("the compiler exited with {}", code.0))
     };

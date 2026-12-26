@@ -64,10 +64,14 @@ mod imp {
     use serde_json::{json, Value};
     use whizzler_depot::Depot;
 
+    use crate::nativecc::async_shelve::{
+        execute_cc_shelve_frame, CcShelfCache, RawCcFrame, CC_SHELVE_MAGIC,
+    };
     use crate::rustcwrap::depot_route::shelve_staged_unit;
 
     const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
     const QUEUE_CAPACITY: usize = 64;
+    const CC_QUEUE_CAPACITY: usize = 512;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
     const LISTENER_IO_TIMEOUT: Duration = Duration::from_secs(2);
     const DRAIN_IO_TIMEOUT: Duration = Duration::from_secs(120);
@@ -249,9 +253,57 @@ mod imp {
     }
 
     fn shelf_pool_threads() -> usize {
-        // Keep background shelving at 2 threads so it overlaps I/O and hashing without
+        // Keep background Rust shelving at 2 threads so it overlaps I/O and hashing without
         // stealing CPU cores from active Cargo compiles.
         2
+    }
+
+    fn cc_pool_threads() -> usize {
+        // C/C++ builds (e.g. aws-lc-sys, jemalloc-sys) emit hundreds of small `.o` files in
+        // parallel; scale the lazy CC shelving lane to 4..=8 threads so `drain()` never
+        // bottlenecks on 2 threads after Cargo finishes.
+        thread::available_parallelism()
+            .map_or(4, |n| (n.get() / 2).clamp(4, 8))
+    }
+
+    struct CcLane {
+        sender: mpsc::SyncSender<RawCcFrame>,
+        workers: Vec<JoinHandle<()>>,
+    }
+
+    impl CcLane {
+        fn start() -> Self {
+            let (cc_tx, cc_rx) = mpsc::sync_channel::<RawCcFrame>(CC_QUEUE_CAPACITY);
+            let shared_cc_rx = Arc::new(Mutex::new(cc_rx));
+            let cc_cache = Arc::new(CcShelfCache::default());
+            let count = cc_pool_threads();
+            let mut workers = Vec::with_capacity(count);
+            for idx in 0..count {
+                let rx_clone = Arc::clone(&shared_cc_rx);
+                let cache_clone = Arc::clone(&cc_cache);
+                if let Ok(handle) = thread::Builder::new()
+                    .name(format!("wz-cc-shelf-{idx}"))
+                    .spawn(move || loop {
+                        let next = {
+                            let Ok(guard) = rx_clone.lock() else { break };
+                            guard.recv()
+                        };
+                        let Ok(frame) = next else { break };
+                        execute_cc_shelve_frame(frame, &cache_clone);
+                    })
+                {
+                    workers.push(handle);
+                }
+            }
+            Self { sender: cc_tx, workers }
+        }
+
+        fn drain(self) {
+            drop(self.sender);
+            for w in self.workers {
+                let _ = w.join();
+            }
+        }
     }
 
     fn write_deferred_wzids(
@@ -307,7 +359,11 @@ mod imp {
                 workers.push(handle);
             }
         }
+        // Dedicated C/C++ shelving lane, started lazily on the first `"shelve_cc"` message so
+        // pure-Rust builds spawn zero CC threads. Kept separate from Rust `in_flight` so `flush`
+        // (Rust link barriers) never stalls on C TUs, while `drain` joins both pools cleanly.
         let mut sender = Some(tx);
+        let mut cc_lane: Option<CcLane> = None;
         for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else { continue };
             let _ = stream.set_read_timeout(Some(LISTENER_IO_TIMEOUT));
@@ -316,17 +372,40 @@ mod imp {
                 let _ = stream.write_all(&[ACK_ERR]);
                 continue;
             };
+            // Fast binary CC shelving path: enqueue raw `WCC1` bytes straight onto the
+            // lazy worker lane with zero JSON parsing or decoding on the listener thread.
+            if bytes.starts_with(CC_SHELVE_MAGIC) {
+                let lane = cc_lane.get_or_insert_with(CcLane::start);
+                let accepted = match lane.sender.try_send(RawCcFrame::new(bytes)) {
+                    Ok(()) => true,
+                    Err(mut err) => {
+                        match &mut err {
+                            mpsc::TrySendError::Full(f) | mpsc::TrySendError::Disconnected(f) => {
+                                f.disarm();
+                            }
+                        }
+                        false
+                    }
+                };
+                let _ = stream.write_all(&[if accepted { ACK_OK } else { ACK_ERR }]);
+                let _ = stream.flush();
+                continue;
+            }
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
                 let _ = stream.write_all(&[ACK_ERR]);
                 continue;
             };
             match val.get("op").and_then(Value::as_str) {
                 Some("drain") => {
-                    // Stop intake, close channel, wait for every queued job to finish
+                    // Stop intake on both lanes, close channels, wait for every queued job to finish
                     // shelving and cleaning up its dock dir, then reply Drained.
                     drop(sender.take());
+                    let cc_to_drain = cc_lane.take();
                     for w in workers.drain(..) {
                         let _ = w.join();
+                    }
+                    if let Some(lane) = cc_to_drain {
+                        lane.drain();
                     }
                     let _ = stream.set_write_timeout(Some(DRAIN_IO_TIMEOUT));
                     let _ = stream.write_all(&[ACK_DRAINED]);
@@ -334,7 +413,7 @@ mod imp {
                     break;
                 }
                 Some("flush") => {
-                    // Wait for all currently queued/active jobs to finish (including
+                    // Wait for all currently queued/active Rust jobs to finish (including
                     // deferred `.rlib.wzid` writes) without stopping the worker pool.
                     let (lock, cvar) = &*in_flight;
                     let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -377,6 +456,9 @@ mod imp {
         drop(sender.take());
         for w in workers {
             let _ = w.join();
+        }
+        if let Some(lane) = cc_lane.take() {
+            lane.drain();
         }
     }
 
@@ -450,22 +532,27 @@ mod imp {
         }
     }
 
+    /// Sends one pre-encoded JSON request frame over `sock_path` and waits for `ACK_OK` (`b'K'`).
+    pub(crate) fn enqueue_raw_frame(sock_path: &Path, bytes: &[u8]) -> bool {
+        let Ok(mut stream) = UnixStream::connect(sock_path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+        if write_frame(&mut stream, bytes).is_err() {
+            return false;
+        }
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack).is_ok() && ack[0] == ACK_OK
+    }
+
     /// Sends one staged shelve request over `sock_path` and waits for enqueue ACK (`b'K'`).
     /// Returns `true` ONLY when ownership of `req.stage_dir` transferred safely to the worker.
     pub fn enqueue_shelve(sock_path: &Path, req: &ShelvePayload) -> bool {
         let Some(bytes) = encode_shelve_payload(req) else {
             return false;
         };
-        let Ok(mut stream) = UnixStream::connect(sock_path) else {
-            return false;
-        };
-        let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-        if write_frame(&mut stream, &bytes).is_err() {
-            return false;
-        }
-        let mut ack = [0u8; 1];
-        stream.read_exact(&mut ack).is_ok() && ack[0] == ACK_OK
+        enqueue_raw_frame(sock_path, &bytes)
     }
 }
 
@@ -489,12 +576,18 @@ mod imp {
 
     pub fn flush_pending(_sock_path: &Path) {}
 
+    pub(crate) fn enqueue_raw_frame(_sock_path: &Path, _bytes: &[u8]) -> bool {
+        false
+    }
+
     pub fn enqueue_shelve(_sock_path: &Path, _req: &ShelvePayload) -> bool {
         false
     }
 }
 
 pub use imp::{enqueue_shelve, flush_pending, ShelfWorker};
+#[cfg(unix)]
+pub(crate) use imp::enqueue_raw_frame;
 
 #[cfg(all(test, unix))]
 mod tests {

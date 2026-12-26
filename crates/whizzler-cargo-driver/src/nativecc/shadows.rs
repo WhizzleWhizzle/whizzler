@@ -5,12 +5,98 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+use crate::nativecc::keying::yard_of_out_dir;
+
 /// Record value prefix: the directory must exist as a non-symlink searchable directory
 /// whose sorted child entry names hash to the trailing BLAKE3 hex digest.
-pub(super) const DIR_ENTRIES_PREFIX: &str = "dir:";
+pub(crate) const DIR_ENTRIES_PREFIX: &str = "dir:";
 /// Minimum absent shadow candidates in one real directory before collapsing them into a
 /// single `dir:<blake3>` directory-entry digest record.
 pub(super) const DIR_COLLAPSE_THRESHOLD: usize = 4;
+
+/// True when a directory entry name looks like a compiled/intermediate build artifact
+/// created concurrently during parallel C/C++ builds (`.o`, `.d`, `.sym`, `.a`, etc.).
+/// Directories holding such files must not collapse absent shadows into `dir:<blake3>`,
+/// because parallel `make -j` / `cmake` writes change the directory listing nondeterministically.
+pub(super) fn is_volatile_artifact_name(raw: &[u8]) -> bool {
+    const EXTS: &[&[u8]] = &[
+        b".o", b".obj", b".d", b".lo", b".la", b".a", b".so", b".dylib", b".dll", b".sym",
+        b".tmp", b".pch", b".gch",
+    ];
+    EXTS.iter().any(|ext| {
+        raw.len() > ext.len()
+            && raw[raw.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    })
+}
+
+/// Active build-output directories that must never collapse absent shadows into
+/// `dir:<blake3>` (falling back to sound per-leaf `ABSENT` records instead).
+#[derive(Clone, Debug, Default)]
+pub(super) struct VolatileBuildDirs {
+    /// Subtrees whose entire contents are build outputs (`OUT_DIR` and Cargo's target yard).
+    roots: Vec<PathBuf>,
+    /// Specific directories receiving outputs for this compile (`-o` and `-MF` parents).
+    exact_dirs: Vec<PathBuf>,
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, p: PathBuf) {
+    if !list.iter().any(|existing| existing == &p) {
+        list.push(p);
+    }
+}
+
+fn push_lexical_and_canon(list: &mut Vec<PathBuf>, p: &Path) {
+    if let Some(lex) = lexically_normalize_abs(p) {
+        push_unique_path(list, lex);
+    } else if !p.as_os_str().is_empty() {
+        push_unique_path(list, p.to_path_buf());
+    }
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        push_unique_path(list, canon);
+    }
+}
+
+impl VolatileBuildDirs {
+    pub(super) fn from_compile(
+        cwd: &Path,
+        out_dir: Option<&Path>,
+        object: &str,
+        depfile: Option<&str>,
+    ) -> Self {
+        let mut this = Self::default();
+        if let Some(out_path) = out_dir.filter(|p| !p.as_os_str().is_empty()) {
+            push_lexical_and_canon(&mut this.roots, out_path);
+            if let Some(yard) = yard_of_out_dir(out_path) {
+                push_lexical_and_canon(&mut this.roots, &yard);
+            }
+        }
+        let obj_full = cwd.join(object);
+        if let Some(parent) = obj_full.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_lexical_and_canon(&mut this.exact_dirs, parent);
+        }
+        if let Some(mf) = depfile {
+            let dep_full = cwd.join(mf);
+            if let Some(parent) = dep_full.parent().filter(|p| !p.as_os_str().is_empty()) {
+                push_lexical_and_canon(&mut this.exact_dirs, parent);
+            }
+        }
+        this
+    }
+
+    pub(super) fn is_volatile(&self, dir: &Path, canon_dir: &Path) -> bool {
+        if self.roots.is_empty() && self.exact_dirs.is_empty() {
+            return false;
+        }
+        let lex = lexically_normalize_abs(dir);
+        let matches_root = |p: &Path| self.roots.iter().any(|r| p.starts_with(r));
+        let matches_exact = |p: &Path| self.exact_dirs.iter().any(|d| d == p);
+        matches_root(dir)
+            || matches_root(canon_dir)
+            || matches_exact(dir)
+            || matches_exact(canon_dir)
+            || lex.as_deref().is_some_and(|l| matches_root(l) || matches_exact(l))
+    }
+}
 
 /// Computes the canonical BLAKE3 hex digest of a directory's child entry names.
 /// Length-prefixed so entry boundaries are unambiguous even for unusual filenames.
@@ -30,7 +116,7 @@ pub(super) fn hash_dir_entry_names(names: &mut [Vec<u8>]) -> String {
 /// Returns the sorted child-entry-name BLAKE3 digest of `dir` when `dir` is a real
 /// (non-symlink), searchable (`+x`), readable directory. Returns `None` on any error,
 /// symlink, non-directory, or unreadable entry so cache validation fails closed.
-pub(super) fn dir_entries_digest(dir: &Path) -> Option<String> {
+pub(crate) fn dir_entries_digest(dir: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(dir).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
@@ -521,5 +607,48 @@ mod tests {
         assert_eq!(dir_mark_for_shadow_leaf("../foo.h"), None);
         assert_eq!(dir_mark_for_shadow_leaf("."), None);
         assert_eq!(dir_mark_for_shadow_leaf("/"), None);
+    }
+
+    #[test]
+    fn volatile_build_dirs_and_artifact_names_exclude_active_output_dirs_from_collapse() {
+        assert!(is_volatile_artifact_name(b"jemalloc.o"));
+        assert!(is_volatile_artifact_name(b"jemalloc.pic.o"));
+        assert!(is_volatile_artifact_name(b"jemalloc.sym.o"));
+        assert!(is_volatile_artifact_name(b"jemalloc.d"));
+        assert!(is_volatile_artifact_name(b"jemalloc.sym"));
+        assert!(is_volatile_artifact_name(b"libfoo.a"));
+        assert!(is_volatile_artifact_name(b"FOO.OBJ"));
+        assert!(!is_volatile_artifact_name(b".o"));
+        assert!(!is_volatile_artifact_name(b"stdio.h"));
+        assert!(!is_volatile_artifact_name(b"arena.c"));
+        assert!(!is_volatile_artifact_name(b"README.md"));
+
+        let dir = scratch_dir("volatile-dirs");
+        let target = dir.join("target");
+        let out_dir = target.join("debug/build/jemalloc-sys/abc123/out");
+        let build_src = out_dir.join("build/src");
+        let static_inc = dir.join("registry/jemalloc-sys/include");
+        let obj_dir = dir.join("standalone_obj");
+        for d in [&build_src, &static_inc, &obj_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let v = VolatileBuildDirs::from_compile(
+            &out_dir.join("build"),
+            Some(&out_dir),
+            "src/arena.o",
+            Some("src/arena.d"),
+        );
+        assert!(v.is_volatile(&build_src, &build_src));
+        assert!(v.is_volatile(&out_dir.join("build"), &out_dir.join("build")));
+        assert!(v.is_volatile(&target, &target));
+        assert!(!v.is_volatile(&static_inc, &static_inc));
+
+        // Standalone (no OUT_DIR): `-o` and `-MF` parents are volatile, static include dir is not.
+        let standalone = VolatileBuildDirs::from_compile(&dir, None, "standalone_obj/foo.o", None);
+        assert!(standalone.is_volatile(&obj_dir, &obj_dir));
+        assert!(!standalone.is_volatile(&static_inc, &static_inc));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

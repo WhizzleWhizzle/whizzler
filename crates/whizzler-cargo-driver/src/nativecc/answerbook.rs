@@ -71,7 +71,7 @@ const ENV_UNHEARD_PREFIXES: &[&str] = &["CARGO_", "DEP_", "RUSTC_", "WHIZZLER_",
 const ENV_HEARD_INTERNAL: &[&str] = &[names::CC_SDK, names::CC_DEVDIR];
 
 /// True when a variable cannot change what a compiler probe answers.
-fn env_unheard(name: &str) -> bool {
+pub(crate) fn env_unheard(name: &str) -> bool {
     if ENV_HEARD_INTERNAL.contains(&name) {
         return false;
     }

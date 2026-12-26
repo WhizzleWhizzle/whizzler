@@ -1,0 +1,12 @@
+[package]
+name = "whizzler-cc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Tiny zero-dependency C/C++ compiler wrapper shim for Whizzler"
+
+[[bin]]
+name = "whizzler-cc"
+path = "src/main.rs"

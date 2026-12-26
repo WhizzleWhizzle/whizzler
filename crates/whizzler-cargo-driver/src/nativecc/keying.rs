@@ -3,6 +3,7 @@
 //! and **exact**, with raw paths. Lookup tries shared first; a result whose object,
 //! stderr or depfile names a templated path is stored under exact only.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -28,16 +29,34 @@ pub const MANIFEST_MASK: &str = "@@wz:cc-manifest@@";
 /// Text that is never templated: a path holding it makes the call uncacheable.
 pub const MASK_MARK: &str = "@@wz";
 
-/// The target dir of a build-script `OUT_DIR` (`<target>[/<triple>]/<profile>/build/<pkg>/out`).
+/// The target dir of a build-script `OUT_DIR`, supporting both Cargo layouts:
+/// - classic: `<target>[/<triple>]/<profile>/build/<pkg-hash>/out`
+/// - new layout (`build-dir-new-layout`): `<target>[/<triple>]/<profile>/build/<pkg>/<hash>/out`
 pub fn yard_of_out_dir(out_dir: &Path) -> Option<PathBuf> {
+    if !out_dir.is_absolute() {
+        return None;
+    }
     let mut parts = out_dir.ancestors();
     let out = parts.next()?;
-    let _pkg = parts.next()?;
-    let build = parts.next()?;
-    let profile = parts.next()?;
+    if out.file_name()? != "out" {
+        return None;
+    }
+    let up1 = parts.next()?;
+    let up2 = parts.next()?;
+    let profile = if up2.file_name()? == "build" {
+        // Classic: .../<yard>/<profile>/build/<pkg-hash>/out
+        let _ = up1;
+        parts.next()?
+    } else {
+        // New layout: .../<yard>/<profile>/build/<pkg>/<hash>/out
+        let up3 = parts.next()?;
+        if up3.file_name()? != "build" {
+            return None;
+        }
+        parts.next()?
+    };
     let yard = parts.next()?;
-    let shaped = out.file_name()? == "out" && build.file_name()? == "build" && profile.file_name().is_some();
-    (shaped && out_dir.is_absolute() && yard.parent().is_some()).then(|| yard.to_path_buf())
+    (profile.file_name().is_some() && yard.parent().is_some()).then(|| yard.to_path_buf())
 }
 
 /// The raw directories behind the templates.
@@ -55,12 +74,30 @@ fn maskable(raw: &str) -> bool {
     raw.len() > 1 && raw.starts_with('/') && !raw.contains(MASK_MARK)
 }
 
-fn same_canonical_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(ca), Ok(cb)) => ca == cb,
-            _ => false,
+/// Per-compile `canonicalize` cache avoiding 6–16 redundant `realpath` walks
+/// across `PathMasks::with_manifest` and `plan_debug_remaps`.
+#[derive(Default)]
+struct CanonCache {
+    entries: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl CanonCache {
+    fn get(&mut self, p: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.entries.get(p) {
+            return cached.clone();
         }
+        let resolved = std::fs::canonicalize(p).ok();
+        self.entries.insert(p.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn same_dir(&mut self, a: &Path, b: &Path) -> bool {
+        a == b
+            || match (self.get(a), self.get(b)) {
+                (Some(ca), Some(cb)) => ca == cb,
+                _ => false,
+            }
+    }
 }
 
 impl PathMasks {
@@ -72,6 +109,17 @@ impl PathMasks {
     /// Like [`PathMasks::new`], also templating `CARGO_MANIFEST_DIR` when distinct from
     /// `cwd` and the target yard (or aliasing it to `CWD_MASK` when it resolves to `cwd`).
     pub fn with_manifest(cwd: &Path, pwd: Option<&str>, out_dir: Option<&str>, manifest_dir: Option<&str>) -> PathMasks {
+        let mut canon = CanonCache::default();
+        Self::with_manifest_cached(cwd, pwd, out_dir, manifest_dir, &mut canon)
+    }
+
+    fn with_manifest_cached(
+        cwd: &Path,
+        pwd: Option<&str>,
+        out_dir: Option<&str>,
+        manifest_dir: Option<&str>,
+        canon: &mut CanonCache,
+    ) -> PathMasks {
         let mut pairs: Vec<(&'static str, String)> = Vec::new();
         let mut unmask_pairs: Vec<(&'static str, String)> = Vec::new();
         let mut marks = Vec::new();
@@ -80,12 +128,12 @@ impl PathMasks {
                 pairs.push((mask, raw));
             }
         };
-        let mut spellings = |p: &Path| {
+        let mut add_spellings = |p: &Path, canon: &mut CanonCache| {
             let raw = p.to_string_lossy().trim_end_matches('/').to_string();
             if raw.len() > 1 {
                 marks.push(raw);
             }
-            if let Ok(real) = std::fs::canonicalize(p) {
+            if let Some(real) = canon.get(p) {
                 let real = real.to_string_lossy().to_string();
                 if real.len() > 1 {
                     marks.push(real);
@@ -93,7 +141,7 @@ impl PathMasks {
             }
         };
         let cwd_raw = cwd.to_string_lossy().trim_end_matches('/').to_string();
-        spellings(cwd);
+        add_spellings(cwd, canon);
         if let Some(pwd) = pwd.filter(|p| p.starts_with('/')) {
             let mut cwd_trimmed = cwd.as_os_str().as_encoded_bytes();
             while let Some(rest) = cwd_trimmed.strip_suffix(b"/") {
@@ -102,19 +150,19 @@ impl PathMasks {
             let pwd_raw = pwd.trim_end_matches('/');
             if pwd_raw.as_bytes() != cwd_trimmed {
                 let pwd_path = Path::new(pwd);
-                spellings(pwd_path);
-                if maskable(&cwd_raw) && same_canonical_dir(pwd_path, cwd) {
+                add_spellings(pwd_path, canon);
+                if maskable(&cwd_raw) && canon.same_dir(pwd_path, cwd) {
                     push_alias(&mut pairs, CWD_MASK, pwd_raw.to_string());
                 }
             }
         }
         if let Some(yard) = out_dir.and_then(|d| yard_of_out_dir(Path::new(d))) {
-            spellings(&yard);
+            add_spellings(&yard, canon);
             let yard_raw = yard.to_string_lossy().trim_end_matches('/').to_string();
             if maskable(&yard_raw) {
                 unmask_pairs.push((TARGET_MASK, yard_raw.clone()));
                 push_alias(&mut pairs, TARGET_MASK, yard_raw);
-                if let Ok(real_yard) = std::fs::canonicalize(&yard) {
+                if let Some(real_yard) = canon.get(&yard) {
                     push_alias(&mut pairs, TARGET_MASK, real_yard.to_string_lossy().to_string());
                 }
             }
@@ -122,7 +170,7 @@ impl PathMasks {
         if maskable(&cwd_raw) {
             unmask_pairs.push((CWD_MASK, cwd_raw.clone()));
             push_alias(&mut pairs, CWD_MASK, cwd_raw.clone());
-            if let Ok(real_cwd) = std::fs::canonicalize(cwd) {
+            if let Some(real_cwd) = canon.get(cwd) {
                 push_alias(&mut pairs, CWD_MASK, real_cwd.to_string_lossy().to_string());
             }
         }
@@ -130,13 +178,13 @@ impl PathMasks {
             let manifest_path = Path::new(manifest);
             let manifest_raw = manifest.trim_end_matches('/').to_string();
             if maskable(&manifest_raw) {
-                spellings(manifest_path);
-                if maskable(&cwd_raw) && same_canonical_dir(manifest_path, cwd) {
+                add_spellings(manifest_path, canon);
+                if maskable(&cwd_raw) && canon.same_dir(manifest_path, cwd) {
                     push_alias(&mut pairs, CWD_MASK, manifest_raw);
                 } else if !pairs.iter().any(|(_, existing)| existing == &manifest_raw) {
                     unmask_pairs.push((MANIFEST_MASK, manifest_raw.clone()));
                     push_alias(&mut pairs, MANIFEST_MASK, manifest_raw);
-                    if let Ok(real_manifest) = std::fs::canonicalize(manifest_path) {
+                    if let Some(real_manifest) = canon.get(manifest_path) {
                         push_alias(&mut pairs, MANIFEST_MASK, real_manifest.to_string_lossy().to_string());
                     }
                 }
@@ -261,10 +309,40 @@ fn remappable_prefix(raw: &str) -> bool {
     maskable(raw) && !raw.contains('=')
 }
 
+/// Computes both [`PathMasks`] and [`DebugRemapPlan`] while sharing one `canonicalize` cache.
+pub(crate) fn plan_masks_and_remaps(
+    line: &CcLine,
+    tool: &ToolPrint,
+    env: &ConductorEnv,
+    cwd: &Path,
+) -> (PathMasks, DebugRemapPlan) {
+    let mut canon = CanonCache::default();
+    let masks = PathMasks::with_manifest_cached(
+        cwd,
+        env.text("PWD"),
+        env.text(names::OUT_DIR),
+        env.text(names::CARGO_MANIFEST_DIR),
+        &mut canon,
+    );
+    let remaps = plan_debug_remaps_cached(line, tool, env, cwd, &mut canon);
+    (masks, remaps)
+}
+
 /// Plans relocatable `-fdebug-prefix-map=` injections for a Clang/GCC debug (`-g`) compile
 /// that did not specify its own prefix-map/compilation-dir and did not opt out via
 /// `WHIZZLER_REMAP_OFF=1` (`__WHIZZLER_TREE_REMAP=0`).
 pub fn plan_debug_remaps(line: &CcLine, tool: &ToolPrint, env: &ConductorEnv, cwd: &Path) -> DebugRemapPlan {
+    let mut canon = CanonCache::default();
+    plan_debug_remaps_cached(line, tool, env, cwd, &mut canon)
+}
+
+fn plan_debug_remaps_cached(
+    line: &CcLine,
+    tool: &ToolPrint,
+    env: &ConductorEnv,
+    cwd: &Path,
+    canon: &mut CanonCache,
+) -> DebugRemapPlan {
     if remap_disabled(env) || !embeds_debug_comp_dir(line) || !supports_debug_prefix_map(tool, line) {
         return DebugRemapPlan::default();
     }
@@ -279,21 +357,21 @@ pub fn plan_debug_remaps(line: &CcLine, tool: &ToolPrint, env: &ConductorEnv, cw
         }
     };
     push(cwd_raw.clone(), "/wz-cwd");
-    if let Ok(real_cwd) = std::fs::canonicalize(cwd) {
+    if let Some(real_cwd) = canon.get(cwd) {
         push(real_cwd.to_string_lossy().to_string(), "/wz-cwd");
     }
     if let Some(pwd) = env.text("PWD").filter(|p| p.starts_with('/')) {
         let pwd_path = Path::new(pwd);
-        if same_canonical_dir(pwd_path, cwd) {
+        if canon.same_dir(pwd_path, cwd) {
             push(pwd.trim_end_matches('/').to_string(), "/wz-cwd");
         }
     }
     if let Some(manifest) = env.text(names::CARGO_MANIFEST_DIR).filter(|m| m.starts_with('/')) {
         let manifest_path = Path::new(manifest);
         let manifest_raw = manifest.trim_end_matches('/').to_string();
-        let virt = if same_canonical_dir(manifest_path, cwd) { "/wz-cwd" } else { "/wz-src" };
+        let virt = if canon.same_dir(manifest_path, cwd) { "/wz-cwd" } else { "/wz-src" };
         push(manifest_raw, virt);
-        if let Ok(real_manifest) = std::fs::canonicalize(manifest_path) {
+        if let Some(real_manifest) = canon.get(manifest_path) {
             push(real_manifest.to_string_lossy().to_string(), virt);
         }
     }
@@ -301,13 +379,13 @@ pub fn plan_debug_remaps(line: &CcLine, tool: &ToolPrint, env: &ConductorEnv, cw
         let out_path = Path::new(out_dir);
         let out_raw = out_dir.trim_end_matches('/').to_string();
         push(out_raw, "/wz-out");
-        if let Ok(real_out) = std::fs::canonicalize(out_path) {
+        if let Some(real_out) = canon.get(out_path) {
             push(real_out.to_string_lossy().to_string(), "/wz-out");
         }
         if let Some(yard) = yard_of_out_dir(out_path) {
             let yard_raw = yard.to_string_lossy().trim_end_matches('/').to_string();
             push(yard_raw, "/wz-target");
-            if let Ok(real_yard) = std::fs::canonicalize(&yard) {
+            if let Some(real_yard) = canon.get(&yard) {
                 push(real_yard.to_string_lossy().to_string(), "/wz-target");
             }
         }
@@ -458,6 +536,8 @@ mod tests {
         assert_eq!(masks.unmask(&masked), "-I/w/target/release/build/p-1/out/inc -I/w/inc");
         assert!(masks.mask("/w/@@wz:odd").is_err());
         assert_eq!(yard_of_out_dir(Path::new("/w/target/x86_64-unknown-linux-gnu/debug/build/p-1/out")), Some(PathBuf::from("/w/target/x86_64-unknown-linux-gnu")));
+        assert_eq!(yard_of_out_dir(Path::new("/w/target/debug/build/jemalloc-sys/dd3686fb34c842ab/out")), Some(PathBuf::from("/w/target")));
+        assert_eq!(yard_of_out_dir(Path::new("/w/target/x86_64-unknown-linux-gnu/debug/build/jemalloc-sys/dd3686fb34c842ab/out")), Some(PathBuf::from("/w/target/x86_64-unknown-linux-gnu")));
         assert_eq!(yard_of_out_dir(Path::new("/w/elsewhere")), None);
         let root = PathMasks::new(Path::new("/"), None, None);
         assert_eq!(root.mask("/usr/include").unwrap(), "/usr/include", "the root directory is never templated");

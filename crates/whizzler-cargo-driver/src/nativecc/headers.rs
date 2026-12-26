@@ -576,11 +576,26 @@ pub fn shadow_marks(facts: &ShadowFacts<'_>) -> (Vec<String>, Vec<String>) {
 }
 
 /// True when we know how the compiler found the header: under a directory of the
-/// search list, spelled relative (found from an includer), or next to the source.
+/// search list, spelled relative (found from an includer), or resolved from the
+/// source file's own directory (including `sub/h.h` and `../sibling/h.h` quoted
+/// includes when the compiler was passed an absolute source path).
 /// A header we cannot place makes the entry unsafe to store.
 pub fn header_placed(path: &str, ladder: &SearchLadder, source: &str) -> bool {
     let p = Path::new(path);
-    p.is_relative() || ladder.rungs.iter().any(|r| spelling_in(path, r).is_some()) || p.parent() == Path::new(source).parent()
+    if p.is_relative() || ladder.rungs.iter().any(|r| spelling_in(path, r).is_some()) {
+        return true;
+    }
+    if let Some(src_dir) = Path::new(source).parent().filter(|d| !d.as_os_str().is_empty()) {
+        if p.parent() == Some(src_dir) {
+            return true;
+        }
+        if src_dir.parent().is_some()
+            && p.strip_prefix(src_dir).is_ok_and(|rel| !rel.as_os_str().is_empty())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `path` resolved against the working directory.
@@ -651,6 +666,14 @@ End of search list.\n";
         assert!(!asked.iter().any(|a| a.contains("opt.h.framework")));
         assert!(header_placed("/sys/include/stdio.h", &ladder, "src/a.c"));
         assert!(!header_placed("/opt/elsewhere/x.h", &ladder, "src/a.c"));
+        // Quoted includes resolved from an absolute source directory (`sub/h.h` and `../sibling/h.h`).
+        assert!(header_placed("/proj/crypto/x509/local.h", &ladder, "/proj/crypto/x509/a_sign.c"));
+        assert!(header_placed("/proj/crypto/x509/sub/local.h", &ladder, "/proj/crypto/x509/a_sign.c"));
+        assert!(header_placed("/proj/crypto/x509/../asn1/internal.h", &ladder, "/proj/crypto/x509/a_sign.c"));
+        assert!(!header_placed("/proj/crypto/asn1/internal.h", &ladder, "/proj/crypto/x509/a_sign.c"));
+        // Root source dir `/` must still allow only direct siblings, not arbitrary absolute paths.
+        assert!(header_placed("/local.h", &ladder, "/a.c"));
+        assert!(!header_placed("/opt/elsewhere/x.h", &ladder, "/a.c"));
         assert!(asked.contains(&"late/opt.h".to_string()));
         assert!(!asked.contains(&"src/opt.h".to_string()));
     }
