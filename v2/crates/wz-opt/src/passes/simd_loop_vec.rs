@@ -19,7 +19,16 @@ use wz_ir::{
     BlockId, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, LaneType, Module, Opcode,
     TypeId, ValueFlags, ValueId, VecWidth,
 };
-use wz_target::Arch;
+use wz_target::{Arch, TargetSpec};
+
+#[path = "simd_loop_vec_x86.rs"]
+mod simd_loop_vec_x86;
+
+pub(crate) use simd_loop_vec_x86::can_vectorize_simd_loop_v3;
+use simd_loop_vec_x86::{
+    ElemMapVecConfig, WideVecConfig, emit_elem_map_groups, emit_wide_accum_from_vals,
+    emit_wide_sdot_accum, wide_accs_signed_only,
+};
 
 use crate::Tier;
 use crate::analysis::{
@@ -2337,109 +2346,130 @@ impl FunctionPass for SimdLoopVecPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 2
-            || func.name.ends_with(".__wz_v3")
-            || !has_simd_loop_candidate(func)
-        {
+        if func.name.ends_with(".__wz_v3") {
             return Ok(PreservedAnalyses::ALL);
         }
+        run_simd_loop_vec_inner(func, module, cfg, analyses)
+    }
+}
 
-        let orig_blocks = func.blocks.len();
-        let mut changed = false;
-        let mut claimed: FxHashSet<BlockId> = FxHashSet::default();
+/// Runs `SimdLoopVecPass` directly on an already-named `.__wz_v3` clone (used by
+/// `MultiversionX86SimdLoopsPass` to upgrade pre-existing `v3` clones created earlier).
+pub(crate) fn run_simd_loop_vec_on_v3_clone(
+    func: &mut Function,
+    module: Option<&Module>,
+    cfg: &OptPipelineConfig,
+    analyses: &mut FunctionAnalysisCache,
+) -> Result<PreservedAnalyses, String> {
+    run_simd_loop_vec_inner(func, module, cfg, analyses)
+}
 
-        for _ in 0..orig_blocks {
-            if analyses.loop_forest(func).loops.is_empty() {
-                break;
+fn run_simd_loop_vec_inner(
+    func: &mut Function,
+    module: Option<&Module>,
+    cfg: &OptPipelineConfig,
+    analyses: &mut FunctionAnalysisCache,
+) -> Result<PreservedAnalyses, String> {
+    if func.blocks.len() < 2 || !has_simd_loop_candidate(func) {
+        return Ok(PreservedAnalyses::ALL);
+    }
+
+    let target = &cfg.target.target;
+    let orig_blocks = func.blocks.len();
+    let mut changed = false;
+    let mut claimed: FxHashSet<BlockId> = FxHashSet::default();
+
+    for _ in 0..orig_blocks {
+        if analyses.loop_forest(func).loops.is_empty() {
+            break;
+        }
+        let plan = {
+            let (cfg_info, _dom, loops, cold_tiers) =
+                analyses.cfg_dom_loops_cold_tiers(func, module);
+            let mut found: Option<SimdPlan> = None;
+            // First try general fused `ElemMap + WideReduce / ChunkedWideReduce`
+            // (release-only `-O3`, ARM64 NEON + x86-64 SSE2/AVX2).
+            if cfg.level == wz_target::OptLevel::Aggressive
+                && !crate::optimize_for_size(cfg.level)
+                && WideVecConfig::supports_fused(target)
+                && let Some(p) = analyze_fused_map_wide_reduce(
+                    func,
+                    cfg_info,
+                    loops,
+                    cold_tiers,
+                    cfg,
+                    orig_blocks,
+                    &claimed,
+                )
+            {
+                found = Some(SimdPlan::FusedMapWideReduce(p));
             }
-            let plan = {
-                let (cfg_info, _dom, loops, cold_tiers) =
-                    analyses.cfg_dom_loops_cold_tiers(func, module);
-                let mut found: Option<SimdPlan> = None;
-                // First try general fused `ElemMap + WideReduce / ChunkedWideReduce`
-                // (release-only `-O3`, parameterized for ARM64 now and x86-64 in Step 5).
-                if cfg.level == wz_target::OptLevel::Aggressive
-                    && !crate::optimize_for_size(cfg.level)
-                    && WideVecConfig::supports_fused(cfg.target.target.arch)
-                    && let Some(p) = analyze_fused_map_wide_reduce(
-                        func,
-                        cfg_info,
-                        loops,
-                        cold_tiers,
-                        cfg,
-                        orig_blocks,
-                        &claimed,
-                    )
-                {
-                    found = Some(SimdPlan::FusedMapWideReduce(p));
-                }
-                if found.is_none() {
-                    for lp in loops.loops.iter().rev() {
-                        if !lp.children.is_empty()
-                            || lp.header.index() >= orig_blocks
-                            || claimed.contains(&lp.header)
-                        {
-                            continue;
-                        }
-                        if WideVecConfig::for_wide_reduce(cfg.target.target.arch, 1).is_some()
-                            && let Some(p) =
-                                analyze_widening_reduction(func, cfg_info, lp, cold_tiers, cfg)
-                        {
-                            found = Some(SimdPlan::WideReduce(p));
-                            break;
-                        }
-                        if let Some(p) = analyze_elem_map(func, cfg_info, lp, cold_tiers, cfg) {
-                            found = Some(SimdPlan::ElemMap(p));
-                            break;
-                        }
-                        if let Some(p) = analyze_le_slice_copy(func, cfg_info, lp, cold_tiers, cfg)
-                            .or_else(|| {
-                                analyze_le_slice_copy_bottom_tested(
-                                    func, cfg_info, lp, cold_tiers, cfg,
-                                )
-                            })
-                        {
-                            found = Some(SimdPlan::LeSliceCopy(p));
-                            break;
-                        }
+            if found.is_none() {
+                for lp in loops.loops.iter().rev() {
+                    if !lp.children.is_empty()
+                        || lp.header.index() >= orig_blocks
+                        || claimed.contains(&lp.header)
+                    {
+                        continue;
+                    }
+                    if WideVecConfig::for_wide_reduce(target, 1).is_some()
+                        && let Some(p) =
+                            analyze_widening_reduction(func, cfg_info, lp, cold_tiers, cfg)
+                    {
+                        found = Some(SimdPlan::WideReduce(p));
+                        break;
+                    }
+                    if let Some(p) = analyze_elem_map(func, cfg_info, lp, cold_tiers, cfg) {
+                        found = Some(SimdPlan::ElemMap(p));
+                        break;
+                    }
+                    if let Some(p) = analyze_le_slice_copy(func, cfg_info, lp, cold_tiers, cfg)
+                        .or_else(|| {
+                            analyze_le_slice_copy_bottom_tested(
+                                func, cfg_info, lp, cold_tiers, cfg,
+                            )
+                        })
+                    {
+                        found = Some(SimdPlan::LeSliceCopy(p));
+                        break;
                     }
                 }
-                found
-            };
-
-            let Some(plan) = plan else {
-                break;
-            };
-            match plan {
-                SimdPlan::FusedMapWideReduce(p) => {
-                    for &h in &p.claimed_headers {
-                        claimed.insert(h);
-                    }
-                    emit_fused_map_wide_reduce(func, &p, cfg.target.target.arch);
-                }
-                SimdPlan::WideReduce(p) => {
-                    claimed.insert(p.base.hdr);
-                    emit_widening_reduction(func, &p, cfg.target.target.arch);
-                }
-                SimdPlan::ElemMap(p) => {
-                    claimed.insert(p.base.hdr);
-                    emit_elem_map(func, &p);
-                }
-                SimdPlan::LeSliceCopy(p) => {
-                    claimed.insert(p.hdr);
-                    emit_le_slice_copy(func, &p);
-                }
             }
-            func.recompute_cfg();
-            analyses.invalidate(PreservedAnalyses::NONE);
-            changed = true;
-        }
+            found
+        };
 
-        if changed {
-            Ok(PreservedAnalyses::NONE)
-        } else {
-            Ok(PreservedAnalyses::ALL)
+        let Some(plan) = plan else {
+            break;
+        };
+        match plan {
+            SimdPlan::FusedMapWideReduce(p) => {
+                for &h in &p.claimed_headers {
+                    claimed.insert(h);
+                }
+                emit_fused_map_wide_reduce(func, &p, target);
+            }
+            SimdPlan::WideReduce(p) => {
+                claimed.insert(p.base.hdr);
+                emit_widening_reduction(func, &p, target);
+            }
+            SimdPlan::ElemMap(p) => {
+                claimed.insert(p.base.hdr);
+                emit_elem_map(func, &p, target);
+            }
+            SimdPlan::LeSliceCopy(p) => {
+                claimed.insert(p.hdr);
+                emit_le_slice_copy(func, &p);
+            }
         }
+        func.recompute_cfg();
+        analyses.invalidate(PreservedAnalyses::NONE);
+        changed = true;
+    }
+
+    if changed {
+        Ok(PreservedAnalyses::NONE)
+    } else {
+        Ok(PreservedAnalyses::ALL)
     }
 }
 
@@ -3499,87 +3529,7 @@ fn eval_lane_dag_chunk(
 // Family A: Widening / Clamped Multi-Accumulator Reductions (`i16 -> i32`)
 // =========================================================================
 
-/// Parameterized vector geometry for widening (`i16 -> i32`) reductions and fused
-/// producer-consumer SIMD loops, designed so x86-64 AVX2 (`V256`) / SSE2 (`V128`) can plug in
-/// without rewriting the loop emitters.
-#[derive(Clone, Copy, Debug)]
-struct WideVecConfig {
-    vty_elem: TypeId,
-    vty_wide: TypeId,
-    elem_bytes: u64,
-    lanes: u64,
-    /// Number of vector chunks per main-loop iteration.
-    unroll: u64,
-    /// Lockstep load/store group size (`4` for ARM64 `ldp/stp` quad, `2` for pair).
-    group_size: usize,
-    /// Independent vector accumulator streams per output.
-    streams: usize,
-}
-
-impl WideVecConfig {
-    fn supports_fused(arch: Arch) -> bool {
-        matches!(arch, Arch::AArch64)
-    }
-
-    fn for_wide_reduce(arch: Arch, n_acc: usize) -> Option<Self> {
-        match arch {
-            Arch::AArch64 => {
-                // Unroll 8× (64 i16 elements = 128B = 2 cache lines/iter) for 1..=2 accumulators,
-                // 2× (16 i16 elements = 32B/iter) for 3..=4.
-                let unroll = if n_acc <= 2 { 8 } else { 2 };
-                let group_size = if unroll % 4 == 0 { 4 } else { 2 };
-                // 1 output -> 4 streams (8 NEON regs), 2 outputs -> 2 streams each (8 NEON regs).
-                let streams = match n_acc {
-                    1 => 4,
-                    2 => 2,
-                    _ => 1,
-                };
-                Some(Self {
-                    vty_elem: TypeId::vec(VecWidth::V128, LaneType::I16),
-                    vty_wide: TypeId::vec(VecWidth::V256, LaneType::I32),
-                    elem_bytes: 2,
-                    lanes: 8,
-                    unroll,
-                    group_size,
-                    streams,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn for_fused_map_reduce(arch: Arch, n_acc: usize, chunk_size: Option<u64>) -> Option<Self> {
-        match arch {
-            Arch::AArch64 => {
-                let lanes = 8u64;
-                // 4-vector (32 × i16 = 64B) groups keep peak live NEON regs in 18..22 (zero spills)
-                // and emit back-to-back `ldp q, q; ldp q, q` and `stp q, q; stp q, q`.
-                let unroll = match chunk_size {
-                    Some(c) if c >= 32 && c % 32 == 0 => 4u64,
-                    Some(c) if c >= 16 && c % 16 == 0 => 2u64,
-                    None => 4u64,
-                    _ => return None,
-                };
-                let group_size = if unroll % 4 == 0 { 4 } else { 2 };
-                let streams = match n_acc {
-                    1 => if group_size == 4 { 4 } else { 2 },
-                    2 => 2,
-                    _ => 1,
-                };
-                Some(Self {
-                    vty_elem: TypeId::vec(VecWidth::V128, LaneType::I16),
-                    vty_wide: TypeId::vec(VecWidth::V256, LaneType::I32),
-                    elem_bytes: 2,
-                    lanes,
-                    unroll,
-                    group_size,
-                    streams,
-                })
-            }
-            _ => None,
-        }
-    }
-}
+// `WideVecConfig` lives in `simd_loop_vec_x86.rs`.
 
 #[derive(Clone, Debug)]
 pub(crate) enum WideTerm {
@@ -4044,7 +3994,11 @@ pub(crate) fn analyze_widening_reduction(
         }
     }
 
-    if accs.is_empty() || accs.len() > 4 || dag.bases.is_empty() {
+    if accs.is_empty()
+        || accs.len() > 4
+        || dag.bases.is_empty()
+        || (cfg.target.target.arch == Arch::X86_64 && !wide_accs_signed_only(&accs))
+    {
         return None;
     }
 
@@ -4091,72 +4045,12 @@ pub(crate) fn analyze_widening_reduction(
     })
 }
 
-fn emit_wide_accum_from_vals(
-    func: &mut Function,
-    bb: BlockId,
-    vty_wide: TypeId,
-    accs: &[WideAccTerm],
-    vals: &[ValueId],
-    cur_accs: &mut [ValueId],
-) {
-    let mut ext_cache: FxHashMap<(bool, usize), ValueId> = FxHashMap::default();
-    let get_ext = |func: &mut Function,
-                   ext_cache: &mut FxHashMap<(bool, usize), ValueId>,
-                   signed: bool,
-                   node_idx: usize|
-     -> ValueId {
-        if let Some(&v) = ext_cache.get(&(signed, node_idx)) {
-            return v;
-        }
-        let op = if signed { Opcode::SExt } else { Opcode::ZExt };
-        let v = append_val_inst(
-            func,
-            bb,
-            op,
-            InstFlags::NONE,
-            vty_wide,
-            &[vals[node_idx].raw()],
-            0,
-        );
-        ext_cache.insert((signed, node_idx), v);
-        v
-    };
-
-    for (ai, acc) in accs.iter().enumerate() {
-        let term_v = match acc.term {
-            WideTerm::MulExt { signed, lhs, rhs } => {
-                let e1 = get_ext(func, &mut ext_cache, signed, lhs);
-                let e2 = get_ext(func, &mut ext_cache, signed, rhs);
-                append_val_inst(
-                    func,
-                    bb,
-                    Opcode::Mul,
-                    InstFlags::NONE,
-                    vty_wide,
-                    &[e1.raw(), e2.raw()],
-                    0,
-                )
-            }
-            WideTerm::Ext { signed, src } => get_ext(func, &mut ext_cache, signed, src),
-        };
-        let aop = if acc.is_sub { Opcode::Sub } else { Opcode::Add };
-        cur_accs[ai] = append_val_inst(
-            func,
-            bb,
-            aop,
-            InstFlags::NONE,
-            vty_wide,
-            &[cur_accs[ai].raw(), term_v.raw()],
-            0,
-        );
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn emit_wide_step(
     func: &mut Function,
     bb: BlockId,
-    vty_elem: TypeId,
-    vty_wide: TypeId,
+    vcfg: WideVecConfig,
+    ones_v: Option<ValueId>,
     nodes: &[LaneNode],
     accs: &[WideAccTerm],
     splats: &[Option<ValueId>],
@@ -4167,20 +4061,23 @@ fn emit_wide_step(
     let vals = eval_lane_dag_chunk(
         func,
         bb,
-        vty_elem,
+        vcfg.vty_elem,
         2,
         nodes,
         splats,
         chunk_base_ptrs,
         chunk_byte_delta,
     );
-    emit_wide_accum_from_vals(func, bb, vty_wide, accs, &vals, cur_accs);
+    emit_wide_accum_from_vals(func, bb, vcfg, ones_v, accs, &vals, cur_accs);
 }
 
-fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, arch: Arch) {
-    let Some(vcfg) = WideVecConfig::for_wide_reduce(arch, p.accs.len()) else {
+fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, target: &TargetSpec) {
+    let Some(vcfg) = WideVecConfig::for_wide_reduce(target, p.accs.len()) else {
         return;
     };
+    if vcfg.use_sdot_i16 && !wide_accs_signed_only(&p.accs) {
+        return;
+    }
     let vty_i16 = vcfg.vty_elem;
     let vty_i32 = vcfg.vty_wide;
     let lanes: u64 = vcfg.lanes;
@@ -4291,6 +4188,9 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, arch: Arch) 
 
     // `vec_pre`: precompute vector splats, zero accumulators, and trip bounds.
     let splats = precompute_splats(func, vec_pre, vty_i16, &p.nodes);
+    let ones_v = (vcfg.use_sdot_i16
+        && p.accs.iter().any(|a| matches!(a.term, WideTerm::Ext { .. })))
+        .then(|| append_const_vec_splat(func, vec_pre, vty_i16, 1));
     let zero_v = append_const_zero(func, vec_pre, vty_i32);
     let c_stride4 = append_const_int(func, vec_pre, TypeId::I64, u128::from(stride4));
     let c_lanes_pre = append_const_int(func, vec_pre, TypeId::I64, u128::from(lanes));
@@ -4437,7 +4337,7 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, arch: Arch) 
             for (u, vals_u) in quads.iter().enumerate() {
                 let s = u % streams;
                 let mut step_accs: Vec<ValueId> = (0..n_acc).map(|ai| v4_acc_cur[ai][s]).collect();
-                emit_wide_accum_from_vals(func, vec4_hdr, vty_i32, &p.accs, vals_u, &mut step_accs);
+                emit_wide_accum_from_vals(func, vec4_hdr, vcfg, ones_v, &p.accs, vals_u, &mut step_accs);
                 for ai in 0..n_acc {
                     v4_acc_cur[ai][s] = step_accs[ai];
                 }
@@ -4460,13 +4360,13 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, arch: Arch) 
             );
             let s_a = u_a % streams;
             let mut step_accs_a: Vec<ValueId> = (0..n_acc).map(|ai| v4_acc_cur[ai][s_a]).collect();
-            emit_wide_accum_from_vals(func, vec4_hdr, vty_i32, &p.accs, &vals_a, &mut step_accs_a);
+            emit_wide_accum_from_vals(func, vec4_hdr, vcfg, ones_v, &p.accs, &vals_a, &mut step_accs_a);
             for ai in 0..n_acc {
                 v4_acc_cur[ai][s_a] = step_accs_a[ai];
             }
             let s_b = u_b % streams;
             let mut step_accs_b: Vec<ValueId> = (0..n_acc).map(|ai| v4_acc_cur[ai][s_b]).collect();
-            emit_wide_accum_from_vals(func, vec4_hdr, vty_i32, &p.accs, &vals_b, &mut step_accs_b);
+            emit_wide_accum_from_vals(func, vec4_hdr, vcfg, ones_v, &p.accs, &vals_b, &mut step_accs_b);
             for ai in 0..n_acc {
                 v4_acc_cur[ai][s_b] = step_accs_b[ai];
             }
@@ -4645,8 +4545,8 @@ fn emit_widening_reduction(func: &mut Function, p: &WideReducePlan, arch: Arch) 
     emit_wide_step(
         func,
         vec1_hdr,
-        vty_i16,
-        vty_i32,
+        vcfg,
+        ones_v,
         &p.nodes,
         &p.accs,
         &splats,
@@ -5339,6 +5239,10 @@ pub(crate) fn analyze_elem_map_or_prevec(
     let plan = analyze_elem_map_with_base(func, base, Some(guard_bb), prevec_blocks)?;
     if prevec_defs.contains_key(&plan.dst_base)
         || plan.bases.iter().any(|b| prevec_defs.contains_key(b))
+        || plan
+            .nodes
+            .iter()
+            .any(|n| matches!(n, LaneNode::Invariant(v) if prevec_defs.contains_key(v)))
     {
         return None;
     }
@@ -5458,12 +5362,11 @@ fn analyze_elem_map_with_base(
     })
 }
 
-fn emit_elem_map(func: &mut Function, p: &ElemMapPlan) {
-    let vty = TypeId::vec(VecWidth::V128, p.lane_ty);
-    let lanes = 16u64 / p.elem_bytes;
-    // Unroll 8×16B = 128B/iter when source arrays fit comfortably in GPRs (halving branch &
-    // pointer-update overhead on NNUE `update` / `refresh_cached`), else 4×16B = 64B/iter.
-    let unroll: u64 = if p.bases.len() <= 5 { 8 } else { 4 };
+fn emit_elem_map(func: &mut Function, p: &ElemMapPlan, target: &TargetSpec) {
+    let ecfg = ElemMapVecConfig::for_plan(target, p);
+    let vty = TypeId::vec(ecfg.width, p.lane_ty);
+    let lanes = ecfg.lanes;
+    let unroll: u64 = ecfg.unroll;
     let stride4 = lanes * unroll;
     let elem_shift = p.elem_bytes.trailing_zeros() as u128;
 
@@ -5959,55 +5862,7 @@ fn emit_elem_map(func: &mut Function, p: &ElemMapPlan) {
         );
         (ptrs, dst)
     };
-    // Evaluate chunks in 64B (4-vector) groups via stage-interleaved `eval_lane_dag_quad`:
-    // all 4 `ldp q, q` loads per input followed by 4-wide NEON ALU and 2 consecutive `stp q, q`
-    // stores (full 64B cache-line write bursts with maximum MLP and 4-wide NEON ILP).
-    let n_groups = (unroll as usize) / 4;
-    for grp in 0..n_groups {
-        let base_off = (grp as u64) * 64;
-        let quads = eval_lane_dag_quad(
-            func,
-            vec4_hdr,
-            vty,
-            p.store_align,
-            &p.nodes,
-            &splats,
-            &v4_base_ptrs,
-            [base_off, base_off + 16, base_off + 32, base_off + 48],
-        );
-        let outs = [
-            quads[0][p.root_node],
-            quads[1][p.root_node],
-            quads[2][p.root_node],
-            quads[3][p.root_node],
-        ];
-        let mut dst_ptrs = [v4_dst_base; 4];
-        for u in 0..4usize {
-            let off = base_off + (u as u64) * 16;
-            if off > 0 {
-                let d = append_const_int(func, vec4_hdr, TypeId::I64, u128::from(off));
-                dst_ptrs[u] = append_val_inst(
-                    func,
-                    vec4_hdr,
-                    Opcode::PtrOffset,
-                    InstFlags::NONE,
-                    TypeId::PTR,
-                    &[v4_dst_base.raw(), d.raw()],
-                    0,
-                );
-            }
-        }
-        for u in 0..4usize {
-            append_void_inst(
-                func,
-                vec4_hdr,
-                Opcode::Store,
-                InstFlags::NONE,
-                &[dst_ptrs[u].raw(), outs[u].raw(), p.store_align],
-                0,
-            );
-        }
-    }
+    emit_elem_map_groups(func, vec4_hdr, vty, ecfg, p, &splats, &v4_base_ptrs, v4_dst_base);
     if use_ptr_phis {
         for (k, &ptr_k) in v4_base_ptrs.iter().enumerate() {
             let next_p = append_val_inst(
@@ -7702,6 +7557,9 @@ pub(crate) fn analyze_chunked_wide_reduction(
     } else {
         analyze_already_vec_widening_reduction(func, cfg_info, inner_lp, outer_latch)?
     };
+    if cfg.target.target.arch == Arch::X86_64 && !wide_accs_signed_only(&inner.accs) {
+        return None;
+    }
     let chunk_size = inner.chunk_size;
     let chunk_bytes = chunk_size * 2;
 
@@ -8218,6 +8076,14 @@ pub(crate) fn analyze_chunked_wide_reduction(
                 return None;
             }
         }
+    }
+
+    if cfg_info
+        .preds(final_exit_bb)
+        .iter()
+        .any(|p| !all_blocks.contains(p))
+    {
+        return None;
     }
 
     Some(ChunkedWideReducePlan {
@@ -8857,7 +8723,7 @@ fn analyze_fused_map_wide_reduce(
                         func, cfg_info, loops, target_lp, cold_tiers, cfg,
                     )
                     && WideVecConfig::for_fused_map_reduce(
-                        cfg.target.target.arch,
+                        &cfg.target.target,
                         cplan.accs.len(),
                         Some(cplan.chunk_size),
                     )
@@ -8897,7 +8763,7 @@ fn analyze_fused_map_wide_reduce(
                     && let Some(wplan) =
                         analyze_widening_reduction(func, cfg_info, target_lp, cold_tiers, cfg)
                     && WideVecConfig::for_fused_map_reduce(
-                        cfg.target.target.arch,
+                        &cfg.target.target,
                         wplan.accs.len(),
                         None,
                     )
@@ -9252,7 +9118,8 @@ fn analyze_single_prefused_loop(
     if accs.is_empty()
         || accs.len() > 4
         || cons_dag.bases[1..].contains(&dst_base)
-        || WideVecConfig::for_fused_map_reduce(cfg.target.target.arch, accs.len(), None).is_none()
+        || (cfg.target.target.arch == Arch::X86_64 && !wide_accs_signed_only(&accs))
+        || WideVecConfig::for_fused_map_reduce(&cfg.target.target, accs.len(), None).is_none()
     {
         return None;
     }
@@ -9332,8 +9199,8 @@ fn analyze_single_prefused_loop(
 fn emit_fused_consumer_batch<const K: usize>(
     func: &mut Function,
     bb: BlockId,
-    vty_elem: TypeId,
-    vty_wide: TypeId,
+    vcfg: WideVecConfig,
+    ones_v: Option<ValueId>,
     align: u32,
     nodes: &[LaneNode],
     splats: &[Option<ValueId>],
@@ -9345,6 +9212,8 @@ fn emit_fused_consumer_batch<const K: usize>(
     streams: usize,
     acc_streams: &mut [Vec<ValueId>],
 ) {
+    let vty_elem = vcfg.vty_elem;
+    let vty_wide = vcfg.vty_wide;
     let mut computed = vec![false; nodes.len()];
     let mut vals: [Vec<ValueId>; K] = std::array::from_fn(|_| vec![ValueId::INVALID; nodes.len()]);
     let d_cs: [Option<ValueId>; K] =
@@ -9514,45 +9383,61 @@ fn emit_fused_consumer_batch<const K: usize>(
                     &mut vals,
                     rhs,
                 );
-                let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                for u in 0..K {
-                    let e1 = append_val_inst(
-                        func,
-                        bb,
-                        ext_op,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[vals[u][lhs].raw()],
-                        0,
-                    );
-                    let e2 = append_val_inst(
-                        func,
-                        bb,
-                        ext_op,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[vals[u][rhs].raw()],
-                        0,
-                    );
-                    let prod = append_val_inst(
-                        func,
-                        bb,
-                        Opcode::Mul,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[e1.raw(), e2.raw()],
-                        0,
-                    );
-                    let s = u % streams;
-                    acc_streams[ai][s] = append_val_inst(
-                        func,
-                        bb,
-                        aop,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[acc_streams[ai][s].raw(), prod.raw()],
-                        0,
-                    );
+                if vcfg.use_sdot_i16 {
+                    debug_assert!(signed);
+                    for u in 0..K {
+                        let s = u % streams;
+                        acc_streams[ai][s] = emit_wide_sdot_accum(
+                            func,
+                            bb,
+                            vty_wide,
+                            acc.is_sub,
+                            acc_streams[ai][s],
+                            vals[u][lhs],
+                            vals[u][rhs],
+                        );
+                    }
+                } else {
+                    let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
+                    for u in 0..K {
+                        let e1 = append_val_inst(
+                            func,
+                            bb,
+                            ext_op,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[vals[u][lhs].raw()],
+                            0,
+                        );
+                        let e2 = append_val_inst(
+                            func,
+                            bb,
+                            ext_op,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[vals[u][rhs].raw()],
+                            0,
+                        );
+                        let prod = append_val_inst(
+                            func,
+                            bb,
+                            Opcode::Mul,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[e1.raw(), e2.raw()],
+                            0,
+                        );
+                        let s = u % streams;
+                        acc_streams[ai][s] = append_val_inst(
+                            func,
+                            bb,
+                            aop,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[acc_streams[ai][s].raw(), prod.raw()],
+                            0,
+                        );
+                    }
                 }
             }
             WideTerm::Ext { signed, src } => {
@@ -9570,27 +9455,44 @@ fn emit_fused_consumer_batch<const K: usize>(
                     &mut vals,
                     src,
                 );
-                let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                for u in 0..K {
-                    let e = append_val_inst(
-                        func,
-                        bb,
-                        ext_op,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[vals[u][src].raw()],
-                        0,
-                    );
-                    let s = u % streams;
-                    acc_streams[ai][s] = append_val_inst(
-                        func,
-                        bb,
-                        aop,
-                        InstFlags::NONE,
-                        vty_wide,
-                        &[acc_streams[ai][s].raw(), e.raw()],
-                        0,
-                    );
+                if vcfg.use_sdot_i16 {
+                    debug_assert!(signed);
+                    let ones = ones_v.expect("ones_v pre-splatted for Ext + use_sdot_i16");
+                    for u in 0..K {
+                        let s = u % streams;
+                        acc_streams[ai][s] = emit_wide_sdot_accum(
+                            func,
+                            bb,
+                            vty_wide,
+                            acc.is_sub,
+                            acc_streams[ai][s],
+                            vals[u][src],
+                            ones,
+                        );
+                    }
+                } else {
+                    let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
+                    for u in 0..K {
+                        let e = append_val_inst(
+                            func,
+                            bb,
+                            ext_op,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[vals[u][src].raw()],
+                            0,
+                        );
+                        let s = u % streams;
+                        acc_streams[ai][s] = append_val_inst(
+                            func,
+                            bb,
+                            aop,
+                            InstFlags::NONE,
+                            vty_wide,
+                            &[acc_streams[ai][s].raw(), e.raw()],
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -9846,15 +9748,22 @@ fn merge_vec_streams(
     }
 }
 
-fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, arch: Arch) {
+fn emit_fused_map_wide_reduce(
+    func: &mut Function,
+    p: &FusedMapWideReducePlan,
+    target: &TargetSpec,
+) {
     let (cons_accs, cons_nodes, cons_bases, chunk_size_opt) = match &p.cons {
         FusedConsumer::Direct(w) => (&w.accs, &w.nodes, &w.bases, None),
         FusedConsumer::Chunked(c) => (&c.accs, &c.nodes, &c.bases, Some(c.chunk_size)),
     };
-    let Some(vcfg) = WideVecConfig::for_fused_map_reduce(arch, cons_accs.len(), chunk_size_opt)
+    let Some(vcfg) = WideVecConfig::for_fused_map_reduce(target, cons_accs.len(), chunk_size_opt)
     else {
         return;
     };
+    if vcfg.use_sdot_i16 && !wide_accs_signed_only(cons_accs) {
+        return;
+    }
     let n_acc = cons_accs.len();
     let vty_elem = vcfg.vty_elem;
     let vty_wide = vcfg.vty_wide;
@@ -10534,6 +10443,9 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
     // --- `fused_pre`: precompute producer + consumer splats & initial pointers ---
     let prod_splats = precompute_splats(func, fused_pre, vty_elem, &p.prod.nodes);
     let cons_splats = precompute_splats(func, fused_pre, vty_elem, cons_nodes);
+    let ones_v = (vcfg.use_sdot_i16
+        && cons_accs.iter().any(|a| matches!(a.term, WideTerm::Ext { .. })))
+        .then(|| append_const_vec_splat(func, fused_pre, vty_elem, 1));
     let zero_v = append_const_zero(func, fused_pre, vty_wide);
     let c_zero_i64 = append_const_int(func, fused_pre, TypeId::I64, 0);
     let c_one_i64 = append_const_int(func, fused_pre, TypeId::I64, 1);
@@ -10656,8 +10568,8 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                 emit_fused_consumer_batch::<4>(
                     func,
                     bb,
-                    vty_elem,
-                    vty_wide,
+                    vcfg,
+                    ones_v,
                     2,
                     cons_nodes,
                     &cons_splats,
@@ -10670,7 +10582,7 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                     acc_cur,
                 );
             }
-        } else {
+        } else if vcfg.group_size == 2 {
             for pair in 0..(unroll as usize / 2) {
                 let base_off = (pair as u64) * (2 * vec_bytes);
                 let deltas = [base_off, base_off + vec_bytes];
@@ -10715,8 +10627,8 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                 emit_fused_consumer_batch::<2>(
                     func,
                     bb,
-                    vty_elem,
-                    vty_wide,
+                    vcfg,
+                    ones_v,
                     2,
                     cons_nodes,
                     &cons_splats,
@@ -10729,6 +10641,42 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                     acc_cur,
                 );
             }
+        } else {
+            let vals = eval_lane_dag_chunk(
+                func,
+                bb,
+                vty_elem,
+                p.prod.store_align,
+                &p.prod.nodes,
+                &prod_splats,
+                prod_ptrs,
+                0,
+            );
+            let out = vals[p.prod.root_node];
+            append_void_inst(
+                func,
+                bb,
+                Opcode::Store,
+                InstFlags::NONE,
+                &[dst_p.raw(), out.raw(), p.prod.store_align],
+                0,
+            );
+            emit_fused_consumer_batch::<1>(
+                func,
+                bb,
+                vcfg,
+                ones_v,
+                2,
+                cons_nodes,
+                &cons_splats,
+                &full_cons_ptrs,
+                p.cons_dst_base_idx,
+                [out],
+                [0],
+                cons_accs,
+                streams,
+                acc_cur,
+            );
         }
     };
 
@@ -11334,8 +11282,8 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                     emit_fused_consumer_batch::<1>(
                         func,
                         v1_hdr,
-                        vty_elem,
-                        vty_wide,
+                        vcfg,
+                        ones_v,
                         2,
                         cons_nodes,
                         &cons_splats,
@@ -11943,8 +11891,8 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
             emit_fused_consumer_batch::<1>(
                 func,
                 vec1_hdr,
-                vty_elem,
-                vty_wide,
+                vcfg,
+                ones_v,
                 2,
                 cons_nodes,
                 &cons_splats,

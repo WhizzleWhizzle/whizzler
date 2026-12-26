@@ -1265,35 +1265,25 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(
                 TinyConstLoopUnrollPass,
                 vec![
-                    Box::new(CfgSimplifyPass),
-                    Box::new(SroaMem2RegPass),
-                    Box::new(InstCombinePass),
-                    Box::new(LicmPass),
-                    Box::new(GvnPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
+                    Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
+                    Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
                 ],
             );
             if level == OptLevel::Aggressive {
                 pipe.add_module_then_cleanup(
                     FuseProducerConsumerPass,
                     vec![
-                        Box::new(CfgSimplifyPass),
-                        Box::new(SroaMem2RegPass),
-                        Box::new(InstCombinePass),
-                        Box::new(GvnPass),
-                        Box::new(DseAdcePass),
+                        Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
+                        Box::new(GvnPass), Box::new(DseAdcePass),
                     ],
                 );
             }
+            if target.arch == Arch::X86_64 {
+                pipe.add_module_pass(crate::passes::multiversion::MultiversionX86SimdLoopsPass);
+            }
             pipe.add_function_then_cleanup(
                 SimdLoopVecPass,
-                vec![
-                    Box::new(GvnPass),
-                    Box::new(SccpPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
-                ],
+                vec![Box::new(GvnPass), Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
         }
         pipe.add_function_pass(ScanUnrollPass);

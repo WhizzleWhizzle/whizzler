@@ -17,6 +17,9 @@ use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
 };
 
+#[path = "instcombine_pack_fold.rs"]
+mod pack_fold;
+
 /// Forward known-bits algebraic peephole, strength-reduction, cast-simplification,
 /// and min/max canonicalization pass.
 pub struct InstCombinePass;
@@ -2892,10 +2895,9 @@ fn try_combine_inst(
                 };
                 return Some(Action::ReplaceWithConst(res_ty, res));
             }
-            // Shift-pack collapse: `(((v << k) +| c) >>u k) -> v & (mask >> k)` when `c < (1 << k)`.
-            if inst.op == Opcode::LShr
-                && cb < u128::from(bits)
-                && let Some(act) = try_fold_lshr_shl_pack(func, kb, res_ty, bits, a, cb as u32)
+            if cb < u128::from(bits)
+                && let Some(act) =
+                    pack_fold::try_fold_shift_pack(func, kb, inst.op, res_ty, bits, a, cb as u32)
             {
                 return Some(act);
             }
@@ -3150,7 +3152,7 @@ fn try_combine_inst(
                     _ => {}
                 }
             }
-            None
+            pack_fold::try_fold_trunc_pack(func, kb, res_ty, dst_w, src)
         }
         Opcode::ZExt if res_ty.is_int() && !ops.is_empty() => {
             let dst_w = res_ty.int_bits()?;
@@ -5731,80 +5733,6 @@ fn try_fold_i1_and_or(func: &Function, is_or: bool, a: ValueId, b: ValueId) -> O
         return Some(Action::ReplaceWithValue(a));
     }
     None
-}
-
-/// Collapses `(((v << k) +| c) >>u k)` (and `(v << k) >>u k`) to `v & (mask >> k)` (or `v` when
-/// its upper `k` bits are already known zero) whenever `0 <= c < (1 << k)` cannot carry into bit `k`.
-fn try_fold_lshr_shl_pack(
-    func: &Function,
-    kb: &mut LazyKnownBits<'_>,
-    res_ty: TypeId,
-    bits: u8,
-    a: ValueId,
-    k: u32,
-) -> Option<Action> {
-    if k == 0 || k >= u32::from(bits) {
-        return None;
-    }
-    let mask = mask_bits(u128::MAX, bits);
-    let low_k_mask = (1u128 << k) - 1;
-    let hi_mask = mask & !low_k_mask;
-    let rem_mask = mask >> k;
-
-    let match_shl_k = |val: ValueId| -> Option<ValueId> {
-        let sdef = defining_inst(func, val)?;
-        if sdef.op != Opcode::Shl {
-            return None;
-        }
-        let sops = func.inst_raw_operands(&sdef);
-        if sops.len() < 2 {
-            return None;
-        }
-        let (sk, _) = const_int_of(func, ValueId::new(sops[1]))?;
-        (sk == u128::from(k)).then_some(ValueId::new(sops[0]))
-    };
-
-    let def = defining_inst(func, a)?;
-    let v = match def.op {
-        Opcode::Shl => match_shl_k(a)?,
-        Opcode::Add | Opcode::Or | Opcode::Xor => {
-            let dops = func.inst_raw_operands(&def);
-            if dops.len() < 2 {
-                return None;
-            }
-            let (l, r) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
-            let (sh_cand, other) = if let Some(v) = match_shl_k(l) {
-                (v, r)
-            } else {
-                (match_shl_k(r)?, l)
-            };
-            let fits_low_k = if let Some((c, _)) = const_int_of(func, other) {
-                ((c & mask) & hi_mask) == 0
-            } else {
-                let (oz, _) = kb.get(func, other, mask);
-                (oz & hi_mask) == hi_mask
-            };
-            if !fits_low_k {
-                return None;
-            }
-            sh_cand
-        }
-        _ => return None,
-    };
-
-    let v_hi_mask = mask & !rem_mask;
-    let (vz, _) = kb.get(func, v, mask);
-    if v_hi_mask == 0 || (vz & v_hi_mask) == v_hi_mask {
-        Some(Action::ReplaceWithValue(v))
-    } else {
-        Some(Action::RewriteBinary {
-            op: Opcode::And,
-            flags: InstFlags::NONE,
-            lhs: v,
-            rhs_const: rem_mask,
-            ty: res_ty,
-        })
-    }
 }
 
 /// Folds `And`/`Or` of two relational `ICmp`s comparing the same integer `x` against constants

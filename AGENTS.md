@@ -52,5 +52,6 @@ This repository ships an automated pre-push regression and documentation freshne
 Do **not** push if any benchmark above regresses materially—profile, fix the root cause, and re-measure first.
 
 ## Commit & Workspace Hygiene
+- **File size limit (`< 2,000` lines/file):** `.githooks/pre-commit` enforces a strict `< 2,000` lines-per-file cap (`<= 1,999`) on all new and under-limit source files, and blocks growing legacy files already `>= 2,000` lines (split new passes/helpers/tests into dedicated submodules instead of growing oversized files).
 - Never touch unrelated directories owned by sibling sessions (for example `demos/`).
 - Include before/after benchmark numbers in the commit message or PR description for any performance-sensitive change.

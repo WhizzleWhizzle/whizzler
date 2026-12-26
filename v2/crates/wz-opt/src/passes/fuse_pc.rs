@@ -47,6 +47,9 @@ use crate::pipeline::{
     PreservedAnalyses, cfg_has_rpo_back_edge,
 };
 
+#[path = "fuse_pc_helpers.rs"]
+mod fuse_pc_helpers;
+
 /// Maximum number of fused helper functions synthesized per module.
 const MAX_FUSED_HELPERS: usize = 8;
 /// Maximum live instructions in a classified Producer or Consumer function.
@@ -229,10 +232,22 @@ impl ModulePass for FuseProducerConsumerPass {
                 };
                 match pair {
                     CallerPair::Direct(dp) => {
+                        let Some(param_alias_key) =
+                            fuse_pc_helpers::compute_direct_helper_param_flags(
+                                module,
+                                caller_id,
+                                &dp,
+                                &producers[&dp.prod_fid],
+                                effects,
+                            )
+                        else {
+                            break;
+                        };
                         let key = DirectHelperKey {
                             prod_fid: dp.prod_fid,
                             cons_fid: dp.cons_fid,
                             shared_param_map: dp.c_arg_to_p_param.clone(),
+                            param_alias_key: param_alias_key.clone(),
                         };
                         let helper_fid = if let Some(&cached) = direct_helper_cache.get(&key) {
                             cached
@@ -243,6 +258,7 @@ impl ModulePass for FuseProducerConsumerPass {
                                 &producers[&dp.prod_fid],
                                 &consumers[&dp.cons_fid],
                                 &consumers,
+                                &param_alias_key,
                                 effects,
                                 cfg,
                                 helper_count,
@@ -305,12 +321,26 @@ impl ModulePass for FuseProducerConsumerPass {
                         if !post_call_ok {
                             break;
                         }
+                        let Some(inner_param_alias_key) =
+                            fuse_pc_helpers::compute_sync_inner_helper_param_flags(
+                                module,
+                                caller_id,
+                                sinfo,
+                                pinfo,
+                                &sp,
+                                &inner_dp,
+                                effects,
+                            )
+                        else {
+                            break;
+                        };
                         let cache_key = SyncHelperKey {
                             sync_fid: sp.sync_fid,
                             cons_fid: sp.cons_fid,
                             c_src_param_idx: sp.c_src_param_idx,
                             inner_shared_param_map: inner_dp.c_arg_to_p_param.clone(),
                             ctx_field_arg_mapping: ctx_field_arg_mapping.clone(),
+                            inner_param_alias_key: inner_param_alias_key.clone(),
                         };
                         let sync_helper_fid = if let Some(&cached) =
                             sync_helper_cache.get(&cache_key)
@@ -321,6 +351,7 @@ impl ModulePass for FuseProducerConsumerPass {
                                 prod_fid: inner_dp.prod_fid,
                                 cons_fid: inner_dp.cons_fid,
                                 shared_param_map: inner_dp.c_arg_to_p_param.clone(),
+                                param_alias_key: inner_param_alias_key.clone(),
                             };
                             let inner_fused_fid = if let Some(&cached) =
                                 direct_helper_cache.get(&inner_key)
@@ -336,6 +367,7 @@ impl ModulePass for FuseProducerConsumerPass {
                                     pinfo,
                                     cinfo,
                                     &consumers,
+                                    &inner_param_alias_key,
                                     effects,
                                     cfg,
                                     helper_count,
@@ -371,6 +403,7 @@ impl ModulePass for FuseProducerConsumerPass {
                             &sp,
                             sinfo,
                             sync_helper_fid,
+                            effects,
                         ) {
                             any_changed = true;
                         } else {
@@ -1124,41 +1157,6 @@ fn match_sync_iv_step_one(func: &Function, back_v: ValueId, p_iv: ValueId) -> Op
     }
 }
 
-/// When `back_v` comes from `UAddOverflow(p_iv, 1)`, verifies that `latch` exits the loop
-/// cleanly when the overflow flag (`ExtractResult(pair, 1)`) is true (never wrapping back to `hdr`)!
-fn verify_uadd_ovf_exits_loop(
-    func: &Function,
-    latch: BlockId,
-    loop_set: &FxHashSet<BlockId>,
-    pair: ValueId,
-) -> bool {
-    let term = func.blocks[latch.index()].last_inst;
-    if !term.is_valid() || func.insts[term.index()].op != Opcode::Branch {
-        return false;
-    }
-    let bops = func.inst_raw_operands(&func.insts[term.index()]);
-    let cond = ValueId::new(bops[0]);
-    let bt = BlockId::new(bops[1]);
-    let bf = BlockId::new(bops[2]);
-    let Some(cm) = func.value_meta(cond) else {
-        return false;
-    };
-    if cm.flags.contains(ValueFlags::IS_PARAM) {
-        return false;
-    }
-    let ci = func.insts[cm.def as usize];
-    if ci.op == Opcode::ExtractResult
-        && ci.aux == 1
-        && func
-            .inst_raw_operands(&ci)
-            .first()
-            .is_some_and(|&w| ValueId::new(w) == pair)
-    {
-        return !loop_set.contains(&bt) && !is_cold_term(func, bt) && loop_set.contains(&bf);
-    }
-    false
-}
-
 fn classify_sync_wrapper(
     func: &Function,
     producers: &FxHashMap<FuncId, ProducerInfo>,
@@ -1170,7 +1168,7 @@ fn classify_sync_wrapper(
     if !cfg_has_rpo_back_edge(cache.cfg(func)) {
         return None;
     }
-    let (cfg_info, _dom, loops, _cold) = cache.cfg_dom_loops_cold_tiers(func, None);
+    let (cfg_info, dom, loops, _cold) = cache.cfg_dom_loops_cold_tiers(func, None);
 
     for lp in &loops.loops {
         if !lp.children.is_empty() || lp.latches.len() != 1 {
@@ -1223,11 +1221,16 @@ fn classify_sync_wrapper(
             let Some(ovf_pair) = match_sync_iv_step_one(func, back_v, phi.result) else {
                 continue;
             };
-            if let Some(pair) = ovf_pair
-                && !verify_uadd_ovf_exits_loop(func, latch, &loop_set, pair)
-            {
-                continue;
-            }
+            let ovf_exit = if let Some(pair) = ovf_pair {
+                let Some(kind) = fuse_pc_helpers::verify_uadd_ovf_exits_loop(
+                    func, cfg_info, hdr, latch, &loop_set, pair,
+                ) else {
+                    continue;
+                };
+                Some(kind)
+            } else {
+                None
+            };
 
             // Check `dst_arg == arr_base(ctx) + p_iv * stride`.
             let Some((ctx_param_idx, arr_ptr_field_off, arr_elem_stride)) =
@@ -1237,8 +1240,9 @@ fn classify_sync_wrapper(
             };
 
             // Check loop exit condition strictly proves inclusive `..=idx_param`!
-            if let Some((idx_param_idx, inclusive_end)) = match_sync_loop_bound(
+            if let Some((idx_param_idx, inclusive_end)) = fuse_pc_helpers::match_sync_loop_bound(
                 func,
+                dom,
                 &lp.blocks,
                 &loop_set,
                 hdr,
@@ -1246,6 +1250,7 @@ fn classify_sync_wrapper(
                 call_p_bb,
                 phi.result,
                 back_v,
+                ovf_exit,
             ) {
                 matched_iv = Some((
                     phi.result,
@@ -1294,146 +1299,6 @@ fn classify_sync_wrapper(
             inclusive_end,
             entry_noop_guard,
         });
-    }
-    None
-}
-
-fn match_sync_loop_bound(
-    func: &Function,
-    loop_blocks: &[BlockId],
-    loop_set: &FxHashSet<BlockId>,
-    loop_hdr: BlockId,
-    loop_latch: BlockId,
-    call_p_bb: BlockId,
-    p_iv: ValueId,
-    p_next: ValueId,
-) -> Option<(usize, bool)> {
-    for &bb in loop_blocks {
-        // A top-tested header branch executes strictly BEFORE `call_p_iid` ONLY when
-        // `call_p_bb != loop_hdr`; if `call_p_bb == loop_hdr` (e.g. a 1-block loop where
-        // `loop_hdr == loop_latch == call_p_bb`), the terminator branch executes AFTER
-        // `call_p_iid` and MUST be analyzed as a bottom-tested latch check!
-        let is_top_check = bb == loop_hdr && call_p_bb != loop_hdr;
-        let is_bottom_check = bb == loop_latch && (bb != loop_hdr || call_p_bb == loop_hdr);
-        if !is_top_check && !is_bottom_check {
-            continue;
-        }
-        let term = func.blocks[bb.index()].last_inst;
-        if !term.is_valid() || func.insts[term.index()].op != Opcode::Branch {
-            continue;
-        }
-        let ops = func.inst_raw_operands(&func.insts[term.index()]);
-        let bt = BlockId::new(ops[1]);
-        let bf = BlockId::new(ops[2]);
-        let cont_on_true =
-            if loop_set.contains(&bt) && !loop_set.contains(&bf) && !is_cold_term(func, bf) {
-                true
-            } else if loop_set.contains(&bf) && !loop_set.contains(&bt) && !is_cold_term(func, bt) {
-                false
-            } else {
-                continue;
-            };
-        let cond = ValueId::new(ops[0]);
-        let Some(cm) = func.value_meta(cond) else {
-            continue;
-        };
-        if cm.flags.contains(ValueFlags::IS_PARAM) {
-            continue;
-        }
-        let ci = func.insts[cm.def as usize];
-        if ci.op != Opcode::ICmp {
-            continue;
-        }
-        let raw_pred = ICmpPred::from_u16(ci.aux)?;
-        // `cont_pred` holds when the loop CONTINUES.
-        let cont_pred = if cont_on_true {
-            raw_pred
-        } else {
-            invert_icmp_pred(raw_pred)
-        };
-        let cops = func.inst_raw_operands(&ci);
-        let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-
-        // Normalize so `lhs` is `p_iv` or `p_next`, swapping `cont_pred` when `(cl, cr)` are swapped!
-        let (lhs, rhs, eff_pred) = if cl == p_iv || cl == p_next {
-            (cl, cr, cont_pred)
-        } else if cr == p_iv || cr == p_next {
-            (cr, cl, swap_icmp_pred(cont_pred))
-        } else {
-            continue;
-        };
-
-        // Helper: matches `rhs == idx_param + 1` ONLY when proven non-overflowing (`NUW` flag).
-        let match_idx_plus_one_nuw = |v: ValueId| -> Option<usize> {
-            let vm = func.value_meta(v)?;
-            if vm.flags.contains(ValueFlags::IS_PARAM) {
-                return None;
-            }
-            let vi = func.insts[vm.def as usize];
-            if vi.op != Opcode::Add || !vi.flags.contains(InstFlags::NUW) {
-                return None;
-            }
-            let vops = func.inst_raw_operands(&vi);
-            if vops.len() < 2 {
-                return None;
-            }
-            let (x, y) = (ValueId::new(vops[0]), ValueId::new(vops[1]));
-            if let Some(pidx) = func.params.iter().position(|&p| p == x)
-                && const_int_of(func, y).is_some_and(|(c, _)| c == 1)
-            {
-                return Some(pidx);
-            }
-            if let Some(pidx) = func.params.iter().position(|&p| p == y)
-                && const_int_of(func, x).is_some_and(|(c, _)| c == 1)
-            {
-                return Some(pidx);
-            }
-            None
-        };
-
-        if is_top_check {
-            // Top-tested loop header (BEFORE `call P(p_iv)`):
-            // - Continue iff `p_iv <= idx_param` (`Ule`/`Sle`) => inclusive `0..=idx_param`!
-            // - Continue iff `p_iv < idx_param + 1` (`Ult` with `NUW`) => inclusive `0..=idx_param`!
-            // NEVER accept `Ult`/`Slt`/`Ne` against `idx_param` (that is exclusive `0..idx_param`)!
-            if lhs == p_iv {
-                if let Some(pidx) = func.params.iter().position(|&p| p == rhs)
-                    && matches!(eff_pred, ICmpPred::Ule | ICmpPred::Sle)
-                {
-                    return Some((pidx, true));
-                }
-                if eff_pred == ICmpPred::Ult
-                    && let Some(pidx) = match_idx_plus_one_nuw(rhs)
-                {
-                    return Some((pidx, true));
-                }
-            }
-        } else {
-            // Bottom-tested latch (strictly AFTER `call P(p_iv)`):
-            // - Continue iff `p_iv < idx_param` (`Ult`/`Slt`) or `p_iv != idx_param` (`Ne`)
-            //   => exits right AFTER running `p_iv == idx_param` (inclusive)!
-            // - Continue iff `p_next <= idx_param` (`Ule`/`Sle`)
-            //   => runs `p_iv == idx_param`, then `p_next = idx_param + 1 > idx_param` -> exits (inclusive)!
-            // - Continue iff `p_next < idx_param + 1` (`Ult` with `NUW`) => inclusive!
-            if lhs == p_iv
-                && let Some(pidx) = func.params.iter().position(|&p| p == rhs)
-                && matches!(eff_pred, ICmpPred::Ult | ICmpPred::Slt | ICmpPred::Ne)
-            {
-                return Some((pidx, true));
-            }
-            if lhs == p_next {
-                if let Some(pidx) = func.params.iter().position(|&p| p == rhs)
-                    && matches!(eff_pred, ICmpPred::Ule | ICmpPred::Sle)
-                {
-                    return Some((pidx, true));
-                }
-                if eff_pred == ICmpPred::Ult
-                    && let Some(pidx) = match_idx_plus_one_nuw(rhs)
-                {
-                    return Some((pidx, true));
-                }
-            }
-        }
     }
     None
 }
@@ -1525,6 +1390,8 @@ struct DirectHelperKey {
     cons_fid: FuncId,
     /// For each parameter of `C`: `Some(p_idx)` if shared with `P.param[p_idx]`, else `None`.
     shared_param_map: Vec<Option<usize>>,
+    /// Per-parameter `(READ_ONLY, NO_ALIAS)` contract valid for this caller.
+    param_alias_key: fuse_pc_helpers::HelperParamAliasKey,
 }
 
 #[derive(Clone, Debug)]
@@ -1550,6 +1417,7 @@ struct SyncHelperKey {
     c_src_param_idx: usize,
     inner_shared_param_map: Vec<Option<usize>>,
     ctx_field_arg_mapping: Vec<Option<CtxFieldExpr>>,
+    inner_param_alias_key: fuse_pc_helpers::HelperParamAliasKey,
 }
 
 #[derive(Clone, Debug)]
@@ -2628,9 +2496,10 @@ fn detect_consumer_early_fast_guard(
 fn synthesize_direct_fused_helper(
     module: &mut Module,
     dp: &DirectPair,
-    pinfo: &ProducerInfo,
+    _pinfo: &ProducerInfo,
     cinfo: &ConsumerInfo,
     all_consumers: &FxHashMap<FuncId, ConsumerInfo>,
+    param_alias_key: &fuse_pc_helpers::HelperParamAliasKey,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     cfg: &OptPipelineConfig,
     helper_idx: usize,
@@ -2696,37 +2565,17 @@ fn synthesize_direct_fused_helper(
     );
     let tentative_fid = FuncId::from_usize(module.func_index.len());
     let mut helper = Function::new(tentative_fid, name, sig, meta);
-    // Propagate `READ_ONLY` and `NOALIAS` flags from `P` and `C` parameters (keeping `dst` writable!).
-    for pi in 0..prod_fn.params.len() {
-        let src_flags = prod_fn
-            .value_meta(prod_fn.params[pi])
-            .map(|m| m.flags)
-            .unwrap_or(ValueFlags::NONE);
-        let hp = helper.params[pi];
-        if pi != pinfo.dst.param_idx && src_flags.contains(ValueFlags::READ_ONLY) {
+    // Apply caller-verified `READ_ONLY` and `NO_ALIAS` flags (stripping conflicting flags on
+    // aliasing params and intersecting `READ_ONLY` on shared params).
+    for hi in 0..helper.params.len() {
+        let hp = helper.params[hi];
+        if param_alias_key.is_read_only(hi) {
             helper.values[hp.index()].flags =
                 helper.values[hp.index()].flags.union(ValueFlags::READ_ONLY);
         }
-        if src_flags.contains(ValueFlags::NO_ALIAS) {
+        if param_alias_key.is_no_alias(hi) {
             helper.values[hp.index()].flags =
                 helper.values[hp.index()].flags.union(ValueFlags::NO_ALIAS);
-        }
-    }
-    for (ci, &hi) in c_param_to_helper.iter().enumerate() {
-        if hi >= prod_fn.params.len() {
-            let src_flags = cons_fn
-                .value_meta(cons_fn.params[ci])
-                .map(|m| m.flags)
-                .unwrap_or(ValueFlags::NONE);
-            let hp = helper.params[hi];
-            if src_flags.contains(ValueFlags::READ_ONLY) {
-                helper.values[hp.index()].flags =
-                    helper.values[hp.index()].flags.union(ValueFlags::READ_ONLY);
-            }
-            if src_flags.contains(ValueFlags::NO_ALIAS) {
-                helper.values[hp.index()].flags =
-                    helper.values[hp.index()].flags.union(ValueFlags::NO_ALIAS);
-            }
         }
     }
 
@@ -2736,8 +2585,19 @@ fn synthesize_direct_fused_helper(
         .map(|&hi| helper.params[hi])
         .collect();
 
-    // Check if `C` has a pure/readonly early-exit guard (e.g. `head != null`).
-    let early_guard = detect_consumer_early_fast_guard(&cons_fn, dp.c_src_param_idx);
+    // Check if `C` has a pure/readonly early-exit guard (e.g. `head != null`), verifying all
+    // hoisted loads read only from parameters proven `READ_ONLY` in `helper` (or `.rodata`).
+    let early_guard = detect_consumer_early_fast_guard(&cons_fn, dp.c_src_param_idx).filter(
+        |(slice, _, _)| {
+            fuse_pc_helpers::early_guard_loads_safe(
+                module,
+                &cons_fn,
+                slice,
+                &c_param_to_helper,
+                param_alias_key,
+            )
+        },
+    );
 
     let entry = helper.create_block();
     let slow_bb_opt: Option<BlockId>;
@@ -4906,9 +4766,10 @@ fn callee_only_touches_args_or_alloc(
     let Some(cfn) = module.defined_func(fid) else {
         return false;
     };
+    let can_ret = fuse_pc_helpers::compute_blocks_reaching_return(cfn);
     for bi in 0..cfn.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        if cfn.blocks[bi].cold || is_cold_term(cfn, bb) {
+        if !can_ret[bi] {
             continue;
         }
         for iid in cfn.block_insts(bb) {
@@ -6971,8 +6832,14 @@ fn verify_sync_post_call_noalias_with_consumer(
                         return false;
                     };
                     if acc.param_idx != sinfo.ctx_param_idx {
-                        // Store to a non-`ctx` param of `S`: require both `NO_ALIAS` in `S` AND
-                        // in `caller` that the passed arg is a `NO_ALIAS` caller param distinct
+                        // `NO_ALIAS` on a non-`ctx` param is not transitive across pointer
+                        // indirection (`*(other + off)` could alias `arr`, `ctx`, or a global
+                        // read by `C`), so reject any indirect post-call store here!
+                        if acc.field_off.is_some() {
+                            return false;
+                        }
+                        // Direct store to a non-`ctx` param of `S`: require both `NO_ALIAS` in `S`
+                        // AND in `caller` that the passed arg is a `NO_ALIAS` caller param distinct
                         // from `caller_ctx` and every `C` pointer argument!
                         let Some(&s_caller_arg) = s_call_args.get(acc.param_idx) else {
                             return false;
@@ -7543,13 +7410,32 @@ fn rewrite_caller_direct_pair(
         .enumerate()
         .filter_map(|(pi, &ty)| (ty == TypeId::PTR && !param_is_readonly(prod_fn, pi)).then_some(pi))
         .collect();
+    let prod_can_ret = fuse_pc_helpers::compute_blocks_reaching_return(prod_fn);
     let prod_has_non_cold_call = (0..prod_fn.blocks.len()).any(|bi| {
         let bb = BlockId::from_usize(bi);
-        !prod_fn.blocks[bi].cold
-            && !is_cold_term(prod_fn, bb)
-            && prod_fn
-                .block_insts(bb)
-                .any(|iid| prod_fn.insts[iid.index()].op == Opcode::Call)
+        prod_can_ret[bi]
+            && prod_fn.block_insts(bb).any(|iid| {
+                let inst = prod_fn.insts[iid.index()];
+                match inst.op {
+                    Opcode::Call
+                    | Opcode::TailCall
+                    | Opcode::IndirectCall
+                    | Opcode::Invoke
+                    | Opcode::InlineAsm
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCmpXchg => true,
+                    Opcode::AddrOfGlobal => {
+                        inst.flags.contains(InstFlags::GLOBAL_IS_FUNC)
+                            || prod_fn
+                                .inst_raw_operands(&inst)
+                                .first()
+                                .and_then(|&raw| module.data_objects.get(DataId::new(raw).index()))
+                                .is_none_or(|d| d.writable)
+                    }
+                    _ => false,
+                }
+            })
     });
     let dst_has_field_off = pinfo.dst.field_off.is_some();
 
@@ -7632,6 +7518,7 @@ fn intervening_loads_safe_across_sync(
     sinfo: &SyncWrapperInfo,
     caller_ctx: ValueId,
     s_args: &[ValueId],
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) -> bool {
     let Some(sync_fn) = module.defined_func(sp.sync_fid) else {
         return false;
@@ -7646,10 +7533,12 @@ fn intervening_loads_safe_across_sync(
     let mut written_ctx_ranges: Vec<(i64, i64)> = Vec::new(); // (lo_off, hi_off_excl)
     let mut written_heap_ctx_fields: FxHashSet<i64> = FxHashSet::default();
     let mut writes_unknown = false;
+    let mut writes_globals = false;
 
+    let sync_can_ret = fuse_pc_helpers::compute_blocks_reaching_return(sync_fn);
     for bi in 0..sync_fn.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        if sync_fn.blocks[bi].cold || is_cold_term(sync_fn, bb) {
+        if !sync_can_ret[bi] {
             continue;
         }
         for iid in sync_fn.block_insts(bb) {
@@ -7714,6 +7603,21 @@ fn intervening_loads_safe_across_sync(
                         writes_unknown = true;
                         continue;
                     };
+                    let callee_ro = effects
+                        .and_then(|e| e.get(&callee_fid))
+                        .is_some_and(|s| s.readnone || s.readonly);
+                    if callee_ro {
+                        continue;
+                    }
+                    let mut visited_callees = FxHashSet::default();
+                    if !callee_only_touches_args_or_alloc(
+                        module,
+                        callee_fid,
+                        effects,
+                        &mut visited_callees,
+                    ) {
+                        writes_globals = true;
+                    }
                     let callee_fn = module.defined_func(callee_fid);
                     let call_ops = sync_fn.inst_raw_operands(&inst);
                     for (ai, &a_raw) in call_ops.iter().enumerate() {
@@ -7810,6 +7714,16 @@ fn intervening_loads_safe_across_sync(
                 else {
                     return false;
                 };
+                // If `sync_fn` calls a non-readonly callee not proven free of global writes,
+                // reject any intervening load that could read a writable global (anything not
+                // rooted at a caller `NO_ALIAS` param, `NoEscape` slot, or read-only global).
+                if writes_globals
+                    && !fuse_pc_helpers::ptr_disjoint_from_writable_globals(
+                        module, caller, &escapes, load_ptr,
+                    )
+                {
+                    return false;
+                }
                 // Case 1: Load of a field directly on `caller_ctx` (e.g. `ctx.acc.ptr` at 216,
                 // `ctx.acc.len` at 224, `ctx.evaluator` at 608).
                 let (lroot, loff) = decompose_ptr_const_offset(caller, load_ptr);
@@ -7865,6 +7779,7 @@ fn rewrite_caller_sync_pair(
     sp: &SyncPair,
     sinfo: &SyncWrapperInfo,
     sync_helper_fid: FuncId,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) -> bool {
     let Some(caller_ref) = module.defined_func(caller_id) else {
         return false;
@@ -7882,7 +7797,9 @@ fn rewrite_caller_sync_pair(
     let Some(&caller_ctx) = s_args.get(sinfo.ctx_param_idx) else {
         return false;
     };
-    if !intervening_loads_safe_across_sync(module, caller_ref, sp, sinfo, caller_ctx, &s_args) {
+    if !intervening_loads_safe_across_sync(
+        module, caller_ref, sp, sinfo, caller_ctx, &s_args, effects,
+    ) {
         return false;
     }
 
@@ -8836,17 +8753,18 @@ mod tests {
             fb.finish();
         }
         let mut m = mb.finish();
+        let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
         if let Some(f) = m.defined_func_mut(prod) {
             let p0 = f.params[0];
             let p1 = f.params[1];
-            f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
-            f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+            f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
+            f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
         }
         if let Some(f) = m.defined_func_mut(cons) {
             let p0 = f.params[0];
             let p1 = f.params[1];
-            f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
-            f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+            f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
+            f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
         }
         (m, entry)
     }
@@ -9219,12 +9137,13 @@ mod tests {
                 fb.finish();
             }
             let mut m = mb.finish();
+            let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
             for fid in [prod, cons] {
                 if let Some(f) = m.defined_func_mut(fid) {
                     let p0 = f.params[0];
                     let p1 = f.params[1];
-                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
-                    f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
+                    f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
                 }
             }
             let expected = run_interp(&m, main_f);
@@ -10771,12 +10690,13 @@ mod tests {
                 }
 
                 let mut m = mb.finish();
+                let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
                 for fid in [prod, cons] {
                     if let Some(f) = m.defined_func_mut(fid) {
                         let p0 = f.params[0];
                         let p1 = f.params[1];
-                        f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
-                        f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+                        f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
+                        f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
                     }
                 }
                 let expected = run_interp(&m, main_f);
@@ -11161,15 +11081,16 @@ mod tests {
             }
 
             let mut m = mb.finish();
+            let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
             for fid in [prod, cons] {
                 if let Some(f) = m.defined_func_mut(fid) {
                     let p0 = f.params[0];
-                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
+                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
                 }
             }
             if let Some(f) = m.defined_func_mut(prod) {
                 let p1 = f.params[1];
-                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
             }
 
             let mut opt = m.clone();
@@ -11530,15 +11451,16 @@ mod tests {
             }
 
             let mut m = mb.finish();
+            let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
             for fid in [prod, cons] {
                 if let Some(f) = m.defined_func_mut(fid) {
                     let p0 = f.params[0];
-                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
+                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
                 }
             }
             if let Some(f) = m.defined_func_mut(prod) {
                 let p1 = f.params[1];
-                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
             }
 
             let expected = run_interp(&m, main_f);
@@ -12391,7 +12313,15 @@ mod tests {
             };
             let s_args = [cfn.params[0], cfn.params[1]];
             assert!(
-                !intervening_loads_safe_across_sync(&m, cfn, &sp, &sinfo, cfn.params[0], &s_args),
+                !intervening_loads_safe_across_sync(
+                    &m,
+                    cfn,
+                    &sp,
+                    &sinfo,
+                    cfn.params[0],
+                    &s_args,
+                    None,
+                ),
                 "Minor #1 (mode={mode}): V128 overlap / non-const memset MUST return false!"
             );
         }
@@ -12726,15 +12656,16 @@ mod tests {
             }
 
             let mut m = mb.finish();
+            let ro_na = ValueFlags::READ_ONLY.union(ValueFlags::NO_ALIAS);
             for fid in [prod, cons] {
                 if let Some(f) = m.defined_func_mut(fid) {
                     let p0 = f.params[0];
-                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ValueFlags::READ_ONLY);
+                    f.values[p0.index()].flags = f.values[p0.index()].flags.union(ro_na);
                 }
             }
             if let Some(f) = m.defined_func_mut(prod) {
                 let p1 = f.params[1];
-                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ValueFlags::READ_ONLY);
+                f.values[p1.index()].flags = f.values[p1.index()].flags.union(ro_na);
             }
             let expected = run_interp(&m, main_f);
             let mut opt = m.clone();

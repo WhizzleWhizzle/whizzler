@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Enforce a < 2,000 lines-per-file cap on staged source files.
+# - Any newly added file or file under 2,000 lines at HEAD must stay strictly < 2,000 lines (<= 1,999).
+# - Legacy files already >= 2,000 lines at HEAD may not grow (ratchet); split new code into a submodule.
+# Allow explicit emergency bypass only when intentionally requested by a human.
+if [ "${WHIZZLER_SKIP_LINE_LIMIT:-0}" = "1" ]; then
+  echo "[pre-commit] WHIZZLER_SKIP_LINE_LIMIT=1 set; skipping 2,000-line file limit."
+  exit 0
+fi
+
+MAX_LINES=1999
+
+is_source_file() {
+  case "$1" in
+    *.rs|*.py|*.sh|*.bash|*.zsh|*.c|*.cc|*.cpp|*.cxx|*.h|*.hh|*.hpp|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.go|*.rb|*.swift|*.m|*.mm)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+git_line_count() {
+  local spec="$1"
+  git cat-file -p "$spec" 2>/dev/null | wc -l | tr -d ' '
+}
+
+HAS_HEAD=0
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  HAS_HEAD=1
+fi
+
+HAS_MERGE_HEAD=0
+if git rev-parse --verify MERGE_HEAD >/dev/null 2>&1; then
+  HAS_MERGE_HEAD=1
+fi
+
+VIOLATIONS=()
+
+while IFS= read -r -d '' file; do
+  if ! is_source_file "$file"; then
+    continue
+  fi
+
+  staged_lines=$(git_line_count ":$file")
+  if [ "$staged_lines" -le "$MAX_LINES" ]; then
+    continue
+  fi
+
+  # Check if this is an existing legacy file already >= 2,000 lines at HEAD (or MERGE_HEAD during a merge).
+  baseline=0
+  if [ "$HAS_HEAD" -eq 1 ] && git cat-file -e "HEAD:$file" 2>/dev/null; then
+    baseline=$(git_line_count "HEAD:$file")
+  fi
+  if [ "$HAS_MERGE_HEAD" -eq 1 ] && git cat-file -e "MERGE_HEAD:$file" 2>/dev/null; then
+    merge_lines=$(git_line_count "MERGE_HEAD:$file")
+    if [ "$merge_lines" -gt "$baseline" ]; then
+      baseline="$merge_lines"
+    fi
+  fi
+
+  if [ "$baseline" -gt "$MAX_LINES" ]; then
+    if [ "$staged_lines" -gt "$baseline" ]; then
+      VIOLATIONS+=("$file: $staged_lines lines (legacy file was $baseline lines; cannot grow >= 2,000 — split new code into a submodule)")
+    fi
+  else
+    VIOLATIONS+=("$file: $staged_lines lines (exceeds limit of $MAX_LINES lines — must be < 2,000 lines)")
+  fi
+done < <(git diff --cached --name-only --diff-filter=AM -z)
+
+if [ "${#VIOLATIONS[@]}" -gt 0 ]; then
+  echo "[pre-commit] ERROR: staged source file(s) violate the < 2,000 lines/file limit:" >&2
+  for v in "${VIOLATIONS[@]}"; do
+    echo "  - $v" >&2
+  done
+  echo "[pre-commit] Split large modules into smaller submodules (< 2,000 lines each) before committing." >&2
+  exit 1
+fi
