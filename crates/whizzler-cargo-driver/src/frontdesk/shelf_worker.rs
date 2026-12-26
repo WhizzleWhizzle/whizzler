@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::envplan::child::ConductorEnv;
+#[cfg(unix)]
 use crate::rustcwrap::depot_route::{StagedOutput, StagedUnit};
 use whizzler_depot::HexKey;
 
