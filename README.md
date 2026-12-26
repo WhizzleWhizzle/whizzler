@@ -1,6 +1,6 @@
 > [!NOTE]
 > **[We’re still in Beta]**
-> In `v1.0.5`, Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 stdarch intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** (including `ring`, `rustls`, `wasmtime`, `polars-sql`, `gemm`, `opendal`, `tiny-skia`, `wide`, and `fearless_simd`). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
+> **New in `v1.0.5` — Top 3,000 crates faster than Cargo, zero LLVM fallbacks, 100% completed `stdarch` intrinsics:** Whizzler natively lowers **100% of non-SVE ARM64 and SSE–AVX2 x86-64 `stdarch` intrinsics** and passes **5,798 / 5,798 (100.0%) host-compatible Top-3,000 crates.io builds across Debug & Release with `0` LLVM fallbacks** — **1.41× faster Cold Debug than Cargo** (`31.5 min` saved across `2,897` crates) and **2.21× faster Release** on flagship heavy crates ([Top 3,000 Crates Report](docs/benchmarks-top3000.md)). Remaining niche platform intrinsics (SVE, AVX-512, AMX) continue to be ported toward v1.1, and full inline-assembly (`asm!`/`global_asm!`) ISA and directive coverage across ARM64 and x86-64 (~1,100–1,400 ARM64 and ~1,500+ x86-64 mnemonics) is targeted for the v1.2 release.
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
@@ -27,6 +27,17 @@
 <p align="center">
   Rust compiler built from scratch — faster builds, faster binaries, smaller footprint, proven to the core, zero Cargo changes. <strong>Drop-in replacement for <code>cargo</code>.</strong>
 </p>
+
+---
+
+## Top 3,000 Crates Faster Than Cargo · Zero LLVM Fallbacks · 100% `stdarch` Intrinsics
+
+| Milestone (`v1.0.5`) | Result | Details |
+|---|---:|---|
+| **Top 3,000 crates.io (Debug & Release)** | **5,798 / 5,798 (100.0%)** | Every host-compatible build passes under `WHIZZLER_STRICT=1` across **261,549** verified artifacts ([Full Top 3,000 Report](docs/benchmarks-top3000.md)) |
+| **Faster than Cargo across crates.io** | **1.41× / 2.21×** | **1.41×** aggregate Cold Debug across 2,897 crates (`4,625.69 s` vs `6,513.54 s`, **31.5 min saved**, **99.8%** `>= 1.00×`) · **2.21×** Release on flagship heavy crates |
+| **LLVM Fallbacks** | **0** | Zero LLVM fallbacks and **0** unresolved `llvm.*` symbols across every compiled `.rlib`, `.o`, `.dylib`, and binary |
+| **Completed `std::arch` Intrinsics** | **100%** | Full native lowering for all non-SVE ARM64 (NEON, Crypto, FP16, FCMA, DOTPROD) and SSE–AVX2 x86-64 intrinsics |
 
 ---
 
@@ -217,7 +228,7 @@ Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`
 
 ![Upstream Rust verification bento card: 7,029/7,029 stdlib (100%), 497/497 Top 500 crates (0 fallbacks), 21,867/21,970 rustc tests/ui (99.53%), self-hosted rustc 1.60x startup with 0 MB libLLVM, plus macOS ARM64 and Windows x86-64 gate totals](docs/assets/table-verification.png)
 
-- **Top 3,000 crates.io strict gate (`v1.0.5`, macOS ARM64):** **5,798 / 5,798 (100.0%)** host-compatible Debug & Release builds (`2,899` Debug + `2,899` Release across 3,000 unique crates) pass under `WHIZZLER_STRICT=1` with **0 LLVM fallbacks**, **0 failures**, and **0 unresolved `llvm.*` symbols** across **261,549** scanned `.rlib`/`.o`/`.dylib`/binary artifacts — including **`ring 0.17.14`** (`1.25×` Debug / `1.23×` Release), **`tiny-skia 0.12.0`** (`1.52×` Debug / `1.73×` Release), **`wasmtime 52.0.1`** (`1.57×` Debug / `2.53×` Release), **`polars-sql 0.55.2`** (`1.72×` Debug / `3.20×` Release), **`datafusion-datasource-arrow 56.0.0`** (`1.60×` Debug / `3.23×` Release), **`gemm 0.19.0`** (Apple AMX / NEON FCMA / FP16), and **`opendal 0.60.0`** (`ctor` `.pushsection`) with bit-identical runtime parity ([Top 3,000 Crates report](docs/benchmarks-top3000.md)).
+- **Top 3,000 crates.io strict gate (`v1.0.5`, macOS ARM64):** **5,798 / 5,798 (100.0%)** host-compatible Debug & Release builds (`2,899` Debug + `2,899` Release across 3,000 unique crates) pass under `WHIZZLER_STRICT=1` with **0 LLVM fallbacks**, **0 failures**, and **0 unresolved `llvm.*` symbols** across **261,549** scanned `.rlib`/`.o`/`.dylib`/binary artifacts, running **1.41× faster in Cold Debug** (`4,625.69 s` vs `6,513.54 s`, 31.5 min saved) and **2.21× faster in Release** on flagship heavy crates ([Top 3,000 Crates report](docs/benchmarks-top3000.md)).
 
 Full per-suite breakdown and reproducibility scripts: [docs/verification.md](docs/verification.md).
 
