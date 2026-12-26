@@ -572,9 +572,9 @@ fn parse_setcc_opcode(mnem: &str) -> Option<u8> {
     }
 }
 
-fn lookup_mem_sys(
-    mnem: &str,
-) -> Option<(Option<u8>, bool, &'static [u8], u8, SysImplicit)> {
+type MemSysEntry = (Option<u8>, bool, &'static [u8], u8, SysImplicit);
+
+fn lookup_mem_sys(mnem: &str) -> Option<MemSysEntry> {
     match mnem {
         "ldmxcsr" => Some((None, false, &[0x0F, 0xAE], 2, SysImplicit::None)),
         "stmxcsr" => Some((None, false, &[0x0F, 0xAE], 3, SysImplicit::None)),

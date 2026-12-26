@@ -576,10 +576,6 @@ mod imp {
 
     pub fn flush_pending(_sock_path: &Path) {}
 
-    pub(crate) fn enqueue_raw_frame(_sock_path: &Path, _bytes: &[u8]) -> bool {
-        false
-    }
-
     pub fn enqueue_shelve(_sock_path: &Path, _req: &ShelvePayload) -> bool {
         false
     }

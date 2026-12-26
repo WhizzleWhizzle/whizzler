@@ -614,6 +614,7 @@ fn touch_mtime_preserving_mode(path: &Path, when: SystemTime) -> std::io::Result
         let mut perms = meta.permissions();
         let was_readonly = perms.readonly();
         if was_readonly {
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             std::fs::set_permissions(path, perms.clone())?;
         }

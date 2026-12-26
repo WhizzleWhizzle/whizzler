@@ -76,6 +76,7 @@ pub(crate) struct DepotInner {
     pub(crate) opts: DepotOptions,
     pub(crate) real_root: OnceLock<PathBuf>,
     pub(crate) claimed: OnceLock<()>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) depot_dev: OnceLock<u64>,
     pub(crate) clone_memo: CloneMemo,
     pub(crate) exdev_noted: AtomicBool,

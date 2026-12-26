@@ -3185,13 +3185,18 @@ fn fold_const_init_slot_loads(
             && len > 0
             && off.saturating_add(len) <= slot_size
         {
-            for k in off..off + len {
-                if let Some(prev) = byte_write_bb[c][k] {
+            for (k, slot_bb) in byte_write_bb[c]
+                .iter_mut()
+                .enumerate()
+                .take(off + len)
+                .skip(off)
+            {
+                if let Some(prev) = *slot_bb {
                     if prev != bb {
                         byte_multi_write[c] |= 1u64 << k;
                     }
                 } else {
-                    byte_write_bb[c][k] = Some(bb);
+                    *slot_bb = Some(bb);
                 }
             }
         } else {
@@ -3306,9 +3311,9 @@ fn fold_const_init_slot_loads(
                 wbs.insert(wb);
             }
         }
-        for k in 0..slot_size {
+        for (k, &wb_opt) in byte_write_bb[c][..slot_size].iter().enumerate() {
             if (byte_multi_write[c] & (1u64 << k)) == 0
-                && let Some(wb) = byte_write_bb[c][k]
+                && let Some(wb) = wb_opt
                 && cand_load_blocks[c].iter().any(|&lb| lb != wb)
             {
                 wbs.insert(wb);
@@ -5300,8 +5305,8 @@ fn split_const_prefix_before_dyn_tail(
 
     // Collect all constant-offset accesses and validate every use of `const_ptrs` and `dyn_ptrs`.
     // `(iid, off, size, is_load, val_if_store)`
-    let mut const_acc: FxHashMap<usize, Vec<(InstId, u32, u32, bool, Option<ValueId>)>> =
-        FxHashMap::default();
+    type ConstSlotAccess = (InstId, u32, u32, bool, Option<ValueId>);
+    let mut const_acc: FxHashMap<usize, Vec<ConstSlotAccess>> = FxHashMap::default();
     // `(dyn_load_iid, base_off, elem_size, idx_val)`
     let mut dyn_loads: FxHashMap<usize, Vec<(InstId, u32, u32, ValueId)>> = FxHashMap::default();
     let mut dyn_ptr_insts: FxHashMap<usize, Vec<(InstId, u32)>> = FxHashMap::default();

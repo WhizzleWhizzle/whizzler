@@ -1660,6 +1660,30 @@ fn revert_to_baseline_restores_pristine_snapshot_without_compile_and_advances_st
 }
 
 #[test]
+fn non_unix_source_stamp_matches_unchanged_file_even_with_live_delta() {
+    let tree = Tree::new("non-unix-stamp");
+    let full = SourceStamp::of(&tree.lib_rs).unwrap();
+    // Simulate a Windows-style SourceStamp where Unix inode metadata is absent (0, 0, 0).
+    let win_stamp = SourceStamp { dev: 0, ino: 0, ctime_ns: 0, ..full };
+    assert_eq!(
+        win_stamp.check_allowing_revert(&tree.lib_rs, || true),
+        StampCheck::Match,
+        "untouched file with matching len, mtime, and content hash must stay Match even with a live delta"
+    );
+    // Same-size, same-mtime content edit is still caught via content_hash.
+    let orig_mtime = std::fs::metadata(&tree.lib_rs).unwrap().modified().unwrap();
+    let edited = b"pub fn v() -> u32 { 2 }\n";
+    assert_eq!(edited.len() as u64, win_stamp.len);
+    std::fs::write(&tree.lib_rs, edited).unwrap();
+    std::fs::File::options().write(true).open(&tree.lib_rs).unwrap().set_modified(orig_mtime).unwrap();
+    assert_eq!(
+        win_stamp.check_allowing_revert(&tree.lib_rs, || true),
+        StampCheck::Changed,
+        "same-size same-mtime content change must still report Changed"
+    );
+}
+
+#[test]
 fn splice_skip_sentinel_prevents_duplicate_in_cargo_splice_and_expires_on_new_edit() {
     let tree = Tree::new("splice-skip");
     let plugin_file = tree.root.join("libwhizzler_v2.dylib");

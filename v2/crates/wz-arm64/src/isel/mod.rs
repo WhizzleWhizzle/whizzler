@@ -283,6 +283,9 @@ enum ValState {
     SymAddr { sym: SymRef, got: bool },
 }
 
+type HoistedVConstsPlan = FxHashMap<MBlock, Vec<([u8; 16], Vec<MBlock>)>>;
+type HoistedVConsts = FxHashMap<[u8; 16], Vec<(MBlock, VReg, Vec<MBlock>)>>;
+
 pub(crate) struct Lower<'a> {
     pub mi: &'a ModuleInfo<'a>,
     pub f: &'a Function,
@@ -323,9 +326,9 @@ pub(crate) struct Lower<'a> {
     /// Loop-invariant constant 16-byte vector patterns (`ConstVec` / `VecSplat(const)`)
     /// keyed by dominating machine block where each constant should be hoisted, along with
     /// the exact verified vec-clobber-free loop `use_blocks`.
-    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<([u8; 16], Vec<MBlock>)>>,
+    hoisted_vconsts_plan: HoistedVConstsPlan,
     /// Pre-materialized hoisted vector constants `[u8; 16] -> [(def_mblock, VReg, use_blocks)]`.
-    hoisted_vconsts: FxHashMap<[u8; 16], Vec<(MBlock, VReg, Vec<MBlock>)>>,
+    hoisted_vconsts: HoistedVConsts,
     pub frame_objs: Vec<FrameObj>,
     pub out_args: u32,
     ret_regs: Vec<Vec<PReg>>,
@@ -378,8 +381,8 @@ pub struct LowerScratch {
     shrn_movemask_vals: Vec<bool>,
     hoisted_imms_plan: FxHashMap<MBlock, Vec<u64>>,
     hoisted_imms: FxHashMap<u64, (MBlock, VReg)>,
-    hoisted_vconsts_plan: FxHashMap<MBlock, Vec<([u8; 16], Vec<MBlock>)>>,
-    hoisted_vconsts: FxHashMap<[u8; 16], Vec<(MBlock, VReg, Vec<MBlock>)>>,
+    hoisted_vconsts_plan: HoistedVConstsPlan,
+    hoisted_vconsts: HoistedVConsts,
     frame_objs: Vec<FrameObj>,
     entry_actions: FxHashMap<MBlock, Vec<EntryAction>>,
     lp_direct: FxHashMap<u32, (VReg, VReg)>,

@@ -1275,7 +1275,7 @@ impl FunctionPass for InstCombinePass {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
-                            kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                            kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                         }
@@ -1293,7 +1293,7 @@ impl FunctionPass for InstCombinePass {
                             push_dirty(u_iid, next_dirty, dirty_stamp);
                         }
                         if *kb_computed && !touched_buf.is_empty() {
-                            kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                            kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                         }
@@ -1957,7 +1957,7 @@ impl FunctionPass for InstCombinePass {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
                             if !touched_buf.is_empty() {
-                                kb_storage.propagate_from(func, u, &touched_buf, &mut |ref_iid| {
+                                kb_storage.propagate_from(func, u, touched_buf, &mut |ref_iid| {
                                     push_dirty(ref_iid, next_dirty, dirty_stamp);
                                 });
                             }
@@ -4273,7 +4273,7 @@ fn vec_upper64_provably_zero(func: &Function, v: ValueId, depth: u32) -> bool {
             let Some((_, lane, _)) = ty.vec_info() else {
                 return false;
             };
-            let lane_bytes = u32::from(lane.bytes());
+            let lane_bytes = lane.bytes();
             let start = u32::from(def.aux).saturating_mul(lane_bytes);
             let end = start.saturating_add(lane_bytes);
             let prev = ValueId::new(ops[0]);

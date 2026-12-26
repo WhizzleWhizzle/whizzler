@@ -1004,10 +1004,22 @@ fn surface_plus_toolchain_pins_the_build() {
             Some((name, line.contains("default")))
         })
         .collect();
-    // Prefer a toolchain other than the default, so the pin is visible.
+    // Prefer a recent toolchain other than the default, so the pin is visible without
+    // picking an ancient installed toolchain (e.g. 1.77.2 on newer macOS SDKs).
     let pick = names
         .iter()
-        .find(|(name, default)| !default && !name.starts_with("nightly"))
+        .rev()
+        .find(|(name, default)| {
+            !default
+                && !name.starts_with("nightly")
+                && (name.starts_with("stable")
+                    || name.starts_with("beta")
+                    || name
+                        .strip_prefix("1.")
+                        .and_then(|rest| rest.split('.').next())
+                        .and_then(|m| m.parse::<u32>().ok())
+                        .is_some_and(|minor| minor >= 85))
+        })
         .or_else(|| names.iter().find(|(_, default)| *default));
     let Some((toolchain, _)) = pick else {
         eprintln!("skipping +toolchain: no toolchain installed");
@@ -2094,7 +2106,17 @@ fn surface_c_cache_hits_on_the_second_build_script_run() {
             .filter(|l| l.starts_with("cc\t") && l.ends_with(&format!("\t{verdict}")) && l.contains("native.c"))
             .count()
     };
-    let build = |pass: &str| s.build_in(&proj, &["build"], &[("WZ_GATE_NATIVE_PASS", pass), ("WHIZZLER_TIMINGS_LOG", log.to_str().unwrap())]);
+    let build = |pass: &str| {
+        s.build_in(
+            &proj,
+            &["build"],
+            &[
+                ("WZ_GATE_NATIVE_PASS", pass),
+                ("WHIZZLER_TIMINGS_LOG", log.to_str().unwrap()),
+                ("WHIZZLER_CC_BUILTIN", "1"),
+            ],
+        )
+    };
 
     let first = build("1");
     assert_exit(&first, 0);
@@ -2149,7 +2171,17 @@ fn surface_depot_notices_stay_off_a_compilers_stderr() {
          pub const GEN: &str = env!(\"WZ_GATE_GEN\");\npub const RUSTC_RELEASE: &str = env!(\"WZ_GATE_RUSTC\");\n",
     )
     .unwrap();
-    let build = |pass: &str| s.build_in(&proj, &["build"], &[("WZ_GATE_NATIVE_PASS", pass), ("WHIZZLER_STORE", store.to_str().unwrap())]);
+    let build = |pass: &str| {
+        s.build_in(
+            &proj,
+            &["build"],
+            &[
+                ("WZ_GATE_NATIVE_PASS", pass),
+                ("WHIZZLER_STORE", store.to_str().unwrap()),
+                ("WHIZZLER_CC_BUILTIN", "1"),
+            ],
+        )
+    };
     assert_exit(&build("1"), 0);
     assert_eq!(app_output(&proj, "debug"), "sum=5 gen=42 rustc=c\n");
 

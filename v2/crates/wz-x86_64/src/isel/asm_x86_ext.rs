@@ -1037,6 +1037,7 @@ pub(super) fn emit_vex3(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_evex_512(
     enc: &mut Encoder,
     dst: VecReg,

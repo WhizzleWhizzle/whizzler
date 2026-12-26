@@ -2649,7 +2649,7 @@ mod tests {
             fb.finish();
         }
         let mut module = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target);
         let mut analyses = FunctionAnalysisCache::default();
         SinkColdDefsPass
             .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut analyses)
