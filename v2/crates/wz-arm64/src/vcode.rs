@@ -577,7 +577,7 @@ impl VCode {
             }
         }
 
-        for i in 0..n_insts {
+        for (i, live) in live_inst.iter_mut().enumerate().take(n_insts) {
             let vi = &self.insts[i];
             let ops = self.inst_ops(i);
             let mut root = vi.is_call || vi.kind.is_terminator() || !is_dce_safe_kind(&vi.kind);
@@ -602,7 +602,7 @@ impl VCode {
                 }
             }
             if root {
-                live_inst[i] = true;
+                *live = true;
                 for op in ops {
                     if let Operand::Use(v, _) = *op
                         && !live_vreg[v.index()]

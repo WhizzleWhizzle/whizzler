@@ -171,7 +171,7 @@ pub fn build_with_opt_and_scratch(
     }
 
     // Recycle previous `out` inner Vecs back into scratch pools.
-    scratch.block_pool.extend(out.blocks.drain(..));
+    scratch.block_pool.append(&mut out.blocks);
     out.ir_to_m.clear();
     out.edge_target.clear();
     out.idom.clear();

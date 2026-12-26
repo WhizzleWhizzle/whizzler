@@ -1184,10 +1184,10 @@ fn analyze_peel_const_backedge_loop(
             if inst.op == Opcode::Call {
                 if !has_children
                     || func.aux_calls.len() + 4 >= usize::from(u16::MAX)
-                    || !func
+                    || func
                         .aux_calls
                         .get(inst.aux as usize)
-                        .is_some_and(|cd| cd.funclet.is_none())
+                        .is_none_or(|cd| cd.funclet.is_some())
                 {
                     return None;
                 }
@@ -2372,7 +2372,7 @@ impl FunctionPass for SimdLoopVecPass {
                         &claimed,
                     )
                 {
-                    found = Some(SimdPlan::FusedMapWideReduce(p));
+                    found = Some(SimdPlan::FusedMapWideReduce(Box::new(p)));
                 }
                 if found.is_none() {
                     for lp in loops.loops.iter().rev() {
@@ -2445,7 +2445,7 @@ impl FunctionPass for SimdLoopVecPass {
 }
 
 enum SimdPlan {
-    FusedMapWideReduce(FusedMapWideReducePlan),
+    FusedMapWideReduce(Box<FusedMapWideReducePlan>),
     WideReduce(WideReducePlan),
     ElemMap(ElemMapPlan),
     LeSliceCopy(LeSliceCopyPlan),
@@ -3728,7 +3728,7 @@ fn match_packed_i64_dual_acc(
             return None;
         }
         let ops = func.inst_raw_operands(&i);
-        if ops.len() < 2 || !const_int_of(func, ValueId::new(ops[1])).is_some_and(|(c, _)| c == 32)
+        if ops.len() < 2 || const_int_of(func, ValueId::new(ops[1])).is_none_or(|(c, _)| c != 32)
         {
             return None;
         }
@@ -3841,7 +3841,7 @@ fn match_packed_i64_dual_acc(
             return false;
         }
         let sops = func.inst_raw_operands(&si);
-        if sops.len() < 2 || !const_int_of(func, ValueId::new(sops[1])).is_some_and(|(c, _)| c == 32)
+        if sops.len() < 2 || const_int_of(func, ValueId::new(sops[1])).is_none_or(|(c, _)| c != 32)
         {
             return false;
         }
@@ -6789,7 +6789,7 @@ fn match_inner_sum_sext(
         }
         Opcode::AShr if ops.len() >= 2 => {
             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-            if !const_int_of(func, b).is_some_and(|(c, _)| c == 32) {
+            if const_int_of(func, b).is_none_or(|(c, _)| c != 32) {
                 return None;
             }
             // `AShr(packed, 32)` -> hi_acc_idx; `AShr(Shl(packed, 32), 32)` -> lo_acc_idx.
@@ -6954,7 +6954,7 @@ fn resolve_trivial_jump_trampoline(
             _ => return None,
         }
     }
-    (inst_cnt == 1).then(|| target).flatten()
+    (inst_cnt == 1).then_some(target).flatten()
 }
 
 /// Checks whether exit edge `(ep, et)` is a Rust `slice::Iter::next()` null-pointer check
@@ -7134,7 +7134,7 @@ fn analyze_already_vec_widening_reduction(
                 return None;
             }
             let (cs, _) = const_int_of(func, init_v)?;
-            if cs < 32 || cs > 4096 || !cs.is_power_of_two() {
+            if !(32..=4096).contains(&cs) || !cs.is_power_of_two() {
                 return None;
             }
             let bm = func.value_meta(back_v)?;
@@ -7291,15 +7291,11 @@ fn analyze_already_vec_widening_reduction(
         None
     };
 
+    #[allow(clippy::too_many_arguments)]
     fn build_vec_lane_node(
-        func: &Function,
-        v: ValueId,
-        want_off: i64,
-        vty_elem: TypeId,
+        func: &Function, v: ValueId, want_off: i64, vty_elem: TypeId,
         ptr_phi_idx: &dyn Fn(ValueId) -> Option<(usize, i64)>,
-        nodes: &mut Vec<LaneNode>,
-        cache: &mut FxHashMap<ValueId, usize>,
-        depth: usize,
+        nodes: &mut Vec<LaneNode>, cache: &mut FxHashMap<ValueId, usize>, depth: usize,
     ) -> Option<usize> {
         if depth > 16 {
             return None;
@@ -7675,11 +7671,11 @@ pub(crate) fn analyze_chunked_wide_reduction(
         analyze_widening_reduction(func, cfg_info, inner_lp, cold_tiers, cfg)
     {
         // Inner loop must be fixed-count `0..CHUNK` with power-of-2 `CHUNK` in `[32, 4096]`.
-        if !const_int_of(func, sp.base.iv_start).is_some_and(|(c, _)| c == 0) {
+        if const_int_of(func, sp.base.iv_start).is_none_or(|(c, _)| c != 0) {
             return None;
         }
         let (chunk_u128, _) = const_int_of(func, sp.base.iv_end)?;
-        if chunk_u128 < 32 || chunk_u128 > 4096 || !chunk_u128.is_power_of_two() {
+        if !(32..=4096).contains(&chunk_u128) || !chunk_u128.is_power_of_two() {
             return None;
         }
         // Inner accumulators must start from constant 0.
@@ -7688,7 +7684,7 @@ pub(crate) fn analyze_chunked_wide_reduction(
                 WideScalarSlot::SingleI32 { init_val, .. }
                 | WideScalarSlot::PackedI64Pair { init_val, .. } => init_val,
             };
-            if !const_int_of(func, init_v).is_some_and(|(c, _)| c == 0) {
+            if const_int_of(func, init_v).is_none_or(|(c, _)| c != 0) {
                 return None;
             }
         }
@@ -7895,7 +7891,8 @@ pub(crate) fn analyze_chunked_wide_reduction(
                 && outer_iv.is_none()
             {
                 outer_iv = Some((phi.result, back_v));
-            } else if let Some(acc_idx) = inner.match_sum_sext(func, other) {
+            } else {
+                let acc_idx = inner.match_sum_sext(func, other)?;
                 if !seen_acc.insert(acc_idx) {
                     return None;
                 }
@@ -7906,8 +7903,6 @@ pub(crate) fn analyze_chunked_wide_reduction(
                     final_exit_val: outer_exit_val,
                     acc_idx,
                 });
-            } else {
-                return None;
             }
         } else {
             return None;
@@ -8151,8 +8146,9 @@ pub(crate) fn analyze_chunked_wide_reduction(
 
         if let Some((rem_li, guard_skip)) = found_rem_loop {
             let rem_lp = &loops.loops[rem_li];
-            if rem_lp.children.is_empty() && !outer_set.contains(&rem_lp.header) {
-                if let Some((
+            if rem_lp.children.is_empty()
+                && !outer_set.contains(&rem_lp.header)
+                && let Some((
                     rmode,
                     r_exit_bb,
                     r_exit_pred,
@@ -8175,26 +8171,26 @@ pub(crate) fn analyze_chunked_wide_reduction(
                     chunk_size,
                     &outer_end_ptrs,
                     guard_skip,
-                ) {
-                    for bb in post_bridge {
-                        all_blocks.insert(bb);
-                    }
-                    for &bb in &rem_lp.blocks {
-                        all_blocks.insert(bb);
-                    }
-                    for bb in r_extra_bbs {
-                        all_blocks.insert(bb);
-                    }
-                    rem_hdr = Some(rem_lp.header);
-                    rem_mode = rmode;
-                    final_exit_bb = r_exit_bb;
-                    final_exit_pred = r_exit_pred;
-                    skip_rem_pred = r_skip_pred;
-                    extra_exit_preds = r_extra_exit_preds;
-                    needs_nonnull_check |= r_nonnull;
-                    for (i, fv) in new_finals.into_iter().enumerate() {
-                        outer_sums[i].final_exit_val = fv;
-                    }
+                )
+            {
+                for bb in post_bridge {
+                    all_blocks.insert(bb);
+                }
+                for &bb in &rem_lp.blocks {
+                    all_blocks.insert(bb);
+                }
+                for bb in r_extra_bbs {
+                    all_blocks.insert(bb);
+                }
+                rem_hdr = Some(rem_lp.header);
+                rem_mode = rmode;
+                final_exit_bb = r_exit_bb;
+                final_exit_pred = r_exit_pred;
+                skip_rem_pred = r_skip_pred;
+                extra_exit_preds = r_extra_exit_preds;
+                needs_nonnull_check |= r_nonnull;
+                for (i, fv) in new_finals.into_iter().enumerate() {
+                    outer_sums[i].final_exit_val = fv;
                 }
             }
         }
@@ -8558,7 +8554,8 @@ fn match_chunk_remainder_loop(
                 && rem_iv.is_none()
             {
                 rem_iv = Some((phi.result, back_v));
-            } else if let Some(si) = outer_sums.iter().position(|os| os.outer_exit_val == init_v) {
+            } else {
+                let si = outer_sums.iter().position(|os| os.outer_exit_val == init_v)?;
                 // Verify `other == SExt(term_i32)`.
                 let om = func.value_meta(other)?;
                 if om.flags.contains(ValueFlags::IS_PARAM) {
@@ -8573,8 +8570,6 @@ fn match_chunk_remainder_loop(
                     return None;
                 }
                 sum_phis.push((si, phi.result, back_v, src32));
-            } else {
-                return None;
             }
         } else {
             return None;
@@ -8865,34 +8860,32 @@ fn analyze_fused_map_wide_reduce(
                         Some(cplan.chunk_size),
                     )
                     .is_some()
-                {
-                    if let Some(cons_dst_idx) = cplan
+                    && let Some(cons_dst_idx) = cplan
                         .bases
                         .iter()
                         .position(|&b| ptrs_structurally_compatible(func, prod.dst_base, b, 0))
-                    {
-                        let len_ok = cplan.total_len.is_some_and(|tl| {
-                            tl == prod.base.iv_end
-                                || ptrs_structurally_compatible(func, prod.base.iv_end, tl, 0)
-                        }) || (cplan.rem_mode == RemainderMode::None
-                            && const_int_of(func, cplan.chunks_val).is_some_and(|(cc, _)| {
-                                const_int_of(func, prod.base.iv_end)
-                                    .is_some_and(|(le, _)| le == cc * u128::from(cplan.chunk_size))
-                            }));
-                        if len_ok && bridge_blocks_have_no_outside_bad_uses(func, &prod_set, &bridge_blocks, &cplan.all_blocks) {
-                            let mut claimed_headers = vec![prod.base.hdr, cplan.outer_hdr, cplan.inner_hdr];
-                            claimed_headers.extend_from_slice(&prevec_loop_hdrs);
-                            if let Some(rh) = cplan.rem_hdr {
-                                claimed_headers.push(rh);
-                            }
-                            return Some(FusedMapWideReducePlan {
-                                prod,
-                                bridge_blocks,
-                                cons: FusedConsumer::Chunked(cplan),
-                                cons_dst_base_idx: cons_dst_idx,
-                                claimed_headers,
-                            });
+                {
+                    let len_ok = cplan.total_len.is_some_and(|tl| {
+                        tl == prod.base.iv_end
+                            || ptrs_structurally_compatible(func, prod.base.iv_end, tl, 0)
+                    }) || (cplan.rem_mode == RemainderMode::None
+                        && const_int_of(func, cplan.chunks_val).is_some_and(|(cc, _)| {
+                            const_int_of(func, prod.base.iv_end)
+                                .is_some_and(|(le, _)| le == cc * u128::from(cplan.chunk_size))
+                        }));
+                    if len_ok && bridge_blocks_have_no_outside_bad_uses(func, &prod_set, &bridge_blocks, &cplan.all_blocks) {
+                        let mut claimed_headers = vec![prod.base.hdr, cplan.outer_hdr, cplan.inner_hdr];
+                        claimed_headers.extend_from_slice(&prevec_loop_hdrs);
+                        if let Some(rh) = cplan.rem_hdr {
+                            claimed_headers.push(rh);
                         }
+                        return Some(FusedMapWideReducePlan {
+                            prod,
+                            bridge_blocks,
+                            cons: FusedConsumer::Chunked(cplan),
+                            cons_dst_base_idx: cons_dst_idx,
+                            claimed_headers,
+                        });
                     }
                 }
                 // Try Direct (non-chunked) WideReduce!
@@ -8905,44 +8898,42 @@ fn analyze_fused_map_wide_reduce(
                         None,
                     )
                     .is_some()
-                {
-                    if let Some(cons_dst_idx) = wplan
+                    && let Some(cons_dst_idx) = wplan
                         .bases
                         .iter()
                         .position(|&b| ptrs_structurally_compatible(func, prod.dst_base, b, 0))
+                {
+                    let start_ok = prod.base.iv_start == wplan.base.iv_start
+                        || (const_int_of(func, prod.base.iv_start).is_some()
+                            && const_int_of(func, prod.base.iv_start)
+                                == const_int_of(func, wplan.base.iv_start));
+                    let end_ok = prod.base.iv_end == wplan.base.iv_end
+                        || ptrs_structurally_compatible(
+                            func,
+                            prod.base.iv_end,
+                            wplan.base.iv_end,
+                            0,
+                        );
+                    let cons_set: FxHashSet<BlockId> =
+                        wplan.base.chain.iter().copied().collect();
+                    if start_ok
+                        && end_ok
+                        && bridge_blocks_have_no_outside_bad_uses(
+                            func,
+                            &prod_set,
+                            &bridge_blocks,
+                            &cons_set,
+                        )
                     {
-                        let start_ok = prod.base.iv_start == wplan.base.iv_start
-                            || (const_int_of(func, prod.base.iv_start).is_some()
-                                && const_int_of(func, prod.base.iv_start)
-                                    == const_int_of(func, wplan.base.iv_start));
-                        let end_ok = prod.base.iv_end == wplan.base.iv_end
-                            || ptrs_structurally_compatible(
-                                func,
-                                prod.base.iv_end,
-                                wplan.base.iv_end,
-                                0,
-                            );
-                        let cons_set: FxHashSet<BlockId> =
-                            wplan.base.chain.iter().copied().collect();
-                        if start_ok
-                            && end_ok
-                            && bridge_blocks_have_no_outside_bad_uses(
-                                func,
-                                &prod_set,
-                                &bridge_blocks,
-                                &cons_set,
-                            )
-                        {
-                            let mut claimed_headers = vec![prod.base.hdr, wplan.base.hdr];
-                            claimed_headers.extend_from_slice(&prevec_loop_hdrs);
-                            return Some(FusedMapWideReducePlan {
-                                prod,
-                                bridge_blocks,
-                                cons: FusedConsumer::Direct(wplan),
-                                cons_dst_base_idx: cons_dst_idx,
-                                claimed_headers,
-                            });
-                        }
+                        let mut claimed_headers = vec![prod.base.hdr, wplan.base.hdr];
+                        claimed_headers.extend_from_slice(&prevec_loop_hdrs);
+                        return Some(FusedMapWideReducePlan {
+                            prod,
+                            bridge_blocks,
+                            cons: FusedConsumer::Direct(wplan),
+                            cons_dst_base_idx: cons_dst_idx,
+                            claimed_headers,
+                        });
                     }
                 }
                 break;
@@ -9518,14 +9509,14 @@ fn emit_fused_consumer_batch<const K: usize>(
                     rhs,
                 );
                 let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                for u in 0..K {
+                for (u, vals_u) in vals.iter().enumerate().take(K) {
                     let e1 = append_val_inst(
                         func,
                         bb,
                         ext_op,
                         InstFlags::NONE,
                         vty_wide,
-                        &[vals[u][lhs].raw()],
+                        &[vals_u[lhs].raw()],
                         0,
                     );
                     let e2 = append_val_inst(
@@ -9534,7 +9525,7 @@ fn emit_fused_consumer_batch<const K: usize>(
                         ext_op,
                         InstFlags::NONE,
                         vty_wide,
-                        &[vals[u][rhs].raw()],
+                        &[vals_u[rhs].raw()],
                         0,
                     );
                     let prod = append_val_inst(
@@ -9574,14 +9565,14 @@ fn emit_fused_consumer_batch<const K: usize>(
                     src,
                 );
                 let ext_op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                for u in 0..K {
+                for (u, vals_u) in vals.iter().enumerate().take(K) {
                     let e = append_val_inst(
                         func,
                         bb,
                         ext_op,
                         InstFlags::NONE,
                         vty_wide,
-                        &[vals[u][src].raw()],
+                        &[vals_u[src].raw()],
                         0,
                     );
                     let s = u % streams;
@@ -11453,12 +11444,12 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                         dr_w_ptrs.push(pv);
                     }
                     let mut dr_i32_sums = Vec::with_capacity(n_acc);
-                    for ai in 0..n_acc {
+                    for acc_cur in v1_acc_cur.iter().take(n_acc) {
                         let (_, vf) = append_phi(
                             func,
                             v1_drain,
                             vty_wide,
-                            &[(v1_check, zero_v), (v1_hdr, v1_acc_cur[ai][0])],
+                            &[(v1_check, zero_v), (v1_hdr, acc_cur[0])],
                         );
                         let red = append_val_inst(
                             func,
@@ -11870,12 +11861,12 @@ fn emit_fused_map_wide_reduce(func: &mut Function, p: &FusedMapWideReducePlan, a
                 v1_init_w.push(pv);
             }
             let mut v1_init_accs = Vec::with_capacity(n_acc);
-            for ai in 0..n_acc {
+            for &merged in v4_merged.iter().take(n_acc) {
                 let (_, av) = append_phi(
                     func,
                     vec1_check,
                     vty_wide,
-                    &[(vec4_check, zero_v), (vec4_merge, v4_merged[ai])],
+                    &[(vec4_check, zero_v), (vec4_merge, merged)],
                 );
                 v1_init_accs.push(av);
             }
@@ -15225,7 +15216,7 @@ mod tests {
         // peel completely and verify cleanly while preserving exact interpreter output; at `-O2`,
         // outer loops with inner loops must NOT be expanded.
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let helper = mb.declare_function(
             "mix_val",
             vec![TypeId::I64, TypeId::I64],
@@ -15320,7 +15311,7 @@ mod tests {
         // At -O2, outer loops with children must NOT be expanded.
         {
             let mut m_o2 = m.clone();
-            let cfg_o2 = OptPipelineConfig::for_level(OptLevel::Default, target.clone());
+            let cfg_o2 = OptPipelineConfig::for_level(OptLevel::Default, target);
             let mut analyses = FunctionAnalysisCache::new();
             let f_o2 = m_o2.defined_func_mut(k).unwrap();
             let pres = TinyConstLoopUnrollPass
@@ -15330,7 +15321,7 @@ mod tests {
         }
 
         // At -O3, outer 2-trip loop peels completely and matches interpreter bit-for-bit.
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let mut after = diff_check_pass(
             &m,
             &TinyConstLoopUnrollPass,
@@ -15362,7 +15353,7 @@ mod tests {
     #[test]
     fn tiny_const_loop_unroll_skips_outer_loop_in_large_function_or_heavy_body() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let k = mb.declare_function(
             "large_caller_outer_loop",
             vec![TypeId::I64, TypeId::I64, TypeId::I64],
@@ -15444,7 +15435,7 @@ mod tests {
     #[test]
     fn tiny_const_loop_unroll_peels_170_inst_2_trip_outer_loop_in_medium_function() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let k = mb.declare_function(
             "medium_two_trip_outer",
             vec![TypeId::I64, TypeId::I64, TypeId::I64],
@@ -15550,15 +15541,10 @@ mod tests {
     /// Helper building a kernel with adjacent `ElemMap` (`to[i] = from[i] + a[i] - s[i]`)
     /// followed by `ChunkedWideReduce` (`CHUNK = 256`, `clamp(to[i], 0, 255)^2 * w[i]`)
     /// with either 1 or 2 weight arrays and `PerElemSExtI64` remainder loop.
+    #[allow(clippy::too_many_arguments)]
     fn build_adjacent_map_chunked_reduce_module(
-        target: TargetSpec,
-        from: &[i16],
-        a: &[i16],
-        s: &[i16],
-        w0: &[i16],
-        w1: Option<&[i16]>,
-        len: usize,
-        overlap_offset_elems: Option<usize>,
+        target: TargetSpec, from: &[i16], a: &[i16], s: &[i16],
+        w0: &[i16], w1: Option<&[i16]>, len: usize, overlap_offset_elems: Option<usize>,
     ) -> (Module, wz_ir::FuncId, wz_ir::FuncId) {
         let two_out = w1.is_some();
         let mut mb = ModuleBuilder::new(target);
@@ -15859,7 +15845,7 @@ mod tests {
 
         for &len in &[0usize, 1, 7, 16, 255, 256, 257, 512, 1024] {
             let (m, kernel, entry) = build_adjacent_map_chunked_reduce_module(
-                target.clone(),
+                target,
                 &from,
                 &a,
                 &s,
@@ -15868,7 +15854,7 @@ mod tests {
                 len,
                 None,
             );
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let after = diff_check_pass(
                 &m,
                 &SimdLoopVecPass,
@@ -15939,7 +15925,7 @@ mod tests {
 
         for &len in &[0usize, 1, 7, 16, 255, 256, 257, 512, 1024] {
             let (m, kernel, entry) = build_adjacent_map_chunked_reduce_module(
-                target.clone(),
+                target,
                 &from,
                 &a,
                 &s,
@@ -15948,7 +15934,7 @@ mod tests {
                 len,
                 None,
             );
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let after = diff_check_pass(
                 &m,
                 &SimdLoopVecPass,
@@ -16005,7 +15991,7 @@ mod tests {
         // Overlapping `dst = buf + 1` and `from = buf` MUST trigger the runtime alias guard
         // and fall back cleanly to the untouched sequential scalar loops!
         let (m, _, entry) = build_adjacent_map_chunked_reduce_module(
-            target.clone(),
+            target,
             &from,
             &a,
             &s,
@@ -16037,7 +16023,7 @@ mod tests {
         let w0: Vec<i16> = (0..100).map(|i| ((i * 17) % 220) as i16 - 110).collect();
 
         for &len in &[0usize, 1, 7, 8, 9, 31, 32, 33, 100] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
             let d_w0 = mb.add_data("w0", 2, DataSection::Rodata, i16_bytes(&w0));
@@ -16130,7 +16116,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                 .unwrap_or_else(|e| panic!("Pattern B prefused loop failed for len={len}: {e}"));
         }
@@ -16220,7 +16206,7 @@ mod tests {
         let w: Vec<i16> = (0..100).map(|i| ((i * 17) % 150) as i16 - 70).collect();
 
         for &len in &[0usize, 1, 7, 8, 16, 33, 64] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_init = mb.add_data("init_dst", 2, DataSection::Rodata, i16_bytes(&init_dst));
             let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
             let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&w));
@@ -16311,7 +16297,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             diff_check_pass(&m, &SimdLoopVecPass, entry, &[], cfg, InterpConfig::default())
                 .unwrap_or_else(|e| panic!("Bug 4 pre-store dst load miscompiled for len={len}: {e}"));
         }
@@ -16328,7 +16314,7 @@ mod tests {
         let a: Vec<i16> = (0..128).map(|i| ((i * 7) % 60) as i16 - 20).collect();
         let w: Vec<i16> = (0..128).map(|i| ((i * 11) % 140) as i16 - 70).collect();
 
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
         let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
         let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&w));
@@ -16455,7 +16441,7 @@ mod tests {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let w: Vec<i16> = (0..64).map(|i| ((i * 11) % 100) as i16 - 50).collect();
 
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&w));
         let k = mb.declare_function(
             "spec_bridge_kernel",
@@ -16573,7 +16559,7 @@ mod tests {
         // Part B.1: 2-trip outer loop with a child inner loop and 6 cold panic stubs
         // (matching `Network::evaluate`'s 6 `slice_index_fail` blocks) must unroll completely!
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target.clone());
+        let mut mb = ModuleBuilder::new(target);
         let panic_fn = mb.declare_function("panic_stub", vec![], vec![], CallingConv::Rust);
         {
             let mut fb = mb.build_function(panic_fn);
@@ -16677,7 +16663,7 @@ mod tests {
             for bi in 0..f.blocks.len() {
                 let bb = BlockId::from_usize(bi);
                 let insts: Vec<InstId> = f.block_insts(bb).collect();
-                if insts.len() == 1 && f.insts[insts[0].index()].op == Opcode::Jump && bi >= 8 && bi <= 13 {
+                if insts.len() == 1 && f.insts[insts[0].index()].op == Opcode::Jump && (8..=13).contains(&bi) {
                     f.blocks[bi].cold = true;
                 }
             }
@@ -16723,7 +16709,7 @@ mod tests {
         let w: Vec<i16> = (0..520).map(|i| ((i * 13) % 200) as i16 - 100).collect();
 
         for &len in &[0usize, 1, 7, 16, 255, 256, 257, 512] {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let d_from = mb.add_data("from", 2, DataSection::Rodata, i16_bytes(&from));
             let d_a = mb.add_data("a", 2, DataSection::Rodata, i16_bytes(&a));
             let d_w = mb.add_data("w", 2, DataSection::Rodata, i16_bytes(&w));
@@ -16925,7 +16911,7 @@ mod tests {
                 fb.finish();
             }
             let m = mb.finish();
-            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+            let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
             let after = diff_check_pass(
                 &m,
                 &SimdLoopVecPass,
@@ -16976,7 +16962,7 @@ mod tests {
     #[test]
     fn regression_prevec_guard_bb_rejects_phi_and_local_base_def() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target.clone());
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
 
         // Helper building a pre-vectorized ElemMap shape:
         //   entry -> (pre_a, pre_b) -> guard_bb -> (vec_bb -> vec_tail -> hdr, fallback_bb -> hdr)
@@ -16986,9 +16972,9 @@ mod tests {
         // Mode 2: `guard_bb` defines `dst_base` (must be rejected)
         // Mode 3: `guard_bb` defines `iv_end` (must be rejected)
         for mode in 0..=3u8 {
-            let mut mb = ModuleBuilder::new(target.clone());
+            let mut mb = ModuleBuilder::new(target);
             let f = mb.declare_function(
-                &format!("prevec_guard_mode_{mode}"),
+                format!("prevec_guard_mode_{mode}"),
                 vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I1],
                 vec![],
                 CallingConv::Rust,

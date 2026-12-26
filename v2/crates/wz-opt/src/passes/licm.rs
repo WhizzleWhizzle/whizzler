@@ -1419,28 +1419,26 @@ fn check_field_promotable(
                         has_load = true;
                         let align = ops[1].max(1);
                         min_load_align = min_load_align.min(align);
-                        if !stored_so_far
+                        if (!stored_so_far
                             && bb_guaranteed
                             && !has_trapping_or_diverging_before(
                                 func, cfg_info, loops, lp, bb, iid, effects,
-                            )
-                        {
-                            has_guaranteed_initial_load = true;
-                        } else if !has_guaranteed_initial_load
-                            && (is_noescape_slot || is_safe_noalias_param)
-                            && load_provably_safe_at_preheader(
-                                func,
-                                module,
-                                cfg_info,
-                                dom,
-                                ph,
-                                iid,
-                                ptr_bytes,
-                                effects,
-                                escapes,
-                                param_safe,
-                                allow_uninit_memcpy_scalarize,
-                            )
+                            ))
+                            || (!has_guaranteed_initial_load
+                                && (is_noescape_slot || is_safe_noalias_param)
+                                && load_provably_safe_at_preheader(
+                                    func,
+                                    module,
+                                    cfg_info,
+                                    dom,
+                                    ph,
+                                    iid,
+                                    ptr_bytes,
+                                    effects,
+                                    escapes,
+                                    param_safe,
+                                    allow_uninit_memcpy_scalarize,
+                                ))
                         {
                             has_guaranteed_initial_load = true;
                         }
@@ -1633,9 +1631,7 @@ fn check_field_promotable(
                     }
                 }
                 Opcode::LifetimeStart | Opcode::LifetimeEnd => {
-                    let Some(&slot_raw) = ops.first() else {
-                        return None;
-                    };
+                    let &slot_raw = ops.first()?;
                     if !load_disjoint_from_slot(func, escapes, ptr, SlotId::new(slot_raw)) {
                         return None;
                     }

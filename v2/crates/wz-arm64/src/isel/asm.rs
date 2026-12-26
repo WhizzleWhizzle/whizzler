@@ -4400,11 +4400,7 @@ mod tests {
             outline_size_opt: false,
         };
         let compiled = compile_module(&m, &ctx).expect("wz-arm64 must compile new asm ops");
-        let words: Vec<u32> = compiled.functions[0]
-            .bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+        let words: Vec<u32> = compiled.functions[0].bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         for expected in [
             0xd503_20ffu32, // xpaclri
             0xd53b_2400u32, // mrs x0, S3_3_C2_C4_0 (RNDR)

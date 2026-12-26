@@ -671,7 +671,7 @@ mod tests {
 
         assert!(can_async_shelve(&job, &harvest));
         let unit_id = Some(whizzler_depot::hash_of_bytes(b"unit-id"));
-        assert!(try_async_shelve(&depot, &job, &harvest, unit_id.as_ref(), true, &[(rlib.clone())]).unwrap());
+        assert!(try_async_shelve(&depot, &job, &harvest, unit_id.as_ref(), true, std::slice::from_ref(&rlib)).unwrap());
         flush_pending(&sock);
         assert!(
             crate::rustcwrap::wzid::read_wzid(&rlib).is_some(),

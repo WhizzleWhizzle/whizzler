@@ -1143,8 +1143,7 @@ fn try_scalarize_vec_slot(
                     let f = ValueId::new(ops[2]);
                     let t_in = heap_ptrs.contains(&t);
                     let f_in = heap_ptrs.contains(&f);
-                    if (t_in || f_in)
-                        && (t_in || is_const_dangling_or_null_ptr(func, t))
+                    if (t_in || (f_in && is_const_dangling_or_null_ptr(func, t)))
                         && (f_in || is_const_dangling_or_null_ptr(func, f))
                     {
                         heap_ptrs.insert(inst.result);
@@ -2645,10 +2644,10 @@ fn try_hoist_vecdeque_slot_in_loop(
                     }
                 }
                 Opcode::InlineAsm
-                    if !func
+                    if func
                         .aux_asm
                         .get(inst.aux as usize)
-                        .is_some_and(|a| !a.options.may_unwind) =>
+                        .is_none_or(|a| a.options.may_unwind) =>
                 {
                     return false;
                 }
@@ -3457,10 +3456,10 @@ fn collect_unwind_sites_in_loop(
                     }
                 }
                 Opcode::InlineAsm
-                    if !func
+                    if func
                         .aux_asm
                         .get(inst.aux as usize)
-                        .is_some_and(|a| !a.options.may_unwind) =>
+                        .is_none_or(|a| a.options.may_unwind) =>
                 {
                     return None;
                 }

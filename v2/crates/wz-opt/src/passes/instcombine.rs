@@ -3328,7 +3328,7 @@ fn try_combine_inst(
             // escape analysis keeps the underlying `StackSlot` `NoEscape` (unlocking SROA & NRVO).
             if op_ty == ptr_int_ty && matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
                 let ptr_zero = |cand: ValueId, other: ValueId| -> Option<ValueId> {
-                    if !const_int_of(func, other).is_some_and(|(c, _)| c == 0) {
+                    if const_int_of(func, other).is_none_or(|(c, _)| c != 0) {
                         return None;
                     }
                     let def = defining_inst(func, cand)?;
@@ -7018,7 +7018,7 @@ fn is_definitely_non_zero(
         Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c != 0),
         Opcode::AddrOfSlot => true,
         Opcode::PtrToInt => {
-            if !meta.ty.int_bits().is_some_and(|w| w >= ptr_bits) {
+            if meta.ty.int_bits().is_none_or(|w| w < ptr_bits) {
                 return false;
             }
             let ops = func.inst_raw_operands(&def);

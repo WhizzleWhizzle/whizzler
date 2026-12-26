@@ -106,7 +106,7 @@ fn sink_single_block_iv_increments(func: &mut Function) -> bool {
         }
         let bt = BlockId::new(tops[1]);
         let bf = BlockId::new(tops[2]);
-        if !((bt == bb && bf != bb) || (bf == bb && bt != bb)) {
+        if (bt == bb) == (bf == bb) {
             continue;
         }
         // Prefer inserting right before the latch `ICmp` (if defined in `bb`) so
@@ -378,10 +378,10 @@ fn fold_const_small_stack_byte_luts(
     // initialized in a loop preheader and dynamically loaded inside the loop).
     let mut global_bytes: Vec<[Option<u8>; 8]> = vec![[None; 8]; num_slots];
     let mut global_dq: Vec<bool> = vec![false; num_slots];
-    for s in 0..num_slots {
+    for (s, dq) in global_dq.iter_mut().enumerate() {
         let sz = func.slots[s].size;
         if !(2..=8).contains(&sz) || escapes.get(s).copied() != Some(EscapeKind::NoEscape) {
-            global_dq[s] = true;
+            *dq = true;
         }
     }
     for bi in 0..func.blocks.len() {
@@ -1205,7 +1205,7 @@ fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> 
     if slot_meta.size == 0 || copy_align < slot_meta.align {
         return false;
     }
-    if !const_int_of(func, len_v).is_some_and(|(c, _)| c == u128::from(slot_meta.size)) {
+    if const_int_of(func, len_v).is_none_or(|(c, _)| c != u128::from(slot_meta.size)) {
         return false;
     }
 
@@ -1326,7 +1326,7 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
             {
                 continue;
             }
-            if !const_int_of(func, len_v).is_some_and(|(c, _)| c == u128::from(src_meta.size)) {
+            if const_int_of(func, len_v).is_none_or(|(c, _)| c != u128::from(src_meta.size)) {
                 continue;
             }
             candidates.push((bb, iid, src_s, dst_s));

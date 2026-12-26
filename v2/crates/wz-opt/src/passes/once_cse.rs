@@ -152,21 +152,18 @@ impl ModulePass for OnceLockCsePass {
 
         // Optimize each defined function that references at least one verified `Once` global.
         let mut modified_fids: Vec<FuncId> = Vec::new();
-        let num_funcs = module.functions.len();
-        for fi in 0..num_funcs {
-            let fid = module.functions[fi].id;
+        for func in &mut module.functions {
+            let fid = func.id;
             if once_funcs.contains_key(&fid) || !funcs_with_candidates.contains(&fid) {
                 continue;
             }
-            if module.functions[fi].blocks.is_empty() {
+            if func.blocks.is_empty() {
                 continue;
             }
             let (cfg_info, dom) = {
-                let func_ref = &module.functions[fi];
-                let (c, d) = analyses.func_cache(fid).cfg_and_dom(func_ref);
+                let (c, d) = analyses.func_cache(fid).cfg_and_dom(func);
                 (c.clone(), d.clone())
             };
-            let func = &mut module.functions[fi];
             if optimize_function(
                 func,
                 &cfg_info,
@@ -1166,13 +1163,9 @@ fn call_once_drop_free_complete_const(
     }
     let lhs = ValueId::new(iops[0]);
     let rhs = ValueId::new(iops[1]);
-    let (mut cur_val, complete_const) = if let Some(k) = const_int_or_null(func, rhs) {
-        (lhs, k)
-    } else if let Some(k) = const_int_or_null(func, lhs) {
-        (rhs, k)
-    } else {
-        return None;
-    };
+    let (mut cur_val, complete_const) = const_int_or_null(func, rhs)
+        .map(|k| (lhs, k))
+        .or_else(|| const_int_or_null(func, lhs).map(|k| (rhs, k)))?;
 
     for _ in 0..3 {
         let m = func.value_meta(cur_val)?;
@@ -1280,9 +1273,7 @@ fn call_once_drop_free_complete_const(
                 break;
             }
             Opcode::Jump => {
-                let Some(&next) = func.inst_raw_operands(&last_inst).first() else {
-                    return None;
-                };
+                let &next = func.inst_raw_operands(&last_inst).first()?;
                 cur = BlockId::new(next);
             }
             _ => return None,
@@ -1493,13 +1484,9 @@ fn match_once_diamond(
     }
     let lhs = ValueId::new(iops[0]);
     let rhs = ValueId::new(iops[1]);
-    let (mut cur_val, complete_const) = if let Some(k) = const_int_or_null(func, rhs) {
-        (lhs, k)
-    } else if let Some(k) = const_int_or_null(func, lhs) {
-        (rhs, k)
-    } else {
-        return None;
-    };
+    let (mut cur_val, complete_const) = const_int_or_null(func, rhs)
+        .map(|k| (lhs, k))
+        .or_else(|| const_int_or_null(func, lhs).map(|k| (rhs, k)))?;
 
     // 2. Unwrap optional `PtrToInt` / `Bitcast` / `ZExt` / `Trunc` casts to find the atomic load.
     let mut cast_iids: Vec<InstId> = Vec::new();
@@ -1655,9 +1642,7 @@ fn match_once_diamond(
             }
             _ => return None,
         };
-        let Some(next_bb) = next_opt else {
-            return None;
-        };
+        let next_bb = next_opt?;
 
         if next_bb == fast_bb || fast_jump_target == Some(next_bb) {
             cold_exit_bb = Some(cur);
@@ -1799,8 +1784,8 @@ fn optimize_function(
     let mut completed_once: FxHashMap<(DataId, i64), (CompletionPoint, Option<u128>)> =
         FxHashMap::default();
     let mut payload_loads: FxHashMap<(DataId, i64, TypeId), ValueId> = FxHashMap::default();
-    let mut pending_block_completed: FxHashMap<BlockId, Vec<((DataId, i64), Option<u128>)>> =
-        FxHashMap::default();
+    type PendingOnceEntry = ((DataId, i64), Option<u128>);
+    let mut pending_block_completed: FxHashMap<BlockId, Vec<PendingOnceEntry>> = FxHashMap::default();
 
     let mut dead_insts: Vec<InstId> = Vec::new();
     let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();

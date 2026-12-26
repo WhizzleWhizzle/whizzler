@@ -421,11 +421,11 @@ impl FunctionPass for GvnPass {
                     }
                 }
             }
-            if !has_div_rem
-                && !has_alloc_call
-                && non_trivial < 4
-                && !has_dup_or_store
-                && !(has_zero_or_one_const && has_alg_id_op)
+            if !(has_div_rem
+                || has_alloc_call
+                || non_trivial >= 4
+                || has_dup_or_store
+                || (has_zero_or_one_const && has_alg_id_op))
             {
                 return Ok(PreservedAnalyses::ALL);
             }

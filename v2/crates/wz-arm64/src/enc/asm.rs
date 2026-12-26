@@ -1063,7 +1063,7 @@ impl Assembler {
                     let pad = (align - off % align) % align;
                     let nop = encode(&A64Inst::Nop);
                     let mut p = 0;
-                    while p + 4 <= pad && off % 4 == 0 {
+                    while p + 4 <= pad && off.is_multiple_of(4) {
                         put(&mut code, nop);
                         p += 4;
                     }
@@ -4666,7 +4666,7 @@ impl Assembler {
         }
         let mut bind_before: Vec<Option<Label>> = vec![None; n];
         let mut redirects: Vec<Option<(Label, bool)>> = vec![None; n];
-        for j in 0..(n - 1) {
+        for (j, redirect) in redirects.iter_mut().enumerate().take(n - 1) {
             let Some((mov_w, target)) = (match (&self.items[j], &self.items[j + 1]) {
                 (
                     Item::Word(w),
@@ -4704,7 +4704,7 @@ impl Assembler {
                 bind_before[mov_idx] = Some(lbl);
                 lbl
             };
-            redirects[j] = Some((lbl, fallthrough));
+            *redirect = Some((lbl, fallthrough));
         }
         let has_anchors = !self.debug_anchors.is_empty();
         let mut idx_map: Vec<u32> = if has_anchors { vec![0; n + 1] } else { Vec::new() };

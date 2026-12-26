@@ -436,11 +436,9 @@ impl FnPrecomp {
                         Opcode::LifetimeEnd => {
                             if let Some(&raw_s) = func.inst_raw_operands(&inst).first() {
                                 let si = SlotId::new(raw_s).index();
-                                if si < n_slots {
-                                    if slot_last_bb[si] != bb {
-                                        slot_last_bb[si] = bb;
-                                        slot_touch_blocks[si].push(bb);
-                                    }
+                                if si < n_slots && slot_last_bb[si] != bb {
+                                    slot_last_bb[si] = bb;
+                                    slot_touch_blocks[si].push(bb);
                                 }
                             }
                         }
@@ -1363,10 +1361,7 @@ fn analyze_live_in_and_slots(
         // Soundness guard for `SingleExit`: never clone a globally-escaped slot into
         // `helper`'s stack frame — keep it in `caller`'s live frame so any stored pointer
         // stays valid after `helper` returns to `merge_bb`.
-        if is_single_exit && pre.escape_info.escapes[si] == EscapeKind::GlobalEscape {
-            return false;
-        }
-        true
+        !(is_single_exit && pre.escape_info.escapes[si] == EscapeKind::GlobalEscape)
     };
 
     let mut r_local_slots_set: FxHashSet<SlotId> = FxHashSet::default();

@@ -3170,12 +3170,11 @@ mod vec_maddwd_tests {
             if bytes[i] != 0x66 {
                 continue;
             }
-            if i + 2 < bytes.len() && bytes[i + 1] == 0x0F && bytes[i + 2] == opcode {
-                count += 1;
-            } else if i + 3 < bytes.len()
-                && (bytes[i + 1] & 0xF0) == 0x40
-                && bytes[i + 2] == 0x0F
-                && bytes[i + 3] == opcode
+            if (i + 2 < bytes.len() && bytes[i + 1] == 0x0F && bytes[i + 2] == opcode)
+                || (i + 3 < bytes.len()
+                    && (bytes[i + 1] & 0xF0) == 0x40
+                    && bytes[i + 2] == 0x0F
+                    && bytes[i + 3] == opcode)
             {
                 count += 1;
             }
