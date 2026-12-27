@@ -1,13 +1,18 @@
 //! Persistent frontdesk async depot-shelving worker (TS-1574).
 //!
-//! Runs a single Unix-domain-socket listener thread inside `frontdesk` backed by a bounded
-//! queue and a small fixed pool of 2–4 worker threads. `rustcwrap` synchronously stages
-//! compiled crate outputs into `$depot/ed1/dock/stage-<pid>-<seq>/` (via APFS `clonefile`
-//! on macOS, `FICLONE`/copy fallback elsewhere), writes `<output>.wzid` sidecars
-//! synchronously, and sends a length-prefixed JSON `Shelve` message over
-//! `__WHIZZLER_SHELF_SOCK`. Once the worker ACKs (`b'K'`), ownership of `stage_dir`
-//! transfers to the worker, which ingests the staged files into the depot and always
-//! removes `stage_dir` on completion or error.
+//! Runs a listener thread inside `frontdesk` backed by a bounded queue and a small fixed
+//! pool of worker threads. On Unix, the listener binds an owner-private Unix domain socket
+//! (`0600`). On Windows, it binds a loopback TCP socket (`127.0.0.1:0`, `TCP_NODELAY`) and
+//! atomically publishes `127.0.0.1:<port> <token>\n` with a 256-bit OS CSPRNG token
+//! (`BCryptGenRandom`), mirroring `whizzlerd-v2`'s endpoint format.
+//!
+//! `rustcwrap` synchronously stages compiled crate outputs into
+//! `$depot/ed1/dock/stage-<pid>-<seq>/` (via APFS `clonefile` on macOS, `FICLONE`/copy
+//! fallback elsewhere), writes tiny `.rmeta.wzid` sidecars synchronously, and sends a
+//! length-prefixed JSON `Shelve` message over `__WHIZZLER_SHELF_SOCK` (prefixed with the
+//! 64-byte hex auth token on Windows, verified in constant time). Once the worker ACKs
+//! (`b'K'`), ownership of `stage_dir` transfers to the worker, which ingests the staged
+//! files into the depot and always removes `stage_dir` on completion or error.
 //!
 //! `frontdesk` calls [`ShelfWorker::drain`] right after child `cargo` finishes and strictly
 //! before whole-tree `cast` recording and `drop(rundir)`.
@@ -15,18 +20,20 @@
 use std::path::{Path, PathBuf};
 
 use crate::envplan::child::ConductorEnv;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::rustcwrap::depot_route::{StagedOutput, StagedUnit};
 use whizzler_depot::HexKey;
 
-/// Internal env var exporting the frontdesk shelf worker's Unix socket path to `rustcwrap`.
+/// Internal env var exporting the frontdesk shelf worker's socket path (Unix) or
+/// loopback endpoint file path (Windows) to `rustcwrap`.
 pub const SHELF_SOCK_ENV: &str = "__WHIZZLER_SHELF_SOCK";
 /// Driver-only switch to disable async shelving (`WHIZZLER_ASYNC_SHELVE=0`).
 pub const ASYNC_SHELVE_ENV: &str = "WHIZZLER_ASYNC_SHELVE";
 
 /// Returns `true` when async shelving is enabled on this platform and environment.
 pub fn async_shelve_enabled(env: &ConductorEnv) -> bool {
-    cfg!(unix) && wz_runtime::conductor::env_registry::default_on_flag_is_on(env.get(ASYNC_SHELVE_ENV))
+    cfg!(any(unix, windows))
+        && wz_runtime::conductor::env_registry::default_on_flag_is_on(env.get(ASYNC_SHELVE_ENV))
 }
 
 /// Wire payload for one staged async shelve request.
@@ -52,12 +59,16 @@ pub struct ShelvePayload {
     pub complete: bool,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod imp {
     use super::*;
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(windows)]
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -65,13 +76,17 @@ mod imp {
     use serde_json::{json, Value};
     use whizzler_depot::Depot;
 
+    #[cfg(unix)]
     use crate::nativecc::async_shelve::{
         execute_cc_shelve_frame, CcShelfCache, RawCcFrame, CC_SHELVE_MAGIC,
     };
     use crate::rustcwrap::depot_route::shelve_staged_unit;
 
     const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+    #[cfg(windows)]
+    const AUTH_TOKEN_HEX_LEN: usize = 64;
     const QUEUE_CAPACITY: usize = 64;
+    #[cfg(unix)]
     const CC_QUEUE_CAPACITY: usize = 512;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
     const LISTENER_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,6 +94,199 @@ mod imp {
     const ACK_OK: u8 = b'K';
     const ACK_ERR: u8 = b'E';
     const ACK_DRAINED: u8 = b'D';
+
+    #[cfg(windows)]
+    enum ShelfListener {
+        Tcp {
+            listener: TcpListener,
+            auth_token: String,
+        },
+    }
+
+    #[cfg(unix)]
+    enum ShelfListener {
+        Unix(UnixListener),
+    }
+
+    #[cfg(windows)]
+    enum ShelfStream {
+        Tcp(TcpStream),
+    }
+
+    #[cfg(unix)]
+    enum ShelfStream {
+        Unix(UnixStream),
+    }
+
+    impl ShelfStream {
+        fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                ShelfStream::Unix(s) => s.set_read_timeout(dur),
+                #[cfg(windows)]
+                ShelfStream::Tcp(s) => s.set_read_timeout(dur),
+            }
+        }
+
+        fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                ShelfStream::Unix(s) => s.set_write_timeout(dur),
+                #[cfg(windows)]
+                ShelfStream::Tcp(s) => s.set_write_timeout(dur),
+            }
+        }
+    }
+
+    impl Read for ShelfStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self {
+                #[cfg(unix)]
+                ShelfStream::Unix(s) => s.read(buf),
+                #[cfg(windows)]
+                ShelfStream::Tcp(s) => s.read(buf),
+            }
+        }
+    }
+
+    impl Write for ShelfStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self {
+                #[cfg(unix)]
+                ShelfStream::Unix(s) => s.write(buf),
+                #[cfg(windows)]
+                ShelfStream::Tcp(s) => s.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                #[cfg(unix)]
+                ShelfStream::Unix(s) => s.flush(),
+                #[cfg(windows)]
+                ShelfStream::Tcp(s) => s.flush(),
+            }
+        }
+    }
+
+    /// Generates a 256-bit (64 lowercase hex char) auth token from Windows' OS CSPRNG,
+    /// mirroring `whizzlerd-v2`'s loopback TCP authentication.
+    #[cfg(windows)]
+    fn generate_csprng_token_hex() -> std::io::Result<String> {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let mut raw = [0u8; 32];
+        // SAFETY: `raw` is valid for 32 writable bytes; null algorithm handle is valid
+        // when `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is set.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                raw.as_mut_ptr(),
+                raw.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                status as u32
+            )));
+        }
+        Ok(wz_runtime::hash::hex_of(&raw))
+    }
+
+    #[cfg(windows)]
+    fn write_auth_frame(stream: &mut ShelfStream, token: &str, payload: &[u8]) -> std::io::Result<()> {
+        if token.len() != AUTH_TOKEN_HEX_LEN {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid auth token length"));
+        }
+        let total = AUTH_TOKEN_HEX_LEN
+            .checked_add(payload.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+        let len = u32::try_from(total)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+        stream.write_all(&len.to_be_bytes())?;
+        stream.write_all(token.as_bytes())?;
+        stream.write_all(payload)?;
+        stream.flush()
+    }
+
+    fn connect_shelf(sock_path: &Path) -> std::io::Result<(ShelfStream, Option<String>)> {
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(sock_path)?;
+            Ok((ShelfStream::Unix(stream), None))
+        }
+        #[cfg(windows)]
+        {
+            let raw = std::fs::read(sock_path)?;
+            let (addr, token) = crate::pool::wire::endpoint_of(&raw).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid shelf loopback endpoint file")
+            })?;
+            if token.len() != AUTH_TOKEN_HEX_LEN {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid shelf auth token length"));
+            }
+            let stream = TcpStream::connect_timeout(&addr, CLIENT_IO_TIMEOUT)?;
+            let _ = stream.set_nodelay(true);
+            Ok((ShelfStream::Tcp(stream), Some(token)))
+        }
+    }
+
+    fn send_client_frame(stream: &mut ShelfStream, token: Option<&str>, payload: &[u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _ = token;
+            write_frame(stream, payload)
+        }
+        #[cfg(windows)]
+        {
+            let tok = token.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing shelf auth token")
+            })?;
+            write_auth_frame(stream, tok, payload)
+        }
+    }
+
+    fn read_server_frame(stream: &mut ShelfStream, expected_token: Option<&str>) -> std::io::Result<Vec<u8>> {
+        let max_len = {
+            #[cfg(windows)]
+            {
+                MAX_FRAME_BYTES + AUTH_TOKEN_HEX_LEN
+            }
+            #[cfg(unix)]
+            {
+                MAX_FRAME_BYTES
+            }
+        };
+        let bytes = read_frame_capped(stream, max_len)?;
+        #[cfg(unix)]
+        {
+            let _ = expected_token;
+            Ok(bytes)
+        }
+        #[cfg(windows)]
+        {
+            let expected = expected_token.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing expected shelf auth token")
+            })?;
+            if bytes.len() <= AUTH_TOKEN_HEX_LEN {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing auth token prefix"));
+            }
+            let (tok, payload) = bytes.split_at(AUTH_TOKEN_HEX_LEN);
+            if !wz_runtime::hash::constant_time_eq(tok, expected.as_bytes()) {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid shelf auth token"));
+            }
+            Ok(payload.to_vec())
+        }
+    }
 
     /// Owned job queued in the worker pool. Dropping it ALWAYS removes `stage_dir`.
     struct ShelveJob {
@@ -96,7 +304,8 @@ mod imp {
         }
     }
 
-    fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fn write_frame(stream: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
         let len = u32::try_from(payload.len())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
         stream.write_all(&len.to_be_bytes())?;
@@ -104,11 +313,11 @@ mod imp {
         stream.flush()
     }
 
-    fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    fn read_frame_capped(stream: &mut impl Read, max_len: usize) -> std::io::Result<Vec<u8>> {
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr)?;
         let len = u32::from_be_bytes(hdr) as usize;
-        if len == 0 || len > MAX_FRAME_BYTES {
+        if len == 0 || len > max_len {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid frame length"));
         }
         let mut buf = vec![0u8; len];
@@ -259,6 +468,7 @@ mod imp {
         2
     }
 
+    #[cfg(unix)]
     fn cc_pool_threads() -> usize {
         // C/C++ builds (e.g. aws-lc-sys, jemalloc-sys) emit hundreds of small `.o` files in
         // parallel; scale the lazy CC shelving lane to 4..=8 threads so `drain()` never
@@ -267,11 +477,13 @@ mod imp {
             .map_or(4, |n| (n.get() / 2).clamp(4, 8))
     }
 
+    #[cfg(unix)]
     struct CcLane {
         sender: mpsc::SyncSender<RawCcFrame>,
         workers: Vec<JoinHandle<()>>,
     }
 
+    #[cfg(unix)]
     impl CcLane {
         fn start() -> Self {
             let (cc_tx, cc_rx) = mpsc::sync_channel::<RawCcFrame>(CC_QUEUE_CAPACITY);
@@ -327,7 +539,7 @@ mod imp {
         crate::rustcwrap::postunit::record_ids(&ids, job.unit_id.as_ref(), job.complete);
     }
 
-    fn run_listener(listener: UnixListener) {
+    fn run_listener(listener: ShelfListener) {
         let (tx, rx) = mpsc::sync_channel::<ShelveJob>(QUEUE_CAPACITY);
         let shared_rx = Arc::new(Mutex::new(rx));
         let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -360,21 +572,40 @@ mod imp {
                 workers.push(handle);
             }
         }
-        // Dedicated C/C++ shelving lane, started lazily on the first `"shelve_cc"` message so
-        // pure-Rust builds spawn zero CC threads. Kept separate from Rust `in_flight` so `flush`
+        // Dedicated C/C++ shelving lane (Unix), started lazily on the first `"shelve_cc"` message
+        // so pure-Rust builds spawn zero CC threads. Kept separate from Rust `in_flight` so `flush`
         // (Rust link barriers) never stalls on C TUs, while `drain` joins both pools cleanly.
         let mut sender = Some(tx);
+        #[cfg(unix)]
         let mut cc_lane: Option<CcLane> = None;
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else { continue };
+        let expected_token: Option<&str> = match &listener {
+            #[cfg(unix)]
+            ShelfListener::Unix(_) => None,
+            #[cfg(windows)]
+            ShelfListener::Tcp { auth_token, .. } => Some(auth_token.as_str()),
+        };
+        let accept_next = |listener: &ShelfListener| -> Option<ShelfStream> {
+            match listener {
+                #[cfg(unix)]
+                ShelfListener::Unix(l) => l.accept().ok().map(|(s, _)| ShelfStream::Unix(s)),
+                #[cfg(windows)]
+                ShelfListener::Tcp { listener: l, .. } => l.accept().ok().map(|(s, _)| {
+                    let _ = s.set_nodelay(true);
+                    ShelfStream::Tcp(s)
+                }),
+            }
+        };
+        while let Some(mut stream) = accept_next(&listener) {
             let _ = stream.set_read_timeout(Some(LISTENER_IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(LISTENER_IO_TIMEOUT));
-            let Ok(bytes) = read_frame(&mut stream) else {
+            let Ok(bytes) = read_server_frame(&mut stream, expected_token) else {
                 let _ = stream.write_all(&[ACK_ERR]);
+                let _ = stream.flush();
                 continue;
             };
-            // Fast binary CC shelving path: enqueue raw `WCC1` bytes straight onto the
+            // Fast binary CC shelving path (Unix): enqueue raw `WCC1` bytes straight onto the
             // lazy worker lane with zero JSON parsing or decoding on the listener thread.
+            #[cfg(unix)]
             if bytes.starts_with(CC_SHELVE_MAGIC) {
                 let lane = cc_lane.get_or_insert_with(CcLane::start);
                 let accepted = match lane.sender.try_send(RawCcFrame::new(bytes)) {
@@ -394,6 +625,7 @@ mod imp {
             }
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
                 let _ = stream.write_all(&[ACK_ERR]);
+                let _ = stream.flush();
                 continue;
             };
             match val.get("op").and_then(Value::as_str) {
@@ -401,10 +633,12 @@ mod imp {
                     // Stop intake on both lanes, close channels, wait for every queued job to finish
                     // shelving and cleaning up its dock dir, then reply Drained.
                     drop(sender.take());
+                    #[cfg(unix)]
                     let cc_to_drain = cc_lane.take();
                     for w in workers.drain(..) {
                         let _ = w.join();
                     }
+                    #[cfg(unix)]
                     if let Some(lane) = cc_to_drain {
                         lane.drain();
                     }
@@ -431,6 +665,7 @@ mod imp {
                 Some("shelve") => {
                     let Some(job) = decode_shelve_job(&val) else {
                         let _ = stream.write_all(&[ACK_ERR]);
+                        let _ = stream.flush();
                         continue;
                     };
                     let (lock, cvar) = &*in_flight;
@@ -451,6 +686,7 @@ mod imp {
                 }
                 _ => {
                     let _ = stream.write_all(&[ACK_ERR]);
+                    let _ = stream.flush();
                 }
             }
         }
@@ -458,6 +694,7 @@ mod imp {
         for w in workers {
             let _ = w.join();
         }
+        #[cfg(unix)]
         if let Some(lane) = cc_lane.take() {
             lane.drain();
         }
@@ -466,31 +703,54 @@ mod imp {
     /// Persistent background async shelving service owned by `frontdesk`.
     pub struct ShelfWorker {
         sock_path: PathBuf,
+        #[cfg(windows)]
+        tcp_endpoint: (std::net::SocketAddr, String),
         listener: Option<JoinHandle<()>>,
     }
 
     impl ShelfWorker {
-        /// Starts the listener thread bound to `<run_dir>/shelf.sock`.
+        /// Starts the listener thread bound to `<run_dir>/shelf.sock` (Unix domain socket on
+        /// Unix, or authenticated loopback TCP endpoint file on Windows).
         /// Returns `None` if binding or spawning fails (callers fall back to sync shelving).
         pub fn start(run_dir: &Path) -> Option<Self> {
             let sock_path = run_dir.join("shelf.sock");
-            let _ = std::fs::remove_file(&sock_path);
-            let listener = UnixListener::bind(&sock_path).ok()?;
-            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            #[cfg(unix)]
+            let listener = {
+                let _ = std::fs::remove_file(&sock_path);
+                let bound = UnixListener::bind(&sock_path).ok()?;
+                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+                ShelfListener::Unix(bound)
+            };
+            #[cfg(windows)]
+            let (listener, tcp_endpoint) = {
+                let bound = TcpListener::bind("127.0.0.1:0").ok()?;
+                let addr = bound.local_addr().ok()?;
+                let auth_token = generate_csprng_token_hex().ok()?;
+                let endpoint = format!("{} {auth_token}\n", addr);
+                whizzler_depot::swap_in_owner_note(&sock_path, endpoint.as_bytes()).ok()?;
+                (ShelfListener::Tcp { listener: bound, auth_token: auth_token.clone() }, (addr, auth_token))
+            };
             let handle = thread::Builder::new()
                 .name("wz-shelf-listener".into())
                 .spawn(move || run_listener(listener))
                 .ok()?;
-            Some(Self { sock_path, listener: Some(handle) })
+            Some(Self {
+                sock_path,
+                #[cfg(windows)]
+                tcp_endpoint,
+                listener: Some(handle),
+            })
         }
 
-        /// Path to the Unix domain socket exported via `__WHIZZLER_SHELF_SOCK`.
+        /// Path to the Unix domain socket (or Windows endpoint file) exported via
+        /// `__WHIZZLER_SHELF_SOCK`.
         pub fn sock_path(&self) -> &Path {
             &self.sock_path
         }
 
         /// Closes intake, waits for all queued units to finish shelving and remove their
-        /// dock staging directories, joins the background threads, and removes the socket.
+        /// dock staging directories, joins the background threads, and removes the socket
+        /// or endpoint file.
         pub fn drain(mut self) {
             self.drain_inner();
         }
@@ -499,11 +759,27 @@ mod imp {
             let Some(handle) = self.listener.take() else {
                 return;
             };
-            if let Ok(mut stream) = UnixStream::connect(&self.sock_path) {
+            let connected = {
+                #[cfg(unix)]
+                {
+                    connect_shelf(&self.sock_path)
+                }
+                #[cfg(windows)]
+                {
+                    // Connect via the in-memory endpoint so drain still succeeds even if the
+                    // endpoint file was removed externally.
+                    let (addr, ref token) = self.tcp_endpoint;
+                    TcpStream::connect_timeout(&addr, CLIENT_IO_TIMEOUT).map(|s| {
+                        let _ = s.set_nodelay(true);
+                        (ShelfStream::Tcp(s), Some(token.clone()))
+                    })
+                }
+            };
+            if let Ok((mut stream, token)) = connected {
                 let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
                 let _ = stream.set_read_timeout(Some(DRAIN_IO_TIMEOUT));
                 let req = br#"{"op":"drain"}"#;
-                if write_frame(&mut stream, req).is_ok() {
+                if send_client_frame(&mut stream, token.as_deref(), req).is_ok() {
                     let mut ack = [0u8; 1];
                     let _ = stream.read_exact(&mut ack);
                 }
@@ -522,25 +798,25 @@ mod imp {
     /// Waits for all currently queued/active shelf jobs (including deferred `.rlib.wzid`
     /// writes) to finish without shutting down the worker.
     pub fn flush_pending(sock_path: &Path) {
-        let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        let Ok((mut stream, token)) = connect_shelf(sock_path) else {
             return;
         };
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_read_timeout(Some(DRAIN_IO_TIMEOUT));
-        if write_frame(&mut stream, br#"{"op":"flush"}"#).is_ok() {
+        if send_client_frame(&mut stream, token.as_deref(), br#"{"op":"flush"}"#).is_ok() {
             let mut ack = [0u8; 1];
             let _ = stream.read_exact(&mut ack);
         }
     }
 
-    /// Sends one pre-encoded JSON request frame over `sock_path` and waits for `ACK_OK` (`b'K'`).
+    /// Sends one pre-encoded request frame over `sock_path` and waits for `ACK_OK` (`b'K'`).
     pub(crate) fn enqueue_raw_frame(sock_path: &Path, bytes: &[u8]) -> bool {
-        let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        let Ok((mut stream, token)) = connect_shelf(sock_path) else {
             return false;
         };
         let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
         let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
-        if write_frame(&mut stream, bytes).is_err() {
+        if send_client_frame(&mut stream, token.as_deref(), bytes).is_err() {
             return false;
         }
         let mut ack = [0u8; 1];
@@ -557,7 +833,7 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::*;
 
@@ -586,7 +862,7 @@ pub use imp::{enqueue_shelve, flush_pending, ShelfWorker};
 #[cfg(unix)]
 pub(crate) use imp::enqueue_raw_frame;
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::rustcwrap::depot_route::{
@@ -762,7 +1038,7 @@ mod tests {
 
     #[test]
     fn shelf_worker_handles_concurrent_enqueues_and_drains_cleanly() {
-        let base = PathBuf::from("/tmp");
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
         let scratch = crate::chores::burrow::scratch_den_in(&base, "shelf-worker-conc");
         let run_dir = scratch.join("run");
         let depot_root = scratch.join("depot");
@@ -855,6 +1131,52 @@ mod tests {
                 .collect();
             assert!(leftover.is_empty(), "all dock stage dirs must be removed: {leftover:?}");
         }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shelf_worker_publishes_loopback_endpoint_and_rejects_bad_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let scratch = crate::chores::burrow::scratch_den_in(&std::env::temp_dir(), "shelf-worker-win-auth");
+        let run_dir = scratch.join("run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let worker = ShelfWorker::start(&run_dir).expect("windows shelf worker started");
+        let endpoint_path = worker.sock_path().to_path_buf();
+        let raw = std::fs::read(&endpoint_path).expect("endpoint file exists");
+        let (addr, token) = crate::pool::wire::endpoint_of(&raw).expect("valid loopback endpoint");
+        assert!(addr.ip().is_loopback());
+        assert_eq!(token.len(), 64);
+
+        // Wrong 64-byte token must be rejected with `ACK_ERR` (`b'E'`).
+        let mut bad_stream = TcpStream::connect(addr).expect("connect loopback");
+        let mut bad_frame = vec![b'0'; 64];
+        bad_frame.extend_from_slice(br#"{"op":"drain"}"#);
+        let len = (bad_frame.len() as u32).to_be_bytes();
+        bad_stream.write_all(&len).unwrap();
+        bad_stream.write_all(&bad_frame).unwrap();
+        bad_stream.flush().unwrap();
+        let mut ack = [0u8; 1];
+        bad_stream.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], b'E', "invalid auth token must be rejected");
+
+        // Short frame without token prefix must also be rejected with `ACK_ERR` (`b'E'`).
+        let mut short_stream = TcpStream::connect(addr).expect("connect loopback");
+        let short_payload = br#"{"op":"drain"}"#;
+        short_stream.write_all(&(short_payload.len() as u32).to_be_bytes()).unwrap();
+        short_stream.write_all(short_payload).unwrap();
+        short_stream.flush().unwrap();
+        let mut ack2 = [0u8; 1];
+        short_stream.read_exact(&mut ack2).unwrap();
+        assert_eq!(ack2[0], b'E', "unauthenticated short frame must be rejected");
+
+        // Worker must still drain cleanly even if the endpoint file was removed externally.
+        std::fs::remove_file(&endpoint_path).unwrap();
+        worker.drain();
+        assert!(!endpoint_path.exists(), "drain must remove endpoint file");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

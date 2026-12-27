@@ -1071,7 +1071,7 @@ pub fn shelve_staged_unit(depot: &Depot, unit: &StagedUnit) -> Result<Option<She
 /// `$depot/ed1/dock/` and shelved asynchronously by the persistent frontdesk worker.
 ///
 /// Build scripts (`build_script_*`), `.dylib` / frozen-exec outputs (which hard-link and
-/// `chmod 0o555`), unsettled inputs, stdout-writing compiles, non-Unix platforms, and
+/// `chmod 0o555`), unsettled inputs, stdout-writing compiles, unsupported platforms, and
 /// `WHIZZLER_ASYNC_SHELVE=0` remain strictly synchronous.
 pub fn can_async_shelve(job: &UnitJob<'_>, harvest: &Harvest<'_>) -> bool {
     if !crate::frontdesk::shelf_worker::async_shelve_enabled(job.base_env) {
