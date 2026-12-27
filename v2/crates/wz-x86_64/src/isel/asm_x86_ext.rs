@@ -5,6 +5,11 @@
 //! GFNI/SHA512/SM3/SM4/AVX-NE-CONVERT vector instructions (including AVX2 VSIB gathers) and
 //! delegates scalar/system/RTM/Key Locker instructions to [`super::asm_x86_sys`].
 
+#[path = "asm_x86_amx.rs"]
+mod asm_x86_amx;
+#[path = "asm_x86_avx512.rs"]
+mod asm_x86_avx512;
+
 use wz_regalloc::PRegSet;
 
 use crate::CodegenError;
@@ -101,6 +106,10 @@ pub enum ExtAsmInst {
     },
     /// Scalar, bit-manipulation, RTM, XSAVE/FXSR, MOVRS, or Key Locker instruction.
     Sys(SysAsmInst),
+    /// AVX-VNNI-INT8/16, AVX-512 (F..FP16/VP2INTERSECT), or opmask instruction.
+    Avx512(asm_x86_avx512::Avx512AsmInst),
+    /// Intel AMX / AMX-AVX512 instruction.
+    Amx(asm_x86_amx::AmxAsmInst),
 }
 
 /// Returns `true` if `ext` is `vzeroall` (so `lower_inline_asm` adds full YMM/ZMM clobbers).
@@ -112,13 +121,14 @@ pub(super) fn is_vzeroall(ext: &ExtAsmInst) -> bool {
 /// operands must be allocated from `xmm0..15` / `ymm0..15` (never `xmm16..31` / `ymm16..31`).
 pub(super) fn inst_requires_low16_vec(ai: &crate::vcode::AsmInst) -> bool {
     match ai {
-        crate::vcode::AsmInst::Ext(ext) => matches!(
-            ext,
+        crate::vcode::AsmInst::Ext(ext) => match ext {
             ExtAsmInst::LegacyVec { .. }
-                | ExtAsmInst::VexVec { .. }
-                | ExtAsmInst::VexGather { .. }
-                | ExtAsmInst::Sys(SysAsmInst::LoadIwKey { .. } | SysAsmInst::AesKl { .. })
-        ),
+            | ExtAsmInst::VexVec { .. }
+            | ExtAsmInst::VexGather { .. }
+            | ExtAsmInst::Sys(SysAsmInst::LoadIwKey { .. } | SysAsmInst::AesKl { .. }) => true,
+            ExtAsmInst::Avx512(a) => a.requires_low16_vec(),
+            _ => false,
+        },
         crate::vcode::AsmInst::VecBinary { width, .. }
         | crate::vcode::AsmInst::VecBinaryImm { width, .. }
         | crate::vcode::AsmInst::VecTernaryImm { width, .. }
@@ -248,6 +258,12 @@ pub(super) fn collect_ext_literal_fixed_regs(
         }
         ExtAsmInst::Sys(sys) => {
             collect_sys_literal_fixed_regs(sys, out_gprs, out_vec_banks, uses_wide_avx);
+        }
+        ExtAsmInst::Avx512(a) => {
+            asm_x86_avx512::collect_avx512_literal_fixed_regs(a, out_gprs, out_vec_banks, uses_wide_avx);
+        }
+        ExtAsmInst::Amx(a) => {
+            asm_x86_amx::collect_amx_literal_fixed_regs(a, out_gprs, out_vec_banks, uses_wide_avx);
         }
     }
 }
@@ -435,6 +451,16 @@ pub(super) fn try_parse_ext_statement(
         return Ok(None);
     }
 
+    // 0. Priority AVX-512 / EVEX / opmask / `{vex}` / AMX dispatch.
+    if let Some(amx) = asm_x86_amx::try_parse_amx_statement(mnem, raw_operands, att_syntax, slots)? {
+        return Ok(Some(ExtAsmInst::Amx(amx)));
+    }
+    if asm_x86_avx512::is_avx512_priority(mnem, raw_operands, slots)
+        && let Some(a) = asm_x86_avx512::try_parse_avx512_statement(mnem, raw_operands, att_syntax, slots)?
+    {
+        return Ok(Some(ExtAsmInst::Avx512(a)));
+    }
+
     // 1. SSE4a `extrq` / `insertq` (2-op reg-reg or 3/4-op imm8, imm8).
     if mnem == "extrq" || mnem == "insertq" {
         return parse_sse4a(mnem, raw_operands, att_syntax, slots).map(Some);
@@ -458,6 +484,15 @@ pub(super) fn try_parse_ext_statement(
     // 5. Scalar / system / crypto-sys / RTM / Key Locker instructions.
     if let Some(sys) = try_parse_sys_statement(mnem, att_size, raw_operands, att_syntax, slots)? {
         return Ok(Some(ExtAsmInst::Sys(sys)));
+    }
+
+    // 6. Remaining EVEX-only / AVX-VNNI-INT8/16 instructions (never steal plain VEX forms
+    //    handled natively by `isel/asm.rs`).
+    if !asm_x86_avx512::is_builtin_asm_mnem(mnem)
+        && let Some(a) =
+            asm_x86_avx512::try_parse_avx512_statement(mnem, raw_operands, att_syntax, slots)?
+    {
+        return Ok(Some(ExtAsmInst::Avx512(a)));
     }
 
     Ok(None)
@@ -864,13 +899,14 @@ fn parse_gather(
 }
 
 /// Parses an Intel VSIB memory operand `[base + vindex * scale (+ disp)]`.
-fn parse_vsib_operand(
+pub(super) fn parse_vsib_operand(
     raw: &str,
     slots: &[ArgSlot],
 ) -> Result<(AsmRegRef, AsmVecRegRef, VecWidth, u8, i32), CodegenError> {
     let mut s = raw.trim();
     let lower = s.to_ascii_lowercase();
     for prefix in [
+        "zmmword ptr",
         "xmmword ptr",
         "ymmword ptr",
         "qword ptr",
@@ -1289,6 +1325,8 @@ pub(crate) fn emit_ext_asm(
             Ok(())
         }
         ExtAsmInst::Sys(sys) => emit_sys_asm(asm, resolve_gpr, resolve_vec, sys),
+        ExtAsmInst::Avx512(a) => asm_x86_avx512::emit_avx512_asm(asm, resolve_gpr, resolve_vec, a),
+        ExtAsmInst::Amx(a) => asm_x86_amx::emit_amx_asm(asm, resolve_gpr, resolve_vec, a),
     }
 }
 

@@ -916,12 +916,12 @@ impl Encoder {
 
     fn emit_evex_prefix(&mut self, spec: EvexSpec, bits: EvexPrefixBits) {
         self.push_u8(0x62);
-        // P0: [~R | ~X | ~B | ~R' | 0 | 0 | mm(2)]
+        // P0: [~R | ~X | ~B | ~R' | 0 | mmm(3)] (map 1/2/3/5/6).
         let p0 = (u8::from(!bits.r_bit) << 7)
             | (u8::from(!bits.x_bit) << 6)
             | (u8::from(!bits.b_bit) << 5)
             | (u8::from(!bits.r_prime) << 4)
-            | (spec.mm & 0x03);
+            | (spec.mm & 0x07);
         // P1: [W | ~vvvv(4) | 1 | pp(2)]
         let p1 = (u8::from(spec.w) << 7)
             | (((!bits.vvvv_low4) & 0x0F) << 3)

@@ -1,23 +1,15 @@
-//! Clean-room x86-64 inline assembly (`Opcode::InlineAsm`) lowering and
-//! Intel / AT&T template parser (`07-wz-x86_64.md`).
-//!
-//! Zero `unsafe` code. Maps `AsmOperandKind` constraints (`reg`, `reg_byte`,
-//! `reg_abcd`, `xmm_reg`, `ymm_reg`, `zmm_reg`, explicit GPR/XMM/YMM/ZMM
-//! registers, `Const`, `Sym`) and clobbers (explicit registers and
-//! `clobber_abi("C" | "system" | "sysv64" | "win64")`) onto `wz-regalloc`
-//! operands, parses Intel (default) and AT&T (`options.att_syntax`) templates,
-//! and fails closed with [`CodegenError::unsupported`] on any unparsed or
-//! unsupported mnemonic/operand form.
+//! Clean-room x86-64 inline assembly (`Opcode::InlineAsm`) lowering and Intel/AT&T parser.
+//! Zero `unsafe` code; fails closed with [`CodegenError::unsupported`] on unsupported forms.
 
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use wz_target::CallingConv;
 
 use crate::CodegenError;
-use crate::enc::regs::{Gpr, GprSize, VecReg, VecWidth};
+use crate::enc::regs::{Gpr, GprSize, KReg, VecReg, VecWidth};
 use crate::regs::{
-    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_xmm, preg_ymm,
-    preg_zmm, vec_reg_of,
+    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_k, preg_xmm,
+    preg_ymm, preg_zmm, vec_reg_of,
 };
 use crate::vcode::{
     AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp, AsmVecBinOp,
@@ -378,10 +370,7 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
 
     let insts = parse_template(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops)?;
 
-    // Reserve any physical GPRs or vector banks referenced literally in the template
-    // (e.g. `rbx` in `mov {0:r}, rbx; cpuid; xchg {0:r}, rbx` or `xmm0` in `pcmpeqb`)
-    // that are NOT bound to explicit fixed operands so regalloc never allocates an `AnyReg`
-    // operand to them.
+    // Reserve literal physical GPRs/vector banks/opmasks referenced in the template.
     let mut reserved_literal_gprs = PRegSet::empty();
     let mut reserved_literal_vec_banks: u16 = 0;
     let mut template_uses_wide_avx = false;
@@ -440,6 +429,11 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
     }
 
+    if ctx.features.supports_avx512() {
+        for k in KReg::ALL.into_iter().skip(1) {
+            if reserved_literal_gprs.contains(preg_k(k)) { clobber_set.insert(preg_k(k)); }
+        }
+    }
     if !clobber_set.is_empty() {
         m_ops.push(Operand::CallClobberSet(clobber_set));
     }
@@ -2167,19 +2161,19 @@ fn parse_vec_reg_token(raw: &str, att_syntax: bool) -> Option<(AsmVecRegRef, Vec
     let lower = name.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("xmm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V128));
     }
     if let Some(rest) = lower.strip_prefix("ymm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V256));
     }
     if let Some(rest) = lower.strip_prefix("zmm")
         && let Ok(n) = rest.parse::<u8>()
-        && n < 16
+        && n < 32
     {
         return Some((AsmVecRegRef::Fixed(VecReg::new(n)), VecWidth::V512));
     }

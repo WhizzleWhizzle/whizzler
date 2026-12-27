@@ -1,6 +1,15 @@
-//! Entry point and shared helpers for table-driven lowering of ALL non-AVX512/AMX
-//! SSE–AVX2, crypto, and scalar `llvm.x86.*` intrinsics (`TS-1564`).
+//! Entry point and shared helpers for table-driven lowering of 100% of x86/x86-64
+//! `stdarch` `llvm.x86.*` intrinsics (SSE–AVX2, crypto, scalar, AVX-VNNI-INT8/16,
+//! all AVX-512 extensions, and Intel AMX).
 
+#[path = "x86_amx.rs"]
+mod x86_amx;
+#[path = "x86_avx512.rs"]
+mod x86_avx512;
+#[path = "x86_avx512_fp16.rs"]
+mod x86_avx512_fp16;
+#[path = "x86_avx512_tables.rs"]
+mod x86_avx512_tables;
 #[path = "x86_crypto_sys.rs"]
 mod x86_crypto_sys;
 #[path = "x86_sse_avx.rs"]
@@ -8,15 +17,14 @@ mod x86_sse_avx;
 
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::traits::BuilderMethods;
-use wz_ir::{AsmData, AsmOperandKind, AsmOptions, Opcode, TypeId, ValueId, VecWidth};
+use wz_ir::{AsmData, AsmOperandKind, AsmOptions, InstFlags, Opcode, TypeId, ValueId, VecWidth};
+use wz_target::CpuFeatures;
 
 use crate::builder::WzBuilder;
 use crate::repr::{ConstDef, WzType, WzValue};
+use crate::simd::{SimdShape, read_simd_val, wrap_vec_asm_result};
 
-/// Dispatches SSE–AVX2, crypto, and scalar `llvm.x86.*` intrinsics.
-///
-/// AVX-512 (`llvm.x86.avx512.*`) and AMX (`llvm.x86.tile*`) intentionally return `None`
-/// so they fail closed cleanly until opmask/tile register backends exist.
+/// Dispatches SSE–AVX2, crypto, scalar, AVX-VNNI, AVX-512, and AMX `llvm.x86.*` intrinsics.
 pub(crate) fn try_lower<'a, 'tcx>(
     bx: &mut WzBuilder<'a, 'tcx>,
     llvm_name: &str,
@@ -26,22 +34,32 @@ pub(crate) fn try_lower<'a, 'tcx>(
     if bx.cx().target.arch != wz_target::Arch::X86_64 {
         return None;
     }
-    if llvm_name.starts_with("llvm.x86.avx512.") || llvm_name.starts_with("llvm.x86.tile") {
-        return None;
-    }
     if let Some(v) = x86_sse_avx::try_lower(bx, llvm_name, args, ret_ty) {
         return Some(v);
     }
-    x86_crypto_sys::try_lower(bx, llvm_name, args, ret_ty)
+    if let Some(v) = x86_crypto_sys::try_lower(bx, llvm_name, args, ret_ty) {
+        return Some(v);
+    }
+    if let Some(v) = x86_avx512::try_lower(bx, llvm_name, args, ret_ty) {
+        return Some(v);
+    }
+    x86_amx::try_lower(bx, llvm_name, args, ret_ty)
 }
 
 /// Returns `true` if `llvm_name` is handled by this table-driven `vendor_intrinsics::x86` router.
 #[cfg(test)]
 pub(crate) fn is_table_covered(llvm_name: &str) -> bool {
-    if llvm_name.starts_with("llvm.x86.avx512.") || llvm_name.starts_with("llvm.x86.tile") {
-        return false;
-    }
-    x86_sse_avx::is_handled(llvm_name) || x86_crypto_sys::is_handled(llvm_name)
+    x86_sse_avx::is_handled(llvm_name)
+        || x86_crypto_sys::is_handled(llvm_name)
+        || x86_avx512::is_handled(llvm_name)
+        || x86_amx::is_handled(llvm_name)
+}
+
+pub(super) fn cur_fn_supports_avx512(bx: &WzBuilder<'_, '_>) -> bool {
+    let st = bx.cx().state.borrow();
+    st.module
+        .defined_func(bx.func)
+        .is_some_and(|f| matches!(f.meta.target_features, CpuFeatures::X86_64(x) if x.supports_avx512()))
 }
 
 pub(super) fn reg_constraint_for_vec(ty: TypeId) -> &'static str {
@@ -84,6 +102,70 @@ pub(super) fn read_ir_arg<'a, 'tcx>(
         OperandValue::ZeroSized => WzValue::Zst,
     };
     bx.ensure_scalar(raw, ir_ty)
+}
+
+fn coerce_vec_ir(bx: &mut WzBuilder<'_, '_>, val: ValueId, target_ir: TypeId) -> ValueId {
+    let cur = bx.ir_value_type(val);
+    if cur == target_ir {
+        return val;
+    }
+    if cur.byte_size(8) == target_ir.byte_size(8)
+        && (cur.is_vec() || target_ir.is_vec() || cur.is_float() != target_ir.is_float())
+    {
+        return bx.emit_inst(Opcode::Bitcast, target_ir, &[val.raw()], 0, InstFlags::NONE);
+    }
+    bx.coerce_ir_value(val, target_ir)
+}
+
+pub(super) fn read_vec_arg<'a, 'tcx>(
+    bx: &mut WzBuilder<'a, 'tcx>,
+    arg: OperandRef<'tcx, WzValue>,
+    target_ir: TypeId,
+) -> ValueId {
+    let raw = if let Some(shape) = SimdShape::from_layout(bx, arg.layout) {
+        read_simd_val(bx, arg, shape)
+    } else {
+        match arg.val {
+            OperandValue::Immediate(v) => v,
+            OperandValue::Ref(pv) => bx.load(WzType::Ir(target_ir), pv.llval, pv.align),
+            OperandValue::Pair(a, _) => a,
+            OperandValue::ZeroSized => WzValue::Zst,
+        }
+    };
+    let val = bx.ensure_scalar(raw, target_ir);
+    coerce_vec_ir(bx, val, target_ir)
+}
+
+pub(super) fn wrap_vec_ret(
+    bx: &mut WzBuilder<'_, '_>,
+    val: ValueId,
+    asm_ty: TypeId,
+    ret_ty: WzType,
+) -> WzValue {
+    if ret_ty == WzType::Ir(asm_ty) {
+        return bx.ssa(val, asm_ty);
+    }
+    if let WzType::Ir(dst_ir) = ret_ty {
+        let converted = coerce_vec_ir(bx, val, dst_ir);
+        return bx.ssa(converted, dst_ir);
+    }
+    wrap_vec_asm_result(bx, val, asm_ty, ret_ty)
+}
+
+pub(super) fn wrap_int_ret(
+    bx: &mut WzBuilder<'_, '_>,
+    val: ValueId,
+    asm_ty: TypeId,
+    ret_ty: WzType,
+) -> WzValue {
+    if let WzType::Ir(dst_ir) = ret_ty {
+        if dst_ir == asm_ty {
+            return bx.ssa(val, asm_ty);
+        }
+        let converted = bx.coerce_int_width(val, asm_ty, dst_ir, false);
+        return bx.ssa(converted, dst_ir);
+    }
+    bx.ssa(val, asm_ty)
 }
 
 fn eval_const_int_ssa(f: &wz_ir::Function, val: ValueId, depth: u8) -> Option<u128> {
@@ -233,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn stdarch_non_avx512_amx_x86_intrinsics_100_percent_covered() {
+    fn stdarch_all_x86_intrinsics_100_percent_covered() {
         let core_arch = find_stdarch_core_arch_dir();
         assert!(
             core_arch.is_dir(),
@@ -242,7 +324,6 @@ mod tests {
         );
 
         let mut required = BTreeSet::new();
-        let mut excluded_avx512_amx = BTreeSet::new();
         for sub in ["x86", "x86_64"] {
             let dir = core_arch.join(sub);
             for entry in fs::read_dir(&dir).unwrap() {
@@ -250,21 +331,8 @@ mod tests {
                 if path.extension().and_then(|s| s.to_str()) != Some("rs") {
                     continue;
                 }
-                let fname = path.file_name().unwrap().to_str().unwrap();
                 let txt = fs::read_to_string(&path).unwrap();
-                let mut names = BTreeSet::new();
-                extract_stdarch_link_names(&txt, &mut names);
-                if fname.starts_with("avx512") || fname == "amx.rs" {
-                    excluded_avx512_amx.extend(names);
-                    continue;
-                }
-                for name in names {
-                    if name.starts_with("llvm.x86.avx512.") || name.starts_with("llvm.x86.tile") {
-                        excluded_avx512_amx.insert(name);
-                    } else {
-                        required.insert(name);
-                    }
-                }
+                extract_stdarch_link_names(&txt, &mut required);
             }
         }
 
@@ -284,26 +352,15 @@ mod tests {
         }
 
         assert!(
-            required.len() >= 320,
-            "expected >= 320 non-AVX512/AMX llvm.x86.* declarations, found {}",
+            required.len() >= 1100,
+            "expected >= 1100 llvm.x86.* stdarch declarations (incl. AVX-512 & AMX), found {}",
             required.len()
         );
         assert!(
             uncovered.is_empty(),
-            "uncovered non-AVX512/AMX llvm.x86.* intrinsics ({}/{}): {uncovered:#?}",
+            "uncovered llvm.x86.* intrinsics ({}/{}): {uncovered:#?}",
             uncovered.len(),
             required.len()
         );
-
-        // Verify AVX-512 and AMX remain uncovered in the x86 vendor table (fail-closed).
-        assert!(!excluded_avx512_amx.is_empty());
-        for name in &excluded_avx512_amx {
-            if name.starts_with("llvm.x86.avx512.") || name.starts_with("llvm.x86.tile") {
-                assert!(
-                    !is_table_covered(name),
-                    "AVX-512/AMX intrinsic `{name}` must remain uncovered in vendor_intrinsics::x86"
-                );
-            }
-        }
     }
 }

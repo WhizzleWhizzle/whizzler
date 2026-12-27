@@ -502,14 +502,18 @@ pub fn cpu_features_from_symbols<'a>(
                         f.avx2 = true;
                         f.avx_vnni = true;
                     }
+                    "avxifma" | "avxvnniint8" | "avxvnniint16" | "avxneconvert" => {
+                        enable_avx_prereqs(&mut f);
+                        f.avx2 = true;
+                    }
                     "fma" => {
                         enable_avx_prereqs(&mut f);
                         f.fma = true;
                     }
-                    "avx512f" => {
+                    "avx512f" | "avx512ifma" | "avx512cd" | "avx512vp2intersect" => {
                         enable_avx512_prereqs(&mut f);
                     }
-                    "avx512bw" => {
+                    "avx512bw" | "avx512bitalg" => {
                         enable_avx512_prereqs(&mut f);
                         f.avx512bw = true;
                     }
@@ -523,10 +527,12 @@ pub fn cpu_features_from_symbols<'a>(
                     }
                     "avx512vbmi" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512vbmi = true;
                     }
                     "avx512vbmi2" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512_vbmi2 = true;
                     }
                     "avx512vnni" => {
@@ -535,13 +541,35 @@ pub fn cpu_features_from_symbols<'a>(
                     }
                     "avx512bf16" => {
                         enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
                         f.avx512_bf16 = true;
                     }
                     "avx512vpopcntdq" => {
                         enable_avx512_prereqs(&mut f);
                         f.avx512vpopcntdq = true;
                     }
-                    "xsave" | "xsaveopt" | "xsavec" | "xsaves" | "xgetbv" => {
+                    "avx512fp16" | "amx-avx512" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
+                        f.avx512dq = true;
+                        f.avx512vl = true;
+                        f.f16c = true;
+                    }
+                    "avx10.1" | "avx10.2" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512bw = true;
+                        f.avx512dq = true;
+                        f.avx512vl = true;
+                        f.avx512vbmi = true;
+                        f.avx512_vbmi2 = true;
+                        f.avx512_vnni = true;
+                        f.avx512_bf16 = true;
+                        f.avx512vpopcntdq = true;
+                        f.f16c = true;
+                    }
+                    "xsave" | "xsaveopt" | "xsavec" | "xsaves" | "xgetbv" | "amx-tile"
+                    | "amx-bf16" | "amx-int8" | "amx-fp16" | "amx-complex" | "amx-fp8"
+                    | "amx-movrs" => {
                         f.xsave_xgetbv = true;
                     }
                     _ => {}
