@@ -1713,12 +1713,11 @@ impl BuildErrand<'_> {
         let hot_units_log = rundir.as_ref().map(|d| crate::hotedit::hot_units_log(&d.layout));
         let hot_units_failed = rundir.as_ref().map(|d| crate::hotedit::hot_units_failed_marker(&d.layout));
         let delta_dropped = rundir.as_ref().map(|d| d.layout.delta_dropped.clone());
-        let mut shelf_worker = if plan.depot.is_some() && shelf_worker::async_shelve_enabled(&plan.env) {
-            rundir
-                .as_ref()
-                .and_then(|dir| shelf_worker::ShelfWorker::start(&dir.layout.dir))
-        } else {
-            None
+        let mut shelf_worker = match (plan.depot.as_ref(), rundir.as_ref()) {
+            (Some(depot), Some(dir)) if shelf_worker::async_shelve_enabled(&plan.env) => {
+                shelf_worker::ShelfWorker::start_for_depot(&dir.layout.dir, depot.root())
+            }
+            _ => None,
         };
         if let Some(worker) = &shelf_worker {
             plan.env.set(shelf_worker::SHELF_SOCK_ENV, worker.sock_path());

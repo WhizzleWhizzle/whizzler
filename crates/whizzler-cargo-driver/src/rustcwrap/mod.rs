@@ -40,6 +40,7 @@ pub mod postunit;
 pub mod probe_cache;
 pub mod remap;
 pub mod route;
+pub mod staged_shelve;
 pub mod veto;
 pub mod wzid;
 

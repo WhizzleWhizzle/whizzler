@@ -209,7 +209,7 @@ impl Depot {
     /// double-hashing on store). Preserves `O_NOFOLLOW`, regular-file checks, reflinks /
     /// macOS hard-links, packing, permissions (`0o444`/`0o555`), and cleanup on error.
     pub fn put_file_digest(&self, path: &Path) -> DepotResult<PutReceipt> {
-        match self.absorb_path_digest(path, &[], true)? {
+        match self.absorb_path_digest(path, &[], true, false)? {
             Some((receipt, _)) => Ok(receipt),
             None => unreachable!("empty forbidden needle list never rejects"),
         }
@@ -219,7 +219,29 @@ impl Depot {
     /// read/hash pass if any non-empty slice in `forbidden` appears in its bytes.
     /// Returns `Ok(None)` without publishing anything when a forbidden needle matches.
     pub fn put_file_digest_if_clean(&self, path: &Path, forbidden: &[&[u8]]) -> DepotResult<Option<PutReceipt>> {
-        self.absorb_path_digest(path, forbidden, true).map(|opt| opt.map(|(receipt, _)| receipt))
+        self.absorb_path_digest(path, forbidden, true, false).map(|opt| opt.map(|(receipt, _)| receipt))
+    }
+
+    /// Like [`Depot::put_file_digest`], but takes ownership of an already-staged regular
+    /// file inside `<depot>/ed1/dock/` so bare ingestion (such as Windows NTFS async
+    /// shelving) hashes it once and renames it directly into `ed1/bare/<shard>/<key>`
+    /// with zero second file write.
+    ///
+    /// On success, the file at `path` is moved into `bare/` (or removed on dedup hit).
+    /// Preserves ReFS/APFS/Btrfs reflink, hard-link, and Unix LZ4-pack paths cleanly, and
+    /// falls back to non-consuming copy if `path` is outside `<depot>/ed1/dock/`.
+    pub fn put_staged_file_digest(&self, path: &Path) -> DepotResult<PutReceipt> {
+        match self.absorb_path_digest(path, &[], true, true)? {
+            Some((receipt, _)) => Ok(receipt),
+            None => unreachable!("empty forbidden needle list never rejects"),
+        }
+    }
+
+    /// Like [`Depot::put_staged_file_digest`], but also rejects the file during the same
+    /// single read/hash pass if any non-empty slice in `forbidden` appears in its bytes.
+    /// Returns `Ok(None)` without publishing anything when a forbidden needle matches.
+    pub fn put_staged_file_digest_if_clean(&self, path: &Path, forbidden: &[&[u8]]) -> DepotResult<Option<PutReceipt>> {
+        self.absorb_path_digest(path, forbidden, true, true).map(|opt| opt.map(|(receipt, _)| receipt))
     }
 
     /// Like [`Depot::put_file_digest`], but also checks whether any non-empty slice in
@@ -227,7 +249,7 @@ impl Depot {
     /// Always stores the file and returns `(receipt, clean)` where `clean` is `true`
     /// when no forbidden needle matched.
     pub fn put_file_digest_with_clean_check(&self, path: &Path, forbidden: &[&[u8]]) -> DepotResult<(PutReceipt, bool)> {
-        match self.absorb_path_digest(path, forbidden, false)? {
+        match self.absorb_path_digest(path, forbidden, false, false)? {
             Some(pair) => Ok(pair),
             None => unreachable!("reject_if_dirty=false never rejects"),
         }
@@ -556,11 +578,118 @@ impl Depot {
         self.ingest_bytes_digest(&raw, executable, true).map(|receipt| Some((receipt, clean)))
     }
 
+    /// True when `path` is an unshared regular file residing inside `<depot>/ed1/dock/` on
+    /// the same filesystem/volume as the depot, so bare ingestion may publish it directly
+    /// into `ed1/bare/<shard>/<key>` without writing a second temporary copy.
+    fn can_consume_staged(&self, path: &Path, src_meta: &Metadata) -> bool {
+        if !src_meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if src_meta.nlink() != 1 {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if src_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        let dock = self.base().join(crate::layout::AREA_DOCK);
+        let in_dock = match path.strip_prefix(&dock) {
+            Ok(rest) => {
+                rest.components().next().is_some()
+                    && rest.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            }
+            Err(_) => std::fs::canonicalize(&dock)
+                .ok()
+                .zip(path.parent().and_then(|p| std::fs::canonicalize(p).ok()))
+                .is_some_and(|(canon_dock, canon_parent)| canon_parent.starts_with(&canon_dock)),
+        };
+        if !in_dock {
+            return false;
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let Some(depot_dev) = self.cached_depot_dev() else {
+                return false;
+            };
+            #[cfg(unix)]
+            let src_dev = {
+                use std::os::unix::fs::MetadataExt;
+                src_meta.dev()
+            };
+            #[cfg(windows)]
+            let src_dev = match crate::fsguard::device_of_nearest(path) {
+                Some(dev) => dev,
+                None => return false,
+            };
+            src_dev == depot_dev
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
+    /// Single-pass move-in-place ingest for an owned file already staged inside `<depot>/ed1/dock/`.
+    /// Streams SHA-256 + needle check once, applies mode bits on the open descriptor (Unix),
+    /// drops the handle before rename (required on Windows), and publishes `path` directly
+    /// into `ed1/bare/<shard>/<key>` with zero second file write.
+    fn consume_staged_bare(
+        &self,
+        path: &Path,
+        executable: bool,
+        forbidden: &[&[u8]],
+        reject_if_dirty: bool,
+    ) -> DepotResult<Option<(PutReceipt, bool)>> {
+        self.ensure_claimed()?;
+        let mode = if executable { OBJECT_EXEC_MODE } else { OBJECT_MODE };
+        let (key, actual_size, clean) = match digest_file_checked(path, forbidden, reject_if_dirty) {
+            Ok(Some((file, key, actual_size, clean))) => {
+                if let Err(e) = fchmod_file(&file, mode) {
+                    return Err(DepotError::io("protect", path, e));
+                }
+                drop(file);
+                (key, actual_size, clean)
+            }
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput) {
+                    return Err(DepotError::integrity(path, IntegrityFault::NotRegular));
+                }
+                #[cfg(unix)]
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(DepotError::integrity(path, IntegrityFault::NotRegular));
+                }
+                return Err(DepotError::io("verify", path, e));
+            }
+        };
+        self.ready_dir(&[AREA_BARE, key.shard()])?;
+        let reused = self.publish_staged(path, &key, AREA_BARE)?;
+        Ok(Some((
+            PutReceipt {
+                key,
+                size: actual_size,
+                form: ObjectForm::Bare,
+                method: Duplication::Copied,
+                reused,
+            },
+            clean,
+        )))
+    }
+
     fn absorb_path_digest(
         &self,
         path: &Path,
         forbidden: &[&[u8]],
         reject_if_dirty: bool,
+        consume_staged: bool,
     ) -> DepotResult<Option<(PutReceipt, bool)>> {
         let src_meta = std::fs::symlink_metadata(path).map_err(|e| DepotError::io("inspect", path, e))?;
         if !src_meta.is_file() {
@@ -576,10 +705,23 @@ impl Depot {
             return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
         }
 
-        let staging = self.dock_path("ingest")?;
         let leaf = path.file_name().unwrap_or_default();
+        let wants_hl = wants_hard_link(leaf, executable);
+        // Fast move-in-place for owned dock-staged files when cloning, hard-linking, and
+        // LZ4 packing do not apply (e.g. Windows NTFS bare ingest): skips creating a second
+        // dock temp file and eliminates 2x write amplification.
+        if consume_staged
+            && !wants_hl
+            && !(packing_enabled() && packable)
+            && matches!(known_cap, Some(CloneCapability::Unsupported))
+            && self.can_consume_staged(path, &src_meta)
+        {
+            return self.consume_staged_bare(path, executable, forbidden, reject_if_dirty);
+        }
+
+        let staging = self.dock_path("ingest")?;
         let mut linked_method = None;
-        if wants_hard_link(leaf, executable) && std::fs::hard_link(path, &staging).is_ok() {
+        if wants_hl && std::fs::hard_link(path, &staging).is_ok() {
             linked_method = Some(Duplication::HardLinked);
         } else {
             let (capability, cloned) = match known_cap {
@@ -634,6 +776,9 @@ impl Depot {
                     return Err(DepotError::io("verify", path, e));
                 }
             }
+        } else if consume_staged && self.can_consume_staged(path, &src_meta) {
+            let _ = std::fs::remove_file(&staging);
+            return self.consume_staged_bare(path, executable, forbidden, reject_if_dirty);
         } else {
             // Single-pass copy + hash + needle check into staging, skipping `fcntl`
             // flags toggling on the source and redundant `fchmod` + path `chmod` on staging.
@@ -802,7 +947,13 @@ impl Depot {
             #[cfg(not(unix))]
             {
                 if std::fs::symlink_metadata(&dest).is_err() {
-                    return std::fs::rename(staging, &dest).map(|_| false).map_err(|e| DepotError::io("publish", &dest, e));
+                    match std::fs::rename(staging, &dest) {
+                        Ok(()) => return Ok(false),
+                        Err(_) if std::fs::symlink_metadata(&dest).is_ok() => {
+                            // Another writer raced to publish `dest`; fall through to verify/reuse.
+                        }
+                        Err(e) => return Err(DepotError::io("publish", &dest, e)),
+                    }
                 }
             }
             if sound(self) {
@@ -1639,5 +1790,120 @@ mod tests {
         assert!(!verified.publish_cast_staged(&s_heal_hash, &key, size, true).unwrap());
         assert_eq!(std::fs::read(&bare).unwrap(), payload);
         assert!(dock_is_empty(&depot));
+    }
+
+    #[test]
+    fn hoard_put_staged_file_digest_moves_in_place_dedups_and_checks_needles() {
+        use crate::fsguard::InodeStamp;
+
+        let mut env = EnvGuard::set(ENV_STORE_PACK, Some("0"));
+        env.put(crate::cow::ENV_STORE_NO_CLONE, Some("1"));
+        let (_root, depot) = scratch_depot("hoard-consume-staged");
+        let work = scratch_dir("hoard-consume-staged-work");
+
+        // 1. Fresh dock-staged file is moved directly into `ed1/bare/<shard>/<key>` with
+        //    the exact same `(dev, ino)` inode / NTFS file ID (zero second file write).
+        let stage1 = depot.base().join("dock").join("stage-1-0");
+        std::fs::create_dir_all(&stage1).unwrap();
+        let payload = vec![b'S'; STREAM_CHUNK_BYTES + 128];
+        let expected_key = hash_of_bytes(&payload);
+        let staged1 = stage1.join("libdemo-1.rlib");
+        std::fs::write(&staged1, &payload).unwrap();
+        let before_stamp = InodeStamp::at(&staged1).unwrap();
+
+        let rec1 = depot
+            .put_staged_file_digest_if_clean(&staged1, &[b"/forbidden/workspace"])
+            .unwrap()
+            .expect("clean staged file must be stored");
+        assert_eq!(rec1.key, expected_key);
+        assert_eq!(rec1.size, payload.len() as u64);
+        assert_eq!(rec1.form, ObjectForm::Bare);
+        assert!(!rec1.reused);
+        assert!(!staged1.exists(), "staged file must be moved away on publish");
+        let bare = depot.bare_path(&expected_key);
+        assert!(bare.is_file());
+        assert_eq!(std::fs::read(&bare).unwrap(), payload);
+        let after_stamp = InodeStamp::at(&bare).unwrap();
+        assert_eq!(
+            (after_stamp.dev, after_stamp.ino),
+            (before_stamp.dev, before_stamp.ino),
+            "move-in-place must preserve exact inode/NTFS file ID without a second copy"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bare).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, OBJECT_MODE);
+        }
+
+        // 2. Dedup hit removes the second staged file and preserves the existing bare inode.
+        let stage2 = depot.base().join("dock").join("stage-2-0");
+        std::fs::create_dir_all(&stage2).unwrap();
+        let staged2 = stage2.join("libdemo-2.rlib");
+        std::fs::write(&staged2, &payload).unwrap();
+        let rec2 = depot.put_staged_file_digest(&staged2).unwrap();
+        assert!(rec2.reused, "duplicate staged file must hit existing bare object");
+        assert_eq!(rec2.key, expected_key);
+        assert!(!staged2.exists(), "deduped staged file must be removed");
+        let after_dedup = InodeStamp::at(&bare).unwrap();
+        assert_eq!((after_dedup.dev, after_dedup.ino), (before_stamp.dev, before_stamp.ino));
+
+        // 3. Forbidden needle straddling chunk boundary rejects without publishing.
+        let needle = b"/Users/alice/secret-workspace";
+        let mut dirty_bytes = vec![b'D'; STREAM_CHUNK_BYTES + 64];
+        dirty_bytes[STREAM_CHUNK_BYTES - 6..STREAM_CHUNK_BYTES - 6 + needle.len()].copy_from_slice(needle);
+        let dirty_key = hash_of_bytes(&dirty_bytes);
+        let staged_dirty = stage2.join("dirty.rlib");
+        std::fs::write(&staged_dirty, &dirty_bytes).unwrap();
+        assert!(
+            depot.put_staged_file_digest_if_clean(&staged_dirty, &[needle]).unwrap().is_none(),
+            "dirty staged file must be rejected"
+        );
+        assert!(!depot.bare_path(&dirty_key).exists());
+
+        // 4. File outside `ed1/dock/` falls back safely to copy without moving caller's file.
+        let (outside, out_key) = plant_file(&work, "outside.rlib", b"caller owned outside dock");
+        let out_stamp = InodeStamp::at(&outside).unwrap();
+        let out_rec = depot.put_staged_file_digest(&outside).unwrap();
+        assert_eq!(out_rec.key, out_key);
+        assert!(outside.is_file(), "outside-dock file must never be moved or deleted");
+        let bare_out_stamp = InodeStamp::at(&depot.bare_path(&out_key)).unwrap();
+        assert_ne!(bare_out_stamp.ino, out_stamp.ino, "outside-dock file must be copied, not moved");
+
+        let _ = std::fs::remove_dir_all(&stage1);
+        let _ = std::fs::remove_dir_all(&stage2);
+        assert!(dock_is_empty(&depot));
+        drop(env);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hoard_put_staged_file_digest_moves_in_place_on_ntfs_with_default_env() {
+        use crate::fsguard::{win_path_supports_block_refcounting, InodeStamp};
+
+        let (_root, depot) = scratch_depot("hoard-ntfs-move");
+        let stage = depot.base().join("dock").join("stage-ntfs-0");
+        std::fs::create_dir_all(&stage).unwrap();
+        let staged = stage.join("libntfs-1.rlib");
+        let payload = vec![b'N'; 128 * 1024];
+        std::fs::write(&staged, &payload).unwrap();
+
+        if win_path_supports_block_refcounting(&staged) == Some(true) {
+            // On ReFS/Dev Drive, cloning is used; just verify ingestion succeeds.
+            let rec = depot.put_staged_file_digest(&staged).unwrap();
+            assert_eq!(rec.key, hash_of_bytes(&payload));
+            return;
+        }
+        let before = InodeStamp::at(&staged).unwrap();
+        let rec = depot.put_staged_file_digest(&staged).unwrap();
+        assert_eq!(rec.key, hash_of_bytes(&payload));
+        assert!(!rec.reused);
+        assert!(!staged.exists(), "NTFS staged file must be renamed straight into bare/");
+        let after = InodeStamp::at(&depot.bare_path(&rec.key)).unwrap();
+        assert_eq!(
+            (after.dev, after.ino),
+            (before.dev, before.ino),
+            "Windows NTFS default path must move-in-place with zero second file write"
+        );
     }
 }
