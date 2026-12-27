@@ -222,13 +222,13 @@ pub fn win64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     let has_avx = features.supports_avx();
     let has_avx512 = features.supports_avx512();
-    let has_avx512vl = has_avx512 && features.avx512vl;
 
-    // Vec128: xmm0..xmm5 caller-saved (+ xmm16..xmm31 on AVX-512VL), xmm6..xmm14 callee-saved, xmm15 scratch.
-    let mut xmm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_xmm).collect();
-    if has_avx512vl {
-        xmm_caller.extend((16..32u8).map(preg_xmm));
-    }
+    // Vec128: xmm0..xmm5 caller-saved, xmm6..xmm14 callee-saved, xmm15 scratch.
+    // Keep 128-bit and 256-bit register pools in low-16 (`0..15`): scalar FP and
+    // V128/V256 emitters use SSE/VEX encodings (many of which have no EVEX form
+    // without AVX-512BW/DQ or at all). Full 32-bank EVEX allocation is enabled on
+    // `RegClass::Vec512` (`zmm0..14`, `zmm16..31`).
+    let xmm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_xmm).collect();
     let xmm_callee: Vec<PReg> = (6..=14u8).map(preg_xmm).collect();
     env.classes[RegClass::Vec128.index()] = ClassRegs {
         preferred_caller_saved: xmm_caller,
@@ -236,12 +236,9 @@ pub fn win64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
         scratch: vec![preg_xmm(SCRATCH_VEC_IDX)],
     };
 
-    // Vec256: gated by AVX (OSXSAVE + XCR0[2:1] + AVX).
+    // Vec256: gated by AVX (OSXSAVE + XCR0[2:1] + AVX); kept in ymm0..ymm14 (VEX-safe).
     if has_avx {
-        let mut ymm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_ymm).collect();
-        if has_avx512vl {
-            ymm_caller.extend((16..32u8).map(preg_ymm));
-        }
+        let ymm_caller: Vec<PReg> = (0..=5u8).rev().map(preg_ymm).collect();
         // Writing ymm6..ymm14 modifies the low 128-bit callee-saved xmm6..xmm14 on Win64.
         let ymm_callee: Vec<PReg> = (6..=14u8).map(preg_ymm).collect();
         env.classes[RegClass::Vec256.index()] = ClassRegs {
@@ -332,13 +329,9 @@ pub fn sysv64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     let has_avx = features.supports_avx();
     let has_avx512 = features.supports_avx512();
-    let has_avx512vl = has_avx512 && features.avx512vl;
 
-    // Vec128: xmm8..xmm14 preferred first (not arg regs), then xmm7..xmm0, plus xmm16..xmm31 on VL.
+    // Vec128: xmm8..xmm14 preferred first (not arg regs), then xmm7..xmm0 (low-16 SSE/VEX-safe).
     let mut xmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_xmm).collect();
-    if has_avx512vl {
-        xmm_caller.extend((16..32u8).map(preg_xmm));
-    }
     xmm_caller.extend((0..=7u8).rev().map(preg_xmm));
     env.classes[RegClass::Vec128.index()] = ClassRegs {
         preferred_caller_saved: xmm_caller,
@@ -348,9 +341,6 @@ pub fn sysv64_env(features: X86_64Features, reserve_fp: bool) -> MachineEnv {
 
     if has_avx {
         let mut ymm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_ymm).collect();
-        if has_avx512vl {
-            ymm_caller.extend((16..32u8).map(preg_ymm));
-        }
         ymm_caller.extend((0..=7u8).rev().map(preg_ymm));
         env.classes[RegClass::Vec256.index()] = ClassRegs {
             preferred_caller_saved: ymm_caller,
@@ -684,13 +674,17 @@ mod tests {
                     !w.allocatable(RegClass::Predicate).is_empty(),
                     features.supports_avx512()
                 );
+                // Vec128 / Vec256 stay in low-16 so SSE/VEX emitters never get >= 16;
+                // Vec512 exposes the full 31-register EVEX bank (zmm0..14, zmm16..31).
+                assert!(!w.allocatable(RegClass::Vec128).contains(preg_xmm(16)));
+                assert!(!s.allocatable(RegClass::Vec256).contains(preg_ymm(20)));
                 assert_eq!(
-                    w.allocatable(RegClass::Vec128).contains(preg_xmm(16)),
-                    features.supports_avx512() && features.avx512vl
+                    w.allocatable(RegClass::Vec512).contains(preg_zmm(16)),
+                    features.supports_avx512()
                 );
                 assert_eq!(
-                    s.allocatable(RegClass::Vec256).contains(preg_ymm(20)),
-                    features.supports_avx512() && features.avx512vl
+                    s.allocatable(RegClass::Vec512).contains(preg_zmm(20)),
+                    features.supports_avx512()
                 );
                 assert!(!w.allocatable(RegClass::Predicate).contains(preg_k(KReg::K0)));
                 assert!(!s.allocatable(RegClass::Predicate).contains(preg_k(KReg::K0)));

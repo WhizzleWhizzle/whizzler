@@ -55,11 +55,12 @@ pub(crate) fn is_table_covered(llvm_name: &str) -> bool {
         || x86_amx::is_handled(llvm_name)
 }
 
-pub(super) fn cur_fn_supports_avx512(bx: &WzBuilder<'_, '_>) -> bool {
+pub(super) fn cur_fn_x86_features(bx: &WzBuilder<'_, '_>) -> Option<wz_target::X86_64Features> {
     let st = bx.cx().state.borrow();
-    st.module
-        .defined_func(bx.func)
-        .is_some_and(|f| matches!(f.meta.target_features, CpuFeatures::X86_64(x) if x.supports_avx512()))
+    st.module.defined_func(bx.func).and_then(|f| match f.meta.target_features {
+        CpuFeatures::X86_64(x) => Some(x),
+        _ => None,
+    })
 }
 
 pub(super) fn reg_constraint_for_vec(ty: TypeId) -> &'static str {

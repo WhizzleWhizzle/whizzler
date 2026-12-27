@@ -163,8 +163,35 @@ pub(crate) fn compile_seh_function(
         parent_clobbered.insert(regs::preg_xmm(regs::SCRATCH_VEC_IDX));
     }
 
-    let parent_frame = FrameLayout::compute_seh_parent(
+    // Collect every IR stack slot actually referenced by the parent VCode, any live
+    // block in `func` (including outlined funclets), or any SEH catch-object descriptor.
+    let mut used_ir_slots = parent_lowered
+        .vcode
+        .collect_used_ir_slots(alloc, func.slots.len());
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::AddrOfSlot
+                && let Some(&raw) = func.inst_raw_operands(&inst).first()
+                && let Some(u) = used_ir_slots.get_mut(raw as usize)
+            {
+                *u = true;
+            }
+        }
+    }
+    for tb in &eh_plan.try_blocks {
+        for h in &tb.handlers {
+            if let Some(slot) = h.catch_obj_slot
+                && let Some(u) = used_ir_slots.get_mut(slot as usize)
+            {
+                *u = true;
+            }
+        }
+    }
+
+    let parent_frame = FrameLayout::compute_seh_parent_used(
         &func.slots,
+        &used_ir_slots,
         &alloc.spill_slots,
         parent_clobbered,
         parent_lowered.has_calls,

@@ -238,6 +238,12 @@ pub(super) fn encode_cpu_features(w: &mut Writer, f: CpuFeatures) {
             if x.avx512_vbmi2 {
                 bits |= 1 << 22;
             }
+            if x.avx_ifma {
+                bits |= 1 << 23;
+            }
+            if x.avx512_ifma {
+                bits |= 1 << 24;
+            }
             w.u32_le(bits);
         }
         CpuFeatures::Wasm32(wm) => {
@@ -294,7 +300,7 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
             }))
         }
         2 => {
-            if (bits & !((1 << 23) - 1)) != 0 {
+            if (bits & !((1 << 25) - 1)) != 0 {
                 return Err(CodecError::InvalidTag {
                     what: "X86_64Features",
                     raw: bits,
@@ -324,6 +330,8 @@ pub(super) fn decode_cpu_features(r: &mut Reader<'_>) -> Result<CpuFeatures, Cod
                 avx512_vnni: (bits & (1 << 20)) != 0,
                 avx512_bf16: (bits & (1 << 21)) != 0,
                 avx512_vbmi2: (bits & (1 << 22)) != 0,
+                avx_ifma: (bits & (1 << 23)) != 0,
+                avx512_ifma: (bits & (1 << 24)) != 0,
             }))
         }
         3 => {

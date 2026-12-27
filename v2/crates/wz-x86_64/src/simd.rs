@@ -59,11 +59,13 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
     let fma = avx && ((snap.leaf1_ecx & (1 << 12)) != 0);
     let f16c = avx && ((snap.leaf1_ecx & (1 << 29)) != 0);
     let avx_vnni = avx2 && ((snap.leaf7_sub1_eax & (1 << 4)) != 0);
+    let avx_ifma = avx2 && ((snap.leaf7_sub1_eax & (1 << 23)) != 0);
 
     // Step 3: OS opmask + ZMM_Hi256 + Hi16_ZMM context saving via XCR0 & 0xE6 == 0xE6.
     let os_avx512 = osxsave && ((snap.xcr0 & XCR0_AVX512_MASK) == XCR0_AVX512_MASK);
     let avx512f = os_avx512 && avx && ((snap.leaf7_ebx & (1 << 16)) != 0);
     let avx512dq = avx512f && ((snap.leaf7_ebx & (1 << 17)) != 0);
+    let avx512_ifma = avx512f && ((snap.leaf7_ebx & (1 << 21)) != 0);
     let avx512bw = avx512f && ((snap.leaf7_ebx & (1 << 30)) != 0);
     let avx512vl = avx512f && ((snap.leaf7_ebx & (1 << 31)) != 0);
     let avx512vbmi = avx512f && ((snap.leaf7_ecx & (1 << 1)) != 0);
@@ -95,6 +97,8 @@ pub const fn evaluate_cpuid_xcr0(snap: CpuidSnapshot) -> X86_64Features {
         avx512_vnni,
         avx512_bf16,
         avx512_vbmi2,
+        avx_ifma,
+        avx512_ifma,
         xsave_xgetbv: os_avx,
     }
 }

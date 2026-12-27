@@ -807,14 +807,10 @@ impl Parser {
                         "avx512_vnni" | "avx512vnni" => f.avx512_vnni = true,
                         "avx512_bf16" | "avx512bf16" => f.avx512_bf16 = true,
                         "avx512_vbmi2" | "avx512vbmi2" => f.avx512_vbmi2 = true,
+                        "avx_ifma" | "avxifma" => f.avx_ifma = true,
+                        "avx512_ifma" | "avx512ifma" => f.avx512_ifma = true,
                         "xsave_xgetbv" | "xsave" | "xgetbv" => f.xsave_xgetbv = true,
-                        _ => {
-                            return Err(self.err_at(
-                                line,
-                                col,
-                                format!("unknown x86_64 feature '{name}'"),
-                            ));
-                        }
+                        _ => return Err(self.err_at(line, col, format!("unknown x86_64 feature '{name}'"))),
                     }
                 }
                 Ok(CpuFeatures::X86_64(f))

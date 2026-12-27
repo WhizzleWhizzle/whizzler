@@ -121,7 +121,7 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     // Pre-collect explicitly fixed GPRs and vector banks so `reg_abcd` and literal-register
     // guards pick non-conflicting registers.
     let mut fixed_gprs_used = PRegSet::empty();
-    let mut fixed_vec_banks: u16 = 0;
+    let mut fixed_vec_banks: u32 = 0;
     for op in &asm.operands {
         let cstr = match op {
             AsmOperandKind::In { constraint, .. }
@@ -138,9 +138,9 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 }
                 Ok(ParsedConstraint::FixedVec(p, _)) => {
                     if let Some((vr, _)) = vec_reg_of(p)
-                        && vr.enc() < 16
+                        && vr.enc() < 32
                     {
-                        fixed_vec_banks |= 1u16 << vr.enc();
+                        fixed_vec_banks |= 1u32 << vr.enc();
                     }
                 }
                 _ => {}
@@ -368,11 +368,12 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         }
     }
 
-    let insts = parse_template(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops)?;
+    let allow_evex = ctx.features.supports_avx512();
+    let insts = parse_template_evex(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops, allow_evex, allow_evex && ctx.features.avx512vl)?;
 
     // Reserve literal physical GPRs/vector banks/opmasks referenced in the template.
     let mut reserved_literal_gprs = PRegSet::empty();
-    let mut reserved_literal_vec_banks: u16 = 0;
+    let mut reserved_literal_vec_banks: u32 = 0;
     let mut template_uses_wide_avx = false;
     for ai in &insts {
         collect_literal_fixed_regs(
@@ -409,23 +410,16 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
             m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
-    for n in 0..16u8 {
+    for n in 0..(if allow_evex { 32u8 } else { 16u8 }) {
         if n == SCRATCH_VEC_IDX {
             continue;
         }
-        if (reserved_literal_vec_banks & (1u16 << n)) != 0
-            && (fixed_vec_banks & (1u16 << n)) == 0
+        if (reserved_literal_vec_banks & (1u32 << n)) != 0
+            && (fixed_vec_banks & (1u32 << n)) == 0
         {
-            let guard = ctx.vcode.new_vreg(RegClass::Vec128);
-            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(preg_xmm(n))));
-        }
-    }
-    if ctx.features.supports_avx512()
-        && ctx.features.avx512vl
-        && insts.iter().any(super::asm_x86_ext::inst_requires_low16_vec)
-    {
-        for n in 16..32u8 {
-            m_ops.push(Operand::EarlyClobber(ctx.vcode.new_vreg(RegClass::Vec128), Constraint::Fixed(preg_xmm(n))));
+            let (cls, p) = if n < 16 { (RegClass::Vec128, preg_xmm(n)) } else { (RegClass::Vec512, preg_zmm(n)) };
+            let guard = ctx.vcode.new_vreg(cls);
+            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
         }
     }
 
@@ -459,18 +453,18 @@ fn record_literal_gpr(r: AsmRegRef, out_gprs: &mut PRegSet) {
     }
 }
 
-fn record_literal_vec(r: AsmVecRegRef, out_vec_banks: &mut u16) {
+fn record_literal_vec(r: AsmVecRegRef, out_vec_banks: &mut u32) {
     if let AsmVecRegRef::Fixed(v) = r
-        && v.enc() < 16
+        && v.enc() < 32
     {
-        *out_vec_banks |= 1u16 << v.enc();
+        *out_vec_banks |= 1u32 << v.enc();
     }
 }
 
 fn record_literal_operand(
     op: &AsmOperand,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match *op {
@@ -489,7 +483,7 @@ fn record_literal_operand(
 fn collect_literal_fixed_regs(
     ai: &AsmInst,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match ai {
@@ -529,7 +523,7 @@ fn collect_literal_fixed_regs(
             }
             if *op == AsmVecBinOp::Sha256rnds2 {
                 // `sha256rnds2` implicitly reads `xmm0`.
-                *out_vec_banks |= 1u16 << 0;
+                *out_vec_banks |= 1u32 << 0;
             }
             record_literal_operand(dst, out_gprs, out_vec_banks, uses_wide_avx);
             record_literal_operand(src, out_gprs, out_vec_banks, uses_wide_avx);
@@ -636,6 +630,11 @@ fn parse_constraint(raw: &str, ctx: &LowerCtx<'_>) -> Result<ParsedConstraint, C
             if let Some((g, sz)) = parse_gpr_name(other) {
                 Ok(ParsedConstraint::FixedGpr(g, sz))
             } else if let Some((p, cls)) = parse_vec_name(other, ctx)? {
+                if matches!(cls, RegClass::Vec128 | RegClass::Vec256)
+                    && vec_reg_of(p).is_some_and(|(v, _)| v.bit4())
+                {
+                    return Err(CodegenError::unsupported(&format!("inline asm explicit `{raw}` operand constraint")));
+                }
                 Ok(ParsedConstraint::FixedVec(p, cls))
             } else {
                 Err(CodegenError::unsupported(&format!(
@@ -910,12 +909,12 @@ fn validate_binary_prefixes(
     Ok(())
 }
 
-fn parse_template(
-    template: &str,
-    att_syntax: bool,
-    slots: &[ArgSlot],
-    m_ops: &[Operand],
-) -> Result<Vec<AsmInst>, CodegenError> {
+#[cfg(test)]
+fn parse_template(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand]) -> Result<Vec<AsmInst>, CodegenError> {
+    parse_template_evex(template, att_syntax, slots, m_ops, false, false)
+}
+
+fn parse_template_evex(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<Vec<AsmInst>, CodegenError> {
     let cleaned = strip_asm_comments(template)?;
     let mut insts = Vec::new();
     let mut pending_prefixes = AsmPrefixes::default();
@@ -935,7 +934,7 @@ fn parse_template(
                 continue;
             }
             let prefixes = std::mem::take(&mut pending_prefixes);
-            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops)?);
+            insts.push(parse_statement(after_prefix, prefixes, att_syntax, slots, m_ops, allow_evex, allow_evex_vl)?);
         }
     }
     if !pending_prefixes.is_empty() {
@@ -946,13 +945,8 @@ fn parse_template(
     Ok(insts)
 }
 
-fn parse_statement(
-    stmt: &str,
-    prefixes: AsmPrefixes,
-    att_syntax: bool,
-    slots: &[ArgSlot],
-    m_ops: &[Operand],
-) -> Result<AsmInst, CodegenError> {
+#[allow(clippy::too_many_arguments)]
+fn parse_statement(stmt: &str, prefixes: AsmPrefixes, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<AsmInst, CodegenError> {
     let mut split_at = stmt.len();
     for (idx, ch) in stmt.char_indices() {
         if ch.is_whitespace() {
@@ -971,7 +965,7 @@ fn parse_statement(
                 "inline asm prefix on 0-operand instruction `{stmt}`"
             )));
         }
-        if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(&lower_mnem, None, &[], prefixes, att_syntax, slots)? {
+        if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(&lower_mnem, None, &[], prefixes, att_syntax, slots, allow_evex, allow_evex_vl)? {
             return Ok(AsmInst::Ext(ext));
         }
         let zero = match lower_mnem.as_str() {
@@ -1005,7 +999,7 @@ fn parse_statement(
     };
 
     let raw_operands = split_operands(rest);
-    if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(mnem, att_size, &raw_operands, prefixes, att_syntax, slots)? {
+    if let Some(ext) = super::asm_x86_ext::try_parse_ext_statement(mnem, att_size, &raw_operands, prefixes, att_syntax, slots, allow_evex, allow_evex_vl)? {
         return Ok(AsmInst::Ext(ext));
     }
     if raw_operands.len() == 1 {
@@ -2499,7 +2493,7 @@ mod tests {
 
         // Verify implicit `rax`/`rdx` reservation for 1-op div/mul (only `rax` for B8).
         let mut gprs_64 = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&intel[0], &mut gprs_64, &mut vecs, &mut wide);
         assert!(gprs_64.contains(preg_gpr(Gpr::Rax)));
@@ -2537,7 +2531,7 @@ mod tests {
 
         // Verify `sha256rnds2` reserves implicit `xmm0` bank.
         let mut gprs = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&insts[3], &mut gprs, &mut vecs, &mut wide);
         assert_ne!(vecs & 1, 0, "sha256rnds2 must mark xmm0 bank as used");
@@ -2586,7 +2580,7 @@ mod tests {
             }
         ));
         let mut gprs = PRegSet::empty();
-        let mut vecs = 0u16;
+        let mut vecs = 0u32;
         let mut wide = false;
         collect_literal_fixed_regs(&cx[0], &mut gprs, &mut vecs, &mut wide);
         assert!(gprs.contains(preg_gpr(Gpr::Rax)), "cmpxchg must reserve implicit rax");

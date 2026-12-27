@@ -15,383 +15,11 @@ use crate::vcode::{AsmOperand, AsmRegRef, AsmVecRegRef};
 use super::super::asm::{ArgSlot, parse_operand};
 use super::{emit_mem_modrm, emit_vex3, parse_vsib_operand, require_low16_vec};
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Form {
-    Vex3,
-    Evex3AlsoVex,
-    Evex3,
-    Evex3Imm,
-    Evex2,
-    Evex2Imm,
-    Evex2Mr,
-    Evex2MrImm,
-    EvexK2Imm,
-    EvexK3,
-    EvexK3Imm,
-    EvexGprFromVec,
-    EvexVecFromGpr,
-    EvexComi,
-    EvexGather,
-    EvexScatter,
-}
+#[path = "asm_x86_avx512_table.rs"]
+mod table;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum DispScale {
-    Full,
-    Half,
-    Quarter,
-    Eighth,
-    Elem(u8),
-}
-
-impl DispScale {
-    fn factor(self, vl: VecWidth) -> i32 {
-        let bytes = vl.bytes() as i32;
-        match self {
-            Self::Full => bytes,
-            Self::Half => (bytes / 2).max(1),
-            Self::Quarter => (bytes / 4).max(1),
-            Self::Eighth => (bytes / 8).max(1),
-            Self::Elem(e) => i32::from(e),
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
-struct EvexSpec {
-    mnem: &'static str,
-    mm: u8,
-    pp: u8,
-    w: bool,
-    op: u8,
-    form: Form,
-    disp: DispScale,
-}
-
-const EVEX_TABLE: &[EvexSpec] = &[
-    EvexSpec { mnem: "vpdpbssd", mm: 2, pp: 3, w: false, op: 0x50, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbssds", mm: 2, pp: 3, w: false, op: 0x51, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbsud", mm: 2, pp: 2, w: false, op: 0x50, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbsuds", mm: 2, pp: 2, w: false, op: 0x51, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbuud", mm: 2, pp: 0, w: false, op: 0x50, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbuuds", mm: 2, pp: 0, w: false, op: 0x51, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwsud", mm: 2, pp: 2, w: false, op: 0xD2, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwsuds", mm: 2, pp: 2, w: false, op: 0xD3, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwusd", mm: 2, pp: 1, w: false, op: 0xD2, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwusds", mm: 2, pp: 1, w: false, op: 0xD3, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwuud", mm: 2, pp: 0, w: false, op: 0xD2, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwuuds", mm: 2, pp: 0, w: false, op: 0xD3, form: Form::Vex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmadd52huq", mm: 2, pp: 1, w: true, op: 0xB5, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmadd52luq", mm: 2, pp: 1, w: true, op: 0xB4, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbusd", mm: 2, pp: 1, w: false, op: 0x50, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpbusds", mm: 2, pp: 1, w: false, op: 0x51, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwssd", mm: 2, pp: 1, w: false, op: 0x52, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vpdpwssds", mm: 2, pp: 1, w: false, op: 0x53, form: Form::Evex3AlsoVex, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddps", mm: 1, pp: 0, w: false, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddpd", mm: 1, pp: 1, w: true, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddph", mm: 5, pp: 0, w: false, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddss", mm: 1, pp: 2, w: false, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddsd", mm: 1, pp: 3, w: true, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vaddsh", mm: 5, pp: 2, w: false, op: 0x58, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubps", mm: 1, pp: 0, w: false, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubpd", mm: 1, pp: 1, w: true, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubph", mm: 5, pp: 0, w: false, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubss", mm: 1, pp: 2, w: false, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubsd", mm: 1, pp: 3, w: true, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsubsh", mm: 5, pp: 2, w: false, op: 0x5C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulps", mm: 1, pp: 0, w: false, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulpd", mm: 1, pp: 1, w: true, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulph", mm: 5, pp: 0, w: false, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulss", mm: 1, pp: 2, w: false, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulsd", mm: 1, pp: 3, w: true, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmulsh", mm: 5, pp: 2, w: false, op: 0x59, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivps", mm: 1, pp: 0, w: false, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivpd", mm: 1, pp: 1, w: true, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivph", mm: 5, pp: 0, w: false, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivss", mm: 1, pp: 2, w: false, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivsd", mm: 1, pp: 3, w: true, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdivsh", mm: 5, pp: 2, w: false, op: 0x5E, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminps", mm: 1, pp: 0, w: false, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminpd", mm: 1, pp: 1, w: true, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminph", mm: 5, pp: 0, w: false, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminss", mm: 1, pp: 2, w: false, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminsd", mm: 1, pp: 3, w: true, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vminsh", mm: 5, pp: 2, w: false, op: 0x5D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxps", mm: 1, pp: 0, w: false, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxpd", mm: 1, pp: 1, w: true, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxph", mm: 5, pp: 0, w: false, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxss", mm: 1, pp: 2, w: false, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxsd", mm: 1, pp: 3, w: true, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vmaxsh", mm: 5, pp: 2, w: false, op: 0x5F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefps", mm: 2, pp: 1, w: false, op: 0x2C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefpd", mm: 2, pp: 1, w: true, op: 0x2C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefph", mm: 6, pp: 1, w: false, op: 0x2C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefss", mm: 2, pp: 1, w: false, op: 0x2D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefsd", mm: 2, pp: 1, w: true, op: 0x2D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vscalefsh", mm: 6, pp: 1, w: false, op: 0x2D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtss", mm: 1, pp: 2, w: false, op: 0x51, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtsd", mm: 1, pp: 3, w: true, op: 0x51, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtsh", mm: 5, pp: 2, w: false, op: 0x51, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexpss", mm: 2, pp: 1, w: false, op: 0x43, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexpsd", mm: 2, pp: 1, w: true, op: 0x43, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexpsh", mm: 6, pp: 1, w: false, op: 0x43, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcp14ss", mm: 2, pp: 1, w: false, op: 0x4D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcp14sd", mm: 2, pp: 1, w: true, op: 0x4D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcpsh", mm: 6, pp: 1, w: false, op: 0x4D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrt14ss", mm: 2, pp: 1, w: false, op: 0x4F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrt14sd", mm: 2, pp: 1, w: true, op: 0x4F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrtsh", mm: 6, pp: 1, w: false, op: 0x4F, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtss2sd", mm: 1, pp: 2, w: false, op: 0x5A, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsd2ss", mm: 1, pp: 3, w: true, op: 0x5A, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtss2sh", mm: 5, pp: 0, w: false, op: 0x1D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsd2sh", mm: 5, pp: 3, w: true, op: 0x5A, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsh2ss", mm: 6, pp: 0, w: false, op: 0x13, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsh2sd", mm: 5, pp: 2, w: false, op: 0x5A, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213ps", mm: 2, pp: 1, w: false, op: 0xA8, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213pd", mm: 2, pp: 1, w: true, op: 0xA8, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213ph", mm: 6, pp: 1, w: false, op: 0xA8, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213ss", mm: 2, pp: 1, w: false, op: 0xA9, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213sd", mm: 2, pp: 1, w: true, op: 0xA9, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmadd213sh", mm: 6, pp: 1, w: false, op: 0xA9, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmaddsub213ps", mm: 2, pp: 1, w: false, op: 0xA6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmaddsub213pd", mm: 2, pp: 1, w: true, op: 0xA6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmaddsub213ph", mm: 6, pp: 1, w: false, op: 0xA6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmaddcph", mm: 6, pp: 2, w: false, op: 0x56, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfcmaddcph", mm: 6, pp: 3, w: false, op: 0x56, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmulcph", mm: 6, pp: 2, w: false, op: 0xD6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfcmulcph", mm: 6, pp: 3, w: false, op: 0xD6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmaddcsh", mm: 6, pp: 2, w: false, op: 0x57, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfcmaddcsh", mm: 6, pp: 3, w: false, op: 0x57, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfmulcsh", mm: 6, pp: 2, w: false, op: 0xD7, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vfcmulcsh", mm: 6, pp: 3, w: false, op: 0xD7, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdpbf16ps", mm: 2, pp: 2, w: false, op: 0x52, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtne2ps2bf16", mm: 2, pp: 3, w: false, op: 0x72, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermb", mm: 2, pp: 1, w: false, op: 0x8D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermw", mm: 2, pp: 1, w: true, op: 0x8D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermd", mm: 2, pp: 1, w: false, op: 0x36, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermq", mm: 2, pp: 1, w: true, op: 0x36, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermps", mm: 2, pp: 1, w: false, op: 0x16, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermpd", mm: 2, pp: 1, w: true, op: 0x16, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermilps", mm: 2, pp: 1, w: false, op: 0x0C, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermilpd", mm: 2, pp: 1, w: true, op: 0x0D, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2b", mm: 2, pp: 1, w: false, op: 0x75, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2w", mm: 2, pp: 1, w: true, op: 0x75, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2d", mm: 2, pp: 1, w: false, op: 0x76, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2q", mm: 2, pp: 1, w: true, op: 0x76, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2ps", mm: 2, pp: 1, w: false, op: 0x77, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpermi2pd", mm: 2, pp: 1, w: true, op: 0x77, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmultishiftqb", mm: 2, pp: 1, w: true, op: 0x83, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpacksswb", mm: 1, pp: 1, w: false, op: 0x63, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpackssdw", mm: 1, pp: 1, w: false, op: 0x6B, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpackuswb", mm: 1, pp: 1, w: false, op: 0x67, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpackusdw", mm: 2, pp: 1, w: false, op: 0x2B, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpavgb", mm: 1, pp: 1, w: false, op: 0xE0, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpavgw", mm: 1, pp: 1, w: false, op: 0xE3, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmaddubsw", mm: 2, pp: 1, w: false, op: 0x04, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmaddwd", mm: 1, pp: 1, w: false, op: 0xF5, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmulhrsw", mm: 2, pp: 1, w: false, op: 0x0B, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmulhw", mm: 1, pp: 1, w: false, op: 0xE5, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmulhuw", mm: 1, pp: 1, w: false, op: 0xE4, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsadbw", mm: 1, pp: 1, w: false, op: 0xF6, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpshufb", mm: 2, pp: 1, w: false, op: 0x00, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsllw", mm: 1, pp: 1, w: false, op: 0xF1, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpslld", mm: 1, pp: 1, w: false, op: 0xF2, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsllq", mm: 1, pp: 1, w: true, op: 0xF3, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrlw", mm: 1, pp: 1, w: false, op: 0xD1, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrld", mm: 1, pp: 1, w: false, op: 0xD2, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrlq", mm: 1, pp: 1, w: true, op: 0xD3, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsraw", mm: 1, pp: 1, w: false, op: 0xE1, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrad", mm: 1, pp: 1, w: false, op: 0xE2, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsraq", mm: 1, pp: 1, w: true, op: 0xE2, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsllvw", mm: 2, pp: 1, w: true, op: 0x12, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsllvd", mm: 2, pp: 1, w: false, op: 0x47, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsllvq", mm: 2, pp: 1, w: true, op: 0x47, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrlvw", mm: 2, pp: 1, w: true, op: 0x10, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrlvd", mm: 2, pp: 1, w: false, op: 0x45, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsrlvq", mm: 2, pp: 1, w: true, op: 0x45, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsravw", mm: 2, pp: 1, w: true, op: 0x11, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsravd", mm: 2, pp: 1, w: false, op: 0x46, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vpsravq", mm: 2, pp: 1, w: true, op: 0x46, form: Form::Evex3, disp: DispScale::Full },
-    EvexSpec { mnem: "vdbpsadbw", mm: 3, pp: 1, w: false, op: 0x42, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vpternlogd", mm: 3, pp: 1, w: false, op: 0x25, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vpternlogq", mm: 3, pp: 1, w: true, op: 0x25, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfixupimmps", mm: 3, pp: 1, w: false, op: 0x54, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfixupimmpd", mm: 3, pp: 1, w: true, op: 0x54, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfixupimmss", mm: 3, pp: 1, w: false, op: 0x55, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfixupimmsd", mm: 3, pp: 1, w: true, op: 0x55, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrangeps", mm: 3, pp: 1, w: false, op: 0x50, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrangepd", mm: 3, pp: 1, w: true, op: 0x50, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrangess", mm: 3, pp: 1, w: false, op: 0x51, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrangesd", mm: 3, pp: 1, w: true, op: 0x51, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantss", mm: 3, pp: 1, w: false, op: 0x27, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantsd", mm: 3, pp: 1, w: true, op: 0x27, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantsh", mm: 3, pp: 0, w: false, op: 0x27, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscaless", mm: 3, pp: 1, w: false, op: 0x0A, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscalesd", mm: 3, pp: 1, w: true, op: 0x0B, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscalesh", mm: 3, pp: 0, w: false, op: 0x0A, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreducess", mm: 3, pp: 1, w: false, op: 0x57, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreducesd", mm: 3, pp: 1, w: true, op: 0x57, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreducesh", mm: 3, pp: 0, w: false, op: 0x57, form: Form::Evex3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtps", mm: 1, pp: 0, w: false, op: 0x51, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtpd", mm: 1, pp: 1, w: true, op: 0x51, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vsqrtph", mm: 5, pp: 0, w: false, op: 0x51, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexpps", mm: 2, pp: 1, w: false, op: 0x42, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexppd", mm: 2, pp: 1, w: true, op: 0x42, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetexpph", mm: 6, pp: 1, w: false, op: 0x42, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcp14ps", mm: 2, pp: 1, w: false, op: 0x4C, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcp14pd", mm: 2, pp: 1, w: true, op: 0x4C, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrcpph", mm: 6, pp: 1, w: false, op: 0x4C, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrt14ps", mm: 2, pp: 1, w: false, op: 0x4E, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrt14pd", mm: 2, pp: 1, w: true, op: 0x4E, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vrsqrtph", mm: 6, pp: 1, w: false, op: 0x4E, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vpconflictd", mm: 2, pp: 1, w: false, op: 0xC4, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vpconflictq", mm: 2, pp: 1, w: true, op: 0xC4, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtneps2bf16", mm: 2, pp: 2, w: false, op: 0x72, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtdq2ps", mm: 1, pp: 0, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtudq2ps", mm: 1, pp: 3, w: false, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtdq2ph", mm: 5, pp: 0, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtudq2ph", mm: 5, pp: 3, w: false, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2dq", mm: 1, pp: 3, w: true, op: 0xE6, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttpd2dq", mm: 1, pp: 1, w: true, op: 0xE6, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2udq", mm: 1, pp: 0, w: true, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttpd2udq", mm: 1, pp: 0, w: true, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2ps", mm: 1, pp: 1, w: true, op: 0x5A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2ph", mm: 5, pp: 1, w: true, op: 0x5A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2qq", mm: 1, pp: 1, w: true, op: 0x7B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttpd2qq", mm: 1, pp: 1, w: true, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtpd2uqq", mm: 1, pp: 1, w: true, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttpd2uqq", mm: 1, pp: 1, w: true, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2dq", mm: 1, pp: 1, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttps2dq", mm: 1, pp: 2, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2udq", mm: 1, pp: 0, w: false, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttps2udq", mm: 1, pp: 0, w: false, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2pd", mm: 1, pp: 0, w: false, op: 0x5A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2qq", mm: 1, pp: 1, w: false, op: 0x7B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttps2qq", mm: 1, pp: 1, w: false, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2uqq", mm: 1, pp: 1, w: false, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttps2uqq", mm: 1, pp: 1, w: false, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtps2phx", mm: 5, pp: 1, w: false, op: 0x1D, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtqq2pd", mm: 1, pp: 2, w: true, op: 0xE6, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtuqq2pd", mm: 1, pp: 2, w: true, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtqq2ps", mm: 1, pp: 0, w: true, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtuqq2ps", mm: 1, pp: 3, w: true, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtqq2ph", mm: 5, pp: 0, w: true, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtuqq2ph", mm: 5, pp: 3, w: true, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2ps", mm: 2, pp: 1, w: false, op: 0x13, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2psx", mm: 6, pp: 1, w: false, op: 0x13, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2pd", mm: 5, pp: 0, w: false, op: 0x5A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2dq", mm: 5, pp: 1, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2dq", mm: 5, pp: 2, w: false, op: 0x5B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2udq", mm: 5, pp: 0, w: false, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2udq", mm: 5, pp: 0, w: false, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2qq", mm: 5, pp: 1, w: false, op: 0x7B, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2qq", mm: 5, pp: 1, w: false, op: 0x7A, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2uqq", mm: 5, pp: 1, w: false, op: 0x79, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2uqq", mm: 5, pp: 1, w: false, op: 0x78, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2w", mm: 5, pp: 1, w: false, op: 0x7D, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2w", mm: 5, pp: 1, w: false, op: 0x7C, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtph2uw", mm: 5, pp: 0, w: false, op: 0x7D, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttph2uw", mm: 5, pp: 0, w: false, op: 0x7C, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtw2ph", mm: 5, pp: 2, w: false, op: 0x7D, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtuw2ph", mm: 5, pp: 3, w: false, op: 0x7D, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vpexpandb", mm: 2, pp: 1, w: false, op: 0x62, form: Form::Evex2, disp: DispScale::Elem(1) },
-    EvexSpec { mnem: "vpexpandw", mm: 2, pp: 1, w: true, op: 0x62, form: Form::Evex2, disp: DispScale::Elem(2) },
-    EvexSpec { mnem: "vpexpandd", mm: 2, pp: 1, w: false, op: 0x89, form: Form::Evex2, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpexpandq", mm: 2, pp: 1, w: true, op: 0x89, form: Form::Evex2, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vexpandps", mm: 2, pp: 1, w: false, op: 0x88, form: Form::Evex2, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vexpandpd", mm: 2, pp: 1, w: true, op: 0x88, form: Form::Evex2, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vmovdqa64", mm: 1, pp: 1, w: true, op: 0x6F, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vmovaps", mm: 1, pp: 0, w: false, op: 0x28, form: Form::Evex2, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantps", mm: 3, pp: 1, w: false, op: 0x26, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantpd", mm: 3, pp: 1, w: true, op: 0x26, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vgetmantph", mm: 3, pp: 0, w: false, op: 0x26, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscaleps", mm: 3, pp: 1, w: false, op: 0x08, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscalepd", mm: 3, pp: 1, w: true, op: 0x09, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vrndscaleph", mm: 3, pp: 0, w: false, op: 0x08, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreduceps", mm: 3, pp: 1, w: false, op: 0x56, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreducepd", mm: 3, pp: 1, w: true, op: 0x56, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vreduceph", mm: 3, pp: 0, w: false, op: 0x56, form: Form::Evex2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vpmovdb", mm: 2, pp: 2, w: false, op: 0x31, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovsdb", mm: 2, pp: 2, w: false, op: 0x21, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovusdb", mm: 2, pp: 2, w: false, op: 0x11, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovdw", mm: 2, pp: 2, w: false, op: 0x33, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovsdw", mm: 2, pp: 2, w: false, op: 0x23, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovusdw", mm: 2, pp: 2, w: false, op: 0x13, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovqb", mm: 2, pp: 2, w: false, op: 0x32, form: Form::Evex2Mr, disp: DispScale::Eighth },
-    EvexSpec { mnem: "vpmovsqb", mm: 2, pp: 2, w: false, op: 0x22, form: Form::Evex2Mr, disp: DispScale::Eighth },
-    EvexSpec { mnem: "vpmovusqb", mm: 2, pp: 2, w: false, op: 0x12, form: Form::Evex2Mr, disp: DispScale::Eighth },
-    EvexSpec { mnem: "vpmovqw", mm: 2, pp: 2, w: false, op: 0x34, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovsqw", mm: 2, pp: 2, w: false, op: 0x24, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovusqw", mm: 2, pp: 2, w: false, op: 0x14, form: Form::Evex2Mr, disp: DispScale::Quarter },
-    EvexSpec { mnem: "vpmovqd", mm: 2, pp: 2, w: false, op: 0x35, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovsqd", mm: 2, pp: 2, w: false, op: 0x25, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovusqd", mm: 2, pp: 2, w: false, op: 0x15, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovwb", mm: 2, pp: 2, w: false, op: 0x30, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovswb", mm: 2, pp: 2, w: false, op: 0x20, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpmovuswb", mm: 2, pp: 2, w: false, op: 0x10, form: Form::Evex2Mr, disp: DispScale::Half },
-    EvexSpec { mnem: "vpcompressb", mm: 2, pp: 1, w: false, op: 0x63, form: Form::Evex2Mr, disp: DispScale::Elem(1) },
-    EvexSpec { mnem: "vpcompressw", mm: 2, pp: 1, w: true, op: 0x63, form: Form::Evex2Mr, disp: DispScale::Elem(2) },
-    EvexSpec { mnem: "vpcompressd", mm: 2, pp: 1, w: false, op: 0x8B, form: Form::Evex2Mr, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpcompressq", mm: 2, pp: 1, w: true, op: 0x8B, form: Form::Evex2Mr, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vcompressps", mm: 2, pp: 1, w: false, op: 0x8A, form: Form::Evex2Mr, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vcompresspd", mm: 2, pp: 1, w: true, op: 0x8A, form: Form::Evex2Mr, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vcvtps2ph", mm: 3, pp: 1, w: false, op: 0x1D, form: Form::Evex2MrImm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclassps", mm: 3, pp: 1, w: false, op: 0x66, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclasspd", mm: 3, pp: 1, w: true, op: 0x66, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclassph", mm: 3, pp: 0, w: false, op: 0x66, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclassss", mm: 3, pp: 1, w: false, op: 0x67, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclasssd", mm: 3, pp: 1, w: true, op: 0x67, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vfpclasssh", mm: 3, pp: 0, w: false, op: 0x67, form: Form::EvexK2Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vpshufbitqmb", mm: 2, pp: 1, w: false, op: 0x8F, form: Form::EvexK3, disp: DispScale::Full },
-    EvexSpec { mnem: "vp2intersectd", mm: 2, pp: 3, w: false, op: 0x68, form: Form::EvexK3, disp: DispScale::Full },
-    EvexSpec { mnem: "vp2intersectq", mm: 2, pp: 3, w: true, op: 0x68, form: Form::EvexK3, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmpps", mm: 1, pp: 0, w: false, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmppd", mm: 1, pp: 1, w: true, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmpph", mm: 3, pp: 0, w: false, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmpss", mm: 1, pp: 2, w: false, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmpsd", mm: 1, pp: 3, w: true, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcmpsh", mm: 3, pp: 2, w: false, op: 0xC2, form: Form::EvexK3Imm, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtss2si", mm: 1, pp: 2, w: false, op: 0x2D, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttss2si", mm: 1, pp: 2, w: false, op: 0x2C, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtss2usi", mm: 1, pp: 2, w: false, op: 0x79, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttss2usi", mm: 1, pp: 2, w: false, op: 0x78, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsd2si", mm: 1, pp: 3, w: false, op: 0x2D, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttsd2si", mm: 1, pp: 3, w: false, op: 0x2C, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsd2usi", mm: 1, pp: 3, w: false, op: 0x79, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttsd2usi", mm: 1, pp: 3, w: false, op: 0x78, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsh2si", mm: 5, pp: 2, w: false, op: 0x2D, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttsh2si", mm: 5, pp: 2, w: false, op: 0x2C, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsh2usi", mm: 5, pp: 2, w: false, op: 0x79, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvttsh2usi", mm: 5, pp: 2, w: false, op: 0x78, form: Form::EvexGprFromVec, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsi2ss", mm: 1, pp: 2, w: false, op: 0x2A, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtusi2ss", mm: 1, pp: 2, w: false, op: 0x7B, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsi2sd", mm: 1, pp: 3, w: false, op: 0x2A, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtusi2sd", mm: 1, pp: 3, w: false, op: 0x7B, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtsi2sh", mm: 5, pp: 2, w: false, op: 0x2A, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcvtusi2sh", mm: 5, pp: 2, w: false, op: 0x7B, form: Form::EvexVecFromGpr, disp: DispScale::Full },
-    EvexSpec { mnem: "vcomiss", mm: 1, pp: 0, w: false, op: 0x2F, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vucomiss", mm: 1, pp: 0, w: false, op: 0x2E, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vcomisd", mm: 1, pp: 1, w: true, op: 0x2F, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vucomisd", mm: 1, pp: 1, w: true, op: 0x2E, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vcomish", mm: 5, pp: 0, w: false, op: 0x2F, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vucomish", mm: 5, pp: 0, w: false, op: 0x2E, form: Form::EvexComi, disp: DispScale::Full },
-    EvexSpec { mnem: "vpgatherdd", mm: 2, pp: 1, w: false, op: 0x90, form: Form::EvexGather, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpgatherdq", mm: 2, pp: 1, w: true, op: 0x90, form: Form::EvexGather, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vpgatherqd", mm: 2, pp: 1, w: false, op: 0x91, form: Form::EvexGather, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpgatherqq", mm: 2, pp: 1, w: true, op: 0x91, form: Form::EvexGather, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vgatherdps", mm: 2, pp: 1, w: false, op: 0x92, form: Form::EvexGather, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vgatherdpd", mm: 2, pp: 1, w: true, op: 0x92, form: Form::EvexGather, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vgatherqps", mm: 2, pp: 1, w: false, op: 0x93, form: Form::EvexGather, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vgatherqpd", mm: 2, pp: 1, w: true, op: 0x93, form: Form::EvexGather, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vpscatterdd", mm: 2, pp: 1, w: false, op: 0xA0, form: Form::EvexScatter, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpscatterdq", mm: 2, pp: 1, w: true, op: 0xA0, form: Form::EvexScatter, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vpscatterqd", mm: 2, pp: 1, w: false, op: 0xA1, form: Form::EvexScatter, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vpscatterqq", mm: 2, pp: 1, w: true, op: 0xA1, form: Form::EvexScatter, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vscatterdps", mm: 2, pp: 1, w: false, op: 0xA2, form: Form::EvexScatter, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vscatterdpd", mm: 2, pp: 1, w: true, op: 0xA2, form: Form::EvexScatter, disp: DispScale::Elem(8) },
-    EvexSpec { mnem: "vscatterqps", mm: 2, pp: 1, w: false, op: 0xA3, form: Form::EvexScatter, disp: DispScale::Elem(4) },
-    EvexSpec { mnem: "vscatterqpd", mm: 2, pp: 1, w: true, op: 0xA3, form: Form::EvexScatter, disp: DispScale::Elem(8) },
-];
+pub use table::DispScale;
+use table::{EVEX_TABLE, FL_COMPLEX_NO_ALIAS, FL_HAS_VEX, FL_NARROW_SRC, FL_SCALAR, Form};
 
 /// Opmask register move kind (`kmovb`/`kmovw`/`kmovd`/`kmovq`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -450,6 +78,8 @@ pub enum Avx512AsmInst {
         disp_scale: DispScale,
         /// `false` = RM (`reg=dst, rm=src`), `true` = MR (`reg=src, rm=dst`).
         is_mr: bool,
+        /// Complex FP16 FMA/mul (`dst == src1 || dst == src2` is architectural `#UD`).
+        no_dst_alias: bool,
         mask_k: u8,
         zeroing: bool,
         round: RoundSae,
@@ -465,6 +95,7 @@ pub enum Avx512AsmInst {
         w: bool,
         op: u8,
         vl: VecWidth,
+        disp_scale: DispScale,
         kdst: u8,
         /// `true` for `vp2intersectd`/`vp2intersectq` (writes pair `(kdst, kdst+1)`).
         writes_pair: bool,
@@ -474,12 +105,13 @@ pub enum Avx512AsmInst {
         rm: AsmOperand,
         imm: Option<u8>,
     },
-    /// EVEX `vcvt[t]{ss,sd,sh}2[u]si gpr32/64, xmm [, {rn-sae}/{sae}]`.
+    /// EVEX `vcvt[t]{ss,sd,sh}2[u]si gpr32/64, xmm/mem [, {rn-sae}/{sae}]`.
     EvexGprFromVec {
         mm: u8,
         pp: u8,
         w: bool,
         op: u8,
+        disp_scale: DispScale,
         round: RoundSae,
         dst: AsmRegRef,
         src: AsmOperand,
@@ -495,12 +127,13 @@ pub enum Avx512AsmInst {
         src1: AsmVecRegRef,
         gpr: AsmRegRef,
     },
-    /// EVEX `v[u]comi{ss,sd,sh} xmm, xmm [, {sae}]`.
+    /// EVEX `v[u]comi{ss,sd,sh} xmm, xmm/mem [, {sae}]`.
     EvexComi {
         mm: u8,
         pp: u8,
         w: bool,
         op: u8,
+        disp_scale: DispScale,
         round: RoundSae,
         a: AsmVecRegRef,
         b: AsmOperand,
@@ -511,6 +144,7 @@ pub enum Avx512AsmInst {
         w: bool,
         vl: VecWidth,
         elem_bytes: u8,
+        is_gather: bool,
         mask_k: u8,
         vec: AsmVecRegRef,
         base: AsmRegRef,
@@ -521,6 +155,7 @@ pub enum Avx512AsmInst {
 }
 
 impl Avx512AsmInst {
+    #[cfg(test)]
     pub(super) fn requires_low16_vec(&self) -> bool {
         matches!(self, Self::Vex3 { .. })
     }
@@ -532,11 +167,11 @@ fn rec_gpr(r: AsmRegRef, out_gprs: &mut PRegSet) {
     }
 }
 
-fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u16) {
+fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u32) {
     if let AsmVecRegRef::Fixed(v) = r
-        && v.enc() < 16
+        && v.enc() < 32
     {
-        *out_vec_banks |= 1u16 << v.enc();
+        *out_vec_banks |= 1u32 << v.enc();
     }
 }
 
@@ -551,7 +186,7 @@ fn rec_k(k: u8, out_gprs: &mut PRegSet) {
 fn rec_op(
     op: &AsmOperand,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match *op {
@@ -570,7 +205,7 @@ fn rec_op(
 pub(super) fn collect_avx512_literal_fixed_regs(
     inst: &Avx512AsmInst,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match inst {
@@ -674,7 +309,7 @@ pub(super) fn collect_avx512_literal_fixed_regs(
 }
 
 fn parse_kreg(s: &str) -> Option<u8> {
-    let lower = s.trim().to_ascii_lowercase();
+    let lower = s.trim().trim_start_matches('%').to_ascii_lowercase();
     let rest = lower.strip_prefix('k')?;
     if rest.len() == 1 {
         let d = rest.as_bytes()[0];
@@ -725,19 +360,61 @@ fn strip_mask_decorators(raw: &str) -> (&str, u8, bool) {
     (s, mask_k, zeroing)
 }
 
-fn strip_zmm_ptr(raw: &str) -> &str {
+fn strip_vec_mem_ptr(raw: &str) -> (&str, Option<VecWidth>) {
     let s = raw.trim();
-    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("zmmword ptr") {
-        let after = &s[11..];
-        if after.starts_with(char::is_whitespace) || after.starts_with('[') {
-            return after.trim();
+    let lower = s.to_ascii_lowercase();
+    for (pfx, w) in [
+        ("zmmword ptr", VecWidth::V512),
+        ("ymmword ptr", VecWidth::V256),
+        ("xmmword ptr", VecWidth::V128),
+    ] {
+        if lower.starts_with(pfx) {
+            let after = &s[pfx.len()..];
+            if after.starts_with(char::is_whitespace) || after.starts_with('[') {
+                return (after.trim(), Some(w));
+            }
         }
     }
-    s
+    (s, None)
+}
+
+fn parse_op_ext_with_mem_width(
+    raw: &str,
+    att_syntax: bool,
+    slots: &[ArgSlot],
+) -> Result<(AsmOperand, Option<VecWidth>), CodegenError> {
+    let (stripped, mem_w) = if att_syntax {
+        (raw, None)
+    } else {
+        strip_vec_mem_ptr(raw)
+    };
+    Ok((parse_operand(stripped, att_syntax, slots)?, mem_w))
 }
 
 fn parse_op_ext(raw: &str, att_syntax: bool, slots: &[ArgSlot]) -> Result<AsmOperand, CodegenError> {
-    parse_operand(strip_zmm_ptr(raw), att_syntax, slots)
+    parse_op_ext_with_mem_width(raw, att_syntax, slots).map(|(op, _)| op)
+}
+
+fn check_round_sae(
+    m: &str,
+    round: RoundSae,
+    is_mem: bool,
+    is_scalar: bool,
+    vl: VecWidth,
+) -> Result<(), CodegenError> {
+    if round != RoundSae::None {
+        if is_mem {
+            return Err(CodegenError::unsupported(&format!(
+                "`{m}` rounding/SAE cannot be used with memory operand"
+            )));
+        }
+        if !is_scalar && vl != VecWidth::V512 {
+            return Err(CodegenError::unsupported(&format!(
+                "`{m}` packed rounding/SAE requires 512-bit vector width"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_imm8(op: AsmOperand, mnem: &str) -> Result<u8, CodegenError> {
@@ -763,7 +440,12 @@ fn max_width(a: Option<VecWidth>, b: Option<VecWidth>, c: Option<VecWidth>) -> V
 
 /// Returns `true` when this statement explicitly requests EVEX/AVX-512/opmask/VEX-override
 /// handling and must bypass the legacy SSE/VEX tables in `asm_x86_ext.rs`.
-pub(super) fn is_avx512_priority(mnem: &str, raw_operands: &[&str], slots: &[ArgSlot]) -> bool {
+pub(super) fn is_avx512_priority(
+    mnem: &str,
+    raw_operands: &[&str],
+    att_syntax: bool,
+    slots: &[ArgSlot],
+) -> bool {
     if matches!(
         mnem,
         "{evex}" | "{vex}" | "kmovb" | "kmovw" | "kmovd" | "kmovq" | "vmovw"
@@ -788,11 +470,11 @@ pub(super) fn is_avx512_priority(mnem: &str, raw_operands: &[&str], slots: &[Arg
             return true;
         }
         let lower = op.to_ascii_lowercase();
-        if lower.contains("zmm") || lower.contains("{k") {
+        if lower.contains("zmm") || lower.contains("{k") || lower.contains("{%k") {
             return true;
         }
         // Check if operand resolves to V512 (`zmm_reg`) or literal EVEX-only `xmm16..31`/`ymm16..31`.
-        if let Ok(AsmOperand::VecReg { reg, width }) = parse_op_ext(base, false, slots)
+        if let Ok(AsmOperand::VecReg { reg, width }) = parse_op_ext(base, att_syntax, slots)
             && (width == VecWidth::V512
                 || matches!(reg, AsmVecRegRef::Fixed(v) if v.enc() >= 16))
         {
@@ -802,42 +484,14 @@ pub(super) fn is_avx512_priority(mnem: &str, raw_operands: &[&str], slots: &[Arg
     false
 }
 
-/// Returns `true` when `mnem` is already handled natively by `isel/asm.rs` for unmasked
-/// 128/256-bit VEX/SSE/FMA3 forms (so the non-priority fallback must not steal it from VEX).
-pub(super) fn is_builtin_asm_mnem(mnem: &str) -> bool {
-    matches!(
-        mnem,
-        "vcvtps2dq"
-            | "vfmadd213pd"
-            | "vfmadd213ps"
-            | "vfmadd213sd"
-            | "vfmadd213ss"
-            | "vmaxps"
-            | "vminps"
-            | "vmovaps"
-            | "vpackssdw"
-            | "vpacksswb"
-            | "vpackusdw"
-            | "vpackuswb"
-            | "vpermd"
-            | "vpermi2b"
-            | "vpermi2w"
-            | "vpermps"
-            | "vpmaddubsw"
-            | "vpmaddwd"
-            | "vpmulhrsw"
-            | "vpmulhuw"
-            | "vpmulhw"
-            | "vpsadbw"
-            | "vpshufb"
-    )
-}
-
 pub(super) fn try_parse_avx512_statement(
     mnem: &str,
     raw_operands: &[&str],
     att_syntax: bool,
     slots: &[ArgSlot],
+    priority: bool,
+    allow_evex: bool,
+    allow_evex_vl: bool,
 ) -> Result<Option<Avx512AsmInst>, CodegenError> {
     let mut force_vex = false;
     let mut eff_mnem = mnem;
@@ -885,11 +539,17 @@ pub(super) fn try_parse_avx512_statement(
                 gpr: None,
             })),
             (Some(d), None) => {
-                let AsmOperand::Reg { reg, .. } = parse_operand(s_s, att_syntax, slots)? else {
+                let AsmOperand::Reg { reg, size } = parse_operand(s_s, att_syntax, slots)? else {
                     return Err(CodegenError::unsupported(&format!(
                         "`{m}` source must be GPR or kreg"
                     )));
                 };
+                let want = if kw == KMovWidth::Q { GprSize::B64 } else { GprSize::B32 };
+                if size != want {
+                    return Err(CodegenError::unsupported(&format!(
+                        "`{m}` requires {want:?} GPR operand"
+                    )));
+                }
                 Ok(Some(Avx512AsmInst::KMov {
                     width: kw,
                     dst_k: Some(d),
@@ -898,11 +558,17 @@ pub(super) fn try_parse_avx512_statement(
                 }))
             }
             (None, Some(s)) => {
-                let AsmOperand::Reg { reg, .. } = parse_operand(d_s, att_syntax, slots)? else {
+                let AsmOperand::Reg { reg, size } = parse_operand(d_s, att_syntax, slots)? else {
                     return Err(CodegenError::unsupported(&format!(
                         "`{m}` dst must be GPR or kreg"
                     )));
                 };
+                let want = if kw == KMovWidth::Q { GprSize::B64 } else { GprSize::B32 };
+                if size != want {
+                    return Err(CodegenError::unsupported(&format!(
+                        "`{m}` requires {want:?} GPR operand"
+                    )));
+                }
                 Ok(Some(Avx512AsmInst::KMov {
                     width: kw,
                     dst_k: None,
@@ -926,20 +592,22 @@ pub(super) fn try_parse_avx512_statement(
         let d_op = parse_operand(d_s, att_syntax, slots)?;
         let s_op = parse_operand(s_s, att_syntax, slots)?;
         return match (d_op, s_op) {
-            (AsmOperand::VecReg { reg: vec, .. }, AsmOperand::Reg { reg: gpr, .. }) => {
-                Ok(Some(Avx512AsmInst::VMovW {
-                    from_gpr: true,
-                    vec,
-                    gpr,
-                }))
-            }
-            (AsmOperand::Reg { reg: gpr, .. }, AsmOperand::VecReg { reg: vec, .. }) => {
-                Ok(Some(Avx512AsmInst::VMovW {
-                    from_gpr: false,
-                    vec,
-                    gpr,
-                }))
-            }
+            (
+                AsmOperand::VecReg { reg: vec, width: VecWidth::V128 },
+                AsmOperand::Reg { reg: gpr, size: GprSize::B32 },
+            ) => Ok(Some(Avx512AsmInst::VMovW {
+                from_gpr: true,
+                vec,
+                gpr,
+            })),
+            (
+                AsmOperand::Reg { reg: gpr, size: GprSize::B32 },
+                AsmOperand::VecReg { reg: vec, width: VecWidth::V128 },
+            ) => Ok(Some(Avx512AsmInst::VMovW {
+                from_gpr: false,
+                vec,
+                gpr,
+            })),
             _ => Err(CodegenError::unsupported("`vmovw` expects xmm and r32")),
         };
     }
@@ -947,6 +615,21 @@ pub(super) fn try_parse_avx512_statement(
     let Some(spec) = EVEX_TABLE.iter().find(|s| s.mnem == m).copied() else {
         return Ok(None);
     };
+    // In Step 6 (`!priority`), never steal unprefixed 128/256-bit VEX-capable mnemonics into EVEX,
+    // and never emit EVEX when the target lacks the required AVX-512 feature.
+    if !priority && !matches!(spec.form, Form::Vex3 | Form::Evex3AlsoVex) {
+        if (spec.flags & FL_HAS_VEX) != 0 {
+            return Ok(None);
+        }
+        let need_ok = if (spec.flags & FL_SCALAR) != 0 {
+            allow_evex
+        } else {
+            allow_evex_vl
+        };
+        if !need_ok {
+            return Ok(None);
+        }
+    }
 
     // Strip any `{rn-sae}`..`{sae}` operand regardless of position.
     let mut round = RoundSae::None;
@@ -972,8 +655,8 @@ pub(super) fn try_parse_avx512_statement(
         )));
     }
 
-    // Handle VEX-only or `{vex}`-forced 3-op instructions.
-    if spec.form == Form::Vex3 || (spec.form == Form::Evex3AlsoVex && force_vex) {
+    // Handle VEX-only, `{vex}`-forced, or unprefixed Step-6 dual VEX/EVEX 3-op instructions.
+    if spec.form == Form::Vex3 || (spec.form == Form::Evex3AlsoVex && (force_vex || !priority)) {
         if clean_ops.len() != 3 || mask_k != 0 || zeroing || round != RoundSae::None {
             return Err(CodegenError::unsupported(&format!(
                 "VEX `{m}` requires 3 unmasked operands"
@@ -1044,6 +727,26 @@ pub(super) fn try_parse_avx512_statement(
                 None
             };
             let vl = max_width(Some(dw), Some(sw), rw);
+            let is_mem = matches!(rm, AsmOperand::MemBaseDisp { .. });
+            check_round_sae(m, round, is_mem, (spec.flags & FL_SCALAR) != 0, vl)?;
+            let no_dst_alias = (spec.flags & FL_COMPLEX_NO_ALIAS) != 0;
+            if no_dst_alias {
+                if let (AsmVecRegRef::Fixed(d), AsmVecRegRef::Fixed(s1)) = (dst, src1)
+                    && d == s1
+                {
+                    return Err(CodegenError::unsupported(&format!(
+                        "`{m}` destination cannot alias src1"
+                    )));
+                }
+                if let (AsmVecRegRef::Fixed(d), AsmOperand::VecReg { reg: AsmVecRegRef::Fixed(s2), .. }) =
+                    (dst, rm)
+                    && d == s2
+                {
+                    return Err(CodegenError::unsupported(&format!(
+                        "`{m}` destination cannot alias src2"
+                    )));
+                }
+            }
             Ok(Some(Avx512AsmInst::EvexVec {
                 mm: spec.mm,
                 pp: spec.pp,
@@ -1052,6 +755,7 @@ pub(super) fn try_parse_avx512_statement(
                 vl,
                 disp_scale: spec.disp,
                 is_mr: false,
+                no_dst_alias,
                 mask_k,
                 zeroing,
                 round,
@@ -1073,7 +777,7 @@ pub(super) fn try_parse_avx512_statement(
             else {
                 return Err(CodegenError::unsupported(&format!("`{m}` needs vec dst")));
             };
-            let rm = parse_op_ext(clean_ops[1], att_syntax, slots)?;
+            let (rm, mem_w) = parse_op_ext_with_mem_width(clean_ops[1], att_syntax, slots)?;
             let rw = match rm {
                 AsmOperand::VecReg { width, .. } => Some(width),
                 AsmOperand::MemBaseDisp { .. } => None,
@@ -1084,7 +788,17 @@ pub(super) fn try_parse_avx512_statement(
             } else {
                 None
             };
-            let vl = max_width(Some(dw), rw, None);
+            let is_mem = matches!(rm, AsmOperand::MemBaseDisp { .. });
+            let vl = if is_mem && (spec.flags & FL_NARROW_SRC) != 0 {
+                mem_w.ok_or_else(|| {
+                    CodegenError::unsupported(&format!(
+                        "`{m}` narrowing memory source requires xmmword/ymmword/zmmword ptr"
+                    ))
+                })?
+            } else {
+                max_width(Some(dw), rw, None)
+            };
+            check_round_sae(m, round, is_mem, (spec.flags & FL_SCALAR) != 0, vl)?;
             Ok(Some(Avx512AsmInst::EvexVec {
                 mm: spec.mm,
                 pp: spec.pp,
@@ -1093,6 +807,7 @@ pub(super) fn try_parse_avx512_statement(
                 vl,
                 disp_scale: spec.disp,
                 is_mr: false,
+                no_dst_alias: false,
                 mask_k,
                 zeroing,
                 round,
@@ -1115,6 +830,12 @@ pub(super) fn try_parse_avx512_statement(
                 AsmOperand::MemBaseDisp { .. } => None,
                 _ => return Err(CodegenError::unsupported(&format!("`{m}` needs vec/mem dst"))),
             };
+            let is_mem = matches!(dst, AsmOperand::MemBaseDisp { .. });
+            if is_mem && zeroing {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` zeroing {{z}} is invalid on memory destination"
+                )));
+            }
             let AsmOperand::VecReg { reg: src, width: sw } =
                 parse_op_ext(clean_ops[1], att_syntax, slots)?
             else {
@@ -1126,6 +847,7 @@ pub(super) fn try_parse_avx512_statement(
                 None
             };
             let vl = max_width(dw, Some(sw), None);
+            check_round_sae(m, round, is_mem, (spec.flags & FL_SCALAR) != 0, vl)?;
             Ok(Some(Avx512AsmInst::EvexVec {
                 mm: spec.mm,
                 pp: spec.pp,
@@ -1134,6 +856,7 @@ pub(super) fn try_parse_avx512_statement(
                 vl,
                 disp_scale: spec.disp,
                 is_mr: true,
+                no_dst_alias: false,
                 mask_k,
                 zeroing,
                 round,
@@ -1147,12 +870,28 @@ pub(super) fn try_parse_avx512_statement(
             if clean_ops.len() != 3 {
                 return Err(CodegenError::unsupported(&format!("`{m}` expects 3 operands")));
             }
+            if zeroing || round != RoundSae::None {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support {{z}} or rounding/SAE"
+                )));
+            }
             let kdst = parse_kreg(op0_base)
                 .ok_or_else(|| CodegenError::unsupported(&format!("`{m}` needs k0..7 dst")))?;
-            let rm = parse_op_ext(clean_ops[1], att_syntax, slots)?;
-            let rw = match rm {
+            let (rm, mem_w) = parse_op_ext_with_mem_width(clean_ops[1], att_syntax, slots)?;
+            let vl = match rm {
                 AsmOperand::VecReg { width, .. } => width,
-                _ => return Err(CodegenError::unsupported(&format!("`{m}` needs vec src"))),
+                AsmOperand::MemBaseDisp { .. } => {
+                    if (spec.flags & FL_SCALAR) != 0 {
+                        VecWidth::V128
+                    } else {
+                        mem_w.ok_or_else(|| {
+                            CodegenError::unsupported(&format!(
+                                "`{m}` memory source requires xmmword/ymmword/zmmword ptr"
+                            ))
+                        })?
+                    }
+                }
+                _ => return Err(CodegenError::unsupported(&format!("`{m}` needs vec/mem src"))),
             };
             let imm = parse_imm8(parse_op_ext(clean_ops[2], att_syntax, slots)?, m)?;
             Ok(Some(Avx512AsmInst::EvexKDst {
@@ -1160,7 +899,8 @@ pub(super) fn try_parse_avx512_statement(
                 pp: spec.pp,
                 w: spec.w,
                 op: spec.op,
-                vl: rw,
+                vl,
+                disp_scale: spec.disp,
                 kdst,
                 writes_pair: false,
                 mask_k,
@@ -1177,8 +917,19 @@ pub(super) fn try_parse_avx512_statement(
                     "`{m}` expects {expected} operands"
                 )));
             }
+            if zeroing {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` k-destination cannot use zeroing {{z}}"
+                )));
+            }
             let kdst = parse_kreg(op0_base)
                 .ok_or_else(|| CodegenError::unsupported(&format!("`{m}` needs k0..7 dst")))?;
+            let writes_pair = m.starts_with("vp2intersect");
+            if writes_pair && (kdst % 2 != 0 || mask_k != 0) {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` requires even unmasked k-pair destination"
+                )));
+            }
             let AsmOperand::VecReg { reg: src1, width: sw } =
                 parse_op_ext(clean_ops[1], att_syntax, slots)?
             else {
@@ -1196,14 +947,27 @@ pub(super) fn try_parse_avx512_statement(
                 None
             };
             let vl = max_width(Some(sw), rw, None);
+            if spec.form == Form::EvexK3 && round != RoundSae::None {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support rounding/SAE"
+                )));
+            }
+            check_round_sae(
+                m,
+                round,
+                matches!(rm, AsmOperand::MemBaseDisp { .. }),
+                (spec.flags & FL_SCALAR) != 0,
+                vl,
+            )?;
             Ok(Some(Avx512AsmInst::EvexKDst {
                 mm: spec.mm,
                 pp: spec.pp,
                 w: spec.w,
                 op: spec.op,
                 vl,
+                disp_scale: spec.disp,
                 kdst,
-                writes_pair: m.starts_with("vp2intersect"),
+                writes_pair,
                 mask_k,
                 round,
                 vvvv: Some(src1),
@@ -1215,16 +979,37 @@ pub(super) fn try_parse_avx512_statement(
             if clean_ops.len() != 2 {
                 return Err(CodegenError::unsupported(&format!("`{m}` expects 2 operands")));
             }
+            if zeroing || mask_k != 0 {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support opmask or {{z}}"
+                )));
+            }
             let AsmOperand::Reg { reg: dst, size } = parse_op_ext(op0_base, att_syntax, slots)?
             else {
                 return Err(CodegenError::unsupported(&format!("`{m}` needs GPR dst")));
             };
+            if !matches!(size, GprSize::B32 | GprSize::B64) {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` requires 32-bit or 64-bit GPR dst"
+                )));
+            }
             let src = parse_op_ext(clean_ops[1], att_syntax, slots)?;
+            if !matches!(src, AsmOperand::VecReg { .. } | AsmOperand::MemBaseDisp { .. }) {
+                return Err(CodegenError::unsupported(&format!("`{m}` needs xmm/mem src")));
+            }
+            check_round_sae(
+                m,
+                round,
+                matches!(src, AsmOperand::MemBaseDisp { .. }),
+                true,
+                VecWidth::V128,
+            )?;
             Ok(Some(Avx512AsmInst::EvexGprFromVec {
                 mm: spec.mm,
                 pp: spec.pp,
                 w: size == GprSize::B64,
                 op: spec.op,
+                disp_scale: spec.disp,
                 round,
                 dst,
                 src,
@@ -1233,6 +1018,11 @@ pub(super) fn try_parse_avx512_statement(
         Form::EvexVecFromGpr => {
             if clean_ops.len() != 3 {
                 return Err(CodegenError::unsupported(&format!("`{m}` expects 3 operands")));
+            }
+            if zeroing || mask_k != 0 {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support opmask or {{z}}"
+                )));
             }
             let AsmOperand::VecReg { reg: dst, .. } = parse_op_ext(op0_base, att_syntax, slots)?
             else {
@@ -1248,6 +1038,11 @@ pub(super) fn try_parse_avx512_statement(
             else {
                 return Err(CodegenError::unsupported(&format!("`{m}` needs GPR src2")));
             };
+            if !matches!(size, GprSize::B32 | GprSize::B64) {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` requires 32-bit or 64-bit GPR src2"
+                )));
+            }
             Ok(Some(Avx512AsmInst::EvexVecFromGpr {
                 mm: spec.mm,
                 pp: spec.pp,
@@ -1263,16 +1058,32 @@ pub(super) fn try_parse_avx512_statement(
             if clean_ops.len() != 2 {
                 return Err(CodegenError::unsupported(&format!("`{m}` expects 2 operands")));
             }
+            if zeroing || mask_k != 0 {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support opmask or {{z}}"
+                )));
+            }
             let AsmOperand::VecReg { reg: a, .. } = parse_op_ext(op0_base, att_syntax, slots)?
             else {
                 return Err(CodegenError::unsupported(&format!("`{m}` needs xmm op0")));
             };
             let b = parse_op_ext(clean_ops[1], att_syntax, slots)?;
+            if !matches!(b, AsmOperand::VecReg { .. } | AsmOperand::MemBaseDisp { .. }) {
+                return Err(CodegenError::unsupported(&format!("`{m}` needs xmm/mem op1")));
+            }
+            check_round_sae(
+                m,
+                round,
+                matches!(b, AsmOperand::MemBaseDisp { .. }),
+                true,
+                VecWidth::V128,
+            )?;
             Ok(Some(Avx512AsmInst::EvexComi {
                 mm: spec.mm,
                 pp: spec.pp,
                 w: spec.w,
                 op: spec.op,
+                disp_scale: spec.disp,
                 round,
                 a,
                 b,
@@ -1282,7 +1093,13 @@ pub(super) fn try_parse_avx512_statement(
             if clean_ops.len() != 2 {
                 return Err(CodegenError::unsupported(&format!("`{m}` expects 2 operands")));
             }
-            let (vec_s, mem_s) = if spec.form == Form::EvexGather {
+            if zeroing || round != RoundSae::None {
+                return Err(CodegenError::unsupported(&format!(
+                    "`{m}` does not support {{z}} or rounding/SAE"
+                )));
+            }
+            let is_gather = spec.form == Form::EvexGather;
+            let (vec_s, mem_s) = if is_gather {
                 (op0_base, clean_ops[1])
             } else {
                 (clean_ops[1], op0_base)
@@ -1298,6 +1115,14 @@ pub(super) fn try_parse_avx512_statement(
                 return Err(CodegenError::unsupported(&format!("`{m}` needs vec operand")));
             };
             let (base, vindex, idx_w, scale, disp) = parse_vsib_operand(mem_s, slots)?;
+            if is_gather
+                && let (AsmVecRegRef::Fixed(a), AsmVecRegRef::Fixed(b)) = (vec, vindex)
+                && a == b
+            {
+                return Err(CodegenError::unsupported(&format!(
+                    "EVEX `{m}` requires distinct dst and index registers"
+                )));
+            }
             let vl = max_width(Some(vw), Some(idx_w), None);
             let elem_bytes = match spec.disp {
                 DispScale::Elem(e) => e,
@@ -1308,6 +1133,7 @@ pub(super) fn try_parse_avx512_statement(
                 w: spec.w,
                 vl,
                 elem_bytes,
+                is_gather,
                 mask_k,
                 vec,
                 base,
@@ -1495,6 +1321,7 @@ pub(super) fn emit_avx512_asm(
             vl,
             disp_scale,
             is_mr: _,
+            no_dst_alias,
             mask_k,
             zeroing,
             round,
@@ -1507,6 +1334,11 @@ pub(super) fn emit_avx512_asm(
             let (v_low4, v_b4) = match vvvv {
                 Some(vref) => {
                     let vr = resolve_vec(*vref)?;
+                    if *no_dst_alias && vr == reg_v {
+                        return Err(CodegenError::unsupported(
+                            "EVEX complex FP16 destination cannot alias src1",
+                        ));
+                    }
                     (vr.enc() & 0x0F, vr.bit4())
                 }
                 None => (0, false),
@@ -1516,6 +1348,11 @@ pub(super) fn emit_avx512_asm(
             match *rm {
                 AsmOperand::VecReg { reg, .. } => {
                     let s = resolve_vec(reg)?;
+                    if *no_dst_alias && s == reg_v {
+                        return Err(CodegenError::unsupported(
+                            "EVEX complex FP16 destination cannot alias src2",
+                        ));
+                    }
                     emit_evex4(
                         enc,
                         reg_v.bit3(),
@@ -1568,6 +1405,7 @@ pub(super) fn emit_avx512_asm(
             w,
             op,
             vl,
+            disp_scale,
             kdst,
             writes_pair: _,
             mask_k,
@@ -1625,7 +1463,7 @@ pub(super) fn emit_avx512_asm(
                         *mask_k,
                     );
                     enc.emit_raw(&[*op]);
-                    emit_evex_mem(enc, *kdst & 7, b, disp, vl.bytes() as i32);
+                    emit_evex_mem(enc, *kdst & 7, b, disp, disp_scale.factor(*vl));
                 }
                 _ => return Err(CodegenError::unsupported("EVEX k-dst rm must be vec or mem")),
             }
@@ -1639,6 +1477,7 @@ pub(super) fn emit_avx512_asm(
             pp,
             w,
             op,
+            disp_scale,
             round,
             dst,
             src,
@@ -1686,7 +1525,7 @@ pub(super) fn emit_avx512_asm(
                         0,
                     );
                     enc.emit_raw(&[*op]);
-                    emit_evex_mem(enc, d.low3(), b, disp, 4);
+                    emit_evex_mem(enc, d.low3(), b, disp, disp_scale.factor(VecWidth::V128));
                 }
                 _ => return Err(CodegenError::unsupported("EVEX cvt2si src must be xmm/mem")),
             }
@@ -1731,6 +1570,7 @@ pub(super) fn emit_avx512_asm(
             pp,
             w,
             op,
+            disp_scale,
             round,
             a,
             b,
@@ -1759,7 +1599,28 @@ pub(super) fn emit_avx512_asm(
                     );
                     enc.emit_raw(&[*op, 0xC0 | (va.low3() << 3) | vb.low3()]);
                 }
-                _ => return Err(CodegenError::unsupported("EVEX comi requires xmm operands")),
+                AsmOperand::MemBaseDisp { base, disp, .. } => {
+                    let bg = resolve_gpr(base)?;
+                    emit_evex4(
+                        enc,
+                        va.bit3(),
+                        false,
+                        bg.high_bit(),
+                        va.bit4(),
+                        *mm,
+                        *w,
+                        0,
+                        *pp,
+                        false,
+                        0,
+                        false,
+                        false,
+                        0,
+                    );
+                    enc.emit_raw(&[*op]);
+                    emit_evex_mem(enc, va.low3(), bg, disp, disp_scale.factor(VecWidth::V128));
+                }
+                _ => return Err(CodegenError::unsupported("EVEX comi requires xmm/mem operands")),
             }
             Ok(())
         }
@@ -1768,6 +1629,7 @@ pub(super) fn emit_avx512_asm(
             w,
             vl,
             elem_bytes,
+            is_gather,
             mask_k,
             vec,
             base,
@@ -1778,6 +1640,11 @@ pub(super) fn emit_avx512_asm(
             let v = resolve_vec(*vec)?;
             let b = resolve_gpr(*base)?;
             let idx = resolve_vec(*vindex)?;
+            if *is_gather && v == idx {
+                return Err(CodegenError::unsupported(
+                    "EVEX gather destination and index registers must be distinct",
+                ));
+            }
             let ss = match *scale {
                 1 => 0u8,
                 2 => 1u8,
@@ -1857,7 +1724,8 @@ mod tests {
         if !rest[start..].trim().is_empty() {
             ops.push(rest[start..].trim());
         }
-        let inst = try_parse_avx512_statement(&mnem, &ops, false, &[])
+        let prio = is_avx512_priority(&mnem, &ops, false, &[]);
+        let inst = try_parse_avx512_statement(&mnem, &ops, false, &[], prio, true, true)
             .unwrap()
             .unwrap_or_else(|| panic!("not parsed: {stmt}"));
         let mut asm = Assembler::new();
@@ -1939,6 +1807,117 @@ mod tests {
         ];
         for (stmt, expected) in cases {
             assert_eq!(enc(stmt).as_slice(), *expected, "mismatch for `{stmt}`");
+        }
+    }
+
+    fn try_parse_one(
+        stmt: &str,
+        att_syntax: bool,
+        allow_evex: bool,
+        allow_evex_vl: bool,
+    ) -> Result<Option<Avx512AsmInst>, CodegenError> {
+        let mut split = stmt.len();
+        for (i, ch) in stmt.char_indices() {
+            if ch.is_whitespace() {
+                split = i;
+                break;
+            }
+        }
+        let mnem = stmt[..split].to_ascii_lowercase();
+        let rest = stmt[split..].trim();
+        let mut ops = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    ops.push(rest[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if !rest[start..].trim().is_empty() {
+            ops.push(rest[start..].trim());
+        }
+        let prio = is_avx512_priority(&mnem, &ops, att_syntax, &[]);
+        try_parse_avx512_statement(&mnem, &ops, att_syntax, &[], prio, allow_evex, allow_evex_vl)
+    }
+
+    #[test]
+    fn evex_disp8_compression_narrowing_mem_and_negative_vsib_match_llvm22() {
+        let cases: &[(&str, &[u8])] = &[
+            ("vexpandpd zmm0 {k1}, [rax + 8]", &[0x62, 0xf2, 0xfd, 0x49, 0x88, 0x40, 0x01]),
+            ("vcompresspd [rax + 8] {k1}, zmm0", &[0x62, 0xf2, 0xfd, 0x49, 0x8a, 0x40, 0x01]),
+            ("vaddss xmm0 {k1}, xmm1, [rax + 4]", &[0x62, 0xf1, 0x76, 0x09, 0x58, 0x40, 0x01]),
+            ("vaddsd xmm0 {k1}, xmm1, [rax + 8]", &[0x62, 0xf1, 0xf7, 0x09, 0x58, 0x40, 0x01]),
+            ("vaddsh xmm0 {k1}, xmm1, [rax + 2]", &[0x62, 0xf5, 0x76, 0x09, 0x58, 0x40, 0x01]),
+            ("vpslld zmm0 {k1}, zmm1, [rax + 16]", &[0x62, 0xf1, 0x75, 0x49, 0xf2, 0x40, 0x01]),
+            ("vcvtps2pd zmm0 {k1}, [rax + 32]", &[0x62, 0xf1, 0x7c, 0x49, 0x5a, 0x40, 0x01]),
+            ("vcvtph2pd zmm0 {k1}, [rax + 16]", &[0x62, 0xf5, 0x7c, 0x49, 0x5a, 0x40, 0x01]),
+            ("vcvtps2ph [rax + 32] {k1}, zmm1, 4", &[0x62, 0xf3, 0x7d, 0x49, 0x1d, 0x48, 0x01, 0x04]),
+            ("vcvtpd2ps ymm0 {k1}, zmmword ptr [rax + 64]", &[0x62, 0xf1, 0xfd, 0x49, 0x5a, 0x40, 0x01]),
+            ("vcvtpd2ps xmm0 {k1}, ymmword ptr [rax + 32]", &[0x62, 0xf1, 0xfd, 0x29, 0x5a, 0x40, 0x01]),
+            ("vcvtpd2ph xmm0 {k1}, zmmword ptr [rax + 64]", &[0x62, 0xf5, 0xfd, 0x49, 0x5a, 0x40, 0x01]),
+            ("vfpclasssd k1 {k2}, [rax + 8], 5", &[0x62, 0xf3, 0xfd, 0x0a, 0x67, 0x48, 0x01, 0x05]),
+            ("vfpclasssh k1 {k2}, [rax + 2], 5", &[0x62, 0xf3, 0x7c, 0x0a, 0x67, 0x48, 0x01, 0x05]),
+            ("vfpclasspd k1 {k2}, zmmword ptr [rax + 64], 5", &[0x62, 0xf3, 0xfd, 0x4a, 0x66, 0x48, 0x01, 0x05]),
+            ("vcmpss k1 {k2}, xmm3, [rax + 4], 0", &[0x62, 0xf1, 0x66, 0x0a, 0xc2, 0x48, 0x01, 0x00]),
+            ("{evex} vcvtsd2si rax, [rcx + 8]", &[0x62, 0xf1, 0xff, 0x08, 0x2d, 0x41, 0x01]),
+            ("vcvtsd2usi rax, [rcx + 8]", &[0x62, 0xf1, 0xff, 0x08, 0x79, 0x41, 0x01]),
+            ("vcomish xmm0, [rax + 2]", &[0x62, 0xf5, 0x7c, 0x08, 0x2f, 0x40, 0x01]),
+            ("vgatherdps zmm0 {k1}, [rax + zmm1*4 - 8]", &[0x62, 0xf2, 0x7d, 0x49, 0x92, 0x44, 0x88, 0xfe]),
+        ];
+        for (stmt, expected) in cases {
+            assert_eq!(enc(stmt).as_slice(), *expected, "mismatch for `{stmt}`");
+        }
+    }
+
+    #[test]
+    fn step6_vex_safety_and_ud_fail_closed_checks() {
+        // Unprefixed VEX-capable mnemonics must NEVER be stolen into EVEX.
+        assert!(try_parse_one("vaddps ymm0, ymm1, ymm2", false, true, true).unwrap().is_none());
+        assert!(try_parse_one("vaddps ymm0, ymm1, ymm2", false, false, false).unwrap().is_none());
+        // Unprefixed dual VEX/EVEX (`vpmadd52huq`, `vpdpbusd`) emits VEX on non-AVX-512 targets.
+        let vex_ifma = try_parse_one("vpmadd52huq ymm0, ymm1, ymm2", false, false, false)
+            .unwrap()
+            .expect("vpmadd52huq should parse as VEX");
+        assert!(matches!(vex_ifma, Avx512AsmInst::Vex3 { .. }));
+        assert_eq!(enc("vpmadd52huq ymm0, ymm1, ymm2"), &[0xc4, 0xe2, 0xf5, 0xb5, 0xc2]);
+        // Unprefixed EVEX-only packed 256-bit requires `allow_evex_vl`; scalar requires `allow_evex`.
+        assert!(try_parse_one("vaddph ymm0, ymm1, ymm2", false, false, false).unwrap().is_none());
+        assert!(try_parse_one("vaddph ymm0, ymm1, ymm2", false, true, false).unwrap().is_none());
+        assert!(try_parse_one("vaddph ymm0, ymm1, ymm2", false, true, true).unwrap().is_some());
+        assert!(try_parse_one("vaddsh xmm0, xmm1, xmm2", false, false, false).unwrap().is_none());
+        assert!(try_parse_one("vaddsh xmm0, xmm1, xmm2", false, true, false).unwrap().is_some());
+        // AT&T syntax priority recognizes `%zmm0` / `{%k1}`.
+        assert!(is_avx512_priority("vaddps", &["%zmm2", "%zmm1", "%zmm0"], true, &[]));
+        assert!(is_avx512_priority("vaddps", &["%ymm2", "%ymm1", "%ymm0 {%k1}"], true, &[]));
+
+        // Architectural `#UD` forms must fail closed at parse time.
+        let ud_cases = [
+            "vaddps zmm0 {k1}, zmm1, [rax], {rn-sae}",
+            "vaddps ymm0 {k1}, ymm1, ymm2, {rn-sae}",
+            "vcmpps k1 {k2}{z}, zmm3, zmm4, 0",
+            "vpcompressd [rax] {k1}{z}, zmm1",
+            "vp2intersectd k1, zmm0, zmm1",
+            "vp2intersectd k2 {k1}, zmm0, zmm1",
+            "vgatherdps zmm1 {k1}, [rax + zmm1*4]",
+            "vfmaddcph zmm0 {k1}, zmm0, zmm2",
+            "vfmaddcph zmm0 {k1}, zmm1, zmm0",
+            "vcvtpd2ps ymm0 {k1}, [rax]",
+            "vfpclasspd k1, [rax], 5",
+            "kmovq k1, eax",
+            "kmovw k1, rax",
+            "vmovw xmm0, rax",
+        ];
+        for stmt in ud_cases {
+            assert!(
+                try_parse_one(stmt, false, true, true).is_err(),
+                "expected `#UD` fail-closed error for `{stmt}`"
+            );
         }
     }
 }

@@ -15,7 +15,8 @@
 
 use wz_ir::{AtomicOrder, AtomicRmwOp, FCmpPred, ICmpPred, LaneType, TrapCode};
 use wz_regalloc::{
-    Block, Constraint, Inst, InstRange, MachineFunc, Operand, PReg, RegClass, RematKind, VReg,
+    AllocOutput, Block, Constraint, Edit, Inst, InstRange, MachineFunc, Operand, PReg, RegClass,
+    RematKind, VReg,
 };
 use wz_target::CallingConv;
 
@@ -1024,6 +1025,40 @@ pub struct LeaRematDesc {
     pub disp: i32,
 }
 
+impl MKind {
+    /// Returns the memory addressing mode carried by this machine instruction, if any.
+    #[inline]
+    pub fn mem_vaddr(&self) -> Option<&VAddr> {
+        match self {
+            MKind::CmpMemImm { addr, .. }
+            | MKind::Load { addr, .. }
+            | MKind::Store { addr, .. }
+            | MKind::IncMem { addr, .. }
+            | MKind::BitMem { addr, .. }
+            | MKind::LockRmw { addr, .. }
+            | MKind::LockCmpXchg { addr, .. }
+            | MKind::LockCmpXchg16B { addr }
+            | MKind::LockStore16B { addr }
+            | MKind::LeaMem { addr }
+            | MKind::VecLoad { addr, .. }
+            | MKind::VecStore { addr, .. } => Some(addr),
+            _ => None,
+        }
+    }
+
+    /// Returns the IR stack slot index directly referenced by this instruction, if any.
+    #[inline]
+    pub fn referenced_ir_slot(&self) -> Option<u32> {
+        match self {
+            MKind::LeaSlot { slot, .. } => Some(*slot),
+            _ => match self.mem_vaddr() {
+                Some(VAddr::FrameSlot { slot, .. }) => Some(*slot),
+                _ => None,
+            },
+        }
+    }
+}
+
 /// Complete virtual-register x86-64 machine function implementing [`wz_regalloc::MachineFunc`].
 #[derive(Clone, Debug, Default)]
 pub struct VCode {
@@ -1189,6 +1224,34 @@ impl VCode {
         let mi = &self.insts[inst.index()];
         let s = mi.ops_start as usize;
         &self.ops[s..s + mi.ops_len as usize]
+    }
+
+    /// Marks every IR stack slot (`0..num_slots`) referenced by any live machine instruction
+    /// in `self` or any `Edit::Remat { kind: RematKind::StackSlotAddr(_), .. }` in `alloc`.
+    pub fn collect_used_ir_slots(&self, alloc: &AllocOutput, num_slots: usize) -> Vec<bool> {
+        let mut used = vec![false; num_slots];
+        if num_slots == 0 {
+            return used;
+        }
+        for mi in &self.insts {
+            if let Some(slot) = mi.kind.referenced_ir_slot()
+                && let Some(u) = used.get_mut(slot as usize)
+            {
+                *u = true;
+            }
+        }
+        for pe in &alloc.edits {
+            if let Edit::Remat {
+                kind: RematKind::StackSlotAddr(idx),
+                ..
+            } = pe.edit
+                && let Some(&(slot, _)) = self.remat_tables.slots.get(idx as usize)
+                && let Some(u) = used.get_mut(slot as usize)
+            {
+                *u = true;
+            }
+        }
+        used
     }
 
     /// Eliminates pure dead `MInst`s whose defined `VReg`s have zero uses (across all

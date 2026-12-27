@@ -10,7 +10,6 @@ use wz_target::X86_64Features;
 
 use crate::CodegenError;
 use crate::enc::regs::VecWidth;
-use crate::regs::preg_xmm;
 use crate::simd::{plan_shuffle, plan_touches_eflags};
 use crate::vcode::{
     MKind, ScalarFpOp, VecArithOp, VecCmpPred, VecReduceOp, def_any, def_tied, early_clobber_any,
@@ -739,20 +738,9 @@ fn lower_vec_reduce(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
     }
 
     let t1 = ctx.vcode.new_vreg(RegClass::Vec128);
-    // Under AVX-512VL, `RegClass::Vec128` includes `xmm16..31`; pin `t1` to caller-saved `xmm5`
-    // so the 128-bit VEX/SSE reduction tail never hits a `>= 16` register.
-    let t1_constraint = if ctx.features.supports_avx512() && ctx.features.avx512vl {
-        Constraint::Fixed(preg_xmm(5))
-    } else {
-        Constraint::AnyReg
-    };
     ctx.vcode.push_inst(
         MKind::VecReduce { op, width, lane },
-        &[
-            use_any(vec),
-            def_any(dst),
-            Operand::EarlyClobber(t1, t1_constraint),
-        ],
+        &[use_any(vec), def_any(dst), early_clobber_any(t1)],
     );
     Ok(())
 }

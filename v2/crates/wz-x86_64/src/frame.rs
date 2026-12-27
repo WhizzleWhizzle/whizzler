@@ -118,6 +118,37 @@ impl FrameLayout {
         Self::compute_internal(
             abi,
             ir_slots,
+            None,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            force_fp,
+            allow_red_zone,
+            false,
+            false,
+        )
+    }
+
+    /// Computes the frame layout after `wz-regalloc`, allocating stack space only for
+    /// IR stack slots marked `true` in `used_ir_slots` (slots promoted away by SROA/mem2reg
+    /// leave zero references in `VCode` and consume zero stack bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_for_vcode(
+        abi: AbiKind,
+        ir_slots: &[StackSlot],
+        used_ir_slots: &[bool],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+        force_fp: bool,
+        allow_red_zone: bool,
+    ) -> Self {
+        Self::compute_internal(
+            abi,
+            ir_slots,
+            Some(used_ir_slots),
             spills,
             clobbered_callee_saved,
             has_calls,
@@ -142,6 +173,33 @@ impl FrameLayout {
         Self::compute_internal(
             AbiKind::Win64,
             ir_slots,
+            None,
+            spills,
+            clobbered_callee_saved,
+            has_calls,
+            max_outgoing_stack_bytes,
+            true,
+            false,
+            true,
+            false,
+        )
+    }
+
+    /// Computes a Win64 MSVC SEH parent frame layout, allocating stack space only for
+    /// IR stack slots marked `true` in `used_ir_slots` (live across parent + all funclets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_seh_parent_used(
+        ir_slots: &[StackSlot],
+        used_ir_slots: &[bool],
+        spills: &SpillSlotTable,
+        clobbered_callee_saved: PRegSet,
+        has_calls: bool,
+        max_outgoing_stack_bytes: u32,
+    ) -> Self {
+        Self::compute_internal(
+            AbiKind::Win64,
+            ir_slots,
+            Some(used_ir_slots),
             spills,
             clobbered_callee_saved,
             has_calls,
@@ -166,6 +224,7 @@ impl FrameLayout {
         let mut fl = Self::compute_internal(
             AbiKind::Win64,
             &[],
+            None,
             spills,
             clobbered_callee_saved,
             has_calls,
@@ -184,6 +243,7 @@ impl FrameLayout {
     fn compute_internal(
         abi: AbiKind,
         ir_slots: &[StackSlot],
+        used_ir_slots: Option<&[bool]>,
         spills: &SpillSlotTable,
         clobbered_callee_saved: PRegSet,
         has_calls: bool,
@@ -193,6 +253,8 @@ impl FrameLayout {
         is_seh_parent: bool,
         is_seh_funclet: bool,
     ) -> Self {
+        let is_slot_used =
+            |idx: usize| used_ir_slots.is_none_or(|u| u.get(idx).copied().unwrap_or(false));
         // 1. Collect clobbered callee-saved GPRs (sorted in deterministic ABI order) and Win64 XMM6..15.
         let gpr_order: &[Gpr] = match abi {
             AbiKind::Win64 => &[
@@ -246,7 +308,9 @@ impl FrameLayout {
         // without dynamic realignment), and all IR slots + spills fit inside 128 bytes.
         let max_slot_align = ir_slots
             .iter()
-            .map(|s| s.align)
+            .enumerate()
+            .filter(|&(i, _)| is_slot_used(i))
+            .map(|(_, s)| s.align)
             .chain(spills.slots.iter().map(|s| s.align))
             .max()
             .unwrap_or(1);
@@ -277,7 +341,11 @@ impl FrameLayout {
                 Some(aligned)
             };
             let mut ir_offs = Vec::with_capacity(ir_slots.len());
-            for s in ir_slots {
+            for (i, s) in ir_slots.iter().enumerate() {
+                if !is_slot_used(i) {
+                    ir_offs.push(0);
+                    continue;
+                }
                 if let Some(off) = alloc_red_zone(&mut neg_cursor, s.size, s.align) {
                     ir_offs.push(off);
                 } else {
@@ -310,7 +378,17 @@ impl FrameLayout {
                     stack_alloc: 0,
                     rsp_to_ret_addr: 0,
                     ir_slot_offsets: ir_offs,
-                    ir_slot_aligns: ir_slots.iter().map(|s| s.align.max(1).next_power_of_two()).collect(),
+                    ir_slot_aligns: ir_slots
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            if is_slot_used(i) {
+                                s.align.max(1).next_power_of_two()
+                            } else {
+                                1
+                            }
+                        })
+                        .collect(),
                     spill_slot_offsets: spill_offs,
                     outgoing_area: 0,
                     shrink_wrap: None,
@@ -340,10 +418,15 @@ impl FrameLayout {
             cursor = cursor.saturating_add(size);
         }
 
-        // IR stack slots
+        // IR stack slots (only allocate space for slots actually referenced by VCode).
         let mut ir_slot_offsets = Vec::with_capacity(ir_slots.len());
         let mut ir_slot_aligns = Vec::with_capacity(ir_slots.len());
-        for s in ir_slots {
+        for (i, s) in ir_slots.iter().enumerate() {
+            if !is_slot_used(i) {
+                ir_slot_offsets.push(0);
+                ir_slot_aligns.push(1);
+                continue;
+            }
             let align = s.align.max(1).next_power_of_two();
             let size = s.size.max(1);
             ir_slot_aligns.push(align);
@@ -591,25 +674,16 @@ fn block_is_fast_path_clean(
         if minst.is_call {
             return false;
         }
-        match &minst.kind {
-            MKind::InlineAsm(_) | MKind::LeaSlot { .. } => return false,
-            MKind::Load { addr, .. }
-            | MKind::Store { addr, .. }
-            | MKind::IncMem { addr, .. }
-            | MKind::BitMem { addr, .. }
-            | MKind::LockRmw { addr, .. }
-            | MKind::LockCmpXchg { addr, .. }
-            | MKind::LeaMem { addr }
-            | MKind::VecLoad { addr, .. }
-            | MKind::VecStore { addr, .. } => {
-                if matches!(
-                    addr,
-                    VAddr::FrameSlot { .. } | VAddr::InArg { .. } | VAddr::OutArg { .. }
-                ) {
-                    return false;
-                }
-            }
-            _ => {}
+        if matches!(minst.kind, MKind::InlineAsm(_) | MKind::LeaSlot { .. }) {
+            return false;
+        }
+        if let Some(addr) = minst.kind.mem_vaddr()
+            && matches!(
+                addr,
+                VAddr::FrameSlot { .. } | VAddr::InArg { .. } | VAddr::OutArg { .. }
+            )
+        {
+            return false;
         }
         for &p in alloc.inst_allocs(inst_id) {
             if p.is_valid() && saved_set.contains(p) {
@@ -742,5 +816,78 @@ mod tests {
             true,
         );
         assert!(!fl_over.uses_red_zone);
+    }
+
+    #[test]
+    fn dead_unreferenced_ir_slots_allocate_zero_bytes_and_preserve_red_zone() {
+        let slots = [
+            StackSlot {
+                size: 512 * 1024,
+                align: 64,
+                addr_taken: false,
+                name: None,
+            },
+            StackSlot {
+                size: 32,
+                align: 16,
+                addr_taken: false,
+                name: None,
+            },
+            StackSlot {
+                size: 256 * 1024,
+                align: 32,
+                addr_taken: true,
+                name: None,
+            },
+        ];
+        // Only slot 1 is referenced in VCode; dead 512KB + 256KB slots must consume 0 bytes.
+        let used = [false, true, false];
+        let fl_win = FrameLayout::compute_for_vcode(
+            AbiKind::Win64,
+            &slots,
+            &used,
+            &SpillSlotTable::default(),
+            PRegSet::default(),
+            false,
+            0,
+            false,
+            false,
+        );
+        assert!(!fl_win.needs_chkstk);
+        assert!(fl_win.stack_alloc <= 64, "dead slots bloated Win64 stack: {}", fl_win.stack_alloc);
+        assert_eq!(fl_win.ir_slot_offsets[0], 0);
+        assert_eq!(fl_win.ir_slot_offsets[2], 0);
+        assert_eq!((8 + fl_win.rsp_to_ret_addr) % 16, 0);
+
+        // On SysV64 leaf, dead 64B-aligned 512KB slot must not disqualify the 128B red zone.
+        let fl_sysv = FrameLayout::compute_for_vcode(
+            AbiKind::SysV64,
+            &slots,
+            &used,
+            &SpillSlotTable::default(),
+            PRegSet::default(),
+            false,
+            0,
+            false,
+            true,
+        );
+        assert!(fl_sysv.uses_red_zone);
+        assert_eq!(fl_sysv.stack_alloc, 0);
+        assert_eq!(fl_sysv.ir_slot_offsets[1], -40);
+
+        // Win64 SEH parent frame also omits dead slots while allocating live ones.
+        let fl_seh = FrameLayout::compute_seh_parent_used(
+            &slots,
+            &used,
+            &SpillSlotTable::default(),
+            PRegSet::default(),
+            true,
+            32,
+        );
+        assert!(!fl_seh.needs_chkstk);
+        assert!(fl_seh.stack_alloc <= 128, "dead slots bloated SEH stack: {}", fl_seh.stack_alloc);
+        assert!(fl_seh.ir_slot_offsets[1] != 0);
+        assert_eq!(fl_seh.ir_slot_offsets[0], 0);
+        assert_eq!(fl_seh.ir_slot_offsets[2], 0);
     }
 }

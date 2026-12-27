@@ -4,6 +4,7 @@
 
 use rustc_codegen_ssa::mir::operand::OperandRef;
 use wz_ir::{AsmData, AsmOperandKind, AsmOptions, InstFlags, Opcode, TypeId, ValueId};
+use wz_target::X86_64Features;
 
 use crate::builder::WzBuilder;
 use crate::repr::{WzType, WzValue};
@@ -11,7 +12,7 @@ use crate::repr::{WzType, WzValue};
 use super::x86_avx512_fp16::AVX512_FP16_TABLE;
 use super::x86_avx512_tables::AVX512_MAIN_TABLE;
 use super::{
-    const_imm8, const_imm32, cur_fn_supports_avx512, pure_nomem_opts, read_ir_arg, read_vec_arg,
+    const_imm8, const_imm32, cur_fn_x86_features, pure_nomem_opts, read_ir_arg, read_vec_arg,
     reg_constraint_for_vec, side_effect_opts, wrap_int_ret, wrap_vec_ret,
 };
 
@@ -19,7 +20,8 @@ use super::{
 pub(super) enum EncMode {
     Vex,
     Evex,
-    Dual,
+    DualIfma,
+    DualVnni,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -39,7 +41,7 @@ pub(super) enum Kind {
     MaskCmp { a_ty: TypeId, b_ty: TypeId, mask_bits: u8, has_sae: bool },
     ComplexFma { vty: TypeId, mask_bits: u8, has_round: bool, zeroing: bool },
     ComplexMul { vty: TypeId, mask_bits: u8, has_round: bool },
-    FixupImm { vty: TypeId, tbl_ty: TypeId, mask_bits: u8, has_sae: bool },
+    FixupImm { vty: TypeId, tbl_ty: TypeId, mask_bits: u8, has_sae: bool, zeroing: bool },
     TernAcc { mode: EncMode, acc_ty: TypeId, a_ty: TypeId, b_ty: TypeId },
     PermI2(TypeId),
     TernLog(TypeId),
@@ -71,6 +73,27 @@ fn find_spec(llvm_name: &str) -> Option<Avx512Spec> {
 #[cfg(test)]
 pub(super) fn is_handled(llvm_name: &str) -> bool {
     find_spec(llvm_name).is_some()
+}
+
+fn tern_acc_prefix(mode: EncMode, feats: Option<X86_64Features>) -> &'static str {
+    match mode {
+        EncMode::Vex => "",
+        EncMode::Evex => "{evex} ",
+        EncMode::DualIfma => {
+            if feats.is_some_and(|x| x.supports_avx512_ifma() && x.avx512vl) {
+                "{evex} "
+            } else {
+                "{vex} "
+            }
+        }
+        EncMode::DualVnni => {
+            if feats.is_some_and(|x| x.supports_avx512_vnni() && x.avx512vl) {
+                "{evex} "
+            } else {
+                "{vex} "
+            }
+        }
+    }
 }
 
 fn mem_read_opts() -> AsmOptions {
@@ -320,12 +343,15 @@ pub(super) fn try_lower<'a, 'tcx>(
             let (mask, kmov, kmod) = read_mask_arg(bx, args[3], mask_bits);
             let dc = reg_constraint_for_vec(dst_ty);
             let ic = reg_constraint_for_vec(idx_ty);
+            // Use VEX `vmovdqa` for 128/256-bit copies so AVX-512F-only `gather.qp{i,s}.512`
+            // (256-bit `ymm` destination without AVX-512VL) never emits an AVX-512VL EVEX copy.
+            let copy_op = if dc == "zmm_reg" { "{evex} vmovdqa64" } else { "vmovdqa" };
             // Earlyclobber `Out` guarantees `dst != vindex` (required by EVEX gather).
             let res = bx.emit_inline_asm(
                 dst_ty,
                 AsmData {
                     template: format!(
-                        "{{evex}} vmovdqa64 {{0}}, {{1}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}, [{{2}} + {{3}}*{scale}]"
+                        "{copy_op} {{0}}, {{1}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}, [{{2}} + {{3}}*{scale}]"
                     ),
                     operands: vec![
                         AsmOperandKind::Out { constraint: dc.to_owned(), ty: dst_ty },
@@ -599,13 +625,14 @@ pub(super) fn try_lower<'a, 'tcx>(
             let c_acc = read_vec_arg(bx, args[2], vty);
             let (mask, kmov, kmod) = read_mask_arg(bx, args[3], mask_bits);
             let vc = reg_constraint_for_vec(vty);
+            let copy_op = if vc == "zmm_reg" { "{evex} vmovdqa64" } else { "vmovdqa" };
             let z_s = if zeroing { "{z}" } else { "" };
             // Earlyclobber `Out` guarantees `dst != src1` and `dst != src2` (Intel SDM requirement).
             let res = bx.emit_inline_asm(
                 vty,
                 AsmData {
                     template: format!(
-                        "{{evex}} vmovdqa64 {{0}}, {{3}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}{z_s}, {{1}}, {{2}}{r_s}"
+                        "{copy_op} {{0}}, {{3}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}{z_s}, {{1}}, {{2}}{r_s}"
                     ),
                     operands: vec![
                         AsmOperandKind::Out { constraint: vc.to_owned(), ty: vty },
@@ -636,11 +663,12 @@ pub(super) fn try_lower<'a, 'tcx>(
             let src = read_vec_arg(bx, args[2], vty);
             let (mask, kmov, kmod) = read_mask_arg(bx, args[3], mask_bits);
             let vc = reg_constraint_for_vec(vty);
+            let copy_op = if vc == "zmm_reg" { "{evex} vmovdqa64" } else { "vmovdqa" };
             let res = bx.emit_inline_asm(
                 vty,
                 AsmData {
                     template: format!(
-                        "{{evex}} vmovdqa64 {{0}}, {{3}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}, {{1}}, {{2}}{r_s}"
+                        "{copy_op} {{0}}, {{3}}; {kmov} k1, {{4{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}, {{1}}, {{2}}{r_s}"
                     ),
                     operands: vec![
                         AsmOperandKind::Out { constraint: vc.to_owned(), ty: vty },
@@ -656,7 +684,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             Some(wrap_vec_ret(bx, res, vty, ret_ty))
         }
 
-        Kind::FixupImm { vty, tbl_ty, mask_bits, has_sae } => {
+        Kind::FixupImm { vty, tbl_ty, mask_bits, has_sae, zeroing } => {
             let expected = if has_sae { 6 } else { 5 };
             if args.len() != expected {
                 return None;
@@ -667,6 +695,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             } else {
                 ""
             };
+            let z_s = if zeroing { "{z}" } else { "" };
             let a = read_vec_arg(bx, args[0], vty);
             let b = read_vec_arg(bx, args[1], vty);
             let c = read_vec_arg(bx, args[2], tbl_ty);
@@ -675,7 +704,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             let res = bx.emit_inline_asm(
                 vty,
                 AsmData {
-                    template: format!("{kmov} k1, {{3{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}, {{1}}, {{2}}{sae_s}, {imm}"),
+                    template: format!("{kmov} k1, {{3{kmod}}}; {{evex}} {mnem} {{0}} {{k1}}{z_s}, {{1}}, {{2}}{sae_s}, {imm}"),
                     operands: vec![
                         AsmOperandKind::InOut {
                             constraint: vc.to_owned(),
@@ -703,17 +732,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             let acc = read_vec_arg(bx, args[0], acc_ty);
             let a = read_vec_arg(bx, args[1], a_ty);
             let b = read_vec_arg(bx, args[2], b_ty);
-            let pfx = match mode {
-                EncMode::Vex => "",
-                EncMode::Evex => "{evex} ",
-                EncMode::Dual => {
-                    if cur_fn_supports_avx512(bx) {
-                        "{evex} "
-                    } else {
-                        "{vex} "
-                    }
-                }
-            };
+            let pfx = tern_acc_prefix(mode, cur_fn_x86_features(bx));
             let res = bx.emit_inline_asm(
                 acc_ty,
                 AsmData {
@@ -1092,5 +1111,79 @@ pub(super) fn try_lower<'a, 'tcx>(
             )?;
             Some(wrap_vec_ret(bx, res, dst_ty, ret_ty))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixupimm_zeroing_dual_modes_and_fp16_vcvtph2uw_sae_flags() {
+        let mut maskz_count = 0usize;
+        let mut mask_count = 0usize;
+        let mut dual_ifma = 0usize;
+        let mut dual_vnni = 0usize;
+        for s in AVX512_MAIN_TABLE {
+            if let Kind::FixupImm { zeroing, .. } = s.kind {
+                if s.llvm.contains(".maskz.") {
+                    assert!(zeroing, "`{}` must set zeroing = true", s.llvm);
+                    maskz_count += 1;
+                } else {
+                    assert!(!zeroing, "`{}` must set zeroing = false", s.llvm);
+                    mask_count += 1;
+                }
+            }
+            if let Kind::TernAcc { mode, .. } = s.kind {
+                if mode == EncMode::DualIfma {
+                    assert!(s.mnem.starts_with("vpmadd52"), "unexpected DualIfma `{}`", s.llvm);
+                    dual_ifma += 1;
+                } else if mode == EncMode::DualVnni {
+                    assert!(s.mnem.starts_with("vpdp"), "unexpected DualVnni `{}`", s.llvm);
+                    dual_vnni += 1;
+                }
+            }
+        }
+        assert_eq!(maskz_count, 8, "expected all 8 maskz.fixupimm intrinsics");
+        assert_eq!(mask_count, 8, "expected all 8 mask.fixupimm intrinsics");
+        assert!(dual_ifma >= 4, "expected vpmadd52 128/256 DualIfma intrinsics");
+        assert!(dual_vnni >= 8, "expected vpdp 128/256 DualVnni intrinsics");
+
+        let ph2uw = AVX512_FP16_TABLE
+            .iter()
+            .find(|s| s.llvm == "llvm.x86.avx512fp16.mask.vcvtph2uw.512")
+            .expect("vcvtph2uw.512 spec missing");
+        assert!(
+            matches!(ph2uw.kind, Kind::MaskUnop { has_round: true, sae_only: false, .. }),
+            "vcvtph2uw.512 must accept full rounding modes (sae_only = false)"
+        );
+    }
+
+    #[test]
+    fn dual_ifma_and_dual_vnni_prefix_selection_matrix() {
+        let mut f_vl_only = X86_64Features::x86_64_v3();
+        f_vl_only.avx512f = true;
+        f_vl_only.avx512vl = true;
+        // AVX-512F+VL without IFMA/VNNI must select `{vex}` (never EVEX `#UD`).
+        assert_eq!(tern_acc_prefix(EncMode::DualIfma, Some(f_vl_only)), "{vex} ");
+        assert_eq!(tern_acc_prefix(EncMode::DualVnni, Some(f_vl_only)), "{vex} ");
+
+        let mut f_ifma = f_vl_only;
+        f_ifma.avx512_ifma = true;
+        assert_eq!(tern_acc_prefix(EncMode::DualIfma, Some(f_ifma)), "{evex} ");
+        assert_eq!(tern_acc_prefix(EncMode::DualVnni, Some(f_ifma)), "{vex} ");
+
+        let mut f_vnni = f_vl_only;
+        f_vnni.avx512_vnni = true;
+        assert_eq!(tern_acc_prefix(EncMode::DualIfma, Some(f_vnni)), "{vex} ");
+        assert_eq!(tern_acc_prefix(EncMode::DualVnni, Some(f_vnni)), "{evex} ");
+
+        // Without `avx512vl`, 128/256-bit dual ops must stay VEX even if `avx512_ifma`/`vnni` is set.
+        let mut f_no_vl = X86_64Features::x86_64_v3();
+        f_no_vl.avx512f = true;
+        f_no_vl.avx512_ifma = true;
+        f_no_vl.avx512_vnni = true;
+        assert_eq!(tern_acc_prefix(EncMode::DualIfma, Some(f_no_vl)), "{vex} ");
+        assert_eq!(tern_acc_prefix(EncMode::DualVnni, Some(f_no_vl)), "{vex} ");
     }
 }

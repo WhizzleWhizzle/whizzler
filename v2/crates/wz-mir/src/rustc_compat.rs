@@ -450,9 +450,11 @@ pub fn cpu_features_from_symbols<'a>(
                         "avx2" => {
                             f.avx2 = false;
                             f.avx_vnni = false;
+                            f.avx_ifma = false;
                             clear_avx512_dependents(&mut f);
                         }
                         "avxvnni" | "avx_vnni" => f.avx_vnni = false,
+                        "avxifma" | "avx_ifma" => f.avx_ifma = false,
                         "fma" => f.fma = false,
                         "avx512f" => clear_avx512_dependents(&mut f),
                         "avx512bw" => f.avx512bw = false,
@@ -461,6 +463,7 @@ pub fn cpu_features_from_symbols<'a>(
                         "avx512vbmi" => f.avx512vbmi = false,
                         "avx512vbmi2" => f.avx512_vbmi2 = false,
                         "avx512vnni" => f.avx512_vnni = false,
+                        "avx512ifma" => f.avx512_ifma = false,
                         "avx512bf16" => f.avx512_bf16 = false,
                         "avx512vpopcntdq" => f.avx512vpopcntdq = false,
                         _ => {}
@@ -502,7 +505,12 @@ pub fn cpu_features_from_symbols<'a>(
                         f.avx2 = true;
                         f.avx_vnni = true;
                     }
-                    "avxifma" | "avxvnniint8" | "avxvnniint16" | "avxneconvert" => {
+                    "avxifma" | "avx_ifma" => {
+                        enable_avx_prereqs(&mut f);
+                        f.avx2 = true;
+                        f.avx_ifma = true;
+                    }
+                    "avxvnniint8" | "avxvnniint16" | "avxneconvert" => {
                         enable_avx_prereqs(&mut f);
                         f.avx2 = true;
                     }
@@ -510,8 +518,12 @@ pub fn cpu_features_from_symbols<'a>(
                         enable_avx_prereqs(&mut f);
                         f.fma = true;
                     }
-                    "avx512f" | "avx512ifma" | "avx512cd" | "avx512vp2intersect" => {
+                    "avx512f" | "avx512cd" | "avx512vp2intersect" => {
                         enable_avx512_prereqs(&mut f);
+                    }
+                    "avx512ifma" => {
+                        enable_avx512_prereqs(&mut f);
+                        f.avx512_ifma = true;
                     }
                     "avx512bw" | "avx512bitalg" => {
                         enable_avx512_prereqs(&mut f);
@@ -563,6 +575,7 @@ pub fn cpu_features_from_symbols<'a>(
                         f.avx512vbmi = true;
                         f.avx512_vbmi2 = true;
                         f.avx512_vnni = true;
+                        f.avx512_ifma = true;
                         f.avx512_bf16 = true;
                         f.avx512vpopcntdq = true;
                         f.f16c = true;
@@ -634,6 +647,7 @@ fn clear_avx_dependents(f: &mut X86_64Features) {
     f.avx = false;
     f.avx2 = false;
     f.avx_vnni = false;
+    f.avx_ifma = false;
     f.fma = false;
     f.f16c = false;
     clear_avx512_dependents(f);
@@ -647,6 +661,7 @@ fn clear_avx512_dependents(f: &mut X86_64Features) {
     f.avx512vbmi = false;
     f.avx512_vbmi2 = false;
     f.avx512_vnni = false;
+    f.avx512_ifma = false;
     f.avx512_bf16 = false;
     f.avx512vpopcntdq = false;
 }
@@ -937,5 +952,43 @@ mod tests {
             );
             assert_eq!(effective_fn_opt_level(sess, None), sess);
         }
+    }
+
+    #[test]
+    fn cpu_features_from_symbols_x86_ifma_positive_negative_and_avx10() {
+        let CpuFeatures::X86_64(avx_ifma) = cpu_features_from_symbols(Arch::X86_64, ["+avxifma"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(avx_ifma.avx_ifma && avx_ifma.avx2 && !avx_ifma.avx512_ifma && !avx_ifma.avx512f);
+
+        let CpuFeatures::X86_64(evex_ifma) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avx512ifma", "+avx512vl"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(evex_ifma.avx512_ifma && evex_ifma.avx512f && evex_ifma.avx512vl && !evex_ifma.avx_ifma);
+
+        let CpuFeatures::X86_64(cleared) = cpu_features_from_symbols(
+            Arch::X86_64,
+            ["+avx512ifma", "+avxifma", "-avx512f"],
+        ) else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!cleared.avx512f && !cleared.avx512_ifma && cleared.avx_ifma);
+
+        let CpuFeatures::X86_64(no_avx) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avxifma", "-avx"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(!no_avx.avx && !no_avx.avx_ifma);
+
+        let CpuFeatures::X86_64(avx10) =
+            cpu_features_from_symbols(Arch::X86_64, ["+avx10.1", "-avx512ifma"])
+        else {
+            panic!("expected x86_64 features");
+        };
+        assert!(avx10.avx512f && avx10.avx512vl && avx10.avx512_vnni && !avx10.avx512_ifma);
     }
 }

@@ -2,6 +2,7 @@
 //! `amx-complex`, `amx-fp8`, `amx-movrs`, `amx-avx512`) `llvm.x86.*` intrinsics.
 
 use rustc_abi::{Align, Size};
+use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::traits::{BuilderMethods, ConstCodegenMethods};
 use wz_ir::{AsmData, AsmOperandKind, InstFlags, Opcode, TypeId, ValueId};
@@ -178,6 +179,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             let colsb = read_ir_arg(bx, args[1], TypeId::I16);
             let cfg = build_tilecfg(bx, &[(rows, colsb)]);
             let out_slot = bx.alloca(Size::from_bytes(1024), align64());
+            bx.memset(out_slot, bx.const_u8(0), bx.const_usize(1024), align64(), MemFlags::empty());
             let out_ptr = bx.ensure_scalar(out_slot, TypeId::PTR);
             let s64 = bx.hoist_const_int(TypeId::I64, 64);
             bx.emit_inline_asm(
@@ -270,6 +272,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             let stride = read_ir_arg(bx, args[3], TypeId::I64);
             let cfg = build_tilecfg(bx, &[(rows, colsb)]);
             let out_slot = bx.alloca(Size::from_bytes(1024), align64());
+            bx.memset(out_slot, bx.const_u8(0), bx.const_usize(1024), align64(), MemFlags::empty());
             let out_ptr = bx.ensure_scalar(out_slot, TypeId::PTR);
             let s64 = bx.hoist_const_int(TypeId::I64, 64);
             bx.emit_inline_asm(
@@ -321,6 +324,7 @@ pub(super) fn try_lower<'a, 'tcx>(
             let a_ptr = tile_operand_ptr(bx, args[4]);
             let b_ptr = tile_operand_ptr(bx, args[5]);
             let out_slot = bx.alloca(Size::from_bytes(1024), align64());
+            bx.memset(out_slot, bx.const_u8(0), bx.const_usize(1024), align64(), MemFlags::empty());
             let out_ptr = bx.ensure_scalar(out_slot, TypeId::PTR);
             let s64 = bx.hoist_const_int(TypeId::I64, 64);
             bx.emit_inline_asm(

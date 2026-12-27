@@ -86,7 +86,7 @@ pub(super) const AVX512_FP16_TABLE: &[Avx512Spec] = &[
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2uqq.512", mnem: "vcvtph2uqq", kind: Kind::MaskUnop { in_ty: TypeId::V128_I16, dst_ty: TypeId::V512_I64, mask_bits: 8, has_round: true, sae_only: false } },
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2uw.128", mnem: "vcvtph2uw", kind: Kind::MaskUnop { in_ty: TypeId::V128_I16, dst_ty: TypeId::V128_I16, mask_bits: 8, has_round: false, sae_only: false } },
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2uw.256", mnem: "vcvtph2uw", kind: Kind::MaskUnop { in_ty: TypeId::V256_I16, dst_ty: TypeId::V256_I16, mask_bits: 16, has_round: false, sae_only: false } },
-    Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2uw.512", mnem: "vcvtph2uw", kind: Kind::MaskUnop { in_ty: TypeId::V512_I16, dst_ty: TypeId::V512_I16, mask_bits: 32, has_round: true, sae_only: true } },
+    Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2uw.512", mnem: "vcvtph2uw", kind: Kind::MaskUnop { in_ty: TypeId::V512_I16, dst_ty: TypeId::V512_I16, mask_bits: 32, has_round: true, sae_only: false } },
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2w.128", mnem: "vcvtph2w", kind: Kind::MaskUnop { in_ty: TypeId::V128_I16, dst_ty: TypeId::V128_I16, mask_bits: 8, has_round: false, sae_only: false } },
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2w.256", mnem: "vcvtph2w", kind: Kind::MaskUnop { in_ty: TypeId::V256_I16, dst_ty: TypeId::V256_I16, mask_bits: 16, has_round: false, sae_only: false } },
     Avx512Spec { llvm: "llvm.x86.avx512fp16.mask.vcvtph2w.512", mnem: "vcvtph2w", kind: Kind::MaskUnop { in_ty: TypeId::V512_I16, dst_ty: TypeId::V512_I16, mask_bits: 32, has_round: true, sae_only: false } },

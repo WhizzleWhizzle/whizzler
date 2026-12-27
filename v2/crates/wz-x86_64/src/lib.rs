@@ -828,9 +828,11 @@ fn compile_one(
         // scratch by FP/SIMD sequences; save & restore it in prologue/epilogue + `.xdata`.
         clobbered.insert(regs::preg_xmm(regs::SCRATCH_VEC_IDX));
     }
-    let mut frame = FrameLayout::compute(
+    let used_ir_slots = lowered.vcode.collect_used_ir_slots(alloc, f.slots.len());
+    let mut frame = FrameLayout::compute_for_vcode(
         lowered.abi,
         &f.slots,
+        &used_ir_slots,
         &alloc.spill_slots,
         clobbered,
         lowered.has_calls,

@@ -65,18 +65,18 @@ fn rec_gpr(r: AsmRegRef, out_gprs: &mut PRegSet) {
     }
 }
 
-fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u16) {
+fn rec_vec(r: AsmVecRegRef, out_vec_banks: &mut u32) {
     if let AsmVecRegRef::Fixed(v) = r
-        && v.enc() < 16
+        && v.enc() < 32
     {
-        *out_vec_banks |= 1u16 << v.enc();
+        *out_vec_banks |= 1u32 << v.enc();
     }
 }
 
 pub(super) fn collect_amx_literal_fixed_regs(
     inst: &AmxAsmInst,
     out_gprs: &mut PRegSet,
-    out_vec_banks: &mut u16,
+    out_vec_banks: &mut u32,
     uses_wide_avx: &mut bool,
 ) {
     match inst {
@@ -102,8 +102,14 @@ pub(super) fn collect_amx_literal_fixed_regs(
     }
 }
 
-fn parse_tmm(raw: &str) -> Result<u8, CodegenError> {
-    let lower = raw.trim().to_ascii_lowercase();
+fn parse_tmm(raw: &str, att_syntax: bool) -> Result<u8, CodegenError> {
+    let trimmed = raw.trim();
+    let trimmed = if att_syntax {
+        trimmed.strip_prefix('%').unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let lower = trimmed.to_ascii_lowercase();
     let rest = lower
         .strip_prefix("tmm")
         .ok_or_else(|| CodegenError::unsupported(&format!("expected tmm0..7, got `{raw}`")))?;
@@ -236,7 +242,7 @@ pub(super) fn try_parse_amx_statement(
     }
     if mnem == "tilezero" && raw_operands.len() == 1 {
         return Ok(Some(AmxAsmInst::TileZero {
-            tmm: parse_tmm(raw_operands[0])?,
+            tmm: parse_tmm(raw_operands[0], att_syntax)?,
         }));
     }
     if raw_operands.len() == 2
@@ -254,7 +260,7 @@ pub(super) fn try_parse_amx_statement(
         } else {
             (raw_operands[0], raw_operands[1])
         };
-        let tmm = parse_tmm(tmm_s)?;
+        let tmm = parse_tmm(tmm_s, att_syntax)?;
         let (base, stride) = parse_amx_sib(mem_s, slots)?;
         return Ok(Some(AmxAsmInst::TileMem {
             pp,
@@ -272,13 +278,21 @@ pub(super) fn try_parse_amx_statement(
         } else {
             (raw_operands[0], raw_operands[1], raw_operands[2])
         };
+        let dst = parse_tmm(d_s, att_syntax)?;
+        let src1 = parse_tmm(s1_s, att_syntax)?;
+        let src2 = parse_tmm(s2_s, att_syntax)?;
+        if dst == src1 || dst == src2 || src1 == src2 {
+            return Err(CodegenError::unsupported(&format!(
+                "`{mnem}` requires 3 distinct tile registers"
+            )));
+        }
         return Ok(Some(AmxAsmInst::TileDot {
             mm,
             pp,
             opcode,
-            dst: parse_tmm(d_s)?,
-            src1: parse_tmm(s1_s)?,
-            src2: parse_tmm(s2_s)?,
+            dst,
+            src1,
+            src2,
         }));
     }
     if raw_operands.len() == 3
@@ -298,10 +312,10 @@ pub(super) fn try_parse_amx_statement(
                 "`{mnem}` requires zmm destination"
             )));
         };
-        let tmm = parse_tmm(t_s)?;
+        let tmm = parse_tmm(t_s, att_syntax)?;
         let row_op = parse_operand(r_s, att_syntax, slots)?;
         return match row_op {
-            AsmOperand::Reg { reg, .. } => Ok(Some(AmxAsmInst::TileRowReg {
+            AsmOperand::Reg { reg, size: GprSize::B32 } => Ok(Some(AmxAsmInst::TileRowReg {
                 pp: reg_pp,
                 opcode: reg_op,
                 dst,
@@ -393,6 +407,11 @@ pub(super) fn emit_amx_asm(
             src1,
             src2,
         } => {
+            if dst == src1 || dst == src2 || src1 == src2 {
+                return Err(CodegenError::unsupported(
+                    "AMX tile dot-product requires 3 distinct tile registers",
+                ));
+            }
             let enc = asm.encoder_mut();
             emit_vex3(enc, false, false, false, *mm, false, *src2 & 7, false, *pp);
             enc.emit_raw(&[*opcode, 0xC0 | ((dst & 7) << 3) | (src1 & 7)]);
@@ -780,6 +799,189 @@ mod tests {
                 "expected non-trivial emitted code on {triple}, got {} bytes",
                 f.bytes.len()
             );
+        }
+    }
+
+    #[test]
+    fn amx_att_syntax_and_ud_fail_closed() {
+        // AT&T `%tmm` syntax matches Intel encoding bit-for-bit.
+        let att = try_parse_amx_statement("tdpbf16ps", &["%tmm2", "%tmm1", "%tmm0"], true, &[])
+            .unwrap()
+            .unwrap();
+        let mut asm = Assembler::new();
+        let mut rg = |_| unreachable!();
+        let mut rv = |_| unreachable!();
+        emit_amx_asm(&mut asm, &mut rg, &mut rv, &att).unwrap();
+        assert_eq!(asm.encoder().bytes(), &[0xc4, 0xe2, 0x6a, 0x5c, 0xc1]);
+
+        // Duplicate tile operands in `tdp*`/`tcmm*` are architectural `#UD`.
+        assert!(try_parse_amx_statement("tdpbf16ps", &["tmm0", "tmm0", "tmm2"], false, &[]).is_err());
+        assert!(try_parse_amx_statement("tdpbf16ps", &["tmm0", "tmm1", "tmm0"], false, &[]).is_err());
+        assert!(try_parse_amx_statement("tdpbf16ps", &["tmm0", "tmm1", "tmm1"], false, &[]).is_err());
+        // `tcvtrow*` / `tilemovrow` row GPR must be 32-bit (`r32`), not 64-bit (`r64`).
+        assert!(try_parse_amx_statement("tcvtrowd2ps", &["zmm0", "tmm1", "rax"], false, &[]).is_err());
+    }
+
+    #[test]
+    fn avx512vl_ifma_high_vec_pressure_and_literal_zmm16_31_regalloc_win64_and_sysv() {
+        use wz_ir::{
+            AsmData, AsmOperandKind, AsmOptions, CallingConv, InstFlags, ModuleBuilder, Opcode,
+            TargetSpec, TypeId,
+        };
+        use wz_target::{CpuFeatures, X86_64Features};
+
+        // Regression test for curve25519-dalek AVX-512 IFMA (`avx512f + avx512vl + avx512_ifma`
+        // WITHOUT `avx512bw`/`avx512dq`) under high vector register pressure + literal `zmm27`.
+        for (triple, cc) in [
+            ("x86_64-unknown-linux-gnu", CallingConv::C),
+            ("x86_64-pc-windows-msvc", CallingConv::Win64),
+        ] {
+            let mut target = TargetSpec::parse(triple).unwrap();
+            let mut feats = X86_64Features::x86_64_v3();
+            feats.avx512f = true;
+            feats.avx512vl = true;
+            feats.avx512_ifma = true;
+            target.features = CpuFeatures::X86_64(feats);
+
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "ifma_pressure",
+                vec![TypeId::V256_I64, TypeId::V256_I64, TypeId::V512_F32, TypeId::F64, TypeId::PTR],
+                vec![TypeId::V256_I64],
+                cc,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let b0 = fb.create_block();
+                fb.switch_to_block(b0);
+                let a = fb.param(0);
+                let b = fb.param(1);
+                let z = fb.param(2);
+                let f = fb.param(3);
+                let ptr = fb.param(4);
+
+                // Create 12 simultaneously live 256-bit vectors (>6 Win64 / >7 SysV64 regs).
+                let mut vs = vec![a, b];
+                for i in 0..10usize {
+                    let next = fb.binop(
+                        if i % 2 == 0 { Opcode::Add } else { Opcode::Xor },
+                        InstFlags::NONE,
+                        vs[i],
+                        vs[i + 1],
+                    );
+                    vs.push(next);
+                }
+                let f2 = fb.binop(Opcode::FAdd, InstFlags::NONE, f, f);
+                let pure = AsmOptions {
+                    pure_asm: true,
+                    nomem: true,
+                    nostack: true,
+                    preserves_flags: true,
+                    ..AsmOptions::default()
+                };
+                // Mix `{evex} vpmadd52huq`/`vpmadd52luq` with IR VEX ops across high pressure.
+                let acc = fb
+                    .inline_asm(
+                        AsmData {
+                            template: "{evex} vpmadd52huq {0}, {1}, {2}".to_owned(),
+                            operands: vec![
+                                AsmOperandKind::InOut {
+                                    constraint: "ymm_reg".to_owned(),
+                                    in_value: vs[11],
+                                    out_ty: TypeId::V256_I64,
+                                },
+                                AsmOperandKind::In { constraint: "ymm_reg".to_owned(), value: vs[10] },
+                                AsmOperandKind::In { constraint: "ymm_reg".to_owned(), value: vs[9] },
+                            ],
+                            clobbers: Vec::new(),
+                            options: pure,
+                        },
+                        TypeId::V256_I64,
+                    )
+                    .unwrap();
+                // Literal `zmm27` in inline asm must reserve bank 27 against `zmm_reg` `AnyReg`.
+                let z_out = fb
+                    .inline_asm(
+                        AsmData {
+                            template: "{evex} vmovdqa64 zmm27, {1}; {evex} vaddps {0}, zmm27, {1}"
+                                .to_owned(),
+                            operands: vec![
+                                AsmOperandKind::Out {
+                                    constraint: "zmm_reg".to_owned(),
+                                    ty: TypeId::V512_F32,
+                                },
+                                AsmOperandKind::In { constraint: "zmm_reg".to_owned(), value: z },
+                            ],
+                            clobbers: Vec::new(),
+                            options: pure,
+                        },
+                        TypeId::V512_F32,
+                    )
+                    .unwrap();
+                fb.store(ptr, z_out, 64);
+                fb.store(ptr, f2, 8);
+                // Keep all 12 vectors live past the inline asm.
+                let mut sum = acc;
+                for &v in &vs {
+                    sum = fb.binop(Opcode::Add, InstFlags::NONE, sum, v);
+                }
+                fb.ret(&[sum]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            wz_ir::verify_module(&module).expect("valid ifma pressure module");
+
+            // Check literal `zmm27` is never assigned to the `AnyReg` `zmm_reg` operands.
+            let func = module.defined_func(fid).unwrap();
+            let mi = crate::isel::ModuleInfo::new(&module, vec![crate::SymRef(0)], vec![], vec![], 1);
+            let lowered = crate::isel::lower_function(&mi, func).expect("lower_function failed");
+            let env = if cc == CallingConv::Win64 {
+                crate::regs::win64_env(feats, true)
+            } else {
+                crate::regs::sysv64_env(feats, true)
+            };
+            let alloc = wz_regalloc::allocate(&lowered.vcode, &env).expect("regalloc failed");
+            wz_regalloc::verify(&lowered.vcode, &env, &alloc).expect("regalloc verify failed");
+            for (idx, min) in lowered.vcode.insts.iter().enumerate() {
+                if let crate::vcode::MKind::InlineAsm(_) = &min.kind {
+                    let ops = lowered.vcode.inst_ops(wz_regalloc::Inst(idx as u32));
+                    let allocs = alloc.inst_allocs(wz_regalloc::Inst(idx as u32));
+                    let has_zmm27_guard = ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            wz_regalloc::Operand::EarlyClobber(_, wz_regalloc::Constraint::Fixed(p))
+                                if *p == crate::regs::preg_zmm(27)
+                        )
+                    });
+                    if has_zmm27_guard {
+                        for (op, &p) in ops.iter().zip(allocs.iter()) {
+                            if !matches!(op, wz_regalloc::Operand::EarlyClobber(_, wz_regalloc::Constraint::Fixed(_))) {
+                                assert_ne!(
+                                    p,
+                                    crate::regs::preg_zmm(27),
+                                    "{triple}: AnyReg zmm operand collided with literal zmm27"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Full compile_module must succeed with zero EVEX encoding failures.
+            let func_syms = [crate::SymRef(0)];
+            let ctx = crate::ModuleCtx {
+                func_syms: &func_syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            };
+            let compiled = crate::compile_module(&module, &ctx)
+                .unwrap_or_else(|e| panic!("compile_module failed on {triple}: {e}"));
+            assert!(!compiled.functions[0].bytes.is_empty());
         }
     }
 }
