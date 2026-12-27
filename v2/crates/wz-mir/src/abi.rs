@@ -216,11 +216,30 @@ pub fn lower_fn_abi<'tcx>(cx: &WzCodegenCx<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>
             };
             let ta = scalar_to_ir(a, true);
             let tb = scalar_to_ir(b, true);
-            ir_returns.push(ta);
-            ir_returns.push(tb);
-            ir_ret_attrs.extend([RetAttrs::PLAIN, RetAttrs::PLAIN]);
             let pair_ty = WzType::Ir(TypeId::pair(ta, tb).expect("valid scalar pair return"));
-            (RetAbi::Pair(ta, tb), pair_ty)
+            if cx.target.arch == wz_target::Arch::Wasm32 {
+                let layout = fn_abi.ret.layout;
+                let align = layout.align.bytes() as u32;
+                synthetic_sret = true;
+                ir_params.push(TypeId::PTR);
+                ir_param_attrs.push(ParamAttrs::SRET);
+                param_abis.push(ParamAbi::SRet { align });
+                (
+                    RetAbi::MultiCastSret {
+                        cast_ty: pair_ty,
+                        units: vec![ta, tb],
+                        offsets: vec![0, a.size(&cx.tcx).align_to(b.primitive().default_align(&cx.tcx)).bytes()],
+                        size: layout.size.bytes(),
+                        align,
+                    },
+                    pair_ty,
+                )
+            } else {
+                ir_returns.push(ta);
+                ir_returns.push(tb);
+                ir_ret_attrs.extend([RetAttrs::PLAIN, RetAttrs::PLAIN]);
+                (RetAbi::Pair(ta, tb), pair_ty)
+            }
         }
         PassMode::Cast { cast, .. } => {
             let cast_ty = cx.cast_backend_type(cast);
@@ -747,11 +766,11 @@ pub fn compute_param_deref<'tcx>(
     sig_def: &WzFnSigDef,
 ) -> Vec<(u32, u32, u32)> {
     let mut ir_idx: usize = match &fn_abi.ret.mode {
-        PassMode::Ignore | PassMode::Pair(_, _) => 0,
+        PassMode::Ignore => 0,
         #[cfg(wz_rustc_1_101_plus)]
         PassMode::IndirectUnsized { .. } => 0,
         PassMode::Indirect { .. } => 1,
-        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
+        PassMode::Direct(_) | PassMode::Cast { .. } | PassMode::Pair(..) => usize::from(sig_def.synthetic_sret),
     };
     let mut out = Vec::new();
     let ptr_bytes = cx.target.pointer_bytes() as u32;
@@ -856,11 +875,11 @@ pub fn compute_noalias_blocked_params<'tcx>(
 ) -> Vec<bool> {
     let mut blocked = vec![false; sig_def.ir_sig.params.len()];
     let mut ir_idx: usize = match &fn_abi.ret.mode {
-        PassMode::Ignore | PassMode::Pair(_, _) => 0,
+        PassMode::Ignore => 0,
         #[cfg(wz_rustc_1_101_plus)]
         PassMode::IndirectUnsized { .. } => 0,
         PassMode::Indirect { .. } => 1,
-        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
+        PassMode::Direct(_) | PassMode::Cast { .. } | PassMode::Pair(..) => usize::from(sig_def.synthetic_sret),
     };
     let ptr_bytes = cx.target.pointer_bytes() as u32;
     let mark = |blocked: &mut [bool], idx: usize, flag: bool| {

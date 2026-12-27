@@ -20,6 +20,9 @@ const PLUGIN_TARGETS: &[&str] = &[
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
     "aarch64-linux-android",
+    "x86_64-linux-android",
+    "wasm32-unknown-unknown",
+    "wasm32-wasip1",
     "aarch64-pc-windows-msvc",
     "x86_64-pc-windows-msvc",
     "x86_64-pc-windows-gnu",
@@ -108,7 +111,7 @@ pub fn pick_backend(handoff: &Handoff, line: &RustcLine, place: &UnitPlace<'_>) 
         return Err(LlvmWhy::UnsupportedTarget(target.to_string()));
     }
     let unwinding = line.panic_flavour() != "abort";
-    if target.starts_with("wasm32-") && unwinding {
+    if target.starts_with("wasm32-") && line.knob("panic") == Some("unwind") {
         return Err(LlvmWhy::UnwindNeedsLandingPads(target.to_string()));
     }
     if target.ends_with("-windows-msvc") && unwinding && !(is_v2 || handoff.landing_pads || handoff.landing_pads_msvc) {
@@ -302,7 +305,17 @@ mod tests {
         assert_eq!(decide(&h, &line("--crate-name a a.rs --crate-type lib --emit=dep-info,metadata")), Err(LlvmWhy::NoLink));
         assert_eq!(decide(&h, &line("--crate-name compiler_builtins a.rs --crate-type lib")), Err(LlvmWhy::CompilerBuiltins));
         assert_eq!(decide(&h, &line("--crate-name a a.rs --crate-type lib -l static=z")), Err(LlvmWhy::StaticNativeLib));
-        assert!(matches!(decide(&h, &line("--crate-name a a.rs --target wasm32-unknown-unknown")), Err(LlvmWhy::UnsupportedTarget(_))));
+        for target in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            assert_eq!(decide(&h, &line(&format!("--crate-name a a.rs --target {target}"))), Ok(()));
+            assert_eq!(decide(&h, &line(&format!("--crate-name a a.rs --target {target} -C panic=abort"))), Ok(()));
+            assert!(matches!(
+                decide(&h, &line(&format!("--crate-name a a.rs --target {target} -C panic=unwind"))),
+                Err(LlvmWhy::UnwindNeedsLandingPads(_))
+            ));
+        }
+        for target in ["aarch64-apple-ios", "aarch64-linux-android", "x86_64-linux-android"] {
+            assert_eq!(decide(&h, &line(&format!("--crate-name a a.rs --target {target}"))), Ok(()));
+        }
         assert!(matches!(
             decide(&h, &line("--crate-name a a.rs --target x86_64-pc-windows-msvc")),
             Err(LlvmWhy::UnwindNeedsLandingPads(_))

@@ -396,6 +396,7 @@ pub struct ObjectOptions {
     /// Optional Mach-O `LC_BUILD_VERSION` SDK version `(major, minor, patch)`.
     /// Defaults to `None` -> macOS `12.0.0` (`0x000c_0000`).
     pub macho_sdk: Option<(u16, u8, u8)>,
+    pub macho_platform: Option<u32>,
 }
 
 impl Default for ObjectOptions {
@@ -412,6 +413,7 @@ impl Default for ObjectOptions {
             debug_format: DebugFormat::Auto,
             macho_min_os: None,
             macho_sdk: None,
+            macho_platform: None,
         }
     }
 }

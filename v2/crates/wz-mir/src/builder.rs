@@ -1269,31 +1269,22 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 .collect();
             return self.cx.state.borrow_mut().intern_agg_val(ty, elems);
         }
+        let a = self.materialize_ir(lhs);
+        let b_raw = self.materialize_ir(rhs);
         let mut st = self.cx.state.borrow_mut();
-        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(lhs);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
-        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(rhs);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
         let ty = st
             .module
             .defined_func(self.func)
             .and_then(|f| f.value_type(a))
             .unwrap_or(TypeId::INVALID);
         let b = self.coerce_ir_value_in(&mut st, b_raw, ty);
+        if op == Opcode::FRem && self.cx.target.arch == Arch::Wasm32
+            && matches!(ty, TypeId::F32 | TypeId::F64)
+        {
+            drop(st);
+            let symbol = if ty == TypeId::F32 { "fmodf" } else { "fmod" };
+            return crate::intrinsics::emit_libm_call(self, symbol, &[ty, ty], ty, &[a, b]);
+        }
         let (_, res) =
             self.emit_val_in(&mut st, op, flags, ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0);
         self.ssa(res, ty)
