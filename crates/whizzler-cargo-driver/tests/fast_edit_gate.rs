@@ -1063,6 +1063,102 @@ fn a_rebuilt_proc_macro_recompiles_its_dependents() {
     }
 }
 
+/// Regression test for GitHub issue #16: a pooled rebuild of a crate depending on a
+/// local proc macro that uses a 4 KiB `thread_local!` buffer must succeed after a
+/// one-token edit without `E0463: can't find crate for m1`.
+#[test]
+fn issue_16_pooled_rebuild_with_tls_proc_macro_after_one_token_edit() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    for (path, content) in [
+        ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nm1 = { path = \"m1\" }\n"),
+        ("src/lib.rs", "pub fn answer() -> u32 { m1::id!(1) }\n"),
+        ("m1/Cargo.toml", "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        (
+            "m1/src/lib.rs",
+            "extern crate proc_macro;\n\
+             thread_local! {\n\
+                 static BUF: [u8; 4096] = const { [0; 4096] };\n\
+             }\n\
+             #[proc_macro]\n\
+             pub fn id(input: proc_macro::TokenStream) -> proc_macro::TokenStream {\n\
+                 BUF.with(|v| { std::hint::black_box(v); });\n\
+                 input\n\
+             }\n",
+        ),
+    ] {
+        let path = ws.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+    let build = || {
+        let out = scratch
+            .command(&whizzler)
+            .env("WHIZZLER_STRICT", "1")
+            .args(build_args(&[]))
+            .current_dir(&ws)
+            .output()
+            .expect("spawn whizzler build");
+        assert!(out.status.success(), "whizzler build failed:\n{}", text(&out));
+    };
+    build();
+    edit(&ws.join("src/lib.rs"), "id!(1)", "id!(2)");
+    build();
+}
+
+/// Regression test for GitHub issue #22: editing a proc-macro crate after a cold build,
+/// after a depot restore, and under `--uncached` must unlink any read-only (`0o555`)
+/// hard-linked `.dylib` before `rustc` writes its new output.
+#[test]
+fn issue_22_proc_macro_edit_succeeds_after_cold_restore_and_uncached() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    for (path, content) in [
+        ("Cargo.toml", "[package]\nname = \"ro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nmembers = [\"mac\"]\n[dependencies]\nmac = { path = \"mac\" }\n"),
+        ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("mac/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro]\npub fn n(_: TokenStream) -> TokenStream { \"1\".parse().unwrap() }\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", mac::n!()); }\n"),
+    ] {
+        let path = ws.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+    let run_ro = |uncached: bool| {
+        let mut cmd = scratch.command(&whizzler);
+        cmd.env("WHIZZLER_STRICT", "1").arg("build");
+        if uncached {
+            cmd.arg("--uncached");
+        }
+        if cfg!(windows) {
+            cmd.arg("--landing-pads");
+        }
+        let out = cmd.current_dir(&ws).output().expect("spawn whizzler build");
+        assert!(out.status.success(), "whizzler build failed:\n{}", text(&out));
+        let app = Command::new(ws.join(format!("target/debug/ro{EXE}"))).output().expect("run ro");
+        assert!(app.status.success(), "ro failed:\n{}", text(&app));
+        String::from_utf8_lossy(&app.stdout).trim().to_string()
+    };
+
+    // Cold build -> leaves hard-linked 0o555 `.dylib` in target/.
+    assert_eq!(run_ro(false), "1");
+    // Edit -> must rebuild cleanly without `output file ... is not writeable`.
+    edit(&ws.join("mac/src/lib.rs"), "\"1\"", "\"2\"");
+    assert_eq!(run_ro(false), "2");
+    // Wipe target/ so the next build restores from depot as hard-linked 0o555 `.dylib`.
+    let _ = fs::remove_dir_all(ws.join("target"));
+    assert_eq!(run_ro(false), "2");
+    // Edit again after depot restore -> must rebuild cleanly both cached and `--uncached`.
+    edit(&ws.join("mac/src/lib.rs"), "\"2\"", "\"3\"");
+    assert_eq!(run_ro(true), "3");
+    assert_eq!(run_ro(false), "3");
+}
+
 /// Only the changed library may be rechecked when its consumers still see
 /// identical compiler metadata. A later build must see every changed body.
 #[test]

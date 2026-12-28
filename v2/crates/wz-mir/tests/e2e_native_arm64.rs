@@ -352,3 +352,34 @@ fn packed_neon_integer_comparisons() {
     assert_ok("packed_compare", &output);
     assert!(!output.stdout.is_empty());
 }
+
+/// Regression tests for GitHub issues #21, #24, and #25 on native Apple Silicon ARM64.
+#[test]
+fn issues_21_24_25_native_arm64_regressions() {
+    for opt in ["-Copt-level=2", "-Copt-level=3"] {
+        let out21 = diff_binary("issue21", "issue_21_option_is_some.rs", &[opt]);
+        assert_eq!(String::from_utf8_lossy(&out21.stdout), "issue21 ok\n");
+
+        for cgu in ["-Ccodegen-units=1", "-Ccodegen-units=16"] {
+            let out24 = diff_binary(
+                "issue24",
+                "issue_24_empty_loop_phi.rs",
+                &[
+                    opt,
+                    cgu,
+                    "-Cdebuginfo=2",
+                    "-Cdebug-assertions=on",
+                    "-Coverflow-checks=on",
+                ],
+            );
+            assert_eq!(String::from_utf8_lossy(&out24.stdout), "issue24 ok 40\n");
+        }
+    }
+
+    for opt in ["-Copt-level=0", "-Copt-level=3"] {
+        for cgu in ["-Ccodegen-units=1", "-Ccodegen-units=16"] {
+            let out25 = diff_binary("issue25", "issue_25_ucvtf_fp16.rs", &[opt, cgu]);
+            assert_eq!(String::from_utf8_lossy(&out25.stdout), "issue25 ok\n");
+        }
+    }
+}

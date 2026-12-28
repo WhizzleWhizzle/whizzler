@@ -1186,4 +1186,36 @@ mod tests {
         assert_eq!(tern_acc_prefix(EncMode::DualIfma, Some(f_no_vl)), "{vex} ");
         assert_eq!(tern_acc_prefix(EncMode::DualVnni, Some(f_no_vl)), "{vex} ");
     }
+
+    #[test]
+    fn issue_20_roaring_avx512_intrinsics_are_mapped() {
+        let perm = find_spec("llvm.x86.avx512.permvar.qi.128")
+            .expect("llvm.x86.avx512.permvar.qi.128 must be registered");
+        assert_eq!(perm.mnem, "vpermb");
+        assert!(matches!(
+            perm.kind,
+            Kind::Binop {
+                a_ty: TypeId::V128_I8,
+                b_ty: TypeId::V128_I8,
+                ret_ty: TypeId::V128_I8,
+                swap: true,
+                has_round: false,
+                sae_only: false,
+            }
+        ));
+
+        let compress = find_spec("llvm.x86.avx512.mask.compress.w.128")
+            .expect("llvm.x86.avx512.mask.compress.w.128 must be registered");
+        assert_eq!(compress.mnem, "vpcompressw");
+        assert!(matches!(
+            compress.kind,
+            Kind::MaskUnop {
+                in_ty: TypeId::V128_I16,
+                dst_ty: TypeId::V128_I16,
+                mask_bits: 8,
+                has_round: false,
+                sae_only: false,
+            }
+        ));
+    }
 }
