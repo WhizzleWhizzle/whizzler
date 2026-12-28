@@ -8,13 +8,16 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-use wz_runtime::conductor::env_registry::flag_is_on;
+use wz_runtime::conductor::env_registry::{default_on_flag_is_on, flag_is_on};
 
-use crate::fsguard::open_unfollowed;
+use crate::fsguard::{chmod_path, open_unfollowed};
 use crate::hexkey::STREAM_CHUNK_BYTES;
 
 /// `WHIZZLER_STORE_NO_CLONE`: disables clones and hard links everywhere.
 pub(crate) const ENV_STORE_NO_CLONE: &str = "WHIZZLER_STORE_NO_CLONE";
+/// `WHIZZLER_STORE_HARDLINK`: default-on switch for hard-linking read-only library deps
+/// (`.rlib`, `.rmeta`, `.a`) on same-device non-CoW Unix filesystems (e.g. `ext4`).
+pub(crate) const ENV_STORE_HARDLINK: &str = "WHIZZLER_STORE_HARDLINK";
 
 /// How a file reached its destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +101,88 @@ pub(crate) fn pump(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u
 /// `WHIZZLER_STORE_NO_CLONE` with the default-off rule, read live on every call.
 pub fn clones_switched_off() -> bool {
     flag_is_on(std::env::var_os(ENV_STORE_NO_CLONE).as_deref())
+}
+
+/// True when read-only library hard-linking is enabled on non-CoW Unix filesystems.
+/// Disabled on Windows NTFS (where `FILE_ATTRIBUTE_READONLY` breaks `cargo clean`/`rustc`),
+/// when `WHIZZLER_STORE_NO_CLONE=1`, or when `WHIZZLER_STORE_HARDLINK=0`.
+pub fn hardlink_deps_enabled() -> bool {
+    cfg!(unix)
+        && !clones_switched_off()
+        && default_on_flag_is_on(std::env::var_os(ENV_STORE_HARDLINK).as_deref())
+}
+
+/// Immutable compiled library artifacts safe to hard-link read-only (`0o444`) on non-CoW
+/// Unix filesystems when `rustcwrap` unlinks shared outputs prior to recompiling.
+pub fn readonly_dep_leaf(leaf: &OsStr) -> bool {
+    let Some(name) = leaf.to_str() else { return false };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".rlib") || lower.ends_with(".rmeta") || lower.ends_with(".a")
+}
+
+/// True when `leaf` qualifies for read-only `0o444` hard-linking on non-CoW Unix.
+pub(crate) fn wants_readonly_dep_hard_link(leaf: &OsStr, executable: bool) -> bool {
+    cfg!(unix) && !executable && readonly_dep_leaf(leaf) && hardlink_deps_enabled()
+}
+
+/// Stages a newly built output into `ed1/dock/` for async shelving: tries CoW reflink first,
+/// then hard-links read-only library deps on same-device non-CoW Unix (zero extra disk or
+/// SSD writes on `ext4`), falling back to a byte copy.
+pub fn stage_for_shelve(src: &Path, dst: &Path, executable: bool) -> io::Result<Duplication> {
+    if !clones_switched_off() {
+        match reflink_or_fail(src, dst) {
+            Ok(()) => return Ok(Duplication::Cloned),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if !is_cross_device(&e) => {
+                let leaf = src.file_name().unwrap_or_default();
+                if wants_readonly_dep_hard_link(leaf, executable) && std::fs::hard_link(src, dst).is_ok() {
+                    return Ok(Duplication::HardLinked);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    bytecopy_into(src, dst).map(|_| Duplication::Copied)
+}
+
+/// Restores one cast or companion artifact from `ed1/bare/` into a staging sibling `dst`:
+/// tries CoW reflink first (setting `0o755`/`0o644`), then on same-device non-CoW Unix
+/// hard-links immutable `0o444` library deps (`.rlib`, `.rmeta`, `.a`) and `0o555` frozen
+/// execs without loosening permissions, else byte-copies and sets `0o755`/`0o644`.
+pub(crate) fn place_cast_artifact(src: &Path, dst: &Path, leaf: &OsStr, executable: bool) -> io::Result<Duplication> {
+    place_cast_artifact_with(src, dst, leaf, executable, reflink_or_fail)
+}
+
+fn place_cast_artifact_with<F>(
+    src: &Path,
+    dst: &Path,
+    leaf: &OsStr,
+    executable: bool,
+    reflink: F,
+) -> io::Result<Duplication>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    let target_mode = if executable { 0o755 } else { 0o644 };
+    if !clones_switched_off() {
+        match reflink(src, dst) {
+            Ok(()) => {
+                chmod_path(dst, target_mode)?;
+                return Ok(Duplication::Cloned);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if !is_cross_device(&e) => {
+                let allow_hl = wants_readonly_dep_hard_link(leaf, executable) || wants_hard_link(leaf, executable);
+                if allow_hl && std::fs::hard_link(src, dst).is_ok() {
+                    return Ok(Duplication::HardLinked);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    bytecopy_into(src, dst)?;
+    chmod_path(dst, target_mode)?;
+    Ok(Duplication::Copied)
 }
 
 /// Build-script executables and dynamic libraries: hard-linked across worktrees (§11.4.7).
@@ -450,5 +535,44 @@ mod tests {
             assert!(!wants_hard_link(OsStr::new("build_script_build-0123.pdb"), false));
             assert!(!wants_hard_link(OsStr::new("build_script_build-0123.d"), false));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cow_readonly_dep_hardlink_on_non_cow_keeps_0444_and_copies_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut env = EnvGuard::set(ENV_STORE_NO_CLONE, None);
+        env.put(ENV_STORE_HARDLINK, None);
+        assert!(readonly_dep_leaf(OsStr::new("libserde-0123.rlib")));
+        assert!(readonly_dep_leaf(OsStr::new("libserde-0123.rmeta")));
+        assert!(readonly_dep_leaf(OsStr::new("libfoo.a")));
+        assert!(!readonly_dep_leaf(OsStr::new("app")));
+        assert!(!readonly_dep_leaf(OsStr::new("libfoo.so")));
+
+        let dir = scratch_dir("cow-ro-hl");
+        let bare = dir.join("bare-blob");
+        std::fs::write(&bare, b"rlib bytes").unwrap();
+        chmod_path(&bare, 0o444).unwrap();
+
+        let unsupported = |_: &Path, _: &Path| Err(io::Error::new(io::ErrorKind::Unsupported, "ext4"));
+        let rlib_dst = dir.join("libdemo-1.rlib");
+        let how = place_cast_artifact_with(&bare, &rlib_dst, OsStr::new("libdemo-1.rlib"), false, unsupported).unwrap();
+        assert_eq!(how, Duplication::HardLinked);
+        assert!(crate::fsguard::same_file_identity(&bare, &rlib_dst));
+        assert_eq!(std::fs::metadata(&rlib_dst).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Executables must stay copied (never hard-linked) so hotedit/splice can patch them safely.
+        let bin_dst = dir.join("demo-bin");
+        let how_bin = place_cast_artifact_with(&bare, &bin_dst, OsStr::new("demo-bin"), true, unsupported).unwrap();
+        assert_eq!(how_bin, Duplication::Copied);
+        assert!(!crate::fsguard::same_file_identity(&bare, &bin_dst));
+        assert_eq!(std::fs::metadata(&bin_dst).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // WHIZZLER_STORE_HARDLINK=0 disables read-only dep hard-linking.
+        env.put(ENV_STORE_HARDLINK, Some("0"));
+        let rlib_copy = dir.join("libdemo-2.rlib");
+        let how_off = place_cast_artifact_with(&bare, &rlib_copy, OsStr::new("libdemo-2.rlib"), false, unsupported).unwrap();
+        assert_eq!(how_off, Duplication::Copied);
+        assert!(!crate::fsguard::same_file_identity(&bare, &rlib_copy));
     }
 }

@@ -667,9 +667,10 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     // link failures against `__wz_deferred_` stubs trigger eager recovery even when uncached.
     let capture_diag =
         key.is_some() || job.plugin_unit || (job.line.links_artifact() && !job.handoff.lazy_libs_off);
-    // Unlink any pre-existing read-only or hard-linked depot outputs (such as `0o555` macOS
-    // proc-macro `.dylib`s or `build_script_*` executables) before rustc runs so it neither
-    // fails with `output file ... is not writeable` nor writes through a hard link into the depot.
+    // Unlink any pre-existing read-only or hard-linked depot outputs (such as `0o555`
+    // proc-macro `.dylib`s / `build_script_*` executables or `0o444` `ext4` `.rlib`/`.rmeta`/`.a`
+    // hard links) before rustc runs so it neither fails with `EACCES` nor writes through a hard
+    // link into the depot.
     unlink_readonly_or_hardlinked_outputs(job.line, &job.cwd);
     let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, capture_diag, active_units);
     drop(seat);
@@ -851,7 +852,7 @@ fn is_readonly_or_shared_frozen(path: &Path, meta: &std::fs::Metadata, leaf: &st
             return true;
         }
     }
-    whizzler_depot::frozen_exec_leaf(leaf)
+    (whizzler_depot::frozen_exec_leaf(leaf) || whizzler_depot::readonly_dep_leaf(leaf))
         && whizzler_depot::hard_link_count(path).is_some_and(|n| n > 1)
 }
 
@@ -1403,6 +1404,31 @@ mod tests {
         assert!(!target_bs.exists(), "0o555 hard-linked build script must be unlinked before rustc runs");
         assert_eq!(std::fs::read(&depot_bs).unwrap(), b"frozen-bs-v1");
         assert_eq!(std::fs::metadata(&depot_bs).unwrap().permissions().mode() & 0o777, 0o555);
+
+        // Simulate a 0o444 hard-linked `.rlib` and a 0o644 shared `.rmeta` (mid-async-shelve).
+        let depot_rlib = depot_dir.join("rlib_blob");
+        std::fs::write(&depot_rlib, b"rlib-v1").unwrap();
+        std::fs::set_permissions(&depot_rlib, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_rlib = out_dir.join("libdep-7777.rlib");
+        std::fs::hard_link(&depot_rlib, &ro_rlib).unwrap();
+
+        let shelve_rmeta = depot_dir.join("shelve_rmeta");
+        std::fs::write(&shelve_rmeta, b"rmeta-v1").unwrap();
+        let shared_rmeta = out_dir.join("libdep-7777.rmeta");
+        std::fs::hard_link(&shelve_rmeta, &shared_rmeta).unwrap();
+
+        let dep_line = read_rustc_line(vec![
+            "--crate-name".into(), "dep".into(), "dep/src/lib.rs".into(),
+            "--crate-type".into(), "rlib".into(),
+            "-C".into(), "extra-filename=-7777".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&dep_line, &dir);
+        assert!(!ro_rlib.exists(), "0o444 hard-linked .rlib must be unlinked");
+        assert!(!shared_rmeta.exists(), "shared nlink>1 .rmeta must be unlinked");
+        assert_eq!(std::fs::read(&depot_rlib).unwrap(), b"rlib-v1");
+        assert_eq!(std::fs::read(&shelve_rmeta).unwrap(), b"rmeta-v1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

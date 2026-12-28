@@ -207,7 +207,7 @@ mod tests {
         let home = scratch_dir(tag).join("home");
         let by_project: BTreeMap<String, String> =
             pins.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        save_pins(&home, &PinBook { everywhere: everywhere.map(str::to_string), by_project }).unwrap();
+        save_pins(&home, &PinBook { everywhere: everywhere.map(str::to_string), by_project, max_size: None }).unwrap();
         home
     }
 

@@ -54,6 +54,9 @@ pub const STORE: &str = "WHIZZLER_STORE";
 pub const UPSTREAM_STORE: &str = "WHIZZLER_UPSTREAM_STORE";
 pub const STORE_NO_CLONE: &str = "WHIZZLER_STORE_NO_CLONE";
 pub const STORE_PACK: &str = "WHIZZLER_STORE_PACK";
+pub const STORE_HARDLINK: &str = "WHIZZLER_STORE_HARDLINK";
+pub const STORE_MAX_SIZE: &str = "WHIZZLER_STORE_MAX_SIZE";
+pub const TARGET_SWEEP: &str = "WHIZZLER_TARGET_SWEEP";
 pub const STORE_VERIFY: &str = "WHIZZLER_STORE_VERIFY";
 pub const REPLAY: &str = "WHIZZLER_REPLAY";
 pub const REPLAY_SYNC: &str = "WHIZZLER_REPLAY_SYNC";
@@ -274,6 +277,9 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(UPSTREAM_STORE, "unset", "Read-only upstream depot: a path or an http(s):// mirror"),
     knob(STORE_NO_CLONE, "off", "Copy outputs instead of cloning them"),
     knob(STORE_PACK, "on (Unix)", "Pack objects that cannot be cloned; 0 turns it off"),
+    knob(STORE_HARDLINK, "on (Unix non-CoW)", "Hard-link read-only library deps on non-CoW Unix; 0 turns it off"),
+    knob(STORE_MAX_SIZE, "auto (5% vol, 5-50 GiB)", "Automatic depot size cap: SIZE (e.g. 20G), auto, or off"),
+    knob(TARGET_SWEEP, "on", "Sweep superseded target/ binaries and deps in the background; 0 turns it off"),
     knob(STORE_VERIFY, "off", "Fully re-hash every object read and quarantine damaged ones"),
     knob(REPLAY, "on", "Restore a whole unchanged tree without running Cargo; 0 turns it off"),
     knob(REPLAY_SYNC, "off", "Record whole-tree restores before exiting instead of in the background"),

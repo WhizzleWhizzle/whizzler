@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn registry_has_unique_names_and_zero_internal_prefix() {
-        assert_eq!(env_registry::REGISTRY.len(), 98);
+        assert_eq!(env_registry::REGISTRY.len(), 101);
         for (i, a) in env_registry::REGISTRY.iter().enumerate() {
             assert!(
                 !a.name.starts_with("__WHIZZLER_"),

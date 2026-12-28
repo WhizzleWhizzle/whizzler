@@ -43,8 +43,23 @@ enum Evictable {
 struct QueueItem {
     path: PathBuf,
     mtime: SystemTime,
+    /// True when deleting this item immediately reclaims disk blocks (not externally hard-linked).
+    reclaimable: bool,
     alloc: u64,
     kind: Evictable,
+}
+
+fn is_unshared_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() <= 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 /// A kept entry with the objects it references.
@@ -530,11 +545,29 @@ impl TrimJob<'_> {
             } else {
                 Evictable::Unit { inst: kept.inst, refs: kept.refs.clone() }
             };
-            queue.push(QueueItem { path: kept.path.clone(), mtime: mtime_of(&kept.meta), alloc: allocated_of(&kept.meta), kind });
+            let reclaimable = kept.refs.is_empty()
+                || kept.refs.iter().any(|k| {
+                    objects
+                        .get(&(kept.inst, *k))
+                        .is_some_and(|forms| forms.iter().any(|(_, m)| is_unshared_link(m)))
+                });
+            queue.push(QueueItem {
+                path: kept.path.clone(),
+                mtime: mtime_of(&kept.meta),
+                reclaimable,
+                alloc: allocated_of(&kept.meta),
+                kind,
+            });
         }
         for (path, meta) in &self.kept_yields {
             if self.graced(meta) {
-                queue.push(QueueItem { path: path.clone(), mtime: mtime_of(meta), alloc: dir_footprint(path).1, kind: Evictable::Plain });
+                queue.push(QueueItem {
+                    path: path.clone(),
+                    mtime: mtime_of(meta),
+                    reclaimable: true,
+                    alloc: dir_footprint(path).1,
+                    kind: Evictable::Plain,
+                });
             } else {
                 young.push(path.clone());
             }
@@ -550,8 +583,15 @@ impl TrimJob<'_> {
                 continue;
             }
             let alloc = forms.iter().map(|(_, m)| allocated_of(m)).sum();
+            let reclaimable = forms.iter().all(|(_, m)| is_unshared_link(m));
             let path = forms[0].0.clone();
-            queue.push(QueueItem { path, mtime: newest, alloc, kind: Evictable::Object { inst: *inst, key: *key } });
+            queue.push(QueueItem {
+                path,
+                mtime: newest,
+                reclaimable,
+                alloc,
+                kind: Evictable::Object { inst: *inst, key: *key },
+            });
         }
         let main = self.instances[0].clone();
         for area in [AREA_FUSION, AREA_MONO] {
@@ -560,14 +600,25 @@ impl TrimJob<'_> {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     let eligible = area == AREA_MONO || is_fusion_object(name);
                     if eligible && meta.is_file() && self.graced(&meta) {
-                        queue.push(QueueItem { path, mtime: mtime_of(&meta), alloc: allocated_of(&meta), kind: Evictable::Plain });
+                        queue.push(QueueItem {
+                            path,
+                            mtime: mtime_of(&meta),
+                            reclaimable: is_unshared_link(&meta),
+                            alloc: allocated_of(&meta),
+                            kind: Evictable::Plain,
+                        });
                     } else if eligible && meta.is_file() {
                         young.push(path);
                     }
                 }
             }
         }
-        queue.sort_by(|a, b| a.mtime.cmp(&b.mtime).then(b.alloc.cmp(&a.alloc)));
+        queue.sort_by(|a, b| {
+            b.reclaimable
+                .cmp(&a.reclaimable)
+                .then(a.mtime.cmp(&b.mtime))
+                .then(b.alloc.cmp(&a.alloc))
+        });
 
         let mut evicted: HashSet<PathBuf> = HashSet::new();
         for item in queue {
@@ -1684,5 +1735,37 @@ mod tests {
         assert_eq!(real.objects_removed, dry.objects_removed);
         assert_eq!(real.bytes_freed, dry.bytes_freed);
         assert!(!old_unit.exists() && !new_unit.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upkeep_trim_shrink_prefers_unshared_objects_over_older_hardlinked_objects() {
+        let (root, depot) = scratch_depot("upkeep-trim-reclaimable");
+        let worktree = root.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        // Older unit's object is externally hard-linked (`nlink == 2`), so unlinking it frees 0 blocks.
+        let (shared_unit, shared_key) = unit_with_object(&depot, "shared-lru", &vec![b'S'; 64 * 1024]);
+        let shared_bare = depot.bare_path(&shared_key);
+        std::fs::hard_link(&shared_bare, worktree.join("libshared.rlib")).unwrap();
+        age(&shared_unit, 10 * DAY);
+        age(&shared_bare, 10 * DAY);
+
+        // Slightly newer unit's object is unshared (`nlink == 1`), so unlinking it immediately frees disk blocks.
+        let (unshared_unit, unshared_key) = unit_with_object(&depot, "unshared-lru", &vec![b'U'; 64 * 1024]);
+        let unshared_bare = depot.bare_path(&unshared_key);
+        age(&unshared_unit, 5 * DAY);
+        age(&unshared_bare, 5 * DAY);
+
+        let before_total = census_inodes(&depot.real_root()).0;
+        let unshared_alloc = allocated_of(&std::fs::symlink_metadata(&unshared_bare).unwrap());
+        let target = before_total.saturating_sub(unshared_alloc / 2).max(1);
+        let r = report(
+            &depot,
+            &TrimPlan { unused_for: None, shrink_to: Some(target), everything: false, grace: HOUR, dry_run: false },
+        );
+        assert!(r.units_removed >= 1 && r.objects_removed >= 1);
+        assert!(!unshared_unit.exists() && !unshared_bare.exists(), "unshared reclaimable unit/object must be evicted first");
+        assert!(shared_unit.exists() && shared_bare.exists(), "older externally hard-linked unit/object must be spared while unshared meets target");
     }
 }

@@ -4,7 +4,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::cow::{reflink_or_fail, clones_switched_off, is_cross_device, wants_hard_link, CloneCapability, Duplication};
+use crate::cow::{
+    clones_switched_off, is_cross_device, reflink_or_fail, wants_hard_link, wants_readonly_dep_hard_link,
+    CloneCapability, Duplication,
+};
 use crate::fault::{DepotError, DepotResult, IntegrityFault};
 #[cfg(unix)]
 use crate::fsguard::chmod_path;
@@ -92,6 +95,12 @@ impl Depot {
                     }
                 }
             }
+            if wants_readonly_dep_hard_link(leaf, out.executable)
+                && self.restore_allows_same_dev_hardlink(dest)
+                && std::fs::hard_link(&bare, temp).is_ok()
+            {
+                return Ok(Duplication::HardLinked);
+            }
         }
         let bytes = self.read_object(&out.key, Some(out.size))?;
         let written = (|| {
@@ -119,7 +128,8 @@ impl Depot {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = match method {
-                Duplication::HardLinked => 0o555,
+                Duplication::HardLinked if out.executable => 0o555,
+                Duplication::HardLinked => 0o444,
                 _ if out.executable => 0o755,
                 _ => 0o644,
             };
@@ -162,6 +172,17 @@ impl Depot {
                 Some(CloneCapability::Unsupported) | Some(CloneCapability::CrossDevice)
             ),
             None => true,
+        }
+    }
+
+    /// True when `dest` is on the same device as the depot and reflinks are unavailable
+    /// (e.g. Linux `ext4`), making read-only `0o444` hard-linking safe and zero-copy.
+    fn restore_allows_same_dev_hardlink(&self, dest: &Path) -> bool {
+        match self.restore_pair(dest) {
+            Some((a, b)) if a == b => {
+                self.inner.clone_memo.recall((a, b)) == Some(CloneCapability::Unsupported)
+            }
+            _ => false,
         }
     }
 
@@ -419,5 +440,110 @@ mod tests {
         assert!(same_file_identity(&placed2.path, &placed1.path));
         let wt1_after = InodeStamp::at(&placed1.path).unwrap();
         assert_eq!(wt1_after.mtime_ns, wt1_before.mtime_ns, "restoring to wt2 must not mutate wt1 mtime");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restock_non_cow_hardlinks_readonly_rlib_as_0444_and_copies_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::fsguard::same_file_identity;
+
+        let mut env = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, None);
+        env.put(crate::cow::ENV_STORE_HARDLINK, None);
+        let (_root, depot) = scratch_depot("restock-ext4-ro-hl");
+        let wt1 = scratch_dir("restock-ext4-wt1");
+        let wt2 = scratch_dir("restock-ext4-wt2");
+
+        let rlib_bytes = b"compiled rlib payload";
+        let rec = depot.put_bytes_digest(rlib_bytes, false).unwrap();
+        let bare = depot.bare_path(&rec.key);
+
+        // Simulate same-device non-CoW (`ext4`) by memoizing `CloneCapability::Unsupported`.
+        let pair1 = depot.restore_pair(&wt1.join("deps/libdemo-1.rlib")).unwrap();
+        depot.inner.clone_memo.remember(pair1, CloneCapability::Unsupported);
+        let pair2 = depot.restore_pair(&wt2.join("deps/libdemo-1.rlib")).unwrap();
+        depot.inner.clone_memo.remember(pair2, CloneCapability::Unsupported);
+
+        let rlib_out = UnitOutput {
+            rel_path: "deps/libdemo-1.rlib".into(),
+            key: rec.key,
+            size: rec.size,
+            executable: false,
+        };
+        let p1 = depot.ready_placement(&rlib_out, &wt1.join(&rlib_out.rel_path)).unwrap().publish(true).unwrap();
+        let p2 = depot.ready_placement(&rlib_out, &wt2.join(&rlib_out.rel_path)).unwrap().publish(true).unwrap();
+        assert_eq!(p1.method, Duplication::HardLinked);
+        assert_eq!(p2.method, Duplication::HardLinked);
+        assert!(same_file_identity(&p1.path, &bare));
+        assert!(same_file_identity(&p2.path, &bare));
+        assert_eq!(std::fs::metadata(&p1.path).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Regular executables must NOT be hard-linked on non-CoW so hotedit/splice remain safe.
+        let exe_bytes = b"elf binary bytes";
+        let exe_rec = depot.put_bytes_digest(exe_bytes, true).unwrap();
+        let exe_out = UnitOutput {
+            rel_path: "demo".into(),
+            key: exe_rec.key,
+            size: exe_rec.size,
+            executable: true,
+        };
+        let p_exe = depot.ready_placement(&exe_out, &wt1.join("demo")).unwrap().publish(true).unwrap();
+        assert_eq!(p_exe.method, Duplication::Copied);
+        assert!(!same_file_identity(&p_exe.path, &depot.bare_path(&exe_rec.key)));
+        assert_eq!(std::fs::metadata(&p_exe.path).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hoard_non_cow_hardlinks_readonly_deps_bare_as_0444_and_respects_opt_out() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::fsguard::same_file_identity;
+        use crate::hoard::ObjectForm;
+
+        let mut env = crate::testkit::EnvGuard::set(crate::cow::ENV_STORE_NO_CLONE, None);
+        env.put(crate::cow::ENV_STORE_HARDLINK, None);
+        let (_root, depot) = scratch_depot("hoard-ext4-ro-hl");
+        let work = scratch_dir("hoard-ext4-work");
+
+        // > 8 KiB compressible payloads so LZ4 packing would trigger unless hard-linking wins.
+        let rlib = work.join("libdemo-1.rlib");
+        let rmeta = work.join("libdemo-1.rmeta");
+        let exe = work.join("demo");
+        std::fs::write(&rlib, vec![b'A'; 16 * 1024]).unwrap();
+        std::fs::write(&rmeta, vec![b'B'; 16 * 1024]).unwrap();
+        std::fs::write(&exe, vec![b'C'; 16 * 1024]).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pair = depot.restore_pair(&rlib).unwrap();
+        depot.inner.clone_memo.remember(pair, CloneCapability::Unsupported);
+
+        // 1. Single-pass `put_file_digest` stores `.rlib` bare via 0o444 hard-link instead of LZ4-packing.
+        let rec_rlib = depot.put_file_digest(&rlib).unwrap();
+        assert_eq!(rec_rlib.form, ObjectForm::Bare);
+        assert_eq!(rec_rlib.method, Duplication::HardLinked);
+        assert!(same_file_identity(&rlib, &depot.bare_path(&rec_rlib.key)));
+        assert_eq!(std::fs::metadata(&rlib).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // 2. Explicit-hash `put_file` stores `.rmeta` bare via 0o444 hard-link.
+        let rmeta_key = hash_of_bytes(&vec![b'B'; 16 * 1024]);
+        let rec_rmeta = depot.put_file(&rmeta, &rmeta_key).unwrap();
+        assert_eq!(rec_rmeta.form, ObjectForm::Bare);
+        assert_eq!(rec_rmeta.method, Duplication::HardLinked);
+        assert!(same_file_identity(&rmeta, &depot.bare_path(&rec_rmeta.key)));
+        assert_eq!(std::fs::metadata(&rmeta).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // 3. Regular executables stay unshared (packed or copied, never hard-linked).
+        let rec_exe = depot.put_file_digest(&exe).unwrap();
+        assert_ne!(rec_exe.method, Duplication::HardLinked);
+        assert!(!same_file_identity(&exe, &depot.bare_path(&rec_exe.key)));
+
+        // 4. `WHIZZLER_STORE_HARDLINK=0` opts out and lets compressible `.rlib` pack into `squeezed/`.
+        env.put(crate::cow::ENV_STORE_HARDLINK, Some("0"));
+        let rlib2 = work.join("libdemo-2.rlib");
+        std::fs::write(&rlib2, vec![b'D'; 16 * 1024]).unwrap();
+        let rec_rlib2 = depot.put_file_digest(&rlib2).unwrap();
+        assert_eq!(rec_rlib2.form, ObjectForm::Squeezed);
+        assert_eq!(rec_rlib2.method, Duplication::Copied);
+        assert!(!same_file_identity(&rlib2, &depot.bare_path(&rec_rlib2.key)));
     }
 }

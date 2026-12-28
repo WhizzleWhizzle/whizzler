@@ -349,7 +349,7 @@ pub fn try_async_shelve(
         {
             return Ok(false);
         }
-        if whizzler_depot::duplicate_into(&out.source_path, &dest).is_err() {
+        if whizzler_depot::stage_for_shelve(&out.source_path, &dest, out.executable).is_err() {
             return Ok(false);
         }
         if deferred_wzids.iter().any(|p| p == &out.source_path) {

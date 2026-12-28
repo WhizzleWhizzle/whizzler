@@ -24,6 +24,7 @@ pub enum LatchKind {
     Cast,
     Yield,
     Recorder,
+    Trim,
 }
 
 impl LatchKind {
@@ -33,6 +34,7 @@ impl LatchKind {
             LatchKind::Cast => "cast",
             LatchKind::Yield => "yield",
             LatchKind::Recorder => "recorder",
+            LatchKind::Trim => "trim",
         }
     }
 }
@@ -226,6 +228,10 @@ mod tests {
         assert!(held.path().ends_with("ed1/latches/aa/unit-aa-bb"));
         assert!(matches!(depot.try_latch(LatchKind::Unit, "aa-bb"), Err(DepotError::Busy)));
         let other = depot.try_latch(LatchKind::Cast, "aa-bb").unwrap();
+        let trim_latch = depot.try_latch(LatchKind::Trim, "0").unwrap();
+        assert!(trim_latch.path().ends_with("ed1/latches/trim-0"));
+        assert!(matches!(depot.try_latch(LatchKind::Trim, "0"), Err(DepotError::Busy)));
+        drop(trim_latch);
         let path = held.path().to_path_buf();
         drop(held);
         assert!(!path.exists());

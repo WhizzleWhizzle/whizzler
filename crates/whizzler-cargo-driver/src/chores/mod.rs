@@ -31,6 +31,8 @@ pub fn run_chore(ctx: &Ctx, m: &Matches) -> RunCode {
         ["depot"] | ["depot", "info"] => depot_cmd::depot_info(ctx, m),
         ["depot", "where"] => depot_cmd::depot_where(ctx, m),
         ["depot", "trim"] => depot_cmd::depot_trim(ctx, m),
+        ["depot", "cap"] => depot_cmd::depot_cap(ctx, m),
+        ["depot", "sweep"] => depot_cmd::depot_sweep(ctx, m),
         ["depot", "audit"] => depot_cmd::depot_audit(ctx, m),
         ["depot", "doctor"] => depot_cmd::depot_doctor(ctx, m),
         ["depot", "explain"] => depot_cmd::depot_explain(ctx, m),

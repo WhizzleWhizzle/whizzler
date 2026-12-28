@@ -32,7 +32,10 @@ pub use cast::{
     listing_stderr_excerpt, run_cast_recorder, script_link_feeds, script_watches, CargoFacts, CastPlan, CastRecording,
     CastRequest, CastTry, HotShapeFacts, ListedUnit, Lister, ScriptWatch, UnitRole, LISTING_ONLY_ENV,
 };
-pub use cow::{bytecopy_into, clones_switched_off, duplicate_into, frozen_exec_leaf, Duplication};
+pub use cow::{
+    bytecopy_into, clones_switched_off, duplicate_into, frozen_exec_leaf, hardlink_deps_enabled, readonly_dep_leaf,
+    stage_for_shelve, Duplication,
+};
 pub use edition::{claim_root_dir, inspect_root, RootState, EDITION, EDITION_AREA, EDITION_MARKER, EDITION_TEXT};
 pub use fault::{DepotError, DepotResult, IntegrityFault, PinFault};
 pub use fsguard::{
@@ -61,8 +64,13 @@ pub use relay::{
 pub use restock::{PendingPlacement, Placed};
 pub use upkeep::measure_footprint;
 pub use upkeep::{
-    AreaCheck, AuditMode, AuditProblem, AuditReason, AuditReport, AuditResult, Count, DiskBudget, DoctorReport,
-    Footprint, OrphanWorktreeSummary, Survey, Tally, TrimPlan, TrimReport,
+    auto_cap_bytes_for_volume, auto_trim_due, format_cap_policy, mark_auto_trim_ran, mark_sweep_ran, parse_cap_spec,
+    resolve_depot_cap, serialize_cap_policy, sweep_due, sweep_has_candidates, sweep_profile_dir, sweep_stamp_path,
+    AreaCheck, AuditMode, AuditProblem,
+    AuditReason, AuditReport, AuditResult, CapOrigin, Count, DepotCapPolicy, DiskBudget, DoctorReport, Footprint,
+    OrphanWorktreeSummary, ResolvedCap, Survey, SweepPlan, SweepReport, Tally, TrimPlan, TrimReport,
+    AUTO_CAP_FALLBACK_BYTES, AUTO_CAP_MAX_BYTES, AUTO_CAP_MIN_BYTES, AUTO_TRIM_COOLDOWN, ENV_STORE_MAX_SIZE,
+    ENV_TARGET_SWEEP, SWEEP_COOLDOWN, SWEEP_GRACE,
 };
 pub use whereabouts::{
     claim_root, handed_root, home_base, home_base_with, home_depot_path, legacy_settings_file, locate_root,
