@@ -200,7 +200,7 @@ Clone the repository and build the release CLI and v2 backend (requires Python 3
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc
+cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
 RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
 ```
 
@@ -253,7 +253,7 @@ Requires pinned Rust `1.101.0` with `rustc-dev`, `llvm-tools`, and `rust-src` to
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc
+cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
 RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
 
 # macOS (.dylib) · Linux (.so)

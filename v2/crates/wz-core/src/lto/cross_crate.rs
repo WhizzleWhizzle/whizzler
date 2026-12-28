@@ -14,8 +14,8 @@ use crate::emit::{
     WzLtoMode, demote_available_externally_for_module, demote_available_externally_funcs_for_module,
 };
 use crate::lto::parallel_emit::{
-    EmittedPartition, emit_partitions_parallel, should_use_whole_module_fat_lto,
-    write_native_object_cached,
+    EmittedPartition, emit_native_object_bytes_cached, emit_partitions_parallel,
+    should_use_whole_module_fat_lto, write_native_object_cached,
 };
 use crate::lto::rlib_scan::{
     BodySelection, PendingWzirMember, ScannedLazyArchive, add_standard_runtime_roots,
@@ -40,6 +40,12 @@ use crate::pre_lto::{
 pub struct CoreLtoRequest {
     pub crate_name: String,
     pub is_pure_exe: bool,
+    /// True when the current crate also emits `CrateType::Rlib` alongside another linked
+    /// crate type (`cdylib`/`staticlib`/`dylib`/`bin`). Upstream `.rlib`s must NEVER be
+    /// merged into `compiled_modules` (which are archived into this crate's `.rlib` and
+    /// would duplicate shared statics/TLS for downstream crates); instead, any lazy upstream
+    /// `.rlib`s are materialized into standalone temp native archives in `replaced_rlibs`.
+    pub preserve_rlib_isolation: bool,
     pub lto_mode: Option<WzLtoMode>,
     pub local_objects: Vec<(usize, String, PathBuf)>,
     pub allocator_object: Option<PathBuf>,
@@ -75,10 +81,11 @@ fn materialize_with_selection(
     let lto_mode_opt = req.lto_mode;
     let mut temp_archives: Vec<PathBuf> = Vec::new();
     let mut replaced_rlibs: Vec<(u32, Option<PathBuf>)> = Vec::new();
-    let absorb_eager = matches!(
-        lto_mode_opt,
-        Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat)
-    );
+    let absorb_eager = !req.preserve_rlib_isolation
+        && matches!(
+            lto_mode_opt,
+            Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat)
+        );
     let krate = req.crate_name.clone();
 
     // 1. Inspect local regular `.rcgu.o` objects for embedded `.wzir` / lazy stubs in one pass.
@@ -174,6 +181,10 @@ fn materialize_with_selection(
     let mut scanned = Vec::with_capacity(scanned_res.len());
     for r in scanned_res {
         scanned.push(r?);
+    }
+
+    if req.preserve_rlib_isolation {
+        return materialize_isolated_lazy_rlibs(tm, req, scanned, num_cpus);
     }
 
     let any_upstream_absorbed = scanned
@@ -830,6 +841,144 @@ fn materialize_with_selection(
     Ok(CoreLtoResult {
         replaced_local_indices: replaced_local_vec,
         emitted_partitions: emitted_modules,
+        replaced_rlibs,
+        temp_archives,
+    })
+}
+
+/// Materializes every lazy upstream `.rlib` (`all_wzir_lazy`) into its own standalone native
+/// archive in `replaced_rlibs` without touching `compiled_modules` or internalizing external
+/// symbols. Used when a crate emits both `rlib` and a linked output (`cdylib`/`staticlib`/etc.)
+/// so its `.rlib` never embeds private copies of upstream statics or thread-locals (issue #12).
+fn materialize_isolated_lazy_rlibs(
+    tm: &CoreTargetMachine,
+    req: &CoreLtoRequest,
+    scanned: Vec<ScannedLazyArchive>,
+    num_cpus: usize,
+) -> Result<CoreLtoResult, String> {
+    let mut lazy_archives: Vec<ScannedLazyArchive> = scanned
+        .into_iter()
+        .filter(|a| a.has_wzir && a.all_wzir_lazy && !a.pending_wzir.is_empty())
+        .collect();
+    if lazy_archives.is_empty() {
+        return Ok(CoreLtoResult::default());
+    }
+
+    let opts = tm.emit_options(tm.opt_level);
+    let mut jobs: Vec<(usize, usize, PendingWzirMember)> = Vec::new();
+    let mut per_arch_counts: Vec<usize> = Vec::with_capacity(lazy_archives.len());
+    for (ai, arch) in lazy_archives.iter_mut().enumerate() {
+        let members = std::mem::take(&mut arch.pending_wzir);
+        per_arch_counts.push(members.len());
+        for (mi, pm) in members.into_iter().enumerate() {
+            jobs.push((ai, mi, pm));
+        }
+    }
+
+    let compile_member = |pm: PendingWzirMember| -> Result<(String, Vec<u8>), String> {
+        let member_name = pm.member_name.clone();
+        let wzir_bytes = pm.load_bytes()?;
+        let (ir, meta) = decode_wzlt_bundle_full(&wzir_bytes)
+            .map_err(|e| format!("failed to decode lazy WZLT member `{member_name}`: {e}"))?;
+        let pre_lto_done = meta.pre_lto_optimized;
+        let mod_name = if meta.module_name.is_empty() {
+            member_name.clone()
+        } else {
+            meta.module_name.clone()
+        };
+        let mut wz_mod = WzModule::from_ir(mod_name, ir);
+        meta.apply_to(&mut wz_mod);
+        if tm.opt_level != OptLevel::None {
+            if pre_lto_done {
+                tm.optimize_module_post_lto_early_with_threads(&mut wz_mod, tm.opt_level, 1)
+                    .map_err(|e| format!("isolated lazy rlib opt (early) failed for `{member_name}`: {e}"))?;
+                demote_available_externally_funcs_for_module(&mut wz_mod);
+                tm.optimize_module_post_lto_late_with_threads(&mut wz_mod, tm.opt_level, 1)
+                    .map_err(|e| format!("isolated lazy rlib opt (late) failed for `{member_name}`: {e}"))?;
+            } else {
+                tm.optimize_module_with_threads(&mut wz_mod, tm.opt_level, 1)
+                    .map_err(|e| format!("isolated lazy rlib opt failed for `{member_name}`: {e}"))?;
+            }
+        }
+        demote_available_externally_for_module(&mut wz_mod);
+        let obj_bytes = emit_native_object_bytes_cached(tm, &opts, &mut wz_mod, 1)
+            .map_err(|e| format!("isolated lazy rlib emit failed for `{member_name}`: {e}"))?;
+        Ok((member_name, obj_bytes))
+    };
+
+    let compiled: Vec<(usize, usize, (String, Vec<u8>))> = if jobs.len() <= 2 {
+        let mut out = Vec::with_capacity(jobs.len());
+        for (ai, mi, pm) in jobs {
+            out.push((ai, mi, compile_member(pm)?));
+        }
+        out
+    } else {
+        let workers = num_cpus.min(jobs.len()).clamp(1, 16);
+        let queue: Mutex<VecDeque<(usize, usize, PendingWzirMember)>> =
+            Mutex::new(jobs.into_iter().collect());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let done: Mutex<Vec<(usize, usize, (String, Vec<u8>))>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                        break;
+                    }
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((ai, mi, pm)) = next else {
+                        break;
+                    };
+                    match compile_member(pm) {
+                        Ok(pair) => {
+                            done.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((ai, mi, pair));
+                        }
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        done.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+
+    let mut buckets: Vec<Vec<Option<(String, Vec<u8>)>>> = per_arch_counts
+        .into_iter()
+        .map(|n| vec![None; n])
+        .collect();
+    for (ai, mi, pair) in compiled {
+        buckets[ai][mi] = Some(pair);
+    }
+
+    let mut temp_archives: Vec<PathBuf> = Vec::new();
+    let mut replaced_rlibs: Vec<(u32, Option<PathBuf>)> = Vec::with_capacity(lazy_archives.len());
+    for (arch, emitted) in lazy_archives.into_iter().zip(buckets) {
+        let mut members = arch.native_members;
+        for pair in emitted.into_iter().flatten() {
+            members.push(pair);
+        }
+        let native_opt = write_native_only_rlib_archive(
+            &tm.target,
+            &req.rlib_path_template,
+            &arch.crate_name,
+            &members,
+            &mut temp_archives,
+        )?;
+        replaced_rlibs.push((arch.cnum, native_opt));
+    }
+
+    Ok(CoreLtoResult {
+        replaced_local_indices: Vec::new(),
+        emitted_partitions: Vec::new(),
         replaced_rlibs,
         temp_archives,
     })

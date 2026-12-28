@@ -335,7 +335,7 @@ pub(super) struct LowerCtx<'a> {
     pub folded_bit_mems: FxHashMap<ValueId, (BitMemOp, u8)>,
     /// Single-use `Load` results consumed by a folded `MKind::BitMem`.
     folded_bit_mem_loads: FxHashSet<ValueId>,
-    /// Immediate dominator of each RPO machine block (`idom[0] = 0`).
+    /// Immediate dominators in RPO, or empty when only same-block reuse is safe.
     idom: Vec<MBlock>,
     /// Dominator-scoped cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results
     /// shared across chained `PtrOffset(..., Mul(idx, factor << k))` accesses across blocks.
@@ -429,7 +429,7 @@ pub(crate) fn lower_function_with_cfg(
     let idom = if func.meta.opt_level.is_optimized() {
         compute_mblock_idom(&cfg)
     } else {
-        vec![u32::MAX; cfg.num_blocks()]
+        Vec::new()
     };
     let mut ctx = LowerCtx {
         mi,
@@ -1768,8 +1768,8 @@ impl<'a> LowerCtx<'a> {
     /// Returns `true` if RPO machine block `dom` dominates `node`.
     #[inline]
     pub(super) fn dominates(&self, dom: MBlock, mut node: MBlock) -> bool {
-        if dom == node {
-            return true;
+        if self.idom.is_empty() {
+            return dom == node;
         }
         while node > dom {
             let parent = self.idom[node as usize];

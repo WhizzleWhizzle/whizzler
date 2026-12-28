@@ -1575,7 +1575,9 @@ impl Assembler {
                         match word_gpr_effect(w, rd) {
                             RegEffect::Kill => return Ok(None),
                             RegEffect::None => {}
-                            RegEffect::Read | RegEffect::Unknown => return Err(()),
+                            RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => {
+                                return Err(());
+                            }
                         }
                         if rd != rn && !matches!(word_gpr_effect(w, rn), RegEffect::None) {
                             return Err(());
@@ -2822,7 +2824,10 @@ impl Assembler {
                         break;
                     };
                     if let Some(new_wk) = try_rewrite_zero_use(wk, rd) {
-                        if matches!(word_gpr_effect(new_wk, rd), RegEffect::Read) {
+                        if matches!(
+                            word_gpr_effect(new_wk, rd),
+                            RegEffect::Read | RegEffect::ReadWrite
+                        ) {
                             break;
                         }
                         self.items[k] = Item::Word(new_wk);
@@ -2842,7 +2847,7 @@ impl Assembler {
                             dead_after = true;
                             break;
                         }
-                        RegEffect::Read | RegEffect::Unknown => break,
+                        RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => break,
                     }
                 }
                 if rewrote_any && (dead_after || reg_dead_at(&self.items, last_rw + 1, rd, 16)) {
@@ -2865,7 +2870,10 @@ impl Assembler {
                         break;
                     };
                     if let Some(new_wk) = try_rewrite_imm12_use(wk, rd, imm12) {
-                        if matches!(word_gpr_effect(new_wk, rd), RegEffect::Read) {
+                        if matches!(
+                            word_gpr_effect(new_wk, rd),
+                            RegEffect::Read | RegEffect::ReadWrite
+                        ) {
                             break;
                         }
                         self.items[k] = Item::Word(new_wk);
@@ -2885,7 +2893,7 @@ impl Assembler {
                             dead_after = true;
                             break;
                         }
-                        RegEffect::Read | RegEffect::Unknown => break,
+                        RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => break,
                     }
                 }
                 if rewrote_any && (dead_after || reg_dead_at(&self.items, last_rw + 1, rd, 16)) {
@@ -4674,12 +4682,26 @@ fn word_writes_nzcv(w: u32) -> bool {
         || (w & 0xFF20_FC07) == 0x1E20_2000
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RegEffect {
     None,
+    /// Reads `r` without modifying it.
     Read,
+    /// Reads `r` and overwrites it (e.g. `ldr x9, [x9, #8]`, `add x9, x9, #1`, `movk x9, ...`).
+    ReadWrite,
+    /// Overwrites `r` without reading its prior value.
     Kill,
     Unknown,
+}
+
+#[inline]
+const fn rw_effect(read: bool, write: bool) -> RegEffect {
+    match (read, write) {
+        (true, true) => RegEffect::ReadWrite,
+        (true, false) => RegEffect::Read,
+        (false, true) => RegEffect::Kill,
+        (false, false) => RegEffect::None,
+    }
 }
 
 pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
@@ -4705,63 +4727,25 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
     // Move wide immediate (movn / movz / movk).
     if (w & 0x1F80_0000) == 0x1280_0000 {
         let opc = (w >> 29) & 3;
-        return if rd != r {
-            RegEffect::None
-        } else if opc == 3 {
-            RegEffect::Read
-        } else {
-            RegEffect::Kill
-        };
+        return rw_effect(opc == 3 && rd == r, rd == r);
     }
-    // Add/Sub immediate.
-    if (w & 0x1F80_0000) == 0x1100_0000 {
-        return if rn == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
-    }
-    // Logical immediate.
-    if (w & 0x1F80_0000) == 0x1200_0000 {
-        return if rn == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+    // Add/Sub immediate, Logical immediate.
+    if (w & 0x1F80_0000) == 0x1100_0000 || (w & 0x1F80_0000) == 0x1200_0000 {
+        return rw_effect(rn == r, rd == r);
     }
     // Bitfield (sbfm / bfm / ubfm).
     if (w & 0x1F80_0000) == 0x1300_0000 {
         let opc = (w >> 29) & 3;
-        return if rn == r || (opc == 1 && rd == r) {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || (opc == 1 && rd == r), rd == r);
     }
     // Extract.
     if (w & 0x1F80_0000) == 0x1380_0000 {
-        return if rn == r || rm == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || rm == r, rd == r);
     }
     // Conditional compare.
     if (w & 0x3FE0_0410) == 0x3A40_0000 {
         let is_imm = ((w >> 11) & 1) != 0;
-        return if rn == r || (!is_imm && rm == r) {
-            RegEffect::Read
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || (!is_imm && rm == r), false);
     }
     // Add/Sub shifted/extended, Logical shifted, Add/Sub carry, CondSelect, DP 2-source.
     if (w & 0x1F00_0000) == 0x0A00_0000
@@ -4771,33 +4755,15 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
         || (w & 0x3FE0_0800) == 0x1A80_0000
         || (w & 0x5FE0_0000) == 0x1AC0_0000
     {
-        return if rn == r || rm == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || rm == r, rd == r);
     }
     // DP 3-source (madd/msub/...).
     if (w & 0x1F00_0000) == 0x1B00_0000 {
-        return if rn == r || rm == r || ra == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || rm == r || ra == r, rd == r);
     }
     // DP 1-source (rbit/rev/clz/cls).
     if (w & 0x5FE0_0000) == 0x5AC0_0000 {
-        return if rn == r {
-            RegEffect::Read
-        } else if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r, rd == r);
     }
     // Unsigned-offset or unscaled single load/store.
     if (w & 0x3B00_0000) == 0x3900_0000 || (w & 0x3B20_0C00) == 0x3800_0000 {
@@ -4805,20 +4771,10 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
         let opc = (w >> 22) & 3;
         let size = (w >> 30) & 3;
         if !is_vec && size == 3 && opc == 2 {
-            return if rn == r {
-                RegEffect::Read
-            } else {
-                RegEffect::None
-            };
+            return rw_effect(rn == r, false);
         }
         let is_store = opc == 0;
-        return if rn == r || (!is_vec && is_store && rd == r) {
-            RegEffect::Read
-        } else if !is_vec && !is_store && rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(rn == r || (!is_vec && is_store && rd == r), !is_vec && !is_store && rd == r);
     }
     // Register-offset single load/store.
     if (w & 0x3B20_0C00) == 0x3820_0800 {
@@ -4826,51 +4782,29 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
         let opc = (w >> 22) & 3;
         let size = (w >> 30) & 3;
         if !is_vec && size == 3 && opc == 2 {
-            return if rn == r || rm == r {
-                RegEffect::Read
-            } else {
-                RegEffect::None
-            };
+            return rw_effect(rn == r || rm == r, false);
         }
         let is_store = opc == 0;
-        return if rn == r || rm == r || (!is_vec && is_store && rd == r) {
-            RegEffect::Read
-        } else if !is_vec && !is_store && rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(
+            rn == r || rm == r || (!is_vec && is_store && rd == r),
+            !is_vec && !is_store && rd == r,
+        );
     }
     // Offset load/store pair.
     if (w & 0x3B80_0000) == 0x2900_0000 {
         let is_vec = (w & 0x0400_0000) != 0;
         let is_load = ((w >> 22) & 1) != 0;
-        return if rn == r || (!is_vec && !is_load && (rd == r || ra == r)) {
-            RegEffect::Read
-        } else if !is_vec && is_load && (rd == r || ra == r) {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(
+            rn == r || (!is_vec && !is_load && (rd == r || ra == r)),
+            !is_vec && is_load && (rd == r || ra == r),
+        );
     }
     // FP <-> GPR conversions & moves (`fp_int`).
     if (w & 0x5F20_FC00) == 0x1E20_0000 {
         let opcode = (w >> 16) & 7;
         return match opcode {
-            0b111 | 0b010 | 0b011 => {
-                if rn == r {
-                    RegEffect::Read
-                } else {
-                    RegEffect::None
-                }
-            }
-            0b110 | 0b000 | 0b001 => {
-                if rd == r {
-                    RegEffect::Kill
-                } else {
-                    RegEffect::None
-                }
-            }
+            0b111 | 0b010 | 0b011 => rw_effect(rn == r, false),
+            0b110 | 0b000 | 0b001 => rw_effect(false, rd == r),
             _ => RegEffect::Unknown,
         };
     }
@@ -4890,11 +4824,7 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
     }
     // `umov wD/xD, vN.<b|h|s|d>[idx]` writes GPR `rd` without reading any GPR.
     if (w & 0xBFE0_FC00) == 0x0E00_3C00 {
-        return if rd == r {
-            RegEffect::Kill
-        } else {
-            RegEffect::None
-        };
+        return rw_effect(false, rd == r);
     }
     RegEffect::Unknown
 }
@@ -4950,7 +4880,7 @@ pub(super) fn reg_dead_at(items: &[Item], start: usize, r: usize, max_steps: usi
             Item::Word(w) => match word_gpr_effect(w, r) {
                 RegEffect::Kill => return true,
                 RegEffect::None => {}
-                RegEffect::Read | RegEffect::Unknown => return false,
+                RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => return false,
             },
             Item::Reloc {
                 kind: RelocKind::Call26,

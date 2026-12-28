@@ -37,6 +37,52 @@ fn lower_and_compile(m: &Module) -> LoweredFunc {
 }
 
 #[test]
+fn unoptimized_scaled_index_in_sibling_blocks() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64, TypeId::I1],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let mut meta = FunctionMeta::new(target.features);
+    meta.opt_level = wz_target::OptLevel::None;
+    let fid = m.define_function("scaled_siblings", sig, Some(meta));
+    let f = m.defined_func_mut(fid).unwrap();
+    let (entry, left, right) = (f.create_block(), f.create_block(), f.create_block());
+    let (base, idx, cond) = (f.params[0], f.params[1], f.params[2]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(entry);
+    b.branch(cond, left, right);
+
+    // Both arms need idx * 3 for [base + (idx * 3) * 8 + disp].
+    // Neither arm dominates the other, so each needs its own LEA.
+    for (bb, disp) in [(left, 8), (right, 16)] {
+        b.switch_to_block(bb);
+        let stride = b.const_int(TypeId::I64, 24);
+        let off = b.binop(Opcode::Mul, InstFlags::NONE, idx, stride);
+        let ptr = b.ptr_offset(base, off);
+        let disp = b.const_int(TypeId::I64, disp);
+        let field = b.ptr_offset(ptr, disp);
+        let val = b.load(field, TypeId::I64, 8);
+        b.ret(&[val]);
+    }
+    let lowered = lower_and_compile(&m);
+    let scaled = lowered.vcode.insts.iter().filter(|mi| {
+        matches!(
+            mi.kind,
+            MKind::LeaMem {
+                addr: VAddr::BaseIndexDisp {
+                    scale: Scale::S2,
+                    ..
+                }
+            }
+        )
+    });
+    assert_eq!(scaled.count(), 2);
+}
+
+#[test]
 fn dce_eliminates_dead_folded_lea_and_scaled_shift() {
     let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
     let mut m = Module::new(target);

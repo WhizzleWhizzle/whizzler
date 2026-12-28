@@ -8,6 +8,25 @@ use std::path::Path;
 use wz_ir::{Module, decode_module, encode_module};
 
 use crate::core_ffi::core_lib;
+use crate::rustc_compat::{CrateType, non_rlib_crate_types};
+
+/// Returns `true` when this crate emits an `rlib` output (including mixed crate types like
+/// `["rlib", "cdylib"]` or `["rlib", "staticlib"]`, excluding `--test` harnesses).
+#[inline]
+pub(crate) fn has_rlib_crate_type(crate_types: &[CrateType], is_test: bool) -> bool {
+    !is_test && crate_types.contains(&CrateType::Rlib)
+}
+
+/// Returns `true` when this crate emits `CrateType::Rlib` alongside at least one non-rlib
+/// linked crate type (`cdylib`, `staticlib`, `dylib`, `bin`, etc.).
+///
+/// Such crates must NOT merge upstream `.rlib` code/statics into `compiled_modules` (which
+/// `link_binary` archives directly into this crate's `.rlib`, duplicating upstream statics
+/// and `thread_local!`s for downstream crates that also depend on them — issue #12).
+#[inline]
+pub(crate) fn mixed_rlib_needs_isolation(crate_types: &[CrateType], is_test: bool) -> bool {
+    has_rlib_crate_type(crate_types, is_test) && !non_rlib_crate_types(crate_types).is_empty()
+}
 
 /// Returns `true` when `path` points inside a prebuilt rustc sysroot (`.../lib/rustlib/...`)
 /// whose `.rlib` archives never carry `.wzir` or `__wz_deferred_*` lazy stubs.
@@ -218,5 +237,18 @@ mod tests {
         assert!(!is_prebuilt_sysroot_rlib(Path::new(
             "/tmp/target/debug/deps/libserde-1234.rlib"
         )));
+    }
+
+    #[test]
+    fn mixed_rlib_crate_types_require_isolation() {
+        assert!(!mixed_rlib_needs_isolation(&[CrateType::Rlib], false));
+        assert!(!mixed_rlib_needs_isolation(&[CrateType::Cdylib], false));
+        assert!(!mixed_rlib_needs_isolation(&[CrateType::Executable], false));
+        assert!(mixed_rlib_needs_isolation(&[CrateType::Rlib, CrateType::Cdylib], false));
+        assert!(mixed_rlib_needs_isolation(&[CrateType::Rlib, CrateType::StaticLib], false));
+        assert!(mixed_rlib_needs_isolation(&[CrateType::Rlib, CrateType::Dylib], false));
+        assert!(!mixed_rlib_needs_isolation(&[CrateType::Rlib, CrateType::Cdylib], true));
+        assert!(has_rlib_crate_type(&[CrateType::Rlib, CrateType::Cdylib], false));
+        assert!(!has_rlib_crate_type(&[CrateType::Cdylib], false));
     }
 }

@@ -1712,25 +1712,20 @@ fn emit_scalar_cvt(
             let (dst, _) = def_vec(ctx, inst, 0)?;
             asm.cvtsd2ss(dst, VecRm::Reg(src))?;
         }
-        ScalarCvtKind::I32ToF32 => {
+        ScalarCvtKind::I32ToF32 | ScalarCvtKind::I64ToF32 => {
             let src = use_gpr(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtsi2ss(GprSize::B32, dst, GprRm::Reg(src))?;
+            let size = if kind == ScalarCvtKind::I32ToF32 { GprSize::B32 } else { GprSize::B64 };
+            // The conversion keeps dst's upper bits, so clear it to avoid waiting on its old value.
+            asm.xorps(dst, VecRm::Reg(dst))?;
+            asm.cvtsi2ss(size, dst, GprRm::Reg(src))?;
         }
-        ScalarCvtKind::I64ToF32 => {
+        ScalarCvtKind::I32ToF64 | ScalarCvtKind::I64ToF64 => {
             let src = use_gpr(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtsi2ss(GprSize::B64, dst, GprRm::Reg(src))?;
-        }
-        ScalarCvtKind::I32ToF64 => {
-            let src = use_gpr(ctx, inst, 0)?;
-            let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtsi2sd(GprSize::B32, dst, GprRm::Reg(src))?;
-        }
-        ScalarCvtKind::I64ToF64 => {
-            let src = use_gpr(ctx, inst, 0)?;
-            let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtsi2sd(GprSize::B64, dst, GprRm::Reg(src))?;
+            let size = if kind == ScalarCvtKind::I32ToF64 { GprSize::B32 } else { GprSize::B64 };
+            asm.xorps(dst, VecRm::Reg(dst))?;
+            asm.cvtsi2sd(size, dst, GprRm::Reg(src))?;
         }
         ScalarCvtKind::F32ToI32 => {
             let (src, _) = use_vec(ctx, inst, 0)?;

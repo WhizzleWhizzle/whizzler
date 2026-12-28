@@ -2362,14 +2362,7 @@ pub fn compute_module_effects_with_extern_nounwind(
             if let Some(func) = module.defined_func(fid)
                 && let Some(mut cur) = summaries.remove(&fid)
             {
-                refine_func_summary_in_place(
-                    func,
-                    ptr_bytes,
-                    reachable,
-                    param_flow,
-                    &mut cur,
-                    &summaries,
-                );
+                refine_func_summary_in_place(func, ptr_bytes, reachable, param_flow, &mut cur, &summaries);
                 summaries.insert(fid, cur);
             }
         } else if !scc_info.is_empty() {
@@ -2391,28 +2384,30 @@ pub fn compute_module_effects_with_extern_nounwind(
                     }
                 }
             }
-
+            // Widen growing `param_write_end` bounds to `None` (unbounded) once strict finite
+            // increases exceed the acyclic SCC parameter chain bound, preventing infinite growth
+            // on offset-advancing recursion (e.g. `fill(&mut buf[16..], n - 1)`).
+            let total_params: usize = scc_info.iter().map(|(f, _, _)| summaries[f].param_write_end.len()).sum();
+            let widen_limit = total_params.clamp(1, 32);
+            let mut write_inc: Vec<Vec<usize>> =
+                scc_info.iter().map(|(f, _, _)| vec![0; summaries[f].param_write_end.len()]).collect();
             let mut worklist: VecDeque<usize> = (0..k).collect();
             let mut in_worklist = vec![true; k];
             while let Some(idx) = worklist.pop_front() {
                 in_worklist[idx] = false;
                 let (fid, ref reachable, ref param_flow) = scc_info[idx];
-                let Some(func) = module.defined_func(fid) else {
-                    continue;
-                };
-                if summary_is_bottom(&summaries[&fid]) {
-                    continue;
+                let Some(func) = module.defined_func(fid) else { continue };
+                let prev = &summaries[&fid];
+                if summary_is_bottom(prev) { continue; }
+                let mut next = prev.clone();
+                refine_func_summary_in_place(func, ptr_bytes, reachable, param_flow, &mut next, &summaries);
+                for ((n_end, &o_end), inc) in next.param_write_end.iter_mut().zip(&prev.param_write_end).zip(&mut write_inc[idx]) {
+                    if let (Some(o), Some(n)) = (o_end, *n_end) && n > o {
+                        *inc += 1;
+                        if *inc > widen_limit { *n_end = None; }
+                    }
                 }
-                let mut next = summaries[&fid].clone();
-                refine_func_summary_in_place(
-                    func,
-                    ptr_bytes,
-                    reachable,
-                    param_flow,
-                    &mut next,
-                    &summaries,
-                );
-                if next != summaries[&fid] {
+                if next != *prev {
                     summaries.insert(fid, next);
                     for &caller_idx in &intra_callers[idx] {
                         if !in_worklist[caller_idx] {

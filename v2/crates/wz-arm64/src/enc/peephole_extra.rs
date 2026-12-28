@@ -233,7 +233,7 @@ fn vreg_dead_at(items: &[Item], start: usize, v: usize, max_steps: usize) -> boo
             Item::Word(w) => match word_vreg_effect(w, v) {
                 RegEffect::Kill => return true,
                 RegEffect::None => {}
-                RegEffect::Read | RegEffect::Unknown => return false,
+                RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => return false,
             },
             Item::Reloc {
                 kind: RelocKind::Call26,
@@ -294,7 +294,7 @@ fn gpr_dead_with_b(
             Item::Word(w) => match word_gpr_effect(w, r) {
                 RegEffect::Kill => return true,
                 RegEffect::None => {}
-                RegEffect::Read | RegEffect::Unknown => return false,
+                RegEffect::Read | RegEffect::ReadWrite | RegEffect::Unknown => return false,
             },
             Item::Reloc {
                 kind: RelocKind::Call26,
@@ -671,10 +671,11 @@ impl Assembler {
                             }
                         }
                         Item::Word(wm)
-                            if matches!(
-                                word_gpr_effect(wm, r),
-                                RegEffect::None | RegEffect::Read
-                            ) => {}
+                            if wm != RET_WORD
+                                && matches!(
+                                    word_gpr_effect(wm, r),
+                                    RegEffect::None | RegEffect::Read
+                                ) => {}
                         _ => break,
                     }
                 }
@@ -1629,5 +1630,179 @@ mod tests {
 
         let cold_blk = compile_loop(false, true);
         assert_eq!(cold_blk.functions[0].align, 4, "cold-block loop must keep align == 4");
+    }
+
+    #[test]
+    fn redundant_cbz_rule_preserves_second_cbz_after_read_modify_write() {
+        use crate::enc::{
+            AddSubOp, AddrMode, Cond, CondSelOp, DataProc3Op, LdStOp, LogicImmOp, MovWideOp,
+            PairMode, PairOp, RegExtend,
+        };
+        let (x9, x10, x11) = (Gpr::new(9), Gpr::new(10), Gpr::new(11));
+
+        let rmw_insts: &[(&str, A64Inst)] = &[
+            (
+                "ldr x9, [x9, #0x78]",
+                A64Inst::ldst(LdStOp::LdrX, x9, x9, AddrMode::Scaled(0x78)),
+            ),
+            (
+                "ldr x9, [x9, x10]",
+                A64Inst::ldst(
+                    LdStOp::LdrX,
+                    x9,
+                    x9,
+                    AddrMode::Reg { rm: x10, extend: RegExtend::Lsl, shifted: false },
+                ),
+            ),
+            (
+                "ldp x9, x10, [x9, #0]",
+                A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: x9,
+                    rt2: x10,
+                    rn: x9,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                },
+            ),
+            (
+                "ldp x10, x9, [x9, #0]",
+                A64Inst::LoadStorePair {
+                    op: PairOp::LdpX,
+                    rt: x10,
+                    rt2: x9,
+                    rn: x9,
+                    mode: PairMode::Offset,
+                    offset: 0,
+                },
+            ),
+            ("add x9, x9, #1", A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 1)),
+            (
+                "and x9, x9, #0xff",
+                A64Inst::logic_imm(LogicImmOp::And, Size::X, x9, x9, 0xff).unwrap(),
+            ),
+            ("lsr x9, x9, #1", A64Inst::lsr_imm(Size::X, x9, x9, 1)),
+            (
+                "movk x9, #1, lsl #16",
+                A64Inst::MovWide { op: MovWideOp::Movk, size: Size::X, rd: x9, imm16: 1, shift: 16 },
+            ),
+            ("add x9, x9, x10", A64Inst::add_reg(AddSubOp::Add, Size::X, x9, x9, x10)),
+            (
+                "csel x9, x9, x10, eq",
+                A64Inst::csel(CondSelOp::Csel, Size::X, x9, x9, x10, Cond::Eq),
+            ),
+            (
+                "madd x9, x9, x10, x11",
+                A64Inst::DataProc3 {
+                    op: DataProc3Op::Madd,
+                    size: Size::X,
+                    rd: x9,
+                    rn: x9,
+                    rm: x10,
+                    ra: x11,
+                },
+            ),
+        ];
+
+        for &(label, inst) in rmw_insts {
+            assert_eq!(
+                word_gpr_effect(encode(&inst), 9),
+                RegEffect::ReadWrite,
+                "{label} must report RegEffect::ReadWrite on x9"
+            );
+            let mut a = Assembler::new();
+            let l1 = a.new_label();
+            let l2 = a.new_label();
+            a.cbz(Size::X, x9, l1);
+            a.emit(inst);
+            a.cbz(Size::X, x9, l2);
+            a.emit(A64Inst::ret());
+            a.bind(l1);
+            a.emit(A64Inst::ret());
+            a.bind(l2);
+            a.emit(A64Inst::ret());
+            a.peephole_extra();
+            let cbz_count = a
+                .items
+                .iter()
+                .filter(|it| matches!(it, Item::Branch { kind: BranchKind::Cbz { .. }, .. }))
+                .count();
+            assert_eq!(
+                cbz_count, 2,
+                "redundant cbz rule must NOT drop second cbz after `{label}`"
+            );
+        }
+
+        // Control: true read-only use of x9 still allows dropping the duplicate `cbz x9`.
+        let mut a = Assembler::new();
+        let l1 = a.new_label();
+        let l2 = a.new_label();
+        a.cbz(Size::X, x9, l1);
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x11, x9, 0x78));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, x10, x9, AddrMode::Scaled(0x78)));
+        a.cbz(Size::X, x9, l2);
+        a.emit(A64Inst::ret());
+        a.bind(l1);
+        a.emit(A64Inst::ret());
+        a.bind(l2);
+        a.emit(A64Inst::ret());
+        a.peephole_extra();
+        let cbz_count = a
+            .items
+            .iter()
+            .filter(|it| matches!(it, Item::Branch { kind: BranchKind::Cbz { .. }, .. }))
+            .count();
+        assert_eq!(cbz_count, 1, "genuinely redundant cbz after read-only uses should still drop");
+    }
+
+    #[test]
+    fn and_imm1_tst_rule_preserves_and_when_middle_inst_modifies_src() {
+        use crate::enc::{AddSubOp, AddrMode, LdStOp, LogicImmOp};
+        let (x9, x10, x11, xzr) = (Gpr::new(9), Gpr::new(10), Gpr::new(11), Gpr::ZR);
+
+        for (label, mid) in [
+            ("lsr x9, x9, #1", A64Inst::lsr_imm(Size::X, x9, x9, 1)),
+            ("add x9, x9, #1", A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 1)),
+            ("ldr x9, [x9, #8]", A64Inst::ldst(LdStOp::LdrX, x9, x9, AddrMode::Scaled(8))),
+        ] {
+            let mut a = Assembler::new();
+            a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, x10, x9, 1).unwrap());
+            a.emit(mid);
+            a.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::X, xzr, x10, 1).unwrap());
+            a.emit(A64Inst::ret());
+            a.peephole_extra();
+            let tst_word = a
+                .items
+                .iter()
+                .filter_map(|it| match *it {
+                    Item::Word(w) => Some(w),
+                    _ => None,
+                })
+                .find(|&w| decode_tst_imm1(w).is_some())
+                .expect("tst instruction must remain");
+            assert_eq!(
+                decode_tst_imm1(tst_word),
+                Some((true, 10)),
+                "rule 4b must NOT rewrite `tst x10, #1` to `tst x9, #1` across `{label}`"
+            );
+        }
+
+        // Control: read-only middle instruction on x9 still folds `tst x10, #1` -> `tst x9, #1`.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, x10, x9, 1).unwrap());
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x11, x9, 8));
+        a.emit(A64Inst::logic_imm(LogicImmOp::Ands, Size::X, xzr, x10, 1).unwrap());
+        a.emit(A64Inst::ret());
+        a.peephole_extra();
+        let tst_word = a
+            .items
+            .iter()
+            .filter_map(|it| match *it {
+                Item::Word(w) => Some(w),
+                _ => None,
+            })
+            .find(|&w| decode_tst_imm1(w).is_some())
+            .expect("tst instruction must remain");
+        assert_eq!(decode_tst_imm1(tst_word), Some((true, 9)));
     }
 }
