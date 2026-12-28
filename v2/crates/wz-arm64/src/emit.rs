@@ -3450,7 +3450,7 @@ impl Emitter<'_> {
                 if pin {
                     self.a.set_pin_emits(true);
                 }
-                self.emit_inline_asm(i, &data.steps, data.label_count);
+                self.emit_inline_asm(i, &data.steps, data.label_count)?;
                 if pin {
                     self.a.set_pin_emits(false);
                 }
@@ -4019,15 +4019,16 @@ impl Emitter<'_> {
         } else {
             data.label_targets.iter().map(|&t| self.labels[t as usize]).collect()
         };
-        crate::isel::asm::asm_br::emit_inline_asm_br_steps_ctx(self, &data.steps, &targets, |e| &mut e.a, |e, r| Ok(e.resolve_asm_gpr(i, r)), |e, st| { e.emit_asm_step(i, st, &[]); Ok(()) })?;
+        crate::isel::asm::asm_br::emit_inline_asm_br_steps_ctx(self, &data.steps, &targets, |e| &mut e.a, |e, r| Ok(e.resolve_asm_gpr(i, r)), |e, st| e.emit_asm_step(i, st, &[]))?;
         if let Some(lbl) = local_exit { self.a.bind(lbl); }
         Ok(())
     }
-    fn emit_inline_asm(&mut self, i: usize, steps: &[AsmStep], label_count: u32) {
+    fn emit_inline_asm(&mut self, i: usize, steps: &[AsmStep], label_count: u32) -> Result<(), CodegenError> {
         let asm_labels: Vec<Label> = (0..label_count).map(|_| self.a.new_label()).collect();
-        for step in steps { self.emit_asm_step(i, step, &asm_labels); }
+        for step in steps { self.emit_asm_step(i, step, &asm_labels)?; }
+        Ok(())
     }
-    fn emit_asm_step(&mut self, i: usize, step: &AsmStep, asm_labels: &[Label]) {
+    fn emit_asm_step(&mut self, i: usize, step: &AsmStep, asm_labels: &[Label]) -> Result<(), CodegenError> {
             match *step {
                 AsmStep::Raw(inst) => {
                     if is_a64_call(&inst) {
@@ -4527,16 +4528,8 @@ impl Emitter<'_> {
                     self.a.emit(A64Inst::RawWord(base_word | (self.resolve_asm_gpr(i, rn).hw() << 5) | rd));
                 }
                 AsmStep::RawVec3 { base_word, rd, rn, rm, rm_low16 } => {
-                    let rd = self.resolve_asm_fpr(i, rd).hw();
-                    let rn = self.resolve_asm_fpr(i, rn).hw();
-                    let rm = self.resolve_asm_fpr(i, rm).hw();
-                    debug_assert!(
-                        !rm_low16 || rm < 16,
-                        "inline asm indexed .h operand requires v0..v15, got v{rm}"
-                    );
-                    let rm_bits = if rm_low16 { rm & 0xF } else { rm };
-                    self.a
-                        .emit(A64Inst::RawWord(base_word | (rm_bits << 16) | (rn << 5) | rd));
+                    let inst = crate::isel::asm::asm_late::emit_raw_vec3_checked(base_word, self.resolve_asm_fpr(i, rd), self.resolve_asm_fpr(i, rn), self.resolve_asm_fpr(i, rm), rm_low16)?;
+                    self.a.emit(inst);
                 }
                 AsmStep::LoadExclusive {
                     acquire,
@@ -4695,21 +4688,19 @@ impl Emitter<'_> {
                         self.a.cbz(size, rt, target);
                     }
                 }
-                AsmStep::Ret(rn) => {
-                    let rn = self.resolve_asm_gpr(i, rn);
-                    self.a.emit(A64Inst::Ret { rn });
-                }
-                AsmStep::Br(rn) => {
-                    let rn = self.resolve_asm_gpr(i, rn);
-                    self.a.emit(A64Inst::Br { rn });
-                }
-                AsmStep::Blr(rn) => {
-                    let rn = self.resolve_asm_gpr(i, rn);
-                    self.record_non_invoke_call();
-                    self.a.emit(A64Inst::Blr { rn });
-                }
-            }
+        AsmStep::AdrpSym { rd, sym } => self.a.adrp_sym(self.resolve_asm_gpr(i, rd), sym, 0),
+        AsmStep::AddPageOffSym { rd, rn, sym } => self.a.add_pageoff(self.resolve_asm_gpr(i, rd), self.resolve_asm_gpr(i, rn), sym, 0),
+        AsmStep::Deferred(ref def) => {
+            let inst = crate::isel::asm::asm_late::emit_deferred_step(def, |k| self.op_reg(i, usize::from(k)))?;
+            if is_a64_call(&inst) { self.record_non_invoke_call(); }
+            self.a.emit(inst);
+        }
+        AsmStep::Ret(rn) => self.a.emit(A64Inst::Ret { rn: self.resolve_asm_gpr(i, rn) }),
+        AsmStep::Br(rn) => self.a.emit(A64Inst::Br { rn: self.resolve_asm_gpr(i, rn) }),
+        AsmStep::Blr(rn) => { let rn = self.resolve_asm_gpr(i, rn); self.record_non_invoke_call(); self.a.emit(A64Inst::Blr { rn }); }
     }
+    Ok(())
+}
 }
 
 #[inline]

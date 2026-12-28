@@ -386,6 +386,13 @@ fn issues_21_24_25_native_arm64_regressions() {
                 String::from_utf8_lossy(&out27.stdout),
                 "issue27 sdot ok 96 -280 -82 6404 6006\n"
             );
+
+            let out_ts = diff_binary("ts1840_asm", "inline_asm_fuzz_parity.rs", &[opt, cgu]);
+            assert!(
+                String::from_utf8_lossy(&out_ts.stdout).starts_with("ts1840 ok "),
+                "unexpected stdout: {}",
+                String::from_utf8_lossy(&out_ts.stdout)
+            );
         }
     }
 }

@@ -27,13 +27,18 @@ use super::asm_x86_cf::{
 };
 use super::{ArgSlot, split_operands};
 
-fn parse_kreg(raw: &str, att_syntax: bool) -> Option<u8> {
+fn parse_kreg(raw: &str, att_syntax: bool, slots: &[ArgSlot]) -> Option<u8> {
     let t = raw.trim();
     let s = if att_syntax {
         t.strip_prefix("%%").or_else(|| t.strip_prefix('%')).unwrap_or(t)
     } else {
         t
     };
+    if let Some((idx, None)) = super::parse_placeholder(s)
+        && let Some(ArgSlot::FixedKReg(k)) = slots.get(idx).copied()
+    {
+        return Some(k.enc());
+    }
     let lower = s.to_ascii_lowercase();
     let rest = lower.strip_prefix('k')?;
     if rest.len() == 1 {
@@ -198,7 +203,7 @@ pub(super) fn try_parse_ext2_statement(
     rep: Option<AsmRepPrefix>,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
 ) -> Result<Option<AsmExt2Inst>, CodegenError> {
     let split_at = stmt.find(char::is_whitespace).unwrap_or(stmt.len());
@@ -643,8 +648,8 @@ pub(super) fn try_parse_ext2_statement(
             && tail.len() == 1
             && let Some(width) = parse_kwidth(tail.as_bytes()[0])
         {
-            let dk = parse_kreg(dst_s, att_syntax);
-            let sk = parse_kreg(src_s, att_syntax);
+            let dk = parse_kreg(dst_s, att_syntax, slots);
+            let sk = parse_kreg(src_s, att_syntax, slots);
             if let (Some(k), None) = (dk, sk)
                 && let Some(mem) = parse_mem_ex(src_s, att_syntax, slots, labels, cur_pos)?
             {
@@ -670,10 +675,10 @@ pub(super) fn try_parse_ext2_statement(
 
         // AVX-512 opmask 2-operand ALU: `knot*`, `kortest*`, `ktest*`
         if let Some((kop, width)) = parse_k_unop(m) {
-            let dst = parse_kreg(dst_s, att_syntax).ok_or_else(|| {
+            let dst = parse_kreg(dst_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
-            let src = parse_kreg(src_s, att_syntax).ok_or_else(|| {
+            let src = parse_kreg(src_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
             return Ok(Some(AsmExt2Inst::KUn {
@@ -883,10 +888,10 @@ pub(super) fn try_parse_ext2_statement(
 
         // AVX-512 opmask shifts: `kshiftl{b,w,d,q}` / `kshiftr{b,w,d,q}`
         if let Some((left, width)) = parse_k_shift(m) {
-            let dst = parse_kreg(op0_s, att_syntax).ok_or_else(|| {
+            let dst = parse_kreg(op0_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 dst in `{stmt}`"))
             })?;
-            let src = parse_kreg(op1_s, att_syntax).ok_or_else(|| {
+            let src = parse_kreg(op1_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 src in `{stmt}`"))
             })?;
             let imm = parse_imm8_ex(
@@ -904,13 +909,13 @@ pub(super) fn try_parse_ext2_statement(
 
         // AVX-512 opmask 3-operand ALU: `kand*`/`kandn*`/`kor*`/`kxor*`/`kxnor*`/`kadd*`
         if let Some((kop, width)) = parse_k_binop(m) {
-            let dst = parse_kreg(op0_s, att_syntax).ok_or_else(|| {
+            let dst = parse_kreg(op0_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
-            let src1 = parse_kreg(op1_s, att_syntax).ok_or_else(|| {
+            let src1 = parse_kreg(op1_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
-            let src2 = parse_kreg(op2_s, att_syntax).ok_or_else(|| {
+            let src2 = parse_kreg(op2_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
             return Ok(Some(AsmExt2Inst::KBin {
@@ -929,13 +934,13 @@ pub(super) fn try_parse_ext2_statement(
             "kunpckdq" => Some(AsmKUnpckKind::Dq),
             _ => None,
         } {
-            let dst = parse_kreg(op0_s, att_syntax).ok_or_else(|| {
+            let dst = parse_kreg(op0_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
-            let src1 = parse_kreg(op1_s, att_syntax).ok_or_else(|| {
+            let src1 = parse_kreg(op1_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
-            let src2 = parse_kreg(op2_s, att_syntax).ok_or_else(|| {
+            let src2 = parse_kreg(op2_s, att_syntax, slots).ok_or_else(|| {
                 CodegenError::unsupported(&format!("inline asm `{m}` expects k0..k7 in `{stmt}`"))
             })?;
             return Ok(Some(AsmExt2Inst::KUnpck {

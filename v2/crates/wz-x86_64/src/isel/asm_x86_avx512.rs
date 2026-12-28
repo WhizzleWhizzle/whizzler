@@ -308,8 +308,18 @@ pub(super) fn collect_avx512_literal_fixed_regs(
     }
 }
 
-fn parse_kreg(s: &str) -> Option<u8> {
-    let lower = s.trim().trim_start_matches('%').to_ascii_lowercase();
+fn parse_kreg(s: &str, slots: &[ArgSlot]) -> Option<u8> {
+    let trimmed = s.trim();
+    let stripped = trimmed
+        .strip_prefix("%%")
+        .or_else(|| trimmed.strip_prefix('%'))
+        .unwrap_or(trimmed);
+    if let Some((idx, None)) = super::parse_placeholder(stripped)
+        && let Some(ArgSlot::FixedKReg(k)) = slots.get(idx).copied()
+    {
+        return Some(k.enc());
+    }
+    let lower = stripped.to_ascii_lowercase();
     let rest = lower.strip_prefix('k')?;
     if rest.len() == 1 {
         let d = rest.as_bytes()[0];
@@ -333,7 +343,7 @@ fn parse_round_decorator(s: &str) -> Option<RoundSae> {
 
 /// Strips trailing `{kN}` / `{z}` decorators from an operand string (from the right so
 /// placeholders like `{0}` at the start remain untouched).
-fn strip_mask_decorators(raw: &str) -> (&str, u8, bool) {
+fn strip_mask_decorators<'a>(raw: &'a str, slots: &[ArgSlot]) -> (&'a str, u8, bool) {
     let mut s = raw.trim();
     let mut mask_k = 0u8;
     let mut zeroing = false;
@@ -344,15 +354,33 @@ fn strip_mask_decorators(raw: &str) -> (&str, u8, bool) {
             s = rest.trim_end();
             continue;
         }
-        if trimmed.ends_with('}')
-            && trimmed.len() >= 4
-            && let Some(lbrace) = trimmed.rfind('{')
-        {
-            let inner = trimmed[lbrace + 1..trimmed.len() - 1].trim();
-            if let Some(k) = parse_kreg(inner) {
-                mask_k = k;
-                s = trimmed[..lbrace].trim_end();
-                continue;
+        if trimmed.ends_with('}') && trimmed.len() >= 4 {
+            // Find matching outer `{` accounting for nested `{${N}}` placeholders.
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0i32;
+            let mut open = None;
+            for idx in (0..bytes.len()).rev() {
+                if bytes[idx] == b'}' {
+                    depth += 1;
+                } else if bytes[idx] == b'{' {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(idx);
+                        break;
+                    }
+                }
+            }
+            if let Some(lbrace) = open {
+                // Do not strip the leading operand placeholder itself (`${0}` / `{0}`).
+                if lbrace == 0 || (lbrace == 1 && bytes[0] == b'$') {
+                    break;
+                }
+                let inner = trimmed[lbrace + 1..trimmed.len() - 1].trim();
+                if let Some(k) = parse_kreg(inner, slots) {
+                    mask_k = k;
+                    s = trimmed[..lbrace].trim_end();
+                    continue;
+                }
             }
         }
         break;
@@ -465,8 +493,8 @@ pub(super) fn is_avx512_priority(
         if parse_round_decorator(op).is_some() {
             return true;
         }
-        let (base, k, z) = strip_mask_decorators(op);
-        if k != 0 || z || parse_kreg(base).is_some() {
+        let (base, k, z) = strip_mask_decorators(op, slots);
+        if k != 0 || z || parse_kreg(base, slots).is_some() {
             return true;
         }
         let lower = op.to_ascii_lowercase();
@@ -529,8 +557,8 @@ pub(super) fn try_parse_avx512_statement(
         } else {
             (ops[0], ops[1])
         };
-        let dk = parse_kreg(d_s);
-        let sk = parse_kreg(s_s);
+        let dk = parse_kreg(d_s, slots);
+        let sk = parse_kreg(s_s, slots);
         return match (dk, sk) {
             (Some(d), Some(s)) => Ok(Some(Avx512AsmInst::KMov {
                 width: kw,
@@ -648,7 +676,7 @@ pub(super) fn try_parse_avx512_statement(
     if clean_ops.is_empty() {
         return Err(CodegenError::unsupported(&format!("`{m}` missing operands")));
     }
-    let (op0_base, mask_k, zeroing) = strip_mask_decorators(clean_ops[0]);
+    let (op0_base, mask_k, zeroing) = strip_mask_decorators(clean_ops[0], slots);
     if zeroing && mask_k == 0 {
         return Err(CodegenError::unsupported(&format!(
             "`{m}` zeroing {{z}} requires non-k0 mask"
@@ -875,7 +903,7 @@ pub(super) fn try_parse_avx512_statement(
                     "`{m}` does not support {{z}} or rounding/SAE"
                 )));
             }
-            let kdst = parse_kreg(op0_base)
+            let kdst = parse_kreg(op0_base, slots)
                 .ok_or_else(|| CodegenError::unsupported(&format!("`{m}` needs k0..7 dst")))?;
             let (rm, mem_w) = parse_op_ext_with_mem_width(clean_ops[1], att_syntax, slots)?;
             let vl = match rm {
@@ -922,7 +950,7 @@ pub(super) fn try_parse_avx512_statement(
                     "`{m}` k-destination cannot use zeroing {{z}}"
                 )));
             }
-            let kdst = parse_kreg(op0_base)
+            let kdst = parse_kreg(op0_base, slots)
                 .ok_or_else(|| CodegenError::unsupported(&format!("`{m}` needs k0..7 dst")))?;
             let writes_pair = m.starts_with("vp2intersect");
             if writes_pair && (kdst % 2 != 0 || mask_k != 0) {

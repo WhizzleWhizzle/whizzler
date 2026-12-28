@@ -71,7 +71,7 @@ fn naked_c_forwarder_preserves_link_register_and_relocates_function_symbol() {
 fn symbolic_branch_requires_an_unmodified_function_operand() {
     let slots = [
         ArgSlot::Function(SymRef(7)),
-        ArgSlot::Data,
+        ArgSlot::Data(SymRef(8)),
         ArgSlot::Const(0),
     ];
     for template in ["b ${0:x}", "b ${1}", "b ${2}", "b ${3}"] {

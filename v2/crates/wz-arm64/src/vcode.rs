@@ -176,6 +176,29 @@ pub enum AsmStep {
     Cbz { size: Size, nonzero: bool, rt: AsmGpr, label_slot: u32 },
     LoadStorePairOrdered { load: bool, rt: AsmGpr, rt2: AsmGpr, rn: AsmGpr },
     AtomicPair128(AtomicPairOp, bool, bool, AsmGpr, AsmGpr, AsmGpr),
+    /// `adrp rd, sym@PAGE` (`RelocKind::Page21`) for inline-asm `sym` operands.
+    AdrpSym { rd: AsmGpr, sym: SymRef },
+    /// `add rd, rn, sym@PAGEOFF` (`RelocKind::PageOff12`) for inline-asm `sym` operands.
+    AddPageOffSym { rd: AsmGpr, rn: AsmGpr, sym: SymRef },
+    /// Post-regalloc concrete assembly step targeting `asm_neon_ext` / `asm_forms` / `isa_tables`.
+    Deferred(Box<AsmDeferred>),
+}
+
+/// One piece of a deferred concrete AArch64 inline-assembly operand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeferredPart {
+    Lit(String),
+    Gpr { op_idx: u16, is_w: bool },
+    Vec { op_idx: u16, prefix: char },
+    SveZ { op_idx: u16 },
+    SveP { op_idx: u16 },
+}
+
+/// Post-regalloc concrete AArch64 instruction assembled once `wz-regalloc` assigns `PReg`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsmDeferred {
+    pub mnemonic: String,
+    pub operands: Vec<Vec<DeferredPart>>,
 }
 
 /// Payload for [`MKind::InlineAsm`].

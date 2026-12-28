@@ -165,8 +165,9 @@ impl<'tcx> WzCodegenCx<'tcx> {
         template: &[InlineAsmTemplatePiece],
         operands: &[GlobalAsmOperandRef<'tcx>],
         options: InlineAsmOptions,
-        _line_spans: &[Span],
+        line_spans: &[Span],
     ) {
+        let diag_span = line_spans.first().copied().unwrap_or(rustc_span::DUMMY_SP);
         let mut rendered = String::new();
         for piece in template {
             match piece {
@@ -176,18 +177,27 @@ impl<'tcx> WzCodegenCx<'tcx> {
                         Some(GlobalAsmOperandRef::Const { value, ty }) => match value {
                             Scalar::Ptr(ptr, _) => {
                                 let (prov, offset) = ptr.prov_and_relative_offset();
+                                let off = offset.bytes();
                                 match self.tcx.global_alloc(prov.alloc_id()) {
                                     GlobalAlloc::Function { instance } => {
                                         rendered.push_str(&self.mangled_name(instance));
+                                        if off != 0 {
+                                            let _ = write!(rendered, "+{off}");
+                                        }
                                     }
                                     GlobalAlloc::Static(def_id) => {
                                         rendered.push_str(
                                             &self.mangled_name(Instance::mono(self.tcx, def_id)),
                                         );
+                                        if off != 0 {
+                                            let _ = write!(rendered, "+{off}");
+                                        }
                                     }
                                     _ => {
-                                        let v = offset.bytes();
-                                        let _ = write!(rendered, "{v}");
+                                        self.tcx.dcx().span_fatal(
+                                            diag_span,
+                                            "wz-mir: global_asm! pointer constant to anonymous allocation is unsupported",
+                                        );
                                     }
                                 }
                             }
@@ -247,9 +257,15 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
         line_spans: &[Span],
         _instance: Instance<'_>,
         dest: Option<WzBasicBlock>,
-        _catch_funclet: Option<(WzBasicBlock, Option<&WzFunclet>)>,
+        catch_funclet: Option<(WzBasicBlock, Option<&WzFunclet>)>,
     ) {
         let diag_span = line_spans.first().copied().unwrap_or(self.cur_span);
+        if catch_funclet.is_some() {
+            self.tcx().dcx().span_fatal(
+                diag_span,
+                "wz-mir: inline `asm!` with `options(may_unwind)` and an active unwind landing pad is unsupported",
+            );
+        }
         let mut asm_opts = lower_asm_options(options);
 
         let mut ir_operands = Vec::with_capacity(operands.len());
@@ -307,7 +323,13 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                         out_places.push((Some(*p), ir_ty));
                     } else if matches!(reg, InlineAsmRegOrRegClass::Reg(_)) {
                         operand_map.push(None);
-                        clobbers.push(constraint);
+                        if *late {
+                            clobbers.push(constraint);
+                        } else {
+                            // Non-late `out("reg") _` is an early clobber: inputs must not
+                            // alias this register before the assembly reads them.
+                            clobbers.push(format!("&{constraint}"));
+                        }
                     } else {
                         // Discarded register-class output (`out(reg|xmm_reg|ymm_reg|...) _`):
                         // pick a register-class-matching IR type and keep template operand
@@ -370,7 +392,16 @@ impl<'a, 'tcx> AsmBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
                     operand_map.push(Some(ir_operands.len()));
                     match value {
                         Scalar::Ptr(ptr, _) => {
-                            let (prov, _offset) = ptr.prov_and_relative_offset();
+                            let (prov, offset) = ptr.prov_and_relative_offset();
+                            if offset.bytes() != 0 {
+                                self.tcx().dcx().span_fatal(
+                                    diag_span,
+                                    format!(
+                                        "wz-mir: inline `asm!` symbol operand with non-zero byte offset +{} is unsupported",
+                                        offset.bytes()
+                                    ),
+                                );
+                            }
                             let gref = self.cx().resolve_alloc_id(prov.alloc_id());
                             ir_operands.push(AsmOperandKind::Sym(gref));
                         }

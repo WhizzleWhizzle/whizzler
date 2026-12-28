@@ -124,6 +124,8 @@ pub enum SysAsmInst {
         bytes: Vec<u8>,
         usage: crate::enc::table_emit::TableRegUsage,
     },
+    /// Post-regalloc deferred `isa_tables` instruction with register placeholders.
+    DeferredTable(Box<super::asm::asm_late::X86DeferredTable>),
 }
 
 /// Implicit fixed-register contract for a `MemSys` instruction.
@@ -238,6 +240,15 @@ pub(super) fn collect_sys_literal_fixed_regs(
             }
             *out_vec_banks |= u32::from(usage.vec_banks);
             if usage.uses_wide_avx {
+                *uses_wide_avx = true;
+            }
+        }
+        SysAsmInst::DeferredTable(def) => {
+            for &g in &def.usage.gprs {
+                out_gprs.insert(preg_gpr(g));
+            }
+            *out_vec_banks |= u32::from(def.usage.vec_banks);
+            if def.usage.uses_wide_avx {
                 *uses_wide_avx = true;
             }
         }
@@ -1054,6 +1065,9 @@ pub(super) fn emit_sys_asm(
         }
         SysAsmInst::TableEncoded { bytes, .. } => {
             enc.emit_raw(bytes);
+        }
+        SysAsmInst::DeferredTable(def) => {
+            super::asm::asm_late::emit_deferred_table(asm, resolve_gpr, resolve_vec, def)?;
         }
     }
     Ok(())

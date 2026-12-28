@@ -19,13 +19,12 @@ use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
 use crate::CodegenError;
 use crate::abi::type_parts;
 use crate::enc::{Assembler, Cond, Gpr, Label, Size};
-use crate::regs::{is_vec, pv, px, vreg};
-use crate::vcode::{AsmFpr, AsmGpr, AsmStep, InlineAsmBrData, MKind, OpList};
+use crate::regs::pv;
+use crate::vcode::{AsmGpr, AsmStep, InlineAsmBrData, MKind, OpList};
 
 use super::{
     ArgSlot, Lower, ParsedConstraint, VecMod, check_asm_out_type, default_gpr_size,
-    default_vec_mod, is_allocatable_gpr, parse_cond_code, parse_constraint, parse_gpr_reg_name,
-    parse_statement, parse_vec_reg_name, split_asm_operands,
+    default_vec_mod, parse_cond_code, parse_constraint, parse_statement, split_asm_operands,
 };
 
 /// Canonical internal assembler label prefix for `InlineAsmBr` block targets.
@@ -128,58 +127,16 @@ pub fn prepare_inline_asm_br(
     let fallthrough = ft_bb.is_valid().then_some(ft_bb);
     let label_targets: Vec<BlockId> = raw_labels.iter().map(|&raw| BlockId::new(raw)).collect();
 
-    // Parse clobber list first so `vreg_low16` selection avoids clobbered vector regs.
-    let mut clobber_set = PRegSet::empty();
-    let mut explicit_clobber_vecs = PRegSet::empty();
-    for clob in &asm.clobbers {
-        let norm = clob.trim().to_ascii_lowercase();
-        if norm.is_empty() {
-            continue;
-        }
-        match norm.as_str() {
-            "cc" | "memory" | "nzcv" | "flags" | "fpsr" | "fpcr" | "ffr" => {}
-            "c"
-            | "c-unwind"
-            | "system"
-            | "system-unwind"
-            | "aapcs64"
-            | "aapcs64-unwind"
-            | "apple-aapcs64"
-            | "apple_aapcs64"
-            | "efiapi" => {
-                clobber_set = clobber_set.union(lower.call_clobber_set());
-            }
-            other => {
-                if let Some((n, _)) = parse_gpr_reg_name(other) {
-                    if is_allocatable_gpr(n, os) {
-                        clobber_set.insert(px(n));
-                    }
-                } else if let Some((n, _)) = parse_vec_reg_name(other) {
-                    if n < 31 {
-                        clobber_set.insert(pv(n));
-                        explicit_clobber_vecs.insert(pv(n));
-                    }
-                } else if let Some(rest) = other.strip_prefix('p')
-                    && rest.parse::<u8>().is_ok_and(|n| n < 16)
-                {
-                    // SVE predicate clobbers.
-                } else if let Some(rest) = other.strip_prefix('z')
-                    && let Ok(n) = rest.parse::<u8>()
-                    && n < 32
-                {
-                    if n < 31 {
-                        clobber_set.insert(pv(n));
-                        explicit_clobber_vecs.insert(pv(n));
-                    }
-                } else {
-                    return Err(CodegenError::unsupported(&format!(
-                        "inline asm_br clobber `{clob}`"
-                    )));
-                }
-            }
-        }
-    }
-
+    let parsed_clobs = super::asm_late::parse_arm64_clobbers(
+        &asm.clobbers,
+        os,
+        lower.call_clobber_set(),
+        "inline asm_br",
+    )?;
+    let (literal_gprs, literal_vecs) =
+        super::asm_late::collect_template_literal_regs(&asm.template, os);
+    let mut explicit_fixed_gprs = PRegSet::empty();
+    let mut explicit_fixed_vecs = PRegSet::empty();
     let mut fixed_vecs_used = PRegSet::empty();
     for op in &asm.operands {
         let cstr = match op {
@@ -190,12 +147,19 @@ pub fn prepare_inline_asm_br(
             | AsmOperandKind::InLateOut { constraint, .. } => Some(constraint.as_str()),
             AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
         };
-        if let Some(c) = cstr
-            && let Ok(ParsedConstraint::FixedVec(p, _)) = parse_constraint(c, os)
-        {
-            fixed_vecs_used.insert(p);
+        if let Some(c) = cstr {
+            match parse_constraint(c, os) {
+                Ok(ParsedConstraint::FixedGpr(p, _)) => { explicit_fixed_gprs.insert(p); }
+                Ok(ParsedConstraint::FixedVec(p, _)) => {
+                    explicit_fixed_vecs.insert(p);
+                    fixed_vecs_used.insert(p);
+                }
+                _ => {}
+            }
         }
     }
+    let in_low16_avoid = parsed_clobs.early_clobber_vecs.union(literal_vecs);
+    let out_low16_avoid = parsed_clobs.explicit_clobber_vecs.union(in_low16_avoid);
 
     let pick_vreg_low16 = |used: &mut PRegSet, exclude: PRegSet| -> Result<PReg, CodegenError> {
         for n in 0..16u8 {
@@ -246,7 +210,7 @@ pub fn prepare_inline_asm_br(
                         }
                     }
                     ParsedConstraint::VRegLow16 => {
-                        let p = pick_vreg_low16(&mut fixed_vecs_used, PRegSet::empty())?;
+                        let p = pick_vreg_low16(&mut fixed_vecs_used, in_low16_avoid)?;
                         let idx = o.push_unbounded(Operand::Use(in_v, Constraint::Fixed(p)));
                         ArgSlot::Vec {
                             op_idx: idx,
@@ -260,6 +224,11 @@ pub fn prepare_inline_asm_br(
                             default_mod: vm,
                         }
                     }
+                    ParsedConstraint::ScratchGpr(_, _) | ParsedConstraint::ScratchVec(_, _) => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm_br scratch register constraint `{constraint}`"
+                        )));
+                    }
                 };
                 arg_slots.push(slot);
             }
@@ -272,7 +241,7 @@ pub fn prepare_inline_asm_br(
                         (cls, Constraint::AnyReg, default_gpr_size(*ty), default_vec_mod(*ty))
                     }
                     ParsedConstraint::VRegLow16 => {
-                        let p = pick_vreg_low16(&mut fixed_vecs_used, explicit_clobber_vecs)?;
+                        let p = pick_vreg_low16(&mut fixed_vecs_used, out_low16_avoid)?;
                         (RegClass::Vec128, Constraint::Fixed(p), Size::X, default_vec_mod(*ty))
                     }
                     ParsedConstraint::FixedGpr(p, sz) => {
@@ -280,6 +249,11 @@ pub fn prepare_inline_asm_br(
                     }
                     ParsedConstraint::FixedVec(p, vm) => {
                         (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm)
+                    }
+                    ParsedConstraint::ScratchGpr(_, _) | ParsedConstraint::ScratchVec(_, _) => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm_br scratch register constraint `{constraint}`"
+                        )));
                     }
                 };
                 let out_v = lower.vc.new_vreg(class);
@@ -332,7 +306,7 @@ pub fn prepare_inline_asm_br(
                         default_vec_mod(slot_ty),
                     ),
                     ParsedConstraint::VRegLow16 => {
-                        let p = pick_vreg_low16(&mut fixed_vecs_used, explicit_clobber_vecs)?;
+                        let p = pick_vreg_low16(&mut fixed_vecs_used, out_low16_avoid)?;
                         (
                             RegClass::Vec128,
                             Constraint::Fixed(p),
@@ -345,6 +319,11 @@ pub fn prepare_inline_asm_br(
                     }
                     ParsedConstraint::FixedVec(p, vm) => {
                         (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm)
+                    }
+                    ParsedConstraint::ScratchGpr(_, _) | ParsedConstraint::ScratchVec(_, _) => {
+                        return Err(CodegenError::unsupported(&format!(
+                            "inline asm_br scratch register constraint `{constraint}`"
+                        )));
                     }
                 };
                 let effective_in = if is_late {
@@ -383,12 +362,9 @@ pub fn prepare_inline_asm_br(
                         CodegenError::new("wz-arm64: inline asm_br references invalid FuncId".into())
                     })?,
                 ),
-                GlobalRef::Data(id) if id.index() < lower.mi.data_syms.len() => ArgSlot::Data,
-                GlobalRef::Data(_) => {
-                    return Err(CodegenError::new(
-                        "wz-arm64: inline asm_br references invalid DataId".into(),
-                    ));
-                }
+                GlobalRef::Data(id) => ArgSlot::Data(*lower.mi.data_syms.get(id.index()).ok_or_else(|| {
+                    CodegenError::new("wz-arm64: inline asm_br references invalid DataId".into())
+                })?),
             }),
             AsmOperandKind::Label(lbl_idx) => {
                 let Some(&target_bb) = label_targets.get(*lbl_idx as usize) else {
@@ -401,41 +377,26 @@ pub fn prepare_inline_asm_br(
                 let formatted = format_asm_br_label(target_bb);
                 label_name_to_idx.insert(formatted.clone(), idx_u32);
                 label_operand_map.insert(op_pos, (idx_u32, formatted));
-                arg_slots.push(ArgSlot::Data);
+                arg_slots.push(ArgSlot::LabelPlaceholder);
             }
         }
     }
 
-    if !clobber_set.is_empty() {
-        o.clobbers = Some(clobber_set);
+    super::asm_late::append_early_clobber_guards(
+        &mut lower.vc, &mut o, os,
+        parsed_clobs.early_clobber_gprs, parsed_clobs.early_clobber_vecs,
+        literal_gprs, literal_vecs, explicit_fixed_gprs, explicit_fixed_vecs,
+    );
+    if !parsed_clobs.clobber_set.is_empty() {
+        o.clobbers = Some(parsed_clobs.clobber_set);
     }
 
     let substituted = substitute_label_placeholders(&asm.template, &label_operand_map);
     let steps = parse_arm64_br_template(&substituted, &arg_slots, &label_name_to_idx)?;
 
     for step in &steps {
-        if let AsmBrStep::Step(AsmStep::VecIndexed(
-            _,
-            crate::enc::VArr::H4 | crate::enc::VArr::H8,
-            _,
-            _,
-            AsmFpr::Op(op_idx),
-            _,
-        )) = *step
-        {
-            let ok = matches!(
-                o.get(usize::from(op_idx)),
-                Some(
-                    Operand::Use(_, Constraint::Fixed(p))
-                        | Operand::Def(_, Constraint::Fixed(p))
-                        | Operand::EarlyClobber(_, Constraint::Fixed(p))
-                ) if is_vec(p) && vreg(p).hw() < 16
-            );
-            if !ok {
-                return Err(CodegenError::unsupported(
-                    "inline asm_br halfword indexed operand requires `vreg_low16` or fixed `v0..=v15`",
-                ));
-            }
+        if let AsmBrStep::Step(ref s) = *step {
+            super::asm_late::validate_arm64_asm_step(s, &o)?;
         }
     }
 
@@ -531,8 +492,7 @@ fn parse_arm64_br_template(
                 super::ParsedStmt::Step(step) => steps.push(AsmBrStep::Step(step)),
                 super::ParsedStmt::Branch {
                     cond,
-                    label_num,
-                    forward,
+                    target: super::AsmLabelTarget::Numeric(label_num, forward),
                 } => {
                     steps.push(AsmBrStep::Branch {
                         cond,
@@ -542,7 +502,9 @@ fn parse_arm64_br_template(
                         },
                     });
                 }
-                super::ParsedStmt::Bl { label_num, forward } => {
+                super::ParsedStmt::Bl {
+                    target: super::AsmLabelTarget::Numeric(label_num, forward),
+                } => {
                     steps.push(AsmBrStep::Bl(AsmBrTarget::Numeric {
                         num: label_num,
                         forward,
@@ -552,8 +514,7 @@ fn parse_arm64_br_template(
                     size,
                     nonzero,
                     rt,
-                    label_num,
-                    forward,
+                    target: super::AsmLabelTarget::Numeric(label_num, forward),
                 } => {
                     steps.push(AsmBrStep::Cbz {
                         size,
@@ -567,8 +528,7 @@ fn parse_arm64_br_template(
                 }
                 super::ParsedStmt::Adr {
                     rd,
-                    label_num,
-                    forward,
+                    target: super::AsmLabelTarget::Numeric(label_num, forward),
                 } => {
                     steps.push(AsmBrStep::Adr {
                         rd,
@@ -577,6 +537,25 @@ fn parse_arm64_br_template(
                             forward,
                         },
                     });
+                }
+                super::ParsedStmt::Branch {
+                    target: super::AsmLabelTarget::Named(name),
+                    ..
+                }
+                | super::ParsedStmt::Bl {
+                    target: super::AsmLabelTarget::Named(name),
+                }
+                | super::ParsedStmt::Cbz {
+                    target: super::AsmLabelTarget::Named(name),
+                    ..
+                }
+                | super::ParsedStmt::Adr {
+                    target: super::AsmLabelTarget::Named(name),
+                    ..
+                } => {
+                    return Err(CodegenError::unsupported(&format!(
+                        "inline asm_br named label target `{name}`"
+                    )));
                 }
             }
         }

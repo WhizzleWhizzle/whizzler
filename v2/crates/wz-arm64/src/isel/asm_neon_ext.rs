@@ -307,11 +307,29 @@ fn try_parse_int_neon(
                     parse_scalar_vreg(ops[1]),
                     parse_scalar_vreg(ops[2]),
                 )
-                && s0 == s1
-                && s0 == s2
-                && let Some(sz) = s0.size_code()
             {
-                return Some(raw_step(enc_int_3same_scalar(u, opcode, sz, rd, rn, rm)));
+                if s0 != s1 || s0 != s2 {
+                    return Some(Err(CodegenError::unsupported(&format!(
+                        "inline asm scalar `{mnemonic}` mismatched register widths"
+                    ))));
+                }
+                if matches!(mnemonic, "sshl" | "ushl" | "srshl" | "urshl")
+                    && s0 != ScalarVSize::D
+                {
+                    return Some(Err(CodegenError::unsupported(&format!(
+                        "inline asm scalar `{mnemonic}` requires `d` registers"
+                    ))));
+                }
+                if matches!(mnemonic, "sqdmulh" | "sqrdmulh")
+                    && !matches!(s0, ScalarVSize::H | ScalarVSize::S)
+                {
+                    return Some(Err(CodegenError::unsupported(&format!(
+                        "inline asm scalar `{mnemonic}` requires `h` or `s` registers"
+                    ))));
+                }
+                if let Some(sz) = s0.size_code() {
+                    return Some(raw_step(enc_int_3same_scalar(u, opcode, sz, rd, rn, rm)));
+                }
             }
         }
     }
@@ -450,6 +468,11 @@ fn try_parse_int_neon(
                     if !allow_d && matches!(a0, ExtVArr::D1 | ExtVArr::D2) {
                         return Some(Err(CodegenError::unsupported(&format!(
                             "inline asm `{mnemonic}` does not support 64-bit elements"
+                        ))));
+                    }
+                    if matches!(a0, ExtVArr::H2 | ExtVArr::D1) {
+                        return Some(Err(CodegenError::unsupported(&format!(
+                            "inline asm `{mnemonic}` unsupported arrangement"
                         ))));
                     }
                     let word = if matches!(mnemonic, "urecpe" | "ursqrte") {
@@ -670,14 +693,67 @@ fn try_parse_int_neon(
         }
     }
 
-    // Dot product & Matrix multiply: sdot, udot, usdot, smmla, ummla, usmmla
+    // Dot product & Matrix multiply: sdot, udot, usdot, sudot (vector & indexed .4b[0..3]), smmla, ummla, usmmla
     if matches!(
         mnemonic,
-        "sdot" | "udot" | "usdot" | "smmla" | "ummla" | "usmmla"
+        "sdot" | "udot" | "usdot" | "sudot" | "smmla" | "ummla" | "usmmla"
     ) && ops.len() == 3
     {
         let (rd, a0) = parse_vreg_arr(ops[0])?;
         let (rn, a1) = parse_vreg_arr(ops[1])?;
+        // Indexed dot product: `sdot|udot|usdot|sudot vd.2s|4s, vn.8b|16b, vm.4b[0..3]`
+        if matches!(mnemonic, "sdot" | "udot" | "usdot" | "sudot") && ops[2].contains('[') {
+            let t = ops[2].trim();
+            let (before, idx_s) = t.strip_suffix(']')?.split_once('[')?;
+            let (base_reg, arr_s) = before.trim().split_once('.')?;
+            if !arr_s.eq_ignore_ascii_case("4b") {
+                return Some(Err(CodegenError::unsupported(&format!(
+                    "inline asm indexed `{mnemonic}` requires `.4b[0..3]`"
+                ))));
+            }
+            let rm: u8 = base_reg
+                .trim()
+                .to_ascii_lowercase()
+                .strip_prefix('v')?
+                .parse()
+                .ok()?;
+            if rm > 31 {
+                return None;
+            }
+            let idx = match parse_const_imm(idx_s, slots) {
+                Ok(v) if (0..=3).contains(&v) => v as u32,
+                _ => {
+                    return Some(Err(CodegenError::unsupported(&format!(
+                        "inline asm indexed `{mnemonic}` lane index must be 0..=3"
+                    ))));
+                }
+            };
+            let q = match (a0, a1) {
+                (ExtVArr::S2, ExtVArr::B8) => 0u32,
+                (ExtVArr::S4, ExtVArr::B16) => 1u32,
+                _ => {
+                    return Some(Err(CodegenError::unsupported(&format!(
+                        "inline asm indexed `{mnemonic}` requires (2s,8b,4b[i]) or (4s,16b,4b[i])"
+                    ))));
+                }
+            };
+            let base = match mnemonic {
+                "sdot" => 0x0f80_e000u32,
+                "udot" => 0x2f80_e000u32,
+                "usdot" => 0x0f80_f000u32,
+                "sudot" => 0x0f00_f000u32,
+                _ => unreachable!(),
+            };
+            let l = idx & 1;
+            let h = (idx >> 1) & 1;
+            let word = base | (q << 30) | (l << 21) | (h << 11);
+            return Some(raw_step(enc_rd_rn_rm(word, rd, rn, rm)));
+        }
+        if mnemonic == "sudot" {
+            return Some(Err(CodegenError::unsupported(
+                "inline asm `sudot` requires indexed `.4b[0..3]` form",
+            )));
+        }
         let (rm, a2) = parse_vreg_arr(ops[2])?;
         if matches!(mnemonic, "smmla" | "ummla" | "usmmla") {
             if a0 != ExtVArr::S4 || a1 != ExtVArr::B16 || a2 != ExtVArr::B16 {
@@ -990,6 +1066,11 @@ fn try_parse_fp_3same(mnemonic: &str, ops: &[&str]) -> Option<Result<AsmStep, Co
 fn try_parse_fp_2op(mnemonic: &str, ops: &[&str]) -> Option<Result<AsmStep, CodegenError>> {
     // FJCVTZS wD, dN
     if mnemonic == "fjcvtzs" {
+        if ops[0].trim().eq_ignore_ascii_case("wsp") {
+            return Some(Err(CodegenError::unsupported(
+                "inline asm `fjcvtzs` does not accept `wsp`",
+            )));
+        }
         let (rd, is_x) = parse_fixed_gpr(ops[0])?;
         let (rn, sz) = parse_scalar_vreg(ops[1])?;
         if is_x || sz != ScalarVSize::D {
