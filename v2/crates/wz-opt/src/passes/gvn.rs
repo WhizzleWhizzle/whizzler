@@ -3188,7 +3188,7 @@ fn values_equal_on_edge(
     false
 }
 
-fn value_strictly_dominates_block(
+pub(super) fn value_strictly_dominates_block(
     func: &Function,
     dom: &DomTree,
     val: ValueId,

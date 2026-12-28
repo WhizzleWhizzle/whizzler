@@ -20,7 +20,7 @@ use wz_ir::{
 
 use crate::analysis::alias::{BaseObj, PtrDecomp, decompose_ptr};
 use crate::analysis::{CfgInfo, DomTree};
-use crate::passes::gvn::{MemConst, MemEntry, val_dominates_block};
+use crate::passes::gvn::{MemConst, MemEntry, val_dominates_block, value_strictly_dominates_block};
 use crate::passes::util::const_int_of;
 
 const MAX_PRE_PREDS: usize = 12;
@@ -146,9 +146,9 @@ fn is_pred_cold_or_cold_call(func: &Function, module: Option<&Module>, bb: Block
 /// How to materialize `ptr` inside a missing predecessor `mp`.
 #[derive(Clone, Copy)]
 enum HoistPtrPlan {
-    /// `ptr` itself dominates `bb` (hence every predecessor `mp`).
+    /// `ptr` strictly dominates the merge, so it is available in every predecessor.
     Reuse(ValueId),
-    /// `ptr = PtrOffset(base, const_off)` where `base` dominates `bb`.
+    /// Rebuild a merge-local offset from a base that strictly dominates the merge.
     OffsetFrom {
         base: ValueId,
         off_ty: TypeId,
@@ -163,7 +163,7 @@ fn plan_hoist_ptr(
     ptr: ValueId,
     bb: BlockId,
 ) -> Option<HoistPtrPlan> {
-    if val_dominates_block(func, dom, ptr, bb) {
+    if value_strictly_dominates_block(func, dom, ptr, bb) {
         return Some(HoistPtrPlan::Reuse(ptr));
     }
     let meta = func.value_meta(ptr)?;
@@ -180,7 +180,7 @@ fn plan_hoist_ptr(
     }
     let base = resolve_val(replacements, ValueId::new(ops[0]));
     let off_v = resolve_val(replacements, ValueId::new(ops[1]));
-    if !val_dominates_block(func, dom, base, bb) {
+    if !value_strictly_dominates_block(func, dom, base, bb) {
         return None;
     }
     let (off_bits, _) = const_int_of(func, off_v)?;
@@ -846,6 +846,55 @@ mod tests {
         Opcode, TypeId, verify_module,
     };
     use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn gvn_load_pre_rematerializes_merge_local_offset_in_cold_pred() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "field",
+            vec![TypeId::PTR, TypeId::I1],
+            vec![TypeId::I8, TypeId::PTR],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let (p, cond) = (fb.param(0), fb.param(1));
+        let entry = fb.create_block();
+        let hot = fb.create_block();
+        let cold = fb.create_block();
+        let merge = fb.create_block();
+        fb.switch_to_block(entry);
+        let off = fb.const_int(TypeId::I64, 1);
+        fb.branch(cond, hot, cold);
+
+        fb.switch_to_block(hot);
+        let addr = fb.ptr_offset(p, off);
+        let one = fb.const_int(TypeId::I8, 1);
+        fb.store(addr, one, 1);
+        fb.jump(merge);
+        fb.switch_to_block(cold);
+        fb.jump(merge);
+
+        fb.switch_to_block(merge);
+        let addr = fb.ptr_offset(p, off);
+        let val = fb.load(addr, TypeId::I8, 1);
+        fb.ret(&[val, addr]);
+        fb.finish();
+
+        let mut module = mb.finish();
+        module.functions[fid.index()].blocks[cold.index()].cold = true;
+        verify_module(&module).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut module, None).unwrap();
+        verify_module(&module).unwrap();
+
+        // PRE must still forward the hot store and rebuild the address on the cold path.
+        let f = &module.functions[fid.index()];
+        let has = |bb, op| f.block_insts(bb).any(|i| f.insts[i.index()].op == op);
+        assert!(has(cold, Opcode::PtrOffset) && has(cold, Opcode::Load));
+        assert!(!has(merge, Opcode::Load));
+    }
 
     #[test]
     fn gvn_load_pre_eliminates_hot_merge_loads_across_cold_slow_call_bit_exact() {
