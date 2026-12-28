@@ -33,7 +33,7 @@ pub fn classify_subcommand(sub: &str) -> ErrandKind {
 /// The §2.6 table: every subcommand not listed is `Other`.
 const ERRAND_CLASSES: [(ErrandKind, &[&str]); 3] = [
     (ErrandKind::Codegen, &["build", "run", "rustc", "install"]),
-    (ErrandKind::Tests, &["test", "bench"]),
+    (ErrandKind::Tests, &["test", "bench", "nextest"]),
     (ErrandKind::Check, &["check", "clippy", "doc", "rustdoc", "fix", "package", "publish"]),
 ];
 
@@ -212,6 +212,7 @@ mod tests {
             ("install", ErrandKind::Codegen),
             ("test", ErrandKind::Tests),
             ("bench", ErrandKind::Tests),
+            ("nextest", ErrandKind::Tests),
             ("clippy", ErrandKind::Check),
             ("publish", ErrandKind::Check),
             ("fmt", ErrandKind::Other),
