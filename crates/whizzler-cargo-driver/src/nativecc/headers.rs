@@ -677,6 +677,20 @@ pub fn on_disk(cwd: &Path, path: &str) -> PathBuf {
     cwd.join(path)
 }
 
+pub(crate) fn first_unplaced_header<'a>(
+    headers: &'a [HeaderSeen],
+    ladder: &SearchLadder,
+    source: &str,
+    sdk_roots: &[PathBuf],
+) -> Option<&'a HeaderSeen> {
+    headers.iter().find(|header| {
+        let path = Path::new(&header.path);
+        let sdk_metadata = matches!(path.file_name().and_then(|name| name.to_str()), Some("SDKSettings.json" | "SDKSettings.plist"))
+            && path.parent().is_some_and(|parent| sdk_roots.iter().any(|root| root == parent));
+        !sdk_metadata && !header_placed(&header.path, ladder, source)
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -969,6 +983,21 @@ End of search list.\n";
         assert!(!asked.contains(&"src/ang.h".to_string()));
         assert!(asked.contains(&"src/quo.h".to_string()));
         assert!(asked.contains(&"inc/quo.h".to_string()));
+    }
+
+    #[test]
+    fn nativecc_sdk_metadata_needs_no_search_directory() {
+        let ladder = read_ladder(VERBOSE).unwrap();
+        let sdk_roots = vec![PathBuf::from("/sdk")];
+        let seen = |path: &str| vec![HeaderSeen { path: path.into(), sealed: true }];
+        let lost = |headers: &[HeaderSeen]| {
+            first_unplaced_header(headers, &ladder, "src/a.c", &sdk_roots).map(|h| h.path.clone())
+        };
+        assert_eq!(lost(&seen("/sdk/SDKSettings.json")), None);
+        assert_eq!(lost(&seen("/sdk/SDKSettings.plist")), None);
+        for path in ["/elsewhere/SDKSettings.json", "/sdk/other.json"] {
+            assert_eq!(lost(&seen(path)).as_deref(), Some(path));
+        }
     }
 
     #[test]
