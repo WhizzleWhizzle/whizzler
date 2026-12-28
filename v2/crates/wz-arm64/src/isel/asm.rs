@@ -2013,9 +2013,9 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             if ops[0].contains('.') {
                 let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
                 let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
-                if a0 != a1 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) {
+                if a0 != a1 || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2) {
                     return Err(CodegenError::unsupported(&format!(
-                        "inline asm vector `{mnemonic}` requires matching 2s/4s/2d arrangements"
+                        "inline asm vector `{mnemonic}` requires matching 4h/8h/2s/4s/2d arrangements"
                     )));
                 }
                 let op = match mnemonic.as_str() {
