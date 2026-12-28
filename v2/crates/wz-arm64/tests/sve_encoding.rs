@@ -1024,7 +1024,7 @@ fn sve_wzir_e2e_elf64_object_spills_callee_saves_and_dwarf_vg46() {
     let compiled = compile_module(&module, &ctx).expect("Linux SVE compile_module must succeed");
     assert_eq!(compiled.functions.len(), 1);
     let cf = &compiled.functions[0];
-    assert!(!cf.bytes.is_empty() && cf.bytes.len() % 4 == 0);
+    assert!(!cf.bytes.is_empty() && cf.bytes.len().is_multiple_of(4));
 
     // Inspect emitted A64 instruction words for `addvl sp, sp, #-N`, `str z`, `ldr z`,
     // `ptrue`, `ld1w`, `st1w`, and `add z`.

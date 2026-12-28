@@ -1565,9 +1565,10 @@ fn emit_v512_mask_zero_perm(
         let (aliased_idx, other_idx, other_reg) = if dst == v0 && dst == v1 {
             for s in 0..4 {
                 if active[1][s] {
-                    for b in 0..64 {
-                        if ctrls[0][s][b] >= 0x80 && ctrls[1][s][b] < 0x80 {
-                            ctrls[0][s][b] = ctrls[1][s][b];
+                    let [c0, c1] = &mut ctrls;
+                    for (a, &b) in c0[s].iter_mut().zip(&c1[s]) {
+                        if *a >= 0x80 && b < 0x80 {
+                            *a = b;
                         }
                     }
                     active[0][s] = true;
