@@ -85,7 +85,7 @@ pub(crate) fn wholelib_note_checkout(path: &Path) -> Option<PathBuf> {
 }
 
 /// Queries total and available filesystem bytes for `path` (Unix `statvfs`, Windows `GetDiskFreeSpaceExW`).
-fn probe_disk_budget(
+pub(super) fn probe_disk_budget(
     #[cfg_attr(not(any(unix, windows)), allow(unused_variables))] path: &Path,
     depot_on_disk_bytes: u64,
 ) -> DiskBudget {

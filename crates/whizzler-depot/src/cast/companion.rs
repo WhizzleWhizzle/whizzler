@@ -3797,8 +3797,7 @@ impl Depot {
             }
             let mut temp_guard = TempGuard { path: &temp, armed: true };
             let placed = (|| {
-                duplicate_into(&job.src, &temp)?;
-                chmod_path(&temp, if job.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                crate::cow::place_cast_artifact(&job.src, &temp, if job.is_splice { std::ffi::OsStr::new("") } else { std::ffi::OsStr::new(leaf) }, job.executable)?;
                 std::fs::rename(&temp, &job.dest)
             })();
             if let Err(e) = placed {

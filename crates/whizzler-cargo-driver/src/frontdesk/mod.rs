@@ -11,6 +11,7 @@ pub mod plan;
 pub mod retry;
 pub mod shelf_worker;
 pub mod summary;
+pub(crate) mod upkeep;
 
 use std::{
     cell::RefCell,
@@ -1889,6 +1890,7 @@ impl BuildErrand<'_> {
             };
             cast = depot.plan_cast(&request);
         }
+        let mut cast_recorder_spawned = false;
         if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
@@ -1942,7 +1944,8 @@ impl BuildErrand<'_> {
                     hot_listing = Some(listing);
                     hot_env_names = env_names;
                 }
-                if depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err() {
+                cast_recorder_spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
+                if !cast_recorder_spawned {
                     if found.is_suppressed() {
                         let _ = depot.record_cast(found, &[]);
                     } else if let Some(listing) = hot_listing {
@@ -1958,7 +1961,8 @@ impl BuildErrand<'_> {
                 if let Some(cue) = hot_cue_post {
                     crate::hotedit::note_build_async(ctx, &plan, &cue);
                 }
-                if depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_err() {
+                cast_recorder_spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
+                if !cast_recorder_spawned {
                     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
                     crate::hotedit::wait_for_pending_hot_state(&delta_dir);
                     if found.is_suppressed() {
@@ -1974,6 +1978,9 @@ impl BuildErrand<'_> {
         }
         if code == RunCode::OK && cold && !release {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
+        }
+        if code == RunCode::OK && !yard_is_scratch {
+            upkeep::maybe_spawn_post_build_upkeep(ctx, plan.depot.as_ref(), &plan.shelf, &plan.env, cast_recorder_spawned);
         }
         if yard_is_scratch {
             let _ = std::fs::remove_dir_all(&yard);

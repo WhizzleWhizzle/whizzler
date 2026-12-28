@@ -17,12 +17,14 @@ pub const PIN_BOOK_LIMIT_BYTES: u64 = 1 << 20;
 const KEY_FORMAT: &str = "pins_format";
 const KEY_EVERYWHERE: &str = "everywhere";
 const KEY_BY_PROJECT: &str = "by_project";
+const KEY_MAX_SIZE: &str = "max_size";
 
-/// The pins: an optional global depot path and project → depot paths.
+/// The pins: an optional global depot path, project → depot paths, and optional auto-cap spec.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinBook {
     pub everywhere: Option<String>, // global depot path
     pub by_project: BTreeMap<String, String>,
+    pub max_size: Option<String>,   // persistent depot cap spec (`<SIZE>`, `auto`, or `off`)
 }
 
 pub fn pin_book_path(home: &Path) -> PathBuf {
@@ -178,7 +180,15 @@ fn parse_book(text: &str) -> Result<PinBook, String> {
         }
         Some(_) => return Err(format!("{KEY_BY_PROJECT} is not an object")),
     }
-    Ok(PinBook { everywhere, by_project })
+    let max_size = match map.get(KEY_MAX_SIZE) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => return Err(format!("{KEY_MAX_SIZE} is not a string")),
+    };
+    Ok(PinBook { everywhere, by_project, max_size })
 }
 
 /// The exact text `save_pins` writes: pretty JSON, keys sorted, trailing newline.
@@ -191,6 +201,9 @@ pub(crate) fn render_book(book: &PinBook) -> String {
     top.insert(KEY_BY_PROJECT.to_string(), Value::Object(pins));
     if let Some(global) = &book.everywhere {
         top.insert(KEY_EVERYWHERE.to_string(), Value::String(global.clone()));
+    }
+    if let Some(cap) = &book.max_size {
+        top.insert(KEY_MAX_SIZE.to_string(), Value::String(cap.clone()));
     }
     top.insert(KEY_FORMAT.to_string(), Value::from(1));
     let mut text = serde_json::to_string_pretty(&Value::Object(top)).unwrap_or_default();
@@ -430,13 +443,18 @@ mod tests {
     #[test]
     fn pinbook_save_then_strict_reload_round_trips() {
         let home = scratch_dir("pins-save").join("new/home");
-        let mut book = PinBook { everywhere: Some("/fast/depot".into()), ..PinBook::default() };
+        let mut book = PinBook {
+            everywhere: Some("/fast/depot".into()),
+            max_size: Some("20G".into()),
+            ..PinBook::default()
+        };
         book.by_project.insert("/src/b".into(), "/d/b".into());
         book.by_project.insert("/src/a".into(), "/d/a".into());
         save_pins(&home, &book).unwrap();
         assert_eq!(load_pins_strict(&home).unwrap(), Some(book.clone()));
         let text = std::fs::read_to_string(pin_book_path(&home)).unwrap();
         assert!(text.ends_with("}\n"));
+        assert!(text.contains("\"max_size\": \"20G\""));
         assert!(text.find("by_project").unwrap() < text.find("everywhere").unwrap());
         assert!(text.find("\"/src/a\"").unwrap() < text.find("\"/src/b\"").unwrap());
         let leftovers: Vec<_> = std::fs::read_dir(&home)

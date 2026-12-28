@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use wz_runtime::conductor::env_registry::default_on_flag_is_on;
 use wz_runtime::conductor::sha256::Sha256;
 
-use crate::cow::{reflink_or_fail, clones_switched_off, is_cross_device, wants_hard_link, CloneCapability, Duplication};
+use crate::cow::{
+    clones_switched_off, is_cross_device, reflink_or_fail, wants_hard_link, wants_readonly_dep_hard_link,
+    CloneCapability, Duplication,
+};
 use crate::fault::{DepotError, DepotResult, IntegrityFault};
 use crate::fsguard::{
     chmod_path, has_exec_bit, mint_owner_file, open_regular_unfollowed, open_unfollowed, read_capped,
@@ -467,8 +470,10 @@ impl Depot {
         let leaf = path.file_name().unwrap_or_default();
         let executable = has_exec_bit(&src_meta);
         let wants_hl = wants_hard_link(leaf, executable);
+        let wants_ro_hl = wants_readonly_dep_hard_link(leaf, executable);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
-        if !plugin && !wants_hl && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+        let pack_ro_skip = wants_ro_hl && known_cap == Some(CloneCapability::Unsupported);
+        if !plugin && !wants_hl && !pack_ro_skip && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.ingest_packed(path, expected, size);
         }
         let staging = self.dock_path("ingest")?;
@@ -485,6 +490,8 @@ impl Depot {
                 };
                 if cloned {
                     Duplication::Cloned
+                } else if wants_ro_hl && cap == CloneCapability::Unsupported && std::fs::hard_link(path, &staging).is_ok() {
+                    Duplication::HardLinked
                 } else if !plugin && packing_enabled() && packable && cap != CloneCapability::Works {
                     let _ = std::fs::remove_file(&staging);
                     return self.ingest_packed(path, expected, size);
@@ -511,7 +518,7 @@ impl Depot {
                 return Err(DepotError::io("verify", path, e));
             }
         }
-        let mode = if executable || method == Duplication::HardLinked { OBJECT_EXEC_MODE } else { OBJECT_MODE };
+        let mode = if executable || (method == Duplication::HardLinked && wants_hl) { OBJECT_EXEC_MODE } else { OBJECT_MODE };
         if let Err(e) = chmod_path(&staging, mode) {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("protect", &staging, e));
@@ -700,11 +707,13 @@ impl Depot {
         let executable = has_exec_bit(&src_meta);
         let leaf = path.file_name().unwrap_or_default();
         let wants_hl = wants_hard_link(leaf, executable);
+        let wants_ro_hl = wants_readonly_dep_hard_link(leaf, executable);
         let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
         let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
+        let pack_ro_skip = wants_ro_hl && known_cap == Some(CloneCapability::Unsupported);
 
         // Packed path: read once, check needles, hash once, reuse or LZ4-pack.
-        if !wants_hl && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+        if !wants_hl && !pack_ro_skip && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
         }
         // Fast move-in-place for owned dock-staged files when cloning, hard-linking, and
@@ -712,6 +721,7 @@ impl Depot {
         // dock temp file and eliminates 2x write amplification.
         if consume_staged
             && !wants_hl
+            && !wants_ro_hl
             && !(packing_enabled() && packable)
             && matches!(known_cap, Some(CloneCapability::Unsupported))
             && self.can_consume_staged(path, &src_meta)
@@ -730,6 +740,8 @@ impl Depot {
             };
             if cloned {
                 linked_method = Some(Duplication::Cloned);
+            } else if wants_ro_hl && capability == CloneCapability::Unsupported && std::fs::hard_link(path, &staging).is_ok() {
+                linked_method = Some(Duplication::HardLinked);
             } else if packing_enabled() && packable && capability != CloneCapability::Works {
                 let _ = std::fs::remove_file(&staging);
                 return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
@@ -749,7 +761,7 @@ impl Depot {
         }
 
         let (key, actual_size, clean, method) = if let Some(method) = linked_method {
-            let mode = if executable || method == Duplication::HardLinked { OBJECT_EXEC_MODE } else { OBJECT_MODE };
+            let mode = if executable || (method == Duplication::HardLinked && wants_hl) { OBJECT_EXEC_MODE } else { OBJECT_MODE };
             match digest_file_checked(&staging, forbidden, reject_if_dirty) {
                 Ok(Some((file, key, actual_size, clean))) => {
                     if let Err(e) = fchmod_file(&file, mode) {

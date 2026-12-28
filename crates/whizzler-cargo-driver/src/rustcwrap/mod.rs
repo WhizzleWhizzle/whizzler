@@ -41,6 +41,7 @@ pub mod probe_cache;
 pub mod remap;
 pub mod route;
 pub mod staged_shelve;
+pub mod unlink;
 pub mod veto;
 pub mod wzid;
 
@@ -651,6 +652,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     // link failures against `__wz_deferred_` stubs trigger eager recovery even when uncached.
     let capture_diag =
         key.is_some() || job.plugin_unit || (job.line.links_artifact() && !job.handoff.lazy_libs_off);
+    unlink::unlink_shared_outputs_before_compile(job.line);
     let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, capture_diag, active_units);
     drop(seat);
     drop(active_guard);

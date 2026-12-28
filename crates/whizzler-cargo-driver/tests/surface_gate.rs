@@ -88,7 +88,7 @@ const COMMANDS: &[&str] = &[
     "depot",
     "depot info",
     "depot where",
-    "depot trim",
+    "depot trim", "depot cap", "depot sweep",
     "depot audit", "depot doctor", "depot explain",
     "depot share",
     "depot pin",

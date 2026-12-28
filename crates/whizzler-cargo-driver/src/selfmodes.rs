@@ -65,6 +65,29 @@ pub fn prewarm_pool(args: &[OsString]) -> RunCode {
     RunCode::OK
 }
 
+/// `__auto-trim <depot_root> <home>`: enforces the configured depot size cap in the
+/// background under `LatchKind::Trim`. Always exits 0.
+pub fn auto_trim(args: &[OsString]) -> RunCode {
+    if let [depot_root, home] = args {
+        crate::frontdesk::upkeep::run_auto_trim_job(Path::new(depot_root), Path::new(home));
+    }
+    RunCode::OK
+}
+
+/// `__sweep-target <shelf> [<home>]`: removes superseded hashed artifacts older than 1 hour from
+/// a Cargo profile directory in the background. Always exits 0.
+pub fn sweep_target(args: &[OsString]) -> RunCode {
+    match args {
+        [shelf, home] => crate::frontdesk::upkeep::run_sweep_target_job(Path::new(home), Path::new(shelf)),
+        [shelf] => {
+            let home = whizzler_depot::home_base();
+            crate::frontdesk::upkeep::run_sweep_target_job(&home, Path::new(shelf));
+        }
+        _ => {}
+    }
+    RunCode::OK
+}
+
 /// Prepares `prepared` from `prev` unless it already matches, under a per-directory lock
 /// so a background preparer and a fast edit never write the same files at once.
 pub fn stage_now(prev: &Path, prepared: &Path) {

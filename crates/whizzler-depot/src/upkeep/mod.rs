@@ -2,13 +2,24 @@
 //! Every entry point starts with `inspect_root` and never claims or creates a root.
 
 mod audit;
+mod cap;
 mod doctor;
 mod footprint;
+mod sweep;
 mod tally;
 mod trim;
 
+pub use cap::{
+    auto_cap_bytes_for_volume, auto_trim_due, format_cap_policy, mark_auto_trim_ran, parse_cap_spec,
+    resolve_depot_cap, serialize_cap_policy, CapOrigin, DepotCapPolicy, ResolvedCap, AUTO_CAP_FALLBACK_BYTES,
+    AUTO_CAP_MAX_BYTES, AUTO_CAP_MIN_BYTES, AUTO_TRIM_COOLDOWN, ENV_STORE_MAX_SIZE,
+};
 pub use doctor::{DiskBudget, DoctorReport, OrphanWorktreeSummary};
 pub use footprint::measure_footprint;
+pub use sweep::{
+    mark_sweep_ran, sweep_due, sweep_has_candidates, sweep_profile_dir, sweep_stamp_path, SweepPlan, SweepReport,
+    ENV_TARGET_SWEEP, SWEEP_COOLDOWN, SWEEP_GRACE,
+};
 
 use std::fmt;
 use std::path::PathBuf;

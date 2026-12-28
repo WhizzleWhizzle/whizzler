@@ -1668,8 +1668,7 @@ impl Depot {
             let src = bare_root.join(artifact.key.shard()).join(artifact.key.as_str());
             let temp = dir.join(format!(".{leaf}.wz~{pid}.{}", next_seq()));
             let placed = (|| {
-                duplicate_into(&src, &temp)?;
-                chmod_path(&temp, if artifact.executable { RESTORED_EXEC_MODE } else { RESTORED_FILE_MODE })?;
+                crate::cow::place_cast_artifact(&src, &temp, OsStr::new(leaf), artifact.executable)?;
                 replace_file_moving_locked_aside(&temp, &dir.join(leaf))
             })();
             if let Err(e) = placed {

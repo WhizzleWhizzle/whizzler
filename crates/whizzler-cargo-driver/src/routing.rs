@@ -22,6 +22,10 @@ pub const MODE_STAGE_BASE: &str = "__stage-base";
 pub const MODE_NOTE_HOTEDIT: &str = "__note-hotedit";
 /// The first argument of the detached warm-pool prewarm mode.
 pub const MODE_PREWARM_POOL: &str = "__prewarm-pool";
+/// The first argument of the detached automatic depot-cap trim mode.
+pub const MODE_AUTO_TRIM: &str = "__auto-trim";
+/// The first argument of the detached target-profile sweep mode.
+pub const MODE_SWEEP_TARGET: &str = "__sweep-target";
 /// The ccache compiler-check probe alias (Appendix A §4).
 pub const IDENTITY_PROBE_ALIAS: &str = "whizzler-cc-id";
 /// Internal handoff carrying the intercepted compiler alias when a thin wrapper
@@ -51,6 +55,10 @@ pub enum Role {
     NoteHotedit,
     /// Row 5: `__prewarm-pool <job>`.
     PrewarmPool,
+    /// Row 5: `__auto-trim <depot_root> <home>`.
+    AutoTrim,
+    /// Row 5: `__sweep-target <shelf>`.
+    SweepTarget,
     /// Row 6: linker marker set and the first argument is not rustc.
     Linker,
     /// Row 7: wrapper marker set and the first argument names rustc or clippy-driver, or
@@ -253,6 +261,10 @@ fn internal_mode_of(arg: &OsStr) -> Option<Role> {
         Some(Role::NoteHotedit)
     } else if arg == MODE_PREWARM_POOL {
         Some(Role::PrewarmPool)
+    } else if arg == MODE_AUTO_TRIM {
+        Some(Role::AutoTrim)
+    } else if arg == MODE_SWEEP_TARGET {
+        Some(Role::SweepTarget)
     } else {
         None
     }
@@ -378,6 +390,8 @@ mod tests {
         assert_eq!(classify_role(&argv(&["w", "__stage-base", "p", "q"]), &none), Role::StageBase);
         assert_eq!(classify_role(&argv(&["w", "__note-hotedit", "job"]), &none), Role::NoteHotedit);
         assert_eq!(classify_role(&argv(&["w", "__prewarm-pool", "job"]), &none), Role::PrewarmPool);
+        assert_eq!(classify_role(&argv(&["w", "__auto-trim", "/d", "/h"]), &none), Role::AutoTrim);
+        assert_eq!(classify_role(&argv(&["w", "__sweep-target", "/t/debug"]), &none), Role::SweepTarget);
     }
 
     #[test]

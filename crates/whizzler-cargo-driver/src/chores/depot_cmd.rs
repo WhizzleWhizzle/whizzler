@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use whizzler_depot::{
-    AuditMode, Count, Depot, DepotError, PinBook, PinFault, RootChoice, RootOrigin, RootState, Survey, Tally,
-    TrimPlan, iec_size, inspect_root, load_pins_strict, locate_root, locate_root_with, pin_book_path, save_pins,
+    AuditMode, CapOrigin, Count, Depot, DepotCapPolicy, DepotError, PinBook, PinFault, RootChoice, RootOrigin,
+    RootState, Survey, SweepPlan, Tally, TrimPlan, format_cap_policy, iec_size, inspect_root, load_pins_strict,
+    locate_root, locate_root_with, mark_sweep_ran, parse_cap_spec, pin_book_path, resolve_depot_cap, save_pins,
+    serialize_cap_policy, sweep_profile_dir, SWEEP_GRACE,
 };
 
 use super::{print_json, pin_project_home, text_or_json};
@@ -244,6 +246,174 @@ pub fn depot_trim(ctx: &Ctx, m: &Matches) -> RunCode {
         && let Some(excess) = report.shortfall
     {
         ctx.voice.say_warn(&lines::trim_shortfall(&choice.path, &iec_size(excess), &iec_size(target)));
+    }
+    RunCode::OK
+}
+
+// ---- cap -------------------------------------------------------------------------------
+
+fn cap_origin_word(origin: CapOrigin) -> &'static str {
+    match origin {
+        CapOrigin::Env => "env",
+        CapOrigin::PinBook => "pinbook",
+        CapOrigin::Default => "default",
+    }
+}
+
+fn cap_origin_label(origin: CapOrigin) -> &'static str {
+    match origin {
+        CapOrigin::Env => names::STORE_MAX_SIZE,
+        CapOrigin::PinBook => "depot-pins.json",
+        CapOrigin::Default => "default (5% of volume, 5-50 GiB)",
+    }
+}
+
+pub fn depot_cap(ctx: &Ctx, m: &Matches) -> RunCode {
+    let format = text_or_json(m);
+    let choice = locate_root(&ctx.cwd);
+    let env_val = std::env::var_os(names::STORE_MAX_SIZE);
+    if let Some(raw_spec) = m.positionals.first() {
+        let Some(spec_text) = raw_spec.to_str() else {
+            return ctx.voice.usage(&lines::bad_value(
+                &raw_spec.to_string_lossy(),
+                "<SPEC>",
+                "a size such as 20G, auto, or off",
+            ));
+        };
+        let Some(policy) = parse_cap_spec(spec_text) else {
+            return ctx.voice.usage(&lines::bad_value(
+                spec_text,
+                "<SPEC>",
+                "a size such as 20G, auto, or off",
+            ));
+        };
+        let saved = (|| -> Result<(), RunCode> {
+            let mut book = load_book(ctx)?;
+            book.max_size = match policy {
+                DepotCapPolicy::Auto => None,
+                other => Some(serialize_cap_policy(other)),
+            };
+            store_book(ctx, &book)
+        })();
+        if let Err(code) = saved {
+            return code;
+        }
+    }
+    let resolved = resolve_depot_cap(&choice.path, &ctx.home, env_val.as_deref());
+    if let Some(raw_env) = env_val.as_deref().filter(|v| !v.is_empty()) {
+        if resolved.origin == CapOrigin::Env {
+            if m.positionals.first().is_some() {
+                ctx.voice.say_note(&lines::Said {
+                    text: format!(
+                        "{} is set in the environment and overrides the saved depot cap",
+                        names::STORE_MAX_SIZE
+                    ),
+                    hint: None,
+                });
+            }
+        } else {
+            ctx.voice.say_warn(&lines::Said {
+                text: format!(
+                    "ignoring invalid {} value `{}` (expected a size such as 20G, auto, or off)",
+                    names::STORE_MAX_SIZE,
+                    raw_env.to_string_lossy()
+                ),
+                hint: None,
+            });
+        }
+    }
+    match format {
+        ReportFormat::Json => print_json(&serde_json::json!({
+            "root": choice.path.to_string_lossy(),
+            "policy": serialize_cap_policy(resolved.policy),
+            "limit_bytes": resolved.limit_bytes,
+            "origin": cap_origin_word(resolved.origin),
+        })),
+        _ => {
+            let effective = match resolved.limit_bytes {
+                Some(bytes) => iec_size(bytes),
+                None => "unlimited".to_string(),
+            };
+            crate::voice::put_line(&format!(
+                "depot cap: {} (effective {}, source: {})",
+                format_cap_policy(resolved.policy),
+                effective,
+                cap_origin_label(resolved.origin),
+            ));
+        }
+    }
+    RunCode::OK
+}
+
+// ---- sweep -----------------------------------------------------------------------------
+
+fn resolve_sweep_shelf(ctx: &Ctx, m: &Matches) -> PathBuf {
+    let profile = m.text("--profile").unwrap_or("dev");
+    let folder = crate::frontdesk::plan::profile_folder(profile);
+    if let Some(dir_arg) = m.value("--dir") {
+        let dir = whizzler_depot::absolutise_cli_path(dir_arg, &ctx.cwd);
+        if dir.join("deps").is_dir() && m.text("--profile").is_none() {
+            return dir;
+        }
+        if dir.join(".cargo-lock").is_file() || dir.join(folder).is_dir() {
+            return dir.join(folder);
+        }
+        return dir.join("target").join(folder);
+    }
+    if let Some(target_dir) = std::env::var_os(names::CARGO_TARGET_DIR)
+        .or_else(|| std::env::var_os(names::CARGO_BUILD_TARGET_DIR))
+        .filter(|v| !v.is_empty())
+    {
+        let target = whizzler_depot::absolutise_cli_path(&target_dir, &ctx.cwd);
+        return target.join(folder);
+    }
+    pin_project_home(ctx, m).join("target").join(folder)
+}
+
+pub fn depot_sweep(ctx: &Ctx, m: &Matches) -> RunCode {
+    let format = text_or_json(m);
+    let grace = m.text("--unused-for").and_then(age_from_text).unwrap_or(SWEEP_GRACE);
+    let dry_run = m.has("--dry-run");
+    let shelf = resolve_sweep_shelf(ctx, m);
+    let report = match sweep_profile_dir(&shelf, &SweepPlan { grace, dry_run }) {
+        Ok(report) => report,
+        Err(e) => return ctx.voice.failure(&lines::depot_failed("sweep", &e.to_string())),
+    };
+    if !dry_run && !report.skipped_busy {
+        mark_sweep_ran(&ctx.home, &shelf);
+    }
+    match format {
+        ReportFormat::Json => print_json(&serde_json::json!({
+            "shelf": shelf.to_string_lossy(),
+            "groups_removed": report.groups_removed,
+            "files_removed": report.files_removed,
+            "bytes_freed": report.bytes_freed,
+            "grace_spared": report.grace_spared,
+            "pinned_spared": report.pinned_spared,
+            "skipped_busy": report.skipped_busy,
+            "dry_run": report.dry_run,
+        })),
+        _ => {
+            if report.skipped_busy {
+                crate::voice::put_line(&format!("skipped sweep of {} (build lock active)", shelf.display()));
+            } else {
+                let verb = if dry_run { "dry-run: would sweep" } else { "swept" };
+                let mut msg = format!(
+                    "{verb} {} superseded group(s), {} file(s) ({}) from {}",
+                    report.groups_removed,
+                    report.files_removed,
+                    iec_size(report.bytes_freed),
+                    shelf.display(),
+                );
+                if report.grace_spared > 0 || report.pinned_spared > 0 {
+                    msg.push_str(&format!(
+                        " ({} spared by grace, {} pinned)",
+                        report.grace_spared, report.pinned_spared
+                    ));
+                }
+                crate::voice::put_line(&msg);
+            }
+        }
     }
     RunCode::OK
 }

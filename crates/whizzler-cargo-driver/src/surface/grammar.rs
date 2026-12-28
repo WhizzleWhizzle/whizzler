@@ -190,8 +190,8 @@ pub const CHECKUP: VerbSheet = VerbSheet {
 };
 
 pub const DEPOT: VerbSheet = VerbSheet {
-    usage: &["depot [info|where|trim|audit|doctor|explain|share|pin|unpin] [options]"],
-    subcommands: &["info", "where", "trim", "audit", "doctor", "explain", "share", "pin", "unpin"],
+    usage: &["depot [info|where|trim|cap|sweep|audit|doctor|explain|share|pin|unpin] [options]"],
+    subcommands: &["info", "where", "trim", "cap", "sweep", "audit", "doctor", "explain", "share", "pin", "unpin"],
     default_sub: Some("info"),
     ..command(
         &["depot"],
@@ -254,6 +254,52 @@ pub const DEPOT_TRIM: VerbSheet = VerbSheet {
          combined: age first, then least-recently-used entries until the size fits. It covers the main depot, the \
          C/C++ cache, build-script entries and $WHIZZLER_HOME/cache, and prints the entries and bytes freed. \
          Anything used within the last hour is kept.",
+    )
+};
+
+pub const DEPOT_CAP: VerbSheet = VerbSheet {
+    usage: &["depot cap [<SPEC>] [--format <FORMAT>]"],
+    flags: &[FORMAT_TEXT_JSON],
+    positionals: &[OperandSheet { name: "SPEC", required: false, many: false }],
+    ..command(
+        &["depot", "cap"],
+        "Show or configure the automatic depot size cap (<SIZE>, auto, or off).",
+        "Without SPEC it shows the active automatic cap policy, effective byte limit and source. Passing a size \
+         (such as 20G), auto (5% of volume clamped to 5-50 GiB) or off persists it to $WHIZZLER_HOME/depot-pins.json. \
+         WHIZZLER_STORE_MAX_SIZE overrides the saved setting.",
+    )
+};
+
+pub const DEPOT_SWEEP: VerbSheet = VerbSheet {
+    usage: &["depot sweep [--dir <DIR>] [--profile <PROFILE>] [--unused-for <AGE>] [--dry-run] [--format <FORMAT>]"],
+    flags: &[
+        DIR_OPTION_SHEET,
+        SurfaceSwitch {
+            long: "--profile",
+            short: None,
+            value: Some(("PROFILE", SwitchOperand::Free)),
+            help: "Cargo profile directory to sweep: dev/debug, release, or a custom profile name (default: debug)",
+        },
+        SurfaceSwitch {
+            long: "--unused-for",
+            short: None,
+            value: Some(("AGE", SwitchOperand::Age)),
+            help: "Minimum age for superseded target/ artifacts before removal (default: 1h)",
+        },
+        SurfaceSwitch {
+            long: "--dry-run",
+            short: None,
+            value: None,
+            help: "Compute exact superseded target/ groups and bytes without deleting anything",
+        },
+        FORMAT_TEXT_JSON,
+    ],
+    ..command(
+        &["depot", "sweep"],
+        "Remove superseded hashed test binaries and stale deps from a target/ profile directory.",
+        "Always keeps the newest hash per crate/binary prefix, top-level executables, and outputs pinned by \
+         hot-state.json or .wz-noop-seal, and skips if Cargo holds .cargo-lock. Runs automatically in the background \
+         unless WHIZZLER_TARGET_SWEEP=0.",
     )
 };
 
@@ -615,6 +661,8 @@ pub const COMMANDS: &[VerbSheet] = &[
     DEPOT_INFO,
     DEPOT_WHERE,
     DEPOT_TRIM,
+    DEPOT_CAP,
+    DEPOT_SWEEP,
     DEPOT_AUDIT,
     DEPOT_DOCTOR,
     DEPOT_EXPLAIN,
