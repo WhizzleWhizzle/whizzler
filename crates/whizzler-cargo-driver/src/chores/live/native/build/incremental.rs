@@ -30,6 +30,58 @@ struct Job {
     dependencies: Dependencies,
 }
 
+fn compiler(program: &std::ffi::OsStr, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    crate::envplan::user_child_env().apply(&mut cmd);
+    cmd.current_dir(dir).stdin(Stdio::null());
+    cmd
+}
+
+impl Job {
+    fn run_image(&mut self, link_args: &[String]) -> io::Result<Output> {
+        if link_args.is_empty() {
+            return self.cmd.output();
+        }
+        let original = self.cmd.get_args().len();
+        if let Ok(output) = self.cmd.args(link_args).output()
+            && output.status.success()
+        {
+            return Ok(output);
+        }
+        // A stale linker path or an incompatible SDK must not lose a
+        // replacement. Retry the original invocation, including diagnostics.
+        let dir = self.cmd.get_current_dir().expect("private compiler cwd");
+        compiler(self.cmd.get_program(), dir)
+            .args(self.cmd.get_args().take(original))
+            .output()
+    }
+}
+
+#[test]
+fn image_link_retry_preserves_original_arguments_and_diagnostics() {
+    let mut cmd = compiler("/bin/sh".as_ref(), Path::new("/"));
+    cmd.args([
+        "-c",
+        r#"if [ "$#" -gt 1 ]; then echo "bad linker" >&2; exit 1; fi
+           printf "%s" "$1" >&2"#,
+        "rustc",
+        "source with spaces.rs",
+    ]);
+    let mut job = Job {
+        key: (0, true),
+        cmd,
+        file: PathBuf::new(),
+        depinfo: PathBuf::new(),
+        dependencies: Dependencies {
+            revisions: Vec::new(),
+            registry_only: None,
+        },
+    };
+    let result = job.run_image(&["-Clinker=missing".into()]).unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stderr, b"source with spaces.rs");
+}
+
 struct Batch<'a> {
     revision: usize,
     timing: &'a mut Timing,
@@ -159,12 +211,13 @@ pub unsafe extern "C" fn wz_{0}_bind(
         // Bound parallelism even for a patch reaching hundreds of crates.
         let mut images = batch.images.into_iter();
         while let Some(mut first) = images.next() {
+            let link_args = &self.image_link_args;
             batch.timing.enter("rustc_cdylib");
             if let Some(mut second) = images.next() {
                 let (a, b) = thread::scope(|scope| -> io::Result<_> {
-                    let worker =
-                        thread::Builder::new().spawn_scoped(scope, || second.cmd.output())?;
-                    let a = first.cmd.output();
+                    let worker = thread::Builder::new()
+                        .spawn_scoped(scope, || second.run_image(link_args))?;
+                    let a = first.run_image(link_args);
                     let b = worker
                         .join()
                         .map_err(|_| io::Error::other("native link worker failed"))?;
@@ -174,7 +227,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
                 self.record(first, a?, revision, batch.diagnostics)?;
                 self.record(second, b?, revision, batch.diagnostics)?;
             } else {
-                let output = first.cmd.output()?;
+                let output = first.run_image(link_args)?;
                 batch.timing.enter("link_setup");
                 self.record(first, output, revision, batch.diagnostics)?;
             }
@@ -244,9 +297,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
         let depinfo = out.join(format!("{name}.d"));
         let unit = &self.units[index];
         let dir = self.root.join("code");
-        let mut cmd = Command::new(&self.tc.rustc);
-        crate::envplan::user_child_env().apply(&mut cmd);
-        cmd.current_dir(&dir).stdin(Stdio::null());
+        let mut cmd = compiler(self.tc.rustc.as_os_str(), &dir);
         cmd.args([
             "--extern",
             "wz_native_guest=../guest/libwz_native_guest.rlib",

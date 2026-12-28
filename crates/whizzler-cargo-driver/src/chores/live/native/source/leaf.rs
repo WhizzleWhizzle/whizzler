@@ -130,6 +130,7 @@ fn export(
 #[derive(Default)]
 struct Proof {
     args: Names,
+    str_args: Names,
     receivers: Names,
 }
 
@@ -143,6 +144,12 @@ impl Proof {
             let FnArg::Typed(t) = arg else { return None };
             let Pat::Ident(p) = &*t.pat else { return None };
             proof.args.insert(name(&p.ident));
+            if let syn::Type::Reference(r) = &*t.ty
+                && r.mutability.is_none()
+                && matches!(&*r.elem, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("str"))
+            {
+                proof.str_args.insert(name(&p.ident));
+            }
         }
         let old = syn::parse_str::<Block>(before).ok()?;
         for block in [&old, &*f.block] {
@@ -171,6 +178,36 @@ impl Proof {
                     && p.path
                         .get_ident()
                         .is_some_and(|id| self.args.contains(&name(id)))
+            }
+            // Only inherent methods with an exact &str receiver. Autoderef
+            // (e.g. from String), chains and extension traits can depend on
+            // imports. Scope::resolve also rejects a shadowed str type.
+            Expr::MethodCall(c) => {
+                let Expr::Path(p) = &*c.receiver else {
+                    return false;
+                };
+                c.attrs.is_empty()
+                    && c.turbofish.is_none()
+                    && c.args.is_empty()
+                    && p.attrs.is_empty()
+                    && p.qself.is_none()
+                    && p.path
+                        .get_ident()
+                        .is_some_and(|id| self.str_args.contains(&name(id)))
+                    && matches!(
+                        name(&c.method).as_str(),
+                        "trim"
+                            | "trim_start"
+                            | "trim_end"
+                            | "len"
+                            | "is_empty"
+                            | "as_bytes"
+                            | "is_ascii"
+                            | "to_ascii_uppercase"
+                            | "to_ascii_lowercase"
+                            | "to_uppercase"
+                            | "to_lowercase"
+                    )
             }
             Expr::Call(c) if c.attrs.is_empty() => {
                 let Expr::Path(p) = &*c.func else {

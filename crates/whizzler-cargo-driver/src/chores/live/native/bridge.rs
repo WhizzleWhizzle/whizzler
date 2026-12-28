@@ -197,14 +197,25 @@ impl Bridge {
         }
         let output = &self.output;
         let args = args.join(",");
-        let wait = if self.asynchronous { ".await" } else { "" };
+        let (start, wait) = if self.asynchronous {
+            (
+                "let bytes=bytes.to_vec();
+    crate::__wz::guest::start(async move {
+        let mut __wz_in=bytes.as_slice();",
+                ".await",
+            )
+        } else {
+            ("crate::__wz::guest::start_sync(bytes, |mut __wz_in| {", "")
+        };
+        // This source can also be compiled as an rlib for a dependent
+        // image. Only the defining image should emit the entry point.
         format!(
             r#"
+#[cfg(wz_image_{key})]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wz_{key}_{id}(p:*const ::std::primitive::u8, n: ::std::primitive::usize)->crate::__wz::abi::Task {{
-    let bytes=unsafe{{::std::slice::from_raw_parts(p,n)}}.to_vec();
-    crate::__wz::guest::start(async move {{
-        let mut __wz_in=bytes.as_slice();
+    let bytes=unsafe{{::std::slice::from_raw_parts(p,n)}};
+    {start}
         {decode}
         ::std::assert!(__wz_in.is_empty());
         let result: {output} = self::{name}({args}){wait};

@@ -10,6 +10,22 @@ fn diff(base: &str, next: &str) -> io::Result<Patch> {
 }
 
 #[test]
+fn only_images_export_entries_and_only_async_bodies_need_their_own_future() {
+    let base = r#"
+        fn now(n: u32) -> u32 { n + 1 }
+        async fn later(n: u32) -> u32 { n + 1 }
+        fn main() {}
+    "#;
+    let patch = diff(base, &base.replace("n + 1", "n + 2")).unwrap();
+    let code = String::from_utf8(patch.files.read(&PathBuf::from("src/main.rs")).unwrap()).unwrap();
+    syn::parse_str::<syn::File>(&code).unwrap();
+    assert_eq!(code.matches("#[cfg(wz_image_test)]").count(), 2);
+    assert_eq!(code.matches("guest::start_sync(").count(), 1);
+    assert_eq!(code.matches("guest::start(async move").count(), 1);
+    assert!(code.contains("self::later(__wz_arg0).await"));
+}
+
+#[test]
 fn selected_context_preserves_inherent_aliases_and_rebuilds_each_entry_once() {
     let base = r#"
         mod plan {
@@ -170,6 +186,42 @@ fn leaf_diff(root: &str, before: &str, after: &str) -> io::Result<Patch> {
         &Default::default(),
     );
     layout.diff(&base, &files(after), "test")
+}
+
+#[test]
+fn independent_string_methods_drop_unused_imports_only_for_exact_receivers() {
+    let root = "mod compute; fn main() {}";
+    let before = r#"
+        use labels::metric as distance;
+        pub fn query(s: &str) -> String { format!("old:{}", s.trim()) }
+    "#;
+    let after = before
+        .replace("old:{}", "new:{}")
+        .replace("trim()", "to_uppercase()");
+    let patch = leaf_diff(root, before, &after).unwrap();
+    assert!(patch.registry_only[&0].is_empty());
+    let code = String::from_utf8(patch.files.read(&PathBuf::from("src/main.rs")).unwrap()).unwrap();
+    assert!(code.contains("s.to_uppercase()"));
+    assert!(!code.contains("labels"));
+
+    // Either body may depend on a local trait or a shadowed type. These
+    // changes must use normal dependency analysis or be refused.
+    for other in [
+        before.replace("s.trim()", "s.extension()"),
+        before.replace("s.trim()", "s.trim().len()"),
+        before.replace("s.trim()", "s.trim(0)"),
+        before.replace("&str", "&String"),
+        format!("use local::Text as str; {before}"),
+    ] {
+        let changed = other
+            .replace("old:", "new:")
+            .replace("s.extension()", "s.trim()");
+        for (a, b) in [(&other, &changed), (&changed, &other)] {
+            if let Ok(patch) = leaf_diff(root, a, b) {
+                assert!(patch.registry_only.is_empty(), "accepted {a} -> {b}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -179,7 +179,7 @@ fn xcode_ld_cache_key(env: &ConductorEnv, xcode_select_link: &Path, xcode_defaul
 /// completely. Returns `None` when `TOOLCHAINS` is set, a custom `cc` sits ahead of
 /// `/usr/bin/cc` on `PATH`, or resolution fails.
 #[cfg(target_os = "macos")]
-fn resolve_macos_ld_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_macos_ld_cached(home: &Path, env: &ConductorEnv, self_exe: &Path) -> Option<PathBuf> {
     if env.present_value("TOOLCHAINS").is_some() {
         return None;
     }

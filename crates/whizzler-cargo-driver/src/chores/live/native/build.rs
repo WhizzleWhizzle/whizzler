@@ -39,6 +39,37 @@ pub(super) struct Build {
     features: Vec<String>,
     inputs: Inputs,
     outputs: incremental::Outputs,
+    image_link_args: Vec<String>,
+}
+
+// Generated images have a closed set of rustc options and no native link
+// directives. Registry archives can hide native dependencies, so keep the
+// ordinary compiler driver for those sessions and for custom toolchains.
+#[cfg(target_os = "macos")]
+fn image_link_args(ctx: &Ctx, tc: &ToolchainPick, units: &[Unit]) -> Option<Vec<String>> {
+    use crate::rustcwrap::inject::{macos_ld_environment_supported, macos_platform_version};
+    let env = crate::envplan::user_child_env();
+    if tc.host != "aarch64-apple-darwin"
+        || !matches!(ctx.knobs.linker.as_deref(), None | Some("auto" | "ld64"))
+        || units
+            .iter()
+            .any(|u| u.flags.iter().any(|f| f == "--extern"))
+        || env.present_value("MACOSX_DEPLOYMENT_TARGET").is_some()
+        || !macos_ld_environment_supported(&env, Path::new("/usr/local/lib"))
+    {
+        return None;
+    }
+    let ld = crate::frontdesk::resolve_macos_ld_cached(&ctx.home, &env, &ctx.self_exe)?;
+    // Without clang, rustc writes the deployment target as the SDK version.
+    let (min, sdk) = macos_platform_version(&env, Some(&ld))?;
+    Some(vec![
+        format!("-Clinker={}", ld.to_str()?),
+        "-Clinker-flavor=ld".into(),
+        "-Clink-arg=-platform_version".into(),
+        "-Clink-arg=macos".into(),
+        format!("-Clink-arg={min}"),
+        format!("-Clink-arg={sdk}"),
+    ])
 }
 
 // The loader keeps successful handles open. Unlink the scratch files after
@@ -578,6 +609,10 @@ impl Build {
         Ok((
             Self {
                 root: root.to_owned(),
+                #[cfg(target_os = "macos")]
+                image_link_args: image_link_args(ctx, &tc, &units).unwrap_or_default(),
+                #[cfg(not(target_os = "macos"))]
+                image_link_args: Vec::new(),
                 tc,
                 units,
                 bin,

@@ -67,3 +67,11 @@ pub fn start<F: Future<Output = Vec<u8>> + Send + 'static>(f: F) -> Task {
         free: free::<F>,
     }
 }
+
+// Compile one poll/free pair into the session runtime for all synchronous
+// entries. Copy before returning across the ABI, but still run user code
+// under the host's first poll and its panic boundary.
+pub fn start_sync(input: &[u8], call: fn(&[u8]) -> Vec<u8>) -> Task {
+    let bytes = input.to_vec();
+    start(async move { call(&bytes) })
+}

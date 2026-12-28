@@ -578,6 +578,14 @@ fn resolve_direct_ld64_platform_version(
     if user_set_platform {
         return None;
     }
+    macos_platform_version(env, ld)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_platform_version(
+    env: &ConductorEnv,
+    ld: Option<&Path>,
+) -> Option<(String, String)> {
     let sdk_dir = env
         .present_value(names::SDKROOT)
         .or_else(|| env.present_value(names::CC_SDK))
@@ -713,6 +721,17 @@ pub(crate) fn direct_macos_ld64_eligible(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_ld_environment_supported(env: &ConductorEnv, usr_local_lib: &Path) -> bool {
+    // clang honors extra library paths and toolchain choices that ld doesn't.
+    env.present_value("TOOLCHAINS").is_none()
+        && env.present_value("LIBRARY_PATH").is_none()
+        && !usr_local_lib.is_dir()
+        && env.present_value(names::SDKROOT).is_none_or(|raw| {
+            raw.to_str().is_some() && is_valid_macos_sdk_dir(Path::new(raw))
+        })
+}
+
+#[cfg(target_os = "macos")]
 fn direct_macos_ld64_eligible_with_usr_local_lib(
     host: &str,
     target: &str,
@@ -724,12 +743,7 @@ fn direct_macos_ld64_eligible_with_usr_local_lib(
     if host != "aarch64-apple-darwin" || target != "aarch64-apple-darwin" || !line.links_artifact() {
         return None;
     }
-    // `clang` respects `TOOLCHAINS`, `LIBRARY_PATH`, and implicit `/usr/local/lib`,
-    // whereas direct `ld64` does not.
-    if env.present_value("TOOLCHAINS").is_some()
-        || env.present_value("LIBRARY_PATH").is_some()
-        || usr_local_lib.is_dir()
-    {
+    if !macos_ld_environment_supported(env, usr_local_lib) {
         return None;
     }
     // 2. Crate types strictly within `{bin, test, proc-macro, dylib}`.
@@ -759,17 +773,10 @@ fn direct_macos_ld64_eligible_with_usr_local_lib(
     if has_clang_driver_only_link_flag(line) {
         return None;
     }
-    // 6. Validated executable `__WHIZZLER_MACOS_LD`, and if `SDKROOT` is set it must
-    //    be a valid absolute macOS SDK directory (rejecting symbolic names like `macosx`).
+    // 6. Validated executable `__WHIZZLER_MACOS_LD`.
     let ld = env.present_value(names::MACOS_LD).and_then(|v| v.to_str()).map(PathBuf::from)?;
     if !is_executable_file(&ld) {
         return None;
-    }
-    if let Some(raw_sdk) = env.present_value(names::SDKROOT) {
-        let sdk = Path::new(raw_sdk);
-        if !is_valid_macos_sdk_dir(sdk) || sdk.to_str().is_none() {
-            return None;
-        }
     }
     Some(ld)
 }
