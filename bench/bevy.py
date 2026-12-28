@@ -25,6 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 
+TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.101.0")
 BEVY_REPO = "https://github.com/bevyengine/bevy.git"
 BEVY_TAG = "v0.18.1"
 BEVY_COMMIT = "f667c282dad2c1419afb5836ded22a3ec263970e"
@@ -32,6 +33,11 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "target/release"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"
 EXE = ".exe" if sys.platform == "win32" else ""
+CORE_NAME = (
+    "whizzler_core.dll"
+    if sys.platform == "win32"
+    else f"libwhizzler_core.{'dylib' if sys.platform == 'darwin' else 'so'}"
+)
 BACKEND_NAME = (
     "rustc_codegen_whizzler_v2.dll"
     if sys.platform == "win32"
@@ -53,7 +59,7 @@ def fast_patched(output: str) -> bool:
 
 def detect_toolchain() -> str:
     rustc = subprocess.check_output(
-        ["rustup", "which", "--toolchain", "nightly-2026-11-13", "rustc"], text=True
+        ["rustup", "which", "--toolchain", TOOLCHAIN, "rustc"], text=True
     ).strip()
     return str(Path(rustc).parent)
 
@@ -88,7 +94,7 @@ def clean_env(toolchain: str, sdkroot: str | None, disable_kache: bool) -> dict[
         or not k.startswith(("WHIZZLER", "__WHIZZLER", "CARGO_", "RUST", "KACHE_", "SCCACHE"))
     }
     env["PATH"] = os.pathsep.join(p for p in (toolchain, env.get("PATH", "")) if p)
-    env["RUSTUP_TOOLCHAIN"] = "nightly-2026-11-13"
+    env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
     if sdkroot:
         env["SDKROOT"] = sdkroot
     if disable_kache:
@@ -194,6 +200,10 @@ def main() -> None:
         env_wz = clean_env(toolchain, sdkroot, disable_kache=True)
         env_wz["TEMP"] = env_wz["TMP"] = env_wz["TMPDIR"] = str(scratch_tmp)
         env_wz["WHIZZLER_HOME"] = str(home_wz)
+        for core_cand in (TOOLS / CORE_NAME, V2_RELEASE / CORE_NAME):
+            if core_cand.is_file():
+                env_wz["WHIZZLER_CORE_LIB"] = str(core_cand)
+                break
 
         # Fetch crates.io dependencies once before timing cold builds.
         print("Fetching Bevy crate dependencies (untimed)...", flush=True)

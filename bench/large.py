@@ -30,7 +30,7 @@ BACKEND_NAME = (
     if sys.platform == "win32"
     else f"librustc_codegen_whizzler_v2.{'dylib' if sys.platform == 'darwin' else 'so'}"
 )
-NIGHTLY = "nightly-2026-11-13"
+NIGHTLY = os.environ.get("BENCH_TOOLCHAIN", "1.101.0")
 
 
 def environment(work, cargo, forge, scratch_tmp=None):

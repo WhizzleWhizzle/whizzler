@@ -39,7 +39,7 @@ from typing import Any
 
 USER_AGENT = "whizzler-top500-verifier/2.0 (https://github.com/WhizzleWhizzle/whizzler)"
 CRATES_IO_URL = "https://crates.io/api/v1/crates?sort=downloads&per_page=100&page={page}"
-DEFAULT_TOOLCHAIN = "nightly-2026-11-13"
+DEFAULT_TOOLCHAIN = "1.101.0"
 DEFAULT_TIMEOUT_SECS = 300
 DEFAULT_PROFILES = ("debug", "release")
 VALID_PROFILES = ("debug", "release")
@@ -780,6 +780,19 @@ def make_whizzler_env(
     env["WHIZZLER_HOME"] = str(whizzler_home)
     plugin_key = "WHIZZLER_V2_PLUGIN" if (codegen == "whizzler-v2" or "whizzler_v2" in plugin_path.name) else "WHIZZLER_PLUGIN"
     env[plugin_key] = str(plugin_path)
+    core_leaf = "whizzler_core.dll" if sys.platform == "win32" else (
+        "libwhizzler_core.dylib" if sys.platform == "darwin" else "libwhizzler_core.so"
+    )
+    for core_cand in (plugin_path.parent / core_leaf, Path(__file__).resolve().parent.parent / "target" / "release" / core_leaf):
+        if core_cand.is_file():
+            env["WHIZZLER_CORE_LIB"] = str(core_cand)
+            break
+    core_manifest = plugin_path.parent / "core.manifest.json"
+    if core_manifest.is_file():
+        dst_manifest = whizzler_home / "backend" / "core.manifest.json"
+        if not dst_manifest.is_file():
+            dst_manifest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(core_manifest, dst_manifest)
     if whizzlerd_path is not None:
         env["WHIZZLER_POOL_EXE"] = str(whizzlerd_path)
     env["WHIZZLER_PLUGIN_ALLOW_UNTRUSTED"] = "1"
