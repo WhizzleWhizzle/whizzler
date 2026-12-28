@@ -2,13 +2,13 @@
 > **[We’re still in Beta]**
 > **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
 >
+> - **100% coverage of tracked `stdarch` names.** Whizzler recognizes [all 3,795 ARM64 and x86/x86-64 intrinsic names](CHANGELOG.md#stdarch-intrinsic-coverage) in its Rust 1.101.0 tests, including SVE, SVE2, AVX-VNNI, AVX-512, and AMX.
 > - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16, and selected SVE and SME instructions.
 > - **Faster binaries.** Compared with Cargo/LLVM builds on Apple M4 Pro, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast with identical outputs.
 > - **Hot reload & in-place fast edits.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` (vs **575 ms** restarting), and small edits can [update your app or test binary in place](docs/usage-and-store.md#fast-edits) without a full relink.
+> - **Backend support.** Whizzler lowers Wasm32 SIMD and atomics, Wasm exception handling, and assembly with branch targets. The native backends also support C variadics, `f16`, software `f128`, and Linux GNU cross-linking.
 >
-> - **Backend support.** Whizzler lowers ARM64 SVE and SVE2, Wasm32 SIMD and atomics, Wasm exception handling, and assembly with branch targets. The native backends also support C variadics, `f16`, software `f128`, and Linux GNU cross-linking.
->
-> **Coverage limits.** Whizzler passes **5,798 / 5,798 (100.0%)** host-compatible Top-3,000 crates.io builds with `0` LLVM fallbacks ([Top 3,000 Crates Report](docs/benchmarks-top3000.md)). This host build result does not measure execution across every target or intrinsic.
+> **Coverage limits.** The [Top 3,000 Crates Report](docs/benchmarks-top3000.md) recorded **5,798 / 5,798 (100.0%)** host-compatible builds with **zero LLVM fallbacks**. Neither the name checks nor the host builds verify execution of every intrinsic on every target.
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
@@ -39,6 +39,16 @@
 
 ---
 
+## v1.0.6 preview · Backend coverage
+
+| Area | Result | Details |
+|---|---:|---|
+| [`stdarch` intrinsic names](CHANGELOG.md#stdarch-intrinsic-coverage) | **3,795 / 3,795 (100%)** | Rust 1.101.0 tests cover 940 non-SVE ARM64 names, 1,734 ARM64 SVE/SVE2 names, and 1,121 x86/x86-64 names. |
+| Native assembly | **3,531 ISA forms** | Tests compare 2,253 x86-64 and 1,278 ARM64 instruction forms byte for byte with `llvm-mc`. Whizzler supports `asm_goto`, `asm_goto_with_outputs`, and `global_asm!`. The shared pure-Rust `wz-asm` assembler handles GAS macros, CFI, and SEH. |
+| Native ABI | C variadics, `f16`, software `f128` | Includes `va_start` and `va_arg`, ELF `TLSGD` and `TLSDESC`, and Windows ARM64 TLS. |
+
+**Wasm32.** Tests run SIMD, atomics, and exception handling in V8. Strict SIMD fused multiply-add requires `fmaf` for `f32` lanes and `fma` for `f64` lanes. Link a compatible math library or supply these functions as Wasm imports. Explicit relaxed multiply-add uses the relaxed SIMD instruction.
+
 ## v1.0.5 · Top 3,000 crates and `stdarch` support
 
 | Milestone | Result | Details |
@@ -46,10 +56,7 @@
 | **Top 3,000 crates.io (Debug & Release)** | **5,798 / 5,798 (100.0%)** | Every host-compatible build passes under `WHIZZLER_STRICT=1` across **261,549** verified artifacts ([Full Top 3,000 Report](docs/benchmarks-top3000.md)) |
 | **Faster than Cargo across crates.io** | **1.41× / 2.21×** | **1.41×** aggregate Cold Debug across 2,897 crates (`4,625.69 s` vs `6,513.54 s`, **31.5 min saved**, **99.8%** `>= 1.00×`) · **2.21×** Release on flagship heavy crates |
 | **LLVM Fallbacks** | **0** | Zero LLVM fallbacks and **0** unresolved `llvm.*` symbols across every compiled `.rlib`, `.o`, `.dylib`, and binary |
-| **`std::arch` coverage** | **1,734 SVE and SVE2 names** | The resolver checks names from Rust 1.101.0. Separate tests check selected ARM64 instructions against LLVM and run Wasm32 SIMD, atomics, and exception handling in V8. x86-64 coverage includes SSE through AVX2. |
-| **Native Assembly & ABI Coverage** | **3,531 ISA forms** | Shared pure-Rust `wz-asm` GAS crate (macros/CFI/SEH), `asm_goto` + `asm_goto_with_outputs`, x86-64 & ARM64 `global_asm!`, 2,253 x86-64 + 1,278 ARM64 v1.2 ISA forms verified bit-for-bit against `llvm-mc`, C-variadics (`va_start`/`va_arg`), `f16`/`f128`, ELF `TLSGD`/`TLSDESC`, and Windows ARM64 TLS |
-
-**Wasm linking.** Strict SIMD fused multiply-add requires `fmaf` for `f32` lanes and `fma` for `f64` lanes. Link a compatible math library or supply these functions as Wasm imports. Explicit relaxed multiply-add uses the relaxed SIMD instruction.
+| **`stdarch` intrinsics** | **Native lowering** | v1.0.5 covered non-SVE ARM64 intrinsics and x86-64 intrinsics from SSE through AVX2. |
 
 ---
 
