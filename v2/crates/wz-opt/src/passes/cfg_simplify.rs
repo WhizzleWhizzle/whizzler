@@ -366,13 +366,13 @@ impl FunctionPass for CfgSimplifyPass {
                     heavy_cfg_mutated = true;
                 }
 
-                if !heavy_cfg_mutated
-                    && flags.has_switch
+                if !heavy_cfg_mutated && flags.has_switch
                     && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                     && unswitch_sparse_loop_invariant_exits(
                         func,
                         &mut shared_cfg,
                         &mut shared_dom,
+                        &mut shared_val_uses,
                         &mut dirty_bw,
                     )
                 {

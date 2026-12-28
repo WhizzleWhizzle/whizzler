@@ -1105,7 +1105,7 @@ impl Assembler {
 mod tests {
     use super::*;
     use crate::enc::inst::{
-        AddrMode, CondSelOp, LdStOp, LogicImmOp, MovWideOp, VecBinOp, VecShiftOp,
+        AddrMode, CondSelOp, LdStOp, LogicImmOp, MovWideOp, PairMode, PairOp, VecBinOp, VecShiftOp,
     };
     use crate::enc::regs::{Cond, FpMemSize, Shift};
 
@@ -1346,6 +1346,60 @@ mod tests {
             })
         );
         assert_eq!(ws[6], encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 0x668)));
+    }
+
+    #[test]
+    fn cbz_keeps_empty_slice_guard_after_register_reuse() {
+        let (x9, x10, x11) = (Gpr::new(9), Gpr::new(10), Gpr::new(11));
+        // The first CBZ checks the hash bucket pointer. The LDP then uses
+        // that pointer as its base and replaces it with the Vec length.
+        let pair = A64Inst::LoadStorePair {
+            op: PairOp::LdpX,
+            rt: x10,
+            rt2: x9,
+            rn: x9,
+            mode: PairMode::Offset,
+            offset: -16,
+        };
+        let scale = A64Inst::lsl_imm(Size::X, x9, x9, 4);
+        let end = A64Inst::add_reg(AddSubOp::Add, Size::X, x11, x10, x9);
+        let sub = A64Inst::add_imm(AddSubOp::Sub, Size::W, x9, x9, 1);
+        for (gap, keep) in [
+            (&[pair, scale, end][..], true),
+            (&[pair][..], true),
+            (&[scale][..], true),
+            (&[sub][..], true),
+            (&[end][..], false),
+        ] {
+            let mut a = Assembler::new();
+            let absent = a.new_label();
+            let empty = a.new_label();
+            a.cbz(Size::X, x9, absent);
+            for &inst in gap {
+                a.emit(inst);
+            }
+            a.cbz(Size::X, x9, empty);
+            a.bind(absent);
+            a.bind(empty);
+            a.peephole_extra();
+            let has_guard = a.items.iter().any(|it| {
+                matches!(it, Item::Branch { kind: BranchKind::Cbz { .. }, target } if *target == empty)
+            });
+            assert_eq!(has_guard, keep, "intervening instructions: {gap:?}");
+        }
+    }
+
+    #[test]
+    fn tst_forwarding_keeps_the_saved_bit_when_the_source_changes() {
+        let (x9, x10) = (Gpr::new(9), Gpr::new(10));
+        let mut a = Assembler::new();
+        a.emit(A64Inst::logic_imm(LogicImmOp::And, Size::X, x10, x9, 1).unwrap());
+        a.emit(A64Inst::lsl_imm(Size::X, x9, x9, 1));
+        let test = A64Inst::logic_imm(LogicImmOp::Ands, Size::X, Gpr::ZR, x10, 1).unwrap();
+        a.emit(test);
+        a.emit(A64Inst::ret());
+        a.peephole_extra();
+        assert!(words(a).contains(&encode(&test)));
     }
 
     #[test]

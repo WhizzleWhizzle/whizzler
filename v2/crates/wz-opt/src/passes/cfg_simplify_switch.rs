@@ -555,6 +555,44 @@ pub(super) fn lower_switches_to_bit_tests(
     changed
 }
 
+/// Find exits where bypassing the header would skip a live definition.
+/// Trace uses backwards once for all arms, stopping at the defining header.
+/// A phi uses its input on the incoming edge, so a header-to-exit phi is
+/// still eligible for the explicit edge repair below.
+fn live_header_values(
+    func: &Function,
+    cfg: &CfgInfo,
+    hdr: BlockId,
+    uses: &mut LazyValUses,
+) -> FxHashSet<BlockId> {
+    let mut pending = Vec::new();
+    for iid in func.block_insts(hdr) {
+        let value = func.insts[iid.index()].result;
+        if value.is_invalid() {
+            continue;
+        }
+        for &(bb, user) in &uses.get_or_build(func)[value.index()] {
+            let inst = &func.insts[user.index()];
+            if inst.op == Opcode::Phi {
+                func.for_each_phi_incoming(inst, |pred, input| {
+                    if input == value {
+                        pending.push(pred);
+                    }
+                });
+            } else {
+                pending.push(bb);
+            }
+        }
+    }
+    let mut live = FxHashSet::default();
+    while let Some(bb) = pending.pop() {
+        if bb != hdr && live.insert(bb) {
+            pending.extend_from_slice(cfg.preds(bb));
+        }
+    }
+    live
+}
+
 /// Peels sparse (`1..=2` case) loop-invariant exit arms from an `Opcode::Switch` in a loop
 /// header into the loop's single preheader `P`, executing the invariant exit check once before
 /// the loop instead of on every iteration.
@@ -562,6 +600,7 @@ pub(super) fn unswitch_sparse_loop_invariant_exits(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
+    shared_val_uses: &mut LazyValUses,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) -> bool {
     if func.blocks.len() < 4 || func.aux_switches.len() >= u16::MAX as usize {
@@ -682,13 +721,18 @@ pub(super) fn unswitch_sparse_loop_invariant_exits(
         }
         // Pick a sparse (`1..=2` keys) outside exit target whose `Phi`s can be fed from `ph`.
         let mut chosen: Option<UnswitchCandidate> = None;
+        let mut live = None;
         for (exit_bb, mut keys) in exit_arms {
             keys.sort_unstable();
             keys.dedup();
             if keys.is_empty() || keys.len() > 2 {
                 continue;
             }
-            if cfg.preds(exit_bb).contains(&ph) {
+            if cfg.preds(exit_bb).contains(&ph)
+                || live
+                    .get_or_insert_with(|| live_header_values(func, cfg, hdr, shared_val_uses))
+                    .contains(&exit_bb)
+            {
                 continue;
             }
             let mut phi_resolutions: Vec<(InstId, ValueId)> = Vec::new();

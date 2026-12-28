@@ -14,7 +14,7 @@ use wz_ir::{
 };
 use wz_target::OptLevel;
 
-use crate::analysis::{CfgInfo, ColdTierMap, LoopInfo};
+use crate::analysis::{CfgInfo, ColdTierMap, DomTree, LoopInfo};
 use crate::passes::util::{
     const_int_of, for_each_inst_value_use, operand_pool_span, replace_terminator_target,
     replace_use_in_inst,
@@ -73,6 +73,12 @@ struct FastRotatePlan {
     hdr_phi_latch_vals: FxHashMap<ValueId, ValueId>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitUse {
+    Inst(InstId),
+    PhiInput(InstId, usize),
+}
+
 struct VersionPlan {
     ph: BlockId,
     hdr: BlockId,
@@ -83,7 +89,7 @@ struct VersionPlan {
     iv_end: ValueId,
     signed_stride: Option<ValueId>,
     signed_cursor: bool,
-    cold_after_exit: Vec<BlockId>,
+    exit_uses: FxHashMap<ValueId, Vec<ExitUse>>,
     check_ty: TypeId,
     checks: Vec<MatchedCheck>,
     rotate_fast: Option<FastRotatePlan>,
@@ -172,7 +178,7 @@ impl FunctionPass for LoopBceVersionPass {
                 break;
             }
             let plan = {
-                let (cfg_info, _dom, loops, cold_tiers) =
+                let (cfg_info, dom, loops, cold_tiers) =
                     analyses.cfg_dom_loops_cold_tiers(func, module);
                 loops
                     .loops
@@ -185,7 +191,7 @@ impl FunctionPass for LoopBceVersionPass {
                         {
                             return None;
                         }
-                        analyze_loop_bce_version(func, cfg_info, lp, cold_tiers, cfg)
+                        analyze_loop_bce_version(func, cfg_info, dom, lp, cold_tiers, cfg)
                     })
             };
             let Some(p) = plan else {
@@ -430,6 +436,7 @@ fn is_step_one(func: &Function, next_v: ValueId, iv_phi: ValueId) -> bool {
 fn analyze_loop_bce_version(
     func: &Function,
     cfg_info: &CfgInfo,
+    dom: &DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
@@ -814,46 +821,61 @@ fn analyze_loop_bce_version(
         return None;
     }
 
-    // The fast loop cannot enter a bounds-failure block reached only
-    // from the original loop. Other cold blocks (e.g. diagnostics after
-    // the normal exit) can also run after a fast or empty loop. The
-    // live-out repair below skips terminal blocks, so reject any such use.
-    let mut cold_after_exit = Vec::new();
+    // Only the normal exit merges the two versions. Bounds panics and their
+    // unwind cleanups still read the checked loop's values. Stop at re-entry
+    // because a fresh iteration defines those values again.
+    let mut after_exit = vec![false; func.blocks.len()];
+    let mut pending = vec![exit_bb];
+    after_exit[exit_bb.index()] = true;
+    while let Some(bb) = pending.pop() {
+        for &succ in cfg_info.succs(bb) {
+            if !after_exit[succ.index()] && !loop_set.contains(&succ) {
+                after_exit[succ.index()] = true;
+                pending.push(succ);
+            }
+        }
+    }
+
     let require_local = signed_stride.is_some()
-        || cfg_info
-            .preds(exit_bb)
-            .iter()
-            .any(|p| !loop_set.contains(p));
-    for bi in 0..func.blocks.len() {
+        || cfg_info.preds(exit_bb).iter().any(|p| !loop_set.contains(p));
+    let mut exit_uses: FxHashMap<ValueId, Vec<ExitUse>> = FxHashMap::default();
+    for (bi, &reached) in after_exit.iter().enumerate() {
+        if !reached {
+            continue;
+        }
         let bb = BlockId::from_usize(bi);
-        if loop_set.contains(&bb) {
-            continue;
-        }
-        if is_cold_terminal_block(func, bb, &loop_set) {
-            // A failure reached exclusively from the normal exit sees the
-            // merged cursor too. Keep in-loop panic operands on the slow path.
-            if signed_cursor && cfg_info.preds(bb) == [exit_bb] {
-                cold_after_exit.push(bb);
-                continue;
-            }
-            if cfg_info.preds(bb).iter().all(|p| loop_set.contains(p)) {
-                continue;
-            }
-        } else if !require_local {
-            continue;
-        }
         for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            if bb == exit_bb && inst.op == Opcode::Phi {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                // Existing exit phis get new incoming edges during cloning.
+                // Other phis read their inputs on the predecessor edges.
+                if bb != exit_bb {
+                    let (inputs, _) = func.inst_raw_operands(inst).as_chunks::<2>();
+                    for (i, &[pred, raw]) in inputs.iter().enumerate() {
+                        let pred = BlockId::new(pred);
+                        let v = ValueId::new(raw);
+                        if after_exit[pred.index()] && loop_defs.contains(&v) {
+                            if require_local || !dom.dominates(exit_bb, pred) {
+                                return None;
+                            }
+                            exit_uses.entry(v).or_default().push(ExitUse::PhiInput(iid, i));
+                        }
+                    }
+                }
                 continue;
             }
             let mut escapes = false;
-            for_each_inst_value_use(func, &inst, |u| {
-                if loop_defs.contains(&u) {
+            for_each_inst_value_use(func, inst, |v| {
+                if loop_defs.contains(&v) {
                     escapes = true;
+                    let users = exit_uses.entry(v).or_default();
+                    if users.last() != Some(&ExitUse::Inst(iid)) {
+                        users.push(ExitUse::Inst(iid));
+                    }
                 }
             });
-            if escapes {
+            // A join reached both normally and on unwind would need its own phi.
+            if escapes && (require_local || !dom.dominates(exit_bb, bb)) {
                 return None;
             }
         }
@@ -924,29 +946,19 @@ fn analyze_loop_bce_version(
             }
         }
         if hdr_pure && !hdr_non_phi_defs.is_empty() {
-            'escape_scan: for bi in 0..func.blocks.len() {
-                let bb = BlockId::from_usize(bi);
-                // Post-exit diagnostics can run after rotation. Only header
-                // phis have a replacement for the skipped final header visit.
-                if loop_set.contains(&bb)
-                    || (is_cold_terminal_block(func, bb, &loop_set)
-                        && !cold_after_exit.contains(&bb))
-                {
-                    continue;
+            // Rotation skips the last header visit. Only header phis have
+            // a replacement on the fast exit, including in existing exit phis.
+            hdr_pure = !exit_uses.keys().any(|v| hdr_non_phi_defs.contains(v));
+            for iid in func.block_insts(exit_bb) {
+                let inst = &func.insts[iid.index()];
+                if inst.op != Opcode::Phi {
+                    break;
                 }
-                for iid in func.block_insts(bb) {
-                    let inst = func.insts[iid.index()];
-                    let mut escaped = false;
-                    for_each_inst_value_use(func, &inst, |u| {
-                        if hdr_non_phi_defs.contains(&u) {
-                            escaped = true;
-                        }
-                    });
-                    if escaped {
+                func.for_each_phi_incoming(inst, |pred, v| {
+                    if loop_set.contains(&pred) && hdr_non_phi_defs.contains(&v) {
                         hdr_pure = false;
-                        break 'escape_scan;
                     }
-                }
+                });
             }
         }
         hdr_pure.then_some(FastRotatePlan {
@@ -990,7 +1002,7 @@ fn analyze_loop_bce_version(
         iv_end,
         signed_stride,
         signed_cursor,
-        cold_after_exit,
+        exit_uses,
         check_ty,
         checks,
         rotate_fast,
@@ -1116,7 +1128,6 @@ fn insert_phi_at_top(
 }
 
 fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
-    let loop_set: FxHashSet<BlockId> = p.loop_blocks.iter().copied().collect();
     let check_map: FxHashMap<BlockId, BlockId> = p
         .checks
         .iter()
@@ -1721,35 +1732,7 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
             }
         }
     }
-    let fast_set: FxHashSet<BlockId> = block_map.values().copied().collect();
-    let mut direct_escapes: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        if loop_set.contains(&bb)
-            || fast_set.contains(&bb)
-            || bb == guard_bb
-            || bb == slow_bridge
-            || (is_cold_terminal_block(func, bb, &loop_set) && !p.cold_after_exit.contains(&bb))
-        {
-            continue;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            if bb == p.exit_bb && inst.op == Opcode::Phi {
-                continue;
-            }
-            let mut used = Vec::new();
-            for_each_inst_value_use(func, &inst, |u| {
-                if val_map.contains_key(&u) && !used.contains(&u) {
-                    used.push(u);
-                }
-            });
-            for u in used {
-                direct_escapes.entry(u).or_default().push(iid);
-            }
-        }
-    }
-    for (orig_v, users) in direct_escapes {
+    for (&orig_v, users) in &p.exit_uses {
         let ty = func.value_type(orig_v).unwrap();
         let fast_v = fast_exit_val(orig_v);
         let mut incs = Vec::with_capacity(exit_preds.len() * 2);
@@ -1758,8 +1741,18 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
             incs.push((fp, fast_v));
         }
         let merged_v = insert_phi_at_top(func, p.exit_bb, ty, &incs);
-        for uid in users {
-            replace_use_in_inst(func, uid, orig_v, merged_v);
+        for &user in users {
+            match user {
+                ExitUse::Inst(iid) => {
+                    replace_use_in_inst(func, iid, orig_v, merged_v);
+                }
+                ExitUse::PhiInput(iid, i) => {
+                    let (start, _) = operand_pool_span(func, &func.insts[iid.index()]);
+                    let input = &mut func.operand_pool[start + 2 * i + 1];
+                    debug_assert_eq!(*input, orig_v.raw());
+                    *input = merged_v.raw();
+                }
+            }
         }
     }
 }

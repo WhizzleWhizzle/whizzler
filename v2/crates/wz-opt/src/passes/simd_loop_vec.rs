@@ -12,6 +12,7 @@ use wz_target::{Arch, TargetSpec};
 mod simd_loop_vec_stencil;
 #[path = "simd_loop_vec_x86.rs"]
 mod simd_loop_vec_x86;
+mod side_exits;
 
 pub(crate) use simd_loop_vec_x86::can_vectorize_simd_loop_v3;
 use simd_loop_vec_x86::{
@@ -374,6 +375,7 @@ struct TinyPtrLoopPlan {
     chain: Vec<BlockId>,
     /// Optional cold panic side-exit from each block in `chain[1..]` (when terminated by Branch).
     side_exits: Vec<(usize, BlockId, ValueId, bool)>,
+    cold_inputs: Vec<side_exits::ColdInputs>,
     ptr_phi_id: InstId,
     ptr_phi: ValueId,
     ptr_base: ValueId,
@@ -418,7 +420,7 @@ impl FunctionPass for TinyConstLoopUnrollPass {
                 Peel(PeelConstBackedgePlan),
             }
             let plan = {
-                let (cfg_info, _dom, loops, cold_tiers) =
+                let (cfg_info, dom, loops, cold_tiers) =
                     analyses.cfg_dom_loops_cold_tiers(func, module);
                 let mut found = None;
                 for lp in loops.loops.iter().rev() {
@@ -433,7 +435,7 @@ impl FunctionPass for TinyConstLoopUnrollPass {
                     }
                     if !has_children
                         && let Some(p) =
-                            analyze_tiny_ptr_loop(func, cfg_info, lp, cold_tiers, cfg)
+                            analyze_tiny_ptr_loop(func, cfg_info, dom, lp, cold_tiers, cfg)
                     {
                         found = Some(UnrollOrPeel::TinyPtr(p));
                         break;
@@ -512,6 +514,7 @@ fn is_stack_cursor_base(func: &Function, mut ptr: ValueId) -> bool {
 fn analyze_tiny_ptr_loop(
     func: &Function,
     cfg_info: &CfgInfo,
+    dom: &crate::analysis::DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
@@ -760,7 +763,8 @@ fn analyze_tiny_ptr_loop(
             let inst = func.insts[iid.index()];
             let mut bad = false;
             for_each_inst_value_use(func, &inst, |u| {
-                if loop_defs.contains_key(&u) && !carried_set.contains(&u) {
+                if loop_defs.contains_key(&u) && (!carried_set.contains(&u)
+                    || (!cold_set.is_empty() && !dom.dominates(exit_bb, bb))) {
                     bad = true;
                 }
             });
@@ -781,22 +785,13 @@ fn analyze_tiny_ptr_loop(
         }
     }
 
-    // Verify cold side-exit blocks have no PHIs and only simple instructions (safe to clone per iteration).
-    for &(_, cb, _, _) in &side_exits {
-        if func
-            .block_insts(cb)
-            .any(|iid| func.insts[iid.index()].op == Opcode::Phi)
-        {
-            return None;
-        }
-    }
-
     Some(TinyPtrLoopPlan {
         ph,
         hdr,
         exit_bb,
         chain,
         side_exits,
+        cold_inputs: side_exits::analyze(func, cfg_info, &cold_set, &loop_defs)?,
         ptr_phi_id,
         ptr_phi,
         ptr_base,
@@ -907,6 +902,7 @@ fn clone_inst_with_map(
 
 fn emit_unrolled_tiny_ptr_loop(func: &mut Function, p: &TinyPtrLoopPlan) {
     let _ = (p.ptr_phi_id, p.exit_on_true);
+    let cold_phis = side_exits::prepare(func, &p.cold_inputs);
     let side_map: FxHashMap<usize, (BlockId, ValueId, bool)> = p
         .side_exits
         .iter()
@@ -991,18 +987,14 @@ fn emit_unrolled_tiny_ptr_loop(func: &mut Function, p: &TinyPtrLoopPlan) {
             }
             if let Some(&(cold_src, cond, cont_on_true)) = side_map.get(&chain_idx) {
                 let next_bb = func.create_block();
-                let cold_clone = func.create_block();
-                func.blocks[cold_clone.index()].cold = func.blocks[cold_src.index()].cold;
-                let cold_insts: Vec<InstId> = func.block_insts(cold_src).collect();
-                let mut cold_vmap = vmap.clone();
-                for ciid in cold_insts {
-                    clone_inst_with_map(func, cold_clone, ciid, &mut cold_vmap);
+                for &(v, phi) in &cold_phis[&cold_src] {
+                    add_phi_incoming(func, phi, cur_bb, vmap[&v]);
                 }
                 let cond_v = vmap.get(&cond).copied().unwrap_or(cond);
                 let (t_bb, f_bb) = if cont_on_true {
-                    (next_bb, cold_clone)
+                    (next_bb, cold_src)
                 } else {
-                    (cold_clone, next_bb)
+                    (cold_src, next_bb)
                 };
                 append_void_inst(
                     func,
@@ -1038,7 +1030,7 @@ fn emit_unrolled_tiny_ptr_loop(func: &mut Function, p: &TinyPtrLoopPlan) {
         let final_v = cur_carried[ci];
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
-            if loop_set.contains(&bb) {
+            if loop_set.contains(&bb) || cold_phis.contains_key(&bb) {
                 continue;
             }
             let insts: Vec<InstId> = func.block_insts(bb).collect();
