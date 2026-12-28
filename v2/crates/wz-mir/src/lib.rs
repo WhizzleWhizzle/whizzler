@@ -39,6 +39,7 @@ pub mod delta_compile;
 pub mod driver;
 pub mod fast_deps;
 pub mod intrinsics;
+pub mod live_patch;
 pub(crate) mod llvm_intrinsics;
 pub(crate) mod llvm_intrinsics_ext;
 pub mod lto;
@@ -68,6 +69,7 @@ pub use crate::delta_compile::{
     DeltaCompileReport, DeltaFallbackReason, compile_hotpatch_direct, try_compile_delta,
     verify_delta_module_against_base, verify_delta_module_against_symbols,
 };
+pub use crate::live_patch::compile_live_patch_in_memory;
 pub use crate::driver::{
     Arm64Emitter, CodegenEmitter, EmitOptions, ModuleOptimizer, NoMachineBackendEmitter,
     NoopOptimizer, WzCodegenBackend, WzIrObjectEmitter, WzOptOptimizer, X86_64Emitter,

@@ -94,7 +94,7 @@ fn read_ram_cache_mb(env: &ConductorEnv) -> Option<usize> {
     raw.parse::<usize>().ok().filter(|mb| *mb > 0)
 }
 
-fn explicit_pool_workers(env: &ConductorEnv, knob_size: Option<u32>) -> Option<u32> {
+pub(crate) fn explicit_pool_workers(env: &ConductorEnv, knob_size: Option<u32>) -> Option<u32> {
     if let Some(n) = knob_size {
         return Some(n);
     }
@@ -187,9 +187,8 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
         delta_rlib: shaped.delta_rlib.clone(),
         changed_files: ask.changed_files.to_vec(),
         prune_untouched: ask.prune_untouched && (!ask.changed_files.is_empty() || force_vault),
-        strip_incremental: None,
-        prewarm: false,
         ram_cache_mb,
+        ..CrewOrder::default()
     };
     let claimed = ask.env.present_value(names::CACHE_ROOT).map(PathBuf::from);
     let job = CrewJob {
@@ -263,6 +262,11 @@ pub fn crew_permitted() -> bool {
 /// worker of the same backend (output already shown is not repeated), and only after
 /// [`REVIVAL_COUNT`] more failures is it handed back for the direct run.
 pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
+    run_job_with_detail(job, sink).map(|(reply, _)| reply)
+}
+
+/// Same as [`run_job`], also returning any `delta_fallback` or `error` detail from the `R` frame.
+pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result<(wire::CrewReply, Option<String>), Option<String>> {
     if !crew_permitted() {
         return Err(None);
     }
@@ -350,26 +354,26 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
                 res
             }
         };
-        let (line, verdict) = match reached {
+        let (line, verdict, detail) = match reached {
             Ok(mut line) => {
                 line.wait_cap(None);
-                let verdict = match line.send_bytes(request.as_bytes()) {
-                    Ok(()) => wire::pump_frames(&mut line, &mut guard),
-                    Err(e) => FrameVerdict::Broken { streamed: false, closed: true, why: format!("the request could not be sent ({e})") },
+                let (verdict, detail) = match line.send_bytes(request.as_bytes()) {
+                    Ok(()) => wire::pump_frames_with_detail(&mut line, &mut guard),
+                    Err(e) => (FrameVerdict::Broken { streamed: false, closed: true, why: format!("the request could not be sent ({e})") }, None),
                 };
-                (Some(line), verdict)
+                (Some(line), verdict, detail)
             }
             // Nothing has reached Cargo yet: the daemon is unavailable.
             Err(why) if revivals == 0 => return Err(why),
             // A replacement that could not start (or was killed at once) is one more failed attempt.
-            Err(why) => (None, FrameVerdict::Broken { streamed: false, closed: true, why: why.unwrap_or_default() }),
+            Err(why) => (None, FrameVerdict::Broken { streamed: false, closed: true, why: why.unwrap_or_default() }, None),
         };
         let closed = match verdict {
             FrameVerdict::Replied { reply, .. } => {
                 if !guard.shown_any() && (reply.exit_code == 101 || (reply.exit_code == 2 && !reply.ok)) {
-                    return Err(None);
+                    return Err(detail);
                 }
-                return Ok(reply);
+                return Ok((reply, detail));
             }
             FrameVerdict::Broken { closed, .. } => closed,
         };

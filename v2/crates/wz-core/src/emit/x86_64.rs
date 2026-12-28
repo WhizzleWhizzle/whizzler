@@ -376,6 +376,9 @@ impl X86_64Emitter {
             Some(&gen_code),
             wz_meta,
         )?;
+        if live_dispatch_enabled(opts.opt_level, false) {
+            apply_live_dispatch_stubs(&mut obj)?;
+        }
         obj.embedded_wzir = wzir.filter(|b| !b.is_empty()).map(|b| b.to_vec());
         let codegen_ms = t_codegen.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         if let Some(dbg) = active_debug {

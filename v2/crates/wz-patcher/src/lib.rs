@@ -44,6 +44,9 @@ pub mod arm64_macho;
 pub(crate) mod code_signature;
 pub(crate) mod eh_frame;
 pub mod jit_patch_bundle;
+#[cfg(unix)]
+pub mod live_loader;
+pub mod live_verify;
 pub mod patch_error;
 pub mod symbols;
 pub mod x86_64_elf;

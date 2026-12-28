@@ -437,6 +437,27 @@ fn check_combinations(found: &Matches) -> Result<(), Said> {
         ["kit", "deploy"] if found.has("--toolchain") && found.values("--plugin").len() > 1 => {
             return Err(lines::toolchain_needs_one_plugin());
         }
+        ["live"]
+            if found.has("--approve")
+                && (found.flags.len() != 1
+                    || !found.forwarded.is_empty()
+                    || !found.after_dashes.is_empty()) =>
+        {
+            return Err(Said {
+                text: "`--approve` must be used alone with one ticket (`whizzler live --approve <TICKET>`)".into(),
+                hint: Some("use the command printed by the running `whizzler live --ask-restart` session".into()),
+            });
+        }
+        ["live"]
+            if ["--ask-restart", "--proxy", "--listen", "--patch"]
+                .iter()
+                .any(|f| found.has(f))
+                && ["--native", "--hot", "--hot-file", "--hot-crate", "--no-restart"]
+                    .iter()
+                    .any(|f| found.has(f)) =>
+        {
+            return Err(lines::live_hot_conflict());
+        }
         ["live"] if ["--native", "--hot", "--hot-file", "--hot-crate", "--no-restart"].iter().filter(|flag| found.has(flag)).count() > 1 => {
             return Err(lines::live_hot_conflict());
         }
@@ -691,6 +712,47 @@ mod tests {
         assert_eq!(m.after_dashes, ["--hot"]);
         for flag in ["--hot", "--hot-file=x.rs", "--hot-crate=x", "--hot-fn=x", "--no-restart", "--native=yes"] {
             assert!(parse(&["live", "--native", flag]).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn true_restart_flags_parse_and_validate_combinations() {
+        let m = utility(&[
+            "live",
+            "--ask-restart",
+            "--proxy",
+            "127.0.0.1:8080",
+            "--listen=127.0.0.1:9090",
+            "--patch",
+            "--bin",
+            "srv",
+            "--",
+            "--flag",
+        ]);
+        assert!(m.has("--ask-restart"));
+        assert!(m.has("--patch"));
+        assert_eq!(m.text("--proxy"), Some("127.0.0.1:8080"));
+        assert_eq!(m.text("--listen"), Some("127.0.0.1:9090"));
+        assert_eq!(m.forwarded, ["--bin", "srv"]);
+        assert_eq!(m.after_dashes, ["--flag"]);
+
+        let approved = utility(&["live", "--approve", "0123456789abcdef.2.fedcba9876543210"]);
+        assert_eq!(
+            approved.text("--approve"),
+            Some("0123456789abcdef.2.fedcba9876543210")
+        );
+
+        for bad in [
+            &["live", "--approve", "abc", "--bin", "srv"][..],
+            &["live", "--approve", "abc", "--ask-restart"],
+            &["live", "--approve", "abc", "--", "extra"],
+            &["live", "--ask-restart", "--no-restart"],
+            &["live", "--proxy", "127.0.0.1:8080", "--native"],
+            &["live", "--listen", "127.0.0.1:9090", "--hot"],
+            &["live", "--patch", "--native"],
+            &["live", "--proxy", "not-an-addr"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 

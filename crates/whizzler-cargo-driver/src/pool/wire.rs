@@ -23,6 +23,9 @@ pub struct CrewOrder {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub delta_rlib: Option<PathBuf>,
+    pub hotpatch_base: Option<PathBuf>,
+    pub hotpatch_out: Option<PathBuf>,
+    pub live_patch: bool,
     pub changed_files: Vec<PathBuf>,
     pub prune_untouched: bool,
     pub strip_incremental: Option<bool>,
@@ -41,6 +44,15 @@ impl CrewOrder {
         obj.insert("env".into(), serde_json::Value::Array(env));
         if let Some(rlib) = &self.delta_rlib {
             obj.insert("delta_rlib".into(), lossy(rlib).into());
+        }
+        if let Some(base) = &self.hotpatch_base {
+            obj.insert("hotpatch_base".into(), lossy(base).into());
+        }
+        if let Some(out) = &self.hotpatch_out {
+            obj.insert("hotpatch_out".into(), lossy(out).into());
+        }
+        if self.live_patch {
+            obj.insert("live_patch".into(), true.into());
         }
         if !self.changed_files.is_empty() {
             let files: Vec<String> = self.changed_files.iter().map(|p| lossy(p)).collect();
@@ -80,15 +92,30 @@ pub struct CrewReply {
 
 /// Parses a reply line; `None` when it is not the reply JSON.
 pub fn parse_reply(bytes: &[u8]) -> Option<CrewReply> {
+    parse_reply_with_fallback(bytes).map(|(r, _)| r)
+}
+
+/// Parses a reply line together with any human-readable `delta_fallback` or `error` detail.
+pub fn parse_reply_with_fallback(bytes: &[u8]) -> Option<(CrewReply, Option<String>)> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let obj = v.as_object()?;
     let exit_code = i32::try_from(obj.get("exit_code")?.as_i64()?).ok()?;
-    Some(CrewReply {
+    let reply = CrewReply {
         ok: obj.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false),
         exit_code,
         compile_ms: obj.get("compile_ms").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
         delta_hit: obj.get("delta_hit").and_then(serde_json::Value::as_bool).unwrap_or(false),
-    })
+    };
+    let detail = obj
+        .get("delta_fallback")
+        .and_then(|fb| fb.as_object())
+        .map(|fb| {
+            let kind = fb.get("kind").and_then(|s| s.as_str()).unwrap_or("Fallback");
+            let msg = fb.get("detail").and_then(|s| s.as_str()).unwrap_or("");
+            if msg.is_empty() { kind.to_owned() } else { format!("{kind}: {msg}") }
+        })
+        .or_else(|| obj.get("error").and_then(|s| s.as_str()).map(str::to_owned));
+    Some((reply, detail))
 }
 
 /// How reading a framed response ended.
@@ -107,24 +134,29 @@ pub enum FrameVerdict {
 /// A partial stderr line is forwarded only when the reply arrives: from a broken stream
 /// it is dropped, because the unit is compiled again and that run prints the whole line.
 pub fn pump_frames(stream: &mut dyn Read, sink: &mut dyn DiagSink) -> FrameVerdict {
+    pump_frames_with_detail(stream, sink).0
+}
+
+/// Same as [`pump_frames`], also returning any `delta_fallback` or `error` detail from the `R` frame.
+pub fn pump_frames_with_detail(stream: &mut dyn Read, sink: &mut dyn DiagSink) -> (FrameVerdict, Option<String>) {
     let mut streamed = false;
     let mut pending_line: Vec<u8> = Vec::new();
     loop {
         let mut header = [0u8; 5];
         if let Err(e) = stream.read_exact(&mut header) {
-            return FrameVerdict::Broken { streamed, closed: true, why: format!("the worker closed the connection ({e})") };
+            return (FrameVerdict::Broken { streamed, closed: true, why: format!("the worker closed the connection ({e})") }, None);
         }
         let tag = header[0];
         let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
         if len > FRAME_LIMIT_BYTES {
-            return FrameVerdict::Broken { streamed, closed: false, why: format!("a frame of {len} bytes is over the limit") };
+            return (FrameVerdict::Broken { streamed, closed: false, why: format!("a frame of {len} bytes is over the limit") }, None);
         }
         if !matches!(tag, TAG_STDERR | TAG_STDOUT | TAG_REPLY) {
-            return FrameVerdict::Broken { streamed, closed: false, why: format!("unknown frame tag {tag:#04x}") };
+            return (FrameVerdict::Broken { streamed, closed: false, why: format!("unknown frame tag {tag:#04x}") }, None);
         }
         let mut payload = vec![0u8; len as usize];
         if let Err(e) = stream.read_exact(&mut payload) {
-            return FrameVerdict::Broken { streamed, closed: true, why: format!("a frame was cut short ({e})") };
+            return (FrameVerdict::Broken { streamed, closed: true, why: format!("a frame was cut short ({e})") }, None);
         }
         match tag {
             TAG_STDERR => {
@@ -143,14 +175,14 @@ pub fn pump_frames(stream: &mut dyn Read, sink: &mut dyn DiagSink) -> FrameVerdi
                 }
             }
             _ => {
-                let Some(reply) = parse_reply(&payload) else {
-                    return FrameVerdict::Broken { streamed, closed: false, why: "the reply is not valid JSON".to_string() };
+                let Some((reply, detail)) = parse_reply_with_fallback(&payload) else {
+                    return (FrameVerdict::Broken { streamed, closed: false, why: "the reply is not valid JSON".to_string() }, None);
                 };
                 if !pending_line.is_empty() {
                     sink.stderr_line(&pending_line);
                     streamed = true;
                 }
-                return FrameVerdict::Replied { reply, streamed };
+                return (FrameVerdict::Replied { reply, streamed }, detail);
             }
         }
     }

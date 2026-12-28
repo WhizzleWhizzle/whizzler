@@ -180,7 +180,7 @@ impl Arm64Emitter {
                 pic: opts.pic,
                 emit_debug: active_debug.is_some(),
                 verify_regalloc: cfg!(debug_assertions),
-                force_dwarf_unwind: false,
+                force_dwarf_unwind: force_dwarf_unwind_enabled(false),
                 patchable_min_prefix: if opts.opt_level == OptLevel::None && patchable_o0 {
                     4
                 } else {
@@ -367,6 +367,9 @@ impl Arm64Emitter {
             Some(&gen_code),
             wz_meta,
         )?;
+        if live_dispatch_enabled(opts.opt_level, false) {
+            apply_live_dispatch_stubs(&mut obj)?;
+        }
         obj.embedded_wzir = wzir.filter(|b| !b.is_empty()).map(|b| b.to_vec());
         let codegen_ms = t_codegen.map(|t| t.elapsed().as_secs_f64() * 1000.0);
         if let Some(dbg) = active_debug {

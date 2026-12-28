@@ -259,7 +259,7 @@ impl BaselineArtifact {
     }
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String), String> {
+pub(crate) fn hash_file(path: &Path) -> Result<(u64, String), String> {
     let mut f = fs::File::open(path)
         .map_err(|e| format!("failed to open baseline artifact `{}`: {e}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
@@ -847,7 +847,7 @@ pub fn invalidate_delta_abi_baseline(dir: &Path) -> Result<(), String> {
 /// Temp-sibling write + rename of sidecar `bytes` to `path` through `write` (a seam so
 /// tests can inject a write that fails partway). On any failure both the temporary
 /// file and the previous sidecar at `path` are removed (best effort, reported).
-fn save_sidecar_bytes_with(
+pub(crate) fn save_sidecar_bytes_with(
     path: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
@@ -1826,7 +1826,7 @@ fn is_implicit_extern_data(d: &wz_ir::DataObject) -> bool {
         && !d.name.is_empty()
 }
 
-fn collect_module_externs<'a>(
+pub(crate) fn collect_module_externs<'a>(
     module: &'a Module,
     explicit_extern_data: Option<&rustc_hash::FxHashSet<DataId>>,
 ) -> Vec<&'a str> {
@@ -2043,7 +2043,7 @@ pub fn verify_delta_wz_module_against_base(
     verify_delta_wz_module_against_symbols(wz_mod, &base)
 }
 
-fn canonicalize_changed_set(changed_files: &[PathBuf]) -> HashSet<PathBuf> {
+pub(crate) fn canonicalize_changed_set(changed_files: &[PathBuf]) -> HashSet<PathBuf> {
     let mut set = HashSet::new();
     for p in changed_files {
         set.insert(p.clone());
@@ -2247,7 +2247,7 @@ fn verify_untouched_sources_and_deps<'tcx>(
 ///
 /// Never calls `optimized_mir`, `fn_abi_of_instance`, `layout_of`, or `format!("{:?}")`
 /// on untouched definitions in unchanged files.
-fn collect_changed_file_delta<'tcx>(
+pub(crate) fn collect_changed_file_delta<'tcx>(
     tcx: TyCtxt<'tcx>,
     baseline: &DeltaAbiFingerprint,
     changed: &HashSet<PathBuf>,
@@ -2601,7 +2601,7 @@ fn collect_dirty_instances<'tcx>(
 
 /// Resolves the active process-wide pipeline (`optimizer` + `emitter`) registered
 /// via `crate::driver::register_pipeline`.
-fn active_target_machine(tcx: TyCtxt<'_>, output_obj_file: Option<PathBuf>) -> WzTargetMachine {
+pub(crate) fn active_target_machine(tcx: TyCtxt<'_>, output_obj_file: Option<PathBuf>) -> WzTargetMachine {
     let backend = WzCodegenBackend::new();
     let factory = crate::rustc_compat::invoke_target_machine_factory(&backend, tcx.sess);
     factory(
@@ -2799,7 +2799,7 @@ pub fn try_compile_delta_with_context<'tcx>(
 /// Removes a patch object left at `out_obj_path` by an earlier delta attempt. Runs
 /// before any fail-closed check so every fallback leaves no stale object behind; if
 /// the stale object cannot be removed the attempt itself fails closed.
-fn clear_previous_delta_output(out_obj_path: &Path) -> Result<(), DeltaFallbackReason> {
+pub(crate) fn clear_previous_delta_output(out_obj_path: &Path) -> Result<(), DeltaFallbackReason> {
     match fs::remove_file(out_obj_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -3574,7 +3574,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
     true
 }
 
-fn lower_driver_delta_module<'tcx>(
+pub(crate) fn lower_driver_delta_module<'tcx>(
     tcx: TyCtxt<'tcx>,
     module_name: &str,
     root_instances: &[Instance<'tcx>],

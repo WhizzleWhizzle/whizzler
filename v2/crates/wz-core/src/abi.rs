@@ -598,15 +598,23 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 };
                 let cg_threads =
                     explicit_threads.unwrap_or_else(|| cg_lease.as_ref().map_or(1, |l| l.threads()));
-                let res = emit_module_artifacts_core(
-                    &paths,
-                    &mut module,
-                    &tm,
-                    &emit_opts,
-                    cg_threads,
-                    artifact_kind,
-                    pre_lto_wzir.as_deref(),
-                    extern_nounwind.as_deref(),
+                let live_dispatch_ov = opts["live_dispatch"].as_bool();
+                let force_dwarf_ov = opts["force_dwarf_unwind"].as_bool();
+                let res = crate::emit::live_dispatch::with_live_emit_overrides(
+                    live_dispatch_ov,
+                    force_dwarf_ov,
+                    || {
+                        emit_module_artifacts_core(
+                            &paths,
+                            &mut module,
+                            &tm,
+                            &emit_opts,
+                            cg_threads,
+                            artifact_kind,
+                            pre_lto_wzir.as_deref(),
+                            extern_nounwind.as_deref(),
+                        )
+                    },
                 );
                 drop(cg_lease);
                 res?;
@@ -647,16 +655,24 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 } else {
                     None
                 };
+                let live_dispatch_ov = opts["live_dispatch"].as_bool();
+                let force_dwarf_ov = opts["force_dwarf_unwind"].as_bool();
                 demote_available_externally_for_module(&mut module);
-                let obj = emitter.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
-                    &module,
-                    &target,
-                    &emit_opts,
-                    wzir_bytes.as_deref(),
-                    None,
-                    threads,
-                    patchable_o0,
-                    extern_nounwind.as_deref(),
+                let obj = crate::emit::live_dispatch::with_live_emit_overrides(
+                    live_dispatch_ov,
+                    force_dwarf_ov,
+                    || {
+                        emitter.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+                            &module,
+                            &target,
+                            &emit_opts,
+                            wzir_bytes.as_deref(),
+                            None,
+                            threads,
+                            patchable_o0,
+                            extern_nounwind.as_deref(),
+                        )
+                    },
                 )?;
                 write_buf(out_bytes, WzCoreBuf::from_vec(obj));
                 Ok(())
@@ -1140,6 +1156,76 @@ pub unsafe extern "C" fn wz_core_verify_delta(
         // SAFETY: FFI contract.
         let raw_obj = unsafe { emitted_obj_bytes.as_bytes() };
 
+        if is_wzcm == 2 {
+            let require_dispatch = raw_mod != b"no_dispatch_req";
+            let resp = match wz_patcher::live_verify::LiveBaseImageIndex::from_binary_bytes(raw_base)
+            {
+                Err(detail) => serde_json::json!({
+                    "ok": false,
+                    "reject_kind": "BaseBinaryUnreadable",
+                    "reject_detail": detail,
+                }),
+                Ok(base_index) => {
+                    match wz_patcher::live_verify::verify_live_patch_object(
+                        raw_obj,
+                        Some(&base_index),
+                        require_dispatch,
+                    ) {
+                        Ok(rep) => serde_json::json!({
+                            "ok": true,
+                            "defined_functions": rep.defined_functions,
+                            "private_definitions": rep.private_definitions,
+                            "required_externs": rep.required_externs,
+                            "has_eh_frame": rep.has_eh_frame,
+                            "has_lsda": rep.has_lsda,
+                            "reloc_count": rep.reloc_count,
+                        }),
+                        Err(rej) => {
+                            let kind = match &rej {
+                                wz_patcher::live_verify::LivePatchReject::MalformedObject(_) => {
+                                    "MalformedObject"
+                                }
+                                wz_patcher::live_verify::LivePatchReject::UnsupportedTarget(_) => {
+                                    "UnsupportedTarget"
+                                }
+                                wz_patcher::live_verify::LivePatchReject::ImageTargetMismatch {
+                                    ..
+                                } => "ImageTargetMismatch",
+                                wz_patcher::live_verify::LivePatchReject::NoDefinedFunctions => {
+                                    "NoDefinedFunctions"
+                                }
+                                wz_patcher::live_verify::LivePatchReject::UnsupportedTlsRelocation {
+                                    ..
+                                } => "UnsupportedTlsRelocation",
+                                wz_patcher::live_verify::LivePatchReject::UnsupportedRelocation {
+                                    ..
+                                } => "UnsupportedRelocation",
+                                wz_patcher::live_verify::LivePatchReject::MissingExternalSymbol(
+                                    _,
+                                ) => "MissingExternalSymbol",
+                                wz_patcher::live_verify::LivePatchReject::AmbiguousBaseSymbol(
+                                    _,
+                                ) => "AmbiguousBaseSymbol",
+                                wz_patcher::live_verify::LivePatchReject::MissingDarwinDwarfUnwind => {
+                                    "MissingDarwinDwarfUnwind"
+                                }
+                                wz_patcher::live_verify::LivePatchReject::MissingDispatchTable => {
+                                    "MissingDispatchTable"
+                                }
+                            };
+                            serde_json::json!({
+                                "ok": false,
+                                "reject_kind": kind,
+                                "reject_detail": rej.to_string(),
+                            })
+                        }
+                    }
+                }
+            };
+            write_buf(out_json, WzCoreBuf::from_string(resp.to_string()));
+            return Ok(());
+        }
+
         let mut res = if is_wzcm != 0 {
             let cm = decode_core_module(raw_mod)?;
             verify_delta_module_against_bytes(&cm.ir, Some(&cm.extern_data), raw_base)
@@ -1182,3 +1268,16 @@ pub unsafe extern "C" fn wz_core_check_object(
         Ok(())
     })
 }
+
+/// Starts the Phase 1 in-process live-patch agent if `WHIZZLER_PATCH_SOCK` is present in
+/// the process environment (no-op otherwise).
+#[unsafe(no_mangle)]
+pub extern "C" fn wz_live_agent_bootstrap() {
+    wz_patcher::live_loader::agent::start_from_env();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+static WZ_LIVE_AGENT_CTOR: extern "C" fn() = wz_live_agent_bootstrap;
