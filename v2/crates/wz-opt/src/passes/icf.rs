@@ -1828,6 +1828,7 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
             let old_fid = FuncId::new(func.operand_pool[op_idx]);
             func.operand_pool[op_idx] = addr_remap(old_fid).raw();
         }
+        func.scrub_unlinked_insts(|op| op == Opcode::AddrOfGlobal);
     }
 
     if remove_map.is_empty() {

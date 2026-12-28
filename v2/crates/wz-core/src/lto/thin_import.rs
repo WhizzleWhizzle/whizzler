@@ -1345,6 +1345,7 @@ pub(super) fn remap_function_globals_sparse(
             func.operand_pool[pool_idx] = d_map[&DataId::new(raw)].raw();
         }
     }
+    func.scrub_unlinked_insts(|op| op == Opcode::AddrOfGlobal);
 }
 
 pub(super) fn remap_global_ref(g: GlobalRef, f_map: &[FuncId], d_map: &[DataId]) -> GlobalRef {
@@ -1421,6 +1422,7 @@ pub(super) fn remap_function_globals(func: &mut Function, f_map: &[FuncId], d_ma
             func.operand_pool[pool_idx] = d_map[DataId::new(raw).index()].raw();
         }
     }
+    func.scrub_unlinked_insts(|op| op == Opcode::AddrOfGlobal);
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,5 +1566,94 @@ pub fn is_root_link_section(section: &str) -> bool {
         || s.starts_with(".rodata.")
         || s.starts_with(".data.rel.ro.");
     !standard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wz_ir::{
+        CallingConv, DataSection, ModuleBuilder, TypeId, decode_module, encode_module,
+        verify_module,
+    };
+    use wz_target::TargetSpec;
+
+    fn build_module_with_detached_globals() -> (Module, FuncId, wz_ir::InstId, wz_ir::InstId) {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let d_keep = mb.add_data("d_keep", 4, DataSection::Rodata, vec![1, 2, 3, 4]);
+        let d_drop = mb.add_data("d_drop", 4, DataSection::Rodata, vec![5, 6, 7, 8]);
+        let f_keep = mb.declare_function("f_keep", vec![], vec![TypeId::I32], CallingConv::Rust);
+        let f_drop = mb.declare_function("f_drop", vec![], vec![TypeId::I32], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(f_drop);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let z = fb.const_int(TypeId::I32, 0);
+            fb.ret(&[z]);
+            fb.finish();
+        }
+        {
+            let mut fb = mb.build_function(f_keep);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let p_keep = fb.addr_of_data(d_keep);
+            let v = fb.load(p_keep, TypeId::I32, 4);
+            let _dead_fn = fb.addr_of_func(f_drop);
+            let _dead_data = fb.addr_of_data(d_drop);
+            fb.ret(&[v]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let f = m.defined_func_mut(f_keep).unwrap();
+        let insts: Vec<_> = f.block_insts(BlockId::new(0)).collect();
+        let dead_fn_iid = insts[insts.len() - 3];
+        let dead_data_iid = insts[insts.len() - 2];
+        f.unlink_inst(dead_fn_iid);
+        f.unlink_inst(dead_data_iid);
+        (m, f_keep, dead_fn_iid, dead_data_iid)
+    }
+
+    #[test]
+    fn remap_function_globals_scrubs_detached_addr_of_global_for_codec() {
+        let (mut m, f_keep, dead_fn_iid, dead_data_iid) = build_module_with_detached_globals();
+        let f_map = vec![FuncId::new(0), FuncId::new(0)];
+        let d_map = vec![DataId::new(0), DataId::new(0)];
+        // Shrink arenas so the original FuncId(1) / DataId(1) are strictly out of bounds.
+        let mut func = m.defined_func(f_keep).unwrap().clone();
+        func.id = FuncId::new(0);
+        remap_function_globals(&mut func, &f_map, &d_map);
+        m.functions = vec![func];
+        m.func_index = vec![wz_ir::FuncEntry::Defined(0)];
+        m.data_objects.truncate(1);
+
+        let decoded = decode_module(&encode_module(&m))
+            .expect("WZIR decode must succeed after remap_function_globals shrinks arenas");
+        verify_module(&decoded).unwrap();
+        let f = &decoded.functions[0];
+        assert_eq!(f.insts[dead_fn_iid.index()].op, Opcode::ConstUndef);
+        assert_eq!(f.insts[dead_data_iid.index()].op, Opcode::ConstUndef);
+    }
+
+    #[test]
+    fn remap_function_globals_sparse_scrubs_detached_addr_of_global_for_codec() {
+        let (mut m, f_keep, dead_fn_iid, dead_data_iid) = build_module_with_detached_globals();
+        let mut f_map = HashMap::new();
+        f_map.insert(f_keep, FuncId::new(0));
+        let mut d_map = HashMap::new();
+        d_map.insert(DataId::new(0), DataId::new(0));
+        let mut func = m.defined_func(f_keep).unwrap().clone();
+        func.id = FuncId::new(0);
+        remap_function_globals_sparse(&mut func, &f_map, &d_map);
+        m.functions = vec![func];
+        m.func_index = vec![wz_ir::FuncEntry::Defined(0)];
+        m.data_objects.truncate(1);
+
+        let decoded = decode_module(&encode_module(&m))
+            .expect("WZIR decode must succeed after remap_function_globals_sparse shrinks arenas");
+        verify_module(&decoded).unwrap();
+        let f = &decoded.functions[0];
+        assert_eq!(f.insts[dead_fn_iid.index()].op, Opcode::ConstUndef);
+        assert_eq!(f.insts[dead_data_iid.index()].op, Opcode::ConstUndef);
+    }
 }
 

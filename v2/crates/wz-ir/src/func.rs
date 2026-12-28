@@ -592,6 +592,29 @@ impl Function {
         self.inst_links[id.index()] = InstLink::default();
     }
 
+    /// Scrubs dead unlinked (`inst_links[i].block.is_invalid()`) instructions
+    /// matching `pred` into zero-operand `ConstUndef` (when `result.is_valid()`)
+    /// or `Unreachable` (otherwise), so WZIR binary encode/decode validation over
+    /// `self.insts` never observes stale arena IDs after compaction.
+    pub fn scrub_unlinked_insts(&mut self, mut pred: impl FnMut(Opcode) -> bool) {
+        for (idx, link) in self.inst_links.iter().enumerate() {
+            if link.block.is_invalid() {
+                let inst = &mut self.insts[idx];
+                if pred(inst.op) {
+                    inst.op = if inst.result.is_valid() {
+                        Opcode::ConstUndef
+                    } else {
+                        Opcode::Unreachable
+                    };
+                    inst.flags = InstFlags::NONE;
+                    inst.ops_start = 0;
+                    inst.ops_len = 0;
+                    inst.aux = 0;
+                }
+            }
+        }
+    }
+
     /// Prunes unreferenced entries from `aux_calls`, `aux_eh`, `aux_asm`, and `aux_sve` (such as
     /// calls eliminated by inlining or dead-code removal), scrubs dead unlinked slots so
     /// `wz-ir` codec validation remains valid, and rewrites live `inst.aux` indices in place.
@@ -643,34 +666,21 @@ impl Function {
 
         // Scrub unlinked slots referencing compacted aux tables or globals so codec
         // validation over `self.insts` never observes out-of-bounds aux indices.
-        for (idx, link) in self.inst_links.iter().enumerate() {
-            if link.block.is_invalid() {
-                let inst = &mut self.insts[idx];
-                if matches!(
-                    inst.op,
-                    Opcode::Call
-                        | Opcode::IndirectCall
-                        | Opcode::TailCall
-                        | Opcode::Invoke
-                        | Opcode::LandingPad
-                        | Opcode::CatchSwitch
-                        | Opcode::InlineAsm
-                        | Opcode::InlineAsmBr
-                        | Opcode::SveOp
-                        | Opcode::AddrOfGlobal
-                ) {
-                    inst.op = if inst.result.is_valid() {
-                        Opcode::ConstUndef
-                    } else {
-                        Opcode::Unreachable
-                    };
-                    inst.flags = InstFlags::NONE;
-                    inst.ops_start = 0;
-                    inst.ops_len = 0;
-                    inst.aux = 0;
-                }
-            }
-        }
+        self.scrub_unlinked_insts(|op| {
+            matches!(
+                op,
+                Opcode::Call
+                    | Opcode::IndirectCall
+                    | Opcode::TailCall
+                    | Opcode::Invoke
+                    | Opcode::LandingPad
+                    | Opcode::CatchSwitch
+                    | Opcode::InlineAsm
+                    | Opcode::InlineAsmBr
+                    | Opcode::SveOp
+                    | Opcode::AddrOfGlobal
+            )
+        });
 
         fn compact_pool<T>(pool: &mut Vec<T>, used: &[bool]) -> Vec<u16> {
             let mut map = vec![0u16; pool.len()];

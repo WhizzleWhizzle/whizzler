@@ -678,6 +678,7 @@ fn build_thin_export_snapshot(
                 remapped.operand_pool[pool_idx] = mapped.raw();
             }
         }
+        remapped.scrub_unlinked_insts(|op| op == Opcode::AddrOfGlobal);
         if let Some(dst) = snap.defined_func_mut(target_fid) {
             *dst = remapped;
         }

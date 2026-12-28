@@ -1018,3 +1018,42 @@ fn bisimulation_icf_folds_unnamed_addr_and_large_addr_sig_at_o1_and_skips_o0() {
         assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::int(45, 64)]));
     }
 }
+
+#[test]
+fn icf_scrubs_unlinked_addr_of_global_after_func_id_compaction() {
+    let target = test_target();
+    let mut mb = ModuleBuilder::new(target);
+    let h1 = build_add_const_fn(&mut mb, "icf_dead_a", 13, false, Linkage::Internal);
+    let h2 = build_add_const_fn(&mut mb, "icf_dead_b", 13, false, Linkage::Internal);
+    let caller = mb.declare_function("caller", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(caller);
+        let x = fb.param(0);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let r1 = fb.call(h1, &[x], TypeId::I64, None, None).unwrap();
+        let r2 = fb.call(h2, &[r1], TypeId::I64, None, None).unwrap();
+        let _dead_fn_ptr = fb.addr_of_func(h2);
+        fb.ret(&[r2]);
+        fb.finish();
+    }
+
+    let mut module = mb.finish();
+    let f = module.defined_func_mut(caller).unwrap();
+    let insts: Vec<_> = f.block_insts(BlockId::new(0)).collect();
+    let dead_iid = insts[insts.len() - 2];
+    f.unlink_inst(dead_iid);
+
+    let before_funcs = module.func_index.len();
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    pipe.add_module_pass(BisimulationIcfPass);
+    pipe.run_module(&mut module, None).unwrap();
+    assert!(module.func_index.len() < before_funcs, "ICF must compact func_index");
+
+    let decoded = wz_ir::decode_module(&wz_ir::encode_module(&module))
+        .expect("WZIR decode must succeed after ICF compacts FuncId arena");
+    verify_module(&decoded).unwrap();
+    let cf = decoded.defined_func(decoded.find_func_by_name("caller").unwrap()).unwrap();
+    assert!(cf.inst_links[dead_iid.index()].block.is_invalid());
+    assert_eq!(cf.insts[dead_iid.index()].op, Opcode::ConstUndef);
+}
