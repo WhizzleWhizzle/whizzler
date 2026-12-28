@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use wz_runtime::conductor::driver_contract::delta_dir_for;
 
-use crate::pool::berth::inode_stamp;
+use crate::pool::berth::artifact_stamp;
 use crate::rustcwrap::invocation::RustcLine;
 use crate::seams::UnitFacts;
 use crate::splice::image::{SpliceTicket, GraftVerdict, fast_bin_path};
@@ -66,7 +66,7 @@ fn keep_snapshot_inner(exe: &Path, line: &RustcLine, facts: &UnitFacts<'_>) -> O
         let _ = std::fs::remove_file(&twin);
         return None;
     }
-    let seal = format!("{}\n{}\n", inode_stamp(&snapshot), digest?);
+    let seal = format!("{}\n{}\n", artifact_stamp(&snapshot), digest?);
     whizzler_depot::swap_in_owner_note(&seal_of(&snapshot), seal.as_bytes()).ok()?;
     let shelf = crate::splice::image::shelf_of(exe);
     let rlibs = line
@@ -96,7 +96,7 @@ fn keep_snapshot_inner(exe: &Path, line: &RustcLine, facts: &UnitFacts<'_>) -> O
         prep_bin: None,
         target,
         setup: facts.setup_print.to_string(),
-        stamp: inode_stamp(exe),
+        stamp: artifact_stamp(exe),
     }
     .write()
     .ok()
@@ -110,13 +110,13 @@ pub fn recorded_bins(delta_dir: &Path) -> Vec<SpliceTicket> {
 /// The published executable is the one recorded, and the snapshot is byte-for-byte
 /// the one kept (a damaged snapshot must never be copied out, even unpatched).
 pub fn snapshot_is_intact(bin: &SpliceTicket) -> bool {
-    if inode_stamp(&bin.output) != bin.stamp {
+    if artifact_stamp(&bin.output) != bin.stamp {
         return false;
     }
     let Ok(seal) = std::fs::read_to_string(seal_of(&bin.prev_bin)) else { return false };
     let mut parts = seal.lines();
     let (Some(stamp), Some(digest)) = (parts.next(), parts.next()) else { return false };
-    stamp == inode_stamp(&bin.prev_bin) && digest_of(&bin.prev_bin).as_deref() == Some(digest)
+    stamp == artifact_stamp(&bin.prev_bin) && digest_of(&bin.prev_bin).as_deref() == Some(digest)
 }
 
 /// Rewrites the record after a patch was published.
@@ -181,7 +181,7 @@ mod tests {
         let snapshot = snapshot_of(&exe);
         std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
         std::fs::write(&snapshot, b"linked").unwrap();
-        let seal = format!("{}\n{}\n", inode_stamp(&snapshot), digest_of(&snapshot).unwrap());
+        let seal = format!("{}\n{}\n", artifact_stamp(&snapshot), digest_of(&snapshot).unwrap());
         std::fs::write(seal_of(&snapshot), seal).unwrap();
         let bin = SpliceTicket {
             output: exe.clone(),
@@ -190,7 +190,7 @@ mod tests {
             prep_bin: None,
             target: Some("app".into()),
             setup: String::new(),
-            stamp: inode_stamp(&exe),
+            stamp: artifact_stamp(&exe),
         };
         assert!(snapshot_is_intact(&bin));
         std::fs::write(&snapshot, b"invalid executable").unwrap();

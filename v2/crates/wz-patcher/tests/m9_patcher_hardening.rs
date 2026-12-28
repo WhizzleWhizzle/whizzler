@@ -1432,6 +1432,36 @@ fn pe64_require_unwind_and_align_gt_section_alignment_fail_closed() {
         PatchOutcome::Patched(rep) if rep.functions_patched_in_place == 1
     ));
 
+    // 2b. Leaf at non-zero `.text` offset after an earlier function with relocations
+    // must not underflow `reloc_off - span.off_in_sec` under `require_unwind: true`.
+    let p2b = dir.join("leaf_after_reloc.obj");
+    let mut o2b = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
+    let t2b = o2b.section_id(StandardSection::Text);
+    let mut sec_bytes = vec![0xE8, 0, 0, 0, 0, 0xC3];
+    sec_bytes.resize(16, 0xCC);
+    sec_bytes.extend_from_slice(&[0xB8, 99, 0, 0, 0, 0xC3]);
+    o2b.append_section_data(t2b, &sec_bytes, 16);
+    add_def(&mut o2b, b"earlier_fn", t2b, 0, 6, SymbolKind::Text, SymbolScope::Dynamic, false);
+    add_def(&mut o2b, b"target_fn", t2b, 16, 6, SymbolKind::Text, SymbolScope::Dynamic, false);
+    let ext_sym = o2b.add_symbol(Symbol {
+        name: b"tail_fn".to_vec(),
+        value: 0,
+        size: 0,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Dynamic,
+        weak: false,
+        section: SymbolSection::Undefined,
+        flags: SymbolFlags::None,
+    });
+    let rel32 = RelocationFlags::Coff { typ: pe::IMAGE_REL_AMD64_REL32 };
+    add_rel(&mut o2b, t2b, 1, ext_sym, 0, rel32);
+    fs::write(&p2b, o2b.write().unwrap()).unwrap();
+    fs::copy(&prep, &work).unwrap();
+    assert!(matches!(
+        patch_pe_amd64_with_options(&work, &[p2b.as_path()], &["target_fn"], &symidx, req).unwrap(),
+        PatchOutcome::Patched(rep) if rep.functions_patched_in_place == 1
+    ));
+
     // 3. Non-leaf WITH `.pdata` + `.xdata` allowed under `require_unwind: true`.
     let p3 = dir.join("nl_pdata.obj");
     let mut o3 = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);

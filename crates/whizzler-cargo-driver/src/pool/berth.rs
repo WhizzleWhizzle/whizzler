@@ -626,6 +626,9 @@ impl CrewIdentity<'_> {
     }
 }
 
+/// Hardlink-invariant artifact stamp (`dev ino len mtime`, omitting `ctime`).
+pub use whizzler_depot::artifact_stamp;
+
 /// `dev ino len mtime ctime` of a file (len and mtime only off Unix/Windows).
 pub fn inode_stamp(path: &Path) -> String {
     #[cfg(unix)]

@@ -188,7 +188,7 @@ impl LinkLine {
     /// The static signature: every non-object argument, the stamps of other input
     /// files and the real linker's identity.
     pub fn static_print(&self, real_linker: &Path) -> String {
-        let stamped = |path: &Path| (path.as_os_str().as_encoded_bytes().to_vec(), crate::pool::berth::inode_stamp(path));
+        let stamped = |path: &Path| (path.as_os_str().as_encoded_bytes().to_vec(), crate::pool::berth::artifact_stamp(path));
         let (linker_name, linker_stamp) = stamped(real_linker);
         let mut print = Sha256::new();
         print.field("whizzler-splice-statics/1");
