@@ -457,6 +457,20 @@ pub fn fallback_refused(krate: &str, reason: &str) -> Said {
     )
 }
 
+pub fn fallback_refused_forbid(krate: &str, reason: &str) -> Said {
+    Said::hinted(
+        format!("LLVM fallback refused for {krate}: {reason}"),
+        "WHIZZLER_FALLBACK=forbid is set; unset it to allow LLVM fallback",
+    )
+}
+
+pub fn fallback_opt_in_hint(krate: &str, reason: &str) -> Said {
+    Said::hinted(
+        format!("`{krate}` failed in the whizzler backend ({reason}); automatic LLVM fallback is off by default"),
+        format!("set WHIZZLER_FALLBACK=llvm to retry `{krate}` with LLVM, or pass --codegen llvm for the whole build"),
+    )
+}
+
 /// The `{crate}` placeholder of `fallback_refused` for one crate.
 pub fn crate_in_ticks(krate: &str) -> String {
     format!("`{krate}`")

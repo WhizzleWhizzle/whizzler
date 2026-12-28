@@ -875,8 +875,9 @@ impl BuildErrand<'_> {
                     return voice.failure(&lines::v2_unavailable(&reason, hint));
                 }
                 EngineVerdict::Unavailable { reason, hint } if codegen_class => {
-                    if knobs.strict {
-                        return voice.failure(&lines::fallback_refused(lines::ENTIRE_TREE_WORDS, &reason));
+                    if knobs.strict || knobs.fallback.forbids_all() {
+                        let said = if knobs.strict { lines::fallback_refused(lines::ENTIRE_TREE_WORDS, &reason) } else { lines::fallback_refused_forbid(lines::ENTIRE_TREE_WORDS, &reason) };
+                        return voice.failure(&said);
                     }
                     voice.say_warn(&lines::fallback_whole_build(&reason, hint.as_deref()));
                 }
@@ -1728,7 +1729,7 @@ impl BuildErrand<'_> {
             if code == RunCode::OK || code == RunCode::TOOL_MISSING || InterruptGuard::was_broken_off() {
                 break (code, records);
             }
-            let fail_closed = knobs.strict || v2;
+            let fail_closed = knobs.strict || v2 || knobs.fallback.forbids_all();
             if fail_closed && !failed_crates(&records).is_empty() {
                 break (RunCode::FAILED, records);
             }
@@ -1761,7 +1762,12 @@ impl BuildErrand<'_> {
                 RetryCause::Fallback { crates, .. } => {
                     for (krate, reason) in failed_crates(&records) {
                         if crates.contains(&krate) && voice.once(&format!("crashed:{krate}")) {
-                            voice.say_warn(&lines::fallback_crashed(&krate, &reason));
+                            let said = if crate::rustcwrap::veto::is_opt_in_fallback_reason(&reason) {
+                                lines::fallback_unsupported(&krate, &reason)
+                            } else {
+                                lines::fallback_crashed(&krate, &reason)
+                            };
+                            voice.say_warn(&said);
                             warned.push(krate);
                         }
                     }
@@ -1802,6 +1808,12 @@ impl BuildErrand<'_> {
             trial.record(ctx, &plan);
         }
         if code == RunCode::OK {
+            if let Some(c) = cast.as_mut()
+                && (!ledger.fallen_back.is_empty()
+                    || records.iter().any(|r| matches!(r, crate::session::JournalRecord::Llvm { reason, .. } if crate::rustcwrap::veto::is_opt_in_fallback_reason(reason))))
+            {
+                c.suppress();
+            }
             summary::speak_digest(voice, &summary::digest_records(&records), quiet, &warned);
         }
         if let Some((prev_dir, curr_dir)) = &explain_keylog_dirs {

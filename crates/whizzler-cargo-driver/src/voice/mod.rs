@@ -88,7 +88,7 @@ impl Voice {
     }
 
     pub fn say_note(&self, said: &Said) {
-        self.note(&said.text);
+        emit(&tagged("note", &said.text, said.hint.as_deref()));
     }
 
     /// Prints a usage error and returns exit 2.

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use wz_runtime::conductor::env_registry::flag_is_on;
 
 use crate::envplan::child::ConductorEnv;
+use crate::envplan::knobs::FallbackPolicy;
 use crate::envplan::names;
 use crate::rustcwrap::invocation::RustcLine;
 
@@ -50,6 +51,7 @@ pub struct Handoff {
     pub bypass: bool,
     pub cache_root: Option<PathBuf>,
     pub strict: bool,
+    pub fallback: FallbackPolicy,
     pub explain: bool,
     pub keylog: Option<PathBuf>,
     pub lazy_libs_off: bool,
@@ -90,6 +92,7 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         bypass: flag(names::CACHE_BYPASS),
         cache_root: path(names::CACHE_ROOT),
         strict: flag(names::STRICT),
+        fallback: FallbackPolicy::parse(env.text(names::FALLBACK)),
         explain: flag(names::EXPLAIN),
         keylog: path(names::KEYLOG_DIR),
         lazy_libs_off: env.text(names::LAZY_LIBS) == Some("0"),

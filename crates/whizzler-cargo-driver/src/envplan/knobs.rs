@@ -10,6 +10,41 @@ use wz_runtime::conductor::env_registry::flag_is_on;
 use super::child::ConductorEnv;
 use super::names;
 
+/// Per-crate LLVM fallback policy controlled by `WHIZZLER_FALLBACK`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// Fail closed on unsupported backend constructs; crashes/load errors still fall back.
+    #[default]
+    Default,
+    /// Opt in to per-crate LLVM fallback for unsupported constructs and backend fatal errors.
+    Llvm,
+    /// Refuse all LLVM fallbacks.
+    Forbid,
+}
+
+impl FallbackPolicy {
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Default;
+        };
+        if trimmed.eq_ignore_ascii_case("llvm") || trimmed == "1" {
+            Self::Llvm
+        } else if trimmed.eq_ignore_ascii_case("forbid") {
+            Self::Forbid
+        } else {
+            Self::Default
+        }
+    }
+
+    pub fn allows_unsupported(self) -> bool {
+        self == Self::Llvm
+    }
+
+    pub fn forbids_all(self) -> bool {
+        self == Self::Forbid
+    }
+}
+
 /// The binary-owned public knobs, read once per command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Knobs {
@@ -17,6 +52,7 @@ pub struct Knobs {
     pub v2_plugin: Option<PathBuf>,
     pub plugin_allow_untrusted: bool,
     pub strict: bool,
+    pub fallback: FallbackPolicy,
     pub pool_off: bool,
     pub pool_size: Option<u32>,
     pub pool_exe: Option<PathBuf>,
@@ -65,6 +101,7 @@ impl Knobs {
             v2_plugin: path(names::V2_PLUGIN),
             plugin_allow_untrusted: on(names::PLUGIN_ALLOW_UNTRUSTED),
             strict: on(names::STRICT),
+            fallback: FallbackPolicy::parse(env.text(names::FALLBACK)),
             pool_off: on(names::POOL_OFF),
             pool_size: count(names::POOL_SIZE).map(|n| n.min(POOL_SIZE_LIMIT_COUNT)),
             pool_exe: path(names::POOL_EXE),
@@ -139,5 +176,22 @@ mod tests {
         assert_eq!(knobs.cpu_frontend, Some(4));
         assert_eq!(knobs.pin_cargo, None, "empty is unset");
         assert_eq!(knobs.live_debounce.as_deref(), Some("300ms"));
+    }
+
+    #[test]
+    fn fallback_policy_parses_default_llvm_and_forbid() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("unknown")] {
+            assert_eq!(FallbackPolicy::parse(raw), FallbackPolicy::Default, "{raw:?}");
+        }
+        for raw in [Some("llvm"), Some("LLVM"), Some(" llvm "), Some("1"), Some(" 1 ")] {
+            assert_eq!(FallbackPolicy::parse(raw), FallbackPolicy::Llvm, "{raw:?}");
+            assert!(FallbackPolicy::parse(raw).allows_unsupported());
+        }
+        for raw in [Some("forbid"), Some("FORBID"), Some(" forbid ")] {
+            assert_eq!(FallbackPolicy::parse(raw), FallbackPolicy::Forbid, "{raw:?}");
+            assert!(FallbackPolicy::parse(raw).forbids_all());
+        }
+        assert_eq!(Knobs::read(&env_of(&[("WHIZZLER_FALLBACK", "llvm")])).fallback, FallbackPolicy::Llvm);
+        assert_eq!(Knobs::read(&env_of(&[("WHIZZLER_FALLBACK", "forbid")])).fallback, FallbackPolicy::Forbid);
     }
 }

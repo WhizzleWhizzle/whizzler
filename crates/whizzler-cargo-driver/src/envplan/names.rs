@@ -10,6 +10,7 @@ pub const V2_PLUGIN: &str = "WHIZZLER_V2_PLUGIN";
 pub const CORE_LIB: &str = "WHIZZLER_CORE_LIB";
 pub const PLUGIN_ALLOW_UNTRUSTED: &str = "WHIZZLER_PLUGIN_ALLOW_UNTRUSTED";
 pub const STRICT: &str = "WHIZZLER_STRICT";
+pub const FALLBACK: &str = "WHIZZLER_FALLBACK";
 pub const POOL_OFF: &str = "WHIZZLER_POOL_OFF";
 pub const POOL_SIZE: &str = "WHIZZLER_POOL_SIZE";
 pub const POOL_EXE: &str = "WHIZZLER_POOL_EXE";
@@ -284,6 +285,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(CORE_LIB, "discovered", "Explicit path to the shared libwhizzler_core compiler library"),
     knob(PLUGIN_ALLOW_UNTRUSTED, "off", "Accept a plugin that fails the trust check, with a warning"),
     knob(STRICT, "off", "Never fall back to LLVM; fail with exit 1 instead"),
+    knob(FALLBACK, "off", "Fallback policy for unsupported backend constructs: off, llvm (or 1), or forbid"),
     knob(POOL_OFF, "off", "Turn off the whizzlerd pool; every unit spawns rustc"),
     knob(POOL_SIZE, "CPUs, 2-8", "Pool workers per lane, 1-32"),
     knob(POOL_EXE, "discovered", "The whizzlerd executable to use"),

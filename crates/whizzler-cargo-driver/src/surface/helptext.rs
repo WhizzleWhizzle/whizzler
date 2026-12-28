@@ -246,6 +246,7 @@ mod tests {
         }
         assert!(!text.contains("WHIZZLER_BUILD_TAG"), "build-time names are not user knobs");
         assert!(text.contains("WHIZZLER_STRICT"));
+        assert!(text.contains("WHIZZLER_FALLBACK"));
         assert!(text.contains("WHIZZLER_CPU_BUDGET"));
         assert!(text.contains("(default: 150ms)"));
         assert!(!text.contains("__WHIZZLER_"), "internal names are never documented");

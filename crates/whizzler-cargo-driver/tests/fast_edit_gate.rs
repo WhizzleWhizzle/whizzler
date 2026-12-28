@@ -1324,3 +1324,110 @@ pub fn public(n: usize) -> String {
     verify(&changed.replace("n + 1", "n + 11").replace("'y'", "'z'"), false, true);
     verify(&changed.replace("n + 1", "n + false"), false, false);
 }
+
+/// Regression test for GitHub issue #27: unsupported backend constructs fail closed
+/// by default (printing a hint to use `WHIZZLER_FALLBACK=llvm`), retry the failing
+/// crate with LLVM when `WHIZZLER_FALLBACK=llvm` is set, still refuse fallback under
+/// `WHIZZLER_STRICT=1`, and do not let opt-in depot vetoes poison later default builds.
+#[test]
+fn issue_27_opt_in_fallback_retries_unsupported_crate_while_default_fails_closed() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"cov_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() { println!(\"ok-27\"); }\n").unwrap();
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+
+    // 1. Default mode: `-C instrument-coverage` is unsupported by whizzler_v2 and fails closed.
+    let default_out = scratch
+        .command(&whizzler)
+        .args(["run", "--uncached"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let default_log = text(&default_out);
+    assert!(!default_out.status.success(), "default build must fail closed: {default_log}");
+    assert!(default_log.contains("instrument-coverage"), "expected backend error: {default_log}");
+    assert!(default_log.contains("WHIZZLER_FALLBACK=llvm"), "expected opt-in hint: {default_log}");
+    assert!(!default_log.contains("LLVM fallback for"), "default mode must not fall back: {default_log}");
+
+    // 2. Opt-in `WHIZZLER_FALLBACK=llvm`: retries just this crate with LLVM and succeeds.
+    let opt_in_out = scratch
+        .command(&whizzler)
+        .args(["run", "--uncached"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .env("WHIZZLER_FALLBACK", "llvm")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let opt_in_log = text(&opt_in_out);
+    assert!(opt_in_out.status.success(), "WHIZZLER_FALLBACK=llvm must succeed: {opt_in_log}");
+    assert!(opt_in_log.contains("LLVM fallback for `cov_demo`"), "expected fallback warning: {opt_in_log}");
+    assert!(opt_in_log.contains("unsupported by the whizzler plugin"), "expected unsupported reason: {opt_in_log}");
+    assert!(opt_in_log.contains("ok-27"), "expected binary output: {opt_in_log}");
+
+    // 3. `WHIZZLER_STRICT=1` always overrides `WHIZZLER_FALLBACK=llvm`.
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let strict_out = scratch
+        .command(&whizzler)
+        .args(["run", "--uncached"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .env("WHIZZLER_FALLBACK", "llvm")
+        .env("WHIZZLER_STRICT", "1")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let strict_log = text(&strict_out);
+    assert!(!strict_out.status.success(), "strict mode must refuse fallback: {strict_log}");
+    assert!(strict_log.contains("LLVM fallback refused for `cov_demo`"), "expected strict refusal: {strict_log}");
+
+    // 4. Cached depot isolation: an opt-in fallback run must not poison a subsequent default build.
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let cached_opt_in = scratch
+        .command(&whizzler)
+        .args(["run"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .env("WHIZZLER_FALLBACK", "llvm")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let cached_opt_in_log = text(&cached_opt_in);
+    assert!(cached_opt_in.status.success(), "cached opt-in build must succeed: {cached_opt_in_log}");
+    assert!(cached_opt_in_log.contains("ok-27"), "{cached_opt_in_log}");
+
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let cached_default = scratch
+        .command(&whizzler)
+        .args(["run"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let cached_default_log = text(&cached_default);
+    assert!(
+        !cached_default.status.success(),
+        "default build after opt-in depot run must remain fail-closed: {cached_default_log}"
+    );
+    assert!(!cached_default_log.contains("LLVM fallback for"), "{cached_default_log}");
+
+    // 5. Subsequent opt-in build reuses the recorded depot veto straight to LLVM.
+    let _ = fs::remove_dir_all(ws.join("target"));
+    let cached_opt_in_2 = scratch
+        .command(&whizzler)
+        .args(["run"])
+        .env("RUSTFLAGS", "-Cinstrument-coverage")
+        .env("WHIZZLER_FALLBACK", "llvm")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let cached_opt_in_2_log = text(&cached_opt_in_2);
+    assert!(cached_opt_in_2.status.success(), "second cached opt-in build must succeed: {cached_opt_in_2_log}");
+    assert!(cached_opt_in_2_log.contains("ok-27"), "{cached_opt_in_2_log}");
+}

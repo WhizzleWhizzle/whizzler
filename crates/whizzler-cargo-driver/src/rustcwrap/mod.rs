@@ -478,13 +478,21 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         None
     };
     if let Some(reason) = veto_file.as_deref().and_then(veto::read_veto) {
-        if handoff.strict {
-            voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &reason));
-            journal(&JournalEntry::Fail { krate: &krate, reason: &reason });
-            return 1;
+        let opt_in = veto::is_opt_in_fallback_reason(&reason);
+        if !opt_in || handoff.fallback.allows_unsupported() {
+            if handoff.strict || handoff.fallback.forbids_all() {
+                let refused = if handoff.strict {
+                    lines::fallback_refused(&lines::crate_in_ticks(&krate), &reason)
+                } else {
+                    lines::fallback_refused_forbid(&lines::crate_in_ticks(&krate), &reason)
+                };
+                voice.say_error(&refused);
+                journal(&JournalEntry::Fail { krate: &krate, reason: &reason });
+                return 1;
+            }
+            plugin_unit = false;
+            journal(&JournalEntry::Llvm { krate: &krate, reason: &reason });
         }
-        plugin_unit = false;
-        journal(&JournalEntry::Llvm { krate: &krate, reason: &reason });
     }
     let macro_note = if plugin_unit && place.host_side {
         line.out_dir.as_deref().map(|dir| {
@@ -497,13 +505,21 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let mut macro_retry = false;
     if let Some(note) = macro_note.as_deref().and_then(macronote::read_macro_note) {
         if note.engine == handoff.engine_id {
-            if handoff.strict {
-                voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &note.reason));
-                journal(&JournalEntry::Fail { krate: &krate, reason: &note.reason });
-                return 1;
+            let opt_in = veto::is_opt_in_fallback_reason(&note.reason);
+            if !opt_in || handoff.fallback.allows_unsupported() {
+                if handoff.strict || handoff.fallback.forbids_all() {
+                    let refused = if handoff.strict {
+                        lines::fallback_refused(&lines::crate_in_ticks(&krate), &note.reason)
+                    } else {
+                        lines::fallback_refused_forbid(&lines::crate_in_ticks(&krate), &note.reason)
+                    };
+                    voice.say_error(&refused);
+                    journal(&JournalEntry::Fail { krate: &krate, reason: &note.reason });
+                    return 1;
+                }
+                plugin_unit = false;
+                journal(&JournalEntry::HostMacro { what: "note", krate: &krate });
             }
-            plugin_unit = false;
-            journal(&JournalEntry::HostMacro { what: "note", krate: &krate });
         } else {
             macro_retry = true;
             journal(&JournalEntry::HostMacro { what: "retry", krate: &krate });
@@ -913,9 +929,32 @@ fn report_failure(job: &UnitJob<'_>, outcome: &CompileVerdict, veto_file: Option
         }
         return;
     }
-    let Some(reason) = veto::backend_failure(Some(outcome.exit), outcome.signalled, &outcome.stderr) else { return };
-    if job.handoff.strict {
-        Voice::for_stderr().say_error(&lines::fallback_refused(&lines::crate_in_ticks(&job.krate), reason));
+    let reason = match veto::backend_failure_with_policy(
+        Some(outcome.exit),
+        outcome.signalled,
+        &outcome.stderr,
+        job.handoff.fallback,
+    ) {
+        Some(reason) => reason,
+        None => {
+            if !job.handoff.strict && !job.handoff.fallback.forbids_all() {
+                let stderr_text = String::from_utf8_lossy(&outcome.stderr);
+                if let Some(opt_in_reason) = veto::detect_whizzler_backend_error(&stderr_text)
+                    && !stderr_text.contains("WHIZZLER_FALLBACK=llvm")
+                {
+                    Voice::for_stderr().say_note(&lines::fallback_opt_in_hint(&job.krate, opt_in_reason));
+                }
+            }
+            return;
+        }
+    };
+    if job.handoff.strict || job.handoff.fallback.forbids_all() {
+        let refused = if job.handoff.strict {
+            lines::fallback_refused(&lines::crate_in_ticks(&job.krate), reason)
+        } else {
+            lines::fallback_refused_forbid(&lines::crate_in_ticks(&job.krate), reason)
+        };
+        Voice::for_stderr().say_error(&refused);
         journal(&JournalEntry::Fail { krate: &job.krate, reason });
         return;
     }
