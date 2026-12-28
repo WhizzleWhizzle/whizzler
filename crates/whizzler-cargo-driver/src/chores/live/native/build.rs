@@ -8,7 +8,7 @@ mod incremental;
 use super::{
     recipe::{Inputs, Recipes},
     restart::Commands,
-    source::Layout,
+    source::{Layout, Patch},
     timing::Timing,
     tree::{Files, write_tree},
 };
@@ -16,11 +16,14 @@ use crate::{seams::Ctx, toolchain::ToolchainPick};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::AtomicBool,
+    thread,
+    time::Instant,
 };
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
@@ -621,7 +624,7 @@ impl Build {
         timing.enter("sync_sources");
         let check = self.root.join("check");
         // Check the real source, including unchanged callers and type inference,
-        // before the smaller isolated link. Never compile from the user's tree.
+        // in a separate tree from the extracted guest and the user's files.
         // The previous check may have touched a different set of files
         // (including one now undone). Always refresh the full application.
         for path in self.layout.paths() {
@@ -631,43 +634,14 @@ impl Build {
                 fs::write(dest, bytes)?;
             }
         }
-        timing.enter("cargo_check");
-        let checked = cargo(&self.tc, &check, self.offline, "check", &self.features)
-            .args([
-                "--locked",
-                "-p",
-                &self.pkg,
-                "--bin",
-                &self.bin,
-                "--quiet",
-                "--message-format=json-render-diagnostics",
-            ])
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !checked.status.success() {
-            // A failed check of the real app rules out a replacement too.
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the edited app did not compile",
-            ));
-        }
-        timing.enter("validate_inputs");
-        self.inputs.validate(&self.root, &checked.stdout)?;
-        if patch.groups.is_empty() {
-            return Ok(candidate);
-        }
-        timing.enter("write_guest");
-        self.write_sources(&mut patch.files)?;
-        for (index, (&unit, ids)) in patch.groups.iter().enumerate() {
+        let products = self.check_and_link(&mut patch, revision, timing)?;
+        timing.enter("image");
+        for (index, (ids, product)) in patch.groups.values().zip(products).enumerate() {
             let file = self.root.join(format!(
                 "v{revision}_{index}.{}",
                 std::env::consts::DLL_EXTENSION
             ));
             candidate.images.push(file.clone());
-            timing.enter("link_setup");
-            let product =
-                self.link(unit, true, revision, patch.registry_only.get(&unit), timing)?;
-            timing.enter("image");
             // Never give the loader a writable cache entry. Each revision
             // gets a fresh inode (CoW clone on APFS/Btrfs/XFS or byte copy),
             // even when its contents were reused.
@@ -685,5 +659,79 @@ impl Build {
         timing.enter("validate_inputs");
         self.inputs.validate_fixed()?;
         Ok(candidate)
+    }
+
+    fn check_and_link(
+        &mut self,
+        patch: &mut Patch,
+        revision: usize,
+        timing: &mut Timing,
+    ) -> io::Result<Vec<PathBuf>> {
+        let mut check = cargo(
+            &self.tc,
+            &self.root.join("check"),
+            self.offline,
+            "check",
+            &self.features,
+        );
+        check
+            .args([
+                "--locked",
+                "-p",
+                &self.pkg,
+                "--bin",
+                &self.bin,
+                "--quiet",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stderr(Stdio::inherit());
+
+        // Cargo writes check.target. The guest uses only frozen host artifacts,
+        // code/ and its own incremental directories. No unvalidated product
+        // can reach the loader, even when rustc finishes before Cargo.
+        let mut diagnostics = Vec::new();
+        let (checked, products) = if patch.groups.is_empty() {
+            timing.enter("cargo_check");
+            (check.output(), Ok(Vec::new()))
+        } else {
+            timing.enter("validate_inputs");
+            self.inputs.validate_fixed()?;
+            thread::scope(|scope| -> io::Result<_> {
+                let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                    let start = Instant::now();
+                    (check.output(), start.elapsed())
+                })?;
+                timing.enter("write_guest");
+                // Join even on a guest error. A failed app check takes priority
+                // over diagnostics from generated code and must not offer restart.
+                let products = self
+                    .write_sources(&mut patch.files)
+                    .and_then(|()| self.link_images(patch, revision, timing, &mut diagnostics));
+                timing.enter("cargo_wait");
+                let (checked, elapsed) = worker
+                    .join()
+                    .map_err(|_| io::Error::other("native Cargo check worker failed"))?;
+                timing.concurrent("cargo_check", elapsed);
+                Ok((checked, products))
+            })?
+        };
+        timing.enter("validate_inputs");
+        let validation = checked.and_then(|output| {
+            if !output.status.success() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the edited app did not compile",
+                ));
+            }
+            self.inputs.validate(&self.root, &output.stdout)
+        });
+        if let Err(error) = validation {
+            self.outputs.discard(revision);
+            return Err(error);
+        }
+        if !diagnostics.is_empty() {
+            let _ = io::stderr().lock().write_all(&diagnostics);
+        }
+        products
     }
 }

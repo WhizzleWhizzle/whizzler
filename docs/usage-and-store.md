@@ -156,9 +156,11 @@ Whizzler uses Cargo and the selected Rust toolchain to prepare a private
 development build. It inserts dispatch code into the binary and reachable
 local libraries. The original project needs no dependency, annotation,
 configuration, or registration call. Its sources, manifest, lockfile and
-build directory stay in place. For an edit, Cargo checks the complete app
-before Whizzler builds the replacement libraries. The driver rechecks the
-workspace before activation. The running process switches the affected
+build directory stay in place. On an edit, Cargo checks the complete app
+while Whizzler builds replacements in a separate directory. Once shared
+dependencies are ready, up to two replacement libraries can link at once.
+The driver waits for the full check, validates all libraries and rechecks
+the workspace before activation. The running process switches the affected
 entries together. Restoring the launch sources selects the original code.
 The normal build and release profiles have no live runtime.
 

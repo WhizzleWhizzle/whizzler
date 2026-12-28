@@ -207,6 +207,9 @@ def measurements(trace, wall, start, first, reason):
     decision = trace["end_us"] * 1000 - wall
     elapsed = first - start if first is not None else None
     edges = {"save_to_scan": decision - sum(phases.values())}
+    # Concurrent work (the full Cargo check) overlaps guest compilation.
+    # Only the join wait is part of the exclusive sum above.
+    phases = {**phases, **trace.get("concurrent_ns", {})}
     if elapsed is not None:
         edges["ack_to_output"] = elapsed - decision
     return dict(revision=trace["revision"], outcome=trace["outcome"], reason=reason,

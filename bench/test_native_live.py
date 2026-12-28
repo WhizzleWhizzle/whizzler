@@ -70,6 +70,14 @@ class ProbeTests(unittest.TestCase):
 
 
 class AccountingTests(unittest.TestCase):
+    def test_concurrent_cargo_time_does_not_move_the_scan_edge(self):
+        event = dict(revision=1, outcome="reloaded", end_us=20_000,
+                     phases_ns={"rustc_cdylib": 6_000_000, "cargo_wait": 1_000_000},
+                     concurrent_ns={"cargo_check": 7_000_000})
+        row = native.measurements(event, 10_000_000, 0, 11_000_000, None)
+        self.assertEqual(row["estimated_ms"], {"save_to_scan": 3, "ack_to_output": 1})
+        self.assertEqual(row["phases_ms"], {"rustc_cdylib": 6, "cargo_wait": 1, "cargo_check": 7})
+
     def test_resets_after_valid_miss_and_invalid_input_are_controls(self):
         live = Mock(started=0, identity=("42", "0x10"))
         live.attach.return_value = 1

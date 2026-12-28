@@ -2,7 +2,7 @@
 //! after acknowledgement so the hot path never waits for a trace reader.
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(super) fn enabled() -> bool {
     wz_runtime::conductor::env_registry::flag_is_on(
@@ -13,6 +13,7 @@ pub(super) fn enabled() -> bool {
 pub(super) struct Timing {
     active: Option<(&'static str, Instant)>,
     phases: BTreeMap<&'static str, u128>,
+    concurrent: BTreeMap<&'static str, u128>,
     revision: usize,
 }
 
@@ -25,6 +26,7 @@ impl Timing {
         Self {
             active: enabled.then_some(("debounce", detected)),
             phases,
+            concurrent: BTreeMap::new(),
             revision,
         }
     }
@@ -39,6 +41,14 @@ impl Timing {
         }
     }
 
+    // Parallel work overlaps the exclusive wall-clock phases. In particular
+    // only the tail spent joining Cargo contributes to the sum of phases.
+    pub fn concurrent(&mut self, name: &'static str, elapsed: Duration) {
+        if self.active.is_some() {
+            self.concurrent.insert(name, elapsed.as_nanos());
+        }
+    }
+
     pub fn finish(mut self, outcome: &str) {
         if self.active.is_none() {
             return;
@@ -49,7 +59,7 @@ impl Timing {
         let end_us = crate::session::epoch_micros();
         let event = serde_json::json!({
             "revision": self.revision, "outcome": outcome,
-            "phases_ns": self.phases, "end_us": end_us,
+            "phases_ns": self.phases, "concurrent_ns": self.concurrent, "end_us": end_us,
         });
         let _ = writeln!(io::stderr().lock(), "wz-native-timing {event}");
     }

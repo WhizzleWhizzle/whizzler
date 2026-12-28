@@ -213,6 +213,7 @@ fn reuse_stops_if_a_script_changes_cfg_or_an_included_output() {
             println!("cargo::rerun-if-changed=src/main.rs");
             println!("cargo::rustc-check-cfg=cfg(normal)");
             let text=std::fs::read_to_string("src/main.rs").unwrap();
+            assert!(!text.contains("fail_check"));
             if !text.contains("switch_cfg") { println!("cargo::rustc-cfg=normal"); }
             let out=std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
             let value=if text.contains("switch_file") {"new"} else {"old"};
@@ -236,18 +237,20 @@ fn main() {
     fs::write(&file, app.replace("{ 1 }", "{ 2 }")).unwrap();
     live.expect("Reloaded native");
     live.frame("show", "2 old");
-    for marker in ["switch_cfg", "switch_file"] {
+    // Each extracted function can link. Both a failed check and a successful
+    // check with different inputs must still block publication.
+    for (marker, expected) in [
+        ("switch_cfg", "script settings"),
+        ("switch_file", "data.txt"),
+        ("fail_check", "the edited app did not compile"),
+    ] {
         fs::write(
             &file,
             app.replace("{ 1 }", &format!("{{ 3 /*{marker}*/ }}")),
         )
         .unwrap();
         let reason = live.expect("kept the previous");
-        assert!(reason.contains(if marker == "switch_cfg" {
-            "script settings"
-        } else {
-            "data.txt"
-        }));
+        assert!(reason.contains(expected), "{reason}");
         live.frame("show", "2 old");
     }
     fs::write(&file, app.replace("{ 1 }", "{ 4 }")).unwrap();

@@ -269,7 +269,9 @@ fn main(){
     println!("cargo:rerun-if-changed=src/main.rs");
     if std::fs::read_to_string("src/main.rs").unwrap().contains("slow") {
         let path=std::path::Path::new(BARRIER);
-        std::fs::write(path,"waiting").unwrap();
+        let image = std::env::current_dir().unwrap().parent().unwrap()
+            .join("cdylib").join(format!("libwz_unit_0.{}", std::env::consts::DLL_EXTENSION));
+        std::fs::write(path, image.to_str().unwrap()).unwrap();
         for _ in 0..3000 {
             if !path.exists(){return;}
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -285,10 +287,12 @@ fn main(){
     live.frame("show", "a1");
     fs::write(&main, app.replace("a{}", "slow{}")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
-    while !barrier.exists() {
+    // Cargo is still blocked. The private link must make progress without
+    // publishing the image, even if the save is later superseded.
+    while !fs::read_to_string(&barrier).is_ok_and(|image| Path::new(&image).is_file()) {
         assert!(
             Instant::now() < deadline,
-            "compiler never reached the barrier"
+            "replacement did not link while Cargo was checking the app"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -353,7 +357,11 @@ fn saved_callback_and_suspended_futures_survive_reload_rejection_and_undo() {
     let v3 = v2.replace("B-{}", "C-{}");
     fs::write(&main, &v3).unwrap();
     fs::write(&lib, "pub fn decorate(s: &str) -> String { 7 }").unwrap();
-    live.expect("kept the previous");
+    let reason = live.expect("kept the previous");
+    assert!(
+        reason.contains("the edited app did not compile"),
+        "{reason}"
+    );
     live.frame("pending", "7:[HELLO] B-[HELLO] -");
     fs::write(&lib, "pub fn decorate(").unwrap();
     live.expect("kept the previous");

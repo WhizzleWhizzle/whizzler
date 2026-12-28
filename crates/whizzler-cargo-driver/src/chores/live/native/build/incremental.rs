@@ -1,7 +1,7 @@
 //! A private rustc dependency graph for each (unit, crate type). Cargo's
 //! graph and the host bindings are fixed for the life of this Build. Keep
 //! at most the last successful artifact of each kind outside rustc's cache.
-use super::{Build, Files, write_tree};
+use super::{Build, Files, Patch, Timing, write_tree};
 use crate::{
     hotedit::recipe::SourceStamp, pool::berth::inode_stamp, rustcwrap::depinfo::read_depinfo,
 };
@@ -9,11 +9,33 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
+    thread,
 };
 
 #[derive(Default)]
 pub(super) struct Outputs(BTreeMap<(usize, bool), Product>);
+
+impl Outputs {
+    pub(super) fn discard(&mut self, revision: usize) {
+        self.0.retain(|_, p| p.revision != revision);
+    }
+}
+
+struct Job {
+    key: (usize, bool),
+    cmd: Command,
+    file: PathBuf,
+    depinfo: PathBuf,
+    dependencies: Dependencies,
+}
+
+struct Batch<'a> {
+    revision: usize,
+    timing: &'a mut Timing,
+    diagnostics: &'a mut Vec<u8>,
+    images: Vec<Job>,
+}
 
 #[derive(PartialEq)]
 struct Dependencies {
@@ -114,14 +136,60 @@ pub unsafe extern "C" fn wz_{0}_bind(
         write_tree(&dir, &changed)
     }
 
-    pub(super) fn link(
+    pub(super) fn link_images(
+        &mut self,
+        patch: &Patch,
+        revision: usize,
+        timing: &mut Timing,
+        diagnostics: &mut Vec<u8>,
+    ) -> io::Result<Vec<PathBuf>> {
+        timing.enter("link_setup");
+        let mut batch = Batch {
+            revision,
+            timing,
+            diagnostics,
+            images: Vec::new(),
+        };
+        let mut files = Vec::with_capacity(patch.groups.len());
+        for &unit in patch.groups.keys() {
+            files.push(self.link(unit, true, patch.registry_only.get(&unit), &mut batch)?);
+        }
+        // All shared rlibs are complete. Only the final cdylibs remain,
+        // with disjoint dep-info, incremental caches and link destinations.
+        // Bound parallelism even for a patch reaching hundreds of crates.
+        let mut images = batch.images.into_iter();
+        while let Some(mut first) = images.next() {
+            batch.timing.enter("rustc_cdylib");
+            if let Some(mut second) = images.next() {
+                let (a, b) = thread::scope(|scope| -> io::Result<_> {
+                    let worker =
+                        thread::Builder::new().spawn_scoped(scope, || second.cmd.output())?;
+                    let a = first.cmd.output();
+                    let b = worker
+                        .join()
+                        .map_err(|_| io::Error::other("native link worker failed"))?;
+                    Ok((a, b))
+                })?;
+                batch.timing.enter("link_setup");
+                self.record(first, a?, revision, batch.diagnostics)?;
+                self.record(second, b?, revision, batch.diagnostics)?;
+            } else {
+                let output = first.cmd.output()?;
+                batch.timing.enter("link_setup");
+                self.record(first, output, revision, batch.diagnostics)?;
+            }
+        }
+        Ok(files)
+    }
+
+    fn link(
         &mut self,
         index: usize,
         image: bool,
-        revision: usize,
         registry_only: Option<&BTreeSet<String>>,
-        timing: &mut super::Timing,
+        batch: &mut Batch<'_>,
     ) -> io::Result<PathBuf> {
+        let revision = batch.revision;
         let key = (index, image);
         let kind = if image { "cdylib" } else { "rlib" };
         let name = format!("wz_unit_{index}");
@@ -157,7 +225,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
             self.units[index].deps.clone()
         };
         for (alias, dep) in local {
-            let path = self.link(dep, false, revision, None, timing)?;
+            let path = self.link(dep, false, None, batch)?;
             externs.push(format!("{alias}={}", path.display()));
             // Propagate every rebuilt dependency through the closure, even
             // if a parent's own inputs and exported types are unchanged.
@@ -227,17 +295,49 @@ pub unsafe extern "C" fn wz_{0}_bind(
         if image {
             cmd.arg("--cfg").arg(format!("wz_image_{}", self.key));
         }
-        timing.enter(if image { "rustc_cdylib" } else { "rustc_rlib" });
-        let status = cmd.status()?;
-        timing.enter("link_setup");
-        if !status.success() {
+        let mut job = Job {
+            key,
+            cmd,
+            file: file.clone(),
+            depinfo,
+            dependencies: deps,
+        };
+        if image {
+            batch.images.push(job);
+        } else {
+            // Parents need the actual product revision as well as the path.
+            batch.timing.enter("rustc_rlib");
+            let output = job.cmd.output()?;
+            batch.timing.enter("link_setup");
+            self.record(job, output, revision, batch.diagnostics)?;
+        }
+        Ok(file)
+    }
+
+    fn record(
+        &mut self,
+        job: Job,
+        output: Output,
+        revision: usize,
+        diagnostics: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        diagnostics.extend_from_slice(&output.stderr);
+        let root = &self.units[job.key.0].root;
+        if !output.status.success() {
             return Err(io::Error::other(format!(
                 "{} needs code outside the isolated native functions",
-                unit.root.display()
+                root.display()
             )));
         }
-        let product = Product::record(revision, deps, &dir, &unit.root, &depinfo, &file)?;
-        self.outputs.0.insert(key, product);
-        Ok(file)
+        let product = Product::record(
+            revision,
+            job.dependencies,
+            &self.root.join("code"),
+            root,
+            &job.depinfo,
+            &job.file,
+        )?;
+        self.outputs.0.insert(job.key, product);
+        Ok(())
     }
 }
