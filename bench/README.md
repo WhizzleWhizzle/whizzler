@@ -28,3 +28,26 @@ Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzle
 - **[`live_reload.py`](live_reload.py)** — In-process hot-reload latency and state preservation checks against [`workloads/`](workloads/).
 - **[`large.py`](large.py)** & **[`lto_reachability.py`](lto_reachability.py)** — Locked release build and LTO reachability benchmarks.
 - **[`baselines.json`](baselines.json)**, **[`build_report.py`](build_report.py)**, **[`generate_readme_charts.py`](generate_readme_charts.py)** & **[`report/`](report/)** — Checked-in baselines and report/chart generators (all ephemeral run outputs go to git-ignored `bench/out/`).
+
+### Native save-to-use latency
+
+Run on macOS or Linux with the driver built from this checkout. Use the same Rust toolchain for Cargo, the reference program and the live process. The [two-crate application](workloads/live-native/) runs from temporary copies and has no third-party dependencies.
+
+```sh
+rustup run 1.101.0 cargo build --release --locked -p whizzler-conductor
+mkdir -p bench/out
+rustup run 1.101.0 python3 bench/live_reload.py --native --whizzler target/release/whizzler --edits 50 --sessions 2 > bench/out/native-default.jsonl
+rustup run 1.101.0 python3 bench/live_reload.py --native --whizzler target/release/whizzler --edits 50 --sessions 2 --debounce-ms 3 > bench/out/native-short.jsonl
+```
+
+Each session measures the first query formatter edit and the first shared generic edit separately. Then `--edits` repeats each with a distinct value, alternating between the two cases. A successful edit is paired with a save of the original bytes. Each session also tries a valid return-type change, a Cargo feature toggle and a startup change. The harness obtains expected output with ordinary offline Cargo before launching live mode. An intentionally invalid body tests recovery. No restart is approved.
+
+**Read the JSON lines** with the following distinctions in mind.
+
+* `launch` measures startup. For each `sample`, the monotonic timer starts just before atomic rename and stops at the first correct frame received. The harness waits 2 ms between probes. It checks the PID, draft buffer address and frame sequence, including one probe issued after the driver decision. A stale result, mixed version, missed acknowledgement, lost state or timeout fails the run. Treat partial output from a failed run as incomplete.
+* `summary` separates first and warm samples by operation and workload. Successful latencies have a median, nearest-rank p95 and maximum in milliseconds. `paired` reports the median of each warm edit's elapsed time minus its own undo. This includes differences in watcher and scheduling time.
+* `coverage` counts all warm valid edits. A refusal has no save-to-use latency and counts as a miss. The `never_applied` list shows unsupported cases even when repeated successful edits dominate. `within_target` counts successful queries under 100 ms and wider edits under 1 s. Undo has a separate 100 ms target. Invalid Rust and resets after refusals are controls. Neither contributes an undo or a coverage success.
+* The harness enables `WHIZZLER_TIME=1`. The driver writes one `wz-native-timing` JSON record per completed revision on stderr. `phases_ms` contains exclusive monotonic durations for the detection snapshot, debounce including watcher sleeps, source diff and synchronization, Cargo check, input validation, guest generation, link setup, rustc calls, image checks, both freshness checks, staging and publication. `rustc_cdylib` includes linking. Repeated phases accumulate and skipped phases are absent. `phase_samples` counts observations for each median.
+* `save_to_decision_ms` and the two edges in `estimated_ms` use wall-clock alignment between processes. Clock adjustments can distort them. A negative `ack_to_output` is possible when the first correct frame arrives before the acknowledgement. The end-to-end measurement is independent of those estimates.
+
+Run the probe and aggregation tests with `python3 -m unittest discover -s bench -p test_native_live.py`.

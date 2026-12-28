@@ -9,6 +9,7 @@ use super::{
     recipe::{Inputs, Recipes},
     restart::Commands,
     source::Layout,
+    timing::Timing,
     tree::{Files, write_tree},
 };
 use crate::{seams::Ctx, toolchain::ToolchainPick};
@@ -599,7 +600,9 @@ impl Build {
         files: &Files,
         revision: usize,
         can_load: bool,
+        timing: &mut Timing,
     ) -> io::Result<Candidate> {
+        timing.enter("diff");
         let mut patch = self.layout.diff(base, files, &self.key)?;
         let width = if patch.wide { "W" } else { "" };
         let mut candidate = Candidate {
@@ -615,6 +618,7 @@ impl Build {
                 "native image limit reached. Restart to release retained code",
             ));
         }
+        timing.enter("sync_sources");
         let check = self.root.join("check");
         // Check the real source, including unchanged callers and type inference,
         // before the smaller isolated link. Never compile from the user's tree.
@@ -627,6 +631,7 @@ impl Build {
                 fs::write(dest, bytes)?;
             }
         }
+        timing.enter("cargo_check");
         let checked = cargo(&self.tc, &check, self.offline, "check", &self.features)
             .args([
                 "--locked",
@@ -646,10 +651,12 @@ impl Build {
                 "the edited app did not compile",
             ));
         }
+        timing.enter("validate_inputs");
         self.inputs.validate(&self.root, &checked.stdout)?;
         if patch.groups.is_empty() {
             return Ok(candidate);
         }
+        timing.enter("write_guest");
         self.write_sources(&mut patch.files)?;
         for (index, (&unit, ids)) in patch.groups.iter().enumerate() {
             let file = self.root.join(format!(
@@ -657,7 +664,10 @@ impl Build {
                 std::env::consts::DLL_EXTENSION
             ));
             candidate.images.push(file.clone());
-            let product = self.link(unit, true, revision, patch.registry_only.get(&unit))?;
+            timing.enter("link_setup");
+            let product =
+                self.link(unit, true, revision, patch.registry_only.get(&unit), timing)?;
+            timing.enter("image");
             // Never give the loader a writable cache entry. Each revision
             // gets a fresh inode (CoW clone on APFS/Btrfs/XFS or byte copy),
             // even when its contents were reused.
@@ -672,6 +682,7 @@ impl Build {
             );
             candidate.message.push(' ');
         }
+        timing.enter("validate_inputs");
         self.inputs.validate_fixed()?;
         Ok(candidate)
     }

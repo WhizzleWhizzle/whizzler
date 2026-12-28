@@ -120,6 +120,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
         image: bool,
         revision: usize,
         registry_only: Option<&BTreeSet<String>>,
+        timing: &mut super::Timing,
     ) -> io::Result<PathBuf> {
         let key = (index, image);
         let kind = if image { "cdylib" } else { "rlib" };
@@ -156,7 +157,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
             self.units[index].deps.clone()
         };
         for (alias, dep) in local {
-            let path = self.link(dep, false, revision, None)?;
+            let path = self.link(dep, false, revision, None, timing)?;
             externs.push(format!("{alias}={}", path.display()));
             // Propagate every rebuilt dependency through the closure, even
             // if a parent's own inputs and exported types are unchanged.
@@ -226,7 +227,10 @@ pub unsafe extern "C" fn wz_{0}_bind(
         if image {
             cmd.arg("--cfg").arg(format!("wz_image_{}", self.key));
         }
-        if !cmd.status()?.success() {
+        timing.enter(if image { "rustc_cdylib" } else { "rustc_rlib" });
+        let status = cmd.status()?;
+        timing.enter("link_setup");
+        if !status.success() {
             return Err(io::Error::other(format!(
                 "{} needs code outside the isolated native functions",
                 unit.root.display()

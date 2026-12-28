@@ -1,0 +1,15 @@
+[workspace]
+members = ["labels"]
+resolver = "2"
+
+[package]
+name = "live-native"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+banner = []
+
+[dependencies]
+labels = { path = "labels" }

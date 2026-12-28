@@ -14,6 +14,8 @@ mod source;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(unix)]
+mod timing;
+#[cfg(unix)]
 mod tree;
 
 use super::{Ctx, Matches, RunCode, watch};
@@ -266,6 +268,8 @@ impl Session<'_> {
         channel.release()?;
         self.attached(pid);
         let mut seen = self.base.clone();
+        let trace = timing::enabled();
+        let mut scan_start = None;
         let mut changed = None;
         let mut revision = 0;
         let mut loaded = 0;
@@ -311,6 +315,7 @@ impl Session<'_> {
                     {
                         restarts.discard();
                         seen = now;
+                        scan_start = Some(scan);
                         changed = Some(Instant::now());
                     }
                 }
@@ -357,16 +362,20 @@ impl Session<'_> {
             };
             changed = None;
             revision += 1;
+            let mut timing = timing::Timing::start(trace, revision, scan_start.take(), start);
             let result = self.build.compile(
                 &self.base,
                 &seen,
                 revision,
                 loaded < 128 && bytes < 512 * 1024 * 1024,
+                &mut timing,
             );
+            timing.enter("verify_build");
             if watch::ctrl_c_seen(self.stop) {
                 return Ok(None);
             }
             if !self.current(&seen) {
+                timing.finish("superseded");
                 last_index = None;
                 changed = Some(Instant::now());
                 continue;
@@ -374,6 +383,7 @@ impl Session<'_> {
             let candidate = match result {
                 Ok(x) => x,
                 Err(e) => {
+                    timing.finish("rejected");
                     self.reject(&e);
                     if e.kind() != io::ErrorKind::InvalidData {
                         restarts.prepare(&self, revision);
@@ -383,6 +393,7 @@ impl Session<'_> {
             };
             let size = candidate.size;
             if size == 0 && !patched {
+                timing.finish("unchanged");
                 self.ctx
                     .voice
                     .status("Unchanged", "the original native code is still active");
@@ -390,6 +401,7 @@ impl Session<'_> {
             }
             if size != 0 {
                 if loaded >= 128 || bytes + size > 512 * 1024 * 1024 {
+                    timing.finish("rejected");
                     self.reject("native image limit reached. Restart to release retained code");
                     restarts.prepare(&self, revision);
                     continue;
@@ -399,8 +411,10 @@ impl Session<'_> {
                 loaded += 1;
                 bytes += size;
             }
+            timing.enter("stage");
             match channel.stage(&candidate.message, app, self.stop)? {
                 b'!' => {
+                    timing.finish("rejected");
                     self.reject("could not load every native entry");
                     restarts.prepare(&self, revision);
                     continue;
@@ -408,10 +422,13 @@ impl Session<'_> {
                 b'?' => (),
                 _ => return Err(io::Error::other("unexpected response from host")),
             }
+            timing.enter("verify_stage");
             let commit = !watch::ctrl_c_seen(self.stop) && self.current(&seen);
+            timing.enter("publish");
             match channel.finish(commit)? {
                 b'.' => (),
                 code @ (b'B' | b'L') if commit => {
+                    timing.finish("rejected");
                     self.reject(if code == b'B' {
                         "native state is busy, could not apply the edit"
                     } else {
@@ -423,6 +440,7 @@ impl Session<'_> {
                 _ => return Err(io::Error::other("no activation acknowledgement")),
             }
             if commit {
+                timing.finish(if size == 0 { "restored" } else { "reloaded" });
                 patched = size != 0;
                 self.ctx.voice.status(
                     if size == 0 { "Restored" } else { "Reloaded" },
@@ -432,6 +450,7 @@ impl Session<'_> {
                     ),
                 );
             } else {
+                timing.finish("superseded");
                 last_index = None;
                 changed = Some(Instant::now());
             }

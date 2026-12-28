@@ -4,6 +4,7 @@
 Requires a matching Whizzler driver and backend. All edits use temporary
 copies. Pass --compare to time ordinary live, --modules for the explicit
 interface and --automatic for unmodified apps with no Whizzler dependency.
+Use --native alone for traced two-crate edits, undo and coverage checks.
 """
 import argparse
 import json
@@ -281,6 +282,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--whizzler", default="whizzler")
     parser.add_argument("--edits", type=int, default=20)
+    parser.add_argument("--native", action="store_true", help="benchmark live --native only")
+    parser.add_argument("--debounce-ms", type=int, help="override native debounce (default: driver setting)")
+    parser.add_argument("--sessions", type=int, default=1, help="independent native launches")
+    parser.add_argument("--timeout", type=float, default=60, help="native timeout per save in seconds")
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--modules", action="store_true", help="also exercise a Rust file and a local crate")
     parser.add_argument("--large", action="store_true", help="change 1,024 rules in eight files per edit")
@@ -291,6 +296,17 @@ def main():
     exe = shutil.which(args.whizzler)
     if not exe:
         parser.error("cannot locate whizzler")
+    if args.native:
+        if args.compare or args.modules or args.large or args.automatic:
+            parser.error("run --native separately from the portable benchmarks")
+        if args.sessions < 1 or not 0 < args.timeout < math.inf:
+            parser.error("use positive sessions and a finite positive timeout")
+        if args.debounce_ms is not None and args.debounce_ms < 0:
+            parser.error("debounce must be nonnegative")
+        from native_live import run
+        return run(args, str(Path(exe).resolve()), WORKLOADS / "live-native")
+    if args.debounce_ms is not None or args.sessions != 1 or args.timeout != 60:
+        parser.error("--debounce-ms, --sessions and --timeout require --native")
     with tempfile.TemporaryDirectory(prefix="wz-live-") as root:
         modes = (["restart"] if args.compare else []) + ["hot"] + (["file", "crate"] if args.modules else [])
         if args.large:
