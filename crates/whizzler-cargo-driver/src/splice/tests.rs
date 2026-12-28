@@ -375,4 +375,45 @@ mod msvc_linker_discovery {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn splice_artifact_stamps_survive_cargo_hard_link_uplift() {
+        let base = crate::chores::burrow::scratch_den("splice-hardlink-uplift");
+        let deps = base.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+
+        let rlib = deps.join("libgatelib-1111.rlib");
+        let exe = deps.join("gate_app_cli-2222.exe");
+        let imp = deps.join("helper.lib");
+        let linker = base.join("link.exe");
+        std::fs::write(&rlib, b"rlib-bytes").unwrap();
+        std::fs::write(&exe, b"exe-bytes").unwrap();
+        std::fs::write(&imp, b"lib-bytes").unwrap();
+        std::fs::write(&linker, b"linker").unwrap();
+
+        let rlib_before = image::rlib_identity(&rlib);
+        let exe_before = crate::pool::berth::artifact_stamp(&exe);
+        let line = args::read_link_line(
+            vec![imp.to_string_lossy().into_owned(), format!("/OUT:{}", exe.display())],
+            true,
+        );
+        let statics_before = line.static_print(&linker);
+
+        // Sleep past an NTFS/POSIX timestamp tick so Cargo's hard-link uplift
+        // visibly bumps `ctime` / `ChangeTime` on the source artifacts.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::fs::hard_link(&rlib, base.join("debug").join("libgatelib.rlib")).unwrap();
+        std::fs::hard_link(&exe, base.join("debug").join("gate-app_cli.exe")).unwrap();
+        std::fs::hard_link(&imp, base.join("debug").join("helper.lib")).unwrap();
+
+        assert_eq!(image::rlib_identity(&rlib), rlib_before, "rlib_identity must survive Cargo hard-link uplift");
+        assert_eq!(
+            crate::pool::berth::artifact_stamp(&exe),
+            exe_before,
+            "SpliceTicket output stamp must survive Cargo hard-link uplift"
+        );
+        assert_eq!(line.static_print(&linker), statics_before, "static_print must survive hard-link uplift of other_files");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

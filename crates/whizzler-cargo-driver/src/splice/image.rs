@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use wz_runtime::conductor::driver_contract::delta_dir_for;
 use wz_runtime::conductor::sha256::hex_of;
 
-use crate::pool::berth::inode_stamp;
+use crate::pool::berth::artifact_stamp;
 
 pub const SPLICE_DIR: &str = ".wz-splice";
 const SNAP_LEAF: &str = "image.snap";
@@ -152,7 +152,7 @@ impl ImageLinks {
     pub fn read(dir: &ImageDir) -> Option<ImageLinks> {
         let links = ImageLinks::parse(&std::fs::read_to_string(&dir.links).ok()?)?;
         // The snapshot must be the very file the manifest was written with.
-        (inode_stamp(&dir.snap) == links.snap_stamp).then_some(links)
+        (artifact_stamp(&dir.snap) == links.snap_stamp).then_some(links)
     }
 }
 
@@ -174,7 +174,7 @@ pub fn keep_snapshot(dir: &ImageDir, output: &Path, mut links: ImageLinks) -> st
         let result = (|| {
             whizzler_depot::duplicate_into(output, &snap_twin)?;
             std::fs::rename(&snap_twin, &dir.snap)?;
-            links.snap_stamp = inode_stamp(&dir.snap);
+            links.snap_stamp = artifact_stamp(&dir.snap);
             std::fs::write(&links_twin, links.render())?;
             std::fs::rename(&links_twin, &dir.links)
         })();
@@ -310,14 +310,14 @@ const RESTORED_SUFFIX: &str = "whizzler-restored";
 
 /// Records that `rlib` (as it is now) holds the bytes of the rlib stamped `original`.
 pub fn note_restored(rlib: &Path, original: &str) {
-    let text = format!("{}\n{original}\n", inode_stamp(rlib));
+    let text = format!("{}\n{original}\n", artifact_stamp(rlib));
     let _ = whizzler_depot::swap_in_owner_note(&sidecar(rlib, RESTORED_SUFFIX), text.as_bytes());
 }
 
 /// The identity of an rlib for link manifests and recipes: its stamp, or the stamp of
 /// the rlib it was restored from.
 pub fn rlib_identity(rlib: &Path) -> String {
-    let now = inode_stamp(rlib);
+    let now = artifact_stamp(rlib);
     if let Ok(text) = std::fs::read_to_string(sidecar(rlib, RESTORED_SUFFIX)) {
         let mut lines = text.lines();
         if lines.next() == Some(now.as_str())

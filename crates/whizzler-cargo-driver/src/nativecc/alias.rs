@@ -34,36 +34,11 @@ pub fn resolve_cc_wrapper_exe(self_exe: &Path) -> PathBuf {
     self_exe.to_path_buf()
 }
 
-/// Stable file stamp for `shim_den_path` that is invariant under Windows NTFS
-/// `CreateHardLinkW` (which bumps `ChangeTime`/`ctime_ns` on the target binary
-/// every time `ready_alias_dir` hard-links an alias into `cc-alias-<hash>`).
+/// Stable file stamp for `shim_den_path` that is invariant under hard-link
+/// creation (`CreateHardLinkW` on Windows NTFS / `link(2)` on Unix), which bumps
+/// `ctime` every time `ready_alias_dir` hard-links an alias into `cc-alias-<hash>`.
 fn alias_target_stamp(path: &Path) -> String {
-    #[cfg(windows)]
-    {
-        let ntfs = whizzler_depot::InodeStamp::at(path).and_then(|s| {
-            if s.len == 0 && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                let real = std::fs::canonicalize(path)?;
-                whizzler_depot::InodeStamp::at(&real)
-            } else {
-                Ok(s)
-            }
-        });
-        if let Ok(s) = ntfs {
-            let fmt_ns = |ns: i128| format!("{}.{}", ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-            return format!("{} {} {} {}", s.dev, s.ino, s.len, fmt_ns(s.mtime_ns));
-        }
-        let Ok(meta) = std::fs::metadata(path) else {
-            return "missing".to_string();
-        };
-        let mtime = meta
-            .modified()
-            .map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        format!("{} {mtime}", meta.len())
-    }
-    #[cfg(not(windows))]
-    {
-        crate::pool::berth::inode_stamp(path)
-    }
+    crate::pool::berth::artifact_stamp(path)
 }
 
 /// `$WHIZZLER_HOME/cache/cc-alias-<first 16 hex of sha(self_exe + wrapper identity)>/`.

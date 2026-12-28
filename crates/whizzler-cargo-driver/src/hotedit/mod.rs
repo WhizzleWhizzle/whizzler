@@ -25,7 +25,7 @@ use wz_runtime::conductor::env_registry::flag_is_on;
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::knobs::Knobs;
 use crate::envplan::names;
-use crate::pool::berth::inode_stamp;
+use crate::pool::berth::{artifact_stamp, inode_stamp};
 use crate::pool::wire::CrewOrder;
 use crate::pool::{CrewJob, crew_env, run_job};
 use crate::rustcwrap::invocation::{RustcLine, drop_incremental, read_rustc_line};
@@ -440,7 +440,7 @@ fn source_stamp_and_macro_digest(
 /// Records one unit's baseline recipe after its full compile finishes.
 fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTime) -> Option<()> {
     let abi = sidecar(&unit.artifact, "whizzler-abi");
-    let abi_stamp = inode_stamp(&abi);
+    let abi_stamp = artifact_stamp(&abi);
     (abi_stamp != "missing").then_some(())?;
     let depinfo_path = facts.depinfo.map(|d| facts.cwd.join(d))?;
     let owned_text;
@@ -484,13 +484,13 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
         base_stamps,
         krate: facts.crate_name.to_string(),
         exe: unit.exe,
-        rlib_stamp: inode_stamp(&unit.artifact),
+        rlib_stamp: artifact_stamp(&unit.artifact),
         abi_stamp,
         env_deps,
         macro_hashes,
         metadata_copy: (!unit.exe && unit.artifact.with_extension("rmeta").is_file()).then(|| (
-            inode_stamp(&unit.artifact.with_extension("rmeta")),
-            inode_stamp(&sidecar(&unit.artifact, "whizzler-base-rmeta")),
+            artifact_stamp(&unit.artifact.with_extension("rmeta")),
+            artifact_stamp(&sidecar(&unit.artifact, "whizzler-base-rmeta")),
         )),
         extern_stamps: if unit.exe { Default::default() } else { recipe::extern_stamps(&unit.line, facts.cwd)? },
     };
@@ -559,7 +559,7 @@ pub fn settle_delta_hit(artifact: &Path, args: &[String], _env: &ConductorEnv) -
             if dest == artifact {
                 image::note_restored(artifact, &recipe.rlib_stamp);
             } else if let Some((stamp, copy)) = &recipe.metadata_copy
-                && copy != "missing" && inode_stamp(&base) == *copy
+                && copy != "missing" && artifact_stamp(&base) == *copy
             {
                 image::note_restored(&dest, stamp);
             }
@@ -1934,7 +1934,7 @@ fn preflight_from_validated_state(
     let mut affected: Vec<SpliceTicket> = Vec::new();
     for crate_ in &dirty {
         let r = &crate_.recipe;
-        if inode_stamp(&sidecar(&r.rlib, "whizzler-abi")) != r.abi_stamp || (!r.exe && image::rlib_identity(&r.rlib) != r.rlib_stamp) {
+        if artifact_stamp(&sidecar(&r.rlib, "whizzler-abi")) != r.abi_stamp || (!r.exe && image::rlib_identity(&r.rlib) != r.rlib_stamp) {
             return miss(format!("delta refused: the baseline of {} is out of date", r.krate));
         }
         let linking: Vec<&SpliceTicket> =
@@ -1962,7 +1962,7 @@ fn preflight_from_validated_state(
                     return miss(format!("snapshot of {name} is stale or damaged"));
                 }
                 // `bin_is_current` already verified `ImageLinks::read(&dir)` is `Some`.
-                inode_stamp(&bin.output) == bin.stamp
+                artifact_stamp(&bin.output) == bin.stamp
             }
             PatchRoute::Leaf => leaf::snapshot_is_intact(&bin),
         };
@@ -2126,7 +2126,7 @@ fn apply(
             return HotOutcome::NeedsRefresh;
         }
         let mut record = bin.clone();
-        record.stamp = inode_stamp(&bin.output);
+        record.stamp = artifact_stamp(&bin.output);
         match route {
             PatchRoute::Splice => {
                 let _ = record.write();
@@ -2613,7 +2613,7 @@ fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<In
         trace_exe_splice(ask, "plugin path mismatch");
         return None;
     }
-    let abi_stamp = inode_stamp(&sidecar(&unit.artifact, "whizzler-abi"));
+    let abi_stamp = artifact_stamp(&sidecar(&unit.artifact, "whizzler-abi"));
     if abi_stamp == "missing" || abi_stamp != recipe.abi_stamp {
         trace_exe_splice(ask, "missing or stale whizzler-abi sidecar");
         return None;
@@ -2632,7 +2632,7 @@ fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<In
     // `dir.snap` is intact). Cargo commonly unlinks `bin.output` before invoking `rustc`
     // for a dirty executable target, so accept either a missing `bin.output` (about to be
     // recreated from `dir.snap`) or an untouched `bin.output` matching `bin.stamp`.
-    let output_stamp = inode_stamp(&bin.output);
+    let output_stamp = artifact_stamp(&bin.output);
     if dir.has_strayed() || (output_stamp != "missing" && output_stamp != bin.stamp) {
         trace_exe_splice(ask, "snapshot strayed or output stamp changed");
         return None;
@@ -2830,7 +2830,7 @@ pub fn try_in_cargo_exe_splice(
         return None;
     }
     let mut record = ready.bin;
-    record.stamp = inode_stamp(&record.output);
+    record.stamp = artifact_stamp(&record.output);
     let _ = record.write();
     restore_depinfo(true);
     for line in &artifact_lines {

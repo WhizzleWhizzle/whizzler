@@ -701,43 +701,8 @@ fn expand_json_value_canonical_checked(raw: &str, plan: &CastPlan) -> Option<Val
     Some(doc)
 }
 
-fn inode_stamp_of(meta: &std::fs::Metadata) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "{} {} {} {}.{} {}.{}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec()
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let mtime = meta
-            .modified()
-            .map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        format!("{} {mtime}", meta.len())
-    }
-}
-
-/// Same format as `whizzler_conductor::pool::berth::inode_stamp`.
-fn inode_stamp(path: &Path) -> String {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return "missing".to_string();
-    };
-    inode_stamp_of(&meta)
-}
-
-/// Single-`stat` variant of `if path.is_file() { Some(inode_stamp(path)) }`.
-fn inode_stamp_if_file(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_file().then(|| inode_stamp_of(&meta))
-}
+/// Same format as `whizzler_conductor::pool::berth::artifact_stamp`.
+use crate::fsguard::{artifact_stamp, artifact_stamp_if_file};
 
 /// Same format as `wz_patcher::arm64_macho::file_source_stamp` for `image.prepared.src`.
 pub(super) fn prepared_src_stamp(path: &Path) -> Option<String> {
@@ -4083,12 +4048,12 @@ fn refresh_image_links_json(templated: &str, plan: &CastPlan, snap_path: Option<
         return expand_text(templated, plan);
     };
     if let Some(snap) = snap_path {
-        doc["snap_stamp"] = Value::String(inode_stamp(snap));
+        doc["snap_stamp"] = Value::String(artifact_stamp(snap));
     }
     if let Some(rlibs) = doc.get_mut("rlibs").and_then(Value::as_array_mut) {
         for rlib in rlibs {
             if let Some(path_str) = rlib.get("path").and_then(Value::as_str).map(str::to_string)
-                && let Some(stamp) = inode_stamp_if_file(Path::new(&path_str))
+                && let Some(stamp) = artifact_stamp_if_file(Path::new(&path_str))
             {
                 rlib["stamp"] = Value::String(stamp);
             }
@@ -4117,7 +4082,7 @@ fn refresh_fast_bin_json(templated: &str, plan: &CastPlan, tag_map: &HashMap<Str
     };
     rewrite_json_strings(&mut doc, &|s| rewrite_splice_tags(s, tag_map));
     if let Some(out_str) = doc.get("output").and_then(Value::as_str).map(str::to_string)
-        && let Some(stamp) = inode_stamp_if_file(Path::new(&out_str))
+        && let Some(stamp) = artifact_stamp_if_file(Path::new(&out_str))
     {
         doc["wz_stamp"] = Value::String(stamp);
     }
@@ -4127,12 +4092,12 @@ fn refresh_fast_bin_json(templated: &str, plan: &CastPlan, tag_map: &HashMap<Str
 fn refresh_recipe_doc(mut doc: Value, plan: &CastPlan, delta_dir: &Path, cache: &mut SourceCheckCache) -> String {
     if let Some(rlib_str) = doc.get("rlib").and_then(Value::as_str).map(str::to_string) {
         let rlib = Path::new(&rlib_str);
-        if let Some(stamp) = inode_stamp_if_file(rlib) {
+        if let Some(stamp) = artifact_stamp_if_file(rlib) {
             doc["rlib_stamp"] = Value::String(stamp);
         }
         if let Some(leaf) = rlib.file_name().and_then(|l| l.to_str()) {
             let abi = delta_dir.join(format!("{leaf}.whizzler-abi"));
-            if let Some(stamp) = inode_stamp_if_file(&abi) {
+            if let Some(stamp) = artifact_stamp_if_file(&abi) {
                 doc["abi_stamp"] = Value::String(stamp);
             }
         }
@@ -4914,9 +4879,9 @@ mod tests {
         );
         let links2: Value = serde_json::from_str(&std::fs::read_to_string(splice2.join("image.links")).unwrap()).unwrap();
         assert_eq!(links2["output"].as_str(), Some(deps_exe2.to_str().unwrap()));
-        assert_eq!(links2["snap_stamp"].as_str(), Some(inode_stamp(&splice2.join("image.snap")).as_str()));
+        assert_eq!(links2["snap_stamp"].as_str(), Some(artifact_stamp(&splice2.join("image.snap")).as_str()));
         assert_eq!(links2["rlibs"][0]["path"].as_str(), Some(deps_rlib2.to_str().unwrap()));
-        assert_eq!(links2["rlibs"][0]["stamp"].as_str(), Some(inode_stamp(&deps_rlib2).as_str()));
+        assert_eq!(links2["rlibs"][0]["stamp"].as_str(), Some(artifact_stamp(&deps_rlib2).as_str()));
 
         let fb2: Value = serde_json::from_str(
             &std::fs::read_to_string(shelf2.join(".whizzler-delta/fast-bins/app-1111.json")).unwrap(),
@@ -4924,7 +4889,7 @@ mod tests {
         .unwrap();
         assert_eq!(fb2["prev_bin"].as_str(), Some(splice2.join("image.snap").to_str().unwrap()));
         assert_eq!(fb2["prep_bin"].as_str(), Some(splice2.join("image.prepared").to_str().unwrap()));
-        assert_eq!(fb2["wz_stamp"].as_str(), Some(inode_stamp(&deps_exe2).as_str()));
+        assert_eq!(fb2["wz_stamp"].as_str(), Some(artifact_stamp(&deps_exe2).as_str()));
 
         let rec2: Value = serde_json::from_str(
             &std::fs::read_to_string(shelf2.join(".whizzler-delta/recipes/libgear-2222.rlib.recipe.json")).unwrap(),
@@ -4935,10 +4900,10 @@ mod tests {
             rec2["argv"][0].as_str(),
             Some(format!("--remap-path-prefix={}=/whizzler-workspace", wt2_real.display()).as_str())
         );
-        assert_eq!(rec2["rlib_stamp"].as_str(), Some(inode_stamp(&deps_rlib2).as_str()));
+        assert_eq!(rec2["rlib_stamp"].as_str(), Some(artifact_stamp(&deps_rlib2).as_str()));
         assert_eq!(
             rec2["abi_stamp"].as_str(),
-            Some(inode_stamp(&shelf2.join(".whizzler-delta/libgear-2222.rlib.whizzler-abi")).as_str())
+            Some(artifact_stamp(&shelf2.join(".whizzler-delta/libgear-2222.rlib.whizzler-abi")).as_str())
         );
         let main2 = wt2_real.join("src/main.rs");
         let main2_stamp = &rec2["base_stamps"][main2.to_str().unwrap()];
@@ -5560,7 +5525,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rec2["abi_stamp"].as_str(),
-            Some(inode_stamp(&shelf2.join(".whizzler-delta/app-1111.whizzler-abi")).as_str()),
+            Some(artifact_stamp(&shelf2.join(".whizzler-delta/app-1111.whizzler-abi")).as_str()),
             "recipe abi_stamp must match the restored v2 .whizzler-abi"
         );
 

@@ -157,8 +157,8 @@ impl Tree {
             base_stamps,
             krate: name.into(),
             exe,
-            rlib_stamp: inode_stamp(rlib),
-            abi_stamp: inode_stamp(&abi),
+            rlib_stamp: artifact_stamp(rlib),
+            abi_stamp: artifact_stamp(&abi),
             env_deps: vec![("GEAR_MODE".into(), Some("fast".into()))],
             macro_hashes,
             metadata_copy: None,
@@ -178,7 +178,7 @@ impl Tree {
             output: self.exe.clone(),
             statics: "s".into(),
             objects: vec![],
-            rlibs: vec![LinkedRlib { path: self.rlib.clone(), stamp: inode_stamp(&self.rlib) }],
+            rlibs: vec![LinkedRlib { path: self.rlib.clone(), stamp: artifact_stamp(&self.rlib) }],
             cold_compile: false,
             snap_stamp: String::new(),
         };
@@ -190,7 +190,7 @@ impl Tree {
             prep_bin: None,
             target: target.map(str::to_string),
             setup: "cfg-1".into(),
-            stamp: inode_stamp(&self.exe),
+            stamp: artifact_stamp(&self.exe),
         }
         .write()
         .unwrap();
@@ -886,7 +886,7 @@ fn hotedit_supports_test_no_run_harnesses_and_rejects_doc_or_runner_args() {
         prep_bin: None,
         target: Some(format!("{HARNESS_TARGET_PREFIX}gear")),
         setup: "cfg-1".into(),
-        stamp: inode_stamp(&harness),
+        stamp: artifact_stamp(&harness),
     };
     ticket.write().unwrap();
 
@@ -1017,7 +1017,7 @@ fn gather_state_resolves_uplifted_bin_depinfo_via_recipe_and_splice_ticket() {
         prep_bin: None,
         target: Some("rg".into()),
         setup: "cfg-1".into(),
-        stamp: inode_stamp(&built),
+        stamp: artifact_stamp(&built),
     }
     .write()
     .unwrap();
@@ -1681,7 +1681,7 @@ fn revert_to_baseline_restores_pristine_snapshot_without_compile_and_advances_st
     std::fs::write(&tree.exe, b"patched-exe").unwrap();
     let _ = publish_twin(&tree.exe, &tree.uplift());
     let mut ticket = SpliceTicket::parse(&std::fs::read_to_string(image::fast_bin_path(&tree.exe)).unwrap()).unwrap();
-    ticket.stamp = inode_stamp(&tree.exe);
+    ticket.stamp = artifact_stamp(&tree.exe);
     ticket.write().unwrap();
 
     // While still on the edited bytes, hot-state matches -> Unchanged (no redundant re-patch).

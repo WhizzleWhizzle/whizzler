@@ -1393,7 +1393,7 @@ pub(crate) fn verify_pe_require_unwind(
                 let a = off as usize;
                 (span.off_in_sec..end)
                     .contains(&a)
-                    .then_some(a - span.off_in_sec)
+                    .then(|| a - span.off_in_sec)
             })
             .collect();
         if is_win64_non_leaf_code(code, &reloc_offs) {

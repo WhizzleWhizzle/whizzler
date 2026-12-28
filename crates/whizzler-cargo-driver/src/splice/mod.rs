@@ -530,7 +530,7 @@ fn link_cold(
         prep_bin: Some(dir.prepared.clone()),
         target: resolve_ticket_target(line, output),
         setup: std::env::var(names::SETUP_PRINT_ID).unwrap_or_default(),
-        stamp: crate::pool::berth::inode_stamp(output),
+        stamp: crate::pool::berth::artifact_stamp(output),
     };
     if let Err(e) = record.write()
         && (knob_on(names::SPLICE_REPORT) || knob_on("WHIZZLER_DELTA_TRACE"))
@@ -645,7 +645,7 @@ fn knob_on(name: &str) -> bool {
 fn refresh_fast_bin_stamp(output: &Path) {
     let path = image::fast_bin_path(output);
     if let Some(mut record) = std::fs::read_to_string(&path).ok().and_then(|t| SpliceTicket::parse(&t)) {
-        record.stamp = crate::pool::berth::inode_stamp(output);
+        record.stamp = crate::pool::berth::artifact_stamp(output);
         let _ = record.write();
     }
 }

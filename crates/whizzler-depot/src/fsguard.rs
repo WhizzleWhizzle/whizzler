@@ -982,6 +982,84 @@ pub fn same_file_identity(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Hardlink-invariant file identity (`dev ino len mtime`, omitting `ctime`) for
+/// compiled and linked artifacts.
+///
+/// Cargo uplifts `.rlib`, `.exe`, `.dll`, and `.lib` outputs via `hard_link` on
+/// Windows NTFS (`CreateHardLinkW`) and Linux (`link(2)`), and whizzler itself
+/// hard-links alias shims, frozen executables, and patched twins. Creating a hard
+/// link bumps `ctime` (`ChangeTime`) without changing file contents, `(dev, ino)`,
+/// byte length, or `mtime`.
+pub fn artifact_stamp(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return "missing".to_string();
+        };
+        use std::os::unix::fs::MetadataExt;
+        format!("{} {} {} {}.{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(s) = win_ntfs_stamp_followed(path) {
+            let fmt_ns = |ns: i128| format!("{}.{}", ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+            return format!("{} {} {} {}", s.dev, s.ino, s.len, fmt_ns(s.mtime_ns));
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return "missing".to_string();
+        };
+        let mtime = meta.modified().map_or(0, |t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+        format!("{} {mtime}", meta.len())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return "missing".to_string();
+        };
+        let mtime = meta.modified().map_or(0, |t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+        format!("{} {mtime}", meta.len())
+    }
+}
+
+/// Single-lookup variant of `if path.is_file() { Some(artifact_stamp(path)) } else { None }`.
+pub fn artifact_stamp_if_file(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("{} {} {} {}.{}", meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        if let Ok((s, _, attrs)) = win_ntfs_stamp_inner(path, true) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                return None;
+            }
+            let fmt_ns = |ns: i128| format!("{}.{}", ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
+            return Some(format!("{} {} {} {}", s.dev, s.ino, s.len, fmt_ns(s.mtime_ns)));
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = meta.modified().map_or(0, |t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+        Some(format!("{} {mtime}", meta.len()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = meta.modified().map_or(0, |t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+        Some(format!("{} {mtime}", meta.len()))
+    }
+}
+
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
@@ -1531,5 +1609,29 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&file, perms).unwrap();
+    }
+
+    #[test]
+    fn fsguard_artifact_stamp_survives_hard_link_and_catches_replace() {
+        let dir = scratch_dir("fsguard-artifact-stamp");
+        let file = dir.join("libdemo.rlib");
+        let link = dir.join("uplifted.rlib");
+        assert_eq!(artifact_stamp(&file), "missing");
+        assert_eq!(artifact_stamp_if_file(&file), None);
+        assert_eq!(artifact_stamp_if_file(&dir), None);
+
+        std::fs::write(&file, b"rlib-payload-v1").unwrap();
+        let before = artifact_stamp(&file);
+        assert_eq!(artifact_stamp_if_file(&file).as_deref(), Some(before.as_str()));
+
+        // Sleep past one OS timestamp tick so hard_link visibly bumps ctime/ChangeTime.
+        std::thread::sleep(Duration::from_millis(35));
+        std::fs::hard_link(&file, &link).unwrap();
+        assert_eq!(artifact_stamp(&file), before, "hard-link uplift must not invalidate artifact_stamp");
+        assert_eq!(artifact_stamp(&link), before, "hard-linked twin must share the same artifact_stamp");
+
+        std::thread::sleep(Duration::from_millis(35));
+        std::fs::write(&file, b"rlib-payload-v2-longer").unwrap();
+        assert_ne!(artifact_stamp(&file), before, "content rewrite must change artifact_stamp");
     }
 }
