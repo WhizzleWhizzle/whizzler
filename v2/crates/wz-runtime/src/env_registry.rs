@@ -152,6 +152,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     // --- Plugin, pool & strictness ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_PLUGIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "The backend plugin file to use" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_V2_PLUGIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Plugin file for --codegen whizzler / --codegen whizzler-v2" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_CORE_LIB", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Explicit path to the shared libwhizzler_core compiler library" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_PLUGIN_ALLOW_UNTRUSTED", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Accept a plugin that fails the trust check, with a warning" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_STRICT", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Never fall back to LLVM; fail with exit 1 instead" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Turn off the whizzlerd pool; every unit spawns rustc" },

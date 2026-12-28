@@ -77,11 +77,25 @@ pub fn adapter_manifest_beside(plugin: &Path) -> PathBuf {
     plugin.parent().unwrap_or_else(|| Path::new(".")).join(ADAPTER_MANIFEST_LEAF)
 }
 
-/// Finds the shared `libwhizzler_core` library paired with `plugin`, checking
-/// `<plugin_dir>/<core>`, `<plugin_dir>/../<core>`, and (when `plugin` lives under
-/// `home`) `<home>/backend/<core>`. Returns `None` during single-plugin transitions
-/// where no shared core library is installed.
+/// Finds the shared `libwhizzler_core` library paired with `plugin`, honoring an explicit
+/// `WHIZZLER_CORE_LIB` override first, then checking `<plugin_dir>/<core>`,
+/// `<plugin_dir>/../<core>`, and (when `plugin` lives under `home`) `<home>/backend/<core>`.
+/// Returns `None` when no shared core library is installed (or when `WHIZZLER_CORE_LIB` is set
+/// to an empty or nonexistent path).
 pub fn core_lib_for_plugin(plugin: &Path, home: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(crate::envplan::names::CORE_LIB) {
+        if explicit.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(explicit);
+        return path.is_file().then_some(path);
+    }
+    core_lib_beside_or_in_home(plugin, home)
+}
+
+/// Finds the shared `libwhizzler_core` library installed beside/above `plugin` or in `home`
+/// (ignoring `WHIZZLER_CORE_LIB`).
+pub fn core_lib_beside_or_in_home(plugin: &Path, home: &Path) -> Option<PathBuf> {
     let leaf = core_lib_name();
     if let Some(dir) = plugin.parent() {
         let beside = dir.join(leaf);
@@ -102,6 +116,41 @@ pub fn core_lib_for_plugin(plugin: &Path, home: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns `true` when `plugin` is a thin adapter that requires `libwhizzler_core` at runtime:
+/// either an `adapter.manifest.json` beside it declares a `core_abi_version`, or the plugin
+/// binary embeds the `wz_core_abi_version` FFI loader symbol name.
+pub fn plugin_requires_core_lib(plugin: &Path) -> bool {
+    if read_adapter_manifest(plugin).is_some() {
+        return true;
+    }
+    let Ok(mut file) = File::open(plugin) else {
+        return false;
+    };
+    const NEEDLE: &[u8] = b"wz_core_abi_version";
+    const CHUNK: usize = 64 * 1024;
+    let overlap = NEEDLE.len() - 1;
+    let mut buf = vec![0u8; overlap + CHUNK];
+    let mut carry = 0usize;
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..carry + CHUNK]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let filled = carry + n;
+        if buf[..filled].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+            return true;
+        }
+        if filled >= overlap {
+            buf.copy_within(filled - overlap..filled, 0);
+            carry = overlap;
+        } else {
+            carry = filled;
+        }
+    }
 }
 
 /// Metadata written to `<home>/backend/core.manifest.json`.

@@ -169,6 +169,15 @@ pub fn whizzlerd_not_installed(why: &str) -> Said {
     )
 }
 
+pub fn core_lib_not_installed(leaf: &str) -> Said {
+    Said::hinted(
+        format!("{leaf} not installed, but the deployed plugin requires it"),
+        format!(
+            "build wz-core (cargo build --release --locked -p wz-core), place {leaf} beside the plugin or run target/release/whizzler kit deploy, or set WHIZZLER_CORE_LIB"
+        ),
+    )
+}
+
 pub fn deploy_missing_source(what: &str, path: &Path, flag: &str) -> Said {
     Said::hinted(format!("no {what} to deploy: {} does not exist", path.display()), format!("pass {flag}"))
 }

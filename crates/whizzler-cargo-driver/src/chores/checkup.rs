@@ -14,19 +14,22 @@ use crate::seams::{Ctx, LinkerChoice, RunCode, ToolchainView};
 use crate::surface::parse::Matches;
 use crate::surface::values::ReportFormat;
 use crate::toolfacts::cargo_layout::LAYOUT_PROBE_SPAN;
-use crate::toolfacts::plugin_file::seek_plugin;
+use crate::toolfacts::plugin_file::{
+    core_lib_beside_or_in_home, core_lib_name, plugin_requires_core_lib, seek_plugin,
+};
 use crate::toolfacts::run::{exe_leaf, find_on_path};
 use crate::toolfacts::{Trust, cargo_layout, host_loads_plugin, host_triple, trust_verdict};
 use crate::voice::lines;
 
 /// Every check ID, in report order.
-pub const CHECK_IDS: [&str; 16] = [
+pub const CHECK_IDS: [&str; 17] = [
     "home",
     "path",
     "host",
     "toolchain",
     "toolchain-file",
     "plugin",
+    "core",
     "plugin-trust",
     "plugin-match",
     "version-skew",
@@ -117,6 +120,7 @@ pub fn examine(ctx: &Ctx) -> Vec<Finding> {
     out.extend(check_toolchain(view.as_ref()));
     let plugin = check_plugin(ctx, plugin_host);
     out.push(plugin.0);
+    out.push(check_core_lib(ctx, plugin.1.as_deref()));
     out.push(check_plugin_trust(ctx, plugin.1.as_deref()));
     out.extend(check_match_and_skew(view.as_ref()));
     out.push(check_whizzlerd(ctx, plugin_host));
@@ -189,6 +193,52 @@ fn check_plugin(ctx: &Ctx, plugin_host: bool) -> (Finding, Option<std::path::Pat
             (finding, None)
         }
     }
+}
+
+fn check_core_lib(ctx: &Ctx, plugin: Option<&Path>) -> Finding {
+    check_core_lib_with_env(plugin, &ctx.home, std::env::var_os(names::CORE_LIB).as_deref())
+}
+
+fn check_core_lib_with_env(plugin: Option<&Path>, home: &Path, explicit_core_env: Option<&OsStr>) -> Finding {
+    let Some(plugin) = plugin else {
+        return row("core", Verdict::Skip, "no plugin");
+    };
+    let leaf = core_lib_name();
+    if let Some(explicit) = explicit_core_env {
+        if explicit.is_empty() {
+            return hinted(
+                "core",
+                Verdict::Fail,
+                format!("{} is set but empty", names::CORE_LIB),
+                format!("unset {} or set it to the path of {leaf}", names::CORE_LIB),
+            );
+        }
+        let path = Path::new(explicit);
+        if path.is_file() {
+            return row("core", Verdict::Ok, format!("{} (via {})", path.display(), names::CORE_LIB));
+        }
+        return hinted(
+            "core",
+            Verdict::Fail,
+            format!("{} points to {} which does not exist", names::CORE_LIB, path.display()),
+            format!("build wz-core and point {} to {leaf}, or re-run whizzler kit deploy", names::CORE_LIB),
+        );
+    }
+    if let Some(found) = core_lib_beside_or_in_home(plugin, home) {
+        return row("core", Verdict::Ok, found.display().to_string());
+    }
+    if plugin_requires_core_lib(plugin) {
+        return hinted(
+            "core",
+            Verdict::Fail,
+            format!("missing {leaf} required by {}", plugin.display()),
+            format!(
+                "build wz-core (cargo build --release --locked -p wz-core), place {leaf} beside the plugin or run target/release/whizzler kit deploy, or set {}",
+                names::CORE_LIB
+            ),
+        );
+    }
+    row("core", Verdict::Skip, "standalone plugin (no core library required)")
 }
 
 fn check_plugin_trust(ctx: &Ctx, plugin: Option<&Path>) -> Finding {
@@ -525,8 +575,55 @@ mod tests {
 
     #[test]
     fn checkup_ids_are_the_appendix_list() {
-        assert_eq!(CHECK_IDS.len(), 16);
+        assert_eq!(CHECK_IDS.len(), 17);
         assert!(CHECK_IDS.iter().all(|id| id.len() <= 14));
+    }
+
+    #[test]
+    fn checkup_core_row_fails_when_required_core_is_missing_and_honors_env() {
+        let dir = super::super::burrow::scratch_den("checkup-core");
+        let home = dir.join("home");
+        let backend = home.join("backend");
+        std::fs::create_dir_all(&backend).unwrap();
+
+        // Synthetic plugin requiring libwhizzler_core (embeds wz_core_abi_version).
+        let adapter_plugin = backend.join(crate::toolfacts::plugin_file::v2_dylib_leaf());
+        std::fs::write(&adapter_plugin, b"elf-header-wz_core_abi_version-tail").unwrap();
+
+        let missing = check_core_lib_with_env(Some(&adapter_plugin), &home, None);
+        assert_eq!(missing.check, "core");
+        assert_eq!(missing.verdict, Verdict::Fail);
+        assert!(missing.detail.contains(core_lib_name()));
+
+        // Broken WHIZZLER_CORE_LIB fails closed.
+        let bad_env = check_core_lib_with_env(
+            Some(&adapter_plugin),
+            &home,
+            Some(OsStr::new("/nonexistent/libwhizzler_core.dylib")),
+        );
+        assert_eq!(bad_env.verdict, Verdict::Fail);
+
+        // Valid WHIZZLER_CORE_LIB override passes.
+        let alt_core = dir.join(core_lib_name());
+        std::fs::write(&alt_core, b"core").unwrap();
+        let via_env = check_core_lib_with_env(Some(&adapter_plugin), &home, Some(alt_core.as_os_str()));
+        assert_eq!(via_env.verdict, Verdict::Ok);
+        assert!(via_env.detail.contains(names::CORE_LIB));
+
+        // Installed beside plugin passes without env override.
+        std::fs::write(backend.join(core_lib_name()), b"core").unwrap();
+        let installed = check_core_lib_with_env(Some(&adapter_plugin), &home, None);
+        assert_eq!(installed.verdict, Verdict::Ok);
+
+        // Standalone synthetic plugin without wz_core_abi_version skips cleanly when no core lib is nearby.
+        let isolated = dir.join("isolated").join("nested");
+        std::fs::create_dir_all(&isolated).unwrap();
+        let standalone = isolated.join("standalone.dylib");
+        std::fs::write(&standalone, b"plain-standalone-plugin").unwrap();
+        let skip = check_core_lib_with_env(Some(&standalone), &home, None);
+        assert_eq!(skip.verdict, Verdict::Skip);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn plant_tool(dir: &Path, name: &str) -> std::path::PathBuf {

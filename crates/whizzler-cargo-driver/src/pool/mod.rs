@@ -285,6 +285,7 @@ pub fn run_job(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> CrewOutcome {
             claimed_root: job.claimed_root,
             generic_cache: job.env.present_value(names::GENERIC_CACHE),
             cache_dir: job.env.present_value(names::CACHE_DIR),
+            core_lib: job.env.present_value(names::CORE_LIB),
         }
         .badge_mark()
     };
@@ -997,6 +998,7 @@ pub(crate) fn spawn_detached_prewarm(
         claimed_root: claimed_root.as_deref(),
         generic_cache: plan.env.present_value(names::GENERIC_CACHE),
         cache_dir: cache_dir.as_deref().map(Path::as_os_str),
+        core_lib: plan.env.present_value(names::CORE_LIB),
     }
     .badge_mark();
     let count = berth_count(ctx.knobs.pool_size, berth::host_berth_cpus(), None);

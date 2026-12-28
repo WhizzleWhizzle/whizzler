@@ -7,6 +7,7 @@
 // ---- public knobs owned by the binary (Appendix A §5a) --------------------------
 pub const PLUGIN: &str = "WHIZZLER_PLUGIN";
 pub const V2_PLUGIN: &str = "WHIZZLER_V2_PLUGIN";
+pub const CORE_LIB: &str = "WHIZZLER_CORE_LIB";
 pub const PLUGIN_ALLOW_UNTRUSTED: &str = "WHIZZLER_PLUGIN_ALLOW_UNTRUSTED";
 pub const STRICT: &str = "WHIZZLER_STRICT";
 pub const POOL_OFF: &str = "WHIZZLER_POOL_OFF";
@@ -207,7 +208,7 @@ pub const TMPDIR: &str = "TMPDIR";
 pub const PATHEXT: &str = "PATHEXT";
 
 /// The process environment the pool worker keeps on Unix (§3.3.1); the rest is sent per request.
-pub const POOL_BASELINE_UNIX: [&str; 15] = [
+pub const POOL_BASELINE_UNIX: [&str; 16] = [
     "PATH",
     "HOME",
     "TMPDIR",
@@ -217,6 +218,7 @@ pub const POOL_BASELINE_UNIX: [&str; 15] = [
     "RUSTUP_HOME",
     "CARGO_HOME",
     HOME,
+    CORE_LIB,
     STORE,
     GENERIC_CACHE,
     RMETA_CACHE_MB,
@@ -226,7 +228,7 @@ pub const POOL_BASELINE_UNIX: [&str; 15] = [
 ];
 
 /// Additional baseline names on Windows (§3.3.1); `ProgramFiles*` is matched as a prefix.
-pub const POOL_BASELINE_WINDOWS: [&str; 23] = [
+pub const POOL_BASELINE_WINDOWS: [&str; 24] = [
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
@@ -247,6 +249,7 @@ pub const POOL_BASELINE_WINDOWS: [&str; 23] = [
     "WindowsSdkDir",
     "INCLUDE",
     "LIB",
+    CORE_LIB,
     RMETA_CACHE_MB,
     WORKER_SOFT_RSS_MB,
     WORKER_MAX_RSS_MB,
@@ -278,6 +281,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(BUILD_SCRIPT_CACHE_LOG, "off", "Log build-script cache hits and stores"),
     knob(PLUGIN, "discovered", "The backend plugin file to use"),
     knob(V2_PLUGIN, "discovered", "Plugin file for --codegen whizzler / --codegen whizzler-v2"),
+    knob(CORE_LIB, "discovered", "Explicit path to the shared libwhizzler_core compiler library"),
     knob(PLUGIN_ALLOW_UNTRUSTED, "off", "Accept a plugin that fails the trust check, with a warning"),
     knob(STRICT, "off", "Never fall back to LLVM; fail with exit 1 instead"),
     knob(POOL_OFF, "off", "Turn off the whizzlerd pool; every unit spawns rustc"),

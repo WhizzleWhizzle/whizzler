@@ -140,6 +140,7 @@ pub fn crew_badge_for_loaded(
     cache_dir: Option<&std::ffi::OsStr>,
 ) -> Option<String> {
     let engine_id = crate::toolchain::engine_id_of(plugin, home)?;
+    let core_lib = std::env::var_os(names::CORE_LIB);
     Some(
         super::berth::CrewIdentity {
             whizzlerd,
@@ -148,6 +149,7 @@ pub fn crew_badge_for_loaded(
             claimed_root,
             generic_cache,
             cache_dir,
+            core_lib: core_lib.as_deref(),
         }
         .badge_mark(),
     )

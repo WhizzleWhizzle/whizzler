@@ -207,8 +207,8 @@ Clone the repository and build the release CLI and v2 backend (requires Python 3
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
-RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+cargo +1.101.0 build --release --locked -p whizzler-conductor -p whizzler-cc -p wz-core
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 ```
 
 Then run any suite directly:
@@ -260,10 +260,12 @@ Requires pinned Rust `1.101.0` with `rustc-dev`, `llvm-tools`, and `rust-src` to
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
-RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+cargo +1.101.0 build --release --locked -p whizzler-conductor -p whizzler-cc -p wz-core
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 
 # macOS (.dylib) · Linux (.so)
+# `kit deploy` picks up `libwhizzler_core.{dylib,so}` from `target/release/` automatically
+# (or place it beside the plugin before running `kit deploy`).
 target/release/whizzler kit deploy --plugin v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib
 export PATH="$HOME/.whizzler/bin:$PATH"
 whizzler checkup
