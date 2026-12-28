@@ -867,6 +867,7 @@ pub unsafe extern "C" fn wz_core_lto_helper(
                 let core_req = CoreLtoRequest {
                     crate_name: req["crate_name"].as_str().unwrap_or("").to_owned(),
                     is_pure_exe: req["is_pure_exe"].as_bool().unwrap_or(false),
+                    preserve_rlib_isolation: req["preserve_rlib_isolation"].as_bool().unwrap_or(false),
                     lto_mode: parse_lto_mode(&req["lto_mode"]),
                     local_objects,
                     allocator_object: req["allocator_object"].as_str().map(PathBuf::from),

@@ -166,6 +166,89 @@ pub fn write_native_object_cached(
     }
 }
 
+/// Emits or fetches from `WFC6_NS_OBJECT` raw native object bytes for a single module
+/// (used when materializing lazy upstream `.rlib`s into standalone native archives without
+/// merging them into the current crate's objects).
+pub fn emit_native_object_bytes_cached(
+    tm: &CoreTargetMachine,
+    opts: &EmitOptions,
+    wz_mod: &mut WzModule,
+    threads: usize,
+) -> Result<Vec<u8>, String> {
+    let emitter = tm.emitter.as_ref();
+    let obj_cache = if opts.opt_level == OptLevel::None {
+        None
+    } else {
+        active_object_cache()
+    };
+    let need_mono = is_mono_cache_enabled_for(opts.opt_level) && active_content_cache().is_some();
+    let build_id = if obj_cache.is_some() || need_mono {
+        compiler_build_id(&tm.settings.rustc_version)
+    } else {
+        None
+    };
+    let cache_key = obj_cache.as_ref().and_then(|_| {
+        build_id.map(|bid| {
+            let mut k = object_cache_key_with_kind_and_nounwind(
+                &bid,
+                &tm.settings,
+                &wz_mod.ir.target,
+                emitter,
+                opts,
+                wz_mod,
+                ObjectArtifactKind::NativeOnly,
+                None,
+                None,
+            );
+            if opts.opt_level == OptLevel::None && !tm.patchable_o0 {
+                let mut kh = blake3::Hasher::new();
+                kh.update(&k);
+                kh.update(b":no_patchable_o0");
+                k = *kh.finalize().as_bytes();
+            }
+            k
+        })
+    });
+    if let (Some(c), Some(k)) = (&obj_cache, cache_key)
+        && let Some(hit) = c.get(WFC6_NS_OBJECT, k)
+    {
+        return Ok(hit.as_bytes().to_vec());
+    }
+    let mono_info = if need_mono {
+        build_id.map(|bid| {
+            let unwind_model = match wz_mod.ir.target.os {
+                Os::Windows => "win64_seh",
+                Os::MacOs => "macho_compact",
+                _ => "eh_frame",
+            };
+            MonoEmitInfo {
+                build_id: bid,
+                cpu_tune: tm.settings.target_cpu.clone(),
+                reloc_model: tm.settings.reloc_model.clone(),
+                unwind_model: unwind_model.to_owned(),
+            }
+        })
+    } else {
+        None
+    };
+    let obj_bytes = emitter.emit_wz_object_with_mono_threads_demoted_patchable_and_nounwind(
+        wz_mod,
+        &wz_mod.ir.target,
+        opts,
+        None,
+        mono_info.as_ref(),
+        threads.max(1),
+        tm.patchable_o0,
+        None,
+    )?;
+    drop_ir_function_bodies(&mut wz_mod.ir);
+    if let (Some(c), Some(k)) = (&obj_cache, cache_key) {
+        let shared: Arc<[u8]> = obj_bytes.clone().into();
+        c.put(WFC6_NS_OBJECT, k, shared);
+    }
+    Ok(obj_bytes)
+}
+
 /// Builds a compact immutable `IrModule` snapshot containing only the functions named in
 /// `needed`, their transitively referenced `Internal`/`Private` helpers, referenced
 /// private `Rodata` objects, and lightweight shells for referenced global items.

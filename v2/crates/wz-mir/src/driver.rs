@@ -1317,21 +1317,15 @@ impl WzTargetMachine {
         sess: &Session,
         env: &WzBackendEnv,
         is_pure_rlib: bool,
+        has_rlib: bool,
     ) -> Self {
         let opt_on = self.opt_level != OptLevel::None;
-        let lto_active = matches!(
-            env.lto_mode,
-            Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat)
-        );
+        let lto_active = matches!(env.lto_mode, Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat));
         let exec_emitter = self.emitter.produces_executable_code();
         let should_link = sess.opts.output_types.should_link();
         let explicit_obj = sess.opts.output_types.contains_key(&OutputType::Object);
         let save_temps = sess.opts.cg.save_temps;
-
-        let cross_crate_lto = matches!(
-            sess.lto(),
-            rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat
-        );
+        let cross_crate_lto = matches!(sess.lto(), rustc_session::config::Lto::Thin | rustc_session::config::Lto::Fat);
         let is_proc_macro = sess.opts.crate_types.contains(&CrateType::ProcMacro);
         let dev_lazy = crate::lto::effective_dev_lazy(
             env.dev_lazy,
@@ -1340,13 +1334,11 @@ impl WzTargetMachine {
             sess.opts.crate_name.as_deref().unwrap_or(""),
         );
         self.lto_mode = env.lto_mode;
-        self.lazy_rlib =
-            exec_emitter && is_pure_rlib && env.lazy_libs && ((opt_on && lto_active) || dev_lazy);
-        self.embed_wzir = exec_emitter
-            && is_pure_rlib
-            && ((opt_on && lto_active) || dev_lazy || cross_crate_lto);
+        self.lazy_rlib = exec_emitter && is_pure_rlib && env.lazy_libs && ((opt_on && lto_active) || dev_lazy);
+        self.embed_wzir = exec_emitter && (is_pure_rlib || has_rlib) && ((opt_on && lto_active) || dev_lazy || cross_crate_lto);
         self.defer_local_codegen = exec_emitter
             && !is_pure_rlib
+            && !has_rlib
             && !is_proc_macro
             && should_link
             && !explicit_obj
@@ -1532,15 +1524,9 @@ impl WzCodegenBackend {
         tm
     }
 
-    pub fn make_target_machine_for_crate(
-        &self,
-        sess: &Session,
-        is_pure_rlib: bool,
-    ) -> WzTargetMachine {
+    pub fn make_target_machine_for_crate(&self, sess: &Session, is_pure_rlib: bool, has_rlib: bool) -> WzTargetMachine {
         let env = self.env();
-        let mut tm = self
-            .make_target_machine(sess)
-            .with_lto_policy(sess, &env, is_pure_rlib);
+        let mut tm = self.make_target_machine(sess).with_lto_policy(sess, &env, is_pure_rlib, has_rlib);
         tm.remaining_cgus = Arc::clone(&self.remaining_cgus.0);
         tm
     }
@@ -1734,8 +1720,8 @@ impl CodegenBackend for WzCodegenBackend {
         }
         let krate = crate_info.local_crate_name.as_str().to_owned();
         let lto_start_us = crate::timings::epoch_micros();
-        let is_pure_rlib =
-            !sess.opts.test && non_rlib_crate_types(&crate_info.crate_types).is_empty();
+        let is_pure_rlib = !sess.opts.test && non_rlib_crate_types(&crate_info.crate_types).is_empty();
+        let mixed_rlib = crate::lto::mixed_rlib_needs_isolation(&crate_info.crate_types, sess.opts.test);
         let mut temp_archives: Vec<PathBuf> = Vec::new();
         if !is_pure_rlib && outputs.outputs.should_link() {
             let any_lazy_rlib = || {
@@ -1747,11 +1733,10 @@ impl CodegenBackend for WzCodegenBackend {
                         .is_some_and(|path| crate::lto::rlib_contains_lazy_stub(path))
                 })
             };
-            let has_lazy_rlib = env.lto_mode == Some(WzLtoMode::Off) && any_lazy_rlib();
-            if matches!(
-                sess.lto(),
-                rustc_session::config::Lto::Fat | rustc_session::config::Lto::Thin
-            ) && !sess.opts.cg.linker_plugin_lto.enabled()
+            let has_lazy_rlib = (mixed_rlib || env.lto_mode == Some(WzLtoMode::Off)) && any_lazy_rlib();
+            if !mixed_rlib
+                && matches!(sess.lto(), rustc_session::config::Lto::Fat | rustc_session::config::Lto::Thin)
+                && !sess.opts.cg.linker_plugin_lto.enabled()
                 && !has_lazy_rlib
             {
                 let absorb_upstream = env.lto_mode != Some(WzLtoMode::Off);
@@ -1766,22 +1751,19 @@ impl CodegenBackend for WzCodegenBackend {
                         crate_info.is_no_builtins.insert(cnum);
                     }
                 }
-            } else if crate::lto::should_run_cross_crate_lto(
-                env.lto_mode.is_some(),
-                env.dev_lazy,
-                crate_info.crate_types.contains(&CrateType::ProcMacro),
-                &krate,
-                any_lazy_rlib,
-            ) {
+            } else if (mixed_rlib && has_lazy_rlib)
+                || (!mixed_rlib
+                    && crate::lto::should_run_cross_crate_lto(
+                        env.lto_mode.is_some(),
+                        env.dev_lazy,
+                        crate_info.crate_types.contains(&CrateType::ProcMacro),
+                        &krate,
+                        any_lazy_rlib,
+                    ))
+            {
                 let tm = self.make_target_machine(sess);
                 if let Err(e) = materialize_cross_crate_lto_ffi(
-                    sess,
-                    &tm,
-                    env.lto_mode,
-                    &mut compiled_modules,
-                    &mut crate_info,
-                    outputs,
-                    &mut temp_archives,
+                    sess, &tm, env.lto_mode, mixed_rlib, &mut compiled_modules, &mut crate_info, outputs, &mut temp_archives,
                 ) {
                     if !sess.opts.cg.save_temps {
                         for p in &temp_archives {
@@ -2004,9 +1986,10 @@ pub(crate) fn module_codegen(
     let is_pure_rlib = !tcx.sess.opts.test
         && !tcx.crate_types().is_empty()
         && non_rlib_crate_types(tcx.crate_types()).is_empty();
+    let has_rlib = crate::lto::has_rlib_crate_type(tcx.crate_types(), tcx.sess.opts.test);
     let module = cx
         .finalize()
-        .with_target_machine(backend.make_target_machine_for_crate(tcx.sess, is_pure_rlib));
+        .with_target_machine(backend.make_target_machine_for_crate(tcx.sess, is_pure_rlib, has_rlib));
 
     ModuleCodegen::new_regular(cgu_name.to_string(), module)
 }
@@ -2213,10 +2196,12 @@ fn emit_module_artifacts_via_core(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_cross_crate_lto_ffi(
     sess: &Session,
     tm: &WzTargetMachine,
     lto_mode_opt: Option<WzLtoMode>,
+    preserve_rlib_isolation: bool,
     compiled_modules: &mut CompiledModules,
     crate_info: &mut CrateInfo,
     outputs: &OutputFilenames,
@@ -2290,6 +2275,7 @@ fn materialize_cross_crate_lto_ffi(
         "op": "materialize_cross_crate_lto",
         "crate_name": krate,
         "is_pure_exe": is_pure_exe,
+        "preserve_rlib_isolation": preserve_rlib_isolation,
         "lto_mode": lto_mode_opt.map(WzLtoMode::as_str),
         "tm": tm.to_core_json(),
         "local_objects": local_objects,
@@ -2726,7 +2712,8 @@ impl WzCodegenBackend {
         let is_pure_rlib = !sess.opts.test
             && !sess.opts.crate_types.is_empty()
             && non_rlib_crate_types(&sess.opts.crate_types).is_empty();
-        let tm = self.make_target_machine_for_crate(sess, is_pure_rlib);
+        let has_rlib = crate::lto::has_rlib_crate_type(&sess.opts.crate_types, sess.opts.test);
+        let tm = self.make_target_machine_for_crate(sess, is_pure_rlib, has_rlib);
         Arc::new(move |_dcx: DiagCtxtHandle<'_>, _cfg: TargetMachineFactoryConfig| tm.clone())
     }
 
