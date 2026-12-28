@@ -1021,6 +1021,13 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             }
 
             // ---- Catch unwind (`core::intrinsics::catch_unwind`) ----
+            "catch_unwind" if self.tcx().sess.panic_strategy() == rustc_target::spec::PanicStrategy::Abort => {
+                let callback = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
+                let data = self.ensure_scalar(args[1].immediate(), TypeId::PTR);
+                let signature = Signature::new(vec![TypeId::PTR], Vec::new(), CallingConv::Rust);
+                self.emit_indirect_ir_call(callback, signature, &[data]);
+                OperandValue::Immediate(self.const_i32(0))
+            }
             "catch_unwind" => {
                 let try_fn = self.ensure_scalar(args[0].immediate(), TypeId::PTR);
                 let data = self.ensure_scalar(args[1].immediate(), TypeId::PTR);
