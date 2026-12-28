@@ -36,6 +36,23 @@ pub(super) fn parse(
             };
             Ok(AsmStep::VecBin(op, arr, rd, rn, rm))
         }
+        ("sdot" | "udot", [dst, a, b]) => {
+            let (rd, a0) = parse_vec_arranged_operand(dst, slots)?;
+            let (rn, a1) = parse_vec_arranged_operand(a, slots)?;
+            let (rm, a2) = parse_vec_arranged_operand(b, slots)?;
+            if !matches!(
+                (a0, a1, a2),
+                (VArr::S2, VArr::B8, VArr::B8) | (VArr::S4, VArr::B16, VArr::B16)
+            ) {
+                return Err(invalid());
+            }
+            let op = if mnemonic == "sdot" {
+                VecBinOp::Sdot
+            } else {
+                VecBinOp::Udot
+            };
+            Ok(AsmStep::VecBin(op, a0, rd, rn, rm))
+        }
         ("fcmgt", [dst, src, "#0.0" | "#0"]) => {
             let (rd, arr) = parse_vec_arranged_operand(dst, slots)?;
             let (rn, other) = parse_vec_arranged_operand(src, slots)?;
@@ -258,8 +275,46 @@ mod tests {
             "bsl v5.8h, v1.8h, v0.8h",
             "zip1 v0.4h, v1.8h, v2.4h",
             "movi v0.16b, #256",
+            "sdot v0.4s, v1.8b, v2.8b",
+            "sdot v0.2s, v1.16b, v2.16b",
+            "udot v0.2d, v1.16b, v2.16b",
         ] {
             assert!(parse_template(s, &[]).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn parses_allocated_sdot_and_udot_vector_placeholders() {
+        let slots = [
+            ArgSlot::Vec {
+                op_idx: 0,
+                default_mod: VecMod::V,
+            },
+            ArgSlot::Vec {
+                op_idx: 1,
+                default_mod: VecMod::V,
+            },
+            ArgSlot::Vec {
+                op_idx: 2,
+                default_mod: VecMod::V,
+            },
+        ];
+        let (steps, _) = parse_template(
+            "sdot ${0:v}.4s, ${1:v}.16b, ${2:v}.16b\n\
+             sdot ${0:v}.2s, ${1:v}.8b, ${2:v}.8b\n\
+             udot ${0:v}.4s, ${1:v}.16b, ${2:v}.16b\n\
+             udot ${0:v}.2s, ${1:v}.8b, ${2:v}.8b",
+            &slots,
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                AsmStep::VecBin(VecBinOp::Sdot, VArr::S4, AsmFpr::Op(0), AsmFpr::Op(1), AsmFpr::Op(2)),
+                AsmStep::VecBin(VecBinOp::Sdot, VArr::S2, AsmFpr::Op(0), AsmFpr::Op(1), AsmFpr::Op(2)),
+                AsmStep::VecBin(VecBinOp::Udot, VArr::S4, AsmFpr::Op(0), AsmFpr::Op(1), AsmFpr::Op(2)),
+                AsmStep::VecBin(VecBinOp::Udot, VArr::S2, AsmFpr::Op(0), AsmFpr::Op(1), AsmFpr::Op(2)),
+            ]
+        );
     }
 }

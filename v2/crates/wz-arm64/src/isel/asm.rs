@@ -1634,7 +1634,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             Ok(AsmStep::UnOp { op, size: sz, rd, rn })
         }
         _ if asm_dataproc::matches_dataproc(&mnemonic, &ops) => asm_dataproc::parse_dataproc(&mnemonic, &ops, slots),
-        "movi" | "ins" | "fcmgt" | "bsl" | "zip1" | "zip2" | "ubfx" => asm_vector_ops::parse(&mnemonic, &ops, slots),
+        "movi" | "ins" | "fcmgt" | "bsl" | "zip1" | "zip2" | "ubfx" | "sdot" | "udot" => asm_vector_ops::parse(&mnemonic, &ops, slots),
         "ldr" | "str" if ops.len() == 3 => asm_vector_ops::parse(&mnemonic, &ops, slots),
         "add" | "adds" | "sub" | "subs" if ops.len() == 3 => {
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;

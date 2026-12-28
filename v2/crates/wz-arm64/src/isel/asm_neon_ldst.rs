@@ -814,6 +814,9 @@ mod tests {
                 AsmFpr::Fixed(rn),
                 AsmFpr::Fixed(rm),
             ) => try_encode(&A64Inst::vec(op, arr, rd, rn, rm)).unwrap(),
+            AsmStep::VecUn(op, arr, AsmFpr::Fixed(rd), AsmFpr::Fixed(rn)) => {
+                try_encode(&A64Inst::vec_un(op, arr, rd, rn)).unwrap()
+            }
             AsmStep::RawVec3 {
                 base_word,
                 rd: AsmFpr::Fixed(rd),

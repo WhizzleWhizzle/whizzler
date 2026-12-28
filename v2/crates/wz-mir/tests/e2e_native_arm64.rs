@@ -380,6 +380,12 @@ fn issues_21_24_25_native_arm64_regressions() {
         for cgu in ["-Ccodegen-units=1", "-Ccodegen-units=16"] {
             let out25 = diff_binary("issue25", "issue_25_ucvtf_fp16.rs", &[opt, cgu]);
             assert_eq!(String::from_utf8_lossy(&out25.stdout), "issue25 ok\n");
+
+            let out27 = diff_binary("issue27_sdot", "issue_27_sdot_inline_asm.rs", &[opt, cgu]);
+            assert_eq!(
+                String::from_utf8_lossy(&out27.stdout),
+                "issue27 sdot ok 96 -280 -82 6404 6006\n"
+            );
         }
     }
 }
