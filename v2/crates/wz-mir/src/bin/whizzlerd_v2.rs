@@ -90,9 +90,9 @@ use rustc_codegen_whizzler_v2::driver::{
 };
 use rustc_codegen_whizzler_v2::{
     WzCodegenBackend, enable_ram_body_cache, reset_daemon_state, reset_vault_stats,
+    retire_if_dylib_replaced,
 };
-use rustc_session::config::{OutFileName, OutputType, OutputTypes};
-use rustc_session::output::out_filename;
+use rustc_session::{config::{OutFileName, OutputType, OutputTypes}, output::out_filename};
 use rustc_span::def_id::LOCAL_CRATE;
 use wz_runtime::driver_contract::{hashed_delta_dir_for, pruned_incremental_dir};
 
@@ -3439,8 +3439,8 @@ fn handle_client<S: Read + Write + Send + 'static>(stream: S, shared: &DaemonSha
                         .compile_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    // Queued behind a compile while shutdown began: never start a new one.
-                    if shared.shutdown.load(Ordering::SeqCst) {
+                    // Shutdown began while queued, or a proc macro was rebuilt: never start a new one.
+                    if shared.shutdown.load(Ordering::SeqCst) || retire_if_dylib_replaced(&shared.shutdown) {
                         None
                     } else {
                         let sink_arg = if framed {

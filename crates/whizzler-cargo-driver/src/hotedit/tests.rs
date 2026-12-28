@@ -638,6 +638,32 @@ fn hotedit_compiles_in_full_when_a_non_source_input_moved() {
     assert!(!abi.exists(), "an included file is gone: compile in full");
 }
 
+/// A rebuilt dependency has another crate hash, which a restored rmeta would not name.
+#[test]
+fn hotedit_drops_the_baseline_when_any_extern_was_rebuilt() {
+    for leaf in ["libdep-1.rmeta", "libdep-1.rlib", "libdep-1.dylib", "libdep-1.so", "dep-1.dll"] {
+        let tree = Tree::new("shape-extern");
+        let dep = tree.shelf.join("deps").join(leaf);
+        std::fs::write(&dep, "dep-v1").unwrap();
+        let named = format!("dep={}", dep.display());
+        let args = rustc_words(&tree, "lib", &["--extern", &named, "-C", "incremental=/w/inc"]);
+        tree.record_baseline("gear", &tree.rlib, &[&tree.lib_rs]);
+        let mut recipe = Recipe::read(&recipe_path(&tree.rlib)).unwrap();
+        recipe.argv = args.clone();
+        recipe.extern_stamps = recipe::extern_stamps(&read_rustc_line(args.clone()).unwrap(), &tree.ws).unwrap();
+        recipe.write().unwrap();
+        let abi = sidecar(&tree.rlib, "whizzler-abi");
+        let mut env = unit_env(&tree, false);
+        env.set("GEAR_MODE", "fast");
+
+        shape_request(&ask(&tree, &args, &env));
+        assert!(abi.exists(), "{leaf}: nothing moved");
+        tree.touch(&dep, "dep-v2");
+        shape_request(&ask(&tree, &args, &env));
+        assert!(!abi.exists() && !recipe_path(&tree.rlib).exists(), "{leaf}: a rebuilt dependency compiles in full");
+    }
+}
+
 #[test]
 fn hotedit_shapes_executables_for_a_fresh_baseline() {
     let tree = Tree::new("shape-exe");

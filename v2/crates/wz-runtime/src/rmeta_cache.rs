@@ -172,8 +172,9 @@ pub struct RmetaCacheStats {
     pub stale_invalidations: u64,
 }
 
+/// Stat identity of a file: a rewrite, an atomic replacement or a restore changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+pub struct FileStamp {
     byte_len: u64,
     #[cfg(unix)]
     dev: u64,
@@ -190,6 +191,11 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    /// The identity of the file at `path` now; `None` when it cannot be read.
+    pub fn of(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().map(|meta| Self::from_metadata(&meta))
+    }
+
     fn from_metadata(meta: &Metadata) -> Self {
         #[cfg(unix)]
         {

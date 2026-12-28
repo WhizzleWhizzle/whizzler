@@ -1,8 +1,10 @@
 //! Stat-validated zero-copy metadata loader (`CachingMetadataLoader`) backed by
 //! `wz_runtime::RmetaCache` and `libwhizzler_core`'s zero-copy `wz_core_extract_rmeta` slicer.
 
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
 use rustc_data_structures::owned_slice::{OwnedSlice, try_slice_owned};
@@ -11,7 +13,7 @@ use rustc_metadata::creader::MetadataLoader;
 use rustc_metadata::fs::METADATA_FILENAME;
 use rustc_target::spec::Target;
 
-use wz_runtime::rmeta_cache::{RmetaCache, RmetaCacheStats};
+use wz_runtime::rmeta_cache::{FileStamp, RmetaCache, RmetaCacheStats};
 
 use crate::core_ffi::core_lib;
 
@@ -27,6 +29,34 @@ pub fn clear_global_rmeta_cache() {
     if let Some(cache) = GLOBAL_RMETA_CACHE.get() {
         cache.clear();
     }
+}
+
+/// Every dylib rustc has located in this process, as it was the first time. rustc reads a
+/// proc macro's metadata through the loader below before it `dlopen`s the file.
+static LOCATED_DYLIBS: Mutex<Option<HashMap<PathBuf, FileStamp>>> = Mutex::new(None);
+
+fn note_located_dylib(path: &Path) {
+    // Requests run in different working directories.
+    let Ok(path) = std::fs::canonicalize(path) else { return };
+    let Some(stamp) = FileStamp::of(&path) else { return };
+    let mut located = LOCATED_DYLIBS.lock().unwrap_or_else(|e| e.into_inner());
+    located.get_or_insert_default().entry(path).or_insert(stamp);
+}
+
+/// Sets `shutdown` and returns `true` when a dylib this process may have loaded was
+/// rebuilt since. rustc never unloads a proc macro and `dlopen` returns the image already
+/// mapped for a path, so this process would keep expanding the old macro. A dylib that is
+/// gone counts only once another file takes its place.
+pub fn retire_if_dylib_replaced(shutdown: &AtomicBool) -> bool {
+    let located = LOCATED_DYLIBS.lock().unwrap_or_else(|e| e.into_inner());
+    let replaced = located
+        .iter()
+        .flatten()
+        .any(|(path, then)| FileStamp::of(path).is_some_and(|now| now != *then));
+    if replaced {
+        shutdown.store(true, Ordering::SeqCst);
+    }
+    replaced
 }
 
 /// Metadata loader that maps `.rlib` and `.dylib`/`.so` files via `wz_runtime::RmetaCache`
@@ -83,6 +113,7 @@ impl MetadataLoader for CachingMetadataLoader {
     }
 
     fn get_dylib_metadata(&self, target: &Target, path: &Path) -> Result<OwnedSlice, String> {
+        note_located_dylib(path);
         if target.is_like_aix {
             return DefaultMetadataLoader.get_dylib_metadata(target, path);
         }

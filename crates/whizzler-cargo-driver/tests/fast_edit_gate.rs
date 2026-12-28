@@ -1028,6 +1028,41 @@ pub fn value() -> &'static str { env!("GATE_VALUE") }
     assert!(run("check", "two", true).is_empty());
 }
 
+/// Editing a proc macro leaves its dependents' sources alone but changes both their
+/// expansion and the crate hash their metadata names, so they must compile in full.
+#[test]
+fn a_rebuilt_proc_macro_recompiles_its_dependents() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    for (path, content) in [
+        ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"mac\", \"lib1\", \"app\"]\n"),
+        ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("mac/src/lib.rs", "#[proc_macro]\npub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    \"100u32\".parse().unwrap()\n}\n"),
+        ("lib1/Cargo.toml", "[package]\nname = \"lib1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
+        ("lib1/src/lib.rs", "#[inline(never)]\npub fn answer() -> u32 {\n    mac::value!()\n}\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nlib1 = { path = \"../lib1\" }\n"),
+        ("app/src/main.rs", "fn main() {\n    println!(\"{}\", lib1::answer());\n}\n"),
+    ] {
+        let path = ws.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+    let answer = || {
+        let out = scratch.command(&whizzler).args(build_args(&[])).current_dir(&ws).output().expect("spawn whizzler build");
+        assert!(out.status.success(), "whizzler build failed:\n{}", text(&out));
+        let app = Command::new(ws.join(format!("target/debug/app{EXE}"))).output().expect("run app");
+        String::from_utf8_lossy(&app.stdout).trim().to_string()
+    };
+    assert_eq!(answer(), "100");
+    for (from, to) in [("100", "200"), ("200", "300")] {
+        edit(&ws.join("mac/src/lib.rs"), from, to);
+        assert_eq!(answer(), to);
+    }
+}
+
 /// Only the changed library may be rechecked when its consumers still see
 /// identical compiler metadata. A later build must see every changed body.
 #[test]
