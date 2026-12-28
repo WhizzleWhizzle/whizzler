@@ -824,7 +824,7 @@ fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
 }
 
-fn is_readonly_or_shared_frozen(meta: &std::fs::Metadata, leaf: &std::ffi::OsStr) -> bool {
+fn is_readonly_or_shared_frozen(path: &Path, meta: &std::fs::Metadata, leaf: &std::ffi::OsStr) -> bool {
     if meta.permissions().readonly() {
         return true;
     }
@@ -834,13 +834,9 @@ fn is_readonly_or_shared_frozen(meta: &std::fs::Metadata, leaf: &std::ffi::OsStr
         if (meta.mode() & 0o200) == 0 {
             return true;
         }
-        if whizzler_depot::frozen_exec_leaf(leaf) && meta.nlink() > 1 {
-            return true;
-        }
     }
-    #[cfg(not(unix))]
-    let _ = leaf;
-    false
+    whizzler_depot::frozen_exec_leaf(leaf)
+        && whizzler_depot::hard_link_count(path).is_some_and(|n| n > 1)
 }
 
 fn unlink_if_protected_output(path: &Path) {
@@ -849,17 +845,12 @@ fn unlink_if_protected_output(path: &Path) {
         return;
     }
     let leaf = path.file_name().unwrap_or_default();
-    if !is_readonly_or_shared_frozen(&meta, leaf) {
+    if !is_readonly_or_shared_frozen(path, &meta, leaf) {
         return;
     }
     // Unlink the directory entry rather than chmod'ing in place so a hard-linked depot
     // object keeps its immutable mode and contents intact.
-    if std::fs::remove_file(path).is_err() {
-        #[cfg(windows)]
-        {
-            let _ = crate::chores::deploy::remove_file_if_present(path);
-        }
-    }
+    let _ = whizzler_depot::unlink_readonly_preserving_links(path);
 }
 
 /// Removes any pre-existing read-only or hard-linked frozen output belonging to `line`
@@ -1374,6 +1365,73 @@ mod tests {
         assert_eq!(std::fs::read(&depot_bs).unwrap(), b"frozen-bs-v1");
         assert_eq!(std::fs::metadata(&depot_bs).unwrap().permissions().mode() & 0o777, 0o555);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue_22_windows_unlinks_readonly_hardlinked_dll_and_build_script_preserving_depot_readonly() {
+        let dir = crate::chores::burrow::scratch_den("issue22-win-unlink");
+        let depot_dir = dir.join("depot");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&depot_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let make_readonly = |p: &Path| {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+
+        let depot_dll = depot_dir.join("mac_blob");
+        std::fs::write(&depot_dll, b"frozen-dll-v1").unwrap();
+        make_readonly(&depot_dll);
+        let target_dll = out_dir.join("mac-abc123.dll");
+        std::fs::hard_link(&depot_dll, &target_dll).unwrap();
+
+        let depot_bs = depot_dir.join("bs_blob");
+        std::fs::write(&depot_bs, b"frozen-bs-v1").unwrap();
+        make_readonly(&depot_bs);
+        let target_bs = out_dir.join("build_script_build-def456.exe");
+        std::fs::hard_link(&depot_bs, &target_bs).unwrap();
+
+        let target_rlib = out_dir.join("libmac-abc123.rlib");
+        std::fs::write(&target_rlib, b"writable-rlib").unwrap();
+
+        let mac_line = read_rustc_line(vec![
+            "--crate-name".into(), "mac".into(), "mac/src/lib.rs".into(),
+            "--crate-type".into(), "proc-macro".into(),
+            "-C".into(), "extra-filename=-abc123".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&mac_line, &dir);
+        assert!(!target_dll.exists(), "read-only hard-linked proc-macro DLL must be unlinked before rustc runs");
+        assert!(target_rlib.exists(), "writable rlib baseline must not be unlinked");
+        assert_eq!(std::fs::read(&depot_dll).unwrap(), b"frozen-dll-v1");
+        assert!(
+            std::fs::metadata(&depot_dll).unwrap().permissions().readonly(),
+            "depot bare object must stay read-only after unlinking target hard link"
+        );
+
+        let bs_line = read_rustc_line(vec![
+            "--crate-name".into(), "build_script_build".into(), "build.rs".into(),
+            "--crate-type".into(), "bin".into(),
+            "-C".into(), "extra-filename=-def456".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&bs_line, &dir);
+        assert!(!target_bs.exists(), "read-only hard-linked build script must be unlinked before rustc runs");
+        assert_eq!(std::fs::read(&depot_bs).unwrap(), b"frozen-bs-v1");
+        assert!(
+            std::fs::metadata(&depot_bs).unwrap().permissions().readonly(),
+            "depot build-script object must stay read-only after unlinking target hard link"
+        );
+
+        // Clean up read-only depot fixtures cleanly before remove_dir_all.
+        let _ = whizzler_depot::unlink_readonly_preserving_links(&depot_dll);
+        let _ = whizzler_depot::unlink_readonly_preserving_links(&depot_bs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

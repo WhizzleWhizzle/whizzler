@@ -36,9 +36,10 @@ pub use cow::{bytecopy_into, clones_switched_off, duplicate_into, frozen_exec_le
 pub use edition::{claim_root_dir, inspect_root, RootState, EDITION, EDITION_AREA, EDITION_MARKER, EDITION_TEXT};
 pub use fault::{DepotError, DepotResult, IntegrityFault, PinFault};
 pub use fsguard::{
-    after_mkparents, artifact_stamp, artifact_stamp_if_file, has_quiesced, iec_size, mint_owner_dirs, mint_owner_file,
-    open_unfollowed, reclaimable_bytes, refresh_mtime, same_file_identity, scratch_twin, straddles_devices,
-    swap_in_owner_file, swap_in_owner_note, unix_now, verify_on_read_requested, InodeStamp,
+    after_mkparents, artifact_stamp, artifact_stamp_if_file, hard_link_count, has_quiesced, iec_size, mint_owner_dirs,
+    mint_owner_file, open_unfollowed, reclaimable_bytes, refresh_mtime, same_file_identity, scratch_twin,
+    straddles_devices, swap_in_owner_file, swap_in_owner_note, unix_now, unlink_readonly_preserving_links,
+    verify_on_read_requested, InodeStamp,
 };
 pub use hexkey::{digest_file, hash_of_bytes, HexKey};
 pub use hoard::{ObjectForm, PutReceipt};
