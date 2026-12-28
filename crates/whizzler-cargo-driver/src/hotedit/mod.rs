@@ -2284,9 +2284,7 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
         delta_rlib: Some(r.rlib.clone()),
         changed_files: crate_.files.clone(),
         prune_untouched: !ctx.knobs.hotedit_prune_off,
-        strip_incremental: None,
-        prewarm: false,
-        ram_cache_mb: None,
+        ..CrewOrder::default()
     };
     let job = CrewJob {
         home: &ctx.home,
@@ -2745,9 +2743,8 @@ pub fn try_in_cargo_exe_splice(
             delta_rlib: Some(ready.artifact.clone()),
             changed_files: ready.changed_files,
             prune_untouched: !knobs.hotedit_prune_off,
-            strip_incremental: None,
-            prewarm: false,
             ram_cache_mb,
+            ..CrewOrder::default()
         };
         let job = CrewJob {
             home,

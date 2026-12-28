@@ -491,6 +491,8 @@ pub const POOL_SHUTDOWN: VerbSheet = VerbSheet {
 
 pub const LIVE: VerbSheet = VerbSheet {
     usage: &[
+        "[+toolchain] live [--ask-restart] [--proxy <ADDR>] [--listen <ADDR>] [--patch] [<RUN-ARGS>...]",
+        "live --approve <TICKET>",
         "[+toolchain] live [--debounce <DURATION>] [--no-restart | --hot] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
         "[+toolchain] live --native [-p <PACKAGE>] [--bin <NAME>] [-F <FEATURES>] [--offline] [-- <APP-ARGS>...]",
         "live --native --restart <TICKET>",
@@ -505,6 +507,36 @@ pub const LIVE: VerbSheet = VerbSheet {
             help: "Wait after the last change (default 150ms, 3ms for hot reload, or WHIZZLER_LIVE_DEBOUNCE)",
         },
         SurfaceSwitch { long: "--no-restart", short: None, value: None, help: "Rebuild only and never run the app" },
+        SurfaceSwitch {
+            long: "--ask-restart",
+            short: None,
+            value: None,
+            help: "Stage True Restart revisions in the background and wait for --approve before cutover",
+        },
+        SurfaceSwitch {
+            long: "--approve",
+            short: None,
+            value: Some(("TICKET", SwitchOperand::Free)),
+            help: "Approve one staged True Restart revision printed by a running `whizzler live --ask-restart` session",
+        },
+        SurfaceSwitch {
+            long: "--proxy",
+            short: None,
+            value: Some(("ADDR", SwitchOperand::Address)),
+            help: "Run a zero-drop local TCP proxy on ADDR forwarding to each revision's ephemeral PORT",
+        },
+        SurfaceSwitch {
+            long: "--listen",
+            short: None,
+            value: Some(("ADDR", SwitchOperand::Address)),
+            help: "Bind ADDR in whizzler and pass the listening socket to each revision via LISTEN_FDS (repeatable)",
+        },
+        SurfaceSwitch {
+            long: "--patch",
+            short: None,
+            value: None,
+            help: "Enable Phase 1 compiler-assisted in-process dispatch patching with automatic True Restart fallback",
+        },
         SurfaceSwitch {
             long: "--native", short: None, value: None,
             help: "Reload compatible Rust functions in the running app (development only, macOS/Linux)",

@@ -305,6 +305,41 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             }
             dress.redirected = true;
         }
+        // Phase 1 dev-only live-dispatch agent link hook: when `WHIZZLER_LIVE_DISPATCH=1`
+        // is active on a `-O0` executable, link `libwhizzler_core` so its constructor starts
+        // the `WHIZZLER_PATCH_SOCK` loader thread in unmodified Rust binaries.
+        if shape.dev_exe && base.text("WHIZZLER_LIVE_DISPATCH").is_some_and(wz_runtime::keyword_flag_is_on) {
+            dress.tags.push("live-dispatch");
+            let core_leaf = if apple_link { "libwhizzler_core.dylib" } else { "libwhizzler_core.so" };
+            let core_dir = base
+                .text("WHIZZLER_CORE_LIB")
+                .map(PathBuf::from)
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| handoff.plugin.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+            if let Some(dir) = core_dir.filter(|d| d.join(core_leaf).is_file())
+                && let Some(dir_str) = dir.to_str()
+                && !dir_str.contains(',')
+            {
+                push(&mut dress, format!("-Clink-arg=-L{dir_str}"), true);
+                if apple_link {
+                    if direct_ld64.is_some() {
+                        push(&mut dress, "-Clink-arg=-needed-lwhizzler_core".to_string(), true);
+                        push(&mut dress, "-Clink-arg=-rpath".to_string(), false);
+                        push(&mut dress, format!("-Clink-arg={dir_str}"), false);
+                    } else {
+                        push(&mut dress, "-Clink-arg=-Wl,-needed-lwhizzler_core".to_string(), true);
+                        push(&mut dress, format!("-Clink-arg=-Wl,-rpath,{dir_str}"), false);
+                    }
+                } else if target.contains("-linux-") {
+                    push(
+                        &mut dress,
+                        "-Clink-arg=-Wl,--no-as-needed,-lwhizzler_core,--as-needed".to_string(),
+                        true,
+                    );
+                    push(&mut dress, format!("-Clink-arg=-Wl,-rpath,{dir_str}"), false);
+                }
+            }
+        }
     }
     // Non-macOS / explicit fast linker injection (`wild`, `mold`, `lld`, `lld-link`)
     // when the user did not specify an explicit `-Clinker` or `-Clinker-flavor`.

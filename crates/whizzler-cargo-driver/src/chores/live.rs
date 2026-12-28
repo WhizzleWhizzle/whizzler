@@ -7,6 +7,8 @@ mod hot;
 mod ipc;
 #[cfg(any(unix, windows))]
 mod native;
+#[cfg(any(unix, windows))]
+mod true_restart;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -164,6 +166,12 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
     }
     if hot {
         return hot::run(ctx, m, debounce);
+    }
+    if m.has("--approve") {
+        return true_restart::approve(ctx, m.text("--approve").unwrap_or_default());
+    }
+    if !m.has("--no-restart") {
+        return true_restart::run(ctx, m, debounce);
     }
     let Some(meta) = cargo_metadata(&ctx.cwd, ctx.toolchain_arg.as_deref(), LAYOUT_PROBE_SPAN) else {
         return ctx.voice.failure(&lines::live_no_project());

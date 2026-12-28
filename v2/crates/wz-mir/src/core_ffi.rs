@@ -736,6 +736,38 @@ impl CoreLib {
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid verify_delta JSON: {e}"))
     }
 
+    pub fn verify_live_patch(
+        &self,
+        base_bytes: &[u8],
+        emitted_obj_bytes: &[u8],
+        require_dispatch_table: bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut out = WzCoreBuf::empty();
+        let mut err = WzCoreBuf::empty();
+        let mode_flag: &[u8] = if require_dispatch_table {
+            b""
+        } else {
+            b"no_dispatch_req"
+        };
+        let rc = unsafe {
+            (self.verify_delta)(
+                2,
+                WzCoreSlice::from_bytes(mode_flag),
+                WzCoreSlice::from_bytes(base_bytes),
+                WzCoreSlice::from_bytes(emitted_obj_bytes),
+                &mut out,
+                &mut err,
+            )
+        };
+        if rc != WZ_CORE_OK {
+            let _ = unsafe { self.take_buf(out) };
+            return Err(unsafe { self.take_err(err) });
+        }
+        let _ = unsafe { self.take_buf(err) };
+        let bytes = unsafe { self.take_buf(out) };
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid verify_live_patch JSON: {e}"))
+    }
+
     pub fn check_object(&self, obj_bytes: &[u8]) -> Result<(), String> {
         let mut err = WzCoreBuf::empty();
         let rc = unsafe { (self.check_object)(WzCoreSlice::from_bytes(obj_bytes), &mut err) };

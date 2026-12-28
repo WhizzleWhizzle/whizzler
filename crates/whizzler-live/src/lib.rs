@@ -3,8 +3,7 @@
 //! Keep application state in the caller. Each call takes a snapshot of the
 //! current module so a save can never replace code halfway through a call.
 
-#![cfg_attr(not(windows), forbid(unsafe_code))]
-#![cfg_attr(windows, deny(unsafe_code))]
+#![deny(unsafe_code)]
 
 mod functions;
 pub use functions::Scalar;
@@ -13,6 +12,12 @@ pub use functions::Scalar;
 pub mod channel;
 #[cfg(any(unix, windows))]
 pub use channel::{LiveListener, LiveStream};
+pub mod checkpoint;
+pub use checkpoint::Checkpoint;
+#[cfg(any(unix, windows))]
+pub mod handoff;
+#[cfg(any(unix, windows))]
+pub use handoff::{DrainSignal, HandoffSession, inherited_tcp_listener};
 #[cfg(any(unix, windows))]
 mod session;
 #[cfg(any(unix, windows))]

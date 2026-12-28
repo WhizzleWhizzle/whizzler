@@ -610,12 +610,9 @@ impl Recipe {
             cwd: self.cwd.clone(),
             args,
             env: crate::pool::crew_env(&env),
-            delta_rlib: None,
-            changed_files: Vec::new(),
-            prune_untouched: false,
             strip_incremental: Some(true),
             prewarm: true,
-            ram_cache_mb: None,
+            ..CrewOrder::default()
         })
     }
 }

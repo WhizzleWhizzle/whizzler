@@ -49,6 +49,8 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+#[path = "whizzlerd_v2/host_ram.rs"]
+mod host_ram;
 #[path = "whizzlerd_v2/local_const.rs"]
 mod local_const;
 #[cfg(windows)]
@@ -139,51 +141,7 @@ const LOW_RAM_WORKER_MAX_RSS_MB: u64 = 768;
 /// Physical RAM threshold (16 GiB) above which higher worker RSS ceilings are used by default.
 const HIGH_RAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// Returns total physical host RAM in bytes when cheaply queryable from the OS.
-fn total_host_ram_bytes() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut memsize: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        // SAFETY: `hw.memsize` writes a 64-bit unsigned byte count into `memsize`.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                b"hw.memsize\0".as_ptr().cast::<libc::c_char>(),
-                (&mut memsize as *mut u64).cast::<libc::c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
-            Some(memsize)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `sysconf` with `_SC_PHYS_PAGES` and `_SC_PAGESIZE` has no preconditions.
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if pages > 0 && page_size > 0 {
-            (pages as u64).checked_mul(page_size as u64)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        win_mem::total_host_ram_bytes()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        None
-    }
-}
+use host_ram::total_host_ram_bytes;
 
 /// Selects default `(soft_mb, max_mb)` worker RSS ceilings based on host physical RAM.
 /// Falls back conservatively to `(640, 768)` when RAM is `< 16 GiB` or unavailable.
@@ -931,6 +889,7 @@ struct DaemonRequest {
     delta_rlib: Option<PathBuf>,
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
+    live_patch: bool,
     ram_cache_mb: Option<usize>,
     reset_caches: bool,
     framed: bool,
@@ -1080,6 +1039,8 @@ impl DaemonRequest {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let live_patch = obj.get("live_patch").and_then(|v| v.as_bool()).unwrap_or(false)
+            || env.get("WHIZZLER_LIVE_PATCH_MODE").is_some_and(|v| v == "1");
 
         let ram_cache_mb = obj
             .get("ram_cache_mb")
@@ -1111,6 +1072,7 @@ impl DaemonRequest {
             delta_rlib,
             hotpatch_base,
             hotpatch_out,
+            live_patch,
             ram_cache_mb,
             reset_caches,
             framed,
@@ -1557,6 +1519,9 @@ fn clear_speculative_delta_outputs(req: &DaemonRequest, delta_dir: Option<&Path>
     }
     if let Some(out_obj) = &req.hotpatch_out {
         let _ = invalidate_delta_abi_sidecar(out_obj);
+        if req.live_patch {
+            let _ = invalidate_delta_abi_sidecar(&rustc_codegen_whizzler_v2::live_patch::manifest_path_for(out_obj));
+        }
     }
 }
 
@@ -1794,6 +1759,10 @@ fn locate_baseline_sidecar(req: &DaemonRequest, delta_dir: Option<&Path>) -> Opt
         return None;
     }
     if let (Some(base), Some(out_obj)) = (&req.hotpatch_base, &req.hotpatch_out) {
+        if req.live_patch {
+            let sidecar = req.env.get(rustc_codegen_whizzler_v2::live_patch::LIVE_ABI_SIDECAR_ENV).map(Path::new);
+            return Some(rustc_codegen_whizzler_v2::live_patch::resolve_live_patch_sidecar_path(base, out_obj, sidecar));
+        }
         return Some(resolve_hotpatch_sidecar_path(base, out_obj));
     }
     if let Some(dir) = delta_dir {
@@ -1821,6 +1790,7 @@ struct DaemonCallbacks<'a> {
     delta_rlib: Option<PathBuf>,
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
+    live_patch: bool,
     delta_hit: bool,
     /// Pending `(working_dir, finalized_dir)` Cargo incremental session to finalize once
     /// `compiler_entrypoint` finishes `tcx.finish()` after a `delta_hit` stops before codegen.
@@ -1980,10 +1950,15 @@ impl DaemonCallbacks<'_> {
             pruned_files: pruned_snapshot.as_ref(),
             read_digests: (!read_digests_snapshot.is_empty()).then_some(&read_digests_snapshot),
         };
-        // Direct hot-patch mode when both base binary and output object path are supplied.
+        // Direct hot-patch or Phase 1 live-patch mode when both base and out_obj are supplied.
         if !self.changed_files.is_empty()
             && let (Some(base), Some(out_obj)) = (&self.hotpatch_base, &self.hotpatch_out)
         {
+            if self.live_patch {
+                return rustc_codegen_whizzler_v2::live_patch::compile_live_patch_in_memory(
+                    tcx, base, &self.changed_files, out_obj, fast_ctx,
+                ).map(drop).map_err(Some);
+            }
             return compile_hotpatch_direct_with_context(
                 tcx,
                 base,
@@ -2066,13 +2041,13 @@ impl DaemonCallbacks<'_> {
 impl Callbacks for DaemonCallbacks<'_> {
     fn config(&mut self, config: &mut interface::Config) {
         config.make_codegen_backend = Some(Box::new(|_sess| Box::new(WzCodegenBackend::new())));
-        if self.prewarm || self.speculative_pruning {
-            // Prewarm and speculative pruned delta runs never emit artifacts or `DepInfo`
-            // (which rustc writes before `after_analysis` returns `Compilation::Stop`).
+        if self.prewarm || self.speculative_pruning || self.live_patch {
+            // Prewarm, speculative pruned delta, and Phase 1 live-patch probes never emit
+            // normal artifacts or `DepInfo` (written before `after_analysis` stops).
             config.opts.output_types = OutputTypes::new(&[]);
         }
-        if self.prewarm || self.speculative_pruning {
-            // Never write pruned query-cache/dep-graph state into `-C incremental=...`.
+        if self.prewarm || self.speculative_pruning || self.live_patch {
+            // Never write probe/pruned query-cache state into `-C incremental=...`.
             config.opts.incremental = None;
         } else if config.opts.incremental.is_some() && config.opts.cg.codegen_units.is_none() {
             // Without an explicit `-C codegen-units`, rustc jumps from 16 to 256 CGUs
@@ -2142,10 +2117,9 @@ impl Callbacks for DaemonCallbacks<'_> {
                 Compilation::Stop
             }
             Err(reason) => {
-                if self.speculative_pruning {
-                    // Fail closed: never allow a pruned invocation to continue into codegen
-                    // or invalidate baselines. `execute_compile_request` will immediately
-                    // retry unpruned with verbatim sources.
+                if self.speculative_pruning || self.live_patch {
+                    // Fail closed: pruned runs and live-patch probes stop immediately without
+                    // mutating target artifacts or invalidating baselines.
                     self.delta_fallback = reason;
                     return Compilation::Stop;
                 }
@@ -2899,6 +2873,7 @@ fn execute_compile_request(
             delta_rlib: req.delta_rlib.clone(),
             hotpatch_base: req.hotpatch_base.clone(),
             hotpatch_out: req.hotpatch_out.clone(),
+            live_patch: req.live_patch,
             delta_hit: false,
             pending_incr_finalize: None,
             delta_fallback: None,
@@ -2977,11 +2952,15 @@ fn execute_compile_request(
             std::env::var_os("WHIZZLER_DELTA_TRACE").as_deref(),
         );
         let spec_fallback = callbacks.delta_fallback.clone();
-        let skip_unpruned_retry = req.delta_rlib.is_some()
+        let skip_unpruned_retry = (req.delta_rlib.is_some() || req.live_patch)
             && !req.changed_files.is_empty()
             && !spec_emitted_diag
             && exit_code == 0
-            && delta_fallback_never_hits_unpruned(callbacks.delta_fallback.as_ref());
+            && (delta_fallback_never_hits_unpruned(callbacks.delta_fallback.as_ref())
+                || (req.live_patch
+                    && rustc_codegen_whizzler_v2::live_patch::is_permanent_live_rejection(
+                        callbacks.delta_fallback.as_ref(),
+                    )));
         if skip_unpruned_retry {
             if let Some(ref sink) = stream_sink {
                 if !stdout_bytes.is_empty() {
@@ -5721,6 +5700,7 @@ mod tests {
             delta_rlib: Some(rlib),
             hotpatch_base: None,
             hotpatch_out: Some(hotpatch_out.clone()),
+            live_patch: false,
             ram_cache_mb: None,
             reset_caches: false,
             framed: false,
