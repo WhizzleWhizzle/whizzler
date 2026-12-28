@@ -1052,6 +1052,38 @@ pub extern "C" fn test_funnel_shr_k0() -> u64 {
     assert_eq!(run_fn_u64(&module, "test_funnel_shr_k0", &[]), 1);
 }
 
+#[test]
+fn catch_unwind_with_aborting_panics_calls_the_closure_directly() {
+    let src = r#"
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
+
+fn add_one(data: *mut u8) {
+    unsafe { *(data as *mut u64) += 1 }
+}
+
+fn on_catch(data: *mut u8, _exn_ptr: *mut u8) {
+    unsafe { *(data as *mut u64) += 100 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn test_catch_unwind_aborting() -> u64 {
+    let mut count = 6u64;
+    let caught =
+        unsafe { core::intrinsics::catch_unwind(add_one, (&raw mut count) as *mut u8, on_catch) };
+    (caught as u64) * 1000 + count
+}
+"#;
+
+    let module = compile_rust_to_verified_ir("catch_unwind_abort", src, &["-Cpanic=abort"]);
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("invoke ") && !printed.contains("landingpad "),
+        "aborting panics need no landing pad:\n{printed}"
+    );
+    assert_eq!(run_fn_u64(&module, "test_catch_unwind_aborting", &[]), 7);
+}
+
 // ===========================================================================
 // Defect #8.4: `catch_unwind` lowers to `Invoke` + `LandingPad` + `catch_fn`
 // ===========================================================================
