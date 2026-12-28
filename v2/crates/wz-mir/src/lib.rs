@@ -77,7 +77,7 @@ pub use crate::pruning_loader::{
     PruningFileLoader, VaultStats, make_pruning_file_loader, reset_vault_stats,
     snapshot_vault_stats,
 };
-pub use crate::rmeta_loader::CachingMetadataLoader;
+pub use crate::rmeta_loader::{CachingMetadataLoader, retire_if_dylib_replaced};
 
 /// Entry point dynamically loaded by `rustc -Zcodegen-backend=librustc_codegen_whizzler_v2.dylib`.
 #[unsafe(no_mangle)]

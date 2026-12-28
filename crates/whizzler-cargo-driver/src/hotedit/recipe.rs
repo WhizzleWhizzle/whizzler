@@ -420,12 +420,14 @@ fn json_pairs<'v>(doc: &'v Value, key: &str) -> Option<Vec<(String, &'v Value)>>
         .collect()
 }
 
-/// Cargo supplies explicit metadata paths even in a native build. The
+/// Cargo supplies explicit dependency paths even in a native build. The
 /// compiler's Makefile dep-info covers the source inputs but omits these.
+/// Every kind counts: a proc macro is a dylib, and its crate hash is recorded in
+/// the dependent's rmeta like that of any other dependency.
 pub(super) fn extern_stamps(line: &crate::rustcwrap::invocation::RustcLine, cwd: &Path) -> Option<BTreeMap<PathBuf, String>> {
     let mut stamps = BTreeMap::new();
     for (_, path) in &line.externs {
-        if let Some(path) = path.as_ref().filter(|p| p.extension().is_some_and(|e| e == "rmeta")) {
+        if let Some(path) = path {
             let path = cwd.join(path);
             let stamp = crate::splice::image::rlib_identity(&path);
             if stamp == "missing" {

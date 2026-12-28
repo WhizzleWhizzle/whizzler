@@ -54,5 +54,5 @@ pub use pgo::{
     WzPgoProfile, WzPgoSampleRecord, merge_profiles, normalize_pgo_symbol,
     parse_macos_sample_text, parse_perf_script_text,
 };
-pub use rmeta_cache::{RmetaCache, RmetaCacheError, RmetaCacheStats, RmetaSlice};
+pub use rmeta_cache::{FileStamp, RmetaCache, RmetaCacheError, RmetaCacheStats, RmetaSlice};
 pub use worker_pool::{JobserverKind, PoolScope, WorkerPool};
