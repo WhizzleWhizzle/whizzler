@@ -4,6 +4,18 @@
 
 These changes are on `main`. The latest [published binaries are v1.0.5](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5).
 
+### `stdarch` intrinsic coverage
+
+Whizzler recognizes **3,795 / 3,795 (100%)** of the ARM64 and x86/x86-64 intrinsic names its tests track for Rust 1.101.0. The preview adds lowering for ARM64 SVE and SVE2 and for x86/x86-64 AVX-VNNI, AVX-512, and AMX.
+
+| Coverage test | Names recognized |
+| --- | ---: |
+| [ARM64 excluding SVE and SVE2](v2/crates/wz-mir/src/vendor_intrinsics/aarch64.rs) | 940 / 940 |
+| [ARM64 SVE and SVE2](v2/crates/wz-mir/src/vendor_intrinsics/sve/mod.rs) | 1,734 / 1,734 |
+| [x86 and x86-64](v2/crates/wz-mir/src/vendor_intrinsics/x86.rs) | 1,121 / 1,121 |
+
+The SVE/SVE2 count includes 1,728 names from `stdarch` and six predicate conversions. These checks do not compile and execute every intrinsic on every target. For example, Whizzler skips SVE lowering on macOS.
+
 ### ARM64 assembly
 
 Whizzler now assembles **3,606 more cases across 425 mnemonics** than v1.0.5. The [same pinned suite](bench/asm_conformance) went from **2,236 to 5,842 passing cases** out of 5,842 valid inputs. Each case tests an instruction with specific operands.
@@ -16,7 +28,7 @@ Whizzler now assembles **3,606 more cases across 425 mnemonics** than v1.0.5. Th
 | System registers and CCIDX | 335 | Reading `CCSIDR2_EL1` and writing `TCR2_EL1` |
 | Selected SVE and SME instructions | 160 | `ptrue`, vector `add`, `smstart` and `zero` |
 
-Against LLVM MC 23.1.2, **5,827** encodings matched byte for byte, **14** were equivalent, and **one** relocation matched. The suite measures assembly syntax and encoding. Full SVE intrinsic support and complete ARM64 and x86-64 assembly coverage remain on the [roadmap](README.md#v105--top-3000-crates-and-stdarch-support).
+Against LLVM MC 23.1.2, **5,827** encodings matched byte for byte, **14** were equivalent, and **one** relocation matched. This suite checks assembly syntax and encoding for the listed inputs. Other ARM64 and x86-64 instructions and directives may still be unsupported.
 
 ### Faster generated code
 
