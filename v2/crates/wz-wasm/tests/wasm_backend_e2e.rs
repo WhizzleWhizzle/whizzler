@@ -1503,6 +1503,40 @@ const bytes = fs.readFileSync(process.argv[1]);
 }
 
 #[test]
+fn wasm_imports_and_custom_sections_survive_linking() {
+    let mut mb = ModuleBuilder::new(wasm_unknown_target());
+    let import = mb.declare_extern(
+        "rust_symbol",
+        Signature::new(vec![TypeId::I32], vec![TypeId::I32], CallingConv::Wasm),
+    );
+    let metadata = mb.add_data("meta", 1, DataSection::Rodata, vec![3, 5, 7]);
+    let fid = mb.declare_function("observe", vec![TypeId::I32], vec![TypeId::I32], CallingConv::Wasm);
+    let mut fb = mb.build_function(fid);
+    let entry = fb.create_block();
+    fb.switch_to_block(entry);
+    let input = fb.param(0);
+    let output = fb.call(import, &[input], TypeId::I32, None, None).unwrap();
+    fb.ret(&[output]);
+    fb.finish();
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let functions = [(import, "worker\0notify".to_owned())].into_iter().collect();
+    let data = [(metadata, "worker_meta".to_owned())].into_iter().collect();
+    let sections = wz_wasm::emit::LinkSections { functions: Some(&functions), data: Some(&data) };
+    let obj = wz_wasm::emit::compile_module_impl(&module, &FxHashSet::default(), false, OptLevel::None, sections).unwrap();
+    if let (Some(linker), Some(node)) = (discover_rust_lld(), discover_node()) {
+        let js = r#"
+const bytes = require('fs').readFileSync(process.argv[1]);
+const module = new WebAssembly.Module(bytes);
+const meta = WebAssembly.Module.customSections(module, "worker_meta");
+const { observe } = new WebAssembly.Instance(module, {worker: {notify: x => x + 1}}).exports;
+console.log(observe(41), Array.from(new Uint8Array(meta[0])).join(","));
+"#;
+        assert_eq!(link_and_run_node(&linker, &node, &obj, "wasm_import", js), "42 3,5,7");
+    }
+}
+
+#[test]
 fn i128_to_float_preserves_sign_and_rounds_once() {
     let mut mb = ModuleBuilder::new(wasm_unknown_target());
     for (name, cast, ty) in [
