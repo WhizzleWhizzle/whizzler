@@ -35,7 +35,7 @@ use wz_ir::{
 };
 
 use crate::analysis::{CfgInfo, EscapeKind, FnEffectSummary, compute_escape_map};
-use crate::passes::util::{batch_unlink_insts_clean, for_each_inst_value_use, operand_pool_span};
+use crate::passes::util::{for_each_inst_value_use, operand_pool_span};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Exact triangular bit-matrix capacity (`8192` slots -> `~4.03 MiB`).
@@ -1102,54 +1102,54 @@ fn color_stack_slots(
     let mut new_slots: Vec<StackSlot> = Vec::with_capacity(num_slots);
     let mut old_to_new: Vec<SlotId> = vec![SlotId::INVALID; num_slots];
 
-    for si in 0..num_slots {
-        let s = SlotId::from_usize(si);
-        if slot_to_canon[si] == s {
-            let new_id = SlotId::from_usize(new_slots.len());
-            old_to_new[si] = new_id;
+    for (si, &canon) in slot_to_canon.iter().enumerate() {
+        if canon.index() == si {
+            old_to_new[si] = SlotId::from_usize(new_slots.len());
             new_slots.push(canon_meta[si].clone());
         }
     }
-    for si in 0..num_slots {
-        let canon = slot_to_canon[si];
+    for (si, &canon) in slot_to_canon.iter().enumerate() {
         old_to_new[si] = old_to_new[canon.index()];
     }
 
-    let mut to_unlink: Vec<InstId> = Vec::new();
-    for bb_idx in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bb_idx);
-        let insts: Vec<InstId> = func.block_insts(bb).collect();
-        for iid in insts {
-            let inst = func.insts[iid.index()];
-            match inst.op {
-                Opcode::AddrOfSlot | Opcode::LifetimeStart => {
-                    let (start, len) = operand_pool_span(func, &inst);
-                    if len >= 1 {
-                        let old_s = SlotId::new(func.operand_pool[start]);
-                        if old_s.index() < num_slots {
-                            func.operand_pool[start] = old_to_new[old_s.index()].raw();
-                        }
-                    }
-                }
-                Opcode::LifetimeEnd => {
-                    let (start, len) = operand_pool_span(func, &inst);
-                    if len >= 1 {
-                        let old_s = SlotId::new(func.operand_pool[start]);
-                        if old_s.index() < num_slots {
-                            if merged_mask[old_s.index()] && redundant_ends.contains(&iid) {
-                                to_unlink.push(iid);
-                            } else {
-                                func.operand_pool[start] = old_to_new[old_s.index()].raw();
-                            }
-                        }
-                    }
-                }
-                _ => {}
+    // WZIR validates the whole instruction arena, including records unlinked by earlier
+    // passes. Retire their slot operands just like Function::compact_aux_tables does.
+    for idx in 0..func.insts.len() {
+        let inst = func.insts[idx];
+        if !matches!(
+            inst.op,
+            Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd
+        ) {
+            continue;
+        }
+        if func.inst_links[idx].block.is_valid() {
+            let (start, len) = operand_pool_span(func, &inst);
+            if len == 0 {
+                continue;
+            }
+            let old = SlotId::new(func.operand_pool[start]).index();
+            let Some(&new) = old_to_new.get(old) else {
+                continue;
+            };
+            let iid = InstId::from_usize(idx);
+            if inst.op == Opcode::LifetimeEnd && merged_mask[old] && redundant_ends.contains(&iid) {
+                func.unlink_inst(iid);
+            } else {
+                func.operand_pool[start] = new.raw();
+                continue;
             }
         }
+        let dead = &mut func.insts[idx];
+        dead.op = if inst.result.is_valid() {
+            Opcode::ConstUndef
+        } else {
+            Opcode::Unreachable
+        };
+        dead.flags = InstFlags::NONE;
+        dead.ops_start = 0;
+        dead.ops_len = 0;
+        dead.aux = 0;
     }
-
-    batch_unlink_insts_clean(func, &to_unlink);
 
     // Materialize explicit LifetimeEnd/LifetimeStart brackets for merged synthetic slots.
     // Insert all LifetimeEnds immediately after `last_mem` BEFORE inserting LifetimeStarts
