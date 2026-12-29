@@ -1819,6 +1819,9 @@ impl OptPipeline {
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_pass(crate::passes::sink_step::SinkStepPass);
         }
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) && target.arch == Arch::AArch64 {
+            pipe.add_function_pass(crate::passes::compare_shift::CompareShiftPass);
+        }
         pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);

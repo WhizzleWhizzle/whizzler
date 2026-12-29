@@ -15,6 +15,7 @@ mod cfg_empty_thread;
 mod cfg_merge_cold_err;
 pub mod cfg_simplify;
 mod cfg_switch_thread;
+pub(crate) mod compare_shift;
 mod edge_answers;
 pub mod field_tests;
 pub(crate) mod tag_decode;
