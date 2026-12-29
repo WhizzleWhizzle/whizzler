@@ -279,7 +279,7 @@ pub fn apple_env() -> MachineEnv {
 ///
 /// - On macOS (`AppleAapcs64`) and Windows ARM64, `x18` is platform-reserved and never allocated.
 /// - On Linux (`Aapcs64`) it is left alone too: Android keeps its shadow call stack there.
-pub fn env_for_os(os: Os) -> MachineEnv {
+pub fn env_for_os(_os: Os) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     // Temporaries first, argument registers last (they are mostly pinned by calls).
