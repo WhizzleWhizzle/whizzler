@@ -38,6 +38,7 @@ mod output;
 mod parallel_move;
 mod resolve;
 mod spill_pack;
+mod spill_sites;
 pub mod testing;
 mod types;
 mod verify;

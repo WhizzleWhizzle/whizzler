@@ -35,12 +35,18 @@ pub struct TFunc {
     blocks: Vec<BBlock>,
     classes: Vec<RegClass>,
     remat: Vec<Option<RematKind>>,
+    spill_at_definitions: bool,
 }
 
 impl TFunc {
     /// New empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes [`MachineFunc::may_sink_spills`] return `false`.
+    pub fn spill_at_definitions(&mut self) {
+        self.spill_at_definitions = true;
     }
 
     /// Creates a vreg of `class`.
@@ -162,6 +168,7 @@ impl TFunc {
             inst_block,
             classes: self.classes,
             remat: self.remat,
+            spill_at_definitions: self.spill_at_definitions,
         }
     }
 }
@@ -184,6 +191,7 @@ pub struct TestFunc {
     inst_block: Vec<Block>,
     classes: Vec<RegClass>,
     remat: Vec<Option<RematKind>>,
+    spill_at_definitions: bool,
 }
 
 impl TestFunc {
@@ -234,6 +242,9 @@ impl MachineFunc for TestFunc {
     }
     fn loop_depth(&self, block: Block) -> u32 {
         self.blocks[block.index()].depth
+    }
+    fn may_sink_spills(&self) -> bool {
+        !self.spill_at_definitions
     }
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]

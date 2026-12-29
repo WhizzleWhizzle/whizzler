@@ -14,6 +14,7 @@ use crate::error::RegallocError;
 use crate::output::{AllocOutput, Edit, EditPhase, PlacedEdit, SpillSlotDesc};
 use crate::parallel_move::{self, MLoc, MSrc, MoveCtx, PMove};
 use crate::spill_pack::{self, PackItem};
+use crate::spill_sites;
 use crate::types::{InstPoint, Loc, PReg, PRegSet, RegClass, SpillSlot, VReg};
 use crate::MachineEnv;
 
@@ -29,10 +30,10 @@ fn is_def_plan(plan: OpPlan) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Piece {
-    from: u32,
-    to: u32,
-    loc: Loc,
+pub(crate) struct Piece {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) loc: Loc,
 }
 
 struct SlotInfo {
@@ -449,6 +450,11 @@ pub(crate) fn resolve(
     if !fast_o0 {
         demote_dead_reg_islands(a, &mut pieces, &mut vslot, &lazy_spill, &mut slots);
     }
+    let sunk = if fast_o0 {
+        Vec::new()
+    } else {
+        spill_sites::sink_spills(a, &pieces, &vslot, &mut lazy_spill)
+    };
 
     let mut rs = Resolver {
         env,
@@ -721,6 +727,7 @@ pub(crate) fn resolve(
     }
 
     // ---- Block entry locations. ----
+    let stored_at_entry = spill_sites::stored_at_entry(a, &rs.pieces, &sunk, &passthrough);
     out.block_entry_start.clear();
     out.block_entry_locs.clear();
     for (bi, &is_passthrough) in passthrough.iter().enumerate().take(nb) {
@@ -741,10 +748,11 @@ pub(crate) fn resolve(
             out.block_entry_locs.push((v, l));
             // The spill slot of a value stored at its (dominating) definition is valid
             // at every block entry where the value is live, except for phi
-            // destinations of this very block (stored in the block's PhiSpill phase).
+            // destinations of this very block (stored in the block's PhiSpill phase). A sunk
+            // spill makes it valid only where every path has stored it.
             let s = rs.vslot[v.index()];
             if s != NONE
-                && !rs.lazy_spill[v.index()]
+                && (!rs.lazy_spill[v.index()] || stored_at_entry[bi].binary_search(&v).is_ok())
                 && !matches!(l, Loc::Stack(_))
                 && !a.live_phis[bi].contains(&v)
             {
