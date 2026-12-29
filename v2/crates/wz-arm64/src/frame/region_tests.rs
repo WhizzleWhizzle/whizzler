@@ -1,5 +1,6 @@
 use wz_ir::{
-    BlockId, FuncId, FunctionBuilder, ICmpPred, InstFlags, Module, Opcode, Signature, TypeId, ValueId,
+    AtomicOrder, BlockId, FuncId, FunctionBuilder, ICmpPred, InstFlags, Module, ModuleBuilder, Opcode,
+    Signature, TypeId, ValueId,
 };
 use wz_obj::{CfiOp, UnwindRecord};
 use wz_target::{CallingConv, OptLevel, TargetSpec};
@@ -131,7 +132,9 @@ impl Code {
             let leaves = w == RET
                 || w & 0xffff_fc1f == 0xd61f_0000
                 || (w & 0xfc00_0000 == 0x1400_0000 && external);
-            if leaves {
+            if let Some(targets) = jump_table(&words, pc) {
+                work.extend(targets.into_iter().map(|target| (target, frame)));
+            } else if leaves {
                 assert_eq!(frame, NO_FRAME, "exit at {pc} with a frame: {words:x?}");
             } else if w & 0xffe0_001f == 0xd420_0000 {
             } else if w & 0xfc00_0000 == 0x1400_0000 {
@@ -212,6 +215,20 @@ impl Code {
     fn has_frameless_path(&self) -> bool {
         !self.starts_with_prologue()
     }
+}
+
+/// Targets of the `br x16` at `pc` when it reads a jump table laid out right after it:
+/// `cmp index, #n; b.hs; adr x16, table; ldrsw x17, [x16, index]; add; br x16`.
+fn jump_table(words: &[u32], pc: usize) -> Option<Vec<usize>> {
+    if words[pc] != 0xd61f_0200 || pc < 5 || words[pc - 3] != 0x1000_0090 {
+        return None;
+    }
+    let bounds_check = words[pc - 5];
+    assert_eq!(bounds_check & 0x7fc0_001f, 0x7100_001f, "bounds check: {words:x?}");
+    let entries = ((bounds_check >> 10) & 0xfff) as usize;
+    let table = pc + 1;
+    let target = |entry: usize| (table as i32 + words[table + entry] as i32 / 4) as usize;
+    Some((0..entries).map(target).collect())
 }
 
 /// The frame after running the non-branch instruction `w`.
@@ -444,6 +461,129 @@ fn a_pointer_the_callee_may_have_stored_keeps_the_frame() {
 }
 
 #[test]
+fn every_way_back_to_an_escaped_local_keeps_the_frame() {
+    type Reach = fn(&mut FunctionBuilder<'_>) -> ValueId;
+    let ways: [(&str, Reach); 6] = [
+        ("selected pointer", |fb| {
+            let (vm, x) = (fb.param(0), fb.param(2));
+            let stored = fb.load(vm, TypeId::PTR, 8);
+            let pick = is_nonzero(fb, x);
+            let addr = fb.select(pick, stored, vm);
+            fb.load(addr, TypeId::I64, 8)
+        }),
+        ("loaded integer added to an argument", |fb| {
+            let vm = fb.param(0);
+            let distance = fb.load(vm, TypeId::I64, 8);
+            let addr = fb.ptr_offset(vm, distance);
+            fb.load(addr, TypeId::I64, 8)
+        }),
+        ("narrow load at an offset", |fb| {
+            let vm = fb.param(0);
+            let stored = fb.load(vm, TypeId::PTR, 8);
+            let two = fb.const_int(TypeId::I64, 2);
+            let addr = fb.ptr_offset(stored, two);
+            let half = fb.load(addr, TypeId::I16, 2);
+            fb.cast(Opcode::ZExt, half, TypeId::I64)
+        }),
+        ("store", |fb| {
+            let (vm, x) = (fb.param(0), fb.param(2));
+            let stored = fb.load(vm, TypeId::PTR, 8);
+            fb.store(stored, x, 8);
+            x
+        }),
+        ("acquire load that may wait for another thread", |fb| {
+            let vm = fb.param(0);
+            fb.atomic_load(vm, TypeId::I64, 8, AtomicOrder::Acquire)
+        }),
+        ("fence that may order another thread's access", |fb| {
+            fb.fence(AtomicOrder::SeqCst, false);
+            fb.param(2)
+        }),
+    ];
+    for (way, reach) in ways {
+        for code in escaping_local(reach) {
+            assert!(code.starts_with_prologue(), "{way}: {:x?}", code.words);
+        }
+    }
+}
+
+#[test]
+fn a_returned_pointer_merged_with_an_argument_keeps_the_frame() {
+    let codes = handler_code(|fb, callees| {
+        let [entry, cold, dispatch] = blocks(fb);
+        fb.switch_to_block(entry);
+        let (vm, code, x) = (fb.param(0), fb.param(1), fb.param(2));
+        let hot = is_nonzero(fb, x);
+        fb.branch(hot, dispatch, cold);
+        fb.switch_to_block(cold);
+        hook_with_local(fb, callees, x);
+        let returned = fb.call(callees.leaf, &[x], TypeId::I64, None, None).unwrap();
+        let returned = fb.cast(Opcode::IntToPtr, returned, TypeId::PTR);
+        fb.jump(dispatch);
+        fb.switch_to_block(dispatch);
+        let (_, addr) = fb.phi(TypeId::PTR, &[(entry, vm), (cold, returned)]);
+        let next = fb.load(addr, TypeId::I64, 8);
+        fb.tail_call(callees.next, &[code, code, next], None);
+    });
+    for code in codes {
+        assert!(code.starts_with_prologue(), "{:x?}", code.words);
+    }
+}
+
+#[test]
+fn a_variadic_function_saves_its_register_arguments_at_the_entry() {
+    for triple in TARGETS {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse(triple).unwrap());
+        let mut sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        sig.variadic = true;
+        let hook =
+            mb.declare_extern("hook", Signature::new(vec![TypeId::PTR], vec![], CallingConv::C));
+        let id = mb.declare_function_sig("log", sig);
+        let mut fb = mb.build_function(id);
+        let [entry, disabled, enabled] = blocks(&mut fb);
+        fb.switch_to_block(entry);
+        let level = fb.param(0);
+        let on = is_nonzero(&mut fb, level);
+        fb.branch(on, enabled, disabled);
+        fb.switch_to_block(disabled);
+        fb.ret(&[level]);
+        fb.switch_to_block(enabled);
+        let list = fb.create_slot(32, 8);
+        let list = fb.addr_of_slot(list);
+        fb.va_start(list);
+        fb.call(hook, &[list], TypeId::VOID, None, None);
+        let done = fb.const_int(TypeId::I64, 1);
+        fb.ret(&[done]);
+        fb.finish();
+        let ctx = ModuleCtx {
+            func_syms: &[SymRef(0), SymRef(1)],
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: 2,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: true,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let f = compile_module_with_opt(&mb.finish(), &ctx, OptLevel::Aggressive)
+            .unwrap()
+            .functions
+            .remove(0);
+        let words: Vec<u32> =
+            f.bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        let saves_x7 = words.iter().any(|w| {
+            let pair = w & 0xffc0_0000 == 0xa900_0000;
+            let one = w & 0xffc0_0000 == 0xf900_0000;
+            (pair || one) && (w & 31 == 7 || pair && (w >> 10) & 31 == 7)
+        });
+        assert_eq!(saves_x7, triple.contains("linux"), "{words:x?}");
+        assert_eq!(words[0] & 0xffc0_03ff, 0xd100_03ff, "{words:x?}");
+    }
+}
+
+#[test]
 fn a_local_read_after_the_join_keeps_the_frame() {
     let codes = handler_code(|fb, callees| {
         let [entry, cold, dispatch] = blocks(fb);
@@ -555,7 +695,8 @@ fn random_handler(rng: &mut Rng, fb: &mut FunctionBuilder<'_>, callees: &Callees
     let all: Vec<BlockId> = (0..n).map(|_| fb.create_block()).collect();
     fb.switch_to_block(all[0]);
     let (vm, code, x) = (fb.param(0), fb.param(1), fb.param(2));
-    let slot = fb.create_slot(32, 8);
+    let sizes = [8, 32, 480, 496, 512, 1040, 4032];
+    let slot = fb.create_slot(sizes[rng.below(sizes.len())], 8);
     let live = load_at(fb, vm, 8);
     for (b, &block) in all.iter().enumerate() {
         fb.switch_to_block(block);
@@ -588,7 +729,7 @@ fn random_handler(rng: &mut Rng, fb: &mut FunctionBuilder<'_>, callees: &Callees
             let forward = b + 1 < n && rng.below(6) != 0;
             all[if forward { b + 1 + rng.below(n - b - 1) } else { 1 + rng.below(n - 1) }]
         };
-        match rng.below(if b == 0 { 6 } else { 9 }) {
+        match rng.below(if b == 0 { 6 } else { 10 }) {
             0..=4 => {
                 let (then, other) = (target(rng), target(rng));
                 let cond = is_nonzero(fb, v);
@@ -603,6 +744,11 @@ fn random_handler(rng: &mut Rng, fb: &mut FunctionBuilder<'_>, callees: &Callees
             }
             7 => {
                 fb.tail_call(callees.next, &[vm, code, v], None);
+            }
+            8 => {
+                let cases = (0..3 + rng.below(6)).map(|case| (case as u128, target(rng))).collect();
+                let default = target(rng);
+                fb.switch(v, default, cases);
             }
             _ => {
                 fb.unreachable();
