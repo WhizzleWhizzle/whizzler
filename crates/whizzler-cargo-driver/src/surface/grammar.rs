@@ -495,6 +495,7 @@ pub const LIVE: VerbSheet = VerbSheet {
         "live --approve <TICKET>",
         "[+toolchain] live [--debounce <DURATION>] [--no-restart | --hot] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
         "[+toolchain] live --native [-p <PACKAGE>] [--bin <NAME>] [-F <FEATURES>] [--offline] [-- <APP-ARGS>...]",
+        "[+toolchain] live --native --whole-crate [OPTIONS] [-- <APP-ARGS>...]",
         "live --native --restart <TICKET>",
         "[+toolchain] live --hot-file <FILE> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
         "[+toolchain] live --hot-crate <DIR> [OPTIONS] [<RUN-ARGS>...] [-- <APP-ARGS>...]",
@@ -504,7 +505,7 @@ pub const LIVE: VerbSheet = VerbSheet {
             long: "--debounce",
             short: None,
             value: Some(("DURATION", SwitchOperand::Duration)),
-            help: "Wait after the last change (default 150ms, 3ms for hot reload, or WHIZZLER_LIVE_DEBOUNCE)",
+            help: "Wait after changes (150ms, 3ms for --hot/--whole-crate, or WHIZZLER_LIVE_DEBOUNCE)",
         },
         SurfaceSwitch { long: "--no-restart", short: None, value: None, help: "Rebuild only and never run the app" },
         SurfaceSwitch {
@@ -540,6 +541,10 @@ pub const LIVE: VerbSheet = VerbSheet {
         SurfaceSwitch {
             long: "--native", short: None, value: None,
             help: "Reload compatible Rust functions in the running app (development only, macOS/Linux)",
+        },
+        SurfaceSwitch {
+            long: "--whole-crate", short: None, value: None,
+            help: "With --native, replace checked actions or a whole renderer (experimental)",
         },
         SurfaceSwitch {
             long: "--restart",

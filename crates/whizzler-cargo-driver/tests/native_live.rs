@@ -9,6 +9,10 @@ mod actions;
 mod restart;
 #[path = "native_live/reuse.rs"]
 mod reuse;
+#[path = "native_live/listener.rs"]
+mod listener;
+#[path = "native_live/whole.rs"]
+mod whole;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

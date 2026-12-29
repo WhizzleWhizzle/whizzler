@@ -19,6 +19,7 @@ use std::{
 pub(in super::super) struct Commands<'a> {
     pub root: &'a Path,
     pub cancel: &'a AtomicBool,
+    pub pool_exe: Option<&'a Path>,
 }
 
 impl Commands<'_> {
@@ -66,7 +67,7 @@ impl Commands<'_> {
 // Discard source copies, scripts, recipes, loader images and the control
 // socket together. Only Cargo's host target stays warm. Build::prepare
 // refreshes its local packages before relinking.
-fn reset(root: &Path) -> io::Result<()> {
+pub(super) fn reset(root: &Path) -> io::Result<()> {
     fs::create_dir_all(root)?;
     for entry in fs::read_dir(root)? {
         let entry = entry?;

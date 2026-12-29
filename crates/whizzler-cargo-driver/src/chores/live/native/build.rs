@@ -4,6 +4,7 @@
 
 mod image;
 mod incremental;
+mod whole;
 
 use super::{
     recipe::{Inputs, Recipes},
@@ -34,6 +35,9 @@ pub(super) struct Build {
     bin: String,
     pkg: String,
     pub layout: Layout,
+    whole: Option<whole::Whole>,
+    managed: bool,
+    history: BTreeMap<[u8; 32], usize>,
     pub key: String,
     offline: bool,
     features: Vec<String>,
@@ -77,6 +81,8 @@ fn image_link_args(ctx: &Ctx, tc: &ToolchainPick, units: &[Unit]) -> Option<Vec<
 pub(super) struct Candidate {
     pub message: String,
     pub size: u64,
+    pub cached: bool,
+    content: Option<[u8; 32]>,
     images: Vec<PathBuf>,
 }
 impl Drop for Candidate {
@@ -354,6 +360,8 @@ fn install_runtime(
     units: &[Unit],
     host: &mut Files,
     layout: &Layout,
+    renderer: bool,
+    history: bool,
 ) -> io::Result<()> {
     let static_count = layout.static_count;
     let slots = layout.count;
@@ -364,6 +372,7 @@ fn install_runtime(
         ("migration.rs", include_str!("migration.rs")),
         ("scope.rs", include_str!("scope.rs")),
         ("loader.rs", include_str!("loader.rs")),
+        ("listener.rs", include_str!("listener.rs")),
         ("abi.rs", include_str!("abi.rs")),
     ] {
         fs::write(gate.join(file), body)?;
@@ -371,7 +380,7 @@ fn install_runtime(
     fs::write(
         gate.join("session.rs"),
         format!(
-            "pub const KEY:&str={key:?}; pub const DIR:&str={root:?}; pub const STATICS:usize={static_count}; pub const SLOTS:usize={slots};"
+            "pub const KEY:&str={key:?}; pub const DIR:&str={root:?}; pub const STATICS:usize={static_count}; pub const SLOTS:usize={slots}; pub const WHOLE_CRATE:bool={renderer}; pub const HISTORY:bool={history};"
         ),
     )?;
     fs::write(
@@ -480,6 +489,22 @@ fn build_guest(
 }
 
 impl Build {
+    pub(super) fn unit_label(&self) -> &'static str {
+        match &self.whole {
+            Some(w) if w.slots().is_none() => "renderer",
+            Some(_) => "action",
+            None if self.managed => "record",
+            None => "functions",
+        }
+    }
+
+    pub(super) fn listener(&self) -> bool {
+        self.whole.as_ref().is_some_and(whole::Whole::listener)
+    }
+    pub(super) fn whole_crate(&self) -> bool {
+        self.whole.is_some() || self.managed
+    }
+
     pub fn prepare(
         ctx: &Ctx,
         root: &Path,
@@ -488,7 +513,11 @@ impl Build {
         opts: &super::Options,
         cancel: &AtomicBool,
     ) -> io::Result<(Self, PathBuf)> {
-        let commands = Commands { root, cancel };
+        let commands = Commands {
+            root,
+            cancel,
+            pool_exe: ctx.knobs.pool_exe.as_deref(),
+        };
         let tc = crate::toolchain::pick_toolchain(ctx, &crate::envplan::user_child_env(), None)
             .map_err(|e| io::Error::other(e.text))?;
         let check = root.join("check");
@@ -517,13 +546,51 @@ impl Build {
         )?;
         let key = crate::session::mint_token_hex();
         let mut host = files.clone();
-        let roots = units.iter().map(|u| u.root.clone()).collect::<Vec<_>>();
-        let deps = units
-            .iter()
-            .map(|u| u.deps.iter().map(|(_, unit)| *unit).collect())
-            .collect::<Vec<_>>();
-        let mut layout = Layout::prepare_with_deps(files, &mut host, &roots, &deps)?;
-        install_runtime(root, &key, &units, &mut host, &layout)?;
+        let managed = opts.whole_crate && files.contains_key(Path::new(super::source::RULES));
+        let (mut layout, whole) = if opts.whole_crate && !managed {
+            let mut check_cmd = cargo(&tc, &check, opts.offline, "check", &opts.features);
+            check_cmd.args([
+                "--locked",
+                "-p",
+                &pkg,
+                "--bin",
+                &bin,
+                "--message-format=json-render-diagnostics",
+            ]);
+            let whole = whole::Whole::prepare(
+                files,
+                &mut host,
+                &units,
+                &metadata,
+                &tc,
+                &commands,
+                &mut check_cmd,
+            )?;
+            let mut layout = Layout::renderer();
+            if let Some(count) = whole.slots() {
+                layout.count = count;
+            }
+            (layout, Some(whole))
+        } else {
+            let roots = units.iter().map(|u| u.root.clone()).collect::<Vec<_>>();
+            let deps = units
+                .iter()
+                .map(|u| u.deps.iter().map(|(_, unit)| *unit).collect())
+                .collect::<Vec<_>>();
+            (
+                Layout::prepare_with_deps(files, &mut host, &roots, &deps, managed)?,
+                None,
+            )
+        };
+        install_runtime(
+            root,
+            &key,
+            &units,
+            &mut host,
+            &layout,
+            whole.as_ref().is_some_and(|w| w.slots().is_none()),
+            opts.whole_crate,
+        )?;
         build_guest(&tc, root, layout.static_count, &commands)?;
         let tree = root.join("host");
         super::tree::write_tree_cancellable(&tree, &host, cancel)?;
@@ -579,7 +646,7 @@ impl Build {
                 .map(|(alias, dep)| (alias.clone(), units[*dep].manifest.clone()))
                 .collect();
             let flags = recipes.take(&unit.manifest, &unit.name, index == 0, expected)?;
-            if unit.edition != "2015" {
+            if whole.is_none() && unit.edition != "2015" {
                 layout.imports(index, &unit.root, &flags, &unit.macros);
             }
             units[index].flags = flags;
@@ -619,6 +686,9 @@ impl Build {
                 pkg,
                 key,
                 layout,
+                whole,
+                managed,
+                history: BTreeMap::new(),
                 offline: opts.offline,
                 features: opts.features.clone(),
                 inputs: recipes.inputs,
@@ -632,6 +702,12 @@ impl Build {
         self.inputs.validate_fixed()
     }
 
+    pub(super) fn published(&mut self, candidate: &Candidate, revision: usize) {
+        if let Some(key) = candidate.content {
+            self.history.entry(key).or_insert(revision);
+        }
+    }
+
     pub fn compile(
         &mut self,
         base: &Files,
@@ -641,15 +717,51 @@ impl Build {
         timing: &mut Timing,
     ) -> io::Result<Candidate> {
         timing.enter("diff");
-        let mut patch = self.layout.diff(base, files, &self.key)?;
+        let (mut patch, feature_edit) = match &self.whole {
+            Some(whole) => whole.diff(base, files, &self.units, &self.key)?,
+            None => (self.layout.diff(base, files, &self.key)?, false),
+        };
         let width = if patch.wide { "W" } else { "" };
         let mut candidate = Candidate {
             message: format!("{width}{revision} "),
             size: 0,
+            cached: false,
+            content: None,
             images: Vec::new(),
         };
         if base == files {
+            self.validate_fixed()?;
             return Ok(candidate);
+        }
+        // A private build has one immutable toolchain and fixed input set.
+        // The diff checked everything except the editable sources and manifest.
+        // Only successfully published code can be revisited. Never retain
+        // an old view of app memory, or charge twice for an already open image.
+        // A source digest cannot authenticate a procedural expansion or an
+        // OUT_DIR file. Let Cargo rebuild these even for a former revision.
+        if self.whole_crate()
+            && !patch.groups.is_empty()
+            && !self.whole.as_ref().is_some_and(whole::Whole::cargo_image)
+        {
+            let mut digest = blake3::Hasher::new();
+            for path in self
+                .layout
+                .paths()
+                .chain(patch.files.keys())
+                .chain(std::iter::once(&self.units[0].manifest))
+            {
+                let name = path.as_os_str().as_encoded_bytes();
+                digest.update(&name.len().to_le_bytes()).update(name);
+                digest.update(blake3::hash(&files.read(path)?).as_bytes());
+            }
+            let key = *digest.finalize().as_bytes();
+            if let Some(previous) = self.history.get(&key) {
+                self.validate_fixed()?;
+                candidate.message.push_str(&format!("@{previous}"));
+                candidate.cached = true;
+                return Ok(candidate);
+            }
+            candidate.content = Some(key);
         }
         if !patch.groups.is_empty() && !can_load {
             return Err(io::Error::other(
@@ -662,14 +774,20 @@ impl Build {
         // in a separate tree from the extracted guest and the user's files.
         // The previous check may have touched a different set of files
         // (including one now undone). Always refresh the full application.
-        for path in self.layout.paths() {
+        let whole_paths = self.whole.iter().flat_map(|_| {
+            patch
+                .files
+                .keys()
+                .chain(std::iter::once(&self.units[0].manifest))
+        });
+        for path in self.layout.paths().chain(whole_paths) {
             let dest = check.join(path);
             let bytes = files.read(path)?;
             if fs::read(&dest)? != bytes {
                 fs::write(dest, bytes)?;
             }
         }
-        let products = self.check_and_link(&mut patch, revision, timing)?;
+        let products = self.check_and_link(&mut patch, revision, timing, feature_edit)?;
         timing.enter("image");
         for (index, (ids, product)) in patch.groups.values().zip(products).enumerate() {
             let file = self.root.join(format!(
@@ -701,6 +819,7 @@ impl Build {
         patch: &mut Patch,
         revision: usize,
         timing: &mut Timing,
+        feature_edit: bool,
     ) -> io::Result<Vec<PathBuf>> {
         let mut check = cargo(
             &self.tc,
@@ -721,11 +840,17 @@ impl Build {
             ])
             .stderr(Stdio::inherit());
 
+        if let Some(whole) = &self.whole {
+            whole.configure(&mut check);
+        }
         // Cargo writes check.target. The guest uses only frozen host artifacts,
         // code/ and its own incremental directories. No unvalidated product
         // can reach the loader, even when rustc finishes before Cargo.
         let mut diagnostics = Vec::new();
-        let (checked, products) = if patch.groups.is_empty() {
+        // A manifest edit needs Cargo's actual feature set before codegen.
+        // Other edits keep the existing parallel check and compilation.
+        let generated = self.whole.as_ref().is_some_and(whole::Whole::cargo_image);
+        let (checked, products) = if patch.groups.is_empty() || feature_edit || generated {
             timing.enter("cargo_check");
             (check.output(), Ok(Vec::new()))
         } else {
@@ -758,12 +883,28 @@ impl Build {
                     "the edited app did not compile",
                 ));
             }
-            self.inputs.validate(&self.root, &output.stdout)
+            if let Some(whole) = &self.whole {
+                whole.verify(&output.stdout)?;
+            }
+            let selection = self.inputs.validate(
+                &self.root,
+                generated,
+                &output.stdout,
+                feature_edit.then_some((&self.units[0].manifest, &self.bin)),
+            )?;
+            Ok((selection, output.stdout))
         });
-        if let Err(error) = validation {
-            self.outputs.discard(revision);
-            return Err(error);
-        }
+        let (features, checked) = validation.inspect_err(|_| self.outputs.discard(revision))?;
+        let products = if generated && !patch.groups.is_empty() {
+            self.cargo_image(patch, revision, timing, &checked)
+        } else if let Some(features) = features {
+            patch.app_features = Some(features);
+            timing.enter("write_guest");
+            self.write_sources(&mut patch.files)?;
+            self.link_images(patch, revision, timing, &mut diagnostics)
+        } else {
+            products
+        };
         if !diagnostics.is_empty() {
             let _ = io::stderr().lock().write_all(&diagnostics);
         }

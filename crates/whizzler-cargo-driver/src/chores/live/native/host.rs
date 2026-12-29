@@ -1,12 +1,14 @@
 //! Private development dependency shared by all instrumented workspace crates.
 mod abi;
+#[cfg(unix)]
+pub mod listener;
 mod loader;
 pub mod migration;
 mod scope;
 mod session;
 
 pub use abi::Value;
-use abi::{Output, Start, Task, WakeToken};
+use abi::{Output, Render, Start, Task, WakeToken};
 pub use scope::{deferred, enter, event, job, scoped};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -29,7 +31,14 @@ pub fn return_type<T>() -> T {
     unreachable!()
 }
 
-type Generation = BTreeMap<usize, Start>;
+// A renderer borrows the host's current UTF-8 buffer for one synchronous
+// action. Never interpret its export as a task-producing Start (or vice versa).
+#[derive(Clone, Copy)]
+enum Target {
+    Function(Start),
+    Renderer(Render),
+}
+type Generation = BTreeMap<usize, Target>;
 static ACTIVE: OnceLock<RwLock<Arc<Generation>>> = OnceLock::new();
 fn slot() -> &'static RwLock<Arc<Generation>> {
     ACTIVE.get_or_init(Default::default)
@@ -43,6 +52,19 @@ fn latest() -> Arc<Generation> {
 // binding needs the publication lock or can change the previous generation.
 fn load(spec: &str, counters: &[*mut usize]) -> Option<Generation> {
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    // Tables contain only addresses in process-lifetime images. Clone the
+    // table, never the Arc used as the live-work pin for checked migration.
+    static HISTORY: OnceLock<RwLock<BTreeMap<usize, Generation>>> = OnceLock::new();
+    if let Some((revision, old)) = spec.strip_suffix('\n')?.split_once(" @") {
+        let revision = revision.parse::<usize>().ok()?;
+        let old = old.parse::<usize>().ok()?;
+        if old >= revision
+            || revision <= SEEN.fetch_max(revision, std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        return HISTORY.get()?.read().ok()?.get(&old).cloned();
+    }
     let (version, groups) = loader::request(spec, session::SLOTS)?;
     if version <= SEEN.fetch_max(version, std::sync::atomic::Ordering::Relaxed) {
         return None;
@@ -57,11 +79,16 @@ fn load(spec: &str, counters: &[*mut usize]) -> Option<Generation> {
             bindings.push(unsafe { std::mem::transmute::<*mut c_void, abi::Bind>(ptr) });
         }
         for &id in group {
-            let ptr = image.symbol(format!("wz_{}_{id}", session::KEY))?;
-            // SAFETY: only generated exports have this private session name.
-            // Every one uses the identical Start declaration in abi.rs.
-            let start = unsafe { std::mem::transmute::<*mut c_void, Start>(ptr) };
-            entries.insert(id, start);
+            let target = if session::WHOLE_CRATE {
+                let ptr = image.symbol(format!("wz_{}_render", session::KEY))?;
+                // SAFETY: the private render export has the synchronous Render ABI.
+                Target::Renderer(unsafe { std::mem::transmute::<*mut c_void, Render>(ptr) })
+            } else {
+                let ptr = image.symbol(format!("wz_{}_{id}", session::KEY))?;
+                // SAFETY: the generated function exports all use Start from abi.rs.
+                Target::Function(unsafe { std::mem::transmute::<*mut c_void, Start>(ptr) })
+            };
+            entries.insert(id, target);
         }
     }
     for bind in bindings {
@@ -71,6 +98,13 @@ fn load(spec: &str, counters: &[*mut usize]) -> Option<Generation> {
             eprintln!("native library rejected the counter bindings");
             return None;
         }
+    }
+    if session::HISTORY && !entries.is_empty() {
+        HISTORY
+            .get_or_init(Default::default)
+            .write()
+            .ok()?
+            .insert(version, entries.clone());
     }
     Some(entries)
 }
@@ -182,6 +216,11 @@ fn listen(channel: ControlStream, counters: &[*mut usize]) -> io::Result<()> {
         if input.read_line(&mut message)? == 0 {
             return Ok(());
         }
+        #[cfg(unix)]
+        if message == "PAUSE\n" || message == "RESUME\n" {
+            listener::set(message == "PAUSE\n", input.get_mut())?;
+            continue;
+        }
         let Some(staged) = migration::stage(&message, |spec| load(spec, counters)) else {
             input.get_mut().write_all(b"!")?;
             continue;
@@ -193,6 +232,22 @@ fn listen(channel: ControlStream, counters: &[*mut usize]) -> io::Result<()> {
         if input.read_line(&mut commit)? == 0 {
             return Ok(());
         }
+        #[cfg(unix)]
+        if commit.starts_with("DECIDE ") {
+            let nonce = commit
+                .strip_prefix("DECIDE ")
+                .and_then(|s| s.strip_suffix('\n'))
+                .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| io::Error::other("invalid native decision"))?;
+            // load() checks this new revision against SEEN even on undo.
+            let (revision, _) = message
+                .strip_prefix('W')
+                .unwrap_or(&message)
+                .split_once(' ')
+                .ok_or_else(|| io::Error::other("missing native revision"))?;
+            decide(input.get_mut(), revision, nonce, staged, &mut publication)?;
+            continue;
+        }
         if commit == "+\n" {
             if let Err(reason) = publication.publish(staged) {
                 input.get_mut().write_all(&[reason])?;
@@ -201,6 +256,49 @@ fn listen(channel: ControlStream, counters: &[*mut usize]) -> io::Result<()> {
         }
         input.get_mut().write_all(b".")?;
     }
+}
+
+// Two independent streams for one revision. Reserve the second before
+// publishing so even a broken first stream cannot strand the result.
+#[cfg(unix)]
+fn decide(
+    control: &mut ControlStream,
+    revision: &str,
+    nonce: &str,
+    staged: migration::Staged,
+    publication: &mut migration::Publication,
+) -> io::Result<()> {
+    use std::{io::Read, time::Duration};
+    let connect = |role: &str| -> io::Result<ControlStream> {
+        let mut stream = ControlStream::connect(Path::new(session::DIR).join("decide"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        writeln!(stream, "{} {revision} {role}", session::KEY)?;
+        Ok(stream)
+    };
+    let streams = [connect("C")?, connect("S")?];
+    control.write_all(b"?")?;
+
+    let commit = format!("COMMIT {revision} {nonce}\n");
+    let status = format!("STATUS {revision} {nonce}\n");
+    let mut staged = Some(staged);
+    let mut outcome = None;
+    for mut stream in streams {
+        let mut frame = vec![0; commit.len()];
+        if stream.read_exact(&mut frame).is_err() {
+            continue;
+        }
+        if frame == commit.as_bytes() {
+            if let Some(candidate) = staged.take() {
+                outcome = Some(publication.publish(candidate).err().unwrap_or(b'.'));
+            }
+        } else if frame != status.as_bytes() {
+            continue;
+        }
+        // Record both success and rejection before attempting any reply.
+        let _ = stream.write_all(&[outcome.unwrap_or(b'!')]);
+    }
+    Ok(())
 }
 
 unsafe extern "C" fn wake(ptr: *const c_void) {
@@ -214,7 +312,7 @@ unsafe extern "C" fn release(ptr: *const c_void) {
             .map_err(std::mem::forget);
 }
 unsafe extern "C" fn receive(target: *mut c_void, data: *const u8, len: usize) {
-    // SAFETY: Output is only used synchronously within the corresponding poll.
+    // SAFETY: Output is only used synchronously during the poll or render.
     unsafe { *target.cast::<Vec<u8>>() = std::slice::from_raw_parts(data, len).to_vec() }
 }
 
@@ -222,7 +320,36 @@ pub struct Entry(Start, Arc<Generation>);
 
 pub fn lookup(id: usize) -> Option<Entry> {
     let table = scope::current();
-    Some(Entry(*table.get(&id)?, table))
+    let Target::Function(start) = table.get(&id)? else {
+        return None;
+    };
+    Some(Entry(*start, table))
+}
+
+/// Return false only when the original println should run, including on undo.
+pub fn render(input: &str, sequence: usize) -> bool {
+    let table = scope::current();
+    let Some(Target::Renderer(render)) = table.get(&1) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    let output = Output {
+        target: std::ptr::from_mut(&mut bytes).cast(),
+        send: receive,
+    };
+    // SAFETY: the generation, borrowed input and exclusive output all live
+    // through this call. No Rust allocation changes owners across the ABI.
+    let ok = unsafe { render(input.as_ptr(), input.len(), sequence, output) };
+    if ok {
+        println!(
+            "{}",
+            String::from_utf8(bytes).expect("invalid native render output")
+        );
+    } else {
+        // Don't replay an action or pass a diagnostic off as an application frame.
+        eprintln!("native renderer panicked on input {sequence}");
+    }
+    true
 }
 
 impl Entry {

@@ -5,6 +5,8 @@
 use std::ffi::c_void;
 
 pub type Start = unsafe extern "C" fn(*const u8, usize) -> Task;
+// A synchronous renderer borrows UTF-8 and the output callback for one call.
+pub type Render = unsafe extern "C" fn(*const u8, usize, usize, Output) -> bool;
 pub type Bind = unsafe extern "C" fn(*const *mut usize, usize) -> bool;
 
 #[repr(C)]

@@ -461,6 +461,9 @@ fn check_combinations(found: &Matches) -> Result<(), Said> {
         ["live"] if ["--native", "--hot", "--hot-file", "--hot-crate", "--no-restart"].iter().filter(|flag| found.has(flag)).count() > 1 => {
             return Err(lines::live_hot_conflict());
         }
+        ["live"] if found.has("--whole-crate") && !found.has("--native") => {
+            return Err(Said { text: "--whole-crate requires live --native".into(), hint: None });
+        }
         ["live"] if found.has("--hot-fn") && !(found.has("--hot-file") || found.has("--hot-crate")) => {
             return Err(lines::live_hot_function_needs_source());
         }
@@ -706,6 +709,9 @@ mod tests {
 
     #[test]
     fn native_is_a_live_mode_and_preserves_app_arguments() {
+        assert!(parse(&["live", "--whole-crate"]).is_err());
+        assert!(utility(&["live", "--native", "--whole-crate"]).has("--whole-crate"));
+        assert!(parse(&["live", "--native", "--whole-crate", "--restart=abc"]).is_err());
         let m = utility(&["live", "--bin", "app", "--native", "--", "--hot"]);
         assert!(m.has("--native"));
         assert_eq!(m.forwarded, ["--bin", "app"]);

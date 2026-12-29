@@ -112,6 +112,12 @@ impl Files {
         }
     }
 
+    pub(super) fn regular(&self, path: &Path) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|i| !matches!(i.contents, Contents::Link { .. }))
+    }
+
     pub(super) fn contains_key(&self, path: &Path) -> bool {
         self.entries.contains_key(self.resolve(path).as_ref())
     }

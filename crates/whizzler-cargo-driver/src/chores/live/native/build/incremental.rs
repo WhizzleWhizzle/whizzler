@@ -1,6 +1,7 @@
 //! A private rustc dependency graph for each (unit, crate type). Cargo's
-//! graph and the host bindings are fixed for the life of this Build. Keep
-//! at most the last successful artifact of each kind outside rustc's cache.
+//! graph and the host bindings are fixed for the life of this Build. Whole
+//! actions keep two displaced rlibs per unit, including across failed builds.
+use super::super::source::FeatureChange;
 use super::{Build, Files, Patch, Timing, write_tree};
 use crate::{
     hotedit::recipe::SourceStamp, pool::berth::inode_stamp, rustcwrap::depinfo::read_depinfo,
@@ -14,11 +15,68 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Outputs(BTreeMap<(usize, bool), Product>);
+pub(super) struct Outputs {
+    latest: BTreeMap<(usize, bool), Product>,
+    previous_rlibs: BTreeMap<(usize, usize), Product>,
+}
 
 impl Outputs {
     pub(super) fn discard(&mut self, revision: usize) {
-        self.0.retain(|_, p| p.revision != revision);
+        self.latest.retain(|_, p| p.revision != revision);
+        self.previous_rlibs.retain(|_, p| p.revision != revision);
+    }
+
+    // Undo switches the host immediately, without rewriting the guest tree.
+    // On a later save its dependency sources may be back at a previous version.
+    // Keep the displaced archive outside rustc's library search by extension.
+    fn revisit_rlib(
+        &mut self,
+        index: usize,
+        file: &Path,
+        deps: &Dependencies,
+        revision: usize,
+    ) -> bool {
+        let key = (index, false);
+        // A failed third edit must not evict both sides of a successful
+        // edit/undo pair. Reserve a hit before moving the current archive.
+        let spares = [
+            file.with_extension("previous"),
+            file.with_extension("older"),
+        ];
+        let picked = file.with_extension("picked");
+        let hit = spares.iter().enumerate().find_map(|(slot, path)| {
+            let saved = self.previous_rlibs.get_mut(&(index, slot))?;
+            if saved.dependencies != *deps
+                || saved.artifact != inode_stamp(path)
+                || !saved.refresh_reverted_inputs()
+                || fs::rename(path, &picked).is_err()
+            {
+                return None;
+            }
+            self.previous_rlibs.remove(&(index, slot))
+        });
+        if let Some(mut displaced) = self.latest.remove(&key)
+            && displaced.artifact == inode_stamp(file)
+        {
+            let slot = (0..spares.len())
+                .min_by_key(|&slot| self.previous_rlibs.get(&(index, slot)).map(|s| s.checked))
+                .unwrap();
+            let spare = &spares[slot];
+            if fs::rename(file, spare).is_ok() {
+                displaced.artifact = inode_stamp(spare);
+                self.previous_rlibs.insert((index, slot), displaced);
+            }
+        }
+        if let Some(mut saved) = hit
+            && fs::rename(&picked, file).is_ok()
+        {
+            saved.artifact = inode_stamp(file);
+            // Keep the producer's revision for dependent cache keys.
+            saved.checked = revision;
+            self.latest.insert(key, saved);
+            return true;
+        }
+        false
     }
 }
 
@@ -58,6 +116,104 @@ impl Job {
 }
 
 #[test]
+fn reverted_rlib_needs_exact_sources_configuration_and_archive() {
+    use super::super::Scratch;
+    let path = std::env::temp_dir().join(format!("wz-revert-{}", crate::session::mint_token_hex()));
+    fs::create_dir(&path).unwrap();
+    let temp = Scratch(path);
+    let source = temp.0.join("lib.rs");
+    let file = temp.0.join("libexample.rlib");
+    for change in [
+        "exact",
+        "source",
+        "feature",
+        "dependency",
+        "archive",
+        "discard",
+    ] {
+        let mut outputs = Outputs::default();
+        let deps = |revision| Dependencies {
+            revisions: vec![revision],
+            features: None,
+            registry_only: None,
+        };
+        fs::write(&source, "one").unwrap();
+        fs::write(&file, "first").unwrap();
+        let first = Product {
+            revision: 10,
+            checked: 10,
+            dependencies: deps(1),
+            inputs: [(source.clone(), SourceStamp::of(&source).unwrap())].into(),
+            artifact: inode_stamp(&file),
+        };
+        outputs.latest.insert((1, false), first);
+        fs::write(&source, "two").unwrap();
+        assert!(!outputs.revisit_rlib(1, &file, &deps(2), 11));
+        fs::write(&file, "second").unwrap();
+        fs::write(&source, "one").unwrap();
+        let mut requested = deps(1);
+        match change {
+            "source" => fs::write(&source, "six").unwrap(),
+            "dependency" => requested = deps(2),
+            "feature" => {
+                requested.features = Some(FeatureChange {
+                    launch: vec![],
+                    selected: vec!["banner".to_owned()],
+                })
+            }
+            "archive" => fs::write(file.with_extension("previous"), "corrupt").unwrap(),
+            "discard" => outputs.discard(10),
+            _ => (),
+        }
+        let restored = outputs.revisit_rlib(1, &file, &requested, 12);
+        assert_eq!(restored, change == "exact", "{change}");
+        if restored {
+            assert_eq!(fs::read(&file).unwrap(), b"first");
+            let product = &outputs.latest[&(1, false)];
+            assert_eq!((product.revision, product.checked), (10, 12));
+            assert!(product.current(&file, &requested));
+        }
+    }
+}
+
+#[test]
+fn bad_third_edit_does_not_evict_the_last_two_good_archives() {
+    use super::super::Scratch;
+    let root = std::env::temp_dir().join(format!("wz-pair-{}", crate::session::mint_token_hex()));
+    fs::create_dir(&root).unwrap();
+    let temp = Scratch(root);
+    let src = temp.0.join("lib.rs");
+    let file = temp.0.join("libsample.rlib");
+    let deps = || Dependencies {
+        revisions: vec![],
+        features: None,
+        registry_only: None,
+    };
+    let mut outputs = Outputs::default();
+    for (revision, bytes) in [(1, "base"), (2, "updated"), (3, "broken")] {
+        fs::write(&src, bytes).unwrap();
+        assert!(!outputs.revisit_rlib(1, &file, &deps(), revision));
+        fs::write(&file, bytes).unwrap();
+        outputs.latest.insert(
+            (1, false),
+            Product {
+                revision,
+                checked: revision,
+                dependencies: deps(),
+                artifact: inode_stamp(&file),
+                inputs: [(src.clone(), SourceStamp::of(&src).unwrap())].into(),
+            },
+        );
+    }
+    outputs.discard(3);
+    for (revision, bytes) in [(4, "base"), (5, "updated"), (6, "base")] {
+        fs::write(&src, bytes).unwrap();
+        assert!(outputs.revisit_rlib(1, &file, &deps(), revision));
+        assert_eq!(fs::read_to_string(&file).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn image_link_retry_preserves_original_arguments_and_diagnostics() {
     let mut cmd = compiler("/bin/sh".as_ref(), Path::new("/"));
     cmd.args([
@@ -74,6 +230,7 @@ fn image_link_retry_preserves_original_arguments_and_diagnostics() {
         depinfo: PathBuf::new(),
         dependencies: Dependencies {
             revisions: Vec::new(),
+            features: None,
             registry_only: None,
         },
     };
@@ -83,6 +240,7 @@ fn image_link_retry_preserves_original_arguments_and_diagnostics() {
 }
 
 struct Batch<'a> {
+    app_features: Option<&'a FeatureChange>,
     revision: usize,
     timing: &'a mut Timing,
     diagnostics: &'a mut Vec<u8>,
@@ -92,6 +250,8 @@ struct Batch<'a> {
 #[derive(PartialEq)]
 struct Dependencies {
     revisions: Vec<usize>,
+    // A manifest-only edit can leave every source byte unchanged.
+    features: Option<FeatureChange>,
     // The same unit can switch between a full graph and a standalone
     // replacement. An artifact is valid only with the same extern aliases.
     registry_only: Option<BTreeSet<String>>,
@@ -106,6 +266,21 @@ struct Product {
 }
 
 impl Product {
+    fn refresh_reverted_inputs(&mut self) -> bool {
+        // Rewriting the previous bytes gives them new inode/time stamps.
+        // Require a digest for every recorded input before trusting them.
+        self.inputs.iter_mut().all(|(path, old)| {
+            let Some(now) = SourceStamp::of(path) else {
+                return false;
+            };
+            if now.content_hash.is_none() || now.content_hash != old.content_hash {
+                return false;
+            }
+            *old = now;
+            true
+        })
+    }
+
     fn current(&self, file: &Path, dependencies: &Dependencies) -> bool {
         &self.dependencies == dependencies
             && self.artifact == inode_stamp(file)
@@ -197,6 +372,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
     ) -> io::Result<Vec<PathBuf>> {
         timing.enter("link_setup");
         let mut batch = Batch {
+            app_features: patch.app_features.as_ref(),
             revision,
             timing,
             diagnostics,
@@ -260,7 +436,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
         let file = out.join(format!("{prefix}{name}.{ext}"));
         if self
             .outputs
-            .0
+            .latest
             .get(&key)
             .is_some_and(|p| p.checked == revision)
         {
@@ -269,6 +445,10 @@ pub unsafe extern "C" fn wz_{0}_bind(
 
         let mut deps = Dependencies {
             revisions: Vec::new(),
+            features: batch
+                .app_features
+                .filter(|_| self.units[index].manifest == self.units[0].manifest)
+                .cloned(),
             registry_only: registry_only.cloned(),
         };
         let mut externs = Vec::new();
@@ -282,17 +462,22 @@ pub unsafe extern "C" fn wz_{0}_bind(
             externs.push(format!("{alias}={}", path.display()));
             // Propagate every rebuilt dependency through the closure, even
             // if a parent's own inputs and exported types are unchanged.
-            deps.revisions.push(self.outputs.0[&(dep, false)].revision);
+            deps.revisions
+                .push(self.outputs.latest[&(dep, false)].revision);
         }
-        if let Some(product) = self.outputs.0.get_mut(&key)
+        if let Some(product) = self.outputs.latest.get_mut(&key)
             && product.current(&file, &deps)
         {
             product.checked = revision;
             return Ok(file);
         }
+        if !image && self.whole_crate() && self.outputs.revisit_rlib(index, &file, &deps, revision)
+        {
+            return Ok(file);
+        }
         // A failed compiler or link may truncate a previous product. Never
         // allow the next save to hit that entry, including after an undo.
-        self.outputs.0.remove(&key);
+        self.outputs.latest.remove(&key);
         fs::create_dir_all(&out)?;
         let depinfo = out.join(format!("{name}.d"));
         let unit = &self.units[index];
@@ -310,9 +495,32 @@ pub unsafe extern "C" fn wz_{0}_bind(
         for ext in externs {
             cmd.arg("--extern").arg(ext);
         }
+        // Remove exactly the flags supplied by Cargo at launch. Keep any
+        // additional --cfg values from the user's rustflags, even duplicates.
+        let mut replace = BTreeSet::new();
+        if let Some(features) = &deps.features {
+            replace.extend(
+                features
+                    .launch
+                    .iter()
+                    .map(|name| format!("feature={name:?}")),
+            );
+        }
         let mut flags = unit.flags.iter();
         while let Some(flag) = flags.next() {
-            if flag == "--extern" {
+            if flag == "--cfg" && !replace.is_empty() {
+                let cfg = flags
+                    .next()
+                    .ok_or_else(|| io::Error::other("missing cfg value"))?;
+                if !replace.remove(cfg) {
+                    cmd.arg(flag).arg(cfg);
+                }
+            } else if flag
+                .strip_prefix("--cfg=")
+                .is_some_and(|cfg| replace.remove(cfg))
+            {
+                continue;
+            } else if flag == "--extern" {
                 let ext = flags
                     .next()
                     .ok_or_else(|| io::Error::other("missing native dependency"))?;
@@ -324,6 +532,16 @@ pub unsafe extern "C" fn wz_{0}_bind(
                 }
             } else {
                 cmd.arg(flag);
+            }
+        }
+        if let Some(features) = &deps.features {
+            if !replace.is_empty() {
+                return Err(io::Error::other(
+                    "captured rustc feature flags disagree with Cargo",
+                ));
+            }
+            for feature in &features.selected {
+                cmd.arg("--cfg").arg(format!("feature={feature:?}"));
             }
         }
         cmd.args([
@@ -388,7 +606,7 @@ pub unsafe extern "C" fn wz_{0}_bind(
             &job.depinfo,
             &job.file,
         )?;
-        self.outputs.0.insert(job.key, product);
+        self.outputs.latest.insert(job.key, product);
         Ok(())
     }
 }

@@ -250,12 +250,22 @@ impl Record {
         self.entries.contains_key(name)
     }
 
-    pub fn registration(&self, slots: &Slots) -> String {
+    pub fn root(&self) -> String {
+        format!("{}.{}", self.variable, self.field)
+    }
+
+    pub fn registration(&self, slots: &Slots, converter: Option<&str>) -> String {
         let ids: Vec<_> = self.entries.keys().map(|n| slots[n].id).collect();
-        format!(
-            "::wz_native_gate::migration::register(&self::{}, |__wz_s| &mut __wz_s.{}, &{ids:?});",
+        let args = format!(
+            "&self::{}, |__wz_s| &mut __wz_s.{}, &{ids:?}",
             self.variable, self.field
-        )
+        );
+        match converter {
+            None => format!("::wz_native_gate::migration::register({args});"),
+            Some(code) => format!(
+                "{code} ::wz_native_gate::migration::register_with({args}, __wz_convert::forward, __wz_convert::reverse);"
+            ),
+        }
     }
 
     pub fn host(id: usize) -> String {

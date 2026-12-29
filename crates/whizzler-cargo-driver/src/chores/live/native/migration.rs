@@ -12,6 +12,8 @@ struct Record<T: 'static> {
     original: &'static Mutex<T>,
     field: fn(&mut T) -> &mut u32,
     widened: Mutex<u64>,
+    forward: fn(u32) -> Option<u64>,
+    reverse: fn(u64) -> Option<u32>,
 }
 
 trait Storage: Send + Sync {
@@ -30,10 +32,26 @@ impl<T: Send> Storage for Record<T> {
         let mut original = self.original.try_lock().map_err(|_| BUSY)?;
         let mut widened = self.widened.try_lock().map_err(|_| BUSY)?;
         let value = (self.field)(&mut original);
+        // Check both directions against the *current* value before
+        // committing either representation. A stale launch snapshot would
+        // silently discard writes made while the replacement was active.
+        let (forward, reverse) = (self.forward, self.reverse);
+        let (narrow, larger) = std::panic::catch_unwind(|| {
+            if wide {
+                let next = forward(*value)?;
+                (reverse(next) == Some(*value)).then_some((*value, next))
+            } else {
+                let next = reverse(*widened)?;
+                (forward(next) == Some(*widened)).then_some((next, *widened))
+            }
+        })
+        .ok()
+        .flatten()
+        .ok_or(LOSSY)?;
         if wide {
-            *widened = u64::from(*value);
+            *widened = larger;
         } else {
-            *value = u32::try_from(*widened).map_err(|_| LOSSY)?;
+            *value = narrow;
         }
         Ok(())
     }
@@ -69,11 +87,29 @@ pub fn register<T: Send + 'static>(
     field: fn(&mut T) -> &mut u32,
     entries: &'static [usize],
 ) {
+    register_with(
+        original,
+        field,
+        entries,
+        |n| Some(n.into()),
+        |n| u32::try_from(n).ok(),
+    );
+}
+
+pub fn register_with<T: Send + 'static>(
+    original: &'static Mutex<T>,
+    field: fn(&mut T) -> &mut u32,
+    entries: &'static [usize],
+    forward: fn(u32) -> Option<u64>,
+    reverse: fn(u64) -> Option<u32>,
+) {
     let binding = Binding {
         storage: Box::new(Record {
             original,
             field,
             widened: Mutex::new(0),
+            forward,
+            reverse,
         }),
         entries,
         wide: AtomicBool::new(false),

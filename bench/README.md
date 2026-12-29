@@ -41,6 +41,7 @@ cargo build --release --locked -p whizzler-conductor
 mkdir -p bench/out
 python3 bench/live_reload.py --native --whizzler target/release/whizzler --edits 50 --sessions 2 > bench/out/native-default.jsonl
 python3 bench/live_reload.py --native --whizzler target/release/whizzler --edits 50 --sessions 2 --debounce-ms 3 > bench/out/native-short.jsonl
+python3 bench/live_reload.py --native --whole-crate --whizzler target/release/whizzler --edits 50 --sessions 2 --debounce-ms 3 > bench/out/native-whole.jsonl
 )
 ```
 
@@ -50,9 +51,66 @@ Each session measures the first query formatter edit and the first shared generi
 
 * `launch` measures startup. For each `sample`, the monotonic timer starts just before atomic rename and stops at the first correct frame received. The harness waits 2 ms between probes. It checks the PID, draft buffer address and frame sequence, including one probe issued after the driver decision. A stale result, mixed version, missed acknowledgement, lost state or timeout fails the run. Treat partial output from a failed run as incomplete.
 * `summary` separates first and warm samples by operation and workload. Successful latencies have a median, nearest-rank p95 and maximum in milliseconds. `paired` reports the median of each warm edit's elapsed time minus its own undo. This includes differences in watcher and scheduling time.
-* `coverage` counts all warm valid edits. A refusal has no save-to-use latency and counts as a miss. The `never_applied` list shows unsupported cases even when repeated successful edits dominate. `within_target` counts successful queries under 100 ms and wider edits under 1 s. Undo has a separate 100 ms target. Invalid Rust and resets after refusals are controls. Neither contributes an undo or a coverage success.
+* `coverage` counts all warm valid edits. A refusal has no save-to-use latency and counts as a miss. The `never_applied` list shows unsupported cases even when repeated successful edits dominate. `within_target` counts successful queries under 100 ms and wider edits under 1 s. The 100 ms references for queries and undo are informational. A slow success remains a success. Invalid Rust and resets after refusals are controls. Neither contributes an undo or a coverage success.
+* Each `coverage_miss` identifies a failed valid save or undo by session, revision, case and index, with the outcome and reason. This includes first-use attempts and intermittent failures. `latency_misses` counts successful results at or above the target. Check the exit code before interpreting a partial run.
 * The harness enables `WHIZZLER_TIME=1`. The driver writes one `wz-native-timing` JSON record per completed revision on stderr. `phases_ms` reports monotonic durations for detection, debounce including watcher sleeps, source diff and synchronization, Cargo check, input validation, guest generation, link setup, rustc calls, image checks, both freshness checks, staging and publication. Repeated phases accumulate and skipped phases are absent. `phase_samples` counts observations for each median.
 * When `cargo_wait` is present, Cargo ran alongside the replacement build. Count only `cargo_wait` toward elapsed time. The full `cargo_check` duration comes from `concurrent_ns` in the driver trace and overlaps the exclusive `phases_ns` intervals. `rustc_cdylib` includes linking and measures elapsed time across each pair of simultaneous links once.
 * `save_to_decision_ms` and the two edges in `estimated_ms` use wall-clock alignment between processes. Clock adjustments can distort them. A negative `ack_to_output` is possible when the first correct frame arrives before the acknowledgement. The end-to-end measurement is independent of those estimates.
 
 Run the probe and aggregation tests with `python3 -m unittest discover -s bench -p test_native_live.py`.
+
+### Experimental whole-crate replacement
+
+Run `whizzler live --native --whole-crate --offline` in a trusted local application like [live-native](workloads/live-native/src/main.rs). Each input line invokes one version of the renderer. Whizzler keeps stdin, the sequence number and one UTF-8 `String` in the original process. It compiles the rendering caller, saved function targets and local Rust dependencies into one replacement image. An unchanged dependency can reuse its previous build. Undo selects the requested code and passes it the latest input. Restoring the launch sources selects the original code.
+
+The direct compiler path retains up to two extra compiled libraries per local dependency. After a revert, Whizzler checks the saved archive's identity, the contents of every recorded source, the feature selection and the dependency revisions before reuse. Compare the `rustc_rlib` sample count for warm queries with the count for generic edits. The latter change the library itself.
+
+The prototype recognizes an enumerated `std::io::stdin().lines()` loop that unwraps each line or appends it to the string with `push_str`, then ends in `println!`. Rendering must be stateless and work with a borrowed `&str`. The driver can recompute literals, simple `cfg!` branches and typed function references. It does not prove arbitrary Rust code is free of side effects. Internal signatures and ordinary module bodies can change together. For a change to `[features].default`, Cargo resolves the app's independent flags before the binary and its library are rebuilt.
+
+Changing the input owner, replaying effectful startup, changing the file or dependency graph, or changing other manifest settings requires a fresh launch. Rejected saves keep the current version active. A panic in a replacement renderer leaves the input recorded and reports the missing frame on stderr without running the command again.
+
+Run `cargo test --locked -p whizzler-conductor --test native_live whole:: -- --nocapture` to exercise the [mutable journal](../crates/whizzler-cargo-driver/tests/native_live/whole.rs). Two producers write UTF-8 commands while source and manifest edits are saved and undone. The test compares each frame against the ordered write log and checks the PID, preallocated buffer address, sequence, active version and first command sent after acknowledgement.
+
+#### Compiler-checked actions and Cargo builds
+
+On macOS and Linux, `--whole-crate` also recognizes a synchronous function at the binary root with a supported value signature and one resolved call from the host. The host keeps the sockets, locks, executor and mutable application state. Each invocation uses one generation, including calls into local libraries. Internal signatures can change together. The host-facing signature stays fixed. Unknown callbacks, shared dependencies, hidden effects and ambiguous callers can make a save ineligible.
+
+This path uses Rust 1.101.0 with the matching `rustc-dev` component or a compatible `WHIZZLER_POOL_EXE` collector. Whizzler checks the collector's compiler and source identity. The quiet period defaults to 3 ms for this opt-in mode. Plain `--native` keeps its existing default. Source validation still runs after filesystem notifications and immediately before activation.
+
+If Cargo needs build scripts, procedural macros or registry dependencies, it builds the selected app in a private workspace. A compiler wrapper links the additional image with Cargo's actual macro artifacts, generated files, environment and flags. For a compiler-checked action, Whizzler compares the actual linked units’ expanded bodies, types and resolved calls with the validation build. A difference leaves the old code active. The image goes through the loader checks before activation. A saved script, local macro or tracked input can rebuild the image. Reverting a generated revision goes back through Cargo. The driver skips the source-only image cache for these projects. Use trusted projects with deterministic generators and declare file inputs with Cargo's rerun directives. Build scripts and macros run with the developer's privileges and can execute multiple times. Their external side effects cannot be undone by switching code.
+
+The managed record path accepts a session-fixed `whizzler-live.toml` in the workspace root. This example converts an exclusively managed unsigned field to tenths.
+
+```toml
+version = 1
+root = "COUNT.value"
+from = "u32"
+to = "u64"
+scale = 10
+```
+
+A rule can replace `scale` with `converter = "whizzler-convert.rs"`. That file must define two restricted scalar expressions, as in the [conversion test](../crates/whizzler-cargo-driver/tests/native_live/conversion.rs). The driver checks round trips on the **current** value. For example, undo refuses 111 tenths and can convert 120 tenths back to 12. This route is limited to the supported managed record. A general Rust heap, executor or open connection cannot be migrated this way.
+
+The separate [listener test](../crates/whizzler-cargo-driver/tests/native_live/listener.rs) exercises a serial server whose only durable resource is the listening socket. The replacement process receives the same listener. A handler with an active client prevents that handoff. Ordinary in-process action changes retain established clients.
+
+#### TCP service verification
+
+```sh
+python3 bench/native_service.py --driver target/release/whizzler --sessions 5 --rounds 11 --faults --stock > bench/out/service.jsonl
+python3 bench/check_native_service.py bench/out/service.jsonl --faults --stock
+python3 -m unittest discover -s bench -p 'test_native*.py'
+```
+
+Each session keeps three connections open. Two send overlapping requests, and all three check the first replies after each decision. The service returns the PID, version, request number and running total. The probe orders responses by committed total and rejects lost writes, duplicate writes, mixed versions or a return to stale code. Clean Cargo builds verify the expected outputs outside the timed sections. The first round is cold. The other ten give 50 warm observations of each edit and undo across five sessions.
+
+The audit checks every expected session and revision, including missing or duplicate records. Each `coverage_miss` identifies the case and revision. `above_reference` reports latency independently of correctness. A refusal of invalid Rust or a deliberate fault must leave the previous version serving. The logs include first-use and decision timings, overlapping compiler work and the observed write count. Use `--debounce 20ms` on the service probe for a separate explicit-delay run.
+
+#### Desktop query commands
+
+```sh
+python3 bench/native_desktop.py --desktop /path/to/desktop-workspace --driver target/debug/whizzler
+```
+
+The [headless probe](native_desktop.py) copies the query-file commands, window scope, procedural macros and supporting crates from a trusted local Desktop checkout. Its Cargo dependencies must be available offline. A build script supplies a label for a synchronous display function. The probe replaces that function twice, checks a broken edit and restores the original code. It verifies the process, draft buffer, window label and saved SQL at each step. A task suspended before the first edit must read the later save after undo.
+
+The command handlers and Tokio runtime stay in the host. This checks command behavior without opening a webview. GUI focus and replacement of the asynchronous handlers remain unverified. First use can include a separate Cargo build of the replacement dependencies.

@@ -98,6 +98,8 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual([r["cohort"] for r in rows if r["event"] == "sample"],
                          ["warm", "control", "control", "control"])
         self.assertFalse(any(r["event"] == "paired" for r in rows))
+        self.assertEqual([r["case"] for r in rows if r["event"] == "coverage_miss"],
+                         ["signature"])
         self.assertEqual(rows[-1]["attempts"], 1)
         self.assertEqual(rows[-1]["never_applied"], ["signature"])
         self.assertNotIn("p50_ms", rows[-1])
@@ -107,7 +109,9 @@ class AccountingTests(unittest.TestCase):
             return dict(session=0, index=i, target_ms=100, case="query",
                         save_to_use_ms=ms, phases_ms={}, estimated_ms={})
         groups = {
-            ("warm", "query", "query"): [sample(1, 90), sample(2, None), sample(3, 100)],
+            ("warm", "query", "query"): [
+                sample(1, 90), dict(sample(2, None), revision=6, outcome="rejected",
+                                    reason="unsupported"), sample(3, 100)],
             ("warm", "undo", "query"): [sample(3, 31), sample(1, 30)],
             ("first", "query", "query"): [sample(0, 200)],
         }
@@ -117,6 +121,11 @@ class AccountingTests(unittest.TestCase):
         coverage = events["coverage"]
         self.assertEqual(coverage["attempts"], 3)
         self.assertEqual(coverage["coverage_misses"], 1)
+        self.assertEqual(coverage["latency_misses"], 1)
+        self.assertEqual(coverage["never_applied"], [])
+        self.assertEqual(events["coverage_miss"], dict(
+            event="coverage_miss", cohort="warm", operation="query", case="query",
+            session=0, index=2, revision=6, outcome="rejected", reason="unsupported"))
         self.assertEqual(coverage["within_target"], 1)
         self.assertEqual(coverage["p50_ms"], 95)
         self.assertEqual(coverage["p95_ms"], 100)

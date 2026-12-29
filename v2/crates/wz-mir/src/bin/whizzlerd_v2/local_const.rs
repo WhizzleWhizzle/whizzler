@@ -13,7 +13,24 @@ use std::path::PathBuf;
 #[path = "analysis_control.rs"]
 mod analysis_control;
 
+#[cfg(wz_rustc_1_101_plus)]
+#[path = "../../live_analysis.rs"]
+mod live_analysis;
+
 pub(super) fn dispatch() {
+    #[cfg(wz_rustc_1_101_plus)]
+    if let Some(arg) = std::env::args_os().nth(1) {
+        if arg == "--live-analysis-id" {
+            println!("{} {}", rustc_interface::util::rustc_version_str().unwrap_or("unknown"),
+                blake3::hash(include_bytes!("../../live_analysis.rs")));
+            std::process::exit(0);
+        }
+        // Cargo's workspace wrapper convention passes rustc as argv[1].
+        if arg == "--live-analysis" || (std::env::var_os("WZ_NATIVE_FACTS").is_some()
+            && std::env::var_os("WZ_NATIVE_RUSTC").as_ref() == Some(&arg)) {
+            std::process::exit(live_analysis::wrapper());
+        }
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--analysis-control")) {
         std::process::exit(analysis_control::run());
     }

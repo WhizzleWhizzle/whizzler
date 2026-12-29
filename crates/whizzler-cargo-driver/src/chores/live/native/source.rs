@@ -16,6 +16,8 @@ mod actions;
 mod bindings;
 mod enclosed;
 mod leaf;
+mod rules;
+pub(super) use rules::RULES;
 #[path = "state.rs"]
 mod state;
 #[cfg(test)]
@@ -298,7 +300,13 @@ impl Source {
         Ok(tokens(&text)?.to_string())
     }
 
-    fn host(&self, mut text: String, bin: bool, collect: bool) -> io::Result<String> {
+    fn host(
+        &self,
+        mut text: String,
+        bin: bool,
+        collect: bool,
+        converter: Option<&str>,
+    ) -> io::Result<String> {
         let mut edits = Vec::new();
         if collect {
             // Collect inside each declaring module so private names never
@@ -318,7 +326,10 @@ impl Source {
             } else {
                 "::wz_native_gate::start();"
             };
-            let registration = self.record.as_ref().map(|r| r.registration(&self.slots));
+            let registration = self
+                .record
+                .as_ref()
+                .map(|r| r.registration(&self.slots, converter));
             edits.push((i..i, registration.unwrap_or_default() + start));
         }
         // Insert the dispatch before the original body, preserving the
@@ -404,8 +415,15 @@ pub(super) struct Layout {
     pub counters: BTreeMap<usize, usize>,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct FeatureChange {
+    pub launch: Vec<String>,
+    pub selected: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Patch {
+    pub app_features: Option<FeatureChange>,
     pub files: Files,
     pub groups: BTreeMap<usize, Vec<usize>>,
     pub wide: bool,
@@ -413,10 +431,17 @@ pub(super) struct Patch {
 }
 
 impl Layout {
+    pub fn renderer() -> Self {
+        Self {
+            count: 1,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub fn prepare(files: &Files, host: &mut Files, roots: &[PathBuf]) -> io::Result<Self> {
         let deps = vec![(0..roots.len()).collect(); roots.len()];
-        Self::prepare_with_deps(files, host, roots, &deps)
+        Self::prepare_with_deps(files, host, roots, &deps, false)
     }
 
     pub fn prepare_with_deps(
@@ -424,6 +449,7 @@ impl Layout {
         host: &mut Files,
         roots: &[PathBuf],
         deps: &[Vec<usize>],
+        managed: bool,
     ) -> io::Result<Self> {
         let mut layout = Layout::default();
         let mut workers = actions::Graph::default();
@@ -482,7 +508,11 @@ impl Layout {
                 || depth_at.is_some()
                 || layout.static_count != 0
             {
-                let mut code = src.host(text, bin, layout.static_count != 0)?;
+                let converter = (bin && managed)
+                    .then(|| rules::conversion(files, src.record.as_ref()))
+                    .transpose()?;
+                let mut code =
+                    src.host(text, bin, layout.static_count != 0, converter.as_deref())?;
                 if let Some(at) = depth_at {
                     code.insert_str(at, "#![recursion_limit=\"256\"]\n");
                 }

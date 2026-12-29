@@ -231,6 +231,7 @@ def summary(rows):
                   within_target=sum(r["save_to_use_ms"] < r["target_ms"] for r in successful),
                   phase_median_ms={k: round(statistics.median(v), 4) for k, v in stats.items()},
                   phase_samples={k: len(v) for k, v in stats.items()})
+    result["latency_misses"] = len(times) - result["within_target"]
     if times:
         result.update(p50_ms=statistics.median(times),
                       p95_ms=times[math.ceil(.95 * len(times)) - 1], max_ms=times[-1])
@@ -240,6 +241,15 @@ def summary(rows):
 def report(groups):
     edits = []
     for (cohort, operation, kind), rows in groups.items():
+        for row in rows:
+            if row["save_to_use_ms"] is None:
+                emit(event="coverage_miss", cohort=cohort, operation=operation, case=kind,
+                     session=row["session"], index=row["index"], revision=row.get("revision"),
+                     outcome=row["outcome"], reason=row.get("reason"))
+            elif row["save_to_use_ms"] >= row["target_ms"]:
+                emit(event="latency_miss", cohort=cohort, operation=operation, case=kind,
+                     session=row["session"], index=row["index"], revision=row.get("revision"),
+                     save_to_use_ms=row["save_to_use_ms"], target_ms=row["target_ms"])
         emit(event="summary", cohort=cohort, operation=operation, case=kind,
              target_ms=rows[0]["target_ms"], **summary(rows))
         if cohort != "warm" or operation == "undo":
@@ -315,6 +325,8 @@ def run(args, exe, fixture):
         env["SDKROOT"] = subprocess.check_output(
             ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, env=env).strip()
     command = [exe, "live", "--native", "--offline"]
+    if args.whole_crate:
+        command.append("--whole-crate")
     if args.debounce_ms is not None:
         command.append(f"--debounce={args.debounce_ms}ms")
     emit(event="config", command=command, sessions=args.sessions, edits=args.edits,

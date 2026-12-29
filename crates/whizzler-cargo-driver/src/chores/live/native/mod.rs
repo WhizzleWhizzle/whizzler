@@ -17,6 +17,8 @@ mod tests;
 mod timing;
 #[cfg(unix)]
 mod tree;
+#[cfg(unix)]
+mod wakeup;
 
 use super::{Ctx, Matches, RunCode, watch};
 #[cfg(unix)]
@@ -25,6 +27,12 @@ use crate::toolfacts::cargo_layout::{LAYOUT_PROBE_SPAN, cargo_metadata};
 use build::Build;
 #[cfg(unix)]
 use restart::Restarts;
+use std::{
+    fs,
+    io::{self, Read},
+    path::PathBuf,
+    time::Duration,
+};
 #[cfg(unix)]
 use std::{
     os::unix::{fs::DirBuilderExt, net::UnixListener},
@@ -32,12 +40,6 @@ use std::{
     process::Child,
     sync::atomic::AtomicBool,
     time::Instant,
-};
-use std::{
-    fs,
-    io::{self, Read},
-    path::PathBuf,
-    time::Duration,
 };
 #[cfg(unix)]
 use tree::{Files, Workspace};
@@ -51,8 +53,9 @@ impl Drop for Scratch {
 }
 
 #[cfg(unix)]
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Options {
+    whole_crate: bool,
     pkg: Option<String>,
     bin: Option<String>,
     offline: bool,
@@ -60,7 +63,10 @@ struct Options {
 }
 #[cfg(unix)]
 fn options(m: &Matches) -> io::Result<Options> {
-    let mut opts = Options::default();
+    let mut opts = Options {
+        whole_crate: m.has("--whole-crate"),
+        ..Options::default()
+    };
     let mut args = m.forwarded.iter().map(|s| s.to_string_lossy());
     while let Some(arg) = args.next() {
         let (flag, inline) = arg
@@ -181,7 +187,11 @@ fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Resu
         return Ok(RunCode::OK);
     }
     let (build, exe) = prepared?;
-    let mut app = restart::spawn(ctx, &exe, &m.after_dashes)?;
+    let socket = build
+        .listener()
+        .then(|| std::net::TcpListener::bind("127.0.0.1:0"))
+        .transpose()?;
+    let mut app = restart::spawn(ctx, &exe, &m.after_dashes, socket.as_ref())?;
     let session = Session {
         ctx,
         stop,
@@ -189,6 +199,7 @@ fn launch(ctx: &Ctx, m: &Matches, opts: Options, debounce: Duration) -> io::Resu
         workspace,
         inputs,
         base,
+        socket,
         build,
     };
     let result = std::thread::scope(|scope| {
@@ -236,6 +247,7 @@ struct Session<'a> {
     workspace: PathBuf,
     inputs: Workspace,
     base: Files,
+    socket: Option<std::net::TcpListener>,
     build: Build,
 }
 
@@ -248,11 +260,15 @@ fn read_byte(stream: &mut impl Read) -> io::Result<u8> {
 #[cfg(unix)]
 impl Session<'_> {
     fn attached(&self, pid: u32) {
+        let coverage = if self.build.whole_crate() {
+            format!("whole-crate {}", self.build.unit_label())
+        } else {
+            format!("{} functions", self.build.layout.count)
+        };
         self.ctx.voice.status(
             "Attached",
             &format!(
-                "native PID {pid}, {} functions in {}",
-                self.build.layout.count,
+                "native PID {pid}, {coverage} in {}",
                 self.workspace.display()
             ),
         );
@@ -275,7 +291,13 @@ impl Session<'_> {
         let mut loaded = 0;
         let mut patched = false;
         let mut bytes = 0u64;
-        let mut pause = Duration::from_millis(20);
+        let poll = Duration::from_millis(20);
+        let mut wake = self
+            .build
+            .whole_crate()
+            .then(|| wakeup::Wakeup::new(&self.workspace, seen.keys()))
+            .flatten();
+        let mut pause = poll;
         let mut scan_errors = tree::ScanErrors::default();
         let mut last_index = None;
         let mut verified = Instant::now();
@@ -287,7 +309,16 @@ impl Session<'_> {
             if let Some(status) = app.try_wait()? {
                 return Ok(Some(RunCode::from_child_exit(status)));
             }
-            std::thread::sleep(pause);
+            let delay = if self.build.whole_crate() && changed.is_some() {
+                pause.min(self.debounce)
+            } else {
+                pause
+            };
+            if let Some(w) = &mut wake {
+                w.wait(delay);
+            } else {
+                std::thread::sleep(delay);
+            }
             if channel.poll(app, self.stop)? {
                 // Start the new host's first scan on the next watch tick,
                 // just as after the first attachment or an approved restart.
@@ -305,8 +336,7 @@ impl Session<'_> {
                 last_index = Some(index);
                 Ok(Some(files))
             });
-            pause =
-                (scan.elapsed() * 8).clamp(Duration::from_millis(20), Duration::from_millis(300));
+            pause = (scan.elapsed() * 8).clamp(poll, Duration::from_millis(300));
             match sampled {
                 Ok(now) => {
                     scan_errors = tree::ScanErrors::default();
@@ -315,6 +345,10 @@ impl Session<'_> {
                     {
                         restarts.discard();
                         seen = now;
+                        if self.build.whole_crate() {
+                            // Atomic renames replace the watched inode.
+                            wake = wakeup::Wakeup::new(&self.workspace, seen.keys());
+                        }
                         scan_start = Some(scan);
                         changed = Some(Instant::now());
                     }
@@ -382,6 +416,35 @@ impl Session<'_> {
             }
             let candidate = match result {
                 Ok(x) => x,
+                Err(e) if self.socket.is_some() && e.kind() == io::ErrorKind::Unsupported => {
+                    timing.enter("prepare_handoff");
+                    match restarts.handoff(&self, app, &seen, &mut channel, &mut timing) {
+                        Ok((build, next)) => {
+                            self.build = build;
+                            channel = next;
+                            self.base = seen.clone();
+                            patched = false;
+                            loaded = 0;
+                            bytes = 0;
+                            pid = app.id();
+                            timing.finish("handoff");
+                            self.ctx
+                                .voice
+                                .status("Transferred", &format!("native listener to PID {pid}"));
+                        }
+                        Err(error) => {
+                            if !self.current(&seen) {
+                                timing.finish("superseded");
+                                last_index = None;
+                                changed = Some(Instant::now());
+                            } else {
+                                timing.finish("rejected");
+                                self.reject(error);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     timing.finish("rejected");
                     self.reject(&e);
@@ -392,7 +455,7 @@ impl Session<'_> {
                 }
             };
             let size = candidate.size;
-            if size == 0 && !patched {
+            if size == 0 && !patched && !candidate.cached {
                 timing.finish("unchanged");
                 self.ctx
                     .voice
@@ -441,11 +504,13 @@ impl Session<'_> {
             }
             if commit {
                 timing.finish(if size == 0 { "restored" } else { "reloaded" });
-                patched = size != 0;
+                self.build.published(&candidate, revision);
+                patched = size != 0 || candidate.cached;
+                let what = self.build.unit_label();
                 self.ctx.voice.status(
-                    if size == 0 { "Restored" } else { "Reloaded" },
+                    if patched { "Reloaded" } else { "Restored" },
                     &format!(
-                        "native functions in {} ms (PID {pid})",
+                        "native {what} in {} ms (PID {pid})",
                         start.elapsed().as_millis()
                     ),
                 );
@@ -483,6 +548,9 @@ mod win_tests {
         assert_eq!(loader::request("8 \n", 3), Some((8, vec![])));
         assert!(loader::request("7 1 2,1 \n", 3).is_none());
         let name = loader::image_filename(r"C:\temp\wz", 4, 2);
-        assert!(name.ends_with("v4_2.dll"), "unexpected DLL image path: {name}");
+        assert!(
+            name.ends_with("v4_2.dll"),
+            "unexpected DLL image path: {name}"
+        );
     }
 }

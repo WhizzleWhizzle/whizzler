@@ -158,7 +158,7 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
             Some(d) => d,
             None => return ctx.voice.usage(&lines::bad_value(knob, names::LIVE_DEBOUNCE, EXPECT_DURATION)),
         },
-        (None, None) if hot => hot::DEBOUNCE,
+        (None, None) if hot || m.has("--whole-crate") => hot::DEBOUNCE,
         (None, None) => LIVE_QUIET_SPELL,
     };
     if m.has("--native") {

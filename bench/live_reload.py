@@ -283,6 +283,8 @@ def main():
     parser.add_argument("--whizzler", default="whizzler")
     parser.add_argument("--edits", type=int, default=20)
     parser.add_argument("--native", action="store_true", help="benchmark live --native only")
+    parser.add_argument("--whole-crate", action="store_true",
+                        help="use the experimental native whole-crate renderer")
     parser.add_argument("--debounce-ms", type=int, help="override native debounce (default: driver setting)")
     parser.add_argument("--sessions", type=int, default=1, help="independent native launches")
     parser.add_argument("--timeout", type=float, default=60, help="native timeout per save in seconds")
@@ -296,6 +298,8 @@ def main():
     exe = shutil.which(args.whizzler)
     if not exe:
         parser.error("cannot locate whizzler")
+    if args.whole_crate and not args.native:
+        parser.error("--whole-crate requires --native")
     if args.native:
         if args.compare or args.modules or args.large or args.automatic:
             parser.error("run --native separately from the portable benchmarks")

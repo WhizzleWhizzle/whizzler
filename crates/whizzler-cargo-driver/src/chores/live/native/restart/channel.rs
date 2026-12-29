@@ -231,9 +231,69 @@ impl Startup {
     }
 }
 
+struct Decisions {
+    path: std::path::PathBuf,
+    key: String,
+    pid: u32,
+    revision: usize,
+}
+
+impl Decisions {
+    fn commit(&self, control: &mut UnixStream) -> io::Result<u8> {
+        let revision = self.revision;
+        let listener = UnixListener::bind(&self.path)?;
+        let nonce = crate::session::mint_token_hex();
+        let pair = (|| -> io::Result<_> {
+            listener.set_nonblocking(true)?;
+            writeln!(control, "DECIDE {nonce}")?;
+            if read_byte(control)? != b'?' {
+                return Err(io::Error::other("native decision not ready"));
+            }
+            // The host queues both connections before signalling readiness.
+            let accept = |role: &str| -> io::Result<UnixStream> {
+                for _ in 0..32 {
+                    let (mut stream, _) = listener.accept()?;
+                    if !owned(&stream, self.pid) {
+                        continue;
+                    }
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+                    let expected = format!("{} {revision} {role}\n", self.key);
+                    let mut hello = vec![0; expected.len()];
+                    stream.read_exact(&mut hello)?;
+                    if hello == expected.as_bytes() {
+                        return Ok(stream);
+                    }
+                    break;
+                }
+                Err(io::Error::other("invalid native decision peer"))
+            };
+            Ok((accept("C")?, accept("S")?))
+        })();
+        drop(listener);
+        if !std::fs::symlink_metadata(&self.path)?.file_type().is_socket() {
+            return Err(io::Error::other("native decision socket was replaced"));
+        }
+        std::fs::remove_file(&self.path)?;
+        let (primary, status) = pair?;
+        let ask = |mut stream: UnixStream, verb: &str| {
+            writeln!(stream, "{verb} {revision} {nonce}")?;
+            match read_byte(&mut stream)? {
+                code @ (b'.' | b'B' | b'L') => Ok(code),
+                _ => Err(io::Error::other("unknown native commit outcome")),
+            }
+        };
+        // Drop the first stream before asking for the decision. Never
+        // resend COMMIT, even if the original write itself failed.
+        ask(primary, "COMMIT").or_else(|_| ask(status, "STATUS"))
+    }
+}
+
 pub(in super::super::super) struct Channel {
     stream: UnixStream,
     startup: Option<Startup>,
+    decisions: Option<Decisions>,
     expired: Option<std::path::PathBuf>,
 }
 
@@ -260,6 +320,12 @@ impl Build {
         self.layout.identify_counters(mask)?;
         Ok(Channel {
             stream,
+            decisions: self.whole_crate().then_some(Decisions {
+                path: startup.path()?.with_file_name("decide"),
+                key: self.key.clone(),
+                pid: app.id(),
+                revision: 0,
+            }),
             startup: Some(startup),
             expired: None,
         })
@@ -267,6 +333,15 @@ impl Build {
 }
 
 impl Channel {
+    pub fn admission(&mut self, pause: bool) -> io::Result<()> {
+        self.stream.write_all(if pause {b"PAUSE\n"} else {b"RESUME\n"})?;
+        match read_byte(&mut self.stream)? {
+            b'.' => Ok(()),
+            b'B' => Err(io::Error::other("listener still has an active connection")),
+            _ => Err(io::Error::other("invalid admission response")),
+        }
+    }
+
     pub fn release(&mut self) -> io::Result<()> {
         if let Some(startup) = &mut self.startup {
             startup.until = Instant::now() + STARTUP;
@@ -284,6 +359,9 @@ impl Channel {
             }
             if let Some(path) = self.expired.take() {
                 std::fs::remove_file(path)?;
+            }
+            if let Some(decisions) = &self.decisions {
+                return decisions.commit(&mut self.stream);
             }
         }
         self.stream
@@ -333,6 +411,16 @@ impl Channel {
     }
 
     pub fn stage(&mut self, message: &str, app: &mut Child, stop: &AtomicBool) -> io::Result<u8> {
+        if let Some(decisions) = &mut self.decisions {
+            let revision = message
+                .strip_prefix('W')
+                .unwrap_or(message)
+                .split_once(' ')
+                .and_then(|(word, _)| word.parse::<usize>().ok())
+                .filter(|&v| v > decisions.revision)
+                .ok_or_else(|| io::Error::other("invalid native stage revision"))?;
+            decisions.revision = revision;
+        }
         let send = |stream: &mut UnixStream| {
             writeln!(stream, "{message}")?;
             read_byte(stream)
@@ -364,6 +452,50 @@ mod tests {
     use super::*;
     use crate::session::mint_token_hex;
     use std::path::Path;
+
+    #[test]
+    fn lost_commit_reply_queries_the_same_revision_without_replay() {
+        use std::io::{BufRead, BufReader};
+        let path = Path::new("/tmp").join(format!("wz-status-{}", mint_token_hex()));
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        let mut decisions = Decisions {
+            path: path.clone(),
+            key: mint_token_hex(),
+            pid: std::process::id(),
+            revision: 0,
+        };
+        let key = decisions.key.clone();
+        let host = std::thread::spawn(move || {
+            let mut control = BufReader::new(peer);
+            for (revision, result) in [(1, b'.'), (3, b'B'), (4, b'L')] {
+                let mut line = String::new();
+                control.read_line(&mut line).unwrap();
+                let nonce = line.strip_prefix("DECIDE ").unwrap();
+                let connect = |role: &str| {
+                    let mut socket = UnixStream::connect(&path).unwrap();
+                    writeln!(socket, "{key} {revision} {role}").unwrap();
+                    BufReader::new(socket)
+                };
+                let mut first = connect("C");
+                let mut second = connect("S");
+                control.get_mut().write_all(b"?").unwrap();
+                let mut frame = String::new();
+                first.read_line(&mut frame).unwrap();
+                assert_eq!(frame, format!("COMMIT {revision} {nonce}"));
+                assert!(!path.exists());
+                drop(first);
+                frame.clear();
+                second.read_line(&mut frame).unwrap();
+                assert_eq!(frame, format!("STATUS {revision} {nonce}"));
+                second.get_mut().write_all(&[result]).unwrap();
+            }
+        });
+        for (revision, result) in [(1, b'.'), (3, b'B'), (4, b'L')] {
+            decisions.revision = revision;
+            assert_eq!(decisions.commit(&mut stream).unwrap(), result);
+        }
+        host.join().unwrap();
+    }
 
     #[test]
     fn close_during_a_slow_scan_is_timed_from_the_owned_stream() {
@@ -418,6 +550,7 @@ mod tests {
                 hello: hello.clone(),
                 closed: Arc::default(),
             }),
+            decisions: None,
             expired: None,
         };
         assert!(!channel.poll(&mut app, &AtomicBool::new(false)).unwrap());
@@ -450,6 +583,7 @@ mod tests {
                 hello: vec![],
                 closed: Arc::default(),
             }),
+            decisions: None,
             expired: None,
         };
         let startup = channel.startup.as_ref().unwrap();

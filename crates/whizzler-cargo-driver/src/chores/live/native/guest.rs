@@ -34,6 +34,23 @@ fn boundary<T>(f: impl FnOnce() -> T) -> Option<T> {
         .ok()
 }
 
+/// # Safety
+/// The host grants one synchronous call to the output callback. The higher
+/// ranked function pointer prevents safe render code from retaining the input.
+pub unsafe fn render(
+    input: &[u8],
+    sequence: usize,
+    output: Output,
+    action: fn(&str, usize) -> String,
+) -> bool {
+    boundary(|| {
+        let frame = action(std::str::from_utf8(input).unwrap(), sequence);
+        // SAFETY: the host copies the frame before the guest drops it.
+        unsafe { (output.send)(output.target, frame.as_ptr(), frame.len()) };
+    })
+    .is_some()
+}
+
 unsafe extern "C" fn poll<F: Future<Output = Vec<u8>>>(
     data: *mut c_void,
     token: WakeToken,

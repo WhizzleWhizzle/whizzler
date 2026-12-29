@@ -149,3 +149,47 @@ fn conversion_refuses_retired_writers_and_pending_readers() {
     live.frame("add", "24 (held)");
     live.finish();
 }
+
+#[test]
+fn versioned_rule_and_rust_converter_refuse_lossy_live_undo() {
+    for custom in [false, true] {
+        let p = project();
+        let (main, _) = notebook(&p, RULES, ROOT, LIB);
+        let root = p.0.join("workspace");
+        let mut rule =
+            String::from("version = 1\nroot = \"COUNT.value\"\nfrom = \"u32\"\nto = \"u64\"\n");
+        if custom {
+            fs::write(
+                root.join("whizzler-convert.rs"),
+                r#"
+                pub fn forward(n:u32)->Option<u64>{ u64::from(n).checked_mul(10) }
+                pub fn reverse(n:u64)->Option<u32>{ u32::try_from(n / 10).ok() }
+            "#,
+            )
+            .unwrap();
+            rule.push_str("converter = \"whizzler-convert.rs\"\n");
+        } else {
+            rule.push_str("scale = 10\n");
+        }
+        fs::write(root.join("whizzler-live.toml"), &rule).unwrap();
+        fs::write(&main, APP).unwrap();
+        let mut live = Session::start(&p, &["--offline", "--whole-crate"]);
+        live.frame("add", "11 (held)");
+        let wide = APP.replace("u32", "u64");
+        p.save(&[(&main, &wide)]);
+        live.expect("Reloaded native");
+        live.frame("read", "110 (held)");
+        live.frame("add", "111 (held)");
+        p.save(&[(&main, APP)]);
+        let why = live.expect("kept the previous");
+        assert!(why.contains("would lose data"), "{why}");
+        live.frame("read", "111 (held)");
+        p.save(&[(&main, &wide.replace("+= 1", "+= 9"))]);
+        live.expect("Reloaded native");
+        live.frame("add", "120 (held)");
+        p.save(&[(&main, APP)]);
+        live.expect("Restored native");
+        live.frame("read", "12 (held)");
+        live.finish();
+    }
+}

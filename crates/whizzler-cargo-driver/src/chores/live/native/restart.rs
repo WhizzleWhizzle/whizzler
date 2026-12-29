@@ -8,12 +8,12 @@ mod worker;
 #[cfg(unix)]
 use super::{Build, Ctx, Files, Options, Session, watch};
 #[cfg(unix)]
+use crate::chores::live::ipc::LiveStream;
+#[cfg(unix)]
 use channel::Channel;
 #[cfg(unix)]
 use control::Ticket;
 pub(super) use control::approve;
-#[cfg(unix)]
-use crate::chores::live::ipc::LiveStream;
 #[cfg(unix)]
 use std::{
     ffi::OsString,
@@ -29,8 +29,18 @@ pub(super) use worker::Commands;
 use worker::{Ready, Worker};
 
 #[cfg(unix)]
-pub(super) fn spawn(ctx: &Ctx, exe: &Path, args: &[OsString]) -> io::Result<Child> {
-    Command::new(exe)
+pub(super) fn spawn(
+    ctx: &Ctx,
+    exe: &Path,
+    args: &[OsString],
+    socket: Option<&std::net::TcpListener>,
+) -> io::Result<Child> {
+    let mut command = Command::new(exe);
+    if let Some(socket) = socket {
+        use std::os::fd::OwnedFd;
+        command.stdin(OwnedFd::from(socket.try_clone()?));
+    }
+    command
         .current_dir(&ctx.cwd)
         .args(args)
         .process_group(0)
@@ -45,6 +55,8 @@ pub(super) struct Restarts<'a> {
     args: &'a [OsString],
     id: String,
     offer: Option<(Ticket, Ready)>,
+    relative: PathBuf,
+    opts: Options,
 }
 
 #[cfg(unix)]
@@ -64,7 +76,77 @@ impl<'a> Restarts<'a> {
             args,
             id: crate::session::mint_token_hex(),
             offer: None,
+            relative: relative.to_owned(),
+            opts: opts.clone(),
         })
+    }
+
+    // The active owner continues accepting throughout preparation. There is
+    // no implicit checkpoint: require an empty application state on both
+    // sides and the same kernel-owned listener. No connected fd is copied.
+    pub(super) fn handoff(
+        &mut self,
+        session: &Session<'_>,
+        app: &mut Child,
+        seen: &Files,
+        channel: &mut Channel,
+        timing: &mut super::timing::Timing,
+    ) -> io::Result<(Build, Channel)> {
+        let socket = session
+            .socket
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no listener"))?;
+        worker::reset(&self.idle)?;
+        let (mut build, exe) = Build::prepare(
+            session.ctx,
+            &self.idle,
+            seen,
+            &self.relative,
+            &self.opts,
+            session.stop,
+        )?;
+        if !session.build.listener() || !build.listener() {
+            return Err(io::Error::other("listener or state owner changed"));
+        }
+        let listener = UnixListener::bind(self.idle.join("control"))?;
+        listener.set_nonblocking(true)?;
+        let mut child = spawn(session.ctx, &exe, self.args, Some(socket))?;
+        let result = (|| {
+            let mut next = build.attach(listener, &mut child, session.stop)?;
+            build.validate_fixed()?;
+            session.build.validate_fixed()?;
+            if !session.current(seen)
+                || watch::ctrl_c_seen(session.stop)
+                || app.try_wait()?.is_some()
+                || child.try_wait()?.is_some()
+            {
+                return Err(io::Error::other(
+                    "listener handoff superseded or interrupted",
+                ));
+            }
+            timing.enter("pause");
+            // The old owner holds a lease for the lifetime of every client.
+            // A busy lease is a refusal, never a reason to kill that owner.
+            channel.admission(true)?;
+            if let Err(error) = next.release() {
+                channel.admission(false)?;
+                return Err(error);
+            }
+            Ok(next)
+        })();
+        let next = match result {
+            Ok(next) => next,
+            Err(error) => {
+                if matches!(child.try_wait(), Ok(None)) {
+                    watch::end_group(child);
+                }
+                return Err(error);
+            }
+        };
+        timing.enter("retire");
+        watch::end_group(std::mem::replace(app, child));
+        std::mem::swap(&mut self.active, &mut self.idle);
+        Ok((build, next))
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -77,6 +159,11 @@ impl<'a> Restarts<'a> {
     }
 
     pub(super) fn prepare(&mut self, session: &Session<'_>, revision: usize) {
+        // Serial socket owners use the guarded handoff path exclusively.
+        // Never offer them a restart that would drop an established client.
+        if session.socket.is_some() {
+            return;
+        }
         self.discard();
         session.ctx.voice.status(
             "Preparing",
@@ -119,7 +206,12 @@ impl<'a> Restarts<'a> {
         ready.verify(session, app, revision)?;
         let listener = UnixListener::bind(self.idle.join("control"))?;
         listener.set_nonblocking(true)?;
-        let mut child = spawn(session.ctx, &ready.exe, self.args)?;
+        if ready.build.listener() {
+            return Err(io::Error::other(
+                "cannot introduce a listener owner by restart",
+            ));
+        }
+        let mut child = spawn(session.ctx, &ready.exe, self.args, None)?;
         let attached = ready
             .build
             .attach(listener, &mut child, session.stop)
