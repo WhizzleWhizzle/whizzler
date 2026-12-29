@@ -1750,6 +1750,10 @@ impl OptPipeline {
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_pass(TailRecPass);
+            pipe.add_function_then_cleanup(
+                crate::passes::FieldTestsPass,
+                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+            );
         }
         if level == OptLevel::Aggressive {
             pipe.add_function_then_cleanup(
