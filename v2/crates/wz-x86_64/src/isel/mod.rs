@@ -317,8 +317,8 @@ pub(super) struct LowerCtx<'a> {
     /// Active IR and machine basic blocks being lowered.
     pub cur_ir_bb: BlockId,
     pub cur_mblock: MBlock,
-    /// Optional fused branch condition code produced by the instruction immediately preceding `Branch`.
-    pub fused_branch_cc: Option<Cc>,
+    /// Optional fused branch condition(s) produced by the instruction immediately preceding `Branch`.
+    pub fused_branch_cc: Option<Cc>, pub fused_branch_cc_pair: Option<(Cc, Cc, bool)>,
     /// Same-block scalar `ICmp`/`FCmp` results fused directly into `Select`s in `cur_ir_bb`.
     pub fused_select_conds: FxHashSet<ValueId>,
     /// Live EFLAGS condition `(cond_v, cc)` and cached XMM FP compare masks in `cur_ir_bb`.
@@ -455,7 +455,7 @@ pub(crate) fn lower_function_with_cfg(
         returns_wide_avx,
         cur_ir_bb: BlockId::INVALID,
         cur_mblock: 0,
-        fused_branch_cc: None,
+        fused_branch_cc: None, fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
@@ -901,7 +901,7 @@ impl<'a> LowerCtx<'a> {
             self.vcode.blocks[started as usize].cold = self.cfg.blocks[mb as usize].cold;
             debug_assert_eq!(started, mb);
             self.cur_mblock = mb;
-            self.fused_branch_cc = None;
+            self.fused_branch_cc = None; self.fused_branch_cc_pair = None;
             self.fused_select_conds.clear();
             self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
@@ -2830,15 +2830,15 @@ impl<'a> LowerCtx<'a> {
             Opcode::FCmp => {
                 let ops = self.func.inst_raw_operands(&inst);
                 if self.val_ty(ValueId::new(ops[0])).is_vec() { return Ok(false); }
-                let cc = match scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? {
-                    Some(cc) => cc,
-                    None => match scalar::scalar_i1::try_emit_scalar_fcmp_two_cc_branch_flags(self, inst)? {
-                        Some(cc) => cc,
-                        None => return Ok(false),
-                    },
-                };
-                self.fused_branch_cc = Some(cc);
-                Ok(true)
+                if let Some(cc) = scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? {
+                    self.fused_branch_cc = Some(cc);
+                    return Ok(true);
+                }
+                if let Some(pair) = scalar::scalar_i1::try_emit_scalar_fcmp_two_cc_branch_flags(self, inst)? {
+                    self.fused_branch_cc_pair = Some(pair);
+                    return Ok(true);
+                }
+                Ok(false)
             }
             Opcode::Or | Opcode::And | Opcode::Xor => {
                 let Some(cc) = scalar::scalar_i1::try_emit_fused_i1_binop_branch_flags(self, inst)? else { return Ok(false); };

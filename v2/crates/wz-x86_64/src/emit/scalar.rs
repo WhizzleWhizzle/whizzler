@@ -389,21 +389,21 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
-        MKind::Jcc {
-            cc,
-            taken,
-            not_taken,
-        } => {
+        MKind::Jcc { cc, taken, not_taken } => {
             if Some(*not_taken) == next_block {
                 asm.jcc_label(*cc, block_label(ctx.block_labels, *taken)?);
             } else if Some(*taken) == next_block {
                 asm.jcc_label(cc.invert(), block_label(ctx.block_labels, *not_taken)?);
+            } else if ctx.vcode.blocks[*taken as usize].cold && !ctx.vcode.blocks[*not_taken as usize].cold {
+                asm.jcc_label(cc.invert(), block_label(ctx.block_labels, *not_taken)?);
+                asm.jmp_label(block_label(ctx.block_labels, *taken)?);
             } else {
                 asm.jcc_label(*cc, block_label(ctx.block_labels, *taken)?);
                 asm.jmp_label(block_label(ctx.block_labels, *not_taken)?);
             }
             Ok(())
         }
+        MKind::JccPair { cc1, cc2, is_and, taken, not_taken } => super::emit_jcc_pair(asm, ctx.block_labels, *cc1, *cc2, *is_and, *taken, *not_taken, next_block),
         MKind::SwitchJumpTable(data) => emit_switch_jump_table(asm, ctx, inst, data, next_block),
         MKind::Switch128(data) => emit_switch_128(asm, ctx, inst, data, next_block),
         MKind::Ret => {

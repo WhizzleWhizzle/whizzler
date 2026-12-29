@@ -300,6 +300,7 @@ impl FuncFeatures {
             let (mut s1, mut s2, mut s4, mut s8) = (0u32, 0u32, 0u32, 0u32);
             let (mut r1, mut r2, mut r4) = (0u32, 0u32, 0u32);
             let (mut fd4, mut fd8) = (0u32, 0u32);
+            let (mut fl8, mut fa8) = (0u32, 0u32);
 
             for iid in func.block_insts(bb) {
                 blk_insts = blk_insts.saturating_add(1);
@@ -338,6 +339,9 @@ impl FuncFeatures {
                                 }
                                 TypeId::I64 => {
                                     feat.flags |= F_INT_LOAD;
+                                }
+                                TypeId::F64 if non_vol && check_slp => {
+                                    fl8 += 1;
                                 }
                                 _ => {}
                             }
@@ -501,6 +505,12 @@ impl FuncFeatures {
                         }
                     }
                     Opcode::FAdd | Opcode::FMul => {
+                        if op == Opcode::FAdd
+                            && check_slp
+                            && func.value_type(inst.result) == Some(TypeId::F64)
+                        {
+                            fa8 += 1;
+                        }
                         if (feat.flags & F_ASSOC_CHAIN) == 0
                             && inst.flags.contains(InstFlags::FM_REASSOC)
                             && has_same_block_assoc_child(func, bb, inst, op)
@@ -529,7 +539,8 @@ impl FuncFeatures {
                     || r2 >= 7
                     || r4 >= 3
                     || fd4 >= 4
-                    || fd8 >= 2)
+                    || fd8 >= 2
+                    || (fl8 >= 2 && fa8 >= 1))
             {
                 feat.flags |= F_SLP_CANDIDATE;
             }

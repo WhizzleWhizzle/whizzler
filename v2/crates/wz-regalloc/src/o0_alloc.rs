@@ -667,13 +667,7 @@ fn run_inner<F: MachineFunc>(
             for (k, op) in ops.iter().enumerate() {
                 match *op {
                     Operand::CallClobberSet(mask) => {
-                        if !has_aliases {
-                            call_clobbers = call_clobbers.union(mask);
-                        } else {
-                            for p in mask.iter() {
-                                call_clobbers = call_clobbers.union(rf.alias(p));
-                            }
-                        }
+                        call_clobbers = call_clobbers.union(mask);
                     }
                     Operand::Use(v, _) => {
                         use_gen[v.index()] = cur_gen;

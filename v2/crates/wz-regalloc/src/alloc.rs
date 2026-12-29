@@ -200,9 +200,10 @@ impl<'a> Allocator<'a> {
                 for (from, to, owner) in overlapping(&self.res[q.index()], r.range.from, r.range.to) {
                     if q == r.reg && from == r.range.from && to == r.range.to && owner == r.owner {
                         dup = true;
-                    } else if !(owner == NONE && r.owner == NONE && q != r.reg) {
-                        // Two clobbers of aliased registers may overlap; anything else
-                        // is a genuine conflict between fixed requirements.
+                    } else if !(q != r.reg && (owner == NONE || r.owner == NONE)) {
+                        // Exact `CallClobberSet` reservations (`owner == NONE`) only clobber
+                        // their own register `r.reg`, never narrower preserved aliases (e.g.
+                        // Win64 calls clobbering `ymm6..15` while preserving `xmm6..15`).
                         return Err(RegallocError::input(
                             None,
                             Some(Inst(r.range.from / 2)),
@@ -525,7 +526,9 @@ impl<'a> Allocator<'a> {
         let b = &self.bundles[id as usize];
         for &q in &self.info.aliases[p.index()] {
             for r in &b.ranges {
-                if overlapping(&self.res[q.index()], r.from, r.to).any(|(_, _, owner)| owner != r.vreg) {
+                if overlapping(&self.res[q.index()], r.from, r.to)
+                    .any(|(_, _, owner)| owner != r.vreg && (q == p || owner != NONE))
+                {
                     return Probe::Blocked;
                 }
                 for (_, _, o) in overlapping(&self.bmap[q.index()], r.from, r.to) {
@@ -551,7 +554,8 @@ impl<'a> Allocator<'a> {
             let rm = &self.res[q.index()];
             b.ranges.iter().all(|r| {
                 !bm.has_overlap(r.from, r.to)
-                    && overlapping(rm, r.from, r.to).all(|(_, _, owner)| owner == r.vreg)
+                    && overlapping(rm, r.from, r.to)
+                        .all(|(_, _, owner)| owner == r.vreg || (q != p && owner == NONE))
             })
         })
     }
@@ -564,7 +568,8 @@ impl<'a> Allocator<'a> {
                 if best.is_some_and(|x| r.from >= x) {
                     break;
                 }
-                let res = overlapping(&self.res[q.index()], r.from, r.to).filter(|&(_, _, o)| o != r.vreg);
+                let res = overlapping(&self.res[q.index()], r.from, r.to)
+                    .filter(|&(_, _, o)| o != r.vreg && (q == p || o != NONE));
                 for (from, _, _) in res.chain(overlapping(&self.bmap[q.index()], r.from, r.to)) {
                     let pt = from.max(r.from);
                     best = Some(best.map_or(pt, |x| x.min(pt)));
@@ -1385,8 +1390,8 @@ impl<'a> Allocator<'a> {
             if self.info.alias_masks[p.index()].intersects(exclude) {
                 continue;
             }
-            let busy = self.info.aliases[p.index()].iter().any(|q| {
-                self.res[q.index()].has_overlap(from, to)
+            let busy = self.info.aliases[p.index()].iter().any(|&q| {
+                overlapping(&self.res[q.index()], from, to).any(|(_, _, o)| q == p || o != NONE)
                     || self.bmap[q.index()].has_overlap(from, to)
             });
             if !busy {

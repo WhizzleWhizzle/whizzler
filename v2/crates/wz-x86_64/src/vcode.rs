@@ -830,11 +830,9 @@ pub enum MKind {
     /// Unconditional branch terminator (`jmp target`, 0 operands).
     Jmp { target: MBlock },
     /// Conditional branch terminator (`jcc taken; jmp not_taken`, 0 operands; uses prior `EFLAGS`).
-    Jcc {
-        cc: Cc,
-        taken: MBlock,
-        not_taken: MBlock,
-    },
+    Jcc { cc: Cc, taken: MBlock, not_taken: MBlock },
+    /// Two-condition branch terminator for `ucomi` `Oeq`/`One`/`Ueq`/`Une` (0 operands; uses `EFLAGS`).
+    JccPair { cc1: Cc, cc2: Cc, is_and: bool, taken: MBlock, not_taken: MBlock },
     /// Peeled-outlier PIC relative jump-table terminator (`ops[0]` = scrutinee GPR).
     SwitchJumpTable(Box<SwitchJumpTableData>),
     /// 128-bit integer switch terminator (`ops[0]` = `lo` GPR, `ops[1]` = `hi` GPR).
@@ -1035,6 +1033,7 @@ impl MKind {
                 | Self::TailCallIndirect { .. }
                 | Self::Jmp { .. }
                 | Self::Jcc { .. }
+                | Self::JccPair { .. }
                 | Self::SwitchJumpTable(_)
                 | Self::Switch128(_)
                 | Self::InlineAsmBr(_)
@@ -1054,9 +1053,7 @@ impl MKind {
                 f(*unwind);
             }
             Self::Jmp { target } => f(*target),
-            Self::Jcc {
-                taken, not_taken, ..
-            } => {
+            Self::Jcc { taken, not_taken, .. } | Self::JccPair { taken, not_taken, .. } => {
                 f(*taken);
                 f(*not_taken);
             }
@@ -1623,7 +1620,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
 fn reads_eflags(kind: &MKind) -> bool {
     matches!(
         kind,
-        MKind::Jcc { .. }
+        MKind::Jcc { .. } | MKind::JccPair { .. }
             | MKind::SetCc { .. } | MKind::SetCc8 { .. }
             | MKind::CmovCc { .. }
             | MKind::MaterializeCarry { .. }

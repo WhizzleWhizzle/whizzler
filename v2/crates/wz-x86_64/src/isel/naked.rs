@@ -82,6 +82,7 @@ pub(super) fn lower_naked_function(
         cur_ir_bb: BlockId::INVALID,
         cur_mblock: 0,
         fused_branch_cc: None,
+        fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None,
         fp_cmp_mask_cache: FxHashMap::default(),

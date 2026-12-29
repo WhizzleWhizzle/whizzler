@@ -564,15 +564,12 @@ pub(super) fn lower_branch(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Cod
         return Ok(());
     }
 
+    if let Some((cc1, cc2, is_and)) = ctx.fused_branch_cc_pair.take() {
+        ctx.vcode.push_inst(MKind::JccPair { cc1, cc2, is_and, taken, not_taken }, &[]);
+        return Ok(());
+    }
     if let Some(cc) = ctx.fused_branch_cc.take() {
-        ctx.vcode.push_inst(
-            MKind::Jcc {
-                cc,
-                taken,
-                not_taken,
-            },
-            &[],
-        );
+        ctx.vcode.push_inst(MKind::Jcc { cc, taken, not_taken }, &[]);
         return Ok(());
     }
 

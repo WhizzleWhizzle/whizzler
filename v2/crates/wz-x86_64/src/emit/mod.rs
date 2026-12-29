@@ -610,9 +610,26 @@ pub(crate) fn emit_function_detailed(
                             effective_kind = if res_t == res_nt {
                                 MKind::Jmp { target: res_t }
                             } else {
-                                // Never break a fallthrough target into an out-of-line jump.
-                                let eff_t = if Some(base_t) == next_block { base_t } else { res_t };
-                                let eff_nt = if Some(base_nt) == next_block { base_nt } else { res_nt };
+                                // Never break a real fallthrough target into an out-of-line jump,
+                                // EXCEPT when the fallthrough is itself an empty `jmp` block to a
+                                // hot target while the other branch is cold (inverting eliminates
+                                // an unconditional `jmp` on the hot backedge).
+                                let flip_cold_t = res_nt != base_nt
+                                    && vcode.blocks[res_t as usize].cold
+                                    && !vcode.blocks[res_nt as usize].cold;
+                                let flip_cold_nt = res_t != base_t
+                                    && vcode.blocks[res_nt as usize].cold
+                                    && !vcode.blocks[res_t as usize].cold;
+                                let eff_t = if Some(base_t) == next_block && !flip_cold_nt {
+                                    base_t
+                                } else {
+                                    res_t
+                                };
+                                let eff_nt = if Some(base_nt) == next_block && !flip_cold_t {
+                                    base_nt
+                                } else {
+                                    res_nt
+                                };
                                 MKind::Jcc { cc, taken: eff_t, not_taken: eff_nt }
                             };
                             &effective_kind
@@ -622,6 +639,18 @@ pub(crate) fn emit_function_detailed(
                         } else {
                             &minst.kind
                         }
+                    }
+                    MKind::JccPair { cc1, cc2, is_and, taken, not_taken } if can_thread => {
+                        let res_t = resolve_empty_jmp(taken);
+                        let res_nt = resolve_empty_jmp(not_taken);
+                        effective_kind = if res_t == res_nt {
+                            MKind::Jmp { target: res_t }
+                        } else {
+                            let eff_t = if Some(taken) == next_block { taken } else { res_t };
+                            let eff_nt = if Some(not_taken) == next_block { not_taken } else { res_nt };
+                            MKind::JccPair { cc1, cc2, is_and, taken: eff_t, not_taken: eff_nt }
+                        };
+                        &effective_kind
                     }
                     MKind::Jmp { target } if can_thread => {
                         let eff_t = resolve_empty_jmp(target);
@@ -1758,4 +1787,51 @@ pub(super) fn resolve_vaddr(
         VAddr::RipLabel { label, addend } => Ok(Mem::RipLabel { label, addend }),
         VAddr::RipSym { sym, reloc, addend } => Ok(Mem::RipSym { sym, reloc, addend }),
     }
+}
+
+/// Emits a 2-condition branch terminator (`Oeq`/`One`/`Ueq`/`Une` after `ucomis`/`ucomid`)
+/// using 2 `jcc` instructions and zero GPRs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_jcc_pair(
+    asm: &mut Assembler,
+    block_labels: &[LabelId],
+    cc1: crate::enc::Cc,
+    cc2: crate::enc::Cc,
+    is_and: bool,
+    taken: MBlock,
+    not_taken: MBlock,
+    next_block: Option<MBlock>,
+) -> Result<(), CodegenError> {
+    let lbl = |b: MBlock| -> Result<LabelId, CodegenError> {
+        block_labels
+            .get(b as usize)
+            .copied()
+            .ok_or_else(|| CodegenError::new(format!("wz-x86_64: invalid block label {b}")))
+    };
+    if Some(not_taken) == next_block {
+        if is_and {
+            asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+            asm.jcc_label(cc2, lbl(taken)?);
+        } else {
+            asm.jcc_label(cc1, lbl(taken)?);
+            asm.jcc_label(cc2, lbl(taken)?);
+        }
+    } else if Some(taken) == next_block {
+        if is_and {
+            asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+            asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        } else {
+            asm.jcc_label(cc1, lbl(taken)?);
+            asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        }
+    } else if is_and {
+        asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+        asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        asm.jmp_label(lbl(taken)?);
+    } else {
+        asm.jcc_label(cc1, lbl(taken)?);
+        asm.jcc_label(cc2, lbl(taken)?);
+        asm.jmp_label(lbl(not_taken)?);
+    }
+    Ok(())
 }

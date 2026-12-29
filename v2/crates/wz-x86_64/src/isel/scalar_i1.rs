@@ -282,12 +282,12 @@ pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
     }
 }
 
-/// Fuses `Branch(FCmp(Oeq | One | Ueq | Une))` on `F32`/`F64` into `ucomi + 2×SetCc8 + test/or`,
-/// omitting both `movzx` extensions and the trailing `test r8, 1`.
+/// Fuses `Branch(FCmp(Oeq | One | Ueq | Une))` on `F32`/`F64` into `ucomi` + `MKind::JccPair`
+/// (2 `jcc` instructions, zero GPRs, zero `setcc`).
 pub(in super::super) fn try_emit_scalar_fcmp_two_cc_branch_flags(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
-) -> Result<Option<Cc>, CodegenError> {
+) -> Result<Option<(Cc, Cc, bool)>, CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
     if ops.len() < 2 {
         return Ok(None);
@@ -302,7 +302,7 @@ pub(in super::super) fn try_emit_scalar_fcmp_two_cc_branch_flags(
     let Some(pred) = FCmpPred::from_u16(inst.aux) else {
         return Ok(None);
     };
-    let (cc1, cc2, is_and) = match pred {
+    let pair = match pred {
         FCmpPred::Oeq => (Cc::E, Cc::Np, true),
         FCmpPred::One => (Cc::Ne, Cc::Np, true),
         FCmpPred::Ueq => (Cc::E, Cc::P, false),
@@ -318,23 +318,7 @@ pub(in super::super) fn try_emit_scalar_fcmp_two_cc_branch_flags(
         (lhs_v, rhs_v)
     };
     super::fp_select::emit_ucomi_vals(ctx, double, first_v, second_v)?;
-    let t1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    let t2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode.push_inst(MKind::SetCc8 { cc: cc1 }, &[def_any(t1)]);
-    ctx.vcode.push_inst(MKind::SetCc8 { cc: cc2 }, &[def_any(t2)]);
-    if is_and {
-        ctx.vcode.push_inst(
-            MKind::Test { size: GprSize::B8, imm: None },
-            &[use_any(t1), use_any(t2)],
-        );
-    } else {
-        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-        ctx.vcode.push_inst(
-            MKind::AluRR { op: AluOp::Or, size: GprSize::B8 },
-            &[use_any(t1), use_any(t2), def_tied(tmp, 0)],
-        );
-    }
-    Ok(Some(Cc::Ne))
+    Ok(Some(pair))
 }
 
 /// Returns `true` when `t_val` is a `Phi` defined in `ctx.cur_ir_bb` while `f_val` is not,
@@ -673,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn fcmp_oeq_branch_fuses_with_setcc8_and_test() {
+    fn fcmp_oeq_branch_fuses_with_jcc_pair() {
         let vc = lower_single_func(
             |fb, ps| {
                 let then_bb = fb.create_block();
@@ -690,20 +674,18 @@ mod tests {
             vec![TypeId::F64, TypeId::F64],
             vec![TypeId::I64],
         );
-        assert_eq!(
-            vc.insts.iter().filter(|i| matches!(i.kind, MKind::SetCc8 { .. })).count(),
-            2,
-            "expected 2 byte-only SetCc8 ops for fused FCmp(Oeq) branch"
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::JccPair { cc1: Cc::E, cc2: Cc::Np, is_and: true, .. }
+            )),
+            "expected MKind::JccPair for fused FCmp(Oeq) branch"
         );
         assert!(
-            !vc.insts.iter().any(|i| matches!(i.kind, MKind::SetCc { .. })),
-            "fused FCmp(Oeq) branch must not emit zero-extending SetCc"
-        );
-        assert!(
-            vc.insts
+            !vc.insts
                 .iter()
-                .any(|i| matches!(i.kind, MKind::Test { size: GprSize::B8, imm: None })),
-            "expected 8-bit reg-reg `test` feeding Jcc directly"
+                .any(|i| matches!(i.kind, MKind::SetCc { .. } | MKind::SetCc8 { .. } | MKind::Test { .. })),
+            "fused FCmp(Oeq) branch must emit JccPair with zero SetCc/Test ops"
         );
     }
 }

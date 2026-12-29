@@ -350,12 +350,12 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     if template_uses_wide_avx {
         ctx.vcode.uses_wide_avx = true;
     }
-    // `vzeroupper`/`vzeroall` clobber upper/full YMM/ZMM state.
-    if ctx.features.supports_avx()
-        && insts.iter().any(|ai| matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)) || matches!(ai, AsmInst::Ext(e) if super::asm_x86_ext::is_vzeroall(e)))
-    {
+    // `vzeroupper` clobbers upper YMM/ZMM halves; `vzeroall` also zeros XMM0..15.
+    let has_vzeroall = insts.iter().any(|ai| matches!(ai, AsmInst::Ext(e) if super::asm_x86_ext::is_vzeroall(e)));
+    if ctx.features.supports_avx() && (has_vzeroall || insts.iter().any(|ai| matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)))) {
         for n in 0..16u8 {
             if n == SCRATCH_VEC_IDX { continue; }
+            if has_vzeroall { clobber_set.insert(preg_xmm(n)); }
             clobber_set.insert(preg_ymm(n));
             if ctx.features.supports_avx512() { clobber_set.insert(preg_zmm(n)); }
         }

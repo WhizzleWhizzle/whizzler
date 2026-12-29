@@ -348,9 +348,7 @@ impl<'a, F: MachineFunc> V<'a, F> {
         for op in ops {
             if let Operand::CallClobberSet(mask) = *op {
                 for p in mask.iter() {
-                    for q in self.alias[p.index()].iter() {
-                        st.regs[q.index()] = Cell::Clobbered(2 * i.0 + 1);
-                    }
+                    st.regs[p.index()] = Cell::Clobbered(2 * i.0 + 1);
                 }
             }
         }

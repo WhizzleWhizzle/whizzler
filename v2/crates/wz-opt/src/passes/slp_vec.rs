@@ -20,7 +20,7 @@ use wz_target::OptLevel;
 
 use crate::analysis::{EffectKind, Tier, classify_inst_effect};
 use crate::optimize_for_size;
-use crate::passes::util::{const_int_of, replace_use_in_inst, value_use_counts};
+use crate::passes::util::{replace_use_in_inst, value_use_counts};
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses, TargetCostModel,
 };
@@ -30,6 +30,9 @@ const MAX_TREE_DEPTH: u8 = 8;
 
 #[path = "slp_fdiv.rs"]
 mod slp_fdiv;
+#[path = "slp_fp_pair.rs"]
+mod slp_fp_pair;
+use slp_fp_pair::{BaseKey, decompose_ptr};
 
 /// Cross-arch bottom-up SLP vectorizer pass.
 pub struct SlpVectorizePass;
@@ -71,6 +74,7 @@ impl FunctionPass for SlpVectorizePass {
             changed |=
                 super::widen_copies::widen_repeated_const_pair_stores(func, cfg.target.target);
             changed |= slp_fdiv::pack_block_fdivs(func, cfg.target.target);
+            changed |= slp_fp_pair::vectorize_fp_pair_reductions(func, analyses, cfg.target.target);
         }
         if cand_blocks.is_empty() {
             return Ok(if changed {
@@ -108,19 +112,6 @@ impl FunctionPass for SlpVectorizePass {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-enum BaseKey {
-    Slot(u32),
-    Ptr(ValueId),
-}
-
-impl BaseKey {
-    #[inline]
-    fn definitely_disjoint(self, other: Self) -> bool {
-        matches!((self, other), (Self::Slot(a), Self::Slot(b)) if a != b)
-    }
-}
-
 fn scalar_to_lane(ty: TypeId) -> Option<LaneType> {
     match ty {
         TypeId::I8 => Some(LaneType::I8),
@@ -144,48 +135,6 @@ fn defining_inst(func: &Function, v: ValueId) -> Option<InstId> {
     } else {
         None
     }
-}
-
-fn const_offset_i64(func: &Function, v: ValueId) -> Option<i64> {
-    let (raw, _) = const_int_of(func, v)?;
-    let ty = func.value_type(v)?;
-    match ty {
-        TypeId::I32 => Some(raw as u32 as i32 as i64),
-        TypeId::I64 => Some(raw as u64 as i64),
-        _ => None,
-    }
-}
-
-fn decompose_ptr(func: &Function, mut ptr: ValueId) -> (BaseKey, i64) {
-    let mut off: i64 = 0;
-    for _ in 0..4 {
-        let Some(iid) = defining_inst(func, ptr) else {
-            break;
-        };
-        let inst = func.insts[iid.index()];
-        match inst.op {
-            Opcode::AddrOfSlot => {
-                let slot = func.inst_raw_operands(&inst)[0];
-                return (BaseKey::Slot(slot), off);
-            }
-            Opcode::PtrOffset => {
-                let ops = func.inst_raw_operands(&inst);
-                if ops.len() < 2 {
-                    break;
-                }
-                let Some(c) = const_offset_i64(func, ValueId::new(ops[1])) else {
-                    break;
-                };
-                let Some(next_off) = off.checked_add(c) else {
-                    break;
-                };
-                off = next_off;
-                ptr = ValueId::new(ops[0]);
-            }
-            _ => break,
-        }
-    }
-    (BaseKey::Ptr(ptr), off)
 }
 
 fn const_lane_bytes(func: &Function, v: ValueId, lane: LaneType) -> Option<[u8; 8]> {
@@ -255,6 +204,7 @@ enum SlpNode {
         lane: LaneType,
         width: VecWidth,
     },
+    ExistingVec(ValueId),
     Unary {
         op: Opcode,
         flags: InstFlags,
@@ -475,6 +425,45 @@ impl<'a> BlockCtx<'a> {
                 lane,
                 width,
             };
+        }
+
+        // 2.5. Full-lane extraction `[extract(v, 0), ..., extract(v, n-1)]` of an already-live
+        // matching vector -> reuse `v` directly at zero cost (avoids gather/STLF roundtrips).
+        let target_vty = TypeId::vec(width, lane);
+        let mut src_vec: Option<ValueId> = None;
+        let mut all_extract = true;
+        for (k, &v) in vals.iter().enumerate() {
+            let Some(iid) = defining_inst(self.func, v) else {
+                all_extract = false;
+                break;
+            };
+            let inst = self.func.insts[iid.index()];
+            if inst.op != Opcode::VecExtractLane || inst.aux as usize != k {
+                all_extract = false;
+                break;
+            }
+            let ops = self.func.inst_raw_operands(&inst);
+            let Some(&raw_sv) = ops.first() else {
+                all_extract = false;
+                break;
+            };
+            let sv = ValueId::new(raw_sv);
+            if self.func.value_type(sv) != Some(target_vty) || !self.available_before(sv, anchor_pos)
+            {
+                all_extract = false;
+                break;
+            }
+            match src_vec {
+                None => src_vec = Some(sv),
+                Some(prev) if prev == sv => {}
+                Some(_) => {
+                    all_extract = false;
+                    break;
+                }
+            }
+        }
+        if all_extract && let Some(sv) = src_vec {
+            return SlpNode::ExistingVec(sv);
         }
 
         if depth >= MAX_TREE_DEPTH {
@@ -931,6 +920,7 @@ fn tree_costs(node: &SlpNode, tm: &TargetCostModel) -> (u32, u32) {
         SlpNode::Splat { lane, width, .. } => {
             (0, tm.slp_pack_cost(*width, *lane, false, true, false))
         }
+        SlpNode::ExistingVec(_) => (0, 0),
         SlpNode::Gather { lane, width, .. } => {
             (0, tm.slp_pack_cost(*width, *lane, false, false, false))
         }
@@ -1131,6 +1121,7 @@ fn emit_slp_tree(func: &mut Function, anchor: InstId, node: &SlpNode) -> ValueId
                 ValueFlags::NONE,
             )
         }
+        SlpNode::ExistingVec(v) => *v,
         SlpNode::Gather { vals, lane, width } => {
             let vty = TypeId::vec(*width, *lane);
             let mut cur = insert_inst_with_val(
@@ -1354,7 +1345,10 @@ fn collect_tree_loads(node: &SlpNode, out: &mut FxHashSet<InstId>) {
             collect_tree_loads(t_val, out);
             collect_tree_loads(f_val, out);
         }
-        SlpNode::ConstVec { .. } | SlpNode::Splat { .. } | SlpNode::Gather { .. } => {}
+        SlpNode::ConstVec { .. }
+        | SlpNode::Splat { .. }
+        | SlpNode::ExistingVec(_)
+        | SlpNode::Gather { .. } => {}
     }
 }
 
