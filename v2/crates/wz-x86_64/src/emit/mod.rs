@@ -478,6 +478,126 @@ pub(crate) fn emit_function_detailed(
             }
             bi += 1;
         }
+
+        // General Latch-at-Top rotation for rotated innermost diamond loops `[H, ..., L]`:
+        // when `L` has >= 2 in-loop predecessors (a skip/guard branch inside the loop jumps
+        // directly to `L`) and terminates in `Jcc` back to `H` vs loop exit, rotating `L`
+        // immediately before `H` (`[L, H, ...]`) makes `L` fall through into `H` so both
+        // skip and body paths execute at most 1 taken branch per iteration (zero code bloat).
+        let mut h_pos = 1usize;
+        while h_pos + 2 < emit_order.len() {
+            let h = emit_order[h_pos];
+            let h_blk = &vcode.blocks[h];
+            let prev_bi = emit_order[h_pos - 1];
+            if skip_empty_jmp[h]
+                || h_blk.cold
+                || h_blk.loop_depth == 0
+                || vcode.blocks[prev_bi].loop_depth >= h_blk.loop_depth
+                || skip_empty_jmp[prev_bi]
+                || jcc_trampoline_override[prev_bi].is_some()
+            {
+                h_pos += 1;
+                continue;
+            }
+            let h_depth = h_blk.loop_depth;
+            let mut end_pos = h_pos;
+            while end_pos + 1 < emit_order.len() {
+                let nb = emit_order[end_pos + 1];
+                let nblk = &vcode.blocks[nb];
+                if nblk.cold || nblk.loop_depth < h_depth {
+                    break;
+                }
+                end_pos += 1;
+            }
+            // If the loop's critical-edge backedge trampoline `T_back` sits right after
+            // latch `L` as a skipped empty `Jmp(H)` (`jcc_trampoline_override[L].is_some()`),
+            // rotate `[L, T_back]` together to `h_pos` so `L` still falls through past the
+            // zero-byte `T_back` straight into `H`. Otherwise peel any trailing non-skipped
+            // empty `Jmp` blocks so `l_pos` names the real `Jcc` latch.
+            let (l_pos, rot_len) = if end_pos >= h_pos + 3
+                && skip_empty_jmp[emit_order[end_pos]]
+                && jcc_trampoline_override[emit_order[end_pos - 1]].is_some()
+            {
+                (end_pos - 1, 2usize)
+            } else {
+                let mut lp = end_pos;
+                while lp > h_pos + 1
+                    && empty_jmp_target[emit_order[lp]].is_some()
+                    && !skip_empty_jmp[emit_order[lp]]
+                {
+                    lp -= 1;
+                }
+                (lp, 1usize)
+            };
+            if l_pos < h_pos + 2 {
+                h_pos += 1;
+                continue;
+            }
+            let rot_end = l_pos + rot_len - 1;
+            let l = emit_order[l_pos];
+            let l_blk = &vcode.blocks[l];
+            let last_body = emit_order[l_pos - 1];
+            let span_clean = l_blk.loop_depth == h_depth
+                && l_blk.end > l_blk.start
+                && !skip_empty_jmp[l]
+                && (rot_len == 2 || jcc_trampoline_override[l].is_none())
+                && !skip_empty_jmp[last_body]
+                && jcc_trampoline_override[last_body].is_none()
+                && (rot_end + 1 >= emit_order.len() || !skip_empty_jmp[emit_order[rot_end + 1]])
+                && (h_pos..=rot_end).all(|p| {
+                    let b = emit_order[p];
+                    tail_dup_latch[b].is_none()
+                        && !vcode.itanium_invokes.iter().any(|&(_, _, lp)| lp == b as MBlock)
+                })
+                && (l_blk.start..l_blk.end).all(|idx| !invoke_state_map.contains_key(&idx));
+            if span_clean {
+                let l_term = Inst(l_blk.end - 1);
+                let l_is_backedge_jcc = alloc.edits_at(InstPoint::def_pt(l_term)).is_empty()
+                    && match vcode.insts[l_term.index()].kind {
+                        MKind::Jcc { taken, not_taken, .. } => {
+                            let (bt, bnt) = jcc_trampoline_override[l].unwrap_or((taken, not_taken));
+                            let rt = resolve_empty_jmp(bt);
+                            let rnt = resolve_empty_jmp(bnt);
+                            let t_in = (h_pos..=end_pos).any(|p| emit_order[p] == rt as usize);
+                            let nt_in = (h_pos..=end_pos).any(|p| emit_order[p] == rnt as usize);
+                            (rt == h as MBlock && !nt_in) || (rnt == h as MBlock && !t_in)
+                        }
+                        _ => false,
+                    };
+                let in_loop_preds_of_l = (h_pos..l_pos)
+                    .filter(|&pos| {
+                        let b = emit_order[pos];
+                        if skip_empty_jmp[b] {
+                            return false;
+                        }
+                        let blk = &vcode.blocks[b];
+                        if blk.end == blk.start {
+                            return false;
+                        }
+                        match vcode.insts[(blk.end - 1) as usize].kind {
+                            MKind::Jmp { target } => resolve_empty_jmp(target) as usize == l,
+                            MKind::Jcc { taken, not_taken, .. } => {
+                                let (bt, bnt) =
+                                    jcc_trampoline_override[b].unwrap_or((taken, not_taken));
+                                resolve_empty_jmp(bt) as usize == l
+                                    || resolve_empty_jmp(bnt) as usize == l
+                            }
+                            MKind::JccPair { taken, not_taken, .. } => {
+                                resolve_empty_jmp(taken) as usize == l
+                                    || resolve_empty_jmp(not_taken) as usize == l
+                            }
+                            _ => false,
+                        }
+                    })
+                    .count();
+                if l_is_backedge_jcc && in_loop_preds_of_l >= 2 {
+                    emit_order[h_pos..=rot_end].rotate_right(rot_len);
+                    h_pos += rot_len + 1;
+                    continue;
+                }
+            }
+            h_pos += 1;
+        }
     }
 
     let mut emit_pos_of = vec![0usize; num_blocks];
@@ -491,7 +611,19 @@ pub(crate) fn emit_function_detailed(
     for (emit_pos, &bi) in emit_order.iter().enumerate() {
         let blk = &vcode.blocks[bi];
         let mb = bi as MBlock;
-        asm.bind_label(block_labels[bi]);
+        let align_loop_hdr = !cfg.opt_size
+            && !frame.is_naked
+            && shrink_wrap.is_none()
+            && !skip_empty_jmp[bi]
+            && !blk.cold
+            && blk.loop_depth >= 1
+            && emit_pos > 0
+            && vcode.blocks[emit_order[emit_pos - 1]].loop_depth < blk.loop_depth;
+        if align_loop_hdr {
+            asm.bind_aligned_label(block_labels[bi], 16);
+        } else {
+            asm.bind_label(block_labels[bi]);
+        }
         if skip_empty_jmp[bi] {
             continue;
         }

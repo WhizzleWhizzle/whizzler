@@ -20,12 +20,16 @@ use crate::passes::util::{
     operand_pool_span, unlink_inst_clean, value_use_counts,
 };
 
+#[path = "instcombine_range.rs"]
+mod instcombine_range;
+
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;
     changed |= fold_const_overflow_extract(func);
     changed |= fold_fdiv_pow2(func);
     changed |= narrow_zext_bool_phi_trunc(func);
     changed |= fold_select_neg_sge_zero(func);
+    changed |= instcombine_range::run(func);
     changed |= fold_abs_zero_icmp(func);
     changed |= fold_sign_bit_lshr_icmp(func);
     changed |= fold_ascii_case_alpha_range(func);

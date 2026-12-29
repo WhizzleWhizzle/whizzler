@@ -1,0 +1,1454 @@
+//! Dominating range-aware folds and self-loop recurrence optimizations for `InstCombinePass`.
+//!
+//! 1. Dominating non-negative `SRem`/`SDiv` by positive power-of-two constants -> `And`/`LShr`.
+//! 2. Dominating-range & signed-lower-bound sentinel `Select(cond, expr, neg) >=s 0` folding
+//!    (covering `Sub(x, c)` under `x >=s c` and `SRem(x, k) >s 0 => x >=s 1`) plus same-depth
+//!    single-use `ICmp` sinking before `Branch`.
+//! 3. Bit-exact associative loop-carried `SMax`/`SMin`/`UMax`/`UMin` reassociation and
+//!    pure loop-backedge `Load` sinking past its paired `Phi`'s last use.
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{
+    BlockId, Function, ICmpPred, InstFlags, InstId, InstLink, Opcode, TypeId, ValueId,
+};
+
+use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
+use crate::passes::util::{
+    batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
+    insert_const_int_before, mask_bits, value_use_counts,
+};
+
+use super::{def_inst_id, replace_uses_dominated_by, sign_extend_u128};
+
+pub(super) fn run(func: &mut Function) -> bool {
+    let mut changed = false;
+    changed |= fold_dom_srem_sdiv_pow2(func);
+    changed |= fold_select_neg_sge_zero_dom(func);
+    changed |= fold_dom_icmp_branch_const(func);
+    changed |= reassociate_loop_minmax_and_sink_phi_load(func);
+    changed
+}
+
+fn move_inst_before(func: &mut Function, iid: InstId, before: InstId) {
+    if iid == before || func.inst_links[iid.index()].next == before {
+        return;
+    }
+    func.unlink_inst(iid);
+    let bb = func.inst_links[before.index()].block;
+    let prev = func.inst_links[before.index()].prev;
+    func.inst_links[iid.index()] = InstLink {
+        prev,
+        next: before,
+        block: bb,
+    };
+    func.inst_links[before.index()].prev = iid;
+    if prev.is_valid() {
+        func.inst_links[prev.index()].next = iid;
+    } else {
+        func.blocks[bb.index()].first_inst = iid;
+    }
+}
+
+/// Tightens signed interval `[lo, hi]` for `x` in `bounds`.
+fn tighten_signed(bounds: &mut FxHashMap<ValueId, (i128, i128)>, x: ValueId, lo: i128, hi: i128) {
+    bounds
+        .entry(x)
+        .and_modify(|e| {
+            e.0 = e.0.max(lo);
+            e.1 = e.1.min(hi);
+        })
+        .or_insert((lo, hi));
+}
+
+fn invert_pred(p: ICmpPred) -> ICmpPred {
+    match p {
+        ICmpPred::Eq => ICmpPred::Ne,
+        ICmpPred::Ne => ICmpPred::Eq,
+        ICmpPred::Slt => ICmpPred::Sge,
+        ICmpPred::Sle => ICmpPred::Sgt,
+        ICmpPred::Sgt => ICmpPred::Sle,
+        ICmpPred::Sge => ICmpPred::Slt,
+        ICmpPred::Ult => ICmpPred::Uge,
+        ICmpPred::Ule => ICmpPred::Ugt,
+        ICmpPred::Ugt => ICmpPred::Ule,
+        ICmpPred::Uge => ICmpPred::Ult,
+    }
+}
+
+fn swap_pred(p: ICmpPred) -> ICmpPred {
+    match p {
+        ICmpPred::Slt => ICmpPred::Sgt,
+        ICmpPred::Sle => ICmpPred::Sge,
+        ICmpPred::Sgt => ICmpPred::Slt,
+        ICmpPred::Sge => ICmpPred::Sle,
+        ICmpPred::Ult => ICmpPred::Ugt,
+        ICmpPred::Ule => ICmpPred::Uge,
+        ICmpPred::Ugt => ICmpPred::Ult,
+        ICmpPred::Uge => ICmpPred::Ule,
+        other => other,
+    }
+}
+
+/// Collects sound signed interval bounds `[lo, hi]` implied by `cond == assumed_true`
+/// for `w`-bit integers (`8 <= w <= 64`).
+fn collect_signed_bounds_from_cond(
+    func: &Function,
+    cond: ValueId,
+    assumed_true: bool,
+    w: u8,
+    depth: u8,
+    bounds: &mut FxHashMap<ValueId, (i128, i128)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Some((_, inst)) = def_inst_id(func, cond) else {
+        return;
+    };
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::And if assumed_true && ops.len() >= 2 => {
+            collect_signed_bounds_from_cond(
+                func,
+                ValueId::new(ops[0]),
+                true,
+                w,
+                depth - 1,
+                bounds,
+            );
+            collect_signed_bounds_from_cond(
+                func,
+                ValueId::new(ops[1]),
+                true,
+                w,
+                depth - 1,
+                bounds,
+            );
+        }
+        Opcode::Or if !assumed_true && ops.len() >= 2 => {
+            collect_signed_bounds_from_cond(
+                func,
+                ValueId::new(ops[0]),
+                false,
+                w,
+                depth - 1,
+                bounds,
+            );
+            collect_signed_bounds_from_cond(
+                func,
+                ValueId::new(ops[1]),
+                false,
+                w,
+                depth - 1,
+                bounds,
+            );
+        }
+        Opcode::Not if !ops.is_empty() => {
+            collect_signed_bounds_from_cond(
+                func,
+                ValueId::new(ops[0]),
+                !assumed_true,
+                w,
+                depth - 1,
+                bounds,
+            );
+        }
+        Opcode::ICmp if ops.len() >= 2 => {
+            let Some(mut pred) = ICmpPred::from_u16(inst.aux) else {
+                return;
+            };
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if func.value_type(a).and_then(|t| t.int_bits()) != Some(w) {
+                return;
+            }
+            if !assumed_true {
+                pred = invert_pred(pred);
+            }
+            let mask = mask_bits(u128::MAX, w);
+            let (x, c_u, p) = if let Some((cv, cw)) = const_int_of(func, b)
+                && cw == w
+            {
+                (a, cv & mask, pred)
+            } else if let Some((cv, cw)) = const_int_of(func, a)
+                && cw == w
+            {
+                (b, cv & mask, swap_pred(pred))
+            } else {
+                return;
+            };
+            let s_min = -(1i128 << (w - 1));
+            let s_max = (1i128 << (w - 1)) - 1;
+            let c_s = sign_extend_u128(c_u, w);
+
+            match p {
+                ICmpPred::Ult if c_u <= (s_max as u128) + 1 && c_u > 0 => {
+                    tighten_signed(bounds, x, 0, (c_u - 1) as i128);
+                }
+                ICmpPred::Ule if c_u <= s_max as u128 => {
+                    tighten_signed(bounds, x, 0, c_u as i128);
+                }
+                ICmpPred::Sge => {
+                    tighten_signed(bounds, x, c_s, s_max);
+                }
+                ICmpPred::Sgt if c_s < s_max => {
+                    tighten_signed(bounds, x, c_s + 1, s_max);
+                }
+                ICmpPred::Sle => {
+                    tighten_signed(bounds, x, s_min, c_s);
+                }
+                ICmpPred::Slt if c_s > s_min => {
+                    tighten_signed(bounds, x, s_min, c_s - 1);
+                }
+                ICmpPred::Eq => {
+                    tighten_signed(bounds, x, c_s, c_s);
+                }
+                _ => {}
+            }
+
+            // `SRem(v, k) >s 0` (for `k != 0`) strictly implies `v >=s 1` because signed
+            // remainder has the sign of the dividend `v` (negative `v` yields `<= 0`).
+            // Similarly `And(v, m) >s 0` / `Ne(And(v, m), 0)` when `v >= 0` implies `v >= 1`.
+            if let Some((_, x_inst)) = def_inst_id(func, x) {
+                let xops = func.inst_raw_operands(&x_inst);
+                if x_inst.op == Opcode::SRem
+                    && xops.len() >= 2
+                    && const_int_of(func, ValueId::new(xops[1]))
+                        .is_some_and(|(k, kw)| kw == w && (k & mask) != 0)
+                {
+                    let dividend = ValueId::new(xops[0]);
+                    let rem_pos = matches!(p, ICmpPred::Sgt if c_s >= 0)
+                        || matches!(p, ICmpPred::Sge if c_s >= 1);
+                    if rem_pos {
+                        tighten_signed(bounds, dividend, 1, s_max);
+                    }
+                } else if x_inst.op == Opcode::And && xops.len() >= 2 {
+                    let (lhs, rhs) = (ValueId::new(xops[0]), ValueId::new(xops[1]));
+                    let non_zero = matches!(p, ICmpPred::Sgt if c_s >= 0)
+                        || matches!(p, ICmpPred::Sge if c_s >= 1)
+                        || matches!(p, ICmpPred::Ne if c_u == 0)
+                        || matches!(p, ICmpPred::Ugt if c_u == 0);
+                    if non_zero {
+                        // If `and(v, mask) != 0` and `v >= 0` is already known elsewhere,
+                        // `v` cannot be `0`. Record `v >= 1` ONLY when `v` is already known >= 0.
+                        for cand in [lhs, rhs] {
+                            if let Some(&(lo, _)) = bounds.get(&cand)
+                                && lo >= 0
+                            {
+                                tighten_signed(bounds, cand, 1, s_max);
+                            }
+                        }
+                    }
+                    // If `0 <= v <= hi` and `and(v, 2^s - 1) <= r` with `0 <= r < 2^s - 1`
+                    // and `(hi & mask) > r`, then `v <= (hi & !mask) + r`.
+                    let upper_rem = match p {
+                        ICmpPred::Sle if c_s >= 0 => Some(c_s as u128),
+                        ICmpPred::Slt if c_s >= 1 => Some((c_s - 1) as u128),
+                        ICmpPred::Ule if c_u <= s_max as u128 => Some(c_u),
+                        ICmpPred::Ult if c_u >= 1 && c_u <= (s_max as u128) + 1 => Some(c_u - 1),
+                        ICmpPred::Eq if c_s >= 0 => Some(c_s as u128),
+                        _ => None,
+                    };
+                    if let Some(r) = upper_rem {
+                        let pair = if let Some((mv, mw)) = const_int_of(func, rhs)
+                            && mw == w
+                        {
+                            Some((lhs, mv & mask))
+                        } else if let Some((mv, mw)) = const_int_of(func, lhs)
+                            && mw == w
+                        {
+                            Some((rhs, mv & mask))
+                        } else {
+                            None
+                        };
+                        if let Some((cand, m)) = pair
+                            && m > 0
+                            && m <= s_max as u128
+                            && (m & (m + 1)) == 0
+                            && r < m
+                            && let Some(&(lo, hi)) = bounds.get(&cand)
+                            && lo >= 0
+                            && hi >= lo
+                        {
+                            let hi_u = hi as u128;
+                            if (hi_u & m) > r {
+                                let new_hi = ((hi_u & !m) + r) as i128;
+                                tighten_signed(bounds, cand, lo, new_hi);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Walks up the dominator tree from `bb` (up to 16 ancestors) and collects signed bounds
+/// established by dominating single-predecessor `Branch` guards in top-down order so
+/// outer range facts (e.g. `Ult(i, 1024)`) are available when tightening inner `And` guards.
+fn collect_dominating_signed_bounds(
+    func: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    bb: BlockId,
+    w: u8,
+    bounds: &mut FxHashMap<ValueId, (i128, i128)>,
+) {
+    let mut guards: [(ValueId, bool); 16] = [(ValueId::INVALID, false); 16];
+    let mut count = 0usize;
+    let mut cur = bb;
+    for _ in 0..16 {
+        let preds = cfg.preds(cur);
+        if preds.len() == 1 {
+            let pred = preds[0];
+            let term_id = func.blocks[pred.index()].last_inst;
+            if term_id.is_valid() {
+                let term = func.insts[term_id.index()];
+                if term.op == Opcode::Branch {
+                    let bops = func.inst_raw_operands(&term);
+                    if bops.len() >= 3 && bops[1] != bops[2] {
+                        let cond = ValueId::new(bops[0]);
+                        let taken = BlockId::new(bops[1]);
+                        let not_taken = BlockId::new(bops[2]);
+                        if cur == taken {
+                            guards[count] = (cond, true);
+                            count += 1;
+                        } else if cur == not_taken {
+                            guards[count] = (cond, false);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(idom) = dom.idom(cur) else {
+            break;
+        };
+        if idom == cur {
+            break;
+        }
+        cur = idom;
+    }
+    for &(cond, assumed_true) in guards[..count].iter().rev() {
+        collect_signed_bounds_from_cond(func, cond, assumed_true, w, 4, bounds);
+    }
+}
+
+fn eval_signed_interval(
+    func: &Function,
+    v: ValueId,
+    w: u8,
+    bounds: &FxHashMap<ValueId, (i128, i128)>,
+    depth: u8,
+) -> Option<(i128, i128)> {
+    let s_min = -(1i128 << (w - 1));
+    let s_max = (1i128 << (w - 1)) - 1;
+    let mask = mask_bits(u128::MAX, w);
+    let mut best = bounds.get(&v).copied();
+    if let Some((c, cw)) = const_int_of(func, v)
+        && cw == w
+    {
+        let cs = sign_extend_u128(c & mask, w);
+        best = Some(best.map_or((cs, cs), |(lo, hi)| (lo.max(cs), hi.min(cs))));
+    }
+    if depth == 0 {
+        return best.filter(|&(lo, hi)| lo <= hi);
+    }
+    let computed = if let Some((_, inst)) = def_inst_id(func, v) {
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::Add if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let ia = eval_signed_interval(func, a, w, bounds, depth - 1);
+                let ib = eval_signed_interval(func, b, w, bounds, depth - 1);
+                ia.zip(ib).and_then(|((alo, ahi), (blo, bhi))| {
+                    let lo = alo.checked_add(blo)?;
+                    let hi = ahi.checked_add(bhi)?;
+                    (lo >= s_min && hi <= s_max).then_some((lo, hi))
+                })
+            }
+            Opcode::Sub if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let ia = eval_signed_interval(func, a, w, bounds, depth - 1);
+                let ib = eval_signed_interval(func, b, w, bounds, depth - 1);
+                ia.zip(ib).and_then(|((alo, ahi), (blo, bhi))| {
+                    let lo = alo.checked_sub(bhi)?;
+                    let hi = ahi.checked_sub(blo)?;
+                    (lo >= s_min && hi <= s_max).then_some((lo, hi))
+                })
+            }
+            Opcode::And if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let ia = eval_signed_interval(func, a, w, bounds, depth - 1);
+                let ib = eval_signed_interval(func, b, w, bounds, depth - 1);
+                match (ia, ib) {
+                    (Some((alo, ahi)), Some((blo, bhi))) if alo >= 0 && blo >= 0 => {
+                        Some((0, ahi.min(bhi)))
+                    }
+                    (Some((alo, ahi)), _) if alo >= 0 => Some((0, ahi)),
+                    (_, Some((blo, bhi))) if blo >= 0 => Some((0, bhi)),
+                    _ => None,
+                }
+            }
+            Opcode::LShr if ops.len() >= 2 => {
+                if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
+                    && sh >= 1
+                    && sh < u128::from(w)
+                {
+                    let hi = (mask >> (sh as u32)) as i128;
+                    Some((0, hi.min(s_max)))
+                } else {
+                    None
+                }
+            }
+            Opcode::ZExt if !ops.is_empty() => func
+                .value_type(ValueId::new(ops[0]))
+                .and_then(|t| t.int_bits())
+                .filter(|&sw| sw < w)
+                .map(|sw| (0, mask_bits(u128::MAX, sw) as i128)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let merged = match (best, computed) {
+        (Some((l1, h1)), Some((l2, h2))) => Some((l1.max(l2), h1.min(h2))),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    merged.filter(|&(lo, hi)| lo <= hi)
+}
+
+/// Folds `SRem(x, 2^s)` -> `And(x, 2^s - 1)` and `SDiv(x, 2^s)` -> `LShr(x, s)`
+/// whenever dominating branch guards (e.g. slice bounds checks `Ult(x, len)`) prove `x >=s 0`.
+fn fold_dom_srem_sdiv_pow2(func: &mut Function) -> bool {
+    struct Cand {
+        bb: BlockId,
+        iid: InstId,
+        op: Opcode,
+        lhs: ValueId,
+        ty: TypeId,
+        w: u8,
+        pow2: u128,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if !matches!(inst.op, Opcode::SRem | Opcode::SDiv) || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(ty) = func.value_type(inst.result) else {
+                continue;
+            };
+            let Some(w) = ty.int_bits() else {
+                continue;
+            };
+            if !(8..=64).contains(&w) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let mask = mask_bits(u128::MAX, w);
+            let Some((c, cw)) = const_int_of(func, ValueId::new(ops[1])) else {
+                continue;
+            };
+            let cm = c & mask;
+            let s_max = (1u128 << (w - 1)) - 1;
+            if cw == w && cm >= 2 && cm <= s_max && cm.is_power_of_two() {
+                cands.push(Cand {
+                    bb,
+                    iid,
+                    op: inst.op,
+                    lhs: ValueId::new(ops[0]),
+                    ty,
+                    w,
+                    pow2: cm,
+                });
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    let cfg = CfgInfo::compute(func);
+    let dom = DomTree::compute(func, &cfg);
+    let mut changed = false;
+    for c in cands {
+        let mut bounds = FxHashMap::default();
+        collect_dominating_signed_bounds(func, &cfg, &dom, c.bb, c.w, &mut bounds);
+        let Some((lo, _)) = eval_signed_interval(func, c.lhs, c.w, &bounds, 3) else {
+            continue;
+        };
+        if lo < 0 {
+            continue;
+        }
+        let (new_op, imm) = if c.op == Opcode::SRem {
+            (Opcode::And, c.pow2 - 1)
+        } else {
+            (Opcode::LShr, u128::from(c.pow2.trailing_zeros()))
+        };
+        let cv = insert_const_int_before(func, c.iid, c.ty, imm);
+        let (os, ol) = func.push_operands(&[c.lhs.raw(), cv.raw()]);
+        let slot = &mut func.insts[c.iid.index()];
+        slot.op = new_op;
+        slot.flags = InstFlags::NONE;
+        slot.ops_start = os;
+        slot.ops_len = ol;
+        slot.aux = 0;
+        changed = true;
+    }
+    changed
+}
+
+/// Dominating-range + signed-lower-bound sentinel `Select(cond, non_neg, neg) >=s 0` folding
+/// with same-depth single-use `ICmp` sinking before `Branch`.
+fn fold_select_neg_sge_zero_dom(func: &mut Function) -> bool {
+    struct Match {
+        bb: BlockId,
+        cmp_iid: InstId,
+        cmp_res: ValueId,
+        sel_iid: InstId,
+        sel_res: ValueId,
+        cond: ValueId,
+        non_neg_val: ValueId,
+        equals_cond: bool,
+        non_neg_when_cmp_true: bool,
+    }
+    let mut has_cand = false;
+    for inst in &func.insts {
+        if inst.op == Opcode::ICmp
+            && inst.result.is_valid()
+            && matches!(
+                ICmpPred::from_u16(inst.aux),
+                Some(ICmpPred::Sge | ICmpPred::Slt | ICmpPred::Sgt | ICmpPred::Sle)
+            )
+        {
+            has_cand = true;
+            break;
+        }
+    }
+    if !has_cand {
+        return false;
+    }
+
+    let mut cfg_dom: Option<(CfgInfo, DomTree)> = None;
+    let mut matches: Vec<Match> = Vec::new();
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::ICmp || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(pred) = ICmpPred::from_u16(inst.aux) else {
+                continue;
+            };
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let Some(w) = func.value_type(a).and_then(|t| t.int_bits()) else {
+                continue;
+            };
+            if !(8..=64).contains(&w) {
+                continue;
+            }
+            let mask = mask_bits(u128::MAX, w);
+            let norm = if let Some((c, cw)) = const_int_of(func, b)
+                && cw == w
+            {
+                let cm = c & mask;
+                match (pred, cm) {
+                    (ICmpPred::Sge, 0) => Some((a, true)),
+                    (ICmpPred::Slt, 0) => Some((a, false)),
+                    (ICmpPred::Sgt, m) if m == mask => Some((a, true)),
+                    (ICmpPred::Sle, m) if m == mask => Some((a, false)),
+                    _ => None,
+                }
+            } else if let Some((c, cw)) = const_int_of(func, a)
+                && cw == w
+            {
+                let cm = c & mask;
+                match (pred, cm) {
+                    (ICmpPred::Sle, 0) => Some((b, true)),
+                    (ICmpPred::Sgt, 0) => Some((b, false)),
+                    (ICmpPred::Slt, m) if m == mask => Some((b, true)),
+                    (ICmpPred::Sge, m) if m == mask => Some((b, false)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some((sel_val, is_ge_zero)) = norm else {
+                continue;
+            };
+            let Some((sel_iid, sel_inst)) = def_inst_id(func, sel_val) else {
+                continue;
+            };
+            if sel_inst.op != Opcode::Select {
+                continue;
+            }
+            let sops = func.inst_raw_operands(&sel_inst);
+            if sops.len() < 3 {
+                continue;
+            }
+            let (cond, t_val, f_val) = (
+                ValueId::new(sops[0]),
+                ValueId::new(sops[1]),
+                ValueId::new(sops[2]),
+            );
+            let (neg_on_true, non_neg_val) = if let Some((tc, tw)) = const_int_of(func, t_val)
+                && tw == w
+                && sign_extend_u128(tc, w) < 0
+            {
+                (true, f_val)
+            } else if let Some((fc, fw)) = const_int_of(func, f_val)
+                && fw == w
+                && sign_extend_u128(fc, w) < 0
+            {
+                (false, t_val)
+            } else {
+                continue;
+            };
+
+            let (cfg, dom) = cfg_dom.get_or_insert_with(|| {
+                let c = CfgInfo::compute(func);
+                let d = DomTree::compute(func, &c);
+                (c, d)
+            });
+            let mut bounds = FxHashMap::default();
+            collect_dominating_signed_bounds(func, cfg, dom, bb, w, &mut bounds);
+            collect_signed_bounds_from_cond(func, cond, !neg_on_true, w, 4, &mut bounds);
+            let Some((lo, _hi)) = eval_signed_interval(func, non_neg_val, w, &bounds, 4) else {
+                continue;
+            };
+            if lo < 0 {
+                continue;
+            }
+            let equals_cond = neg_on_true ^ is_ge_zero;
+            matches.push(Match {
+                bb,
+                cmp_iid: iid,
+                cmp_res: inst.result,
+                sel_iid,
+                sel_res: sel_val,
+                cond,
+                non_neg_val,
+                equals_cond,
+                non_neg_when_cmp_true: is_ge_zero,
+            });
+        }
+    }
+    if matches.is_empty() {
+        return false;
+    }
+
+    let (cfg, dom) = cfg_dom.unwrap();
+    let loops = LoopForest::compute(func, &cfg, &dom);
+    let uses = value_use_counts(func);
+    let mut repl_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead_insts: Vec<InstId> = Vec::new();
+    let mut cand_dead_selects: Vec<(InstId, ValueId)> = Vec::new();
+    let mut sink_icmps: Vec<(InstId, InstId)> = Vec::new();
+
+    for m in matches {
+        let last_iid = func.blocks[m.bb.index()].last_inst;
+        let sole_branch = uses.get(m.cmp_res.index()).copied().unwrap_or(0) == 1
+            && last_iid.is_valid()
+            && func.insts[last_iid.index()].op == Opcode::Branch
+            && func.inst_raw_operands(&func.insts[last_iid.index()]).len() >= 3
+            && ValueId::new(func.inst_raw_operands(&func.insts[last_iid.index()])[0]) == m.cmp_res;
+
+        if sole_branch {
+            let bops = func.inst_raw_operands(&func.insts[last_iid.index()]);
+            let orig_then = BlockId::new(bops[1]);
+            let orig_else = BlockId::new(bops[2]);
+            let (new_then, new_else) = if m.equals_cond {
+                (orig_then, orig_else)
+            } else {
+                (orig_else, orig_then)
+            };
+            let (os, ol) = func.push_operands(&[m.cond.raw(), new_then.raw(), new_else.raw()]);
+            func.insts[last_iid.index()].ops_start = os;
+            func.insts[last_iid.index()].ops_len = ol;
+            if !m.equals_cond {
+                for bw in &mut func.branch_weights {
+                    if bw.0 == m.bb {
+                        std::mem::swap(&mut bw.1, &mut bw.2);
+                    }
+                }
+            }
+            dead_insts.push(m.cmp_iid);
+
+            if orig_then != orig_else {
+                let non_neg_bb = if m.non_neg_when_cmp_true {
+                    orig_then
+                } else {
+                    orig_else
+                };
+                if non_neg_bb != m.bb && cfg.preds(non_neg_bb) == [m.bb] {
+                    replace_uses_dominated_by(func, &dom, non_neg_bb, m.sel_res, m.non_neg_val);
+                    cand_dead_selects.push((m.sel_iid, m.sel_res));
+                }
+            }
+
+            // If `m.cond` is a pure `ICmp` in a strictly dominating block in the exact same
+            // innermost loop whose only remaining consumer will be this `Branch` (once the
+            // sentinel `Select` is unlinked), sink it right before `Branch` for `cmp + jcc`.
+            if let Some((cond_iid, cond_inst)) = def_inst_id(func, m.cond)
+                && cond_inst.op == Opcode::ICmp
+            {
+                let cond_bb = func.inst_links[cond_iid.index()].block;
+                if cond_bb.is_valid()
+                    && cond_bb != m.bb
+                    && loops.loop_of(cond_bb) == loops.loop_of(m.bb)
+                {
+                    sink_icmps.push((cond_iid, last_iid));
+                }
+            }
+        } else if m.equals_cond {
+            repl_map.insert(m.cmp_res, m.cond);
+            dead_insts.push(m.cmp_iid);
+        } else {
+            let (os, ol) = func.push_operands(&[m.cond.raw()]);
+            let slot = &mut func.insts[m.cmp_iid.index()];
+            slot.op = Opcode::Not;
+            slot.flags = InstFlags::NONE;
+            slot.ops_start = os;
+            slot.ops_len = ol;
+            slot.aux = 0;
+        }
+    }
+
+    if !repl_map.is_empty() {
+        batch_replace_uses(func, &repl_map);
+    }
+    if !dead_insts.is_empty() {
+        batch_unlink_insts_clean(func, &dead_insts);
+    }
+    // Immediately unlink sentinel `Select` instructions that became dead so their condition
+    // `ICmp` drops to single-use and can sink right before `Branch`.
+    if !cand_dead_selects.is_empty() {
+        let mid_uses = value_use_counts(func);
+        let mut dead_sels: Vec<InstId> = Vec::new();
+        for (sel_iid, sel_res) in cand_dead_selects {
+            if func.inst_links[sel_iid.index()].block.is_valid()
+                && mid_uses.get(sel_res.index()).copied().unwrap_or(0) == 0
+            {
+                dead_sels.push(sel_iid);
+            }
+        }
+        if !dead_sels.is_empty() {
+            batch_unlink_insts_clean(func, &dead_sels);
+        }
+    }
+    if !sink_icmps.is_empty() {
+        let post_uses = value_use_counts(func);
+        for (cond_iid, br_iid) in sink_icmps {
+            if !func.inst_links[cond_iid.index()].block.is_valid()
+                || !func.inst_links[br_iid.index()].block.is_valid()
+            {
+                continue;
+            }
+            let cv = func.insts[cond_iid.index()].result;
+            if post_uses.get(cv.index()).copied().unwrap_or(0) == 1 {
+                move_inst_before(func, cond_iid, br_iid);
+            }
+        }
+    }
+    true
+}
+
+/// Folds `Branch(ICmp(pred, x, const))` conditions whose outcome is statically proven true or
+/// false by dominating branch guards and signed interval arithmetic (e.g., slice bounds checks
+/// `Ult(i + 1, 1024)` guarded by `Ult(i, 1024)` + `And(i, 31) < 31`).
+fn fold_dom_icmp_branch_const(func: &mut Function) -> bool {
+    struct Cand {
+        bb: BlockId,
+        cmp_iid: InstId,
+        cmp_res: ValueId,
+        x: ValueId,
+        pred: ICmpPred,
+        c_u: u128,
+        w: u8,
+    }
+    let mut cands: Vec<Cand> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let term_id = func.blocks[bi].last_inst;
+        if !term_id.is_valid() {
+            continue;
+        }
+        let term = func.insts[term_id.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let bops = func.inst_raw_operands(&term);
+        if bops.len() < 3 || bops[1] == bops[2] {
+            continue;
+        }
+        let cond = ValueId::new(bops[0]);
+        let Some((cmp_iid, cmp)) = def_inst_id(func, cond) else {
+            continue;
+        };
+        if cmp.op != Opcode::ICmp || func.inst_links[cmp_iid.index()].block != bb {
+            continue;
+        }
+        let Some(pred) = ICmpPred::from_u16(cmp.aux) else {
+            continue;
+        };
+        let cops = func.inst_raw_operands(&cmp);
+        if cops.len() < 2 {
+            continue;
+        }
+        let (a, b) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+        let Some(w) = func.value_type(a).and_then(|t| t.int_bits()) else {
+            continue;
+        };
+        if !(8..=64).contains(&w) {
+            continue;
+        }
+        let mask = mask_bits(u128::MAX, w);
+        let norm = if let Some((cv, cw)) = const_int_of(func, b)
+            && cw == w
+        {
+            Some((a, pred, cv & mask))
+        } else if let Some((cv, cw)) = const_int_of(func, a)
+            && cw == w
+        {
+            Some((b, swap_pred(pred), cv & mask))
+        } else {
+            None
+        };
+        if let Some((x, p, c_u)) = norm {
+            cands.push(Cand {
+                bb,
+                cmp_iid,
+                cmp_res: cmp.result,
+                x,
+                pred: p,
+                c_u,
+                w,
+            });
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    let cfg = CfgInfo::compute(func);
+    let dom = DomTree::compute(func, &cfg);
+    let mut repl_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead_insts: Vec<InstId> = Vec::new();
+    for c in cands {
+        if c.bb != BlockId::new(0) && dom.idom(c.bb).is_none() {
+            continue;
+        }
+        let mut bounds = FxHashMap::default();
+        collect_dominating_signed_bounds(func, &cfg, &dom, c.bb, c.w, &mut bounds);
+        if bounds.values().any(|&(lo, hi)| lo > hi) {
+            continue;
+        }
+        let Some((lo, hi)) = eval_signed_interval(func, c.x, c.w, &bounds, 4) else {
+            continue;
+        };
+        let c_s = sign_extend_u128(c.c_u, c.w);
+        let known = match c.pred {
+            ICmpPred::Slt => {
+                if hi < c_s {
+                    Some(true)
+                } else if lo >= c_s {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Sle => {
+                if hi <= c_s {
+                    Some(true)
+                } else if lo > c_s {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Sgt => {
+                if lo > c_s {
+                    Some(true)
+                } else if hi <= c_s {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Sge => {
+                if lo >= c_s {
+                    Some(true)
+                } else if hi < c_s {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Eq => {
+                if lo == hi && lo == c_s {
+                    Some(true)
+                } else if c_s < lo || c_s > hi {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Ne => {
+                if c_s < lo || c_s > hi {
+                    Some(true)
+                } else if lo == hi && lo == c_s {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Ult if lo >= 0 => {
+                if (hi as u128) < c.c_u {
+                    Some(true)
+                } else if (lo as u128) >= c.c_u {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Ule if lo >= 0 => {
+                if (hi as u128) <= c.c_u {
+                    Some(true)
+                } else if (lo as u128) > c.c_u {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Ugt if lo >= 0 => {
+                if (lo as u128) > c.c_u {
+                    Some(true)
+                } else if (hi as u128) <= c.c_u {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            ICmpPred::Uge if lo >= 0 => {
+                if (lo as u128) >= c.c_u {
+                    Some(true)
+                } else if (hi as u128) < c.c_u {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(val) = known {
+            let cv = insert_const_int_before(func, c.cmp_iid, TypeId::I1, u128::from(val));
+            repl_map.insert(c.cmp_res, cv);
+            dead_insts.push(c.cmp_iid);
+        }
+    }
+    if repl_map.is_empty() {
+        return false;
+    }
+    batch_replace_uses(func, &repl_map);
+    batch_unlink_insts_clean(func, &dead_insts);
+    true
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MinMaxOp {
+    SMax,
+    SMin,
+    UMax,
+    UMin,
+}
+
+impl MinMaxOp {
+    fn pred(self) -> ICmpPred {
+        match self {
+            Self::SMax => ICmpPred::Sgt,
+            Self::SMin => ICmpPred::Slt,
+            Self::UMax => ICmpPred::Ugt,
+            Self::UMin => ICmpPred::Ult,
+        }
+    }
+}
+
+/// Recognizes integer `Select(ICmp(pred, a, b), a, b)` (and swapped arm order).
+fn match_int_minmax(
+    func: &Function,
+    sel_iid: InstId,
+) -> Option<(MinMaxOp, InstId, ValueId, ValueId)> {
+    let sel = func.insts[sel_iid.index()];
+    if sel.op != Opcode::Select || !sel.result.is_valid() {
+        return None;
+    }
+    let ty = func.value_type(sel.result)?;
+    ty.int_bits()?;
+    let sops = func.inst_raw_operands(&sel);
+    if sops.len() < 3 {
+        return None;
+    }
+    let (cond, tv, fv) = (
+        ValueId::new(sops[0]),
+        ValueId::new(sops[1]),
+        ValueId::new(sops[2]),
+    );
+    let (cmp_iid, cmp) = def_inst_id(func, cond)?;
+    if cmp.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(cmp.aux)?;
+    let cops = func.inst_raw_operands(&cmp);
+    if cops.len() < 2 {
+        return None;
+    }
+    let (ca, cb) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    let norm_pred = if (ca, cb) == (tv, fv) {
+        pred
+    } else if (ca, cb) == (fv, tv) {
+        invert_pred(pred)
+    } else {
+        return None;
+    };
+    let kind = match norm_pred {
+        ICmpPred::Sgt | ICmpPred::Sge => MinMaxOp::SMax,
+        ICmpPred::Slt | ICmpPred::Sle => MinMaxOp::SMin,
+        ICmpPred::Ugt | ICmpPred::Uge => MinMaxOp::UMax,
+        ICmpPred::Ult | ICmpPred::Ule => MinMaxOp::UMin,
+        _ => return None,
+    };
+    Some((kind, cmp_iid, tv, fv))
+}
+
+fn depends_on_val_in_block(
+    func: &Function,
+    bb: BlockId,
+    start: ValueId,
+    target: ValueId,
+    depth: u8,
+) -> bool {
+    if start == target {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Some((iid, inst)) = def_inst_id(func, start) else {
+        return false;
+    };
+    if func.inst_links[iid.index()].block != bb || inst.op == Opcode::Phi {
+        return false;
+    }
+    let mut found = false;
+    for_each_inst_value_use(func, &inst, |u| {
+        if !found && depends_on_val_in_block(func, bb, u, target, depth - 1) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Optimizes single-block self-loops:
+/// 1. Reassociates `op(x, op(y, z))` -> `op(op(x, y), z)` for integer `SMax`/`SMin`/`UMax`/`UMin`
+///    when `z` carries a loop-`Phi` recurrence fed by the outer `op` and `x`/`y` are independent,
+///    shortening the loop-carried critical path without changing any bit result.
+/// 2. Sinks a pure non-volatile `Load` feeding a `Phi` backedge past the last use of that `Phi`
+///    (before the `Load`'s first use) so regalloc coalesces the `Phi` with zero backedge copies.
+fn reassociate_loop_minmax_and_sink_phi_load(func: &mut Function) -> bool {
+    let mut changed = false;
+    let mut uses_cache: Option<Vec<u32>> = None;
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if func.blocks[bi].cold {
+            continue;
+        }
+        let term_id = func.blocks[bi].last_inst;
+        if !term_id.is_valid() {
+            continue;
+        }
+        let term = func.insts[term_id.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let bops = func.inst_raw_operands(&term);
+        if bops.len() < 3
+            || (BlockId::new(bops[1]) != bb && BlockId::new(bops[2]) != bb)
+        {
+            continue;
+        }
+
+        // Collect `(phi_result, backedge_val)` pairs in this self-loop block.
+        let mut self_phis: Vec<(ValueId, ValueId)> = Vec::new();
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Phi {
+                break;
+            }
+            let mut back_v = None;
+            func.for_each_phi_incoming(&inst, |pred, inc| {
+                if pred == bb {
+                    back_v = Some(inc);
+                }
+            });
+            if let Some(bv) = back_v {
+                self_phis.push((inst.result, bv));
+            }
+        }
+        if self_phis.is_empty() {
+            continue;
+        }
+
+        // 1. Associative loop-carried MinMax reassociation.
+        let mut reassoc: Vec<(InstId, InstId, InstId, InstId, MinMaxOp, ValueId, ValueId, ValueId)> =
+            Vec::new();
+        let mut used_outer: FxHashSet<InstId> = FxHashSet::default();
+        for &(phi_v, back_v) in &self_phis {
+            let Some((outer_iid, _)) = def_inst_id(func, back_v) else {
+                continue;
+            };
+            if func.inst_links[outer_iid.index()].block != bb || used_outer.contains(&outer_iid) {
+                continue;
+            }
+            let Some((kind, outer_cmp, oa, ob)) = match_int_minmax(func, outer_iid) else {
+                continue;
+            };
+            if oa == ob || func.inst_links[outer_cmp.index()].block != bb {
+                continue;
+            }
+            let uc = uses_cache.get_or_insert_with(|| value_use_counts(func));
+            if uc.get(func.insts[outer_cmp.index()].result.index()).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            // Identify `(x, inner_v)` where `inner_v` is the same `kind` MinMax and its ONLY
+            // two uses are `outer_cmp` and `outer_iid`.
+            let try_orient = |x: ValueId, inner_v: ValueId| -> Option<(InstId, InstId, ValueId, ValueId)> {
+                if depends_on_val_in_block(func, bb, x, phi_v, 8) {
+                    return None;
+                }
+                if uc.get(inner_v.index()).copied().unwrap_or(0) != 2 {
+                    return None;
+                }
+                let (inner_iid, _) = def_inst_id(func, inner_v)?;
+                if func.inst_links[inner_iid.index()].block != bb {
+                    return None;
+                }
+                let (ikind, inner_cmp, ia, ib) = match_int_minmax(func, inner_iid)?;
+                if ikind != kind
+                    || func.inst_links[inner_cmp.index()].block != bb
+                    || uc.get(func.insts[inner_cmp.index()].result.index()).copied().unwrap_or(0) != 1
+                {
+                    return None;
+                }
+                let a_dep = depends_on_val_in_block(func, bb, ia, phi_v, 8);
+                let b_dep = depends_on_val_in_block(func, bb, ib, phi_v, 8);
+                if a_dep && !b_dep {
+                    Some((inner_iid, inner_cmp, ib, ia))
+                } else if b_dep && !a_dep {
+                    Some((inner_iid, inner_cmp, ia, ib))
+                } else {
+                    None
+                }
+            };
+            if let Some((inner_iid, inner_cmp, y, z)) = try_orient(oa, ob) {
+                used_outer.insert(outer_iid);
+                reassoc.push((outer_iid, outer_cmp, inner_iid, inner_cmp, kind, oa, y, z));
+            } else if let Some((inner_iid, inner_cmp, y, z)) = try_orient(ob, oa) {
+                used_outer.insert(outer_iid);
+                reassoc.push((outer_iid, outer_cmp, inner_iid, inner_cmp, kind, ob, y, z));
+            }
+        }
+        for (outer_iid, outer_cmp, inner_iid, inner_cmp, kind, x, y, z) in reassoc {
+            // Rewrite `inner` to `op(x, y)` placed right before `outer_cmp` (Wait: after both x and y,
+            // which are strictly before `inner_iid` or `outer_iid`!). Placing both `inner_cmp` and
+            // `inner_iid` right before `outer_cmp` guarantees both `x` and `y` dominate them AND
+            // `z` is computed independently before `outer_cmp`!
+            let pred = kind.pred() as u16;
+            let (c1_s, c1_l) = func.push_operands(&[x.raw(), y.raw()]);
+            let c1 = &mut func.insts[inner_cmp.index()];
+            c1.aux = pred;
+            c1.ops_start = c1_s;
+            c1.ops_len = c1_l;
+            let c1_res = c1.result;
+            let (s1_s, s1_l) = func.push_operands(&[c1_res.raw(), x.raw(), y.raw()]);
+            let s1 = &mut func.insts[inner_iid.index()];
+            s1.ops_start = s1_s;
+            s1.ops_len = s1_l;
+            let xy_res = s1.result;
+
+            let (c2_s, c2_l) = func.push_operands(&[xy_res.raw(), z.raw()]);
+            let c2 = &mut func.insts[outer_cmp.index()];
+            c2.aux = pred;
+            c2.ops_start = c2_s;
+            c2.ops_len = c2_l;
+            let c2_res = c2.result;
+            let (s2_s, s2_l) = func.push_operands(&[c2_res.raw(), xy_res.raw(), z.raw()]);
+            let s2 = &mut func.insts[outer_iid.index()];
+            s2.ops_start = s2_s;
+            s2.ops_len = s2_l;
+
+            // Move `inner_cmp` and `inner_iid` right before `outer_cmp` so `x` (if defined
+            // after original `inner_iid`) dominates them.
+            move_inst_before(func, inner_cmp, outer_cmp);
+            move_inst_before(func, inner_iid, outer_cmp);
+            uses_cache = None;
+            changed = true;
+        }
+
+        // 2. Sink pure backedge `Load` past last use of its paired `Phi` (before load's first use).
+        let bb_insts: Vec<InstId> = func.block_insts(bb).collect();
+        let mut moves: Vec<(InstId, InstId)> = Vec::new();
+        for &(phi_v, back_v) in &self_phis {
+            let Some((ld_iid, ld_inst)) = def_inst_id(func, back_v) else {
+                continue;
+            };
+            if ld_inst.op != Opcode::Load
+                || ld_inst.flags.contains(InstFlags::VOLATILE)
+                || func.inst_links[ld_iid.index()].block != bb
+            {
+                continue;
+            }
+            let Some(ld_pos) = bb_insts.iter().position(|&id| id == ld_iid) else {
+                continue;
+            };
+            let mut last_phi_use: Option<usize> = None;
+            let mut first_ld_use: Option<usize> = None;
+            for (pos, &iid) in bb_insts.iter().enumerate() {
+                let inst = func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    continue;
+                }
+                for_each_inst_value_use(func, &inst, |u| {
+                    if u == phi_v {
+                        last_phi_use = Some(pos);
+                    }
+                    if u == back_v && first_ld_use.is_none() {
+                        first_ld_use = Some(pos);
+                    }
+                });
+            }
+            let (Some(lp), Some(fl)) = (last_phi_use, first_ld_use) else {
+                continue;
+            };
+            if !(ld_pos < lp && lp < fl) {
+                continue;
+            }
+            let mem_clean = bb_insts[ld_pos + 1..=lp].iter().all(|&iid| {
+                matches!(
+                    classify_inst_effect(func, &func.insts[iid.index()], None),
+                    EffectKind::Pure | EffectKind::ReadOnly
+                )
+            });
+            if mem_clean {
+                moves.push((ld_iid, bb_insts[lp + 1]));
+            }
+        }
+        let mut moved: FxHashSet<InstId> = FxHashSet::default();
+        for (ld_iid, before_iid) in moves {
+            if moved.contains(&before_iid) || moved.contains(&ld_iid) {
+                continue;
+            }
+            move_inst_before(func, ld_iid, before_iid);
+            moved.insert(ld_iid);
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{CallingConv, ICmpPred, InstFlags, ModuleBuilder, Opcode, OptLevel, TypeId, verify_module};
+    use wz_target::TargetSpec;
+
+    use crate::passes::InstCombinePass;
+    use crate::pipeline::{OptPipeline, OptPipelineConfig};
+
+    #[test]
+    fn folds_dom_ult_srem_pow2_and_sub_sentinel_select() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "step_dom",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let i = b.param(0);
+            let b0 = b.create_block();
+            let b_ok = b.create_block();
+            let b_use = b.create_block();
+            let b_safe = b.create_block();
+            let b_exit = b.create_block();
+            b.switch_to_block(b0);
+            let c0 = b.const_int(TypeId::I64, 0);
+            let c1024 = b.const_int(TypeId::I64, 1024);
+            let in_bounds = b.icmp(ICmpPred::Ult, i, c1024);
+            b.branch(in_bounds, b_ok, b_exit);
+
+            b.switch_to_block(b_ok);
+            let c32 = b.const_int(TypeId::I64, 32);
+            let c1 = b.const_int(TypeId::I64, 1);
+            let cm1 = b.const_int(TypeId::I64, u128::from(u64::MAX));
+            let rem = b.binop(Opcode::SRem, InstFlags::NONE, i, c32);
+            let has_left = b.icmp(ICmpPred::Sgt, rem, c0);
+            let im1 = b.sub(i, c1);
+            let j = b.select(has_left, im1, cm1);
+            let j_ok = b.icmp(ICmpPred::Sge, j, c0);
+            b.branch(j_ok, b_use, b_exit);
+
+            b.switch_to_block(b_use);
+            let bce = b.icmp(ICmpPred::Ult, j, c1024);
+            b.branch(bce, b_safe, b_exit);
+
+            b.switch_to_block(b_safe);
+            b.ret(&[j]);
+
+            b.switch_to_block(b_exit);
+            b.ret(&[c0]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        assert!(
+            !f.insts.iter().enumerate().any(|(idx, inst)| {
+                f.inst_links[idx].block.is_valid() && inst.op == Opcode::SRem
+            }),
+            "dominating Ult(i, 1024) must fold SRem(i, 32) to And(i, 31)"
+        );
+        // `b_safe` should return `im1` directly instead of the sentinel `Select`.
+        let b_safe = wz_ir::BlockId::new(3);
+        let ret_inst = f.insts[f.blocks[b_safe.index()].last_inst.index()];
+        let ret_v = wz_ir::ValueId::new(f.inst_raw_operands(&ret_inst)[0]);
+        let def_op = f.insts[f.value_meta(ret_v).unwrap().def as usize].op;
+        assert_ne!(def_op, Opcode::Select, "sentinel Select should be bypassed");
+        // `b_use` bounds check `Ult(i - 1, 1024)` should fold to constant `true`.
+        let b_use = wz_ir::BlockId::new(2);
+        let br_inst = f.insts[f.blocks[b_use.index()].last_inst.index()];
+        let cond_v = wz_ir::ValueId::new(f.inst_raw_operands(&br_inst)[0]);
+        assert_eq!(
+            crate::passes::util::const_int_of(f, cond_v),
+            Some((1, 1)),
+            "dominating bounds must fold Ult(i - 1, 1024) to true"
+        );
+    }
+
+    #[test]
+    fn reassociates_self_loop_smax_and_sinks_backedge_load() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sw_loop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let (ptr, n) = (b.param(0), b.param(1));
+            let b0 = b.create_block();
+            let bloop = b.create_block();
+            let bexit = b.create_block();
+            b.switch_to_block(b0);
+            let c0 = b.const_int(TypeId::I64, 0);
+            let c1 = b.const_int(TypeId::I64, 1);
+            let c2 = b.const_int(TypeId::I64, 2);
+            let c3 = b.const_int(TypeId::I64, 3);
+            b.jump(bloop);
+
+            b.switch_to_block(bloop);
+            let (iv_phi, iv) = b.phi(TypeId::I64, &[(b0, c0)]);
+            let (diag_phi, diag) = b.phi(TypeId::I64, &[(b0, c0)]);
+            let (left_phi, left) = b.phi(TypeId::I64, &[(b0, c0)]);
+            let off = b.binop(Opcode::Shl, InstFlags::NONE, iv, c3);
+            let ep = b.ptr_offset(ptr, off);
+            let up = b.load(ep, TypeId::I64, 8);
+            let dscore = b.add(diag, c2);
+            let c_ul = b.icmp(ICmpPred::Sgt, up, left);
+            let m_ul = b.select(c_ul, up, left);
+            let m_ul2 = b.sub(m_ul, c2);
+            let c_in = b.icmp(ICmpPred::Sgt, dscore, m_ul2);
+            let m_in = b.select(c_in, dscore, m_ul2);
+            let c_out = b.icmp(ICmpPred::Sgt, c0, m_in);
+            let cur = b.select(c_out, c0, m_in);
+            b.store(ep, cur, 8);
+            let next_iv = b.add(iv, c1);
+            b.add_phi_incoming(iv_phi, bloop, next_iv);
+            b.add_phi_incoming(diag_phi, bloop, up);
+            b.add_phi_incoming(left_phi, bloop, cur);
+            let cont = b.icmp(ICmpPred::Slt, next_iv, n);
+            b.branch(cont, bloop, bexit);
+
+            b.switch_to_block(bexit);
+            b.ret(&[cur]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        let bloop = wz_ir::BlockId::new(1);
+        let insts: Vec<wz_ir::InstId> = f.block_insts(bloop).collect();
+        let load_pos = insts
+            .iter()
+            .position(|&id| f.insts[id.index()].op == Opcode::Load)
+            .unwrap();
+        // `dscore = add(diag, 2)` must precede the sunk `up = load(ep)`.
+        let add_pos = insts
+            .iter()
+            .position(|&id| {
+                let ins = f.insts[id.index()];
+                ins.op == Opcode::Add
+                    && f.inst_raw_operands(&ins)[0] == f.insts[insts[1].index()].result.raw()
+            })
+            .unwrap();
+        assert!(
+            add_pos < load_pos,
+            "backedge Load should sink past last use of its paired Phi (add_pos={add_pos}, load_pos={load_pos})"
+        );
+        // `max(0, max(dscore, m_ul2))` should reassociate so `dscore` is directly compared with `0`.
+        let add_res = f.insts[insts[add_pos].index()].result;
+        let has_reassoc_cmp = insts.iter().any(|&id| {
+            let ins = f.insts[id.index()];
+            if ins.op != Opcode::ICmp {
+                return false;
+            }
+            let ops = f.inst_raw_operands(&ins);
+            let (a, b) = (wz_ir::ValueId::new(ops[0]), wz_ir::ValueId::new(ops[1]));
+            (a == add_res && crate::passes::util::const_int_of(f, b) == Some((0, 64)))
+                || (b == add_res && crate::passes::util::const_int_of(f, a) == Some((0, 64)))
+        });
+        assert!(
+            has_reassoc_cmp,
+            "associative SMax reassociation should compare const 0 directly with dscore"
+        );
+    }
+}
