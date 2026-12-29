@@ -37,6 +37,11 @@ std::thread_local! {
 }
 
 impl LazyValUses {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self { uses: Vec::new(), valid: false }
+    }
+
     fn take_from_tls() -> Self {
         let uses = CFG_VAL_USES_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         Self { uses, valid: false }
@@ -4607,7 +4612,7 @@ fn invert_icmp_pred(pred: ICmpPred) -> ICmpPred {
     }
 }
 
-fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
+pub(super) fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
     match pred {
         ICmpPred::Eq => ICmpPred::Eq,
         ICmpPred::Ne => ICmpPred::Ne,
