@@ -29,6 +29,8 @@ mod gvn_load_pre;
 mod gvn_loop_mem;
 mod gvn_overflow;
 pub mod build_in_place;
+pub mod sink_step;
+mod gvn_div_rem;
 mod gvn_side_block;
 pub mod heap_opt;
 mod hex_encode_simd;

@@ -494,6 +494,8 @@ impl FunctionPass for GvnPass {
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
         let hoisted_shared = super::gvn_side_block::hoist_shared(func, cfg_info);
+        let hoisted_div = hoisted_div
+            | (has_div_rem && super::gvn_div_rem::hoist_to_remainders(func, cfg_info, dom));
         let skip_mem_analyses = !has_mem_op;
         let escapes = if skip_mem_analyses {
             Vec::new()

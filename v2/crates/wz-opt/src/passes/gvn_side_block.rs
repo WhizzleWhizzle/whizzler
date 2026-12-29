@@ -137,7 +137,13 @@ fn forget_facts_missing_from(func: &mut Function, moved: InstId, copy: InstId) {
     func.value_ranges.retain(|&(v, _)| v != result);
 }
 
-fn move_before(func: &mut Function, iid: InstId, before: InstId) {
+/// Drops what is known about `value` from the place it was computed at.
+pub(super) fn forget_all_facts(func: &mut Function, value: ValueId) {
+    func.values[value.index()].flags = ValueFlags::NONE;
+    func.value_ranges.retain(|&(v, _)| v != value);
+}
+
+pub(super) fn move_before(func: &mut Function, iid: InstId, before: InstId) {
     func.unlink_inst(iid);
     let InstLink { prev, block, .. } = func.inst_links[before.index()];
     func.inst_links[iid.index()] = InstLink { prev, next: before, block };
