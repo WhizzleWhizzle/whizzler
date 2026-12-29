@@ -38,6 +38,10 @@ const CALL_SIZED_INSTS: usize = 8;
 /// Extra growth a large caller may spend on non-cold callees of up to [`SMALL_HELPER_INSTS`].
 const MAX_SMALL_HELPER_FOLLOWUP_INSTS: usize = 8_192;
 const SMALL_HELPER_INSTS: usize = 24;
+/// Limits for merging the only call of an internal function that belongs to a recursive cycle. The
+/// original disappears, so this costs no code, but each level of recursion then needs its stack.
+const MAX_SOLE_CALL_INSTS: usize = 1_200;
+const MAX_SOLE_CALL_STACK_BYTES: u64 = 512;
 /// Drop glue this small is a check in front of a rare release, such as a reference count.
 const SMALL_DROP_GLUE_INSTS: usize = 32;
 /// Soft total-size cap on `Tier::Default` call sites (measured in caller non-cold substantive insts).
@@ -760,6 +764,19 @@ fn inline_into_caller(
             {
                 continue;
             }
+            let is_sole_call_in_cycle = cfg.level == OptLevel::Aggressive
+                && total_callers.get(&callee_id).copied() == Some(1)
+                && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+                && !callee.meta.no_inline
+                && !callee.meta.cold
+                && !caller.meta.cold
+                && recursive_funcs.contains(&callee_id)
+                && summary.live_insts <= MAX_SOLE_CALL_INSTS
+                && summary.live_stack_bytes <= MAX_SOLE_CALL_STACK_BYTES
+                && block_tiers.get(call_bb.index()).copied() != Some(Tier::Cold)
+                && !callee.aux_calls.iter().any(|call| {
+                    matches!(call.target, CallTarget::Direct(target) if target == callee_id)
+                });
             let is_small_drop_glue = summary.is_drop_glue
                 && summary.live_insts <= SMALL_DROP_GLUE_INSTS
                 && has_call_free_path(callee)
@@ -770,6 +787,7 @@ fn inline_into_caller(
             if !is_same_scc
                 && !callee.meta.always_inline
                 && !is_small_drop_glue
+                && !is_sole_call_in_cycle
                 && recursive_funcs.contains(&callee_id)
             {
                 continue;
@@ -858,6 +876,7 @@ fn inline_into_caller(
                 && inlined_same_scc.contains(&callee_id)
                 && !is_always_inline_non_cold
                 && !is_small_drop_glue
+                && !is_sole_call_in_cycle
             {
                 continue;
             }
@@ -903,6 +922,7 @@ fn inline_into_caller(
                 || (is_call_sized && added_insts + callee_inst_count > caller_inlined_cap);
             if !(added_insts + callee_inst_count <= caller_inlined_cap
                 || used_small_helper_followup
+                || is_sole_call_in_cycle
                 || (is_hot_small_drop_glue && hot_drop_followup_added + callee_inst_count <= 256)
                 || used_tiny_followup
                 || used_always_followup
@@ -921,7 +941,7 @@ fn inline_into_caller(
             } else {
                 MAX_SAME_SCC_INLINED_INSTS
             };
-            if is_same_scc && same_scc_added_insts + callee_inst_count > same_scc_cap {
+            if is_same_scc && !is_sole_call_in_cycle && same_scc_added_insts + callee_inst_count > same_scc_cap {
                 continue;
             }
 
@@ -962,7 +982,7 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
-            if !(callee.meta.always_inline || mixer || is_small_drop_glue) {
+            if !(callee.meta.always_inline || mixer || is_small_drop_glue || is_sole_call_in_cycle) {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
