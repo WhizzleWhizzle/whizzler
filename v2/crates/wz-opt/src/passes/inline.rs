@@ -1,6 +1,7 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
 mod feature_followup;
+mod main_path;
 mod resolve;
 mod reuse;
 pub(crate) mod tree;
@@ -780,10 +781,9 @@ fn inline_into_caller(
             let is_small_drop_glue = summary.is_drop_glue
                 && summary.live_insts <= SMALL_DROP_GLUE_INSTS
                 && has_call_free_path(callee)
-                && !caller.meta.cold
                 && !callee.meta.cold
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
-                && block_tiers.get(call_bb.index()).copied() != Some(Tier::Cold);
+                && main_path::is_on_main_path(caller, call_bb, block_tiers.get(call_bb.index()).copied());
             if !is_same_scc
                 && !callee.meta.always_inline
                 && !is_small_drop_glue
@@ -971,7 +971,7 @@ fn inline_into_caller(
             // (e.g. `Skip::next` -> `Enumerate::nth`) so SROA can promote the hot loop's state,
             // or PGO allows single-caller internal / size-reducing cold inlining.
             if (callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline && !unescapes_local_slot_leaf) || (call_site_tier == Tier::Cold
-                && !unescapes_local_slot_leaf
+                && !(unescapes_local_slot_leaf || is_small_drop_glue)
                 && !pgo_cold_allow
                 && ((summary.is_drop_glue
                     && (summary.has_calls || summary.has_invoke_or_dealloc))
