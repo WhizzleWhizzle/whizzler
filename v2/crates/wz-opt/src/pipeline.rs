@@ -1437,8 +1437,8 @@ impl OptPipeline {
 
     fn add_post_lto_early_stages(pipe: &mut Self, level: OptLevel) {
         use crate::passes::{
-            CfgSimplifyPass, ConstRodataScanFoldPass, ConstSpecializePass, DseAdcePass,
-            FillMemsetPass, GvnPass, HotFastPathSplitPass, InlinePass, InstCombinePass,
+            ArgPromotionPass, CfgSimplifyPass, ConstRodataScanFoldPass, ConstSpecializePass,
+            DseAdcePass, FillMemsetPass, GvnPass, HotFastPathSplitPass, InlinePass, InstCombinePass,
             InvokeToCallPass, OnceLockCsePass, PreInlineHotSplitPass, SccpPass, SroaMem2RegPass,
             TailRecPass,
         };
@@ -1468,13 +1468,13 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(
             InlinePass,
             vec![
-                Box::new(SroaMem2RegPass),
-                Box::new(InstCombinePass),
-                Box::new(GvnPass),
-                Box::new(SccpPass),
-                Box::new(CfgSimplifyPass),
-                Box::new(DseAdcePass),
+                Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass),
+                Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
             ],
+        );
+        pipe.add_module_then_cleanup(
+            ArgPromotionPass,
+            vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
         );
         pipe.add_module_pass(InvokeToCallPass);
         pipe.add_function_pass(TailRecPass);

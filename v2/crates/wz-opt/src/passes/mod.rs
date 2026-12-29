@@ -1,6 +1,7 @@
 //! Optimization passes for `wz-opt` (`06-wz-opt.md` §§3–5).
 
 pub mod alloc_zeroed_fold;
+pub mod arg_promotion;
 mod ascii_narrow_simd;
 mod ascii_widen_simd;
 pub mod buffer_batch;
@@ -76,6 +77,7 @@ mod vec_mask_ctz;
 pub mod x86_vec_ext;
 
 pub use alloc_zeroed_fold::AllocZeroedFoldPass;
+pub use arg_promotion::ArgPromotionPass;
 pub use buffer_batch::BufferAppendBatchPass;
 pub use byte_reductions::ByteReductionsPass;
 pub use carried_values::CarriedValuesPass;

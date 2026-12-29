@@ -518,7 +518,7 @@ fn zero_selector(f: &Function, caller: &Function, args: &[u32]) -> Option<(usize
     .then_some((idx, 0, ty))
 }
 
-fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
+pub(super) fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
     let ops = func.inst_raw_operands(inst);
     if inst.op == Opcode::Invoke {
         ops.get(2..).unwrap_or(&[])
@@ -757,7 +757,7 @@ fn param_benefits_from_const(func: &Function, param: ValueId) -> bool {
 /// Collects every defined function whose address may escape (including vtable relocs,
 /// aliases, global_asm, personalities, `AddrOfGlobal(GLOBAL_IS_FUNC)`, `InlineAsm`, and
 /// `LandingPad` clauses) or whose linkage is externally visible.
-fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
+pub(super) fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
     let mut addr_taken: FxHashSet<FuncId> = FxHashSet::default();
     let has_global_asm = !module.global_asm.is_empty();
 
