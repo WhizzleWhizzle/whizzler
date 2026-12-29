@@ -260,6 +260,18 @@ fn jumps_to_the_end(events: &[FnEvent]) -> bool {
     })
 }
 
+fn has_open_cfi_proc(events: &[FnEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            FnEvent::Cfi(CfiDirective::StartProc { .. }) => Some(true),
+            FnEvent::Cfi(CfiDirective::EndProc) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// Ends a function where another entry point follows, and returns what the next one starts with.
 /// Both become symbols of their own, so the first must not run on into the second.
 fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmError> {
@@ -277,12 +289,7 @@ fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmErro
     if jumps_to_the_end(events) {
         return Err(AsmError::unsupported("`.alt_entry` that the code before it jumps to"));
     }
-    let open = events.iter().rev().find_map(|event| match event {
-        FnEvent::Cfi(CfiDirective::StartProc { .. }) => Some(true),
-        FnEvent::Cfi(CfiDirective::EndProc) => Some(false),
-        _ => None,
-    });
-    if open != Some(true) {
+    if !has_open_cfi_proc(events) {
         return Ok(Vec::new());
     }
     events.push(FnEvent::Cfi(CfiDirective::EndProc));
@@ -484,6 +491,11 @@ pub fn assemble_global_asm(
                     {
                         cur.events.push(FnEvent::LocalLabel(head.to_owned()));
                     } else {
+                        if let Some(cur) = current_func.as_mut()
+                            && has_open_cfi_proc(&cur.events)
+                        {
+                            pending_fn_events.append(&mut split_at_alt_entry(&mut cur.events)?);
+                        }
                         finish_items(
                             &mut current_func,
                             &mut current_data,
