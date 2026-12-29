@@ -21,6 +21,11 @@ import tempfile
 import time
 from pathlib import Path
 
+_BENCH_DIR = Path(__file__).resolve().parent
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+import hw_metrics  # noqa: E402
+
 REPO_URL = "https://github.com/bddicken/languages.git"
 PIN_COMMIT = "48fce55eef1aab3d88cbc969ae0824d6fca31fcc"
 NIGHTLY = "nightly-2026-11-13"
@@ -53,7 +58,13 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str]) -> str:
     return proc.stdout
 
 
-def measure(label: str, binary: Path, words: list[str], runs: int) -> dict:
+def measure(
+    label: str,
+    binary: Path,
+    words: list[str],
+    runs: int,
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
+) -> dict:
     out = subprocess.check_output([str(binary), *words], text=True).replace("\r\n", "\n").strip()
     if out != EXPECTED:
         raise RuntimeError(f"{label} produced unexpected output:\n{out}")
@@ -64,15 +75,32 @@ def measure(label: str, binary: Path, words: list[str], runs: int) -> dict:
         times_ms.append((time.perf_counter() - t0) * 1000.0)
     med = statistics.median(times_ms)
     mn = min(times_ms)
-    print(f"{label:<18} min {mn:6.1f} ms   median {med:6.1f} ms   (n={runs})", flush=True)
-    return {"min_ms": round(mn, 1), "median_ms": round(med, 1), "runs": runs}
+    result: dict = {"min_ms": round(mn, 1), "median_ms": round(med, 1), "runs": runs}
+    hw_suffix = ""
+    if hw_runs > 0:
+        hw_samples = [
+            hw_metrics.measure_subprocess([str(binary), *words], capture_stdout=False).hw
+            for _ in range(hw_runs)
+        ]
+        result.update(hw_metrics.summarize_hw_samples(hw_samples))
+        hw_suffix = f"   {hw_metrics.format_hw_inline(result)}"
+    print(f"{label:<18} min {mn:6.1f} ms   median {med:6.1f} ms   (n={runs}){hw_suffix}", flush=True)
+    return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=int, nargs="?", default=20)
+    parser.add_argument(
+        "--hw-runs",
+        type=int,
+        default=hw_metrics.DEFAULT_HW_RUNS,
+        help=f"Separate hardware-counter/RSS runs per binary (default: {hw_metrics.DEFAULT_HW_RUNS}, 0 disables)",
+    )
     parser.add_argument("--json", type=Path, help="Write JSON results to this path")
     args = parser.parse_args()
+    if args.hw_runs < 0:
+        raise SystemExit("--hw-runs must be >= 0")
 
     toolchain = detect_toolchain()
     base_env = {
@@ -137,8 +165,8 @@ def main() -> None:
         bin_whizzler = td / "tgt-whizzler/release" / f"code{EXE}"
 
         print(f"\nLevenshtein benchmark (bddicken/languages @ {PIN_COMMIT[:12]}, n={args.runs}):", flush=True)
-        cargo_res = measure("cargo (LLVM)", bin_cargo, words, args.runs)
-        wz_res = measure("whizzler", bin_whizzler, words, args.runs)
+        cargo_res = measure("cargo (LLVM)", bin_cargo, words, args.runs, hw_runs=args.hw_runs)
+        wz_res = measure("whizzler", bin_whizzler, words, args.runs, hw_runs=args.hw_runs)
 
         results = {
             "platform": platform.platform(),
@@ -153,7 +181,13 @@ def main() -> None:
         if clang:
             c_bin = td / f"c_code{EXE}"
             run([clang, "-O3", str(c_src), "-o", str(c_bin)], td, base_env)
-            results["clang_c"] = measure("clang -O3 (C)", c_bin, words, args.runs)
+            results["clang_c"] = measure("clang -O3 (C)", c_bin, words, args.runs, hw_runs=args.hw_runs)
+
+        if args.hw_runs > 0:
+            contenders = {"cargo": results["cargo"], "whizzler": results["whizzler"]}
+            if "clang_c" in results:
+                contenders["clang_c"] = results["clang_c"]
+            hw_metrics.attach_hw_vs_llvm(contenders, baseline_key="cargo")
 
         print(f"Speedup (whizzler vs cargo): {results['speedup']:.2f}x", flush=True)
         if args.json:

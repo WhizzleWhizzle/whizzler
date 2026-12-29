@@ -22,6 +22,11 @@ import tempfile
 import time
 from pathlib import Path
 
+_BENCH_DIR = Path(__file__).resolve().parent
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+import hw_metrics  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "target/release"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"
@@ -78,14 +83,20 @@ def main():
     parser.add_argument("--before", type=Path, help="earlier Whizzler CLI using the same backend; it must read the same "
                         "WHIZZLER_* settings as this build, or its timings use other settings")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument(
+        "--hw-runs",
+        type=int,
+        default=hw_metrics.DEFAULT_HW_RUNS,
+        help=f"Separate paired hardware-counter/RSS runs per round (default: {hw_metrics.DEFAULT_HW_RUNS}, 0 disables)",
+    )
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--tmp-dir", type=Path, help="Parent directory for temporary benchmark workspaces")
     parser.add_argument("project", type=Path)
     parser.add_argument("binary")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     opts = parser.parse_args()
-    if opts.rounds < 1 or opts.jobs < 1 or Path(opts.binary).name != opts.binary:
-        parser.error("use positive rounds and jobs and a binary name without a path")
+    if opts.rounds < 1 or opts.jobs < 1 or opts.hw_runs < 0 or Path(opts.binary).name != opts.binary:
+        parser.error("use positive rounds and jobs, non-negative hw-runs, and a binary name without a path")
     cargo = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", NIGHTLY, "cargo"], text=True).strip())
     forge = opts.forge.resolve()
@@ -93,6 +104,7 @@ def main():
     if opts.before:
         tools["before"] = opts.before.resolve()
     samples = {stage: {key: [] for key in tools} for stage in ("cold", "warm", "runtime")}
+    hw_samples = {key: [] for key in tools}
     expected = None
     order = list(tools)
     if opts.tmp_dir:
@@ -138,9 +150,22 @@ def main():
                     if output != expected:
                         raise RuntimeError(f"{key} timed output differs from Cargo")
                     samples["runtime"][key].append(dt)
+            for hw_i in range(opts.hw_runs):
+                hw_seq = order if hw_i % 2 == 0 else order[::-1]
+                for key in hw_seq:
+                    program, env = programs[key]
+                    outcome = hw_metrics.measure_subprocess(program, cwd=opts.project, env=env, timeout=600.0)
+                    if (outcome.stdout, outcome.stderr) != expected:
+                        raise RuntimeError(f"{key} hw-counter output differs from Cargo")
+                    hw_samples[key].append(outcome.hw)
         order = order[1:] + order[:1]
     report = {stage: summarize(data) for stage, data in samples.items()}
+    if opts.hw_runs > 0:
+        runtime_hw = {key: hw_metrics.summarize_hw_samples(vals) for key, vals in hw_samples.items()}
+        hw_metrics.attach_hw_vs_llvm(runtime_hw, baseline_key="cargo")
+        report["runtime_hw"] = runtime_hw
     report["settings"] = dict(toolchain=NIGHTLY, jobs=opts.jobs, rounds=opts.rounds,
+                              hw_runs=opts.hw_runs,
                               binary=opts.binary, args=opts.args, native_macros=opts.native_macros,
                               forge=json.loads((forge / "manifest.json").read_text())["version"])
     print(json.dumps(report, indent=2))

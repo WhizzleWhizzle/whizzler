@@ -34,6 +34,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+_BENCH_DIR = Path(__file__).resolve().parent
+if str(_BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCH_DIR))
+import hw_metrics  # noqa: E402
+
 SCHEMA_VERSION = "whizzler.bench.track_b/1"
 NIGHTLY = "1.101.0"
 MUSL_TARGET = "x86_64-unknown-linux-musl"
@@ -122,6 +127,20 @@ def make_clean_env(toolchain_bin: Path, tmp_dir: Path) -> dict[str, str]:
     scratch.mkdir(parents=True, exist_ok=True)
     env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(scratch)
 
+    if sys.platform == "darwin" and "DOCKER_HOST" not in env:
+        colima_candidates = [Path.home() / ".colima" / "default" / "docker.sock"]
+        try:
+            import pwd
+            real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+            if real_home != Path.home():
+                colima_candidates.append(real_home / ".colima" / "default" / "docker.sock")
+        except Exception:
+            pass
+        for sock in colima_candidates:
+            if sock.exists():
+                env["DOCKER_HOST"] = f"unix://{sock}"
+                break
+
     if sys.platform == "darwin":
         try:
             dev_dir = subprocess.check_output(
@@ -206,6 +225,7 @@ def collect_machine_info(docker_image: str, env: dict[str, str]) -> dict[str, An
                 text=True,
                 stderr=subprocess.DEVNULL,
                 env=env,
+                timeout=5,
             ).strip()
             if ver:
                 info["docker_version"] = ver
@@ -220,15 +240,39 @@ def docker_ready(docker_image: str, env: dict[str, str]) -> tuple[bool, str]:
     docker = shutil.which("docker", path=env["PATH"])
     if not docker:
         return False, "docker CLI not found in PATH"
-    proc = subprocess.run(
-        [docker, "image", "inspect", docker_image],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [docker, "image", "inspect", docker_image],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "docker daemon did not respond within 5s"
     if proc.returncode != 0:
         return False, f"docker image '{docker_image}' not available locally ({proc.stderr.strip()})"
     return True, "ok"
+
+
+def docker_platform_args(docker_image: str, env: dict[str, str]) -> list[str]:
+    """Use `--platform linux/amd64` unless the local image is already native arm64 (e.g. Colima)."""
+    docker = shutil.which("docker", path=env["PATH"])
+    if not docker:
+        return ["--platform", "linux/amd64"]
+    try:
+        arch = subprocess.check_output(
+            [docker, "image", "inspect", docker_image, "--format", "{{.Architecture}}"],
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        if arch and arch != "amd64":
+            return []
+    except Exception:
+        pass
+    return ["--platform", "linux/amd64"]
 
 
 def detect_tool_versions(
@@ -620,6 +664,7 @@ def bench_bfs_native_macos(
     total_runs: int,
     warmup_runs: int,
     env: dict[str, str],
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
     names = list(binaries.keys())
     all_times: dict[str, list[float]] = {n: [] for n in names}
@@ -638,6 +683,18 @@ def bench_bfs_native_macos(
             if first_parsed is None:
                 first_parsed = parsed
 
+    hw_samples: dict[str, list[hw_metrics.HwSample]] = {n: [] for n in names}
+    for r in range(hw_runs):
+        order = names[r % len(names) :] + names[: r % len(names)]
+        for name in order:
+            bpath, _ = binaries[name]
+            out = hw_metrics.measure_subprocess(
+                [str(bpath)], cwd=bpath.parent, env=env, input_bytes=maze_bytes
+            )
+            parsed = parse_bfs_stdout(out.stdout.decode("utf-8"), repeats)
+            traces[name].add(parsed["trace_sha256"])
+            hw_samples[name].append(out.hw)
+
     ref_sha = (
         next(iter(traces["cargo_llvm"]))
         if "cargo_llvm" in traces and len(traces["cargo_llvm"]) == 1
@@ -650,15 +707,18 @@ def bench_bfs_native_macos(
         m_ms = all_times[name][warmup_runs:]
         shas = traces[name]
         trace_sha = next(iter(shas)) if len(shas) == 1 else "NON_DETERMINISTIC"
+        extra: dict[str, Any] = {
+            "trace_sha256": trace_sha,
+            "trace_match": len(shas) == 1 and trace_sha == ref_sha,
+        }
+        if hw_runs > 0:
+            extra.update(hw_metrics.summarize_hw_samples(hw_samples[name]))
         results[name] = summarize_runs(
             m_ms,
             w_ms,
             file_size_kb(bpath),
             build_ms,
-            {
-                "trace_sha256": trace_sha,
-                "trace_match": len(shas) == 1 and trace_sha == ref_sha,
-            },
+            extra,
         )
     return results, first_parsed
 
@@ -672,6 +732,7 @@ def bench_bfs_docker_linux(
     docker_image: str,
     env: dict[str, str],
     td: Path,
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
     """Run all BFS contenders interleaved inside one pinned linux/amd64 container."""
     stage_bins = td / "docker_bfs_bins"
@@ -686,6 +747,12 @@ def bench_bfs_docker_linux(
         dst.chmod(0o755)
     shutil.copy2(maze_path, stage_data / "bfs_maze.txt")
 
+    wrap_bin = (
+        hw_metrics.build_docker_hw_wrapper(stage_bins / "_wz_hw_wrap", MUSL_TARGET, env)
+        if hw_runs > 0
+        else None
+    )
+
     # Build a deterministic interleaved POSIX shell driver inside the container.
     lines = ["set -e"]
     for r in range(total_runs):
@@ -693,6 +760,17 @@ def bench_bfs_docker_linux(
         for name in order:
             lines.append(f'printf "===RUN {r} {name}===\\n"')
             lines.append(f"taskset -c 0 /bins/{name} < /data/bfs_maze.txt")
+    if wrap_bin is not None:
+        lines.append('printf "===HW_SECTION===\\n"')
+        for r in range(hw_runs):
+            order = names[r % len(names) :] + names[: r % len(names)]
+            for name in order:
+                lines.append(
+                    f"/bins/_wz_hw_wrap /tmp/hw_out -- taskset -c 0 /bins/{name} "
+                    f"< /data/bfs_maze.txt > /dev/null"
+                )
+                lines.append(f'printf "===HW {r} {name}===\\n"')
+                lines.append("cat /tmp/hw_out")
     driver = "\n".join(lines) + "\n"
     (stage_data / "run_bfs.sh").write_text(driver, encoding="utf-8")
 
@@ -700,8 +778,7 @@ def bench_bfs_docker_linux(
         "docker",
         "run",
         "--rm",
-        "--platform",
-        "linux/amd64",
+        *docker_platform_args(docker_image, env),
         "-v",
         f"{stage_bins}:/bins:ro",
         "-v",
@@ -712,12 +789,13 @@ def bench_bfs_docker_linux(
     ]
     proc = run_cmd(cmd, td, env)
     raw = proc.stdout.decode("utf-8").replace("\r\n", "\n")
+    run_raw, _, hw_raw = raw.partition("===HW_SECTION===\n")
 
     all_times: dict[str, list[float]] = {n: [] for n in names}
     traces: dict[str, set[str]] = {n: set() for n in names}
     first_parsed: dict[str, Any] | None = None
 
-    chunks = re.split(r"^===RUN (\d+) ([a-zA-Z0-9_]+)===\n", raw, flags=re.MULTILINE)
+    chunks = re.split(r"^===RUN (\d+) ([a-zA-Z0-9_]+)===\n", run_raw, flags=re.MULTILINE)
     # chunks[0] is leading empty string; then triples (round_idx, name, body)
     if len(chunks) < 4:
         raise RuntimeError(f"Failed to parse Docker BFS output:\n{raw[:1000]}")
@@ -729,6 +807,14 @@ def bench_bfs_docker_linux(
         traces[name].add(parsed["trace_sha256"])
         if first_parsed is None:
             first_parsed = parsed
+
+    hw_samples: dict[str, list[hw_metrics.HwSample]] = {n: [] for n in names}
+    if hw_raw:
+        hw_chunks = re.split(r"^===HW (\d+) ([a-zA-Z0-9_]+)===\n", hw_raw, flags=re.MULTILINE)
+        for i in range(1, len(hw_chunks), 3):
+            name = hw_chunks[i + 1]
+            if name in hw_samples:
+                hw_samples[name].append(hw_metrics.parse_kv_metrics(hw_chunks[i + 2]))
 
     ref_sha = (
         next(iter(traces["cargo_llvm"]))
@@ -742,15 +828,18 @@ def bench_bfs_docker_linux(
         m_ms = all_times[name][warmup_runs:]
         shas = traces[name]
         trace_sha = next(iter(shas)) if len(shas) == 1 else "NON_DETERMINISTIC"
+        extra: dict[str, Any] = {
+            "trace_sha256": trace_sha,
+            "trace_match": len(shas) == 1 and trace_sha == ref_sha,
+        }
+        if hw_runs > 0:
+            extra.update(hw_metrics.summarize_hw_samples(hw_samples[name]))
         results[name] = summarize_runs(
             m_ms,
             w_ms,
             file_size_kb(bpath),
             build_ms,
-            {
-                "trace_sha256": trace_sha,
-                "trace_match": len(shas) == 1 and trace_sha == ref_sha,
-            },
+            extra,
         )
     return results, first_parsed
 
@@ -769,6 +858,7 @@ def run_bfs_workload(
     forge_env: dict[str, str],
     forge_reason: str,
     td: Path,
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> dict[str, Any]:
     if not DEFAULT_BFS_SRC.is_file() or not DEFAULT_BFS_MAZE.is_file():
         raise FileNotFoundError(
@@ -783,7 +873,7 @@ def run_bfs_workload(
     bfs_pkg = td / "bfs_pkg"
     (bfs_pkg / "src").mkdir(parents=True, exist_ok=True)
     (bfs_pkg / "Cargo.toml").write_text(
-        '[package]\nname = "bfs_race"\nversion = "0.1.0"\nedition = "2021"\n',
+        '[workspace]\n\n[package]\nname = "bfs_race"\nversion = "0.1.0"\nedition = "2021"\n',
         encoding="utf-8",
     )
     shutil.copy2(DEFAULT_BFS_SRC, bfs_pkg / "src" / "main.rs")
@@ -862,21 +952,24 @@ def run_bfs_workload(
                     docker_image,
                     base_env,
                     td,
+                    hw_runs=hw_runs,
                 )
                 contenders.update(bench_res)
                 if verified_trace is None and parsed is not None:
                     verified_trace = parsed
                 attach_vs_llvm(contenders)
+                hw_metrics.attach_hw_vs_llvm(contenders)
                 for k in ("whizzler_v2", "rattle", "forge", "cargo_llvm"):
                     if k in contenders and contenders[k].get("status") == "ok":
                         c = contenders[k]
                         if global_ref_sha is None:
                             global_ref_sha = c["trace_sha256"]
                         c["trace_match"] = c["trace_match"] and (c["trace_sha256"] == global_ref_sha)
+                        hw_suffix = f"  {hw_metrics.format_hw_inline(c)}" if hw_runs > 0 else ""
                         print(
                             f"  {k:<14} median {c['median_ms']:7.2f} ms  min {c['min_ms']:7.2f} ms  "
                             f"vs_llvm={c.get('vs_llvm', 0):.2f}x  size={c['binary_size_kb']:.1f} KB  "
-                            f"trace_match={c['trace_match']}",
+                            f"trace_match={c['trace_match']}{hw_suffix}",
                             flush=True,
                         )
 
@@ -936,21 +1029,24 @@ def run_bfs_workload(
                     total_runs,
                     warmup_runs,
                     base_env,
+                    hw_runs=hw_runs,
                 )
                 contenders.update(bench_res)
                 if verified_trace is None and parsed is not None:
                     verified_trace = parsed
                 attach_vs_llvm(contenders)
+                hw_metrics.attach_hw_vs_llvm(contenders)
                 for k in ("whizzler_v2", "forge", "cargo_llvm"):
                     if k in contenders and contenders[k].get("status") == "ok":
                         c = contenders[k]
                         if global_ref_sha is None:
                             global_ref_sha = c["trace_sha256"]
                         c["trace_match"] = c["trace_match"] and (c["trace_sha256"] == global_ref_sha)
+                        hw_suffix = f"  {hw_metrics.format_hw_inline(c)}" if hw_runs > 0 else ""
                         print(
                             f"  {k:<14} median {c['median_ms']:7.2f} ms  min {c['min_ms']:7.2f} ms  "
                             f"vs_llvm={c.get('vs_llvm', 0):.2f}x  size={c['binary_size_kb']:.1f} KB  "
-                            f"trace_match={c['trace_match']}",
+                            f"trace_match={c['trace_match']}{hw_suffix}",
                             flush=True,
                         )
 
@@ -1071,6 +1167,7 @@ def bench_lev_native_macos(
     total_runs: int,
     warmup_runs: int,
     env: dict[str, str],
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> dict[str, dict[str, Any]]:
     names = list(binaries.keys())
     all_times: dict[str, list[float]] = {n: [] for n in names}
@@ -1087,6 +1184,16 @@ def bench_lev_native_macos(
             all_times[name].append(dt_ms)
             outputs[name].add(norm)
 
+    hw_samples: dict[str, list[hw_metrics.HwSample]] = {n: [] for n in names}
+    for r in range(hw_runs):
+        order = names[r % len(names) :] + names[: r % len(names)]
+        for name in order:
+            bpath, _ = binaries[name]
+            out = hw_metrics.measure_subprocess([str(bpath), *words], cwd=bpath.parent, env=env)
+            norm = out.stdout.decode("utf-8").replace("\r\n", "\n").strip()
+            outputs[name].add(norm)
+            hw_samples[name].append(out.hw)
+
     expected_sha = sha256_text(LEV_EXPECTED_OUTPUT + "\n")
     results: dict[str, dict[str, Any]] = {}
     for name in names:
@@ -1096,15 +1203,18 @@ def bench_lev_native_macos(
         outs = outputs[name]
         ok_match = len(outs) == 1 and next(iter(outs)) == LEV_EXPECTED_OUTPUT
         out_sha = sha256_text(next(iter(outs)) + "\n") if len(outs) == 1 else "NON_DETERMINISTIC"
+        extra: dict[str, Any] = {
+            "output_sha256": out_sha,
+            "output_match": ok_match and out_sha == expected_sha,
+        }
+        if hw_runs > 0:
+            extra.update(hw_metrics.summarize_hw_samples(hw_samples[name]))
         results[name] = summarize_runs(
             m_ms,
             w_ms,
             file_size_kb(bpath),
             build_ms,
-            {
-                "output_sha256": out_sha,
-                "output_match": ok_match and out_sha == expected_sha,
-            },
+            extra,
         )
     return results
 
@@ -1117,6 +1227,7 @@ def bench_lev_docker_linux(
     docker_image: str,
     env: dict[str, str],
     td: Path,
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> dict[str, dict[str, Any]]:
     """Run all Levenshtein contenders interleaved inside one pinned linux/amd64 container."""
     stage_bins = td / "docker_lev_bins"
@@ -1131,6 +1242,12 @@ def bench_lev_docker_linux(
         dst.chmod(0o755)
     shutil.copy2(input_file, stage_data / "input.txt")
 
+    wrap_bin = (
+        hw_metrics.build_docker_hw_wrapper(stage_bins / "_wz_hw_wrap", MUSL_TARGET, env)
+        if hw_runs > 0
+        else None
+    )
+
     lines = [
         "set -e",
         "set -- $(cat /data/input.txt)",
@@ -1142,14 +1259,23 @@ def bench_lev_docker_linux(
             lines.append(f'out=$(taskset -c 0 /bins/{name} "$@")')
             lines.append(f't1=$(date +%s%N)')
             lines.append(f'printf "===RUN {r} {name} %s===\\n%s\\n" "$((t1 - t0))" "$out"')
+    if wrap_bin is not None:
+        lines.append('printf "===HW_SECTION===\\n"')
+        for r in range(hw_runs):
+            order = names[r % len(names) :] + names[: r % len(names)]
+            for name in order:
+                lines.append(
+                    f'/bins/_wz_hw_wrap /tmp/hw_out -- taskset -c 0 /bins/{name} "$@" > /dev/null'
+                )
+                lines.append(f'printf "===HW {r} {name}===\\n"')
+                lines.append("cat /tmp/hw_out")
     (stage_data / "run_lev.sh").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     cmd = [
         "docker",
         "run",
         "--rm",
-        "--platform",
-        "linux/amd64",
+        *docker_platform_args(docker_image, env),
         "-v",
         f"{stage_bins}:/bins:ro",
         "-v",
@@ -1160,11 +1286,12 @@ def bench_lev_docker_linux(
     ]
     proc = run_cmd(cmd, td, env)
     raw = proc.stdout.decode("utf-8").replace("\r\n", "\n")
+    run_raw, _, hw_raw = raw.partition("===HW_SECTION===\n")
 
     all_times: dict[str, list[float]] = {n: [] for n in names}
     outputs: dict[str, set[str]] = {n: set() for n in names}
 
-    chunks = re.split(r"^===RUN (\d+) ([a-zA-Z0-9_]+) (\d+)===\n", raw, flags=re.MULTILINE)
+    chunks = re.split(r"^===RUN (\d+) ([a-zA-Z0-9_]+) (\d+)===\n", run_raw, flags=re.MULTILINE)
     if len(chunks) < 5:
         raise RuntimeError(f"Failed to parse Docker Levenshtein output:\n{raw[:1000]}")
     for i in range(1, len(chunks), 4):
@@ -1173,6 +1300,14 @@ def bench_lev_docker_linux(
         body = chunks[i + 3].strip()
         all_times[name].append(elapsed_ns / 1_000_000.0)
         outputs[name].add(body)
+
+    hw_samples: dict[str, list[hw_metrics.HwSample]] = {n: [] for n in names}
+    if hw_raw:
+        hw_chunks = re.split(r"^===HW (\d+) ([a-zA-Z0-9_]+)===\n", hw_raw, flags=re.MULTILINE)
+        for i in range(1, len(hw_chunks), 3):
+            name = hw_chunks[i + 1]
+            if name in hw_samples:
+                hw_samples[name].append(hw_metrics.parse_kv_metrics(hw_chunks[i + 2]))
 
     expected_sha = sha256_text(LEV_EXPECTED_OUTPUT + "\n")
     results: dict[str, dict[str, Any]] = {}
@@ -1183,15 +1318,18 @@ def bench_lev_docker_linux(
         outs = outputs[name]
         ok_match = len(outs) == 1 and next(iter(outs)) == LEV_EXPECTED_OUTPUT
         out_sha = sha256_text(next(iter(outs)) + "\n") if len(outs) == 1 else "NON_DETERMINISTIC"
+        extra: dict[str, Any] = {
+            "output_sha256": out_sha,
+            "output_match": ok_match and out_sha == expected_sha,
+        }
+        if hw_runs > 0:
+            extra.update(hw_metrics.summarize_hw_samples(hw_samples[name]))
         results[name] = summarize_runs(
             m_ms,
             w_ms,
             file_size_kb(bpath),
             build_ms,
-            {
-                "output_sha256": out_sha,
-                "output_match": ok_match and out_sha == expected_sha,
-            },
+            extra,
         )
     return results
 
@@ -1210,6 +1348,7 @@ def run_levenshtein_workload(
     forge_env: dict[str, str],
     forge_reason: str,
     td: Path,
+    hw_runs: int = hw_metrics.DEFAULT_HW_RUNS,
 ) -> dict[str, Any]:
     print(f"\n[levenshtein] Preparing bddicken/languages @ {LEV_COMMIT[:12]}...", flush=True)
     src_dir = fetch_languages_repo(td, languages_dir, base_env)
@@ -1277,16 +1416,20 @@ def run_levenshtein_workload(
                     print(f"  {'clang_c':<14} ERROR: {reason}", flush=True)
 
             if built:
-                bench_res = bench_lev_native_macos(built, words, total_runs, warmup_runs, base_env)
+                bench_res = bench_lev_native_macos(
+                    built, words, total_runs, warmup_runs, base_env, hw_runs=hw_runs
+                )
                 contenders.update(bench_res)
                 attach_vs_llvm(contenders)
+                hw_metrics.attach_hw_vs_llvm(contenders)
                 for k in ("whizzler_v2", "forge", "cargo_llvm", "clang_c"):
                     if k in contenders and contenders[k].get("status") == "ok":
                         c = contenders[k]
+                        hw_suffix = f"  {hw_metrics.format_hw_inline(c)}" if hw_runs > 0 else ""
                         print(
                             f"  {k:<14} median {c['median_ms']:7.2f} ms  min {c['min_ms']:7.2f} ms  "
                             f"vs_llvm={c.get('vs_llvm', 0):.2f}x  size={c['binary_size_kb']:.1f} KB  "
-                            f"output_match={c['output_match']}",
+                            f"output_match={c['output_match']}{hw_suffix}",
                             flush=True,
                         )
 
@@ -1355,16 +1498,19 @@ def run_levenshtein_workload(
                     docker_image,
                     base_env,
                     td,
+                    hw_runs=hw_runs,
                 )
                 contenders.update(bench_res)
                 attach_vs_llvm(contenders)
+                hw_metrics.attach_hw_vs_llvm(contenders)
                 for k in ("whizzler_v2", "forge", "cargo_llvm"):
                     if k in contenders and contenders[k].get("status") == "ok":
                         c = contenders[k]
+                        hw_suffix = f"  {hw_metrics.format_hw_inline(c)}" if hw_runs > 0 else ""
                         print(
                             f"  {k:<14} median {c['median_ms']:7.2f} ms  min {c['min_ms']:7.2f} ms  "
                             f"vs_llvm={c.get('vs_llvm', 0):.2f}x  size={c['binary_size_kb']:.1f} KB  "
-                            f"output_match={c['output_match']}",
+                            f"output_match={c['output_match']}{hw_suffix}",
                             flush=True,
                         )
 
@@ -1408,7 +1554,9 @@ def write_summary_tsv(report: dict[str, Any], out_path: Path) -> None:
         "binary_size_kb",
         "parity",
         "status",
+        *hw_metrics.HW_TSV_HEADERS,
     ]
+    empty_hw = ["-"] * len(hw_metrics.HW_TSV_HEADERS)
     rows: list[str] = ["\t".join(headers)]
     for wname, wdata in report.get("workloads", {}).items():
         for pname, pdata in wdata.get("platforms", {}).items():
@@ -1416,7 +1564,7 @@ def write_summary_tsv(report: dict[str, Any], out_path: Path) -> None:
             if not contenders:
                 rows.append(
                     "\t".join(
-                        [wname, pname, "-", "-", "-", "-", "-", "-", pdata.get("status", "skipped")]
+                        [wname, pname, "-", "-", "-", "-", "-", "-", pdata.get("status", "skipped"), *empty_hw]
                     )
                 )
                 continue
@@ -1424,7 +1572,7 @@ def write_summary_tsv(report: dict[str, Any], out_path: Path) -> None:
                 status = tdata.get("status", "unknown")
                 if status != "ok":
                     rows.append(
-                        "\t".join([wname, pname, tname, "-", "-", "-", "-", "false", status])
+                        "\t".join([wname, pname, tname, "-", "-", "-", "-", "false", status, *empty_hw])
                     )
                     continue
                 parity_flag = tdata.get("trace_match", tdata.get("output_match", False))
@@ -1442,6 +1590,7 @@ def write_summary_tsv(report: dict[str, Any], out_path: Path) -> None:
                             f"{tdata['binary_size_kb']:.1f}",
                             "true" if parity_flag else "false",
                             status,
+                            *hw_metrics.hw_tsv_cells(tdata),
                         ]
                     )
                 )
@@ -1535,7 +1684,15 @@ def main() -> None:
         default=None,
         help="Optional local path to pre-cloned bddicken/languages repo",
     )
+    parser.add_argument(
+        "--hw-runs",
+        type=int,
+        default=hw_metrics.DEFAULT_HW_RUNS,
+        help=f"Separate paired hardware-counter/RSS runs per contender (default: {hw_metrics.DEFAULT_HW_RUNS}, 0 disables)",
+    )
     args = parser.parse_args()
+    if args.hw_runs < 0:
+        raise SystemExit("--hw-runs must be >= 0")
 
     workloads = parse_csv_choices(
         args.workloads,
@@ -1561,7 +1718,18 @@ def main() -> None:
         raise SystemExit(f"--runs must be greater than --warmup ({warmup})")
 
     toolchain_bin = detect_toolchain_bin()
-    with tempfile.TemporaryDirectory(prefix="whizzler-track-b-") as tmp:
+    tmp_parent: Path | None = None
+    if sys.platform == "darwin" and "linux_x86_64" in platforms:
+        # Colima mounts /Users/... rather than /var/folders, and keeping temp dirs outside
+        # the whizzler repo prevents Cargo parent-workspace discovery errors.
+        try:
+            import pwd
+            real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        except Exception:
+            real_home = Path.home()
+        tmp_parent = real_home / ".cache" / "whizzler-bench-tmp"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="whizzler-track-b-", dir=tmp_parent) as tmp:
         td = Path(tmp)
         base_env = make_clean_env(toolchain_bin, td)
 
@@ -1612,6 +1780,7 @@ def main() -> None:
                 forge_env,
                 forge_reason,
                 td,
+                hw_runs=args.hw_runs,
             )
 
         if "levenshtein" in workloads:
@@ -1630,6 +1799,7 @@ def main() -> None:
                 forge_env,
                 forge_reason,
                 td,
+                hw_runs=args.hw_runs,
             )
 
     out_dir = args.out

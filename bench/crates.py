@@ -198,9 +198,20 @@ def count_crates(ws: Path, env: dict[str, str]) -> int:
     return len({line.strip() for line in out.splitlines() if line.strip()})
 
 
-def bench_ripgrep_runtime(bin_cargo: Path, bin_wz: Path, std_src: Path, env: dict[str, str]) -> list[dict]:
+def bench_ripgrep_runtime(
+    bin_cargo: Path,
+    bin_wz: Path,
+    std_src: Path,
+    env: dict[str, str],
+    hw_runs: int = 3,
+) -> list[dict]:
     if not std_src.is_dir():
         return []
+    _bench_dir = Path(__file__).resolve().parent
+    if str(_bench_dir) not in sys.path:
+        sys.path.insert(0, str(_bench_dir))
+    import hw_metrics
+
     workloads = [
         ("Multi-file regex (`-n` over Rust std tree)", ["-n", r"fn \w+<T", str(std_src)]),
         ("Literal (`PhantomData`, Rust std tree)", ["PhantomData", str(std_src)]),
@@ -230,14 +241,66 @@ def bench_ripgrep_runtime(bin_cargo: Path, bin_wz: Path, std_src: Path, env: dic
                     bucket.append((time.perf_counter() - t0) * 1000.0)
         mc, mw = statistics.median(t_c), statistics.median(t_w)
         delta_pct = (mc - mw) / mc * 100.0
-        print(f"  rg {label}: cargo={mc:.1f} ms, whizzler={mw:.1f} ms ({delta_pct:+.1f}%)", flush=True)
-        rows.append({
+        row: dict = {
             "workload": label,
             "cargo_ms": round(mc, 1),
             "whizzler_ms": round(mw, 1),
             "faster_pct": round(delta_pct, 1),
-        })
+        }
+        hw_suffix = ""
+        if hw_runs > 0:
+            hw_c, hw_w = [], []
+            for i in range(hw_runs):
+                order_hw = [("c", bin_cargo, hw_c), ("w", bin_wz, hw_w)]
+                if i % 2:
+                    order_hw.reverse()
+                for _, b, bucket in order_hw:
+                    res = hw_metrics.measure_subprocess(
+                        [str(b), *rg_args], env=env, capture_stdout=False, check=False
+                    )
+                    if res.returncode != out_c.returncode:
+                        raise RuntimeError(f"ripgrep hw run exited {res.returncode} on {label}")
+                    bucket.append(res.hw)
+            sum_c = hw_metrics.summarize_hw_samples(hw_c)
+            sum_w = hw_metrics.summarize_hw_samples(hw_w)
+            hw_pair = {"cargo": sum_c, "whizzler": sum_w}
+            hw_metrics.attach_hw_vs_llvm(hw_pair, baseline_key="cargo")
+            row["cargo_hw"] = sum_c
+            row["whizzler_hw"] = sum_w
+            hw_suffix = f" | wz {hw_metrics.format_hw_inline(sum_w)}"
+        print(f"  rg {label}: cargo={mc:.1f} ms, whizzler={mw:.1f} ms ({delta_pct:+.1f}%){hw_suffix}", flush=True)
+        rows.append(row)
     return rows
+
+
+def bench_serde_json_hw(
+    bin_cargo: Path, bin_wz: Path, src_dir: Path, trials: int = 64, hw_runs: int = 3
+) -> dict | None:
+    if hw_runs <= 0 or not (src_dir / "data").is_dir():
+        return None
+    _bench_dir = Path(__file__).resolve().parent
+    if str(_bench_dir) not in sys.path:
+        sys.path.insert(0, str(_bench_dir))
+    import hw_metrics
+
+    hw_samples: dict[str, list] = {"cargo": [], "whizzler": []}
+    for i in range(hw_runs):
+        order = [("cargo", bin_cargo), ("whizzler", bin_wz)]
+        if i % 2:
+            order.reverse()
+        for tool_name, binary in order:
+            res = hw_metrics.measure_subprocess(
+                [str(binary), "-n", str(trials)], cwd=src_dir, capture_stdout=False
+            )
+            hw_samples[tool_name].append(res.hw)
+    summary = {k: hw_metrics.summarize_hw_samples(v) for k, v in hw_samples.items()}
+    hw_metrics.attach_hw_vs_llvm(summary, baseline_key="cargo")
+    print(
+        f"  serde_json suite hw: cargo {hw_metrics.format_hw_inline(summary['cargo'])} | "
+        f"whizzler {hw_metrics.format_hw_inline(summary['whizzler'])}",
+        flush=True,
+    )
+    return summary
 
 
 def bench_serde_json_runtime(bin_cargo: Path, bin_wz: Path, src_dir: Path) -> list[dict]:
@@ -346,7 +409,14 @@ def stop_kache(kache_bin: str | None, cwd: Path, env: dict[str, str]) -> None:
     )
 
 
-def bench_project(name: str, spec: dict, toolchain: Path, sysroot: Path, use_kache: bool = False) -> dict:
+def bench_project(
+    name: str,
+    spec: dict,
+    toolchain: Path,
+    sysroot: Path,
+    use_kache: bool = False,
+    hw_runs: int = 3,
+) -> dict:
     print(f"\n=== {name} ===", flush=True)
     env_base = base_env(toolchain)
     kache_bin = shutil.which("kache", path=env_base.get("PATH", "")) if use_kache else None
@@ -454,11 +524,13 @@ def bench_project(name: str, spec: dict, toolchain: Path, sysroot: Path, use_kac
 
             # Runtime benchmarks before removing release binaries
             runtimes = None
+            runtime_hw = None
             if name == "ripgrep" and bin_c_rel.exists() and bin_w_rel.exists():
                 std_src = sysroot / "lib/rustlib/src/rust/library"
-                runtimes = bench_ripgrep_runtime(bin_c_rel, bin_w_rel, std_src, env_base)
+                runtimes = bench_ripgrep_runtime(bin_c_rel, bin_w_rel, std_src, env_base, hw_runs=hw_runs)
             elif name == "serde_json" and bin_c_rel.exists() and bin_w_rel.exists():
                 runtimes = bench_serde_json_runtime(bin_c_rel, bin_w_rel, ws_cargo)
+                runtime_hw = bench_serde_json_hw(bin_c_rel, bin_w_rel, ws_cargo, hw_runs=hw_runs)
 
             # 2. Clean-tree release replay (rm target)
             if sys.platform == "win32":
@@ -550,6 +622,7 @@ def bench_project(name: str, spec: dict, toolchain: Path, sysroot: Path, use_kac
             "debug_size_mb": {"cargo": dbg_size_c, "whizzler": dbg_size_w},
             "llvm_fallbacks": {"release": rel_fallbacks, "debug": dbg_fallbacks},
             "runtimes": runtimes,
+            **({"runtime_hw": runtime_hw} if runtime_hw is not None else {}),
         }
 
 
@@ -557,8 +630,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--projects", nargs="+", default=["ripgrep", "just", "bat", "helix", "nushell", "serde_json"])
     parser.add_argument("--kache", action="store_true", help="Also benchmark Cargo + kache")
+    parser.add_argument("--hw-runs", type=int, default=3, help="Separate paired hardware-counter/RSS runs (0 disables)")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    if args.hw_runs < 0:
+        raise SystemExit("--hw-runs must be >= 0")
 
     toolchain, sysroot = detect_toolchain()
     summary = {
@@ -570,7 +646,9 @@ def main() -> None:
         if name not in PROJECTS:
             raise SystemExit(f"Unknown project: {name}")
         try:
-            summary["projects"][name] = bench_project(name, PROJECTS[name], toolchain, sysroot, use_kache=args.kache)
+            summary["projects"][name] = bench_project(
+                name, PROJECTS[name], toolchain, sysroot, use_kache=args.kache, hw_runs=args.hw_runs
+            )
         except Exception as exc:
             print(f"  ERROR benchmarking {name}: {exc}", flush=True)
             summary["projects"][name] = {"error": str(exc)}

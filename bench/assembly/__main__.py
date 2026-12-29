@@ -19,6 +19,10 @@ import time
 import disasm
 
 HERE = Path(__file__).resolve().parent
+if str(HERE.parent) not in sys.path:
+    sys.path.insert(0, str(HERE.parent))
+import hw_metrics  # noqa: E402
+
 ROOT = HERE.parents[1]
 NIGHTLY = "1.101.0"
 FLAGS = ["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-Ccodegen-units=1", "-Clto=off"]
@@ -190,6 +194,38 @@ def time_drivers(args, dest, env, names, kernels):
     return repeats, expected, results
 
 
+def measure_counters(args, dest, env, names, kernels, repeats, expected):
+    samples = {k: {name: [] for name in names} for k in kernels}
+    if args.hw_runs == 0:
+        return samples
+    for i in range(args.hw_runs):
+        for name in order(names, i):
+            cmd = [dest / name / f"driver{EXE}", "counters", str(args.size), str(repeats), *kernels]
+            seen = set()
+            for row in invoke(cmd, env).stdout.decode().splitlines():
+                parts = row.split("\t")
+                if len(parts) != 7:
+                    raise ValueError(f"invalid counter measurement: {row}")
+                k, elapsed, answer, insns_s, cyc_s, rss_s, source = parts
+                if k in seen or k not in samples or int(elapsed) < 0:
+                    raise ValueError(f"invalid counter measurement: {row}")
+                seen.add(k)
+                if expected[k] != answer:
+                    raise ValueError(f"wrong result from {name}/{k} in counters pass: {answer} vs {expected[k]}")
+                samples[k][name].append(
+                    hw_metrics.HwSample(
+                        instructions=hw_metrics.parse_opt_int_field(insns_s),
+                        cycles=hw_metrics.parse_opt_int_field(cyc_s),
+                        peak_rss_bytes=hw_metrics.parse_opt_int_field(rss_s),
+                        elapsed_ns=int(elapsed),
+                        source=source,
+                    )
+                )
+            if seen != set(kernels):
+                raise ValueError(f"incomplete counter run for {name}: missing {set(kernels) - seen}")
+    return samples
+
+
 def profile(driver, env, kernel, size, ns, ms):
     if not ms:
         return collections.Counter()
@@ -198,7 +234,7 @@ def profile(driver, env, kernel, size, ns, ms):
     return collections.Counter(map(int, invoke(cmd, env).stdout.splitlines()))
 
 
-def analyze(args, dest, env, objdump, names, times):
+def analyze(args, dest, env, objdump, names, times, hw_samples=None, repeats=1):
     symbols = [("_" if sys.platform == "darwin" else "") + k for k in times]
     rows, reference = {}, {}
     for name in names:
@@ -230,6 +266,8 @@ def analyze(args, dest, env, objdump, names, times):
             metrics = dict(**disasm.summary(body), ns=ns, median_ns=median(ns), link_padding_bytes=padding,
                            p95_ns=sorted(ns)[math.ceil(.95 * len(ns)) - 1],
                            samples=hits, outside=sum(samples.values()) - sum(hits.values()))
+            if hw_samples is not None and hw_samples.get(k, {}).get(name):
+                metrics.update(hw_metrics.summarize_hw_samples(hw_samples[k][name], divisor=float(repeats)))
             if hits:
                 peak = max(body, key=lambda i: hits.get(i.offset, 0))
                 metrics["peak"] = dict(offset=peak.offset, op=peak.op, hits=hits[peak.offset])
@@ -288,6 +326,33 @@ def report(result):
         paired = wins(new["ns"], old["ns"])
         link = f"[diff](whizzler/{k}.diff)" if new["changed"] else "same"
         lines.append(f"| {k} | {' | '.join(cells)} | {diff:+.1%} | {paired}/{result['runs']} | {link} |")
+    has_hw = any(
+        info.get("hw_instructions") is not None
+        or info.get("hw_cycles") is not None
+        or info.get("peak_rss_kb") is not None
+        for builds in result["kernels"].values()
+        for info in builds.values()
+    )
+    if has_hw:
+        lines += ["", "## Hardware counters", "",
+                  "Separate paired counter pass (per-call median retired instructions / CPU cycles / IPC / peak RSS).",
+                  "",
+                  "| Function | " + " | ".join(names) + " | Insns change |",
+                  "|---|" + "---:|" * (len(names) + 1)]
+        for k, builds in sorted(result["kernels"].items(), key=gap, reverse=True):
+            cells = []
+            for name in names:
+                info = builds[name]
+                ins = hw_metrics.format_count_compact(info.get("hw_instructions"))
+                cyc = hw_metrics.format_count_compact(info.get("hw_cycles"))
+                ipc_v = info.get("hw_ipc")
+                ipc = f"{ipc_v:.2f}" if isinstance(ipc_v, (int, float)) else "-"
+                rss = hw_metrics.format_rss_compact(info.get("peak_rss_kb"))
+                cells.append(f"{ins} / {cyc} / {ipc} / {rss}")
+            ni = builds["whizzler"].get("hw_instructions")
+            oi = builds[base].get("hw_instructions")
+            delta_s = f"{(ni / oi - 1):+.1%}" if isinstance(ni, (int, float)) and isinstance(oi, (int, float)) and oi > 0 else "-"
+            lines.append(f"| {k} | {' | '.join(cells)} | {delta_s} |")
     if result["sample_ms"]:
         lines += ["", "## Most sampled Whizzler instructions", "",
                   "Counts show where the processor was interrupted in a separate run. A stall can show up "
@@ -353,6 +418,12 @@ def main():
     change.add_argument("--without", help="compare with a candidate that disables this optimizer pass")
     parser.add_argument("--trace-pass", help="also save intermediate code after a named optimizer pass")
     parser.add_argument("--runs", type=positive, default=12)
+    parser.add_argument(
+        "--hw-runs",
+        type=int,
+        default=hw_metrics.DEFAULT_HW_RUNS,
+        help=f"separate paired hardware-counter runs per build, 0 disables (default {hw_metrics.DEFAULT_HW_RUNS})",
+    )
     parser.add_argument("--compile-runs", type=positive, default=6)
     parser.add_argument("--size", type=positive, default=65536, help="input bytes")
     parser.add_argument("--mib", type=positive, default=32, help="approximate MiB per case per run")
@@ -362,6 +433,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.sample_ms <= 10000:
         parser.error("--sample-ms must be between 0 and 10000")
+    if args.hw_runs < 0:
+        parser.error("--hw-runs must be >= 0")
     if args.binary and (args.kernels or args.without or args.trace_pass):
         parser.error("--binary indexes an existing executable and cannot compile kernels")
     if args.profile and not args.binary:
@@ -406,7 +479,7 @@ def main():
     if args.baseline or args.without:
         variants["before"] = ((args.baseline or plugin).resolve(strict=True), {})
     variants["whizzler"] = (plugin, {"WHIZZLER_OPT_DISABLE": args.without} if args.without else {})
-    inputs = [HERE / file for file in ("kernels.rs", "driver.rs", "sample.c")]
+    inputs = [HERE / file for file in ("kernels.rs", "driver.rs", "sample.c")] + [HERE.parent / "hw_counters.rs"]
     hashes = {p: digest(p) for p in inputs + [v[0] for v in variants.values() if v[0]]}
     compile_ns = build(args, dest, rustc, env, variants)
     kernels, checks, output_hash = check_drivers(dest, env, variants, args.kernels)
@@ -415,13 +488,14 @@ def main():
         if before != digest(path):
             raise ValueError(f"{path} changed during compilation")
     repeats, expected, times = time_drivers(args, dest, env, list(variants), kernels)
+    hw_samples = measure_counters(args, dest, env, list(variants), kernels, repeats, expected)
     builds = {name: dict(ns=compile_ns[name], backend_sha256=hashes.get(path),
                          driver_sha256=digest(dest / name / f"driver{EXE}")) for name, (path, _) in variants.items()}
     result = dict(rustc=version, platform=platform.platform(), flags=FLAGS, source_sha256={p.name: hashes[p] for p in inputs},
-                  builds=builds, runs=args.runs, repeats=repeats, size=args.size, checks=checks,
+                  builds=builds, runs=args.runs, hw_runs=args.hw_runs, repeats=repeats, size=args.size, checks=checks,
                   sample_ms=args.sample_ms, output_sha256=output_hash, answers=expected,
                   without=args.without, passes=passes, trace_pass=args.trace_pass,
-                  kernels=analyze(args, dest, env, objdump, list(variants), times))
+                  kernels=analyze(args, dest, env, objdump, list(variants), times, hw_samples=hw_samples, repeats=repeats))
     (dest / "results.json").write_text(json.dumps(result, indent=2) + "\n")
     summary = report(result)
     (dest / "report.md").write_text(summary)

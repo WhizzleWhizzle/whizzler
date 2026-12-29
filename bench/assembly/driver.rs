@@ -1,4 +1,7 @@
 //! Built with the same stock rustc for every candidate. Only the kernels vary.
+#[path = "../hw_counters.rs"]
+mod hw_counters;
+
 use kernels::*;
 use std::hint::black_box;
 use std::time::Instant;
@@ -80,6 +83,29 @@ fn main() {
             assert_eq!(args.len(), 5, "sample one kernel per process");
             // SAFETY: this process owns the timer and has exactly one thread.
             assert_eq!(unsafe { start_profile() }, 0);
+        }
+        if mode == "counters" {
+            let guard = hw_counters::CounterGuard::start();
+            let start = Instant::now();
+            let mut total = 0u64;
+            for _ in 0..repeats {
+                let value = f(black_box(&input), black_box(key));
+                total = total.wrapping_add(black_box(value));
+            }
+            let ns = start.elapsed().as_nanos();
+            let snap = guard.stop();
+            assert_eq!(total, expected.wrapping_mul(repeats as u64));
+            println!(
+                "{name}\t{ns}\t{expected}\t{}\t{}\t{}\t{}",
+                hw_counters::format_opt_u64(snap.instructions),
+                hw_counters::format_opt_u64(snap.cycles),
+                hw_counters::format_opt_u64(snap.peak_rss_bytes),
+                snap.source
+            );
+            if name == "wz_find" {
+                input = data(len);
+            }
+            continue;
         }
         let start = Instant::now();
         let mut total = 0u64;

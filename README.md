@@ -27,6 +27,7 @@
   &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5">Downloads (v1.0.5)</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
+  &nbsp;·&nbsp; <a href="docs/runtime-hardware-counters.md">Hardware Counters</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks-top3000.md">Top 3,000 Crates</a>
   &nbsp;·&nbsp; <a href="#dont-trust-our-benchmarks-run-them-yourself">Run Them Yourself</a>
   &nbsp;·&nbsp; <a href="docs/verification.md">Verification</a>
@@ -154,7 +155,7 @@ Whizzler takes the cheapest exact path on every build:
 - **Accelerated native C/C++ (`whizzler-cc`):** A 380 KiB fast-path C/C++ launcher with flat-dock binary `WCC1` async shelving beats Cargo across cold C-sys builds without compromising release optimizations (`jemalloc-sys` **1.20×** Cold Debug / **1.17×** Cold Release with **189/189 · 100%** cross-target warm C hits and **0.40 s / 37.6×** full warm replay; `libgit2-sys` **1.03×** Cold Release with **223/223 · 100%** cross-target warm C hits at **1.94×**; `aws-lc-sys` **297/299 · 99.3%** cross-target warm C hits at **1.53×** and **0.31 s / 30.9×** full warm replay; `rdkafka-sys` **1.01×–1.02×** cold and **87/87 · 100%** clean-rebuild C hits).
 - **Wins on Windows too:** Beats Cargo across all flagship Windows x86-64 workspaces — **1.26× faster** on CLI tools, **1.14×** on Helix, and **1.21×** on Bevy's 440-crate `3d_scene`.
 
-Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md) · [Top 3,000 Crates Benchmark](docs/benchmarks-top3000.md)
+Deep dives: [Compiler internals](docs/compiler-internals.md) · [Store & replay](docs/usage-and-store.md) · [Security model](docs/security-and-integrity.md) · [Every benchmark](docs/benchmarks.md) · [Runtime hardware counters](docs/runtime-hardware-counters.md) · [Top 3,000 Crates Benchmark](docs/benchmarks-top3000.md)
 
 ---
 
@@ -239,7 +240,7 @@ Already installed Whizzler via Quick Start and want to run the SIMD assembly sui
 python3 bench/assembly --backend "$HOME/.whizzler/backend/librustc_codegen_whizzler_v2.dylib"
 ```
 
-Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`runtime_summary.tsv`](bench/out/multi_tool/runtime_summary.tsv) · [Interactive report](bench/report/index.html) · [Top 3,000 Crates Benchmark](docs/benchmarks-top3000.md) · [Full methodology & Windows commands](docs/benchmarks.md#reproduce).
+Raw checked-in datasets: [`summary.tsv`](bench/out/multi_tool/summary.tsv) · [`runtime_summary.tsv`](bench/out/multi_tool/runtime_summary.tsv) · [Interactive report](bench/report/index.html) · [Runtime hardware counters](docs/runtime-hardware-counters.md) · [Top 3,000 Crates Benchmark](docs/benchmarks-top3000.md) · [Full methodology & Windows commands](docs/benchmarks.md#reproduce).
 
 ---
 
