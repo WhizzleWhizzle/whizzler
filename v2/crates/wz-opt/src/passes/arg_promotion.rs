@@ -41,6 +41,8 @@ struct Scalar {
     ty: TypeId,
     /// Alignment that holds for a load placed at the call site.
     align: u32,
+    /// Facts about the new parameter. The load at the call site does not get them, because
+    /// its value may be reused where they do not hold.
     flags: ValueFlags,
     range: Option<ValueRange>,
 }
@@ -477,6 +479,11 @@ fn plan_param(func: &Function, param: usize, uses: ParamUses) -> Option<Promotio
     })
 }
 
+/// Plans the scalar that replaces all loads of `ty` at `offset`.
+///
+/// Facts about the loaded value are kept only when all of those loads agree on them. A load
+/// at the function entry is no proof on its own: loop invariant code motion hoists loads that
+/// only hold their fact behind a check, such as the payload of one enum variant.
 fn plan_scalar(
     func: &Function,
     param: usize,
@@ -496,15 +503,28 @@ fn plan_scalar(
         range: None,
     };
     for load in same().filter(|load| load.guaranteed) {
-        let result = func.insts[load.inst.index()].result;
-        let known = func.value_meta(result)?.flags;
+        scalar.align = scalar.align.max(load.align);
+    }
+    if scalar.align != 0 {
+        let results: Vec<ValueId> = same()
+            .map(|load| func.insts[load.inst.index()].result)
+            .collect();
         for flag in [ValueFlags::NON_NULL, ValueFlags::NO_UNDEF] {
-            if known.contains(flag) {
+            let holds = |&value: &ValueId| {
+                func.value_meta(value)
+                    .is_some_and(|meta| meta.flags.contains(flag))
+            };
+            if results.iter().all(holds) {
                 scalar.flags = scalar.flags.union(flag);
             }
         }
-        scalar.align = scalar.align.max(load.align);
-        scalar.range = scalar.range.or_else(|| func.value_range(result));
+        let range = func.value_range(results[0]);
+        if results
+            .iter()
+            .all(|&value| func.value_range(value) == range)
+        {
+            scalar.range = range;
+        }
     }
     if scalar.align == 0 {
         let (bytes, align) = func.param_dereferenceable(param as u32)?;
@@ -635,18 +655,14 @@ fn load_before(func: &mut Function, before: InstId, base: ValueId, scalar: &Scal
             &[base.raw(), offset.raw()],
         )
     };
-    let loaded = insert_value_before(
+    insert_value_before(
         func,
         before,
         Opcode::Load,
         scalar.ty,
-        scalar.flags,
+        ValueFlags::NONE,
         &[address.raw(), scalar.align],
-    );
-    if let Some(range) = scalar.range {
-        func.set_value_range(loaded, range);
-    }
-    loaded
+    )
 }
 
 fn insert_value_before(

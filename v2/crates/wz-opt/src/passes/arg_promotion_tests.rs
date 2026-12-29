@@ -552,6 +552,194 @@ fn facts_of_a_conditional_load_do_not_reach_the_parameter() {
     assert_eq!(aligns, [8, 4]);
 }
 
+/// Returns the second word when the first is one, and otherwise whether the second word is
+/// below two (as 100 or 200). The load for the first case sits at the entry with its range,
+/// which is where loop invariant code motion leaves it.
+fn build_hoisted_variant_load(fb: &mut FunctionBuilder) {
+    let ptr = fb.param(0);
+    fb.set_param_deref(0, 16, 8);
+    let tag = fb.load(ptr, TypeId::I64, 8);
+    let flag = load_at(fb, ptr, 8, TypeId::I64);
+    fb.add_value_flags(flag, ValueFlags::NO_UNDEF);
+    fb.set_value_range(flag, ValueRange::new(0, 1));
+    let one = fb.const_int(TypeId::I64, 1);
+    let is_flag = fb.icmp(ICmpPred::Eq, tag, one);
+    let (first, second) = (fb.create_block(), fb.create_block());
+    fb.branch(is_flag, first, second);
+    fb.switch_to_block(first);
+    fb.ret(&[flag]);
+    fb.switch_to_block(second);
+    let number = load_at(fb, ptr, 8, TypeId::I64);
+    let two = fb.const_int(TypeId::I64, 2);
+    let small = fb.icmp(ICmpPred::Ult, number, two);
+    let (low, high) = (
+        fb.const_int(TypeId::I64, 100),
+        fb.const_int(TypeId::I64, 200),
+    );
+    let result = fb.select(small, low, high);
+    fb.ret(&[result]);
+}
+
+#[test]
+fn facts_of_one_load_do_not_reach_another_load_of_the_same_word() {
+    let (changed, mut module, callee) =
+        promote_callee(build_hoisted_variant_load, ValueFlags::NONE);
+    assert!(changed);
+    let func = module.defined_func(callee).unwrap();
+    assert_eq!(func.value_range(func.params[1]), None);
+    let flags = func.value_meta(func.params[1]).unwrap().flags;
+    assert!(!flags.contains(ValueFlags::NO_UNDEF));
+
+    let before = module.clone();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target);
+    for pass in [
+        &crate::passes::SccpPass as &dyn crate::pipeline::FunctionPass,
+        &crate::passes::InstCombinePass,
+    ] {
+        crate::OptPipeline::run_single_function_pass(
+            pass,
+            &mut module,
+            callee,
+            &cfg,
+            &mut crate::pipeline::FunctionAnalysisCache::new(),
+        )
+        .unwrap();
+    }
+    let main = module.find_func_by_name("main").unwrap();
+    for args in [[0, 50], [0, 1], [1, 1]] {
+        assert_same_result(&before, &module, main, args);
+    }
+}
+
+#[test]
+fn facts_reach_the_parameter_but_not_the_load_at_the_call() {
+    let (changed, module, callee) = promote_callee(
+        |fb| {
+            let value = fb.load(fb.param(0), TypeId::I64, 8);
+            fb.set_value_range(value, ValueRange::new(0, 9));
+            fb.add_value_flags(value, ValueFlags::NO_UNDEF);
+            fb.ret(&[value]);
+        },
+        ValueFlags::NONE,
+    );
+    assert!(changed);
+    let func = module.defined_func(callee).unwrap();
+    assert_eq!(
+        func.value_range(func.params[0]),
+        Some(ValueRange::new(0, 9))
+    );
+    let main = module.find_func_by_name("main").unwrap();
+    assert!(module.defined_func(main).unwrap().value_ranges.is_empty());
+}
+
+#[test]
+fn a_load_after_synchronization_needs_no_alias() {
+    let build = |fb: &mut FunctionBuilder| {
+        fb.set_param_deref(0, 16, 8);
+        let slot = fb.create_slot(8, 8);
+        let ready = fb.addr_of_slot(slot);
+        let zero = fb.const_int(TypeId::I64, 0);
+        fb.store(ready, zero, 8);
+        fb.atomic_load(ready, TypeId::I64, 8, AtomicOrder::Acquire);
+        let value = fb.load(fb.param(0), TypeId::I64, 8);
+        fb.ret(&[value]);
+    };
+    assert_kept(build, ValueFlags::NONE);
+    assert!(promote_callee(build, ValueFlags::NO_ALIAS).0);
+}
+
+#[test]
+fn a_load_on_the_unwind_path_sees_the_writes_of_the_call() {
+    let mut mb = ModuleBuilder::new(target());
+    let personality = mb.declare_extern("rust_eh_personality", sig(&[], &[TypeId::I32]));
+    let other = mb.declare_extern("other", sig(&[], &[]));
+    let mut meta = FunctionMeta::new(target().features);
+    meta.personality = Some(personality);
+    meta.linkage = Linkage::Internal;
+    let callee = mb.declare_function_with_meta("callee", sig(&[TypeId::PTR], &[TypeId::I64]), meta);
+    {
+        let mut fb = mb.build_function(callee);
+        let (entry, normal, unwind) = (fb.create_block(), fb.create_block(), fb.create_block());
+        fb.set_param_deref(0, 8, 8);
+        fb.switch_to_block(entry);
+        fb.invoke(other, &[], TypeId::VOID, normal, unwind, None, None);
+        fb.switch_to_block(normal);
+        let zero = fb.const_int(TypeId::I64, 0);
+        fb.ret(&[zero]);
+        fb.switch_to_block(unwind);
+        fb.landingpad(TypeId::PTR, personality, true, vec![]);
+        let value = fb.load(fb.param(0), TypeId::I64, 8);
+        fb.ret(&[value]);
+        fb.finish();
+    }
+    define_main(&mut mb, callee, 0);
+    let mut module = mb.finish();
+    assert!(!promote(&mut module));
+    assert_eq!(params(&module, callee), [TypeId::PTR]);
+}
+
+/// `callee(ptr, n)` returns the word behind `ptr` when `n` is zero, and otherwise calls itself
+/// with the address of a slot (or with `ptr` itself) holding that word plus one.
+fn recursive_module(same_pointer: bool) -> (Module, FuncId, FuncId) {
+    let mut mb = ModuleBuilder::new(target());
+    let mut meta = FunctionMeta::new(target().features);
+    meta.linkage = Linkage::Internal;
+    let callee = mb.declare_function_with_meta(
+        "callee",
+        sig(&[TypeId::PTR, TypeId::I64], &[TypeId::I64]),
+        meta,
+    );
+    {
+        let mut fb = mb.build_function(callee);
+        let (entry, last, again) = (fb.create_block(), fb.create_block(), fb.create_block());
+        fb.switch_to_block(entry);
+        let (ptr, left) = (fb.param(0), fb.param(1));
+        let slot = fb.create_slot(8, 8);
+        let value = fb.load(ptr, TypeId::I64, 8);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let is_last = fb.icmp(ICmpPred::Eq, left, zero);
+        fb.branch(is_last, last, again);
+        fb.switch_to_block(last);
+        fb.ret(&[value]);
+        fb.switch_to_block(again);
+        let one = fb.const_int(TypeId::I64, 1);
+        let next = fb.add(value, one);
+        let left = fb.sub(left, one);
+        let address = fb.addr_of_slot(slot);
+        fb.store(address, next, 8);
+        let passed = if same_pointer { ptr } else { address };
+        let result = fb.call(callee, &[passed, left], TypeId::I64, None, None);
+        fb.ret(&[result.unwrap()]);
+        fb.finish();
+    }
+    let main = define(
+        &mut mb,
+        "main",
+        sig(&[TypeId::I64, TypeId::I64], &[TypeId::I64]),
+        Linkage::External,
+        |fb| {
+            let slot = fb.create_slot(8, 8);
+            let ptr = fb.addr_of_slot(slot);
+            fb.store(ptr, fb.param(0), 8);
+            let result = fb.call(callee, &[ptr, fb.param(1)], TypeId::I64, None, None);
+            fb.ret(&[result.unwrap()]);
+        },
+    );
+    (mb.finish(), callee, main)
+}
+
+#[test]
+fn recursive_calls_load_from_the_pointer_they_pass() {
+    let (mut module, callee, main) = recursive_module(false);
+    let before = module.clone();
+    assert!(promote(&mut module));
+    assert_eq!(params(&module, callee), [TypeId::I64, TypeId::I64]);
+    assert_same_result(&before, &module, main, [10, 4]);
+
+    let (mut module, ..) = recursive_module(true);
+    assert!(!promote(&mut module));
+}
+
 #[test]
 fn keeps_parameters_with_any_other_use() {
     assert_kept(
