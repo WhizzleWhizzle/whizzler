@@ -328,7 +328,13 @@ impl FrameLayout {
         );
         for op in &l.vcode.ops {
             if let Operand::CallClobberSet(mask) = *op {
-                cs = cs.union(mask.intersection(abi_cs));
+                let mut destroyed = mask.intersection(abi_cs);
+                if !l.has_inline_asm && !mask.contains(px(19)) {
+                    for n in 8..=15 {
+                        destroyed.remove(pv(n));
+                    }
+                }
+                cs = cs.union(destroyed);
             }
         }
         if is_extended_cc {
@@ -1034,6 +1040,32 @@ mod tests {
         assert!(sw.slow_prolog_offset > 0);
         let cfi = crate::unwind::shrink_wrap_cfi(&layout, &sw);
         assert!(cfi.iter().any(|op| matches!(op, CfiOp::DefCfaOffset(32))));
+    }
+
+    #[test]
+    fn a_call_does_not_save_vector_registers_whose_low_halves_the_callee_preserves() {
+        let layout_for = |clobbers: PRegSet, has_inline_asm: bool| {
+            let mut vcode = VCode::default();
+            vcode.ops.push(Operand::CallClobberSet(clobbers));
+            let lowered = Lowered {
+                vcode,
+                frame_objs: Vec::new(),
+                out_args: 0,
+                landing_pads: Vec::new(),
+                itanium_personality: None,
+                itanium_landing_pads: Vec::new(),
+                has_calls: true,
+                has_inline_asm,
+                force_fp: false,
+                is_naked: false,
+            };
+            FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs)
+        };
+        let ordinary = PRegSet::from_slice(&[px(0), pv(8), pv(9), pv(15), pv(20)]);
+        assert!(layout_for(ordinary, false).fpr_pairs.is_empty());
+        assert!(!layout_for(ordinary, true).fpr_pairs.is_empty());
+        let preserve_none = PRegSet::from_slice(&[px(0), px(19), pv(8), pv(9)]);
+        assert_eq!(layout_for(preserve_none, false).fpr_pairs, [(8, 9)]);
     }
 
     #[test]

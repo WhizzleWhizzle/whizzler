@@ -369,6 +369,26 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if !heavy_cfg_mutated
+                    && flags.has_phi
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::tag_phis::simplify_tag_phis(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
                     && flags.has_switch
                     && cfg.level != OptLevel::MinSize
                     && flags.has_phi
