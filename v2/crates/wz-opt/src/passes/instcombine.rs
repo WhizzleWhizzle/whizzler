@@ -4014,6 +4014,23 @@ fn try_combine_inst(
             let pred = FCmpPred::from_u16(inst.aux)?;
             let a = ValueId::new(ops[0]);
             let b = ValueId::new(ops[1]);
+            // A converted integer is never NaN, so comparing it with itself is decided.
+            if a == b
+                && defining_inst(func, a)
+                    .is_some_and(|def| matches!(def.op, Opcode::SIToFP | Opcode::UIToFP))
+            {
+                let equal = matches!(
+                    pred,
+                    FCmpPred::Oeq
+                        | FCmpPred::Ole
+                        | FCmpPred::Oge
+                        | FCmpPred::Ord
+                        | FCmpPred::Ueq
+                        | FCmpPred::Ule
+                        | FCmpPred::Uge
+                );
+                return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(equal)));
+            }
             // Fold `f64::is_finite` / `f32::is_finite` (`fabs(x) < +inf`, `fabs(x) >=u +inf`,
             // and operand-swapped forms) into `(bitcast(x) << 1) <u (inf_bits << 1)`.
             let (fabs_side, inf_side, out_pred) = match pred {
@@ -9398,6 +9415,65 @@ mod tests {
                             .expect("folded ICmp must remain");
                         assert_eq!(ICmpPred::from_u16(cmp_inst.aux), Some(expected_pred));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_converted_integer_compares_with_itself_without_a_nan_check() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for op in [Opcode::SIToFP, Opcode::UIToFP] {
+            for (pred, expected) in [
+                (FCmpPred::Oeq, true),
+                (FCmpPred::Ole, true),
+                (FCmpPred::Oge, true),
+                (FCmpPred::Ord, true),
+                (FCmpPred::Ueq, true),
+                (FCmpPred::Ule, true),
+                (FCmpPred::Uge, true),
+                (FCmpPred::One, false),
+                (FCmpPred::Olt, false),
+                (FCmpPred::Ogt, false),
+                (FCmpPred::Une, false),
+                (FCmpPred::Ult, false),
+                (FCmpPred::Ugt, false),
+                (FCmpPred::Uno, false),
+            ] {
+                let mut mb = ModuleBuilder::new(target);
+                let fid = mb.declare_function(
+                    "never_nan",
+                    vec![TypeId::I64],
+                    vec![TypeId::I1],
+                    CallingConv::Rust,
+                );
+                {
+                    let mut fb = mb.build_function(fid);
+                    let bb0 = fb.create_block();
+                    fb.switch_to_block(bb0);
+                    let x = fb.param(0);
+                    let float = fb.cast(op, x, TypeId::F64);
+                    let result = fb.fcmp(pred, float, float);
+                    fb.ret(&[result]);
+                    fb.finish();
+                }
+                let module = mb.finish();
+                for x in [0, 1, u64::MAX, i64::MIN as u64] {
+                    let after = crate::fuzz::diff_check_pass(
+                        &module,
+                        &InstCombinePass,
+                        fid,
+                        &[InterpValue::Int { bits: u128::from(x), width: 64 }],
+                        OptPipelineConfig::for_level(OptLevel::Default, target),
+                        InterpConfig::default(),
+                    )
+                    .expect("the fold must match IEEE-754");
+                    let f = after.defined_func(fid).unwrap();
+                    assert!(
+                        !f.block_insts(BlockId::new(0))
+                            .any(|iid| f.insts[iid.index()].op == Opcode::FCmp),
+                        "{op:?} {pred:?} must fold to {expected}"
+                    );
                 }
             }
         }

@@ -751,6 +751,7 @@ pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
         | CallingConv::Rust
         | CallingConv::Fast
         | CallingConv::Tail
+        | CallingConv::PreserveNone
         | CallingConv::Naked
         | CallingConv::Aapcs64
         | CallingConv::AppleAapcs64
@@ -850,7 +851,7 @@ pub fn call_clobbers_for_target(
     features: X86_64Features,
 ) -> PRegSet {
     let resolved = match cc {
-        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail => {
+        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail | CallingConv::PreserveNone => {
             target.default_c_call_conv()
         }
         other => other,

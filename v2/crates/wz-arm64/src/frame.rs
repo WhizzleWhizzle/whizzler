@@ -348,6 +348,10 @@ impl FrameLayout {
             }
         }
 
+        if cc == CallingConv::PreserveNone {
+            cs = cs.intersection(abi_cs);
+        }
+
         let mut gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
             .iter()
             .copied()

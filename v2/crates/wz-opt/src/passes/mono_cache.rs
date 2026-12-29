@@ -2193,6 +2193,7 @@ impl ByteEncoder {
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
             CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14,
+            CallingConv::PreserveNone => 15,
         };
         self.u8(tag);
     }

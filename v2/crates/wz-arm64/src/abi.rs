@@ -20,7 +20,7 @@ use wz_target::{CallingConv, Os};
 
 use crate::CodegenError;
 use crate::enc::FpSize;
-use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG, pp, pz};
+use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG, arg_gprs_for_cc, pp, pz};
 
 /// Register class of one machine part of an IR value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +102,7 @@ pub struct ArgPlan {
     pub args: Vec<Vec<ArgLoc>>,
     /// Bytes of stack-argument area used (rounded up to 16).
     pub stack_size: u32,
-    /// Number of GP argument registers consumed (`0..=8`).
+    /// Number of GP argument registers consumed (`0..=8`, more for `PreserveNone`).
     pub ngrn: u8,
     /// Number of SIMD/FP argument registers consumed (`0..=8`).
     pub nsrn: u8,
@@ -123,6 +123,7 @@ pub fn check_cc(cc: CallingConv) -> Result<(), CodegenError> {
         | CallingConv::Tail
         | CallingConv::PreserveMost
         | CallingConv::PreserveAll
+        | CallingConv::PreserveNone
         | CallingConv::Naked => Ok(()),
         other => Err(CodegenError::unsupported(&format!("calling convention {}", other.as_str()))),
     }
@@ -146,6 +147,7 @@ pub fn plan_args_for_os(
     let is_efiapi = sig.calling_conv == CallingConv::EfiApi;
     let darwin_abi =
         !is_efiapi && (os == Os::MacOs || sig.calling_conv == CallingConv::AppleAapcs64);
+    let arg_gprs = arg_gprs_for_cc(sig.calling_conv);
     let mut ngrn = 0usize;
     let mut nsrn = 0usize;
     let mut nprn = 0usize;
@@ -177,8 +179,8 @@ pub fn plan_args_for_os(
         }
         match parts.as_slice() {
             [Part::Gpr] => {
-                if ngrn < 8 {
-                    args.push(vec![ArgLoc::Reg(ARG_GPRS[ngrn])]);
+                if ngrn < arg_gprs.len() {
+                    args.push(vec![ArgLoc::Reg(arg_gprs[ngrn])]);
                     ngrn += 1;
                 } else if darwin_abi {
                     let (size, align) = stack_size_align(ty);
@@ -194,11 +196,11 @@ pub fn plan_args_for_os(
             }
             [Part::Gpr, Part::Gpr] if ty == TypeId::I128 => {
                 let even = ngrn.next_multiple_of(2);
-                if even + 2 <= 8 {
-                    args.push(vec![ArgLoc::Reg(ARG_GPRS[even]), ArgLoc::Reg(ARG_GPRS[even + 1])]);
+                if even + 2 <= arg_gprs.len() {
+                    args.push(vec![ArgLoc::Reg(arg_gprs[even]), ArgLoc::Reg(arg_gprs[even + 1])]);
                     ngrn = even + 2;
                 } else {
-                    ngrn = 8;
+                    ngrn = arg_gprs.len();
                     off = off.next_multiple_of(16);
                     args.push(vec![ArgLoc::Stack { off, size: 8 }, ArgLoc::Stack { off: off + 8, size: 8 }]);
                     off += 16;
@@ -208,8 +210,8 @@ pub fn plan_args_for_os(
                 if !is_efiapi && os == Os::Windows && (sig.variadic || i >= fixed) {
                     // Microsoft ARM64 ABI: in variadic calls, all floating-point arguments are
                     // passed in GPRs `x0..=x7` (or 8-byte stack slots), never `v0..=v7`.
-                    if ngrn < 8 {
-                        args.push(vec![ArgLoc::Reg(ARG_GPRS[ngrn])]);
+                    if ngrn < arg_gprs.len() {
+                        args.push(vec![ArgLoc::Reg(arg_gprs[ngrn])]);
                         ngrn += 1;
                     } else {
                         off = off.next_multiple_of(8);
@@ -245,8 +247,8 @@ pub fn plan_args_for_os(
                     let slots = ps.len() * 2;
                     let mut locs = Vec::with_capacity(slots);
                     for _ in 0..slots {
-                        if ngrn < 8 {
-                            locs.push(ArgLoc::Reg(ARG_GPRS[ngrn]));
+                        if ngrn < arg_gprs.len() {
+                            locs.push(ArgLoc::Reg(arg_gprs[ngrn]));
                             ngrn += 1;
                         } else {
                             off = off.next_multiple_of(8);

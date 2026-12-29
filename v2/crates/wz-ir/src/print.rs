@@ -119,6 +119,7 @@ fn cc_name(cc: CallingConv) -> &'static str {
         CallingConv::Cold => "cold",
         CallingConv::PreserveMost => "preserve_most",
         CallingConv::PreserveAll => "preserve_all",
+        CallingConv::PreserveNone => "preserve_none",
         CallingConv::Naked => "naked",
         CallingConv::Wasm => "wasm",
         CallingConv::Vectorcall => "vectorcall",

@@ -339,6 +339,93 @@ fn aarch64_cc_csr_and_caller_clobber_tables_match_contract() {
     }
 }
 
+fn saved_registers(unwind: &UnwindRecord) -> Vec<u16> {
+    let ops = match unwind {
+        UnwindRecord::DwarfCfi { cfi_ops, .. } => cfi_ops,
+        UnwindRecord::MachoCompact { encoding, fallback_cfi, .. } => {
+            const SAVED_PAIRS: u32 = 0xFFF;
+            assert_eq!(encoding & SAVED_PAIRS, 0, "compact unwind lists saved pairs: {encoding:#x}");
+            match fallback_cfi {
+                Some(ops) => ops,
+                None => return Vec::new(),
+            }
+        }
+        other => panic!("unexpected unwind record: {other:?}"),
+    };
+    ops.iter()
+        .filter_map(|op| match op {
+            CfiOp::Offset { reg, .. } if !matches!(reg, 29 | 30) => Some(*reg),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn aarch64_preserve_none_saves_nothing_and_its_callers_save_everything() {
+    let cc = CallingConv::PreserveNone;
+    assert!(callee_saved_gprs_for_cc(cc).is_empty());
+    assert!(callee_saved_vregs_for_cc(cc).is_empty());
+    let clobbers = caller_clobbers_for_cc(cc);
+    for r in (0..=15u8).chain(19..=28) {
+        assert!(clobbers.contains(px(r)), "a call must clobber x{r}");
+    }
+    for v in 0..=30u8 {
+        assert!(clobbers.contains(pv(v)), "a call must clobber v{v}");
+    }
+
+    for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse(triple).unwrap());
+        let helper = mb.declare_extern(
+            "helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let params = vec![TypeId::I64; 9];
+        let handler = mb.declare_function("handler", params.clone(), vec![TypeId::I64], cc);
+        {
+            let mut fb = mb.build_function(handler);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let args: Vec<_> = (0..9).map(|i| fb.param(i)).collect();
+            let mut sum = fb.call(helper, &[args[0]], TypeId::I64, None, None).unwrap();
+            for &arg in &args {
+                sum = fb.binop(Opcode::Add, InstFlags::NONE, sum, arg);
+            }
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let caller =
+            mb.declare_function("caller", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        {
+            let mut fb = mb.build_function(caller);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let a = fb.param(0);
+            let r = fb.call(handler, &[a; 9], TypeId::I64, None, None).unwrap();
+            fb.ret(&[r]);
+            fb.finish();
+        }
+
+        let compiled = compile(&mb.finish(), true);
+        let find = |id| compiled.functions.iter().find(|c| c.func == id).unwrap();
+
+        let saved = saved_registers(&find(handler).unwind);
+        assert!(saved.is_empty(), "{triple}: a preserve-none function saved {saved:?}");
+        let code = words(&find(handler).bytes);
+        let spills = code.iter().filter(|&&w| w & 0xFFC0_03E0 == 0xF900_03E0).count();
+        assert_eq!(spills, 0, "{triple}: arguments must survive a C call in their registers");
+
+        let UnwindRecord::DwarfCfi { cfi_ops, .. } = &find(caller).unwind else {
+            continue;
+        };
+        for r in 19..=28u16 {
+            assert!(
+                cfi_ops.iter().any(|op| matches!(op, CfiOp::Offset { reg, .. } if *reg == r)),
+                "{triple}: a C caller must save x{r}"
+            );
+        }
+    }
+}
+
 #[test]
 fn aarch64_preserve_most_cold_and_preserve_all_save_csrs_and_preserve_return_regs() {
     for triple in [

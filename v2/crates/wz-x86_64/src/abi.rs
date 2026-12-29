@@ -83,6 +83,7 @@ impl AbiKind {
             | CallingConv::Rust
             | CallingConv::Fast
             | CallingConv::Tail
+            | CallingConv::PreserveNone
             | CallingConv::Cold
             | CallingConv::PreserveMost
             | CallingConv::PreserveAll
@@ -869,7 +870,7 @@ fn plan_sysv64_args(
     arg_tys: &[TypeId],
 ) -> Result<SysV64ArgsPlan, AbiError> {
     let arg_gprs: &[Gpr] = match sig.calling_conv {
-        CallingConv::Tail => &SYSV64_TAIL_ARG_GPRS,
+        CallingConv::Tail | CallingConv::PreserveNone => &SYSV64_TAIL_ARG_GPRS,
         _ => &SYSV64_ARG_GPRS,
     };
     let mut ngpr: usize = 0;
