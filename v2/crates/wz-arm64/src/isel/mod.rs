@@ -15,6 +15,7 @@
 pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
+mod bool_bit;
 mod call;
 mod ccmp;
 mod f128;
@@ -3012,6 +3013,9 @@ impl<'a> Lower<'a> {
                 if self.ty(v(0)).is_vec() {
                     return self.lower_vec_icmp(pred, v(0), v(1), res);
                 }
+                if self.try_lower_bit_test_value(inst)? {
+                    return Ok(());
+                }
                 let cond = self.icmp_flags(pred, v(0), v(1))?;
                 let d = self.cset(cond);
                 self.set1(res, d);
@@ -3414,6 +3418,9 @@ impl<'a> Lower<'a> {
         let (tm, em) = (self.edge(then_b), self.edge(else_b));
         if self.is_fused(cond) {
             let def = self.def_inst(cond).expect("fused branch condition");
+            if self.try_lower_bool_bit_branch(def, tm, em)? {
+                return Ok(());
+            }
             if def.op == Opcode::ICmp {
                 let bb = self.cur_ir();
                 let dops = self.f.inst_raw_operands(def);
@@ -3540,6 +3547,13 @@ impl<'a> Lower<'a> {
                 },
                 OpList::default(),
             );
+            return Ok(());
+        }
+        if self.use_count(cond) == 1
+            && self.in_block(cond, self.cur_ir())
+            && let Some(def) = self.def_inst(cond)
+            && self.try_lower_bool_bit_branch(def, tm, em)?
+        {
             return Ok(());
         }
         let cond = self.strip_brbit0_src(cond);
