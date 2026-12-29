@@ -1290,22 +1290,22 @@ fn inline_into_caller(
                     && non_cold_insts <= 24
                     && callee_inst_count <= 64
                     && caller_non_cold_insts <= 1200;
+                let frees_local_slot = summary.is_drop_glue && inline_alias::frees_local_slot(caller, callee, callee_id, call_arg_operands(caller, &call_inst), callee_inst_count);
                 let is_guarded_local_drop = cfg.level == OptLevel::Aggressive
-                    && call_site_tier != Tier::Cold
-                    && !caller_is_cold
+                    && call_site_tier != Tier::Cold && !caller_is_cold
                     && !caller_is_recursive
                     && !is_same_scc
                     && summary.is_drop_glue
                     && has_local_slot_arg
-                    && !callee_has_loop
-                    && callee_inst_count <= 40
                     && caller_non_cold_insts <= 1200
-                    && (inline_eh::entry_has_early_ret(callee)
-                        || (callee_inst_count <= 36
-                            && non_cold_calls <= 1
-                            && !summary.has_itanium_eh
-                            && !summary.has_seh
-                            && callee.sig.params.len() == 1));
+                    && ((!callee_has_loop
+                        && callee_inst_count <= 40
+                        && (inline_eh::entry_has_early_ret(callee)
+                            || (callee_inst_count <= 36
+                                && non_cold_calls <= 1
+                                && !summary.has_itanium_eh && !summary.has_seh
+                                && callee.sig.params.len() == 1)))
+                        || frees_local_slot);
                 let is_guarded_dealloc_drop = inline_alias::is_small_guarded_dealloc_drop(
                     matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive),
                     call_site_tier, caller_is_cold, caller_is_recursive, is_same_scc,
@@ -1532,7 +1532,7 @@ fn inline_into_caller(
                     threshold = threshold.max(240);
                 }
                 if (is_fast_path_drop_glue && has_local_slot_arg) || is_guarded_local_drop {
-                    threshold = threshold.max(180);
+                    threshold = threshold.max(if frees_local_slot { 720 } else { 180 });
                 }
                 if is_single_caller_internal_eligible && !block_drop_glue_calls {
                     threshold = if is_single_caller_sret_leaf { threshold.max(11000) } else if is_single_caller_hot_sret_tiny { threshold.max(8500) } else if is_single_caller_hot_large_ptr { threshold.max(4900) } else { threshold.max(4400) };
