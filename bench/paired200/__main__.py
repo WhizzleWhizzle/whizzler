@@ -13,7 +13,9 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 MANIFEST_PATH = HERE / "manifest.json"
+EXE = ".exe" if sys.platform == "win32" else ""
 ENGINE_LABELS = {
     "llvm": "Rust (LLVM)",
     "blood": "Blood",
@@ -22,7 +24,7 @@ ENGINE_LABELS = {
 
 
 def load_manifest():
-    return json.loads(MANIFEST_PATH.read_text())
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
 def select_cases(manifest, case=None, category=None):
@@ -58,23 +60,60 @@ def find_rustc():
 
 
 def find_blood():
-    cand = os.environ.get("BLOOD") or shutil.which("blood") or str(Path.home() / ".blood/bin/blood")
+    cand = os.environ.get("BLOOD") or shutil.which("blood") or str(Path.home() / f".blood/bin/blood{EXE}")
     if not Path(cand).is_file():
         raise FileNotFoundError(f"blood compiler not found at {cand}; set BLOOD.")
     return str(cand)
 
 
+def _plugin_leaf():
+    if sys.platform == "win32":
+        return "rustc_codegen_whizzler_v2.dll"
+    return "librustc_codegen_whizzler_v2.dylib" if sys.platform == "darwin" else "librustc_codegen_whizzler_v2.so"
+
+
+def _core_leaf():
+    if sys.platform == "win32":
+        return "whizzler_core.dll"
+    return "libwhizzler_core.dylib" if sys.platform == "darwin" else "libwhizzler_core.so"
+
+
 def find_whizzler_plugin():
-    home = Path.home() / ".whizzler"
-    ext = "dylib" if sys.platform == "darwin" else "so"
-    plugin = os.environ.get("WHIZZLER_BACKEND_PLUGIN") or str(
-        home / "backend" / f"librustc_codegen_whizzler_v2.{ext}"
+    if os.environ.get("WHIZZLER_BACKEND_PLUGIN"):
+        plugin = Path(os.environ["WHIZZLER_BACKEND_PLUGIN"])
+        if plugin.is_file():
+            return str(plugin)
+        raise FileNotFoundError(f"Missing Whizzler backend plugin at {plugin}; set WHIZZLER_BACKEND_PLUGIN.")
+    home = Path(os.environ.get("WHIZZLER_HOME") or (Path.home() / ".whizzler"))
+    leaf = _plugin_leaf()
+    candidates = [
+        home / "backend" / leaf,
+        REPO_ROOT / "v2" / "crates" / "wz-mir" / "target" / "release" / leaf,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    raise FileNotFoundError(
+        f"Missing Whizzler backend plugin at {candidates[0]}; set WHIZZLER_BACKEND_PLUGIN."
     )
-    if not Path(plugin).is_file():
-        raise FileNotFoundError(
-            f"Missing Whizzler backend plugin at {plugin}; set WHIZZLER_BACKEND_PLUGIN."
-        )
-    return plugin
+
+
+def find_whizzler_core(plugin_path):
+    if os.environ.get("WHIZZLER_CORE_LIB"):
+        p = Path(os.environ["WHIZZLER_CORE_LIB"])
+        return str(p) if p.is_file() else None
+    home = Path(os.environ.get("WHIZZLER_HOME") or (Path.home() / ".whizzler"))
+    leaf = _core_leaf()
+    plugin = Path(plugin_path)
+    for cand in (
+        plugin.parent / leaf,
+        plugin.parent.parent / leaf,
+        home / "backend" / leaf,
+        REPO_ROOT / "target" / "release" / leaf,
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def run_build(cmd, cwd, env):
@@ -105,7 +144,7 @@ def build_case(case_name, engines, work_root, tool_cfg):
     binaries = {}
 
     if "llvm" in engines:
-        out_bin = case_work / "llvm"
+        out_bin = case_work / f"llvm{EXE}"
         cmd = [
             tool_cfg["rustc"],
             "--edition=2024",
@@ -120,7 +159,7 @@ def build_case(case_name, engines, work_root, tool_cfg):
     if "blood" in engines:
         shutil.copyfile(src_dir / "package.blood", case_work / "package.blood")
         shutil.copytree(src_dir / "src", case_work / "src")
-        out_bin = case_work / "blood"
+        out_bin = case_work / f"blood{EXE}"
         cmd = [
             tool_cfg["blood"],
             "build",
@@ -134,7 +173,7 @@ def build_case(case_name, engines, work_root, tool_cfg):
         binaries["blood"] = out_bin
 
     if "whizzler" in engines:
-        out_bin = case_work / "whizzler"
+        out_bin = case_work / f"whizzler{EXE}"
         cmd = [
             tool_cfg["rustc"],
             "--edition=2024",
@@ -165,11 +204,10 @@ def prepare_tools(engines):
         cfg["rustc"] = find_rustc()
     if "whizzler" in engines:
         plugin = find_whizzler_plugin()
+        core_lib = find_whizzler_core(plugin)
         cfg["plugin"] = plugin
-        home = Path.home() / ".whizzler"
-        sysroot = subprocess.check_output([cfg["rustc"], "--print", "sysroot"], text=True).strip()
-        lib_dir = str(Path(sysroot) / "lib")
-        lib_key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+        home = Path(os.environ.get("WHIZZLER_HOME") or (Path.home() / ".whizzler"))
+        sysroot = Path(subprocess.check_output([cfg["rustc"], "--print", "sysroot"], text=True).strip())
         w_env = dict(
             base_env,
             RUSTC_BOOTSTRAP="1",
@@ -179,8 +217,18 @@ def prepare_tools(engines):
             WHIZZLER_STRICT="1",
             WHIZZLER_FALLBACK="forbid",
         )
-        w_env.setdefault("WHIZZLER_DAEMON_BIN", str(home / "bin" / "whizzlerd-v2"))
-        w_env[lib_key] = os.pathsep.join(filter(None, (lib_dir, base_env.get(lib_key))))
+        if core_lib:
+            w_env["WHIZZLER_CORE_LIB"] = core_lib
+        w_env.setdefault("WHIZZLER_DAEMON_BIN", str(home / "bin" / f"whizzlerd-v2{EXE}"))
+        if sys.platform == "win32":
+            extra_dirs = [str(Path(plugin).parent), str(sysroot / "bin"), str(sysroot / "lib")]
+            if core_lib:
+                extra_dirs.insert(0, str(Path(core_lib).parent))
+            w_env["PATH"] = os.pathsep.join(filter(None, (*extra_dirs, base_env.get("PATH"))))
+        else:
+            lib_dir = str(sysroot / "lib")
+            lib_key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            w_env[lib_key] = os.pathsep.join(filter(None, (lib_dir, str(Path(plugin).parent), base_env.get(lib_key))))
         cfg["whizzler_env"] = w_env
     if "blood" in engines:
         cfg["blood"] = find_blood()
@@ -202,6 +250,7 @@ def main():
     parser.add_argument("--trials", type=int, default=6, help="Alternating trials per seed.")
     parser.add_argument("--verify-only", action="store_true", help="Build and check checksum parity only.")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel build jobs.")
+    parser.add_argument("--json", help="Optional path to write per-case JSON results and summary.")
     args = parser.parse_args()
 
     manifest = load_manifest()
@@ -237,6 +286,7 @@ def main():
         print(header)
         print("-" * len(header))
 
+        rows = []
         for entry in cases:
             name = entry["name"]
             bins = built[name]
@@ -251,10 +301,12 @@ def main():
                     if len(set(checksums.values())) != 1:
                         raise SystemExit(f"Checksum mismatch on {name} seed {seed}: {checksums}")
                     chk = next(iter(checksums.values()))
+                    med_us = {e: times[e] / 1000.0 for e in engines}
                     row = f"{name:24s} {seed:5d} {chk:12d} " + " ".join(
-                        f"{times[e] / 1000.0:12.1f}" for e in engines
+                        f"{med_us[e]:12.1f}" for e in engines
                     )
                     print(row, flush=True)
+                    rows.append({"id": entry["id"], "name": name, "category": entry["category"], "seed": seed, "checksum": chk, "median_us": med_us})
                 else:
                     expected = None
                     for eng in engines:
@@ -271,10 +323,32 @@ def main():
                             if chk != expected:
                                 raise SystemExit(f"Checksum drift on {name} seed {seed} trial {trial}: {eng}")
                             samples[eng].append(ns)
+                    med_us = {e: statistics.median(samples[e]) / 1000.0 / args.repeat for e in engines}
                     row = f"{name:24s} {seed:5d} {expected:12d} " + " ".join(
-                        f"{statistics.median(samples[e]) / 1000.0 / args.repeat:12.1f}" for e in engines
+                        f"{med_us[e]:12.1f}" for e in engines
                     )
                     print(row, flush=True)
+                    rows.append({"id": entry["id"], "name": name, "category": entry["category"], "seed": seed, "checksum": expected, "median_us": med_us})
+
+        if args.json:
+            summary = {"count": len(rows), "engines": list(engines), "platform": sys.platform}
+            if "llvm" in engines and "whizzler" in engines and rows:
+                tot_llvm = sum(r["median_us"]["llvm"] for r in rows)
+                tot_wz = sum(r["median_us"]["whizzler"] for r in rows)
+                ratios = [r["median_us"]["llvm"] / r["median_us"]["whizzler"] for r in rows if r["median_us"]["whizzler"] > 0]
+                wins = sum(1 for r in rows if r["median_us"]["whizzler"] < r["median_us"]["llvm"])
+                summary.update({
+                    "total_llvm_ms": round(tot_llvm / 1000.0, 3),
+                    "total_whizzler_ms": round(tot_wz / 1000.0, 3),
+                    "total_speedup": round(tot_llvm / tot_wz, 4) if tot_wz > 0 else None,
+                    "median_speedup": round(statistics.median(ratios), 4) if ratios else None,
+                    "whizzler_wins": wins,
+                    "llvm_wins": len(rows) - wins,
+                })
+            out_path = Path(args.json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"summary": summary, "rows": rows}, indent=2) + "\n", encoding="utf-8")
+            print(f"\nSummary: {json.dumps(summary)}", flush=True)
 
 
 if __name__ == "__main__":
