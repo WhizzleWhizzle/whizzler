@@ -335,11 +335,12 @@ pub(crate) fn resolve(
         if def_depth == 0 {
             // For depth-0 definitions, enable `lazy_spill` only when:
             // (a) every `Loc::Stack` piece lies in non-entry blocks outside `def_b`, and
-            // (b) there is exactly one spill-insertion site (at depth 0, non-critical edge,
-            //     or even intra-block point), so `STR [sp]` is never duplicated while hot
-            //     entry/early-exit paths skip the store.
+            // (b) there is one spill-insertion site (at depth 0, non-critical edge, or even
+            //     intra-block point), or several that together run less often than the
+            //     definition, so hot entry/early-exit paths skip the store.
             let mut valid = true;
             let mut spill_sites = 0usize;
+            let mut stores = 0.0f64;
             for (pi, p) in pieces[v].iter().enumerate() {
                 if !matches!(p.loc, Loc::Stack(_)) || p.from >= p.to {
                     continue;
@@ -362,6 +363,7 @@ pub(crate) fn resolve(
                             break;
                         }
                         spill_sites += 1;
+                        stores += a.runs[b];
                     } else {
                         if !a.liveness.live_in[b].contains(v) || a.preds[b].is_empty() {
                             valid = false;
@@ -385,6 +387,7 @@ pub(crate) fn resolve(
                                         break;
                                     }
                                     spill_sites += 1;
+                                    stores += a.runs[pred_i].min(a.runs[b]);
                                 }
                                 Some(Loc::Stack(_)) => {}
                                 _ => {
@@ -394,7 +397,7 @@ pub(crate) fn resolve(
                             }
                         }
                     }
-                    if !valid || spill_sites > 1 {
+                    if !valid || (spill_sites > 1 && stores >= a.runs[def_b]) {
                         valid = false;
                         break;
                     }
@@ -403,7 +406,7 @@ pub(crate) fn resolve(
                     break;
                 }
             }
-            if valid && spill_sites == 1 {
+            if valid && spill_sites > 0 {
                 lazy_spill[v] = true;
             }
             continue;

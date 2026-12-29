@@ -144,6 +144,7 @@ impl Lower<'_> {
         // Stack arguments.
         self.out_args = self.out_args.max(plan.stack_size);
         let mut reg_uses: Vec<(VReg, PReg)> = Vec::new();
+        let mut word_regs: Vec<PReg> = Vec::new();
         let is_win_va = self.mi.m.target.os == wz_target::Os::Windows
             && sig.calling_conv != wz_target::CallingConv::EfiApi;
         for (i, locs) in plan.args.iter().enumerate() {
@@ -189,6 +190,9 @@ impl Lower<'_> {
                             reg_uses.push((g, p));
                         } else {
                             reg_uses.push((r, p));
+                            if arg_tys[i] == TypeId::I32 {
+                                word_regs.push(p);
+                            }
                         }
                     }
                     ArgLoc::Stack { off, size } => {
@@ -279,6 +283,7 @@ impl Lower<'_> {
                 o.raw(use_fixed(v, p));
             }
             self.emit(MKind::TailCall { tgt: call_tgt }, o);
+            self.note_word_args(&word_regs);
             return Ok(());
         }
 
@@ -360,6 +365,7 @@ impl Lower<'_> {
         }
         o.clobbers = Some(clobbers);
         self.emit(MKind::Call { tgt: call_tgt }, o);
+        self.note_word_args(&word_regs);
         let ret_exts: Vec<AbiExt> = (0..sig.returns.len()).map(|k| sig.ret_attr(k).ext).collect();
         let canon = self.canon_call_results(&results, &sig.returns, &ret_exts)?;
 
@@ -378,6 +384,12 @@ impl Lower<'_> {
             self.set(inst.result, canon);
         }
         Ok(())
+    }
+
+    /// Records which registers of the call just emitted hold a 32-bit argument.
+    fn note_word_args(&mut self, regs: &[PReg]) {
+        let call = self.vc.insts.len() as u32 - 1;
+        self.word_args.extend(regs.iter().map(|&reg| (call, reg)));
     }
 
     /// Canonicalizes narrow integer call results (their upper bits are unspecified

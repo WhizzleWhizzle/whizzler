@@ -27,9 +27,11 @@
 
 mod alloc;
 mod analysis;
+mod call_holes;
 mod env;
 mod error;
 mod fast_path;
+mod frequency;
 mod func;
 mod liveness;
 mod o0_alloc;

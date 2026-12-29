@@ -33,6 +33,7 @@ mod simd_lane;
 pub(crate) mod sve;
 mod tls;
 mod variadic;
+mod word_copies;
 pub(crate) mod win_arm64;
 
 pub(crate) use simd::match_vec_movi_bytes;
@@ -381,6 +382,10 @@ pub(crate) struct Lower<'a> {
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
     /// every intervening instruction strictly preserves NZCV.
     pub(crate) live_flags_state: Option<(ValueId, Cond, usize)>,
+    /// Registers in which calls and tail calls pass 32-bit arguments, by instruction index.
+    pub(crate) word_args: Vec<(u32, PReg)>,
+    /// The cleared copies of zero-extended arguments narrower than 32 bits.
+    pub(crate) narrow_args: Vec<VReg>,
     /// Active Windows ARM64 MSVC SEH lowering mode (`None` for normal/Itanium functions).
     pub(crate) seh: Option<SehLowerMode>,
 }
@@ -674,6 +679,8 @@ pub(crate) fn lower_function_core(
         vec_struct_stores: FxHashMap::default(),
         fused_void_insts: crate::FxHashSet::default(),
         live_flags_state: None,
+        word_args: Vec::new(),
+        narrow_args: Vec::new(),
         seh,
     };
     l.has_v128 = function_has_v128(f);
@@ -709,6 +716,7 @@ pub(crate) fn lower_function_core(
         return Err(err);
     }
     if !fast_o0 {
+        word_copies::forward_word_copies(&mut l.vc, &l.word_args, &l.narrow_args);
         l.vc.eliminate_dead_insts();
         select_opt::reorder_cset_after_csel(&mut l.vc);
     }
