@@ -876,11 +876,17 @@ impl<'a> Allocator<'a> {
             if let Some(first) = free
                 && !self.fast_o0
                 && !self.bundles[id as usize].minimal
-                && self.is_wanted(id, first)
-                && let Some(other) = cands.iter().copied().find(|&p| self.is_free(id, p) && !self.is_wanted(id, p))
+                && let Some(waiting) = self.waiting_for(id, first)
             {
-                self.assign(id, other);
-                continue;
+                let is_unclaimed = |p: PReg| self.is_free(id, p) && self.waiting_for(id, p).is_none();
+                if let Some(other) = cands.iter().copied().find(|&p| is_unclaimed(p)) {
+                    self.assign(id, other);
+                    continue;
+                }
+                let move_cost = self.a.runs[self.a.block_of_point(self.bundles[waiting as usize].ranges[0].from)];
+                if !self.is_remat_bundle(id) && self.split_around_calls_below(id, move_cost) {
+                    continue;
+                }
             }
             if let Some(p) = free {
                 if !self.fast_o0
@@ -1042,16 +1048,17 @@ impl<'a> Allocator<'a> {
         Ok(())
     }
 
-    /// Whether a value that is defined or read in `p` still waits for a register and is live
-    /// together with bundle `id`, which has no such tie to `p` itself.
-    fn is_wanted(&self, id: u32, p: PReg) -> bool {
+    /// A bundle defined or read in `p` that still waits for a register and is live together with
+    /// bundle `id`, unless `id` itself is tied to `p`.
+    fn waiting_for(&self, id: u32, p: PReg) -> Option<u32> {
         let ranges = &self.bundles[id as usize].ranges;
-        self.bundles[id as usize].hint != Some(p)
-            && self.hinted[p.index()].len() <= MAX_HINTED
-            && self.hinted[p.index()].iter().any(|&other| {
-                let waiting = &self.bundles[other as usize];
-                other != id && waiting.state == BState::Unassigned && overlap_sorted(&waiting.ranges, ranges)
-            })
+        if self.bundles[id as usize].hint == Some(p) || self.hinted[p.index()].len() > MAX_HINTED {
+            return None;
+        }
+        self.hinted[p.index()].iter().copied().find(|&other| {
+            let waiting = &self.bundles[other as usize];
+            other != id && waiting.state == BState::Unassigned && overlap_sorted(&waiting.ranges, ranges)
+        })
     }
 
     pub(crate) fn analysis(&self) -> &Analysis {

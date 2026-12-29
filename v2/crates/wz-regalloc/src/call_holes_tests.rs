@@ -1,7 +1,7 @@
 use crate::env::{ClassRegs, MachineEnv};
 use crate::output::{AllocOutput, Edit};
 use crate::testing::{TFunc, TestFunc, caller_saved_set};
-use crate::types::Constraint::AnyReg;
+use crate::types::Constraint::{AnyReg, Fixed};
 use crate::types::Operand::{CallClobberSet, Def, Use};
 use crate::types::RegClass::Gpr64;
 use crate::types::{Block, PReg, PRegSet, VReg};
@@ -135,4 +135,51 @@ fn a_chain_of_cold_calls_stores_and_reloads_once() {
     let (stores, loads) = accessed_blocks(&f, &allocate(&f));
     assert_eq!(stores, vec![first.0]);
     assert_eq!(loads, vec![second.0]);
+}
+
+/// `arriving` is defined and read in `p6`, the only register that survives a call; `busy` is
+/// live together with it and crosses one call.
+fn call_between_uses(cold: bool) -> (TestFunc, MachineEnv) {
+    let mut env = env_without_callee_saved();
+    env.classes[Gpr64.index()].non_preferred_callee_saved = vec![PReg(6)];
+    let clobbers = caller_saved_set(&env);
+    let mut t = TFunc::new();
+    let arriving = t.vreg(Gpr64);
+    let busy = t.vreg(Gpr64);
+    let entry = t.block(0);
+    let hot = t.block(0);
+    let call = if cold { t.cold_block() } else { t.block(0) };
+    let last = t.block(0);
+    t.inst(entry, vec![Def(arriving, Fixed(PReg(6)))]);
+    t.inst(entry, vec![Def(busy, AnyReg)]);
+    t.inst(entry, vec![Use(busy, AnyReg)]);
+    t.inst(entry, vec![Use(busy, AnyReg)]);
+    t.inst(hot, vec![]);
+    t.call(call, vec![CallClobberSet(clobbers)]);
+    t.inst(call, vec![]);
+    t.inst(last, vec![Use(busy, AnyReg)]);
+    t.inst(last, vec![Use(arriving, Fixed(PReg(6)))]);
+    for (from, to) in [(entry, hot), (entry, call), (hot, last), (call, last)] {
+        t.edge(from, to);
+    }
+    (t.finish(), env)
+}
+
+#[test]
+fn a_surviving_register_goes_to_the_value_that_arrives_in_it() {
+    let (f, env) = call_between_uses(true);
+    let out = crate::allocate(&f, &env).expect("allocate");
+    crate::verify(&f, &env, &out).expect("verify");
+    let (stores, loads) = accessed_blocks(&f, &out);
+    assert_eq!((stores, loads), (vec![2], vec![2]));
+    let moves = out.edits.iter().filter(|placed| matches!(placed.edit, Edit::Move { .. })).count();
+    assert_eq!(moves, 0, "{:?}", out.edits);
+}
+
+#[test]
+fn a_surviving_register_goes_to_the_busier_value_when_the_call_is_common() {
+    let (f, env) = call_between_uses(false);
+    let out = crate::allocate(&f, &env).expect("allocate");
+    crate::verify(&f, &env, &out).expect("verify");
+    assert_eq!(out.inst_allocs(crate::types::Inst(2)), &[PReg(6)]);
 }

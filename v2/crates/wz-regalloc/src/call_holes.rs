@@ -21,10 +21,17 @@ impl Allocator<'_> {
     /// Splits bundle `id` around all calls it crosses if that costs less than using the slot at
     /// every use.
     pub(crate) fn split_around_rare_calls(&mut self, id: u32) -> bool {
+        let most = slot_cost(self.analysis(), &self.bundles[id as usize].ranges);
+        self.split_around_calls_below(id, most)
+    }
+
+    /// Splits bundle `id` around all calls it crosses if that costs less than `limit` runs of a
+    /// store or load.
+    pub(crate) fn split_around_calls_below(&mut self, id: u32, limit: f64) -> bool {
         let Some((holes, cost)) = call_holes(self.analysis(), &self.bundles[id as usize].ranges) else {
             return false;
         };
-        if cost >= slot_cost(self.analysis(), &self.bundles[id as usize].ranges) {
+        if cost >= limit {
             return false;
         }
         self.split_out(id, &holes)
