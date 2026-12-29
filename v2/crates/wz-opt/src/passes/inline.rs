@@ -38,6 +38,8 @@ const CALL_SIZED_INSTS: usize = 8;
 /// Extra growth a large caller may spend on non-cold callees of up to [`SMALL_HELPER_INSTS`].
 const MAX_SMALL_HELPER_FOLLOWUP_INSTS: usize = 8_192;
 const SMALL_HELPER_INSTS: usize = 24;
+/// Drop glue this small is a check in front of a rare release, such as a reference count.
+const SMALL_DROP_GLUE_INSTS: usize = 32;
 /// Soft total-size cap on `Tier::Default` call sites (measured in caller non-cold substantive insts).
 const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 420;
 /// Soft total-size cap on `Tier::Hot` (non-leaf) and small (`<= 320`-inst) single-caller
@@ -719,8 +721,15 @@ fn inline_into_caller(
             {
                 continue;
             }
+            let is_small_drop_glue = summary.is_drop_glue
+                && summary.live_insts <= SMALL_DROP_GLUE_INSTS
+                && !caller.meta.cold
+                && !callee.meta.cold
+                && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                && block_tiers.get(call_bb.index()).copied() != Some(Tier::Cold);
             if !is_same_scc
                 && !callee.meta.always_inline
+                && !is_small_drop_glue
                 && recursive_funcs.contains(&callee_id)
             {
                 continue;
@@ -807,6 +816,7 @@ fn inline_into_caller(
             if is_same_scc
                 && inlined_same_scc.contains(&callee_id)
                 && !is_always_inline_non_cold
+                && !is_small_drop_glue
             {
                 continue;
             }
@@ -838,7 +848,8 @@ fn inline_into_caller(
                 && !is_same_scc
                 && callee.meta.inline_hint
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
-                && callee_inst_count <= SMALL_HELPER_INSTS;
+                && callee_inst_count <= SMALL_HELPER_INSTS
+                || is_small_drop_glue;
             let used_small_helper_followup = added_insts + callee_inst_count > caller_inlined_cap
                 && !used_tiny_followup
                 && !used_always_followup
@@ -858,7 +869,7 @@ fn inline_into_caller(
             {
                 continue;
             }
-            let same_scc_cap = if is_always_inline_non_cold {
+            let same_scc_cap = if is_always_inline_non_cold || is_small_drop_glue {
                 MAX_ALWAYS_INLINE_FOLLOWUP_INSTS
             } else if cfg.level == OptLevel::Aggressive
                 && call_site_tier == Tier::Hot
@@ -913,7 +924,7 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
-            if !(callee.meta.always_inline || mixer) {
+            if !(callee.meta.always_inline || mixer || is_small_drop_glue) {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
