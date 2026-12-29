@@ -6,8 +6,10 @@
 //! loops copying a constant/splattable local slot into `base + i * elem_sz`—and
 //! lowers them to a guarded `Opcode::Memset` fast path while keeping exact
 //! zero-trip and overflow-safe semantics. ARM64 can also broadcast a full
-//! integer word when its bytes differ.
+//! integer word when its bytes differ. Loops that copy bytes between disjoint
+//! ranges become `Opcode::Memcpy`.
 
+mod copy;
 mod wide;
 
 use rustc_hash::FxHashSet;
@@ -40,7 +42,7 @@ impl FunctionPass for FillMemsetPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -48,6 +50,16 @@ impl FunctionPass for FillMemsetPass {
             || !crate::pipeline::cfg_has_rpo_back_edge(analyses.cfg(func))
         {
             return Ok(PreservedAnalyses::ALL);
+        }
+        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let mut unchanged = PreservedAnalyses::ALL;
+        if copy::drop_dead_null_exits(func, analyses, ptr_bytes) {
+            unchanged = PreservedAnalyses::NONE;
+            analyses.invalidate(PreservedAnalyses::EFFECTS);
+        }
+        if copy::lower_copy_loops(func, module, analyses) {
+            unchanged = PreservedAnalyses::NONE;
+            analyses.invalidate(PreservedAnalyses::EFFECTS);
         }
         let has_candidate_loop = analyses.loop_forest(func).loops.iter().any(|lp| {
             lp.children.is_empty()
@@ -62,10 +74,9 @@ impl FunctionPass for FillMemsetPass {
                 })
         });
         if !has_candidate_loop {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(unchanged);
         }
 
-        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut fills = Vec::new();
         let mut pair16s = Vec::new();
         let pair16_ok = wide::const_pair16_eligible(func, cfg);
@@ -95,7 +106,7 @@ impl FunctionPass for FillMemsetPass {
         // preheader and a disjoint innermost loop. Exit phis are extended in
         // place, so sequential fills need only one CFG rebuild.
         if fills.is_empty() && pair16s.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(unchanged);
         }
         let mut safe_flags = Vec::with_capacity(fills.len());
         for fill in &fills {

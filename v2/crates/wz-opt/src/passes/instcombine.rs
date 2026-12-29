@@ -1064,6 +1064,7 @@ fn has_any_combinable_inst(func: &Function, has_module: bool) -> bool {
                 | Opcode::ICmp
                 | Opcode::FCmp
                 | Opcode::Select => true,
+                Opcode::PtrOffset => sub_fold::cancelled_ptr_offset(func, inst).is_some(),
                 Opcode::Memcpy => !inst.flags.contains(InstFlags::VOLATILE),
                 Opcode::Load => {
                     has_module && !inst.flags.contains(InstFlags::VOLATILE)
@@ -2777,6 +2778,7 @@ fn try_combine_inst(
             }
             None
         }
+        Opcode::PtrOffset => sub_fold::cancelled_ptr_offset(func, inst).map(Action::ReplaceWithValue),
         Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
             let m = module?;
             let byte_len: usize = match res_ty {

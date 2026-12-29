@@ -78,6 +78,7 @@ const INSTCOMBINE_ALWAYS_MASK: [u64; OP_WORDS] = op_mask(&[
     Opcode::PtrToInt,
     Opcode::IntToPtr,
     Opcode::Bitcast,
+    Opcode::PtrOffset,
     Opcode::VecInsertLane,
     Opcode::Trunc,
     Opcode::ZExt,

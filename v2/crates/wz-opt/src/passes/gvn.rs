@@ -1283,7 +1283,7 @@ impl FunctionPass for GvnPass {
                                             | BaseObj::GlobalFunc(_)
                                             | BaseObj::Param(_)
                                             | BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _) => true,
-                                            BaseObj::Value(_) => false,
+                                            BaseObj::Value(v) => super::gvn_loop_mem::value_misses_slot(func, &escapes, s, v),
                                         }
                                     });
                                 } else {
