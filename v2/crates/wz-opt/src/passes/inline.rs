@@ -3,6 +3,8 @@
 mod feature_followup;
 mod resolve;
 mod reuse;
+#[cfg(test)]
+mod small_fp_leaf_tests;
 pub(crate) mod tree;
 use std::sync::Arc;
 
@@ -38,6 +40,10 @@ const CALL_SIZED_INSTS: usize = 8;
 /// Extra growth a large caller may spend on non-cold callees of up to [`SMALL_HELPER_INSTS`].
 const MAX_SMALL_HELPER_FOLLOWUP_INSTS: usize = 8_192;
 const SMALL_HELPER_INSTS: usize = 24;
+/// A call-free, loop-free floating-point leaf of this many instructions that emit code is worth
+/// copying to every call site that is not cold: no full vector register survives a call, so the
+/// call costs a store and a load for each live float on top of the call sequence itself.
+const SMALL_FP_LEAF_COST_INSTS: usize = 28;
 /// Limits for merging the only call of an internal function that belongs to a recursive cycle. The
 /// original disappears, so this costs no code, but each level of recursion then needs its stack.
 const MAX_SOLE_CALL_INSTS: usize = 1_200;
@@ -1046,7 +1052,17 @@ fn inline_into_caller(
                     && caller_non_cold_insts <= 48
                     && (caller.meta.inline_hint
                         || total_callers.get(&caller_id).copied().unwrap_or(0) == 1);
+                let is_small_fp_leaf_body = summary.has_fp_ops
+                    && call_site_tier != Tier::Cold
+                    && !caller.meta.cold
+                    && !is_same_scc
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && !summary.is_drop_glue
+                    && !summary.has_calls
+                    && !summary.has_invoke_or_dealloc
+                    && non_cold_insts + cold_insts <= SMALL_FP_LEAF_COST_INSTS;
                 let need_callee_loop = caller_is_recursive || is_single_caller_sret_leaf_early
+                    || is_small_fp_leaf_body
                     || (caller_is_rec_wrapper
                         && !callee.meta.inline_hint
                         && callee_inst_count > 100)
@@ -1082,6 +1098,7 @@ fn inline_into_caller(
                     }
                 } else { 0 };
                 let callee_has_loop = callee_loop_count > 0;
+                let is_small_fp_leaf = is_small_fp_leaf_body && !callee_has_loop;
                 let is_sret_fwd_wrapper = cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Default && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !recursive_funcs.contains(&callee_id) && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && caller.sig.sret_index() == Some(0) && callee.sig.sret_index() == Some(0) && caller_non_cold_insts <= 80 && non_cold_calls <= 3 && caller_site_count <= 128 && non_cold_insts <= 260 && callee_inst_count <= 720 && call_arg_operands(caller, &call_inst).first().copied() == caller.params.first().map(|v| v.raw());
                 if cfg.level == OptLevel::Aggressive && ((!caller.meta.cold && call_site_tier != Tier::Hot && caller.sig.sret_index() == Some(0) && caller_non_cold_insts <= 100 && !is_sret_fwd_wrapper && (total_callers.get(&caller_id).copied().unwrap_or(0) >= 2 || !matches!(caller.meta.linkage, Linkage::Internal | Linkage::Private)) && callee_has_loop && callee_inst_count > 260 && non_cold_insts > 130) || (!caller_is_recursive && !is_sret_fwd_wrapper && callee_has_loop && summary.has_fp_ops && super::inline_live::func_has_fp_arith(callee) && callee_inst_count > 100 && !*caller_has_fp_cache.get_or_insert_with(|| super::inline_live::func_has_fp(caller))) || (!caller.meta.cold && !summary.is_drop_glue && callee.sig.sret_index() == Some(0) && callee_has_loop && summary.has_calls && (caller_site_count >= 4 || callee.meta.linkage == Linkage::AvailableExternally) && callee_inst_count > 155 && caller_non_cold_insts > if callee_loop_count >= 2 { 40 } else { 120 })) { continue; }
                 let is_sret_const_helper = cfg.level == OptLevel::Aggressive && matches!(call_site_tier, Tier::Hot | Tier::Default) && !caller.meta.cold && !is_same_scc && !recursive_funcs.contains(&callee_id) && !summary.has_fp_ops && ((!callee_has_loop && (non_cold_calls <= 1 || (call_site_tier == Tier::Hot && (caller_is_recursive || *caller_has_fp_cache.get_or_insert_with(|| super::inline_live::func_has_fp(caller)))))) || (call_site_tier == Tier::Hot && callee_has_loop && non_cold_calls <= 2 && callee_stack_bytes <= 96)) && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && (call_site_tier == Tier::Hot || (!summary.has_invoke_or_dealloc && !is_cold_heavy)) && (matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) || (call_site_tier == Tier::Hot && callee.meta.linkage == Linkage::AvailableExternally)) && callee.sig.sret_index() == Some(0) && has_local_slot_arg && non_cold_insts <= if call_site_tier == Tier::Hot { 130 } else { 80 } && callee_inst_count <= if call_site_tier == Tier::Hot { 380 } else { 165 } && callee_stack_bytes <= 128 && caller_non_cold_insts <= if callee_has_loop && summary.has_calls && (caller_site_count >= 4 || callee.meta.linkage == Linkage::AvailableExternally) && callee_inst_count > 155 { 500 } else if call_site_tier == Tier::Hot { 2600 } else { 900 } && call_arg_operands(caller, &call_inst).get(1..).is_some_and(|args| args.iter().any(|&a| const_int_of(caller, ValueId::new(a)).is_some()));
@@ -1411,7 +1428,7 @@ fn inline_into_caller(
                     && !is_rodata_const_slice_loop
                     && !is_sret_const_helper && !is_sret_fwd_wrapper
                     && !is_small_leaf_switch
-                    && !(is_tiny_call_free_leaf && !callee_has_loop)
+                    && !((is_tiny_call_free_leaf && !callee_has_loop) || is_small_fp_leaf)
                     && (summary.max_switch_cases >= 6
                         || (summary.has_switch && callee_inst_count > 120)))
                     || is_single_caller_large_switch;
@@ -1528,6 +1545,9 @@ fn inline_into_caller(
                 if is_tiny_cold_call_leaf && !is_bloat_callee {
                     threshold = threshold.max(360);
                 }
+                if is_small_fp_leaf {
+                    threshold = threshold.max(4 * SMALL_FP_LEAF_COST_INSTS as u32);
+                }
                 if (is_inline_fast_path_helper || is_small_leaf_switch) && !is_bloat_callee {
                     threshold = threshold.max(240);
                 }
@@ -1640,7 +1660,7 @@ fn inline_into_caller(
                     cost_insts
                 };
                 let apply_multi_caller_penalty = !is_tiny_cold_call_leaf && !is_pure_simd_leaf
-                    && !(is_tiny_call_free_leaf && !callee_has_loop)
+                    && !((is_tiny_call_free_leaf && !callee_has_loop) || is_small_fp_leaf)
                     && !is_default_slot_leaf_hint
                     && !is_compact_hot_helper
                     && !is_small_rec_leaf_loop
