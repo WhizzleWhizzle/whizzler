@@ -4,6 +4,8 @@
 mod fp_loops;
 #[path = "allocation_region.rs"]
 mod allocation_region;
+#[path = "pipeline_refold.rs"]
+mod refold;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -1639,7 +1641,7 @@ impl OptPipeline {
             );
         }
         pipe.add_function_pass(ReassocPass);
-        pipe.add_function_pass(GvnPass);
+        pipe.add_function_pass(refold::RefoldGvnPass);
         if matches!(level, OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(LicmPass, vec![Box::new(InstCombinePass), Box::new(SroaMem2RegPass), Box::new(GvnPass)]);
         } else {

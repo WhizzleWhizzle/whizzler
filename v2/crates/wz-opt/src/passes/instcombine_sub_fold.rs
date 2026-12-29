@@ -4,10 +4,39 @@
 //! requiring `nsw`/`nuw` flags (e.g. slice-length expressions `start - (start - w)`
 //! and `(start + 2*w) - (start + w)`).
 
-use wz_ir::{Function, InstFlags, Opcode, TypeId, ValueId};
+use wz_ir::{Function, Inst, InstFlags, Opcode, TypeId, ValueId};
 
 use super::{Action, defining_inst};
-use crate::passes::util::{const_int_of, mask_bits};
+use crate::passes::util::{const_int_of, mask_bits, sign_extend_bits};
+
+/// Longest chain of nested constant pointer offsets that [`cancelled_ptr_offset`] walks.
+const MAX_PTR_OFFSET_CHAIN: usize = 4;
+
+/// Splits a `PtrOffset` with a constant offset into its base and the offset modulo `2^64`.
+fn const_ptr_step(func: &Function, inst: &Inst) -> Option<(ValueId, i64)> {
+    if inst.op != Opcode::PtrOffset {
+        return None;
+    }
+    let ops = func.inst_raw_operands(inst);
+    let (&base, &off) = (ops.first()?, ops.get(1)?);
+    let (c, width) = const_int_of(func, ValueId::new(off))?;
+    Some((ValueId::new(base), sign_extend_bits(c, width) as i64))
+}
+
+/// Finds the pointer that `inst` gives back when nested constant offsets add up to zero, as in
+/// `PtrOffset(PtrOffset(p, 16), -16)`, which `Rc::into_raw` followed by `Rc::from_raw` leaves.
+pub(super) fn cancelled_ptr_offset(func: &Function, inst: &Inst) -> Option<ValueId> {
+    let (mut base, mut total) = const_ptr_step(func, inst)?;
+    for _ in 1..MAX_PTR_OFFSET_CHAIN {
+        let (inner, step) = const_ptr_step(func, &defining_inst(func, base)?)?;
+        base = inner;
+        total = total.wrapping_add(step);
+        if total == 0 {
+            return Some(base);
+        }
+    }
+    None
+}
 
 fn is_double_of(func: &Function, maybe_double: ValueId, x: ValueId) -> bool {
     let Some(def) = defining_inst(func, maybe_double) else {
@@ -251,5 +280,87 @@ mod tests {
                 .count();
             assert_eq!(subs, 0, "all three slice-length Sub expressions must cancel cleanly");
         }
+    }
+
+    #[test]
+    fn folds_only_pointer_offsets_that_cancel() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cases: [(&[(TypeId, i64)], usize); 7] = [
+            (&[(TypeId::I64, 16), (TypeId::I64, -16)], 0),
+            (&[(TypeId::I64, 24), (TypeId::I64, -8), (TypeId::I64, -16)], 0),
+            (&[(TypeId::I32, 16), (TypeId::I32, -16)], 0),
+            (&[(TypeId::I64, 16), (TypeId::I32, -16)], 0),
+            (&[(TypeId::I64, 16), (TypeId::I64, -8)], 2),
+            (&[(TypeId::I64, 16), (TypeId::I64, 16)], 2),
+            (&[(TypeId::I64, 1 << 32), (TypeId::I32, 0)], 2),
+        ];
+        for (steps, left) in cases {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "steps",
+                vec![TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let mut p = fb.param(0);
+                for &(ty, step) in steps {
+                    let bits = ty.int_bits().unwrap();
+                    let off = fb.const_int(ty, crate::passes::util::mask_bits(step as u128, bits));
+                    p = fb.ptr_offset(p, off);
+                }
+                fb.ret(&[p]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            let mut pipe =
+                OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(InstCombinePass);
+            pipe.add_function_pass(DseAdcePass);
+            pipe.run_module(&mut m, None).unwrap();
+            wz_ir::verify_module(&m).unwrap();
+            let f = m.defined_func(fid).unwrap();
+            let offsets = f
+                .block_insts(wz_ir::BlockId::new(0))
+                .filter(|&iid| f.insts[iid.index()].op == Opcode::PtrOffset)
+                .count();
+            assert_eq!(offsets, left, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_pointer_offset_that_returns_by_an_unknown_amount() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "unknown_step",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::PTR],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let there = fb.ptr_offset(fb.param(0), c16);
+            let back = fb.ptr_offset(there, fb.param(1));
+            fb.ret(&[back]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.run_module(&mut m, None).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        let offsets = f
+            .block_insts(wz_ir::BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::PtrOffset)
+            .count();
+        assert_eq!(offsets, 2);
     }
 }
