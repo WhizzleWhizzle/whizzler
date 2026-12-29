@@ -3996,6 +3996,8 @@ impl Lower<'_> {
 
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
     ///
+    /// - A constant range and one value up to 31 beside it: see [`Self::emit_range_and_single`].
+    ///
     /// - Contiguous constant range (`mask == full_span_mask`):
     ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
     /// - Sparse constant or register bitmask (shifted to `min_k = 0` when `min_k + span <= 63`):
@@ -4007,14 +4009,10 @@ impl Lower<'_> {
         let rx = self.reg(bm.x)?;
         let size = sz(bm.bits);
         let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
-        let is_full_span = bm.mask_reg.is_none() && {
-            let full_span_mask = if bm.exclusive_span {
-                u64::MAX >> (64 - bm.span)
-            } else {
-                u64::MAX >> (63 - bm.span)
-            };
-            bm.mask == full_span_mask
-        };
+        if let Some(set) = bm.range_and_single() {
+            return Ok(self.emit_range_and_single(rx, size, set));
+        }
+        let is_full_span = bm.is_full_span();
         let (eff_min_k, eff_span, eff_mask) = if is_full_span {
             (bm.min_k, bm.span, bm.mask)
         } else {
