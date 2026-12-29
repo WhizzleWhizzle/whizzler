@@ -50,6 +50,7 @@ pub mod mono_cache;
 pub mod multiversion;
 pub(crate) mod multiversion_post_fp;
 pub mod narrow_copies;
+pub(crate) mod negative_offset;
 mod widen_copies;
 pub mod once_cse;
 pub mod pgo_apply;

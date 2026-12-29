@@ -1796,6 +1796,7 @@ impl OptPipeline {
         if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
             pipe.add_function_pass(crate::passes::shift_pairs::ShiftPairsPass);
+            pipe.add_function_pass(crate::passes::negative_offset::NegativeOffsetPass);
         }
         pipe.add_function_pass(MaterializeColdBlocksPass);
     }
