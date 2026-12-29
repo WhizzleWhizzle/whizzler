@@ -1440,7 +1440,7 @@ impl BuildErrand<'_> {
         };
         let mut cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
         apply_frontend_jobs_override(&mut cpu, self.flags.jobs_frontend);
-        let explicit_jobs = jobs_given(&words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
+        let explicit_jobs = jobs_given(&sub, &words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
         let _ = apply_memory_ceiling(&mut cpu, probe_host_memory(), explicit_jobs);
         cpu.export(&mut plan.env);
 
@@ -1518,8 +1518,8 @@ impl BuildErrand<'_> {
             board.export(&mut plan.env);
         }
         let user_words = plan.cargo_words.clone();
-        if !jobs_given(&words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
-            plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
+        if !jobs_given(&sub, &words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
+            plan.cargo_words = with_jobs(&sub, &plan.cargo_words, cpu.jobs);
         }
         #[cfg(target_os = "macos")]
         if plan.env.present_value("TOOLCHAINS").is_none() {
