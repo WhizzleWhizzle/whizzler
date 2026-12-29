@@ -1804,6 +1804,9 @@ impl OptPipeline {
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
+        if matches!(level, OptLevel::Default | OptLevel::Aggressive) && target.arch == Arch::AArch64 {
+            pipe.add_function_pass(crate::passes::compare_shift::CompareShiftPass);
+        }
         pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
