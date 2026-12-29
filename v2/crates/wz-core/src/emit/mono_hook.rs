@@ -744,6 +744,7 @@ impl<'a> WzMonoBodyHook<'a> {
                     target_reg: *target_reg,
                 },
                 wz_obj::CfiOp::NegateRaState => CachedCfiOp::NegateRaState,
+                wz_obj::CfiOp::SignalFrame => CachedCfiOp::SignalFrame,
                 wz_obj::CfiOp::DefCfaExpression(e) => CachedCfiOp::DefCfaExpression(e.clone()),
                 wz_obj::CfiOp::Expression { reg, expr } => CachedCfiOp::Expression {
                     reg: *reg,
@@ -782,6 +783,7 @@ impl<'a> WzMonoBodyHook<'a> {
                     target_reg: *target_reg,
                 },
                 CachedCfiOp::NegateRaState => wz_obj::CfiOp::NegateRaState,
+                CachedCfiOp::SignalFrame => wz_obj::CfiOp::SignalFrame,
                 CachedCfiOp::DefCfaExpression(e) => wz_obj::CfiOp::DefCfaExpression(e.clone()),
                 CachedCfiOp::Expression { reg, expr } => wz_obj::CfiOp::Expression {
                     reg: *reg,

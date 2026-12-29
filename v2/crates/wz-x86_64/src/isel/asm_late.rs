@@ -46,6 +46,15 @@ fn is_missing_vec_reg(name: &str, avx512: bool) -> bool {
     !avx512 && vec_reg_number(name).is_some_and(|(_, number)| (16..32).contains(&number))
 }
 
+/// The x87, MMX and tile registers, which this backend never keeps a value in.
+fn never_holds_a_value(name: &str) -> bool {
+    let name = name.replace(['(', ')'], "");
+    let Some(number) = ["st", "mm", "tmm"].iter().find_map(|family| name.strip_prefix(family)) else {
+        return false;
+    };
+    number.is_empty() && name == "st" || number.len() == 1 && ("0"..="7").contains(&number)
+}
+
 /// A clobber may name a register wider than the enabled features use. Only the part the compiler
 /// keeps values in has to be saved.
 fn widest_present_vec_reg(name: &str, avx: bool, avx512: bool) -> String {
@@ -100,7 +109,9 @@ pub(super) fn parse_x86_clobbers(
                     if is_early {
                         early_clobber_gprs.insert(p);
                     }
-                } else if is_missing_vec_reg(other, ctx.features.supports_avx512()) {
+                } else if is_missing_vec_reg(other, ctx.features.supports_avx512())
+                    || never_holds_a_value(other)
+                {
                 } else if let Some((p, _)) = parse_vec_name(
                     &widest_present_vec_reg(
                         other,
@@ -1031,7 +1042,7 @@ mod tests {
 
 #[cfg(test)]
 mod clobber_tests {
-    use super::{is_missing_vec_reg, widest_present_vec_reg};
+    use super::{is_missing_vec_reg, never_holds_a_value, widest_present_vec_reg};
 
     #[test]
     fn wide_clobbers_shrink_to_the_registers_in_use() {
@@ -1043,5 +1054,7 @@ mod clobber_tests {
         assert!(is_missing_vec_reg("zmm16", false));
         assert!(!is_missing_vec_reg("zmm16", true));
         assert!(!is_missing_vec_reg("xmm15", false));
+        assert!(["st", "st(0)", "st(7)", "mm0", "tmm7"].iter().all(|name| never_holds_a_value(name)));
+        assert!(!["xmm0", "stx", "mm", "mm8", "rax"].iter().any(|name| never_holds_a_value(name)));
     }
 }

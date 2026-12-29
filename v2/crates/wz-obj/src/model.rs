@@ -1035,6 +1035,9 @@ pub enum CfiOp {
     Register { reg: u16, target_reg: u16 },
     /// Toggle AArch64 pointer authentication state (`DW_CFA_AARCH64_negate_ra_state`).
     NegateRaState,
+    /// The unwinder looks this function up at the exact return address, not the call before it
+    /// (`.cfi_signal_frame`). It writes no instruction; it adds `S` to the CIE augmentation.
+    SignalFrame,
     /// Define CFA via arbitrary DWARF location expression (`DW_CFA_def_cfa_expression`, e.g. SVE `VG`).
     DefCfaExpression(Vec<u8>),
     /// Register saved at address computed by DWARF expression (`DW_CFA_expression`, e.g. SVE `z`/`p`).
