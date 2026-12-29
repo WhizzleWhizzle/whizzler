@@ -13,6 +13,8 @@ use super::*;
 
 #[path = "heap_opt_prereserve.rs"]
 mod prereserve;
+#[path = "heap_opt_sbo.rs"]
+mod sbo;
 
 #[derive(Clone, Debug)]
 enum VecInitKind {
@@ -215,6 +217,7 @@ pub(super) fn hoist_loop_vec_scratch(
         }
     }
     prereserve::prereserve_counted_loop_vecs(func, module, summary, cfg_info, dom, loops)
+        || sbo::promote_local_vec_sbo(func, module, summary, cfg_info, dom)
 }
 
 /// Checks whether a callee taking `&mut Vec` / `&mut Utf8Sequences` at `param_idx` is a safe
@@ -1875,27 +1878,14 @@ mod tests {
             let mut b = mb.build_function(f_id);
             let n = b.param(0);
             let slot = b.create_slot(24, 8);
-            let [
-                b_entry,
-                b_hdr,
-                b_oom,
-                b_ok,
-                b_grow,
-                b_free,
-                b_latch,
-                b_early_chk,
-                b_early_free,
-                b_done,
-            ] = std::array::from_fn(|_| b.create_block());
+            let [b_entry, b_hdr, b_oom, b_ok, b_grow, b_free, b_latch, b_early_chk, b_early_free, b_done] =
+                std::array::from_fn(|_| b.create_block());
 
             b.switch_to_block(b_entry);
             let (c0, c1, c2, c4, c8, c16, c99) = (
-                b.const_int(TypeId::I64, 0),
-                b.const_int(TypeId::I64, 1),
-                b.const_int(TypeId::I64, 2),
-                b.const_int(TypeId::I64, 4),
-                b.const_int(TypeId::I64, 8),
-                b.const_int(TypeId::I64, 16),
+                b.const_int(TypeId::I64, 0), b.const_int(TypeId::I64, 1),
+                b.const_int(TypeId::I64, 2), b.const_int(TypeId::I64, 4),
+                b.const_int(TypeId::I64, 8), b.const_int(TypeId::I64, 16),
                 b.const_int(TypeId::I64, 99),
             );
             let null = b.const_zero(TypeId::PTR);
@@ -1904,6 +1894,7 @@ mod tests {
 
             b.switch_to_block(b_hdr);
             let (ip, iv) = b.phi(TypeId::I64, &[(b_entry, c0)]);
+            let (ap, acc) = b.phi(TypeId::I64, &[(b_entry, c0)]);
             let p = b.call(alloc_fn, &[c8, c4], TypeId::PTR, None, None).unwrap();
             let is_null = b.icmp(ICmpPred::Eq, p, null);
             b.branch(is_null, b_oom, b_ok);
@@ -1916,6 +1907,7 @@ mod tests {
             let s0 = b.addr_of_slot(slot);
             let s8 = b.ptr_offset(s0, c8);
             let s16 = b.ptr_offset(s0, c16);
+            b.store(p, iv, 4);
             b.store(s0, c2, 8);
             b.store(s8, p, 8);
             b.store(s16, c1, 8);
@@ -1927,6 +1919,9 @@ mod tests {
             b.branch(do_grow, b_early_chk, b_free);
 
             b.switch_to_block(b_free);
+            let vp = b.load(s8, TypeId::PTR, 8);
+            let v = b.load(vp, TypeId::I64, 4);
+            let nacc = b.add(acc, v);
             let cap = b.load(s0, TypeId::I64, 8);
             let nz = b.icmp(ICmpPred::Ne, cap, c0);
             let b_do_free = b.create_block();
@@ -1941,6 +1936,7 @@ mod tests {
             b.switch_to_block(b_latch);
             let niv = b.add(iv, c1);
             b.add_phi_incoming(ip, b_latch, niv);
+            b.add_phi_incoming(ap, b_latch, nacc);
             let more = b.icmp(ICmpPred::Ult, niv, n);
             b.branch(more, b_hdr, b_done);
 
@@ -1957,7 +1953,11 @@ mod tests {
             b.jump(b_done);
 
             b.switch_to_block(b_done);
-            b.ret(&[n]);
+            let (_, res) = b.phi(
+                TypeId::I64,
+                &[(b_entry, c0), (b_latch, nacc), (b_early_chk, acc), (b_early_free, acc)],
+            );
+            b.ret(&[res]);
             b.finish();
         }
         let mut m = mb.finish();

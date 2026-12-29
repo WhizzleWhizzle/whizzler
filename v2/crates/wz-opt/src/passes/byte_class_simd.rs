@@ -84,6 +84,7 @@ pub(super) struct ByteClassLoop {
     pub(super) hdr: BlockId,
     pub(super) latch: BlockId,
     pub(super) is_top_tested: bool,
+    short_eof: Option<BlockId>,
     pub(super) outside_preds: Vec<BlockId>,
     pub(super) cursor: CursorIv,
     pub(super) aux_ivs: Vec<(InstId, ValueId, ValueId, AuxIvKind)>,
@@ -911,7 +912,8 @@ fn match_byte_class_loop(
         })
         .count();
 
-    Some(ByteClassLoop {
+    let mut matched = ByteClassLoop {
+        short_eof: None,
         hdr,
         latch,
         is_top_tested,
@@ -920,7 +922,11 @@ fn match_byte_class_loop(
         aux_ivs,
         plan,
         scalar_insts,
-    })
+    };
+    if !is_top_tested {
+        matched.short_eof = byte_class_simd_short::clean_eof(func, cfg_info, dom, &loop_blocks, &matched);
+    }
+    Some(matched)
 }
 
 fn append_val(
@@ -1153,8 +1159,8 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
         &latch_val_of
     };
 
-    // Always leave `>= 1` byte for bottom-tested loops so `hdr` strictly dominates `latch`
-    // and every loop exit block (preventing any dominance loss on direct non-Phi exit uses).
+    // The main bottom-tested vector loop still leaves a scalar tail. At exactly
+    // 16 bytes the two overlapping loads can cover the full range on a clean EOF.
     let threshold: u128 = if m.is_top_tested { 16 } else { 17 };
 
     // 3. `simd_guard`: wrap-safe `cur_start < end` -> `simd_guard_len` else `hdr`.
@@ -1651,6 +1657,11 @@ mod tests {
 
     #[test]
     fn form_urlencoded_ascii_byte_class_vectorizes_to_neon_tbl_and_matches_scalar() {
+        check_scan(false);
+        check_scan(true);
+    }
+
+    fn check_scan(top: bool) {
         // Mirrors `form_urlencoded::append_encoded`: skips bytes in
         // `{'*', '-', '.', '_', '0'..='9', 'A'..='Z', 'a'..='z'}` with parallel `idx` IV.
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
@@ -1661,11 +1672,13 @@ mod tests {
             vec![TypeId::I64],
             CallingConv::Rust,
         );
+        let eof;
         {
             let mut b = mb.build_function(f_id);
             let (base, len) = (b.param(0), b.param(1));
             let [entry, hdr, check_alpha, latch, exit_hit, exit_eof] =
                 std::array::from_fn(|_| b.create_block());
+            eof = exit_eof;
 
             b.switch_to_block(entry);
             let z = b.const_int(TypeId::I64, 0);
@@ -1677,6 +1690,12 @@ mod tests {
             b.switch_to_block(hdr);
             let (p_phi, ptr) = b.phi(TypeId::PTR, &[(entry, base)]);
             let (i_phi, idx) = b.phi(TypeId::I64, &[(entry, z)]);
+            if top {
+                let body = b.create_block();
+                let more = b.icmp(ICmpPred::Ne, ptr, end);
+                b.branch(more, body, exit_eof);
+                b.switch_to_block(body);
+            }
             let ch = b.load(ptr, TypeId::I8, 1);
             // Digit check `'0'..='9'` OR `'*'` / `'-'` / `'.'` / `'_'`.
             let c30 = b.const_int(TypeId::I8, 0x30);
@@ -1702,14 +1721,19 @@ mod tests {
             let next_i = b.binop(Opcode::Add, InstFlags::NONE, idx, one);
             b.add_phi_incoming(p_phi, latch, next_p);
             b.add_phi_incoming(i_phi, latch, next_i);
-            let more = b.icmp(ICmpPred::Ne, next_p, end);
-            b.branch(more, hdr, exit_eof);
+            if top {
+                b.jump(hdr);
+            } else {
+                let more = b.icmp(ICmpPred::Ne, next_p, end);
+                b.branch(more, hdr, exit_eof);
+            }
 
             b.switch_to_block(exit_hit);
             b.ret(&[idx]);
 
             b.switch_to_block(exit_eof);
-            let (_, eof_i) = b.phi(TypeId::I64, &[(entry, z), (latch, next_i)]);
+            let last = if top { (hdr, idx) } else { (latch, next_i) };
+            let (_, eof_i) = b.phi(TypeId::I64, &[(entry, z), last]);
             b.ret(&[eof_i]);
             b.finish();
         }
@@ -1725,6 +1749,17 @@ mod tests {
         let f = m.defined_func(f_id).unwrap();
         let has_swizzle = f.insts.iter().any(|i| i.op == Opcode::VecSwizzle);
         assert!(has_swizzle, "expected ASCII byte-class loop to emit NEON VecSwizzle tbl LUT");
+        let exits = f.phi_incomings(&f.insts[f.blocks[eof.index()].first_inst.index()]);
+        assert_eq!(exits.len(), if top { 2 } else { 4 });
+        for (pred, _) in exits.into_iter().skip(2) {
+            let mut lut = false;
+            for iid in f.block_insts(pred) {
+                let op = f.insts[iid.index()].op;
+                lut |= op == Opcode::VecSwizzle;
+                assert_ne!(op, Opcode::Ctz);
+            }
+            assert!(lut);
+        }
 
         // Verify bit-exact parity against scalar IR across lengths 0..=45 and every stop position
         // including Peel-4 boundaries (3, 4, 5, 20, 21, 22, 36, 37) and non-ASCII bytes.
@@ -1766,8 +1801,8 @@ mod tests {
             };
             assert_eq!(r1[0].as_u64(), r2[0].as_u64(), "mismatch on {:?}", String::from_utf8_lossy(s));
         }
-        // Exhaustively verify every length 0..=22 and every stop position 0..=len (short4, short8, 16B).
-        for len in 0..=22usize {
+        // Include both overlapping widths, exact multiples and every mismatch position.
+        for len in 0..=25usize {
             for stop in 0..=len {
                 let mut buf = vec![b'a'; len];
                 if stop < len {

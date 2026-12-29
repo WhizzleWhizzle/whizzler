@@ -58,6 +58,12 @@ pub(super) fn is_known_nocapture_extern(module: &Module, callee_id: FuncId, para
     let Some(ext) = module.extern_func(callee_id) else {
         return false;
     };
+    if crate::analysis::alias_scope::with_scoped_extern_effects(|opt| {
+        opt.and_then(|map| map.get(&ext.name))
+            .is_some_and(|sum| sum.nocapture_params.get(param_idx).copied().unwrap_or(false))
+    }) {
+        return true;
+    }
     let name = ext.name.as_str().strip_prefix('_').unwrap_or(ext.name.as_str());
     match name {
         "memcmp" | "bcmp" | "memcpy" | "memmove" => param_idx <= 1,

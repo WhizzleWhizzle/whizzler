@@ -106,7 +106,7 @@ impl HeapOptSummary {
                 && !func.sig.variadic
                 && func.sig.params.as_slice() == [TypeId::PTR]
                 && func.sig.returns.is_empty()
-                && matches!(func.meta.linkage, Linkage::Internal | Linkage::Private)
+                && !matches!(func.meta.linkage, Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common)
                 && !func.aux_calls.is_empty()
             {
                 let has_direct_dealloc = func.aux_calls.iter().any(|cd| {
@@ -470,7 +470,7 @@ impl FunctionPass for HeapOptPass {
 
         let can_dead_vec = has_24b_slot && has_alloc_or_zeroed;
         let can_vecdeque = has_32b_slot && has_dealloc_call && func.blocks.len() >= 2;
-        let can_vec_hoist = has_24b_slot && (has_dealloc_call || has_cold_callee) && func.blocks.len() >= 2;
+        let can_vec_hoist = has_24b_slot && (has_dealloc_call || has_drop_glue_call || has_cold_callee);
         let can_stack_promote = has_alloc_or_zeroed && (has_dealloc_call || has_drop_glue_call);
         let can_alloc_cache = has_alloc_or_zeroed && has_dealloc_call && func.blocks.len() >= 2;
         let can_cold_slot = has_cold_slot_shape
@@ -524,9 +524,9 @@ impl FunctionPass for HeapOptPass {
             let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
             let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
             let loops = cached_loops.get_or_insert_with(|| LoopForest::compute(func, cfg_info, dom));
-            if !loops.loops.is_empty()
-                && ((can_vecdeque && hoist_loop_vecdeque_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops))
-                    || (can_vec_hoist && heap_opt_vec::hoist_loop_vec_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops)))
+            if (!loops.loops.is_empty() && can_vecdeque
+                && hoist_loop_vecdeque_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops))
+                || (can_vec_hoist && heap_opt_vec::hoist_loop_vec_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops))
             {
                 if prune_dead_blocks_and_eh_pads(func).is_none() {
                     func.recompute_cfg();
@@ -6302,7 +6302,7 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
         || callee.sig.variadic
         || callee.sig.params.as_slice() != [TypeId::PTR]
         || !callee.sig.returns.is_empty()
-        || !matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+        || matches!(callee.meta.linkage, Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common)
     {
         return false;
     }
@@ -6557,7 +6557,7 @@ fn is_raw_vec_grow_one(module: &Module, callee_id: FuncId) -> bool {
         || callee.sig.variadic
         || callee.sig.params.as_slice() != [TypeId::PTR]
         || !callee.sig.returns.is_empty()
-        || !matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+        || matches!(callee.meta.linkage, Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common)
     {
         return false;
     }
@@ -6667,7 +6667,7 @@ fn is_vecdeque_grow(module: &Module, callee_id: FuncId) -> bool {
         || callee.sig.variadic
         || callee.sig.params.as_slice() != [TypeId::PTR]
         || !callee.sig.returns.is_empty()
-        || !matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private)
+        || matches!(callee.meta.linkage, Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common)
     {
         return false;
     }

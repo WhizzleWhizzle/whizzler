@@ -1,10 +1,7 @@
 //! Frameless fast-path extraction for [`HotFastPathSplitPass`](super::hot_split::HotFastPathSplitPass).
 //!
-//! Converts a 0-slot function with a call-free looping fast path and rare call-containing
-//! slow/error paths into a 0-call, zero-frame leaf function by:
-//! 1. Breaking any call-containing self-restarting outer-loop backedge into a sibling self-`TailCall`,
-//! 2. Atomically outlining every remaining call-tainted branch target into a sibling `TailCall` helper
-//!    with register-only arguments (committing only when 100% of `Opcode::Call`s are eliminated).
+//! Keep call-free loops and small fast returns frameless by moving every slow
+//! path, including its local slots and Itanium cleanup, into sibling tail calls.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
@@ -18,8 +15,10 @@ use crate::analysis::{CfgInfo, DomTree, LoopForest};
 use crate::passes::util::for_each_inst_value_use;
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
-/// Late-O3 pass converting 0-slot functions with a call-free looping fast path and rare
-/// call-containing slow/error paths into 0-call, zero-frame leaf functions via sibling tail calls.
+#[path = "hot_split_frameless_eh.rs"]
+mod eh;
+
+/// Late-O3 extraction of frameless fast paths.
 pub struct FramelessFastPathSplitPass;
 
 impl ModulePass for FramelessFastPathSplitPass {
@@ -37,43 +36,29 @@ impl ModulePass for FramelessFastPathSplitPass {
         if cfg.level != OptLevel::Aggressive {
             return Ok(PreservedAnalyses::ALL);
         }
-        let mut candidate_fids: Vec<FuncId> = Vec::new();
-        for f in &module.functions {
-            if !f.meta.cold
-                && !f.meta.no_inline
-                && f.meta.personality.is_none()
-                && !f.sig.variadic
-                && f.blocks.len() >= 4
-                && super::hot_split::cold_fragment_parent(&f.name).is_none()
-                && live_inst_count(f) <= 550
-                && !func_has_forbidden_frameless_ops(f)
-                && func_has_direct_call(f)
-            {
-                candidate_fids.push(f.id);
-            }
-        }
-        if candidate_fids.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
+        // Reserve the original loop budget even when small fast returns come first.
+        let mut loop_budget = 64;
+        let mut non_loop_budget = 32;
         let mut used_names: Option<FxHashSet<String>> = None;
-        let mut total_splits = 0usize;
         let mut changed = false;
-        const MAX_TOTAL_SPLITS: usize = 64;
-
-        for caller_id in candidate_fids {
-            if total_splits >= MAX_TOTAL_SPLITS {
+        for index in 0..module.functions.len() {
+            if loop_budget == 0 && non_loop_budget == 0 {
                 break;
             }
+            let f = &module.functions[index];
+            let Some(candidate) = eh::scan_candidate(f) else {
+                continue;
+            };
+            let caller_id = f.id;
             let names = used_names
                 .get_or_insert_with(|| super::hot_split::collect_cold_symbol_names(module));
-            try_frameless_fast_path_split(
+            changed |= try_frameless_fast_path_split(
                 module,
                 caller_id,
                 names,
-                &mut total_splits,
-                MAX_TOTAL_SPLITS,
-                &mut changed,
+                candidate.can_peel,
+                &mut loop_budget,
+                &mut non_loop_budget,
             );
         }
 
@@ -88,17 +73,6 @@ impl ModulePass for FramelessFastPathSplitPass {
             Ok(PreservedAnalyses::ALL)
         }
     }
-}
-
-fn func_has_direct_call(func: &Function) -> bool {
-    for bi in 0..func.blocks.len() {
-        for iid in func.block_insts(BlockId::from_usize(bi)) {
-            if func.insts[iid.index()].op == Opcode::Call {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Traces `v` through `Bitcast` and constant-offset `PtrOffset` chains back to a function
@@ -135,50 +109,6 @@ fn param_ptr_offset(func: &Function, mut v: ValueId) -> Option<(usize, i64)> {
         }
     }
     None
-}
-
-/// Counts live instructions across all basic blocks (ignoring dead unlinked arena entries).
-fn live_inst_count(func: &Function) -> usize {
-    let mut n = 0usize;
-    for bi in 0..func.blocks.len() {
-        for _ in func.block_insts(BlockId::from_usize(bi)) {
-            n += 1;
-        }
-    }
-    n
-}
-
-fn func_has_forbidden_frameless_ops(func: &Function) -> bool {
-    for bi in 0..func.blocks.len() {
-        for iid in func.block_insts(BlockId::from_usize(bi)) {
-            let inst = func.insts[iid.index()];
-            if matches!(
-                inst.op,
-                Opcode::AddrOfSlot
-                    | Opcode::Invoke
-                    | Opcode::IndirectCall
-                    | Opcode::InlineAsm
-                    | Opcode::LandingPad
-                    | Opcode::Resume
-                    | Opcode::CatchSwitch
-                    | Opcode::CatchPad
-                    | Opcode::CleanupPad
-                    | Opcode::CatchRet
-                    | Opcode::CleanupRet
-            ) {
-                return true;
-            }
-            if matches!(inst.op, Opcode::Call | Opcode::TailCall)
-                && func
-                    .aux_calls
-                    .get(inst.aux as usize)
-                    .is_none_or(|cd| cd.funclet.is_some())
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Returns `true` iff a direct `TailCall` passing `param_tys` (with optional `has_sret`) fits
@@ -256,9 +186,6 @@ fn peel_self_restart_backedge(target: wz_target::TargetSpec, func: &mut Function
             }),
         )
         || func.blocks.len() < 4
-        || live_inst_count(func) > 550
-        || super::hot_split::cold_fragment_parent(&func.name).is_some()
-        || func_has_forbidden_frameless_ops(func)
     {
         return false;
     }
@@ -671,20 +598,15 @@ fn classify_external_val(
     true
 }
 
-/// Attempts to convert a 0-slot function with a call-free looping fast path and rare
-/// call-containing slow/error paths into a 0-call, frameless leaf function by:
-/// 1. Breaking any call-containing self-restarting outer loop backedge into a self `TailCall`,
-/// 2. Atomically outlining every remaining call-tainted branch target into a `cold`+`no_inline`
-///    sibling `TailCall` helper (only committing if 100% of `Opcode::Call`s are eliminated).
-///
-/// Returns `true` iff the function became a 0-call leaf (caller needs no further splits).
-pub(super) fn try_frameless_fast_path_split(
+/// The candidate scan enforces the stricter preconditions for restart peeling.
+/// A failed plan restores even a successfully peeled backedge.
+fn try_frameless_fast_path_split(
     module: &mut Module,
     caller_id: FuncId,
     used_names: &mut FxHashSet<String>,
-    total_splits: &mut usize,
-    max_total_splits: usize,
-    any_changed: &mut bool,
+    can_peel: bool,
+    loop_budget: &mut usize,
+    non_loop_budget: &mut usize,
 ) -> bool {
     let target = module.target;
     let peeled_backup: Option<Function> = {
@@ -692,7 +614,7 @@ pub(super) fn try_frameless_fast_path_split(
             let last0 = f.blocks.first().map(|b| b.last_inst).unwrap_or(InstId::INVALID);
             last0.is_valid() && f.insts[last0.index()].op == Opcode::Jump
         });
-        if should_try_peel {
+        if can_peel && should_try_peel {
             let snap = module.defined_func(caller_id).cloned();
             if module
                 .defined_func_mut(caller_id)
@@ -718,45 +640,19 @@ pub(super) fn try_frameless_fast_path_split(
         entry_phi_params: FxHashMap<ValueId, FxHashMap<BlockId, ValueId>>,
         is_cold: bool,
         shared_cold_callees: Vec<FuncId>,
+        resources: eh::RegionResources,
     }
 
-    let plans: Vec<CutPlan> = (|| -> Option<Vec<CutPlan>> {
+    let Some((plans, has_hot_loop)) = (|| -> Option<(Vec<CutPlan>, bool)> {
         let func = module.defined_func(caller_id)?;
-        if func.meta.cold
-            || func.meta.no_inline
-            || func.meta.personality.is_some()
-            || func.sig.variadic
-            || !matches!(
-                func.meta.calling_conv,
-                CallingConv::Rust | CallingConv::C | CallingConv::Fast
-            )
-            || !func
-                .sig
-                .param_attrs
-                .iter()
-                .all(|a| matches!(a.kind, ParamKind::Plain | ParamKind::SRet))
-            || !func
-                .sig
-                .returns
-                .iter()
-                .all(|&ty| super::hot_split::is_abi_safe_type(ty))
-            || func.blocks.len() < 4
-            || live_inst_count(func) > 550
-            || super::hot_split::cold_fragment_parent(&func.name).is_some()
-            || func_has_forbidden_frameless_ops(func)
-        {
-            return None;
-        }
-
         let n_blocks = func.blocks.len();
         let cfg = CfgInfo::compute(func);
         let dom = DomTree::compute(func, &cfg);
         let loops = LoopForest::compute(func, &cfg, &dom);
 
-        let mut is_call_bb = vec![false; n_blocks];
-        let mut call_bb_count = 0usize;
+        let mut slow_bbs = vec![false; n_blocks];
         let mut val_def_block = vec![BlockId::INVALID; func.values.len()];
-        for (bi, is_call) in is_call_bb.iter_mut().enumerate() {
+        for (bi, slow) in slow_bbs.iter_mut().enumerate() {
             let bb = BlockId::from_usize(bi);
             if !cfg.is_reachable(bb) {
                 continue;
@@ -766,29 +662,28 @@ pub(super) fn try_frameless_fast_path_split(
                 if inst.result.is_valid() && inst.result.index() < val_def_block.len() {
                     val_def_block[inst.result.index()] = bb;
                 }
-                if inst.op == Opcode::Call && !*is_call {
-                    *is_call = true;
-                    call_bb_count += 1;
-                }
+                *slow |= eh::is_slow_boundary(inst.op);
             }
         }
-        if call_bb_count == 0 || call_bb_count > 16 || is_call_bb[0] {
+        if slow_bbs[0] || !slow_bbs.contains(&true)
+            || (can_peel && slow_bbs.iter().filter(|&&slow| slow).count() > 16)
+        {
             return None;
         }
 
-        // Forward reachability from `bb0` in `CFG \ call_bbs`.
+        // Forward reachability from entry without visiting a slow boundary.
         let mut fwd = vec![false; n_blocks];
         fwd[0] = true;
         let mut stack = vec![BlockId::new(0)];
         while let Some(b) = stack.pop() {
             for &s in cfg.succs(b) {
-                if !fwd[s.index()] && !is_call_bb[s.index()] {
+                if !fwd[s.index()] && !slow_bbs[s.index()] {
                     fwd[s.index()] = true;
                     stack.push(s);
                 }
             }
         }
-        // Backward reachability from `Return`/`TailCall` in `CFG \ call_bbs`.
+        // Restrict the reverse walk to this forward-reachable subgraph.
         let mut bwd = vec![false; n_blocks];
         let mut has_hot_return = false;
         for bi in 0..n_blocks {
@@ -817,9 +712,11 @@ pub(super) fn try_frameless_fast_path_split(
         }
         let hot: Vec<bool> = (0..n_blocks).map(|i| fwd[i] && bwd[i]).collect();
         let has_hot_loop = loops.loops.iter().any(|lp| hot[lp.header.index()]);
-        if !hot[0] || !has_hot_return || !has_hot_loop {
+        if !hot[0] || !has_hot_return {
             return None;
         }
+        let atomic = eh::validate_hot(func, &hot)?;
+        let remaining = if has_hot_loop { *loop_budget } else { *non_loop_budget };
 
         // Collect all `!hot` boundary targets entered from `hot`.
         let mut cut_targets: Vec<BlockId> = Vec::new();
@@ -832,10 +729,7 @@ pub(super) fn try_frameless_fast_path_split(
                 cut_targets.push(bb);
             }
         }
-        if cut_targets.is_empty()
-            || cut_targets.len() > 12
-            || *total_splits + cut_targets.len() > max_total_splits
-        {
+        if cut_targets.is_empty() || cut_targets.len() > 12 || cut_targets.len() > remaining {
             return None;
         }
 
@@ -903,7 +797,7 @@ pub(super) fn try_frameless_fast_path_split(
                     if inst.op == Opcode::Return {
                         reach_has_return = true;
                     }
-                    if matches!(inst.op, Opcode::Call | Opcode::TailCall)
+                    if matches!(inst.op, Opcode::Call | Opcode::TailCall | Opcode::Invoke)
                         && let Some(cd) = func.aux_calls.get(inst.aux as usize)
                         && let CallTarget::Direct(callee_fid) = cd.target
                         && let Some(cf) = module.defined_func(callee_fid)
@@ -1005,9 +899,6 @@ pub(super) fn try_frameless_fast_path_split(
             for (bi_pos, &b) in reach.iter().enumerate() {
                 for iid in func.block_insts(b) {
                     let inst = func.insts[iid.index()];
-                    if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
-                        continue;
-                    }
                     if inst.op == Opcode::Phi {
                         if b == t {
                             continue;
@@ -1062,7 +953,9 @@ pub(super) fn try_frameless_fast_path_split(
             let reach_has_loop = reach
                 .iter()
                 .any(|&b| loops.loops.iter().any(|lp| lp.header == b));
+            let resources = eh::analyze_region(func, &reach, &live_in, &entry_phi_params)?;
             out_plans.push(CutPlan {
+                resources,
                 target: t,
                 hot_preds,
                 reach,
@@ -1075,16 +968,22 @@ pub(super) fn try_frameless_fast_path_split(
                 shared_cold_callees,
             });
         }
-        Some(out_plans)
-    })()
-    .unwrap_or_default();
-
-    if plans.is_empty() {
+        if !has_hot_loop
+            && !eh::profitable_non_loop(
+                func, &cfg, &hot, atomic, out_plans.len(), total_cloned_insts,
+            )
+        {
+            return None;
+        }
+        Some((out_plans, has_hot_loop))
+    })() else {
         if let Some(backup) = peeled_backup {
             *module.defined_func_mut(caller_id).unwrap() = backup;
         }
         return false;
-    }
+    };
+    let budget = if has_hot_loop { loop_budget } else { non_loop_budget };
+    *budget -= plans.len();
 
     // Promote any same-parent `.__wz_cold_*` callees reached by the new helpers to shared
     // internal cold helpers so single-parent `.cold` fragment invariants remain exact.
@@ -1149,7 +1048,11 @@ pub(super) fn try_frameless_fast_path_split(
             meta.no_inline = true;
             meta.inline_hint = false;
             meta.always_inline = false;
-            meta.personality = None;
+            meta.personality = if plan.resources.needs_personality {
+                caller.meta.personality
+            } else {
+                None
+            };
             meta.linkage = wz_ir::Linkage::Internal;
             meta.visibility = wz_ir::Visibility::Default;
             meta.address_significant = false;
@@ -1165,6 +1068,7 @@ pub(super) fn try_frameless_fast_path_split(
                 helper_sig.clone(),
                 helper_meta.clone(),
             );
+            let slot_map = eh::allocate_slots(caller, &mut h, &plan.resources);
             let h_bb0 = h.create_block();
             h.blocks[h_bb0.index()].cold = plan.is_cold;
 
@@ -1255,7 +1159,10 @@ pub(super) fn try_frameless_fast_path_split(
                 val_map.insert(old_v, new_v);
             }
             for &(phi_v, subst_v) in &plan.entry_phi_subst {
-                val_map.insert(phi_v, val_map[&subst_v]);
+                // An unused entry phi need not have a live-in or rematerialized input.
+                if let Some(&mapped) = val_map.get(&subst_v) {
+                    val_map.insert(phi_v, mapped);
+                }
             }
 
             let mapped_t = block_map[&plan.target];
@@ -1275,9 +1182,6 @@ pub(super) fn try_frameless_fast_path_split(
             for &old_bb in &plan.reach {
                 for iid in caller.block_insts(old_bb) {
                     let inst = caller.insts[iid.index()];
-                    if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
-                        continue;
-                    }
                     if old_bb == plan.target && inst.op == Opcode::Phi {
                         continue;
                     }
@@ -1293,9 +1197,6 @@ pub(super) fn try_frameless_fast_path_split(
                 let new_bb = block_map[&old_bb];
                 for iid in caller.block_insts(old_bb) {
                     let old_inst = caller.insts[iid.index()];
-                    if matches!(old_inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
-                        continue;
-                    }
                     if old_bb == plan.target && old_inst.op == Opcode::Phi {
                         continue;
                     }
@@ -1414,24 +1315,19 @@ pub(super) fn try_frameless_fast_path_split(
                                 aux: new_aux,
                             }
                         }
-                        Opcode::Call | Opcode::IndirectCall | Opcode::TailCall => {
-                            let words: Vec<u32> = ops
-                                .iter()
-                                .map(|&raw| val_map[&ValueId::new(raw)].raw())
-                                .collect();
-                            let new_aux = h.aux_calls.len() as u16;
-                            h.aux_calls
-                                .push(caller.aux_calls[old_inst.aux as usize].clone());
-                            let (ops_start, ops_len) = h.push_operands(&words);
-                            Inst {
-                                op: old_inst.op,
-                                flags: old_inst.flags,
-                                result: new_res,
-                                ops_start,
-                                ops_len,
-                                aux: new_aux,
-                            }
-                        }
+                        Opcode::AddrOfSlot
+                        | Opcode::LifetimeStart
+                        | Opcode::LifetimeEnd
+                        | Opcode::Call
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::Invoke
+                        | Opcode::LandingPad
+                        | Opcode::Resume
+                        | Opcode::AtomicNotify
+                        | Opcode::AtomicWait => eh::clone_special(
+                            caller, &mut h, old_inst, new_res, &val_map, &block_map, &slot_map,
+                        ),
                         Opcode::Load | Opcode::AtomicLoad => {
                             let ptr = val_map[&ValueId::new(ops[0])];
                             let (ops_start, ops_len) = h.push_operands(&[ptr.raw(), ops[1]]);
@@ -1525,7 +1421,6 @@ pub(super) fn try_frameless_fast_path_split(
         let new_fid = module.define_function(fresh_name, helper_sig, Some(helper_meta));
         helper.id = new_fid;
         *module.defined_func_mut(new_fid).unwrap() = helper;
-        *total_splits += 1;
         tramp_rewires.push((
             plan.hot_preds,
             plan.target,
@@ -1600,9 +1495,7 @@ pub(super) fn try_frameless_fast_path_split(
                 }
             }
         }
-        if crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(caller).is_none() {
-            caller.recompute_cfg();
-        }
+        eh::cleanup_caller(caller);
     }
 
     debug_assert!(
@@ -1620,7 +1513,6 @@ pub(super) fn try_frameless_fast_path_split(
         );
     }
 
-    *any_changed = true;
     true
 }
 

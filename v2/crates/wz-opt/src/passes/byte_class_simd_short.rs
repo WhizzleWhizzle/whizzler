@@ -5,9 +5,8 @@
 //! of a `V128_I8` vector, masking `VecMovemask` with `0x00ff`), reusing the exact same
 //! `SimdPredPlan` classifier as the 16-byte main loop.
 //!
-//! On bottom-tested loops, reserves `1` trailing byte (`rem_eff = rem - 1`, requiring
-//! `rem >= 9` for 8B and `rem >= 5` for 4B) so control always transfers to `hdr` with at
-//! least 1 valid byte remaining, preserving header dominance over `latch` and all exits.
+//! Bottom-tested loops can consume the last byte when the latch's EOF edge can be
+//! reproduced without invalidating scalar definitions. Otherwise reserve one byte.
 
 use rustc_hash::FxHashMap;
 use wz_ir::{BlockId, Function, ICmpPred, InstId, Opcode, TypeId, ValueFlags, ValueId};
@@ -288,7 +287,9 @@ fn pick_accepted_byte(plan: SimdPredPlan) -> Option<u8> {
         SimdPredPlan::GoodRange { lo, .. } => Some(lo),
         SimdPredPlan::AsciiAcceptLut { lo_tbl, hi_tbl } => (0u8..128)
             .find(|&b| (lo_tbl[usize::from(b & 0x0f)] & hi_tbl[usize::from(b >> 4)]) != 0),
-        SimdPredPlan::AsciiRejectLut { .. } => Some(0x80),
+        // Complemented ASCII accept tables reject high bytes too.
+        SimdPredPlan::AsciiRejectLut { lo_tbl, hi_tbl } => (0u8..=255)
+            .find(|&b| (lo_tbl[usize::from(b & 15)] & hi_tbl[usize::from(b >> 4)]) == 0),
     }
 }
 
@@ -314,6 +315,142 @@ fn append_splat_vec16(func: &mut Function, bb: BlockId, ty: TypeId, byte: u8) ->
     res
 }
 
+/// Check the original CFG before rewiring the loop. A hit-only use is harmless,
+/// but any non-Phi use reachable from EOF before re-entry loses dominance.
+pub(super) fn clean_eof(
+    f: &Function,
+    cfg: &super::CfgInfo,
+    dom: &super::DomTree,
+    blocks: &super::FxHashSet<BlockId>,
+    m: &ByteClassLoop,
+) -> Option<BlockId> {
+    // match_bound_branch already proved this is the sole non-backedge.
+    let eof = *cfg.succs(m.latch).iter().find(|b| **b != m.hdr)?;
+    let (cur, next) = match m.cursor {
+        CursorIv::Ptr { ptr_phi, ptr_next, .. } => (ptr_phi, ptr_next),
+        CursorIv::Idx { idx_phi, idx_next, .. } => (idx_phi, idx_next),
+    };
+    for id in f.block_insts(eof) {
+        let inst = f.insts[id.index()];
+        if inst.op != Opcode::Phi {
+            break;
+        }
+        let (_, v) = f.phi_incomings(&inst).into_iter().find(|&(p, _)| p == m.latch)?;
+        if v != cur && v != next && !super::is_loop_inv(f, dom, m.hdr, v)
+            && !m.aux_ivs.iter().any(|&(_, a, b, _)| v == a || v == b)
+        {
+            return None;
+        }
+    }
+
+    let local = |v| f.value_meta(v).is_some_and(|meta| {
+        !meta.flags.contains(ValueFlags::IS_PARAM)
+            && blocks.contains(&f.inst_links[meta.def as usize].block)
+    });
+    let mut seen = super::FxHashSet::default();
+    let mut work = vec![eof];
+    while let Some(bb) = work.pop() {
+        if !seen.insert(bb) {
+            continue;
+        }
+        for id in f.block_insts(bb) {
+            let inst = f.insts[id.index()];
+            if inst.op != Opcode::Phi {
+                let mut escaped = false;
+                crate::passes::util::for_each_inst_value_use(f, &inst, |v| escaped |= local(v));
+                if escaped {
+                    return None;
+                }
+            }
+        }
+        for &succ in cfg.succs(bb) {
+            for id in f.block_insts(succ) {
+                let inst = f.insts[id.index()];
+                if inst.op != Opcode::Phi {
+                    break;
+                }
+                if f.phi_incomings(&inst).iter().any(|&(p, v)| p == bb && local(v)) {
+                    return None;
+                }
+            }
+            if succ != m.hdr {
+                work.push(succ);
+            }
+        }
+    }
+    Some(eof)
+}
+
+fn advance(f: &mut Function, bb: BlockId, base: ValueId, kind: AuxIvKind, n: ValueId) -> ValueId {
+    let ty = f.value_type(base).unwrap();
+    let op = match kind {
+        AuxIvKind::Invariant => return base,
+        AuxIvKind::PtrAddOne => Opcode::PtrOffset,
+        AuxIvKind::AddOne => Opcode::Add,
+        AuxIvKind::SubOne => Opcode::Sub,
+    };
+    let delta = if ty == TypeId::PTR || ty == TypeId::I64 {
+        n
+    } else {
+        let cast = if ty.int_bits().unwrap() < 64 { Opcode::Trunc } else { Opcode::ZExt };
+        append_val(f, bb, cast, ty, &[n.raw()], 0, ValueFlags::NONE).1
+    };
+    append_val(f, bb, op, ty, &[base.raw(), delta.raw()], 0, ValueFlags::NONE).1
+}
+
+/// Only the hit successor needs to decode a lane. Keep the constants and
+/// classification local to the two load blocks, after both length guards.
+fn branch_on_hit(
+    f: &mut Function,
+    m: &ByteClassLoop,
+    bb: BlockId,
+    hit: ValueId,
+    done: BlockId,
+    rem: ValueId,
+    entry: &FxHashMap<InstId, ValueId>,
+) -> BlockId {
+    let decode = f.create_block();
+    if let Some(eof) = m.short_eof {
+        let (cur, next, bound) = match m.cursor {
+            CursorIv::Ptr { ptr_phi, ptr_next, end_ptr, .. } => (ptr_phi, ptr_next, end_ptr),
+            CursorIv::Idx { idx_phi, idx_next, len_val, .. } => (idx_phi, idx_next, len_val),
+        };
+        let phis: Vec<_> = f.block_insts(eof)
+            .take_while(|id| f.insts[id.index()].op == Opcode::Phi).collect();
+        for id in phis {
+            let (_, v) = f.phi_incomings(&f.insts[id.index()]).into_iter()
+                .find(|&(p, _)| p == m.latch).unwrap();
+            let value = if v == next {
+                bound
+            } else if v == cur {
+                let minus_one = append_const_int(f, bb, TypeId::I64, u128::from(u64::MAX));
+                let kind = if f.value_type(v) == Some(TypeId::PTR) {
+                    AuxIvKind::PtrAddOne
+                } else {
+                    AuxIvKind::AddOne
+                };
+                advance(f, bb, bound, kind, minus_one)
+            } else if let Some(&(iid, phi, _, kind)) = m.aux_ivs.iter()
+                .find(|&&(_, a, b, _)| v == a || v == b)
+            {
+                // The latch sees both the last header value and its increment.
+                let count = if v == phi && !matches!(kind, AuxIvKind::Invariant) {
+                    let one = append_const_int(f, bb, TypeId::I64, 1);
+                    advance(f, bb, rem, AuxIvKind::SubOne, one)
+                } else {
+                    rem
+                };
+                advance(f, bb, entry[&iid], kind, count)
+            } else {
+                v
+            };
+            add_phi_inc(f, id, bb, value);
+        }
+    }
+    append_term(f, bb, Opcode::Branch, &[hit.raw(), decode.raw(), m.short_eof.unwrap_or(done).raw()]);
+    decode
+}
+
 /// Emits the short 8..=15B and 4..=7B overlapping NEON fast paths branched from
 /// `simd_guard_len` when `rem < 16` (or `< 17` for bottom-tested loops).
 /// Returns the entry block `short_check8` for `simd_guard_len`'s false edge.
@@ -333,11 +470,10 @@ pub(super) fn emit_short_neon_paths(
     let short4_bb = func.create_block();
     let short_done_bb = func.create_block();
 
-    let min_short8: u128 = if m.is_top_tested { 8 } else { 9 };
-    let min_short4: u128 = if m.is_top_tested { 4 } else { 5 };
-
-    // `short_check8`: compute `rem_eff` (leaving 1 byte for bottom-tested loops) and test `>= min_short8`.
-    let rem_eff = if m.is_top_tested {
+    let full = m.is_top_tested || m.short_eof.is_some();
+    let min_short8 = if full { 8 } else { 9 };
+    let min_short4 = if full { 4 } else { 5 };
+    let rem_eff = if full {
         rem
     } else {
         let c1 = append_const_int(func, short_check8, TypeId::I64, 1);
@@ -466,6 +602,8 @@ pub(super) fn emit_short_neon_paths(
         ValueFlags::NONE,
     )
     .1;
+    let scan8 = short8_bb;
+    let short8_bb = branch_on_hit(func, m, scan8, has_hit8, short_done_bb, rem, latch_val_of);
     let lane16_8 = append_val(
         func,
         short8_bb,
@@ -522,16 +660,6 @@ pub(super) fn emit_short_neon_paths(
         Opcode::Select,
         TypeId::I64,
         &[is_lo8.raw(), lane64_8.raw(), hi_adv8.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let adv8 = append_val(
-        func,
-        short8_bb,
-        Opcode::Select,
-        TypeId::I64,
-        &[has_hit8.raw(), hit_adv8.raw(), rem_eff.raw()],
         0,
         ValueFlags::NONE,
     )
@@ -676,6 +804,8 @@ pub(super) fn emit_short_neon_paths(
         ValueFlags::NONE,
     )
     .1;
+    let scan4 = short4_bb;
+    let short4_bb = branch_on_hit(func, m, scan4, has_hit4, short_done_bb, rem, latch_val_of);
     let lane16_4 = append_val(
         func,
         short4_bb,
@@ -736,29 +866,22 @@ pub(super) fn emit_short_neon_paths(
         ValueFlags::NONE,
     )
     .1;
-    let adv4 = append_val(
-        func,
-        short4_bb,
-        Opcode::Select,
-        TypeId::I64,
-        &[has_hit4.raw(), hit_adv4.raw(), rem_eff.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
     append_term(func, short4_bb, Opcode::Jump, &[short_done_bb.raw()]);
 
     // `short_done_bb`: merge `short_adv`, advance cursor + `aux_ivs`, and jump to `hdr`.
-    let short_adv = append_val(
+    let (adv_phi, short_adv) = append_val(
         func,
         short_done_bb,
         Opcode::Phi,
         TypeId::I64,
-        &[short8_bb.raw(), adv8.raw(), short4_bb.raw(), adv4.raw()],
+        &[short8_bb.raw(), hit_adv8.raw(), short4_bb.raw(), hit_adv4.raw()],
         0,
         ValueFlags::NONE,
-    )
-    .1;
+    );
+    if m.short_eof.is_none() {
+        add_phi_inc(func, adv_phi, scan8, rem_eff);
+        add_phi_inc(func, adv_phi, scan4, rem_eff);
+    }
     let short_ptr = append_val(
         func,
         short_done_bb,
@@ -786,53 +909,8 @@ pub(super) fn emit_short_neon_paths(
         ),
     };
     add_phi_inc(func, cursor_phi_iid, short_done_bb, cursor_val);
-    for &(piid, phi, _, kind) in &m.aux_ivs {
-        let base_v = latch_val_of[&piid];
-        let ty = func.value_type(phi).unwrap();
-        let updated = match kind {
-            AuxIvKind::Invariant => base_v,
-            AuxIvKind::PtrAddOne => append_val(
-                func,
-                short_done_bb,
-                Opcode::PtrOffset,
-                TypeId::PTR,
-                &[base_v.raw(), short_adv.raw()],
-                0,
-                ValueFlags::NONE,
-            )
-            .1,
-            AuxIvKind::AddOne | AuxIvKind::SubOne => {
-                let delta = if ty == TypeId::I64 {
-                    short_adv
-                } else {
-                    append_val(
-                        func,
-                        short_done_bb,
-                        Opcode::Trunc,
-                        ty,
-                        &[short_adv.raw()],
-                        0,
-                        ValueFlags::NONE,
-                    )
-                    .1
-                };
-                let op = if matches!(kind, AuxIvKind::AddOne) {
-                    Opcode::Add
-                } else {
-                    Opcode::Sub
-                };
-                append_val(
-                    func,
-                    short_done_bb,
-                    op,
-                    ty,
-                    &[base_v.raw(), delta.raw()],
-                    0,
-                    ValueFlags::NONE,
-                )
-                .1
-            }
-        };
+    for &(piid, _, _, kind) in &m.aux_ivs {
+        let updated = advance(func, short_done_bb, latch_val_of[&piid], kind, short_adv);
         add_phi_inc(func, piid, short_done_bb, updated);
     }
     append_term(func, short_done_bb, Opcode::Jump, &[hdr.raw()]);
