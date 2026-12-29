@@ -337,7 +337,8 @@ impl FunctionPass for FpLoops {
                 }
             }
         }
-        if conditions::run(f, analyses.cfg(f).rpo()) {
+        let allow_wrapping_incr = cfg.target.target.arch != wz_target::Arch::X86_64;
+        if conditions::run(f, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
         let sunk = latch_iv::run(f, module, analyses);

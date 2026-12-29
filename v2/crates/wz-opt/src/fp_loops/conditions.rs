@@ -4,14 +4,19 @@
 use super::*;
 use crate::passes::util::{const_int_of, value_use_counts};
 
-fn fold(f: &mut Function, id: InstId, counts: &mut Option<Vec<u32>>) -> Option<()> {
+fn fold(
+    f: &mut Function,
+    id: InstId,
+    counts: &mut Option<Vec<u32>>,
+    allow_wrapping_incr: bool,
+) -> Option<()> {
     use Opcode::*;
     let op = f.insts[id.index()];
     if op.flags != InstFlags::NONE {
         return None;
     }
     if op.op == Select && f.value_type(op.result)? == TypeId::I64 {
-        return super::extrema_chain::fold(f, id);
+        return super::extrema_chain::fold(f, id, allow_wrapping_incr);
     }
     let raw = f.inst_raw_operands(&op);
     let (new, aux, words) = match op.op {
@@ -72,7 +77,7 @@ fn fold(f: &mut Function, id: InstId, counts: &mut Option<Vec<u32>>) -> Option<(
     Some(())
 }
 
-pub(super) fn run(f: &mut Function, blocks: &[BlockId]) -> bool {
+pub(super) fn run(f: &mut Function, blocks: &[BlockId], allow_wrapping_incr: bool) -> bool {
     let mut changed = false;
     let mut counts = None;
     for &bb in blocks {
@@ -93,7 +98,7 @@ pub(super) fn run(f: &mut Function, blocks: &[BlockId]) -> bool {
                 f.insts[id.index()].op,
                 Opcode::And | Opcode::Or | Opcode::Select
             ) {
-                changed |= fold(f, id, &mut counts).is_some();
+                changed |= fold(f, id, &mut counts, allow_wrapping_incr).is_some();
             }
             id = f.inst_links[id.index()].next;
         }

@@ -314,16 +314,16 @@ pub(super) struct LowerCtx<'a> {
     pub has_dynamic_alloca: bool,
     pub force_fp: bool,
     pub returns_wide_avx: bool,
-    /// Active IR block being lowered.
+    /// Active IR and machine basic blocks being lowered.
     pub cur_ir_bb: BlockId,
-    /// Active machine block being lowered.
     pub cur_mblock: MBlock,
     /// Optional fused branch condition code produced by the instruction immediately preceding `Branch`.
     pub fused_branch_cc: Option<Cc>,
     /// Same-block scalar `ICmp`/`FCmp` results fused directly into `Select`s in `cur_ir_bb`.
     pub fused_select_conds: FxHashSet<ValueId>,
-    /// Live EFLAGS condition `(cond_v, cc)` preserved across consecutive `Select`s in `cur_ir_bb`.
+    /// Live EFLAGS condition `(cond_v, cc)` and cached XMM FP compare masks in `cur_ir_bb`.
     pub live_select_flags: Option<(ValueId, Cc)>,
+    pub fp_cmp_mask_cache: FxHashMap<(ValueId, bool), VReg>,
     /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
     pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
     /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)`.
@@ -457,7 +457,7 @@ pub(crate) fn lower_function_with_cfg(
         cur_mblock: 0,
         fused_branch_cc: None,
         fused_select_conds: FxHashSet::default(),
-        live_select_flags: None,
+        live_select_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
@@ -906,7 +906,7 @@ impl<'a> LowerCtx<'a> {
             self.cur_mblock = mb;
             self.fused_branch_cc = None;
             self.fused_select_conds.clear();
-            self.live_select_flags = None;
+            self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
             self.folded_cmp_loads.clear();
             self.folded_sext_loads.clear();

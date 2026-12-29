@@ -20,6 +20,8 @@ use crate::vcode::{
 
 use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 
+#[path = "fp_select.rs"]
+pub(super) mod fp_select;
 #[path = "scalar_i1.rs"]
 mod scalar_i1;
 
@@ -704,40 +706,8 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 }
             }
         }
-        // Without BMI2, a single-use 48-bit payload mask (`x & 0x0000_FFFF_FFFF_FFFF`)
-        // lowers compactly to `shl x, 16; shr x, 16` (8B, no 64-bit constant reg);
-        // when `x` is reused, fall through to `movabs + and` to avoid copying `x`.
-        if inst.op == Opcode::And && size == GprSize::B64 && !ctx.features.bmi2 {
-            let payload_src = if ctx.const_int_val(rhs_v) == Some(0x0000_FFFF_FFFF_FFFF) {
-                Some(lhs_v)
-            } else if ctx.const_int_val(lhs_v) == Some(0x0000_FFFF_FFFF_FFFF) {
-                Some(rhs_v)
-            } else {
-                None
-            };
-            if let Some(src_v) = payload_src
-                && ctx.total_uses.get(src_v.index()).copied().unwrap_or(2) <= 1
-            {
-                let xr = ctx.val_reg(src_v)?;
-                let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shl,
-                        size: GprSize::B64,
-                        imm: 16,
-                    },
-                    &[use_any(xr), def_tied(tmp, 0)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shr,
-                        size: GprSize::B64,
-                        imm: 16,
-                    },
-                    &[use_any(tmp), def_tied(dst, 0)],
-                );
-                return Ok(());
-            }
+        if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
+            return Ok(());
         }
     }
 
@@ -3127,37 +3097,24 @@ fn emit_select_single(
     dst: VReg,
     ty: TypeId,
 ) -> Result<(), CodegenError> {
-    if matches!(ty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
-        let is_f64 = ty == TypeId::F64;
+    if matches!(ty, TypeId::F32 | TypeId::F64) {
+        return fp_select::emit_fp_select_single(ctx, cond_v, tv, fv, dst, ty == TypeId::F64);
+    }
+    if ty == TypeId::F16 {
         let tg = ctx.vcode.new_vreg(RegClass::Gpr64);
         let fg = ctx.vcode.new_vreg(RegClass::Gpr64);
         let sel = ctx.vcode.new_vreg(RegClass::Gpr64);
-        let to_gpr = if is_f64 {
-            ScalarCvtKind::XmmToGpr64
-        } else {
-            ScalarCvtKind::XmmToGpr32
-        };
-        let to_xmm = if is_f64 {
-            ScalarCvtKind::GprToXmm64
-        } else {
-            ScalarCvtKind::GprToXmm32
-        };
         ctx.vcode
-            .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(tv), def_any(tg)]);
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::XmmToGpr32 }, &[use_any(tv), def_any(tg)]);
         ctx.vcode
-            .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(fv), def_any(fg)]);
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::XmmToGpr32 }, &[use_any(fv), def_any(fg)]);
         let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
         ctx.vcode.push_inst(
-            MKind::CmovCc {
-                cc,
-                size: if is_f64 { GprSize::B64 } else { GprSize::B32 },
-            },
+            MKind::CmovCc { cc, size: GprSize::B32 },
             &[use_any(fg), use_any(tg), def_tied(sel, 0)],
         );
-        ctx.vcode.push_inst(
-            MKind::ScalarCvt { kind: to_xmm },
-            &[use_any(sel), def_any(dst)],
-        );
+        ctx.vcode
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::GprToXmm32 }, &[use_any(sel), def_any(dst)]);
         return Ok(());
     }
 
@@ -3254,6 +3211,12 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
             emit_select_single(ctx, cond_v, t0, f0, d0, a)?;
             emit_select_single(ctx, cond_v, t1, f1, d1, b)?;
         }
+        return Ok(());
+    }
+
+    if matches!(ty, TypeId::F32 | TypeId::F64)
+        && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?
+    {
         return Ok(());
     }
 

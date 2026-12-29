@@ -484,7 +484,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecF32ToU8Sat { .. }
         | MKind::VecBf16Dot { .. }
         | MKind::VecSelect { .. }
-        | MKind::VecLoad { .. } | MKind::VecLoadZext { .. } | MKind::VecShiftImm { .. }
+        | MKind::VecLoad { .. } | MKind::VecLoadZext { .. } | MKind::VecShiftImm { .. } | MKind::ScalarFpCmpMask { .. } | MKind::ScalarFpBlend { .. }
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }
@@ -1462,20 +1462,18 @@ fn emit_scalar_fp(
     let (dst, _) = def_vec(ctx, inst, 0)?;
 
     match op {
-        ScalarFpOp::Add | ScalarFpOp::Sub | ScalarFpOp::Mul | ScalarFpOp::Div => {
+        ScalarFpOp::Add | ScalarFpOp::Sub | ScalarFpOp::Mul | ScalarFpOp::Div | ScalarFpOp::HwMin | ScalarFpOp::HwMax => {
             let (lhs, _) = use_vec(ctx, inst, 0)?;
             let (rhs, _) = use_vec(ctx, inst, 1)?;
             if ctx.cfg.features.supports_avx() {
                 let rm = VecRm::Reg(rhs);
                 match (op, double) {
-                    (ScalarFpOp::Add, false) => asm.vaddss(dst, lhs, rm)?,
-                    (ScalarFpOp::Add, true) => asm.vaddsd(dst, lhs, rm)?,
-                    (ScalarFpOp::Sub, false) => asm.vsubss(dst, lhs, rm)?,
-                    (ScalarFpOp::Sub, true) => asm.vsubsd(dst, lhs, rm)?,
-                    (ScalarFpOp::Mul, false) => asm.vmulss(dst, lhs, rm)?,
-                    (ScalarFpOp::Mul, true) => asm.vmulsd(dst, lhs, rm)?,
-                    (ScalarFpOp::Div, false) => asm.vdivss(dst, lhs, rm)?,
-                    (ScalarFpOp::Div, true) => asm.vdivsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Add, false) => asm.vaddss(dst, lhs, rm)?, (ScalarFpOp::Add, true) => asm.vaddsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Sub, false) => asm.vsubss(dst, lhs, rm)?, (ScalarFpOp::Sub, true) => asm.vsubsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Mul, false) => asm.vmulss(dst, lhs, rm)?, (ScalarFpOp::Mul, true) => asm.vmulsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Div, false) => asm.vdivss(dst, lhs, rm)?, (ScalarFpOp::Div, true) => asm.vdivsd(dst, lhs, rm)?,
+                    (ScalarFpOp::HwMin, false) => asm.vminss(dst, lhs, rm)?, (ScalarFpOp::HwMin, true) => asm.vminsd(dst, lhs, rm)?,
+                    (ScalarFpOp::HwMax, false) => asm.vmaxss(dst, lhs, rm)?, (ScalarFpOp::HwMax, true) => asm.vmaxsd(dst, lhs, rm)?,
                     _ => unreachable!(),
                 }
             } else {
@@ -1499,14 +1497,12 @@ fn emit_scalar_fp(
                 };
                 let rm = VecRm::Reg(src_rhs);
                 match (op, double) {
-                    (ScalarFpOp::Add, false) => asm.addss(dst, rm)?,
-                    (ScalarFpOp::Add, true) => asm.addsd(dst, rm)?,
-                    (ScalarFpOp::Sub, false) => asm.subss(dst, rm)?,
-                    (ScalarFpOp::Sub, true) => asm.subsd(dst, rm)?,
-                    (ScalarFpOp::Mul, false) => asm.mulss(dst, rm)?,
-                    (ScalarFpOp::Mul, true) => asm.mulsd(dst, rm)?,
-                    (ScalarFpOp::Div, false) => asm.divss(dst, rm)?,
-                    (ScalarFpOp::Div, true) => asm.divsd(dst, rm)?,
+                    (ScalarFpOp::Add, false) => asm.addss(dst, rm)?, (ScalarFpOp::Add, true) => asm.addsd(dst, rm)?,
+                    (ScalarFpOp::Sub, false) => asm.subss(dst, rm)?, (ScalarFpOp::Sub, true) => asm.subsd(dst, rm)?,
+                    (ScalarFpOp::Mul, false) => asm.mulss(dst, rm)?, (ScalarFpOp::Mul, true) => asm.mulsd(dst, rm)?,
+                    (ScalarFpOp::Div, false) => asm.divss(dst, rm)?, (ScalarFpOp::Div, true) => asm.divsd(dst, rm)?,
+                    (ScalarFpOp::HwMin, false) => asm.minss(dst, rm)?, (ScalarFpOp::HwMin, true) => asm.minsd(dst, rm)?,
+                    (ScalarFpOp::HwMax, false) => asm.maxss(dst, rm)?, (ScalarFpOp::HwMax, true) => asm.maxsd(dst, rm)?,
                     _ => unreachable!(),
                 }
             }

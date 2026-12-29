@@ -588,3 +588,87 @@ pub(super) fn try_fold_icmp_range(func: &Function, is_or: bool, a: ValueId, b: V
     None
 }
 
+/// Folds `And(AShr(x, k), (1 << (bits - k)) - 1) -> LShr(x, k)` when `1 <= k < bits`
+/// (masking off every sign-extended top bit turns arithmetic right shift into logical right shift),
+/// then delegates to SWAR `And`/`Or` simplification.
+pub(super) fn try_fold_and_wave23(
+    func: &Function,
+    res_ty: TypeId,
+    bits: u8,
+    a: ValueId,
+    b: ValueId,
+    ca: Option<u128>,
+    cb: Option<u128>,
+) -> Option<Action> {
+    let try_ashr_mask = |v: ValueId, m: u128| -> Option<Action> {
+        let def = defining_inst(func, v)?;
+        if def.op != Opcode::AShr {
+            return None;
+        }
+        let dops = func.inst_raw_operands(&def);
+        if dops.len() < 2 {
+            return None;
+        }
+        let (k_raw, _) = const_int_of(func, ValueId::new(dops[1]))?;
+        let k = u8::try_from(k_raw).ok()?;
+        if k == 0 || k >= bits {
+            return None;
+        }
+        let keep_bits = u32::from(bits - k);
+        let low_mask = (1u128 << keep_bits) - 1;
+        if m == low_mask {
+            return Some(Action::RewriteBinary {
+                op: Opcode::LShr,
+                flags: InstFlags::NONE,
+                lhs: ValueId::new(dops[0]),
+                rhs_const: u128::from(k),
+                ty: res_ty,
+            });
+        }
+        None
+    };
+    if let Some(m) = cb
+        && let Some(act) = try_ashr_mask(a, m)
+    {
+        return Some(act);
+    }
+    if let Some(m) = ca
+        && let Some(act) = try_ashr_mask(b, m)
+    {
+        return Some(act);
+    }
+    try_fold_swar_and_or(func, res_ty, bits, a, b, ca, cb)
+}
+
+#[cfg(test)]
+mod wave23_and_ashr_tests {
+    use super::*;
+    use wz_ir::{FunctionBuilder, FunctionMeta, Signature, TargetSpec};
+
+    #[test]
+    fn folds_and_ashr_low_mask_to_lshr() {
+        let target = TargetSpec::host();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], wz_target::CallingConv::C);
+        let mut func = Function::new(FuncId::new(0), "f", sig, FunctionMeta::new(target.features));
+        let bb = func.create_block();
+        let x = func.params[0];
+        let mut b = FunctionBuilder::new(&mut func);
+        b.switch_to_block(bb);
+        let c32 = b.const_int(TypeId::I64, 32);
+        let shr = b.binop(Opcode::AShr, InstFlags::NONE, x, c32);
+        let m32 = b.const_int(TypeId::I64, 0xFFFF_FFFF);
+        let res = b.binop(Opcode::And, InstFlags::NONE, shr, m32);
+        b.ret(&[res]);
+
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let mut analyses = FunctionAnalysisCache::default();
+        InstCombinePass.run(&mut func, None, &cfg, &mut analyses).unwrap();
+        let ops: Vec<Opcode> = func
+            .block_insts(bb)
+            .map(|id| func.insts[id.index()].op)
+            .collect();
+        assert!(ops.contains(&Opcode::LShr), "expected LShr fold: {ops:?}");
+        assert!(!ops.contains(&Opcode::And), "expected And eliminated: {ops:?}");
+    }
+}
+

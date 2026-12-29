@@ -824,26 +824,78 @@ fn is_fusable_select_cmp_def(ctx: &LowerCtx<'_>, cond_v: ValueId) -> bool {
     }
 }
 
+/// Returns `true` if `cond_v` is a same-block `f32`/`f64` `FCmp` with a single-`cmpss`/`cmpsd`
+/// predicate that can produce an XMM mask wide enough for `sel_ty` without ever touching EFLAGS.
+fn is_fp_mask_compatible_fcmp(ctx: &LowerCtx<'_>, cond_v: ValueId, all_f32_only: bool) -> bool {
+    let Some(def) = ctx.same_block_def(cond_v) else {
+        return false;
+    };
+    if def.op != Opcode::FCmp {
+        return false;
+    }
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return false;
+    }
+    let lhs_ty = ctx.val_ty(ValueId::new(dops[0]));
+    let width_ok = lhs_ty == TypeId::F64 || (lhs_ty == TypeId::F32 && all_f32_only);
+    width_ok
+        && FCmpPred::from_u16(def.aux)
+            .and_then(super::fp_select::fcmp_pred_to_cmps_imm)
+            .is_some()
+}
+
+/// Returns `Some(is_f32_only)` when every lane of `sel_ty` is `f32` or `f64` (never `i*`/`f16`).
+fn is_pure_f32_f64_select_ty(sel_ty: TypeId) -> Option<bool> {
+    match sel_ty {
+        TypeId::F32 => Some(true),
+        TypeId::F64 => Some(false),
+        _ => sel_ty.pair_elements().and_then(|(a, b)| {
+            if matches!(a, TypeId::F32 | TypeId::F64) && matches!(b, TypeId::F32 | TypeId::F64) {
+                Some(a == TypeId::F32 && b == TypeId::F32)
+            } else {
+                None
+            }
+        }),
+    }
+}
+
 /// Marks same-block scalar `ICmp`/`FCmp` results whose uses are all eligible `Select`s
 /// in the current block (including multi-select argmin/argmax chains sharing one comparison
-/// across a flag-preserving span) so they fuse directly into `cmp`/`ucomi` + `cmovcc`s.
+/// across a flag-preserving span, and pure-XMM `f32`/`f64` `FCmp` mask selects) so they fuse
+/// directly into `cmp`/`ucomi` + `cmovcc` or `cmpss`/`cmpsd` + `blend` / `min`/`max`.
 pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids: &[InstId]) {
-    let mut cond_uses: FxHashMap<ValueId, (u32, usize, usize)> = FxHashMap::default();
+    // `(uses, first_pos, last_pos, all_pure_fp, all_f32_only)`
+    let mut cond_uses: FxHashMap<ValueId, (u32, usize, usize, bool, bool)> = FxHashMap::default();
     for (pos, &iid) in inst_ids.iter().enumerate() {
         let inst = ctx.func.insts[iid.index()];
         if let Some(cond_v) = is_fusable_select(ctx, inst) {
+            let fp_kind = is_pure_f32_f64_select_ty(ctx.result_ty(inst));
+            let is_fp = fp_kind.is_some();
+            let is_f32 = fp_kind == Some(true);
             cond_uses
                 .entry(cond_v)
                 .and_modify(|e| {
                     e.0 += 1;
                     e.2 = pos;
+                    e.3 &= is_fp;
+                    e.4 &= is_f32;
                 })
-                .or_insert((1, pos, pos));
+                .or_insert((1, pos, pos, is_fp, is_f32));
         }
     }
-    for (cond_v, (uses, first_pos, last_pos)) in cond_uses {
+    for (cond_v, (uses, first_pos, last_pos, all_pure_fp, all_f32_only)) in cond_uses {
         let total = ctx.total_uses.get(cond_v.index()).copied().unwrap_or(0);
-        if uses == 0 || uses != total || !is_fusable_select_cmp_def(ctx, cond_v) {
+        if uses == 0 || uses != total {
+            continue;
+        }
+        // Pure-XMM `f32`/`f64` selects fed by a single-`cmpss`/`cmpsd` `FCmp` (including `Oeq`/`Une`)
+        // never read EFLAGS and cache the XMM mask across intervening ops in the block.
+        if all_pure_fp && is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only) {
+            ctx.fused_select_conds.insert(cond_v);
+            continue;
+        }
+        if !is_fusable_select_cmp_def(ctx, cond_v) {
             continue;
         }
         if uses == 1 {
@@ -1111,6 +1163,12 @@ pub(in super::super) fn all_preserve_eflags(insts: &[crate::vcode::MInst]) -> bo
                 | MKind::LeaSym { .. }
                 | MKind::CmovCc { .. }
                 | MKind::SetCc { .. }
+                | MKind::ScalarFpCmpMask { .. }
+                | MKind::ScalarFpBlend { .. }
+                | MKind::ScalarFp {
+                    op: crate::vcode::ScalarFpOp::HwMin | crate::vcode::ScalarFpOp::HwMax,
+                    ..
+                }
         )
     })
 }

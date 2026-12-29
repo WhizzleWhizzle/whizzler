@@ -293,17 +293,25 @@ fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
                 .vcode
                 .insts
                 .iter()
-                .any(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::A, .. })),
-            "expected fused CmovCc(A) for f64 select: {:?}",
+                .any(|mi| matches!(mi.kind, MKind::ScalarFpCmpMask { imm: 1, double: true })),
+            "expected pure-XMM ScalarFpCmpMask(1) for f64 select(Ogt): {:?}",
             lowered.vcode.insts
         );
         assert!(
-            !lowered
+            lowered
                 .vcode
                 .insts
                 .iter()
-                .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
-            "must not emit SetCc or Test for fused f64 Select"
+                .any(|mi| matches!(mi.kind, MKind::ScalarFpBlend { double: true, zero_arm: 0 })),
+            "expected pure-XMM ScalarFpBlend for f64 select: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            !lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::SetCc { .. } | MKind::Test { .. } | MKind::CmovCc { .. }
+            )),
+            "must not emit SetCc, Test, or GPR CmovCc for pure-XMM f64 Select"
         );
     }
 }
@@ -971,4 +979,80 @@ fn sse2_pack_uzp_shuffles_emit_compact_packssdw_and_packuswb() {
         code_len < 160,
         "expected compact SSE2 packssdw/packuswb emission, got {code_len} bytes"
     );
+}
+
+#[test]
+fn fp_select_hw_minmax_zero_arm_and_zext_mask_lower_cleanly() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let mut target = TargetSpec::parse(triple).unwrap();
+        if triple.contains("windows") {
+            target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
+        }
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::F64, TypeId::F64, TypeId::I64],
+            vec![TypeId::F64],
+            if triple.contains("windows") {
+                CallingConv::Win64
+            } else {
+                CallingConv::SysV64
+            },
+        );
+        let fid = m.define_function("fp_sel_mix", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b_v, k) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        // Pattern 1: Olt(a, b) ? a : b -> 1-insn HwMin(a, b)
+        let lt = b.fcmp(FCmpPred::Olt, a, b_v);
+        let mn = b.select(lt, a, b_v);
+        // Pattern 2: Ogt(a, 0.0) ? mn : +0.0 -> zero-arm ScalarFpBlend(zero_arm=1)
+        let z0 = b.const_f64(0.0);
+        let gt0 = b.fcmp(FCmpPred::Ogt, a, z0);
+        let clamped = b.select(gt0, mn, z0);
+        // Pattern 3: And(k, 0xFFFF_FFFF) -> MovExtend(B32 -> B64)
+        let m32 = b.const_int(TypeId::I64, 0xFFFF_FFFF);
+        let masked = b.binop(Opcode::And, InstFlags::NONE, k, m32);
+        let z_i = b.const_int(TypeId::I64, 0);
+        let nz = b.icmp(ICmpPred::Ne, masked, z_i);
+        let out = b.select(nz, clamped, b_v);
+        b.ret(&[out]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::ScalarFp {
+                    op: crate::vcode::ScalarFpOp::HwMin,
+                    double: true
+                }
+            )),
+            "expected HwMin on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::ScalarFpBlend {
+                    double: true,
+                    zero_arm: 1
+                }
+            )),
+            "expected zero_arm=1 ScalarFpBlend on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::MovExtend {
+                    src_size: GprSize::B32,
+                    dst_size: GprSize::B64,
+                    signed: false
+                }
+            )),
+            "expected MovExtend(B32->B64) for And(k, 0xFFFF_FFFF) on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+    }
 }

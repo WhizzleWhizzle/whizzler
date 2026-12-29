@@ -1,0 +1,335 @@
+//! Pure-XMM `f32`/`f64` `Select` lowering (`HwMin`/`HwMax`, `ScalarFpCmpMask` + `ScalarFpBlend`)
+//! and zero-extending `And` mask lowering (`movl`/`movzbl`/`movzwl`).
+
+use wz_ir::{ConstData, FCmpPred, Opcode, TypeId, ValueFlags, ValueId};
+use wz_regalloc::{RegClass, VReg};
+
+use crate::CodegenError;
+use crate::enc::regs::GprSize;
+use crate::vcode::{
+    AluOp, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp, def_any, def_tied, use_any,
+};
+
+use super::super::LowerCtx;
+use super::scalar_w3a;
+
+/// Maps an IEEE-754 `FCmpPred` to SSE2/AVX `cmpss`/`cmpsd` `(imm8, swap_operands)` when
+/// representable in a single comparison instruction.
+pub(super) const fn fcmp_pred_to_cmps_imm(pred: FCmpPred) -> Option<(u8, bool)> {
+    match pred {
+        FCmpPred::Oeq => Some((0, false)),
+        FCmpPred::Olt => Some((1, false)),
+        FCmpPred::Ole => Some((2, false)),
+        FCmpPred::Uno => Some((3, false)),
+        FCmpPred::Une => Some((4, false)),
+        FCmpPred::Uge => Some((5, false)),
+        FCmpPred::Ugt => Some((6, false)),
+        FCmpPred::Ord => Some((7, false)),
+        FCmpPred::Ogt => Some((1, true)),
+        FCmpPred::Oge => Some((2, true)),
+        FCmpPred::Ule => Some((5, true)),
+        FCmpPred::Ult => Some((6, true)),
+        FCmpPred::One | FCmpPred::Ueq => None,
+    }
+}
+
+/// Returns `true` iff `v` is an exact IEEE-754 `+0.0` (all zero bits, never `-0.0`).
+fn is_pos_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
+    let Some(vm) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = ctx.func.insts.get(vm.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstFloat => match ctx.func.aux_consts.get(inst.ops_start as usize) {
+            Some(ConstData::Float(bits)) => {
+                if double {
+                    *bits == 0
+                } else {
+                    (*bits as u32) == 0
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Matches a bit-exact hardware `minss`/`minsd` or `maxss`/`maxsd` from `select(fcmp, t, f)`.
+///
+/// Hardware `minsd(lhs, rhs)` returns `lhs` iff `lhs < rhs` (ordered), otherwise `rhs` (on
+/// `lhs >= rhs`, `±0.0`, or any `NaN`). Hardware `maxsd(lhs, rhs)` returns `lhs` iff `lhs > rhs`,
+/// otherwise `rhs`. All 8 patterns below are 100% bit-exact IEEE-754, including NaN and `±0.0`.
+fn match_hw_min_max(
+    pred: FCmpPred,
+    cmp_a: ValueId,
+    cmp_b: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+) -> Option<(ScalarFpOp, ValueId, ValueId)> {
+    match pred {
+        FCmpPred::Olt if cmp_a == t_val && cmp_b == f_val => {
+            Some((ScalarFpOp::HwMin, t_val, f_val))
+        }
+        FCmpPred::Ogt if cmp_a == f_val && cmp_b == t_val => {
+            Some((ScalarFpOp::HwMin, t_val, f_val))
+        }
+        FCmpPred::Uge if cmp_a == f_val && cmp_b == t_val => {
+            Some((ScalarFpOp::HwMin, f_val, t_val))
+        }
+        FCmpPred::Ule if cmp_a == t_val && cmp_b == f_val => {
+            Some((ScalarFpOp::HwMin, f_val, t_val))
+        }
+        FCmpPred::Ogt if cmp_a == t_val && cmp_b == f_val => {
+            Some((ScalarFpOp::HwMax, t_val, f_val))
+        }
+        FCmpPred::Olt if cmp_a == f_val && cmp_b == t_val => {
+            Some((ScalarFpOp::HwMax, t_val, f_val))
+        }
+        FCmpPred::Ule if cmp_a == f_val && cmp_b == t_val => {
+            Some((ScalarFpOp::HwMax, f_val, t_val))
+        }
+        FCmpPred::Uge if cmp_a == t_val && cmp_b == f_val => {
+            Some((ScalarFpOp::HwMax, f_val, t_val))
+        }
+        _ => None,
+    }
+}
+
+/// Computes (or fetches from the same-block cache) an XMM bitmask (all-1s if true, all-0s if
+/// false) in the low 32 bits (when `!need_64bit`) or low 64 bits (when `need_64bit`) for `cond_v`.
+fn get_or_emit_fp_mask(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    need_64bit: bool,
+) -> Result<VReg, CodegenError> {
+    if let Some(&mask) = ctx.fp_cmp_mask_cache.get(&(cond_v, need_64bit)) {
+        return Ok(mask);
+    }
+    if !need_64bit
+        && let Some(&mask) = ctx.fp_cmp_mask_cache.get(&(cond_v, true))
+    {
+        return Ok(mask);
+    }
+
+    // Fast path: same-block `f32`/`f64` `FCmp` with a single-`cmpss`/`cmpsd` predicate.
+    // Note `cmpsd` writes all 64 low bits (valid for both `f64` and `f32` selects), while
+    // `cmpss` only writes bits `[31:0]` (valid only for `f32` selects).
+    if let Some(def) = ctx.same_block_def(cond_v)
+        && def.op == Opcode::FCmp
+    {
+        let dops = ctx.func.inst_raw_operands(&def);
+        if dops.len() >= 2 {
+            let cmp_a = ValueId::new(dops[0]);
+            let cmp_b = ValueId::new(dops[1]);
+            let cmp_ty = ctx.val_ty(cmp_a);
+            let cmp_double = cmp_ty == TypeId::F64;
+            let width_ok = cmp_double || (cmp_ty == TypeId::F32 && !need_64bit);
+            if width_ok
+                && let Some(pred) = FCmpPred::from_u16(def.aux)
+                && let Some((imm, swap)) = fcmp_pred_to_cmps_imm(pred)
+            {
+                let (lhs_v, rhs_v) = if swap { (cmp_b, cmp_a) } else { (cmp_a, cmp_b) };
+                let lhs = ctx.val_reg(lhs_v)?;
+                let rhs = ctx.val_reg(rhs_v)?;
+                let mask = ctx.vcode.new_vreg(RegClass::Vec128);
+                ctx.vcode.push_inst(
+                    MKind::ScalarFpCmpMask {
+                        imm,
+                        double: cmp_double,
+                    },
+                    &[use_any(lhs), use_any(rhs), def_any(mask)],
+                );
+                ctx.fp_cmp_mask_cache.insert((cond_v, cmp_double), mask);
+                return Ok(mask);
+            }
+        }
+    }
+
+    // General path (`ICmp`, cross-block `i1`, `f16` `FCmp`, `f32` `FCmp` -> `f64` select,
+    // or `One`/`Ueq` `FCmp`): produce full 64-bit `0` / `-1` in a GPR and transfer once to XMM.
+    let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
+    let bit = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(bit)]);
+    let mask_gpr = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::UnaryR {
+            op: UnaryOp::Neg,
+            size: GprSize::B64,
+        },
+        &[use_any(bit), def_tied(mask_gpr, 0)],
+    );
+    // `neg` clobbers EFLAGS; clear live flags immediately so pair selects cannot reuse stale flags.
+    ctx.live_select_flags = None;
+    let mask = ctx.vcode.new_vreg(RegClass::Vec128);
+    ctx.vcode.push_inst(
+        MKind::ScalarCvt {
+            kind: ScalarCvtKind::GprToXmm64,
+        },
+        &[use_any(mask_gpr), def_any(mask)],
+    );
+    ctx.fp_cmp_mask_cache.insert((cond_v, true), mask);
+    Ok(mask)
+}
+
+/// Lowers a scalar `f32`/`f64` `Select` entirely in XMM registers:
+/// 1. 1-instruction hardware `(v)minss/sd` or `(v)maxss/sd` for exact IEEE-754 min/max patterns.
+/// 2. 1-instruction `(v)andp*` / `(v)andnp*` when either arm is exact `+0.0`.
+/// 3. Cached `(v)cmps*` + `(v)blendvp*` / SSE2 FP-domain blend otherwise.
+pub(super) fn try_lower_fp_select(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+    dst_val: ValueId,
+    double: bool,
+) -> Result<bool, CodegenError> {
+    if let Some(def) = ctx.same_block_def(cond_v)
+        && def.op == Opcode::FCmp
+    {
+        let dops = ctx.func.inst_raw_operands(&def);
+        if dops.len() >= 2 {
+            let cmp_a = ValueId::new(dops[0]);
+            let cmp_b = ValueId::new(dops[1]);
+            if let Some(pred) = FCmpPred::from_u16(def.aux)
+                && let Some((op, lhs_v, rhs_v)) =
+                    match_hw_min_max(pred, cmp_a, cmp_b, t_val, f_val)
+            {
+                let lhs = ctx.val_reg(lhs_v)?;
+                let rhs = ctx.val_reg(rhs_v)?;
+                let dst = ctx.val_reg(dst_val)?;
+                ctx.vcode.push_inst(
+                    MKind::ScalarFp { op, double },
+                    &[use_any(lhs), use_any(rhs), def_any(dst)],
+                );
+                return Ok(true);
+            }
+        }
+    }
+
+    let mask = get_or_emit_fp_mask(ctx, cond_v, double)?;
+    let dst = ctx.val_reg(dst_val)?;
+    if is_pos_zero_fp(ctx, f_val, double) {
+        let tv = ctx.val_reg(t_val)?;
+        ctx.vcode.push_inst(
+            MKind::ScalarFpBlend {
+                double,
+                zero_arm: 1,
+            },
+            &[use_any(mask), use_any(tv), def_any(dst)],
+        );
+        return Ok(true);
+    }
+    if is_pos_zero_fp(ctx, t_val, double) {
+        let fv = ctx.val_reg(f_val)?;
+        ctx.vcode.push_inst(
+            MKind::ScalarFpBlend {
+                double,
+                zero_arm: 2,
+            },
+            &[use_any(mask), use_any(fv), def_any(dst)],
+        );
+        return Ok(true);
+    }
+    let tv = ctx.val_reg(t_val)?;
+    let fv = ctx.val_reg(f_val)?;
+    ctx.vcode.push_inst(
+        MKind::ScalarFpBlend {
+            double,
+            zero_arm: 0,
+        },
+        &[use_any(mask), use_any(tv), use_any(fv), def_any(dst)],
+    );
+    Ok(true)
+}
+
+/// Lowers one `f32`/`f64` lane of a pair `Select` in XMM registers.
+pub(super) fn emit_fp_select_single(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    tv: VReg,
+    fv: VReg,
+    dst: VReg,
+    double: bool,
+) -> Result<(), CodegenError> {
+    let mask = get_or_emit_fp_mask(ctx, cond_v, double)?;
+    ctx.vcode.push_inst(
+        MKind::ScalarFpBlend {
+            double,
+            zero_arm: 0,
+        },
+        &[use_any(mask), use_any(tv), use_any(fv), def_any(dst)],
+    );
+    Ok(())
+}
+
+/// Lowers common zero-extending `And` bitmasks without materializing large immediates or
+/// forcing destructive 2-address moves:
+/// - `x & 0xFFFF_FFFF` (`i64`) -> `movl dst32, src32` (2B, 0-cycle move-eliminated, preserves flags)
+/// - `x & 0xFF` (`i32`/`i64`) -> `movzbl dst32, src8` (3B, non-destructive, preserves flags)
+/// - `x & 0xFFFF` (`i32`/`i64`) -> `movzwl dst32, src16` (3B, non-destructive, preserves flags)
+/// - Single-use `x & 0x0000_FFFF_FFFF_FFFF` (`i64`, without BMI2) -> `shl 16; shr 16`.
+pub(super) fn try_lower_and_zext_mask(
+    ctx: &mut LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    size: GprSize,
+    dst: VReg,
+) -> Result<bool, CodegenError> {
+    let Some((src_v, mask)) = ctx
+        .const_int_val(rhs_v)
+        .map(|m| (lhs_v, m))
+        .or_else(|| ctx.const_int_val(lhs_v).map(|m| (rhs_v, m)))
+    else {
+        return Ok(false);
+    };
+    let zext_src = match (size, mask) {
+        (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
+        (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),
+        (GprSize::B32 | GprSize::B64, 0xFF) => Some(GprSize::B8),
+        _ => None,
+    };
+    if let Some(src_size) = zext_src {
+        let xr = ctx.val_reg(src_v)?;
+        ctx.vcode.push_inst(
+            MKind::MovExtend {
+                src_size,
+                dst_size: size,
+                signed: false,
+            },
+            &[use_any(xr), def_any(dst)],
+        );
+        return Ok(true);
+    }
+    if size == GprSize::B64
+        && !ctx.features.bmi2
+        && mask == 0x0000_FFFF_FFFF_FFFF
+        && ctx.total_uses.get(src_v.index()).copied().unwrap_or(2) <= 1
+    {
+        let xr = ctx.val_reg(src_v)?;
+        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::AluRI {
+                op: AluOp::Shl,
+                size: GprSize::B64,
+                imm: 16,
+            },
+            &[use_any(xr), def_tied(tmp, 0)],
+        );
+        ctx.vcode.push_inst(
+            MKind::AluRI {
+                op: AluOp::Shr,
+                size: GprSize::B64,
+                imm: 16,
+            },
+            &[use_any(tmp), def_tied(dst, 0)],
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}

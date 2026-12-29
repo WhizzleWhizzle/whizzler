@@ -1431,3 +1431,140 @@ pub(super) fn emit_vec_mul_low32_to_64(
     }
     Ok(())
 }
+
+/// Emits `(v)cmpss` / `(v)cmpsd` producing an XMM lane mask without touching EFLAGS or GPRs.
+pub(super) fn emit_scalar_fp_cmp_mask(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    imm: u8,
+    double: bool,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    let (rhs, _) = vec_op(alloc, inst_id, 1)?;
+    let (dst, _) = vec_op(alloc, inst_id, 2)?;
+    if f.supports_avx() {
+        if double {
+            asm.vcmpsd(dst, lhs, VecRm::Reg(rhs), imm)?;
+        } else {
+            asm.vcmpss(dst, lhs, VecRm::Reg(rhs), imm)?;
+        }
+    } else {
+        let src_rhs = if dst == lhs {
+            rhs
+        } else if dst != rhs {
+            asm.movaps_rm(dst, VecRm::Reg(lhs))?;
+            rhs
+        } else {
+            asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(rhs))?;
+            asm.movaps_rm(dst, VecRm::Reg(lhs))?;
+            VEC_SCRATCH
+        };
+        if double {
+            asm.cmpsd(dst, VecRm::Reg(src_rhs), imm)?;
+        } else {
+            asm.cmpss(dst, VecRm::Reg(src_rhs), imm)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits pure-XMM scalar FP blend (`zero_arm`: `0` = full blend, `1` = `mask & tv`, `2` = `~mask & fv`).
+pub(super) fn emit_scalar_fp_blend(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    double: bool,
+    zero_arm: u8,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (mask, _) = vec_op(alloc, inst_id, 0)?;
+    if zero_arm == 1 {
+        let (tv, _) = vec_op(alloc, inst_id, 1)?;
+        let (dst, _) = vec_op(alloc, inst_id, 2)?;
+        if f.supports_avx() {
+            asm.vandps(VecWidth::V128, dst, mask, VecRm::Reg(tv))?;
+        } else {
+            let rhs = if dst == mask {
+                tv
+            } else if dst == tv {
+                mask
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                tv
+            };
+            if double {
+                asm.andpd(dst, VecRm::Reg(rhs))?;
+            } else {
+                asm.andps(dst, VecRm::Reg(rhs))?;
+            }
+        }
+        return Ok(());
+    }
+    if zero_arm == 2 {
+        let (fv, _) = vec_op(alloc, inst_id, 1)?;
+        let (dst, _) = vec_op(alloc, inst_id, 2)?;
+        if f.supports_avx() {
+            asm.vandnps(VecWidth::V128, dst, mask, VecRm::Reg(fv))?;
+        } else if dst == mask {
+            if double {
+                asm.andnpd(dst, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(dst, VecRm::Reg(fv))?;
+            }
+        } else if dst != fv {
+            asm.movaps_rm(dst, VecRm::Reg(mask))?;
+            if double {
+                asm.andnpd(dst, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(dst, VecRm::Reg(fv))?;
+            }
+        } else {
+            asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(mask))?;
+            if double {
+                asm.andnpd(VEC_SCRATCH, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(VEC_SCRATCH, VecRm::Reg(fv))?;
+            }
+            asm.movaps_rm(dst, VecRm::Reg(VEC_SCRATCH))?;
+        }
+        return Ok(());
+    }
+    let (tv, _) = vec_op(alloc, inst_id, 1)?;
+    let (fv, _) = vec_op(alloc, inst_id, 2)?;
+    let (dst, _) = vec_op(alloc, inst_id, 3)?;
+    if f.supports_avx() {
+        if double {
+            asm.vblendvpd(VecWidth::V128, dst, fv, VecRm::Reg(tv), mask)?;
+        } else {
+            asm.vblendvps(VecWidth::V128, dst, fv, VecRm::Reg(tv), mask)?;
+        }
+    } else {
+        asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(mask))?;
+        if double {
+            asm.andnpd(VEC_SCRATCH, VecRm::Reg(fv))?;
+            if dst == mask {
+                asm.andpd(dst, VecRm::Reg(tv))?;
+            } else if dst == tv {
+                asm.andpd(dst, VecRm::Reg(mask))?;
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                asm.andpd(dst, VecRm::Reg(tv))?;
+            }
+            asm.orpd(dst, VecRm::Reg(VEC_SCRATCH))?;
+        } else {
+            asm.andnps(VEC_SCRATCH, VecRm::Reg(fv))?;
+            if dst == mask {
+                asm.andps(dst, VecRm::Reg(tv))?;
+            } else if dst == tv {
+                asm.andps(dst, VecRm::Reg(mask))?;
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                asm.andps(dst, VecRm::Reg(tv))?;
+            }
+            asm.orps(dst, VecRm::Reg(VEC_SCRATCH))?;
+        }
+    }
+    Ok(())
+}

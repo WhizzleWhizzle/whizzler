@@ -27,7 +27,7 @@ fn select(f: &mut Function, id: InstId, c: ValueId, a: ValueId, b: ValueId) -> V
     before(f, id, Select, I, &[c.raw(), a.raw(), b.raw()], 0)
 }
 
-pub(super) fn fold(f: &mut Function, id: InstId) -> Option<()> {
+pub(super) fn fold(f: &mut Function, id: InstId, allow_wrapping_incr: bool) -> Option<()> {
     let op = f.insts[id.index()];
     let bb = f.inst_links[id.index()].block;
     let &[test, l, r] = f.inst_raw_operands(&op) else {
@@ -57,7 +57,7 @@ pub(super) fn fold(f: &mut Function, id: InstId) -> Option<()> {
             return None;
         }
         if let Some(one) = incr {
-            if !direct || pred != ICmpPred::Slt {
+            if !allow_wrapping_incr || !direct || pred != ICmpPred::Slt {
                 return None;
             }
             // min(x, min(a,carry)+1). Clamp each increment at x before
