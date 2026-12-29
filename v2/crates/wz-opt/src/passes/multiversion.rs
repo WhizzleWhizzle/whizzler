@@ -454,6 +454,37 @@ fn is_multiversion_candidate(f: &Function) -> bool {
     if f.sig.param_attrs.iter().any(|a| a.kind != ParamKind::Plain) {
         return false;
     }
+    if f.blocks[0].region.is_valid()
+        || f.block_insts(BlockId::from_usize(0))
+            .next()
+            .is_some_and(|iid| f.insts[iid.index()].op.is_eh_pad())
+    {
+        return false;
+    }
+    let mut has_eh = false;
+    let mut live_insts = 0usize;
+    for bi in 0..f.blocks.len() {
+        for iid in f.block_insts(BlockId::from_usize(bi)) {
+            live_insts += 1;
+            match f.insts[iid.index()].op {
+                Opcode::InlineAsm | Opcode::InlineAsmBr => return false,
+                Opcode::Invoke
+                | Opcode::LandingPad
+                | Opcode::CatchSwitch
+                | Opcode::CatchPad
+                | Opcode::CleanupPad
+                | Opcode::Resume
+                | Opcode::CatchRet
+                | Opcode::CleanupRet => has_eh = true,
+                _ => {}
+            }
+        }
+    }
+    // Cap EH-bearing multiversion clones to avoid duplicating huge unwind-dense functions.
+    !(has_eh && live_insts > 3000)
+}
+
+fn func_has_eh(f: &Function) -> bool {
     for bi in 0..f.blocks.len() {
         for iid in f.block_insts(BlockId::from_usize(bi)) {
             if matches!(
@@ -466,14 +497,12 @@ fn is_multiversion_candidate(f: &Function) -> bool {
                     | Opcode::Resume
                     | Opcode::CatchRet
                     | Opcode::CleanupRet
-                    | Opcode::InlineAsm
-                    | Opcode::InlineAsmBr
             ) {
-                return false;
+                return true;
             }
         }
     }
-    true
+    false
 }
 
 fn ensure_v3_state_data(module: &mut Module) -> DataId {
@@ -518,7 +547,7 @@ fn ensure_v3_probe_func(module: &mut Module) -> FuncId {
 }
 
 fn can_use_tail_call(func: &Function) -> bool {
-    if func.sig.returns.len() > 1 {
+    if func.sig.returns.len() > 1 || func_has_eh(func) {
         return false;
     }
     let max_reg_params = match func.meta.calling_conv {
@@ -669,6 +698,11 @@ fn rewrite_entry_with_dispatch(
     func.blocks[0].cold = false;
     func.blocks[0].region = RegionId::INVALID;
     func.blocks[bb_probe.index()].cold = true;
+    for entry in &mut func.branch_weights {
+        if entry.0 == bb0 {
+            entry.0 = orig_entry;
+        }
+    }
 
     let mut cur = first;
     while cur.is_valid() {

@@ -16,18 +16,31 @@ use crate::enc::Assembler;
 use crate::enc::encode::EvexConfig;
 use crate::enc::regs::{Gpr, GprSize, KReg, Mem, Scale, VecReg, VecRm, VecWidth};
 use crate::frame::FrameLayout;
-use crate::regs::{SCRATCH_GPR_EMIT, gpr_of};
+use crate::regs::{SCRATCH_GPR_EMIT, gpr_of, vec_reg_of};
 use crate::vcode::{MKind, VCode};
 
-/// Returns `true` if `inst_idx` (a single-GPR-def `MovImm`) writes a GPR that is provably
+/// Returns `true` if `inst_idx` (a single-def pure constant such as `MovImm`,
+/// `ScalarFpConst`, or `VecConst`) writes a GPR or vector register that is provably
 /// overwritten later in the same basic block before any read (typically a rematerialized
 /// constant whose uses all switched to `Edit::Remat`).
-pub(super) fn is_dead_mov_imm_in_block(
+pub(super) fn is_dead_pure_const_in_block(
     vcode: &VCode,
     alloc: &AllocOutput,
     inst_idx: u32,
     blk_end: u32,
 ) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TrackedReg {
+        Gpr(Gpr),
+        Vec(u8),
+    }
+    let reg_of = |p: PReg| -> Option<TrackedReg> {
+        if let Some(g) = gpr_of(p) {
+            Some(TrackedReg::Gpr(g))
+        } else {
+            vec_reg_of(p).map(|(v, _)| TrackedReg::Vec(v.enc()))
+        }
+    };
     let inst_id = Inst(inst_idx);
     let ops = vcode.inst_ops(inst_id);
     if ops.len() != 1 || !ops[0].is_def() {
@@ -36,27 +49,27 @@ pub(super) fn is_dead_mov_imm_in_block(
     let Some(&dst_p) = alloc.inst_allocs(inst_id).first() else {
         return false;
     };
-    let Some(dst_gpr) = gpr_of(dst_p) else {
+    let Some(dst_reg) = reg_of(dst_p) else {
         return false;
     };
     let check_edits = |edits: &[PlacedEdit]| -> Option<bool> {
         for pe in edits {
             match pe.edit {
                 Edit::Move { from, to, .. } => {
-                    if gpr_of(from) == Some(dst_gpr) {
+                    if reg_of(from) == Some(dst_reg) {
                         return Some(false);
                     }
-                    if gpr_of(to) == Some(dst_gpr) {
+                    if reg_of(to) == Some(dst_reg) {
                         return Some(true);
                     }
                 }
                 Edit::Spill { src, .. } => {
-                    if gpr_of(src) == Some(dst_gpr) {
+                    if reg_of(src) == Some(dst_reg) {
                         return Some(false);
                     }
                 }
                 Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => {
-                    if gpr_of(dst) == Some(dst_gpr) {
+                    if reg_of(dst) == Some(dst_reg) {
                         return Some(true);
                     }
                 }
@@ -104,14 +117,14 @@ pub(super) fn is_dead_mov_imm_in_block(
         let j_ops = vcode.inst_ops(j_id);
         let j_allocs = alloc.inst_allocs(j_id);
         for (k, op) in j_ops.iter().enumerate() {
-            if op.is_use() && j_allocs.get(k).and_then(|&p| gpr_of(p)) == Some(dst_gpr) {
+            if op.is_use() && j_allocs.get(k).and_then(|&p| reg_of(p)) == Some(dst_reg) {
                 return false;
             }
         }
         for (k, op) in j_ops.iter().enumerate() {
             if op.is_def()
                 && !op.is_use()
-                && j_allocs.get(k).and_then(|&p| gpr_of(p)) == Some(dst_gpr)
+                && j_allocs.get(k).and_then(|&p| reg_of(p)) == Some(dst_reg)
             {
                 return true;
             }

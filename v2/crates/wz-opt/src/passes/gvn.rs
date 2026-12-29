@@ -1028,20 +1028,14 @@ impl FunctionPass for GvnPass {
                                         sum.alloc_kind,
                                         Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
                                     ) {
-                                        // Extern fresh allocations cannot modify non-escaping
-                                        // stack slots, distinct live heap allocations, or
-                                        // non-captured `NO_ALIAS` parameters (globals are
-                                        // conservatively cleared for custom global allocators).
+                                        // Extern fresh allocations take no pointer args and cannot
+                                        // modify non-captured (`NoEscape`/`ArgEscape`) slots,
+                                        // distinct live heap allocs, or safe `NO_ALIAS` params.
                                         mem_state.retain(|e| {
-                                            ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                            ptr_base_slot(func, e.ptr).is_some_and(|s| matches!(escapes.get(s.index()).copied(), Some(EscapeKind::NoEscape | EscapeKind::ArgEscape)))
                                                 || ptr_is_heap_alloc(func, module, e.ptr)
                                                 || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
-                                                || ptr_base_safe_noalias_param(
-                                                    func,
-                                                    &param_safe,
-                                                    e.ptr,
-                                                )
-                                                .is_some()
+                                                || ptr_base_safe_noalias_param(func, &param_safe, e.ptr).is_some()
                                         });
                                     } else if matches!(
                                         sum.alloc_kind,
@@ -1058,25 +1052,11 @@ impl FunctionPass for GvnPass {
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
                                                 || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
-                                                || ((ptr_is_heap_alloc(func, module, e.ptr)
-                                                    || ptr_base_safe_noalias_param(
-                                                        func,
-                                                        &param_safe,
-                                                        e.ptr,
-                                                    )
-                                                    .is_some())
+                                                || ((ptr_base_slot(func, e.ptr).is_some_and(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape))
+                                                    || ptr_is_heap_alloc(func, module, e.ptr)
+                                                    || ptr_base_safe_noalias_param(func, &param_safe, e.ptr).is_some())
                                                     && freed_ptr.is_some_and(|fp| {
-                                                        alias_cached(
-                                                            func,
-                                                            module,
-                                                            &escapes,
-                                                            &param_safe,
-                                                            decomp_cache,
-                                                            fp,
-                                                            0,
-                                                            e.ptr,
-                                                            e.size,
-                                                        ) == AliasResult::NoAlias
+                                                        alias_cached(func, module, &escapes, &param_safe, decomp_cache, fp, 0, e.ptr, e.size) == AliasResult::NoAlias
                                                     }))
                                         });
                                     } else {

@@ -57,6 +57,9 @@ pub(super) fn counter_loop(
     if lp.blocks.len() == 5 {
         return bounded_extremum::shorten(f, cfg, lp).or_else(|| masked_scan::run(f, cfg, dom, lp));
     }
+    if (3..=4).contains(&lp.blocks.len()) && masked_scan::run(f, cfg, dom, lp).is_some() {
+        return Some(());
+    }
     if lp.blocks.len() == 2 && forward_store::run(f, cfg, lp).is_some() {
         return Some(());
     }

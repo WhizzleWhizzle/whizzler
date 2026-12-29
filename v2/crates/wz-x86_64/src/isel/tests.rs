@@ -293,7 +293,7 @@ fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
                 .vcode
                 .insts
                 .iter()
-                .any(|mi| matches!(mi.kind, MKind::ScalarFpCmpMask { imm: 1, double: true })),
+                .any(|mi| matches!(mi.kind, MKind::ScalarFpCmpMask { imm: 1, double: true, .. })),
             "expected pure-XMM ScalarFpCmpMask(1) for f64 select(Ogt): {:?}",
             lowered.vcode.insts
         );

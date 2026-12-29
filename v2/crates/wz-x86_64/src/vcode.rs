@@ -951,8 +951,8 @@ pub enum MKind {
         imm: u8,
     },
     /// Scalar FP comparison producing an XMM lane mask (`(v)cmpss`/`(v)cmpsd`).
-    /// Operands: `[use_any(lhs), use_any(rhs), def_any(dst)]`.
-    ScalarFpCmpMask { imm: u8, double: bool },
+    /// Operands: `[use_any(lhs), use_any(rhs), def_any(dst)]` (or `[use_any(lhs), def_any(dst)]` when `rhs_bits.is_some()`).
+    ScalarFpCmpMask { imm: u8, double: bool, rhs_bits: Option<u64> },
     /// Pure-XMM scalar FP blend from mask (`zero_arm`: `0` = `[mask, tv, fv, dst]`,
     /// `1` = `fv == +0.0` `[mask, tv, dst]`, `2` = `tv == +0.0` `[mask, fv, dst]`).
     ScalarFpBlend { double: bool, zero_arm: u8 },
@@ -971,6 +971,12 @@ pub enum MKind {
         width: VecWidth,
         bytes: Box<[u8; 64]>,
     },
+    /// Materialize scalar `f32`/`f64` constant directly into an XMM register (`xorps` or RIP-relative `movss`/`movsd`).
+    ScalarFpConst { double: bool, bits: u64 },
+    /// Scalar FP binary op with RIP-relative constant RHS (`(v)add/sub/mul/div/min/max{ss,sd} .LCPI(%rip), %xmm`).
+    ScalarFpImm { op: ScalarFpOp, double: bool, bits: u64 },
+    /// Scalar FP comparison with RIP-relative constant RHS (`(v)ucomi{ss,sd} .LCPI(%rip), %xmm`).
+    UcomiImm { double: bool, bits: u64 },
 
     // --- Runtime Feature Probe, AVX Hygiene & Allocator Pseudos ---
     /// Dynamic `cpuid` (and optional `xgetbv` for `XCR0`) feature verification probe (`07-wz-x86_64.md` §2.2).
@@ -1592,6 +1598,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
             | MKind::ScalarFpCmpMask { .. }
             | MKind::ScalarFpBlend { .. }
             | MKind::VecConst { .. }
+            | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. }
             | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }
             | MKind::VecSelect { .. }
@@ -1631,7 +1638,7 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         MKind::Cmp { .. }
         | MKind::CmpMemImm { .. }
         | MKind::Test { .. }
-        | MKind::Ucomi { .. }
+        | MKind::Ucomi { .. } | MKind::UcomiImm { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
         | MKind::RestoreCarry { .. } => true,

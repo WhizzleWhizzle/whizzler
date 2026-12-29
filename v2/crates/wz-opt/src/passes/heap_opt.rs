@@ -4264,10 +4264,10 @@ fn try_promote_cold_call_slot(
         }
     }
 
-    if cold_calls.is_empty() || hot_accesses < 4 || hot_accesses < 2 * cold_calls.len() {
-        return false;
-    }
-
+    // Cold read-only unwind `drop_glue` calls (duplicated across Win64 SEH cleanup pads)
+    // carry zero hot-path flush cost and must not block promoting hot `Vec` slots.
+    let ratio_calls = cold_calls.iter().filter(|&&(iid, mw)| mw || !func.blocks[func.inst_links[iid.index()].block.index()].cold).count().max(1);
+    if cold_calls.is_empty() || hot_accesses < 4 || hot_accesses < 2 * ratio_calls { return false; }
     // During early `HeapOptPass`, defer shadow-promoting a 32-byte `VecDeque` slot inside an
     // inlinable internal helper so an enclosing caller loop can still hoist and reuse the
     // `VecDeque` buffer after inlining. In late `ColdSlotPromotePass` (after all inlining and

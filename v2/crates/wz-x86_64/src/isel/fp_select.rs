@@ -33,6 +33,100 @@ pub(super) const fn fcmp_pred_to_cmps_imm(pred: FCmpPred) -> Option<(u8, bool)> 
     }
 }
 
+/// Returns `Some(bits)` if `v` is a non-zero scalar `f32`/`f64` `ConstFloat` eligible for
+/// RIP-relative memory-operand folding (`!avx512`, keeping XMM encodings `< 16`).
+pub(super) fn nonzero_fp_const_bits(
+    ctx: &LowerCtx<'_>,
+    v: ValueId,
+    double: bool,
+) -> Option<u64> {
+    if ctx.features.supports_avx512() {
+        return None;
+    }
+    let vm = ctx.func.value_meta(v)?;
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = ctx.func.insts.get(vm.def as usize)?;
+    if inst.op != Opcode::ConstFloat {
+        return None;
+    }
+    let ConstData::Float(raw) = ctx.func.aux_consts.get(inst.ops_start as usize).copied()? else {
+        return None;
+    };
+    let bits = if double { raw as u64 } else { u64::from(raw as u32) };
+    (bits != 0).then_some(bits)
+}
+
+/// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a non-zero
+/// `ConstFloat` operand into a 1-instruction RIP-relative memory-operand `ScalarFpImm`.
+pub(super) fn try_lower_scalar_fp_imm(
+    ctx: &mut LowerCtx<'_>,
+    fp_op: ScalarFpOp,
+    double: bool,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    dst: VReg,
+) -> Result<bool, CodegenError> {
+    if !matches!(
+        fp_op,
+        ScalarFpOp::Add
+            | ScalarFpOp::Sub
+            | ScalarFpOp::Mul
+            | ScalarFpOp::Div
+            | ScalarFpOp::HwMin
+            | ScalarFpOp::HwMax
+    ) {
+        return Ok(false);
+    }
+    let folded = if let Some(bits) = nonzero_fp_const_bits(ctx, rhs_v, double) {
+        Some((lhs_v, bits))
+    } else if matches!(fp_op, ScalarFpOp::Add | ScalarFpOp::Mul)
+        && let Some(bits) = nonzero_fp_const_bits(ctx, lhs_v, double)
+        && if double {
+            !f64::from_bits(bits).is_nan()
+        } else {
+            !f32::from_bits(bits as u32).is_nan()
+        }
+    {
+        // Commutative `FAdd`/`FMul` with a non-NaN constant is bit-exact IEEE-754.
+        Some((rhs_v, bits))
+    } else {
+        None
+    };
+    let Some((reg_v, bits)) = folded else {
+        return Ok(false);
+    };
+    let a = ctx.val_reg(reg_v)?;
+    let d = if ctx.features.supports_avx() {
+        def_any(dst)
+    } else {
+        def_tied(dst, 0)
+    };
+    ctx.vcode
+        .push_inst(MKind::ScalarFpImm { op: fp_op, double, bits }, &[use_any(a), d]);
+    Ok(true)
+}
+
+/// Emits `(v)ucomi{ss,sd}` folding a non-zero `ConstFloat` second operand into `UcomiImm`.
+pub(super) fn emit_ucomi_vals(
+    ctx: &mut LowerCtx<'_>,
+    double: bool,
+    first_v: ValueId,
+    second_v: ValueId,
+) -> Result<(), CodegenError> {
+    let a = ctx.val_reg(first_v)?;
+    if let Some(bits) = nonzero_fp_const_bits(ctx, second_v, double) {
+        ctx.vcode
+            .push_inst(MKind::UcomiImm { double, bits }, &[use_any(a)]);
+    } else {
+        let b = ctx.val_reg(second_v)?;
+        ctx.vcode
+            .push_inst(MKind::Ucomi { double }, &[use_any(a), use_any(b)]);
+    }
+    Ok(())
+}
+
 /// Returns `true` iff `v` is an exact IEEE-754 `+0.0` (all zero bits, never `-0.0`).
 fn is_pos_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
     let Some(vm) = ctx.func.value_meta(v) else {
@@ -136,26 +230,61 @@ fn get_or_emit_fp_mask(
             {
                 let (lhs_v, rhs_v) = if swap { (cmp_b, cmp_a) } else { (cmp_a, cmp_b) };
                 let lhs = ctx.val_reg(lhs_v)?;
-                let rhs = ctx.val_reg(rhs_v)?;
                 let mask = ctx.vcode.new_vreg(RegClass::Vec128);
-                ctx.vcode.push_inst(
-                    MKind::ScalarFpCmpMask {
-                        imm,
-                        double: cmp_double,
-                    },
-                    &[use_any(lhs), use_any(rhs), def_any(mask)],
-                );
+                if let Some(bits) = nonzero_fp_const_bits(ctx, rhs_v, cmp_double) {
+                    ctx.vcode.push_inst(
+                        MKind::ScalarFpCmpMask {
+                            imm,
+                            double: cmp_double,
+                            rhs_bits: Some(bits),
+                        },
+                        &[use_any(lhs), def_any(mask)],
+                    );
+                } else {
+                    let rhs = ctx.val_reg(rhs_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::ScalarFpCmpMask {
+                            imm,
+                            double: cmp_double,
+                            rhs_bits: None,
+                        },
+                        &[use_any(lhs), use_any(rhs), def_any(mask)],
+                    );
+                }
                 ctx.fp_cmp_mask_cache.insert((cond_v, cmp_double), mask);
                 return Ok(mask);
             }
         }
     }
 
-    // General path (`ICmp`, cross-block `i1`, `f16` `FCmp`, `f32` `FCmp` -> `f64` select,
-    // or `One`/`Ueq` `FCmp`): produce full 64-bit `0` / `-1` in a GPR and transfer once to XMM.
-    let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
-    let bit = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(bit)]);
+    // Fast path: `(x & 1) == 1` or `(x & 1) != 0` on an `i64` already holds `0` or `1` in a GPR,
+    // so negating it directly produces the full 64-bit `0`/`-1` mask without `cmp + sete + movzbl`.
+    let bit = if let Some(def) = ctx.same_block_def(cond_v)
+        && def.op == Opcode::ICmp
+        && let Some(pred) = ICmpPred::from_u16(def.aux)
+        && matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && let dops = ctx.func.inst_raw_operands(&def)
+        && dops.len() >= 2
+        && let a_v = ValueId::new(dops[0])
+        && let b_v = ValueId::new(dops[1])
+        && ctx.val_ty(a_v) == TypeId::I64
+        && let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 }
+        && ctx.const_int_val(b_v) == Some(want_rhs)
+        && let Some(and_def) = ctx.same_block_def(a_v)
+        && and_def.op == Opcode::And
+        && let aops = ctx.func.inst_raw_operands(&and_def)
+        && aops.len() >= 2
+        && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)
+    {
+        ctx.val_reg(a_v)?
+    } else {
+        // General path (`ICmp`, cross-block `i1`, `f16` `FCmp`, `f32` `FCmp` -> `f64` select,
+        // or `One`/`Ueq` `FCmp`): produce full 64-bit `0` / `-1` in a GPR and transfer once to XMM.
+        let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
+        let b = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(b)]);
+        b
+    };
     let mask_gpr = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::UnaryR {
@@ -200,9 +329,12 @@ pub(super) fn try_lower_fp_select(
                 && let Some((op, lhs_v, rhs_v)) =
                     match_hw_min_max(pred, cmp_a, cmp_b, t_val, f_val)
             {
+                let dst = ctx.val_reg(dst_val)?;
+                if try_lower_scalar_fp_imm(ctx, op, double, lhs_v, rhs_v, dst)? {
+                    return Ok(true);
+                }
                 let lhs = ctx.val_reg(lhs_v)?;
                 let rhs = ctx.val_reg(rhs_v)?;
-                let dst = ctx.val_reg(dst_val)?;
                 ctx.vcode.push_inst(
                     MKind::ScalarFp { op, double },
                     &[use_any(lhs), use_any(rhs), def_any(dst)],
