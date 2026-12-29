@@ -16,6 +16,8 @@ use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, Pr
 
 #[path = "sink_cold_args.rs"]
 mod cold_args;
+#[path = "sink_loads.rs"]
+mod sink_loads;
 #[path = "sink_remat.rs"]
 mod sink_remat;
 #[path = "sink_split.rs"]
@@ -201,6 +203,9 @@ impl FunctionPass for SinkColdDefsPass {
 
             if want_cond_pure {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                if opt_cfg.level == OptLevel::Aggressive {
+                    any_changed |= sink_loads::sink_conditional_loads(func, cfg, dom, loops);
+                }
                 for _ in 0..2 {
                     if !sink_conditional_pure_defs(func, cfg, dom, loops) {
                         break;
