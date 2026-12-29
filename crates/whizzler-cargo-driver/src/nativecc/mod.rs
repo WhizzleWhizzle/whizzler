@@ -15,6 +15,8 @@ pub mod ccache;
 pub(crate) mod hdr_memo;
 pub mod headers;
 pub mod keying;
+#[cfg(unix)]
+pub(crate) mod metal_tscc;
 pub mod msvc;
 pub mod screen;
 mod shim;
@@ -643,28 +645,45 @@ pub(crate) fn prepare_with_layers(
     #[cfg(unix)]
     {
         if ctx.knobs.cc_off
-            || (!ctx.knobs.cc_builtin && external_cc_wrapper_configured_with_layers(env, layers))
+            || (!(ctx.knobs.cc_builtin || ctx.knobs.cc_metal_explicit)
+                && external_cc_wrapper_configured_with_layers(env, layers))
         {
             return;
         }
-        let Some(depot) = depot else { return };
-        let Ok(aliases) = alias::ready_alias_dir(&ctx.home, &ctx.self_exe) else { return };
-        let probe = aliases.join(crate::routing::IDENTITY_PROBE_ALIAS);
-        let view = if ctx.knobs.cc_builtin { ccache::CcacheView::Absent } else { look_at_ccache(&ctx.home, env, &ctx.self_exe) };
-        let env_steers = ["CCACHE_COMPILER", "CCACHE_PATH"].iter().any(|n| env.present_value(n).is_some());
-        let facts = ccache::CcModeFacts {
-            unix: true,
-            cc_off: ctx.knobs.cc_off,
-            depot: true,
-            builtin_forced: ctx.knobs.cc_builtin,
-            ccache: &view,
-            env_steers,
-            probe_alias: &probe,
-        };
-        let mode = ccache::choose_cc_mode(&facts);
-        if mode == ccache::CcMode::Off {
+        let metal_active = cfg!(all(target_os = "macos", target_arch = "aarch64")) && ctx.knobs.cc_metal;
+        let metal_ready = metal_active
+            .then(|| metal_tscc::prepare_env(&ctx.home, &ctx.self_exe, env))
+            .flatten();
+        if depot.is_none() && metal_ready.is_none() {
             return;
         }
+        let Ok(aliases) = alias::ready_alias_dir(&ctx.home, &ctx.self_exe) else { return };
+        let probe = aliases.join(crate::routing::IDENTITY_PROBE_ALIAS);
+        let force_builtin = ctx.knobs.cc_builtin || (ctx.knobs.cc_metal_explicit && metal_ready.is_some());
+        let mode = if depot.is_some() {
+            let view = if force_builtin {
+                ccache::CcacheView::Absent
+            } else {
+                look_at_ccache(&ctx.home, env, &ctx.self_exe)
+            };
+            let env_steers = ["CCACHE_COMPILER", "CCACHE_PATH"].iter().any(|n| env.present_value(n).is_some());
+            let facts = ccache::CcModeFacts {
+                unix: true,
+                cc_off: ctx.knobs.cc_off,
+                depot: true,
+                builtin_forced: force_builtin,
+                ccache: &view,
+                env_steers,
+                probe_alias: &probe,
+            };
+            let m = ccache::choose_cc_mode(&facts);
+            if m == ccache::CcMode::Off && metal_ready.is_none() {
+                return;
+            }
+            m
+        } else {
+            ccache::CcMode::Off
+        };
         let mut dirs = vec![aliases.clone()];
         if let Some(path) = env.get(names::PATH) {
             dirs.extend(std::env::split_paths(path).filter(|d| *d != aliases));
@@ -674,8 +693,19 @@ pub(crate) fn prepare_with_layers(
         env.set(names::NATIVE_WRAPPERS, aliases.as_os_str());
         env.set(names::ROLE_CC, "1");
         env.set(names::CC_DRIVER, ctx.self_exe.as_os_str());
-        let root = std::fs::canonicalize(depot.root()).unwrap_or_else(|_| depot.root().to_path_buf());
-        env.set(names::CC_OBJDIR, root.as_os_str());
+        if let Some(depot) = depot {
+            let root = std::fs::canonicalize(depot.root()).unwrap_or_else(|_| depot.root().to_path_buf());
+            env.set(names::CC_OBJDIR, root.as_os_str());
+        } else {
+            env.remove(names::CC_OBJDIR);
+        }
+        if let Some((sock, exe)) = metal_ready {
+            env.set(names::CC_METAL_SOCK, sock.as_os_str());
+            env.set(names::CC_METAL_EXE, exe.as_os_str());
+        } else {
+            env.remove(names::CC_METAL_SOCK);
+            env.remove(names::CC_METAL_EXE);
+        }
         env.remove(names::CC_SDK);
         env.remove(names::CC_DEVDIR);
         #[cfg(target_os = "macos")]

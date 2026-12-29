@@ -154,6 +154,7 @@ main() {
     if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
         codesign --force --sign - "${INSTALL_HOME}/bin/whizzler" >/dev/null 2>&1 || true
         [ -f "${INSTALL_HOME}/bin/whizzler-cc" ] && codesign --force --sign - "${INSTALL_HOME}/bin/whizzler-cc" >/dev/null 2>&1 || true
+        [ -f "${INSTALL_HOME}/bin/metal-tscc" ] && codesign --force --sign - "${INSTALL_HOME}/bin/metal-tscc" >/dev/null 2>&1 || true
         [ -f "${INSTALL_HOME}/bin/whizzlerd-v2" ] && codesign --force --sign - "${INSTALL_HOME}/bin/whizzlerd-v2" >/dev/null 2>&1 || true
         [ -f "${INSTALL_HOME}/backend/librustc_codegen_whizzler_v2.dylib" ] && codesign --force --sign - "${INSTALL_HOME}/backend/librustc_codegen_whizzler_v2.dylib" >/dev/null 2>&1 || true
     fi

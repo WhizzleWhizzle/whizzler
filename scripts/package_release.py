@@ -451,6 +451,11 @@ def package_release(args: argparse.Namespace) -> pathlib.Path:
             raise SystemExit(f"error: missing whizzler-cc artifact: {cc_path}")
         cc_leaf = "whizzler-cc.exe" if whizzler_leaf.endswith(".exe") else "whizzler-cc"
         entries.append((f"bin/{cc_leaf}", cc_path.read_bytes(), 0o755))
+    if getattr(args, "metal_tscc", None):
+        mts_path = pathlib.Path(args.metal_tscc)
+        if not mts_path.is_file():
+            raise SystemExit(f"error: missing metal-tscc artifact: {mts_path}")
+        entries.append(("bin/metal-tscc", mts_path.read_bytes(), 0o755))
     if core_path is not None and core_abi_version is not None and core_blake3 is not None:
         driver_tag = getattr(args, "driver_tag", None) or extract_driver_tag(plugin_bytes)
         entries.append((f"backend/{core_leaf}", core_path.read_bytes(), 0o755))
@@ -625,11 +630,13 @@ def run_self_test() -> None:
         root = pathlib.Path(td)
         fake_bin = root / "whizzler"
         fake_cc = root / "whizzler-cc"
+        fake_metal = root / "metal-tscc"
         fake_daemon = root / "whizzlerd-v2"
         fake_plugin = root / "librustc_codegen_whizzler_v2.so"
         fake_license = root / "LICENSE"
         fake_bin.write_bytes(b"ELF-whizzler")
         fake_cc.write_bytes(b"ELF-whizzler-cc")
+        fake_metal.write_bytes(b"MACHO-metal-tscc")
         fake_daemon.write_bytes(b"ELF-whizzlerd")
         fake_plugin.write_bytes(b"ELF-plugin")
         fake_license.write_bytes(b"Apache License 2.0\n")
@@ -638,7 +645,12 @@ def run_self_test() -> None:
         out_cc = root / "out_cc"
         expected_epoch = 1797600000
 
-        def make_ns(out_dir: pathlib.Path, repo_root: pathlib.Path, whizzler_cc: str | None = None) -> argparse.Namespace:
+        def make_ns(
+            out_dir: pathlib.Path,
+            repo_root: pathlib.Path,
+            whizzler_cc: str | None = None,
+            metal_tscc: str | None = None,
+        ) -> argparse.Namespace:
             return argparse.Namespace(
                 tag="v2.0.0",
                 target="x86_64-unknown-linux-gnu",
@@ -647,6 +659,7 @@ def run_self_test() -> None:
                 toolchain="nightly-2026-11-13",
                 whizzler=str(fake_bin),
                 whizzler_cc=whizzler_cc,
+                metal_tscc=metal_tscc,
                 whizzlerd=str(fake_daemon),
                 plugin=str(fake_plugin),
                 rustc_vv="rustc 1.102.0-nightly (8eb778d04 2026-11-12)\nhost: x86_64-unknown-linux-gnu",
@@ -658,10 +671,12 @@ def run_self_test() -> None:
 
         for out in (out1, out2):
             package_release(make_ns(out, root))
-        package_release(make_ns(out_cc, root, str(fake_cc)))
+        package_release(make_ns(out_cc, root, str(fake_cc), str(fake_metal)))
         with tarfile.open(out_cc / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz", "r:gz") as tf:
             assert "bin/whizzler-cc" in tf.getnames(), f"missing bin/whizzler-cc in {tf.getnames()}"
             assert tf.getmember("bin/whizzler-cc").mode == 0o755
+            assert "bin/metal-tscc" in tf.getnames(), f"missing bin/metal-tscc in {tf.getnames()}"
+            assert tf.getmember("bin/metal-tscc").mode == 0o755
 
         a1 = out1 / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
         a2 = out2 / "whizzler-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
@@ -1069,6 +1084,7 @@ def main(argv: list[str]) -> int:
     pkg.add_argument("--toolchain", required=True)
     pkg.add_argument("--whizzler", required=True)
     pkg.add_argument("--whizzler-cc")
+    pkg.add_argument("--metal-tscc", help="Optional Apple Silicon metal-tscc helper binary")
     pkg.add_argument("--whizzlerd", required=True)
     pkg.add_argument("--plugin", required=True)
     pkg.add_argument("--core-lib", help="Optional shared libwhizzler_core artifact")

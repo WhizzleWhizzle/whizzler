@@ -100,6 +100,9 @@ pub fn keyed_env_rows(env: &ConductorEnv) -> Result<Vec<(String, Option<String>)
     for name in KEYED_ENV {
         add(name, env.get(name))?;
     }
+    if env.get(names::CC_METAL) == Some(std::ffi::OsStr::new("0")) {
+        add(names::CC_METAL, Some(std::ffi::OsStr::new("0")))?;
+    }
     for (name, value) in env.pairs() {
         let Some(name) = name.to_str() else { continue };
         if name.ends_with(names::DEPLOYMENT_TARGET_SUFFIX) && !name.starts_with("__") {

@@ -182,6 +182,8 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_CODEGEN_THREADS", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Cap on extra codegen threads" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_CC_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Turn off the C/C++ cache (built-in and ccache mode)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_CC_BUILTIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Use the built-in C/C++ cache even when ccache qualifies" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_CC_METAL", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Accelerate tree-sitter parser.c compiles via the Apple Silicon Metal daemon (default on; 0 disables)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_CC_METAL_BIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Path to the metal-tscc binary used for Apple Silicon tree-sitter acceleration" },
     // --- Driver build behavior ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_COMPILE_STD", kind: CanonicalKind::Codegen, readers: Readers::DRIVER, lto_cache_safe: false, description: "Compile std with whizzler (-Zbuild-std)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_REMAP_OFF", kind: CanonicalKind::Codegen, readers: Readers::DRIVER, lto_cache_safe: false, description: "No --remap-path-prefix and no relocatable keys" },
