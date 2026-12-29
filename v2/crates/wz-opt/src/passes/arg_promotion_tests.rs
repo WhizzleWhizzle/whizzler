@@ -986,3 +986,50 @@ fn runs_after_the_first_post_lto_inline_round_only_when_optimizing_for_speed() {
         assert_eq!(promoted, expected, "{level:?}");
     }
 }
+
+/// `outer(p)` keeps `p` in a local environment and passes the address of that to `inner`, which
+/// loads the word behind `p`.
+fn module_with_captured_pointer() -> (Module, FuncId, FuncId) {
+    let mut mb = ModuleBuilder::new(target());
+    let word = || sig(&[TypeId::PTR], &[TypeId::I64]);
+    let inner = define(&mut mb, "inner", word(), Linkage::Internal, |fb| {
+        let env = fb.param(0);
+        let captured = fb.load(env, TypeId::PTR, 8);
+        let value = fb.load(captured, TypeId::I64, 8);
+        fb.ret(&[value]);
+    });
+    let outer = define(&mut mb, "outer", word(), Linkage::Internal, |fb| {
+        let slot = fb.create_slot(8, 8);
+        let env = fb.addr_of_slot(slot);
+        let captured = fb.param(0);
+        fb.store(env, captured, 8);
+        let value = fb.call(inner, &[env], TypeId::I64, None, None).unwrap();
+        fb.ret(&[value]);
+    });
+    define_main(&mut mb, outer, 0);
+    let mut module = mb.finish();
+    for id in [inner, outer] {
+        module.defined_func_mut(id).unwrap().meta.no_inline = true;
+    }
+    (module, inner, outer)
+}
+
+#[test]
+fn a_pointer_captured_by_a_closure_is_promoted_once_the_environment_is_gone() {
+    let (mut module, inner, outer) = module_with_captured_pointer();
+    let main = module.functions.iter().find(|func| func.name == "main").unwrap().id;
+    let before = module.clone();
+    assert!(promote(&mut module));
+    assert_eq!(params(&module, outer), [TypeId::PTR], "the environment still holds the pointer");
+
+    let mut module = before.clone();
+    crate::OptPipeline::for_post_lto(OptLevel::Aggressive, module.target)
+        .run_module(&mut module, None)
+        .unwrap();
+    for id in [inner, outer] {
+        if module.defined_func(id).is_some() {
+            assert_eq!(params(&module, id), [TypeId::I64]);
+        }
+    }
+    assert_same_result(&before, &module, main, [5, 6]);
+}
