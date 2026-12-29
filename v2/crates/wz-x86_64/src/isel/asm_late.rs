@@ -33,6 +33,29 @@ pub(super) struct ParsedX86Clobbers {
     pub(super) explicit_clobber_kregs: u8,
 }
 
+fn vec_reg_number(name: &str) -> Option<(&str, u8)> {
+    let (family, number) = name.split_at_checked(3)?;
+    matches!(family, "xmm" | "ymm" | "zmm")
+        .then(|| number.parse().ok())
+        .flatten()
+        .map(|number| (family, number))
+}
+
+/// Registers 16 to 31 exist only with AVX-512, so without it no value can live in one.
+fn is_missing_vec_reg(name: &str, avx512: bool) -> bool {
+    !avx512 && vec_reg_number(name).is_some_and(|(_, number)| (16..32).contains(&number))
+}
+
+/// A clobber may name a register wider than the enabled features use. Only the part the compiler
+/// keeps values in has to be saved.
+fn widest_present_vec_reg(name: &str, avx: bool, avx512: bool) -> String {
+    match vec_reg_number(name) {
+        Some(("zmm", number)) if !avx512 && avx => format!("ymm{number}"),
+        Some(("zmm" | "ymm", number)) if !avx && !avx512 => format!("xmm{number}"),
+        _ => name.to_owned(),
+    }
+}
+
 pub(super) fn parse_x86_clobbers(
     clobbers: &[String],
     ctx: &LowerCtx<'_>,
@@ -77,7 +100,15 @@ pub(super) fn parse_x86_clobbers(
                     if is_early {
                         early_clobber_gprs.insert(p);
                     }
-                } else if let Some((p, _)) = parse_vec_name(other, ctx)? {
+                } else if is_missing_vec_reg(other, ctx.features.supports_avx512()) {
+                } else if let Some((p, _)) = parse_vec_name(
+                    &widest_present_vec_reg(
+                        other,
+                        ctx.features.supports_avx(),
+                        ctx.features.supports_avx512(),
+                    ),
+                    ctx,
+                )? {
                     clobber_set.insert(p);
                     if let Some((vr, _)) = vec_reg_of(p)
                         && vr.enc() < 32
@@ -1006,5 +1037,22 @@ mod tests {
         }
         let bytes = compile_x86(feat, &m).expect("kreg inline asm should compile");
         assert!(!bytes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod clobber_tests {
+    use super::{is_missing_vec_reg, widest_present_vec_reg};
+
+    #[test]
+    fn wide_clobbers_shrink_to_the_registers_in_use() {
+        assert_eq!(widest_present_vec_reg("zmm3", false, false), "xmm3");
+        assert_eq!(widest_present_vec_reg("zmm3", true, false), "ymm3");
+        assert_eq!(widest_present_vec_reg("zmm3", true, true), "zmm3");
+        assert_eq!(widest_present_vec_reg("ymm3", false, false), "xmm3");
+        assert_eq!(widest_present_vec_reg("rax", false, false), "rax");
+        assert!(is_missing_vec_reg("zmm16", false));
+        assert!(!is_missing_vec_reg("zmm16", true));
+        assert!(!is_missing_vec_reg("xmm15", false));
     }
 }
