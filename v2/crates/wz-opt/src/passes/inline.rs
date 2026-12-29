@@ -581,7 +581,11 @@ fn inline_into_caller(
             {
                 return false;
             }
-            if !is_same_scc && !callee.meta.always_inline && recursive_funcs.contains(&cid) {
+            if !is_same_scc
+                && !callee.meta.always_inline
+                && !is_drop_glue_name(&callee.name)
+                && recursive_funcs.contains(&cid)
+            {
                 return false;
             }
             get_callee_summary(module, cid, callee_summaries).is_some_and(|s| s.basic_ok)
