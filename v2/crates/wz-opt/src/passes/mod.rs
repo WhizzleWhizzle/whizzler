@@ -63,6 +63,7 @@ pub(crate) mod repeated_byte;
 pub mod scan_unroll;
 mod scan_unroll_short;
 pub(crate) mod shift_pairs;
+pub(crate) mod shifted_ranges;
 pub mod sccp;
 pub mod simd_loop_vec;
 pub mod sink;
