@@ -27,7 +27,7 @@ impl FunctionPass for MaterializeColdBlocksPass {
     ) -> Result<PreservedAnalyses, String> {
         if !cfg.cold_tier_enabled
             || !cfg.level.is_optimized()
-            || func.meta.cold
+            || crate::analysis::callgraph::has_cold_body(func)
             || func.blocks.len() <= 1
         {
             return Ok(PreservedAnalyses::ALL);
