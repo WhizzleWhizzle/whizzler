@@ -854,6 +854,16 @@ const MACHO_SECTION_ATTRS: &[(&str, u32)] = &[
     ("loc_reloc", object::macho::S_ATTR_LOC_RELOC),
 ];
 
+/// Startup and shutdown pointers only run from a section of their own type, which
+/// `#[link_section = "__DATA,__mod_init_func"]` leaves out.
+fn implied_macho_section_type(section: &str) -> Option<u32> {
+    match section {
+        "__mod_init_func" => Some(object::macho::S_MOD_INIT_FUNC_POINTERS),
+        "__mod_term_func" => Some(object::macho::S_MOD_TERM_FUNC_POINTERS),
+        _ => None,
+    }
+}
+
 /// Parses a Mach-O section specifier `section` or `segment,section[,type[,attr1+attr2...]]`
 /// into `(segment, section, optional_macho_flags)`.
 pub(crate) fn parse_macho_section_spec<'a>(
@@ -882,7 +892,7 @@ pub(crate) fn parse_macho_section_spec<'a>(
     }
 
     let Some(ty_str) = parts.next() else {
-        return Ok((seg, sect, None));
+        return Ok((seg, sect, implied_macho_section_type(sect)));
     };
     let ty_key = ty_str.trim();
     let Some(&(_, ty_flags)) = MACHO_SECTION_TYPES.iter().find(|&&(k, _)| k == ty_key) else {
@@ -2022,3 +2032,18 @@ fn validate_debug_info(
 #[cfg(test)]
 #[path = "validate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod section_type_tests {
+    use super::parse_macho_section_spec;
+    use object::macho::{S_MOD_INIT_FUNC_POINTERS, S_REGULAR};
+
+    #[test]
+    fn startup_pointers_get_their_section_type_without_naming_it() {
+        let flags = |spec| parse_macho_section_spec(spec, "__DATA").unwrap().2;
+
+        assert_eq!(flags("__DATA,__mod_init_func"), Some(S_MOD_INIT_FUNC_POINTERS));
+        assert_eq!(flags("__DATA,__mod_init_func,regular"), Some(S_REGULAR));
+        assert_eq!(flags("__DATA,__custom"), None);
+    }
+}
