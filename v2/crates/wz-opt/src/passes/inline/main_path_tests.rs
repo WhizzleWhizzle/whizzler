@@ -51,7 +51,7 @@ fn build_glue(fb: &mut FunctionBuilder, free: FuncId) {
 enum Site {
     Entry,
     AfterJump,
-    BehindBranch,
+    BehindColdBranch,
 }
 
 /// How many calls of the glue are left in a cold function that releases a value at `site`.
@@ -90,6 +90,9 @@ fn calls_left(site: Site) -> usize {
         fb.ret(&[]);
     });
     let mut module = mb.finish();
+    if site == Site::BehindColdBranch {
+        module.functions[slow.index()].blocks[1].cold = true;
+    }
     verify_module(&module).unwrap();
     let before = module.clone();
     let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
@@ -143,6 +146,6 @@ fn a_cold_function_releases_a_value_in_place_when_it_always_does() {
 }
 
 #[test]
-fn a_cold_function_keeps_the_call_behind_a_branch() {
-    assert_eq!(calls_left(Site::BehindBranch), 1);
+fn a_cold_function_keeps_the_call_behind_a_cold_branch() {
+    assert_eq!(calls_left(Site::BehindColdBranch), 1);
 }

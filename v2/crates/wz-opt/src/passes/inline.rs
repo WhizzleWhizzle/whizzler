@@ -800,7 +800,6 @@ fn inline_into_caller(
                     &call_inst,
                     block_tiers.get(call_bb.index()).copied(),
                 ))
-                && !caller_is_cold
                 && !callee.meta.cold
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 && main_path::is_on_main_path(caller, call_bb, block_tiers.get(call_bb.index()).copied());

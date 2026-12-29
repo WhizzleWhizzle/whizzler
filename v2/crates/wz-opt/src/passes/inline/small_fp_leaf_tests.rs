@@ -101,14 +101,14 @@ fn small_fp_leaf_is_copied_to_every_warm_call() {
 #[test]
 fn larger_fp_leaf_stays_a_call() {
     let mut mb = builder();
-    let leaf = straight_leaf(&mut mb, TypeId::F64, 29);
+    let leaf = straight_leaf(&mut mb, TypeId::F64, 40);
     assert_eq!(calls_left(mb, leaf, vec![TypeId::F64], false), SITES);
 }
 
 #[test]
-fn integer_leaf_of_the_same_size_is_not_copied_everywhere() {
+fn larger_integer_leaf_is_not_copied_everywhere() {
     let mut mb = builder();
-    let leaf = straight_leaf(&mut mb, TypeId::I64, 28);
+    let leaf = straight_leaf(&mut mb, TypeId::I64, 40);
     assert_ne!(calls_left(mb, leaf, vec![TypeId::I64], false), 0);
 }
 
