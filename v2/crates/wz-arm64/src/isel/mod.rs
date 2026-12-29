@@ -15,6 +15,7 @@
 pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
+mod bit_sets;
 mod bool_bit;
 mod call;
 mod ccmp;
@@ -1267,16 +1268,8 @@ impl<'a> Lower<'a> {
                             && self.ty(inst.result) == TypeId::I1
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), inst)
                         {
-                            if bm.mask_reg.is_none() {
-                                let full_span_mask = if bm.exclusive_span {
-                                    u64::MAX >> (64 - bm.span)
-                                } else {
-                                    u64::MAX >> (63 - bm.span)
-                                };
-                                if bm.mask != full_span_mask {
-                                    let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                    record_imm(eff_mask, Size::X, true);
-                                }
+                            if let Some(mask) = bm.table_constant() {
+                                record_imm(mask, Size::X, true);
                             }
                             continue;
                         }
@@ -1432,17 +1425,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Select if ops.len() >= 3 => {
@@ -1453,17 +1438,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Store if ops.len() >= 2 => {
