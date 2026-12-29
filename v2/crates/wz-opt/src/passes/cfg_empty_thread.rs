@@ -1671,11 +1671,11 @@ mod tests {
         let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let mut cache = FunctionAnalysisCache::default();
         CfgSimplifyPass
-            .run(&mut module.functions[fid.index()], None, &cfg, &mut cache)
+            .run(module.defined_func_mut(fid).unwrap(), None, &cfg, &mut cache)
             .unwrap();
         verify_module(&module).unwrap();
 
-        let func = &module.functions[fid.index()];
+        let func = module.defined_func(fid).unwrap();
         let reachable = crate::analysis::CfgInfo::compute(func);
         let tag_compares = reachable
             .rpo()
