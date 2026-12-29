@@ -703,6 +703,8 @@ pub enum MKind {
     Ucomi { double: bool },
     /// Conditional byte set (`setcc r8` + zero-extend).
     SetCc { cc: Cc },
+    /// Byte-only conditional set (`setcc r8`, upper bits undefined; for 8-bit `i1` consumers).
+    SetCc8 { cc: Cc },
     /// Conditional move (`cmovcc dst, src`; `dst` tied to false-value input).
     CmovCc { cc: Cc, size: GprSize },
 
@@ -1622,7 +1624,7 @@ fn reads_eflags(kind: &MKind) -> bool {
     matches!(
         kind,
         MKind::Jcc { .. }
-            | MKind::SetCc { .. }
+            | MKind::SetCc { .. } | MKind::SetCc8 { .. }
             | MKind::CmovCc { .. }
             | MKind::MaterializeCarry { .. }
             | MKind::InlineAsm(_)

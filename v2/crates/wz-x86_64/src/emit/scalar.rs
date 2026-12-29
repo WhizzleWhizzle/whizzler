@@ -160,10 +160,10 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
-        MKind::SetCc { cc } => {
+        MKind::SetCc { cc } | MKind::SetCc8 { cc } => {
             let dst = def_gpr(ctx, inst, 0)?;
             asm.setcc(*cc, GprRm::Reg(dst))?;
-            asm.movzx(GprSize::B32, dst, GprSize::B8, GprRm::Reg(dst))?;
+            if matches!(kind, MKind::SetCc { .. }) { asm.movzx(GprSize::B32, dst, GprSize::B8, GprRm::Reg(dst))?; }
             Ok(())
         }
         MKind::CmovCc { cc, size } => emit_cmov(asm, ctx, inst, *cc, *size),

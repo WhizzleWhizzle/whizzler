@@ -2905,16 +2905,15 @@ impl<'a> LowerCtx<'a> {
             }
             Opcode::FCmp => {
                 let ops = self.func.inst_raw_operands(&inst);
-                let lhs_ty = self.val_ty(ValueId::new(ops[0]));
-                if lhs_ty.is_vec() {
-                    return Ok(false);
-                }
-                if let Some(cc) = scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? {
-                    self.fused_branch_cc = Some(cc);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
+                if self.val_ty(ValueId::new(ops[0])).is_vec() { return Ok(false); }
+                let Some(cc) = scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? else { return Ok(false); };
+                self.fused_branch_cc = Some(cc);
+                Ok(true)
+            }
+            Opcode::Or | Opcode::And | Opcode::Xor => {
+                let Some(cc) = scalar::scalar_i1::try_emit_fused_i1_binop_branch_flags(self, inst)? else { return Ok(false); };
+                self.fused_branch_cc = Some(cc);
+                Ok(true)
             }
             _ => Ok(false),
         }

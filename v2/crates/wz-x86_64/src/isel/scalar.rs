@@ -23,7 +23,7 @@ use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 #[path = "fp_select.rs"]
 pub(super) mod fp_select;
 #[path = "scalar_i1.rs"]
-mod scalar_i1;
+pub(super) mod scalar_i1;
 
 pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     match inst.op {
@@ -3048,7 +3048,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     }
 
     let cc = emit_scalar_icmp_flags(ctx, inst)?;
-    ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+    scalar_i1::emit_icmp_setcc(ctx, inst, cc, dst);
     Ok(())
 }
 

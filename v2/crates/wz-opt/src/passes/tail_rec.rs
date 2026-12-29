@@ -3,9 +3,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, EhAux, FuncId, Function, ICmpPred, Inst, InstFlags,
-    InstId, InstLink, Module, Opcode, ParamKind, RegionKind, Signature, TypeId, ValueFlags,
-    ValueId,
+    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
+    InstFlags, InstId, InstLink, Module, Opcode, ParamKind, RegionKind, Signature, TypeId,
+    ValueFlags, ValueId,
 };
 use wz_target::CallingConv;
 
@@ -70,6 +70,16 @@ enum RecSiteKind {
         cmp_id: InstId,
         sel_id: InstId,
         expr_cmp_idx: usize,
+        ret_id: InstId,
+    },
+    /// Strict-order constant-FP-multiplier recursion (`Call(self); fmul(const, call_res); Return`).
+    /// Tracked via an iteration counter and applied in exact innermost-first order at exit so
+    /// IEEE-754 rounding, `±0.0`, overflow/underflow, and NaN payloads are bit-identical.
+    ConstFpScale {
+        const_bits: u64,
+        const_on_lhs: bool,
+        fmul_id: InstId,
+        fmul_flags: InstFlags,
         ret_id: InstId,
     },
 }
@@ -203,26 +213,51 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
         return false;
     }
 
-    // All accumulator sites must agree on a single associative+commutative AccOp.
+    // All accumulator sites must agree on a single associative+commutative AccOp, OR
+    // all scaled FP sites must agree on a single non-NaN constant factor `(bits, side, flags)`.
     let mut acc_op: Option<AccOp> = None;
+    let mut fp_scale: Option<(u64, bool, InstFlags)> = None;
     for site in &sites {
-        let site_op = match site.kind {
-            RecSiteKind::DirectTail { .. } => None,
-            RecSiteKind::BinaryAcc { op, .. } | RecSiteKind::MinMaxAcc { op, .. } => Some(op),
-        };
-        if let Some(op) = site_op {
-            match acc_op {
-                None => acc_op = Some(op),
-                Some(prev) if prev == op => {}
-                Some(_) => return false,
+        match site.kind {
+            RecSiteKind::DirectTail { .. } => {}
+            RecSiteKind::BinaryAcc { op, .. } | RecSiteKind::MinMaxAcc { op, .. } => {
+                if fp_scale.is_some() {
+                    return false;
+                }
+                match acc_op {
+                    None => acc_op = Some(op),
+                    Some(prev) if prev == op => {}
+                    Some(_) => return false,
+                }
+            }
+            RecSiteKind::ConstFpScale {
+                const_bits,
+                const_on_lhs,
+                fmul_flags,
+                ..
+            } => {
+                if acc_op.is_some() {
+                    return false;
+                }
+                let key = (const_bits, const_on_lhs, fmul_flags);
+                match fp_scale {
+                    None => fp_scale = Some(key),
+                    Some(prev) if prev == key => {}
+                    Some(_) => return false,
+                }
             }
         }
     }
 
-    // Cannot thread an accumulator through a non-self TailCall terminator.
-    if acc_op.is_some() && has_other_tail_call {
+    // Cannot thread an accumulator or FP scale counter through a non-self TailCall terminator.
+    if (acc_op.is_some() || fp_scale.is_some()) && has_other_tail_call {
         return false;
     }
+
+    let orig_n_blocks = func.blocks.len();
+    let orig_reachable: Vec<bool> = (0..orig_n_blocks)
+        .map(|bi| cfg.is_reachable(BlockId::from_usize(bi)))
+        .collect();
 
     let entry_bb = BlockId::new(0);
     let loop_hdr = func.create_block();
@@ -254,7 +289,7 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
         }
     }
 
-    // Populate new preheader `entry_bb`: Jump(loop_hdr), plus optional identity constant.
+    // Populate new preheader `entry_bb`: Jump(loop_hdr), plus optional identity/scale constants.
     let jump_iid = append_jump(func, entry_bb, loop_hdr);
     let acc_init_val = if let (Some(op), Some(ty)) = (acc_op, ret_ty) {
         let bits = ty.int_bits().unwrap_or(64);
@@ -264,6 +299,15 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             ty,
             op.identity(bits),
         ))
+    } else if fp_scale.is_some() {
+        Some(insert_const_int_before(func, jump_iid, TypeId::I64, 0))
+    } else {
+        None
+    };
+    let fp_scale_consts = if let (Some((const_bits, _, _)), Some(ty)) = (fp_scale, ret_ty) {
+        let c_one = insert_const_int_before(func, jump_iid, TypeId::I64, 1);
+        let c_scale = insert_const_float_before(func, jump_iid, ty, const_bits);
+        Some((c_one, c_scale))
     } else {
         None
     };
@@ -278,10 +322,12 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
         param_phis.push((phi_iid, phi_vid));
     }
 
-    // Create accumulator Phi at the top of `loop_hdr` if needed.
+    // Create accumulator or FP-scale counter Phi at the top of `loop_hdr` if needed.
     let acc_phi = if acc_op.is_some() {
         let ty = ret_ty.unwrap();
         Some(insert_empty_phi_at_top(func, loop_hdr, ty))
+    } else if fp_scale.is_some() {
+        Some(insert_empty_phi_at_top(func, loop_hdr, TypeId::I64))
     } else {
         None
     };
@@ -355,6 +401,28 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
                 unlink_inst_clean(func, site.call_id);
                 Some(updated)
             }
+            RecSiteKind::ConstFpScale {
+                fmul_id, ret_id, ..
+            } => {
+                let fmul_res = func.insts[fmul_id.index()].result;
+                if fmul_res.is_valid() {
+                    dead_ret_vals.insert(fmul_res);
+                }
+                let (_, count_vid) = acc_phi.unwrap();
+                let (c_one, _) = fp_scale_consts.unwrap();
+                let updated = emit_acc_op_before(
+                    func,
+                    site.call_id,
+                    AccOp::Add,
+                    TypeId::I64,
+                    count_vid,
+                    c_one,
+                );
+                unlink_inst_clean(func, ret_id);
+                unlink_inst_clean(func, fmul_id);
+                unlink_inst_clean(func, site.call_id);
+                Some(updated)
+            }
         };
 
         if let Some(m_bb) = site.merge_bb {
@@ -403,7 +471,8 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
         }
     }
 
-    // Rewrite every remaining base-case Return to combine with `acc_phi`.
+    // Rewrite every remaining base-case Return to combine with `acc_phi` (or route into
+    // the shared trailing scale loop for `ConstFpScale`).
     if let (Some(op), Some((_, acc_vid)), Some(ty)) = (acc_op, acc_phi, ret_ty) {
         let base_rets: Vec<InstId> = (0..func.blocks.len())
             .filter_map(|bi| {
@@ -425,6 +494,129 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
                 func.insts[ret_id.index()].ops_start = ops_start;
                 func.insts[ret_id.index()].ops_len = ops_len;
             }
+        }
+    } else if let (
+        Some((_, const_on_lhs, fmul_flags)),
+        Some((_, count_vid)),
+        Some(c_zero),
+        Some((c_one, c_scale)),
+        Some(ty),
+    ) = (fp_scale, acc_phi, acc_init_val, fp_scale_consts, ret_ty)
+    {
+        let base_rets: Vec<(BlockId, InstId, ValueId)> = (0..func.blocks.len())
+            .filter_map(|bi| {
+                let is_reach = (bi == loop_hdr.index() && orig_reachable[0])
+                    || (bi > 0 && bi < orig_n_blocks && orig_reachable[bi]);
+                if !is_reach {
+                    return None;
+                }
+                let last = func.blocks[bi].last_inst;
+                if last.is_valid() && func.insts[last.index()].op == Opcode::Return {
+                    let base_raw = *func.inst_raw_operands(&func.insts[last.index()]).first()?;
+                    Some((BlockId::from_usize(bi), last, ValueId::new(base_raw)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if !base_rets.is_empty() {
+            let scale_hdr = func.create_block();
+            let scale_body = func.create_block();
+            let scale_exit = func.create_block();
+            let region = func.blocks[entry_bb.index()].region;
+            for b in [scale_hdr, scale_body, scale_exit] {
+                func.blocks[b.index()].region = region;
+            }
+
+            let (val_phi_iid, val_phi_vid) = insert_empty_phi_at_top(func, scale_hdr, ty);
+            let (rem_phi_iid, rem_phi_vid) = insert_empty_phi_at_top(func, scale_hdr, TypeId::I64);
+            let done_vid = append_icmp(func, scale_hdr, ICmpPred::Eq, rem_phi_vid, c_zero);
+            let (br_s, br_l) =
+                func.push_operands(&[done_vid.raw(), scale_exit.raw(), scale_body.raw()]);
+            func.append_inst(
+                scale_hdr,
+                Inst {
+                    op: Opcode::Branch,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: br_s,
+                    ops_len: br_l,
+                    aux: 0,
+                },
+            );
+
+            let (fl, fr) = if const_on_lhs {
+                (c_scale, val_phi_vid)
+            } else {
+                (val_phi_vid, c_scale)
+            };
+            let (fm_s, fm_l) = func.push_operands(&[fl.raw(), fr.raw()]);
+            let next_val_iid = func.insts.len() as u32;
+            let next_val_vid = func.alloc_value(next_val_iid, ty, ValueFlags::NONE);
+            let actual_fm = func.append_inst(
+                scale_body,
+                Inst {
+                    op: Opcode::FMul,
+                    flags: fmul_flags,
+                    result: next_val_vid,
+                    ops_start: fm_s,
+                    ops_len: fm_l,
+                    aux: 0,
+                },
+            );
+            func.values[next_val_vid.index()].def = actual_fm.raw();
+
+            let (sub_s, sub_l) = func.push_operands(&[rem_phi_vid.raw(), c_one.raw()]);
+            let next_rem_iid = func.insts.len() as u32;
+            let next_rem_vid = func.alloc_value(next_rem_iid, TypeId::I64, ValueFlags::NONE);
+            let actual_sub = func.append_inst(
+                scale_body,
+                Inst {
+                    op: Opcode::Sub,
+                    flags: InstFlags::NONE,
+                    result: next_rem_vid,
+                    ops_start: sub_s,
+                    ops_len: sub_l,
+                    aux: 0,
+                },
+            );
+            func.values[next_rem_vid.index()].def = actual_sub.raw();
+            append_jump(func, scale_body, scale_hdr);
+
+            let (ret_s, ret_l) = func.push_operands(&[val_phi_vid.raw()]);
+            func.append_inst(
+                scale_exit,
+                Inst {
+                    op: Opcode::Return,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: ret_s,
+                    ops_len: ret_l,
+                    aux: 0,
+                },
+            );
+
+            let mut val_words = Vec::with_capacity((base_rets.len() + 1) * 2);
+            let mut rem_words = Vec::with_capacity((base_rets.len() + 1) * 2);
+            for (ret_bb, ret_id, base_val) in base_rets {
+                unlink_inst_clean(func, ret_id);
+                append_jump(func, ret_bb, scale_hdr);
+                val_words.push(ret_bb.raw());
+                val_words.push(base_val.raw());
+                rem_words.push(ret_bb.raw());
+                rem_words.push(count_vid.raw());
+            }
+            val_words.push(scale_body.raw());
+            val_words.push(next_val_vid.raw());
+            rem_words.push(scale_body.raw());
+            rem_words.push(next_rem_vid.raw());
+            let (vs, vl) = func.push_operands(&val_words);
+            func.insts[val_phi_iid.index()].ops_start = vs;
+            func.insts[val_phi_iid.index()].ops_len = vl;
+            let (rs, rl) = func.push_operands(&rem_words);
+            func.insts[rem_phi_iid.index()].ops_start = rs;
+            func.insts[rem_phi_iid.index()].ops_len = rl;
         }
     }
 
@@ -582,11 +774,56 @@ fn detect_self_rec_site(
         }
     }
 
-    // Accumulator recursion requires a single scalar integer return value.
+    // Accumulator and constant-FP-scale recursion require a single scalar return value.
     let rty = ret_ty?;
-    if !rty.is_int()
-        || !val_is_bb_return(func, cfg, bb, merge_bb, ret_ops, inst1.result, use_counts)
-    {
+    if !val_is_bb_return(func, cfg, bb, merge_bb, ret_ops, inst1.result, use_counts) {
+        return None;
+    }
+
+    // Case D: Strict-order constant FP multiplier `Call(self); FMul(const, call_res); Return/Jump(merge)`.
+    if matches!(rty, TypeId::F32 | TypeId::F64) {
+        if inst1.op == Opcode::FMul {
+            let prev2 = prev_non_lifetime(func, prev1);
+            if prev2.is_valid() {
+                let call_inst = func.insts[prev2.index()];
+                if call_inst.op == Opcode::Call
+                    && is_direct_self_call(func, &call_inst)
+                    && call_inst.result.is_valid()
+                    && use_counts[call_inst.result.index()] == 1
+                    && func.inst_raw_operands(&call_inst).len() == func.params.len()
+                {
+                    let fops = func.inst_raw_operands(&inst1);
+                    if fops.len() == 2 {
+                        let a = ValueId::new(fops[0]);
+                        let b = ValueId::new(fops[1]);
+                        let matched = if a == call_inst.result && b != call_inst.result {
+                            non_nan_const_float_bits(func, b, rty).map(|bits| (bits, false))
+                        } else if b == call_inst.result && a != call_inst.result {
+                            non_nan_const_float_bits(func, a, rty).map(|bits| (bits, true))
+                        } else {
+                            None
+                        };
+                        if let Some((const_bits, const_on_lhs)) = matched {
+                            return Some(RecSite {
+                                call_id: prev2,
+                                merge_bb,
+                                kind: RecSiteKind::ConstFpScale {
+                                    const_bits,
+                                    const_on_lhs,
+                                    fmul_id: prev1,
+                                    fmul_flags: inst1.flags,
+                                    ret_id: last,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    if !rty.is_int() {
         return None;
     }
 
@@ -1274,6 +1511,78 @@ fn is_in_eh_region(func: &Function, mut region: wz_ir::RegionId) -> bool {
         region = reg.parent;
     }
     false
+}
+
+fn non_nan_const_float_bits(func: &Function, v: ValueId, ty: TypeId) -> Option<u64> {
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) || meta.ty != ty {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    let bits = match inst.op {
+        Opcode::ConstZero => 0u64,
+        Opcode::ConstFloat => match func.aux_consts.get(inst.ops_start as usize)? {
+            ConstData::Float(b) => *b as u64,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let is_nan = match ty {
+        TypeId::F32 => f32::from_bits(bits as u32).is_nan(),
+        TypeId::F64 => f64::from_bits(bits).is_nan(),
+        _ => return None,
+    };
+    (!is_nan).then_some(bits)
+}
+
+fn insert_const_float_before(
+    func: &mut Function,
+    before: InstId,
+    ty: TypeId,
+    bits: u64,
+) -> ValueId {
+    let next_iid = func.insts.len() as u32;
+    let vid = func.alloc_value(next_iid, ty, ValueFlags::NONE);
+    let cidx = func.aux_consts.len() as u32;
+    func.aux_consts.push(ConstData::Float(u128::from(bits)));
+    let actual = func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::ConstFloat,
+            flags: InstFlags::NONE,
+            result: vid,
+            ops_start: cidx,
+            ops_len: 0,
+            aux: 0,
+        },
+    );
+    func.values[vid.index()].def = actual.raw();
+    vid
+}
+
+fn append_icmp(
+    func: &mut Function,
+    bb: BlockId,
+    pred: ICmpPred,
+    a: ValueId,
+    b: ValueId,
+) -> ValueId {
+    let (ops_start, ops_len) = func.push_operands(&[a.raw(), b.raw()]);
+    let next_iid = func.insts.len() as u32;
+    let vid = func.alloc_value(next_iid, TypeId::I1, ValueFlags::NONE);
+    let actual = func.append_inst(
+        bb,
+        Inst {
+            op: Opcode::ICmp,
+            flags: InstFlags::NONE,
+            result: vid,
+            ops_start,
+            ops_len,
+            aux: pred as u16,
+        },
+    );
+    func.values[vid.index()].def = actual.raw();
+    vid
 }
 
 fn append_jump(func: &mut Function, bb: BlockId, target: BlockId) -> InstId {

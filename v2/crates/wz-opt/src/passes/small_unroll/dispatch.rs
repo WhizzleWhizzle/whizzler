@@ -105,7 +105,21 @@ pub(super) fn wants_extended_unroll(
     if !lp.children.is_empty() || lp.parent.is_none() || total_insts.saturating_mul(trip) > 448 {
         return false;
     }
-    let is_iv_shift_amt = |v: ValueId| -> bool {
+    let is_iv_shift_amt = |mut v: ValueId| -> bool {
+        // Peel shift-amount bitmasking (`(iv + c) & 63` / `iv & 31`) emitted by Rust shifts.
+        if let Some(m) = func.value_meta(v)
+            && !m.flags.contains(ValueFlags::IS_PARAM)
+            && func.insts[m.def as usize].op == Opcode::And
+        {
+            let aops = func.inst_raw_operands(&func.insts[m.def as usize]);
+            if aops.len() >= 2 {
+                if const_int_of(func, ValueId::new(aops[1])).is_some() {
+                    v = ValueId::new(aops[0]);
+                } else if const_int_of(func, ValueId::new(aops[0])).is_some() {
+                    v = ValueId::new(aops[1]);
+                }
+            }
+        }
         if v == iv {
             return true;
         }

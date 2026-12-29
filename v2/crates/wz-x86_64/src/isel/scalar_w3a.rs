@@ -1051,6 +1051,11 @@ pub(in super::super) fn find_fusible_branch_cmp(
                     )
                 })
         }
+        Opcode::Or | Opcode::And | Opcode::Xor => {
+            lhs_ty == TypeId::I1
+                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[0]), 3)
+                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[1]), 3)
+        }
         _ => false,
     };
     if !fusible {
