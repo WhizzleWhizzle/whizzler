@@ -51,10 +51,8 @@ pub(super) fn emit_simd_inst(
             emit_vec_load(asm, *width, *aligned, dst, mem, f)?;
             Ok(true)
         }
-        MKind::VecLoadZext { width, src_lane, dst_lane, addr } => {
-            simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?;
-            Ok(true)
-        }
+        MKind::VecLoadZext { width, src_lane, dst_lane, addr } => { simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?; Ok(true) }
+        MKind::VecShiftImm { op, width, lane, imm } => { simd_ext::emit_vec_shift_imm(asm, inst_id, alloc, *op, *width, *lane, *imm, f)?; Ok(true) }
         MKind::VecStore { width, aligned, addr } => {
             let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?;
             let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?;
@@ -377,16 +375,15 @@ fn emit_vec_splat(
                     asm.vinsertf128(dst, dst, VecRm::Reg(dst), 1)?;
                 }
                 (LaneType::I8, VecWidth::V128) => {
-                    asm.punpcklbw(dst, VecRm::Reg(dst))?;
-                    asm.pshuflw(dst, VecRm::Reg(dst), 0)?;
-                    asm.pshufd(dst, VecRm::Reg(dst), 0)?;
+                    if f.supports_avx() { asm.vpunpcklbw(VecWidth::V128, dst, dst, VecRm::Reg(dst))?; asm.vpshuflw(VecWidth::V128, dst, VecRm::Reg(dst), 0)?; } else { asm.punpcklbw(dst, VecRm::Reg(dst))?; asm.pshuflw(dst, VecRm::Reg(dst), 0)?; }
+                    asm.pshufd_vex(dst, VecRm::Reg(dst), 0, f.supports_avx())?;
                 }
                 (LaneType::I16, VecWidth::V128) => {
-                    asm.pshuflw(dst, VecRm::Reg(dst), 0)?;
-                    asm.pshufd(dst, VecRm::Reg(dst), 0)?;
+                    if f.supports_avx() { asm.vpshuflw(VecWidth::V128, dst, VecRm::Reg(dst), 0)?; } else { asm.pshuflw(dst, VecRm::Reg(dst), 0)?; }
+                    asm.pshufd_vex(dst, VecRm::Reg(dst), 0, f.supports_avx())?;
                 }
-                (LaneType::I32, VecWidth::V128) => asm.pshufd(dst, VecRm::Reg(dst), 0)?,
-                (LaneType::I64, VecWidth::V128) => asm.pshufd(dst, VecRm::Reg(dst), 0x44)?,
+                (LaneType::I32, VecWidth::V128) => asm.pshufd_vex(dst, VecRm::Reg(dst), 0, f.supports_avx())?,
+                (LaneType::I64, VecWidth::V128) => asm.pshufd_vex(dst, VecRm::Reg(dst), 0x44, f.supports_avx())?,
                 _ => return Err(CodegenError::unsupported("vector integer splat width")),
             }
         }
@@ -991,6 +988,7 @@ fn emit_vec_arith(
             let ((table, _), (indices, _), (dst, _)) = (vec_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?);
             return asm.vpermd(dst, indices, VecRm::Reg(table)).map_err(Into::into);
         }
+        VecArithOp::MulLow32To64 => return simd_ext::emit_vec_mul_low32_to_64(asm, inst_id, alloc, width, f),
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
         }

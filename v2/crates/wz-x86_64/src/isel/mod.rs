@@ -2621,9 +2621,6 @@ impl<'a> LowerCtx<'a> {
             call_ops.push(def_fixed(dst, p));
         }
         call_ops.push(Operand::CallClobberSet(layout.clobbers));
-        if self.vcode.uses_wide_avx {
-            self.vcode.push_inst(MKind::Vzeroupper, &[]);
-        }
         let sym = self.mi.helper_sym(helper_name);
         self.vcode
             .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
@@ -2706,9 +2703,7 @@ impl<'a> LowerCtx<'a> {
         }
 
         call_ops.push(Operand::CallClobberSet(layout.clobbers));
-        if self.vcode.uses_wide_avx && is_extern && !touches_wide_avx {
-            self.vcode.push_inst(MKind::Vzeroupper, &[]);
-        }
+        let _ = (is_extern, touches_wide_avx);
 
         let cc = sig.calling_conv;
         let inst_id = match (direct_sym, invoke_targets) {

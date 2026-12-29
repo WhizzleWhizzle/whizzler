@@ -604,6 +604,7 @@ pub(crate) fn emit_function_detailed(
                 &minst.kind
             };
 
+            let mut skipped_dead_mov = false;
             if inst_idx + 1 == blk.end
                 && !is_fast_ret_block
                 && shrink_wrap.is_none()
@@ -792,6 +793,10 @@ pub(crate) fn emit_function_detailed(
             } else if suppress_naked_term {
                 // Naked functions emit ONLY their `naked_asm!` body: zero compiler epilogue/`ret`
                 // and zero trailing `ud2`.
+            } else if matches!(kind_ref, MKind::MovImm { .. })
+                && remat::is_dead_mov_imm_in_block(vcode, alloc, inst_idx, blk.end)
+            {
+                skipped_dead_mov = true;
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {
                 let forwarded_jmp;
                 let naked_asm;
@@ -834,7 +839,7 @@ pub(crate) fn emit_function_detailed(
                 )?;
             }
 
-            if let Some(tr) = lea_tracker.as_mut() {
+            if !skipped_dead_mov && let Some(tr) = lea_tracker.as_mut() {
                 tr.apply_inst(vcode, alloc, inst_id);
             }
             emit_edits(

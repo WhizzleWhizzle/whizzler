@@ -1308,3 +1308,76 @@ pub(super) fn emit_vec_load_zext(
     }
     Ok(())
 }
+
+/// Emits a constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_shift_imm(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    op: VecArithOp,
+    width: VecWidth,
+    lane: LaneType,
+    imm: u8,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (src, _) = vec_op(alloc, inst_id, 0)?;
+    let (dst, _) = vec_op(alloc, inst_id, 1)?;
+    let use_vex = f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2());
+    if use_vex {
+        match (op, lane) {
+            (VecArithOp::Shl, LaneType::I16) => asm.vpsllw_imm(width, dst, src, imm)?,
+            (VecArithOp::Shl, LaneType::I32) => asm.vpslld_imm(width, dst, src, imm)?,
+            (VecArithOp::Shl, LaneType::I64) => asm.vpsllq_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I16) => asm.vpsrlw_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I32) => asm.vpsrld_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I64) => asm.vpsrlq_imm(width, dst, src, imm)?,
+            (VecArithOp::AShr, LaneType::I16) => asm.vpsraw_imm(width, dst, src, imm)?,
+            (VecArithOp::AShr, LaneType::I32) => asm.vpsrad_imm(width, dst, src, imm)?,
+            _ => return Err(CodegenError::unsupported("VecShiftImm op/lane")),
+        }
+    } else {
+        if dst != src {
+            emit_vec_mov(asm, width, dst, src, f)?;
+        }
+        match (op, lane) {
+            (VecArithOp::Shl, LaneType::I16) => asm.psllw_imm(dst, imm)?,
+            (VecArithOp::Shl, LaneType::I32) => asm.pslld_imm(dst, imm)?,
+            (VecArithOp::Shl, LaneType::I64) => asm.psllq_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I16) => asm.psrlw_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I32) => asm.psrld_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I64) => asm.psrlq_imm(dst, imm)?,
+            (VecArithOp::AShr, LaneType::I16) => asm.psraw_imm(dst, imm)?,
+            (VecArithOp::AShr, LaneType::I32) => asm.psrad_imm(dst, imm)?,
+            _ => return Err(CodegenError::unsupported("VecShiftImm SSE op/lane")),
+        }
+    }
+    Ok(())
+}
+
+/// Emits a single `(v)pmuludq` for widening 32x32->64 vector multiply.
+pub(super) fn emit_vec_mul_low32_to_64(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    width: VecWidth,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    let (rhs, _) = vec_op(alloc, inst_id, 1)?;
+    let (dst, _) = vec_op(alloc, inst_id, 2)?;
+    if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) {
+        asm.vpmuludq(width, dst, lhs, VecRm::Reg(rhs))?;
+    } else {
+        let src_rhs = if dst == lhs {
+            rhs
+        } else if dst == rhs {
+            lhs
+        } else {
+            emit_vec_mov(asm, width, dst, lhs, f)?;
+            rhs
+        };
+        asm.pmuludq(dst, VecRm::Reg(src_rhs))?;
+    }
+    Ok(())
+}

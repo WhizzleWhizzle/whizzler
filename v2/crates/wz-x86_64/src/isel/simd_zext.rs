@@ -9,7 +9,7 @@ use wz_ir::{ConstData, Inst, InstFlags, InstId, LaneType, Opcode, TypeId, ValueF
 
 use crate::CodegenError;
 use crate::enc::regs::VecWidth;
-use crate::vcode::{MKind, def_any};
+use crate::vcode::{MKind, VecArithOp, def_any, def_tied, use_any};
 
 use super::LowerCtx;
 use super::simd::match_vec_minmax;
@@ -373,6 +373,161 @@ pub(super) fn try_lower_vec_load_zext(
             addr,
         },
         &mops,
+    );
+    Ok(true)
+}
+
+/// Extracts a uniform constant integer lane value from a `ConstVec` or `VecSplat(ConstInt)`.
+fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Option<u64> {
+    let def = def_inst_any_block(ctx, v)?;
+    match def.op {
+        Opcode::ConstZero => Some(0),
+        Opcode::VecSplat => {
+            let s = ValueId::new(*ctx.func.inst_raw_operands(&def).first()?);
+            ctx.const_int_val(s).map(|c| c as u64)
+        }
+        Opcode::ConstVec => {
+            let ConstData::Vec { bytes, len } = ctx.func.aux_consts.get(def.ops_start as usize)? else {
+                return None;
+            };
+            let n = *len as usize;
+            let lb = lane.bytes() as usize;
+            if n < lb || !n.is_multiple_of(lb) {
+                return None;
+            }
+            let first = &bytes[..lb];
+            if !bytes[..n].chunks_exact(lb).all(|c| c == first) {
+                return None;
+            }
+            let mut val = 0u64;
+            for (i, &b) in first.iter().enumerate() {
+                val |= u64::from(b) << (i * 8);
+            }
+            Some(val)
+        }
+        _ => None,
+    }
+}
+
+/// Lowers constant-count per-lane vector shifts (`Shl`/`LShr` on `I16`/`I32`/`I64`,
+/// `AShr` on `I16`/`I32`) into a single immediate shift instruction (`MKind::VecShiftImm`),
+/// avoiding `.rodata` masks and `vpbroadcast`/`vpsrlv*` overhead.
+pub(super) fn try_lower_vec_shift_imm(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+    width: VecWidth,
+    lane: LaneType,
+) -> Result<bool, CodegenError> {
+    if !matches!(width, VecWidth::V128 | VecWidth::V256) {
+        return Ok(false);
+    }
+    if width == VecWidth::V256 && !ctx.features.supports_avx2() {
+        return Ok(false);
+    }
+    let op = match (inst.op, lane) {
+        (Opcode::Shl, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
+        (Opcode::LShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
+        (Opcode::AShr, LaneType::I16 | LaneType::I32) => VecArithOp::AShr,
+        _ => return Ok(false),
+    };
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let Some(c) = uniform_const_vec_lane(ctx, ValueId::new(ops[1]), lane) else {
+        return Ok(false);
+    };
+    let lane_bits = (lane.bytes() as u8) * 8;
+    let imm = (c as u8) & (lane_bits - 1);
+    let a = ctx.val_reg(ValueId::new(ops[0]))?;
+    let dst = ctx.val_reg(inst.result)?;
+    let d = if ctx.features.supports_avx() { def_any(dst) } else { def_tied(dst, 0) };
+    ctx.vcode.push_inst(
+        MKind::VecShiftImm { op, width, lane, imm },
+        &[use_any(a), d],
+    );
+    Ok(true)
+}
+
+/// If every 64-bit lane of `v` has its upper 32 bits provably zero, returns the value
+/// whose low 32-bit halves carry the lane values (peeling `And(x, 0x0000_0000_FFFF_FFFF)`
+/// directly because `(v)pmuludq` ignores bits 32..63).
+fn peel_vec_u32_in_i64(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
+    let def = def_inst_any_block(ctx, v)?;
+    match def.op {
+        Opcode::ConstZero => Some(v),
+        Opcode::ConstVec => {
+            let ConstData::Vec { bytes, len } = ctx.func.aux_consts.get(def.ops_start as usize)? else {
+                return None;
+            };
+            let n = *len as usize;
+            if n < 8 || !n.is_multiple_of(8) {
+                return None;
+            }
+            bytes[..n]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|&c| u64::from_le_bytes(c) <= u64::from(u32::MAX))
+                .then_some(v)
+        }
+        Opcode::VecSplat => {
+            let s = ValueId::new(*ctx.func.inst_raw_operands(&def).first()?);
+            ctx.const_int_val(s)
+                .is_some_and(|c| c <= u128::from(u32::MAX))
+                .then_some(v)
+        }
+        Opcode::LShr => {
+            let ops = ctx.func.inst_raw_operands(&def);
+            let c = uniform_const_vec_lane(ctx, ValueId::new(*ops.get(1)?), LaneType::I64)?;
+            ((c & 63) >= 32).then_some(v)
+        }
+        Opcode::And => {
+            let ops = ctx.func.inst_raw_operands(&def);
+            if ops.len() < 2 {
+                return None;
+            }
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if uniform_const_vec_lane(ctx, b, LaneType::I64) == Some(u64::from(u32::MAX)) {
+                return Some(a);
+            }
+            if uniform_const_vec_lane(ctx, a, LaneType::I64) == Some(u64::from(u32::MAX)) {
+                return Some(b);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Lowers `V128_I64` / `V256_I64` `Opcode::Mul` whose operands both have zero upper 32-bit
+/// halves (such as `_mm_mul_epu32` lowered as `(a & 0xFFFF_FFFF) * (b & 0xFFFF_FFFF)`)
+/// to a single `(v)pmuludq` instruction (`VecArithOp::MulLow32To64`).
+pub(super) fn try_lower_vec_mul_u32_to_u64(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+    width: VecWidth,
+    lane: LaneType,
+) -> Result<bool, CodegenError> {
+    if inst.op != Opcode::Mul
+        || lane != LaneType::I64
+        || !matches!(width, VecWidth::V128 | VecWidth::V256)
+        || (width == VecWidth::V256 && !ctx.features.supports_avx2())
+    {
+        return Ok(false);
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let (Some(av), Some(bv)) = (
+        peel_vec_u32_in_i64(ctx, ValueId::new(ops[0])),
+        peel_vec_u32_in_i64(ctx, ValueId::new(ops[1])),
+    ) else {
+        return Ok(false);
+    };
+    let a = ctx.val_reg(av)?;
+    let b = ctx.val_reg(bv)?;
+    let dst = ctx.val_reg(inst.result)?;
+    let d = if ctx.features.supports_avx() { def_any(dst) } else { def_tied(dst, 0) };
+    ctx.vcode.push_inst(
+        MKind::VecArith { op: VecArithOp::MulLow32To64, width, lane },
+        &[use_any(a), use_any(b), d],
     );
     Ok(true)
 }

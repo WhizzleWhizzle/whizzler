@@ -1039,6 +1039,11 @@ fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         );
         return Ok(());
     }
+    if super::simd_zext::try_lower_vec_shift_imm(ctx, inst, width, lane)?
+        || super::simd_zext::try_lower_vec_mul_u32_to_u64(ctx, inst, width, lane)?
+    {
+        return Ok(());
+    }
     let op = match inst.op {
         Opcode::Add | Opcode::FAdd => VecArithOp::Add,
         Opcode::Sub | Opcode::FSub => VecArithOp::Sub,

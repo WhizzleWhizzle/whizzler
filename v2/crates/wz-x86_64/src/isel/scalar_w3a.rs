@@ -68,9 +68,6 @@ fn emit_atomic128_libcall(
         }
     }
     call_ops.push(Operand::CallClobberSet(layout.clobbers));
-    if ctx.vcode.uses_wide_avx {
-        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-    }
     let sym = ctx.mi.helper_sym(helper_name);
     ctx.vcode
         .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
@@ -640,9 +637,6 @@ pub(super) fn lower_return(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Cod
         }
     }
 
-    if ctx.vcode.uses_wide_avx && !ctx.returns_wide_avx {
-        ctx.vcode.push_inst(MKind::Vzeroupper, &[]);
-    }
     if !fixed_uses.is_empty() {
         ctx.vcode.push_inst(MKind::FixedUses, &fixed_uses);
     }

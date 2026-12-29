@@ -484,7 +484,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecF32ToU8Sat { .. }
         | MKind::VecBf16Dot { .. }
         | MKind::VecSelect { .. }
-        | MKind::VecLoad { .. } | MKind::VecLoadZext { .. }
+        | MKind::VecLoad { .. } | MKind::VecLoadZext { .. } | MKind::VecShiftImm { .. }
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }

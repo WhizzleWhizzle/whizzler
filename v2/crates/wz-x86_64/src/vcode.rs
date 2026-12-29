@@ -201,6 +201,7 @@ pub enum VecArithOp {
     Swizzle,
     SwizzleInLane16,
     SwizzleVpermd,
+    MulLow32To64,
     Floor,
     Ceil,
     Trunc,
@@ -938,6 +939,13 @@ pub enum MKind {
         dst_lane: LaneType,
         addr: VAddr,
     },
+    /// Constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d imm8`).
+    VecShiftImm {
+        op: VecArithOp,
+        width: VecWidth,
+        lane: LaneType,
+        imm: u8,
+    },
     /// Vector memory store (`vmovdqu`/`vmovdqa`/`vmovups`/`vmovaps`).
     VecStore {
         width: VecWidth,
@@ -1568,6 +1576,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
         kind,
         MKind::ScalarCvt { .. }
             | MKind::VecConst { .. }
+            | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }
             | MKind::VecSelect { .. }
             | MKind::UnaryR {

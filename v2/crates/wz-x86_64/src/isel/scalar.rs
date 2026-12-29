@@ -1218,73 +1218,7 @@ fn lower_i128_binop(
                 &[use_any(ahi), use_any(bhi), def_tied(dhi, 0)],
             );
         }
-        Opcode::Mul => {
-            let wide_hi = ctx.vcode.new_vreg(RegClass::Gpr64);
-            if ctx.features.bmi2 {
-                ctx.vcode.push_inst(
-                    MKind::Bmi2 {
-                        op: Bmi2Op::Mulx,
-                        size: GprSize::B64,
-                    },
-                    &[
-                        use_fixed(alo, preg_gpr(Gpr::Rdx)),
-                        use_any(blo),
-                        def_any(wide_hi),
-                        def_any(dlo),
-                    ],
-                );
-            } else {
-                let lo_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                let hi_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::ImulWide {
-                        signed: false,
-                        size: GprSize::B64,
-                    },
-                    &[
-                        use_fixed(alo, preg_gpr(Gpr::Rax)),
-                        use_any(blo),
-                        def_fixed(lo_tmp, preg_gpr(Gpr::Rax)),
-                        def_fixed(hi_tmp, preg_gpr(Gpr::Rdx)),
-                    ],
-                );
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(lo_tmp), def_any(dlo)]);
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(hi_tmp), def_any(wide_hi)]);
-            }
-            let c1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Imul,
-                    size: GprSize::B64,
-                },
-                &[use_any(alo), use_any(bhi), def_tied(c1, 0)],
-            );
-            let c2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Imul,
-                    size: GprSize::B64,
-                },
-                &[use_any(ahi), use_any(blo), def_tied(c2, 0)],
-            );
-            let sum1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Add,
-                    size: GprSize::B64,
-                },
-                &[use_any(wide_hi), use_any(c1), def_tied(sum1, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Add,
-                    size: GprSize::B64,
-                },
-                &[use_any(sum1), use_any(c2), def_tied(dhi, 0)],
-            );
-        }
+        Opcode::Mul => scalar_i1::lower_i128_mul(ctx, lhs_v, rhs_v, alo, ahi, blo, bhi, dlo, dhi),
         Opcode::And | Opcode::Or | Opcode::Xor => {
             let alu = match op {
                 Opcode::And => AluOp::And,
