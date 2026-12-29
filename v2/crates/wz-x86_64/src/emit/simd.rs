@@ -45,25 +45,19 @@ pub(super) fn emit_simd_inst(
             }
             Ok(true)
         }
-        MKind::VecLoad {
-            width,
-            aligned,
-            addr,
-        } => {
+        MKind::VecLoad { width, aligned, addr } => {
             let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?;
-            let dst_idx = addr_op_count(*addr);
-            let (dst, _) = vec_op(alloc, inst_id, dst_idx)?;
+            let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?;
             emit_vec_load(asm, *width, *aligned, dst, mem, f)?;
             Ok(true)
         }
-        MKind::VecStore {
-            width,
-            aligned,
-            addr,
-        } => {
+        MKind::VecLoadZext { width, src_lane, dst_lane, addr } => {
+            simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?;
+            Ok(true)
+        }
+        MKind::VecStore { width, aligned, addr } => {
             let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?;
-            let val_idx = addr_op_count(*addr);
-            let (src, _) = vec_op(alloc, inst_id, val_idx)?;
+            let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?;
             emit_vec_store(asm, *width, *aligned, mem, src, f)?;
             Ok(true)
         }
@@ -345,12 +339,12 @@ fn emit_vec_splat(
                     LaneType::I8 if f.avx512bw => asm.evex_vpbroadcastb_gpr(evex, dst, g)?,
                     LaneType::I16 if f.avx512bw => asm.evex_vpbroadcastw_gpr(evex, dst, g)?,
                     LaneType::I8 => {
-                        asm.movd_to_xmm(VEC_SCRATCH, GprRm::Reg(g))?;
+                        asm.vmovd_to_xmm(VEC_SCRATCH, GprRm::Reg(g))?;
                         asm.vpbroadcastb(VecWidth::V128, VEC_SCRATCH, VecRm::Reg(VEC_SCRATCH))?;
                         asm.evex_vpbroadcastq(evex, dst, VecRm::Reg(VEC_SCRATCH))?;
                     }
                     LaneType::I16 => {
-                        asm.movd_to_xmm(VEC_SCRATCH, GprRm::Reg(g))?;
+                        asm.vmovd_to_xmm(VEC_SCRATCH, GprRm::Reg(g))?;
                         asm.vpbroadcastw(VecWidth::V128, VEC_SCRATCH, VecRm::Reg(VEC_SCRATCH))?;
                         asm.evex_vpbroadcastq(evex, dst, VecRm::Reg(VEC_SCRATCH))?;
                     }
@@ -361,9 +355,9 @@ fn emit_vec_splat(
                 return Ok(());
             }
             if lane == LaneType::I64 {
-                asm.movq_to_xmm(dst, GprRm::Reg(g))?;
+                asm.movq_to_xmm_vex(dst, GprRm::Reg(g), f.supports_avx())?;
             } else {
-                asm.movd_to_xmm(dst, GprRm::Reg(g))?;
+                asm.movd_to_xmm_vex(dst, GprRm::Reg(g), f.supports_avx())?;
             }
             match (lane, width) {
                 (LaneType::I8, VecWidth::V128 | VecWidth::V256) if f.supports_avx2() => {
@@ -461,9 +455,9 @@ fn emit_vec_extract_lane(
         LaneType::I8 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
             if f.sse41 {
-                asm.pextrb(GprRm::Reg(dst), lane_reg, sub_idx)?;
+                asm.pextrb_vex(GprRm::Reg(dst), lane_reg, sub_idx, f.supports_avx())?;
             } else {
-                asm.pextrw(GprRm::Reg(dst), lane_reg, sub_idx / 2)?;
+                asm.pextrw_vex(GprRm::Reg(dst), lane_reg, sub_idx / 2, f.supports_avx())?;
                 if (sub_idx & 1) != 0 {
                     asm.shift_imm(EncShiftOp::Shr, GprSize::B32, GprRm::Reg(dst), 8)?;
                 }
@@ -472,28 +466,28 @@ fn emit_vec_extract_lane(
         }
         LaneType::I16 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
-            asm.pextrw(GprRm::Reg(dst), lane_reg, sub_idx)?;
+            asm.pextrw_vex(GprRm::Reg(dst), lane_reg, sub_idx, f.supports_avx())?;
         }
         LaneType::I32 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
             if sub_idx == 0 {
-                asm.movd_from_xmm(GprRm::Reg(dst), lane_reg)?;
+                asm.movd_from_xmm_vex(GprRm::Reg(dst), lane_reg, f.supports_avx())?;
             } else if f.sse41 {
-                asm.pextrd(GprRm::Reg(dst), lane_reg, sub_idx)?;
+                asm.pextrd_vex(GprRm::Reg(dst), lane_reg, sub_idx, f.supports_avx())?;
             } else {
-                asm.pshufd(VEC_SCRATCH, VecRm::Reg(lane_reg), sub_idx)?;
-                asm.movd_from_xmm(GprRm::Reg(dst), VEC_SCRATCH)?;
+                asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), sub_idx, f.supports_avx())?;
+                asm.movd_from_xmm_vex(GprRm::Reg(dst), VEC_SCRATCH, f.supports_avx())?;
             }
         }
         LaneType::I64 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
             if sub_idx == 0 {
-                asm.movq_from_xmm(GprRm::Reg(dst), lane_reg)?;
+                asm.movq_from_xmm_vex(GprRm::Reg(dst), lane_reg, f.supports_avx())?;
             } else if f.sse41 {
-                asm.pextrq(GprRm::Reg(dst), lane_reg, sub_idx)?;
+                asm.pextrq_vex(GprRm::Reg(dst), lane_reg, sub_idx, f.supports_avx())?;
             } else {
-                asm.pshufd(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE)?;
-                asm.movq_from_xmm(GprRm::Reg(dst), VEC_SCRATCH)?;
+                asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
+                asm.movq_from_xmm_vex(GprRm::Reg(dst), VEC_SCRATCH, f.supports_avx())?;
             }
         }
         LaneType::F32 => {
@@ -501,10 +495,10 @@ fn emit_vec_extract_lane(
             if sub_idx == 0 {
                 emit_vec_mov(asm, VecWidth::V128, dst, lane_reg, f)?;
             } else if dst.enc() >= 16 {
-                asm.pshufd(VEC_SCRATCH, VecRm::Reg(lane_reg), sub_idx)?;
+                asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), sub_idx, f.supports_avx())?;
                 emit_vec_mov(asm, VecWidth::V128, dst, VEC_SCRATCH, f)?;
             } else {
-                asm.pshufd(dst, VecRm::Reg(lane_reg), sub_idx)?;
+                asm.pshufd_vex(dst, VecRm::Reg(lane_reg), sub_idx, f.supports_avx())?;
             }
         }
         LaneType::F64 => {
@@ -512,10 +506,10 @@ fn emit_vec_extract_lane(
             if sub_idx == 0 {
                 emit_vec_mov(asm, VecWidth::V128, dst, lane_reg, f)?;
             } else if dst.enc() >= 16 {
-                asm.pshufd(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE)?;
+                asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
                 emit_vec_mov(asm, VecWidth::V128, dst, VEC_SCRATCH, f)?;
             } else {
-                asm.pshufd(dst, VecRm::Reg(lane_reg), 0xEE)?;
+                asm.pshufd_vex(dst, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
             }
         }
         LaneType::F16 => return Err(CodegenError::unsupported("f16 VecExtractLane")),
@@ -536,12 +530,12 @@ fn emit_vec_insert_lane_v128_from_gpr(
     match lane {
         LaneType::I8 => {
             if f.sse41 {
-                asm.pinsrb(dst, GprRm::Reg(val_gpr), sub_idx)?;
+                asm.pinsrb_vex(dst, GprRm::Reg(val_gpr), sub_idx, f.supports_avx())?;
             } else {
                 // Baseline SSE2 byte insert via 16-bit `pextrw` + byte splice + `pinsrw`.
                 let word_idx = sub_idx / 2;
                 let is_hi = (sub_idx & 1) != 0;
-                asm.pextrw(GprRm::Reg(SCRATCH_GPR_EMIT), dst, word_idx)?;
+                asm.pextrw_vex(GprRm::Reg(SCRATCH_GPR_EMIT), dst, word_idx, f.supports_avx())?;
                 if is_hi {
                     asm.shift_imm(EncShiftOp::Rol, GprSize::B16, GprRm::Reg(SCRATCH_GPR_EMIT), 8)?;
                 }
@@ -550,31 +544,31 @@ fn emit_vec_insert_lane_v128_from_gpr(
                 if is_hi {
                     asm.shift_imm(EncShiftOp::Rol, GprSize::B16, GprRm::Reg(SCRATCH_GPR_EMIT), 8)?;
                 }
-                asm.pinsrw(dst, GprRm::Reg(SCRATCH_GPR_EMIT), word_idx)?;
+                asm.pinsrw_vex(dst, GprRm::Reg(SCRATCH_GPR_EMIT), word_idx, f.supports_avx())?;
             }
         }
         LaneType::I16 => {
-            asm.pinsrw(dst, GprRm::Reg(val_gpr), sub_idx)?;
+            asm.pinsrw_vex(dst, GprRm::Reg(val_gpr), sub_idx, f.supports_avx())?;
         }
         LaneType::I32 | LaneType::F32 => {
             if f.sse41 {
-                asm.pinsrd(dst, GprRm::Reg(val_gpr), sub_idx)?;
+                asm.pinsrd_vex(dst, GprRm::Reg(val_gpr), sub_idx, f.supports_avx())?;
             } else {
                 // Baseline SSE2 32-bit insert via two 16-bit `pinsrw`s.
-                asm.pinsrw(dst, GprRm::Reg(val_gpr), sub_idx * 2)?;
+                asm.pinsrw_vex(dst, GprRm::Reg(val_gpr), sub_idx * 2, f.supports_avx())?;
                 if val_gpr != SCRATCH_GPR_EMIT {
                     asm.mov_rr(GprSize::B32, SCRATCH_GPR_EMIT, val_gpr)?;
                 }
                 asm.shift_imm(EncShiftOp::Shr, GprSize::B32, GprRm::Reg(SCRATCH_GPR_EMIT), 16)?;
-                asm.pinsrw(dst, GprRm::Reg(SCRATCH_GPR_EMIT), sub_idx * 2 + 1)?;
+                asm.pinsrw_vex(dst, GprRm::Reg(SCRATCH_GPR_EMIT), sub_idx * 2 + 1, f.supports_avx())?;
             }
         }
         LaneType::I64 | LaneType::F64 => {
             if f.sse41 {
-                asm.pinsrq(dst, GprRm::Reg(val_gpr), sub_idx)?;
+                asm.pinsrq_vex(dst, GprRm::Reg(val_gpr), sub_idx, f.supports_avx())?;
             } else if dst != VEC_SCRATCH {
                 // Baseline SSE2 64-bit insert via `movq` + `movsd` (lane 0) / `punpcklqdq` (lane 1).
-                asm.movq_to_xmm(VEC_SCRATCH, GprRm::Reg(val_gpr))?;
+                asm.movq_to_xmm_vex(VEC_SCRATCH, GprRm::Reg(val_gpr), f.supports_avx())?;
                 if sub_idx == 0 {
                     asm.movsd_rm(dst, VecRm::Reg(VEC_SCRATCH))?;
                 } else {
@@ -586,10 +580,10 @@ fn emit_vec_insert_lane_v128_from_gpr(
                 if val_gpr != SCRATCH_GPR_EMIT {
                     asm.mov_rr(GprSize::B64, SCRATCH_GPR_EMIT, val_gpr)?;
                 }
-                asm.pinsrw(dst, GprRm::Reg(SCRATCH_GPR_EMIT), base_w)?;
+                asm.pinsrw_vex(dst, GprRm::Reg(SCRATCH_GPR_EMIT), base_w, f.supports_avx())?;
                 for step in 1..4u8 {
                     asm.shift_imm(EncShiftOp::Shr, GprSize::B64, GprRm::Reg(SCRATCH_GPR_EMIT), 16)?;
-                    asm.pinsrw(dst, GprRm::Reg(SCRATCH_GPR_EMIT), base_w + step)?;
+                    asm.pinsrw_vex(dst, GprRm::Reg(SCRATCH_GPR_EMIT), base_w + step, f.supports_avx())?;
                 }
             }
         }
@@ -625,9 +619,9 @@ fn emit_vec_insert_lane(
             s
         };
         if lane == LaneType::F32 {
-            asm.movd_from_xmm(GprRm::Reg(SCRATCH_GPR_EMIT), s_low)?;
+            asm.movd_from_xmm_vex(GprRm::Reg(SCRATCH_GPR_EMIT), s_low, f.supports_avx())?;
         } else {
-            asm.movq_from_xmm(GprRm::Reg(SCRATCH_GPR_EMIT), s_low)?;
+            asm.movq_from_xmm_vex(GprRm::Reg(SCRATCH_GPR_EMIT), s_low, f.supports_avx())?;
         }
         SCRATCH_GPR_EMIT
     } else {
@@ -992,6 +986,10 @@ fn emit_vec_arith(
         }
         VecArithOp::SwizzleInLane16 => {
             return simd_ext::emit_vec_swizzle_in_lane16(asm, inst_id, alloc, width, f);
+        }
+        VecArithOp::SwizzleVpermd => {
+            let ((table, _), (indices, _), (dst, _)) = (vec_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?);
+            return asm.vpermd(dst, indices, VecRm::Reg(table)).map_err(Into::into);
         }
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);

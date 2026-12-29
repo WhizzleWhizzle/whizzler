@@ -399,10 +399,7 @@ impl FunctionPass for TinyConstLoopUnrollPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 3
-            || func.name.ends_with(".__wz_v3")
-            || !has_tiny_ptr_or_peel_candidate(func)
-        {
+        if func.blocks.len() < 3 || !has_tiny_ptr_or_peel_candidate(func) {
             return Ok(PreservedAnalyses::ALL);
         }
 

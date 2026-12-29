@@ -1,0 +1,378 @@
+//! Fused zero-extending vector byte-load selection (`(v)pmovzxbd`) for `wz-x86_64`.
+//!
+//! Recognizes the canonical IR byte-unpack idioms emitted by vectorizers (such as
+//! `PrefixScanPass`'s 8×`u8` -> `V256_I32` and 4×`u8` -> `V128_I32` byte-slice loads)
+//! and lowers the entire load + splat + shuffle + mask chain to a single
+//! `vpmovzxbd [addr], ymm/xmm` (or SSE4.1 `pmovzxbd [addr], xmm`).
+
+use wz_ir::{ConstData, Inst, InstFlags, InstId, LaneType, Opcode, TypeId, ValueFlags, ValueId};
+
+use crate::CodegenError;
+use crate::enc::regs::VecWidth;
+use crate::vcode::{MKind, def_any};
+
+use super::LowerCtx;
+use super::simd::match_vec_minmax;
+
+/// Matched fused zero-extending load chain inside a single basic block.
+pub(super) struct ZextLoadMatch {
+    pub width: VecWidth,
+    pub src_lane: LaneType,
+    pub dst_lane: LaneType,
+    pub ptr: ValueId,
+    pub load_val: ValueId,
+    /// Intermediate values exclusively consumed by this fused chain.
+    pub fused_vals: [ValueId; 5],
+    pub fused_count: usize,
+}
+
+fn is_pure_or_nonvolatile_load(inst: Inst) -> bool {
+    match inst.op {
+        Opcode::Load => !inst.flags.contains(InstFlags::VOLATILE),
+        Opcode::ConstInt
+        | Opcode::ConstFloat
+        | Opcode::ConstZero
+        | Opcode::ConstUndef
+        | Opcode::ConstPoison
+        | Opcode::ConstVec
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Neg
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Not
+        | Opcode::Shl
+        | Opcode::LShr
+        | Opcode::AShr
+        | Opcode::ICmp
+        | Opcode::FCmp
+        | Opcode::Select
+        | Opcode::ZExt
+        | Opcode::SExt
+        | Opcode::Trunc
+        | Opcode::Bitcast
+        | Opcode::PtrToInt
+        | Opcode::IntToPtr
+        | Opcode::PtrOffset
+        | Opcode::VecSplat
+        | Opcode::VecExtractLane
+        | Opcode::VecInsertLane
+        | Opcode::VecShuffle
+        | Opcode::VecSwizzle
+        | Opcode::VecSelect
+        | Opcode::VecMovemask
+        | Opcode::VecPopcnt
+        | Opcode::VecAddSatS
+        | Opcode::VecAddSatU
+        | Opcode::VecSubSatS
+        | Opcode::VecSubSatU
+        | Opcode::VecSDot
+        | Opcode::VecUDot
+        | Opcode::VecSadZero
+        | Opcode::VecReduceAdd
+        | Opcode::VecReduceMin
+        | Opcode::VecReduceMax
+        | Opcode::VecReduceUMin
+        | Opcode::VecReduceUMax
+        | Opcode::VecReduceAnd
+        | Opcode::VecReduceOr
+        | Opcode::VecReduceXor => true,
+        _ => false,
+    }
+}
+
+fn def_inst_any_block(ctx: &LowerCtx<'_>, v: ValueId) -> Option<Inst> {
+    let meta = ctx.func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    ctx.func.insts.get(meta.def as usize).copied()
+}
+
+fn is_v256_i32_const_0xff(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
+    let Some(def) = def_inst_any_block(ctx, v) else {
+        return false;
+    };
+    if def.op != Opcode::ConstVec {
+        return false;
+    }
+    let Some(ConstData::Vec { bytes, .. }) = ctx.func.aux_consts.get(def.ops_start as usize) else {
+        return false;
+    };
+    let expected = 0x0000_00FFu32.to_le_bytes();
+    bytes[..32].as_chunks::<4>().0.iter().all(|&c| c == expected)
+}
+
+fn is_zero_vec_any_block(ctx: &LowerCtx<'_>, mut v: ValueId) -> bool {
+    for _ in 0..4 {
+        let Some(def) = def_inst_any_block(ctx, v) else {
+            return false;
+        };
+        match def.op {
+            Opcode::ConstZero => return true,
+            Opcode::ConstVec => {
+                let Some(ConstData::Vec { bytes, .. }) =
+                    ctx.func.aux_consts.get(def.ops_start as usize)
+                else {
+                    return false;
+                };
+                let n = ctx.val_ty(v).vec_info().map_or(16, |(w, _, _)| w.bytes() as usize);
+                return bytes[..n].iter().all(|&b| b == 0);
+            }
+            Opcode::Bitcast => {
+                let ops = ctx.func.inst_raw_operands(&def);
+                let Some(&src) = ops.first() else {
+                    return false;
+                };
+                v = ValueId::new(src);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Matches AVX2 8×`u8` -> `V256_I32`:
+/// `And(Bitcast(VecShuffle(Bitcast(VecSplat(Load.i64(ptr))), _, mask)), 0xFF)`
+/// where each 32-bit lane `i in 0..8` reads byte `i` of the loaded 8 bytes into byte `4*i`.
+pub(super) fn match_v256_byte_zext_load(ctx: &LowerCtx<'_>, inst: Inst) -> Option<ZextLoadMatch> {
+    if !ctx.features.supports_avx2() || inst.op != Opcode::And {
+        return None;
+    }
+    if ctx.result_ty(inst) != TypeId::V256_I32 {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (lhs, rhs) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let as_i32_v = if is_v256_i32_const_0xff(ctx, rhs) {
+        lhs
+    } else if is_v256_i32_const_0xff(ctx, lhs) {
+        rhs
+    } else {
+        return None;
+    };
+    if ctx.total_uses.get(as_i32_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let as_i32 = ctx.same_block_def(as_i32_v)?;
+    if as_i32.op != Opcode::Bitcast {
+        return None;
+    }
+    let spread_v = ValueId::new(*ctx.func.inst_raw_operands(&as_i32).first()?);
+    if ctx.total_uses.get(spread_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let spread = ctx.same_block_def(spread_v)?;
+    if spread.op != Opcode::VecShuffle || ctx.result_ty(spread) != TypeId::V256_I8 {
+        return None;
+    }
+    let sops = ctx.func.inst_raw_operands(&spread);
+    let (sa, sb) = (ValueId::new(*sops.first()?), ValueId::new(*sops.get(1)?));
+    if sa != sb {
+        return None;
+    }
+    let sm = ctx.func.aux_shuffles.get(spread.aux as usize)?.as_slice();
+    if sm.len() != 32 {
+        return None;
+    }
+    // Because `splat64` repeats the 8 loaded bytes across all 4 qwords, any mask byte `m < 64`
+    // with `(m % 8) == i` places byte `i` into the low byte of lane `i` (high bytes masked off).
+    for i in 0..8usize {
+        let m = sm[i * 4];
+        if m >= 64 || usize::from(m % 8) != i {
+            return None;
+        }
+    }
+    // `sa` is used as both operands of `VecShuffle(sa, sa)`, so `total_uses == 2`.
+    if ctx.total_uses.get(sa.index()).copied().unwrap_or(0) != 2 {
+        return None;
+    }
+    let as_v8 = ctx.same_block_def(sa)?;
+    if as_v8.op != Opcode::Bitcast {
+        return None;
+    }
+    let splat64_v = ValueId::new(*ctx.func.inst_raw_operands(&as_v8).first()?);
+    if ctx.total_uses.get(splat64_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let splat64 = ctx.same_block_def(splat64_v)?;
+    if splat64.op != Opcode::VecSplat || ctx.result_ty(splat64) != TypeId::V256_I64 {
+        return None;
+    }
+    let raw64_v = ValueId::new(*ctx.func.inst_raw_operands(&splat64).first()?);
+    if ctx.total_uses.get(raw64_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let raw64 = ctx.same_block_def(raw64_v)?;
+    if raw64.op != Opcode::Load
+        || raw64.flags.contains(InstFlags::VOLATILE)
+        || ctx.result_ty(raw64) != TypeId::I64
+    {
+        return None;
+    }
+    let ptr = ValueId::new(*ctx.func.inst_raw_operands(&raw64).first()?);
+    Some(ZextLoadMatch {
+        width: VecWidth::V256,
+        src_lane: LaneType::I8,
+        dst_lane: LaneType::I32,
+        ptr,
+        load_val: raw64_v,
+        fused_vals: [raw64_v, splat64_v, sa, spread_v, as_i32_v],
+        fused_count: 5,
+    })
+}
+
+/// Matches SSE4.1/AVX 4×`u8` -> `V128_I32`:
+/// `VecShuffle(Bitcast(VecShuffle(Bitcast(VecSplat(Load.i32(ptr))), 0, ZIP1_16B)), 0, ZIP1_8H)`.
+pub(super) fn match_v128_byte_zext_load(ctx: &LowerCtx<'_>, inst: Inst) -> Option<ZextLoadMatch> {
+    if !(ctx.features.sse41 || ctx.features.supports_avx2()) || inst.op != Opcode::VecShuffle {
+        return None;
+    }
+    if ctx.result_ty(inst) != TypeId::V128_I16 {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let (u16_v, z16_v) = (ValueId::new(*ops.first()?), ValueId::new(*ops.get(1)?));
+    if !is_zero_vec_any_block(ctx, z16_v) {
+        return None;
+    }
+    let sm2 = ctx.func.aux_shuffles.get(inst.aux as usize)?.as_slice();
+    if sm2 != [0, 8, 1, 9, 2, 10, 3, 11] {
+        return None;
+    }
+    if ctx.total_uses.get(u16_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let u16_bc = ctx.same_block_def(u16_v)?;
+    if u16_bc.op != Opcode::Bitcast {
+        return None;
+    }
+    let u16_raw_v = ValueId::new(*ctx.func.inst_raw_operands(&u16_bc).first()?);
+    if ctx.total_uses.get(u16_raw_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let u16_raw = ctx.same_block_def(u16_raw_v)?;
+    if u16_raw.op != Opcode::VecShuffle || ctx.result_ty(u16_raw) != TypeId::V128_I8 {
+        return None;
+    }
+    let r1ops = ctx.func.inst_raw_operands(&u16_raw);
+    let (as_v8_v, z8_v) = (ValueId::new(*r1ops.first()?), ValueId::new(*r1ops.get(1)?));
+    if !is_zero_vec_any_block(ctx, z8_v) {
+        return None;
+    }
+    let sm1 = ctx.func.aux_shuffles.get(u16_raw.aux as usize)?.as_slice();
+    if sm1.len() != 16 {
+        return None;
+    }
+    // Low 8 bytes of `u16_raw` must be `[b0, 0, b1, 0, b2, 0, b3, 0]`.
+    for i in 0..4usize {
+        if usize::from(sm1[i * 2]) != i || sm1[i * 2 + 1] < 16 {
+            return None;
+        }
+    }
+    if ctx.total_uses.get(as_v8_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let as_v8 = ctx.same_block_def(as_v8_v)?;
+    if as_v8.op != Opcode::Bitcast {
+        return None;
+    }
+    let splat32_v = ValueId::new(*ctx.func.inst_raw_operands(&as_v8).first()?);
+    if ctx.total_uses.get(splat32_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let splat32 = ctx.same_block_def(splat32_v)?;
+    if splat32.op != Opcode::VecSplat || ctx.result_ty(splat32) != TypeId::V128_I32 {
+        return None;
+    }
+    let raw32_v = ValueId::new(*ctx.func.inst_raw_operands(&splat32).first()?);
+    if ctx.total_uses.get(raw32_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let raw32 = ctx.same_block_def(raw32_v)?;
+    if raw32.op != Opcode::Load
+        || raw32.flags.contains(InstFlags::VOLATILE)
+        || ctx.result_ty(raw32) != TypeId::I32
+    {
+        return None;
+    }
+    let ptr = ValueId::new(*ctx.func.inst_raw_operands(&raw32).first()?);
+    Some(ZextLoadMatch {
+        width: VecWidth::V128,
+        src_lane: LaneType::I8,
+        dst_lane: LaneType::I32,
+        ptr,
+        load_val: raw32_v,
+        fused_vals: [raw32_v, splat32_v, as_v8_v, u16_raw_v, u16_v],
+        fused_count: 5,
+    })
+}
+
+fn no_intervening_mem_writes(
+    ctx: &LowerCtx<'_>,
+    inst_ids: &[InstId],
+    load_val: ValueId,
+    root_pos: usize,
+) -> bool {
+    let Some(load_pos) = inst_ids[..root_pos]
+        .iter()
+        .position(|&id| ctx.func.insts[id.index()].result == load_val)
+    else {
+        return false;
+    };
+    inst_ids[(load_pos + 1)..root_pos]
+        .iter()
+        .all(|&id| is_pure_or_nonvolatile_load(ctx.func.insts[id.index()]))
+}
+
+/// Marks single-use SIMD instructions fused into `VecSelect` min/max or `VecLoadZext`
+/// within the current basic block so their dead intermediate steps are skipped.
+pub(super) fn mark_fused_simd_insts(ctx: &mut LowerCtx<'_>, inst_ids: &[InstId]) {
+    for (pos, &iid) in inst_ids.iter().enumerate() {
+        let inst = ctx.func.insts[iid.index()];
+        if inst.op == Opcode::VecSelect
+            && let Some((mask_v, ..)) = match_vec_minmax(ctx, inst)
+        {
+            ctx.fused_select_conds.insert(mask_v);
+        } else if let Some(m) = match_v256_byte_zext_load(ctx, inst)
+            .or_else(|| match_v128_byte_zext_load(ctx, inst))
+            && no_intervening_mem_writes(ctx, inst_ids, m.load_val, pos)
+        {
+            for &v in &m.fused_vals[..m.fused_count] {
+                ctx.fused_select_conds.insert(v);
+            }
+        }
+    }
+}
+
+/// Lowers a previously marked fused zero-extending byte load to `MKind::VecLoadZext`.
+pub(super) fn try_lower_vec_load_zext(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+    matched: Option<ZextLoadMatch>,
+) -> Result<bool, CodegenError> {
+    let Some(m) = matched else {
+        return Ok(false);
+    };
+    if !ctx.fused_select_conds.contains(&m.load_val) {
+        return Ok(false);
+    }
+    let (addr, mut mops) = ctx.lower_addr(m.ptr)?;
+    let dst = ctx.val_reg(inst.result)?;
+    mops.push(def_any(dst));
+    ctx.vcode.push_inst(
+        MKind::VecLoadZext {
+            width: m.width,
+            src_lane: m.src_lane,
+            dst_lane: m.dst_lane,
+            addr,
+        },
+        &mops,
+    );
+    Ok(true)
+}

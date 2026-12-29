@@ -11,6 +11,7 @@ mod f16;
 mod naked;
 mod scalar;
 mod simd;
+mod simd_zext;
 mod tail_call;
 mod tls;
 mod variadic;
@@ -947,12 +948,9 @@ impl<'a> LowerCtx<'a> {
                         && let Some(cond_v) = self.can_fuse_select_cond(inst)
                     {
                         self.fused_select_conds.insert(cond_v);
-                    } else if inst.op == Opcode::VecSelect
-                        && let Some((mask_v, ..)) = simd::match_vec_minmax(self, inst)
-                    {
-                        self.fused_select_conds.insert(mask_v);
                     }
                 }
+                simd_zext::mark_fused_simd_insts(self, &inst_ids);
                 let term_idx = inst_ids.len().saturating_sub(1);
                 let fused_branch_cond_pos = self.find_fusible_branch_cmp(&inst_ids, term_idx);
                 // Sink pure live-out `Add/Sub(v, imm32)` increments past later same-block uses of `v`

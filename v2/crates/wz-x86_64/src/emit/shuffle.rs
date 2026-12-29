@@ -829,6 +829,22 @@ fn emit_one_shuffle_op(
                         return Ok(());
                     }
                 }
+                if width == VecWidth::V256
+                    && features.supports_avx2()
+                    && (*elem_bytes == 1 || *elem_bytes == 2)
+                    && byte_off < 32
+                {
+                    let qword = (byte_off / 8) as u8;
+                    let in_q = (byte_off % 8) as u8;
+                    asm.vpermq(dst, VecRm::Reg(sreg), qword * 0x55)?;
+                    let mut ctrl = vec![0u8; 32];
+                    for (i, slot) in ctrl.iter_mut().enumerate() {
+                        *slot = in_q + ((i as u8) % *elem_bytes);
+                    }
+                    let lbl = asm.add_const_pool(32, ctrl);
+                    asm.vpshufb(VecWidth::V256, dst, dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    return Ok(());
+                }
                 return Err(CodegenError::unsupported(
                     "non-zero lane broadcast without SSSE3",
                 ));
@@ -1062,6 +1078,38 @@ fn emit_one_shuffle_op(
                 asm.por(dst, VecRm::Reg(VEC_SCRATCH))?;
             } else {
                 return Err(CodegenError::unsupported("TwoSrcPshufbOr width"));
+            }
+            Ok(())
+        }
+        ShuffleOp::V256PackEvenWords => {
+            let mut mask = Vec::with_capacity(32);
+            for _ in 0..8 {
+                mask.extend_from_slice(&0x0000_FFFFu32.to_le_bytes());
+            }
+            let lbl = asm.add_const_pool(32, mask);
+            let mem = VecRm::Mem(Mem::rip_label(lbl));
+            if v0 == v1 {
+                asm.vpand(VecWidth::V256, dst, v0, mem)?;
+                asm.vpackusdw(VecWidth::V256, dst, dst, VecRm::Reg(dst))?;
+            } else if dst == v1 {
+                asm.vpand(VecWidth::V256, VEC_SCRATCH, v0, mem)?;
+                asm.vpand(VecWidth::V256, dst, v1, VecRm::Mem(Mem::rip_label(lbl)))?;
+                asm.vpackusdw(VecWidth::V256, dst, VEC_SCRATCH, VecRm::Reg(dst))?;
+            } else {
+                asm.vpand(VecWidth::V256, dst, v0, mem)?;
+                asm.vpand(VecWidth::V256, VEC_SCRATCH, v1, VecRm::Mem(Mem::rip_label(lbl)))?;
+                asm.vpackusdw(VecWidth::V256, dst, dst, VecRm::Reg(VEC_SCRATCH))?;
+            }
+            asm.vpermq(dst, VecRm::Reg(dst), 0xD8)?;
+            Ok(())
+        }
+        ShuffleOp::V256ZextWords { src, hi_half } => {
+            let sreg = pick_src(*src, v0, v1);
+            if *hi_half {
+                asm.vextracti128(VecRm::Reg(dst), sreg, 1)?;
+                asm.vpmovzxwd(VecWidth::V256, dst, VecRm::Reg(dst))?;
+            } else {
+                asm.vpmovzxwd(VecWidth::V256, dst, VecRm::Reg(sreg))?;
             }
             Ok(())
         }

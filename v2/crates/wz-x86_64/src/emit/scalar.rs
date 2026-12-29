@@ -151,10 +151,12 @@ pub(super) fn emit_scalar_inst(
         MKind::Ucomi { double } => {
             let (lhs, _) = use_vec(ctx, inst, 0)?;
             let (rhs, _) = use_vec(ctx, inst, 1)?;
-            if *double {
-                asm.ucomisd(lhs, VecRm::Reg(rhs))?;
-            } else {
-                asm.ucomiss(lhs, VecRm::Reg(rhs))?;
+            let rm = VecRm::Reg(rhs);
+            match (ctx.cfg.features.supports_avx(), *double) {
+                (true, true) => asm.vucomisd(lhs, rm)?,
+                (true, false) => asm.vucomiss(lhs, rm)?,
+                (false, true) => asm.ucomisd(lhs, rm)?,
+                (false, false) => asm.ucomiss(lhs, rm)?,
             }
             Ok(())
         }
@@ -482,7 +484,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecF32ToU8Sat { .. }
         | MKind::VecBf16Dot { .. }
         | MKind::VecSelect { .. }
-        | MKind::VecLoad { .. }
+        | MKind::VecLoad { .. } | MKind::VecLoadZext { .. }
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }
@@ -1463,38 +1465,50 @@ fn emit_scalar_fp(
         ScalarFpOp::Add | ScalarFpOp::Sub | ScalarFpOp::Mul | ScalarFpOp::Div => {
             let (lhs, _) = use_vec(ctx, inst, 0)?;
             let (rhs, _) = use_vec(ctx, inst, 1)?;
-            let commutative = matches!(op, ScalarFpOp::Add | ScalarFpOp::Mul);
-
-            let src_rhs = if dst == lhs {
-                rhs
-            } else if dst != rhs {
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
-                rhs
-            } else if commutative {
-                lhs
-            } else {
-                if !scratch_xmm_available(ctx) {
-                    return Err(CodegenError::new(
-                        "wz-x86_64: untied ScalarFp dst==rhs without scratch XMM".to_owned(),
-                    ));
+            if ctx.cfg.features.supports_avx() {
+                let rm = VecRm::Reg(rhs);
+                match (op, double) {
+                    (ScalarFpOp::Add, false) => asm.vaddss(dst, lhs, rm)?,
+                    (ScalarFpOp::Add, true) => asm.vaddsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Sub, false) => asm.vsubss(dst, lhs, rm)?,
+                    (ScalarFpOp::Sub, true) => asm.vsubsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Mul, false) => asm.vmulss(dst, lhs, rm)?,
+                    (ScalarFpOp::Mul, true) => asm.vmulsd(dst, lhs, rm)?,
+                    (ScalarFpOp::Div, false) => asm.vdivss(dst, lhs, rm)?,
+                    (ScalarFpOp::Div, true) => asm.vdivsd(dst, lhs, rm)?,
+                    _ => unreachable!(),
                 }
-                let scratch = VecReg::new(SCRATCH_VEC_IDX);
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, rhs)?;
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
-                scratch
-            };
-
-            let rm = VecRm::Reg(src_rhs);
-            match (op, double) {
-                (ScalarFpOp::Add, false) => asm.addss(dst, rm)?,
-                (ScalarFpOp::Add, true) => asm.addsd(dst, rm)?,
-                (ScalarFpOp::Sub, false) => asm.subss(dst, rm)?,
-                (ScalarFpOp::Sub, true) => asm.subsd(dst, rm)?,
-                (ScalarFpOp::Mul, false) => asm.mulss(dst, rm)?,
-                (ScalarFpOp::Mul, true) => asm.mulsd(dst, rm)?,
-                (ScalarFpOp::Div, false) => asm.divss(dst, rm)?,
-                (ScalarFpOp::Div, true) => asm.divsd(dst, rm)?,
-                _ => unreachable!(),
+            } else {
+                let src_rhs = if dst == lhs {
+                    rhs
+                } else if dst != rhs {
+                    emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
+                    rhs
+                } else if matches!(op, ScalarFpOp::Add | ScalarFpOp::Mul) {
+                    lhs
+                } else {
+                    if !scratch_xmm_available(ctx) {
+                        return Err(CodegenError::new(
+                            "wz-x86_64: untied ScalarFp dst==rhs without scratch XMM".to_owned(),
+                        ));
+                    }
+                    let scratch = VecReg::new(SCRATCH_VEC_IDX);
+                    emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, rhs)?;
+                    emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, lhs)?;
+                    scratch
+                };
+                let rm = VecRm::Reg(src_rhs);
+                match (op, double) {
+                    (ScalarFpOp::Add, false) => asm.addss(dst, rm)?,
+                    (ScalarFpOp::Add, true) => asm.addsd(dst, rm)?,
+                    (ScalarFpOp::Sub, false) => asm.subss(dst, rm)?,
+                    (ScalarFpOp::Sub, true) => asm.subsd(dst, rm)?,
+                    (ScalarFpOp::Mul, false) => asm.mulss(dst, rm)?,
+                    (ScalarFpOp::Mul, true) => asm.mulsd(dst, rm)?,
+                    (ScalarFpOp::Div, false) => asm.divss(dst, rm)?,
+                    (ScalarFpOp::Div, true) => asm.divsd(dst, rm)?,
+                    _ => unreachable!(),
+                }
             }
         }
         ScalarFpOp::Min | ScalarFpOp::Max => {
@@ -1601,49 +1615,47 @@ fn emit_scalar_fp(
         }
         ScalarFpOp::Sqrt => {
             let (src, _) = use_vec(ctx, inst, 0)?;
-            if double {
-                asm.sqrtsd(dst, VecRm::Reg(src))?;
-            } else {
-                asm.sqrtss(dst, VecRm::Reg(src))?;
+            match (ctx.cfg.features.supports_avx(), double) {
+                (true, true) => asm.vsqrtsd(dst, src, VecRm::Reg(src))?,
+                (true, false) => asm.vsqrtss(dst, src, VecRm::Reg(src))?,
+                (false, true) => asm.sqrtsd(dst, VecRm::Reg(src))?,
+                (false, false) => asm.sqrtss(dst, VecRm::Reg(src))?,
             }
         }
-        ScalarFpOp::Neg => {
+        ScalarFpOp::Neg | ScalarFpOp::Abs => {
             let (src, _) = use_vec(ctx, inst, 0)?;
-            if dst != src {
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, src)?;
-            }
+            let is_neg = op == ScalarFpOp::Neg;
             let mut mask = vec![0u8; 16];
             if double {
-                mask[..8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
-                let lbl = asm.add_const_pool(16, mask);
-                asm.xorpd(dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+                let bits = if is_neg { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 };
+                mask[..8].copy_from_slice(&bits.to_le_bytes());
             } else {
-                mask[..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
-                let lbl = asm.add_const_pool(16, mask);
-                asm.xorps(dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+                let bits = if is_neg { 0x8000_0000u32 } else { 0x7FFF_FFFFu32 };
+                mask[..4].copy_from_slice(&bits.to_le_bytes());
             }
-        }
-        ScalarFpOp::Abs => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            if dst != src {
-                emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, src)?;
-            }
-            let mut mask = vec![0u8; 16];
-            if double {
-                mask[..8].copy_from_slice(&0x7FFF_FFFF_FFFF_FFFFu64.to_le_bytes());
-                let lbl = asm.add_const_pool(16, mask);
-                asm.andpd(dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+            let rm = VecRm::Mem(Mem::rip_label(asm.add_const_pool(16, mask)));
+            if ctx.cfg.features.supports_avx() {
+                match (is_neg, double) {
+                    (true, true) => asm.vxorpd(VecWidth::V128, dst, src, rm)?,
+                    (true, false) => asm.vxorps(VecWidth::V128, dst, src, rm)?,
+                    (false, true) => asm.vandpd(VecWidth::V128, dst, src, rm)?,
+                    (false, false) => asm.vandps(VecWidth::V128, dst, src, rm)?,
+                }
             } else {
-                mask[..4].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
-                let lbl = asm.add_const_pool(16, mask);
-                asm.andps(dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+                if dst != src {
+                    emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, src)?;
+                }
+                match (is_neg, double) {
+                    (true, true) => asm.xorpd(dst, rm)?,
+                    (true, false) => asm.xorps(dst, rm)?,
+                    (false, true) => asm.andpd(dst, rm)?,
+                    (false, false) => asm.andps(dst, rm)?,
+                }
             }
         }
         ScalarFpOp::Nearest | ScalarFpOp::Floor | ScalarFpOp::Ceil | ScalarFpOp::Trunc => {
             if !ctx.cfg.features.sse41 {
-                return Err(CodegenError::unsupported(
-                    "scalar fp rounding without sse4.1",
-                ));
+                return Err(CodegenError::unsupported("scalar fp rounding without sse4.1"));
             }
             let (src, _) = use_vec(ctx, inst, 0)?;
             let imm = match op {
@@ -1653,10 +1665,11 @@ fn emit_scalar_fp(
                 ScalarFpOp::Trunc => 0x0Bu8,
                 _ => unreachable!(),
             };
-            if double {
-                asm.roundsd(dst, VecRm::Reg(src), imm)?;
-            } else {
-                asm.roundss(dst, VecRm::Reg(src), imm)?;
+            match (ctx.cfg.features.supports_avx(), double) {
+                (true, true) => asm.vroundsd(dst, src, VecRm::Reg(src), imm)?,
+                (true, false) => asm.vroundss(dst, src, VecRm::Reg(src), imm)?,
+                (false, true) => asm.roundsd(dst, VecRm::Reg(src), imm)?,
+                (false, false) => asm.roundss(dst, VecRm::Reg(src), imm)?,
             }
         }
         ScalarFpOp::Fma => {
@@ -1701,71 +1714,51 @@ fn emit_scalar_cvt(
     inst: Inst,
     kind: ScalarCvtKind,
 ) -> Result<(), CodegenError> {
+    let avx = ctx.cfg.features.supports_avx();
     match kind {
-        ScalarCvtKind::F32ToF64 => {
+        ScalarCvtKind::F32ToF64 | ScalarCvtKind::F64ToF32 => {
             let (src, _) = use_vec(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtss2sd(dst, VecRm::Reg(src))?;
+            match (avx, kind == ScalarCvtKind::F32ToF64) {
+                (true, true) => asm.vcvtss2sd(dst, src, VecRm::Reg(src))?,
+                (true, false) => asm.vcvtsd2ss(dst, src, VecRm::Reg(src))?,
+                (false, true) => asm.cvtss2sd(dst, VecRm::Reg(src))?,
+                (false, false) => asm.cvtsd2ss(dst, VecRm::Reg(src))?,
+            }
         }
-        ScalarCvtKind::F64ToF32 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.cvtsd2ss(dst, VecRm::Reg(src))?;
-        }
-        ScalarCvtKind::I32ToF32 | ScalarCvtKind::I64ToF32 => {
+        ScalarCvtKind::I32ToF32 | ScalarCvtKind::I64ToF32 | ScalarCvtKind::I32ToF64 | ScalarCvtKind::I64ToF64 => {
             let src = use_gpr(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
-            let size = if kind == ScalarCvtKind::I32ToF32 { GprSize::B32 } else { GprSize::B64 };
-            // The conversion keeps dst's upper bits, so clear it to avoid waiting on its old value.
-            asm.xorps(dst, VecRm::Reg(dst))?;
-            asm.cvtsi2ss(size, dst, GprRm::Reg(src))?;
+            let size = if matches!(kind, ScalarCvtKind::I32ToF32 | ScalarCvtKind::I32ToF64) { GprSize::B32 } else { GprSize::B64 };
+            let to_f64 = matches!(kind, ScalarCvtKind::I32ToF64 | ScalarCvtKind::I64ToF64);
+            if avx {
+                asm.vxorps(VecWidth::V128, dst, dst, VecRm::Reg(dst))?;
+                if to_f64 { asm.vcvtsi2sd(size, dst, dst, GprRm::Reg(src))?; } else { asm.vcvtsi2ss(size, dst, dst, GprRm::Reg(src))?; }
+            } else {
+                asm.xorps(dst, VecRm::Reg(dst))?;
+                if to_f64 { asm.cvtsi2sd(size, dst, GprRm::Reg(src))?; } else { asm.cvtsi2ss(size, dst, GprRm::Reg(src))?; }
+            }
         }
-        ScalarCvtKind::I32ToF64 | ScalarCvtKind::I64ToF64 => {
+        ScalarCvtKind::F32ToI32 | ScalarCvtKind::F32ToI64 | ScalarCvtKind::F64ToI32 | ScalarCvtKind::F64ToI64 => {
+            let (src, _) = use_vec(ctx, inst, 0)?;
+            let dst = def_gpr(ctx, inst, 0)?;
+            let size = if matches!(kind, ScalarCvtKind::F32ToI32 | ScalarCvtKind::F64ToI32) { GprSize::B32 } else { GprSize::B64 };
+            match (avx, matches!(kind, ScalarCvtKind::F64ToI32 | ScalarCvtKind::F64ToI64)) {
+                (true, true) => asm.vcvttsd2si(size, dst, VecRm::Reg(src))?,
+                (true, false) => asm.vcvttss2si(size, dst, VecRm::Reg(src))?,
+                (false, true) => asm.cvttsd2si(size, dst, VecRm::Reg(src))?,
+                (false, false) => asm.cvttss2si(size, dst, VecRm::Reg(src))?,
+            }
+        }
+        ScalarCvtKind::GprToXmm32 | ScalarCvtKind::GprToXmm64 => {
             let src = use_gpr(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
-            let size = if kind == ScalarCvtKind::I32ToF64 { GprSize::B32 } else { GprSize::B64 };
-            asm.xorps(dst, VecRm::Reg(dst))?;
-            asm.cvtsi2sd(size, dst, GprRm::Reg(src))?;
+            if kind == ScalarCvtKind::GprToXmm64 { asm.movq_to_xmm_vex(dst, GprRm::Reg(src), avx)?; } else { asm.movd_to_xmm_vex(dst, GprRm::Reg(src), avx)?; }
         }
-        ScalarCvtKind::F32ToI32 => {
+        ScalarCvtKind::XmmToGpr32 | ScalarCvtKind::XmmToGpr64 => {
             let (src, _) = use_vec(ctx, inst, 0)?;
             let dst = def_gpr(ctx, inst, 0)?;
-            asm.cvttss2si(GprSize::B32, dst, VecRm::Reg(src))?;
-        }
-        ScalarCvtKind::F32ToI64 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.cvttss2si(GprSize::B64, dst, VecRm::Reg(src))?;
-        }
-        ScalarCvtKind::F64ToI32 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.cvttsd2si(GprSize::B32, dst, VecRm::Reg(src))?;
-        }
-        ScalarCvtKind::F64ToI64 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.cvttsd2si(GprSize::B64, dst, VecRm::Reg(src))?;
-        }
-        ScalarCvtKind::GprToXmm32 => {
-            let src = use_gpr(ctx, inst, 0)?;
-            let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.movd_to_xmm(dst, GprRm::Reg(src))?;
-        }
-        ScalarCvtKind::GprToXmm64 => {
-            let src = use_gpr(ctx, inst, 0)?;
-            let (dst, _) = def_vec(ctx, inst, 0)?;
-            asm.movq_to_xmm(dst, GprRm::Reg(src))?;
-        }
-        ScalarCvtKind::XmmToGpr32 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.movd_from_xmm(GprRm::Reg(dst), src)?;
-        }
-        ScalarCvtKind::XmmToGpr64 => {
-            let (src, _) = use_vec(ctx, inst, 0)?;
-            let dst = def_gpr(ctx, inst, 0)?;
-            asm.movq_from_xmm(GprRm::Reg(dst), src)?;
+            if kind == ScalarCvtKind::XmmToGpr64 { asm.movq_from_xmm_vex(GprRm::Reg(dst), src, avx)?; } else { asm.movd_from_xmm_vex(GprRm::Reg(dst), src, avx)?; }
         }
         ScalarCvtKind::F16ToF32 => {
             if !(ctx.cfg.features.f16c && ctx.cfg.features.supports_avx()) {
@@ -1776,7 +1769,7 @@ fn emit_scalar_cvt(
             let src = use_gpr(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
             let scratch = VecReg::new(SCRATCH_VEC_IDX);
-            asm.movd_to_xmm(scratch, GprRm::Reg(src))?;
+            asm.vmovd_to_xmm(scratch, GprRm::Reg(src))?;
             asm.vcvtph2ps(VecWidth::V128, dst, VecRm::Reg(scratch))?;
         }
         ScalarCvtKind::F32ToF16 => {
@@ -1790,7 +1783,7 @@ fn emit_scalar_cvt(
             let scratch = VecReg::new(SCRATCH_VEC_IDX);
             // imm8 = 0 -> IEEE-754 Round to Nearest Even (RNE).
             asm.vcvtps2ph(VecWidth::V128, VecRm::Reg(scratch), src, 0)?;
-            asm.movd_from_xmm(GprRm::Reg(dst), scratch)?;
+            asm.vmovd_from_xmm(GprRm::Reg(dst), scratch)?;
         }
     }
     Ok(())
@@ -2276,33 +2269,22 @@ fn emit_load(
     if let Some(dst) = gpr_of(dst_preg) {
         emit_gpr_load(asm, size, signed, dst, mem)
     } else if let Some((dst, _)) = vec_reg_of(dst_preg) {
-        if dst.enc() >= 16 {
+        let avx = ctx.cfg.features.supports_avx();
+        let target = if dst.enc() >= 16 {
             if !scratch_xmm_available(ctx) {
-                return Err(CodegenError::new(
-                    "wz-x86_64: AVX-512VL scalar FP load needs scratch XMM".to_owned(),
-                ));
+                return Err(CodegenError::new("wz-x86_64: AVX-512VL scalar FP load needs scratch XMM".to_owned()));
             }
-            let scratch = VecReg::new(SCRATCH_VEC_IDX);
-            match size {
-                GprSize::B32 => asm.movss_rm(scratch, VecRm::Mem(mem))?,
-                GprSize::B64 => asm.movsd_rm(scratch, VecRm::Mem(mem))?,
-                _ => {
-                    return Err(CodegenError::new(format!(
-                        "wz-x86_64: unsupported scalar FP load size {size:?}"
-                    )));
-                }
-            }
-            emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, scratch)?;
+            VecReg::new(SCRATCH_VEC_IDX)
         } else {
-            match size {
-                GprSize::B32 => asm.movss_rm(dst, VecRm::Mem(mem))?,
-                GprSize::B64 => asm.movsd_rm(dst, VecRm::Mem(mem))?,
-                _ => {
-                    return Err(CodegenError::new(format!(
-                        "wz-x86_64: unsupported scalar FP load size {size:?}"
-                    )));
-                }
-            }
+            dst
+        };
+        match size {
+            GprSize::B32 => asm.movss_rm_vex(target, mem, avx)?,
+            GprSize::B64 => asm.movsd_rm_vex(target, mem, avx)?,
+            _ => return Err(CodegenError::new(format!("wz-x86_64: unsupported scalar FP load size {size:?}"))),
+        }
+        if dst.enc() >= 16 {
+            emit_vec_move(asm, ctx.cfg, VecWidth::V128, dst, target)?;
         }
         Ok(())
     } else {
@@ -2332,33 +2314,21 @@ fn emit_store(
         asm.mov_mr(size, mem, val)?;
         Ok(())
     } else if let Some((val, _)) = vec_reg_of(val_preg) {
-        if val.enc() >= 16 {
+        let avx = ctx.cfg.features.supports_avx();
+        let src = if val.enc() >= 16 {
             if !scratch_xmm_available(ctx) {
-                return Err(CodegenError::new(
-                    "wz-x86_64: AVX-512VL scalar FP store needs scratch XMM".to_owned(),
-                ));
+                return Err(CodegenError::new("wz-x86_64: AVX-512VL scalar FP store needs scratch XMM".to_owned()));
             }
             let scratch = VecReg::new(SCRATCH_VEC_IDX);
             emit_vec_move(asm, ctx.cfg, VecWidth::V128, scratch, val)?;
-            match size {
-                GprSize::B32 => asm.movss_mr(mem, scratch)?,
-                GprSize::B64 => asm.movsd_mr(mem, scratch)?,
-                _ => {
-                    return Err(CodegenError::new(format!(
-                        "wz-x86_64: unsupported scalar FP store size {size:?}"
-                    )));
-                }
-            }
+            scratch
         } else {
-            match size {
-                GprSize::B32 => asm.movss_mr(mem, val)?,
-                GprSize::B64 => asm.movsd_mr(mem, val)?,
-                _ => {
-                    return Err(CodegenError::new(format!(
-                        "wz-x86_64: unsupported scalar FP store size {size:?}"
-                    )));
-                }
-            }
+            val
+        };
+        match size {
+            GprSize::B32 => asm.movss_mr_vex(mem, src, avx)?,
+            GprSize::B64 => asm.movsd_mr_vex(mem, src, avx)?,
+            _ => return Err(CodegenError::new(format!("wz-x86_64: unsupported scalar FP store size {size:?}"))),
         }
         Ok(())
     } else {
@@ -2632,12 +2602,12 @@ fn emit_inline_fill_pattern(
                 CodegenError::new("wz-x86_64: InlineFill missing scratch xmm operand".to_owned())
             })?;
             asm.movzx(GprSize::B32, pat, GprSize::B8, GprRm::Reg(br))?;
-            asm.movq_to_xmm(v, GprRm::Reg(pat))?;
-            asm.punpcklbw(v, VecRm::Reg(v))?;
-            asm.punpcklwd(v, VecRm::Reg(v))?;
-            asm.pshufd(v, VecRm::Reg(v), 0)?;
+            asm.movq_to_xmm_vex(v, GprRm::Reg(pat), use_avx)?;
+            if use_avx { asm.vpunpcklbw(VecWidth::V128, v, v, VecRm::Reg(v))?; } else { asm.punpcklbw(v, VecRm::Reg(v))?; }
+            if use_avx { asm.vpunpcklwd(VecWidth::V128, v, v, VecRm::Reg(v))?; } else { asm.punpcklwd(v, VecRm::Reg(v))?; }
+            asm.pshufd_vex(v, VecRm::Reg(v), 0, use_avx)?;
             if need_gpr {
-                asm.movq_from_xmm(GprRm::Reg(pat), v)?;
+                asm.movq_from_xmm_vex(GprRm::Reg(pat), v, use_avx)?;
             }
         }
     }

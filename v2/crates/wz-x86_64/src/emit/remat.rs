@@ -490,7 +490,7 @@ fn emit_remat(
                     emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
                 } else if dv.enc() < 16 {
                     let lbl = asm.add_const_pool(4, bits.to_le_bytes().to_vec());
-                    asm.movss_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    asm.movss_rm_vex(dv, Mem::rip_label(lbl), cfg.features.supports_avx())?;
                 } else {
                     let mut buf = vec![0u8; 16];
                     buf[..4].copy_from_slice(&bits.to_le_bytes());
@@ -519,7 +519,7 @@ fn emit_remat(
                     emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
                 } else if dv.enc() < 16 {
                     let lbl = asm.add_const_pool(8, bits.to_le_bytes().to_vec());
-                    asm.movsd_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    asm.movsd_rm_vex(dv, Mem::rip_label(lbl), cfg.features.supports_avx())?;
                 } else {
                     let mut buf = vec![0u8; 16];
                     buf[..8].copy_from_slice(&bits.to_le_bytes());

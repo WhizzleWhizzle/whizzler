@@ -87,20 +87,20 @@ pub(super) fn emit_vec_reduce(
                 };
                 if lane == LaneType::I64 {
                     if sub == 0 {
-                        asm.movq_from_xmm(GprRm::Reg(target), q_reg)?;
+                        asm.movq_from_xmm_vex(GprRm::Reg(target), q_reg, f.supports_avx())?;
                     } else if f.sse41 {
-                        asm.pextrq(GprRm::Reg(target), q_reg, 1)?;
+                        asm.pextrq_vex(GprRm::Reg(target), q_reg, 1, f.supports_avx())?;
                     } else {
-                        asm.pshufd(t1, VecRm::Reg(q_reg), 0xEE)?;
-                        asm.movq_from_xmm(GprRm::Reg(target), t1)?;
+                        asm.pshufd_vex(t1, VecRm::Reg(q_reg), 0xEE, f.supports_avx())?;
+                        asm.movq_from_xmm_vex(GprRm::Reg(target), t1, f.supports_avx())?;
                     }
                 } else if sub == 0 {
-                    asm.movd_from_xmm(GprRm::Reg(target), q_reg)?;
+                    asm.movd_from_xmm_vex(GprRm::Reg(target), q_reg, f.supports_avx())?;
                 } else if f.sse41 {
-                    asm.pextrd(GprRm::Reg(target), q_reg, sub)?;
+                    asm.pextrd_vex(GprRm::Reg(target), q_reg, sub, f.supports_avx())?;
                 } else {
-                    asm.pshufd(t1, VecRm::Reg(q_reg), sub)?;
-                    asm.movd_from_xmm(GprRm::Reg(target), t1)?;
+                    asm.pshufd_vex(t1, VecRm::Reg(q_reg), sub, f.supports_avx())?;
+                    asm.movd_from_xmm_vex(GprRm::Reg(target), t1, f.supports_avx())?;
                 }
                 if !(q == 0 && sub == 0) {
                     asm.alu_rr(EncAluOp::Cmp, cmp_sz, dst, SCRATCH_GPR_EMIT)?;
@@ -222,9 +222,9 @@ pub(super) fn emit_vec_reduce(
 
     // SSE4.1 `phminposuw` computes the unsigned minimum of all 8×u16 lanes in one instruction.
     if op == VecReduceOp::UMin && lane == LaneType::I16 && f.sse41 {
-        asm.phminposuw(t1, VecRm::Reg(t1))?;
+        asm.phminposuw_vex(t1, VecRm::Reg(t1), f.supports_avx())?;
         let dst = gpr_op(alloc, inst_id, 1)?;
-        asm.pextrw(GprRm::Reg(dst), t1, 0)?;
+        asm.pextrw_vex(GprRm::Reg(dst), t1, 0, f.supports_avx())?;
         return Ok(());
     }
 
@@ -240,7 +240,7 @@ pub(super) fn emit_vec_reduce(
     match lane {
         LaneType::I64 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
-            asm.movq_from_xmm(GprRm::Reg(dst), t1)?;
+            asm.movq_from_xmm_vex(GprRm::Reg(dst), t1, f.supports_avx())?;
             return Ok(());
         }
         LaneType::F64 => {
@@ -262,7 +262,7 @@ pub(super) fn emit_vec_reduce(
     match lane {
         LaneType::I32 => {
             let dst = gpr_op(alloc, inst_id, 1)?;
-            asm.movd_from_xmm(GprRm::Reg(dst), t1)?;
+            asm.movd_from_xmm_vex(GprRm::Reg(dst), t1, f.supports_avx())?;
             return Ok(());
         }
         LaneType::F32 => {
@@ -283,7 +283,7 @@ pub(super) fn emit_vec_reduce(
 
     if lane == LaneType::I16 {
         let dst = gpr_op(alloc, inst_id, 1)?;
-        asm.pextrw(GprRm::Reg(dst), t1, 0)?;
+        asm.pextrw_vex(GprRm::Reg(dst), t1, 0, f.supports_avx())?;
         if sse2_bias.is_some() {
             asm.alu_ri(EncAluOp::Xor, GprSize::B32, GprRm::Reg(dst), 0x8000)?;
         }
@@ -293,7 +293,7 @@ pub(super) fn emit_vec_reduce(
     if lane == LaneType::I8 {
         // 2B -> 1B in GPR (`dst = byte0`, `SCRATCH_GPR_EMIT = byte1`).
         let dst = gpr_op(alloc, inst_id, 1)?;
-        asm.pextrw(GprRm::Reg(dst), t1, 0)?;
+        asm.pextrw_vex(GprRm::Reg(dst), t1, 0, f.supports_avx())?;
         asm.mov_rr(GprSize::B32, SCRATCH_GPR_EMIT, dst)?;
         asm.shift_imm(EncShiftOp::Shr, GprSize::B32, GprRm::Reg(SCRATCH_GPR_EMIT), 8)?;
         match op {

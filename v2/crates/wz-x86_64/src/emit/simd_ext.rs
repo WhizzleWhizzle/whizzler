@@ -16,13 +16,14 @@ use crate::CodegenError;
 use crate::enc::Assembler;
 use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{EvexMask, Gpr, GprRm, GprSize, Mem, VecReg, VecRm, VecWidth};
+use crate::frame::FrameLayout;
 use crate::regs::SCRATCH_KREG;
-use crate::vcode::VecArithOp;
+use crate::vcode::{VAddr, VecArithOp};
 
 use super::shuffle::{
     emit_evex_rr, emit_evex_vpshufb_rr, emit_evex_vshufi32x4, emit_vec_mov, emit_vec_zero,
 };
-use super::{VEC_SCRATCH, splat_lane_bytes, vec_op};
+use super::{VEC_SCRATCH, addr_op_count, resolve_vaddr, splat_lane_bytes, vec_op};
 
 // =============================================================================
 // Raw SSE4.1 / VEX3 / EVEX reg-reg rounding helpers
@@ -1269,5 +1270,41 @@ pub(super) fn emit_v512_i8_shift(
     }
 
     asm.evex_vpord(evex, dst, t1, VecRm::Reg(t2))?;
+    Ok(())
+}
+
+/// Emits a zero-extending vector load (`(v)pmovzxbd` / `vpmovzxbw` / `vpmovzxwd`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_load_zext(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    frame: &FrameLayout,
+    width: VecWidth,
+    src_lane: LaneType,
+    dst_lane: LaneType,
+    addr: VAddr,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let mem = resolve_vaddr(addr, alloc, inst_id, frame)?;
+    let (dst, _) = vec_op(alloc, inst_id, addr_op_count(addr))?;
+    match (src_lane, dst_lane) {
+        (LaneType::I8, LaneType::I32) => {
+            if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) {
+                asm.vpmovzxbd(width, dst, VecRm::Mem(mem))?;
+            } else if width == VecWidth::V128 && f.sse41 {
+                asm.pmovzxbd(dst, VecRm::Mem(mem))?;
+            } else {
+                return Err(CodegenError::unsupported("VecLoadZext I8->I32"));
+            }
+        }
+        (LaneType::I8, LaneType::I16) if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) => {
+            asm.vpmovzxbw(width, dst, VecRm::Mem(mem))?;
+        }
+        (LaneType::I16, LaneType::I32) if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) => {
+            asm.vpmovzxwd(width, dst, VecRm::Mem(mem))?;
+        }
+        _ => return Err(CodegenError::unsupported("VecLoadZext lane conversion")),
+    }
     Ok(())
 }

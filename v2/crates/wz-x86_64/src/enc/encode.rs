@@ -298,17 +298,17 @@ impl<'a> GprOp<'a> {
 
 /// Internal specification for a VEX-encoded instruction.
 #[derive(Copy, Clone)]
-struct VexSpec {
+pub(super) struct VexSpec {
     /// Opcode map: `1 = 0F`, `2 = 0F38`, `3 = 0F3A`.
-    map: u8,
+    pub(super) map: u8,
     /// Mandatory prefix: `0 = none`, `1 = 66`, `2 = F3`, `3 = F2`.
-    pp: u8,
+    pub(super) pp: u8,
     /// Vector length bit (`false = 128/L0`, `true = 256/L1`).
-    l: bool,
+    pub(super) l: bool,
     /// `VEX.W` bit.
-    w: bool,
+    pub(super) w: bool,
     /// Opcode byte.
-    opcode: u8,
+    pub(super) opcode: u8,
 }
 
 /// Internal specification for width-parameterized VEX vector instructions.
@@ -437,7 +437,7 @@ impl Encoder {
     }
 
     #[inline]
-    fn push_u8(&mut self, b: u8) {
+    pub(super) fn push_u8(&mut self, b: u8) {
         self.buf.push(b);
     }
 
@@ -476,7 +476,7 @@ impl Encoder {
     }
 
     #[inline]
-    fn emit_modrm_reg(&mut self, reg_low3: u8, rm_low3: u8) {
+    pub(super) fn emit_modrm_reg(&mut self, reg_low3: u8, rm_low3: u8) {
         self.push_u8(0xC0 | ((reg_low3 & 7) << 3) | (rm_low3 & 7));
     }
 
@@ -688,7 +688,7 @@ impl Encoder {
     }
 
     /// Emits a legacy SSE/SSE2/SSSE3/SSE4 instruction (`VecReg` reg, `VecRm` rm).
-    fn emit_sse_vec_rm(
+    pub(super) fn emit_sse_vec_rm(
         &mut self,
         prefix: Option<u8>,
         rex_w: bool,
@@ -727,7 +727,7 @@ impl Encoder {
     }
 
     /// Emits a 2-byte VEX2 (`0xC5`) or 3-byte VEX3 (`0xC4`) prefix with automatic selection.
-    fn emit_vex_prefix(
+    pub(super) fn emit_vex_prefix(
         &mut self,
         spec: VexSpec,
         r_bit: bool,
@@ -763,7 +763,7 @@ impl Encoder {
     }
 
     /// Emits a VEX instruction with `VecReg` reg, optional `VecReg` vvvv, and `VecRm` rm.
-    fn emit_vex_vec_rm(
+    pub(super) fn emit_vex_vec_rm(
         &mut self,
         spec: VexSpec,
         reg: VecReg,
@@ -796,7 +796,7 @@ impl Encoder {
     }
 
     /// Emits a VEX instruction with GPR operands (BMI1 / BMI2).
-    fn emit_vex_gpr_rm(
+    pub(super) fn emit_vex_gpr_rm(
         &mut self,
         spec: VexSpec,
         reg_low3: u8,
@@ -2427,7 +2427,7 @@ impl Encoder {
         self.emit_vex_gpr_rm(spec, dst.low3(), dst.high_bit(), ctrl.enc(), src)
     }
 
-    fn emit_vex_gpr_rm_imm(
+    pub(super) fn emit_vex_gpr_rm_imm(
         &mut self,
         spec: VexSpec,
         reg_low3: u8,
@@ -7358,7 +7358,7 @@ fn encode_disp(disp: i32, base_is_rbp_or_r13: bool, disp8_scale: Option<i32>) ->
 }
 
 #[inline]
-fn check_legacy_vec_reg(reg: VecReg) -> Result<(), EncodeError> {
+pub(super) fn check_legacy_vec_reg(reg: VecReg) -> Result<(), EncodeError> {
     if reg.enc() >= 16 {
         Err(EncodeError::VecRegRequiresEvex { reg })
     } else {
@@ -7376,7 +7376,7 @@ fn check_evex_vec_reg(reg: VecReg) -> Result<(), EncodeError> {
 }
 
 #[inline]
-fn vex_l(width: VecWidth) -> Result<bool, EncodeError> {
+pub(super) fn vex_l(width: VecWidth) -> Result<bool, EncodeError> {
     match width {
         VecWidth::V128 => Ok(false),
         VecWidth::V256 => Ok(true),

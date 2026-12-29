@@ -200,6 +200,7 @@ pub enum VecArithOp {
     Abs,
     Swizzle,
     SwizzleInLane16,
+    SwizzleVpermd,
     Floor,
     Ceil,
     Trunc,
@@ -930,6 +931,13 @@ pub enum MKind {
         aligned: bool,
         addr: VAddr,
     },
+    /// Zero-extending vector memory load (`(v)pmovzxbd`/`vpmovzxbw`/`vpmovzxwd`).
+    VecLoadZext {
+        width: VecWidth,
+        src_lane: LaneType,
+        dst_lane: LaneType,
+        addr: VAddr,
+    },
     /// Vector memory store (`vmovdqu`/`vmovdqa`/`vmovups`/`vmovaps`).
     VecStore {
         width: VecWidth,
@@ -1148,6 +1156,7 @@ impl MKind {
             | MKind::LockRmw128 { addr, .. }
             | MKind::LeaMem { addr }
             | MKind::VecLoad { addr, .. }
+            | MKind::VecLoadZext { addr, .. }
             | MKind::VecStore { addr, .. } => Some(addr),
             _ => None,
         }

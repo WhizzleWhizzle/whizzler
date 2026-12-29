@@ -362,7 +362,6 @@ impl FunctionPass for HeapOptPass {
             }
         }
         let has_any_call = !func.aux_calls.is_empty();
-        let mut has_alloc_only = false;
         let mut has_alloc_or_zeroed = false;
         let mut has_dealloc_call = false;
         let mut has_cold_callee = false;
@@ -375,15 +374,10 @@ impl FunctionPass for HeapOptPass {
                     && (!s.cold_or_no_inline.is_empty() || !s.buffer_only_drop_glue.is_empty());
                 if any_alloc_in_mod || need_cold {
                     for cd in &func.aux_calls {
-                        let CallTarget::Direct(callee) = cd.target else {
-                            continue;
-                        };
+                        let CallTarget::Direct(callee) = cd.target else { continue };
                         if any_alloc_in_mod {
-                            if !has_alloc_only && s.alloc_callees.contains(&callee) {
-                                has_alloc_only = true;
-                                has_alloc_or_zeroed = true;
-                            } else if !has_alloc_or_zeroed
-                                && s.alloc_zeroed_callees.contains(&callee)
+                            if !has_alloc_or_zeroed
+                                && (s.alloc_callees.contains(&callee) || s.alloc_zeroed_callees.contains(&callee))
                             {
                                 has_alloc_or_zeroed = true;
                             } else if !has_dealloc_call && s.dealloc_callees.contains(&callee) {
@@ -392,8 +386,7 @@ impl FunctionPass for HeapOptPass {
                         }
                         if need_cold
                             && !has_cold_callee
-                            && (s.cold_or_no_inline.contains(&callee)
-                                || s.buffer_only_drop_glue.contains(&callee))
+                            && (s.cold_or_no_inline.contains(&callee) || s.buffer_only_drop_glue.contains(&callee))
                         {
                             has_cold_callee = true;
                         }
@@ -401,20 +394,10 @@ impl FunctionPass for HeapOptPass {
                 }
             } else {
                 for cd in &func.aux_calls {
-                    let CallTarget::Direct(callee) = cd.target else {
-                        continue;
-                    };
+                    let CallTarget::Direct(callee) = cd.target else { continue };
                     match classify_callee_allocator(module, callee) {
-                        Some(AllocatorKind::Alloc) => {
-                            has_alloc_only = true;
-                            has_alloc_or_zeroed = true;
-                        }
-                        Some(AllocatorKind::AllocZeroed) => {
-                            has_alloc_or_zeroed = true;
-                        }
-                        Some(AllocatorKind::Dealloc) => {
-                            has_dealloc_call = true;
-                        }
+                        Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed) => has_alloc_or_zeroed = true,
+                        Some(AllocatorKind::Dealloc) => has_dealloc_call = true,
                         _ => {}
                     }
                     if has_cold_slot_shape
@@ -485,7 +468,7 @@ impl FunctionPass for HeapOptPass {
 
         let can_dead_vec = has_24b_slot && has_alloc_or_zeroed;
         let can_vecdeque = has_32b_slot && has_dealloc_call && func.blocks.len() >= 2;
-        let can_alloc_cache = has_alloc_only && has_dealloc_call && func.blocks.len() >= 2;
+        let can_alloc_cache = has_alloc_or_zeroed && has_dealloc_call && func.blocks.len() >= 2;
         let can_cold_slot = has_cold_slot_shape
             && has_any_call
             && (has_cold_callee || func.blocks.iter().any(|b| b.cold));
@@ -560,25 +543,23 @@ impl FunctionPass for HeapOptPass {
             }
         }
 
-        // 3B. Ownership-transferring 1-slot loop allocation cache (`___rust_alloc` / `___rust_dealloc`).
+        // 3B. Ownership-transferring 1-slot loop allocation cache (`___rust_alloc[_zeroed]` / `___rust_dealloc`).
         if can_alloc_cache {
-            let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
-            let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
-            let loops = cached_loops.get_or_insert_with(|| LoopForest::compute(func, cfg_info, dom));
-            if !loops.loops.is_empty()
-                && cache_loop_alloc_pairs(
-                    func,
-                    module,
-                    summary_ref,
-                    effects.as_deref(),
-                    cfg_info,
-                    dom,
-                    loops,
-                )
-            {
+            for _ in 0..4 {
+                let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+                let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
+                let loops = cached_loops.get_or_insert_with(|| LoopForest::compute(func, cfg_info, dom));
+                if loops.loops.is_empty()
+                    || !cache_loop_alloc_pairs(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops)
+                {
+                    break;
+                }
                 if prune_dead_blocks_and_eh_pads(func).is_none() {
                     func.recompute_cfg();
                 }
+                cached_cfg = None;
+                cached_dom = None;
+                cached_loops = None;
                 any_changed = true;
             }
         }
@@ -3052,44 +3033,27 @@ fn cache_loop_alloc_pairs(
         };
         let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
 
-        // Find candidate extern `___rust_alloc(byte_size, align)` sites inside `loop_blocks`.
+        // Find candidate extern `___rust_alloc[_zeroed](byte_size, align)` sites inside `loop_blocks`.
         for &alloc_iid in &live_insts {
             let alloc_bb = func.inst_links[alloc_iid.index()].block;
-            if !loop_blocks.contains(&alloc_bb) {
+            if !loop_blocks.contains(&alloc_bb) || func.blocks[alloc_bb.index()].cold {
                 continue;
             }
             let alloc_inst = func.insts[alloc_iid.index()];
-            if !matches!(alloc_inst.op, Opcode::Call | Opcode::Invoke)
-                || alloc_inst.result.is_invalid()
-            {
+            if !matches!(alloc_inst.op, Opcode::Call | Opcode::Invoke) || alloc_inst.result.is_invalid() {
                 continue;
             }
-            let Some(cd) = func.aux_calls.get(alloc_inst.aux as usize) else {
-                continue;
+            let Some(cd) = func.aux_calls.get(alloc_inst.aux as usize) else { continue };
+            let CallTarget::Direct(callee_id) = cd.target else { continue };
+            let is_zeroed = match classify_callee_allocator(module, callee_id) {
+                Some(AllocatorKind::Alloc) => false,
+                Some(AllocatorKind::AllocZeroed) => true,
+                _ => continue,
             };
-            let CallTarget::Direct(callee_id) = cd.target else {
-                continue;
-            };
-            // Strictly uninitialized `Alloc` only (reusing uninitialized bytes from a prior
-            // iteration is sound for `Alloc`, NOT for `AllocZeroed`!).
-            if classify_callee_allocator(module, callee_id) != Some(AllocatorKind::Alloc) {
-                continue;
-            }
             if try_cache_single_alloc_in_loop(
-                func,
-                module,
-                summary,
-                effects,
-                cfg_info,
-                lp,
-                &loop_blocks,
-                ph,
-                exit_bb,
-                alloc_bb,
-                alloc_iid,
+                func, module, summary, effects, cfg_info, lp, &loop_blocks, ph, exit_bb, alloc_bb, alloc_iid, is_zeroed,
             ) {
                 changed = true;
-                // Recompute loop/CFG on next iteration if more exist; one per pass is clean.
                 return changed;
             }
         }
@@ -3110,6 +3074,7 @@ fn try_cache_single_alloc_in_loop(
     exit_bb: BlockId,
     alloc_bb: BlockId,
     alloc_iid: InstId,
+    is_zeroed: bool,
 ) -> bool {
     let alloc_inst = func.insts[alloc_iid.index()];
     if alloc_inst.op == Opcode::Invoke {
@@ -3312,7 +3277,7 @@ fn try_cache_single_alloc_in_loop(
     insert_store_before(func, init_before, ph_ca, zero_i64, 8);
 
     //    (b) Rewrite `alloc_iid` to check `(c_ptr != null && c_sz == byte_size && c_al == align)`.
-    rewrite_alloc_with_cache(func, alloc_bb, alloc_iid, c_ptr_slot, c_sz_slot, c_al_slot);
+    rewrite_alloc_with_cache(func, alloc_bb, alloc_iid, c_ptr_slot, c_sz_slot, c_al_slot, is_zeroed);
 
     //    (c) Rewrite each `dealloc_iid` to stash `(d_ptr, d_sz, d_al)` when `c_ptr == null`.
     //        Re-read each instruction's current block because `rewrite_alloc_with_cache` (or an
@@ -3615,6 +3580,7 @@ fn rewrite_alloc_with_cache(
     c_ptr_slot: SlotId,
     c_sz_slot: SlotId,
     c_al_slot: SlotId,
+    is_zeroed: bool,
 ) {
     let alloc_inst = func.insts[alloc_iid.index()];
     let orig_res = alloc_inst.result;
@@ -3698,9 +3664,15 @@ fn rewrite_alloc_with_cache(
     let ok_all = append_binop(func, alloc_bb, Opcode::And, TypeId::I1, ok_12, ok_al);
     append_branch(func, alloc_bb, ok_all, hit_bb, miss_bb);
 
-    // `hit_bb`: null out `c_ptr_slot` (transfer ownership out of cache) and jump to `merge_bb`.
+    // `hit_bb`: null out `c_ptr_slot`, zero-fill on `AllocZeroed` hit, and jump to `merge_bb`.
     let null_p = append_const_zero(func, hit_bb, TypeId::PTR);
     append_store(func, hit_bb, cp_addr, null_p, 8);
+    if is_zeroed {
+        let z8 = append_const_zero(func, hit_bb, TypeId::I8);
+        let a = const_int_of(func, align).and_then(|(v, _)| u32::try_from(v).ok()).filter(|a| a.is_power_of_two()).unwrap_or(1).min(64);
+        let (ms, ml) = func.push_operands(&[cp.raw(), z8.raw(), byte_size.raw(), a]);
+        func.append_inst(hit_bb, Inst { op: Opcode::Memset, flags: InstFlags::NONE, result: ValueId::INVALID, ops_start: ms, ops_len: ml, aux: 0 });
+    }
     append_jump(func, hit_bb, merge_bb);
 
     // `merge_bb`: `p_merged = phi [hit_bb: cp], [miss_bb: orig_res]`.
