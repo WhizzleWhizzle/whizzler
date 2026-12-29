@@ -154,6 +154,45 @@ class LiveRecovery(unittest.TestCase):
         self.check_patch(d.wait("Patched "), 2)
         self.check_prices(2301, 1201)
 
+    @unittest.skipUnless(os.name == "posix", "requires Unix handoff sockets")
+    def test_live_successor_closing_before_ready_preserves_state_then_edit_and_undo(self):
+        d = self.driver
+        main = self.price.with_name("main.rs")
+        original = main.read_bytes()
+        entry = b"fn main() -> io::Result<()> {"
+        self.assertEqual(original.count(entry), 1)
+        # A new static forces True Restart. Keep the socket alive for accept
+        # on macOS, but deliver EOF after HELLO without sending READY.
+        failing = original.replace(entry, b'''static HANDOFF_ENV: &str = "WHIZZLER_HANDOFF_SOCK";
+
+fn main() -> io::Result<()> {
+    if let Some(path) = env::var_os(HANDOFF_ENV) {
+        use std::io::Write;
+        let mut stream = std::os::unix::net::UnixStream::connect(path)?;
+        let generation = env::var("WHIZZLER_LIVE_GENERATION").unwrap();
+        writeln!(stream, "HELLO {} {generation}", process::id())?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return Ok(());
+    }''')
+        warning = (
+            "[wz warn] revision 2 rejected cutover (successor closed handoff before READY); "
+            "keeping active live-cli running"
+        )
+        d.expected_failure = re.compile(re.escape(warning))
+        save(self.work, {main: failing})
+        d.wait(warning)
+        self.assertTrue(d.refusal)
+        self.check_prices(2301, 1201)
+
+        d.refusal = None
+        save(self.work, {main: original, **self.cli.edit(True)})
+        self.check_patch(d.wait("Patched "), 1)
+        self.check_prices(2302, 1201)
+        save(self.work, self.cli.edit(False))
+        self.check_patch(d.wait("Patched "), 2)
+        self.check_prices(2301, 1201)
+
     def test_burst_only_publishes_last_save(self):
         d = self.driver
         for fee in (b"2311", b"2322", b"2333"):
