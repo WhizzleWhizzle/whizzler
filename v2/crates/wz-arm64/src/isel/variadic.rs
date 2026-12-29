@@ -145,7 +145,11 @@ impl Lower<'_> {
             let ty = f.sig.params[i];
             let skip_zext = f.sig.param_attr(i).ext == wz_ir::AbiExt::Zext;
             let regs = match int_bits(ty) {
-                Some(b) if b < 32 && skip_zext => vec![self.zext_from(regs[0], 32)],
+                Some(b) if b < 32 && skip_zext => {
+                    let cleared = self.zext_from(regs[0], 32);
+                    self.narrow_args.push(cleared);
+                    vec![cleared]
+                }
                 Some(b) if b < 64 => vec![self.zext_from(regs[0], b)],
                 _ => regs,
             };
