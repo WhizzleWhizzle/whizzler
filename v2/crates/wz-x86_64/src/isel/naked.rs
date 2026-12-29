@@ -83,6 +83,8 @@ pub(super) fn lower_naked_function(
         cur_mblock: 0,
         fused_branch_cc: None,
         fused_select_conds: FxHashSet::default(),
+        live_select_flags: None,
+        sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),

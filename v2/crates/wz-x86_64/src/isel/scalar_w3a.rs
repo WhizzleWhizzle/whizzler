@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::abi::{ArgLoc, plan_call_abi};
-use wz_ir::Signature;
+use rustc_hash::FxHashMap;
+use wz_ir::{InstId, Signature};
 use wz_target::Os;
 
 /// Returns `true` when 128-bit atomics must lower to GCC/LLVM `__atomic_*_16` libcalls
@@ -763,8 +764,381 @@ pub(super) fn lower_resume(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Cod
     Ok(())
 }
 
-/// Strength-reduces constant non-power-of-two `i32`/`i64` div/rem using exact
-/// Granlund–Montgomery / Hacker's Delight magic multipliers, avoiding `div`/`idiv`.
+/// Returns `true` if `sel_inst` is a scalar (or scalar-pair) `Select` whose condition
+/// can be lowered via `emit_select_cond_flags` + `CmovCc` / `SetCc` without clobbering EFLAGS.
+fn is_fusable_select(ctx: &LowerCtx<'_>, sel_inst: Inst) -> Option<ValueId> {
+    if sel_inst.op != Opcode::Select {
+        return None;
+    }
+    let sel_ty = ctx.result_ty(sel_inst);
+    let pair_ok = sel_ty.pair_elements().is_some_and(|(a, b)| {
+        !a.is_vec() && a != TypeId::F128 && !b.is_vec() && b != TypeId::F128
+    });
+    if !((!sel_ty.is_vec() && sel_ty != TypeId::F128 && sel_ty.pair_elements().is_none())
+        || pair_ok)
+    {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&sel_inst);
+    if ops.len() < 3 {
+        return None;
+    }
+    let cond_v = ValueId::new(ops[0]);
+    if ValueId::new(ops[1]) == cond_v || ValueId::new(ops[2]) == cond_v {
+        return None;
+    }
+    Some(cond_v)
+}
+
+/// Checks whether `cond_v` is a same-block scalar `ICmp` or single-`Cc` `FCmp`
+/// eligible to fuse directly into `Select`'s `CmovCc` without materializing a boolean GPR.
+fn is_fusable_select_cmp_def(ctx: &LowerCtx<'_>, cond_v: ValueId) -> bool {
+    let Some(def) = ctx.same_block_def(cond_v) else {
+        return false;
+    };
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return false;
+    }
+    let lhs_ty = ctx.val_ty(ValueId::new(dops[0]));
+    match def.op {
+        Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
+        Opcode::FCmp if matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64) => {
+            matches!(
+                FCmpPred::from_u16(def.aux),
+                Some(
+                    FCmpPred::Ogt
+                        | FCmpPred::Oge
+                        | FCmpPred::Olt
+                        | FCmpPred::Ole
+                        | FCmpPred::Ult
+                        | FCmpPred::Ule
+                        | FCmpPred::Ugt
+                        | FCmpPred::Uge
+                        | FCmpPred::Ord
+                        | FCmpPred::Uno
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Marks same-block scalar `ICmp`/`FCmp` results whose uses are all eligible `Select`s
+/// in the current block (including multi-select argmin/argmax chains sharing one comparison
+/// across a flag-preserving span) so they fuse directly into `cmp`/`ucomi` + `cmovcc`s.
+pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids: &[InstId]) {
+    let mut cond_uses: FxHashMap<ValueId, (u32, usize, usize)> = FxHashMap::default();
+    for (pos, &iid) in inst_ids.iter().enumerate() {
+        let inst = ctx.func.insts[iid.index()];
+        if let Some(cond_v) = is_fusable_select(ctx, inst) {
+            cond_uses
+                .entry(cond_v)
+                .and_modify(|e| {
+                    e.0 += 1;
+                    e.2 = pos;
+                })
+                .or_insert((1, pos, pos));
+        }
+    }
+    for (cond_v, (uses, first_pos, last_pos)) in cond_uses {
+        let total = ctx.total_uses.get(cond_v.index()).copied().unwrap_or(0);
+        if uses == 0 || uses != total || !is_fusable_select_cmp_def(ctx, cond_v) {
+            continue;
+        }
+        if uses == 1 {
+            ctx.fused_select_conds.insert(cond_v);
+            continue;
+        }
+        // For multi-select conditions (e.g. argmin updating both `best_val` and `best_idx`),
+        // fuse when all instructions between the first and last `Select` preserve EFLAGS so
+        // the comparison is emitted once and reused by every `CmovCc`.
+        let clean_span = inst_ids[first_pos..=last_pos].iter().all(|&mid_id| {
+            let mid = ctx.func.insts[mid_id.index()];
+            match mid.op {
+                Opcode::Select => is_fusable_select(ctx, mid) == Some(cond_v),
+                Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::ConstVec
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal => true,
+                Opcode::Load => {
+                    !mid.flags.contains(InstFlags::VOLATILE) && !ctx.result_ty(mid).is_vec()
+                }
+                _ => false,
+            }
+        });
+        if clean_span {
+            ctx.fused_select_conds.insert(cond_v);
+        }
+    }
+}
+
+/// Emits (or reuses cached live EFLAGS from) the comparison feeding a `Select` instruction.
+pub(super) fn emit_select_cond_flags(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+) -> Result<Cc, CodegenError> {
+    if let Some((live_cond, live_cc)) = ctx.live_select_flags
+        && live_cond == cond_v
+    {
+        return Ok(live_cc);
+    }
+    let cc = if ctx.fused_select_conds.contains(&cond_v) {
+        let cond_def = ctx
+            .same_block_def(cond_v)
+            .expect("fused select condition must be defined in the same block");
+        match cond_def.op {
+            Opcode::ICmp => emit_scalar_icmp_flags(ctx, cond_def)?,
+            Opcode::FCmp => try_emit_scalar_fcmp_single_cc_flags(ctx, cond_def)?.ok_or_else(|| {
+                    CodegenError::new("wz-x86_64: fused select FCmp is not single-cc".to_owned())
+                })?,
+            _ => unreachable!("only ICmp/FCmp can be fused into Select"),
+        }
+    } else {
+        let cond = ctx.val_reg(cond_v)?;
+        ctx.vcode.push_inst(
+            MKind::Test {
+                size: GprSize::B8,
+                imm: Some(1),
+            },
+            &[use_any(cond)],
+        );
+        Cc::Ne
+    };
+    ctx.live_select_flags = Some((cond_v, cc));
+    Ok(cc)
+}
+
+/// Returns `true` if every emitted machine instruction in `insts` preserves x86-64 EFLAGS.
+pub(in super::super) fn all_preserve_eflags(insts: &[crate::vcode::MInst]) -> bool {
+    insts.iter().all(|mi| {
+        matches!(
+            mi.kind,
+            MKind::Nop
+                | MKind::Copy
+                | MKind::MovImm { .. }
+                | MKind::MovExtend { .. }
+                | MKind::Load { .. }
+                | MKind::Store { .. }
+                | MKind::LeaMem { .. }
+                | MKind::LeaSlot { .. }
+                | MKind::LeaSym { .. }
+                | MKind::CmovCc { .. }
+                | MKind::SetCc { .. }
+        )
+    })
+}
+
+/// Strength-reduces constant power-of-two (and `+/-1`) `i32`/`i64` div/rem without `div`/`idiv`.
+///
+/// For signed `d = +/-2^k` (`1 <= k <= bits - 2`), caches the rounding-adjusted dividend
+/// `adj = (lhs >= 0) ? lhs : (lhs + 2^k - 1)` per `(lhs, size, k)` within the current block so
+/// paired `x / 2^k` and `x % 2^k` share the `lea + test + cmovns` bias adjustment.
+#[allow(clippy::too_many_arguments)]
+fn try_lower_pow2_div_rem(
+    ctx: &mut LowerCtx<'_>,
+    size: GprSize,
+    bits: u32,
+    signed: bool,
+    want_rem: bool,
+    lhs_v: ValueId,
+    raw_d: u64,
+    result_v: ValueId,
+) -> Result<bool, CodegenError> {
+    if !signed {
+        let d = if bits == 32 {
+            u64::from(raw_d as u32)
+        } else {
+            raw_d
+        };
+        if d == 0 || !d.is_power_of_two() {
+            return Ok(false);
+        }
+        let lhs = ctx.val_reg(lhs_v)?;
+        let dst = ctx.val_reg(result_v)?;
+        if d == 1 {
+            if want_rem {
+                ctx.vcode
+                    .push_inst(MKind::MovImm { size, imm: 0 }, &[def_any(dst)]);
+            } else {
+                ctx.vcode
+                    .push_inst(MKind::Copy, &[use_any(lhs), def_any(dst)]);
+            }
+            return Ok(true);
+        }
+        let k = d.trailing_zeros();
+        if !want_rem {
+            ctx.vcode.push_inst(
+                MKind::AluRI {
+                    op: AluOp::Shr,
+                    size,
+                    imm: k as i32,
+                },
+                &[use_any(lhs), def_tied(dst, 0)],
+            );
+        } else {
+            let mask = d - 1;
+            if size == GprSize::B32 || i32::try_from(mask as i64).is_ok() {
+                ctx.vcode.push_inst(
+                    MKind::AluRI {
+                        op: AluOp::And,
+                        size,
+                        imm: mask as i32,
+                    },
+                    &[use_any(lhs), def_tied(dst, 0)],
+                );
+            } else {
+                let km = ctx.materialize_const(GprSize::B64, mask);
+                ctx.vcode.push_inst(
+                    MKind::AluRR {
+                        op: AluOp::And,
+                        size: GprSize::B64,
+                    },
+                    &[use_any(lhs), use_any(km), def_tied(dst, 0)],
+                );
+            }
+        }
+        return Ok(true);
+    }
+
+    let (d_signed, ad): (i64, u64) = if bits == 32 {
+        let d = raw_d as i32;
+        (i64::from(d), u64::from(d.unsigned_abs()))
+    } else {
+        let d = raw_d as i64;
+        (d, d.unsigned_abs())
+    };
+    if ad == 0 || !ad.is_power_of_two() {
+        return Ok(false);
+    }
+    let k = ad.trailing_zeros();
+    if k >= bits - 1 {
+        // `d == i32::MIN` or `i64::MIN`: defer rare edge case to `idiv`.
+        return Ok(false);
+    }
+
+    let lhs = ctx.val_reg(lhs_v)?;
+    let dst = ctx.val_reg(result_v)?;
+    if d_signed == 1 {
+        if want_rem {
+            ctx.vcode
+                .push_inst(MKind::MovImm { size, imm: 0 }, &[def_any(dst)]);
+        } else {
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(lhs), def_any(dst)]);
+        }
+        return Ok(true);
+    }
+    if d_signed == -1 {
+        if want_rem {
+            ctx.vcode
+                .push_inst(MKind::MovImm { size, imm: 0 }, &[def_any(dst)]);
+        } else {
+            ctx.vcode.push_inst(
+                MKind::UnaryR {
+                    op: UnaryOp::Neg,
+                    size,
+                },
+                &[use_any(lhs), def_tied(dst, 0)],
+            );
+        }
+        return Ok(true);
+    }
+
+    let adj = if let Some(&cached) = ctx.sdiv_pow2_adj_cache.get(&(lhs_v, size, k)) {
+        cached
+    } else {
+        let computed = if k == 1 {
+            let sign = emit_alu_ri(ctx, AluOp::Shr, size, lhs, (bits - 1) as i32);
+            let sum = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Add,
+                    size,
+                },
+                &[use_any(lhs), use_any(sign), def_tied(sum, 0)],
+            );
+            sum
+        } else if k <= 31 {
+            let biased = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::BaseDisp {
+                        base_op: 0,
+                        disp: (ad - 1) as i32,
+                        seg: None,
+                    },
+                },
+                &[use_any(lhs), def_any(biased)],
+            );
+            ctx.vcode.push_inst(
+                MKind::Test { size, imm: None },
+                &[use_any(lhs), use_any(lhs)],
+            );
+            let sel = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::CmovCc { cc: Cc::Ns, size },
+                &[use_any(biased), use_any(lhs), def_tied(sel, 0)],
+            );
+            sel
+        } else {
+            let sign = emit_alu_ri(ctx, AluOp::Sar, size, lhs, (bits - 1) as i32);
+            let bias = emit_alu_ri(ctx, AluOp::Shr, size, sign, (bits - k) as i32);
+            let sum = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op: AluOp::Add,
+                    size,
+                },
+                &[use_any(lhs), use_any(bias), def_tied(sum, 0)],
+            );
+            sum
+        };
+        ctx.sdiv_pow2_adj_cache.insert((lhs_v, size, k), computed);
+        computed
+    };
+
+    if !want_rem {
+        let q = emit_alu_ri(ctx, AluOp::Sar, size, adj, k as i32);
+        if d_signed < 0 {
+            ctx.vcode.push_inst(
+                MKind::UnaryR {
+                    op: UnaryOp::Neg,
+                    size,
+                },
+                &[use_any(q), def_tied(dst, 0)],
+            );
+        } else {
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(q), def_any(dst)]);
+        }
+    } else {
+        let aligned = if k <= 31 {
+            let neg_d = (-(ad as i64)) as i32;
+            emit_alu_ri(ctx, AluOp::And, size, adj, neg_d)
+        } else {
+            let q = emit_alu_ri(ctx, AluOp::Sar, size, adj, k as i32);
+            emit_alu_ri(ctx, AluOp::Shl, size, q, k as i32)
+        };
+        ctx.vcode.push_inst(
+            MKind::AluRR {
+                op: AluOp::Sub,
+                size,
+            },
+            &[use_any(lhs), use_any(aligned), def_tied(dst, 0)],
+        );
+    }
+    Ok(true)
+}
+
+/// Strength-reduces constant `i32`/`i64` div/rem (both powers of two and non-powers of two)
+/// using shift/mask/cmov or Granlund–Montgomery magic multipliers, avoiding slow `div`/`idiv`.
 pub(super) fn try_lower_magic_div_rem(
     ctx: &mut LowerCtx<'_>,
     ty: TypeId,
@@ -779,6 +1153,11 @@ pub(super) fn try_lower_magic_div_rem(
         TypeId::I64 => (GprSize::B64, 64u32),
         _ => return Ok(false),
     };
+
+    // Fast path for power-of-two (and +/-1) constant divisors (signed and unsigned).
+    if try_lower_pow2_div_rem(ctx, size, bits, signed, want_rem, lhs_v, raw_d, result_v)? {
+        return Ok(true);
+    }
 
     let emit_mul_d = |ctx: &mut LowerCtx<'_>, q: VReg, d_imm: u64| -> VReg {
         if size == GprSize::B32 {

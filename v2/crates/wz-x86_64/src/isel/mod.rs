@@ -321,8 +321,12 @@ pub(super) struct LowerCtx<'a> {
     pub cur_mblock: MBlock,
     /// Optional fused branch condition code produced by the instruction immediately preceding `Branch`.
     pub fused_branch_cc: Option<Cc>,
-    /// Same-block single-use scalar `ICmp`/`FCmp` results fused directly into a `Select` in `cur_ir_bb`.
+    /// Same-block scalar `ICmp`/`FCmp` results fused directly into `Select`s in `cur_ir_bb`.
     pub fused_select_conds: FxHashSet<ValueId>,
+    /// Live EFLAGS condition `(cond_v, cc)` preserved across consecutive `Select`s in `cur_ir_bb`.
+    pub live_select_flags: Option<(ValueId, Cc)>,
+    /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
+    pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
     /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)`.
     pub folded_cmp_loads: FxHashSet<ValueId>,
     /// Same-block single-use scalar `Load` (`i8`/`i16`/`i32`) results folded directly into `SExt(..., i64)` (`movsx`/`movsxd`).
@@ -454,6 +458,8 @@ pub(crate) fn lower_function_with_cfg(
         cur_mblock: 0,
         fused_branch_cc: None,
         fused_select_conds: FxHashSet::default(),
+        live_select_flags: None,
+        sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
@@ -901,6 +907,8 @@ impl<'a> LowerCtx<'a> {
             self.cur_mblock = mb;
             self.fused_branch_cc = None;
             self.fused_select_conds.clear();
+            self.live_select_flags = None;
+            self.sdiv_pow2_adj_cache.clear();
             self.folded_cmp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
@@ -942,14 +950,7 @@ impl<'a> LowerCtx<'a> {
                 if self.func.meta.opt_level.is_optimized() {
                     self.sink_addr_computations(&mut inst_ids);
                 }
-                for &iid in &inst_ids {
-                    let inst = self.func.insts[iid.index()];
-                    if inst.op == Opcode::Select
-                        && let Some(cond_v) = self.can_fuse_select_cond(inst)
-                    {
-                        self.fused_select_conds.insert(cond_v);
-                    }
-                }
+                scalar::scalar_w3a::mark_fused_select_conds(self, &inst_ids);
                 simd_zext::mark_fused_simd_insts(self, &inst_ids);
                 let term_idx = inst_ids.len().saturating_sub(1);
                 let fused_branch_cond_pos = self.find_fusible_branch_cmp(&inst_ids, term_idx);
@@ -1227,6 +1228,7 @@ impl<'a> LowerCtx<'a> {
                         continue;
                     }
                     if pos == term_idx {
+                        self.live_select_flags = None;
                         for &dpos in &deferred_pure_inc {
                             let d_iid = inst_ids[dpos];
                             let d_inst = self.func.insts[d_iid.index()];
@@ -1240,8 +1242,15 @@ impl<'a> LowerCtx<'a> {
                             let _ = self.try_lower_fused_branch_cmp(c_inst, inst_ids[term_idx])?;
                         }
                     }
+                    let prev_vlen = self.vcode.insts.len();
                     self.vcode.set_cur_ir_inst(Some(iid.raw()));
                     self.lower_inst(inst)?;
+                    if inst.op != Opcode::Select
+                        && self.live_select_flags.is_some()
+                        && !scalar::scalar_w3a::all_preserve_eflags(&self.vcode.insts[prev_vlen..])
+                    {
+                        self.live_select_flags = None;
+                    }
                 }
                 self.vcode.set_cur_ir_inst(None);
                 let succs = self.cfg.blocks[mb as usize].succs.clone();
@@ -2861,49 +2870,6 @@ impl<'a> LowerCtx<'a> {
                     self.cur_ir_bb
                 ))
             })
-    }
-
-    /// Checks if `sel_inst`'s condition is a same-block single-use scalar `ICmp` or
-    /// single-`Cc` `FCmp` that can be fused directly into `Select`'s `CmovCc`.
-    fn can_fuse_select_cond(&self, sel_inst: Inst) -> Option<ValueId> {
-        let sel_ty = self.result_ty(sel_inst);
-        if sel_ty.is_vec() || sel_ty.pair_elements().is_some() {
-            return None;
-        }
-        let ops = self.func.inst_raw_operands(&sel_inst);
-        if ops.len() < 3 {
-            return None;
-        }
-        let cond_v = ValueId::new(ops[0]);
-        if self.total_uses.get(cond_v.index()).copied().unwrap_or(0) != 1 {
-            return None;
-        }
-        let def = self.same_block_def(cond_v)?;
-        let dops = self.func.inst_raw_operands(&def);
-        if dops.len() < 2 {
-            return None;
-        }
-        let lhs_ty = self.val_ty(ValueId::new(dops[0]));
-        match def.op {
-            Opcode::ICmp if !lhs_ty.is_vec() && lhs_ty != TypeId::I128 => Some(cond_v),
-            Opcode::FCmp if matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64) => {
-                let pred = FCmpPred::from_u16(def.aux)?;
-                match pred {
-                    FCmpPred::Ogt
-                    | FCmpPred::Oge
-                    | FCmpPred::Olt
-                    | FCmpPred::Ole
-                    | FCmpPred::Ult
-                    | FCmpPred::Ule
-                    | FCmpPred::Ugt
-                    | FCmpPred::Uge
-                    | FCmpPred::Ord
-                    | FCmpPred::Uno => Some(cond_v),
-                    FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     /// Finds a same-block single-use scalar `ICmp`/`FCmp` that feeds `Branch` at `term_idx`

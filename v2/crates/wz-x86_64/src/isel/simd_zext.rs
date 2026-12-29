@@ -409,9 +409,8 @@ fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Opt
     }
 }
 
-/// Lowers constant-count per-lane vector shifts (`Shl`/`LShr` on `I16`/`I32`/`I64`,
-/// `AShr` on `I16`/`I32`) into a single immediate shift instruction (`MKind::VecShiftImm`),
-/// avoiding `.rodata` masks and `vpbroadcast`/`vpsrlv*` overhead.
+/// Lowers constant-count per-lane vector shifts (`Shl`/`LShr`/`AShr` on `I16`/`I32`/`I64`)
+/// into `MKind::VecShiftImm`, avoiding `.rodata` masks and 62-insn barrel-shifter fallbacks.
 pub(super) fn try_lower_vec_shift_imm(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
@@ -427,7 +426,7 @@ pub(super) fn try_lower_vec_shift_imm(
     let op = match (inst.op, lane) {
         (Opcode::Shl, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
         (Opcode::LShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
-        (Opcode::AShr, LaneType::I16 | LaneType::I32) => VecArithOp::AShr,
+        (Opcode::AShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::AShr,
         _ => return Ok(false),
     };
     let ops = ctx.func.inst_raw_operands(&inst);

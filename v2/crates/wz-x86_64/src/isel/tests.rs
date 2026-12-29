@@ -664,3 +664,151 @@ fn r10_allocatable_switch_clobber_and_hot_latch_diamond_verify() {
         let _ = lower_and_compile(&m);
     }
 }
+
+#[test]
+fn signed_pow2_div_rem_avoids_idiv_and_shares_bias() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("div_rem_128", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let x = f.params[0];
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let c128 = b.const_int(TypeId::I64, 128);
+    let q = b.binop(Opcode::SDiv, InstFlags::NONE, x, c128);
+    let r = b.binop(Opcode::SRem, InstFlags::NONE, x, c128);
+    let sum = b.add(q, r);
+    let c2 = b.const_int(TypeId::I64, 2);
+    let q2 = b.binop(Opcode::SDiv, InstFlags::NONE, sum, c2);
+    let cbig = b.const_int(TypeId::I64, 1u128 << 40);
+    let rbig = b.binop(Opcode::SRem, InstFlags::NONE, q2, cbig);
+    let cneg4 = b.const_int(TypeId::I64, (-4i64) as u64 as u128);
+    let qneg = b.binop(Opcode::SDiv, InstFlags::NONE, rbig, cneg4);
+    b.ret(&[qneg]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::DivRem { .. })),
+        "expected zero DivRem for signed power-of-two div/rem: {:?}",
+        lowered.vcode.insts
+    );
+    // `x / 128` and `x % 128` share a single `lea + test + cmovns` adjustment.
+    let cmov_ns = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::Ns, .. }))
+        .count();
+    assert_eq!(
+        cmov_ns, 2,
+        "expected 1 shared cmovns for (x/128, x%128) + 1 for (x/-4): {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn multi_use_icmp_and_fcmp_select_fuse_single_cmp_and_two_cmovs() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("argmin_pair", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (d, best_d, i, best_i) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let cond = b.icmp(ICmpPred::Slt, d, best_d);
+    let new_d = b.select(cond, d, best_d);
+    let new_i = b.select(cond, i, best_i);
+    let out = b.add(new_d, new_i);
+    b.ret(&[out]);
+
+    let lowered = lower_and_compile(&m);
+    let cmps = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::Cmp { .. }))
+        .count();
+    let cmovs = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::L, .. }))
+        .count();
+    assert_eq!(cmps, 1, "expected 1 shared Cmp: {:?}", lowered.vcode.insts);
+    assert_eq!(cmovs, 2, "expected 2 fused CmovCc(L): {:?}", lowered.vcode.insts);
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+        "expected zero SetCc/Test: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn vec_i64_const_ashr_lowers_to_vec_shift_imm_on_sse2_and_avx2() {
+    for (triple, ty, width) in [
+        ("x86_64-unknown-linux-gnu", TypeId::V128_I64, VecWidth::V128),
+        ("x86_64-unknown-linux-gnu", TypeId::V256_I64, VecWidth::V256),
+    ] {
+        let mut target = TargetSpec::parse(triple).unwrap();
+        if width == VecWidth::V256 {
+            target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
+        }
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![ty], vec![ty], CallingConv::SysV64);
+        let fid = m.define_function("v_ashr_i64", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let x = f.params[0];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let mut cur = x;
+        for k in [0u64, 1, 31, 62, 63] {
+            let s = b.const_int(TypeId::I64, u128::from(k));
+            let sv = b.vec_splat(s, ty);
+            cur = b.binop(Opcode::AShr, InstFlags::NONE, cur, sv);
+        }
+        b.ret(&[cur]);
+
+        let lowered = lower_and_compile(&m);
+        let imm_shifts = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|mi| {
+                matches!(
+                    mi.kind,
+                    MKind::VecShiftImm {
+                        op: crate::vcode::VecArithOp::AShr,
+                        lane: wz_ir::LaneType::I64,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            imm_shifts, 5,
+            "expected 5 VecShiftImm(AShr, I64) for {ty:?}: {:?}",
+            lowered.vcode.insts
+        );
+    }
+}

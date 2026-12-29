@@ -3119,30 +3119,6 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     Ok(())
 }
 
-fn emit_select_cond_flags(ctx: &mut LowerCtx<'_>, cond_v: ValueId) -> Result<Cc, CodegenError> {
-    if ctx.fused_select_conds.contains(&cond_v) {
-        let cond_def = ctx
-            .same_block_def(cond_v)
-            .expect("fused select condition must be defined in the same block");
-        return match cond_def.op {
-            Opcode::ICmp => emit_scalar_icmp_flags(ctx, cond_def),
-            Opcode::FCmp => try_emit_scalar_fcmp_single_cc_flags(ctx, cond_def)?.ok_or_else(|| {
-                CodegenError::new("wz-x86_64: fused select FCmp is not single-cc".to_owned())
-            }),
-            _ => unreachable!("only ICmp/FCmp can be fused into Select"),
-        };
-    }
-    let cond = ctx.val_reg(cond_v)?;
-    ctx.vcode.push_inst(
-        MKind::Test {
-            size: GprSize::B8,
-            imm: Some(1),
-        },
-        &[use_any(cond)],
-    );
-    Ok(Cc::Ne)
-}
-
 fn emit_select_single(
     ctx: &mut LowerCtx<'_>,
     cond_v: ValueId,
@@ -3170,7 +3146,7 @@ fn emit_select_single(
             .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(tv), def_any(tg)]);
         ctx.vcode
             .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(fv), def_any(fg)]);
-        let cc = emit_select_cond_flags(ctx, cond_v)?;
+        let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
         ctx.vcode.push_inst(
             MKind::CmovCc {
                 cc,
@@ -3192,6 +3168,7 @@ fn emit_select_single(
     } else {
         None
     } {
+        ctx.live_select_flags = None;
         let cond = ctx.val_reg(cond_v)?;
         let bit = emit_alu_ri(ctx, AluOp::And, GprSize::B64, cond, 1);
         let mask_gpr = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -3221,7 +3198,7 @@ fn emit_select_single(
         return Ok(());
     }
 
-    let cc = emit_select_cond_flags(ctx, cond_v)?;
+    let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
     ctx.vcode.push_inst(
         MKind::CmovCc {
             cc,
@@ -3244,7 +3221,7 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         let (tlo, thi) = ctx.val_pair(t_val)?;
         let (flo, fhi) = ctx.val_pair(f_val)?;
         let (dlo, dhi) = ctx.val_pair(inst.result)?;
-        let cc = emit_select_cond_flags(ctx, cond_v)?;
+        let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
         ctx.vcode.push_inst(
             MKind::CmovCc {
                 cc,
@@ -3321,7 +3298,7 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         {
             let base_r = ctx.val_reg(base_v)?;
             let dst = ctx.val_reg(inst.result)?;
-            let cc_raw = emit_select_cond_flags(ctx, cond_v)?;
+            let cc_raw = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
             let cc = if invert { cc_raw.invert() } else { cc_raw };
             let bit_r = ctx.vcode.new_vreg(RegClass::Gpr64);
             ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(bit_r)]);
@@ -5084,5 +5061,5 @@ fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
 
 
 #[path = "scalar_w3a.rs"]
-mod scalar_w3a;
+pub(super) mod scalar_w3a;
 use scalar_w3a::{lower_atomic_load, lower_atomic_store, lower_atomic_rmw, lower_atomic_cmpxchg, lower_fence, lower_prefetch, lower_jump, lower_branch, lower_return, lower_trap, lower_landing_pad, lower_resume, try_lower_magic_div_rem};

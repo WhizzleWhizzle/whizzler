@@ -1309,7 +1309,8 @@ pub(super) fn emit_vec_load_zext(
     Ok(())
 }
 
-/// Emits a constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d`).
+/// Emits a constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d`,
+/// plus compact 2-3 instruction `I64` `AShr` sequences avoiding variable-shift emulation).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_vec_shift_imm(
     asm: &mut Assembler,
@@ -1324,6 +1325,55 @@ pub(super) fn emit_vec_shift_imm(
     let (src, _) = vec_op(alloc, inst_id, 0)?;
     let (dst, _) = vec_op(alloc, inst_id, 1)?;
     let use_vex = f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2());
+    if op == VecArithOp::AShr && lane == LaneType::I64 {
+        let k = imm & 63;
+        if k == 0 {
+            if dst != src {
+                emit_vec_mov(asm, width, dst, src, f)?;
+            }
+        } else if k == 63 {
+            // Sign-bit broadcast per 64-bit lane: arithmetic-shift each 32-bit half by 31
+            // and duplicate the high dword (`[1, 1, 3, 3]` = `0xF5`) into both halves.
+            if use_vex {
+                asm.vpsrad_imm(width, dst, src, 31)?;
+                asm.vpshufd(width, dst, VecRm::Reg(dst), 0xF5)?;
+            } else {
+                if dst != src {
+                    emit_vec_mov(asm, width, dst, src, f)?;
+                }
+                asm.psrad_imm(dst, 31)?;
+                asm.pshufd(dst, VecRm::Reg(dst), 0xF5)?;
+            }
+        } else {
+            // Exact constant arithmetic right shift via unsigned bias:
+            // `x >>s k == ((x ^ 2^63) >>u k) - (2^63 >>u k)` for all 64-bit signed `x` and `1 <= k <= 62`.
+            let sign_bit = 1u64 << 63;
+            let shifted_bias = sign_bit >> k;
+            let bias_lbl = asm.add_const_pool(
+                width.bytes(),
+                splat_lane_bytes(width, LaneType::I64, sign_bit),
+            );
+            let sub_lbl = asm.add_const_pool(
+                width.bytes(),
+                splat_lane_bytes(width, LaneType::I64, shifted_bias),
+            );
+            let bias_mem = VecRm::Mem(Mem::rip_label(bias_lbl));
+            let sub_mem = VecRm::Mem(Mem::rip_label(sub_lbl));
+            if use_vex {
+                asm.vpxor(width, dst, src, bias_mem)?;
+                asm.vpsrlq_imm(width, dst, dst, k)?;
+                asm.vpsubq(width, dst, dst, sub_mem)?;
+            } else {
+                if dst != src {
+                    emit_vec_mov(asm, width, dst, src, f)?;
+                }
+                asm.pxor(dst, bias_mem)?;
+                asm.psrlq_imm(dst, k)?;
+                asm.psubq(dst, sub_mem)?;
+            }
+        }
+        return Ok(());
+    }
     if use_vex {
         match (op, lane) {
             (VecArithOp::Shl, LaneType::I16) => asm.vpsllw_imm(width, dst, src, imm)?,
