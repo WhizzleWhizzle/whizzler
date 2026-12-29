@@ -847,9 +847,10 @@ pub fn compiler_build_id(rustc_version: &str) -> Option<[u8; 32]> {
 pub fn incremental_mode_tag(env: &WzBackendEnv) -> Option<String> {
     let image = backend_image_digest()?;
     let mut h = blake3::Hasher::new();
-    hash_field(&mut h, b"wz-incr-mode-v2");
+    hash_field(&mut h, b"wz-incr-mode-v3");
     hash_field(&mut h, &image);
     hash_field(&mut h, &[u8::from(env.dev_lazy)]);
+    hash_field(&mut h, &[u8::from(env.live_dispatch)]);
     hash_field(&mut h, &[u8::from(env.lazy_libs)]);
     let lto_byte = match env.lto_mode {
         None => 0u8,
@@ -892,21 +893,9 @@ pub fn incremental_mode_tag(env: &WzBackendEnv) -> Option<String> {
     Some(format!("wz-{}", &hex[..16]))
 }
 
-pub fn scope_incremental_dir(dir: &Path, env: &WzBackendEnv) -> Option<PathBuf> {
-    let tag = incremental_mode_tag(env)?;
-    if dir.file_name().and_then(|n| n.to_str()) == Some(tag.as_str()) {
-        Some(dir.to_path_buf())
-    } else {
-        Some(dir.join(tag))
-    }
-}
-
-pub fn incremental_dir_matches_mode(dir: &Path, env: &WzBackendEnv) -> bool {
-    let Some(tag) = incremental_mode_tag(env) else {
-        return false;
-    };
-    dir.file_name().and_then(|n| n.to_str()) == Some(tag.as_str())
-}
+#[path = "driver_incremental.rs"]
+mod driver_incremental;
+pub use driver_incremental::{incremental_dir_matches_mode, scope_incremental_dir};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ObjectArtifactKind {
@@ -1022,6 +1011,7 @@ pub struct WzBackendEnv {
     pub lto_mode: Option<WzLtoMode>,
     pub lazy_libs: bool,
     pub dev_lazy: bool,
+    pub live_dispatch: bool,
     pub pgo_mode: wz_runtime::WzPgoMode,
     pub pgo_profile: Option<PathBuf>,
     pub pgo_out: Option<PathBuf>,
@@ -1040,6 +1030,7 @@ impl Default for WzBackendEnv {
             lto_mode: None,
             lazy_libs: true,
             dev_lazy: false,
+            live_dispatch: false,
             pgo_mode: wz_runtime::WzPgoMode::Off,
             pgo_profile: None,
             pgo_out: None,
@@ -1137,6 +1128,9 @@ impl WzBackendEnv {
             lto_mode,
             lazy_libs,
             dev_lazy,
+            // Match wz-core's live_dispatch_enabled environment predicate.
+            live_dispatch: lookup("WHIZZLER_LIVE_DISPATCH")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             pgo_mode,
             pgo_profile,
             pgo_out,

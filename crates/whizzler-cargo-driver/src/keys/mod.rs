@@ -528,6 +528,25 @@ mod tests {
     }
 
     #[test]
+    fn setup_print_separates_live_dispatch_from_ordinary_builds() {
+        let ordinary = env_of(&[("WHIZZLER_LTO", "auto")]);
+        let live = env_of(&[("WHIZZLER_LTO", "auto"), ("WHIZZLER_LIVE_DISPATCH", "1")]);
+        let live_true = env_of(&[("WHIZZLER_LTO", "auto"), ("WHIZZLER_LIVE_DISPATCH", "true")]);
+        let explicit_off = env_of(&[("WHIZZLER_LTO", "auto"), ("WHIZZLER_LIVE_DISPATCH", "0")]);
+
+        let ordinary_print = setup_print(&facts(&ordinary));
+        let live_print = setup_print(&facts(&live));
+        let live_true_print = setup_print(&facts(&live_true));
+        let off_print = setup_print(&facts(&explicit_off));
+
+        assert_ne!(ordinary_print, live_print);
+        assert_ne!(ordinary_print, live_true_print);
+        assert_ne!(off_print, live_print);
+        assert_ne!(off_print, live_true_print);
+        assert_eq!(live_print, setup_print(&facts(&live)));
+    }
+
+    #[test]
     fn keyer_fields_are_length_delimited_and_logged() {
         let mut a = Keyer::new(UNIT_TAG, true);
         a.field("arg", "ab");

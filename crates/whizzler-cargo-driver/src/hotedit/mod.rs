@@ -168,6 +168,10 @@ fn tracked_unit(args: &[String], cwd: &Path, env: &ConductorEnv) -> Option<Track
     None
 }
 
+/// True when dev live-dispatch instrumentation (`whizzler live --patch`) is active.
+fn live_dispatch_active(env: &ConductorEnv) -> bool {
+    env.text("WHIZZLER_LIVE_DISPATCH").is_some_and(wz_runtime::keyword_flag_is_on)
+}
 
 /// The baseline policy for a pool compile from the rustc wrapper:
 /// - a workspace rlib always sends `delta_rlib`, so a full compile writes a baseline;
@@ -203,7 +207,7 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
             // A refused patch can rebuild a dependency with a different
             // rustc crate hash. A delta of a dependent would restore its old
             // rmeta and leave the consumer with incompatible crate versions.
-            if ask.env.text(names::DELTA) == Some("refresh")
+            if ask.env.text(names::DELTA) == Some("refresh") || live_dispatch_active(ask.env)
                 || missing_base_copy || baseline_inputs_moved(&unit.artifact, ask.args, ask.env)
             {
                 // The plugin compares code with the baseline's; an input that is not a
@@ -492,7 +496,7 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
             artifact_stamp(&unit.artifact.with_extension("rmeta")),
             artifact_stamp(&sidecar(&unit.artifact, "whizzler-base-rmeta")),
         )),
-        extern_stamps: if unit.exe { Default::default() } else { recipe::extern_stamps(&unit.line, facts.cwd)? },
+        extern_stamps: recipe::baseline_externs(unit, facts, started)?,
     };
     recipe.write().ok()?;
     clear_splice_skip(&unit.artifact);
@@ -747,7 +751,7 @@ pub(crate) fn prepare_note_build(plan: &BuildPlan, cue: &HotCue) -> Option<Prepa
     let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
     let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
-    if !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
+    if live_dispatch_active(&plan.env) || !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
         return None;
     }
     let shape = cue.shape.clone()?;
@@ -806,21 +810,17 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
-    if !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-        let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
-        return;
-    }
-    let Some(shape) = cue.shape.clone() else {
+    let Some(shape) = cue.shape.clone().filter(|_| {
+        !live_dispatch_active(&plan.env)
+            && fast_edit_applies(plan)
+            && hotedit_subcommand_eligible(plan)
+            && (is_test_build || !selects_harnesses(&plan.cargo_words))
+            && Recipe::has_any_exe(&delta_dir)
+    }) else {
         let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
         let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
         return;
     };
-    if !Recipe::has_any_exe(&delta_dir) {
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-        let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
-        return;
-    }
     if whizzler_depot::mint_owner_dirs(&delta_dir).is_err() {
         note_build(ctx, plan, cue);
         return;
@@ -1679,6 +1679,9 @@ fn check_pre_state(ctx: &Ctx, plan: &BuildPlan) -> Result<PatchRoute, PreflightS
     if plan.yard_is_scratch {
         return skip("temporary target dir");
     }
+    if live_dispatch_active(&plan.env) {
+        return skip("live dispatch is active");
+    }
     if let Some(v) = plan.env.text(names::DELTA).filter(|v| *v == "0" || *v == "refresh") {
         return skip(&format!("{}={v}", names::DELTA));
     }
@@ -2406,10 +2409,9 @@ pub fn read_unit_activity(layout: &RunDirLayout) -> Option<Vec<UnitActivity>> {
 /// compiles units solely via `delta_hit`, [`refresh_stamps_only`] updates `sources`
 /// stamps in place instead of running `list_gears`.
 pub fn capture_refresh_candidate(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> Option<HotState> {
-    if ctx.knobs.hotedit_off || ctx.knobs.pool_off || plan.depot.is_none() || plan.yard_is_scratch {
-        return None;
-    }
-    if matches!(plan.env.text(names::DELTA), Some("0" | "refresh")) {
+    if ctx.knobs.hotedit_off || ctx.knobs.pool_off || live_dispatch_active(&plan.env) || plan.depot.is_none() || plan.yard_is_scratch
+        || matches!(plan.env.text(names::DELTA), Some("0" | "refresh"))
+    {
         return None;
     }
     let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
@@ -2558,13 +2560,10 @@ fn args_request_json_artifacts(args: &[String]) -> bool {
 }
 
 fn prepare_in_cargo_exe_splice(ask: &CompileAsk<'_>, knobs: &Knobs) -> Option<InCargoExeSplice> {
-    if knobs.hotedit_off || knobs.splice_off || knobs.pool_off {
-        return None;
-    }
-    if matches!(ask.env.text(names::DELTA), Some("0" | "refresh")) {
-        return None;
-    }
-    if ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some() {
+    if knobs.hotedit_off || knobs.splice_off || knobs.pool_off || live_dispatch_active(ask.env)
+        || matches!(ask.env.text(names::DELTA), Some("0" | "refresh"))
+        || ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some()
+    {
         return None;
     }
     let unit = tracked_unit(ask.args, ask.cwd, ask.env)?;

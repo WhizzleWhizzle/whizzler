@@ -9,8 +9,8 @@
 //! For each eligible defined function `<sym>`:
 //! - `<sym>` becomes a tiny frameless entry stub that indirectly branches through
 //!   an 8-byte writable slot `<sym>.__wz_slot`:
-//!   - ARM64 (12 bytes, clobbers only intra-procedure scratch `x16`):
-//!     `adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16`
+//!   - ARM64 (16 bytes, clobbers only intra-procedure scratch `x16`):
+//!     `adrp x16, slot@PAGE; add x16, x16, slot@PAGEOFF; ldar x16, [x16]; br x16`
 //!   - x86-64 (6 bytes, clobbers zero registers):
 //!     `jmp qword ptr [rip + slot@DISP32]`
 //! - The original compiled body (with full unwind/debug metadata intact) moves to
@@ -309,12 +309,12 @@ pub fn apply_live_dispatch_stubs(obj: &mut ObjectModule) -> Result<usize, String
 fn encode_frameless_stub(arch: Arch, slot_sym: ObjSymbolId) -> (Vec<u8>, u32, Vec<ObjRelocation>) {
     match arch {
         Arch::AArch64 => {
-            // adrp x16, slot@PAGE      (0x9000_0010)
-            // ldr  x16, [x16, @PAGEOFF](0xF940_0210)
-            // br   x16                 (0xD61F_0200)
-            let mut bytes = Vec::with_capacity(12);
-            bytes.extend_from_slice(&0x9000_0010u32.to_le_bytes());
-            bytes.extend_from_slice(&0xF940_0210u32.to_le_bytes());
+            // Pair the loader's release store with an acquire load. LDAR has no
+            // immediate offset, so materialize the full slot address in x16.
+            let mut bytes = Vec::with_capacity(16);
+            bytes.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16, slot@PAGE
+            bytes.extend_from_slice(&0x9100_0210u32.to_le_bytes()); // add x16, x16, slot@PAGEOFF
+            bytes.extend_from_slice(&0xC8DF_FE10u32.to_le_bytes()); // ldar x16, [x16]
             bytes.extend_from_slice(&0xD61F_0200u32.to_le_bytes());
             let relocs = vec![
                 ObjRelocation {
@@ -326,7 +326,7 @@ fn encode_frameless_stub(arch: Arch, slot_sym: ObjSymbolId) -> (Vec<u8>, u32, Ve
                 ObjRelocation {
                     offset: 4,
                     symbol: slot_sym,
-                    kind: RelocKind::Arm64PageOff12LdSt8,
+                    kind: RelocKind::Arm64PageOff12,
                     addend: 0,
                 },
             ];
@@ -359,7 +359,7 @@ fn is_eligible_for_dispatch_stub(func: &ObjDefinedFunction) -> bool {
     }
     let (raw, _) = func.symbol.raw_name_and_verbatim();
     let stripped = raw.trim_start_matches('_');
-    if stripped.is_empty() {
+    if stripped.is_empty() || wz_patcher::live_verify::is_generation_private(raw) {
         return false;
     }
     // Never redirect runtime entry points, allocators, panic/unwind hooks, or live agent internals.
@@ -525,6 +525,27 @@ mod tests {
     }
 
     #[test]
+    fn live_dispatch_keeps_poll_and_drop_code_in_its_generation() {
+        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+            let mut obj = make_sample_module(triple);
+            for name in [
+                "_RINvNtCs123_4core3ptr13drop_in_placeNtC3app5StateE",
+                "_RNCNvCs123_3app6handle0B3_",
+                "_RINCNvCs123_3app6handle0lEB3_",
+                "_ZN3app6handle28_$u7b$$u7b$closure$u7d$$u7d$17h0123456789abcdefE",
+                "app::handle::{coroutine#0}",
+                "<State as Future>::poll",
+            ] {
+                obj.functions[0].symbol.name = name.into();
+                assert_eq!(apply_live_dispatch_stubs(&mut obj).unwrap(), 0, "{name}");
+                assert!(obj.data.is_empty());
+            }
+            obj.functions[0].symbol.name = "app::Service::call".into();
+            assert_eq!(apply_live_dispatch_stubs(&mut obj).unwrap(), 1);
+        }
+    }
+
+    #[test]
     fn arm64_macho_emits_valid_frameless_stub_slot_and_metadata() {
         let mut obj = make_sample_module("aarch64-apple-darwin");
         let wrapped = apply_live_dispatch_stubs(&mut obj).unwrap();
@@ -545,16 +566,17 @@ mod tests {
             .expect("Mach-O __DATA,__wz_jtm section missing");
         assert_eq!(jtm.size(), 24);
 
-        // Verify stub is 12 bytes (adrp + ldr + br) and main stayed 4 bytes (ret).
+        // Verify the acquire load is immediately before the tail branch.
         let compute_fn = obj
             .functions
             .iter()
             .find(|f| f.symbol.name == "my_crate::compute")
             .unwrap();
-        assert_eq!(compute_fn.bytes.len(), 12);
+        assert_eq!(compute_fn.bytes.len(), 16);
+        assert_eq!(&compute_fn.bytes[8..12], &0xC8DF_FE10u32.to_le_bytes());
         assert_eq!(compute_fn.relocs.len(), 2);
         assert_eq!(compute_fn.relocs[0].kind, RelocKind::Arm64Page21);
-        assert_eq!(compute_fn.relocs[1].kind, RelocKind::Arm64PageOff12LdSt8);
+        assert_eq!(compute_fn.relocs[1].kind, RelocKind::Arm64PageOff12);
     }
 
     #[test]

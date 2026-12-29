@@ -1676,9 +1676,6 @@ impl BuildErrand<'_> {
             c.snapshot_git_index_mtime();
         }
 
-        // Purge stale `<shelf>/incremental` whenever Whizzler config (`setup_print`) changed.
-        let _ = sync_shelf_config_id(&plan.shelf, &plan.setup_print);
-
         // When `--explain-misses` is active, rotate `<shelf>/.wz-keylogs/{previous,current}`
         // so every unit records a key log and misses are diffed field-by-field after Cargo exits.
         let explain_keylog_dirs = if self.flags.explain_misses {
@@ -1714,7 +1711,12 @@ impl BuildErrand<'_> {
         }
         let mut ledger = RetryLedger::default();
         let mut warned: Vec<String> = Vec::new();
-        let (code, records) = loop {
+        let (mut code, records) = loop {
+            // A retry may have changed setup_print since the previous attempt.
+            if let Err(e) = sync_shelf_config_id(&plan.shelf, &plan.setup_print) {
+                voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
+                break (RunCode::FAILED, Vec::new());
+            }
             if let Some(events) = &events {
                 let _ = std::fs::write(events, b"");
             }
@@ -1799,6 +1801,10 @@ impl BuildErrand<'_> {
             worker.drain();
         }
         plan.env.remove(shelf_worker::SHELF_SOCK_ENV);
+        if code == RunCode::OK && let Err(e) = sync_shelf_config_id(&plan.shelf, &plan.setup_print) {
+            voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
+            code = RunCode::FAILED;
+        }
         if code == RunCode::OK && let Some(trial) = &analysis {
             trial.record(ctx, &plan);
         }
@@ -1816,7 +1822,6 @@ impl BuildErrand<'_> {
                 ));
             }
         }
-        let _ = sync_shelf_config_id(&plan.shelf, &plan.setup_print);
         clock_build(build_started_us, code.0);
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);

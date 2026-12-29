@@ -420,11 +420,32 @@ fn json_pairs<'v>(doc: &'v Value, key: &str) -> Option<Vec<(String, &'v Value)>>
         .collect()
 }
 
+pub(super) fn baseline_externs(
+    unit: &super::TrackedUnit,
+    facts: &crate::seams::UnitFacts<'_>,
+    started: std::time::SystemTime,
+) -> Option<BTreeMap<PathBuf, String>> {
+    if unit.exe && !super::live_dispatch_active(facts.env) {
+        return Some(BTreeMap::new());
+    }
+    let stamps = extern_stamps(&unit.line, facts.cwd)?;
+    if unit.exe {
+        // As for source inputs, refuse an executable baseline if an extern
+        // was rewritten while rustc could have been reading the old file.
+        for path in stamps.keys() {
+            if meta_changed_at_or_after(path, &std::fs::metadata(path).ok()?, started) {
+                return None;
+            }
+        }
+    }
+    Some(stamps)
+}
+
 /// Cargo supplies explicit dependency paths even in a native build. The
 /// compiler's Makefile dep-info covers the source inputs but omits these.
 /// Every kind counts: a proc macro is a dylib, and its crate hash is recorded in
 /// the dependent's rmeta like that of any other dependency.
-pub(super) fn extern_stamps(line: &crate::rustcwrap::invocation::RustcLine, cwd: &Path) -> Option<BTreeMap<PathBuf, String>> {
+pub(crate) fn extern_stamps(line: &crate::rustcwrap::invocation::RustcLine, cwd: &Path) -> Option<BTreeMap<PathBuf, String>> {
     let mut stamps = BTreeMap::new();
     for (_, path) in &line.externs {
         if let Some(path) = path {
@@ -526,6 +547,56 @@ impl Recipe {
 
     pub fn read(path: &Path) -> Option<Recipe> {
         Recipe::parse(&std::fs::read_to_string(path).ok()?)
+    }
+
+    // Compare the two open files in bounded chunks instead of independently
+    // hashing both large images. PatchBase separately checks the recorded
+    // file stamps and binds the staged bytes before replay.
+    pub(crate) fn same_live_image(a: &Path, b: &Path) -> std::io::Result<bool> {
+        use std::io::Read;
+        let mut a = std::fs::File::open(a)?;
+        let mut b = std::fs::File::open(b)?;
+        let mut left = a.metadata()?.len();
+        if left != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let mut buf = vec![0; 2 * 128 * 1024];
+        let (x, y) = buf.split_at_mut(128 * 1024);
+        while left != 0 {
+            let n = left.min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n])?;
+            b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(a.read(&mut x[..1])? == 0 && b.read(&mut y[..1])? == 0)
+    }
+
+    /// Cargo publishes a hard link or copy of rustc's hashed executable. The
+    /// recipe and ABI sidecar are both named after the original artifact.
+    pub(crate) fn for_live_exe(exe: &Path) -> Option<Self> {
+        let stamp = whizzler_depot::artifact_stamp_if_file(exe)?;
+        if let Some(recipe) = Self::read(&recipe_path(exe))
+            && recipe.exe && recipe.rlib_stamp == stamp
+        {
+            return Some(recipe);
+        }
+
+        let recipes = Self::read_all(&delta_dir_for(exe));
+        let mut linked = recipes.iter().filter(|r| r.exe && r.rlib_stamp == stamp);
+        if let Some(recipe) = linked.next() {
+            return linked.next().is_none().then(|| recipe.clone());
+        }
+
+        let mut copies = recipes.into_iter().filter(|r| {
+            r.exe
+                && whizzler_depot::artifact_stamp_if_file(&r.rlib).as_ref() == Some(&r.rlib_stamp)
+                && Self::same_live_image(exe, &r.rlib).unwrap_or(false)
+        });
+        let recipe = copies.next()?;
+        copies.next().is_none().then_some(recipe)
     }
 
     pub fn write(&self) -> std::io::Result<()> {
@@ -671,6 +742,72 @@ fn unescape_env(v: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn executable_baseline_records_explicit_externs_only_for_live_dispatch() {
+        use crate::hotedit::{TrackedUnit, record_baseline};
+        use crate::rustcwrap::invocation::read_rustc_line;
+        use crate::seams::UnitFacts;
+        use std::fs;
+
+        let dir = crate::chores::burrow::scratch_den("live-externs");
+        let artifact = dir.join("app");
+        let abi = crate::splice::image::sidecar(&artifact, "whizzler-abi");
+        fs::create_dir_all(abi.parent().unwrap()).unwrap();
+        fs::write(&artifact, b"app").unwrap();
+        fs::write(&abi, b"abi").unwrap();
+        let dep = dir.join("libdep.rlib");
+        let args = ["--extern", "dep=libdep.rlib", "--extern", "core", "main.rs"].map(String::from);
+        let unit = TrackedUnit { line: read_rustc_line(args.to_vec()).unwrap(), artifact, exe: true };
+        let record = |flag, started| {
+            let env = ConductorEnv::from_text_pairs(&[("WHIZZLER_LIVE_DISPATCH", flag)]);
+            let facts = UnitFacts {
+                rlib: None,
+                depinfo: Some(Path::new("app.d")),
+                depinfo_text: Some("app: main.rs\n"),
+                cwd: &dir,
+                rustc: Path::new("rustc"),
+                args: &args,
+                env: &env,
+                pkg_home: None,
+                tree_top: None,
+                setup_print: "",
+                crate_name: "app",
+                yields_exe: true,
+                outputs: &[],
+            };
+            record_baseline(&facts, &unit, started)?;
+            Recipe::read(&recipe_path(&unit.artifact))
+        };
+        fs::write(dir.join("main.rs"), b"fn main() {}").unwrap();
+        let now = std::time::SystemTime::now;
+        assert!(record("0", now()).unwrap().extern_stamps.is_empty());
+        assert!(record("1", now()).is_none());
+        fs::write(&dep, b"dep").unwrap();
+        let started = fs::metadata(dir.join("main.rs")).unwrap().modified().unwrap();
+        let dep_file = fs::File::options().write(true).open(&dep).unwrap();
+        dep_file.set_modified(started + std::time::Duration::from_secs(1)).unwrap();
+        assert!(record("1", started).is_none());
+        dep_file.set_modified(started).unwrap();
+        drop(dep_file);
+        #[cfg(unix)]
+        {
+            // A rename can replace an input without advancing its mtime.
+            let other = dir.join("other.rlib");
+            fs::write(&other, b"new").unwrap();
+            fs::File::options().write(true).open(&other).unwrap().set_modified(started).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let compiling = now();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            fs::rename(other, &dep).unwrap();
+            assert!(fs::metadata(&dep).unwrap().modified().unwrap() < compiling);
+            assert!(record("1", compiling).is_none());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let expected = crate::splice::image::rlib_identity(&dep);
+        assert_eq!(record("1", now()).unwrap().extern_stamps, BTreeMap::from([(dep, expected)]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn sample() -> Recipe {
         let mut stamps = BTreeMap::new();
         stamps.insert(
@@ -713,6 +850,36 @@ mod tests {
         assert_eq!(recipe_path(&r.rlib), Path::new("/w/target/debug/.whizzler-delta/recipes/libgatelib-1.rlib.recipe.json"));
         assert_eq!(r.engine_id().as_deref(), Some("whizzler:ab"));
         assert!(r.render().contains("--remap-path-prefix="), "the remap flags of the cold build are kept");
+    }
+
+    #[test]
+    fn live_recipe_follows_cargo_hard_links_and_unambiguous_copies() {
+        use std::fs;
+        let dir = crate::chores::burrow::scratch_den("live-recipe");
+        let deps = dir.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let exe = dir.join("live-phase2");
+        let record = |name: &str| {
+            let mut r = sample();
+            r.exe = true;
+            r.rlib = deps.join(name);
+            fs::write(&r.rlib, b"image").unwrap();
+            r.rlib_stamp = whizzler_depot::artifact_stamp(&r.rlib);
+            r.write().unwrap();
+            r
+        };
+        let r = record("live_phase2-abcd");
+        fs::hard_link(&r.rlib, &exe).unwrap();
+        assert_eq!(Recipe::for_live_exe(&exe).as_ref(), Some(&r));
+        fs::remove_file(&exe).unwrap();
+        fs::copy(&r.rlib, &exe).unwrap();
+        assert_eq!(Recipe::for_live_exe(&exe).as_ref(), Some(&r));
+        record("live_phase2-ef01");
+        assert!(Recipe::for_live_exe(&exe).is_none());
+        fs::remove_file(&exe).unwrap();
+        fs::hard_link(&r.rlib, &exe).unwrap();
+        assert_eq!(Recipe::for_live_exe(&exe), Some(r));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

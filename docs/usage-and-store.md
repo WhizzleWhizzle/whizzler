@@ -144,6 +144,30 @@ Upgrading from an older whizzler: the new binary never reads or deletes the prev
 - `whizzler checkup [--format text|json]`: checks `PATH`, host, toolchain, plugin presence/trust/match, version skew, `whizzlerd-v2`, socket directory, linker, C/C++ cache, the pin book, a leftover `config.toml`, and a depot write probe with a filesystem check (exits `1` on any failure). It never changes cached data; the write probe creates and deletes one file in the depot's staging area.
 - `whizzler live` works like `cargo run` on Unix. By default it polls the workspace members, `Cargo.toml` and `Cargo.lock` every 200 ms, skipping `target/` and `.git/`. After a save settles it rebuilds using fast edit when possible and restarts the program. `--no-restart` only rebuilds. `--debounce` overrides `WHIZZLER_LIVE_DEBOUNCE`, with defaults of 150 ms for rebuilds and 3 ms for hot reload.
 
+### Keeping a dev app running with `whizzler live --patch`
+
+Run `whizzler live --patch --bin my-app` from a Cargo workspace, replacing
+`my-app` with the binary name. Use the default dev profile. No application
+hooks or manifest changes are needed. Save a function body and trigger the
+action again. A patch takes effect on the next call. It does not replay
+startup, redraw an idle view or change a request already suspended in a handler.
+
+| Terminal message | What to expect |
+|---|---|
+| `Patched` with `PID … kept` | The same process handles the next call. Existing state stays in memory. |
+| `Escalating to True Restart` | Whizzler explains why the whole edit needs a rebuild. The `Rebuilding` line identifies the old process if it is still running. |
+| `Switched` | A replacement process took over. Ordinary in-memory state can reset. `readiness unverified` means the process survived startup without confirming it could handle an action. |
+| `build failed` or `rejected cutover` | The previous app stays active if it was running. Fix the edit and save again. |
+
+Add `--ask-restart` to review a replacement before it takes over. In-process
+patches still apply automatically. Other profiles use True Restart.
+
+For a small example, run `whizzler live --patch --bin live-cli` in a copy of
+[the quote workspace](../bench/workloads/live-apps/README.md). Enter `2` to
+get a total of `4703`. Change `2301` to `2302` in `cli/src/price.rs`, save,
+and enter `2` after `Patched`. The total becomes `4704` with the same PID
+and the next sequence number. Undo and save to restore `4703`.
+
 ### Native development with `whizzler live --native`
 
 Run `whizzler live --native` in a trusted Cargo project on macOS or Linux.

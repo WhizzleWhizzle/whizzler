@@ -1938,3 +1938,60 @@ fn adopt_ancestor_hot_state_accepts_tracked_rs_dirty_paths_and_rejects_pinned_or
     assert!(!state::adopt_ancestor_hot_state(&tree.shelf, &tree.ws, "shape-bad", &[]));
     assert!(HotState::read(&tree.delta_dir).is_none());
 }
+
+#[test]
+fn live_dispatch_skips_offline_splicing_and_preserves_live_recipe() {
+    let tree = Tree::new("live-dispatch-gates");
+    let ctx = tree.ctx(Knobs::default());
+    let plugin = tree.root.join("libwhizzler_v2.dylib");
+    std::fs::write(&plugin, b"plugin").unwrap();
+    let (deps_dir, backend) = (tree.shelf.join("deps").display().to_string(), format!("-Zcodegen-backend={}", plugin.display()));
+    let exe_args: Vec<String> = [
+        "--crate-name", "app", "--edition=2021", "src/main.rs", "--crate-type", "bin",
+        "--emit=dep-info,link", "-C", "extra-filename=-2", "-C", "incremental=/w/inc",
+        "--out-dir", &deps_dir, &backend,
+    ].into_iter().map(String::from).collect();
+    tree.record_baseline("gear", &tree.rlib, &[&tree.lib_rs]);
+    tree.record_link(Some("app"));
+    let mut exe_recipe = Recipe::read(&recipe_path(&tree.exe)).unwrap();
+    exe_recipe.argv = exe_args.clone();
+    exe_recipe.envs = vec![(names::GEN_ENGINE.into(), "whizzler:1".into())];
+    exe_recipe.write().unwrap();
+    tree.record_build();
+    let orig_main = std::fs::read_to_string(&tree.main_rs).unwrap();
+    tree.touch(&tree.main_rs, &orig_main); // copyfile revert with newer mtime
+    let mut live_plan = tree.plan();
+    live_plan.env.set("WHIZZLER_LIVE_DISPATCH", "1");
+    let cue = HotCue { shape: Some("shape-1".into()), started: SystemTime::now() };
+    assert!(tree.verdict(&ctx, &tree.plan()).is_ok(), "non-live build keeps fast-edit");
+    assert_eq!(holdback(tree.verdict(&ctx, &live_plan)), skip("live dispatch is active"));
+    assert!(capture_refresh_candidate(&ctx, &live_plan, &cue).is_none());
+    assert_eq!(attempt(&ctx, &live_plan, &cue), HotOutcome::Skipped);
+    assert!(HotState::read(&tree.delta_dir).is_none());
+    assert!(Recipe::for_live_exe(&tree.uplift()).is_some());
+    std::fs::write(hot_state_pending_file(&tree.delta_dir), b"tok\n1\n").unwrap();
+    assert!(prepare_note_build(&live_plan, &cue).is_none());
+    assert!(!hot_state_pending_file(&tree.delta_dir).exists());
+    let mut env = unit_env(&tree, false);
+    env.set("GEAR_MODE", "fast");
+    env.set(names::SETUP_PRINT_ID, "cfg-1");
+    for (val, want_some) in [(None, true), (Some("0"), true), (Some("1"), false)] {
+        let mut e = env.clone();
+        if let Some(v) = val { e.set("WHIZZLER_LIVE_DISPATCH", v); }
+        let exe_ask = CompileAsk {
+            rustc: Path::new("rustc"), args: &exe_args, cwd: &tree.ws, env: &e, engine_id: "whizzler:1",
+            plugin: &plugin, affinity: "app", delta_rlib: None, changed_files: &[], prune_untouched: false,
+        };
+        let splice = prepare_in_cargo_exe_splice(&exe_ask, &Knobs::default());
+        assert_eq!(splice.map(|r| r.exact_revert), want_some.then_some(true), "WHIZZLER_LIVE_DISPATCH={val:?}");
+    }
+    let rlib_args = rustc_words(&tree, "lib", &["-C", "incremental=/w/inc"]);
+    let mut rlib_recipe = Recipe::read(&recipe_path(&tree.rlib)).unwrap();
+    rlib_recipe.argv = rlib_args.clone();
+    rlib_recipe.write().unwrap();
+    assert_eq!(shape_request(&ask(&tree, &rlib_args, &env)).delta_rlib.as_deref(), Some(tree.rlib.as_path()));
+    assert!(sidecar(&tree.rlib, "whizzler-abi").is_file());
+    env.set("WHIZZLER_LIVE_DISPATCH", "1");
+    assert_eq!(shape_request(&ask(&tree, &rlib_args, &env)).delta_rlib.as_deref(), Some(tree.rlib.as_path()));
+    assert!(!sidecar(&tree.rlib, "whizzler-abi").exists());
+}

@@ -197,6 +197,8 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_TIME", kind: CanonicalKind::Diagnostic, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Print per-phase compilation timing breakdown" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_KIT_REPO", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "owner/repo that kit upgrade downloads from" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_LIVE_DEBOUNCE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Wait this long after a change before live rebuilds" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_LIVE_TRACE", kind: CanonicalKind::Diagnostic, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Show live revision timings and patch diagnostics" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_LIVE_DISPATCH", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Emit dev-only frameless live-dispatch stubs and link the patch agent (-O0)" },
     // --- Clean-room v2 compiler knobs & runtime settings ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_V2_EMITTER", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Select Whizzler v2 object emitter backend (arm64, x86_64, ir-only)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_OPT_LEVEL", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Override Whizzler v2 optimization level (0, 1, 2, 3, s, z)" },
@@ -1125,5 +1127,41 @@ mod tests {
         assert!(child.keyword_flag_default_on("WHIZZLER_PARALLEL_FRONTEND"));
         assert!(child.disables_lto_object_cache());
         assert!(child.bypasses_cache());
+    }
+
+    #[test]
+    fn live_dispatch_is_codegen_affecting_and_separates_fingerprints() {
+        use crate::conductor::env_registry as conductor_reg;
+
+        assert_eq!(class_of("WHIZZLER_LIVE_DISPATCH"), Some(EnvClass::CodegenAffecting));
+        assert!(affects_codegen("WHIZZLER_LIVE_DISPATCH"));
+        assert!(disables_lto_object_cache("WHIZZLER_LIVE_DISPATCH"));
+
+        let var = conductor_reg::lookup("WHIZZLER_LIVE_DISPATCH")
+            .expect("WHIZZLER_LIVE_DISPATCH registered in conductor registry");
+        assert_eq!(var.class, ConductorEnvClass::AffectsCodegen);
+        assert!(conductor_reg::affects_codegen("WHIZZLER_LIVE_DISPATCH"));
+        assert!(!var.lto_cache_safe);
+        assert!(var.readers.contains(Readers::DRIVER));
+        assert!(var.readers.contains(Readers::COMPILER));
+
+        let reg = EnvRegistry::global();
+        let ordinary = ChildEnv::from_source(&EnvSource::from_pairs([("WHIZZLER_LTO", "auto")]), reg);
+        let live = ChildEnv::from_source(
+            &EnvSource::from_pairs([("WHIZZLER_LTO", "auto"), ("WHIZZLER_LIVE_DISPATCH", "1")]),
+            reg,
+        );
+        let off = ChildEnv::from_source(
+            &EnvSource::from_pairs([("WHIZZLER_LTO", "auto"), ("WHIZZLER_LIVE_DISPATCH", "0")]),
+            reg,
+        );
+
+        assert_eq!(live.get("WHIZZLER_LIVE_DISPATCH"), Some("1"));
+        assert_ne!(ordinary.codegen_fingerprint(), live.codegen_fingerprint());
+        assert_ne!(off.codegen_fingerprint(), live.codegen_fingerprint());
+        assert_eq!(
+            ordinary.with_override("WHIZZLER_LIVE_DISPATCH", "1").unwrap().codegen_fingerprint(),
+            live.codegen_fingerprint(),
+        );
     }
 }

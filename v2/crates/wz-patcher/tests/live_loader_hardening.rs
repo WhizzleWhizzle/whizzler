@@ -17,7 +17,9 @@ use object::write::{Object, Relocation, StandardSection, Symbol, SymbolSection};
 use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolKind, SymbolScope};
 use wz_patcher::live_loader::symbols::BaseSymbolResolver;
 use wz_patcher::live_loader::{LiveLoader, LiveSlotRegistry};
-use wz_patcher::live_verify::{LivePatchReject, verify_live_patch_object};
+use wz_patcher::live_verify::{
+    LiveBaseImageIndex, LivePatchReject, verify_live_patch_boundaries, verify_live_patch_object,
+};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn host_fmt_arch() -> (BinaryFormat, Architecture) {
@@ -41,6 +43,15 @@ fn host_fmt_arch() -> (BinaryFormat, Architecture) {
     all(target_os = "linux", target_arch = "aarch64")
 ))]
 fn build_add_imm_object(sym_name: &str, imm: u16) -> Vec<u8> {
+    build_add_group(&[(sym_name, SymbolScope::Linkage)], imm)
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+fn build_add_group(symbols: &[(&str, SymbolScope)], imm: u16) -> Vec<u8> {
     let (fmt, arch) = host_fmt_arch();
     let mut obj = Object::new(fmt, arch, Endianness::Little);
     let text = obj.section_id(StandardSection::Text);
@@ -66,18 +77,19 @@ fn build_add_imm_object(sym_name: &str, imm: u16) -> Vec<u8> {
         _ => unreachable!(),
     };
 
-    let sym = obj.add_symbol(Symbol {
-        name: sym_name.as_bytes().to_vec(),
-        value: 0,
-        size: code.len() as u64,
-        kind: SymbolKind::Text,
-        scope: SymbolScope::Linkage,
-        weak: false,
-        section: SymbolSection::Section(text),
-        flags: SymbolFlags::None,
-    });
-    let off = obj.append_section_data(text, &code, 16);
-    obj.set_symbol_data(sym, text, off, code.len() as u64);
+    for &(name, scope) in symbols {
+        let off = obj.append_section_data(text, &code, 16);
+        obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value: off,
+            size: code.len() as u64,
+            kind: SymbolKind::Text,
+            scope,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+    }
     obj.write().unwrap()
 }
 
@@ -166,6 +178,244 @@ extern "C" fn initial_compute(x: i64) -> i64 {
     x
 }
 
+fn wzp2_group_with_local(
+    format: BinaryFormat,
+    arch: Architecture,
+    local: &str,
+    offset: u64,
+) -> Object<'static> {
+    let mut obj = Object::new(format, arch, Endianness::Little);
+    let text = obj.section_id(StandardSection::Text);
+    obj.append_section_data(text, &[0; 8], 4);
+    for (name, value, scope) in [
+        ("outer", 0, SymbolScope::Linkage),
+        (local, offset, SymbolScope::Compilation),
+    ] {
+        obj.add_symbol(Symbol {
+            name: name.as_bytes().to_vec(),
+            value,
+            size: 4,
+            kind: SymbolKind::Text,
+            scope,
+            weak: false,
+            section: SymbolSection::Section(text),
+            flags: SymbolFlags::None,
+        });
+    }
+    obj
+}
+
+fn assert_wzp2_rejected_before_publication(bytes: &[u8], reason: &str) {
+    let names = ["outer".to_owned()];
+    let mut base = LiveBaseImageIndex::default();
+    base.defined_symbols.insert("inner".into());
+    let result = verify_live_patch_boundaries(bytes, Some(&base), false, &names);
+    assert!(matches!(result, Err(LivePatchReject::MalformedObject(m)) if m.contains(reason)));
+
+    let original = initial_compute as *mut c_void;
+    let slot = AtomicPtr::new(original);
+    let mut registry = LiveSlotRegistry::new();
+    registry.register_slot("outer", slot.as_ptr().cast());
+    let mut resolver = BaseSymbolResolver::empty();
+    resolver.insert_override("inner", original as usize);
+    let loader = LiveLoader::new(registry, resolver);
+    let err = loader.apply_boundary_object(bytes, 0, &names).unwrap_err();
+    assert!(err.contains(reason), "{err}");
+    assert_eq!(loader.current_generation(), 0);
+    assert_eq!(slot.load(Ordering::Acquire), original);
+}
+
+#[test]
+fn wzp2_rejects_private_entry_aliases_but_allows_local_labels() {
+    for (format, arch) in [
+        (BinaryFormat::Elf, Architecture::X86_64),
+        (BinaryFormat::MachO, Architecture::Aarch64),
+    ] {
+        let group = |name: &str, off| {
+            wzp2_group_with_local(format, arch, name, off).write().unwrap()
+        };
+        for name in ["drop_in_place", "Task::poll"] {
+            assert_wzp2_rejected_before_publication(&group(name, 0), "aliases");
+        }
+        for bytes in [group(".Lentry", 0), group("drop_in_place", 4)] {
+            verify_live_patch_boundaries(&bytes, None, false, &["outer".into()]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn wzp2_rejects_elf_dw_ref_shadowing_a_private_definition() {
+    let build = |external: &str| {
+        let mut obj = wzp2_group_with_local(BinaryFormat::Elf, Architecture::X86_64, "inner", 4);
+        let data = obj.section_id(StandardSection::Data);
+        let offset = obj.append_section_data(data, &[0; 8], 8);
+        let symbol = obj.add_symbol(Symbol {
+            name: external.as_bytes().to_vec(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Unknown,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        obj.add_relocation(
+            data,
+            Relocation {
+                offset,
+                symbol,
+                addend: 0,
+                flags: RelocationFlags::Elf { r_type: object::elf::R_X86_64_64 },
+            },
+        )
+        .unwrap();
+        obj.write().unwrap()
+    };
+
+    assert_wzp2_rejected_before_publication(&build("DW.ref.inner"), "shadows");
+    let valid = build("DW.ref.rust_eh_personality");
+    let report = verify_live_patch_boundaries(&valid, None, false, &["outer".into()]).unwrap();
+    assert_eq!(report.required_externs, ["rust_eh_personality"]);
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+#[test]
+fn wzp2_only_publishes_the_complete_global_boundary_set() {
+    use SymbolScope::{Compilation, Linkage};
+    let original = initial_compute as *mut c_void;
+    let slots: [_; 3] = std::array::from_fn(|_| AtomicPtr::new(original));
+    let mut reg = LiveSlotRegistry::new();
+    for (name, slot) in ["_outer", "other", "inner"].into_iter().zip(&slots) {
+        reg.register_slot(name, slot.as_ptr().cast());
+    }
+    let loader = LiveLoader::new(reg, BaseSymbolResolver::empty());
+    let group = [
+        ("_outer", Linkage),
+        ("other", Linkage),
+        ("inner", Compilation),
+        ("drop_in_place", Compilation),
+    ];
+    let first = build_add_group(&group, 7);
+    let names = ["other".to_owned(), "_outer".to_owned()];
+    for invalid in [
+        Vec::<String>::new(),
+        vec!["_outer".into()],
+        vec!["_outer".into(), "_outer".into()],
+        vec!["_outer".into(), "inner".into()],
+        vec!["outer".into(), "other".into()],
+        (0..9).map(|n| format!("entry{n}")).collect(),
+    ] {
+        assert!(loader.apply_boundary_object(&first, 0, &invalid).is_err());
+    }
+    let missing = build_add_group(&[("_outer", Linkage), ("missing", Linkage)], 11);
+    let missing_names = ["_outer".to_owned(), "missing".to_owned()];
+    assert!(loader.apply_boundary_object(&missing, 0, &missing_names).is_err());
+    let private = build_add_group(&[("inner", Compilation)], 77);
+    assert!(loader.apply_object(&private, Some(0)).is_err());
+    assert_eq!(loader.current_generation(), 0);
+    assert!(slots.iter().all(|slot| slot.load(Ordering::Acquire) == original));
+
+    let applied = loader.apply_boundary_object(&first, 0, &names).unwrap();
+    assert_eq!(applied.patched_symbols.len(), 2);
+    assert!(names.iter().all(|n| applied.patched_symbols.contains(n)));
+    assert_eq!(slots[2].load(Ordering::Acquire), original);
+    let load = |i: usize| -> extern "C" fn(i64) -> i64 {
+        // SAFETY: all versions implement this ABI and published slabs stay mapped.
+        unsafe { std::mem::transmute(slots[i].load(Ordering::Acquire)) }
+    };
+    let old = load(0);
+    assert_eq!(old(5), 12);
+    assert_eq!(load(1)(5), 12);
+    let second = build_add_group(&group, 31);
+    assert!(loader.apply_boundary_object(&second, 0, &names).is_err());
+    assert_eq!(load(0)(5), 12);
+    loader.apply_boundary_object(&second, 1, &names).unwrap();
+    assert_eq!(load(0)(5), 36);
+    assert_eq!(load(1)(5), 36);
+    assert_eq!(load(2)(5), 5);
+    assert_eq!(old(5), 12);
+
+    // Legacy requests must not publish matching local symbols either.
+    let legacy = loader.apply_object(&first, Some(2)).unwrap();
+    assert_eq!(legacy.patched_symbols.len(), 2);
+    assert_eq!(slots[2].load(Ordering::Acquire), original);
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+#[test]
+fn wzp2_counts_physical_slots_and_rejects_aliases() {
+    let slots: [_; 9] = std::array::from_fn(|_| AtomicPtr::<c_void>::new(std::ptr::null_mut()));
+    let object = build_add_imm_object("outer", 10);
+    let names = ["outer".to_owned()];
+    for count in [9, 8] {
+        let mut reg = LiveSlotRegistry::new();
+        for slot in &slots[..count] {
+            reg.register_slot("outer", slot.as_ptr().cast());
+        }
+        let loader = LiveLoader::new(reg, BaseSymbolResolver::empty());
+        let result = loader.apply_boundary_object(&object, 0, &names);
+        assert_eq!(result.is_ok(), count == 8);
+        assert_eq!(slots[0].load(Ordering::Acquire).is_null(), count == 9);
+    }
+    let mut reg = LiveSlotRegistry::new();
+    for name in ["a", "b"] {
+        reg.register_slot(name, slots[8].as_ptr().cast());
+    }
+    let loader = LiveLoader::new(reg, BaseSymbolResolver::empty());
+    let obj = build_add_group(&[("a", SymbolScope::Linkage), ("b", SymbolScope::Linkage)], 0);
+    assert!(loader.apply_boundary_object(&obj, 0, &["a".into(), "b".into()]).is_err());
+    assert!(slots[8].load(Ordering::Acquire).is_null());
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+#[test]
+fn wzp2_rejects_slot_aliases_outside_the_allowlist() {
+    let original = initial_compute as *mut c_void;
+    let obj = build_add_imm_object("outer", 10);
+    let other = build_add_imm_object("other", 7);
+    for order in [["outer", "inner"], ["inner", "outer"]] {
+        let unique = AtomicPtr::new(original);
+        let shared = AtomicPtr::new(original);
+        let unrelated = AtomicPtr::new(original);
+        let mut reg = LiveSlotRegistry::new();
+        reg.register_slot("outer", unique.as_ptr().cast());
+        for name in order {
+            reg.register_slot(name, shared.as_ptr().cast());
+        }
+        // Duplicate metadata for the same name and word is harmless.
+        reg.register_slot("other", unrelated.as_ptr().cast());
+        reg.register_slot("other", unrelated.as_ptr().cast());
+        let loader = LiveLoader::new(reg, BaseSymbolResolver::empty());
+        loader
+            .apply_boundary_object(&other, 0, &["other".into()])
+            .unwrap();
+        let active = unrelated.load(Ordering::Acquire);
+        assert_ne!(active, original);
+
+        let err = loader
+            .apply_boundary_object(&obj, 1, &["outer".into()])
+            .unwrap_err();
+        assert!(err.contains("aliased"), "{err}");
+        assert!(loader.apply_object(&obj, Some(1)).is_err());
+        assert_eq!(loader.current_generation(), 1);
+        assert_eq!(unique.load(Ordering::Acquire), original);
+        assert_eq!(shared.load(Ordering::Acquire), original);
+        assert_eq!(unrelated.load(Ordering::Acquire), active);
+    }
+}
+
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64"),
@@ -225,17 +475,24 @@ fn live_loader_executes_patches_veneers_and_concurrent_generations_safely() {
     // 6. Concurrent publication: 8 reader threads hammer the slot across 24 rapid generations.
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicUsize::new(0));
+    let (observed, published) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
     for _ in 0..8 {
         let stop_bg = stop.clone();
         let reads_bg = reads.clone();
+        let observed = observed.clone();
         handles.push(thread::spawn(move || {
+            let mut notified = false;
             while !stop_bg.load(Ordering::Acquire) {
                 let v = call_slot();
                 assert!(
-                    v == 50 || (1000..=1040).contains(&v),
+                    v == 50 || (1005..=1028).contains(&v),
                     "observed corrupted value {v} during concurrent live publication"
                 );
+                if v == 1005 && !notified {
+                    notified = true;
+                    observed.send(()).unwrap();
+                }
                 reads_bg.fetch_add(1, Ordering::Relaxed);
             }
         }));
@@ -244,7 +501,13 @@ fn live_loader_executes_patches_veneers_and_concurrent_generations_safely() {
     for i in 0..24u16 {
         let obj = build_add_imm_object("demo_compute", 1000 + i);
         let expected_gen = loader.current_generation();
-        loader.apply_object(&obj, Some(expected_gen)).unwrap();
+        loader
+            .apply_boundary_object(&obj, expected_gen, &["demo_compute".into()])
+            .unwrap();
+        if i == 0 {
+            // A reader must execute this generation before we replace it.
+            published.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        }
     }
     stop.store(true, Ordering::Release);
     for h in handles {
@@ -328,7 +591,9 @@ fn live_loader_rejects_tls_and_darwin_compact_only_unwind() {
 fn live_patch_agent_applies_and_rejects_over_unix_socket() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use wz_patcher::live_loader::agent::{encode_patch_packet, serve_socket_client};
+    use wz_patcher::live_loader::agent::{
+        encode_boundary_patch_packet, encode_patch_packet, serve_socket_client,
+    };
 
     static AGENT_SLOT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     let mut reg = LiveSlotRegistry::new();
@@ -389,8 +654,15 @@ fn live_patch_agent_applies_and_rejects_over_unix_socket() {
     );
     assert_eq!(call_agent(10), 87);
 
-    // Next valid generation=1 flips cleanly.
-    let pkt2 = encode_patch_packet(1, &obj2).unwrap();
+    // A well-framed but unauthorized WZP2 object must not advance generation.
+    let bad = encode_boundary_patch_packet(1, &obj2, &["other".into()]).unwrap();
+    stream.write_all(&bad).unwrap();
+    let mut rejected = String::new();
+    reader.read_line(&mut rejected).unwrap();
+    assert!(rejected.starts_with("REJECT "), "{rejected}");
+    assert_eq!(call_agent(10), 87);
+
+    let pkt2 = encode_boundary_patch_packet(1, &obj2, &["agent_target_fn".into()]).unwrap();
     stream.write_all(&pkt2).unwrap();
     stream.flush().unwrap();
     let mut reply2 = String::new();

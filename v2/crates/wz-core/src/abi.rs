@@ -1158,19 +1158,16 @@ pub unsafe extern "C" fn wz_core_verify_delta(
 
         if is_wzcm == 2 {
             let require_dispatch = raw_mod != b"no_dispatch_req";
-            let resp = match wz_patcher::live_verify::LiveBaseImageIndex::from_binary_bytes(raw_base)
-            {
+            let resp = match wz_patcher::live_verify::verify_live_patch_against_binary(
+                raw_obj, raw_base, require_dispatch,
+            ) {
                 Err(detail) => serde_json::json!({
                     "ok": false,
                     "reject_kind": "BaseBinaryUnreadable",
                     "reject_detail": detail,
                 }),
-                Ok(base_index) => {
-                    match wz_patcher::live_verify::verify_live_patch_object(
-                        raw_obj,
-                        Some(&base_index),
-                        require_dispatch,
-                    ) {
+                Ok(verified) => {
+                    match verified {
                         Ok(rep) => serde_json::json!({
                             "ok": true,
                             "defined_functions": rep.defined_functions,

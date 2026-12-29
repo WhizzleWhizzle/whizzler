@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn registry_has_unique_names_and_zero_internal_prefix() {
-        assert_eq!(env_registry::REGISTRY.len(), 97);
+        assert_eq!(env_registry::REGISTRY.len(), 102);
         for (i, a) in env_registry::REGISTRY.iter().enumerate() {
             assert!(
                 !a.name.starts_with("__WHIZZLER_"),
@@ -208,6 +208,7 @@ mod tests {
 
         assert_eq!(env_registry::class_of("WHIZZLER_OPT_LEVEL"), Some(EnvClass::AffectsCodegen));
         assert_eq!(env_registry::class_of("WHIZZLER_EXPLAIN"), Some(EnvClass::Diagnostic));
+        assert_eq!(env_registry::class_of("WHIZZLER_LIVE_TRACE"), Some(EnvClass::Diagnostic));
         assert_eq!(env_registry::class_of("WHIZZLER_NO_SUCH_VAR"), None);
 
         assert!(env_registry::affects_codegen("WHIZZLER_OPT_LEVEL"));

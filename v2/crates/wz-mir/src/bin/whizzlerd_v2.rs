@@ -1791,6 +1791,7 @@ struct DaemonCallbacks<'a> {
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
     live_patch: bool,
+    patch_trace: &'a rustc_codegen_whizzler_v2::live_patch::PatchTrace,
     delta_hit: bool,
     /// Pending `(working_dir, finalized_dir)` Cargo incremental session to finalize once
     /// `compiler_entrypoint` finishes `tcx.finish()` after a `delta_hit` stops before codegen.
@@ -1955,8 +1956,8 @@ impl DaemonCallbacks<'_> {
             && let (Some(base), Some(out_obj)) = (&self.hotpatch_base, &self.hotpatch_out)
         {
             if self.live_patch {
-                return rustc_codegen_whizzler_v2::live_patch::compile_live_patch_in_memory(
-                    tcx, base, &self.changed_files, out_obj, fast_ctx,
+                return rustc_codegen_whizzler_v2::live_patch::compile_live_patch_traced(
+                    tcx, base, &self.changed_files, out_obj, fast_ctx, self.patch_trace,
                 ).map(drop).map_err(Some);
             }
             return compile_hotpatch_direct_with_context(
@@ -2747,9 +2748,11 @@ impl Drop for ScopedProcessEnv {
 }
 
 fn execute_compile_request(
-    req: DaemonRequest,
+    mut req: DaemonRequest,
     stream_sink: Option<LiveFrameSink>,
 ) -> (Vec<u8>, Vec<u8>, serde_json::Value) {
+    use rustc_codegen_whizzler_v2::live_patch::PatchTrace;
+    let patch_trace = PatchTrace::for_request(req.live_patch, &mut req.env);
     let start = Instant::now();
     reset_vault_stats();
 
@@ -2838,7 +2841,8 @@ fn execute_compile_request(
         && !req.changed_files.is_empty()
         && preloaded_baseline.is_some()
         && crate_root_rs.is_some()
-        && args_allow_speculative_pruning(&rustc_args);
+        && args_allow_speculative_pruning(&rustc_args)
+        && !rustc_codegen_whizzler_v2::live_patch::needs_full_callers(req.live_patch, &req.env);
     let mut skip_prune_files: HashSet<PathBuf> = if speculative_pruning
         && let Some(ref base) = preloaded_baseline
     {
@@ -2874,6 +2878,7 @@ fn execute_compile_request(
             hotpatch_base: req.hotpatch_base.clone(),
             hotpatch_out: req.hotpatch_out.clone(),
             live_patch: req.live_patch,
+            patch_trace: &patch_trace,
             delta_hit: false,
             pending_incr_finalize: None,
             delta_fallback: None,
@@ -2897,10 +2902,12 @@ fn execute_compile_request(
         let run_args: &[String] = spec_args_owned.as_deref().unwrap_or(&rustc_args);
 
         let _post_codegen_guard = PostCodegenHookGuard::new();
+        let attempt = patch_trace.start();
         let exit_status = rustc_driver::catch_with_exit_code(|| {
             rustc_codegen_whizzler_v2::rustc_compat::run_rustc_driver_with_callbacks(run_args, &mut callbacks);
         });
         drop(_post_codegen_guard);
+        patch_trace.attempt(attempt, callbacks.pruned_paths.as_ref());
         let exit_code: i32 = if exit_status == std::process::ExitCode::SUCCESS {
             0
         } else {
@@ -2946,6 +2953,15 @@ fn execute_compile_request(
     if let Some(filtered) = spec_filtered_stderr {
         stderr_bytes = filtered;
     }
+    let emit = |tag, bytes: &[u8], buffered: Option<&mut Vec<u8>>| {
+        if let Some(sink) = &stream_sink {
+            if !bytes.is_empty() {
+                let _ = sink.emit_frame(tag, bytes);
+            }
+        } else if let Some(buf) = buffered {
+            buf.extend_from_slice(bytes);
+        }
+    };
     if speculative_pruning && (!callbacks.delta_hit || spec_emitted_diag) {
         clear_speculative_delta_outputs(&req, delta_dir.as_deref());
         let trace = wz_runtime::conductor::env_registry::flag_is_on(
@@ -2962,23 +2978,13 @@ fn execute_compile_request(
                         callbacks.delta_fallback.as_ref(),
                     )));
         if skip_unpruned_retry {
-            if let Some(ref sink) = stream_sink {
-                if !stdout_bytes.is_empty() {
-                    let _ = sink.emit_frame(b'O', &stdout_bytes);
-                }
-                if !stderr_bytes.is_empty() {
-                    let _ = sink.emit_frame(b'E', &stderr_bytes);
-                }
-            }
+            emit(b'O', &stdout_bytes, None);
+            emit(b'E', &stderr_bytes, None);
             if trace {
                 let line = format!(
                     "[whizzler-delta] skipping unpruned retry: fallback={spec_fallback:?}\n"
                 );
-                if let Some(ref sink) = stream_sink {
-                    let _ = sink.emit_frame(b'E', line.as_bytes());
-                } else {
-                    stderr_bytes.extend_from_slice(line.as_bytes());
-                }
+                emit(b'E', line.as_bytes(), Some(&mut stderr_bytes));
             }
         } else {
             let spec_diag_snippet = if trace && spec_emitted_diag {
@@ -2996,27 +3002,18 @@ fn execute_compile_request(
                 let line = format!(
                     "[whizzler-delta] speculative pruned retry: exit_code={exit_code} diag={spec_emitted_diag} fallback={spec_fallback:?}{spec_diag_snippet}\n"
                 );
-                if let Some(ref sink) = stream_sink {
-                    let _ = sink.emit_frame(b'E', line.as_bytes());
-                } else {
-                    stderr_bytes.extend_from_slice(line.as_bytes());
-                }
+                emit(b'E', line.as_bytes(), Some(&mut stderr_bytes));
             }
             exit_code = retry.2;
             callbacks = retry.3;
         }
-    } else if speculative_pruning
-        && let Some(ref sink) = stream_sink
-    {
-        if !stdout_bytes.is_empty() {
-            let _ = sink.emit_frame(b'O', &stdout_bytes);
-        }
-        if !stderr_bytes.is_empty() {
-            let _ = sink.emit_frame(b'E', &stderr_bytes);
-        }
+    } else if speculative_pruning {
+        emit(b'O', &stdout_bytes, None);
+        emit(b'E', &stderr_bytes, None);
     }
 
     let ok = exit_code == 0 && callbacks.delta_error.is_none();
+    emit(b'E', &patch_trace.take_lines(), Some(&mut stderr_bytes));
     if !ok && callbacks.delta_hit {
         clear_speculative_delta_outputs(&req, delta_dir.as_deref());
         callbacks.delta_hit = false;

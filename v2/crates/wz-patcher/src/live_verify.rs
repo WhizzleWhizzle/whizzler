@@ -1,4 +1,4 @@
-//! Dedicated live-image verifier for Phase 1 in-memory Mach-O ARM64 and ELF64
+//! Dedicated live-image verifier for in-memory Mach-O ARM64 and ELF64
 //! (`x86_64` / `aarch64`) delta objects.
 //!
 //! Runs ahead of executable-slack checks so live in-process dispatch patching
@@ -19,7 +19,7 @@ use object::{
     Architecture, BinaryFormat, Object as _, ObjectSymbol as _, RelocationFlags, RelocationTarget,
     SectionKind, SymbolKind,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Symbol and dispatch-slot index extracted from a running base executable.
 #[derive(Clone, Debug, Default)]
@@ -38,9 +38,74 @@ pub struct LiveBaseImageIndex {
     pub has_dispatch_table: bool,
 }
 
+// wz-core's unique_local_name appends a decimal u32 only on collision.
+fn dispatch_slot_stem(name: &str) -> Option<&str> {
+    let (stem, suffix) = name.rsplit_once(".__wz_slot")?;
+    if !suffix.is_empty() {
+        let id = suffix.strip_prefix('.')?;
+        if id.parse::<u32>().ok()?.to_string() != id {
+            return None;
+        }
+    }
+    (!stem.is_empty()).then_some(stem)
+}
+
+struct WantedExterns<'a> {
+    // Bucket byte lengths modulo 256, with one bit per low six bits of the last byte.
+    // Collisions only trigger an extra exact lookup. Rust names often share prefixes.
+    endings: [u64; 256],
+    names: FxHashMap<&'a [u8], &'a str>,
+}
+
+impl<'a> WantedExterns<'a> {
+    fn bucket(name: &[u8]) -> (usize, u64) {
+        let last = name.last().copied().unwrap_or_default();
+        (name.len() % 256, 1u64 << (last & 63))
+    }
+
+    fn new(wanted: &FxHashSet<&'a str>) -> Self {
+        let mut endings = [0; 256];
+        let mut names = FxHashMap::with_capacity_and_hasher(wanted.len(), Default::default());
+
+        for &name in wanted {
+            let bytes = name.as_bytes();
+            let (bucket, bit) = Self::bucket(bytes);
+            endings[bucket] |= bit;
+            names.insert(bytes, name);
+        }
+        Self { endings, names }
+    }
+}
+
+fn indexed_name<'a>(
+    sym: &impl object::ObjectSymbol<'a>,
+    fmt: BinaryFormat,
+    wanted: Option<&WantedExterns<'a>>,
+) -> Option<&'a str> {
+    let Some(wanted) = wanted else {
+        let raw = sym.name().ok()?;
+        return (!raw.is_empty()).then(|| normalized_name(raw, fmt));
+    };
+    let raw = sym.name_bytes().ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let name = if fmt == BinaryFormat::MachO { raw.strip_prefix(b"_").unwrap_or(raw) } else { raw };
+    let (bucket, bit) = WantedExterns::bucket(name);
+    if wanted.endings[bucket] & bit == 0 {
+        return None;
+    }
+    // An exact byte match lets us reuse the already valid UTF-8 requested by the patch.
+    wanted.names.get(name).copied()
+}
+
 impl LiveBaseImageIndex {
     /// Parses a Mach-O 64 or ELF64 base executable into a [`LiveBaseImageIndex`].
     pub fn from_binary_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::index(bytes, None)
+    }
+
+    fn index(bytes: &[u8], wanted: Option<&FxHashSet<&str>>) -> Result<Self, String> {
         let file = object::File::parse(bytes)
             .map_err(|e| format!("failed to parse live base executable: {e}"))?;
         let fmt = file.format();
@@ -51,63 +116,99 @@ impl LiveBaseImageIndex {
             ..Self::default()
         };
 
-        let mut seen_once: FxHashSet<String> = FxHashSet::default();
-        for sym in file.symbols() {
-            if sym.kind() == SymbolKind::Section || sym.kind() == SymbolKind::File {
-                continue;
-            }
-            let Ok(raw) = sym.name() else { continue };
-            if raw.is_empty() {
-                continue;
-            }
-            let norm = normalize_symbol(raw, fmt);
-            if sym.is_undefined() {
-                idx.dynamic_imports.insert(norm);
-                continue;
-            }
-            if sym.is_global() {
-                idx.defined_symbols.insert(norm);
-            } else if !seen_once.insert(norm.clone()) {
-                idx.ambiguous_symbols.insert(norm.clone());
-                idx.defined_symbols.remove(&norm);
-            } else if !idx.ambiguous_symbols.contains(&norm) {
-                idx.defined_symbols.insert(norm);
-            }
-        }
-        for sym in file.dynamic_symbols() {
-            let Ok(raw) = sym.name() else { continue };
-            if raw.is_empty() {
-                continue;
-            }
-            let norm = normalize_symbol(raw, fmt);
-            if sym.is_undefined() {
-                idx.dynamic_imports.insert(norm);
-            } else {
-                idx.defined_symbols.insert(norm);
-            }
-        }
-
+        // Classify sections once so only actual jump-table labels need suffix parsing.
+        let mut text_sections = FxHashSet::default();
+        let mut slot_sections = FxHashSet::default();
         for sec in file.sections() {
-            let is_jtm = match fmt {
-                BinaryFormat::MachO => {
-                    sec.name() == Ok("__wz_jtm") && sec.segment_name() == Ok(Some("__DATA"))
+            if sec.kind() == SectionKind::Text {
+                text_sections.insert(sec.index());
+            }
+            if fmt == BinaryFormat::MachO && sec.segment_name() != Ok(Some("__DATA")) {
+                continue;
+            }
+            match (fmt, sec.name()) {
+                (BinaryFormat::MachO, Ok("__wz_jt")) | (BinaryFormat::Elf, Ok("wz_jt")) => {
+                    slot_sections.insert(sec.index());
                 }
-                BinaryFormat::Elf => sec.name() == Ok("wz_jt_meta"),
-                _ => false,
-            };
-            if is_jtm && sec.size() > 0 {
-                idx.has_dispatch_table = true;
+                (BinaryFormat::MachO, Ok("__wz_jtm")) | (BinaryFormat::Elf, Ok("wz_jt_meta")) => {
+                    idx.has_dispatch_table |= sec.size() > 0;
+                }
+                _ => {}
             }
         }
 
-        // Populate dispatch_slots for any `.__wz_slot` or `.__wz_body` partner symbol when
-        // present in the base symbol table (in addition to runtime section scanning).
+        if wanted.is_some_and(|names| names.is_empty()) {
+            return Ok(idx);
+        }
+        let wanted = wanted.map(WantedExterns::new);
+        let track_slots = wanted.is_none() && idx.has_dispatch_table && !slot_sections.is_empty();
+        let mut seen_locals = FxHashSet::default();
+        let mut slot_owners = FxHashMap::<&str, Option<&str>>::default();
+        let mut text_names = Vec::new();
         for sym in file.symbols() {
-            let Ok(raw) = sym.name() else { continue };
-            let norm = normalize_symbol(raw, fmt);
-            if let Some(base_sym) = norm.strip_suffix(".__wz_slot") {
-                idx.dispatch_slots.insert(base_sym.to_owned());
+            let Some(norm) = indexed_name(&sym, fmt, wanted.as_ref()) else { continue };
+            let kind = sym.kind();
+            if matches!(kind, SymbolKind::Section | SymbolKind::File) {
+                continue;
             }
+            if sym.is_undefined() {
+                idx.dynamic_imports.insert(norm.to_owned());
+                continue;
+            }
+            let global = sym.is_global();
+            if track_slots && let Some(section) = sym.section_index() {
+                if !global
+                    && slot_sections.contains(&section)
+                    && let Some(stem) = dispatch_slot_stem(norm)
+                {
+                    slot_owners.insert(stem, None);
+                }
+                // Keep every occurrence, including duplicates and names preceding their slots.
+                if is_function_kind(fmt, kind) && text_sections.contains(&section) {
+                    text_names.push(norm);
+                }
+            }
+            if global || seen_locals.insert(norm) {
+                idx.defined_symbols.insert(norm.to_owned());
+            } else if let Some(name) = idx.defined_symbols.take(norm) {
+                // Move the first local's allocation. Later globals may define it again.
+                idx.ambiguous_symbols.insert(name);
+            }
+        }
+        drop(seen_locals);
+        for sym in file.dynamic_symbols() {
+            let Some(norm) = indexed_name(&sym, fmt, wanted.as_ref()) else { continue };
+            let symbols = if sym.is_undefined() {
+                &mut idx.dynamic_imports
+            } else {
+                &mut idx.defined_symbols
+            };
+            if !symbols.contains(norm) {
+                symbols.insert(norm.to_owned());
+            }
+        }
+
+        // Only the local label is sanitized. Recover the exact compiler name
+        // from a unique text definition, never by sanitizing the patch allowlist.
+        if !slot_owners.is_empty() {
+            let literal = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.');
+            let mut scratch = String::new();
+            for name in text_names {
+                let stem = if name.chars().all(literal) {
+                    name
+                } else {
+                    scratch.clear();
+                    scratch.extend(name.chars().map(|c| if literal(c) { c } else { '_' }));
+                    scratch.as_str()
+                };
+                if let Some(owner) = slot_owners.get_mut(stem)
+                    && owner.replace(name).is_some()
+                {
+                    // Even a literal spelling can collide with a sanitized one.
+                    slot_owners.remove(stem);
+                }
+            }
+            idx.dispatch_slots.extend(slot_owners.into_values().flatten().map(str::to_owned));
         }
 
         Ok(idx)
@@ -117,13 +218,17 @@ impl LiveBaseImageIndex {
     /// or `Err(LivePatchReject)` if missing or ambiguous.
     pub fn check_extern_resolvable(&self, sym: &str) -> Result<(), LivePatchReject> {
         let norm = normalize_symbol(sym, self.format.unwrap_or(BinaryFormat::Elf));
-        if self.ambiguous_symbols.contains(&norm) && !self.defined_symbols.contains(&norm) {
-            return Err(LivePatchReject::AmbiguousBaseSymbol(norm));
+        self.check_normalized_extern(&norm)
+    }
+
+    fn check_normalized_extern(&self, norm: &str) -> Result<(), LivePatchReject> {
+        if self.ambiguous_symbols.contains(norm) && !self.defined_symbols.contains(norm) {
+            return Err(LivePatchReject::AmbiguousBaseSymbol(norm.to_owned()));
         }
-        if self.defined_symbols.contains(&norm) || self.dynamic_imports.contains(&norm) {
+        if self.defined_symbols.contains(norm) || self.dynamic_imports.contains(norm) {
             return Ok(());
         }
-        Err(LivePatchReject::MissingExternalSymbol(norm))
+        Err(LivePatchReject::MissingExternalSymbol(norm.to_owned()))
     }
 }
 
@@ -191,10 +296,93 @@ impl fmt::Display for LivePatchReject {
 
 /// Normalizes a symbol name across Mach-O (single leading `_`) and ELF.
 pub fn normalize_symbol(raw: &str, format: BinaryFormat) -> String {
+    normalized_name(raw, format).to_owned()
+}
+
+pub(crate) fn normalized_name(raw: &str, format: BinaryFormat) -> &str {
     match format {
-        BinaryFormat::MachO => raw.strip_prefix('_').unwrap_or(raw).to_owned(),
-        _ => raw.to_owned(),
+        BinaryFormat::MachO => raw.strip_prefix('_').unwrap_or(raw),
+        _ => raw,
     }
+}
+
+/// An undefined ELF DW.ref names a slab-local pointer to the underlying
+/// external. Verification and relocation must agree on the base lookup key.
+pub(crate) fn external_relocation_target(name: &str, format: BinaryFormat) -> (&str, bool) {
+    if format == BinaryFormat::Elf
+        && let Some(inner) = name.strip_prefix("DW.ref.")
+    {
+        return (inner, true);
+    }
+    (name, false)
+}
+
+pub const MAX_PATCH_BOUNDARIES: usize = 8;
+
+// Mach-O nlist entries can lack an explicit type. The caller must
+// additionally validate that the containing section is executable text.
+pub(crate) fn is_function_kind(format: BinaryFormat, kind: SymbolKind) -> bool {
+    kind == SymbolKind::Text || (format == BinaryFormat::MachO && kind == SymbolKind::Unknown)
+}
+
+/// A suspended frame must keep its original poll and drop code. Recognize
+/// rustc's v0 closure namespace (also used for coroutine bodies), legacy
+/// escaped names and unmangled names at both ends of dispatch.
+pub fn is_generation_private(name: &str) -> bool {
+    let raw = name.trim_start_matches('_');
+    raw.starts_with("RNC")
+        || raw.starts_with("RINC")
+        || raw.contains("drop_in_place")
+        || raw.contains("{closure")
+        || raw.contains("{coroutine")
+        || raw.contains("{async")
+        || raw.contains("$u7b$closure")
+        || raw.contains("$u7b$coroutine")
+        || raw.contains("$u7b$async")
+        || raw.contains("Future4poll")
+        || raw.contains("Future$GT$4poll")
+        || raw.ends_with("::poll")
+}
+
+pub(crate) fn validate_boundary_names(names: &[String]) -> Result<(), String> {
+    if !(1..=MAX_PATCH_BOUNDARIES).contains(&names.len()) {
+        return Err(format!("invalid WZP2 boundary count {}", names.len()));
+    }
+    for (i, name) in names.iter().enumerate() {
+        // ACKs are one line with a comma-separated symbol list.
+        if name.is_empty()
+            || name.len() > u16::MAX as usize
+            || name.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
+            || name.contains(".__wz_")
+            || is_generation_private(name)
+            || names[..i].contains(name)
+        {
+            return Err(format!("invalid or duplicate WZP2 boundary at index {i}"));
+        }
+    }
+    Ok(())
+}
+
+/// Compiler preflight. Only externs used by this object's relocations can be
+/// queried by the object verifier. Scan all definitions of those names, including
+/// local duplicates and dynamic imports. The loader still uses its complete
+/// index to check the declared boundaries and dispatch slots before publication.
+/// The outer error describes an unreadable base, the inner error a rejected patch.
+pub fn verify_live_patch_against_binary(
+    obj: &[u8],
+    binary: &[u8],
+    require_dispatch_table: bool,
+) -> Result<Result<LivePatchVerifyReport, LivePatchReject>, String> {
+    let report = match verify_live_patch_object(obj, None, false) {
+        Ok(report) => report,
+        Err(reject) => return Ok(Err(reject)),
+    };
+    let names = report.required_externs.iter().map(String::as_str).collect();
+    let base = LiveBaseImageIndex::index(binary, Some(&names))?;
+    // Use the ordinary verifier for the definitive decision, including the
+    // format, architecture and metadata checks. Objects are small relative to
+    // the linked image and neither index nor bytes survive this request.
+    Ok(verify_live_patch_object(obj, Some(&base), require_dispatch_table))
 }
 
 /// Verifies an in-memory Mach-O 64 (ARM64) or ELF64 (`x86_64` / `aarch64`) delta
@@ -204,10 +392,39 @@ pub fn verify_live_patch_object(
     base: Option<&LiveBaseImageIndex>,
     require_dispatch_table: bool,
 ) -> Result<LivePatchVerifyReport, LivePatchReject> {
+    verify_object(obj_bytes, base, require_dispatch_table, None)
+}
+
+/// Verifies an exact WZP2 allowlist of compiler names (no Mach-O decoration).
+pub fn verify_live_patch_boundaries(
+    obj_bytes: &[u8],
+    base: Option<&LiveBaseImageIndex>,
+    require_dispatch_table: bool,
+    boundaries: &[String],
+) -> Result<LivePatchVerifyReport, LivePatchReject> {
+    validate_boundary_names(boundaries).map_err(LivePatchReject::MalformedObject)?;
+    if require_dispatch_table && base.is_none() {
+        return Err(LivePatchReject::MissingDispatchTable);
+    }
+    verify_object(obj_bytes, base, require_dispatch_table, Some(boundaries))
+}
+
+fn verify_object(
+    obj_bytes: &[u8],
+    base: Option<&LiveBaseImageIndex>,
+    require_dispatch_table: bool,
+    boundaries: Option<&[String]>,
+) -> Result<LivePatchVerifyReport, LivePatchReject> {
     let file = object::File::parse(obj_bytes)
         .map_err(|e| LivePatchReject::MalformedObject(e.to_string()))?;
     let format = file.format();
     let arch = file.architecture();
+
+    if file.kind() != object::ObjectKind::Relocatable || !file.is_64() || !file.is_little_endian() {
+        return Err(LivePatchReject::MalformedObject(
+            "expected a little-endian 64-bit relocatable object".into(),
+        ));
+    }
 
     if !matches!(
         (format, arch),
@@ -236,6 +453,8 @@ pub fn verify_live_patch_object(
     let mut defined_functions: BTreeSet<String> = BTreeSet::new();
     let mut private_definitions: BTreeSet<String> = BTreeSet::new();
     let mut local_defined_all: FxHashSet<String> = FxHashSet::default();
+    let mut private_entries = FxHashSet::default();
+    let mut boundary_entries = Vec::new();
 
     for sym in file.symbols() {
         if sym.is_undefined()
@@ -244,31 +463,91 @@ pub fn verify_live_patch_object(
         {
             continue;
         }
-        let Ok(raw) = sym.name() else { continue };
+        let raw = sym.name().unwrap_or_default();
         if raw.is_empty() {
+            if sym.is_global() {
+                return Err(LivePatchReject::MalformedObject("unnamed global definition".into()));
+            }
             continue;
         }
         let norm = normalize_symbol(raw, format);
         local_defined_all.insert(norm.clone());
 
-        let is_text_sym = sym.kind() == SymbolKind::Text
-            || sym
-                .section_index()
-                .and_then(|si| file.section_by_index(si).ok())
-                .is_some_and(|sec| sec.kind() == SectionKind::Text);
-        if is_text_sym {
-            if sym.is_global() {
-                defined_functions.insert(norm);
-            } else {
-                private_definitions.insert(norm);
+        if !sym.is_global() {
+            // Ordinary local labels can mark an entry too, especially on Mach-O.
+            if boundaries.is_some() && is_generation_private(&norm) {
+                private_entries.insert((sym.section_index(), sym.address()));
             }
-        } else if !sym.is_global() {
             private_definitions.insert(norm);
+            continue;
+        }
+        if !is_function_kind(format, sym.kind()) {
+            // The ELF writer emits weak unwind indirections even for a
+            // completely private group. They never designate code entries.
+            let dw_ref = format == BinaryFormat::Elf
+                && sym.kind() == SymbolKind::Data
+                && sym.is_weak()
+                && norm.starts_with("DW.ref.")
+                && sym.section_index()
+                    .and_then(|si| file.section_by_index(si).ok())
+                    .is_some_and(|sec| sec.name().is_ok_and(|s| s.starts_with(".data.DW.ref.")));
+            if boundaries.is_some() && !dw_ref {
+                return Err(LivePatchReject::MalformedObject(format!(
+                    "unexpected WZP2 global data or alias `{norm}`"
+                )));
+            }
+            continue;
+        }
+        let valid_entry = sym
+            .section_index()
+            .and_then(|si| file.section_by_index(si).ok())
+            .filter(|sec| sec.kind() == SectionKind::Text)
+            .is_some_and(|sec| {
+                let Some(off) = sym.address().checked_sub(sec.address()) else {
+                    return false;
+                };
+                off < sec.size()
+                    && sym.size() <= sec.size() - off
+                    && (arch != Architecture::Aarch64 || (off % 4 == 0 && sec.size() - off >= 4))
+            });
+        if !valid_entry
+            || is_generation_private(&norm)
+            || (boundaries.is_some() && sym.is_weak())
+            || !defined_functions.insert(norm.clone())
+        {
+            return Err(LivePatchReject::MalformedObject(format!(
+                "invalid or duplicate global function `{norm}`"
+            )));
+        }
+        if boundaries.is_some() {
+            boundary_entries.push((sym.section_index(), sym.address()));
         }
     }
 
-    if defined_functions.is_empty() && private_definitions.is_empty() {
+    if defined_functions.is_empty() {
         return Err(LivePatchReject::NoDefinedFunctions);
+    }
+    if let Some(names) = boundaries {
+        if defined_functions.len() != names.len()
+            || names.iter().any(|n| !defined_functions.contains(n) || private_definitions.contains(n))
+        {
+            return Err(LivePatchReject::MalformedObject(
+                "WZP2 boundary list does not match global function definitions".into(),
+            ));
+        }
+        // Symbol order varies by format. Within one section, equal addresses
+        // mean equal offsets even when the section has a nonzero virtual base.
+        if boundary_entries.iter().any(|entry| private_entries.contains(entry)) {
+            return Err(LivePatchReject::MalformedObject(
+                "WZP2 boundary aliases a generation-private entry".into(),
+            ));
+        }
+        if require_dispatch_table
+            && let Some(b) = base
+            && names.iter().any(|n| !b.dispatch_slots.contains(n))
+        {
+            return Err(LivePatchReject::MissingDispatchTable);
+        }
     }
 
     let mut has_eh_frame = false;
@@ -298,7 +577,7 @@ pub fn verify_live_patch_object(
         ) || matches!(
             sec_name,
             "__eh_frame" | ".eh_frame" | "__gcc_except_table" | ".gcc_except_table"
-        );
+        ) || (boundaries.is_some() && sec.kind() == SectionKind::UninitializedData);
         if !is_checked {
             continue;
         }
@@ -324,12 +603,19 @@ pub fn verify_live_patch_object(
 
             if let Some((norm, is_undef)) = sym_name
                 && is_undef
-                && !local_defined_all.contains(&norm)
             {
-                // ELF DW.ref.<sym> indirect pointers are synthesized inside the slab;
-                // verify the underlying personality/target symbol instead.
-                let verify_name = norm.strip_prefix("DW.ref.").unwrap_or(&norm);
-                required_externs.insert(verify_name.to_owned());
+                let (target, indirect) = external_relocation_target(&norm, format);
+                let shadows = local_defined_all.contains(&norm);
+                if boundaries.is_some()
+                    && (shadows || (indirect && local_defined_all.contains(target)))
+                {
+                    return Err(LivePatchReject::MalformedObject(format!(
+                        "external relocation `{norm}` shadows a WZP2 definition"
+                    )));
+                }
+                if !shadows {
+                    required_externs.insert(target.to_owned());
+                }
             }
         }
     }
@@ -344,7 +630,7 @@ pub fn verify_live_patch_object(
 
     if let Some(b) = base {
         for ext in &required_externs {
-            b.check_extern_resolvable(ext)?;
+            b.check_normalized_extern(ext)?;
         }
     }
 
@@ -527,6 +813,221 @@ mod tests {
             .unwrap();
         }
         obj.write().unwrap()
+    }
+
+    fn dispatch_base(functions: &[&str], slots: &[&str]) -> LiveBaseImageIndex {
+        dispatch_image(BinaryFormat::Elf, functions, &[], slots)
+    }
+
+    fn dispatch_image(
+        format: BinaryFormat,
+        functions: &[&str],
+        locals: &[&str],
+        slots: &[&str],
+    ) -> LiveBaseImageIndex {
+        let bytes = dispatch_bytes(format, functions, locals, slots);
+        LiveBaseImageIndex::from_binary_bytes(&bytes).unwrap()
+    }
+
+    fn dispatch_bytes(
+        format: BinaryFormat,
+        functions: &[&str],
+        locals: &[&str],
+        slots: &[&str],
+    ) -> Vec<u8> {
+        let (arch, segment, table, metadata) = match format {
+            BinaryFormat::Elf => (Architecture::X86_64, "", "wz_jt", "wz_jt_meta"),
+            BinaryFormat::MachO => (Architecture::Aarch64, "__DATA", "__wz_jt", "__wz_jtm"),
+            _ => unreachable!(),
+        };
+        let mut obj = Object::new(format, arch, Endianness::Little);
+        obj.set_mangling(object::write::Mangling::None);
+        let text = obj.section_id(StandardSection::Text);
+        let segment = segment.as_bytes().to_vec();
+        let jt = obj.add_section(segment.clone(), table.as_bytes().to_vec(), SectionKind::Data);
+        let meta = obj.add_section(segment, metadata.as_bytes().to_vec(), SectionKind::Data);
+        obj.append_section_data(meta, &[0; 24], 8);
+        for (section, names, kind, scope) in [
+            (text, locals, SymbolKind::Text, SymbolScope::Compilation),
+            (text, functions, SymbolKind::Text, SymbolScope::Dynamic),
+            (jt, slots, SymbolKind::Data, SymbolScope::Compilation),
+        ] {
+            for name in names {
+                let value = obj.append_section_data(section, &[0; 8], 8);
+                obj.add_symbol(Symbol {
+                    name: name.as_bytes().to_vec(),
+                    value,
+                    size: 8,
+                    kind,
+                    scope,
+                    weak: false,
+                    section: SymbolSection::Section(section),
+                    flags: SymbolFlags::None,
+                });
+            }
+        }
+        obj.write().unwrap()
+    }
+
+    #[test]
+    fn empty_selection_preserves_base_metadata() {
+        let bytes = dispatch_bytes(BinaryFormat::MachO, &["_tick"], &[], &["_tick.__wz_slot"]);
+        let wanted = FxHashSet::default();
+        let base = LiveBaseImageIndex::index(&bytes, Some(&wanted)).unwrap();
+        assert_eq!(base.format, Some(BinaryFormat::MachO));
+        assert_eq!(base.architecture, Some(Architecture::Aarch64));
+        assert!(base.has_dispatch_table);
+        assert!(base.dispatch_slots.is_empty());
+        assert!(base.defined_symbols.is_empty());
+        assert!(base.ambiguous_symbols.is_empty());
+        assert!(base.dynamic_imports.is_empty());
+        assert!(LiveBaseImageIndex::index(&[], Some(&wanted)).is_err());
+    }
+
+    #[test]
+    fn selective_names_keep_duplicates_and_strip_only_one_macho_prefix() {
+        for format in [BinaryFormat::MachO, BinaryFormat::Elf] {
+            let bytes = dispatch_bytes(
+                format,
+                &["_bπ", "_cπ", "plain"],
+                &["__dup", "__dup", "_dup"],
+                &[],
+            );
+            let (dup, unique, unicode) = match format {
+                BinaryFormat::MachO => ("_dup", "dup", "bπ"),
+                _ => ("__dup", "_dup", "_bπ"),
+            };
+            let wanted = [dup, unique, unicode, "plain"].into_iter().collect();
+            let base = LiveBaseImageIndex::index(&bytes, Some(&wanted)).unwrap();
+            assert_eq!(base.ambiguous_symbols, [dup.to_owned()].into_iter().collect());
+            // cπ shares the length and last byte of bπ but is not requested.
+            let expected = [unique, unicode, "plain"].map(str::to_owned);
+            assert_eq!(base.defined_symbols, expected.into_iter().collect());
+        }
+    }
+
+    #[test]
+    fn selective_index_reads_elf_dynamic_definitions_and_imports() {
+        let mut bytes = make_elf_x86_obj(false, Some("demo::import"));
+        // Reclassify the fixture's sole symbol table so only dynamic_symbols sees it.
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let index = file.section_by_name(".symtab").unwrap().index().0;
+        // ELF64 little-endian e_shoff, e_shentsize and section header sh_type.
+        let start = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+        let stride = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+        let offset = start + index * stride + 4;
+        bytes[offset..offset + 4].copy_from_slice(&object::elf::SHT_DYNSYM.to_le_bytes());
+
+        let wanted = ["demo::import"].into_iter().collect();
+        let base = LiveBaseImageIndex::index(&bytes, Some(&wanted)).unwrap();
+        assert!(base.dynamic_imports.contains("demo::import"));
+        assert!(base.defined_symbols.is_empty());
+
+        let wanted = ["demo::tick"].into_iter().collect();
+        let base = LiveBaseImageIndex::index(&bytes, Some(&wanted)).unwrap();
+        assert!(base.defined_symbols.contains("demo::tick"));
+        assert!(base.dynamic_imports.is_empty());
+    }
+
+    #[test]
+    fn duplicate_locals_stay_ambiguous_but_a_later_global_can_resolve() {
+        let base = dispatch_image(
+            BinaryFormat::Elf,
+            &["export"],
+            &["unique", "dup", "dup", "dup", "export", "export"],
+            &["unique.__wz_slot", "dup.__wz_slot", "export.__wz_slot"],
+        );
+        assert_eq!(base.check_extern_resolvable("unique"), Ok(()));
+        assert_eq!(
+            base.check_extern_resolvable("dup"),
+            Err(LivePatchReject::AmbiguousBaseSymbol("dup".into()))
+        );
+        assert!(base.ambiguous_symbols.contains("export"));
+        assert_eq!(base.check_extern_resolvable("export"), Ok(()));
+        assert_eq!(base.dispatch_slots.len(), 1);
+        assert!(base.dispatch_slots.contains("unique"));
+    }
+
+    #[test]
+    fn macho_strips_one_prefix_and_counts_each_sanitized_owner() {
+        let base = dispatch_image(
+            BinaryFormat::MachO,
+            &[],
+            &["__dup", "__dup", "_dup", "_aπ", "_a_", "_bπ"],
+            &["__dup.__wz_slot", "_dup.__wz_slot", "_a_.__wz_slot", "_b_.__wz_slot"],
+        );
+        assert_eq!(
+            base.check_extern_resolvable("__dup"),
+            Err(LivePatchReject::AmbiguousBaseSymbol("_dup".into()))
+        );
+        assert_eq!(base.check_extern_resolvable("_dup"), Ok(()));
+        assert_eq!(base.dispatch_slots.len(), 2);
+        assert!(base.dispatch_slots.contains("dup"));
+        assert!(base.dispatch_slots.contains("bπ"));
+    }
+
+    #[test]
+    fn selective_preflight_matches_full_index() {
+        let base_bytes = make_elf_x86_obj(false, Some("demo::import"));
+        let full = LiveBaseImageIndex::from_binary_bytes(&base_bytes).unwrap();
+        for name in ["demo::tick", "demo::import", "demo::missing"] {
+            let obj = make_elf_x86_obj(false, Some(name));
+            for require_slots in [false, true] {
+                assert_eq!(
+                    verify_live_patch_against_binary(&obj, &base_bytes, require_slots).unwrap(),
+                    verify_live_patch_object(&obj, Some(&full), require_slots),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wzp2_resolves_only_unambiguous_dispatch_names() {
+        let bytes = make_elf_x86_obj(false, None);
+        let names = ["demo::tick".to_owned()];
+        let base = dispatch_base(
+            &["my_crate::compute", "demo::tick", "_Rfoo.$1"],
+            &["my_crate__compute.__wz_slot", "demo__tick.__wz_slot.42", "_Rfoo.$1.__wz_slot"],
+        );
+        assert!(base.dispatch_slots.contains("my_crate::compute"));
+        assert!(!base.dispatch_slots.contains("my_crate__compute"));
+        assert!(base.dispatch_slots.contains("_Rfoo.$1"));
+        verify_live_patch_boundaries(&bytes, Some(&base), true, &names).unwrap();
+
+        let collision = dispatch_base(
+            &["demo::tick", "demo__tick"],
+            &["demo__tick.__wz_slot", "demo__tick.__wz_slot.42"],
+        );
+        assert!(collision.dispatch_slots.is_empty());
+        for base in [
+            collision,
+            dispatch_base(&["demo__tick"], &["demo__tick.__wz_slot"]),
+            dispatch_base(&["demo::tick"], &["demo__tick.__wz_slot.42.extra"]),
+        ] {
+            assert_eq!(
+                verify_live_patch_boundaries(&bytes, Some(&base), true, &names),
+                Err(LivePatchReject::MissingDispatchTable)
+            );
+        }
+    }
+
+    #[test]
+    fn wzp2_checks_the_exact_set_against_base_slots() {
+        let bytes = make_elf_x86_obj(false, None);
+        let names = ["demo::tick".to_owned()];
+        let mut base = LiveBaseImageIndex {
+            has_dispatch_table: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_live_patch_boundaries(&bytes, Some(&base), true, &names),
+            Err(LivePatchReject::MissingDispatchTable)
+        );
+        base.dispatch_slots.insert(names[0].clone());
+        let report = verify_live_patch_boundaries(&bytes, Some(&base), true, &names).unwrap();
+        assert_eq!(report.defined_functions, names);
+        assert!(validate_boundary_names(&["core::ptr::drop_in_place".into()]).is_err());
+        assert!(validate_boundary_names(&["_RNCNvCs123_3app6handle0B3_".into()]).is_err());
     }
 
     #[test]

@@ -21,6 +21,8 @@ target-*/
 # Benchmark fixtures & scratch
 /bench/out/
 /bench/**/Cargo.lock
+!/bench/workloads/live-apps/Cargo.lock
+!/bench/workloads/live-egui/Cargo.lock
 /bench/**/rust-toolchain.toml
 bench/assembly/__pycache__/
 **/__pycache__/

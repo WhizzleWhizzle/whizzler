@@ -1,10 +1,10 @@
-//! Range-safe in-process live patch loader for Phase 1 compiler-assisted hot reload.
+//! Range-safe in-process live patch loader for compiler-assisted hot reload.
 //!
 //! Maps verified in-memory Mach-O 64 (ARM64) and ELF64 (`x86_64` / `aarch64`) delta
 //! objects into contiguous per-generation slabs (`MAP_JIT` on macOS ARM64, RW->RX on
 //! Linux), resolves private and external symbols with ASLR awareness, emits per-slab
 //! GOT/`DW.ref` and absolute branch veneers for arbitrary virtual-address distances,
-//! registers DWARF `.eh_frame` unwind tables, atomically flips writable dispatch slots,
+//! registers DWARF `.eh_frame` unwind tables, atomically updates each dispatch slot,
 //! and retains all published slabs for process lifetime.
 
 pub mod agent;
@@ -23,7 +23,9 @@ use object::{
 use rustc_hash::FxHashMap;
 use wz_target::Arch;
 
-use crate::live_verify::{normalize_symbol, verify_live_patch_object};
+use crate::live_verify::{
+    MAX_PATCH_BOUNDARIES, normalize_symbol, verify_live_patch_boundaries, verify_live_patch_object,
+};
 use reloc::{RelocCtx, apply_section_relocations};
 use slab::{GotPool, MappedSlab, VeneerPool, align_up, page_size};
 use symbols::BaseSymbolResolver;
@@ -42,6 +44,8 @@ pub struct WzDispatchMeta {
 #[derive(Default)]
 pub struct LiveSlotRegistry {
     slots: FxHashMap<String, Vec<*mut *const c_void>>,
+    // Count distinct compiler names, including those absent from a given patch.
+    names_per_slot: FxHashMap<*mut *const c_void, usize>,
 }
 
 // SAFETY: Slot pointers reference static writable `__DATA,__wz_jt` / `wz_jt` words
@@ -64,18 +68,21 @@ impl LiveSlotRegistry {
             // SAFETY: `meta.name` points to a static NUL-terminated C string in RodataCString.
             let bytes = unsafe { std::slice::from_raw_parts(meta.name, meta.name_len) };
             if let Ok(name) = std::str::from_utf8(bytes) {
+                // Metadata stores linker names. Only Mach-O adds a leading '_'.
+                #[cfg(target_os = "macos")]
+                let name = name.strip_prefix('_').unwrap_or(name);
                 reg.register_slot(name, meta.slot);
             }
         }
         reg
     }
 
-    /// Registers a writable dispatch slot for `symbol_name`.
+    /// Registers a slot by its compiler name, without platform decoration.
     pub fn register_slot(&mut self, symbol_name: &str, slot: *mut *const c_void) {
-        let key = symbol_name.strip_prefix('_').unwrap_or(symbol_name).to_owned();
-        let list = self.slots.entry(key).or_default();
+        let list = self.slots.entry(symbol_name.to_owned()).or_default();
         if !list.contains(&slot) {
             list.push(slot);
+            *self.names_per_slot.entry(slot).or_default() += 1;
         }
     }
 
@@ -143,8 +150,8 @@ impl LiveLoader {
         self.registry.slot_count()
     }
 
-    /// Verifies, maps, relocates, registers unwind metadata for, and atomically publishes
-    /// `obj_bytes` into matching dispatch slots.
+    /// Verifies, maps, relocates and registers unwind metadata for `obj_bytes`.
+    /// Each slot is published atomically. Independent calls can see different generations.
     ///
     /// If `expected_generation` is `Some(g)` and does not match the loader's current
     /// generation, the stale patch is rejected before allocating any memory.
@@ -154,9 +161,30 @@ impl LiveLoader {
         obj_bytes: &[u8],
         expected_generation: Option<u64>,
     ) -> Result<AppliedPatch, String> {
-        // 1. Pre-flight verification (format, arch, relocation whitelist, TLS, Darwin DWARF).
-        let _report = verify_live_patch_object(obj_bytes, None, false)
-            .map_err(|e| e.to_string())?;
+        self.apply(obj_bytes, expected_generation, None)
+    }
+
+    /// WZP2 requires every boundary to resolve before any slot is updated.
+    pub fn apply_boundary_object(
+        &self,
+        obj_bytes: &[u8],
+        expected_generation: u64,
+        boundaries: &[String],
+    ) -> Result<AppliedPatch, String> {
+        self.apply(obj_bytes, Some(expected_generation), Some(boundaries))
+    }
+
+    fn apply(
+        &self,
+        obj_bytes: &[u8],
+        expected_generation: Option<u64>,
+        boundaries: Option<&[String]>,
+    ) -> Result<AppliedPatch, String> {
+        let report = match boundaries {
+            Some(names) => verify_live_patch_boundaries(obj_bytes, None, false, names),
+            None => verify_live_patch_object(obj_bytes, None, false),
+        }
+        .map_err(|e| e.to_string())?;
 
         // Serialize generation check + publication cleanly.
         let mut guard = self
@@ -171,15 +199,44 @@ impl LiveLoader {
                 guard.generation
             ));
         }
+        let next_generation = guard.generation.checked_add(1).ok_or("generation exhausted")?;
+        // WZP2 verifies the exact set of global functions. Legacy patches may
+        // also define globals with no slot. Neither may update a shared word.
+        let mut slot_count = 0;
+        for name in &report.defined_functions {
+            let Some(slots) = self.registry.get_slots(name) else {
+                if boundaries.is_some() {
+                    return Err(format!("missing WZP2 dispatch slot for `{name}`"));
+                }
+                continue;
+            };
+            // One monomorphization may have a slot in several codegen units.
+            slot_count += slots.len();
+            if boundaries.is_some() && slot_count > MAX_PATCH_BOUNDARIES {
+                return Err("too many WZP2 dispatch slots".into());
+            }
+            for slot in slots {
+                if self.registry.names_per_slot.get(slot) != Some(&1) {
+                    return Err(format!("aliased dispatch slot for `{name}`"));
+                }
+                if slot.is_null() || !slot.is_aligned() {
+                    return Err(format!("invalid dispatch slot for `{name}`"));
+                }
+            }
+        }
 
         let file = object::File::parse(obj_bytes)
             .map_err(|e| format!("failed to parse live patch object: {e}"))?;
         let format = file.format();
         let arch = file.architecture();
-        let wz_arch = match arch {
-            Architecture::Aarch64 => Arch::AArch64,
-            Architecture::X86_64 => Arch::X86_64,
-            other => return Err(format!("unsupported live loader arch {other:?}")),
+        let wz_arch = match (format, arch) {
+            (object::BinaryFormat::MachO, Architecture::Aarch64)
+                if cfg!(all(target_os = "macos", target_arch = "aarch64")) => Arch::AArch64,
+            (object::BinaryFormat::Elf, Architecture::Aarch64)
+                if cfg!(all(target_os = "linux", target_arch = "aarch64")) => Arch::AArch64,
+            (object::BinaryFormat::Elf, Architecture::X86_64)
+                if cfg!(all(target_os = "linux", target_arch = "x86_64")) => Arch::X86_64,
+            _ => return Err("live patch target does not match the running process".into()),
         };
 
         // 2. Partition allocatable sections into code vs data/unwind and size pools.
@@ -213,8 +270,11 @@ impl LiveLoader {
                     .to_vec()
             };
             if is_eh {
-                // Ensure a trailing 4-byte zero terminator for libunwind / libgcc.
-                bytes.resize(align_up(bytes.len(), 4) + 4, 0);
+                if is_code {
+                    return Err("unexpected executable .eh_frame section".into());
+                }
+                // Reserve a terminator without padding a truncated final record.
+                bytes.extend_from_slice(&[0; 4]);
             }
             total_relocs += sec.relocations().count();
             if is_code {
@@ -244,8 +304,8 @@ impl LiveLoader {
         for &(sec_idx, align, len, _, is_eh) in &data_secs {
             data_cursor = align_up(data_cursor, align);
             section_offsets.insert(sec_idx, data_cursor);
-            if is_eh {
-                eh_region = Some((data_cursor, len));
+            if is_eh && eh_region.replace((data_cursor, len)).is_some() {
+                return Err("multiple live .eh_frame sections".into());
             }
             data_cursor += len;
         }
@@ -258,7 +318,7 @@ impl LiveLoader {
         let slab_base = slab.base_addr();
 
         let mut local_sym_addrs: FxHashMap<SymbolIndex, usize> = FxHashMap::default();
-        let mut publish_targets: Vec<(String, usize)> = Vec::new();
+        let mut publish_targets = Vec::new();
         for sym in file.symbols() {
             if sym.is_undefined() || sym.kind() == SymbolKind::File {
                 continue;
@@ -271,31 +331,31 @@ impl LiveLoader {
             };
             // Mach-O object symbols report addresses relative to the object virtual base
             // rather than the containing section's start; subtract `sec.address()` (0 on ELF).
-            let sec_vaddr = file
-                .section_by_index(sec_idx)
-                .map(|s| s.address() as usize)
-                .unwrap_or(0);
-            let sym_rel = (sym.address() as usize).saturating_sub(sec_vaddr);
-            let sym_va = slab_base + sec_off + sym_rel;
+            let section = file.section_by_index(sec_idx).map_err(|e| e.to_string())?;
+            let sym_rel = sym.address().checked_sub(section.address())
+                .filter(|&off| off <= section.size())
+                .ok_or_else(|| format!("out-of-section symbol {:?}", sym.index()))?;
+            let sym_va = slab_base + sec_off + sym_rel as usize;
             local_sym_addrs.insert(sym.index(), sym_va);
 
-            let is_text = sym.kind() == SymbolKind::Text
-                || file
-                    .section_by_index(sec_idx)
-                    .is_ok_and(|s| s.kind() == SectionKind::Text);
-            if is_text
-                && let Ok(raw) = sym.name()
-                && !raw.is_empty()
+            // Keep private functions and data in local_sym_addrs for relocations,
+            // even if their names also have dispatch slots in the base image.
+            if sym.is_global()
+                && section.kind() == SectionKind::Text
+                && crate::live_verify::is_function_kind(format, sym.kind())
             {
-                let norm = normalize_symbol(raw, format);
-                if self.registry.get_slots(&norm).is_some() {
-                    publish_targets.push((norm, sym_va));
+                let norm = normalize_symbol(sym.name().map_err(|e| e.to_string())?, format);
+                if let Some(slots) = self.registry.get_slots(&norm) {
+                    publish_targets.push((norm, sym_va, slots));
                 }
             }
         }
 
         if publish_targets.is_empty() {
             return Err("live patch defines no symbols matching any registered dispatch slot".into());
+        }
+        if boundaries.is_some() && publish_targets.len() != report.defined_functions.len() {
+            return Err("incomplete WZP2 publication set".into());
         }
 
         // 4. Copy section payloads and apply all relocations under W^X staging access.
@@ -352,25 +412,24 @@ impl LiveLoader {
             0
         };
 
-        // 6. Atomically publish every patched function pointer into its dispatch slot(s).
+        // 6. Retain code and finish bookkeeping before the first release
+        // store. Readers may enter different boundaries at different times.
         let mut patched_symbols = Vec::with_capacity(publish_targets.len());
-        for (name, new_va) in &publish_targets {
-            if let Some(slots) = self.registry.get_slots(name) {
-                for &slot_ptr in slots {
-                    // SAFETY: `slot_ptr` points to an 8-byte aligned writable word in
-                    // `__DATA,__wz_jt` / `wz_jt` (or a test AtomicPtr slot).
-                    let atomic = unsafe { &*(slot_ptr as *const AtomicPtr<c_void>) };
-                    atomic.store((*new_va) as *mut c_void, Ordering::Release);
-                }
-                guard.active_targets.insert(name.clone(), *new_va);
-                patched_symbols.push(name.clone());
-            }
+        for (name, addr, _) in &publish_targets {
+            guard.active_targets.insert(name.clone(), *addr);
+            patched_symbols.push(name.clone());
         }
-
         let slab_len = slab.total_len();
         slab.mark_published();
         guard.retained_slabs.push(slab);
-        guard.generation += 1;
+        for (_, addr, slots) in publish_targets {
+            for &slot in slots {
+                // SAFETY: registered slots are aligned, writable dispatch words.
+                let atomic = unsafe { &*slot.cast::<AtomicPtr<c_void>>() };
+                atomic.store(addr as *mut c_void, Ordering::Release);
+            }
+        }
+        guard.generation = next_generation;
 
         Ok(AppliedPatch {
             generation: guard.generation,

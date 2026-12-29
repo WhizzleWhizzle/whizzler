@@ -2254,7 +2254,7 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
     allow_new_private_helpers: bool,
     pruned_files: Option<&HashSet<PathBuf>>,
     read_digests: Option<&HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
-) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>), DeltaFallbackReason> {
+) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>, BTreeMap<String, String>), DeltaFallbackReason> {
     let cwd = std::env::current_dir().ok();
     let crate_sym = tcx.crate_name(LOCAL_CRATE);
     let crate_name = crate_sym.as_str();
@@ -2460,7 +2460,7 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
     }
 
     if dirty_keys.is_empty() {
-        return Ok((Vec::new(), Vec::new(), new_local_defs));
+        return Ok((Vec::new(), Vec::new(), new_local_defs, changed_body_hashes));
     }
 
     let dirty_set: BTreeSet<String> = dirty_keys.iter().cloned().collect();
@@ -2523,7 +2523,7 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
         root_syms.push(tcx.symbol_name(inst).name.to_string());
         instances.push(inst);
     }
-    Ok((instances, root_syms, new_local_defs))
+    Ok((instances, root_syms, new_local_defs, changed_body_hashes))
 }
 
 /// Returns `true` if `local_def_id` is a plain monomorphic, non-`const`, non-inline-exposed,
@@ -2585,7 +2585,7 @@ fn collect_dirty_instances<'tcx>(
         ))
     })?;
 
-    let (instances, _syms, _new_defs) = collect_changed_file_delta(
+    let (instances, ..) = collect_changed_file_delta(
         tcx,
         baseline,
         &changed,
@@ -2983,17 +2983,15 @@ pub struct PendingDriverBaseline {
     pub inputs_record: String,
 }
 
+#[path = "live_patch/consumers.rs"]
+mod consumers;
+
 impl PendingDriverBaseline {
     /// Captures the crate ABI fingerprint and inputs record while `tcx` is live.
     pub fn capture<'tcx>(tcx: TyCtxt<'tcx>, artifact: PathBuf) -> Self {
-        let (fingerprint, inputs_record) = compute_driver_baseline(tcx);
-        let json_suffix = fingerprint.to_json_suffix_bytes();
-        Self {
-            artifact,
-            fingerprint,
-            json_suffix,
-            inputs_record,
-        }
+        let live = std::env::var("WHIZZLER_LIVE_DISPATCH")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        consumers::stage(tcx, artifact, live)
     }
 
     /// Removes any pre-existing baseline/delta sidecars for `self.artifact` before
@@ -3144,7 +3142,7 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
             true,
             fast_ctx.pruned_files,
             fast_ctx.read_digests,
-        )?
+        ).map(|(roots, symbols, defs, _)| (roots, symbols, defs))?
     } else {
         // Warm Cargo incremental rlib rebuild without explicit `changed_files`: perform full
         // crate ABI verification (never runs under speculative body pruning).
@@ -3322,8 +3320,10 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         tcx,
         "wz_driver_delta",
         &root_instances,
+        &[],
         &new_local_defs,
         fast_ctx.pruned_files,
+        |_| Ok(true),
     )?;
     let lower_us = u64::try_from(t_lower.elapsed().as_micros()).unwrap_or(u64::MAX);
     let t_codegen = std::time::Instant::now();
@@ -3578,8 +3578,10 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
     tcx: TyCtxt<'tcx>,
     module_name: &str,
     root_instances: &[Instance<'tcx>],
+    group_private: &[Instance<'tcx>],
     new_local_defs: &HashSet<LocalDefId>,
     pruned_files: Option<&HashSet<PathBuf>>,
+    mut select_bundle: impl FnMut(Instance<'tcx>) -> Result<bool, DeltaFallbackReason>,
 ) -> Result<WzModule, DeltaFallbackReason> {
     const MAX_TRANSITIVE_HELPERS: usize = 4096;
 
@@ -3606,10 +3608,8 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
     for &inst in root_instances {
         codegen_mir::<WzBuilder<'_, 'tcx>>(&first_cx, inst);
     }
-    for dep in first_cx.drain_recorded_fn_instances() {
-        if !should_bundle_in_driver_delta(tcx, dep, new_local_defs) {
-            continue;
-        }
+
+    let mut enqueue = |dep: Instance<'tcx>, worklist: &mut Vec<Instance<'tcx>>| {
         if def_is_in_pruned_files(&mut sf_cache, dep.def_id(), pruned_files) {
             return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
                 "transitive helper `{}` lives in a speculatively pruned file",
@@ -3626,7 +3626,21 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
             helper_instances.push(dep);
             worklist.push(dep);
         }
+        Ok(())
+    };
+    // Seed private helpers directly; validate/select discovered deps before coalescing.
+    for &dep in group_private {
+        enqueue(dep, &mut worklist)?;
     }
+    let mut discover = |deps: Vec<Instance<'tcx>>, worklist: &mut Vec<Instance<'tcx>>| {
+        for dep in deps {
+            if should_bundle_in_driver_delta(tcx, dep, new_local_defs) && select_bundle(dep)? {
+                enqueue(dep, worklist)?;
+            }
+        }
+        Ok(())
+    };
+    discover(first_cx.drain_recorded_fn_instances(), &mut worklist)?;
 
     // Transitive discovery and lowering in-place inside `first_cx` so every root and
     // helper is lowered exactly once (falling back to a single `probe_cx` + rebuild only
@@ -3640,31 +3654,10 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
             break;
         }
         codegen_mir::<WzBuilder<'_, 'tcx>>(&first_cx, inst);
-        for dep in first_cx.drain_recorded_fn_instances() {
-            if !should_bundle_in_driver_delta(tcx, dep, new_local_defs) {
-                continue;
-            }
-            if def_is_in_pruned_files(&mut sf_cache, dep.def_id(), pruned_files) {
-                return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
-                    "transitive helper `{}` lives in a speculatively pruned file",
-                    tcx.symbol_name(dep).name
-                )));
-            }
-            let dep_sym = tcx.symbol_name(dep).name.to_string();
-            if seen_syms.insert(dep_sym) {
-                if helper_instances.len() >= MAX_TRANSITIVE_HELPERS {
-                    return Err(DeltaFallbackReason::EmitFailed(format!(
-                        "delta transitive helper limit ({MAX_TRANSITIVE_HELPERS}) exceeded"
-                    )));
-                }
-                helper_instances.push(dep);
-                worklist.push(dep);
-            }
-        }
+        discover(first_cx.drain_recorded_fn_instances(), &mut worklist)?;
     }
 
-    if !need_fallback {
-        let wz_mod = first_cx.finalize();
+    let finish = |wz_mod: WzModule| {
         if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
             && let Err(errs) = verify_module(&wz_mod.ir)
         {
@@ -3676,7 +3669,10 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
                 .join("; ");
             return Err(DeltaFallbackReason::IrVerificationFailed(msg));
         }
-        return Ok(wz_mod);
+        Ok(wz_mod)
+    };
+    if !need_fallback {
+        return finish(first_cx.finalize());
     }
     drop(first_cx);
 
@@ -3695,27 +3691,7 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
             codegen_mir::<WzBuilder<'_, 'tcx>>(&single_cx, inst);
             single_cx.drain_recorded_fn_instances()
         };
-        for dep in deps {
-            if !should_bundle_in_driver_delta(tcx, dep, new_local_defs) {
-                continue;
-            }
-            if def_is_in_pruned_files(&mut sf_cache, dep.def_id(), pruned_files) {
-                return Err(DeltaFallbackReason::InlineFanoutExceeded(format!(
-                    "transitive helper `{}` lives in a speculatively pruned file",
-                    tcx.symbol_name(dep).name
-                )));
-            }
-            let dep_sym = tcx.symbol_name(dep).name.to_string();
-            if seen_syms.insert(dep_sym) {
-                if helper_instances.len() >= MAX_TRANSITIVE_HELPERS {
-                    return Err(DeltaFallbackReason::EmitFailed(format!(
-                        "delta transitive helper limit ({MAX_TRANSITIVE_HELPERS}) exceeded"
-                    )));
-                }
-                helper_instances.push(dep);
-                worklist.push(dep);
-            }
-        }
+        discover(deps, &mut worklist)?;
     }
     drop(probe_cx);
 
@@ -3739,19 +3715,7 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
     for &inst in root_instances.iter().chain(helper_instances.iter()) {
         codegen_mir::<WzBuilder<'_, 'tcx>>(&cx, inst);
     }
-    let wz_mod = cx.finalize();
-    if (cfg!(debug_assertions) || std::env::var_os("WHIZZLER_VERIFY_IR").is_some())
-        && let Err(errs) = verify_module(&wz_mod.ir)
-    {
-        let msg = errs
-            .iter()
-            .take(5)
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(DeltaFallbackReason::IrVerificationFailed(msg));
-    }
-    Ok(wz_mod)
+    finish(cx.finalize())
 }
 
 #[cfg(test)]

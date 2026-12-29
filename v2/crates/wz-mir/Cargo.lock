@@ -377,6 +377,7 @@ dependencies = [
  "blake3",
  "libc",
  "libmimalloc-sys",
+ "object",
  "rustc-hash",
  "serde_json",
  "wz-core",

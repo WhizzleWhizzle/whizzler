@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 
 use super::slab::{GotPool, VeneerPool};
 use super::symbols::{BaseSymbolResolver, SymbolLookup};
-use crate::live_verify::normalize_symbol;
+use crate::live_verify::{external_relocation_target, normalize_symbol};
 
 pub(super) struct RelocCtx<'a> {
     pub(super) file: &'a object::File<'a>,
@@ -32,17 +32,16 @@ impl RelocCtx<'_> {
                     .file
                     .symbol_by_index(sym_idx)
                     .map_err(|e| format!("invalid relocation symbol {sym_idx:?}: {e}"))?;
+                if !sym.is_undefined() {
+                    // Never resolve an unmapped private definition by name in
+                    // the base executable. It belongs to this generation only.
+                    return Err(format!("unmapped relocation definition {sym_idx:?}"));
+                }
                 let name = sym
                     .name()
                     .map_err(|e| format!("invalid relocation symbol name: {e}"))?;
-                // ELF `DW.ref.<sym>` indirect pointers point to a slab-local 8-byte slot
-                // holding `<sym>`'s runtime address.
-                if let Some(inner) = name.strip_prefix("DW.ref.") {
-                    let addr = self.resolve_external(inner)?;
-                    return Ok((addr, true));
-                }
-                let addr = self.resolve_external(name)?;
-                Ok((addr, false))
+                let (target, indirect) = external_relocation_target(name, self.format);
+                Ok((self.resolve_external(target)?, indirect))
             }
             RelocationTarget::Section(sec_idx) => {
                 let off = self
@@ -148,10 +147,7 @@ fn apply_macho_arm64(
             .ok_or_else(|| "relocation offset overflow".to_owned())?;
         let site_va = ctx.slab_base + site_off;
 
-        let (mut target_addr, is_dw_ref) = ctx.resolve_target(reloc.target())?;
-        if is_dw_ref {
-            target_addr = got.get_or_insert(ctx.slab_base, slab_mem, target_addr)?;
-        }
+        let (target_addr, _) = ctx.resolve_target(reloc.target())?;
 
         match r_type {
             macho::ARM64_RELOC_TLVP_LOAD_PAGE21 | macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => {

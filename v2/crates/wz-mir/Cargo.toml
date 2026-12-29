@@ -22,6 +22,7 @@ path = "src/bin/whizzlerd_v2.rs"
 
 [dependencies]
 blake3 = "1.8"
+object = { version = "0.37", default-features = false, features = ["elf", "macho", "read_core", "std", "unaligned"] }
 rustc-hash = "2.1"
 serde_json = "1"
 wz-ir = { path = "../wz-ir" }

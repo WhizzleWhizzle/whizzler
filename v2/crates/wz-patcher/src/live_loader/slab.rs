@@ -268,50 +268,20 @@ impl MappedSlab {
     /// LLVM `libunwind` (macOS, Linux `musl`, and `libunwind`-linked Linux binaries)
     /// expects `__register_frame` to be called once per FDE record (skipping CIEs),
     /// whereas GNU `libgcc` expects a single call on the zero-terminated `.eh_frame`
-    /// section start.
+    /// section start. The region must include a final four-byte zero terminator.
     pub fn register_eh_frame(&mut self, eh_offset: usize, eh_len: usize) -> Result<usize, String> {
-        if eh_len < 4 || eh_offset + eh_len > self.total_len {
+        if eh_len < 4 || eh_len > self.total_len.saturating_sub(eh_offset) {
             return Err("invalid .eh_frame slice inside slab".into());
         }
         // SAFETY: `self.base` is readable and valid for `self.total_len`.
         let eh_bytes = unsafe { std::slice::from_raw_parts(self.base.add(eh_offset), eh_len) };
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let registered = {
-            if uses_per_fde_register_frame() {
-                let mut count = 0usize;
-                let mut pos = 0usize;
-                while pos + 4 <= eh_len {
-                    let rec_len =
-                        u32::from_le_bytes(eh_bytes[pos..pos + 4].try_into().unwrap()) as usize;
-                    if rec_len == 0 {
-                        break;
-                    }
-                    let next = pos.checked_add(4).and_then(|v| v.checked_add(rec_len));
-                    let Some(next) = next.filter(|&n| n <= eh_len) else {
-                        return Err(format!("truncated DWARF record at .eh_frame+{pos:#x}"));
-                    };
-                    if rec_len >= 4 {
-                        let cie_id =
-                            u32::from_le_bytes(eh_bytes[pos + 4..pos + 8].try_into().unwrap());
-                        // `cie_id == 0` marks a CIE; non-zero marks an FDE.
-                        if cie_id != 0 {
-                            // SAFETY: points to a valid relocated FDE inside this retained slab.
-                            unsafe {
-                                __register_frame(self.base.add(eh_offset + pos).cast::<c_void>());
-                            }
-                            count += 1;
-                        }
-                    }
-                    pos = next;
-                }
-                count
-            } else {
-                // SAFETY: GNU `libgcc` walks a zero-terminated `.eh_frame` section from start.
-                unsafe { __register_frame(self.base.add(eh_offset).cast::<c_void>()) };
-                1usize
-            }
-        };
+        let registered = register_frames(eh_bytes, uses_per_fde_register_frame(), |offset| {
+            // SAFETY: The whole section has been checked. Each offset points
+            // into the slab, which is retained after successful registration.
+            unsafe { __register_frame(eh_bytes[offset..].as_ptr().cast()) };
+        })?;
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let registered = {
@@ -319,7 +289,7 @@ impl MappedSlab {
             0usize
         };
 
-        self.unwind_registered = true;
+        self.unwind_registered |= registered != 0;
         Ok(registered)
     }
 
@@ -337,6 +307,50 @@ impl Drop for MappedSlab {
                 munmap(self.base.cast::<c_void>(), self.total_len);
             }
         }
+    }
+}
+
+// Registration gives the process unwinder a pointer into the slab. Finish
+// all fallible validation before handing out the first such pointer.
+fn register_frames(
+    bytes: &[u8],
+    per_fde: bool,
+    mut register: impl FnMut(usize),
+) -> Result<usize, String> {
+    let records = bytes
+        .strip_suffix(&[0; 4])
+        .ok_or("missing .eh_frame terminator")?;
+    let frames = crate::eh_frame::parse_eh_frame(records)?;
+    // The shared parser stops at the first terminator. Only zero padding
+    // may follow it. The live unwinders use 32-bit record lengths.
+    let end = frames
+        .cies
+        .last()
+        .map_or(0, |cie| cie.end)
+        .max(frames.fdes.last().map_or(0, |fde| fde.end));
+    if records[end..].iter().any(|&b| b != 0) {
+        return Err("data after .eh_frame terminator".into());
+    }
+    if frames
+        .cies
+        .iter()
+        .any(|cie| cie.bytes.starts_with(&[0xff; 4]))
+        || frames.fdes.iter().any(|fde| fde.is_dwarf64)
+    {
+        return Err("unsupported extended length in live .eh_frame".into());
+    }
+
+    if frames.fdes.is_empty() {
+        return Ok(0);
+    }
+    if per_fde {
+        for fde in &frames.fdes {
+            register(fde.start);
+        }
+        Ok(frames.fdes.len())
+    } else {
+        register(0);
+        Ok(1)
     }
 }
 
@@ -451,6 +465,34 @@ impl VeneerPool {
 
     pub fn veneer_count(&self) -> usize {
         self.entries.len()
+    }
+}
+
+#[test]
+fn unwind_registration_validates_every_record_before_the_first_call() {
+    use crate::eh_frame::{DW_EH_PE_PCREL, DW_EH_PE_SDATA4, build_minimal_eh_frame_cie_fde};
+
+    let (one, pc_begin) = build_minimal_eh_frame_cie_fde(DW_EH_PE_PCREL | DW_EH_PE_SDATA4, 0, 8);
+    let pair_len = one.len() - 4; // Exclude the terminator between CIE/FDE pairs.
+    let fde = pc_begin - 8; // Length and CIE pointer precede pc_begin.
+    let mut valid = one[..pair_len].to_vec();
+    valid.extend_from_slice(&one);
+    let mut truncated = valid[..valid.len() - 12].to_vec();
+    truncated.extend_from_slice(&[0; 4]);
+    let mut short = valid.clone();
+    short.remove(valid.len() - 5); // The final FDE must not borrow a terminator byte.
+    let mut hidden = one.clone();
+    hidden.extend_from_slice(&one);
+
+    for (per_fde, expected) in [(true, vec![fde, pair_len + fde]), (false, vec![0])] {
+        let mut calls = Vec::new();
+        for bad in [&truncated, &short, &hidden] {
+            assert!(register_frames(bad, per_fde, |off| calls.push(off)).is_err());
+            assert!(calls.is_empty());
+        }
+        let count = register_frames(&valid, per_fde, |off| calls.push(off)).unwrap();
+        assert_eq!(calls, expected);
+        assert_eq!(count, calls.len());
     }
 }
 

@@ -12,7 +12,7 @@ use std::ffi::{CString, c_char, c_void};
 use object::{BinaryFormat, Object as _, ObjectSymbol as _, SymbolKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::live_verify::normalize_symbol;
+use crate::live_verify::{normalize_symbol, normalized_name};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -57,7 +57,7 @@ pub struct BaseSymbolResolver {
     format: Option<BinaryFormat>,
     /// Unambiguously resolved base-executable symbols (normalized name -> runtime VA).
     defined: FxHashMap<String, usize>,
-    /// Local symbols defined multiple times in the base executable (fail closed).
+    /// Duplicate locals or conflicting exports without a unique definition.
     ambiguous: FxHashSet<String>,
     /// Explicit runtime overrides (used by tests and linked runtime helpers).
     overrides: FxHashMap<String, usize>,
@@ -71,6 +71,10 @@ impl BaseSymbolResolver {
 
     /// Indexes the current process's executable on disk with its live ASLR slide.
     pub fn from_current_process() -> Result<Self, String> {
+        // A rebuild can replace the path after HELLO. Open the running inode.
+        #[cfg(target_os = "linux")]
+        let exe_path = std::path::PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("failed to locate current executable: {e}"))?;
         let bytes = std::fs::read(&exe_path)
@@ -89,7 +93,8 @@ impl BaseSymbolResolver {
             ..Self::default()
         };
 
-        let mut local_seen: FxHashSet<String> = FxHashSet::default();
+        // The executable bytes outlive this temporary duplicate check.
+        let mut local_seen = FxHashSet::default();
         for sym in file.symbols() {
             if sym.is_undefined()
                 || sym.kind() == SymbolKind::Section
@@ -106,14 +111,68 @@ impl BaseSymbolResolver {
                 continue;
             }
             let runtime_addr = (addr as i128 + slide as i128) as usize;
-            let norm = normalize_symbol(raw, fmt);
-            if sym.is_global() {
-                resolver.defined.insert(norm, runtime_addr);
-            } else if !local_seen.insert(norm.clone()) {
-                resolver.ambiguous.insert(norm.clone());
-                resolver.defined.remove(&norm);
-            } else if !resolver.ambiguous.contains(&norm) {
-                resolver.defined.insert(norm, runtime_addr);
+            let norm = normalized_name(raw, fmt);
+            // A regular global supersedes locals, even multiple locals. Never
+            // let another global at a different address clear a conflict.
+            let conflict = if sym.is_global() {
+                if local_seen.remove(norm) {
+                    resolver.ambiguous.remove(norm);
+                    false
+                } else {
+                    resolver.defined.get(norm).is_some_and(|&old| old != runtime_addr)
+                }
+            } else if local_seen.contains(norm) {
+                true
+            } else if resolver.defined.contains_key(norm) || resolver.ambiguous.contains(norm) {
+                continue;
+            } else {
+                local_seen.insert(norm);
+                false
+            };
+            if conflict {
+                resolver.ambiguous.insert(norm.to_owned());
+                resolver.defined.remove(norm);
+            } else if !resolver.ambiguous.contains(norm) {
+                resolver.defined.insert(norm.to_owned(), runtime_addr);
+            }
+        }
+        // BaseCodeSymbols also accepts ELF functions present only in .dynsym.
+        // Bind those to this image, never to an unrelated RTLD_DEFAULT hit.
+        if matches!(file, object::File::Elf64(_)) {
+            use object::{ObjectSection as _, SectionKind, SymbolFlags, elf};
+            for sym in file.dynamic_symbols() {
+                if sym.is_undefined() || !sym.is_global() {
+                    continue;
+                }
+                let Ok(name) = sym.name() else { continue };
+                let addr = sym.address();
+                if name.is_empty()
+                    || addr == 0
+                    || !matches!(sym.flags(), SymbolFlags::Elf { st_info, .. }
+                        if st_info & 0xf == elf::STT_FUNC)
+                {
+                    continue;
+                }
+                let Some(section) = sym.section_index().and_then(|i| file.section_by_index(i).ok())
+                else {
+                    continue;
+                };
+                if section.kind() != SectionKind::Text
+                    || section.name().is_ok_and(|n| n == ".plt" || n.starts_with(".plt."))
+                    || addr < section.address()
+                    || section.address().checked_add(section.size()).is_none_or(|end| addr >= end)
+                {
+                    continue;
+                }
+                let runtime = (addr as i128 + slide as i128) as usize;
+                if local_seen.contains(name)
+                    || resolver.defined.get(name).is_some_and(|&old| old != runtime)
+                {
+                    resolver.defined.remove(name);
+                    resolver.ambiguous.insert(name.to_owned());
+                } else if !resolver.ambiguous.contains(name) {
+                    resolver.defined.insert(name.to_owned(), runtime);
+                }
             }
         }
         Ok(resolver)

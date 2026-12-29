@@ -566,24 +566,32 @@ pub(super) const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
 /// from `config_id`, purges stale `<shelf>/incremental` sessions so Cargo/rustc never reuse
 /// incremental artifacts compiled under a different Whizzler config.
 /// Returns `true` if `<shelf>/incremental` was purged.
-pub fn sync_shelf_config_id(shelf: &Path, config_id: &str) -> bool {
+pub fn sync_shelf_config_id(shelf: &Path, config_id: &str) -> std::io::Result<bool> {
     if config_id.is_empty() {
-        return false;
+        return Ok(false);
     }
     let stamp_path = shelf.join(SHELF_CONFIG_ID_LEAF);
-    let mut purged = false;
-    if let Ok(prev) = std::fs::read_to_string(&stamp_path)
-        && prev.trim() != config_id
-    {
-        let inc = shelf.join("incremental");
-        if inc.is_dir() && std::fs::remove_dir_all(&inc).is_ok() {
-            purged = true;
+    let purged = match std::fs::read_to_string(&stamp_path) {
+        Ok(prev) if prev.trim() == config_id => return Ok(false),
+        Ok(_) => {
+            let inc = shelf.join("incremental");
+            if inc.try_exists()? {
+                std::fs::remove_dir_all(&inc)?;
+                true
+            } else {
+                false
+            }
         }
-    }
-    if shelf.is_dir() {
-        let _ = whizzler_depot::swap_in_owner_note(&stamp_path, format!("{config_id}\n").as_bytes());
-    }
-    purged
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !shelf.try_exists()? {
+                return Ok(false);
+            }
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    whizzler_depot::swap_in_owner_note(&stamp_path, format!("{config_id}\n").as_bytes())?;
+    Ok(purged)
 }
 
 /// Turns Cargo's own LTO off for the profile and its test/bench variant.
@@ -772,18 +780,41 @@ mod tests {
         std::fs::write(inc.join("s.bin"), b"data").unwrap();
 
         // First stamp records config A without purging.
-        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa"));
+        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa").unwrap());
         assert!(inc.is_dir());
 
         // Matching config A keeps incremental intact.
-        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa"));
+        assert!(!sync_shelf_config_id(&shelf, "cfg-aaa").unwrap());
         assert!(inc.is_dir());
 
         // Changing config to B purges `<shelf>/incremental`.
-        assert!(sync_shelf_config_id(&shelf, "cfg-bbb"));
+        assert!(sync_shelf_config_id(&shelf, "cfg-bbb").unwrap());
         assert!(!shelf.join("incremental").exists());
         assert_eq!(std::fs::read_to_string(shelf.join(SHELF_CONFIG_ID_LEAF)).unwrap().trim(), "cfg-bbb");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_shelf_config_id_retries_failed_invalidation() {
+        let shelf = crate::chores::burrow::scratch_den("config-id-retry");
+        std::fs::create_dir_all(&shelf).unwrap();
+        let stamp = shelf.join(SHELF_CONFIG_ID_LEAF);
+        let inc = shelf.join("incremental");
+        std::fs::write(&stamp, "ordinary\n").unwrap();
+        std::fs::write(&inc, "not a directory").unwrap();
+        assert!(sync_shelf_config_id(&shelf, "live").is_err());
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "ordinary\n");
+
+        std::fs::remove_file(&inc).unwrap();
+        std::fs::create_dir(&inc).unwrap();
+        assert!(sync_shelf_config_id(&shelf, "live").unwrap());
+        assert!(!inc.exists());
+        assert_eq!(std::fs::read_to_string(&stamp).unwrap(), "live\n");
+
+        std::fs::write(&stamp, [0xff]).unwrap();
+        assert!(sync_shelf_config_id(&shelf, "ordinary").is_err());
+        assert_eq!(std::fs::read(&stamp).unwrap(), [0xff]);
+        std::fs::remove_dir_all(&shelf).unwrap();
     }
 
     #[test]
