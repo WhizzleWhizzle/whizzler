@@ -152,6 +152,27 @@ fn strip_leading_prefixes_ex<'a>(
     }
 }
 
+/// `lea r32, [r32 + disp]` keeps only the low half of the sum, so 64-bit address registers give
+/// the same result without an address-size prefix.
+fn widen_lea_addresses(template: &str) -> String {
+    template
+        .split_inclusive(['\n', ';'])
+        .map(|statement| {
+            let written = statement.trim_start();
+            let is_lea = written
+                .split(char::is_whitespace)
+                .next()
+                .is_some_and(|mnemonic| mnemonic.eq_ignore_ascii_case("lea"));
+            match written.split_once(',') {
+                Some((into, address)) if is_lea && into.trim_end().ends_with(":e}") => {
+                    format!("{into},{}", address.replace(":e}", ":r}"))
+                }
+                _ => statement.to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// Two-pass inline-asm template parser supporting local labels, control flow, `Sym` operands,
 /// full memory addressing modes, and Milestone 3B extended mnemonics.
 pub(super) fn parse_template_with_labels<'a>(
@@ -163,7 +184,7 @@ pub(super) fn parse_template_with_labels<'a>(
     allow_evex_vl: bool,
     mi: Option<&'a crate::isel::ModuleInfo<'a>>,
 ) -> Result<Vec<AsmInst>, CodegenError> {
-    let cleaned = strip_asm_comments(template)?;
+    let cleaned = widen_lea_addresses(&strip_asm_comments(template)?);
     let mut items: Vec<Pass1Item<'_>> = Vec::new();
     let mut numeric_defs: Vec<(usize, u32, u32)> = Vec::new();
     let mut named_defs: FxHashMap<String, u32> = FxHashMap::default();
@@ -1671,5 +1692,20 @@ pub(super) fn collect_memop_literal_fixed_regs(
             }
             record_mem_literal_gprs(src, out_gprs);
         }
+    }
+}
+
+#[cfg(test)]
+mod lea_tests {
+    use super::widen_lea_addresses;
+
+    #[test]
+    fn only_a_32_bit_lea_reads_its_address_as_64_bit() {
+        assert_eq!(
+            widen_lea_addresses("shl ${4:e}, 1\nlea ${5:e}, [${4:e} + 1]\n"),
+            "shl ${4:e}, 1\nlea ${5:e}, [${4:r} + 1]\n"
+        );
+        let wide = "lea ${5:r}, [${4:e} + 1]; mov ${1:e}, [${2:e}]";
+        assert_eq!(widen_lea_addresses(wide), wide);
     }
 }
