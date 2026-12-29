@@ -2435,7 +2435,7 @@ fn run_simd_loop_vec_inner(
             break;
         }
         let plan = {
-            let (cfg_info, _dom, loops, cold_tiers) =
+            let (cfg_info, dom, loops, cold_tiers) =
                 analyses.cfg_dom_loops_cold_tiers(func, module);
             let mut found: Option<SimdPlan> = None;
             // First try general fused `ElemMap + WideReduce / ChunkedWideReduce`
@@ -2501,11 +2501,9 @@ fn run_simd_loop_vec_inner(
                         found = Some(SimdPlan::Record32(p));
                         break;
                     }
-                    if let Some(p) = analyze_le_slice_copy(func, cfg_info, lp, cold_tiers, cfg)
+                    if let Some(p) = analyze_le_slice_copy(func, cfg_info, dom, lp, cold_tiers, cfg)
                         .or_else(|| {
-                            analyze_le_slice_copy_bottom_tested(
-                                func, cfg_info, lp, cold_tiers, cfg,
-                            )
+                            analyze_le_slice_copy_bottom_tested(func, cfg_info, dom, lp, cold_tiers, cfg)
                         })
                     {
                         found = Some(SimdPlan::LeSliceCopy(p));
