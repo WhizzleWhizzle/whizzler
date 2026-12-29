@@ -1560,6 +1560,11 @@ impl<'a> Lower<'a> {
                         if ops.len() == 1
                             && self.ty(ValueId::new(ops[0])) == TypeId::I32
                             && self.use_count(ValueId::new(ops[0])) == 1 => {}
+                    // `lsr`/`asr`/`ubfx`/`sbfx` on W registers ignore bits 63:32.
+                    Opcode::LShr | Opcode::AShr
+                        if ops.len() == 2
+                            && self.ty(inst.result) == TypeId::I32
+                            && self.ir_const_int(ValueId::new(ops[1])).is_some() => {}
                     Opcode::Store if ops.len() >= 2 => {
                         // Only the pointer needs all 64 bits for a narrow store.
                         let ptr = ValueId::new(ops[0]);
@@ -5647,6 +5652,60 @@ mod tests {
             !hdr_consts.contains(&0xcccc_cccd) && !hdr_consts.contains(&0x1999_9999_9999_9999),
             "loop header must not re-materialize hoisted constants: {hdr_consts:#x?}"
         );
+    }
+
+    /// Counts `mov wD, wS` in `f(x: i32) -> i64`, whose body `build` returns the result.
+    fn word_moves(build: impl Fn(&mut FunctionBuilder<'_>, ValueId) -> ValueId) -> usize {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let returns = vec![TypeId::I64];
+        let fid = mb.declare_function("fields", vec![TypeId::I32], returns, CallingConv::Aapcs64);
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let x = fb.param(0);
+        let result = build(&mut fb, x);
+        fb.ret(&[result]);
+        fb.finish();
+        let (lowered, _) = compile_and_lower(&mb.finish());
+        let insts = lowered.vcode.insts.iter();
+        insts
+            .filter(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::LogicalShifted { size: Size::W, rn: Gpr::ZR, .. })
+                )
+            })
+            .count()
+    }
+
+    fn word_shift(fb: &mut FunctionBuilder<'_>, op: Opcode, x: ValueId, amount: u128) -> ValueId {
+        let amount = fb.const_int(TypeId::I32, amount);
+        fb.binop(op, wz_ir::InstFlags::NONE, x, amount)
+    }
+
+    #[test]
+    fn fields_of_a_word_parameter_need_no_extension() {
+        let moves = word_moves(|fb, x| {
+            let mask = fb.const_int(TypeId::I32, 0xff);
+            let middle = word_shift(fb, Opcode::LShr, x, 16);
+            let middle = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, middle, mask);
+            let top = word_shift(fb, Opcode::AShr, x, 24);
+            let both = fb.binop(Opcode::Xor, wz_ir::InstFlags::NONE, middle, top);
+            fb.cast(Opcode::ZExt, both, TypeId::I64)
+        });
+        assert_eq!(moves, 0);
+    }
+
+    #[test]
+    fn widening_a_word_parameter_extends_it() {
+        let moves = word_moves(|fb, x| {
+            let top = word_shift(fb, Opcode::LShr, x, 24);
+            let top = fb.cast(Opcode::ZExt, top, TypeId::I64);
+            let wide = fb.cast(Opcode::ZExt, x, TypeId::I64);
+            fb.add(top, wide)
+        });
+        assert!(moves > 0);
     }
 
     #[test]

@@ -2609,6 +2609,9 @@ fn try_combine_inst(
             if ca == Some(0) {
                 return Some(Action::ReplaceWithValue(b));
             }
+            if let Some(x) = sub_fold::cancelled_sub(func, a, b) {
+                return Some(Action::ReplaceWithValue(x));
+            }
             // Safe `(x + c1) + c2 -> x + (c1 + c2)` constant-outermost reassociation:
             // excludes loop-carried `Phi` sums in the same block and preserves wide arena
             // base offsets (`|c1| > 4096`) separate from small struct field offsets (`|c2| <= 4096`).

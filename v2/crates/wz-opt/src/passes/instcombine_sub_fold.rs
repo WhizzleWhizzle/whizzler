@@ -58,6 +58,34 @@ fn is_double_of(func: &Function, maybe_double: ValueId, x: ValueId) -> bool {
     }
 }
 
+/// The other operand of `sum` when `sum` adds something to `base`.
+fn offset_from(func: &Function, sum: ValueId, base: ValueId) -> Option<ValueId> {
+    let def = defining_inst(func, sum).filter(|def| def.op == Opcode::Add)?;
+    let &[x, y] = func.inst_raw_operands(&def) else {
+        return None;
+    };
+    match (ValueId::new(x) == base, ValueId::new(y) == base) {
+        (true, _) => Some(ValueId::new(y)),
+        (_, true) => Some(ValueId::new(x)),
+        _ => None,
+    }
+}
+
+/// The `x` of `a + b` when one of them is `x - y` and the other is `y`.
+pub(super) fn cancelled_sub(func: &Function, a: ValueId, b: ValueId) -> Option<ValueId> {
+    let minuend = |difference: ValueId, added: ValueId| {
+        let def = defining_inst(func, difference).filter(|def| def.op == Opcode::Sub)?;
+        let &[x, y] = func.inst_raw_operands(&def) else {
+            return None;
+        };
+        let y = ValueId::new(y);
+        let is_same = y == added
+            || const_int_of(func, y).is_some_and(|c| const_int_of(func, added) == Some(c));
+        is_same.then_some(ValueId::new(x))
+    };
+    minuend(a, b).or_else(|| minuend(b, a))
+}
+
 /// Attempts exact modular two's-complement cancellation for `Sub(a, b)`.
 pub(super) fn fold_sub_identities(
     func: &Function,
@@ -69,7 +97,8 @@ pub(super) fn fold_sub_identities(
     let a_def = defining_inst(func, a);
     let b_def = defining_inst(func, b);
 
-    // 1. `a - (a - y) -> y` and `a - (a + c) -> -c` (exact mod 2^W).
+    // 1. `a - (a - y) -> y`, `a - ((a + z) - y) -> y - z` and `a - (a + c) -> -c`
+    //    (exact mod 2^W).
     if let Some(bd) = b_def {
         let b_ops = func.inst_raw_operands(&bd);
         if b_ops.len() >= 2 {
@@ -77,6 +106,16 @@ pub(super) fn fold_sub_identities(
             let by = ValueId::new(b_ops[1]);
             if bd.op == Opcode::Sub && bx == a {
                 return Some(Action::ReplaceWithValue(by));
+            }
+            if bd.op == Opcode::Sub
+                && let Some(moved) = offset_from(func, bx, a)
+            {
+                return Some(Action::RewriteBinaryVals {
+                    op: Opcode::Sub,
+                    flags: InstFlags::NONE,
+                    lhs: by,
+                    rhs: moved,
+                });
             }
             if bd.op == Opcode::Add {
                 if bx == a
@@ -280,6 +319,53 @@ mod tests {
                 .count();
             assert_eq!(subs, 0, "all three slice-length Sub expressions must cancel cleanly");
         }
+    }
+
+    /// Combines `base - ((sum of parts) - y)` and returns the additions and subtractions left.
+    fn arithmetic_left(shares_base: bool) -> usize {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let params = vec![TypeId::I64; 3];
+        let fid = mb.declare_function("back", params, vec![TypeId::I64], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        let (pc, distance, other) = (fb.param(0), fb.param(1), fb.param(2));
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+        let one = fb.const_int(TypeId::I64, 1);
+        let next = fb.add(if shares_base { pc } else { other }, one);
+        let target_pc = fb.sub(next, distance);
+        let back = fb.sub(pc, target_pc);
+        let result = fb.add(back, one);
+        fb.ret(&[result]);
+        fb.finish();
+        let module = mb.finish();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(DseAdcePass);
+        let mut left = 0;
+        for args in [[9, 4, 2], [0, 1, i64::MIN], [i64::MAX, -1, 5], [i64::MIN, i64::MAX, 0]] {
+            let args = args.map(InterpValue::i64);
+            let config = InterpConfig::default();
+            let after = diff_check_pipeline(&module, &pipe, fid, &args, config).unwrap();
+            let func = after.defined_func(fid).unwrap();
+            left = func
+                .block_insts(wz_ir::BlockId::new(0))
+                .filter(|iid| {
+                    matches!(func.insts[iid.index()].op, Opcode::Add | Opcode::Sub)
+                })
+                .count();
+        }
+        left
+    }
+
+    #[test]
+    fn the_distance_of_a_backward_jump_is_known() {
+        assert_eq!(arithmetic_left(true), 0);
+    }
+
+    #[test]
+    fn the_distance_from_another_base_is_computed() {
+        assert!(arithmetic_left(false) >= 2);
     }
 
     #[test]
