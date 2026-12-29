@@ -18,6 +18,8 @@ use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, Pr
 mod cold_args;
 #[path = "sink_remat.rs"]
 mod sink_remat;
+#[path = "sink_split.rs"]
+mod sink_split;
 
 /// Sink slot, global and constant-offset addresses out of hot paths.
 #[derive(Copy, Clone, Debug, Default)]
@@ -165,6 +167,9 @@ impl FunctionPass for SinkColdDefsPass {
                         break;
                     }
                     any_changed = true;
+                }
+                if opt_cfg.level == OptLevel::Aggressive {
+                    any_changed |= sink_split::split_global_addresses(func, cfg, dom, loops);
                 }
                 if has_cold_block {
                     any_changed |= cold_args::sink(func, module, opt_cfg, loops);
