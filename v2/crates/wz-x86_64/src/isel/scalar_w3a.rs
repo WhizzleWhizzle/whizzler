@@ -915,6 +915,186 @@ pub(super) fn emit_select_cond_flags(
     Ok(cc)
 }
 
+/// Returns `true` if `op` is a pure register-only ALU/cast/address instruction that
+/// never reads or writes memory, never traps, and never calls.
+pub(in super::super) fn is_pure_non_mem_mid_op(ctx: &LowerCtx<'_>, inst: Inst) -> bool {
+    match inst.op {
+        Opcode::AddrOfGlobal => !super::super::tls::is_tls_addr_of_global(ctx, inst),
+        Opcode::AddrOfSlot
+        | Opcode::ConstInt
+        | Opcode::ConstFloat
+        | Opcode::ConstZero
+        | Opcode::ConstUndef
+        | Opcode::ConstPoison
+        | Opcode::LifetimeStart
+        | Opcode::LifetimeEnd
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Shl
+        | Opcode::LShr
+        | Opcode::AShr
+        | Opcode::Neg
+        | Opcode::Not
+        | Opcode::PtrOffset
+        | Opcode::ZExt
+        | Opcode::SExt
+        | Opcode::Trunc
+        | Opcode::Bitcast
+        | Opcode::IntToPtr
+        | Opcode::PtrToInt => true,
+        _ => false,
+    }
+}
+
+/// Finds a same-block single-use scalar `ICmp`/`FCmp` that feeds `Branch` at `term_idx`
+/// with only pure, non-memory, non-trapping instructions between it and the `Branch`
+/// (since `isel` sinks the comparison directly to `term_idx` right before `Branch`).
+pub(in super::super) fn find_fusible_branch_cmp(
+    ctx: &LowerCtx<'_>,
+    inst_ids: &[InstId],
+    term_idx: usize,
+) -> Option<usize> {
+    let term = ctx.func.insts[inst_ids.get(term_idx)?.index()];
+    if term.op != Opcode::Branch {
+        return None;
+    }
+    let t_ops = ctx.func.inst_raw_operands(&term);
+    if t_ops.len() < 3 || t_ops[1] == t_ops[2] {
+        return None;
+    }
+    let cond_v = ValueId::new(t_ops[0]);
+    if ctx.total_uses.get(cond_v.index()).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    let cond_pos = inst_ids[..term_idx]
+        .iter()
+        .rposition(|&iid| ctx.func.insts[iid.index()].result == cond_v)?;
+    let c_inst = ctx.func.insts[inst_ids[cond_pos].index()];
+    let cops = ctx.func.inst_raw_operands(&c_inst);
+    if cops.len() < 2 {
+        return None;
+    }
+    let lhs_ty = ctx.val_ty(ValueId::new(cops[0]));
+    let fusible = match c_inst.op {
+        Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
+        Opcode::FCmp => {
+            matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
+                && FCmpPred::from_u16(c_inst.aux).is_some_and(|pred| {
+                    matches!(
+                        pred,
+                        FCmpPred::Ogt
+                            | FCmpPred::Oge
+                            | FCmpPred::Olt
+                            | FCmpPred::Ole
+                            | FCmpPred::Ult
+                            | FCmpPred::Ule
+                            | FCmpPred::Ugt
+                            | FCmpPred::Uge
+                            | FCmpPred::Ord
+                            | FCmpPred::Uno
+                    )
+                })
+        }
+        _ => false,
+    };
+    if !fusible {
+        return None;
+    }
+    let mut non_const_mids = 0usize;
+    for &mid_id in &inst_ids[cond_pos + 1..term_idx] {
+        let mid = ctx.func.insts[mid_id.index()];
+        if !is_pure_non_mem_mid_op(ctx, mid) {
+            return None;
+        }
+        if !matches!(
+            mid.op,
+            Opcode::AddrOfGlobal
+                | Opcode::AddrOfSlot
+                | Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstUndef
+                | Opcode::ConstPoison
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+        ) {
+            non_const_mids += 1;
+            if non_const_mids > 4 {
+                return None;
+            }
+        }
+    }
+    Some(cond_pos)
+}
+
+/// Peels a same-block `Add(idx, imm)` / `Sub(idx, imm)` inside a scaled index expression
+/// `(idx ± c) * scale` into `(idx, scale, ±c * scale_bytes)` when the scaled byte
+/// displacement fits in signed `disp32` (exact modulo `2^64` for `i64` arithmetic).
+pub(in super::super) fn peel_scaled_index_disp(
+    ctx: &LowerCtx<'_>,
+    idx_v: ValueId,
+    scale: Scale,
+    bb: BlockId,
+) -> (ValueId, i32) {
+    let Some(def_idx) = ctx.func.values.get(idx_v.index()).map(|m| m.def) else {
+        return (idx_v, 0);
+    };
+    if def_idx == u32::MAX || ctx.func.inst_links[def_idx as usize].block != bb {
+        return (idx_v, 0);
+    }
+    let def = ctx.func.insts[def_idx as usize];
+    if ctx.result_ty(def) != TypeId::I64 {
+        return (idx_v, 0);
+    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return (idx_v, 0);
+    }
+    let scale_bytes = match scale {
+        Scale::S1 => 1i64,
+        Scale::S2 => 2,
+        Scale::S4 => 4,
+        Scale::S8 => 8,
+    };
+    let (base_i, signed_off) = match def.op {
+        Opcode::Add => {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            if let Some(c) = ctx.const_int_val(b) {
+                (a, c as i64)
+            } else if let Some(c) = ctx.const_int_val(a) {
+                (b, c as i64)
+            } else {
+                return (idx_v, 0);
+            }
+        }
+        Opcode::Sub => {
+            let a = ValueId::new(ops[0]);
+            let b = ValueId::new(ops[1]);
+            let Some(c) = ctx.const_int_val(b) else {
+                return (idx_v, 0);
+            };
+            let Some(neg) = (c as i64).checked_neg() else {
+                return (idx_v, 0);
+            };
+            (a, neg)
+        }
+        _ => return (idx_v, 0),
+    };
+    if let Some(disp) = signed_off
+        .checked_mul(scale_bytes)
+        .and_then(|d| i32::try_from(d).ok())
+    {
+        (base_i, disp)
+    } else {
+        (idx_v, 0)
+    }
+}
+
 /// Returns `true` if every emitted machine instruction in `insts` preserves x86-64 EFLAGS.
 pub(in super::super) fn all_preserve_eflags(insts: &[crate::vcode::MInst]) -> bool {
     insts.iter().all(|mi| {

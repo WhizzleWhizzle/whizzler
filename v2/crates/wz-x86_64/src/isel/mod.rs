@@ -18,9 +18,8 @@ mod variadic;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AbiExt, AsmOperandKind, BlockId, CallData, ConstData, DataId, FCmpPred, FuncId,
-    Function, Inst, InstId, Module, Opcode, Signature, TypeId, ValueFlags, ValueId,
-    VecWidth as IrVecWidth,
+    AbiExt, AsmOperandKind, BlockId, CallData, ConstData, DataId, FuncId, Function, Inst, InstId,
+    Module, Opcode, Signature, TypeId, ValueFlags, ValueId, VecWidth as IrVecWidth,
 };
 use wz_regalloc::{Constraint, Inst as VInst, Operand, PReg, RegClass, RematKind, VReg};
 use wz_target::{CpuFeatures, X86_64Features};
@@ -953,7 +952,8 @@ impl<'a> LowerCtx<'a> {
                 scalar::scalar_w3a::mark_fused_select_conds(self, &inst_ids);
                 simd_zext::mark_fused_simd_insts(self, &inst_ids);
                 let term_idx = inst_ids.len().saturating_sub(1);
-                let fused_branch_cond_pos = self.find_fusible_branch_cmp(&inst_ids, term_idx);
+                let fused_branch_cond_pos =
+                    scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
                 // Sink pure live-out `Add/Sub(v, imm32)` increments past later same-block uses of `v`
                 // (when the block ends in an unconditional `Jump`) so `v` dies before the increment
                 // and `wz-regalloc` can coalesce `new_v` directly into `v`'s register.
@@ -1160,7 +1160,10 @@ impl<'a> LowerCtx<'a> {
                             // between `ICmp` and the terminator so the folded load cannot cross a store.
                             let safe_defer = Some(next_pos) != fused_branch_cond_pos
                                 || ((next_pos + 1)..term_idx).all(|k| {
-                                    is_pure_const_op(self.func.insts[inst_ids[k].index()].op)
+                                    scalar::scalar_w3a::is_pure_non_mem_mid_op(
+                                        self,
+                                        self.func.insts[inst_ids[k].index()],
+                                    )
                                 });
                             let cops = self.func.inst_raw_operands(&next_inst);
                             if safe_defer
@@ -2051,9 +2054,16 @@ impl<'a> LowerCtx<'a> {
                             ));
                         }
                         if self.val_ty(inner_off) == TypeId::I64 {
-                            if let Some((idx_v, scale)) =
+                            if let Some((raw_idx, scale)) =
                                 self.match_scaled_index_in_block(inner_off, def_bb)
                             {
+                                let (idx_v, extra) = scalar::scalar_w3a::peel_scaled_index_disp(
+                                    self, raw_idx, scale, def_bb,
+                                );
+                                let (idx_v, total_disp) = match disp.checked_add(extra) {
+                                    Some(td) => (idx_v, td),
+                                    None => (raw_idx, disp),
+                                };
                                 let base_r = self.val_reg(inner_base)?;
                                 let idx_r = self.val_reg(idx_v)?;
                                 return Ok((
@@ -2061,7 +2071,7 @@ impl<'a> LowerCtx<'a> {
                                         base_op: 0,
                                         index_op: 1,
                                         scale,
-                                        disp,
+                                        disp: total_disp,
                                         seg: None,
                                     },
                                     vec![use_any(base_r), use_any(idx_r)],
@@ -2159,9 +2169,16 @@ impl<'a> LowerCtx<'a> {
                         .map(|d| (alhs, d))
                         .or_else(|| self.const_imm32(alhs, TypeId::I64).map(|d| (arhs, d)));
                     if let Some((idx_expr, disp)) = pair {
-                        if let Some((idx_v, scale)) =
+                        if let Some((raw_idx, scale)) =
                             self.match_scaled_index_in_block(idx_expr, def_bb)
                         {
+                            let (idx_v, extra) = scalar::scalar_w3a::peel_scaled_index_disp(
+                                self, raw_idx, scale, def_bb,
+                            );
+                            let (idx_v, total_disp) = match disp.checked_add(extra) {
+                                Some(td) => (idx_v, td),
+                                None => (raw_idx, disp),
+                            };
                             let base_r = self.val_reg(base)?;
                             let idx_r = self.val_reg(idx_v)?;
                             return Ok((
@@ -2169,7 +2186,7 @@ impl<'a> LowerCtx<'a> {
                                     base_op: 0,
                                     index_op: 1,
                                     scale,
-                                    disp,
+                                    disp: total_disp,
                                     seg: None,
                                 },
                                 vec![use_any(base_r), use_any(idx_r)],
@@ -2189,7 +2206,9 @@ impl<'a> LowerCtx<'a> {
                         ));
                     }
                 }
-                if let Some((idx_v, scale)) = self.match_scaled_index_in_block(off, def_bb) {
+                if let Some((raw_idx, scale)) = self.match_scaled_index_in_block(off, def_bb) {
+                    let (idx_v, disp) =
+                        scalar::scalar_w3a::peel_scaled_index_disp(self, raw_idx, scale, def_bb);
                     let base_r = self.val_reg(base)?;
                     let idx_r = self.val_reg(idx_v)?;
                     return Ok((
@@ -2197,7 +2216,7 @@ impl<'a> LowerCtx<'a> {
                             base_op: 0,
                             index_op: 1,
                             scale,
-                            disp: 0,
+                            disp,
                             seg: None,
                         },
                         vec![use_any(base_r), use_any(idx_r)],
@@ -2870,76 +2889,6 @@ impl<'a> LowerCtx<'a> {
                     self.cur_ir_bb
                 ))
             })
-    }
-
-    /// Finds a same-block single-use scalar `ICmp`/`FCmp` that feeds `Branch` at `term_idx`
-    /// with only pure, non-trapping, flag-preserving instructions between it and the `Branch`.
-    fn find_fusible_branch_cmp(&self, inst_ids: &[InstId], term_idx: usize) -> Option<usize> {
-        let term = self.func.insts[inst_ids.get(term_idx)?.index()];
-        if term.op != Opcode::Branch {
-            return None;
-        }
-        let t_ops = self.func.inst_raw_operands(&term);
-        if t_ops.len() < 3 || t_ops[1] == t_ops[2] {
-            return None;
-        }
-        let cond_v = ValueId::new(t_ops[0]);
-        if self.total_uses.get(cond_v.index()).copied().unwrap_or(0) != 1 {
-            return None;
-        }
-        let cond_pos = inst_ids[..term_idx]
-            .iter()
-            .rposition(|&iid| self.func.insts[iid.index()].result == cond_v)?;
-        let c_inst = self.func.insts[inst_ids[cond_pos].index()];
-        let cops = self.func.inst_raw_operands(&c_inst);
-        if cops.len() < 2 {
-            return None;
-        }
-        let lhs_ty = self.val_ty(ValueId::new(cops[0]));
-        let fusible = match c_inst.op {
-            Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
-            Opcode::FCmp => {
-                matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
-                    && FCmpPred::from_u16(c_inst.aux).is_some_and(|pred| {
-                        matches!(
-                            pred,
-                            FCmpPred::Ogt
-                                | FCmpPred::Oge
-                                | FCmpPred::Olt
-                                | FCmpPred::Ole
-                                | FCmpPred::Ult
-                                | FCmpPred::Ule
-                                | FCmpPred::Ugt
-                                | FCmpPred::Uge
-                                | FCmpPred::Ord
-                                | FCmpPred::Uno
-                        )
-                    })
-            }
-            _ => false,
-        };
-        if !fusible {
-            return None;
-        }
-        for &mid_id in &inst_ids[cond_pos + 1..term_idx] {
-            let mid = self.func.insts[mid_id.index()];
-            let safe_mid = match mid.op {
-                Opcode::AddrOfGlobal => !tls::is_tls_addr_of_global(self, mid),
-                Opcode::AddrOfSlot
-                | Opcode::ConstInt
-                | Opcode::ConstFloat
-                | Opcode::ConstZero
-                | Opcode::ConstUndef
-                | Opcode::ConstPoison
-                | Opcode::LifetimeStart
-                | Opcode::LifetimeEnd => true,
-                _ => false,
-            };
-            if !safe_mid {
-                return None;
-            }
-        }
-        Some(cond_pos)
     }
 
     /// Attempts to fuse an `ICmp` or single-`Cc` `FCmp` directly into the `Branch`.

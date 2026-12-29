@@ -767,6 +767,41 @@ fn build_subgraph_cfg(
     // 2. Synthesize critical-edge split blocks. Also split multi-successor `Invoke -> normal`
     //    when `normal` starts with a `Phi` so `Invoke` result `FixedDefs` strictly precede `Phi`.
     let mut node_ir: Vec<Option<BlockId>> = (0..n).map(|b| Some(BlockId::from_usize(b))).collect();
+    let mut node_cold: Vec<bool> = (0..n)
+        .map(|b| {
+            if b == entry.index() {
+                return false;
+            }
+            if f.blocks[b].cold {
+                return true;
+            }
+            let last = f.blocks[b].last_inst;
+            last.is_valid()
+                && matches!(
+                    f.insts[last.index()].op,
+                    Opcode::Unreachable | Opcode::Trap | Opcode::Resume
+                )
+        })
+        .collect();
+    // Propagate coldness within this color subgraph so panic/bounds-check `Invoke -> Unreachable`
+    // blocks are marked cold and sunk out of hot loops.
+    let mut cold_changed = true;
+    while cold_changed {
+        cold_changed = false;
+        for b in 0..n {
+            if b == entry.index() || !reach[b] || node_cold[b] {
+                continue;
+            }
+            let all_succs_cold =
+                !succs[b].is_empty() && succs[b].iter().all(|&s| node_cold[s.index()]);
+            let all_preds_cold =
+                !ir_preds[b].is_empty() && ir_preds[b].iter().all(|&p| node_cold[p.index()]);
+            if all_succs_cold || all_preds_cold {
+                node_cold[b] = true;
+                cold_changed = true;
+            }
+        }
+    }
     let mut node_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut edge_node: HashMap<(u32, u32), usize> = HashMap::new();
     for b in 0..n {
@@ -784,6 +819,7 @@ fn build_subgraph_cfg(
             let tgt = if (multi && ir_preds[t.index()].len() > 1) || force_split {
                 let id = node_ir.len();
                 node_ir.push(None);
+                node_cold.push(node_cold[b] || node_cold[t.index()]);
                 node_succs.push(vec![t.index()]);
                 id
             } else {
@@ -827,7 +863,7 @@ fn build_subgraph_cfg(
             succs: node_succs[node].iter().map(|&s| order[s]).collect(),
             preds: Vec::new(),
             loop_depth: 0,
-            cold: node_ir[node].is_some_and(|b| f.blocks[b.index()].cold),
+            cold: node_cold[node],
         })
         .collect();
 
@@ -838,14 +874,24 @@ fn build_subgraph_cfg(
         }
     }
 
+    // Compute natural loop depths (so `wz-regalloc` weights inner loops properly), keep
+    // loop bodies/backedges contiguous in RPO, and sink cold panic blocks to the function tail.
+    // Safe for MSVC SEH because `pending_invoke_spans` binds labels directly around each emitted
+    // `Invoke` instruction and `parent_block_offsets` resolves `CatchRet` targets via `map_block`.
+    let mut remap: Vec<u32> = (0..blocks.len() as u32).collect();
+    crate::cfg::optimize_rpo_layout(&mut blocks, &mut remap);
+
     let mut ir_to_m = vec![None; n];
     for (b, slot) in ir_to_m.iter_mut().enumerate() {
         if reach[b] {
-            *slot = Some(order[b]);
+            *slot = Some(remap[order[b] as usize]);
         }
     }
 
-    let edge_target = edge_node.into_iter().map(|(k, v)| (k, order[v])).collect();
+    let edge_target = edge_node
+        .into_iter()
+        .map(|(k, v)| (k, remap[order[v] as usize]))
+        .collect();
 
     Ok(MachCfg {
         blocks,
@@ -1351,3 +1397,79 @@ use seh_demote::*;
 #[path = "seh_nested.rs"]
 mod seh_nested;
 use seh_nested::*;
+
+#[cfg(test)]
+mod seh_cfg_tests {
+    use super::*;
+    use wz_ir::{FunctionBuilder, FunctionMeta, ICmpPred, Module, Signature};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn seh_subgraph_cfg_computes_loop_depth_and_sinks_panic_invoke() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut m = Module::new(target);
+        let panic_sig = Signature::new(vec![], vec![], CallingConv::Win64);
+        let panic_fn = m.declare_extern_func("panic_bounds", panic_sig);
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Win64);
+        let fid = m.define_function("seh_loop", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb_entry = f.create_block();
+        let bb_hdr = f.create_block();
+        let bb_panic = f.create_block();
+        let bb_unreach = f.create_block();
+        let bb_latch = f.create_block();
+        let bb_exit = f.create_block();
+        let bb_cleanup = f.create_block();
+        let n = f.params[0];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb_entry);
+        let zero = b.const_int(TypeId::I64, 0);
+        b.jump(bb_hdr);
+
+        b.switch_to_block(bb_hdr);
+        let (i_phi, i) = b.phi(TypeId::I64, &[(bb_entry, zero)]);
+        let oob = b.icmp(ICmpPred::Uge, i, n);
+        b.branch(oob, bb_panic, bb_latch);
+
+        b.switch_to_block(bb_panic);
+        b.invoke(panic_fn, &[], TypeId::VOID, bb_unreach, bb_cleanup, None, None);
+        b.switch_to_block(bb_unreach);
+        b.unreachable();
+
+        b.switch_to_block(bb_latch);
+        let one = b.const_int(TypeId::I64, 1);
+        let next_i = b.add(i, one);
+        let cont = b.icmp(ICmpPred::Slt, next_i, n);
+        b.branch(cont, bb_hdr, bb_exit);
+        b.add_phi_incoming(i_phi, bb_latch, next_i);
+
+        b.switch_to_block(bb_exit);
+        b.ret(&[next_i]);
+
+        b.switch_to_block(bb_cleanup);
+        let (_, pad) = b.cleanup_pad(None, &[]);
+        b.cleanup_ret(pad, None);
+
+        let f_ref = m.defined_func(fid).unwrap();
+        let mut succs: FxHashMap<BlockId, Vec<BlockId>> = FxHashMap::default();
+        succs.insert(bb_entry, vec![bb_hdr]);
+        succs.insert(bb_hdr, vec![bb_panic, bb_latch]);
+        succs.insert(bb_panic, vec![bb_unreach]);
+        succs.insert(bb_unreach, vec![]);
+        succs.insert(bb_latch, vec![bb_hdr, bb_exit]);
+        succs.insert(bb_exit, vec![]);
+
+        let cfg = build_subgraph_cfg(f_ref, bb_entry, &succs, true).unwrap();
+        let m_hdr = cfg.map_block(bb_hdr).unwrap();
+        let m_latch = cfg.map_block(bb_latch).unwrap();
+        let m_exit = cfg.map_block(bb_exit).unwrap();
+        let m_panic = cfg.map_block(bb_panic).unwrap();
+        assert!(cfg.blocks[m_hdr as usize].loop_depth >= 1);
+        assert!(cfg.blocks[m_latch as usize].loop_depth >= 1);
+        assert!(cfg.blocks[m_panic as usize].cold);
+        assert!(
+            m_panic > m_exit,
+            "cold panic invoke block ({m_panic}) should be sunk after loop exit ({m_exit})"
+        );
+    }
+}

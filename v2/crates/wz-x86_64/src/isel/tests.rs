@@ -1,7 +1,8 @@
 use super::*;
 use crate::{ModuleCtx, compile_module};
 use wz_ir::{
-    AtomicOrder, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module, verify_module,
+    AtomicOrder, FCmpPred, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module,
+    verify_module,
 };
 use wz_target::{CallingConv, TargetSpec};
 
@@ -811,4 +812,163 @@ fn vec_i64_const_ashr_lowers_to_vec_shift_imm_on_sse2_and_avx2() {
             lowered.vcode.insts
         );
     }
+}
+
+#[test]
+fn branch_cmp_fuses_across_intervening_pure_add() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("branch_over_inc", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb0 = f.create_block();
+    let bb_t = f.create_block();
+    let bb_f = f.create_block();
+    let (ptr, i) = (f.params[0], f.params[1]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb0);
+    let c3 = b.const_int(TypeId::I64, 3);
+    let off = b.binop(Opcode::Shl, InstFlags::NONE, i, c3);
+    let p = b.ptr_offset(ptr, off);
+    let v = b.load(p, TypeId::I64, 8);
+    let zero = b.const_int(TypeId::I64, 0);
+    let is_zero = b.icmp(ICmpPred::Eq, v, zero);
+    let one = b.const_int(TypeId::I64, 1);
+    let next_i = b.add(i, one);
+    b.branch(is_zero, bb_t, bb_f);
+    b.switch_to_block(bb_t);
+    b.ret(&[next_i]);
+    b.switch_to_block(bb_f);
+    b.ret(&[i]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::CmpMemImm { imm: 0, .. })),
+        "expected folded CmpMemImm deferred past Add(i, 1): {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+        "expected fused branch without SetCc/Test: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn scaled_index_add_sub_folds_into_base_index_disp() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("stencil_load", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (base, i) = (f.params[0], f.params[1]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let c129 = b.const_int(TypeId::I64, 129);
+    let c3 = b.const_int(TypeId::I64, 3);
+    let idx_sub = b.sub(i, c129);
+    let off_sub = b.binop(Opcode::Shl, InstFlags::NONE, idx_sub, c3);
+    let p_sub = b.ptr_offset(base, off_sub);
+    let a = b.load(p_sub, TypeId::I64, 8);
+    let idx_add = b.add(i, c129);
+    let off_add = b.binop(Opcode::Shl, InstFlags::NONE, idx_add, c3);
+    let p_add = b.ptr_offset(base, off_add);
+    let d = b.load(p_add, TypeId::I64, 8);
+    let sum = b.add(a, d);
+    b.ret(&[sum]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: -1032,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected [base + i*8 - 1032]: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: 1032,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected [base + i*8 + 1032]: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn sse2_pack_uzp_shuffles_emit_compact_packssdw_and_packuswb() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I8, TypeId::V128_I8],
+        vec![TypeId::V128_I8],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("uzp_pack", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (w0, w1, b0, b1) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let uzp16 = b.vec_shuffle(w0, w1, &[0, 2, 4, 6, 8, 10, 12, 14]);
+    let uzp16_b = b.cast(Opcode::Bitcast, uzp16, TypeId::V128_I8);
+    let uzp8 = b.vec_shuffle(
+        b0,
+        b1,
+        &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+    );
+    let out = b.add(uzp16_b, uzp8);
+    b.ret(&[out]);
+
+    verify_module(&m).expect("test IR must verify");
+    let func_syms = vec![SymRef(0)];
+    let ctx = ModuleCtx {
+        func_syms: &func_syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: 1,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        patchable_min_prefix: 0,
+    };
+    let obj = compile_module(&m, &ctx).unwrap();
+    let code_len = obj.functions[0].bytes.len();
+    // With packssdw + packuswb, the entire function is ~70 bytes (vs >450 bytes with scalar pextrw/pinsrw).
+    assert!(
+        code_len < 160,
+        "expected compact SSE2 packssdw/packuswb emission, got {code_len} bytes"
+    );
 }
