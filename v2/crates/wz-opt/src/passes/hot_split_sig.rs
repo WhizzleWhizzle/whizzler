@@ -357,7 +357,8 @@ pub(crate) fn build_helper_signature_and_order(
 ///   and every outside predecessor lies outside loops (`pred_max_loop_depth == 0`);
 /// - `R` exits via `TailReturn` or a trivial void-return merge (so `TailRecPass` can lower it
 ///   to a zero-frame sibling tail call `b helper`);
-/// - `R` has `>= 20` instructions and contains an inner loop or a call, while every non-`R`
+/// - `R` has `>= 20` instructions, or `>= 10` when `func` makes no call outside it and so becomes
+///   a leaf, and contains an inner loop or a call, while every non-`R`
 ///   sibling of its outside predecessors is non-cold, has no inner loop, and is strictly lighter
 ///   (unless `R` itself contains an inner loop).
 #[allow(clippy::too_many_arguments)]
@@ -373,6 +374,7 @@ pub(super) fn is_post_loop_heavy_tail_fallback(
     region_insts: usize,
     region_has_inner_loop: bool,
     region_has_calls: bool,
+    removes_last_call: bool,
     subtree_insts: &[usize],
     subtree_max_loop_depth: &[u16],
 ) -> bool {
@@ -380,7 +382,7 @@ pub(super) fn is_post_loop_heavy_tail_fallback(
         || outside_preds.is_empty()
         || !(region_has_inner_loop || region_has_calls)
         || (region_has_inner_loop && region_has_calls)
-        || region_insts < if region_has_calls { 10 } else { 20 }
+        || region_insts < if region_has_calls && removes_last_call { 10 } else { 20 }
     {
         return false;
     }

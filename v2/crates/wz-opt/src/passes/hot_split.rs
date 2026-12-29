@@ -1305,7 +1305,7 @@ fn classify_cold_or_heavy(
     if leaf_tail && (is_switch_default_safe || is_multi_pred_fallback_safe) {
         return Some(ColdClassification { bonus: 700, is_cold: true });
     }
-    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, &pre.subtree_insts, &pre.subtree_max_loop_depth) {
+    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, pre.subtree_call_blocks[ei] == pre.subtree_call_blocks[0], &pre.subtree_insts, &pre.subtree_max_loop_depth) {
         return Some(ColdClassification { bonus: 650, is_cold: !region_has_inner_loop });
     }
     // Criterion (b2): heavy loop/call fallback (`>= 24` insts) opposite lighter fast path(s).
