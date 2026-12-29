@@ -80,9 +80,21 @@ fn shared_expressions(func: &Function, side: BlockId, meet: BlockId) -> Vec<(Ins
             unavailable.insert(inst.result);
         }
     }
-    let only_constants =
-        shared.iter().all(|(iid, _)| func.insts[iid.index()].op == Opcode::ConstInt);
-    if only_constants { Vec::new() } else { shared }
+    let saves_nothing = shared.iter().all(|&(iid, _)| folds_into_uses(func, iid));
+    if saves_nothing { Vec::new() } else { shared }
+}
+
+/// Constants and constant offsets from a pointer, which their users take as immediates.
+fn folds_into_uses(func: &Function, iid: InstId) -> bool {
+    let inst = &func.insts[iid.index()];
+    match inst.op {
+        Opcode::ConstInt => true,
+        Opcode::PtrOffset => {
+            let offset = func.inst_raw_operands(inst).get(1);
+            offset.is_some_and(|&offset| const_int_of(func, ValueId::new(offset)).is_some())
+        }
+        _ => false,
+    }
 }
 
 const fn is_shareable(op: Opcode) -> bool {
