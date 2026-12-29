@@ -1014,8 +1014,8 @@ fn fp_select_hw_minmax_zero_arm_and_zext_mask_lower_cleanly() {
         // Pattern 3: And(k, 0xFFFF_FFFF) -> MovExtend(B32 -> B64)
         let m32 = b.const_int(TypeId::I64, 0xFFFF_FFFF);
         let masked = b.binop(Opcode::And, InstFlags::NONE, k, m32);
-        let z_i = b.const_int(TypeId::I64, 0);
-        let nz = b.icmp(ICmpPred::Ne, masked, z_i);
+        let c7 = b.const_int(TypeId::I64, 7);
+        let nz = b.icmp(ICmpPred::Ne, masked, c7);
         let out = b.select(nz, clamped, b_v);
         b.ret(&[out]);
 
@@ -1055,4 +1055,93 @@ fn fp_select_hw_minmax_zero_arm_and_zext_mask_lower_cleanly() {
             lowered.vcode.insts
         );
     }
+}
+
+#[test]
+fn peels_shift_count_mask_fuses_and_test_and_folds_cross_block_scaled_index() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64, TypeId::I64, TypeId::I1],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("b4_opts", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb0 = f.create_block();
+    let bb1 = f.create_block();
+    let bb2 = f.create_block();
+    let (ptr, idx, mask_in, cond) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb0);
+    // Cross-block scaled index: `off = idx << 3` in bb0, used only by PtrOffset in bb1.
+    let c3 = b.const_int(TypeId::I64, 3);
+    let off = b.binop(Opcode::Shl, InstFlags::NONE, idx, c3);
+    // `(mask_in & 0x10) == 0` -> fused `MKind::Test { imm: Some(0x10) }` (no And emitted).
+    let c16 = b.const_int(TypeId::I64, 0x10);
+    let bit = b.binop(Opcode::And, InstFlags::NONE, mask_in, c16);
+    let z0 = b.const_int(TypeId::I64, 0);
+    let is_zero = b.icmp(ICmpPred::Eq, bit, z0);
+    let br_c = b.binop(Opcode::And, InstFlags::NONE, is_zero, cond);
+    b.branch(br_c, bb1, bb2);
+
+    b.switch_to_block(bb1);
+    let elem_ptr = b.ptr_offset(ptr, off);
+    let loaded = b.load(elem_ptr, TypeId::I64, 8);
+    // Redundant shift-count mask + trunc: `1u32 << ((loaded & 31) as u32)` -> peel And & Trunc!
+    let c31 = b.const_int(TypeId::I64, 31);
+    let m31 = b.binop(Opcode::And, InstFlags::NONE, loaded, c31);
+    let cnt32 = b.cast(Opcode::Trunc, m31, TypeId::I32);
+    let one32 = b.const_int(TypeId::I32, 1);
+    let sh = b.binop(Opcode::Shl, InstFlags::NONE, one32, cnt32);
+    let sh64 = b.cast(Opcode::ZExt, sh, TypeId::I64);
+    b.ret(&[sh64]);
+
+    b.switch_to_block(bb2);
+    let zero_ret = b.const_int(TypeId::I64, 0);
+    b.ret(&[zero_ret]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Test {
+                size: GprSize::B64,
+                imm: Some(0x10)
+            }
+        )),
+        "expected Test(imm=0x10) fusion: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: 0,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected cross-block [ptr + idx*8] fold: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::AluRI {
+                op: AluOp::And,
+                imm: 31,
+                ..
+            } | MKind::AluRI {
+                op: AluOp::Shl,
+                imm: 3,
+                ..
+            }
+        )),
+        "expected DCE of peeled `& 31` and folded `<< 3`: {:?}",
+        lowered.vcode.insts
+    );
 }

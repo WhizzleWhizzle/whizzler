@@ -1555,7 +1555,8 @@ pub(super) fn emit_vec_move(
     } else if width == VecWidth::V256 || cfg.features.supports_avx() {
         asm.vmovdqa_rm(width, dst, VecRm::Reg(src))?;
     } else {
-        asm.movdqa_rm(dst, VecRm::Reg(src))?;
+        // `movaps` is 3B (vs 4B `movdqa`), 0-cycle renamed, and avoids SSE2 int<->FP bypass stalls.
+        asm.movaps_rm(dst, VecRm::Reg(src))?;
     }
     Ok(())
 }

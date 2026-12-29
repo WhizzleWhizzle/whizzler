@@ -1887,11 +1887,9 @@ fn lower_shift_rotate(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
     }
 
     let size = int_gpr_size(ty)?;
+    let rhs_v = fp_select::peel_shift_count(ctx, rhs_v, size);
     let mask: u64 = match size {
-        GprSize::B8 => 7,
-        GprSize::B16 => 15,
-        GprSize::B32 => 31,
-        GprSize::B64 => 63,
+        GprSize::B8 => 7, GprSize::B16 => 15, GprSize::B32 => 31, GprSize::B64 => 63,
     };
 
     // BMI2 flag-preserving variable shifts (`shlx`/`shrx`/`sarx`) do NOT clobber EFLAGS or need `rcx`!
@@ -2968,28 +2966,19 @@ pub(super) fn emit_scalar_icmp_flags(
             .push_inst(MKind::CmpMemImm { size, addr, imm }, &addr_ops);
         return Ok(icmp_to_cc(pred));
     }
+    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
+        return Ok(cc);
+    }
     let lhs = ctx.val_reg(lhs_v)?;
     if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
         // Reuse flags from an immediately preceding `sub lhs, imm` in the same block.
         let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
         let reuse_sub = ctx.vcode.insts.len() > blk_start && {
             let last_idx = ctx.vcode.insts.len() - 1;
-            ctx.vcode.insts[last_idx].kind
-                == MKind::AluRI {
-                    op: AluOp::Sub,
-                    size,
-                    imm,
-                }
-                && ctx
-                    .vcode
-                    .inst_ops(wz_regalloc::Inst(last_idx as u32))
-                    .first()
-                    .is_some_and(|op| op.vreg() == Some(lhs))
+            ctx.vcode.insts[last_idx].kind == MKind::AluRI { op: AluOp::Sub, size, imm }
+                && ctx.vcode.inst_ops(wz_regalloc::Inst(last_idx as u32)).first().is_some_and(|op| op.vreg() == Some(lhs))
         };
-        if !reuse_sub {
-            ctx.vcode
-                .push_inst(MKind::Cmp { size, imm: Some(imm) }, &[use_any(lhs)]);
-        }
+        if !reuse_sub { ctx.vcode.push_inst(MKind::Cmp { size, imm: Some(imm) }, &[use_any(lhs)]); }
     } else {
         let rhs = ctx.val_reg(rhs_v)?;
         // Reuse flags from an immediately preceding `sub lhs, rhs` in the same block

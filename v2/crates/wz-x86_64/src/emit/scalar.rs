@@ -1612,10 +1612,9 @@ fn emit_scalar_fp(
         ScalarFpOp::Sqrt => {
             let (src, _) = use_vec(ctx, inst, 0)?;
             match (ctx.cfg.features.supports_avx(), double) {
-                (true, true) => asm.vsqrtsd(dst, src, VecRm::Reg(src))?,
-                (true, false) => asm.vsqrtss(dst, src, VecRm::Reg(src))?,
-                (false, true) => asm.sqrtsd(dst, VecRm::Reg(src))?,
-                (false, false) => asm.sqrtss(dst, VecRm::Reg(src))?,
+                (true, true) => asm.vsqrtsd(dst, src, VecRm::Reg(src))?, (true, false) => asm.vsqrtss(dst, src, VecRm::Reg(src))?,
+                (false, true) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.sqrtsd(dst, VecRm::Reg(src))?; }
+                (false, false) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.sqrtss(dst, VecRm::Reg(src))?; }
             }
         }
         ScalarFpOp::Neg | ScalarFpOp::Abs => {
@@ -1662,10 +1661,9 @@ fn emit_scalar_fp(
                 _ => unreachable!(),
             };
             match (ctx.cfg.features.supports_avx(), double) {
-                (true, true) => asm.vroundsd(dst, src, VecRm::Reg(src), imm)?,
-                (true, false) => asm.vroundss(dst, src, VecRm::Reg(src), imm)?,
-                (false, true) => asm.roundsd(dst, VecRm::Reg(src), imm)?,
-                (false, false) => asm.roundss(dst, VecRm::Reg(src), imm)?,
+                (true, true) => asm.vroundsd(dst, src, VecRm::Reg(src), imm)?, (true, false) => asm.vroundss(dst, src, VecRm::Reg(src), imm)?,
+                (false, true) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.roundsd(dst, VecRm::Reg(src), imm)?; }
+                (false, false) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.roundss(dst, VecRm::Reg(src), imm)?; }
             }
         }
         ScalarFpOp::Fma => {
@@ -1716,10 +1714,9 @@ fn emit_scalar_cvt(
             let (src, _) = use_vec(ctx, inst, 0)?;
             let (dst, _) = def_vec(ctx, inst, 0)?;
             match (avx, kind == ScalarCvtKind::F32ToF64) {
-                (true, true) => asm.vcvtss2sd(dst, src, VecRm::Reg(src))?,
-                (true, false) => asm.vcvtsd2ss(dst, src, VecRm::Reg(src))?,
-                (false, true) => asm.cvtss2sd(dst, VecRm::Reg(src))?,
-                (false, false) => asm.cvtsd2ss(dst, VecRm::Reg(src))?,
+                (true, true) => asm.vcvtss2sd(dst, src, VecRm::Reg(src))?, (true, false) => asm.vcvtsd2ss(dst, src, VecRm::Reg(src))?,
+                (false, true) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.cvtss2sd(dst, VecRm::Reg(src))?; }
+                (false, false) => { if dst != src { asm.xorps(dst, VecRm::Reg(dst))?; } asm.cvtsd2ss(dst, VecRm::Reg(src))?; }
             }
         }
         ScalarCvtKind::I32ToF32 | ScalarCvtKind::I64ToF32 | ScalarCvtKind::I32ToF64 | ScalarCvtKind::I64ToF64 => {

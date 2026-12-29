@@ -1,17 +1,17 @@
 //! Pure-XMM `f32`/`f64` `Select` lowering (`HwMin`/`HwMax`, `ScalarFpCmpMask` + `ScalarFpBlend`)
 //! and zero-extending `And` mask lowering (`movl`/`movzbl`/`movzwl`).
 
-use wz_ir::{ConstData, FCmpPred, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{ConstData, FCmpPred, ICmpPred, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
-use crate::enc::regs::GprSize;
+use crate::enc::regs::{Cc, GprSize};
 use crate::vcode::{
     AluOp, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp, def_any, def_tied, use_any,
 };
 
-use super::super::LowerCtx;
-use super::scalar_w3a;
+use super::super::{LowerCtx, ValRep};
+use super::{icmp_to_cc, scalar_w3a};
 
 /// Maps an IEEE-754 `FCmpPred` to SSE2/AVX `cmpss`/`cmpsd` `(imm8, swap_operands)` when
 /// representable in a single comparison instruction.
@@ -332,4 +332,167 @@ pub(super) fn try_lower_and_zext_mask(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Peels redundant shift-count masking (`& 31` for 32-bit, `& 63` for 64-bit) and width casts
+/// (`Trunc`/`ZExt`/`SExt` from `>= 8`-bit single-GPR integers) on x86-64, where 32/64-bit
+/// variable shifts/rotates (`shl`/`shr`/`sar`/`rol`/`ror`/`shlx`/`shrx`/`sarx`) already mask
+/// the shift count in hardware (`& 31` for `B32`, `& 63` for `B64`).
+pub(super) fn peel_shift_count(ctx: &LowerCtx<'_>, mut rhs_v: ValueId, size: GprSize) -> ValueId {
+    let mask: u64 = match size {
+        GprSize::B32 => 31,
+        GprSize::B64 => 63,
+        GprSize::B8 | GprSize::B16 => return rhs_v,
+    };
+    for _ in 0..4 {
+        let Some(vm) = ctx.func.value_meta(rhs_v) else {
+            break;
+        };
+        if vm.flags.contains(ValueFlags::IS_PARAM) || vm.def == u32::MAX {
+            break;
+        }
+        let def = ctx.func.insts[vm.def as usize];
+        let ops = ctx.func.inst_raw_operands(&def);
+        let next = match def.op {
+            Opcode::And if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                if let Some(c) = ctx.const_int_val(b)
+                    && ((c as u64) & mask) == mask
+                {
+                    Some(a)
+                } else if let Some(c) = ctx.const_int_val(a)
+                    && ((c as u64) & mask) == mask
+                {
+                    Some(b)
+                } else {
+                    None
+                }
+            }
+            Opcode::Trunc | Opcode::ZExt | Opcode::SExt if !ops.is_empty() => {
+                let src = ValueId::new(ops[0]);
+                if matches!(
+                    ctx.val_ty(src),
+                    TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR
+                ) {
+                    Some(src)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(cand) = next
+            && matches!(ctx.val_reps.get(cand.index()), Some(ValRep::Single(_)))
+        {
+            rhs_v = cand;
+        } else {
+            break;
+        }
+    }
+    rhs_v
+}
+
+/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)` directly into `MKind::Test` (letting VCode DCE
+/// delete the dead `And`) and reuses flags from an immediately preceding flag-setting
+/// `And`/`Or`/`Xor` (all signed/eq preds, since `OF=0`) or `Add`/`Sub` (`Eq`/`Ne`) on `Cmp(_, 0)`.
+pub(super) fn try_emit_icmp_zero_flags(
+    ctx: &mut LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+    size: GprSize,
+    pred: ICmpPred,
+) -> Result<Option<Cc>, CodegenError> {
+    if ctx.const_imm32(rhs_v, ty) != Some(0) {
+        return Ok(None);
+    }
+    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && let Some(def) = ctx.same_block_def(lhs_v)
+        && def.op == Opcode::And
+    {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if let Some((src_v, raw_mask)) = ctx
+                .const_int_val(b)
+                .map(|m| (a, m))
+                .or_else(|| ctx.const_int_val(a).map(|m| (b, m)))
+            {
+                let narrow = match (size, raw_mask) {
+                    (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
+                    (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),
+                    (GprSize::B16 | GprSize::B32 | GprSize::B64, 0xFF) => Some(GprSize::B8),
+                    _ => None,
+                };
+                if let Some(tsize) = narrow {
+                    let sr = ctx.val_reg(src_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::Test {
+                            size: tsize,
+                            imm: None,
+                        },
+                        &[use_any(sr), use_any(sr)],
+                    );
+                    return Ok(Some(icmp_to_cc(pred)));
+                }
+                if let Some(mask_imm) = ctx.const_imm32(if src_v == a { b } else { a }, ty) {
+                    let sr = ctx.val_reg(src_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::Test {
+                            size,
+                            imm: Some(mask_imm),
+                        },
+                        &[use_any(sr)],
+                    );
+                    return Ok(Some(icmp_to_cc(pred)));
+                }
+            } else if ctx.total_uses.get(lhs_v.index()).copied().unwrap_or(2) == 1 {
+                let ar = ctx.val_reg(a)?;
+                let br = ctx.val_reg(b)?;
+                ctx.vcode.push_inst(
+                    MKind::Test { size, imm: None },
+                    &[use_any(ar), use_any(br)],
+                );
+                return Ok(Some(icmp_to_cc(pred)));
+            }
+        }
+    }
+    // 2. Reuse flags from an immediately preceding `And`/`Or`/`Xor` (ZF/SF/OF=0 exact for
+    //    Eq/Ne/Slt/Sge/Sle/Sgt) or `Add`/`Sub` (ZF exact for Eq/Ne) defining `lhs`.
+    let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
+    if ctx.vcode.insts.len() > blk_start {
+        let last_idx = ctx.vcode.insts.len() - 1;
+        let last_op = match ctx.vcode.insts[last_idx].kind {
+            MKind::AluRR { op, size: s } | MKind::AluRI { op, size: s, .. } if s == size => {
+                Some(op)
+            }
+            _ => None,
+        };
+        let pred_ok = match last_op {
+            Some(AluOp::And | AluOp::Or | AluOp::Xor) => matches!(
+                pred,
+                ICmpPred::Eq
+                    | ICmpPred::Ne
+                    | ICmpPred::Slt
+                    | ICmpPred::Sge
+                    | ICmpPred::Sle
+                    | ICmpPred::Sgt
+            ),
+            Some(AluOp::Add | AluOp::Sub) => matches!(pred, ICmpPred::Eq | ICmpPred::Ne),
+            _ => false,
+        };
+        if pred_ok {
+            let lhs = ctx.val_reg(lhs_v)?;
+            let defines_lhs = ctx
+                .vcode
+                .inst_ops(wz_regalloc::Inst(last_idx as u32))
+                .iter()
+                .any(|o| o.is_def() && o.vreg() == Some(lhs));
+            if defines_lhs {
+                return Ok(Some(icmp_to_cc(pred)));
+            }
+        }
+    }
+    Ok(None)
 }

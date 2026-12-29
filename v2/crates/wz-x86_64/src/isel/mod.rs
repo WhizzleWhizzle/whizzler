@@ -722,13 +722,16 @@ fn compute_mem_only_ptr_offsets(func: &Function, cfg: &MachCfg) -> Vec<bool> {
         let Some(ir_bb) = blk.ir else { continue };
         for iid in func.block_insts(ir_bb) {
             let inst = &func.insts[iid.index()];
-            if inst.op == Opcode::PtrOffset && inst.result.is_valid() {
-                let ops = func.inst_raw_operands(inst);
-                if ops.len() >= 2 {
-                    let off_v = ValueId::new(ops[1]);
-                    if func.value_type(off_v) == Some(TypeId::I64) {
+            if inst.result.is_valid() {
+                if inst.op == Opcode::PtrOffset {
+                    let ops = func.inst_raw_operands(inst);
+                    if ops.len() >= 2 && func.value_type(ValueId::new(ops[1])) == Some(TypeId::I64) {
                         mem_only[inst.result.index()] = true;
                     }
+                } else if matches!(inst.op, Opcode::Shl | Opcode::Mul)
+                    && func.value_type(inst.result) == Some(TypeId::I64)
+                {
+                    mem_only[inst.result.index()] = true;
                 }
             }
         }
@@ -762,22 +765,16 @@ fn compute_mem_only_ptr_offsets(func: &Function, cfg: &MachCfg) -> Vec<bool> {
                 | Opcode::CatchSwitch
                 | Opcode::CatchPad
                 | Opcode::CleanupPad => {}
+                Opcode::PtrOffset => {
+                    if let Some(&b) = ops.first() { forbid(b); }
+                    if let Some(&o) = ops.get(1) && let Some(slot) = has_mem_use.get_mut(o as usize) { *slot = true; }
+                }
                 Opcode::Load => {
-                    if let Some(&p) = ops.first()
-                        && let Some(slot) = has_mem_use.get_mut(p as usize)
-                    {
-                        *slot = true;
-                    }
+                    if let Some(&p) = ops.first() && let Some(slot) = has_mem_use.get_mut(p as usize) { *slot = true; }
                 }
                 Opcode::Store => {
-                    if let Some(&p) = ops.first()
-                        && let Some(slot) = has_mem_use.get_mut(p as usize)
-                    {
-                        *slot = true;
-                    }
-                    if let Some(&v) = ops.get(1) {
-                        forbid(v);
-                    }
+                    if let Some(&p) = ops.first() && let Some(slot) = has_mem_use.get_mut(p as usize) { *slot = true; }
+                    if let Some(&v) = ops.get(1) { forbid(v); }
                 }
                 Opcode::Phi => {
                     for &(_, v) in &func.phi_incomings(inst) {
@@ -2252,43 +2249,27 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn match_scaled_index_in_block(&self, off: ValueId, bb: BlockId) -> Option<(ValueId, Scale)> {
-        let def_idx = self.func.values.get(off.index())?.def;
-        if def_idx == u32::MAX || self.func.inst_links[def_idx as usize].block != bb {
-            return None;
-        }
-        let def = self.func.insts[def_idx as usize];
+        let vm = self.func.value_meta(off)?;
+        if vm.flags.contains(ValueFlags::IS_PARAM) || vm.def == u32::MAX { return None; }
+        let def_bb = self.func.inst_links[vm.def as usize].block;
+        let same_bb = def_bb == bb;
+        if !same_bb && !self.mem_only_ptr_offsets.get(off.index()).copied().unwrap_or(false) { return None; }
+        let def = self.func.insts[vm.def as usize];
         let ops = self.func.inst_raw_operands(&def);
-        match def.op {
+        let (lhs, scale) = match def.op {
             Opcode::Shl => {
-                let lhs = ValueId::new(ops[0]);
-                let rhs = ValueId::new(ops[1]);
-                let shift = self.const_int_val(rhs)?;
-                let scale = match shift {
-                    0 => Scale::S1,
-                    1 => Scale::S2,
-                    2 => Scale::S4,
-                    3 => Scale::S8,
-                    _ => return None,
-                };
-                Some((lhs, scale))
+                let scale = match self.const_int_val(ValueId::new(ops[1]))? { 0 => Scale::S1, 1 => Scale::S2, 2 => Scale::S4, 3 => Scale::S8, _ => return None };
+                (ValueId::new(ops[0]), scale)
             }
             Opcode::Mul => {
-                let a = ValueId::new(ops[0]);
-                let b = ValueId::new(ops[1]);
-                if let Some(c) = self.const_int_val(b)
-                    && let Some(sc) = u8::try_from(c).ok().and_then(Scale::from_bytes)
-                {
-                    return Some((a, sc));
-                }
-                if let Some(c) = self.const_int_val(a)
-                    && let Some(sc) = u8::try_from(c).ok().and_then(Scale::from_bytes)
-                {
-                    return Some((b, sc));
-                }
-                None
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let to_sc = |v| self.const_int_val(v).and_then(|c| u8::try_from(c).ok()).and_then(Scale::from_bytes);
+                if let Some(sc) = to_sc(b) { (a, sc) } else { (b, to_sc(a)?) }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        if !same_bb && !matches!(self.val_reps.get(lhs.index()), Some(ValRep::Single(_))) { return None; }
+        Some((lhs, scale))
     }
 
     /// Emits a typed load from `addr` (with `addr_ops` already populated) into `dst`.
