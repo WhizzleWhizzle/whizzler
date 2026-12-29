@@ -578,6 +578,19 @@ def safe_rmtree(path: Path, retries: int = 5) -> None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 1:
         return False
+    if sys.platform == "win32":
+        import ctypes
+
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return k32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -588,12 +601,33 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _wait_flock(lock_file: Path, deadline: float) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        while time.monotonic() < deadline:
+            fd: int | None = None
+            try:
+                fd = os.open(lock_file, os.O_RDWR)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.025)
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return
     try:
         import fcntl
     except ImportError:
         return
     while time.monotonic() < deadline:
-        fd: int | None = None
+        fd = None
         try:
             fd = os.open(lock_file, os.O_RDONLY)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -651,6 +685,10 @@ def drain_detached_helpers(
             lock_file = delta_dir / "hot-state.lock"
             if lock_file.is_file():
                 _wait_flock(lock_file, deadline)
+            splice_dir = target_dir / ("debug" if prof == "debug" else "release") / ".wz-splice"
+            if splice_dir.is_dir():
+                for stage_lock in sorted(splice_dir.glob("*/image.prepared.lock")):
+                    _wait_flock(stage_lock, deadline)
             pending_file = delta_dir / "hot-state.pending"
             while time.monotonic() < deadline:
                 busy = False
@@ -668,6 +706,10 @@ def drain_detached_helpers(
                 time.sleep(0.025)
             if lock_file.is_file():
                 _wait_flock(lock_file, deadline)
+            splice_dir = target_dir / ("debug" if prof == "debug" else "release") / ".wz-splice"
+            if splice_dir.is_dir():
+                for stage_lock in sorted(splice_dir.glob("*/image.prepared.lock")):
+                    _wait_flock(stage_lock, deadline)
 
     # 3. `__record-replay`: depot/ed1/dock/castjob*.json (removed on Drop when helper exits)
     dock_dir = whizzler_home / "depot" / "ed1" / "dock"

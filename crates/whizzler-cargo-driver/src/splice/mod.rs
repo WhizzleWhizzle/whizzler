@@ -186,11 +186,67 @@ fn locate_windows_msvc_linker_for(
         }
     }
 
-    if let Some(vs_link) = find_msvc_link_via_visual_studio(env, arm64_host) {
+    if let Some(vs_link) = find_msvc_link_via_visual_studio_cached(env, arm64_host) {
         return Some(vs_link);
     }
 
     fallback_on_path
+}
+
+fn msvc_linker_cache_key(env: &crate::envplan::child::ConductorEnv, arm64_host: bool) -> String {
+    let mut h = wz_runtime::conductor::sha256::Sha256::new();
+    h.field(b"whizzler-msvc-linker/v1");
+    h.field(if arm64_host { b"arm64".as_slice() } else { b"x64".as_slice() });
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let val = env.present_value(var).unwrap_or_default();
+        h.field(val.as_encoded_bytes());
+    }
+    h.hex()
+}
+
+fn msvc_linker_cache_path(home: &Path, arm64_host: bool) -> PathBuf {
+    let leaf = if arm64_host { "msvc-linker-arm64.v1" } else { "msvc-linker-x64.v1" };
+    home.join("cache").join(leaf)
+}
+
+fn find_msvc_link_via_visual_studio_cached(
+    env: &crate::envplan::child::ConductorEnv,
+    arm64_host: bool,
+) -> Option<PathBuf> {
+    let use_cache = !cfg!(test) && !wz_runtime::conductor::env_registry::flag_is_on(env.get(names::REPROBE));
+    if !use_cache {
+        return find_msvc_link_via_visual_studio(env, arm64_host);
+    }
+    let home = env
+        .present_value(names::HOME)
+        .map(PathBuf::from)
+        .unwrap_or_else(whizzler_depot::home_base);
+    let cache_path = msvc_linker_cache_path(&home, arm64_host);
+    let expected_key = msvc_linker_cache_key(env, arm64_host);
+    if let Some(hit) = read_msvc_linker_cache(&cache_path, &expected_key) {
+        return Some(hit);
+    }
+    let found = find_msvc_link_via_visual_studio(env, arm64_host)?;
+    write_msvc_linker_cache(&cache_path, &expected_key, &found);
+    Some(found)
+}
+
+fn read_msvc_linker_cache(cache_path: &Path, expected_key: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(cache_path).ok()?;
+    let (cached_key, cached_path) = text.split_once('\n')?;
+    if cached_key.trim() != expected_key {
+        return None;
+    }
+    let candidate = PathBuf::from(cached_path.trim());
+    candidate.is_file().then_some(candidate)
+}
+
+fn write_msvc_linker_cache(cache_path: &Path, key: &str, linker: &Path) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = whizzler_depot::mint_owner_dirs(parent);
+    }
+    let payload = format!("{key}\n{}\n", linker.display());
+    let _ = whizzler_depot::swap_in_owner_note(cache_path, payload.as_bytes());
 }
 
 fn is_msvc_linker_dir(dir: Option<&Path>) -> bool {
@@ -732,5 +788,24 @@ mod harness_ticket_tests {
         // `WHIZZLER_SPLICE_OFF=1` disables splice redirect even when direct ld64 is eligible.
         let off_env = ConductorEnv::from_text_pairs(&[(names::SPLICE_OFF, "1")]);
         assert!(redirect_for_with_ld64(&shape, &off_env, Some(ld)).is_none());
+    }
+
+    #[test]
+    fn msvc_linker_cache_roundtrips_and_invalidates_on_missing_binary_or_key() {
+        let base = crate::chores::burrow::scratch_den("msvc-link-cache");
+        let cache_path = msvc_linker_cache_path(&base, false);
+        let fake_link = base.join("link.exe");
+        std::fs::write(&fake_link, b"mz").unwrap();
+        let env_a = crate::envplan::child::ConductorEnv::from_text_pairs(&[("ProgramFiles", r"C:\PF")]);
+        let env_b = crate::envplan::child::ConductorEnv::from_text_pairs(&[("ProgramFiles", r"D:\PF")]);
+        let key_a = msvc_linker_cache_key(&env_a, false);
+        let key_b = msvc_linker_cache_key(&env_b, false);
+        assert_ne!(key_a, key_b);
+        write_msvc_linker_cache(&cache_path, &key_a, &fake_link);
+        assert_eq!(read_msvc_linker_cache(&cache_path, &key_a), Some(fake_link.clone()));
+        assert_eq!(read_msvc_linker_cache(&cache_path, &key_b), None);
+        std::fs::remove_file(&fake_link).unwrap();
+        assert_eq!(read_msvc_linker_cache(&cache_path, &key_a), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

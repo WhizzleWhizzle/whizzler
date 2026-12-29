@@ -982,7 +982,7 @@ impl BuildErrand<'_> {
         env.set(names::RUSTC_WRAPPER, &ctx.self_exe);
         env.remove(names::CARGO_BUILD_RUSTC_WRAPPER);
         env.set(names::ROLE_WRAPPER, "1");
-        env.set(names::TC_FINGERPRINT, self.pick.tc_print());
+        env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
         env.set(names::TC_HOST, &host);
         if let Some(commit) = &self.pick.commit {
             env.set(names::TC_COMMIT, commit);

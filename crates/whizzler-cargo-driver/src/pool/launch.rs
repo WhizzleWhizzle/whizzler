@@ -534,9 +534,16 @@ pub(crate) fn spawn_detached_surviving_parent(cmd: &mut Command) -> std::io::Res
 
 /// Spawns a detached helper, attempting `CREATE_BREAKAWAY_FROM_JOB` on Windows and falling
 /// back without breakaway if the host Job Object returns `ERROR_ACCESS_DENIED`.
+///
+/// On Windows, temporarily clears `HANDLE_FLAG_INHERIT` on this process's standard handles
+/// (`STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE`, `STD_ERROR_HANDLE`) across `cmd.spawn()` so
+/// detached background helpers (`__prewarm-pool`, `__note-hotedit`, `__stage-base`,
+/// `__auto-trim`, `__sweep-target`) never inherit a parent caller's or `rustc`'s stdout/stderr
+/// pipes and block piped callers after the parent exits.
 pub(crate) fn spawn_detached_best_effort(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(windows)]
     {
+        let _std_guard = win_spawn::ScopedStdInherit::pause();
         std::os::windows::process::CommandExt::creation_flags(
             cmd,
             WORKER_OWN_GROUP_FLAG | WORKER_NO_CONSOLE_FLAG | WORKER_BREAKAWAY_JOB_FLAG,
@@ -573,10 +580,13 @@ mod win_spawn {
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    const INVALID_HANDLE: isize = -1;
     const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
     const WAIT_OBJECT_0: u32 = 0;
 
     static DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
+    static STD_INHERIT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[repr(C)]
     struct StartupInfoW {
@@ -645,6 +655,8 @@ mod win_spawn {
             lp_return_size: *mut usize,
         ) -> i32;
         fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
         fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
         fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
@@ -688,6 +700,66 @@ mod win_spawn {
             // SAFETY: `self.ptr` was initialized by `InitializeProcThreadAttributeList`.
             unsafe {
                 DeleteProcThreadAttributeList(self.ptr);
+            }
+        }
+    }
+
+    /// Temporarily clears `HANDLE_FLAG_INHERIT` on this process's standard handles
+    /// around a detached `Command::spawn` and restores their original flags on drop.
+    pub(super) struct ScopedStdInherit {
+        _gate: std::sync::MutexGuard<'static, ()>,
+        saved: [(*mut c_void, u32); 3],
+        count: usize,
+    }
+
+    impl ScopedStdInherit {
+        pub(super) fn pause() -> Self {
+            let gate = STD_INHERIT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = [std::ptr::null_mut(); 3];
+            for (idx, which) in STD_HANDLES.into_iter().enumerate() {
+                // SAFETY: `GetStdHandle` queries this process's standard handle slot.
+                handles[idx] = unsafe { GetStdHandle(which) };
+            }
+            Self::pause_with_gate(gate, &handles)
+        }
+
+        #[cfg(test)]
+        pub(super) fn pause_raw(handles: &[*mut c_void]) -> Self {
+            let gate = STD_INHERIT_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            Self::pause_with_gate(gate, handles)
+        }
+
+        fn pause_with_gate(gate: std::sync::MutexGuard<'static, ()>, handles: &[*mut c_void]) -> Self {
+            let mut saved = [(std::ptr::null_mut(), 0u32); 3];
+            let mut count = 0;
+            for &handle in handles {
+                if count >= saved.len() || handle.is_null() || handle as isize == INVALID_HANDLE {
+                    continue;
+                }
+                if saved[..count].iter().any(|&(h, _)| h == handle) {
+                    continue;
+                }
+                // SAFETY: plain kernel32 calls on handles owned by this process.
+                unsafe {
+                    let mut flags = 0u32;
+                    if GetHandleInformation(handle, &raw mut flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                        saved[count] = (handle, flags);
+                        count += 1;
+                    }
+                }
+            }
+            Self { _gate: gate, saved, count }
+        }
+    }
+
+    impl Drop for ScopedStdInherit {
+        fn drop(&mut self) {
+            for &(handle, flags) in &self.saved[..self.count] {
+                // SAFETY: handle and flags were captured from `GetHandleInformation` above.
+                unsafe {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+                }
             }
         }
     }
@@ -1300,7 +1372,38 @@ mod tests {
         sleeper.terminate();
         drop(sleeper);
 
-        // 3. `spawn_detached_surviving_parent` succeeds even inside non-breakaway Job Objects.
+        // 3. `ScopedStdInherit` clears/restores `HANDLE_FLAG_INHERIT` so a detached sleeper
+        // never holds an inheritable caller pipe open past drop.
+        let mut read2: *mut c_void = std::ptr::null_mut();
+        let mut write2: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid stack out-pointers and initialized `SecurityAttributes`.
+        assert_ne!(unsafe { CreatePipe(&raw mut read2, &raw mut write2, &raw const sa, 0) }, 0);
+        // SAFETY: `CreatePipe` succeeded and returned two distinct owned handles.
+        let mut reader2 = unsafe { std::fs::File::from_raw_handle(read2) };
+        let writer2 = unsafe { std::fs::File::from_raw_handle(write2) };
+        let mut sleeper2 = {
+            let _pause = win_spawn::ScopedStdInherit::pause_raw(&[write2]);
+            let mut cmd = Command::new(&cmd_exe);
+            cmd.args(["/C", "ping -n 3 127.0.0.1 >nul"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            detach(&mut cmd);
+            cmd.spawn().expect("detached sleeper must spawn")
+        };
+        drop(writer2);
+        let read2_start = Instant::now();
+        let mut buf2 = Vec::new();
+        reader2.read_to_end(&mut buf2).expect("pipe2 EOF");
+        assert!(
+            read2_start.elapsed() < Duration::from_millis(800),
+            "pipe2 read blocked for {:?}; ScopedStdInherit leaked caller pipe!",
+            read2_start.elapsed()
+        );
+        let _ = sleeper2.kill();
+        let _ = sleeper2.wait();
+
+        // 4. `spawn_detached_surviving_parent` succeeds even inside non-breakaway Job Objects.
         let mut cmd = Command::new(&cmd_exe);
         cmd.args(["/C", "exit 0"]);
         let mut child = spawn_detached_surviving_parent(&mut cmd).expect("detached helper must spawn");
