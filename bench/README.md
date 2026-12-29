@@ -2,6 +2,10 @@
 
 Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzler.
 
+## Everyday Rust workloads
+
+- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
+
 ## Paired Rust & Blood Runtime Benchmarks
 
 - **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own folder (`bench/paired200/<name>/`) with `main.rs`, `package.blood`, `src/<name>.blood`, and measured timings rendered directly in [`bench/paired200/README.md`](paired200/README.md) (`49.36 ms` Whizzler vs `66.68 ms` Rust/LLVM and `71.80 ms` Blood; `195/200` faster than Rust, `200/200` faster than Blood).

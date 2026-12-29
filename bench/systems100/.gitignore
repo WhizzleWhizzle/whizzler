@@ -1,0 +1,2 @@
+# Both compilers must use the same crate versions on every run.
+!Cargo.lock
