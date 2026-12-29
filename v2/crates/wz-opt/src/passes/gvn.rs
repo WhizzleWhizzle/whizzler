@@ -487,6 +487,7 @@ impl FunctionPass for GvnPass {
         };
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
+        let hoisted_shared = super::gvn_side_block::hoist_shared(func, cfg_info);
         let skip_mem_analyses = !has_mem_op;
         let escapes = if skip_mem_analyses {
             Vec::new()
@@ -1508,6 +1509,7 @@ impl FunctionPass for GvnPass {
         if dead_insts.is_empty() && branches_to_fold.is_empty() && !pre_cfg_changed && rems_to_rewrite.is_empty()
             && !ovf.has_rewrites()
             && !hoisted_div
+            && !hoisted_shared
             && eq_const_rewrites.is_empty()
             && phi_const_rewrites.is_empty()
             && select_use_rewrites.is_empty()
