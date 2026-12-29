@@ -1278,7 +1278,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             .and_then(|f| f.value_type(a))
             .unwrap_or(TypeId::INVALID);
         let b = self.coerce_ir_value_in(&mut st, b_raw, ty);
-        if op == Opcode::FRem && self.cx.target.arch == Arch::Wasm32
+        if op == Opcode::FRem && self.cx.target.arch == wz_target::Arch::Wasm32
             && matches!(ty, TypeId::F32 | TypeId::F64)
         {
             drop(st);

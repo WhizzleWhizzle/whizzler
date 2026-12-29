@@ -668,7 +668,7 @@ fn parse_template_with_syms(
     slots: &[ArgSlot],
     sym_lookup: &dyn Fn(&str) -> Option<crate::enc::SymRef>,
 ) -> Result<(Vec<AsmStep>, u32), CodegenError> {
-    let cleaned = strip_asm_comments(template)?;
+    let cleaned = asm_dataproc::label_location_counters(&strip_asm_comments(template)?);
     let mut steps = Vec::new();
     let mut label_count = 0u32;
     let mut defined_labels: Vec<(u32, usize, u32)> = Vec::new();
