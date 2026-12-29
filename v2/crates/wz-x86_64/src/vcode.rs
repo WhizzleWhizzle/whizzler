@@ -141,6 +141,10 @@ pub enum ScalarFpOp {
     Sqrt,
     Min,
     Max,
+    /// Raw hardware `(v)minss`/`(v)minsd` (`(lhs < rhs) ? lhs : rhs`, returning `rhs` on NaN/`±0.0`).
+    HwMin,
+    /// Raw hardware `(v)maxss`/`(v)maxsd` (`(lhs > rhs) ? lhs : rhs`, returning `rhs` on NaN/`±0.0`).
+    HwMax,
     Fma,
     Neg,
     Abs,
@@ -200,6 +204,8 @@ pub enum VecArithOp {
     Abs,
     Swizzle,
     SwizzleInLane16,
+    SwizzleVpermd,
+    MulLow32To64,
     Floor,
     Ceil,
     Trunc,
@@ -930,6 +936,26 @@ pub enum MKind {
         aligned: bool,
         addr: VAddr,
     },
+    /// Zero-extending vector memory load (`(v)pmovzxbd`/`vpmovzxbw`/`vpmovzxwd`).
+    VecLoadZext {
+        width: VecWidth,
+        src_lane: LaneType,
+        dst_lane: LaneType,
+        addr: VAddr,
+    },
+    /// Constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d imm8`).
+    VecShiftImm {
+        op: VecArithOp,
+        width: VecWidth,
+        lane: LaneType,
+        imm: u8,
+    },
+    /// Scalar FP comparison producing an XMM lane mask (`(v)cmpss`/`(v)cmpsd`).
+    /// Operands: `[use_any(lhs), use_any(rhs), def_any(dst)]`.
+    ScalarFpCmpMask { imm: u8, double: bool },
+    /// Pure-XMM scalar FP blend from mask (`zero_arm`: `0` = `[mask, tv, fv, dst]`,
+    /// `1` = `fv == +0.0` `[mask, tv, dst]`, `2` = `tv == +0.0` `[mask, fv, dst]`).
+    ScalarFpBlend { double: bool, zero_arm: u8 },
     /// Vector memory store (`vmovdqu`/`vmovdqa`/`vmovups`/`vmovaps`).
     VecStore {
         width: VecWidth,
@@ -1148,6 +1174,7 @@ impl MKind {
             | MKind::LockRmw128 { addr, .. }
             | MKind::LeaMem { addr }
             | MKind::VecLoad { addr, .. }
+            | MKind::VecLoadZext { addr, .. }
             | MKind::VecStore { addr, .. } => Some(addr),
             _ => None,
         }
@@ -1558,7 +1585,14 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
     ) || matches!(
         kind,
         MKind::ScalarCvt { .. }
+            | MKind::ScalarFp {
+                op: ScalarFpOp::HwMin | ScalarFpOp::HwMax,
+                ..
+            }
+            | MKind::ScalarFpCmpMask { .. }
+            | MKind::ScalarFpBlend { .. }
             | MKind::VecConst { .. }
+            | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }
             | MKind::VecSelect { .. }
             | MKind::UnaryR {

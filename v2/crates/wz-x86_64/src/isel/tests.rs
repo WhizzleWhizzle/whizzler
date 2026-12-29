@@ -1,7 +1,8 @@
 use super::*;
 use crate::{ModuleCtx, compile_module};
 use wz_ir::{
-    AtomicOrder, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module, verify_module,
+    AtomicOrder, FCmpPred, FunctionBuilder, FunctionMeta, ICmpPred, InstFlags, Module,
+    verify_module,
 };
 use wz_target::{CallingConv, TargetSpec};
 
@@ -292,17 +293,25 @@ fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
                 .vcode
                 .insts
                 .iter()
-                .any(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::A, .. })),
-            "expected fused CmovCc(A) for f64 select: {:?}",
+                .any(|mi| matches!(mi.kind, MKind::ScalarFpCmpMask { imm: 1, double: true })),
+            "expected pure-XMM ScalarFpCmpMask(1) for f64 select(Ogt): {:?}",
             lowered.vcode.insts
         );
         assert!(
-            !lowered
+            lowered
                 .vcode
                 .insts
                 .iter()
-                .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
-            "must not emit SetCc or Test for fused f64 Select"
+                .any(|mi| matches!(mi.kind, MKind::ScalarFpBlend { double: true, zero_arm: 0 })),
+            "expected pure-XMM ScalarFpBlend for f64 select: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            !lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::SetCc { .. } | MKind::Test { .. } | MKind::CmovCc { .. }
+            )),
+            "must not emit SetCc, Test, or GPR CmovCc for pure-XMM f64 Select"
         );
     }
 }
@@ -663,4 +672,476 @@ fn r10_allocatable_switch_clobber_and_hot_latch_diamond_verify() {
 
         let _ = lower_and_compile(&m);
     }
+}
+
+#[test]
+fn signed_pow2_div_rem_avoids_idiv_and_shares_bias() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("div_rem_128", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let x = f.params[0];
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let c128 = b.const_int(TypeId::I64, 128);
+    let q = b.binop(Opcode::SDiv, InstFlags::NONE, x, c128);
+    let r = b.binop(Opcode::SRem, InstFlags::NONE, x, c128);
+    let sum = b.add(q, r);
+    let c2 = b.const_int(TypeId::I64, 2);
+    let q2 = b.binop(Opcode::SDiv, InstFlags::NONE, sum, c2);
+    let cbig = b.const_int(TypeId::I64, 1u128 << 40);
+    let rbig = b.binop(Opcode::SRem, InstFlags::NONE, q2, cbig);
+    let cneg4 = b.const_int(TypeId::I64, (-4i64) as u64 as u128);
+    let qneg = b.binop(Opcode::SDiv, InstFlags::NONE, rbig, cneg4);
+    b.ret(&[qneg]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::DivRem { .. })),
+        "expected zero DivRem for signed power-of-two div/rem: {:?}",
+        lowered.vcode.insts
+    );
+    // `x / 128` and `x % 128` share a single `lea + test + cmovns` adjustment.
+    let cmov_ns = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::Ns, .. }))
+        .count();
+    assert_eq!(
+        cmov_ns, 2,
+        "expected 1 shared cmovns for (x/128, x%128) + 1 for (x/-4): {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn multi_use_icmp_and_fcmp_select_fuse_single_cmp_and_two_cmovs() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("argmin_pair", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (d, best_d, i, best_i) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let cond = b.icmp(ICmpPred::Slt, d, best_d);
+    let new_d = b.select(cond, d, best_d);
+    let new_i = b.select(cond, i, best_i);
+    let out = b.add(new_d, new_i);
+    b.ret(&[out]);
+
+    let lowered = lower_and_compile(&m);
+    let cmps = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::Cmp { .. }))
+        .count();
+    let cmovs = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::CmovCc { cc: Cc::L, .. }))
+        .count();
+    assert_eq!(cmps, 1, "expected 1 shared Cmp: {:?}", lowered.vcode.insts);
+    assert_eq!(cmovs, 2, "expected 2 fused CmovCc(L): {:?}", lowered.vcode.insts);
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+        "expected zero SetCc/Test: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn vec_i64_const_ashr_lowers_to_vec_shift_imm_on_sse2_and_avx2() {
+    for (triple, ty, width) in [
+        ("x86_64-unknown-linux-gnu", TypeId::V128_I64, VecWidth::V128),
+        ("x86_64-unknown-linux-gnu", TypeId::V256_I64, VecWidth::V256),
+    ] {
+        let mut target = TargetSpec::parse(triple).unwrap();
+        if width == VecWidth::V256 {
+            target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
+        }
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![ty], vec![ty], CallingConv::SysV64);
+        let fid = m.define_function("v_ashr_i64", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let x = f.params[0];
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        let mut cur = x;
+        for k in [0u64, 1, 31, 62, 63] {
+            let s = b.const_int(TypeId::I64, u128::from(k));
+            let sv = b.vec_splat(s, ty);
+            cur = b.binop(Opcode::AShr, InstFlags::NONE, cur, sv);
+        }
+        b.ret(&[cur]);
+
+        let lowered = lower_and_compile(&m);
+        let imm_shifts = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter(|mi| {
+                matches!(
+                    mi.kind,
+                    MKind::VecShiftImm {
+                        op: crate::vcode::VecArithOp::AShr,
+                        lane: wz_ir::LaneType::I64,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            imm_shifts, 5,
+            "expected 5 VecShiftImm(AShr, I64) for {ty:?}: {:?}",
+            lowered.vcode.insts
+        );
+    }
+}
+
+#[test]
+fn branch_cmp_fuses_across_intervening_pure_add() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("branch_over_inc", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb0 = f.create_block();
+    let bb_t = f.create_block();
+    let bb_f = f.create_block();
+    let (ptr, i) = (f.params[0], f.params[1]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb0);
+    let c3 = b.const_int(TypeId::I64, 3);
+    let off = b.binop(Opcode::Shl, InstFlags::NONE, i, c3);
+    let p = b.ptr_offset(ptr, off);
+    let v = b.load(p, TypeId::I64, 8);
+    let zero = b.const_int(TypeId::I64, 0);
+    let is_zero = b.icmp(ICmpPred::Eq, v, zero);
+    let one = b.const_int(TypeId::I64, 1);
+    let next_i = b.add(i, one);
+    b.branch(is_zero, bb_t, bb_f);
+    b.switch_to_block(bb_t);
+    b.ret(&[next_i]);
+    b.switch_to_block(bb_f);
+    b.ret(&[i]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::CmpMemImm { imm: 0, .. })),
+        "expected folded CmpMemImm deferred past Add(i, 1): {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::SetCc { .. } | MKind::Test { .. })),
+        "expected fused branch without SetCc/Test: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn scaled_index_add_sub_folds_into_base_index_disp() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("stencil_load", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (base, i) = (f.params[0], f.params[1]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let c129 = b.const_int(TypeId::I64, 129);
+    let c3 = b.const_int(TypeId::I64, 3);
+    let idx_sub = b.sub(i, c129);
+    let off_sub = b.binop(Opcode::Shl, InstFlags::NONE, idx_sub, c3);
+    let p_sub = b.ptr_offset(base, off_sub);
+    let a = b.load(p_sub, TypeId::I64, 8);
+    let idx_add = b.add(i, c129);
+    let off_add = b.binop(Opcode::Shl, InstFlags::NONE, idx_add, c3);
+    let p_add = b.ptr_offset(base, off_add);
+    let d = b.load(p_add, TypeId::I64, 8);
+    let sum = b.add(a, d);
+    b.ret(&[sum]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: -1032,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected [base + i*8 - 1032]: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: 1032,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected [base + i*8 + 1032]: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn sse2_pack_uzp_shuffles_emit_compact_packssdw_and_packuswb() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::V128_I16, TypeId::V128_I16, TypeId::V128_I8, TypeId::V128_I8],
+        vec![TypeId::V128_I8],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("uzp_pack", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb = f.create_block();
+    let (w0, w1, b0, b1) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let uzp16 = b.vec_shuffle(w0, w1, &[0, 2, 4, 6, 8, 10, 12, 14]);
+    let uzp16_b = b.cast(Opcode::Bitcast, uzp16, TypeId::V128_I8);
+    let uzp8 = b.vec_shuffle(
+        b0,
+        b1,
+        &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+    );
+    let out = b.add(uzp16_b, uzp8);
+    b.ret(&[out]);
+
+    verify_module(&m).expect("test IR must verify");
+    let func_syms = vec![SymRef(0)];
+    let ctx = ModuleCtx {
+        func_syms: &func_syms,
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: 1,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        patchable_min_prefix: 0,
+    };
+    let obj = compile_module(&m, &ctx).unwrap();
+    let code_len = obj.functions[0].bytes.len();
+    // With packssdw + packuswb, the entire function is ~70 bytes (vs >450 bytes with scalar pextrw/pinsrw).
+    assert!(
+        code_len < 160,
+        "expected compact SSE2 packssdw/packuswb emission, got {code_len} bytes"
+    );
+}
+
+#[test]
+fn fp_select_hw_minmax_zero_arm_and_zext_mask_lower_cleanly() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let mut target = TargetSpec::parse(triple).unwrap();
+        if triple.contains("windows") {
+            target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
+        }
+        let mut m = Module::new(target);
+        let sig = Signature::new(
+            vec![TypeId::F64, TypeId::F64, TypeId::I64],
+            vec![TypeId::F64],
+            if triple.contains("windows") {
+                CallingConv::Win64
+            } else {
+                CallingConv::SysV64
+            },
+        );
+        let fid = m.define_function("fp_sel_mix", sig, Some(FunctionMeta::new(target.features)));
+        let f = m.defined_func_mut(fid).unwrap();
+        let bb = f.create_block();
+        let (a, b_v, k) = (f.params[0], f.params[1], f.params[2]);
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(bb);
+        // Pattern 1: Olt(a, b) ? a : b -> 1-insn HwMin(a, b)
+        let lt = b.fcmp(FCmpPred::Olt, a, b_v);
+        let mn = b.select(lt, a, b_v);
+        // Pattern 2: Ogt(a, 0.0) ? mn : +0.0 -> zero-arm ScalarFpBlend(zero_arm=1)
+        let z0 = b.const_f64(0.0);
+        let gt0 = b.fcmp(FCmpPred::Ogt, a, z0);
+        let clamped = b.select(gt0, mn, z0);
+        // Pattern 3: And(k, 0xFFFF_FFFF) -> MovExtend(B32 -> B64)
+        let m32 = b.const_int(TypeId::I64, 0xFFFF_FFFF);
+        let masked = b.binop(Opcode::And, InstFlags::NONE, k, m32);
+        let c7 = b.const_int(TypeId::I64, 7);
+        let nz = b.icmp(ICmpPred::Ne, masked, c7);
+        let out = b.select(nz, clamped, b_v);
+        b.ret(&[out]);
+
+        let lowered = lower_and_compile(&m);
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::ScalarFp {
+                    op: crate::vcode::ScalarFpOp::HwMin,
+                    double: true
+                }
+            )),
+            "expected HwMin on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::ScalarFpBlend {
+                    double: true,
+                    zero_arm: 1
+                }
+            )),
+            "expected zero_arm=1 ScalarFpBlend on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+        assert!(
+            lowered.vcode.insts.iter().any(|mi| matches!(
+                mi.kind,
+                MKind::MovExtend {
+                    src_size: GprSize::B32,
+                    dst_size: GprSize::B64,
+                    signed: false
+                }
+            )),
+            "expected MovExtend(B32->B64) for And(k, 0xFFFF_FFFF) on {triple}: {:?}",
+            lowered.vcode.insts
+        );
+    }
+}
+
+#[test]
+fn peels_shift_count_mask_fuses_and_test_and_folds_cross_block_scaled_index() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(
+        vec![TypeId::PTR, TypeId::I64, TypeId::I64, TypeId::I1],
+        vec![TypeId::I64],
+        CallingConv::SysV64,
+    );
+    let fid = m.define_function("b4_opts", sig, Some(FunctionMeta::new(target.features)));
+    let f = m.defined_func_mut(fid).unwrap();
+    let bb0 = f.create_block();
+    let bb1 = f.create_block();
+    let bb2 = f.create_block();
+    let (ptr, idx, mask_in, cond) = (f.params[0], f.params[1], f.params[2], f.params[3]);
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb0);
+    // Cross-block scaled index: `off = idx << 3` in bb0, used only by PtrOffset in bb1.
+    let c3 = b.const_int(TypeId::I64, 3);
+    let off = b.binop(Opcode::Shl, InstFlags::NONE, idx, c3);
+    // `(mask_in & 0x10) == 0` -> fused `MKind::Test { imm: Some(0x10) }` (no And emitted).
+    let c16 = b.const_int(TypeId::I64, 0x10);
+    let bit = b.binop(Opcode::And, InstFlags::NONE, mask_in, c16);
+    let z0 = b.const_int(TypeId::I64, 0);
+    let is_zero = b.icmp(ICmpPred::Eq, bit, z0);
+    let br_c = b.binop(Opcode::And, InstFlags::NONE, is_zero, cond);
+    b.branch(br_c, bb1, bb2);
+
+    b.switch_to_block(bb1);
+    let elem_ptr = b.ptr_offset(ptr, off);
+    let loaded = b.load(elem_ptr, TypeId::I64, 8);
+    // Redundant shift-count mask + trunc: `1u32 << ((loaded & 31) as u32)` -> peel And & Trunc!
+    let c31 = b.const_int(TypeId::I64, 31);
+    let m31 = b.binop(Opcode::And, InstFlags::NONE, loaded, c31);
+    let cnt32 = b.cast(Opcode::Trunc, m31, TypeId::I32);
+    let one32 = b.const_int(TypeId::I32, 1);
+    let sh = b.binop(Opcode::Shl, InstFlags::NONE, one32, cnt32);
+    let sh64 = b.cast(Opcode::ZExt, sh, TypeId::I64);
+    b.ret(&[sh64]);
+
+    b.switch_to_block(bb2);
+    let zero_ret = b.const_int(TypeId::I64, 0);
+    b.ret(&[zero_ret]);
+
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Test {
+                size: GprSize::B64,
+                imm: Some(0x10)
+            }
+        )),
+        "expected Test(imm=0x10) fusion: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::Load {
+                addr: crate::vcode::VAddr::BaseIndexDisp {
+                    scale: crate::enc::regs::Scale::S8,
+                    disp: 0,
+                    ..
+                },
+                ..
+            }
+        )),
+        "expected cross-block [ptr + idx*8] fold: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::AluRI {
+                op: AluOp::And,
+                imm: 31,
+                ..
+            } | MKind::AluRI {
+                op: AluOp::Shl,
+                imm: 3,
+                ..
+            }
+        )),
+        "expected DCE of peeled `& 31` and folded `<< 3`: {:?}",
+        lowered.vcode.insts
+    );
 }

@@ -22,13 +22,10 @@ use crate::live_verify::MAX_PATCH_BOUNDARIES;
 /// Environment variable specifying the supervisor's Unix domain patch socket path.
 pub const PATCH_SOCK_ENV: &str = "WHIZZLER_PATCH_SOCK";
 
-/// 4-byte framing magic for supervisor -> agent live-patch packets.
-pub const PATCH_PACKET_MAGIC: [u8; 4] = *b"WZP1";
-/// Widened patches carry an explicit allowlist between the header and the object.
-pub const BOUNDARY_PACKET_MAGIC: [u8; 4] = *b"WZP2";
-
-/// Maximum accepted live-patch object size (32 MiB).
-pub const MAX_PATCH_OBJ_BYTES: usize = 32 * 1024 * 1024;
+pub use crate::live_verify::{
+    BOUNDARY_PACKET_MAGIC, MAX_PATCH_OBJ_BYTES, PATCH_PACKET_MAGIC, encode_boundary_patch_packet,
+    encode_patch_packet,
+};
 
 /// Idempotently starts the background live-patch agent if `WHIZZLER_PATCH_SOCK` is set.
 ///
@@ -145,53 +142,6 @@ fn connect_agent(
     {
         let _ = (sock_path, slots, make_loader);
     }
-}
-
-/// Encodes one framed `WZP1` live-patch request packet for sending from supervisor to agent.
-pub fn encode_patch_packet(expected_generation: u64, obj_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    encode_packet(PATCH_PACKET_MAGIC, expected_generation, obj_bytes, &[])
-}
-
-/// WZP2 uses the same big-endian generation and object length as WZP1.
-/// A u8 count precedes the list of u16-length-prefixed UTF-8 compiler symbols.
-/// The object length excludes this list.
-pub fn encode_boundary_patch_packet(
-    expected_generation: u64,
-    obj_bytes: &[u8],
-    boundaries: &[String],
-) -> Result<Vec<u8>, String> {
-    validate_boundary_names(boundaries)?;
-    encode_packet(BOUNDARY_PACKET_MAGIC, expected_generation, obj_bytes, boundaries)
-}
-
-fn encode_packet(
-    magic: [u8; 4],
-    expected_generation: u64,
-    obj_bytes: &[u8],
-    boundaries: &[String],
-) -> Result<Vec<u8>, String> {
-    let len = u32::try_from(obj_bytes.len())
-        .ok()
-        .filter(|&n| (n as usize) <= MAX_PATCH_OBJ_BYTES && n > 0)
-        .ok_or_else(|| format!("patch object length {} out of bounds", obj_bytes.len()))?;
-    let extra = if boundaries.is_empty() {
-        0
-    } else {
-        1 + boundaries.iter().map(|s| 2 + s.len()).sum::<usize>()
-    };
-    let mut pkt = Vec::with_capacity(16 + extra + obj_bytes.len());
-    pkt.extend_from_slice(&magic);
-    pkt.extend_from_slice(&expected_generation.to_be_bytes());
-    pkt.extend_from_slice(&len.to_be_bytes());
-    if magic == BOUNDARY_PACKET_MAGIC {
-        pkt.push(boundaries.len() as u8);
-        for name in boundaries {
-            pkt.extend_from_slice(&(name.len() as u16).to_be_bytes());
-            pkt.extend_from_slice(name.as_bytes());
-        }
-    }
-    pkt.extend_from_slice(obj_bytes);
-    Ok(pkt)
 }
 
 #[cfg(unix)]

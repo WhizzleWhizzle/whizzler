@@ -254,12 +254,13 @@ fn candidate_core_paths_with(
     }
     if let Some(wh) = whizzler_home.filter(|p| !p.as_os_str().is_empty()) {
         push_if_new(wh.join("backend").join(leaf));
-    }
-    if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
-        push_if_new(h.join(".whizzler").join("backend").join(leaf));
-    }
-    if let Some(up) = userprofile.filter(|p| !p.as_os_str().is_empty()) {
-        push_if_new(up.join(".whizzler").join("backend").join(leaf));
+    } else {
+        if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+            push_if_new(h.join(".whizzler").join("backend").join(leaf));
+        }
+        if let Some(up) = userprofile.filter(|p| !p.as_os_str().is_empty()) {
+            push_if_new(up.join(".whizzler").join("backend").join(leaf));
+        }
     }
     out
 }
@@ -449,41 +450,49 @@ pub fn load_core_from_path(path: &Path) -> Result<CoreLib, String> {
 }
 
 /// Returns the process-wide loaded `libwhizzler_core` handle, discovering and loading it
-/// once on first use and failing closed with a clear diagnostic if absent or incompatible.
+/// once on first success and failing closed with a clear diagnostic if absent or incompatible.
+/// Failures are not permanently cached so a subsequent attempt (for example after setting
+/// `WHIZZLER_CORE_LIB`) can retry cleanly.
 pub fn core_lib() -> Result<&'static CoreLib, String> {
-    static INSTANCE: OnceLock<Result<CoreLib, String>> = OnceLock::new();
-    match INSTANCE.get_or_init(|| {
-        let candidates = candidate_core_paths()?;
-        let mut errors = Vec::new();
-        for p in &candidates {
-            if !p.is_file() {
-                continue;
-            }
-            match load_core_from_path(p) {
-                Ok(lib) => return Ok(lib),
-                Err(e) => errors.push(e),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(format!(
-                "failed to load {}: {}",
-                core_lib_filename(),
-                errors.join("; ")
-            ));
-        }
-        let searched: Vec<String> = candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        Err(format!(
-            "unable to locate {} (set {CORE_LIB_ENV} or install beside/above adapter; searched: [{}])",
-            core_lib_filename(),
-            searched.join(", ")
-        ))
-    }) {
-        Ok(lib) => Ok(lib),
-        Err(e) => Err(e.clone()),
+    static INSTANCE: OnceLock<CoreLib> = OnceLock::new();
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(lib) = INSTANCE.get() {
+        return Ok(lib);
     }
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lib) = INSTANCE.get() {
+        return Ok(lib);
+    }
+    let candidates = candidate_core_paths()?;
+    let mut errors = Vec::new();
+    for p in &candidates {
+        if !p.is_file() {
+            continue;
+        }
+        match load_core_from_path(p) {
+            Ok(lib) => {
+                let _ = INSTANCE.set(lib);
+                return Ok(INSTANCE.get().expect("just initialized"));
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "failed to load {}: {}",
+            core_lib_filename(),
+            errors.join("; ")
+        ));
+    }
+    let searched: Vec<String> = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    Err(format!(
+        "unable to locate {} (set {CORE_LIB_ENV} or install beside/above adapter; searched: [{}])",
+        core_lib_filename(),
+        searched.join(", ")
+    ))
 }
 
 impl CoreLib {
@@ -1470,6 +1479,22 @@ mod tests {
         assert_eq!(
             skip_empty,
             vec![up.join(".whizzler").join("backend").join(leaf)]
+        );
+
+        // Explicit `WHIZZLER_HOME` isolates discovery and does not leak `$HOME/.whizzler`.
+        let custom_home = Path::new("/tmp/custom-wz-home");
+        let isolated = candidate_core_paths_with(
+            None,
+            None,
+            None,
+            Some(custom_home),
+            Some(home),
+            Some(up),
+            leaf,
+        );
+        assert_eq!(
+            isolated,
+            vec![custom_home.join("backend").join(leaf)]
         );
     }
 }

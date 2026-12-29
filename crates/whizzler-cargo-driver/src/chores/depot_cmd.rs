@@ -302,7 +302,7 @@ pub fn depot_cap(ctx: &Ctx, m: &Matches) -> RunCode {
     let resolved = resolve_depot_cap(&choice.path, &ctx.home, env_val.as_deref());
     if let Some(raw_env) = env_val.as_deref().filter(|v| !v.is_empty()) {
         if resolved.origin == CapOrigin::Env {
-            if m.positionals.first().is_some() {
+            if !m.positionals.is_empty() {
                 ctx.voice.say_note(&lines::Said {
                     text: format!(
                         "{} is set in the environment and overrides the saved depot cap",

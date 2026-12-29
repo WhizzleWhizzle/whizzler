@@ -55,10 +55,21 @@ impl ToolchainPick {
     /// different paths (`stable` vs `1.100.1`, moved toolchains, containers) share 100%
     /// of unit cache entries!
     pub fn tc_print(&self) -> String {
+        self.tc_print_with_cache(None)
+    }
+
+    /// Like [`Self::tc_print`], caching the SHA-256 of the primary compiler library
+    /// (e.g. ~210 MB `rustc_driver-*.dll`) under `<home>/cache/toolfacts/` keyed by path
+    /// and NTFS/POSIX stat identity so repeated `whizzler` runs avoid re-hashing it.
+    pub fn tc_print_cached(&self, home: &Path) -> String {
+        self.tc_print_with_cache(Some(home))
+    }
+
+    fn tc_print_with_cache(&self, home: Option<&Path>) -> String {
         let mut sha = wz_runtime::conductor::sha256::Sha256::new();
         sha.field(b"whizzler-rustc-identity/k2");
         sha.field(self.compiler_banner.as_bytes());
-        if let Some((kind, digest)) = self.primary_compiler_content_digest() {
+        if let Some((kind, digest)) = self.primary_compiler_content_digest(home) {
             sha.field(kind.as_bytes());
             sha.field(digest);
         } else {
@@ -72,21 +83,21 @@ impl ToolchainPick {
         sha.hex()
     }
 
-    fn primary_compiler_content_digest(&self) -> Option<(&'static str, [u8; 32])> {
+    fn primary_compiler_content_digest(&self, home: Option<&Path>) -> Option<(&'static str, [u8; 32])> {
         // On Windows `rustc_driver-*.dll` lives under `<sysroot>/bin`, whereas on Unix
         // `librustc_driver-*.{dylib,so}` lives under `<sysroot>/lib`.
         if let Some(driver) = find_rustc_driver(&self.lib_dir()).or_else(|| find_rustc_driver(&self.tools_dir()))
-            && let Some(digest) = digest_file_cached(&driver)
+            && let Some(digest) = digest_file_cached(&driver, home)
         {
             return Some(("rustc_driver", digest));
         }
         let target_lib = self.sysroot.join("lib").join("rustlib").join(&self.host).join("lib");
         if let Some(std_rlib) = find_libstd_rlib(&target_lib)
-            && let Some(digest) = digest_file_cached(&std_rlib)
+            && let Some(digest) = digest_file_cached(&std_rlib, home)
         {
             return Some(("libstd", digest));
         }
-        digest_file_cached(&self.rustc).map(|digest| ("rustc", digest))
+        digest_file_cached(&self.rustc, home).map(|digest| ("rustc", digest))
     }
 
     /// The toolchain name, or the release when unnamed.
@@ -128,7 +139,49 @@ fn find_libstd_rlib(target_lib_dir: &Path) -> Option<PathBuf> {
     matches.into_iter().next()
 }
 
-fn digest_file_cached(path: &Path) -> Option<[u8; 32]> {
+const TC_DIGEST_KEY_TAG: &str = "whizzler-tc-digest/k1";
+
+fn tc_digest_slot(home: &Path, path: &Path, mark: &banner::FileMark) -> PathBuf {
+    let mut sha = wz_runtime::conductor::sha256::Sha256::new();
+    sha.field(TC_DIGEST_KEY_TAG.as_bytes());
+    sha.field(path.as_os_str().as_encoded_bytes());
+    for number in [
+        mark.dev.to_string(),
+        mark.ino.to_string(),
+        mark.len.to_string(),
+        mark.mod_ns.to_string(),
+        mark.chg_ns.to_string(),
+    ] {
+        sha.field(number.as_bytes());
+    }
+    home.join("cache").join("toolfacts").join(format!("{}.tc", sha.hex()))
+}
+
+fn parse_hex_32(text: &str) -> Option<[u8; 32]> {
+    let trimmed = text.trim();
+    if trimmed.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
+fn format_hex_32(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn digest_file_cached(path: &Path, home: Option<&Path>) -> Option<[u8; 32]> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type DigestCache = Mutex<HashMap<(PathBuf, u64, u128), [u8; 32]>>;
@@ -147,6 +200,18 @@ fn digest_file_cached(path: &Path) -> Option<[u8; 32]> {
     if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
         return Some(hit);
     }
+    let disk_mark = home.map(|_| banner::FileMark::of_path(path, &meta));
+    let disk_slot = match (home, disk_mark.as_ref()) {
+        (Some(h), Some(mark)) => {
+            let slot = tc_digest_slot(h, path, mark);
+            if let Some(hit) = std::fs::read_to_string(&slot).ok().and_then(|t| parse_hex_32(&t)) {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, hit);
+                return Some(hit);
+            }
+            Some(slot)
+        }
+        _ => None,
+    };
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -158,6 +223,13 @@ fn digest_file_cached(path: &Path) -> Option<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finish();
+    if let (Some(slot), Some(before_mark)) = (disk_slot, disk_mark)
+        && let Ok(after_meta) = std::fs::metadata(path)
+        && banner::FileMark::of_path(path, &after_meta) == before_mark
+        && whizzler_depot::has_quiesced(&after_meta, std::time::SystemTime::now())
+    {
+        let _ = whizzler_depot::swap_in_owner_note(&slot, format_hex_32(&digest).as_bytes());
+    }
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, digest);
     Some(digest)
 }
@@ -248,6 +320,24 @@ mod identity_tests {
             pick_c.tc_print(),
             "different compiler binary/version must produce distinct identity"
         );
+
+        let home = base.join("wz-home");
+        assert_eq!(
+            pick_a.tc_print_cached(&home),
+            pick_a.tc_print(),
+            "cached tc_print must be byte-identical to uncached tc_print"
+        );
+        // Settled file writes a `.tc` cache entry under `<home>/cache/toolfacts/` and round-trips cleanly.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&pick_b.rustc).unwrap().set_modified(past).unwrap();
+        let meta = std::fs::metadata(&pick_b.rustc).unwrap();
+        let mark = banner::FileMark::of_path(&pick_b.rustc, &meta);
+        let slot = tc_digest_slot(&home, &pick_b.rustc, &mark);
+        let first = pick_b.tc_print_cached(&home);
+        assert_eq!(first, pick_b.tc_print());
+        assert!(slot.is_file(), "expected settled tc digest slot {}", slot.display());
+        let saved = std::fs::read_to_string(&slot).unwrap();
+        assert!(parse_hex_32(&saved).is_some());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

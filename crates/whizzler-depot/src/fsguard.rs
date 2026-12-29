@@ -164,6 +164,104 @@ pub(crate) fn remove_file_clearing_readonly(path: &Path) {
     }
 }
 
+/// Returns the hard-link count of `path` without following a final symlink.
+pub fn hard_link_count(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        u32::try_from(meta.nlink()).ok()
+    }
+    #[cfg(windows)]
+    {
+        win_stamp_and_links(path).ok().map(|(_, links)| links)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Unlinks `path` even when marked read-only, preserving `FILE_ATTRIBUTE_READONLY`
+/// on any surviving hard links (such as immutable depot objects) on Windows NTFS.
+pub fn unlink_readonly_preserving_links(path: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_ALL: u32 = 0x0000_0007;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_DISPOSITION_INFO_EX_CLASS: i32 = 21;
+        const FILE_DISPOSITION_DELETE: u32 = 0x0000_0001;
+        const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0000_0002;
+        const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+
+        #[repr(C)]
+        struct FileDispositionInfoEx {
+            flags: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                class: i32,
+                info: *const std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        if let Ok(file) = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            for flags in [
+                FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+                FILE_DISPOSITION_DELETE | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+            ] {
+                let info = FileDispositionInfoEx { flags };
+                // SAFETY: valid handle and properly sized FileDispositionInfoEx buffer.
+                let ok = unsafe {
+                    SetFileInformationByHandle(
+                        file.as_raw_handle().cast(),
+                        FILE_DISPOSITION_INFO_EX_CLASS,
+                        (&info as *const FileDispositionInfoEx).cast(),
+                        std::mem::size_of::<FileDispositionInfoEx>() as u32,
+                    )
+                };
+                if ok != 0 {
+                    return Ok(());
+                }
+            }
+        }
+        // Fallback for non-NTFS volumes or older Windows releases.
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Ok(meta) = std::fs::symlink_metadata(path)
+                    && meta.permissions().readonly()
+                {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    return std::fs::remove_file(path);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Atomically replaces `dest` with `src`. On Windows, when `dest` is locked, mapped, or
 /// read-only and direct rename fails with access/sharing/exists errors, moves `dest`
 /// aside to a unique sibling `.wz-old-<pid>-<seq>` first, renames `src` into `dest`

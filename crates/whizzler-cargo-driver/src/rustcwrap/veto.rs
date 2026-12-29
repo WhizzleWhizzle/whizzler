@@ -4,7 +4,21 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::envplan::knobs::FallbackPolicy;
 use crate::keys::veto_name;
+
+/// Veto reasons recorded only when `WHIZZLER_FALLBACK=llvm` (or `1`) is explicitly set.
+pub const REASON_UNSUPPORTED_INTRINSIC: &str = "unsupported LLVM intrinsic";
+pub const REASON_UNSUPPORTED_CONSTRUCT: &str = "unsupported backend construct";
+pub const REASON_BACKEND_ERROR: &str = "whizzler backend error";
+
+/// True when a recorded veto came from opt-in `WHIZZLER_FALLBACK=llvm` rather than a crash.
+pub fn is_opt_in_fallback_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        REASON_UNSUPPORTED_INTRINSIC | REASON_UNSUPPORTED_CONSTRUCT | REASON_BACKEND_ERROR
+    )
+}
 
 /// Where this unit's marker lives, if anywhere.
 pub fn veto_file(area: &Path, rustc_id: &str, engine_id: &str, hashed_args: &[String]) -> PathBuf {
@@ -29,8 +43,25 @@ pub fn write_veto(file: &Path, krate: &str, reason: &str) {
     let _ = whizzler_depot::swap_in_owner_file(file, format!("{krate}: {reason}\n").as_bytes());
 }
 
-/// Why a failed plugin compile counts as a backend failure, or `None` for a user error.
+/// Why a failed plugin compile counts as a backend failure under the default policy,
+/// or `None` for a user error (or an opt-in-only unsupported construct).
 pub fn backend_failure(exit: Option<i32>, signalled: bool, stderr: &[u8]) -> Option<&'static str> {
+    backend_failure_with_policy(exit, signalled, stderr, FallbackPolicy::Default)
+}
+
+/// Why a failed plugin compile counts as a backend failure under `policy`.
+///
+/// Under `FallbackPolicy::Default` (and `Forbid`), only crashes, signals, plugin load
+/// failures, ICEs, assembler rejections, and explicit `[wz-fallback:...]` markers match.
+/// Under `FallbackPolicy::Llvm`, Whizzler backend unsupported-construct and fatal backend
+/// diagnostics (`wz-mir:`, `wz-arm64:`, `wz-x86_64:`, `wz-wasm:`, `wz-opt:`, `wz-core:`,
+/// `WZIR ...`, `ThinLTO ...`) also match so individual crates can fall back to LLVM.
+pub fn backend_failure_with_policy(
+    exit: Option<i32>,
+    signalled: bool,
+    stderr: &[u8],
+    policy: FallbackPolicy,
+) -> Option<&'static str> {
     if signalled {
         return Some("killed by a signal");
     }
@@ -45,7 +76,10 @@ pub fn backend_failure(exit: Option<i32>, signalled: bool, stderr: &[u8]) -> Opt
         return Some("panicked");
     }
     if text.contains("[wz-fallback:unsupported-intrinsic]") {
-        return Some("unsupported LLVM intrinsic");
+        return Some(REASON_UNSUPPORTED_INTRINSIC);
+    }
+    if text.contains("[wz-fallback:unsupported-construct]") {
+        return Some(REASON_UNSUPPORTED_CONSTRUCT);
     }
     let assembler = text.contains("error: unknown directive")
         || text.contains("error: invalid instruction")
@@ -53,7 +87,113 @@ pub fn backend_failure(exit: Option<i32>, signalled: bool, stderr: &[u8]) -> Opt
     if assembler {
         return Some("assembler rejected its output");
     }
+    if policy.allows_unsupported() {
+        return detect_whizzler_backend_error(&text);
+    }
     None
+}
+
+/// Detects Whizzler backend fatal/unsupported diagnostics in `stderr` (plain, ANSI-colored,
+/// or Cargo `--error-format=json`), without matching ordinary Rust compile errors.
+pub fn detect_whizzler_backend_error(text: &str) -> Option<&'static str> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && val.get("level").and_then(|v| v.as_str()) == Some("error")
+                && val.get("code").is_none_or(serde_json::Value::is_null)
+                && !is_compile_error_macro_json(&val)
+                && let Some(msg) = val.get("message").and_then(|v| v.as_str())
+                && let Some(reason) = classify_whizzler_backend_message(msg)
+            {
+                return Some(reason);
+            }
+            continue;
+        }
+        let clean = strip_ansi_csi(trimmed);
+        let clean = clean.trim_start();
+        if let Some(rest) = clean.strip_prefix("error:")
+            && let Some(reason) = classify_whizzler_backend_message(rest.trim_start())
+        {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn is_compile_error_macro_json(val: &serde_json::Value) -> bool {
+    val.get("spans")
+        .and_then(|s| s.as_array())
+        .is_some_and(|spans| {
+            spans.iter().any(|span| {
+                span.get("expansion")
+                    .and_then(|e| e.get("macro_decl_name"))
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|name| name == "compile_error!" || name.ends_with("::compile_error!"))
+            })
+        })
+}
+
+fn strip_ansi_csi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn classify_whizzler_backend_message(msg: &str) -> Option<&'static str> {
+    // Missing or ABI-mismatched `libwhizzler_core` is a broken installation, not an unsupported construct.
+    if msg.starts_with("wz-mir: unable to locate ")
+        || msg.starts_with("wz-mir: failed to load ")
+        || msg.starts_with("wz-mir: libwhizzler_core")
+    {
+        return None;
+    }
+    if msg.starts_with("wz-mir: unsupported LLVM intrinsic ") {
+        return Some(REASON_UNSUPPORTED_INTRINSIC);
+    }
+    let is_backend_prefix = msg.starts_with("wz-mir:")
+        || msg.starts_with("wz-mir ")
+        || msg.starts_with("wz-arm64:")
+        || msg.starts_with("wz-x86_64:")
+        || msg.starts_with("wz-wasm:")
+        || msg.starts_with("wz-opt:")
+        || msg.starts_with("wz-core:")
+        || msg.starts_with("wz-obj:")
+        || msg.starts_with("wz-asm:")
+        || msg.starts_with("wz-ir:")
+        || msg.starts_with("wz-regalloc:")
+        || msg.starts_with("wz-patcher:")
+        || msg.starts_with("WZIR decode failed:")
+        || msg.starts_with("WZIR ")
+        || msg.starts_with("ThinLTO encode failed:")
+        || msg.starts_with("ThinLTO plan failed:");
+    if !is_backend_prefix {
+        return None;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unsupported")
+        || lower.contains("not supported")
+        || lower.contains("not implemented")
+    {
+        Some(REASON_UNSUPPORTED_CONSTRUCT)
+    } else {
+        Some(REASON_BACKEND_ERROR)
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +243,80 @@ mod tests {
             Some("unsupported LLVM intrinsic"),
             "explicit opt-in marker must trigger crate-level LLVM fallback",
         );
+    }
+
+    #[test]
+    fn issue_27_opt_in_fallback_covers_all_backend_errors_while_default_fails_closed() {
+        let sdot_plain = b"error: wz-arm64: unsupported inline asm instruction `sdot ${0:v}.4s, ${1:v}.16b, ${2:v}.16b` (planned) (in function `sdot`)\nerror: could not compile `sdot_fallback` due to 1 previous error\n";
+        let sdot_ansi = b"\x1b[1;31merror\x1b[0m: wz-arm64: unsupported inline asm instruction `sdot`\n";
+        let sdot_json = br#"{"$message_type":"diagnostic","message":"wz-arm64: unsupported inline asm instruction `sdot ${0:v}.4s, ${1:v}.16b, ${2:v}.16b` (planned)","code":null,"level":"error","spans":[]}"#;
+        let wzir_json = br#"{"$message_type":"diagnostic","message":"WZIR decode failed: slot out of bounds","code":null,"level":"error","spans":[]}"#;
+        let phi_plain = b"error: wz-arm64: phi missing incoming edge\n";
+        let coverage_plain = b"error: wz-mir: `-C instrument-coverage` is not implemented by the whizzler_v2 backend\n";
+        let intrinsic_plain = b"error: wz-mir: unsupported LLVM intrinsic `llvm.aarch64.neon.foo` for target `aarch64` (set WHIZZLER_FALLBACK=llvm to retry this crate with LLVM)\n";
+        let core_missing = b"error: wz-mir: unable to locate libwhizzler_core.dylib\n";
+        let user_err = br#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[]}"#;
+        let user_compile_err = br#"{"$message_type":"diagnostic","message":"wz-arm64: user macro","code":null,"level":"error","spans":[{"is_primary":true,"expansion":{"macro_decl_name":"compile_error!"}}]}"#;
+
+        for diag in [sdot_plain.as_slice(), sdot_ansi, sdot_json, wzir_json, phi_plain, coverage_plain, intrinsic_plain] {
+            assert_eq!(
+                backend_failure_with_policy(Some(101), false, diag, FallbackPolicy::Default),
+                None,
+                "default mode must stay fail-closed",
+            );
+            assert_eq!(
+                backend_failure_with_policy(Some(101), false, diag, FallbackPolicy::Forbid),
+                None,
+                "forbid mode must not trigger opt-in fallback",
+            );
+        }
+
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, sdot_plain, FallbackPolicy::Llvm),
+            Some(REASON_UNSUPPORTED_CONSTRUCT)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, sdot_ansi, FallbackPolicy::Llvm),
+            Some(REASON_UNSUPPORTED_CONSTRUCT)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, sdot_json, FallbackPolicy::Llvm),
+            Some(REASON_UNSUPPORTED_CONSTRUCT)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, coverage_plain, FallbackPolicy::Llvm),
+            Some(REASON_UNSUPPORTED_CONSTRUCT)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, wzir_json, FallbackPolicy::Llvm),
+            Some(REASON_BACKEND_ERROR)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, phi_plain, FallbackPolicy::Llvm),
+            Some(REASON_BACKEND_ERROR)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(1), false, intrinsic_plain, FallbackPolicy::Llvm),
+            Some(REASON_UNSUPPORTED_INTRINSIC)
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(101), false, core_missing, FallbackPolicy::Llvm),
+            None,
+            "broken installation missing libwhizzler_core is not an unsupported construct",
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(1), false, user_err, FallbackPolicy::Llvm),
+            None,
+            "normal Rust compile errors must never trigger LLVM fallback",
+        );
+        assert_eq!(
+            backend_failure_with_policy(Some(1), false, user_compile_err, FallbackPolicy::Llvm),
+            None,
+            "user compile_error! macros must not trigger LLVM fallback",
+        );
+        assert!(is_opt_in_fallback_reason(REASON_UNSUPPORTED_CONSTRUCT));
+        assert!(is_opt_in_fallback_reason(REASON_UNSUPPORTED_INTRINSIC));
+        assert!(is_opt_in_fallback_reason(REASON_BACKEND_ERROR));
+        assert!(!is_opt_in_fallback_reason("panicked"));
     }
 }

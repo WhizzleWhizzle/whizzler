@@ -20,6 +20,8 @@ use crate::vcode::{
 
 use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 
+#[path = "fp_select.rs"]
+pub(super) mod fp_select;
 #[path = "scalar_i1.rs"]
 mod scalar_i1;
 
@@ -704,40 +706,8 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 }
             }
         }
-        // Without BMI2, a single-use 48-bit payload mask (`x & 0x0000_FFFF_FFFF_FFFF`)
-        // lowers compactly to `shl x, 16; shr x, 16` (8B, no 64-bit constant reg);
-        // when `x` is reused, fall through to `movabs + and` to avoid copying `x`.
-        if inst.op == Opcode::And && size == GprSize::B64 && !ctx.features.bmi2 {
-            let payload_src = if ctx.const_int_val(rhs_v) == Some(0x0000_FFFF_FFFF_FFFF) {
-                Some(lhs_v)
-            } else if ctx.const_int_val(lhs_v) == Some(0x0000_FFFF_FFFF_FFFF) {
-                Some(rhs_v)
-            } else {
-                None
-            };
-            if let Some(src_v) = payload_src
-                && ctx.total_uses.get(src_v.index()).copied().unwrap_or(2) <= 1
-            {
-                let xr = ctx.val_reg(src_v)?;
-                let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shl,
-                        size: GprSize::B64,
-                        imm: 16,
-                    },
-                    &[use_any(xr), def_tied(tmp, 0)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shr,
-                        size: GprSize::B64,
-                        imm: 16,
-                    },
-                    &[use_any(tmp), def_tied(dst, 0)],
-                );
-                return Ok(());
-            }
+        if inst.op == Opcode::And && fp_select::try_lower_and_zext_mask(ctx, lhs_v, rhs_v, size, dst)? {
+            return Ok(());
         }
     }
 
@@ -1218,73 +1188,7 @@ fn lower_i128_binop(
                 &[use_any(ahi), use_any(bhi), def_tied(dhi, 0)],
             );
         }
-        Opcode::Mul => {
-            let wide_hi = ctx.vcode.new_vreg(RegClass::Gpr64);
-            if ctx.features.bmi2 {
-                ctx.vcode.push_inst(
-                    MKind::Bmi2 {
-                        op: Bmi2Op::Mulx,
-                        size: GprSize::B64,
-                    },
-                    &[
-                        use_fixed(alo, preg_gpr(Gpr::Rdx)),
-                        use_any(blo),
-                        def_any(wide_hi),
-                        def_any(dlo),
-                    ],
-                );
-            } else {
-                let lo_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                let hi_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::ImulWide {
-                        signed: false,
-                        size: GprSize::B64,
-                    },
-                    &[
-                        use_fixed(alo, preg_gpr(Gpr::Rax)),
-                        use_any(blo),
-                        def_fixed(lo_tmp, preg_gpr(Gpr::Rax)),
-                        def_fixed(hi_tmp, preg_gpr(Gpr::Rdx)),
-                    ],
-                );
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(lo_tmp), def_any(dlo)]);
-                ctx.vcode
-                    .push_inst(MKind::Copy, &[use_any(hi_tmp), def_any(wide_hi)]);
-            }
-            let c1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Imul,
-                    size: GprSize::B64,
-                },
-                &[use_any(alo), use_any(bhi), def_tied(c1, 0)],
-            );
-            let c2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Imul,
-                    size: GprSize::B64,
-                },
-                &[use_any(ahi), use_any(blo), def_tied(c2, 0)],
-            );
-            let sum1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Add,
-                    size: GprSize::B64,
-                },
-                &[use_any(wide_hi), use_any(c1), def_tied(sum1, 0)],
-            );
-            ctx.vcode.push_inst(
-                MKind::AluRR {
-                    op: AluOp::Add,
-                    size: GprSize::B64,
-                },
-                &[use_any(sum1), use_any(c2), def_tied(dhi, 0)],
-            );
-        }
+        Opcode::Mul => scalar_i1::lower_i128_mul(ctx, lhs_v, rhs_v, alo, ahi, blo, bhi, dlo, dhi),
         Opcode::And | Opcode::Or | Opcode::Xor => {
             let alu = match op {
                 Opcode::And => AluOp::And,
@@ -1983,11 +1887,9 @@ fn lower_shift_rotate(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenE
     }
 
     let size = int_gpr_size(ty)?;
+    let rhs_v = fp_select::peel_shift_count(ctx, rhs_v, size);
     let mask: u64 = match size {
-        GprSize::B8 => 7,
-        GprSize::B16 => 15,
-        GprSize::B32 => 31,
-        GprSize::B64 => 63,
+        GprSize::B8 => 7, GprSize::B16 => 15, GprSize::B32 => 31, GprSize::B64 => 63,
     };
 
     // BMI2 flag-preserving variable shifts (`shlx`/`shrx`/`sarx`) do NOT clobber EFLAGS or need `rcx`!
@@ -3064,28 +2966,19 @@ pub(super) fn emit_scalar_icmp_flags(
             .push_inst(MKind::CmpMemImm { size, addr, imm }, &addr_ops);
         return Ok(icmp_to_cc(pred));
     }
+    if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
+        return Ok(cc);
+    }
     let lhs = ctx.val_reg(lhs_v)?;
     if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
         // Reuse flags from an immediately preceding `sub lhs, imm` in the same block.
         let blk_start = ctx.vcode.blocks[ctx.cur_mblock as usize].start as usize;
         let reuse_sub = ctx.vcode.insts.len() > blk_start && {
             let last_idx = ctx.vcode.insts.len() - 1;
-            ctx.vcode.insts[last_idx].kind
-                == MKind::AluRI {
-                    op: AluOp::Sub,
-                    size,
-                    imm,
-                }
-                && ctx
-                    .vcode
-                    .inst_ops(wz_regalloc::Inst(last_idx as u32))
-                    .first()
-                    .is_some_and(|op| op.vreg() == Some(lhs))
+            ctx.vcode.insts[last_idx].kind == MKind::AluRI { op: AluOp::Sub, size, imm }
+                && ctx.vcode.inst_ops(wz_regalloc::Inst(last_idx as u32)).first().is_some_and(|op| op.vreg() == Some(lhs))
         };
-        if !reuse_sub {
-            ctx.vcode
-                .push_inst(MKind::Cmp { size, imm: Some(imm) }, &[use_any(lhs)]);
-        }
+        if !reuse_sub { ctx.vcode.push_inst(MKind::Cmp { size, imm: Some(imm) }, &[use_any(lhs)]); }
     } else {
         let rhs = ctx.val_reg(rhs_v)?;
         // Reuse flags from an immediately preceding `sub lhs, rhs` in the same block
@@ -3185,30 +3078,6 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     Ok(())
 }
 
-fn emit_select_cond_flags(ctx: &mut LowerCtx<'_>, cond_v: ValueId) -> Result<Cc, CodegenError> {
-    if ctx.fused_select_conds.contains(&cond_v) {
-        let cond_def = ctx
-            .same_block_def(cond_v)
-            .expect("fused select condition must be defined in the same block");
-        return match cond_def.op {
-            Opcode::ICmp => emit_scalar_icmp_flags(ctx, cond_def),
-            Opcode::FCmp => try_emit_scalar_fcmp_single_cc_flags(ctx, cond_def)?.ok_or_else(|| {
-                CodegenError::new("wz-x86_64: fused select FCmp is not single-cc".to_owned())
-            }),
-            _ => unreachable!("only ICmp/FCmp can be fused into Select"),
-        };
-    }
-    let cond = ctx.val_reg(cond_v)?;
-    ctx.vcode.push_inst(
-        MKind::Test {
-            size: GprSize::B8,
-            imm: Some(1),
-        },
-        &[use_any(cond)],
-    );
-    Ok(Cc::Ne)
-}
-
 fn emit_select_single(
     ctx: &mut LowerCtx<'_>,
     cond_v: ValueId,
@@ -3217,37 +3086,24 @@ fn emit_select_single(
     dst: VReg,
     ty: TypeId,
 ) -> Result<(), CodegenError> {
-    if matches!(ty, TypeId::F16 | TypeId::F32 | TypeId::F64) {
-        let is_f64 = ty == TypeId::F64;
+    if matches!(ty, TypeId::F32 | TypeId::F64) {
+        return fp_select::emit_fp_select_single(ctx, cond_v, tv, fv, dst, ty == TypeId::F64);
+    }
+    if ty == TypeId::F16 {
         let tg = ctx.vcode.new_vreg(RegClass::Gpr64);
         let fg = ctx.vcode.new_vreg(RegClass::Gpr64);
         let sel = ctx.vcode.new_vreg(RegClass::Gpr64);
-        let to_gpr = if is_f64 {
-            ScalarCvtKind::XmmToGpr64
-        } else {
-            ScalarCvtKind::XmmToGpr32
-        };
-        let to_xmm = if is_f64 {
-            ScalarCvtKind::GprToXmm64
-        } else {
-            ScalarCvtKind::GprToXmm32
-        };
         ctx.vcode
-            .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(tv), def_any(tg)]);
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::XmmToGpr32 }, &[use_any(tv), def_any(tg)]);
         ctx.vcode
-            .push_inst(MKind::ScalarCvt { kind: to_gpr }, &[use_any(fv), def_any(fg)]);
-        let cc = emit_select_cond_flags(ctx, cond_v)?;
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::XmmToGpr32 }, &[use_any(fv), def_any(fg)]);
+        let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
         ctx.vcode.push_inst(
-            MKind::CmovCc {
-                cc,
-                size: if is_f64 { GprSize::B64 } else { GprSize::B32 },
-            },
+            MKind::CmovCc { cc, size: GprSize::B32 },
             &[use_any(fg), use_any(tg), def_tied(sel, 0)],
         );
-        ctx.vcode.push_inst(
-            MKind::ScalarCvt { kind: to_xmm },
-            &[use_any(sel), def_any(dst)],
-        );
+        ctx.vcode
+            .push_inst(MKind::ScalarCvt { kind: ScalarCvtKind::GprToXmm32 }, &[use_any(sel), def_any(dst)]);
         return Ok(());
     }
 
@@ -3258,6 +3114,7 @@ fn emit_select_single(
     } else {
         None
     } {
+        ctx.live_select_flags = None;
         let cond = ctx.val_reg(cond_v)?;
         let bit = emit_alu_ri(ctx, AluOp::And, GprSize::B64, cond, 1);
         let mask_gpr = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -3287,7 +3144,7 @@ fn emit_select_single(
         return Ok(());
     }
 
-    let cc = emit_select_cond_flags(ctx, cond_v)?;
+    let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
     ctx.vcode.push_inst(
         MKind::CmovCc {
             cc,
@@ -3310,7 +3167,7 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         let (tlo, thi) = ctx.val_pair(t_val)?;
         let (flo, fhi) = ctx.val_pair(f_val)?;
         let (dlo, dhi) = ctx.val_pair(inst.result)?;
-        let cc = emit_select_cond_flags(ctx, cond_v)?;
+        let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
         ctx.vcode.push_inst(
             MKind::CmovCc {
                 cc,
@@ -3343,6 +3200,12 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
             emit_select_single(ctx, cond_v, t0, f0, d0, a)?;
             emit_select_single(ctx, cond_v, t1, f1, d1, b)?;
         }
+        return Ok(());
+    }
+
+    if matches!(ty, TypeId::F32 | TypeId::F64)
+        && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?
+    {
         return Ok(());
     }
 
@@ -3387,7 +3250,7 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         {
             let base_r = ctx.val_reg(base_v)?;
             let dst = ctx.val_reg(inst.result)?;
-            let cc_raw = emit_select_cond_flags(ctx, cond_v)?;
+            let cc_raw = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
             let cc = if invert { cc_raw.invert() } else { cc_raw };
             let bit_r = ctx.vcode.new_vreg(RegClass::Gpr64);
             ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(bit_r)]);
@@ -5150,5 +5013,5 @@ fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
 
 
 #[path = "scalar_w3a.rs"]
-mod scalar_w3a;
+pub(super) mod scalar_w3a;
 use scalar_w3a::{lower_atomic_load, lower_atomic_store, lower_atomic_rmw, lower_atomic_cmpxchg, lower_fence, lower_prefetch, lower_jump, lower_branch, lower_return, lower_trap, lower_landing_pad, lower_resume, try_lower_magic_div_rem};

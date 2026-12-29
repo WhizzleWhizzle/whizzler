@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use whizzler_depot::{InodeStamp, artifact_stamp_if_file};
-use wz_patcher::live_loader::agent::{encode_boundary_patch_packet, encode_patch_packet};
-use wz_patcher::live_verify::{MAX_PATCH_BOUNDARIES, is_generation_private};
+use wz_patcher::live_verify::{
+    MAX_PATCH_BOUNDARIES, encode_boundary_patch_packet, encode_patch_packet, is_generation_private,
+};
 
 use crate::chores::live::TreeStamp;
 use crate::chores::live::ipc::{LiveListener, LiveStream};

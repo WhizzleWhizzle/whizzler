@@ -3997,21 +3997,13 @@ fn emit_hillis_steele_8_v256(
     em: &mut BlockEmitter<'_>,
     mut v: ValueId,
     pad_vec: ValueId,
-    step1_vec: ValueId,
-    step2_vec: ValueId,
+    (step1_vec, step2_vec): (ValueId, ValueId),
     mid_ramp_vec: ValueId,
+    idx3_vec: ValueId,
     use_signed_fast: bool,
 ) -> ValueId {
-    let add_op = if use_signed_fast {
-        Opcode::Add
-    } else {
-        Opcode::VecAddSatU
-    };
-    let cmp_pred = if use_signed_fast {
-        ICmpPred::Slt
-    } else {
-        ICmpPred::Ult
-    };
+    let add_op = if use_signed_fast { Opcode::Add } else { Opcode::VecAddSatU };
+    let cmp_pred = if use_signed_fast { ICmpPred::Slt } else { ICmpPred::Ult };
     // Step d = 1 (in-lane per 128-bit half): vpalignr(v, pad, 12) -> vpaddd -> vpminsd
     let sh1 = em.vec_shuffle(pad_vec, v, &[3, 8, 9, 10, 7, 12, 13, 14]);
     let add1 = em.binop(add_op, InstFlags::NONE, sh1, step1_vec);
@@ -4022,9 +4014,8 @@ fn emit_hillis_steele_8_v256(
     let add2 = em.binop(add_op, InstFlags::NONE, sh2, step2_vec);
     let m2 = em.icmp(cmp_pred, v, add2, TypeId::V256_I32);
     v = em.vec_select(m2, v, add2);
-    // Step d = 4 (cross-128-bit-lane merge): broadcast lane 3 -> add [0,0,0,0,c,2c,3c,4c]
-    // -> blend high half with pad in low half -> vpminsd.
-    let v3_all = em.vec_shuffle(v, v, &[3, 3, 3, 3, 3, 3, 3, 3]);
+    // Step d = 4 (cross-128-bit-lane merge): hoisted-index `vpermd` lane 3 -> add mid_ramp -> blend -> vpminsd.
+    let v3_all = em.vec_swizzle(v, idx3_vec);
     let mid_add = em.binop(add_op, InstFlags::NONE, v3_all, mid_ramp_vec);
     let mid_cand = em.vec_shuffle(pad_vec, mid_add, &[0, 1, 2, 3, 12, 13, 14, 15]);
     let m4 = em.icmp(cmp_pred, v, mid_cand, TypeId::V256_I32);
@@ -4781,17 +4772,10 @@ fn emit_guarded_dp_prefix_scan(
         let ramp8_v256 = em.const_vec_lanes(
             TypeId::V256_I32,
             4,
-            &[
-                c_l,
-                c_l * 2,
-                c_l * 3,
-                c_l * 4,
-                c_l * 5,
-                c_l * 6,
-                c_l * 7,
-                c_l * 8,
-            ],
+            &[c_l, c_l * 2, c_l * 3, c_l * 4, c_l * 5, c_l * 6, c_l * 7, c_l * 8],
         );
+        let idx3_v256 = em.const_vec_splat_int(TypeId::V256_I32, 4, 3);
+        let idx7_v256 = em.const_vec_splat_int(TypeId::V256_I32, 4, 7);
         let carry_init_v256 = em.vec_splat(carry_init, TypeId::V256_I32);
 
         let mut splat_v256: FxHashMap<ValueId, ValueId> = FxHashMap::default();
@@ -4871,18 +4855,12 @@ fn emit_guarded_dp_prefix_scan(
         }
 
         let scan_v256 = emit_hillis_steele_8_v256(
-            &mut em,
-            a_v256,
-            pad_v256,
-            step1_v256,
-            step2_v256,
-            mid_ramp_v256,
-            use_signed_fast,
+            &mut em, a_v256, pad_v256, (step1_v256, step2_v256), mid_ramp_v256, idx3_v256, use_signed_fast,
         );
         let cr_v256 = em.binop(fast_add_op, InstFlags::NONE, carry8_splat, ramp8_v256);
         let m_fin = em.icmp(fast_cmp_pred, scan_v256, cr_v256, TypeId::V256_I32);
         let fin_v256 = em.vec_select(m_fin, scan_v256, cr_v256);
-        let carry8_next = em.vec_shuffle(fin_v256, fin_v256, &[7, 7, 7, 7, 7, 7, 7, 7]);
+        let carry8_next = em.vec_swizzle(fin_v256, idx7_v256);
 
         em.store(dp_ptr8, fin_v256, plan.store_align);
 
@@ -5930,6 +5908,11 @@ impl BlockEmitter<'_> {
             0,
         )
         .1
+    }
+
+    fn vec_swizzle(&mut self, table: ValueId, indices: ValueId) -> ValueId {
+        let vec_ty = self.func.value_type(table).unwrap();
+        self.emit_val(Opcode::VecSwizzle, InstFlags::NONE, vec_ty, ValueFlags::NONE, &[table.raw(), indices.raw()], 0).1
     }
 
     fn vec_shuffle(&mut self, a: ValueId, b: ValueId, mask: &[u8]) -> ValueId {

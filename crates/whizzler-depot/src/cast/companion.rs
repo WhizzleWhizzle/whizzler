@@ -24,7 +24,7 @@ use wz_runtime::conductor::sha256::{hex_of, Sha256};
 use super::codec::{leaf_is_safe, BUILD_DIR, DEPS_DIR, EXAMPLES_DIR, OUT_DIR};
 use super::{
     read_i128_le, read_u32_le, read_u64_le, CaptureScene, CastPlan, NeedleScan, OBJECT_EXEC_MODE, OBJECT_FILE_MODE,
-    RESTORED_EXEC_MODE, RESTORED_FILE_MODE,
+    RESTORED_EXEC_MODE,
 };
 use crate::cow::{clone_dir_or_fail, clones_switched_off, duplicate_into, reflink_or_fail};
 use crate::fsguard::{
@@ -1297,7 +1297,7 @@ fn write_new_file_in_temp_dir(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(RESTORED_FILE_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.mode(super::RESTORED_FILE_MODE).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = opts.open(path)?;
     file.write_all(bytes)

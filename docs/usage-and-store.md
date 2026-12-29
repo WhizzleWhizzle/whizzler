@@ -91,7 +91,11 @@ On/off `WHIZZLER_*` variables follow one rule: a value that is empty or `0` mean
 
 ### Fail-Closed LLVM Fallback
 
-`whizzler` automatically retries a crate with LLVM (and records it so future builds go straight to LLVM) when a target is unsupported, the plugin is missing/mismatched, a crate is a build script or proc-macro (with host macros off), or a crate hits an unsupported construct. Every such diagnostic contains `LLVM fallback`, for example ``[wz warn] LLVM fallback for `<crate>`: the whizzler plugin crashed (…)``. With `WHIZZLER_STRICT=1` the build fails instead of falling back (`[wz error] LLVM fallback refused for <crate>: …`, exit `1`).
+By default, `whizzler` automatically falls back to LLVM when a target is unsupported, the plugin is missing/mismatched, a crate is a build script or proc-macro (with host macros off), or the plugin crashes (signal, ICE, panic, or assembler error). **Unsupported backend constructs and backend fatal errors fail closed by default** instead of silently switching to LLVM, so backend gaps stay visible and reproducible.
+
+Set `WHIZZLER_FALLBACK=llvm` (or `WHIZZLER_FALLBACK=1`) to opt into per-crate LLVM fallback for unsupported backend constructs and other Whizzler backend errors: `whizzler` retries only the failing crate(s) with LLVM (and records them so future `WHIZZLER_FALLBACK=llvm` builds skip straight to LLVM) while keeping the rest of the workspace on Whizzler. Every fallback diagnostic contains `LLVM fallback`, for example ``[wz warn] LLVM fallback for `<crate>`: unsupported by the whizzler plugin (…)`` or ``[wz warn] LLVM fallback for `<crate>`: the whizzler plugin crashed (…)``.
+
+With `WHIZZLER_STRICT=1` or `WHIZZLER_FALLBACK=forbid`, all LLVM fallbacks are refused (`[wz error] LLVM fallback refused for <crate>: …`, exit `1`); `WHIZZLER_STRICT=1` always overrides `WHIZZLER_FALLBACK=llvm`.
 
 ---
 

@@ -8,8 +8,8 @@ use crate::seams::{Ctx, RunCode};
 use crate::surface::parse::Matches;
 use crate::surface::values::ReportFormat;
 use crate::toolfacts::plugin_file::{
-    core_lib_path, home_plugin_slots, read_adapter_manifest, read_core_manifest,
-    seek_whizzlerd_for_plugin,
+    core_lib_path, home_plugin_slots, plugin_requires_core_lib, read_adapter_manifest,
+    read_core_manifest, seek_whizzlerd_for_plugin,
 };
 use crate::toolfacts::{driver_tag_of, read_vv_marker};
 use crate::toolfacts::run::exe_leaf;
@@ -143,6 +143,15 @@ pub fn show_kit(ctx: &Ctx, m: &Matches) -> RunCode {
                     .map(|h| &h[..h.len().min(12)])
                     .unwrap_or("unhashed");
                 format!("ABI {abi} (blake3:{hash}) at {}", core.path.display())
+            } else if let Some(explicit) = std::env::var_os(crate::envplan::names::CORE_LIB) {
+                let p = PathBuf::from(&explicit);
+                if !explicit.is_empty() && p.is_file() {
+                    format!("{} (via {})", p.display(), crate::envplan::names::CORE_LIB)
+                } else {
+                    format!("missing ({} points to invalid path `{}`)", crate::envplan::names::CORE_LIB, p.display())
+                }
+            } else if slots.iter().any(|s| s.core_abi_version.is_some() || plugin_requires_core_lib(&s.plugin)) {
+                "missing (required by installed plugin — build wz-core and re-run whizzler kit deploy)".to_string()
             } else {
                 "none (standalone plugin mode)".to_string()
             };

@@ -208,8 +208,8 @@ Clone the repository and build the release CLI and v2 backend (requires Python 3
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
-RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+cargo +1.101.0 build --release --locked -p whizzler-conductor -p whizzler-cc -p wz-core
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 ```
 
 Then run any suite directly:
@@ -261,10 +261,12 @@ Requires pinned Rust `1.101.0` with `rustc-dev`, `llvm-tools`, and `rust-src` to
 ```bash
 rustup toolchain install 1.101.0 -c rustc-dev -c llvm-tools -c rust-src
 git clone https://github.com/WhizzleWhizzle/whizzler.git && cd whizzler
-cargo build --release -p whizzler-conductor -p whizzler-cc -p wz-core
-RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release
+cargo +1.101.0 build --release --locked -p whizzler-conductor -p whizzler-cc -p wz-core
+RUSTC_BOOTSTRAP=1 cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
 
 # macOS (.dylib) · Linux (.so)
+# `kit deploy` picks up `libwhizzler_core.{dylib,so}` from `target/release/` automatically
+# (or place it beside the plugin before running `kit deploy`).
 target/release/whizzler kit deploy --plugin v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib
 export PATH="$HOME/.whizzler/bin:$PATH"
 whizzler checkup
@@ -355,7 +357,8 @@ On/off variables follow one rule: a value that is empty or `0` means off, and an
 | `WHIZZLER_DEV_LAZY=1` | Defer unused debug `.rlib` machine codegen until link time (same as `--on-demand`) |
 | `WHIZZLER_MACRO_FORCE=1` / `WHIZZLER_MACRO_OFF=1` | Compile proc-macros and host libraries with `whizzler` even where the platform default is off, or with LLVM (default `whizzler` on Apple Silicon and Linux glibc; `WHIZZLER_MACRO_OFF` wins, and `--macros whizzler\|llvm` overrides both) |
 | `WHIZZLER_COMPILE_STD=1` | Compile `std` with `whizzler` once per toolchain and flag set |
-| `WHIZZLER_STRICT=1` | Fail instead of falling back to LLVM when the whizzler plugin cannot compile a unit |
+| `WHIZZLER_FALLBACK=llvm` | Opt into per-crate LLVM fallback when a crate hits an unsupported backend construct or backend error (default `off` fails closed on unsupported constructs while crashes/load errors still fall back; `llvm` or `1` retries only failing crates with LLVM; `forbid` refuses all fallbacks) |
+| `WHIZZLER_STRICT=1` | Refuse every LLVM fallback (overrides `WHIZZLER_FALLBACK=llvm`) and fail with exit `1` instead |
 
 </details>
 

@@ -587,9 +587,10 @@ fn open_hold(path: &Path) -> std::io::Result<File> {
     crate::chores::burrow::kit_lock_handle(path)
 }
 
-/// What a worker is: the daemon and plugin files, the backend ID, the claimed root and
-/// the generic-instance cache folder it was born with (the pipeline picks that folder
-/// once per process, so a worker never serves a build that names another one).
+/// What a worker is: the daemon and plugin files, the backend ID, the claimed root,
+/// any explicit `WHIZZLER_CORE_LIB` override, and the generic-instance cache folder it was
+/// born with (the pipeline picks those once per process, so a worker never serves a build
+/// that names another one).
 pub struct CrewIdentity<'a> {
     pub whizzlerd: &'a Path,
     pub plugin: &'a Path,
@@ -597,6 +598,7 @@ pub struct CrewIdentity<'a> {
     pub claimed_root: Option<&'a Path>,
     pub generic_cache: Option<&'a OsStr>,
     pub cache_dir: Option<&'a OsStr>,
+    pub core_lib: Option<&'a OsStr>,
 }
 
 impl CrewIdentity<'_> {
@@ -620,6 +622,16 @@ impl CrewIdentity<'_> {
         }
         match self.cache_dir {
             Some(folder) => h.field(folder.as_encoded_bytes()),
+            None => h.field("unset"),
+        }
+        match self.core_lib {
+            Some(path) => {
+                h.field("set");
+                h.field(path.as_encoded_bytes());
+                let p = Path::new(path);
+                let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                h.field(inode_stamp(&canonical));
+            }
             None => h.field("unset"),
         }
         h.hex()
@@ -1042,7 +1054,7 @@ mod tests {
         let (d, p) = (dir.join("whizzlerd"), dir.join("plugin"));
         let root = dir.join("root");
         let id = |engine: &str, root: Option<&Path>| {
-            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: engine, claimed_root: root, generic_cache: None, cache_dir: None }.badge_mark()
+            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: engine, claimed_root: root, generic_cache: None, cache_dir: None, core_lib: None }.badge_mark()
         };
         let base = id("whizzler:1", Some(&root));
         assert_eq!(base, id("whizzler:1", Some(&root)));
@@ -1051,7 +1063,7 @@ mod tests {
         assert_ne!(base, id("whizzler:1", Some(&dir)));
         let with_cache = |folder: &str| {
             let folder = OsStr::new(folder);
-            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: "whizzler:1", claimed_root: Some(&root), generic_cache: Some(folder), cache_dir: None }
+            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: "whizzler:1", claimed_root: Some(&root), generic_cache: Some(folder), cache_dir: None, core_lib: None }
                 .badge_mark()
         };
         assert_ne!(base, with_cache("/elsewhere/generics"), "a custom generic-cache folder is part of the identity");
@@ -1060,11 +1072,18 @@ mod tests {
         assert_ne!(with_cache("0"), base, "a turned-off cache is an identity of its own");
         let with_mono = |folder: &str| {
             let folder = OsStr::new(folder);
-            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: "whizzler:1", claimed_root: Some(&root), generic_cache: None, cache_dir: Some(folder) }
+            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: "whizzler:1", claimed_root: Some(&root), generic_cache: None, cache_dir: Some(folder), core_lib: None }
                 .badge_mark()
         };
         assert_ne!(base, with_mono("/depot/ed1/mono"), "cache_dir is part of worker identity");
         assert_ne!(with_mono("/a/ed1/mono"), with_mono("/b/ed1/mono"));
+        let with_core = |core: &str| {
+            let core = OsStr::new(core);
+            CrewIdentity { whizzlerd: &d, plugin: &p, engine_id: "whizzler:1", claimed_root: Some(&root), generic_cache: None, cache_dir: None, core_lib: Some(core) }
+                .badge_mark()
+        };
+        assert_ne!(base, with_core("/a/libwhizzler_core.dylib"), "WHIZZLER_CORE_LIB must recycle workers");
+        assert_ne!(with_core("/a/libwhizzler_core.dylib"), with_core("/b/libwhizzler_core.dylib"));
         std::fs::write(&p, "p2").unwrap();
         assert_ne!(base, id("whizzler:1", Some(&root)), "a rebuilt plugin changes the identity");
         let badge = dir.join("one-00.badge");

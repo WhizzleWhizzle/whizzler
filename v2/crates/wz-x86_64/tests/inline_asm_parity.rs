@@ -1414,3 +1414,128 @@ mod win64_live {
         assert_eq!(exit, 0, "live Win64 Milestone 3B inline asm execution failed");
     }
 }
+
+/// Regression tests for GitHub issues #18 (`portable-atomic` `lock cmpxchg16b`),
+/// #19 (`rustix` `syscall`), and #20 (`roaring` AVX-512 `vpermb` / `vpcompressw`).
+#[test]
+fn issue_18_19_20_portable_atomic_rustix_roaring_x86_64_regressions() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+
+    // Issue #18: exact `portable-atomic` template `lock cmpxchg16b xmmword ptr [rsi]`
+    // with `in("rsi") p, lateout("rax") _, lateout("rdx") _`.
+    {
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function("issue18_cx16", vec![TypeId::PTR], vec![], CallingConv::C);
+        let mut fb = mb.build_function(f);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let ptr = fb.param(0);
+        let _ = fb.inline_asm(
+            AsmData {
+                template: "lock cmpxchg16b xmmword ptr [rsi]".to_owned(),
+                operands: vec![
+                    AsmOperandKind::In { constraint: "rsi".to_owned(), value: ptr },
+                    AsmOperandKind::LateOut { constraint: "rax".to_owned(), ty: TypeId::I64 },
+                    AsmOperandKind::LateOut { constraint: "rdx".to_owned(), ty: TypeId::I64 },
+                ],
+                clobbers: Vec::new(),
+                options: AsmOptions::default(),
+            },
+            TypeId::TOKEN,
+        );
+        fb.ret(&[]);
+        fb.finish();
+        let module = mb.finish();
+        verify_module(&module).expect("issue #18 IR valid");
+        let syms = [SymRef(0)];
+        let compiled = compile_module(
+            &module,
+            &ModuleCtx {
+                func_syms: &syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            },
+        )
+        .expect("issue #18 lock cmpxchg16b compiles");
+        assert_contains_bytes(
+            &compiled.functions[0].bytes,
+            &[0xF0, 0x48, 0x0F, 0xC7, 0x0E],
+            "issue #18 lock cmpxchg16b xmmword ptr [rsi]",
+        );
+    }
+
+    // Issue #19: exact `rustix` template `syscall` with
+    // `inlateout("rax") 39usize => _, lateout("rcx") _, lateout("r11") _`
+    // (`wz-mir` lowers discarded fixed-register outputs to `clobbers`).
+    {
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function("issue19_syscall", vec![], vec![], CallingConv::C);
+        let mut fb = mb.build_function(f);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let nr = fb.const_int(TypeId::I64, 39);
+        let _ = fb.inline_asm(
+            AsmData {
+                template: "syscall".to_owned(),
+                operands: vec![AsmOperandKind::InLateOut {
+                    constraint: "rax".to_owned(),
+                    in_value: nr,
+                    out_ty: TypeId::I64,
+                }],
+                clobbers: vec!["rcx".to_owned(), "r11".to_owned()],
+                options: AsmOptions::default(),
+            },
+            TypeId::I64,
+        );
+        fb.ret(&[]);
+        fb.finish();
+        let module = mb.finish();
+        verify_module(&module).expect("issue #19 IR valid");
+        let syms = [SymRef(0)];
+        let compiled = compile_module(
+            &module,
+            &ModuleCtx {
+                func_syms: &syms,
+                data_syms: &[],
+                extern_data: &[],
+                first_free_sym: 1,
+                pic: true,
+                emit_debug: false,
+                verify_regalloc: true,
+                patchable_min_prefix: 0,
+            },
+        )
+        .expect("issue #19 syscall compiles");
+        assert_contains_bytes(
+            &compiled.functions[0].bytes,
+            &[0x0F, 0x05],
+            "issue #19 syscall",
+        );
+    }
+
+    // Issue #20: exact AVX-512 EVEX sequences lowered for `roaring`'s
+    // `llvm.x86.avx512.permvar.qi.128` (`vpermb`) and
+    // `llvm.x86.avx512.mask.compress.w.128` (`kmovw` + `vpcompressw`),
+    // verified byte-for-byte against `clang -target x86_64-unknown-linux-gnu`.
+    {
+        let cf_avx512 = compile_asm_snippet(
+            "{evex} vpermb xmm0, xmm1, xmm2; kmovw k1, eax; {evex} vpcompressw xmm0 {k1}, xmm1",
+            false,
+            false,
+        );
+        assert_contains_bytes(
+            &cf_avx512.bytes,
+            &[
+                0x62, 0xF2, 0x75, 0x08, 0x8D, 0xC2, // vpermb xmm0, xmm1, xmm2
+                0xC5, 0xF8, 0x92, 0xC8, // kmovw k1, eax
+                0x62, 0xF2, 0xFD, 0x09, 0x63, 0xC8, // vpcompressw xmm0 {k1}, xmm1
+            ],
+            "issue #20 AVX-512 vpermb + vpcompressw",
+        );
+    }
+}

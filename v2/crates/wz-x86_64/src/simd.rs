@@ -259,6 +259,12 @@ pub enum ShuffleOp {
     Vpermi2 { elem_bytes: u8, idx: Vec<u32> },
     /// In-lane 2-source fallback: `(v)pshufb(v0, ctrl0) | (v)pshufb(v1, ctrl1)` with `0x80` zeroing.
     TwoSrcPshufbOr { ctrl0: Vec<u8>, ctrl1: Vec<u8> },
+    /// AVX2 `V256` even-word pack from two `V256_I32`/`V256_I16` sources:
+    /// `[v0.w0, v0.w2, ..., v0.w14, v1.w0, v1.w2, ..., v1.w14]` via `vpand` + `vpackusdw` + `vpermq`.
+    V256PackEvenWords,
+    /// AVX2 `V256` zero-extension of 8 `u16` words (low or high 128-bit half) into 8 `u32` dwords
+    /// via `(vextracti128 +) vpmovzxwd`.
+    V256ZextWords { src: u8, hi_half: bool },
     /// General cross-lane / non-SSSE3 / zero-masked fallback with explicit strategy and byte map.
     CrossLaneFallback {
         strategy: FallbackStrategy,
@@ -863,7 +869,10 @@ fn try_tier3_broadcast(
             1u8
         };
         let lane = (first as usize % elems_per_vec) as u8;
-        if lane != 0 && width != VecWidth::V128 {
+        if lane != 0
+            && width != VecWidth::V128
+            && !(width == VecWidth::V256 && features.supports_avx2() && (eb == 1 || eb == 2))
+        {
             continue;
         }
         let legal = match width {
@@ -931,6 +940,28 @@ fn try_tier5_cross_lane(
         };
         let imm8 = enc_half(hm[0]) | (enc_half(hm[1]) << 4);
         return Some(ShuffleOp::Vperm2i128(0, 1, imm8));
+    }
+
+    // 1b. AVX2 V256 `vpmovzxwd` zero-extending 8 words from low or high 128-bit half.
+    if width == VecWidth::V256
+        && features.supports_avx2()
+        && let Some(wm) = as_elem_mask(byte_mask, 2)
+    {
+        for src in [0u8, 1u8] {
+            let base = i16::from(src) * 16;
+            for (hi_half, half_off) in [(false, 0i16), (true, 8i16)] {
+                let ok = (0..8).all(|k| {
+                    wm[2 * k] == base + half_off + k as i16 && wm[2 * k + 1] < 0
+                });
+                if ok {
+                    return Some(ShuffleOp::V256ZextWords { src, hi_half });
+                }
+            }
+        }
+        // 1c. AVX2 V256 even-word pack `[v0.w0, v0.w2, ..., v0.w14, v1.w0, v1.w2, ..., v1.w14]`.
+        if (0..16).all(|k| wm[k] == (2 * k) as i16) {
+            return Some(ShuffleOp::V256PackEvenWords);
+        }
     }
 
     let src = single_src_no_zero(byte_mask)?;
@@ -1494,6 +1525,20 @@ pub fn eval_shuffle_plan(plan: &ShufflePlan, width: VecWidth, v0: &[u8], v1: &[u
                 let p1 = eval_pshufb_bytes(v1, ctrl1);
                 for (dst, (&a, &b)) in next.iter_mut().zip(p0.iter().zip(p1.iter())) {
                     *dst = a | b;
+                }
+            }
+            ShuffleOp::V256PackEvenWords => {
+                for k in 0..8 {
+                    next[k * 2..k * 2 + 2].copy_from_slice(&v0[k * 4..k * 4 + 2]);
+                    next[(8 + k) * 2..(8 + k) * 2 + 2].copy_from_slice(&v1[k * 4..k * 4 + 2]);
+                }
+            }
+            ShuffleOp::V256ZextWords { src, hi_half } => {
+                let sv = pick(*src);
+                let base = if *hi_half { 16 } else { 0 };
+                for k in 0..8 {
+                    next[k * 4..k * 4 + 2].copy_from_slice(&sv[base + k * 2..base + k * 2 + 2]);
+                    next[k * 4 + 2..k * 4 + 4].fill(0);
                 }
             }
             ShuffleOp::CrossLaneFallback { strategy, byte_map } => {

@@ -195,10 +195,10 @@ impl U512 {
     fn add(self, rhs: Self) -> Self {
         let mut out = [0u128; 4];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let (s1, c1) = self.0[i].overflowing_add(rhs.0[i]);
             let (s2, c2) = s1.overflowing_add(carry);
-            out[i] = s2;
+            *slot = s2;
             carry = u128::from(c1) + u128::from(c2);
         }
         Self(out)
@@ -207,10 +207,10 @@ impl U512 {
     fn sub(self, rhs: Self) -> Self {
         let mut out = [0u128; 4];
         let mut borrow = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let (d1, b1) = self.0[i].overflowing_sub(rhs.0[i]);
             let (d2, b2) = d1.overflowing_sub(borrow);
-            out[i] = d2;
+            *slot = d2;
             borrow = u128::from(b1) + u128::from(b2);
         }
         Self(out)

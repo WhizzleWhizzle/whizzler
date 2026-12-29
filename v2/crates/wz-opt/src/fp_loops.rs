@@ -337,7 +337,8 @@ impl FunctionPass for FpLoops {
                 }
             }
         }
-        if conditions::run(f, analyses.cfg(f).rpo()) {
+        let allow_wrapping_incr = cfg.target.target.arch != wz_target::Arch::X86_64;
+        if conditions::run(f, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
         let sunk = latch_iv::run(f, module, analyses);
@@ -590,8 +591,10 @@ impl FpLoops {
                 .filter(|i| i.op == Opcode::FCmp)
                 .nth(2)
                 .is_some();
-        let copies = cfg.target.target.arch == wz_target::Arch::AArch64
-            && cfg.target.target.max_simd_width().bytes() >= 16
+        let copies = matches!(
+            cfg.target.target.arch,
+            wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+        ) && cfg.target.target.max_simd_width().bytes() >= 16
             && copy::has_candidate(f);
         let grids = cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.len() >= 40

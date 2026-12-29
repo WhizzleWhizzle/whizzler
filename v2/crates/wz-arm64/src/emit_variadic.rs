@@ -93,7 +93,7 @@ fn emit_add_imm_u64(a: &mut Assembler, dst: Gpr, base: Gpr, off: u64) {
 }
 
 fn emit_str_sp_x(a: &mut Assembler, rt: Gpr, off: u64) {
-    if off < 4096 * 8 && off % 8 == 0 {
+    if off < 4096 * 8 && off.is_multiple_of(8) {
         a.emit(A64Inst::LoadStore {
             op: LdStOp::StrX,
             rt,
@@ -112,7 +112,7 @@ fn emit_str_sp_x(a: &mut Assembler, rt: Gpr, off: u64) {
 }
 
 fn emit_str_sp_q(a: &mut Assembler, rt: VReg, off: u64) {
-    if off < 4096 * 16 && off % 16 == 0 {
+    if off < 4096 * 16 && off.is_multiple_of(16) {
         a.emit(A64Inst::LoadStoreFp {
             load: false,
             size: FpMemSize::Q,

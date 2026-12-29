@@ -41,7 +41,6 @@ pub mod probe_cache;
 pub mod remap;
 pub mod route;
 pub mod staged_shelve;
-pub mod unlink;
 pub mod veto;
 pub mod wzid;
 
@@ -479,13 +478,21 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         None
     };
     if let Some(reason) = veto_file.as_deref().and_then(veto::read_veto) {
-        if handoff.strict {
-            voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &reason));
-            journal(&JournalEntry::Fail { krate: &krate, reason: &reason });
-            return 1;
+        let opt_in = veto::is_opt_in_fallback_reason(&reason);
+        if !opt_in || handoff.fallback.allows_unsupported() {
+            if handoff.strict || handoff.fallback.forbids_all() {
+                let refused = if handoff.strict {
+                    lines::fallback_refused(&lines::crate_in_ticks(&krate), &reason)
+                } else {
+                    lines::fallback_refused_forbid(&lines::crate_in_ticks(&krate), &reason)
+                };
+                voice.say_error(&refused);
+                journal(&JournalEntry::Fail { krate: &krate, reason: &reason });
+                return 1;
+            }
+            plugin_unit = false;
+            journal(&JournalEntry::Llvm { krate: &krate, reason: &reason });
         }
-        plugin_unit = false;
-        journal(&JournalEntry::Llvm { krate: &krate, reason: &reason });
     }
     let macro_note = if plugin_unit && place.host_side {
         line.out_dir.as_deref().map(|dir| {
@@ -498,13 +505,21 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let mut macro_retry = false;
     if let Some(note) = macro_note.as_deref().and_then(macronote::read_macro_note) {
         if note.engine == handoff.engine_id {
-            if handoff.strict {
-                voice.say_error(&lines::fallback_refused(&lines::crate_in_ticks(&krate), &note.reason));
-                journal(&JournalEntry::Fail { krate: &krate, reason: &note.reason });
-                return 1;
+            let opt_in = veto::is_opt_in_fallback_reason(&note.reason);
+            if !opt_in || handoff.fallback.allows_unsupported() {
+                if handoff.strict || handoff.fallback.forbids_all() {
+                    let refused = if handoff.strict {
+                        lines::fallback_refused(&lines::crate_in_ticks(&krate), &note.reason)
+                    } else {
+                        lines::fallback_refused_forbid(&lines::crate_in_ticks(&krate), &note.reason)
+                    };
+                    voice.say_error(&refused);
+                    journal(&JournalEntry::Fail { krate: &krate, reason: &note.reason });
+                    return 1;
+                }
+                plugin_unit = false;
+                journal(&JournalEntry::HostMacro { what: "note", krate: &krate });
             }
-            plugin_unit = false;
-            journal(&JournalEntry::HostMacro { what: "note", krate: &krate });
         } else {
             macro_retry = true;
             journal(&JournalEntry::HostMacro { what: "retry", krate: &krate });
@@ -652,7 +667,11 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     // link failures against `__wz_deferred_` stubs trigger eager recovery even when uncached.
     let capture_diag =
         key.is_some() || job.plugin_unit || (job.line.links_artifact() && !job.handoff.lazy_libs_off);
-    unlink::unlink_shared_outputs_before_compile(job.line);
+    // Unlink any pre-existing read-only or hard-linked depot outputs (such as `0o555`
+    // proc-macro `.dylib`s / `build_script_*` executables or `0o444` `ext4` `.rlib`/`.rmeta`/`.a`
+    // hard links) before rustc runs so it neither fails with `EACCES` nor writes through a hard
+    // link into the depot.
+    unlink_readonly_or_hardlinked_outputs(job.line, &job.cwd);
     let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, capture_diag, active_units);
     drop(seat);
     drop(active_guard);
@@ -818,6 +837,74 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     outcome.exit
 }
 
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+}
+
+fn is_readonly_or_shared_frozen(path: &Path, meta: &std::fs::Metadata, leaf: &std::ffi::OsStr) -> bool {
+    if meta.permissions().readonly() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o200) == 0 {
+            return true;
+        }
+    }
+    (whizzler_depot::frozen_exec_leaf(leaf) || whizzler_depot::readonly_dep_leaf(leaf))
+        && whizzler_depot::hard_link_count(path).is_some_and(|n| n > 1)
+}
+
+fn unlink_if_protected_output(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if !meta.is_file() {
+        return;
+    }
+    let leaf = path.file_name().unwrap_or_default();
+    if !is_readonly_or_shared_frozen(path, &meta, leaf) {
+        return;
+    }
+    // Unlink the directory entry rather than chmod'ing in place so a hard-linked depot
+    // object keeps its immutable mode and contents intact.
+    let _ = whizzler_depot::unlink_readonly_preserving_links(path);
+}
+
+/// Removes any pre-existing read-only or hard-linked frozen output belonging to `line`
+/// before `rustc` runs (GitHub issue #22). Writable `.rlib`/`.rmeta` baselines used by
+/// delta compilation are never touched.
+fn unlink_readonly_or_hardlinked_outputs(line: &RustcLine, cwd: &Path) {
+    if let Some(out_file) = line.out_file.as_deref() {
+        unlink_if_protected_output(&resolve_path(cwd, out_file));
+    }
+    let (Some(out_dir), Some(stem)) = (line.out_dir.as_deref(), line.artifact_stem()) else {
+        return;
+    };
+    let dir = resolve_path(cwd, out_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let lib_stem = format!("lib{stem}");
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else { continue };
+        let ours = [stem.as_str(), lib_stem.as_str()]
+            .iter()
+            .any(|s| name.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+        if !ours
+            || name.ends_with(".d")
+            || name.ends_with(".wzid")
+            || name.ends_with(".whizzler-abi")
+            || name.ends_with(".whizzler-inputs")
+            || name.contains(".whizzler-native")
+            || name.ends_with(".wz-inner")
+            || name.ends_with(".wz-shim")
+            || name.starts_with(".wz~")
+        {
+            continue;
+        }
+        unlink_if_protected_output(&entry.path());
+    }
+}
+
 fn raw_ids(paths: &[PathBuf]) -> (Vec<(PathBuf, whizzler_depot::HexKey)>, u64) {
     let mut ids = Vec::with_capacity(paths.len());
     let mut bytes = 0u64;
@@ -843,9 +930,32 @@ fn report_failure(job: &UnitJob<'_>, outcome: &CompileVerdict, veto_file: Option
         }
         return;
     }
-    let Some(reason) = veto::backend_failure(Some(outcome.exit), outcome.signalled, &outcome.stderr) else { return };
-    if job.handoff.strict {
-        Voice::for_stderr().say_error(&lines::fallback_refused(&lines::crate_in_ticks(&job.krate), reason));
+    let reason = match veto::backend_failure_with_policy(
+        Some(outcome.exit),
+        outcome.signalled,
+        &outcome.stderr,
+        job.handoff.fallback,
+    ) {
+        Some(reason) => reason,
+        None => {
+            if !job.handoff.strict && !job.handoff.fallback.forbids_all() {
+                let stderr_text = String::from_utf8_lossy(&outcome.stderr);
+                if let Some(opt_in_reason) = veto::detect_whizzler_backend_error(&stderr_text)
+                    && !stderr_text.contains("WHIZZLER_FALLBACK=llvm")
+                {
+                    Voice::for_stderr().say_note(&lines::fallback_opt_in_hint(&job.krate, opt_in_reason));
+                }
+            }
+            return;
+        }
+    };
+    if job.handoff.strict || job.handoff.fallback.forbids_all() {
+        let refused = if job.handoff.strict {
+            lines::fallback_refused(&lines::crate_in_ticks(&job.krate), reason)
+        } else {
+            lines::fallback_refused_forbid(&lines::crate_in_ticks(&job.krate), reason)
+        };
+        Voice::for_stderr().say_error(&refused);
         journal(&JournalEntry::Fail { krate: &job.krate, reason });
         return;
     }
@@ -1234,6 +1344,159 @@ mod tests {
             !failed_link_references_lazy_rlib(&job, b"error[E0308]: mismatched types"),
             "non-link compiler errors must not trigger eager detection"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_22_unlinks_readonly_hardlinked_dylib_and_build_script_without_touching_depot_or_rlib() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::chores::burrow::scratch_den("issue22-unlink");
+        let depot_dir = dir.join("depot");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&depot_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        // Simulate a 0o555 proc-macro dylib hard-linked into the depot.
+        let depot_dylib = depot_dir.join("mac_blob");
+        std::fs::write(&depot_dylib, b"frozen-dylib-v1").unwrap();
+        std::fs::set_permissions(&depot_dylib, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target_dylib = out_dir.join("libmac-abc123.dylib");
+        std::fs::hard_link(&depot_dylib, &target_dylib).unwrap();
+
+        // Simulate a 0o555 unshimmed build-script binary hard-linked into the depot.
+        let depot_bs = depot_dir.join("bs_blob");
+        std::fs::write(&depot_bs, b"frozen-bs-v1").unwrap();
+        std::fs::set_permissions(&depot_bs, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let target_bs = out_dir.join("build_script_build-def456");
+        std::fs::hard_link(&depot_bs, &target_bs).unwrap();
+
+        // Simulate a writable `.rlib` baseline that must be preserved for delta compile.
+        let target_rlib = out_dir.join("libmac-abc123.rlib");
+        std::fs::write(&target_rlib, b"writable-rlib").unwrap();
+        std::fs::set_permissions(&target_rlib, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mac_line = read_rustc_line(vec![
+            "--crate-name".into(), "mac".into(), "mac/src/lib.rs".into(),
+            "--crate-type".into(), "proc-macro".into(),
+            "-C".into(), "extra-filename=-abc123".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&mac_line, &dir);
+        assert!(!target_dylib.exists(), "0o555 hard-linked dylib must be unlinked before rustc runs");
+        assert!(target_rlib.exists(), "writable rlib baseline must not be unlinked");
+        assert_eq!(std::fs::read(&depot_dylib).unwrap(), b"frozen-dylib-v1");
+        assert_eq!(
+            std::fs::metadata(&depot_dylib).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "depot object must remain 0o555 and untouched"
+        );
+
+        let bs_line = read_rustc_line(vec![
+            "--crate-name".into(), "build_script_build".into(), "build.rs".into(),
+            "--crate-type".into(), "bin".into(),
+            "-C".into(), "extra-filename=-def456".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&bs_line, &dir);
+        assert!(!target_bs.exists(), "0o555 hard-linked build script must be unlinked before rustc runs");
+        assert_eq!(std::fs::read(&depot_bs).unwrap(), b"frozen-bs-v1");
+        assert_eq!(std::fs::metadata(&depot_bs).unwrap().permissions().mode() & 0o777, 0o555);
+
+        // Simulate a 0o444 hard-linked `.rlib` and a 0o644 shared `.rmeta` (mid-async-shelve).
+        let depot_rlib = depot_dir.join("rlib_blob");
+        std::fs::write(&depot_rlib, b"rlib-v1").unwrap();
+        std::fs::set_permissions(&depot_rlib, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_rlib = out_dir.join("libdep-7777.rlib");
+        std::fs::hard_link(&depot_rlib, &ro_rlib).unwrap();
+
+        let shelve_rmeta = depot_dir.join("shelve_rmeta");
+        std::fs::write(&shelve_rmeta, b"rmeta-v1").unwrap();
+        let shared_rmeta = out_dir.join("libdep-7777.rmeta");
+        std::fs::hard_link(&shelve_rmeta, &shared_rmeta).unwrap();
+
+        let dep_line = read_rustc_line(vec![
+            "--crate-name".into(), "dep".into(), "dep/src/lib.rs".into(),
+            "--crate-type".into(), "rlib".into(),
+            "-C".into(), "extra-filename=-7777".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&dep_line, &dir);
+        assert!(!ro_rlib.exists(), "0o444 hard-linked .rlib must be unlinked");
+        assert!(!shared_rmeta.exists(), "shared nlink>1 .rmeta must be unlinked");
+        assert_eq!(std::fs::read(&depot_rlib).unwrap(), b"rlib-v1");
+        assert_eq!(std::fs::read(&shelve_rmeta).unwrap(), b"rmeta-v1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue_22_windows_unlinks_readonly_hardlinked_dll_and_build_script_preserving_depot_readonly() {
+        let dir = crate::chores::burrow::scratch_den("issue22-win-unlink");
+        let depot_dir = dir.join("depot");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&depot_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let make_readonly = |p: &Path| {
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(p, perms).unwrap();
+        };
+
+        let depot_dll = depot_dir.join("mac_blob");
+        std::fs::write(&depot_dll, b"frozen-dll-v1").unwrap();
+        make_readonly(&depot_dll);
+        let target_dll = out_dir.join("mac-abc123.dll");
+        std::fs::hard_link(&depot_dll, &target_dll).unwrap();
+
+        let depot_bs = depot_dir.join("bs_blob");
+        std::fs::write(&depot_bs, b"frozen-bs-v1").unwrap();
+        make_readonly(&depot_bs);
+        let target_bs = out_dir.join("build_script_build-def456.exe");
+        std::fs::hard_link(&depot_bs, &target_bs).unwrap();
+
+        let target_rlib = out_dir.join("libmac-abc123.rlib");
+        std::fs::write(&target_rlib, b"writable-rlib").unwrap();
+
+        let mac_line = read_rustc_line(vec![
+            "--crate-name".into(), "mac".into(), "mac/src/lib.rs".into(),
+            "--crate-type".into(), "proc-macro".into(),
+            "-C".into(), "extra-filename=-abc123".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&mac_line, &dir);
+        assert!(!target_dll.exists(), "read-only hard-linked proc-macro DLL must be unlinked before rustc runs");
+        assert!(target_rlib.exists(), "writable rlib baseline must not be unlinked");
+        assert_eq!(std::fs::read(&depot_dll).unwrap(), b"frozen-dll-v1");
+        assert!(
+            std::fs::metadata(&depot_dll).unwrap().permissions().readonly(),
+            "depot bare object must stay read-only after unlinking target hard link"
+        );
+
+        let bs_line = read_rustc_line(vec![
+            "--crate-name".into(), "build_script_build".into(), "build.rs".into(),
+            "--crate-type".into(), "bin".into(),
+            "-C".into(), "extra-filename=-def456".into(),
+            "--out-dir".into(), out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        unlink_readonly_or_hardlinked_outputs(&bs_line, &dir);
+        assert!(!target_bs.exists(), "read-only hard-linked build script must be unlinked before rustc runs");
+        assert_eq!(std::fs::read(&depot_bs).unwrap(), b"frozen-bs-v1");
+        assert!(
+            std::fs::metadata(&depot_bs).unwrap().permissions().readonly(),
+            "depot build-script object must stay read-only after unlinking target hard link"
+        );
+
+        // Clean up read-only depot fixtures cleanly before remove_dir_all.
+        let _ = whizzler_depot::unlink_readonly_preserving_links(&depot_dll);
+        let _ = whizzler_depot::unlink_readonly_preserving_links(&depot_bs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

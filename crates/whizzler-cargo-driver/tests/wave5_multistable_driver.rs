@@ -458,6 +458,7 @@ fn core_blake3_invalidates_engine_id_and_crew_identity_and_abi_mismatch_fails_cl
         claimed_root: None,
         generic_cache: None,
         cache_dir: None,
+        core_lib: None,
     }
     .badge_mark();
     assert_eq!(badge_v1, direct_badge_v1);
@@ -589,6 +590,76 @@ fn kit_deploy_preserves_single_slot_and_installs_shared_core_when_present() {
     assert_eq!(val["core"]["core_abi_version"], serde_json::json!(1));
     assert_eq!(val["core"]["core_blake3"], serde_json::json!(actual_core_b3));
     assert_eq!(val["plugins"].as_array().unwrap().len(), 1);
+
+    // 3. Issue #26: deploying a thin-adapter plugin (embedding `wz_core_abi_version`) without
+    // `libwhizzler_core` must warn during `kit deploy`, avoid claiming standalone mode in `kit`,
+    // and fail `whizzler checkup` until `libwhizzler_core` is installed or `WHIZZLER_CORE_LIB` is set.
+    let home_missing = tmp.path().join("home-missing-core");
+    let src_missing = tmp.path().join("src-missing-core");
+    std::fs::create_dir_all(&src_missing).unwrap();
+    let plugin_adapter = src_missing.join(v2_dylib_leaf());
+    std::fs::write(&plugin_adapter, b"adapter-with-wz_core_abi_version-symbol").unwrap();
+
+    let out_warn = Command::new(BIN)
+        .args(["kit", "deploy", "--plugin", plugin_adapter.to_str().unwrap()])
+        .env("WHIZZLER_HOME", &home_missing)
+        .env("PATH", &path_env)
+        .env_remove("WHIZZLER_CORE_LIB")
+        .output()
+        .expect("whizzler kit deploy without core runs");
+    assert!(out_warn.status.success(), "deploy stderr: {}", String::from_utf8_lossy(&out_warn.stderr));
+    let warn_stderr = String::from_utf8_lossy(&out_warn.stderr);
+    assert!(
+        warn_stderr.contains(core_lib_name()) && warn_stderr.contains("not installed"),
+        "expected missing core warning during kit deploy, got:\n{warn_stderr}"
+    );
+
+    let kit_text = Command::new(BIN)
+        .args(["kit"])
+        .env("WHIZZLER_HOME", &home_missing)
+        .env("PATH", &path_env)
+        .env_remove("WHIZZLER_CORE_LIB")
+        .output()
+        .expect("whizzler kit runs");
+    let kit_stdout = String::from_utf8_lossy(&kit_text.stdout);
+    assert!(
+        kit_stdout.contains("missing") && !kit_stdout.contains("standalone plugin mode"),
+        "kit must report missing core instead of standalone mode:\n{kit_stdout}"
+    );
+
+    let checkup_fail = Command::new(BIN)
+        .args(["checkup", "--format", "json"])
+        .env("WHIZZLER_HOME", &home_missing)
+        .env("PATH", &path_env)
+        .env_remove("WHIZZLER_CORE_LIB")
+        .output()
+        .expect("whizzler checkup runs");
+    assert!(!checkup_fail.status.success(), "checkup must fail when required core lib is missing");
+    let rows: serde_json::Value = serde_json::from_slice(&checkup_fail.stdout).unwrap();
+    let core_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["check"] == "core")
+        .expect("core row in checkup json");
+    assert_eq!(core_row["status"], "fail", "core row must fail: {core_row}");
+
+    // Setting WHIZZLER_CORE_LIB to a valid core library flips the `core` check to `ok`.
+    let checkup_env = Command::new(BIN)
+        .args(["checkup", "--format", "json"])
+        .env("WHIZZLER_HOME", &home_missing)
+        .env("PATH", &path_env)
+        .env("WHIZZLER_CORE_LIB", &core_src)
+        .output()
+        .expect("whizzler checkup with WHIZZLER_CORE_LIB runs");
+    let rows_env: serde_json::Value = serde_json::from_slice(&checkup_env.stdout).unwrap();
+    let core_row_env = rows_env
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["check"] == "core")
+        .expect("core row in checkup json");
+    assert_eq!(core_row_env["status"], "ok", "core row must pass with WHIZZLER_CORE_LIB: {core_row_env}");
 }
 
 #[test]

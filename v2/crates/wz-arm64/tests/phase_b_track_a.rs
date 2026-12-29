@@ -1750,9 +1750,31 @@ fn inline_asm_audit_fixes_bounds_sp_zr_vec_regclass_multi_out_and_discarded_inou
     })
     .expect("valid `mov {0:v}.16b, {1:v}.16b` must succeed");
 
-    // BUG 8: Cross-class and multi-part inputs fail closed.
+    // BUG 8: Scalar floats (`f32`/`f64`) convert via `fmov` into `reg`, while
+    // 128-bit SIMD vectors and multi-part `i128` inputs still fail closed in `reg`.
+    compile_asm(vec![TypeId::F64], None, &|_, ps| AsmData {
+        template: "nop".to_owned(),
+        operands: vec![AsmOperandKind::In {
+            constraint: "reg".to_owned(),
+            value: ps[0],
+        }],
+        clobbers: Vec::new(),
+        options: AsmOptions::default(),
+    })
+    .expect("`In {{ reg, f64 }}` should convert via fmov");
+    compile_asm(vec![TypeId::F64], Some(TypeId::I64), &|_, ps| AsmData {
+        template: "nop".to_owned(),
+        operands: vec![AsmOperandKind::InOut {
+            constraint: "reg".to_owned(),
+            in_value: ps[0],
+            out_ty: TypeId::I64,
+        }],
+        clobbers: Vec::new(),
+        options: AsmOptions::default(),
+    })
+    .expect("`InOut {{ reg, f64 -> i64 }}` should convert via fmov");
     assert!(
-        compile_asm(vec![TypeId::F64], None, &|_, ps| AsmData {
+        compile_asm(vec![TypeId::V128_I64], None, &|_, ps| AsmData {
             template: "nop".to_owned(),
             operands: vec![AsmOperandKind::In {
                 constraint: "reg".to_owned(),
@@ -1762,7 +1784,7 @@ fn inline_asm_audit_fixes_bounds_sp_zr_vec_regclass_multi_out_and_discarded_inou
             options: AsmOptions::default(),
         })
         .is_err(),
-        "`In {{ reg, f64 }}` must fail closed"
+        "`In {{ reg, v128 }}` must fail closed"
     );
     assert!(
         compile_asm(vec![TypeId::I128], None, &|_, ps| AsmData {
@@ -1776,20 +1798,6 @@ fn inline_asm_audit_fixes_bounds_sp_zr_vec_regclass_multi_out_and_discarded_inou
         })
         .is_err(),
         "`In {{ reg, i128 }}` must fail closed"
-    );
-    assert!(
-        compile_asm(vec![TypeId::F64], Some(TypeId::I64), &|_, ps| AsmData {
-            template: "nop".to_owned(),
-            operands: vec![AsmOperandKind::InOut {
-                constraint: "reg".to_owned(),
-                in_value: ps[0],
-                out_ty: TypeId::I64,
-            }],
-            clobbers: Vec::new(),
-            options: AsmOptions::default(),
-        })
-        .is_err(),
-        "`InOut {{ reg, f64 -> i64 }}` must fail closed"
     );
 
     // LIKELY 9: Multi-output narrow integer `InlineAsm` zero-extends EVERY narrow output (`i8` & `i16`).

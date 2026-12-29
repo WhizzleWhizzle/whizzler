@@ -601,9 +601,9 @@ fn x86_simd_vnni_psadbw_pavg_phminposuw_fminmax_and_avx512_ext_ops() {
     assert!(
         compiled.functions[f_minpos.index()]
             .bytes
-            .windows(3)
-            .any(|w| w == [0x0F, 0x38, 0x41]),
-        "V128_I16 VecReduceUMin must emit phminposuw (0F 38 41)"
+            .windows(4)
+            .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 0x02 && w[2] == 0x79 && w[3] == 0x41),
+        "V128_I16 VecReduceUMin under AVX must emit VEX vphminposuw (VEX.128.66.0F38 41)"
     );
     assert!(
         !compiled.functions[f_vfmin.index()].bytes.is_empty(),

@@ -240,7 +240,7 @@ mod tests {
         // 8: .rela.dyn (sh_link = 4)
         // 9: .dynamic (vaddr 0x4000, sh_link = 2)
         let mut shstrtab = vec![0u8];
-        let mut add_str = |tbl: &mut Vec<u8>, s: &str| -> u32 {
+        let add_str = |tbl: &mut Vec<u8>, s: &str| -> u32 {
             let off = tbl.len() as u32;
             tbl.extend_from_slice(s.as_bytes());
             tbl.push(0);

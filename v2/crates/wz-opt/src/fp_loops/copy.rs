@@ -969,13 +969,26 @@ mod tests {
         .unwrap();
         assert!(has_vec_copy(after_pipe.defined_func(fid).unwrap()));
 
-        // Short count (< 8), overflowing count (> MAX_SAFE_ELEMS), -O2, and x86_64 stay scalar.
+        // x86-64 `-O3` also vectorizes contiguous 64-byte copies cleanly via SSE2/AVX `V128_I64`.
         let x86 = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let (x86_before, x86_id) = build_const_copy_module(x86, 64);
+        let x86_after = diff_check_pipeline(
+            &x86_before,
+            &test_pipeline(x86),
+            x86_id,
+            &[],
+            InterpConfig::default(),
+        )
+        .unwrap();
+        assert!(has_vec_copy(x86_after.defined_func(x86_id).unwrap()));
+
+        // Short count (< 8), overflowing count (> MAX_SAFE_ELEMS), -O2, and wasm32 stay scalar.
+        let wasm = TargetSpec::parse("wasm32-unknown-unknown").unwrap();
         for (spec, level, count) in [
             (target, OptLevel::Aggressive, 4),
             (target, OptLevel::Aggressive, MAX_SAFE_ELEMS + 1),
             (target, OptLevel::Default, 64),
-            (x86, OptLevel::Aggressive, 64),
+            (wasm, OptLevel::Aggressive, 64),
         ] {
             let (mut m, id) = build_const_copy_module(spec, count);
             let run_cfg = OptPipelineConfig::for_level(level, spec);

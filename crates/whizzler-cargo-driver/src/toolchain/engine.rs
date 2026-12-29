@@ -219,25 +219,50 @@ pub(super) fn judge(ctx: &Ctx, v2: bool, env: &ConductorEnv, pick: &ToolchainPic
     };
     let mut resolved_buf: Option<PathBuf> = None;
     let mut resolved_searched: Vec<PathBuf> = Vec::new();
+    let mut preloaded_memo: Option<MemoState> = None;
     if explicit.is_none() && host_loads_plugin(stance.host) && !stance.bootstrap_refused {
-        let sysroot_drivers = sysroot_driver_tags(&pick.sysroot);
-        let multi = seek_plugin_for_sysroot(None, &ctx.self_exe, &ctx.home, &sysroot_drivers, Some(pick));
-        resolved_searched = multi.searched;
-        if let Some((matched, _)) = multi.found {
-            if check_core_abi(&matched, &ctx.home).is_ok() {
-                resolved_buf = Some(matched);
+        // Fast path: when the highest-priority discovered plugin already has a valid
+        // engine-memo matching this sysroot's cached driver tags and core ABI, skip the
+        // uncached `sysroot_driver_tags` dir walk and `seek_plugin_for_sysroot` scan.
+        let mut fast_matched = false;
+        if let Some(candidate) = found
+            && let Some(memo) = load_or_compute_memo(candidate, &ctx.home, Remember::Yes, SystemTime::now())
+        {
+            let sysroot_drivers = sysroot_tags_for(&pick.sysroot, &memo, Remember::Yes, SystemTime::now());
+            let driver_ok = memo
+                .recall
+                .driver
+                .as_deref()
+                .is_some_and(|d| sysroot_drivers.iter().any(|tag| tag == d));
+            if driver_ok && check_core_abi(candidate, &ctx.home).is_ok() {
+                preloaded_memo = Some(memo);
+                fast_matched = true;
+            }
+        }
+        if !fast_matched {
+            let sysroot_drivers = sysroot_driver_tags(&pick.sysroot);
+            let multi = seek_plugin_for_sysroot(None, &ctx.self_exe, &ctx.home, &sysroot_drivers, Some(pick));
+            resolved_searched = multi.searched;
+            if let Some((matched, _)) = multi.found {
+                if check_core_abi(&matched, &ctx.home).is_ok() {
+                    resolved_buf = Some(matched);
+                } else if let Some(fetched) = super::adapter_fetch::maybe_fetch_adapter_for_pick(ctx, env, pick, &sysroot_drivers) {
+                    resolved_buf = Some(fetched);
+                } else {
+                    resolved_buf = Some(matched);
+                }
             } else if let Some(fetched) = super::adapter_fetch::maybe_fetch_adapter_for_pick(ctx, env, pick, &sysroot_drivers) {
                 resolved_buf = Some(fetched);
-            } else {
-                resolved_buf = Some(matched);
             }
-        } else if let Some(fetched) = super::adapter_fetch::maybe_fetch_adapter_for_pick(ctx, env, pick, &sysroot_drivers) {
-            resolved_buf = Some(fetched);
         }
     }
     let effective_found = resolved_buf.as_deref().or(found);
     let effective_searched = if resolved_searched.is_empty() { searched } else { &resolved_searched };
-    let facts = DiskFacts { home: &ctx.home, plugin: effective_found, memo: OnceCell::new() };
+    let memo_cell = OnceCell::new();
+    if let Some(memo) = preloaded_memo {
+        let _ = memo_cell.set(Some(memo));
+    }
+    let facts = DiskFacts { home: &ctx.home, plugin: effective_found, memo: memo_cell };
     rule_engine(&facts, &stance, pick, effective_found, effective_searched)
 }
 

@@ -169,6 +169,15 @@ pub fn whizzlerd_not_installed(why: &str) -> Said {
     )
 }
 
+pub fn core_lib_not_installed(leaf: &str) -> Said {
+    Said::hinted(
+        format!("{leaf} not installed, but the deployed plugin requires it"),
+        format!(
+            "build wz-core (cargo build --release --locked -p wz-core), place {leaf} beside the plugin or run target/release/whizzler kit deploy, or set WHIZZLER_CORE_LIB"
+        ),
+    )
+}
+
 pub fn deploy_missing_source(what: &str, path: &Path, flag: &str) -> Said {
     Said::hinted(format!("no {what} to deploy: {} does not exist", path.display()), format!("pass {flag}"))
 }
@@ -445,6 +454,20 @@ pub fn fallback_refused(krate: &str, reason: &str) -> Said {
     Said::hinted(
         format!("LLVM fallback refused for {krate}: {reason}"),
         "WHIZZLER_STRICT is set; unset it to allow LLVM fallback",
+    )
+}
+
+pub fn fallback_refused_forbid(krate: &str, reason: &str) -> Said {
+    Said::hinted(
+        format!("LLVM fallback refused for {krate}: {reason}"),
+        "WHIZZLER_FALLBACK=forbid is set; unset it to allow LLVM fallback",
+    )
+}
+
+pub fn fallback_opt_in_hint(krate: &str, reason: &str) -> Said {
+    Said::hinted(
+        format!("`{krate}` failed in the whizzler backend ({reason}); automatic LLVM fallback is off by default"),
+        format!("set WHIZZLER_FALLBACK=llvm to retry `{krate}` with LLVM, or pass --codegen llvm for the whole build"),
     )
 }
 

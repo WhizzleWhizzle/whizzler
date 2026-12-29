@@ -1369,16 +1369,15 @@ fn select_shelf_and_store_msvc(
         return Ok((ShelfKind::Exact, receipt));
     }
     let needles: Vec<&[u8]> = masks.marks().iter().map(String::as_bytes).collect();
-    let (receipt, mut clean) = depot
+    let (receipt, clean) = depot
         .put_file_digest_with_clean_check(object_path, &needles)
         .map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    if clean && !masks.marks().is_empty() {
-        match file_mentions_marks_ci(object_path, masks.marks()) {
-            Ok(true) | Err(_) => clean = false,
-            Ok(false) => {}
-        }
-    }
+    let clean = if clean && !masks.marks().is_empty() {
+        matches!(file_mentions_marks_ci(object_path, masks.marks()), Ok(false))
+    } else {
+        clean
+    };
     let kind = if clean { ShelfKind::Shared } else { ShelfKind::Exact };
     Ok((kind, receipt))
 }

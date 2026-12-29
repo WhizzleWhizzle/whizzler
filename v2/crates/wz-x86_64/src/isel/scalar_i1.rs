@@ -6,12 +6,13 @@
 //! in bits `0..7`) prevents `not al` (`0x00 -> 0xFF`, `0x01 -> 0xFE`), `neg al`,
 //! `add`/`sub`, and signed `cmp` from corrupting boolean comparisons or stores.
 
-use wz_ir::{ICmpPred, Inst, Opcode, TypeId, ValueId};
-use wz_regalloc::RegClass;
+use wz_ir::{ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
+use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
-use crate::enc::regs::GprSize;
-use crate::vcode::{AluOp, MKind, UnaryOp, def_tied, use_any};
+use crate::enc::regs::{Gpr, GprSize};
+use crate::regs::preg_gpr;
+use crate::vcode::{AluOp, Bmi2Op, MKind, UnaryOp, def_any, def_fixed, def_tied, use_any, use_fixed};
 
 use super::super::LowerCtx;
 use super::int_gpr_size;
@@ -165,6 +166,144 @@ pub(super) fn mask_i1_result(ctx: &mut LowerCtx<'_>, raw: wz_regalloc::VReg, dst
     );
 }
 
+/// Returns `true` when the upper 64 bits of an `I128` SSA value are provably zero
+/// (e.g. zero-extended from `<= 64` bits, small `ConstInt`, `ConstZero`, `LShr >= 64`,
+/// or `And` with a value whose upper 64 bits are zero).
+fn is_i128_hi_zero(ctx: &LowerCtx<'_>, v: ValueId, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(meta) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = ctx.func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstInt => ctx.const_int_val(v).is_some_and(|c| (c >> 64) == 0),
+        Opcode::ZExt => {
+            let ops = ctx.func.inst_raw_operands(inst);
+            ops.first().is_some_and(|&s| {
+                matches!(
+                    ctx.val_ty(ValueId::new(s)),
+                    TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64
+                )
+            })
+        }
+        Opcode::LShr => {
+            let ops = ctx.func.inst_raw_operands(inst);
+            ops.get(1)
+                .and_then(|&s| ctx.const_int_val(ValueId::new(s)))
+                .is_some_and(|sh| sh >= 64)
+        }
+        Opcode::And => {
+            let ops = ctx.func.inst_raw_operands(inst);
+            ops.len() >= 2
+                && (is_i128_hi_zero(ctx, ValueId::new(ops[0]), depth - 1)
+                    || is_i128_hi_zero(ctx, ValueId::new(ops[1]), depth - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Lowers 128-bit `Opcode::Mul`, omitting dead cross-term `imulq`/`addq` work whenever
+/// either operand's high 64-bit half is provably zero (common in widening `(a as u128) * (b as u128)`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_i128_mul(
+    ctx: &mut LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    alo: VReg,
+    ahi: VReg,
+    blo: VReg,
+    bhi: VReg,
+    dlo: VReg,
+    dhi: VReg,
+) {
+    let a_hi_zero = is_i128_hi_zero(ctx, lhs_v, 3);
+    let b_hi_zero = is_i128_hi_zero(ctx, rhs_v, 3);
+    let wide_hi = if a_hi_zero && b_hi_zero {
+        dhi
+    } else {
+        ctx.vcode.new_vreg(RegClass::Gpr64)
+    };
+    if ctx.features.bmi2 {
+        ctx.vcode.push_inst(
+            MKind::Bmi2 { op: Bmi2Op::Mulx, size: GprSize::B64 },
+            &[
+                use_fixed(alo, preg_gpr(Gpr::Rdx)),
+                use_any(blo),
+                def_any(wide_hi),
+                def_any(dlo),
+            ],
+        );
+    } else {
+        let lo_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        let hi_tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::ImulWide { signed: false, size: GprSize::B64 },
+            &[
+                use_fixed(alo, preg_gpr(Gpr::Rax)),
+                use_any(blo),
+                def_fixed(lo_tmp, preg_gpr(Gpr::Rax)),
+                def_fixed(hi_tmp, preg_gpr(Gpr::Rdx)),
+            ],
+        );
+        ctx.vcode.push_inst(MKind::Copy, &[use_any(lo_tmp), def_any(dlo)]);
+        ctx.vcode.push_inst(MKind::Copy, &[use_any(hi_tmp), def_any(wide_hi)]);
+    }
+    match (a_hi_zero, b_hi_zero) {
+        (true, true) => {}
+        (true, false) => {
+            let c1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Imul, size: GprSize::B64 },
+                &[use_any(alo), use_any(bhi), def_tied(c1, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Add, size: GprSize::B64 },
+                &[use_any(wide_hi), use_any(c1), def_tied(dhi, 0)],
+            );
+        }
+        (false, true) => {
+            let c2 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Imul, size: GprSize::B64 },
+                &[use_any(ahi), use_any(blo), def_tied(c2, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Add, size: GprSize::B64 },
+                &[use_any(wide_hi), use_any(c2), def_tied(dhi, 0)],
+            );
+        }
+        (false, false) => {
+            let c1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Imul, size: GprSize::B64 },
+                &[use_any(alo), use_any(bhi), def_tied(c1, 0)],
+            );
+            let c2 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Imul, size: GprSize::B64 },
+                &[use_any(ahi), use_any(blo), def_tied(c2, 0)],
+            );
+            let sum1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Add, size: GprSize::B64 },
+                &[use_any(wide_hi), use_any(c1), def_tied(sum1, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Add, size: GprSize::B64 },
+                &[use_any(sum1), use_any(c2), def_tied(dhi, 0)],
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use wz_ir::{ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId};
@@ -281,6 +420,26 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.kind, MKind::SetCc { cc: Cc::A })),
             "i1 Slt (-1 < 0 iff 1 > 0) must emit SetCc(Cc::A)"
+        );
+    }
+
+    #[test]
+    fn i128_widening_mul_elides_zero_high_half_imuls() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let a = fb.cast(Opcode::ZExt, ps[0], TypeId::I128);
+                let b = fb.cast(Opcode::ZExt, ps[1], TypeId::I128);
+                let prod = fb.binop(Opcode::Mul, InstFlags::NONE, a, b);
+                fb.ret(&[prod]);
+            },
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I128],
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::AluRR { op: AluOp::Imul, .. })),
+            "widening u64->u128 multiply must not emit dead cross-term imulq"
         );
     }
 }

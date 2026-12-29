@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn stage_executable_copies_to_isolated_revision_inode() {
         let dir = crate::chores::burrow::scratch_den("stage-exe");
-        let src = dir.join("app");
+        let src = exe_path(&dir, "app");
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             fs::copy("/usr/bin/true", &src).unwrap();
             let status = Command::new("/usr/bin/codesign")

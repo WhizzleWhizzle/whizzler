@@ -16,13 +16,14 @@ use crate::CodegenError;
 use crate::enc::Assembler;
 use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{EvexMask, Gpr, GprRm, GprSize, Mem, VecReg, VecRm, VecWidth};
+use crate::frame::FrameLayout;
 use crate::regs::SCRATCH_KREG;
-use crate::vcode::VecArithOp;
+use crate::vcode::{VAddr, VecArithOp};
 
 use super::shuffle::{
     emit_evex_rr, emit_evex_vpshufb_rr, emit_evex_vshufi32x4, emit_vec_mov, emit_vec_zero,
 };
-use super::{VEC_SCRATCH, splat_lane_bytes, vec_op};
+use super::{VEC_SCRATCH, addr_op_count, resolve_vaddr, splat_lane_bytes, vec_op};
 
 // =============================================================================
 // Raw SSE4.1 / VEX3 / EVEX reg-reg rounding helpers
@@ -1269,5 +1270,301 @@ pub(super) fn emit_v512_i8_shift(
     }
 
     asm.evex_vpord(evex, dst, t1, VecRm::Reg(t2))?;
+    Ok(())
+}
+
+/// Emits a zero-extending vector load (`(v)pmovzxbd` / `vpmovzxbw` / `vpmovzxwd`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_load_zext(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    frame: &FrameLayout,
+    width: VecWidth,
+    src_lane: LaneType,
+    dst_lane: LaneType,
+    addr: VAddr,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let mem = resolve_vaddr(addr, alloc, inst_id, frame)?;
+    let (dst, _) = vec_op(alloc, inst_id, addr_op_count(addr))?;
+    match (src_lane, dst_lane) {
+        (LaneType::I8, LaneType::I32) => {
+            if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) {
+                asm.vpmovzxbd(width, dst, VecRm::Mem(mem))?;
+            } else if width == VecWidth::V128 && f.sse41 {
+                asm.pmovzxbd(dst, VecRm::Mem(mem))?;
+            } else {
+                return Err(CodegenError::unsupported("VecLoadZext I8->I32"));
+            }
+        }
+        (LaneType::I8, LaneType::I16) if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) => {
+            asm.vpmovzxbw(width, dst, VecRm::Mem(mem))?;
+        }
+        (LaneType::I16, LaneType::I32) if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) => {
+            asm.vpmovzxwd(width, dst, VecRm::Mem(mem))?;
+        }
+        _ => return Err(CodegenError::unsupported("VecLoadZext lane conversion")),
+    }
+    Ok(())
+}
+
+/// Emits a constant-count per-lane vector shift (`(v)psllw/d/q`, `(v)psrlw/d/q`, `(v)psraw/d`,
+/// plus compact 2-3 instruction `I64` `AShr` sequences avoiding variable-shift emulation).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_shift_imm(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    op: VecArithOp,
+    width: VecWidth,
+    lane: LaneType,
+    imm: u8,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (src, _) = vec_op(alloc, inst_id, 0)?;
+    let (dst, _) = vec_op(alloc, inst_id, 1)?;
+    let use_vex = f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2());
+    if op == VecArithOp::AShr && lane == LaneType::I64 {
+        let k = imm & 63;
+        if k == 0 {
+            if dst != src {
+                emit_vec_mov(asm, width, dst, src, f)?;
+            }
+        } else if k == 63 {
+            // Sign-bit broadcast per 64-bit lane: arithmetic-shift each 32-bit half by 31
+            // and duplicate the high dword (`[1, 1, 3, 3]` = `0xF5`) into both halves.
+            if use_vex {
+                asm.vpsrad_imm(width, dst, src, 31)?;
+                asm.vpshufd(width, dst, VecRm::Reg(dst), 0xF5)?;
+            } else {
+                if dst != src {
+                    emit_vec_mov(asm, width, dst, src, f)?;
+                }
+                asm.psrad_imm(dst, 31)?;
+                asm.pshufd(dst, VecRm::Reg(dst), 0xF5)?;
+            }
+        } else {
+            // Exact constant arithmetic right shift via unsigned bias:
+            // `x >>s k == ((x ^ 2^63) >>u k) - (2^63 >>u k)` for all 64-bit signed `x` and `1 <= k <= 62`.
+            let sign_bit = 1u64 << 63;
+            let shifted_bias = sign_bit >> k;
+            let bias_lbl = asm.add_const_pool(
+                width.bytes(),
+                splat_lane_bytes(width, LaneType::I64, sign_bit),
+            );
+            let sub_lbl = asm.add_const_pool(
+                width.bytes(),
+                splat_lane_bytes(width, LaneType::I64, shifted_bias),
+            );
+            let bias_mem = VecRm::Mem(Mem::rip_label(bias_lbl));
+            let sub_mem = VecRm::Mem(Mem::rip_label(sub_lbl));
+            if use_vex {
+                asm.vpxor(width, dst, src, bias_mem)?;
+                asm.vpsrlq_imm(width, dst, dst, k)?;
+                asm.vpsubq(width, dst, dst, sub_mem)?;
+            } else {
+                if dst != src {
+                    emit_vec_mov(asm, width, dst, src, f)?;
+                }
+                asm.pxor(dst, bias_mem)?;
+                asm.psrlq_imm(dst, k)?;
+                asm.psubq(dst, sub_mem)?;
+            }
+        }
+        return Ok(());
+    }
+    if use_vex {
+        match (op, lane) {
+            (VecArithOp::Shl, LaneType::I16) => asm.vpsllw_imm(width, dst, src, imm)?,
+            (VecArithOp::Shl, LaneType::I32) => asm.vpslld_imm(width, dst, src, imm)?,
+            (VecArithOp::Shl, LaneType::I64) => asm.vpsllq_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I16) => asm.vpsrlw_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I32) => asm.vpsrld_imm(width, dst, src, imm)?,
+            (VecArithOp::LShr, LaneType::I64) => asm.vpsrlq_imm(width, dst, src, imm)?,
+            (VecArithOp::AShr, LaneType::I16) => asm.vpsraw_imm(width, dst, src, imm)?,
+            (VecArithOp::AShr, LaneType::I32) => asm.vpsrad_imm(width, dst, src, imm)?,
+            _ => return Err(CodegenError::unsupported("VecShiftImm op/lane")),
+        }
+    } else {
+        if dst != src {
+            emit_vec_mov(asm, width, dst, src, f)?;
+        }
+        match (op, lane) {
+            (VecArithOp::Shl, LaneType::I16) => asm.psllw_imm(dst, imm)?,
+            (VecArithOp::Shl, LaneType::I32) => asm.pslld_imm(dst, imm)?,
+            (VecArithOp::Shl, LaneType::I64) => asm.psllq_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I16) => asm.psrlw_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I32) => asm.psrld_imm(dst, imm)?,
+            (VecArithOp::LShr, LaneType::I64) => asm.psrlq_imm(dst, imm)?,
+            (VecArithOp::AShr, LaneType::I16) => asm.psraw_imm(dst, imm)?,
+            (VecArithOp::AShr, LaneType::I32) => asm.psrad_imm(dst, imm)?,
+            _ => return Err(CodegenError::unsupported("VecShiftImm SSE op/lane")),
+        }
+    }
+    Ok(())
+}
+
+/// Emits a single `(v)pmuludq` for widening 32x32->64 vector multiply.
+pub(super) fn emit_vec_mul_low32_to_64(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    width: VecWidth,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    let (rhs, _) = vec_op(alloc, inst_id, 1)?;
+    let (dst, _) = vec_op(alloc, inst_id, 2)?;
+    if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) {
+        asm.vpmuludq(width, dst, lhs, VecRm::Reg(rhs))?;
+    } else {
+        let src_rhs = if dst == lhs {
+            rhs
+        } else if dst == rhs {
+            lhs
+        } else {
+            emit_vec_mov(asm, width, dst, lhs, f)?;
+            rhs
+        };
+        asm.pmuludq(dst, VecRm::Reg(src_rhs))?;
+    }
+    Ok(())
+}
+
+/// Emits `(v)cmpss` / `(v)cmpsd` producing an XMM lane mask without touching EFLAGS or GPRs.
+pub(super) fn emit_scalar_fp_cmp_mask(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    imm: u8,
+    double: bool,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    let (rhs, _) = vec_op(alloc, inst_id, 1)?;
+    let (dst, _) = vec_op(alloc, inst_id, 2)?;
+    if f.supports_avx() {
+        if double {
+            asm.vcmpsd(dst, lhs, VecRm::Reg(rhs), imm)?;
+        } else {
+            asm.vcmpss(dst, lhs, VecRm::Reg(rhs), imm)?;
+        }
+    } else {
+        let src_rhs = if dst == lhs {
+            rhs
+        } else if dst != rhs {
+            asm.movaps_rm(dst, VecRm::Reg(lhs))?;
+            rhs
+        } else {
+            asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(rhs))?;
+            asm.movaps_rm(dst, VecRm::Reg(lhs))?;
+            VEC_SCRATCH
+        };
+        if double {
+            asm.cmpsd(dst, VecRm::Reg(src_rhs), imm)?;
+        } else {
+            asm.cmpss(dst, VecRm::Reg(src_rhs), imm)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits pure-XMM scalar FP blend (`zero_arm`: `0` = full blend, `1` = `mask & tv`, `2` = `~mask & fv`).
+pub(super) fn emit_scalar_fp_blend(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    double: bool,
+    zero_arm: u8,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (mask, _) = vec_op(alloc, inst_id, 0)?;
+    if zero_arm == 1 {
+        let (tv, _) = vec_op(alloc, inst_id, 1)?;
+        let (dst, _) = vec_op(alloc, inst_id, 2)?;
+        if f.supports_avx() {
+            asm.vandps(VecWidth::V128, dst, mask, VecRm::Reg(tv))?;
+        } else {
+            let rhs = if dst == mask {
+                tv
+            } else if dst == tv {
+                mask
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                tv
+            };
+            if double {
+                asm.andpd(dst, VecRm::Reg(rhs))?;
+            } else {
+                asm.andps(dst, VecRm::Reg(rhs))?;
+            }
+        }
+        return Ok(());
+    }
+    if zero_arm == 2 {
+        let (fv, _) = vec_op(alloc, inst_id, 1)?;
+        let (dst, _) = vec_op(alloc, inst_id, 2)?;
+        if f.supports_avx() {
+            asm.vandnps(VecWidth::V128, dst, mask, VecRm::Reg(fv))?;
+        } else if dst == mask {
+            if double {
+                asm.andnpd(dst, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(dst, VecRm::Reg(fv))?;
+            }
+        } else if dst != fv {
+            asm.movaps_rm(dst, VecRm::Reg(mask))?;
+            if double {
+                asm.andnpd(dst, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(dst, VecRm::Reg(fv))?;
+            }
+        } else {
+            asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(mask))?;
+            if double {
+                asm.andnpd(VEC_SCRATCH, VecRm::Reg(fv))?;
+            } else {
+                asm.andnps(VEC_SCRATCH, VecRm::Reg(fv))?;
+            }
+            asm.movaps_rm(dst, VecRm::Reg(VEC_SCRATCH))?;
+        }
+        return Ok(());
+    }
+    let (tv, _) = vec_op(alloc, inst_id, 1)?;
+    let (fv, _) = vec_op(alloc, inst_id, 2)?;
+    let (dst, _) = vec_op(alloc, inst_id, 3)?;
+    if f.supports_avx() {
+        if double {
+            asm.vblendvpd(VecWidth::V128, dst, fv, VecRm::Reg(tv), mask)?;
+        } else {
+            asm.vblendvps(VecWidth::V128, dst, fv, VecRm::Reg(tv), mask)?;
+        }
+    } else {
+        asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(mask))?;
+        if double {
+            asm.andnpd(VEC_SCRATCH, VecRm::Reg(fv))?;
+            if dst == mask {
+                asm.andpd(dst, VecRm::Reg(tv))?;
+            } else if dst == tv {
+                asm.andpd(dst, VecRm::Reg(mask))?;
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                asm.andpd(dst, VecRm::Reg(tv))?;
+            }
+            asm.orpd(dst, VecRm::Reg(VEC_SCRATCH))?;
+        } else {
+            asm.andnps(VEC_SCRATCH, VecRm::Reg(fv))?;
+            if dst == mask {
+                asm.andps(dst, VecRm::Reg(tv))?;
+            } else if dst == tv {
+                asm.andps(dst, VecRm::Reg(mask))?;
+            } else {
+                asm.movaps_rm(dst, VecRm::Reg(mask))?;
+                asm.andps(dst, VecRm::Reg(tv))?;
+            }
+            asm.orps(dst, VecRm::Reg(VEC_SCRATCH))?;
+        }
+    }
     Ok(())
 }

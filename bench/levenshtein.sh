@@ -53,7 +53,7 @@ except ValueError:
     slots = []
 print(next((s["toolchain"] for s in slots if s.get("toolchain")), ""))' || true)"
   fi
-  BENCH_TOOLCHAIN="${BENCH_TOOLCHAIN:-nightly-2026-11-13}"
+  BENCH_TOOLCHAIN="${BENCH_TOOLCHAIN:-1.101.0}"
 fi
 
 CLEANUP=0

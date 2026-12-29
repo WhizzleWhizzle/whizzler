@@ -55,12 +55,14 @@ pub struct SmallConstLoopUnrollPass;
 enum UnrollShape {
     /// `hdr` tests exit condition (`Branch(cond, body0, exit_bb)`), `latch` jumps to `hdr`.
     TopTested { body0: BlockId },
+    /// `hdr` holds body + exit test (`Branch(cond, latch, exit_bb)`), `latch` is empty `Jump(hdr)`.
+    BottomTestedHdr { body0: BlockId },
     /// `latch` tests backedge condition (`Branch(cond, hdr, exit_bb)`).
     BottomTested,
 }
 
 struct SmallUnrollPlan {
-    pre: BlockId,
+    outside_preds: Vec<BlockId>,
     hdr: BlockId,
     latch: BlockId,
     exit_bb: BlockId,
@@ -97,7 +99,6 @@ impl FunctionPass for SmallConstLoopUnrollPass {
         if cfg_opt.level != OptLevel::Aggressive
             || func.meta.cold
             || func.blocks.len() < 3
-            || func.name.ends_with(".__wz_v3")
         {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -600,30 +601,33 @@ fn analyze_loop(
     let latch = lp.latches[0];
     let loop_set: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
     let hdr_preds = cfg.preds(hdr);
-    if hdr_preds.len() != 2 {
+    let outside_preds: Vec<BlockId> = hdr_preds
+        .iter()
+        .copied()
+        .filter(|&p| !loop_set.contains(&p))
+        .collect();
+    if outside_preds.is_empty()
+        || !hdr_preds.contains(&latch)
+        || hdr_preds.len() != outside_preds.len() + 1
+    {
         return None;
     }
-    let pre = if hdr_preds[0] == latch && !loop_set.contains(&hdr_preds[1]) {
-        hdr_preds[1]
-    } else if hdr_preds[1] == latch && !loop_set.contains(&hdr_preds[0]) {
-        hdr_preds[0]
-    } else {
-        return None;
-    };
-    let pre_term = func.blocks[pre.index()].last_inst;
-    if !pre_term.is_valid() {
-        return None;
-    }
-    let pti = func.insts[pre_term.index()];
-    match pti.op {
-        Opcode::Jump if BlockId::new(func.inst_raw_operands(&pti)[0]) == hdr => {}
-        Opcode::Branch => {
-            let pops = func.inst_raw_operands(&pti);
-            if pops.len() < 3 || (BlockId::new(pops[1]) == hdr) == (BlockId::new(pops[2]) == hdr) {
-                return None;
-            }
+    for &pre in &outside_preds {
+        let pre_term = func.blocks[pre.index()].last_inst;
+        if !pre_term.is_valid() {
+            return None;
         }
-        _ => return None,
+        let pti = func.insts[pre_term.index()];
+        match pti.op {
+            Opcode::Jump if BlockId::new(func.inst_raw_operands(&pti)[0]) == hdr => {}
+            Opcode::Branch => {
+                let pops = func.inst_raw_operands(&pti);
+                if pops.len() < 3 || (BlockId::new(pops[1]) == hdr) == (BlockId::new(pops[2]) == hdr) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     }
 
     // Collect loop instruction count and reject forbidden ops.
@@ -656,27 +660,46 @@ fn analyze_loop(
         }
     }
 
-    // Collect header PHIs.
+    // Collect header PHIs (all outside predecessors must pass the same incoming value, or
+    // the same constant integer for the IV PHI which is re-materialized per unrolled iteration).
     let mut hdr_phis: Vec<(InstId, ValueId, ValueId, ValueId)> = Vec::new();
+    let mut phi_const_only: Vec<bool> = Vec::new();
     for iid in func.block_insts(hdr) {
         let inst = func.insts[iid.index()];
         if inst.op != Opcode::Phi {
             break;
         }
         let ops = func.inst_raw_operands(&inst);
-        if ops.len() != 4 {
+        if ops.len() != hdr_preds.len() * 2 {
             return None;
         }
-        let (b0, v0) = (BlockId::new(ops[0]), ValueId::new(ops[1]));
-        let (b1, v1) = (BlockId::new(ops[2]), ValueId::new(ops[3]));
-        let (init_v, back_v) = if b0 == pre && b1 == latch {
-            (v0, v1)
-        } else if b0 == latch && b1 == pre {
-            (v1, v0)
-        } else {
-            return None;
-        };
-        hdr_phis.push((iid, inst.result, init_v, back_v));
+        let (mut back_v, mut init_v, mut init_const, mut same_id) = (None, None, None, true);
+        for &[b_raw, v_raw] in ops.as_chunks::<2>().0 {
+            let (b, v) = (BlockId::new(b_raw), ValueId::new(v_raw));
+            if b == latch {
+                if back_v.replace(v).is_some() {
+                    return None;
+                }
+            } else if outside_preds.contains(&b) {
+                match init_v {
+                    None => {
+                        init_v = Some(v);
+                        init_const = eval_const_int(func, v, 0);
+                    }
+                    Some(prev) if prev == v => {}
+                    Some(_) => {
+                        if init_const != Some(eval_const_int(func, v, 0)?) {
+                            return None;
+                        }
+                        same_id = false;
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+        hdr_phis.push((iid, inst.result, init_v?, back_v?));
+        phi_const_only.push(!same_id);
     }
     if hdr_phis.is_empty() {
         return None;
@@ -695,9 +718,11 @@ fn analyze_loop(
         if hdr == latch {
             return None;
         }
-        let (body0, exit_bb, cond, cont_on_true) =
-            ptr_bound::match_top_tested_hdr(func, cfg, &loop_set, hdr, hdr_term)?;
-        shapes.push((UnrollShape::TopTested { body0 }, hdr, exit_bb, cond, cont_on_true));
+        let empty_latch = (lp.blocks.len() == 2 && func.blocks[latch.index()].first_inst == latch_term)
+            .then_some(latch);
+        let (shape, exit_bb, cond, cont_on_true) =
+            ptr_bound::match_header_test(func, cfg, &loop_set, hdr, hdr_term, empty_latch)?;
+        shapes.push((shape, hdr, exit_bb, cond, cont_on_true));
     } else if lti.op == Opcode::Branch {
         let lops = func.inst_raw_operands(&lti);
         if lops.len() < 3 {
@@ -718,10 +743,10 @@ fn analyze_loop(
         // Pre-`LoopRotatePass` early-break loops (e.g. `httparse`'s 8-byte tail loop)
         // test the bound in `hdr` while `latch` branches back to `hdr` or to a break block.
         if hdr != latch
-            && let Some((body0, exit_bb, hcond, hcont)) =
-                ptr_bound::match_top_tested_hdr(func, cfg, &loop_set, hdr, hdr_term)
+            && let Some((shape, exit_bb, hcond, hcont)) =
+                ptr_bound::match_header_test(func, cfg, &loop_set, hdr, hdr_term, None)
         {
-            shapes.push((UnrollShape::TopTested { body0 }, hdr, exit_bb, hcond, hcont));
+            shapes.push((shape, hdr, exit_bb, hcond, hcont));
         }
     } else {
         return None;
@@ -749,7 +774,7 @@ fn analyze_loop(
                 if w != end_w { continue; }
                 let matches_tested = match shape {
                     UnrollShape::TopTested { .. } => tested_val == phi_val,
-                    UnrollShape::BottomTested => tested_val == back_v || tested_val == phi_val,
+                    UnrollShape::BottomTested | UnrollShape::BottomTestedHdr { .. } => tested_val == back_v || tested_val == phi_val,
                 };
                 if !matches_tested { continue; }
                 let Some((init_c, iw)) = eval_const_int(func, init_v, 0) else { continue; };
@@ -771,7 +796,7 @@ fn analyze_loop(
                         }
                         t
                     }
-                    UnrollShape::BottomTested => {
+                    UnrollShape::BottomTested | UnrollShape::BottomTestedHdr { .. } => {
                         let tests_next = tested_val == back_v;
                         let mut cur = init_c & mask;
                         let mut t = None;
@@ -803,6 +828,9 @@ fn analyze_loop(
         }
     }
     let (shape, exit_src, exit_bb, iv_idx, iv_ty, iv_init, iv_step, trip) = matched?;
+    if phi_const_only.iter().enumerate().any(|(i, &c)| c && i != iv_idx) {
+        return None;
+    }
     if recursive
         && (total_insts.saturating_mul(trip) > MAX_RECURSIVE_EXPANSION
             || lp
@@ -893,7 +921,7 @@ fn analyze_loop(
         && !(lp.children.is_empty()
             && cold_tiers.tier(hdr) == Tier::Hot
             && total_insts * trip <= 288
-            && arch == wz_target::Arch::AArch64
+            && matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && (reverse_product::matches(func, lp, iv) || bit_scan::matches(func, lp, iv)))
     {
         let iv = hdr_phis[iv_idx].1;
@@ -924,7 +952,10 @@ fn analyze_loop(
         }
     }
     if trip == 0 {
-        if matches!(shape, UnrollShape::BottomTested) || cfg.preds(exit_bb).contains(&pre) {
+        if outside_preds.len() != 1
+            || !matches!(shape, UnrollShape::TopTested { .. })
+            || cfg.preds(exit_bb).contains(&outside_preds[0])
+        {
             return None;
         }
     } else if total_insts.saturating_mul(trip) > if late { 864 } else { MAX_EXPANDED_INSTS } {
@@ -945,7 +976,7 @@ fn analyze_loop(
             .blocks
             .iter()
             .any(|b| func.blocks[b.index()].region.is_valid());
-    let can_share = arch == wz_target::Arch::AArch64
+    let can_share = matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
         && ptr_iv_opt.is_none()
         && lp.children.is_empty()
         && (2..=4).contains(&trip)
@@ -955,7 +986,7 @@ fn analyze_loop(
             .iter()
             .any(|b| func.blocks[b.index()].region.is_valid());
     let mask_only = matches!(search, MaskSearch::LateOnly);
-    let masks = if can_share
+    let masks = if can_share && arch == wz_target::Arch::AArch64
         && iv_step == 1
         && hdr_phis.len() == 1
         && total_insts <= 32
@@ -1140,7 +1171,7 @@ fn analyze_loop(
     }
 
     Some(SmallUnrollPlan {
-        pre,
+        outside_preds,
         hdr,
         latch,
         exit_bb,
@@ -1325,19 +1356,20 @@ fn emit_unrolled_small_loop(func: &mut Function, plan: &SmallUnrollPlan) {
     }
     let loop_set: FxHashSet<BlockId> = plan.blocks.iter().copied().collect();
     let exit_src = match plan.shape {
-        UnrollShape::TopTested { .. } => plan.hdr,
+        UnrollShape::TopTested { .. } | UnrollShape::BottomTestedHdr { .. } => plan.hdr,
         UnrollShape::BottomTested => plan.latch,
     };
 
     // Fast path for `trip == 0` (TopTested): bypass the loop completely.
     if plan.trip == 0 {
-        replace_terminator_target(func, plan.pre, plan.hdr, plan.exit_bb);
-        remove_phi_incoming(func, plan.hdr, plan.pre);
+        let pre = plan.outside_preds[0];
+        replace_terminator_target(func, pre, plan.hdr, plan.exit_bb);
+        remove_phi_incoming(func, plan.hdr, pre);
         let mut init_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
         for &(_, phi_val, init_v, _) in &plan.hdr_phis {
             init_map.insert(phi_val, init_v);
         }
-        rewrite_exit_uses(func, &loop_set, plan, exit_src, plan.pre, &init_map);
+        rewrite_exit_uses(func, &loop_set, plan, exit_src, pre, &init_map);
         return;
     }
 
@@ -1360,8 +1392,10 @@ fn emit_unrolled_small_loop(func: &mut Function, plan: &SmallUnrollPlan) {
     }
 
     let iter0_entry = iter_bmaps[0][&plan.hdr];
-    replace_terminator_target(func, plan.pre, plan.hdr, iter0_entry);
-    remove_phi_incoming(func, plan.hdr, plan.pre);
+    for &pre in &plan.outside_preds {
+        replace_terminator_target(func, pre, plan.hdr, iter0_entry);
+        remove_phi_incoming(func, plan.hdr, pre);
+    }
 
     let exits = plan.side_values.prepare(func);
     let mut cur_iv = plan.iv_init;
@@ -1436,7 +1470,8 @@ fn emit_unrolled_small_loop(func: &mut Function, plan: &SmallUnrollPlan) {
                 if iid == orig_last {
                     // Emit rewritten terminator for `dst_bb`.
                     if orig_bb == plan.hdr
-                        && let UnrollShape::TopTested { body0 } = plan.shape
+                        && let UnrollShape::TopTested { body0 }
+                        | UnrollShape::BottomTestedHdr { body0 } = plan.shape
                     {
                         let tgt = bmap[&body0];
                         let (ops_start, ops_len) = func.push_operands(&[tgt.raw()]);

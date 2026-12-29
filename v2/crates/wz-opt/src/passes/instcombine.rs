@@ -2969,9 +2969,9 @@ fn try_combine_inst(
                     return Some(act);
                 }
             }
-            // SWAR `skip_to_escape` combine: `((a & !x) | (b & !(x ^ C))) & M` when `(C & M) == 0`.
+            // `And(AShr(x, k), low_mask) -> LShr(x, k)` + SWAR `skip_to_escape` combine.
             if bits >= 2
-                && let Some(act) = try_fold_swar_and_or(func, res_ty, bits, a, b, ca, cb)
+                && let Some(act) = try_fold_and_wave23(func, res_ty, bits, a, b, ca, cb)
             {
                 return Some(act);
             }

@@ -1270,6 +1270,7 @@ pub unsafe extern "C" fn wz_core_check_object(
 /// the process environment (no-op otherwise).
 #[unsafe(no_mangle)]
 pub extern "C" fn wz_live_agent_bootstrap() {
+    #[cfg(unix)]
     wz_patcher::live_loader::agent::start_from_env();
 }
 

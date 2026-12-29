@@ -470,10 +470,6 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
         let sz = u32::from(matches!(arr, VArr::S2 | VArr::S4));
         return two_misc(u32::from(op == Fcvtn2), 0, sz, 0b10110, rd, rn);
     }
-    if op == FcmgtZero && matches!(arr, VArr::H4 | VArr::H8) {
-        // FP16 two-register miscellaneous uses a separate opcode space.
-        return 0x0ef8_c800 | (q << 30) | (rn.hw() << 5) | rd.hw();
-    }
     // FP: (U, size_hi, opcode); size = size_hi:sz
     let (u, hi, opcode) = match op {
         Fabs => (0, 1, 0b01111),
@@ -507,7 +503,11 @@ fn enc_vec_unary(c: &mut Chk, op: VecUnOp, arr: VArr, rd: VReg, rn: VReg) -> u32
         FcmleZero => (1, 1, 0b01101),
         _ => unreachable!(),
     };
-    c.req(matches!(arr, VArr::S2 | VArr::S4 | VArr::D2), "FP vector operation requires 2S/4S/2D");
+    if matches!(arr, VArr::H4 | VArr::H8) {
+        // FP16 two-register miscellaneous shifts the 2S base by `0x0058_0000`.
+        return two_misc(q, u, hi << 1, opcode, rd, rn) | 0x0058_0000;
+    }
+    c.req(matches!(arr, VArr::S2 | VArr::S4 | VArr::D2), "FP vector operation requires 4H/8H/2S/4S/2D");
     let sz = u32::from(arr == VArr::D2);
     two_misc(q, u, (hi << 1) | sz, opcode, rd, rn)
 }

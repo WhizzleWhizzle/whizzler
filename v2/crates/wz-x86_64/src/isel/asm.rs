@@ -3,17 +3,15 @@
 
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
-use wz_target::CallingConv;
 use crate::CodegenError;
 use crate::enc::regs::{Gpr, GprSize, KReg, SymRef, VecReg, VecWidth};
-use crate::regs::{
-    SCRATCH_VEC_IDX, call_clobbers, call_clobbers_for_target, preg_gpr, preg_k, preg_xmm,
-    preg_ymm, preg_zmm, vec_reg_of,
-};
+use crate::regs::{SCRATCH_VEC_IDX, preg_gpr, preg_k, preg_xmm, preg_ymm, preg_zmm, vec_reg_of};
 use crate::vcode::{
     AsmBinOp, AsmInst, AsmOperand, AsmPrefixes, AsmRegRef, AsmUnOp, AsmVecBinImmOp, AsmVecBinOp,
     AsmVecRegRef, AsmVecTernImmOp, AsmVecTernOp, AsmZeroOp, InlineAsmData, MKind, def_any, use_any,
 };
+#[path = "asm_late.rs"]
+pub(super) mod asm_late;
 #[path = "asm_x86_cf.rs"]
 mod asm_x86_cf;
 #[path = "asm_x86_ext2.rs"]
@@ -26,6 +24,8 @@ pub(crate) mod asm_br;
 enum ParsedConstraint {
     AnyReg(RegClass),
     RegAbcd,
+    KReg { allow_k0: bool },
+    FixedKReg(KReg),
     FixedGpr(Gpr, GprSize),
     FixedVec(PReg, RegClass),
 }
@@ -34,6 +34,7 @@ enum ParsedConstraint {
 pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: GprSize },
     Vec { op_idx: u16, default_width: VecWidth },
+    FixedKReg(KReg),
     Const(i128),
     Sym(SymRef),
 }
@@ -82,50 +83,14 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     };
     let mut token_out_vregs: Vec<(VReg, TypeId)> = Vec::new();
 
-    // Parse clobber list BEFORE operand assignment so `reg_abcd` output selection avoids
-    // explicitly clobbered GPRs.
-    let mut clobber_set = PRegSet::empty();
-    let mut explicit_clobber_gprs = PRegSet::empty();
-    for clob in &asm.clobbers {
-        let norm = normalize_constraint_str(clob);
-        if norm.is_empty() {
-            continue;
-        }
-        match norm.as_str() {
-            "cc" | "memory" | "dirflag" | "fpsr" | "flags" => {}
-            "c" | "c-unwind" | "system" | "system-unwind" => {
-                clobber_set = clobber_set.union(call_clobbers_for_target(
-                    &ctx.mi.module.target,
-                    CallingConv::C,
-                    ctx.features,
-                ));
-            }
-            "sysv64" | "sysv64-unwind" => {
-                clobber_set = clobber_set.union(call_clobbers(CallingConv::SysV64, ctx.features));
-            }
-            "win64" | "win64-unwind" | "efiapi" => {
-                clobber_set = clobber_set.union(call_clobbers(CallingConv::Win64, ctx.features));
-            }
-            other => {
-                if let Some((g, _)) = parse_gpr_name(other) {
-                    let p = preg_gpr(g);
-                    clobber_set.insert(p);
-                    explicit_clobber_gprs.insert(p);
-                } else if let Some((p, _)) = parse_vec_name(other, ctx)? {
-                    clobber_set.insert(p);
-                } else {
-                    return Err(CodegenError::unsupported(&format!(
-                        "inline asm clobber `{clob}`"
-                    )));
-                }
-            }
-        }
-    }
+    let parsed_clobs = asm_late::parse_x86_clobbers(&asm.clobbers, ctx, "inline asm")?;
+    let mut clobber_set = parsed_clobs.clobber_set;
+    let explicit_clobber_gprs = parsed_clobs.explicit_clobber_gprs;
+    let early_clobber_gprs = parsed_clobs.early_clobber_gprs;
 
-    // Pre-collect explicitly fixed GPRs and vector banks so `reg_abcd` and literal-register
-    // guards pick non-conflicting registers.
-    let mut fixed_gprs_used = PRegSet::empty();
-    let mut fixed_vec_banks: u32 = 0;
+    let mut explicit_fixed_gprs = PRegSet::empty();
+    let mut explicit_fixed_vec_banks: u32 = 0;
+    let mut used_kregs: u8 = parsed_clobs.explicit_clobber_kregs | asm_late::template_literal_kregs(&asm.template);
     for op in &asm.operands {
         let cstr = match op {
             AsmOperandKind::In { constraint, .. }
@@ -137,49 +102,52 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         };
         if let Some(c) = cstr {
             match parse_constraint(c, ctx) {
-                Ok(ParsedConstraint::FixedGpr(g, _)) => {
-                    fixed_gprs_used.insert(preg_gpr(g));
-                }
+                Ok(ParsedConstraint::FixedGpr(g, _)) => { explicit_fixed_gprs.insert(preg_gpr(g)); }
                 Ok(ParsedConstraint::FixedVec(p, _)) => {
-                    if let Some((vr, _)) = vec_reg_of(p)
-                        && vr.enc() < 32
-                    {
-                        fixed_vec_banks |= 1u32 << vr.enc();
-                    }
+                    if let Some((vr, _)) = vec_reg_of(p) && vr.enc() < 32 { explicit_fixed_vec_banks |= 1u32 << vr.enc(); }
                 }
+                Ok(ParsedConstraint::FixedKReg(k)) => { used_kregs |= 1u8 << k.enc(); }
                 _ => {}
             }
         }
     }
-
-    let mut m_ops: Vec<Operand> = Vec::new();
-    let mut arg_slots: Vec<ArgSlot> = Vec::with_capacity(asm.operands.len());
-    let mut out_cursor = 0usize;
-
-    let mut take_out_vreg = |class: RegClass, ty: TypeId, ctx: &mut LowerCtx<'_>| -> VReg {
-        if ty == TypeId::VOID {
-            return ctx.vcode.new_vreg(class);
-        }
-        let idx = out_cursor;
-        out_cursor += 1;
-        result_vregs.get(idx).copied().unwrap_or_else(|| ctx.vcode.new_vreg(class))
-    };
-
-    let template_has_cmpxchg = template_mentions_cmpxchg(&asm.template);
+    let mut abcd_used = explicit_fixed_gprs;
+    let implicit_abcd_avoid = asm_late::template_implicit_abcd_avoid(&asm.template);
     let pick_abcd = |used: &mut PRegSet, exclude: PRegSet| -> Result<Gpr, CodegenError> {
         for g in [Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::Rbx] {
-            if template_has_cmpxchg && g == Gpr::Rax {
-                continue;
-            }
             let p = preg_gpr(g);
-            if !used.contains(p) && !exclude.contains(p) {
+            if !used.contains(p) && !exclude.contains(p) && !implicit_abcd_avoid.contains(p) {
                 used.insert(p);
                 return Ok(g);
             }
         }
-        Err(CodegenError::unsupported(
-            "inline asm exhausted available `reg_abcd` registers",
-        ))
+        Err(CodegenError::unsupported("inline asm exhausted available `reg_abcd` registers"))
+    };
+    let pick_kreg = |used: &mut u8, allow_k0: bool| -> Result<KReg, CodegenError> {
+        let start = if allow_k0 { 0u8 } else { 1u8 };
+        for n in start..7u8 {
+            if (*used & (1u8 << n)) == 0 {
+                *used |= 1u8 << n;
+                return Ok(KReg::from_enc(n).unwrap());
+            }
+        }
+        Err(CodegenError::unsupported("inline asm exhausted available `kreg` registers"))
+    };
+    let kmov_width_for = |ty: TypeId| match ty {
+        TypeId::I1 | TypeId::I8 | TypeId::I16 => super::asm_x86_ext::asm_x86_avx512::KMovWidth::W,
+        TypeId::I32 => super::asm_x86_ext::asm_x86_avx512::KMovWidth::D,
+        _ => super::asm_x86_ext::asm_x86_avx512::KMovWidth::Q,
+    };
+    let mut pre_insts: Vec<AsmInst> = Vec::new();
+    let mut post_insts: Vec<AsmInst> = Vec::new();
+    let mut m_ops: Vec<Operand> = Vec::new();
+    let mut arg_slots: Vec<ArgSlot> = Vec::with_capacity(asm.operands.len());
+    let mut out_cursor = 0usize;
+    let mut take_out_vreg = |class: RegClass, ty: TypeId, ctx: &mut LowerCtx<'_>| -> VReg {
+        if ty == TypeId::VOID { return ctx.vcode.new_vreg(class); }
+        let idx = out_cursor;
+        out_cursor += 1;
+        result_vregs.get(idx).copied().unwrap_or_else(|| ctx.vcode.new_vreg(class))
     };
 
     for op in &asm.operands {
@@ -200,15 +168,22 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                         )
                     }
                     ParsedConstraint::RegAbcd => {
-                        let g = pick_abcd(&mut fixed_gprs_used, PRegSet::empty())?;
+                        let g = pick_abcd(&mut abcd_used, early_clobber_gprs)?;
                         let idx = m_ops.len() as u16;
-                        (
-                            Constraint::Fixed(preg_gpr(g)),
-                            ArgSlot::Gpr {
-                                op_idx: idx,
-                                default_size: type_default_gpr_size(ty),
-                            },
-                        )
+                        (Constraint::Fixed(preg_gpr(g)), ArgSlot::Gpr { op_idx: idx, default_size: type_default_gpr_size(ty) })
+                    }
+                    ParsedConstraint::KReg { allow_k0 } => {
+                        let k = pick_kreg(&mut used_kregs, allow_k0)?;
+                        let idx = m_ops.len() as u16;
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        pre_insts.push(AsmInst::Ext(super::asm_x86_ext::ExtAsmInst::Avx512(super::asm_x86_ext::asm_x86_avx512::Avx512AsmInst::KMov { width: kmov_width_for(ty), dst_k: Some(k.enc()), src_k: None, gpr: Some(AsmRegRef::Op(idx)) })));
+                        (Constraint::AnyReg, ArgSlot::FixedKReg(k))
+                    }
+                    ParsedConstraint::FixedKReg(k) => {
+                        let idx = m_ops.len() as u16;
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        pre_insts.push(AsmInst::Ext(super::asm_x86_ext::ExtAsmInst::Avx512(super::asm_x86_ext::asm_x86_avx512::Avx512AsmInst::KMov { width: kmov_width_for(ty), dst_k: Some(k.enc()), src_k: None, gpr: Some(AsmRegRef::Op(idx)) })));
+                        (Constraint::AnyReg, ArgSlot::FixedKReg(k))
                     }
                     ParsedConstraint::FixedGpr(g, sz) => {
                         let idx = m_ops.len() as u16;
@@ -247,45 +222,35 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
             AsmOperandKind::Out { constraint, ty } | AsmOperandKind::LateOut { constraint, ty } => {
                 let is_late = matches!(op, AsmOperandKind::LateOut { .. });
                 let parsed = parse_constraint(constraint, ctx)?;
-                let (class, c, default_size) = match parsed {
-                    ParsedConstraint::AnyReg(cls) => {
-                        (cls, Constraint::AnyReg, type_default_gpr_size(*ty))
-                    }
+                let (class, c, default_size, fixed_k) = match parsed {
+                    ParsedConstraint::AnyReg(cls) => (cls, Constraint::AnyReg, type_default_gpr_size(*ty), None),
                     ParsedConstraint::RegAbcd => {
-                        let g = pick_abcd(&mut fixed_gprs_used, explicit_clobber_gprs)?;
-                        (
-                            RegClass::Gpr64,
-                            Constraint::Fixed(preg_gpr(g)),
-                            type_default_gpr_size(*ty),
-                        )
+                        let g = pick_abcd(&mut abcd_used, explicit_clobber_gprs)?;
+                        (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), type_default_gpr_size(*ty), None)
                     }
-                    ParsedConstraint::FixedGpr(g, sz) => {
-                        (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), sz)
+                    ParsedConstraint::KReg { allow_k0 } => {
+                        let k = pick_kreg(&mut used_kregs, allow_k0)?;
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        (RegClass::Gpr64, Constraint::AnyReg, GprSize::B64, Some(k))
                     }
-                    ParsedConstraint::FixedVec(p, cls) => {
-                        (cls, Constraint::Fixed(p), GprSize::B64)
+                    ParsedConstraint::FixedKReg(k) => {
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        (RegClass::Gpr64, Constraint::AnyReg, GprSize::B64, Some(k))
                     }
+                    ParsedConstraint::FixedGpr(g, sz) => (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), sz, None),
+                    ParsedConstraint::FixedVec(p, cls) => (cls, Constraint::Fixed(p), GprSize::B64, None),
                 };
                 let out_v = take_out_vreg(class, *ty, ctx);
-                if is_token_multi_out && *ty != TypeId::VOID {
-                    token_out_vregs.push((out_v, *ty));
-                }
+                if is_token_multi_out && *ty != TypeId::VOID { token_out_vregs.push((out_v, *ty)); }
                 let idx = m_ops.len() as u16;
-                if is_late {
-                    m_ops.push(Operand::Def(out_v, c));
+                if is_late { m_ops.push(Operand::Def(out_v, c)); } else { m_ops.push(Operand::EarlyClobber(out_v, c)); }
+                if let Some(k) = fixed_k {
+                    post_insts.push(AsmInst::Ext(super::asm_x86_ext::ExtAsmInst::Avx512(super::asm_x86_ext::asm_x86_avx512::Avx512AsmInst::KMov { width: kmov_width_for(*ty), dst_k: None, src_k: Some(k.enc()), gpr: Some(AsmRegRef::Op(idx)) })));
+                    arg_slots.push(ArgSlot::FixedKReg(k));
+                } else if class == RegClass::Gpr64 {
+                    arg_slots.push(ArgSlot::Gpr { op_idx: idx, default_size });
                 } else {
-                    m_ops.push(Operand::EarlyClobber(out_v, c));
-                }
-                if class == RegClass::Gpr64 {
-                    arg_slots.push(ArgSlot::Gpr {
-                        op_idx: idx,
-                        default_size,
-                    });
-                } else {
-                    arg_slots.push(ArgSlot::Vec {
-                        op_idx: idx,
-                        default_width: reg_class_vec_width(class),
-                    });
+                    arg_slots.push(ArgSlot::Vec { op_idx: idx, default_width: reg_class_vec_width(class) });
                 }
             }
             AsmOperandKind::InOut {
@@ -302,56 +267,44 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
                 let parsed = parse_constraint(constraint, ctx)?;
                 let in_v = ctx.val_reg(*in_value)?;
                 let slot_ty = if *out_ty == TypeId::VOID { ctx.val_ty(*in_value) } else { *out_ty };
-                let (class, use_c, default_size) = match parsed {
-                    ParsedConstraint::AnyReg(cls) => {
-                        (cls, Constraint::AnyReg, type_default_gpr_size(slot_ty))
-                    }
+                let (class, use_c, default_size, fixed_k) = match parsed {
+                    ParsedConstraint::AnyReg(cls) => (cls, Constraint::AnyReg, type_default_gpr_size(slot_ty), None),
                     ParsedConstraint::RegAbcd => {
-                        let g = pick_abcd(&mut fixed_gprs_used, explicit_clobber_gprs)?;
-                        (
-                            RegClass::Gpr64,
-                            Constraint::Fixed(preg_gpr(g)),
-                            type_default_gpr_size(slot_ty),
-                        )
+                        let g = pick_abcd(&mut abcd_used, explicit_clobber_gprs)?;
+                        (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), type_default_gpr_size(slot_ty), None)
                     }
-                    ParsedConstraint::FixedGpr(g, sz) => {
-                        (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), sz)
+                    ParsedConstraint::KReg { allow_k0 } => {
+                        let k = pick_kreg(&mut used_kregs, allow_k0)?;
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        (RegClass::Gpr64, Constraint::AnyReg, GprSize::B64, Some(k))
                     }
-                    ParsedConstraint::FixedVec(p, cls) => {
-                        (cls, Constraint::Fixed(p), GprSize::B64)
+                    ParsedConstraint::FixedKReg(k) => {
+                        if k.enc() != 0 { clobber_set.insert(preg_k(k)); }
+                        (RegClass::Gpr64, Constraint::AnyReg, GprSize::B64, Some(k))
                     }
+                    ParsedConstraint::FixedGpr(g, sz) => (RegClass::Gpr64, Constraint::Fixed(preg_gpr(g)), sz, None),
+                    ParsedConstraint::FixedVec(p, cls) => (cls, Constraint::Fixed(p), GprSize::B64, None),
                 };
-                // Copy `InOut` (not `InLateOut`) input into a fresh VReg so `wz-regalloc`
-                // cannot alias it with another `In` operand holding the same SSA value.
-                let effective_in_v = if is_in_late_out {
-                    in_v
-                } else {
+                let effective_in_v = if is_in_late_out { in_v } else {
                     let copy_v = ctx.vcode.new_vreg(class);
-                    ctx.vcode
-                        .push_inst(MKind::Copy, &[use_any(in_v), def_any(copy_v)]);
+                    ctx.vcode.push_inst(MKind::Copy, &[use_any(in_v), def_any(copy_v)]);
                     copy_v
                 };
                 let out_v = take_out_vreg(class, *out_ty, ctx);
-                if is_token_multi_out && *out_ty != TypeId::VOID {
-                    token_out_vregs.push((out_v, *out_ty));
-                }
+                if is_token_multi_out && *out_ty != TypeId::VOID { token_out_vregs.push((out_v, *out_ty)); }
                 let use_idx = m_ops.len();
                 m_ops.push(Operand::Use(effective_in_v, use_c));
-                let def_c = match use_c {
-                    Constraint::Fixed(p) => Constraint::Fixed(p),
-                    _ => Constraint::Tied(use_idx),
-                };
+                let def_c = match use_c { Constraint::Fixed(p) => Constraint::Fixed(p), _ => Constraint::Tied(use_idx) };
                 m_ops.push(Operand::Def(out_v, def_c));
-                if class == RegClass::Gpr64 {
-                    arg_slots.push(ArgSlot::Gpr {
-                        op_idx: use_idx as u16,
-                        default_size,
-                    });
+                if let Some(k) = fixed_k {
+                    let kw = kmov_width_for(slot_ty);
+                    pre_insts.push(AsmInst::Ext(super::asm_x86_ext::ExtAsmInst::Avx512(super::asm_x86_ext::asm_x86_avx512::Avx512AsmInst::KMov { width: kw, dst_k: Some(k.enc()), src_k: None, gpr: Some(AsmRegRef::Op(use_idx as u16)) })));
+                    post_insts.push(AsmInst::Ext(super::asm_x86_ext::ExtAsmInst::Avx512(super::asm_x86_ext::asm_x86_avx512::Avx512AsmInst::KMov { width: kw, dst_k: None, src_k: Some(k.enc()), gpr: Some(AsmRegRef::Op(use_idx as u16)) })));
+                    arg_slots.push(ArgSlot::FixedKReg(k));
+                } else if class == RegClass::Gpr64 {
+                    arg_slots.push(ArgSlot::Gpr { op_idx: use_idx as u16, default_size });
                 } else {
-                    arg_slots.push(ArgSlot::Vec {
-                        op_idx: use_idx as u16,
-                        default_width: reg_class_vec_width(class),
-                    });
+                    arg_slots.push(ArgSlot::Vec { op_idx: use_idx as u16, default_width: reg_class_vec_width(class) });
                 }
             }
             AsmOperandKind::Const(val) => arg_slots.push(ArgSlot::Const(*val)),
@@ -371,7 +324,13 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
     }
 
     let allow_evex = ctx.features.supports_avx512();
-    let insts = parse_template_evex(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops, allow_evex, allow_evex && ctx.features.avx512vl)?;
+    let mut insts = parse_template_evex(&asm.template, asm.options.att_syntax, &arg_slots, &m_ops, allow_evex, allow_evex && ctx.features.avx512vl, Some(ctx.mi))?;
+    asm_late::validate_x86_zmm_operands(&insts, &arg_slots, &m_ops)?;
+    if !pre_insts.is_empty() || !post_insts.is_empty() {
+        pre_insts.extend(insts);
+        pre_insts.extend(post_insts);
+        insts = pre_insts;
+    }
     if asm_x86_cf::insts_contain_call(&insts) {
         ctx.has_calls = true;
     }
@@ -396,37 +355,17 @@ pub(super) fn lower_inline_asm(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(),
         && insts.iter().any(|ai| matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)) || matches!(ai, AsmInst::Ext(e) if super::asm_x86_ext::is_vzeroall(e)))
     {
         for n in 0..16u8 {
-            if n == SCRATCH_VEC_IDX {
-                continue;
-            }
+            if n == SCRATCH_VEC_IDX { continue; }
             clobber_set.insert(preg_ymm(n));
-            if ctx.features.supports_avx512() {
-                clobber_set.insert(preg_zmm(n));
-            }
+            if ctx.features.supports_avx512() { clobber_set.insert(preg_zmm(n)); }
         }
     }
-    for g in Gpr::ALL {
-        if matches!(g, Gpr::Rsp | Gpr::Rbp | Gpr::R11) {
-            continue;
-        }
-        let p = preg_gpr(g);
-        if reserved_literal_gprs.contains(p) && !fixed_gprs_used.contains(p) {
-            let guard = ctx.vcode.new_vreg(RegClass::Gpr64);
-            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
-        }
-    }
-    for n in 0..(if allow_evex { 32u8 } else { 16u8 }) {
-        if n == SCRATCH_VEC_IDX {
-            continue;
-        }
-        if (reserved_literal_vec_banks & (1u32 << n)) != 0
-            && (fixed_vec_banks & (1u32 << n)) == 0
-        {
-            let (cls, p) = if n < 16 { (RegClass::Vec128, preg_xmm(n)) } else { (RegClass::Vec512, preg_zmm(n)) };
-            let guard = ctx.vcode.new_vreg(cls);
-            m_ops.push(Operand::EarlyClobber(guard, Constraint::Fixed(p)));
-        }
-    }
+    asm_late::append_x86_early_clobber_guards(
+        ctx, &mut m_ops, allow_evex,
+        reserved_literal_gprs.union(early_clobber_gprs),
+        reserved_literal_vec_banks | parsed_clobs.early_clobber_vec_banks,
+        explicit_fixed_gprs, explicit_fixed_vec_banks,
+    );
 
     if ctx.features.supports_avx512() {
         for k in KReg::ALL.into_iter().skip(1) {
@@ -629,14 +568,25 @@ fn parse_constraint(raw: &str, ctx: &LowerCtx<'_>) -> Result<ParsedConstraint, C
             if ctx.features.supports_avx512() {
                 Ok(ParsedConstraint::AnyReg(RegClass::Vec512))
             } else {
-                Err(CodegenError::unsupported(
-                    "inline asm `zmm_reg` constraint without AVX-512F",
-                ))
+                Err(CodegenError::unsupported("inline asm `zmm_reg` constraint without AVX-512F"))
+            }
+        }
+        "kreg" | "kreg0" => {
+            if ctx.features.supports_avx512() {
+                Ok(ParsedConstraint::KReg { allow_k0: norm == "kreg0" })
+            } else {
+                Err(CodegenError::unsupported("inline asm `kreg` constraint without AVX-512F"))
             }
         }
         other => {
             if let Some((g, sz)) = parse_gpr_name(other) {
                 Ok(ParsedConstraint::FixedGpr(g, sz))
+            } else if let Some(k) = asm_late::parse_kreg_name(other) {
+                if ctx.features.supports_avx512() {
+                    Ok(ParsedConstraint::FixedKReg(k))
+                } else {
+                    Err(CodegenError::unsupported(&format!("inline asm `{raw}` without AVX-512F")))
+                }
             } else if let Some((p, cls)) = parse_vec_name(other, ctx)? {
                 if matches!(cls, RegClass::Vec128 | RegClass::Vec256)
                     && vec_reg_of(p).is_some_and(|(v, _)| v.bit4())
@@ -826,28 +776,6 @@ fn validate_unary_prefixes(
     Ok(())
 }
 
-fn template_mentions_cmpxchg(template: &str) -> bool {
-    let cleaned = strip_asm_comments(template).unwrap_or_default();
-    for line in cleaned.split('\n') {
-        for stmt in line.split(';') {
-            let mut rest = stmt.trim();
-            while !rest.is_empty() {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                let tok = rest[..end].to_ascii_lowercase();
-                if matches!(tok.as_str(), "lock" | "xacquire" | "xrelease") || tok.ends_with(':') {
-                    rest = rest[end..].trim_start();
-                    continue;
-                }
-                if tok.starts_with("cmpxchg") {
-                    return true;
-                }
-                break;
-            }
-        }
-    }
-    false
-}
-
 fn validate_binary_prefixes(
     op: AsmBinOp,
     dst: &AsmOperand,
@@ -896,11 +824,11 @@ fn validate_binary_prefixes(
 
 #[cfg(test)]
 fn parse_template(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand]) -> Result<Vec<AsmInst>, CodegenError> {
-    parse_template_evex(template, att_syntax, slots, m_ops, false, false)
+    parse_template_evex(template, att_syntax, slots, m_ops, false, false, None)
 }
 
-fn parse_template_evex(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool) -> Result<Vec<AsmInst>, CodegenError> {
-    asm_x86_cf::parse_template_with_labels(template, att_syntax, slots, m_ops, allow_evex, allow_evex_vl)
+fn parse_template_evex<'a>(template: &str, att_syntax: bool, slots: &[ArgSlot], m_ops: &[Operand], allow_evex: bool, allow_evex_vl: bool, mi: Option<&'a crate::isel::ModuleInfo<'a>>) -> Result<Vec<AsmInst>, CodegenError> {
+    asm_x86_cf::parse_template_with_labels(template, att_syntax, slots, m_ops, allow_evex, allow_evex_vl, mi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1930,8 +1858,8 @@ pub(super) fn parse_operand(
                     width,
                 })
             }
-            ArgSlot::Sym(_) => Err(CodegenError::unsupported(
-                "inline asm symbol operand inside instruction",
+            ArgSlot::Sym(_) | ArgSlot::FixedKReg(_) => Err(CodegenError::unsupported(
+                "inline asm symbol/opmask operand inside instruction",
             )),
         };
     }

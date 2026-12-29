@@ -3,6 +3,7 @@
 pub mod asm;
 pub mod encode;
 pub(crate) mod encode_ext;
+pub(crate) mod encode_vex;
 pub mod isa_tables;
 pub mod regs;
 pub mod table_emit;

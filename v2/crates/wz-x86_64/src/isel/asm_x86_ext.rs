@@ -8,7 +8,7 @@
 #[path = "asm_x86_amx.rs"]
 mod asm_x86_amx;
 #[path = "asm_x86_avx512.rs"]
-mod asm_x86_avx512;
+pub(super) mod asm_x86_avx512;
 
 use wz_regalloc::PRegSet;
 

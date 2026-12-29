@@ -727,6 +727,7 @@ fn emit_fixed_step(a: &mut Assembler, step: &AsmStep) -> Result<(), CodegenError
         AsmStep::Br(rn) => a.emit(A64Inst::Br { rn: fixed_gpr(rn)? }),
         AsmStep::Blr(rn) => a.emit(A64Inst::Blr { rn: fixed_gpr(rn)? }),
         AsmStep::Label(_) | AsmStep::BranchSym(_) | AsmStep::CallSym(_)
+        | AsmStep::AdrpSym { .. } | AsmStep::AddPageOffSym { .. } | AsmStep::Deferred(_)
         | AsmStep::Branch { .. }
         | AsmStep::Bl { .. }
         | AsmStep::Cbz { .. }

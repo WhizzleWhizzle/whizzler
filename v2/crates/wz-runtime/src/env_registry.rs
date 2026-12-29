@@ -155,6 +155,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     // --- Plugin, pool & strictness ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_PLUGIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "The backend plugin file to use" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_V2_PLUGIN", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Plugin file for --codegen whizzler / --codegen whizzler-v2" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_CORE_LIB", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Explicit path to the shared libwhizzler_core compiler library" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_PLUGIN_ALLOW_UNTRUSTED", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Accept a plugin that fails the trust check, with a warning" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_STRICT", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Never fall back to LLVM; fail with exit 1 instead" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Turn off the whizzlerd pool; every unit spawns rustc" },
@@ -215,7 +216,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEV_LAZY", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy dev-mode codegen on demand" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_LAZY_LIBS", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy rlib materialization for dev builds" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEBUGINFO", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Whizzler v2 debug information emission override" },
-    CanonicalWhizzlerSpec { name: "WHIZZLER_FALLBACK", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Backend fallback policy (e.g. forbid)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_FALLBACK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Fallback policy for unsupported backend constructs: off, llvm (or 1), or forbid" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_ENABLE_MONO_CACHE", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Toggle cross-crate WFC6 canonical monomorphization cache" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_CACHE_DIR", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Base directory for Whizzler v2 local caches" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_RMETA_CACHE_MB", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "RmetaCache mapped RAM budget ceiling in MiB (default 256)" },

@@ -3,7 +3,8 @@
 //! spill/reload helpers for x86-64.
 
 use wz_regalloc::{
-    AllocOutput, Edit, Inst, Loc, Operand, PReg, PlacedEdit, RegClass, RematKind, SpillSlot, VReg,
+    AllocOutput, Edit, Inst, InstPoint, Loc, Operand, PReg, PlacedEdit, RegClass, RematKind,
+    SpillSlot, VReg,
 };
 
 use super::{
@@ -16,7 +17,111 @@ use crate::enc::encode::EvexConfig;
 use crate::enc::regs::{Gpr, GprSize, KReg, Mem, Scale, VecReg, VecRm, VecWidth};
 use crate::frame::FrameLayout;
 use crate::regs::{SCRATCH_GPR_EMIT, gpr_of};
-use crate::vcode::VCode;
+use crate::vcode::{MKind, VCode};
+
+/// Returns `true` if `inst_idx` (a single-GPR-def `MovImm`) writes a GPR that is provably
+/// overwritten later in the same basic block before any read (typically a rematerialized
+/// constant whose uses all switched to `Edit::Remat`).
+pub(super) fn is_dead_mov_imm_in_block(
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    inst_idx: u32,
+    blk_end: u32,
+) -> bool {
+    let inst_id = Inst(inst_idx);
+    let ops = vcode.inst_ops(inst_id);
+    if ops.len() != 1 || !ops[0].is_def() {
+        return false;
+    }
+    let Some(&dst_p) = alloc.inst_allocs(inst_id).first() else {
+        return false;
+    };
+    let Some(dst_gpr) = gpr_of(dst_p) else {
+        return false;
+    };
+    let check_edits = |edits: &[PlacedEdit]| -> Option<bool> {
+        for pe in edits {
+            match pe.edit {
+                Edit::Move { from, to, .. } => {
+                    if gpr_of(from) == Some(dst_gpr) {
+                        return Some(false);
+                    }
+                    if gpr_of(to) == Some(dst_gpr) {
+                        return Some(true);
+                    }
+                }
+                Edit::Spill { src, .. } => {
+                    if gpr_of(src) == Some(dst_gpr) {
+                        return Some(false);
+                    }
+                }
+                Edit::Reload { dst, .. } | Edit::Remat { dst, .. } => {
+                    if gpr_of(dst) == Some(dst_gpr) {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut cursor = alloc.edit_cursor_at(InstPoint::def_pt(inst_id));
+    if let Some(res) = check_edits(alloc.edits_from(&mut cursor, InstPoint::def_pt(inst_id))) {
+        return res;
+    }
+    for j in (inst_idx + 1)..blk_end {
+        let j_id = Inst(j);
+        if let Some(res) = check_edits(alloc.edits_from(&mut cursor, InstPoint::use_pt(j_id))) {
+            return res;
+        }
+        let kind = &vcode.insts[j as usize].kind;
+        if matches!(
+            kind,
+            MKind::InlineAsm(_)
+                | MKind::InlineAsmBr(_)
+                | MKind::CallDirect { .. }
+                | MKind::CallIndirect { .. }
+                | MKind::InvokeDirect { .. }
+                | MKind::InvokeIndirect { .. }
+                | MKind::TailCallDirect { .. }
+                | MKind::TailCallIndirect { .. }
+                | MKind::Ret
+                | MKind::DivRem { .. }
+                | MKind::DivRem128 { .. }
+                | MKind::ImulWide { .. }
+                | MKind::DoubleShiftCl { .. }
+                | MKind::InlineFill { .. }
+                | MKind::InlineFillDyn { .. }
+                | MKind::InlineCopy { .. }
+                | MKind::InlineCopyDyn { .. }
+                | MKind::CpuidXgetbvProbe { .. }
+                | MKind::SwitchJumpTable(_)
+                | MKind::Switch128(_)
+                | MKind::TlsAddr { .. }
+        ) {
+            return false;
+        }
+        let j_ops = vcode.inst_ops(j_id);
+        let j_allocs = alloc.inst_allocs(j_id);
+        for (k, op) in j_ops.iter().enumerate() {
+            if op.is_use() && j_allocs.get(k).and_then(|&p| gpr_of(p)) == Some(dst_gpr) {
+                return false;
+            }
+        }
+        for (k, op) in j_ops.iter().enumerate() {
+            if op.is_def()
+                && !op.is_use()
+                && j_allocs.get(k).and_then(|&p| gpr_of(p)) == Some(dst_gpr)
+            {
+                return true;
+            }
+        }
+        if let Some(res) = check_edits(alloc.edits_from(&mut cursor, InstPoint::def_pt(j_id))) {
+            return res;
+        }
+    }
+    false
+}
 
 /// Per-block live-value tracker enabling safe post-allocation index-shift `lea`
 /// rematerialization during emission without breaking `wz-regalloc` verification.
@@ -490,7 +595,7 @@ fn emit_remat(
                     emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
                 } else if dv.enc() < 16 {
                     let lbl = asm.add_const_pool(4, bits.to_le_bytes().to_vec());
-                    asm.movss_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    asm.movss_rm_vex(dv, Mem::rip_label(lbl), cfg.features.supports_avx())?;
                 } else {
                     let mut buf = vec![0u8; 16];
                     buf[..4].copy_from_slice(&bits.to_le_bytes());
@@ -519,7 +624,7 @@ fn emit_remat(
                     emit_vec_zero(asm, cfg, VecWidth::V128, dv)?;
                 } else if dv.enc() < 16 {
                     let lbl = asm.add_const_pool(8, bits.to_le_bytes().to_vec());
-                    asm.movsd_rm(dv, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    asm.movsd_rm_vex(dv, Mem::rip_label(lbl), cfg.features.supports_avx())?;
                 } else {
                     let mut buf = vec![0u8; 16];
                     buf[..8].copy_from_slice(&bits.to_le_bytes());

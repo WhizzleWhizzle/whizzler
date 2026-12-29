@@ -140,7 +140,7 @@ pub(super) fn match_ptr_iv(
                     continue;
                 }
             }
-            UnrollShape::BottomTested => {
+            UnrollShape::BottomTested | UnrollShape::BottomTestedHdr { .. } => {
                 if lhs == phi_val || lhs == back_v {
                     (lhs, rhs)
                 } else if rhs == phi_val || rhs == back_v {
@@ -181,7 +181,7 @@ pub(super) fn match_ptr_iv(
                 }
                 t?
             }
-            UnrollShape::BottomTested => {
+            UnrollShape::BottomTested | UnrollShape::BottomTestedHdr { .. } => {
                 let tests_next = tested_val == back_v;
                 let mut cur = init_off;
                 let mut t = None;
@@ -260,14 +260,16 @@ pub(super) fn append_ptr_at_offset(
     pv
 }
 
-/// Checks whether a `TopTested` loop header is pure and extracts `(body0, exit_bb, cond, cont_on_true)`.
-pub(super) fn match_top_tested_hdr(
+/// A header with side effects must run on the final iteration, so it can
+/// only be folded as a bottom test when the latch just jumps back.
+pub(super) fn match_header_test(
     func: &Function,
     cfg: &crate::analysis::CfgInfo,
     loop_set: &rustc_hash::FxHashSet<BlockId>,
     hdr: BlockId,
     hdr_term: InstId,
-) -> Option<(BlockId, BlockId, ValueId, bool)> {
+    empty_latch: Option<BlockId>,
+) -> Option<(UnrollShape, BlockId, ValueId, bool)> {
     let hti = func.insts[hdr_term.index()];
     if hti.op != Opcode::Branch {
         return None;
@@ -313,10 +315,12 @@ pub(super) fn match_top_tested_hdr(
         ) || (matches!(i.op, Opcode::Load | Opcode::VecMaskedLoad)
             && i.flags.contains(InstFlags::VOLATILE))
         {
-            return None;
+            return (empty_latch == Some(body0)).then_some((
+                UnrollShape::BottomTestedHdr { body0 }, exit_bb, cond, cont_on_true,
+            ));
         }
     }
-    Some((body0, exit_bb, cond, cont_on_true))
+    Some((UnrollShape::TopTested { body0 }, exit_bb, cond, cont_on_true))
 }
 
 /// Inserts `base` (when `off == 0`) or `PtrOffset(base, ConstInt(off))` before `before`.

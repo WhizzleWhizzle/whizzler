@@ -628,8 +628,37 @@ pub fn emit_table_form(
     }
 
     let is_mem = matches!(rm_op, Some((TableOperand::Mem { .. }, _)));
-    if lock && !is_mem {
-        return Err(EncodeError::LockRequiresMemory);
+    if lock {
+        let lockable = matches!(
+            form.mnemonic,
+            "add"
+                | "adc"
+                | "and"
+                | "btc"
+                | "btr"
+                | "bts"
+                | "cmpxchg"
+                | "cmpxchg8b"
+                | "cmpxchg16b"
+                | "dec"
+                | "inc"
+                | "neg"
+                | "not"
+                | "or"
+                | "sbb"
+                | "sub"
+                | "xadd"
+                | "xchg"
+                | "xor"
+        );
+        let mem_dst_ok = if form.mnemonic == "xchg" {
+            is_mem
+        } else {
+            matches!(ops.first(), Some(TableOperand::Mem { .. }))
+        };
+        if !lockable || !mem_dst_ok {
+            return Err(EncodeError::LockRequiresMemory);
+        }
     }
 
     // Validate EVEX constraints.

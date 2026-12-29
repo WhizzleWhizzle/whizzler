@@ -19,7 +19,7 @@ use crate::enc::{AtomicPairOp, BarrierKind, BarrierOpt, DataProc1Op, PstateField
 use crate::enc::{LdStOp, LogicImmOp, LogicOp, MemSize, PairMode, PairOp, RegExtend, Shift};
 use crate::enc::{Crypto2Op, Crypto3Op, ElemSize, FpBinOp, FpMemSize, FpSize, FpTernOp, FpUnaryOp};
 use crate::enc::{VArr, VecBinOp, VecIndexedOp, VecShiftOp, VecUnOp};
-use crate::regs::{is_vec, pv, px, vreg};
+use crate::regs::{pv, px};
 use crate::vcode::{
     AsmDataReg, AsmFpr, AsmGpr, AsmMemOff, AsmRhs, AsmStep, AsmUnOp, InlineAsmData, MKind, MemOp,
     OpList,
@@ -34,6 +34,8 @@ mod asm_branch_tests;
 mod asm_dataproc;
 #[path = "asm_forms/mod.rs"]
 pub(crate) mod forms;
+#[path = "asm_late.rs"]
+pub(crate) mod asm_late;
 #[path = "asm_vector_ops.rs"]
 mod asm_vector_ops;
 
@@ -43,14 +45,18 @@ enum ParsedConstraint {
     VRegLow16,
     FixedGpr(PReg, Size),
     FixedVec(PReg, VecMod),
+    ScratchGpr(Gpr, Size),
+    ScratchVec(PhysVReg, VecMod),
 }
 
 impl ParsedConstraint {
     fn reg_class(self) -> RegClass {
         match self {
             ParsedConstraint::AnyReg(cls) => cls,
-            ParsedConstraint::FixedGpr(_, _) => RegClass::Gpr64,
-            ParsedConstraint::VRegLow16 | ParsedConstraint::FixedVec(_, _) => RegClass::Vec128,
+            ParsedConstraint::FixedGpr(_, _) | ParsedConstraint::ScratchGpr(_, _) => RegClass::Gpr64,
+            ParsedConstraint::VRegLow16
+            | ParsedConstraint::FixedVec(_, _)
+            | ParsedConstraint::ScratchVec(_, _) => RegClass::Vec128,
         }
     }
 }
@@ -69,9 +75,14 @@ pub(super) enum VecMod {
 pub(super) enum ArgSlot {
     Gpr { op_idx: u16, default_size: Size },
     Vec { op_idx: u16, default_mod: VecMod },
+    SveZ { op_idx: u16 },
+    SveP { op_idx: u16 },
+    FixedGpr(Gpr, Size),
+    FixedVec(PhysVReg, VecMod),
     Const(i128),
     Function(crate::enc::SymRef),
-    Data,
+    Data(crate::enc::SymRef),
+    LabelPlaceholder,
 }
 
 impl Lower<'_> {
@@ -84,53 +95,12 @@ impl Lower<'_> {
             .ok_or_else(|| CodegenError::new("wz-arm64: invalid InlineAsm index".into()))?;
         let os = self.mi.m.target.os;
 
-        // Parse clobber list first so `vreg_low16` selection avoids clobbered vector regs.
-        let mut clobber_set = PRegSet::empty();
-        let mut explicit_clobber_vecs = PRegSet::empty();
-        for clob in &asm.clobbers {
-            let norm = clob.trim().to_ascii_lowercase();
-            if norm.is_empty() {
-                continue;
-            }
-            match norm.as_str() {
-                "cc" | "memory" | "nzcv" | "flags" | "fpsr" | "fpcr" | "ffr" => {}
-                "c" | "c-unwind" | "system" | "system-unwind" | "aapcs64" | "aapcs64-unwind" | "apple-aapcs64" | "apple_aapcs64" | "efiapi" => {
-                    clobber_set = clobber_set.union(self.call_clobber_set());
-                }
-                other => {
-                    if let Some((n, _)) = parse_gpr_reg_name(other) {
-                        if is_allocatable_gpr(n, os) {
-                            clobber_set.insert(px(n));
-                        }
-                    } else if let Some((n, _)) = parse_vec_reg_name(other) {
-                        if n < 31 {
-                            clobber_set.insert(pv(n));
-                            explicit_clobber_vecs.insert(pv(n));
-                        }
-                    } else if let Some(rest) = other.strip_prefix('p')
-                        && rest.parse::<u8>().is_ok_and(|n| n < 16)
-                    {
-                        // SVE predicate registers `p0..=p15` (emitted by `clobber_abi("C")` on
-                        // AArch64) are never allocated by `wz-arm64`, so clobbering them is a no-op.
-                    } else if let Some(rest) = other.strip_prefix('z')
-                        && let Ok(n) = rest.parse::<u8>()
-                        && n < 32
-                    {
-                        // SVE vector registers `z0..=z31` alias NEON `v0..=v31`.
-                        if n < 31 {
-                            clobber_set.insert(pv(n));
-                            explicit_clobber_vecs.insert(pv(n));
-                        }
-                    } else {
-                        return Err(CodegenError::unsupported(&format!(
-                            "inline asm clobber `{clob}`"
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Pre-collect explicitly fixed vector registers so `vreg_low16` avoids collisions.
+        let parsed_clobs = asm_late::parse_arm64_clobbers(
+            &asm.clobbers, os, self.call_clobber_set(), "inline asm",
+        )?;
+        let (literal_gprs, literal_vecs) = asm_late::collect_template_literal_regs(&asm.template, os);
+        let mut explicit_fixed_gprs = PRegSet::empty();
+        let mut explicit_fixed_vecs = PRegSet::empty();
         let mut fixed_vecs_used = PRegSet::empty();
         for op in &asm.operands {
             let cstr = match op {
@@ -141,12 +111,18 @@ impl Lower<'_> {
                 | AsmOperandKind::InLateOut { constraint, .. } => Some(constraint.as_str()),
                 AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
             };
-            if let Some(c) = cstr
-                && let Ok(ParsedConstraint::FixedVec(p, _)) = parse_constraint(c, os)
-            {
-                fixed_vecs_used.insert(p);
+            if let Some(c) = cstr {
+                match parse_constraint(c, os) {
+                    Ok(ParsedConstraint::FixedGpr(p, _)) => { explicit_fixed_gprs.insert(p); }
+                    Ok(ParsedConstraint::FixedVec(p, _)) => { explicit_fixed_vecs.insert(p); fixed_vecs_used.insert(p); }
+                    _ => {}
+                }
             }
         }
+        let in_low16_avoid = parsed_clobs.early_clobber_vecs.union(literal_vecs);
+        let out_low16_avoid = parsed_clobs.explicit_clobber_vecs.union(in_low16_avoid);
+        let mut pre_steps: Vec<AsmStep> = Vec::new();
+        let mut post_steps: Vec<AsmStep> = Vec::new();
 
         let pick_vreg_low16 = |used: &mut PRegSet, exclude: PRegSet| -> Result<PReg, CodegenError> {
             // Prefer caller-saved v0..=v7 first, then v8..=v15.
@@ -188,27 +164,36 @@ impl Lower<'_> {
                                 default_size: sz,
                             }
                         }
+                        ParsedConstraint::AnyReg(RegClass::ScalableVec) => {
+                            let idx = o.push_unbounded(Operand::Use(in_v, Constraint::AnyReg));
+                            ArgSlot::SveZ { op_idx: idx }
+                        }
+                        ParsedConstraint::AnyReg(RegClass::Predicate) => {
+                            let idx = o.push_unbounded(Operand::Use(in_v, Constraint::AnyReg));
+                            ArgSlot::SveP { op_idx: idx }
+                        }
                         ParsedConstraint::AnyReg(_) => {
                             let idx = o.push_unbounded(Operand::Use(in_v, Constraint::AnyReg));
-                            ArgSlot::Vec {
-                                op_idx: idx,
-                                default_mod: default_vec_mod(ty),
-                            }
+                            ArgSlot::Vec { op_idx: idx, default_mod: default_vec_mod(ty) }
                         }
                         ParsedConstraint::VRegLow16 => {
-                            let p = pick_vreg_low16(&mut fixed_vecs_used, PRegSet::empty())?;
+                            let p = pick_vreg_low16(&mut fixed_vecs_used, in_low16_avoid)?;
                             let idx = o.push_unbounded(Operand::Use(in_v, Constraint::Fixed(p)));
-                            ArgSlot::Vec {
-                                op_idx: idx,
-                                default_mod: default_vec_mod(ty),
-                            }
+                            ArgSlot::Vec { op_idx: idx, default_mod: default_vec_mod(ty) }
                         }
                         ParsedConstraint::FixedVec(p, vm) => {
                             let idx = o.push_unbounded(Operand::Use(in_v, Constraint::Fixed(p)));
-                            ArgSlot::Vec {
-                                op_idx: idx,
-                                default_mod: vm,
-                            }
+                            ArgSlot::Vec { op_idx: idx, default_mod: vm }
+                        }
+                        ParsedConstraint::ScratchGpr(g, sz) => {
+                            let idx = o.push_unbounded(Operand::Use(in_v, Constraint::AnyReg));
+                            pre_steps.push(AsmStep::Mov { size: Size::X, rd: AsmGpr::Fixed(g), src: AsmRhs::Reg(AsmGpr::Op(idx)) });
+                            ArgSlot::FixedGpr(g, sz)
+                        }
+                        ParsedConstraint::ScratchVec(v, vm) => {
+                            let idx = o.push_unbounded(Operand::Use(in_v, Constraint::AnyReg));
+                            pre_steps.push(AsmStep::VMov { rd: AsmFpr::Fixed(v), rn: AsmFpr::Op(idx) });
+                            ArgSlot::FixedVec(v, vm)
                         }
                     };
                     arg_slots.push(slot);
@@ -219,45 +204,33 @@ impl Lower<'_> {
                     let parsed = parse_constraint(constraint, os)?;
                     check_asm_out_type(*ty, parsed.reg_class(), constraint)?;
                     let (class, c, default_size, default_vm) = match parsed {
-                        ParsedConstraint::AnyReg(cls) => {
-                            (cls, Constraint::AnyReg, default_gpr_size(*ty), default_vec_mod(*ty))
-                        }
+                        ParsedConstraint::AnyReg(cls) => (cls, Constraint::AnyReg, default_gpr_size(*ty), default_vec_mod(*ty)),
                         ParsedConstraint::VRegLow16 => {
-                            let p = pick_vreg_low16(&mut fixed_vecs_used, explicit_clobber_vecs)?;
-                            (
-                                RegClass::Vec128,
-                                Constraint::Fixed(p),
-                                Size::X,
-                                default_vec_mod(*ty),
-                            )
+                            let p = pick_vreg_low16(&mut fixed_vecs_used, out_low16_avoid)?;
+                            (RegClass::Vec128, Constraint::Fixed(p), Size::X, default_vec_mod(*ty))
                         }
-                        ParsedConstraint::FixedGpr(p, sz) => {
-                            (RegClass::Gpr64, Constraint::Fixed(p), sz, VecMod::D)
-                        }
-                        ParsedConstraint::FixedVec(p, vm) => {
-                            (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm)
-                        }
+                        ParsedConstraint::FixedGpr(p, sz) => (RegClass::Gpr64, Constraint::Fixed(p), sz, VecMod::D),
+                        ParsedConstraint::FixedVec(p, vm) => (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm),
+                        ParsedConstraint::ScratchGpr(_, sz) => (RegClass::Gpr64, Constraint::AnyReg, sz, VecMod::D),
+                        ParsedConstraint::ScratchVec(_, vm) => (RegClass::Vec128, Constraint::AnyReg, Size::X, vm),
                     };
                     let out_v = self.vc.new_vreg(class);
-                    let oper = if is_late {
-                        Operand::Def(out_v, c)
-                    } else {
-                        Operand::EarlyClobber(out_v, c)
-                    };
+                    let oper = if is_late { Operand::Def(out_v, c) } else { Operand::EarlyClobber(out_v, c) };
                     let idx = o.push_unbounded(oper);
-                    if *ty != TypeId::VOID {
-                        out_vregs.push((out_v, *ty));
-                    }
-                    if class == RegClass::Gpr64 {
-                        arg_slots.push(ArgSlot::Gpr {
-                            op_idx: idx,
-                            default_size,
-                        });
-                    } else {
-                        arg_slots.push(ArgSlot::Vec {
-                            op_idx: idx,
-                            default_mod: default_vm,
-                        });
+                    if *ty != TypeId::VOID { out_vregs.push((out_v, *ty)); }
+                    match parsed {
+                        ParsedConstraint::ScratchGpr(g, sz) => {
+                            post_steps.push(AsmStep::Mov { size: Size::X, rd: AsmGpr::Op(idx), src: AsmRhs::Reg(AsmGpr::Fixed(g)) });
+                            arg_slots.push(ArgSlot::FixedGpr(g, sz));
+                        }
+                        ParsedConstraint::ScratchVec(v, vm) => {
+                            post_steps.push(AsmStep::VMov { rd: AsmFpr::Op(idx), rn: AsmFpr::Fixed(v) });
+                            arg_slots.push(ArgSlot::FixedVec(v, vm));
+                        }
+                        _ if class == RegClass::Gpr64 => arg_slots.push(ArgSlot::Gpr { op_idx: idx, default_size }),
+                        _ if class == RegClass::ScalableVec => arg_slots.push(ArgSlot::SveZ { op_idx: idx }),
+                        _ if class == RegClass::Predicate => arg_slots.push(ArgSlot::SveP { op_idx: idx }),
+                        _ => arg_slots.push(ArgSlot::Vec { op_idx: idx, default_mod: default_vm }),
                     }
                 }
                 AsmOperandKind::InOut {
@@ -281,57 +254,37 @@ impl Lower<'_> {
                         *out_ty
                     };
                     let (class, use_c, default_size, default_vm) = match parsed {
-                        ParsedConstraint::AnyReg(cls) => (
-                            cls,
-                            Constraint::AnyReg,
-                            default_gpr_size(slot_ty),
-                            default_vec_mod(slot_ty),
-                        ),
+                        ParsedConstraint::AnyReg(cls) => (cls, Constraint::AnyReg, default_gpr_size(slot_ty), default_vec_mod(slot_ty)),
                         ParsedConstraint::VRegLow16 => {
-                            let p = pick_vreg_low16(&mut fixed_vecs_used, explicit_clobber_vecs)?;
-                            (
-                                RegClass::Vec128,
-                                Constraint::Fixed(p),
-                                Size::X,
-                                default_vec_mod(slot_ty),
-                            )
+                            let p = pick_vreg_low16(&mut fixed_vecs_used, out_low16_avoid)?;
+                            (RegClass::Vec128, Constraint::Fixed(p), Size::X, default_vec_mod(slot_ty))
                         }
-                        ParsedConstraint::FixedGpr(p, sz) => {
-                            (RegClass::Gpr64, Constraint::Fixed(p), sz, VecMod::D)
-                        }
-                        ParsedConstraint::FixedVec(p, vm) => {
-                            (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm)
-                        }
+                        ParsedConstraint::FixedGpr(p, sz) => (RegClass::Gpr64, Constraint::Fixed(p), sz, VecMod::D),
+                        ParsedConstraint::FixedVec(p, vm) => (RegClass::Vec128, Constraint::Fixed(p), Size::X, vm),
+                        ParsedConstraint::ScratchGpr(_, sz) => (RegClass::Gpr64, Constraint::AnyReg, sz, VecMod::D),
+                        ParsedConstraint::ScratchVec(_, vm) => (RegClass::Vec128, Constraint::AnyReg, Size::X, vm),
                     };
-                    // Copy non-late `InOut` input into a fresh VReg before `InlineAsm` so
-                    // `InOut` and another `In` on the same SSA value never alias.
-                    let effective_in = if is_late {
-                        in_v
-                    } else {
-                        let copy_v = self.vc.new_vreg(class);
-                        self.mov(copy_v, in_v);
-                        copy_v
-                    };
+                    let effective_in = if is_late { in_v } else { let copy_v = self.vc.new_vreg(class); self.mov(copy_v, in_v); copy_v };
                     let out_v = self.vc.new_vreg(class);
                     let use_idx = o.push_unbounded(Operand::Use(effective_in, use_c));
-                    let def_c = match use_c {
-                        Constraint::Fixed(p) => Constraint::Fixed(p),
-                        _ => Constraint::Tied(usize::from(use_idx)),
-                    };
+                    let def_c = match use_c { Constraint::Fixed(p) => Constraint::Fixed(p), _ => Constraint::Tied(usize::from(use_idx)) };
                     o.push_unbounded(Operand::Def(out_v, def_c));
-                    if *out_ty != TypeId::VOID {
-                        out_vregs.push((out_v, *out_ty));
-                    }
-                    if class == RegClass::Gpr64 {
-                        arg_slots.push(ArgSlot::Gpr {
-                            op_idx: use_idx,
-                            default_size,
-                        });
-                    } else {
-                        arg_slots.push(ArgSlot::Vec {
-                            op_idx: use_idx,
-                            default_mod: default_vm,
-                        });
+                    if *out_ty != TypeId::VOID { out_vregs.push((out_v, *out_ty)); }
+                    match parsed {
+                        ParsedConstraint::ScratchGpr(g, sz) => {
+                            pre_steps.push(AsmStep::Mov { size: Size::X, rd: AsmGpr::Fixed(g), src: AsmRhs::Reg(AsmGpr::Op(use_idx)) });
+                            post_steps.push(AsmStep::Mov { size: Size::X, rd: AsmGpr::Op(use_idx), src: AsmRhs::Reg(AsmGpr::Fixed(g)) });
+                            arg_slots.push(ArgSlot::FixedGpr(g, sz));
+                        }
+                        ParsedConstraint::ScratchVec(v, vm) => {
+                            pre_steps.push(AsmStep::VMov { rd: AsmFpr::Fixed(v), rn: AsmFpr::Op(use_idx) });
+                            post_steps.push(AsmStep::VMov { rd: AsmFpr::Op(use_idx), rn: AsmFpr::Fixed(v) });
+                            arg_slots.push(ArgSlot::FixedVec(v, vm));
+                        }
+                        _ if class == RegClass::Gpr64 => arg_slots.push(ArgSlot::Gpr { op_idx: use_idx, default_size }),
+                        _ if class == RegClass::ScalableVec => arg_slots.push(ArgSlot::SveZ { op_idx: use_idx }),
+                        _ if class == RegClass::Predicate => arg_slots.push(ArgSlot::SveP { op_idx: use_idx }),
+                        _ => arg_slots.push(ArgSlot::Vec { op_idx: use_idx, default_mod: default_vm }),
                     }
                 }
                 AsmOperandKind::Const(val) => arg_slots.push(ArgSlot::Const(*val)),
@@ -339,34 +292,31 @@ impl Lower<'_> {
                 AsmOperandKind::Sym(gref) => arg_slots.push(match *gref {
                     GlobalRef::Func(id) => ArgSlot::Function(*self.mi.func_syms.get(id.index())
                         .ok_or_else(|| CodegenError::new("wz-arm64: inline asm references invalid FuncId".into()))?),
-                    GlobalRef::Data(id) if id.index() < self.mi.data_syms.len() => ArgSlot::Data,
-                    GlobalRef::Data(_) => return Err(CodegenError::new("wz-arm64: inline asm references invalid DataId".into())),
+                    GlobalRef::Data(id) => ArgSlot::Data(*self.mi.data_syms.get(id.index())
+                        .ok_or_else(|| CodegenError::new("wz-arm64: inline asm references invalid DataId".into()))?),
                 }),
             }
         }
 
-        if !clobber_set.is_empty() {
-            o.clobbers = Some(clobber_set);
+        asm_late::append_early_clobber_guards(
+            &mut self.vc, &mut o, os,
+            parsed_clobs.early_clobber_gprs, parsed_clobs.early_clobber_vecs,
+            literal_gprs, literal_vecs, explicit_fixed_gprs, explicit_fixed_vecs,
+        );
+        if !parsed_clobs.clobber_set.is_empty() {
+            o.clobbers = Some(parsed_clobs.clobber_set);
         }
 
-        let (steps, label_count) = parse_template(&asm.template, &arg_slots)?;
+        let sym_lookup = |name: &str| asm_late::resolve_module_sym(self.mi, name);
+        let (mut steps, label_count) = parse_template_with_syms(&asm.template, &arg_slots, &sym_lookup)?;
         for step in &steps {
-            if let AsmStep::VecIndexed(_, VArr::H4 | VArr::H8, _, _, AsmFpr::Op(op_idx), _) = *step
-            {
-                let ok = matches!(
-                    o.get(usize::from(op_idx)),
-                    Some(
-                        Operand::Use(_, Constraint::Fixed(p))
-                            | Operand::Def(_, Constraint::Fixed(p))
-                            | Operand::EarlyClobber(_, Constraint::Fixed(p))
-                    ) if is_vec(p) && vreg(p).hw() < 16
-                );
-                if !ok {
-                    return Err(CodegenError::unsupported(
-                        "inline asm halfword indexed operand requires `vreg_low16` or fixed `v0..=v15`",
-                    ));
-                }
-            }
+            asm_late::validate_arm64_asm_step(step, &o)?;
+        }
+        let touches_lr = asm_late::steps_or_clobbers_touch_lr(&steps, &asm.clobbers);
+        if !pre_steps.is_empty() || !post_steps.is_empty() {
+            pre_steps.extend(steps);
+            pre_steps.extend(post_steps);
+            steps = pre_steps;
         }
         self.emit(
             MKind::InlineAsm(Box::new(InlineAsmData {
@@ -379,6 +329,9 @@ impl Lower<'_> {
             })),
             o,
         );
+        if touches_lr && let Some(last) = self.vc.insts.last_mut() {
+            last.is_call = true;
+        }
         if super::inline_asm_may_clobber_vec(&asm) {
             self.block_vconst_cache.clear();
             self.fconst_hoist.block_fconst_cache.clear();
@@ -441,6 +394,12 @@ impl Lower<'_> {
                     _ => g,
                 }
             }
+            (RegClass::Gpr64, TypeId::F16 | TypeId::F32 | TypeId::F64) => {
+                let (size, int_size) = if out_ty == TypeId::F64 { (FpSize::D, Size::X) } else { (FpSize::S, Size::W) };
+                let fv = self.new_f();
+                self.real(|o| A64Inst::FmovFromGpr { size, int_size, rd: o.dv(fv), rn: o.ug(v) });
+                fv
+            }
             _ => match super::int_bits(out_ty) {
                 Some(bits) if bits < 64 => self.zext_from(v, bits),
                 _ => v,
@@ -488,6 +447,15 @@ impl Lower<'_> {
             });
             return Ok(fv);
         }
+        if actual_class == RegClass::Vec128
+            && expected_class == RegClass::Gpr64
+            && matches!(ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
+        {
+            let (size, int_size) = if ty == TypeId::F64 { (FpSize::D, Size::X) } else { (FpSize::S, Size::W) };
+            let g = self.new_g();
+            self.real(|o| A64Inst::FmovToGpr { size, int_size, rd: o.dg(g), rn: o.uv(v) });
+            return Ok(g);
+        }
         Err(CodegenError::unsupported(&format!(
             "inline asm input register class mismatch for constraint `{constraint}` and type {ty}"
         )))
@@ -514,12 +482,12 @@ fn check_asm_out_type(
         Part::ScalableVec => RegClass::ScalableVec, Part::Predicate => RegClass::Predicate,
     };
     if actual_class != expected_class {
-        let convertible = actual_class == RegClass::Gpr64
+        let convertible = (actual_class == RegClass::Gpr64
             && expected_class == RegClass::Vec128
-            && matches!(
-                ty,
-                TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR
-            );
+            && matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR))
+            || (actual_class == RegClass::Vec128
+                && expected_class == RegClass::Gpr64
+                && matches!(ty, TypeId::F16 | TypeId::F32 | TypeId::F64));
         if !convertible {
             return Err(CodegenError::unsupported(&format!(
                 "inline asm output register class mismatch for constraint `{constraint}` and type {ty}"
@@ -538,6 +506,7 @@ fn default_gpr_size(ty: TypeId) -> Size {
 
 fn default_vec_mod(ty: TypeId) -> VecMod {
     match ty {
+        TypeId::I1 | TypeId::I8 => VecMod::B,
         TypeId::F16 | TypeId::I16 => VecMod::H,
         TypeId::F32 | TypeId::I32 => VecMod::S,
         TypeId::F64 | TypeId::I64 | TypeId::PTR => VecMod::D,
@@ -596,6 +565,9 @@ fn parse_constraint(raw: &str, os: Os) -> Result<ParsedConstraint, CodegenError>
         _ => {}
     }
     if let Some((n, sz)) = parse_gpr_reg_name(norm) {
+        if matches!(n, 16 | 17) {
+            return Ok(ParsedConstraint::ScratchGpr(Gpr::new(n), sz));
+        }
         if !is_allocatable_gpr(n, os) {
             return Err(CodegenError::unsupported(&format!(
                 "inline asm reserved GPR constraint `{raw}`"
@@ -604,10 +576,8 @@ fn parse_constraint(raw: &str, os: Os) -> Result<ParsedConstraint, CodegenError>
         return Ok(ParsedConstraint::FixedGpr(px(n), sz));
     }
     if let Some((n, vm)) = parse_vec_reg_name(norm) {
-        if n >= 31 {
-            return Err(CodegenError::unsupported(&format!(
-                "inline asm reserved vector constraint `{raw}`"
-            )));
+        if n == 31 {
+            return Ok(ParsedConstraint::ScratchVec(PhysVReg::new(31), vm));
         }
         return Ok(ParsedConstraint::FixedVec(pv(n), vm));
     }
@@ -654,79 +624,67 @@ fn strip_asm_comments(template: &str) -> Result<String, CodegenError> {
 }
 
 #[derive(Debug, PartialEq)]
+enum AsmLabelTarget {
+    Numeric(u32, bool),
+    Named(String),
+}
+
+#[derive(Debug, PartialEq)]
 enum ParsedStmt {
     Step(AsmStep),
-    Branch {
-        cond: Option<Cond>,
-        label_num: u32,
-        forward: bool,
-    },
-    Bl {
-        label_num: u32,
-        forward: bool,
-    },
-    Cbz {
-        size: Size,
-        nonzero: bool,
-        rt: AsmGpr,
-        label_num: u32,
-        forward: bool,
-    },
-    Adr {
-        rd: AsmGpr,
-        label_num: u32,
-        forward: bool,
-    },
+    Branch { cond: Option<Cond>, target: AsmLabelTarget },
+    Bl { target: AsmLabelTarget },
+    Cbz { size: Size, nonzero: bool, rt: AsmGpr, target: AsmLabelTarget },
+    Adr { rd: AsmGpr, target: AsmLabelTarget },
 }
 
-fn strip_leading_numeric_label(s: &str) -> Option<(u32, &str)> {
-    let colon = s.find(':')?;
-    if colon == 0 {
-        return None;
-    }
-    let digits = &s[..colon];
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let num = digits.parse::<u32>().ok()?;
-    Some((num, &s[colon + 1..]))
-}
-
-fn parse_numeric_label_ref(tok: &str) -> Result<(u32, bool), CodegenError> {
+fn parse_label_target(tok: &str) -> Result<AsmLabelTarget, CodegenError> {
     let t = tok.trim();
-    let (digits, forward) = if let Some(d) = t.strip_suffix('b').or_else(|| t.strip_suffix('B')) {
-        (d, false)
-    } else if let Some(d) = t.strip_suffix('f').or_else(|| t.strip_suffix('F')) {
-        (d, true)
-    } else {
-        return Err(CodegenError::unsupported(&format!(
-            "inline asm branch target `{tok}`"
-        )));
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CodegenError::unsupported(&format!(
-            "inline asm branch target `{tok}`"
-        )));
+    if let Some(d) = t.strip_suffix('b').or_else(|| t.strip_suffix('B'))
+        && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = d.parse::<u32>()
+    {
+        return Ok(AsmLabelTarget::Numeric(num, false));
     }
-    let num = digits
-        .parse::<u32>()
-        .map_err(|_| CodegenError::unsupported(&format!("inline asm branch target `{tok}`")))?;
-    Ok((num, forward))
+    if let Some(d) = t.strip_suffix('f').or_else(|| t.strip_suffix('F'))
+        && !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = d.parse::<u32>()
+    {
+        return Ok(AsmLabelTarget::Numeric(num, true));
+    }
+    if let Some(name) = asm_late::parse_named_label_ref(t) {
+        return Ok(AsmLabelTarget::Named(name));
+    }
+    Err(CodegenError::unsupported(&format!("inline asm branch target `{tok}`")))
 }
 
+#[cfg(test)]
 fn parse_template(template: &str, slots: &[ArgSlot]) -> Result<(Vec<AsmStep>, u32), CodegenError> {
+    parse_template_with_syms(template, slots, &|_| None)
+}
+
+fn parse_template_with_syms(
+    template: &str,
+    slots: &[ArgSlot],
+    sym_lookup: &dyn Fn(&str) -> Option<crate::enc::SymRef>,
+) -> Result<(Vec<AsmStep>, u32), CodegenError> {
     let cleaned = strip_asm_comments(template)?;
     let mut steps = Vec::new();
     let mut label_count = 0u32;
     let mut defined_labels: Vec<(u32, usize, u32)> = Vec::new();
-    let mut pending_branches: Vec<(usize, u32, bool)> = Vec::new();
+    let mut named_labels: Vec<(String, u32)> = Vec::new();
+    let mut pending_branches: Vec<(usize, AsmLabelTarget)> = Vec::new();
 
     for raw_stmt in cleaned.split(['\n', ';']) {
         let mut stmt = raw_stmt.trim();
-        while let Some((num, rest)) = strip_leading_numeric_label(stmt) {
+        while let Some((lbl, rest)) = asm_late::strip_any_leading_label(stmt) {
             let slot = label_count;
             label_count += 1;
-            defined_labels.push((num, steps.len(), slot));
+            if let Ok(num) = lbl.parse::<u32>() {
+                defined_labels.push((num, steps.len(), slot));
+            } else {
+                named_labels.push((lbl, slot));
+            }
             steps.push(AsmStep::Label(slot));
             stmt = rest.trim();
         }
@@ -770,90 +728,61 @@ fn parse_template(template: &str, slots: &[ArgSlot]) -> Result<(Vec<AsmStep>, u3
         {
             continue;
         }
-        match parse_statement(stmt, slots)? {
-            ParsedStmt::Step(step) => {
+        match parse_statement_with_syms(stmt, slots, sym_lookup)? {
+            ParsedStmt::Step(step) => { validate_asm_step(&step, stmt)?; steps.push(step); }
+            ParsedStmt::Branch { cond, target } => {
+                let step = AsmStep::Branch { cond, label_slot: 0 };
                 validate_asm_step(&step, stmt)?;
+                pending_branches.push((steps.len(), target));
                 steps.push(step);
             }
-            ParsedStmt::Branch {
-                cond,
-                label_num,
-                forward,
-            } => {
-                let step = AsmStep::Branch {
-                    cond,
-                    label_slot: 0,
-                };
-                validate_asm_step(&step, stmt)?;
-                let idx = steps.len();
-                steps.push(step);
-                pending_branches.push((idx, label_num, forward));
-            }
-            ParsedStmt::Bl { label_num, forward } => {
+            ParsedStmt::Bl { target } => {
                 let step = AsmStep::Bl { label_slot: 0 };
                 validate_asm_step(&step, stmt)?;
-                let idx = steps.len();
+                pending_branches.push((steps.len(), target));
                 steps.push(step);
-                pending_branches.push((idx, label_num, forward));
             }
-            ParsedStmt::Cbz {
-                size,
-                nonzero,
-                rt,
-                label_num,
-                forward,
-            } => {
-                let step = AsmStep::Cbz {
-                    size,
-                    nonzero,
-                    rt,
-                    label_slot: 0,
-                };
+            ParsedStmt::Cbz { size, nonzero, rt, target } => {
+                let step = AsmStep::Cbz { size, nonzero, rt, label_slot: 0 };
                 validate_asm_step(&step, stmt)?;
-                let idx = steps.len();
+                pending_branches.push((steps.len(), target));
                 steps.push(step);
-                pending_branches.push((idx, label_num, forward));
             }
-            ParsedStmt::Adr {
-                rd,
-                label_num,
-                forward,
-            } => {
+            ParsedStmt::Adr { rd, target } => {
                 let step = AsmStep::Adr { rd, label_slot: 0 };
                 validate_asm_step(&step, stmt)?;
-                let idx = steps.len();
+                pending_branches.push((steps.len(), target));
                 steps.push(step);
-                pending_branches.push((idx, label_num, forward));
             }
         }
     }
 
-    for (step_idx, label_num, forward) in pending_branches {
-        let target_slot = if forward {
-            defined_labels
-                .iter()
-                .find(|&&(num, pos, _)| num == label_num && pos > step_idx)
-                .map(|&(_, _, slot)| slot)
-        } else {
-            defined_labels
-                .iter()
-                .rev()
-                .find(|&&(num, pos, _)| num == label_num && pos < step_idx)
-                .map(|&(_, _, slot)| slot)
-        };
-        let Some(slot) = target_slot else {
-            let dir = if forward { 'f' } else { 'b' };
-            return Err(CodegenError::unsupported(&format!(
-                "inline asm undefined numeric label `{label_num}{dir}`"
-            )));
+    for (step_idx, target) in pending_branches {
+        let slot = match target {
+            AsmLabelTarget::Numeric(label_num, forward) => {
+                let found = if forward {
+                    defined_labels.iter().find(|&&(num, pos, _)| num == label_num && pos > step_idx).map(|&(_, _, s)| s)
+                } else {
+                    defined_labels.iter().rev().find(|&&(num, pos, _)| num == label_num && pos < step_idx).map(|&(_, _, s)| s)
+                };
+                found.ok_or_else(|| CodegenError::unsupported(&format!("inline asm undefined numeric label `{label_num}{}`", if forward { 'f' } else { 'b' })))?
+            }
+            AsmLabelTarget::Named(ref name) => {
+                if let Some(&(_, s)) = named_labels.iter().find(|(n, _)| n == name) {
+                    s
+                } else if let Some(sym) = sym_lookup(name) {
+                    match steps[step_idx] {
+                        AsmStep::Bl { .. } => { steps[step_idx] = AsmStep::CallSym(sym); continue; }
+                        AsmStep::Branch { cond: None, .. } => { steps[step_idx] = AsmStep::BranchSym(sym); continue; }
+                        _ => return Err(CodegenError::unsupported(&format!("inline asm undefined label `{name}`"))),
+                    }
+                } else {
+                    return Err(CodegenError::unsupported(&format!("inline asm undefined label `{name}`")));
+                }
+            }
         };
         match &mut steps[step_idx] {
-            AsmStep::Branch { label_slot, .. }
-            | AsmStep::Bl { label_slot }
-            | AsmStep::Cbz { label_slot, .. }
-            | AsmStep::Adr { label_slot, .. } => {
-                *label_slot = slot;
-            }
+            AsmStep::Branch { label_slot, .. } | AsmStep::Bl { label_slot } | AsmStep::Cbz { label_slot, .. } | AsmStep::Adr { label_slot, .. } => *label_slot = slot,
             _ => unreachable!(),
         }
     }
@@ -888,6 +817,14 @@ fn split_operands(s: &str) -> Vec<&str> {
 }
 
 fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenError> {
+    parse_statement_with_syms(stmt, slots, &|_| None)
+}
+
+fn parse_statement_with_syms(
+    stmt: &str,
+    slots: &[ArgSlot],
+    sym_lookup: &dyn Fn(&str) -> Option<crate::enc::SymRef>,
+) -> Result<ParsedStmt, CodegenError> {
     parse_statement_base(stmt, slots)
         .or_else(|e| {
             let mut s = stmt.splitn(2, |c: char| c.is_ascii_whitespace());
@@ -899,7 +836,13 @@ fn parse_statement(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, CodegenE
                 Some(Err(err)) => err,
                 None => e,
             };
-            forms::step(&mn, &ops).map(ParsedStmt::Step).ok_or(e)
+            if let Some(res) = asm_late::try_parse_sym_page_op(&mn, &ops, slots, sym_lookup) {
+                return res.map(ParsedStmt::Step);
+            }
+            forms::step(&mn, &ops)
+                .or_else(|| asm_late::try_parse_deferred(&mn, &ops, slots))
+                .map(ParsedStmt::Step)
+                .ok_or(e)
         })
         .and_then(|ps| {
             if let ParsedStmt::Step(ref step) = ps {
@@ -928,50 +871,25 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             let step = if is_call { AsmStep::CallSym(sym) } else { AsmStep::BranchSym(sym) };
             return Ok(ParsedStmt::Step(step));
         }
-        let (label_num, forward) = parse_numeric_label_ref(ops[0])?;
-        return Ok(if is_call {
-            ParsedStmt::Bl { label_num, forward }
-        } else {
-            ParsedStmt::Branch { cond: None, label_num, forward }
-        });
+        let target = parse_label_target(ops[0])?;
+        return Ok(if is_call { ParsedStmt::Bl { target } } else { ParsedStmt::Branch { cond: None, target } });
     }
     if ops.len() == 1
-        && let Some(cond_s) = mnemonic.strip_prefix("b.").or_else(|| {
-            (mnemonic.len() == 3 && mnemonic.starts_with('b')).then_some(&mnemonic[1..])
-        })
+        && let Some(cond_s) = mnemonic.strip_prefix("b.").or_else(|| (mnemonic.len() == 3 && mnemonic.starts_with('b')).then_some(&mnemonic[1..]))
         && let Some(cond) = parse_cond_opt(cond_s)
     {
-        let (label_num, forward) = parse_numeric_label_ref(ops[0])?;
-        return Ok(ParsedStmt::Branch {
-            cond: Some(cond),
-            label_num,
-            forward,
-        });
+        return Ok(ParsedStmt::Branch { cond: Some(cond), target: parse_label_target(ops[0])? });
     }
     if matches!(mnemonic.as_str(), "cbz" | "cbnz") && ops.len() == 2 {
         let (rt, size) = parse_gpr_operand(ops[0], slots)?;
-        let (label_num, forward) = parse_numeric_label_ref(ops[1])?;
-        return Ok(ParsedStmt::Cbz {
-            size,
-            nonzero: mnemonic == "cbnz",
-            rt,
-            label_num,
-            forward,
-        });
+        return Ok(ParsedStmt::Cbz { size, nonzero: mnemonic == "cbnz", rt, target: parse_label_target(ops[1])? });
     }
     if mnemonic == "adr" && ops.len() == 2 {
         let (rd, size) = parse_gpr_operand(ops[0], slots)?;
         if size != Size::X {
-            return Err(CodegenError::unsupported(
-                "inline asm `adr` requires 64-bit destination register",
-            ));
+            return Err(CodegenError::unsupported("inline asm `adr` requires 64-bit destination register"));
         }
-        let (label_num, forward) = parse_numeric_label_ref(ops[1])?;
-        return Ok(ParsedStmt::Adr {
-            rd,
-            label_num,
-            forward,
-        });
+        return Ok(ParsedStmt::Adr { rd, target: parse_label_target(ops[1])? });
     }
 
     let step = match mnemonic.as_str() {
@@ -1634,7 +1552,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             Ok(AsmStep::UnOp { op, size: sz, rd, rn })
         }
         _ if asm_dataproc::matches_dataproc(&mnemonic, &ops) => asm_dataproc::parse_dataproc(&mnemonic, &ops, slots),
-        "movi" | "ins" | "fcmgt" | "bsl" | "zip1" | "zip2" | "ubfx" => asm_vector_ops::parse(&mnemonic, &ops, slots),
+        "movi" | "ins" | "fcmgt" | "bsl" | "zip1" | "zip2" | "ubfx" | "sdot" | "udot" => asm_vector_ops::parse(&mnemonic, &ops, slots),
         "ldr" | "str" if ops.len() == 3 => asm_vector_ops::parse(&mnemonic, &ops, slots),
         "add" | "adds" | "sub" | "subs" if ops.len() == 3 => {
             let (rd, sz) = parse_gpr_operand(ops[0], slots)?;
@@ -2013,9 +1931,9 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
             if ops[0].contains('.') {
                 let (rd, a0) = parse_vec_arranged_operand(ops[0], slots)?;
                 let (rn, a1) = parse_vec_arranged_operand(ops[1], slots)?;
-                if a0 != a1 || !matches!(a0, VArr::S2 | VArr::S4 | VArr::D2) {
+                if a0 != a1 || !matches!(a0, VArr::H4 | VArr::H8 | VArr::S2 | VArr::S4 | VArr::D2) {
                     return Err(CodegenError::unsupported(&format!(
-                        "inline asm vector `{mnemonic}` requires matching 2s/4s/2d arrangements"
+                        "inline asm vector `{mnemonic}` requires matching 4h/8h/2s/4s/2d arrangements"
                     )));
                 }
                 let op = match mnemonic.as_str() {
@@ -2311,7 +2229,7 @@ fn parse_statement_base(stmt: &str, slots: &[ArgSlot]) -> Result<ParsedStmt, Cod
                                 | (l << 21)
                                 | (rot_bits << 13)
                                 | (h << 11),
-                            true,
+                            false,
                         )
                     }
                     (VArr::S4, 's') if idx < 2 => {
@@ -2893,6 +2811,15 @@ pub(super) fn parse_gpr_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmGpr,
                 };
                 return Ok((AsmGpr::Op(op_idx), sz));
             }
+            ArgSlot::FixedGpr(g, default_size) => {
+                let sz = match modifier {
+                    None => default_size,
+                    Some("x" | "X") => Size::X,
+                    Some("w" | "W") => Size::W,
+                    Some(m) => return Err(CodegenError::unsupported(&format!("inline asm GPR modifier `:{m}`"))),
+                };
+                return Ok((AsmGpr::Fixed(g), sz));
+            }
             _ => {
                 return Err(CodegenError::unsupported(&format!(
                     "inline asm operand `{t}` is not a GPR"
@@ -2946,6 +2873,15 @@ fn parse_vec_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, VecMod), C
             };
             return Ok((AsmFpr::Op(op_idx), vm));
         }
+        if let ArgSlot::FixedVec(v, default_mod) = slot {
+            let vm = match modifier {
+                None => default_mod,
+                Some("v" | "V") => VecMod::V, Some("q" | "Q") => VecMod::Q, Some("d" | "D") => VecMod::D,
+                Some("s" | "S") => VecMod::S, Some("h" | "H") => VecMod::H, Some("b" | "B") => VecMod::B,
+                Some(m) => return Err(CodegenError::unsupported(&format!("inline asm vector modifier `:{m}`"))),
+            };
+            return Ok((AsmFpr::Fixed(v), vm));
+        }
     }
     let low = t.to_ascii_lowercase();
     if let Some((n, vm)) = parse_vec_reg_name(&low) {
@@ -2989,6 +2925,12 @@ fn parse_vec_arranged_operand(tok: &str, slots: &[ArgSlot]) -> Result<(AsmFpr, V
                 Some(m) => Err(CodegenError::unsupported(&format!(
                     "inline asm vector modifier `:{m}` requires `:v`"
                 ))),
+            };
+        }
+        if let ArgSlot::FixedVec(v, _) = slot {
+            return match modifier {
+                None | Some("v" | "V") => Ok((AsmFpr::Fixed(v), arr)),
+                Some(m) => Err(CodegenError::unsupported(&format!("inline asm vector modifier `:{m}` requires `:v`"))),
             };
         }
     }
@@ -3957,6 +3899,9 @@ fn validate_asm_step(step: &AsmStep, stmt: &str) -> Result<(), CodegenError> {
         AsmStep::Ret(rn) => check(&A64Inst::Ret { rn: dummy_g(rn) }),
         AsmStep::Br(rn) => check(&A64Inst::Br { rn: dummy_g(rn) }),
         AsmStep::Blr(rn) => check(&A64Inst::Blr { rn: dummy_g(rn) }),
+        AsmStep::AdrpSym { rd, .. } => check(&A64Inst::Adrp { rd: dummy_g(rd), pages: 0 }),
+        AsmStep::AddPageOffSym { rd, rn, .. } => check(&A64Inst::add_imm(AddSubOp::Add, Size::X, dummy_g(rd), dummy_g(rn), 0)),
+        AsmStep::Deferred(_) => Ok(()),
     }
 }
 

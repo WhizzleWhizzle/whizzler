@@ -453,3 +453,47 @@ fn byte_validation_vectorizes_and_matches_llvm() {
     );
     assert_ok("validate_bytes", &output);
 }
+
+/// Regression tests for GitHub issues #21, #24, and #25 on native Apple Silicon ARM64.
+#[test]
+fn issues_21_24_25_native_arm64_regressions() {
+    for opt in ["-Copt-level=2", "-Copt-level=3"] {
+        let out21 = diff_binary("issue21", "issue_21_option_is_some.rs", &[opt]);
+        assert_eq!(String::from_utf8_lossy(&out21.stdout), "issue21 ok\n");
+
+        for cgu in ["-Ccodegen-units=1", "-Ccodegen-units=16"] {
+            let out24 = diff_binary(
+                "issue24",
+                "issue_24_empty_loop_phi.rs",
+                &[
+                    opt,
+                    cgu,
+                    "-Cdebuginfo=2",
+                    "-Cdebug-assertions=on",
+                    "-Coverflow-checks=on",
+                ],
+            );
+            assert_eq!(String::from_utf8_lossy(&out24.stdout), "issue24 ok 40\n");
+        }
+    }
+
+    for opt in ["-Copt-level=0", "-Copt-level=3"] {
+        for cgu in ["-Ccodegen-units=1", "-Ccodegen-units=16"] {
+            let out25 = diff_binary("issue25", "issue_25_ucvtf_fp16.rs", &[opt, cgu]);
+            assert_eq!(String::from_utf8_lossy(&out25.stdout), "issue25 ok\n");
+
+            let out27 = diff_binary("issue27_sdot", "issue_27_sdot_inline_asm.rs", &[opt, cgu]);
+            assert_eq!(
+                String::from_utf8_lossy(&out27.stdout),
+                "issue27 sdot ok 96 -280 -82 6404 6006\n"
+            );
+
+            let out_ts = diff_binary("ts1840_asm", "inline_asm_fuzz_parity.rs", &[opt, cgu]);
+            assert!(
+                String::from_utf8_lossy(&out_ts.stdout).starts_with("ts1840 ok "),
+                "unexpected stdout: {}",
+                String::from_utf8_lossy(&out_ts.stdout)
+            );
+        }
+    }
+}

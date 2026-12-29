@@ -19,6 +19,8 @@ pub(super) struct LeSliceCopyPlan {
     idx_next: ValueId,
     src_phi: ValueId,
     src_next: ValueId,
+    /// Distinct pre-merge `src_next` defined in `step_bb` for niche-merge top-tested loops.
+    src_next_raw: Option<ValueId>,
     dst_base: ValueId,
     /// Optional `&mut Iter` pointer slot written on every step (`*iter_slot = src_next`).
     iter_slot: Option<(ValueId, u32)>,
@@ -29,6 +31,81 @@ pub(super) struct LeSliceCopyPlan {
     take_bound: Option<(ValueId, BlockId, BlockId)>,
     /// Optional LICM scalar-promotion dirty flag (`phi [ph: false], [latch: true]`).
     ran_flag_phi: Option<ValueId>,
+    /// True when matched by `analyze_le_slice_copy_bottom_tested` (iteration body runs before
+    /// `exit_end` test, so `idx_next`/`src_next` — not `idx_phi`/`src_phi` — hold final counts).
+    is_bottom_tested: bool,
+}
+
+/// Validates that every escaping use of a loop-defined value can be legally wired by
+/// `emit_le_slice_copy` — either directly into an exit-block PHI on `(exit_bb, exit_pred)`
+/// or via an LCSSA PHI at a single-predecessor exit block dominating the effective use block
+/// (`bb` for non-PHIs, incoming `pred` for downstream PHIs).
+#[allow(clippy::too_many_arguments)]
+fn validate_le_copy_escapes(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    dom: &crate::analysis::DomTree,
+    loop_set: &FxHashSet<BlockId>,
+    loop_defs: &FxHashMap<ValueId, BlockId>,
+    exit_end: BlockId,
+    end_exit_pred: BlockId,
+    end_allowed: &[ValueId],
+    take_exit: Option<(BlockId, BlockId, &[ValueId])>,
+) -> bool {
+    let end_single_pred = cfg_info.preds(exit_end) == [end_exit_pred];
+    let take_single_pred = take_exit.is_some_and(|(et, tp, _)| cfg_info.preds(et) == [tp]);
+    let can_lcssa_at = |use_bb: BlockId, u: ValueId| -> bool {
+        (end_single_pred && dom.dominates(exit_end, use_bb) && end_allowed.contains(&u))
+            || take_exit.is_some_and(|(et, _, take_allowed)| {
+                take_single_pred && dom.dominates(et, use_bb) && take_allowed.contains(&u)
+            })
+    };
+
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if loop_set.contains(&bb) || !dom.dominates(bb, bb) {
+            continue;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let mut ok = true;
+                func.for_each_phi_incoming(&inst, |pred, u| {
+                    if !loop_defs.contains_key(&u) || !dom.dominates(pred, pred) {
+                        return;
+                    }
+                    if bb == exit_end && pred == end_exit_pred {
+                        if !end_allowed.contains(&u) {
+                            ok = false;
+                        }
+                    } else if let Some((et, tp, take_allowed)) = take_exit
+                        && bb == et
+                        && pred == tp
+                    {
+                        if !take_allowed.contains(&u) {
+                            ok = false;
+                        }
+                    } else if loop_set.contains(&pred) || !can_lcssa_at(pred, u) {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return false;
+                }
+            } else {
+                let mut ok = true;
+                for_each_inst_value_use(func, &inst, |u| {
+                    if loop_defs.contains_key(&u) && !can_lcssa_at(bb, u) {
+                        ok = false;
+                    }
+                });
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Strips single-step `merge_bb` passthrough PHIs (`phi [step_bb: v, other: _]`) to recover `v`.
@@ -282,6 +359,7 @@ fn matches_take_rem_dec(
 pub(super) fn analyze_le_slice_copy(
     func: &Function,
     cfg_info: &CfgInfo,
+    dom: &crate::analysis::DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
@@ -808,48 +886,27 @@ pub(super) fn analyze_le_slice_copy(
         }
     }
 
-    // Verify only `(idx_phi, idx_next, src_phi, src_next_latch, src_next_raw, ran_flag_phi)`
-    // can escape the loop, and any direct outside uses are dominated by a single-pred exit block.
-    let mut allowed_escapes: FxHashSet<ValueId> = [
-        idx_phi,
-        idx_next,
-        src_phi,
-        src_next_latch,
-        src_next_raw,
-    ]
-    .into_iter()
-    .collect();
+    // Verify every escaping use of a loop-defined value is either a direct exit-edge PHI
+    // incoming or dominated by a single-pred exit block (`exit_end` or `exit_take`).
+    let mut end_allowed = vec![idx_phi, src_phi];
+    let mut take_allowed = vec![idx_next, src_next_latch, src_next_raw];
     if let Some(rf) = ran_flag_phi {
-        allowed_escapes.insert(rf);
+        end_allowed.push(rf);
+        take_allowed.push(rf);
     }
-    let end_single_pred = cfg_info.preds(exit_end) == [end_exit_pred];
-    let take_single_pred = take_bound.is_some_and(|(_, et, tp)| cfg_info.preds(et) == [tp]);
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        if loop_set.contains(&bb) {
-            continue;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            let mut bad = false;
-            for_each_inst_value_use(func, &inst, |u| {
-                if loop_defs.contains_key(&u)
-                    && (!allowed_escapes.contains(&u)
-                        || (inst.op != Opcode::Phi
-                            && (((u == idx_phi || u == src_phi || ran_flag_phi == Some(u))
-                                && !end_single_pred)
-                                || ((u == idx_next
-                                    || u == src_next_latch
-                                    || u == src_next_raw)
-                                    && !take_single_pred))))
-                {
-                    bad = true;
-                }
-            });
-            if bad {
-                return None;
-            }
-        }
+    let take_exit = take_bound.map(|(_, et, tp)| (et, tp, take_allowed.as_slice()));
+    if !validate_le_copy_escapes(
+        func,
+        cfg_info,
+        dom,
+        &loop_set,
+        &loop_defs,
+        exit_end,
+        end_exit_pred,
+        &end_allowed,
+        take_exit,
+    ) {
+        return None;
     }
 
     Some(LeSliceCopyPlan {
@@ -864,12 +921,14 @@ pub(super) fn analyze_le_slice_copy(
         idx_next,
         src_phi,
         src_next: src_next_latch,
+        src_next_raw: (src_next_raw != src_next_latch).then_some(src_next_raw),
         dst_base,
         iter_slot,
         exit_end,
         end_exit_pred,
         take_bound,
         ran_flag_phi,
+        is_bottom_tested: false,
     })
 }
 
@@ -881,6 +940,7 @@ pub(super) fn analyze_le_slice_copy(
 pub(super) fn analyze_le_slice_copy_bottom_tested(
     func: &Function,
     cfg_info: &CfgInfo,
+    dom: &crate::analysis::DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
@@ -1196,26 +1256,22 @@ pub(super) fn analyze_le_slice_copy_bottom_tested(
         }
     }
 
-    // Ensure no loop-defined values other than `(idx_phi, idx_next, src_phi, src_next)` escape.
-    let allowed_escapes: FxHashSet<ValueId> =
-        [idx_phi, idx_next, src_phi, src_next].into_iter().collect();
-    for bi in 0..func.blocks.len() {
-        let bb = BlockId::from_usize(bi);
-        if loop_set.contains(&bb) {
-            continue;
-        }
-        for iid in func.block_insts(bb) {
-            let inst = func.insts[iid.index()];
-            let mut bad = false;
-            for_each_inst_value_use(func, &inst, |u| {
-                if loop_defs.contains_key(&u) && !allowed_escapes.contains(&u) {
-                    bad = true;
-                }
-            });
-            if bad {
-                return None;
-            }
-        }
+    // In a bottom-tested loop, each exit occurs after storing the current element, so only
+    // `(idx_next, src_next)` hold the final post-loop count/pointer.
+    let allowed = [idx_next, src_next];
+    let take_exit = take_bound.map(|(_, et, tp)| (et, tp, allowed.as_slice()));
+    if !validate_le_copy_escapes(
+        func,
+        cfg_info,
+        dom,
+        &loop_set,
+        &loop_defs,
+        exit_end,
+        latch,
+        &allowed,
+        take_exit,
+    ) {
+        return None;
     }
 
     Some(LeSliceCopyPlan {
@@ -1230,12 +1286,14 @@ pub(super) fn analyze_le_slice_copy_bottom_tested(
         idx_next,
         src_phi,
         src_next,
+        src_next_raw: None,
         dst_base,
         iter_slot,
         exit_end,
         end_exit_pred: latch,
         take_bound,
         ran_flag_phi: None,
+        is_bottom_tested: true,
     })
 }
 
@@ -1764,11 +1822,19 @@ pub(super) fn emit_le_slice_copy(func: &mut Function, p: &LeSliceCopyPlan) {
         );
     }
 
-    // Wire exit PHIs and any direct outside uses.
-    let map_exit_val = |v: ValueId| -> ValueId {
-        if v == p.idx_phi || v == p.idx_next {
+    // Wire exit PHIs and any direct or downstream-PHI outside uses.
+    let map_end_val = |v: ValueId| -> ValueId {
+        if p.is_bottom_tested {
+            if v == p.idx_next {
+                final_idx
+            } else if v == p.src_next {
+                final_src
+            } else {
+                v
+            }
+        } else if v == p.idx_phi {
             final_idx
-        } else if v == p.src_phi || v == p.src_next {
+        } else if v == p.src_phi {
             final_src
         } else if let (Some(rf), Some(rt)) = (p.ran_flag_phi, ran_true_v)
             && v == rf
@@ -1778,7 +1844,24 @@ pub(super) fn emit_le_slice_copy(func: &mut Function, p: &LeSliceCopyPlan) {
             v
         }
     };
-    let wire_exit = |func: &mut Function, exit_bb: BlockId, orig_pred: BlockId, new_pred: BlockId| {
+    let map_take_val = |v: ValueId| -> ValueId {
+        if v == p.idx_next {
+            final_idx
+        } else if v == p.src_next || p.src_next_raw == Some(v) {
+            final_src
+        } else if let (Some(rf), Some(rt)) = (p.ran_flag_phi, ran_true_v)
+            && v == rf
+        {
+            rt
+        } else {
+            v
+        }
+    };
+    let wire_exit = |func: &mut Function,
+                     exit_bb: BlockId,
+                     orig_pred: BlockId,
+                     new_pred: BlockId,
+                     map_val: &dyn Fn(ValueId) -> ValueId| {
         let phis: Vec<InstId> = func
             .block_insts(exit_bb)
             .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
@@ -1786,18 +1869,18 @@ pub(super) fn emit_le_slice_copy(func: &mut Function, p: &LeSliceCopyPlan) {
         for phi_id in phis {
             let incs = func.phi_incomings(&func.insts[phi_id.index()]);
             if let Some(&(_, orig_v)) = incs.iter().find(|&&(pred, _)| pred == orig_pred) {
-                add_phi_incoming(func, phi_id, new_pred, map_exit_val(orig_v));
+                add_phi_incoming(func, phi_id, new_pred, map_val(orig_v));
             }
         }
     };
-    wire_exit(func, p.exit_end, p.end_exit_pred, done_end_bb);
+    wire_exit(func, p.exit_end, p.end_exit_pred, done_end_bb, &map_end_val);
     if let (Some(dt_bb), Some((_, exit_take, take_pred))) = (done_take_bb, p.take_bound) {
-        wire_exit(func, exit_take, take_pred, dt_bb);
+        wire_exit(func, exit_take, take_pred, dt_bb, &map_take_val);
     }
 
-    // Insert LCSSA PHIs for any direct non-PHI outside uses of escaping values, scoped strictly
-    // to blocks dominated by each exit block so multi-exit loops (e.g. bottom-tested `.take()`)
-    // never cross-wire `exit_end` and `exit_take`.
+    // Insert LCSSA PHIs at single-pred exits for any escaping uses (both non-PHI instructions in
+    // blocks dominated by `exit_bb` and downstream PHI incoming edges whose predecessor is
+    // dominated by `exit_bb`), scoped per exit block so multi-exit loops never cross-wire.
     func.recompute_cfg();
     let cfg_after = CfgInfo::compute(func);
     let dom_after = crate::analysis::DomTree::compute(func, &cfg_after);
@@ -1807,52 +1890,87 @@ pub(super) fn emit_le_slice_copy(func: &mut Function, p: &LeSliceCopyPlan) {
     if let Some(dt_bb) = done_take_bb {
         new_blocks.insert(dt_bb);
     }
-    let mut direct_targets: Vec<(ValueId, TypeId, BlockId, BlockId, BlockId, ValueId)> = vec![
-        (p.idx_phi, TypeId::I64, p.exit_end, p.end_exit_pred, done_end_bb, final_idx),
-        (p.src_phi, TypeId::PTR, p.exit_end, p.end_exit_pred, done_end_bb, final_src),
-        (p.idx_next, TypeId::I64, p.exit_end, p.end_exit_pred, done_end_bb, final_idx),
-        (p.src_next, TypeId::PTR, p.exit_end, p.end_exit_pred, done_end_bb, final_src),
-    ];
-    if let (Some(rf), Some(rt)) = (p.ran_flag_phi, ran_true_v) {
-        direct_targets.push((rf, TypeId::I1, p.exit_end, p.end_exit_pred, done_end_bb, rt));
+    let exit_has_only_pair = |exit_bb: BlockId, a: BlockId, b: BlockId| -> bool {
+        let preds = cfg_after.preds(exit_bb);
+        preds.len() == 2 && preds.contains(&a) && preds.contains(&b)
+    };
+    let mut direct_targets: Vec<(ValueId, TypeId, BlockId, BlockId, BlockId, ValueId)> = Vec::new();
+    if exit_has_only_pair(p.exit_end, p.end_exit_pred, done_end_bb) {
+        if p.is_bottom_tested {
+            direct_targets.push((p.idx_next, TypeId::I64, p.exit_end, p.end_exit_pred, done_end_bb, final_idx));
+            direct_targets.push((p.src_next, TypeId::PTR, p.exit_end, p.end_exit_pred, done_end_bb, final_src));
+        } else {
+            direct_targets.push((p.idx_phi, TypeId::I64, p.exit_end, p.end_exit_pred, done_end_bb, final_idx));
+            direct_targets.push((p.src_phi, TypeId::PTR, p.exit_end, p.end_exit_pred, done_end_bb, final_src));
+            if let (Some(rf), Some(rt)) = (p.ran_flag_phi, ran_true_v) {
+                direct_targets.push((rf, TypeId::I1, p.exit_end, p.end_exit_pred, done_end_bb, rt));
+            }
+        }
     }
-    if let (Some(dt_bb), Some((_, exit_take, take_pred))) = (done_take_bb, p.take_bound) {
+    if let (Some(dt_bb), Some((_, exit_take, take_pred))) = (done_take_bb, p.take_bound)
+        && exit_has_only_pair(exit_take, take_pred, dt_bb)
+    {
         direct_targets.push((p.idx_next, TypeId::I64, exit_take, take_pred, dt_bb, final_idx));
         direct_targets.push((p.src_next, TypeId::PTR, exit_take, take_pred, dt_bb, final_src));
+        if let Some(raw) = p.src_next_raw {
+            direct_targets.push((raw, TypeId::PTR, exit_take, take_pred, dt_bb, final_src));
+        }
         if let (Some(rf), Some(rt)) = (p.ran_flag_phi, ran_true_v) {
             direct_targets.push((rf, TypeId::I1, exit_take, take_pred, dt_bb, rt));
         }
     }
     for (orig_v, ty, exit_bb, orig_pred, new_pred, fast_v) in direct_targets {
-        let mut users = Vec::new();
+        let mut inst_users = Vec::new();
+        let mut phi_edge_users: Vec<(InstId, BlockId)> = Vec::new();
         for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
-            if loop_set.contains(&bb)
-                || new_blocks.contains(&bb)
-                || !dom_after.dominates(exit_bb, bb)
-            {
+            if loop_set.contains(&bb) || new_blocks.contains(&bb) {
                 continue;
             }
+            let bb_dom = dom_after.dominates(exit_bb, bb);
             for iid in func.block_insts(bb) {
-                if bb == exit_bb && func.insts[iid.index()].op == Opcode::Phi {
-                    continue;
-                }
-                let mut uses_it = false;
-                for_each_inst_value_use(func, &func.insts[iid.index()], |u| {
-                    if u == orig_v {
-                        uses_it = true;
+                let inst = func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    func.for_each_phi_incoming(&inst, |pred, u| {
+                        if u == orig_v
+                            && !(bb == exit_bb && (pred == orig_pred || pred == new_pred))
+                            && dom_after.dominates(exit_bb, pred)
+                        {
+                            phi_edge_users.push((iid, pred));
+                        }
+                    });
+                } else if bb_dom {
+                    let mut uses_it = false;
+                    for_each_inst_value_use(func, &inst, |u| {
+                        if u == orig_v {
+                            uses_it = true;
+                        }
+                    });
+                    if uses_it {
+                        inst_users.push(iid);
                     }
-                });
-                if uses_it {
-                    users.push(iid);
                 }
             }
         }
-        if !users.is_empty() {
+        if !inst_users.is_empty() || !phi_edge_users.is_empty() {
             let (_, lcssa_v) =
                 insert_phi_at_top(func, exit_bb, ty, &[(orig_pred, orig_v), (new_pred, fast_v)]);
-            for iid in users {
+            for iid in inst_users {
                 replace_use_in_inst(func, iid, orig_v, lcssa_v);
+            }
+            let old_raw = orig_v.raw();
+            let new_raw = lcssa_v.raw();
+            for (pid, target_pred) in phi_edge_users {
+                let (start, len) = operand_pool_span(func, &func.insts[pid.index()]);
+                let mut i = 0;
+                while i + 1 < len {
+                    if func.operand_pool[start + i] == target_pred.raw()
+                        && func.operand_pool[start + i + 1] == old_raw
+                    {
+                        func.operand_pool[start + i + 1] = new_raw;
+                    }
+                    i += 2;
+                }
             }
         }
     }

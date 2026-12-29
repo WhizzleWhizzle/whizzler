@@ -23,7 +23,7 @@ use std::{
 };
 
 use wz_runtime::conductor::env_registry::flag_is_on;
-use whizzler_depot::{CastRequest, CastTry, Depot, DepotError, Lister};
+use whizzler_depot::{CastRequest, CastTry, Depot, DepotError};
 
 use crate::budget::{
     apply_frontend_jobs_override, apply_memory_ceiling, choose_budget, plan_cpu, plan_cpu_for_build,
@@ -876,8 +876,9 @@ impl BuildErrand<'_> {
                     return voice.failure(&lines::v2_unavailable(&reason, hint));
                 }
                 EngineVerdict::Unavailable { reason, hint } if codegen_class => {
-                    if knobs.strict {
-                        return voice.failure(&lines::fallback_refused(lines::ENTIRE_TREE_WORDS, &reason));
+                    if knobs.strict || knobs.fallback.forbids_all() {
+                        let said = if knobs.strict { lines::fallback_refused(lines::ENTIRE_TREE_WORDS, &reason) } else { lines::fallback_refused_forbid(lines::ENTIRE_TREE_WORDS, &reason) };
+                        return voice.failure(&said);
                     }
                     voice.say_warn(&lines::fallback_whole_build(&reason, hint.as_deref()));
                 }
@@ -981,7 +982,7 @@ impl BuildErrand<'_> {
         env.set(names::RUSTC_WRAPPER, &ctx.self_exe);
         env.remove(names::CARGO_BUILD_RUSTC_WRAPPER);
         env.set(names::ROLE_WRAPPER, "1");
-        env.set(names::TC_FINGERPRINT, self.pick.tc_print());
+        env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
         env.set(names::TC_HOST, &host);
         if let Some(commit) = &self.pick.commit {
             env.set(names::TC_COMMIT, commit);
@@ -1731,7 +1732,7 @@ impl BuildErrand<'_> {
             if code == RunCode::OK || code == RunCode::TOOL_MISSING || InterruptGuard::was_broken_off() {
                 break (code, records);
             }
-            let fail_closed = knobs.strict || v2;
+            let fail_closed = knobs.strict || v2 || knobs.fallback.forbids_all();
             if fail_closed && !failed_crates(&records).is_empty() {
                 break (RunCode::FAILED, records);
             }
@@ -1764,7 +1765,12 @@ impl BuildErrand<'_> {
                 RetryCause::Fallback { crates, .. } => {
                     for (krate, reason) in failed_crates(&records) {
                         if crates.contains(&krate) && voice.once(&format!("crashed:{krate}")) {
-                            voice.say_warn(&lines::fallback_crashed(&krate, &reason));
+                            let said = if crate::rustcwrap::veto::is_opt_in_fallback_reason(&reason) {
+                                lines::fallback_unsupported(&krate, &reason)
+                            } else {
+                                lines::fallback_crashed(&krate, &reason)
+                            };
+                            voice.say_warn(&said);
                             warned.push(krate);
                         }
                     }
@@ -1809,6 +1815,12 @@ impl BuildErrand<'_> {
             trial.record(ctx, &plan);
         }
         if code == RunCode::OK {
+            if let Some(c) = cast.as_mut()
+                && (!ledger.fallen_back.is_empty()
+                    || records.iter().any(|r| matches!(r, crate::session::JournalRecord::Llvm { reason, .. } if crate::rustcwrap::veto::is_opt_in_fallback_reason(reason))))
+            {
+                c.suppress();
+            }
             summary::speak_digest(voice, &summary::digest_records(&records), quiet, &warned);
         }
         if let Some((prev_dir, curr_dir)) = &explain_keylog_dirs {
@@ -1895,92 +1907,16 @@ impl BuildErrand<'_> {
             };
             cast = depot.plan_cast(&request);
         }
-        let mut cast_recorder_spawned = false;
-        if code == RunCode::OK
+        let cast_recorder_spawned = if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
-            if found.is_check() {
-                let _ = depot.seal_check_noop(found);
-            } else if !found.is_dirty_seed() {
-            let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
-            let hot_sync = cfg!(test)
-                || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
-                || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref());
-            let lister = Lister {
-                program: plan.cargo.clone(),
-                args: found.lister_words(&user_words),
-                // Exactly what the build's Cargo received (wrapper routing variables and any
-                // injected CARGO_INCREMENTAL included), so the listing is a true no-op.
-                // Synchronous capture reads `&plan.env` directly and skips cloning `base_env`.
-                base_env: if synchronous { Vec::new() } else { plan.env.pairs() },
-                // The listing never compiles: a stale unit fails it instead (§11.8.8).
-                env: vec![(OsString::from(names::SESSION), None), (OsString::from(crate::rustcwrap::LISTING_ONLY), Some(OsString::from("1")))],
-                cwd: ctx.cwd.clone(),
-            };
-            if synchronous {
-                let hot_pending = hot_cue_post
-                    .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
-                if found.is_suppressed() {
-                    if let Some((cue, prepared)) = hot_pending
-                        && let Some(listing) = crate::hotedit::list_gears(ctx, &plan)
-                    {
-                        crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, None);
-                    }
-                    let _ = depot.record_cast(found, &[]);
-                } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
-                    if let Some((cue, prepared)) = hot_pending {
-                        let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
-                        crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, env_names.as_ref());
-                        let _ = depot.record_cast_with_env_names(found, &listing, env_names.as_ref());
-                    } else {
-                        let _ = depot.record_cast(found, &listing);
-                    }
-                }
-            } else if hot_sync {
-                let mut hot_listing = None;
-                let mut hot_env_names = None;
-                let hot_pending = hot_cue_post
-                    .and_then(|cue| crate::hotedit::prepare_note_build(&plan, &cue).map(|prepared| (cue, prepared)));
-                if let Some((cue, prepared)) = hot_pending
-                    && let Some(listing) = crate::hotedit::list_gears(ctx, &plan)
-                {
-                    let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
-                    crate::hotedit::note_build_with_listing(ctx, &plan, &cue, prepared, &listing, env_names.as_ref());
-                    hot_listing = Some(listing);
-                    hot_env_names = env_names;
-                }
-                cast_recorder_spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
-                if !cast_recorder_spawned {
-                    if found.is_suppressed() {
-                        let _ = depot.record_cast(found, &[]);
-                    } else if let Some(listing) = hot_listing {
-                        let _ = depot.record_cast_with_env_names(found, &listing, hot_env_names.as_ref());
-                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
-                        let _ = depot.record_cast(found, &listing);
-                    }
-                }
-            } else {
-                // Spawn `note_build_async` BEFORE `spawn_cast_recorder` so `hot-state.pending`
-                // exists before the cast recorder starts: `__note-hotedit` wins Cargo's target
-                // lock first and the cast recorder waits for `hot-state.json` to snapshot it.
-                if let Some(cue) = hot_cue_post {
-                    crate::hotedit::note_build_async(ctx, &plan, &cue);
-                }
-                cast_recorder_spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
-                if !cast_recorder_spawned {
-                    let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-                    crate::hotedit::wait_for_pending_hot_state(&delta_dir);
-                    if found.is_suppressed() {
-                        let _ = depot.record_cast(found, &[]);
-                    } else if let Some(listing) = capture_cast_listing(found, &lister, &plan.env, voice, LISTING_WAIT) {
-                        let _ = depot.record_cast(found, &listing);
-                    }
-                }
+            upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, voice)
+        } else {
+            if let Some(cue) = hot_cue_post {
+                crate::hotedit::note_build_async(ctx, &plan, &cue);
             }
-            }
-        } else if let Some(cue) = hot_cue_post {
-            crate::hotedit::note_build_async(ctx, &plan, &cue);
-        }
+            false
+        };
         if code == RunCode::OK && cold && !release {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
         }

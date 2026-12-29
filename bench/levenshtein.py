@@ -28,11 +28,16 @@ import hw_metrics  # noqa: E402
 
 REPO_URL = "https://github.com/bddicken/languages.git"
 PIN_COMMIT = "48fce55eef1aab3d88cbc969ae0824d6fca31fcc"
-NIGHTLY = "nightly-2026-11-13"
+TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.101.0")
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "target/release"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"
 EXE = ".exe" if sys.platform == "win32" else ""
+CORE_NAME = (
+    "whizzler_core.dll"
+    if sys.platform == "win32"
+    else f"libwhizzler_core.{'dylib' if sys.platform == 'darwin' else 'so'}"
+)
 BACKEND_NAME = (
     "rustc_codegen_whizzler_v2.dll"
     if sys.platform == "win32"
@@ -44,7 +49,7 @@ EXPECTED = "times: 7656\nmin_distance: 7"
 
 def detect_toolchain() -> Path:
     rustc = subprocess.check_output(
-        ["rustup", "which", "--toolchain", NIGHTLY, "rustc"], text=True
+        ["rustup", "which", "--toolchain", TOOLCHAIN, "rustc"], text=True
     ).strip()
     return Path(rustc).parent
 
@@ -110,6 +115,7 @@ def main() -> None:
         or not k.startswith(("WHIZZLER", "__WHIZZLER", "CARGO_", "RUST", "KACHE_", "SCCACHE"))
     }
     base_env["PATH"] = os.pathsep.join([str(toolchain), base_env.get("PATH", "")])
+    base_env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
 
     # Keep Windows temp workspaces on the repo's drive and outside the whizzler
     # Cargo workspace so standalone crates do not trip parent-workspace discovery.
@@ -134,6 +140,10 @@ def main() -> None:
 
         whizzler_home = td / "whizzler-home"
         env_wz = dict(base_env, WHIZZLER_HOME=str(whizzler_home), WHIZZLER_POOL_OFF="1")
+        for core_cand in (TOOLS / CORE_NAME, V2_RELEASE / CORE_NAME):
+            if core_cand.is_file():
+                env_wz["WHIZZLER_CORE_LIB"] = str(core_cand)
+                break
         deploy_cmd = [str(TOOLS / f"whizzler{EXE}"), "kit", "deploy", "--plugin", str(V2_RELEASE / BACKEND_NAME)]
         daemon_path = V2_RELEASE / DAEMON_NAME
         if daemon_path.is_file():

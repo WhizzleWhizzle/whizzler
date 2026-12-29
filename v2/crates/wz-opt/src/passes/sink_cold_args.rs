@@ -9,21 +9,20 @@ pub(super) fn sink(
     f: &mut Function,
     module: Option<&Module>,
     cfg: &OptPipelineConfig,
-    loops: &LoopForest,
+    _loops: &LoopForest,
 ) -> bool {
     let mut changed = sink_cold_ptr_offsets(f, cfg);
     let Some(m) = module else { return changed };
     if cfg.level != OptLevel::Aggressive
         || !matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
         || f.meta.cold
-        || loops.loops.is_empty()
         || m.data_objects.is_empty()
     {
         return changed;
     }
 
-    let mut first = FxHashMap::default();
-    let mut pairs = Vec::new();
+    let mut uses_by_val: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();
+    let mut cold_hits: FxHashMap<ValueId, u32> = FxHashMap::default();
     let mut counts = None;
     for (index, block) in f.blocks.iter().enumerate() {
         let bb = BlockId::from_usize(index);
@@ -32,7 +31,7 @@ pub(super) fn sink(
         }
         for call in f.block_insts(bb) {
             let inst = &f.insts[call.index()];
-            if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+            if !matches!(inst.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall) {
                 continue;
             }
             for_each_inst_value_use(f, inst, |v| {
@@ -46,7 +45,7 @@ pub(super) fn sink(
                     return;
                 }
                 let from = f.inst_links[id.index()].block;
-                if from.is_invalid() || f.blocks[from.index()].cold || loops.loop_depth(from) == 0 {
+                if from.is_invalid() || f.blocks[from.index()].cold {
                     return;
                 }
                 // TLS address calculation may itself call into the runtime.
@@ -56,24 +55,40 @@ pub(super) fn sink(
                 if m.data_objects
                     .get(data as usize)
                     .is_none_or(|d| d.section != DataSection::Rodata)
-                    || counts.get_or_insert_with(|| value_use_counts(f))[v.index()] != 2
                 {
                     return;
                 }
-                if let Some(old) = first.insert(v, call)
-                    && f.inst_links[old.index()].block != bb
-                {
-                    pairs.push((id, old, call));
+                let _ = counts.get_or_insert_with(|| value_use_counts(f));
+                *cold_hits.entry(v).or_insert(0) += 1;
+                let list = uses_by_val.entry(v).or_default();
+                if !list.contains(&call) {
+                    list.push(call);
                 }
             });
         }
     }
-    for &(def, old, call) in &pairs {
-        let inst = f.insts[def.index()];
-        let duplicate = clone_pure_inst_before(f, inst, call);
-        let replaced = replace_use_in_inst(f, call, inst.result, duplicate);
-        debug_assert!(replaced);
-        move_inst_before(f, def, old);
+    let Some(counts) = counts else { return changed };
+    let mut candidates: Vec<(ValueId, Vec<InstId>)> = Vec::new();
+    for (v, calls) in uses_by_val {
+        let ch = cold_hits.get(&v).copied().unwrap_or(0);
+        let total = counts[v.index()];
+        if ch == total && (2..=32).contains(&total) && calls.len() >= 2 {
+            let first_bb = f.inst_links[calls[0].index()].block;
+            if calls.iter().any(|&c| f.inst_links[c.index()].block != first_bb) {
+                candidates.push((v, calls));
+            }
+        }
+    }
+    candidates.sort_by_key(|(v, _)| v.raw());
+    for (v, calls) in candidates {
+        let def_id = InstId::new(f.values[v.index()].def);
+        let def_inst = f.insts[def_id.index()];
+        for &call in &calls[1..] {
+            let duplicate = clone_pure_inst_before(f, def_inst, call);
+            let replaced = replace_use_in_inst(f, call, v, duplicate);
+            debug_assert!(replaced);
+        }
+        move_inst_before(f, def_id, calls[0]);
         changed = true;
     }
     changed
@@ -351,5 +366,61 @@ mod tests {
             [1, 1, 1],
             "cold TailCalls must receive cloned PtrOffsets while entry keeps foldable Load base"
         );
+    }
+
+    #[test]
+    fn sinks_unrolled_multi_use_rodata_addr_out_of_straight_line_hot_block() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let obj = mb.add_data("panic_loc", 8, DataSection::Rodata, vec![0; 8]);
+        let panic_fn = mb.declare_extern(
+            "panic_bounds",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+        );
+        let fid = mb.declare_function(
+            "three_checks",
+            vec![TypeId::I1, TypeId::I1, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        let mut b = mb.build_function(fid);
+        let [entry, m1, m2, c0, c1, c2, done] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let loc = b.addr_of_data(obj);
+        b.branch(b.param(0), c0, m1);
+        b.switch_to_block(m1);
+        b.branch(b.param(1), c1, m2);
+        b.switch_to_block(m2);
+        b.branch(b.param(2), c2, done);
+        for cb in [c0, c1, c2] {
+            b.switch_to_block(cb);
+            b.set_block_cold(cb, true);
+            b.call(panic_fn, &[loc], TypeId::VOID, None, None);
+            b.unreachable();
+        }
+        b.switch_to_block(done);
+        b.ret(&[]);
+        b.finish();
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let snapshot = module.clone();
+        SinkColdDefsPass
+            .run(
+                module.defined_func_mut(fid).unwrap(),
+                Some(&snapshot),
+                &cfg,
+                &mut FunctionAnalysisCache::new(),
+            )
+            .unwrap();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let cnt = |bb| {
+            f.block_insts(bb)
+                .filter(|&i| f.insts[i.index()].op == Opcode::AddrOfGlobal)
+                .count()
+        };
+        assert_eq!([cnt(entry), cnt(c0), cnt(c1), cnt(c2)], [0, 1, 1, 1]);
     }
 }

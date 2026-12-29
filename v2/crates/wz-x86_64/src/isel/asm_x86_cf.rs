@@ -21,14 +21,20 @@ use super::{
 };
 
 /// Label table collected during Pass 1 over a single inline-asm template.
-pub(super) struct LabelTable {
+pub(super) struct LabelTable<'a> {
     /// `(item_pos, numeric_value, dense_label_id)` in ascending `item_pos` order.
     numeric_defs: Vec<(usize, u32, u32)>,
     /// Named local labels (`".Lloop"`, `"done"`, etc.) -> `dense_label_id`.
     named_defs: FxHashMap<String, u32>,
+    /// Optional module context for resolving literal `sym STATIC`/`sym FUNC` names.
+    mi: Option<&'a crate::isel::ModuleInfo<'a>>,
 }
 
-impl LabelTable {
+impl<'a> LabelTable<'a> {
+    pub(super) fn resolve_sym(&self, name: &str) -> Option<SymRef> {
+        self.mi
+            .and_then(|mi| super::asm_late::resolve_x86_module_sym(mi, name))
+    }
     /// Resolves a numeric forward/backward reference (`1f`/`1b`, case-insensitive) or a named
     /// local label relative to statement index `cur_pos`.
     pub(super) fn resolve(&self, raw: &str, cur_pos: usize) -> Option<u32> {
@@ -148,13 +154,14 @@ fn strip_leading_prefixes_ex<'a>(
 
 /// Two-pass inline-asm template parser supporting local labels, control flow, `Sym` operands,
 /// full memory addressing modes, and Milestone 3B extended mnemonics.
-pub(super) fn parse_template_with_labels(
+pub(super) fn parse_template_with_labels<'a>(
     template: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
     m_ops: &[Operand],
     allow_evex: bool,
     allow_evex_vl: bool,
+    mi: Option<&'a crate::isel::ModuleInfo<'a>>,
 ) -> Result<Vec<AsmInst>, CodegenError> {
     let cleaned = strip_asm_comments(template)?;
     let mut items: Vec<Pass1Item<'_>> = Vec::new();
@@ -237,6 +244,7 @@ pub(super) fn parse_template_with_labels(
     let labels = LabelTable {
         numeric_defs,
         named_defs,
+        mi,
     };
     let mut insts = Vec::with_capacity(items.len());
     for (pos, item) in items.into_iter().enumerate() {
@@ -277,6 +285,11 @@ pub(super) fn parse_template_with_labels(
                 )
                 .or_else(|e| {
                     crate::isel::asm_x86_sys::try_parse_table_fallback(raw, prefixes, att_syntax)
+                        .or_else(|| {
+                            super::asm_late::try_parse_deferred_table(
+                                raw, prefixes, att_syntax, slots, m_ops,
+                            )
+                        })
                         .ok_or(e)
                 })?;
                 insts.push(parsed);
@@ -364,7 +377,7 @@ fn try_parse_cf_statement(
     rep: Option<AsmRepPrefix>,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
 ) -> Result<Option<AsmCfInst>, CodegenError> {
     let (lower_mnem, rest) = split_mnemonic_rest(stmt);
@@ -461,7 +474,11 @@ fn try_parse_cf_statement(
     }))
 }
 
-fn parse_sym_placeholder(raw: &str, slots: &[ArgSlot]) -> Option<(SymRef, SymReloc)> {
+fn parse_sym_placeholder(
+    raw: &str,
+    slots: &[ArgSlot],
+    labels: &LabelTable<'_>,
+) -> Option<(SymRef, SymReloc)> {
     let s = raw.trim();
     let (base, reloc) = if let Some(b) = s
         .strip_suffix("@GOTPCREL")
@@ -473,22 +490,23 @@ fn parse_sym_placeholder(raw: &str, slots: &[ArgSlot]) -> Option<(SymRef, SymRel
     } else {
         (s, SymReloc::PcRel)
     };
-    let (idx, modifier) = parse_placeholder(base)?;
-    if modifier.is_some() {
-        return None;
+    if let Some((idx, modifier)) = parse_placeholder(base) {
+        if modifier.is_some() {
+            return None;
+        }
+        return match slots.get(idx).copied() {
+            Some(ArgSlot::Sym(sym)) => Some((sym, reloc)),
+            _ => None,
+        };
     }
-    if let Some(ArgSlot::Sym(sym)) = slots.get(idx).copied() {
-        Some((sym, reloc))
-    } else {
-        None
-    }
+    labels.resolve_sym(base).map(|sym| (sym, reloc))
 }
 
 fn parse_cf_target(
     raw: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
     stmt: &str,
 ) -> Result<AsmCfTarget, CodegenError> {
@@ -509,19 +527,19 @@ fn parse_cf_target(
         return Ok(AsmCfTarget::Reg(reg));
     }
 
-    // Direct symbol placeholder `{sym}` or `{sym}@PLT`.
-    if let Some((sym, reloc)) = parse_sym_placeholder(s, slots) {
+    // Local label (`1f`, `1b`, `.Lfoo`, `foo`) takes precedence over global symbols.
+    if let Some(label_id) = labels.resolve(s, cur_pos) {
+        return Ok(AsmCfTarget::Label(label_id));
+    }
+
+    // Direct symbol placeholder `{sym}`, `{sym}@PLT`, or literal module symbol name.
+    if let Some((sym, reloc)) = parse_sym_placeholder(s, slots, labels) {
         if reloc == SymReloc::GotPcRel {
             return Err(CodegenError::unsupported(&format!(
                 "inline asm `@GOTPCREL` requires RIP-relative memory syntax in `{stmt}`"
             )));
         }
         return Ok(AsmCfTarget::Sym(sym));
-    }
-
-    // Local label (`1f`, `1b`, `.Lfoo`, `foo`).
-    if let Some(label_id) = labels.resolve(s, cur_pos) {
-        return Ok(AsmCfTarget::Label(label_id));
     }
 
     // Indirect memory operand `[mem]` / `disp(%reg)`.
@@ -731,7 +749,7 @@ pub(super) fn parse_mem_ex(
     raw: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
 ) -> Result<Option<AsmMem>, CodegenError> {
     let s = raw.trim();
@@ -880,7 +898,7 @@ fn parse_rip_expr(
     expr: &str,
     size: Option<GprSize>,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
     raw: &str,
 ) -> Result<AsmMem, CodegenError> {
@@ -892,7 +910,14 @@ fn parse_rip_expr(
         if term.eq_ignore_ascii_case("rip") {
             continue;
         }
-        if let Some((sym, reloc)) = parse_sym_placeholder(term, slots) {
+        if let Some(lid) = labels.resolve(term, cur_pos) {
+            if sign != 1 || sym_ref.is_some() || lbl_ref.is_some() {
+                return Err(CodegenError::unsupported(&format!(
+                    "invalid RIP-relative label expression `{raw}`"
+                )));
+            }
+            lbl_ref = Some(lid);
+        } else if let Some((sym, reloc)) = parse_sym_placeholder(term, slots, labels) {
             if sign != 1 || sym_ref.is_some() || lbl_ref.is_some() {
                 return Err(CodegenError::unsupported(&format!(
                     "invalid RIP-relative symbol expression `{raw}`"
@@ -904,13 +929,6 @@ fn parse_rip_expr(
                 SymReloc::PcRel
             };
             sym_ref = Some((sym, eff_reloc));
-        } else if let Some(lid) = labels.resolve(term, cur_pos) {
-            if sign != 1 || sym_ref.is_some() || lbl_ref.is_some() {
-                return Err(CodegenError::unsupported(&format!(
-                    "invalid RIP-relative label expression `{raw}`"
-                )));
-            }
-            lbl_ref = Some(lid);
         } else {
             let v = parse_const_or_int(term, slots)?;
             let delta = v.checked_mul(sign).ok_or_else(|| {
@@ -954,7 +972,7 @@ fn parse_intel_mem_expr(
     seg: Option<Segment>,
     size: Option<GprSize>,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
     raw: &str,
 ) -> Result<AsmMem, CodegenError> {
@@ -1053,7 +1071,7 @@ pub(super) fn parse_operand_ex(
     raw: &str,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
 ) -> Result<AsmOpEx, CodegenError> {
     let s = raw.trim();
@@ -1093,8 +1111,8 @@ pub(super) fn parse_operand_ex(
                 reg: AsmVecRegRef::Op(op_idx),
                 width: apply_vec_modifier(default_width, modifier)?,
             }),
-            ArgSlot::Sym(_) => Err(CodegenError::unsupported(
-                "inline asm symbol operand requires `call`/`jmp` or RIP-relative addressing",
+            ArgSlot::Sym(_) | ArgSlot::FixedKReg(_) => Err(CodegenError::unsupported(
+                "inline asm symbol/opmask operand requires specialized instruction form",
             )),
         };
     }
@@ -1123,7 +1141,7 @@ fn try_parse_mem_op_statement(
     prefixes: AsmPrefixes,
     att_syntax: bool,
     slots: &[ArgSlot],
-    labels: &LabelTable,
+    labels: &LabelTable<'_>,
     cur_pos: usize,
 ) -> Result<Option<AsmMemInst>, CodegenError> {
     let (lower_mnem, rest) = split_mnemonic_rest(stmt);

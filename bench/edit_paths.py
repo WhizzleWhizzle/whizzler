@@ -20,8 +20,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "target/release"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"
+TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.101.0")
 IS_WIN = sys.platform == "win32"
 EXE = ".exe" if IS_WIN else ""
+CORE_NAME = (
+    "whizzler_core.dll"
+    if IS_WIN
+    else f"libwhizzler_core.{'dylib' if sys.platform == 'darwin' else 'so'}"
+)
 BACKEND_NAME = (
     "rustc_codegen_whizzler_v2.dll"
     if IS_WIN
@@ -53,11 +59,16 @@ def prepare(root, route, toolchain):
            or not k.startswith(("WHIZZLER", "__WHIZZLER", "CARGO_", "RUST", "KACHE_"))}
     env.update(
         PATH=os.pathsep.join([str(home / "bin"), str(toolchain), env.get("PATH", "")]),
+        RUSTUP_TOOLCHAIN=TOOLCHAIN,
         CARGO_HOME=str(ws / "cargo"),
         WHIZZLER_HOME=str(home),
         WHIZZLER_POOL_SIZE="1",
         WHIZZLER_CPU_FRONTEND="2",
     )
+    for core_cand in (TOOLS / CORE_NAME, V2_RELEASE / CORE_NAME):
+        if core_cand.is_file():
+            env["WHIZZLER_CORE_LIB"] = str(core_cand)
+            break
     if IS_WIN:
         scratch = ws / "tmp"
         scratch.mkdir()
@@ -144,7 +155,7 @@ def main():
     if pairs < 1 or (platform.system(), platform.machine()) not in (("Darwin", "arm64"), ("Windows", "AMD64")):
         sys.exit("Requires Apple Silicon macOS or Windows x86-64 and a positive pair count")
     toolchain = Path(subprocess.check_output(
-        ["rustup", "which", "--toolchain", "nightly-2026-11-13", "rustc"], text=True).strip()).parent
+        ["rustup", "which", "--toolchain", TOOLCHAIN, "rustc"], text=True).strip()).parent
     samples = []
     work = {}
     if IS_WIN:

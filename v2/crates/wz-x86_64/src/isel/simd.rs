@@ -250,6 +250,13 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
 }
 
 fn lower_vec_shuffle(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    if super::simd_zext::try_lower_vec_load_zext(
+        ctx,
+        inst,
+        super::simd_zext::match_v128_byte_zext_load(ctx, inst),
+    )? {
+        return Ok(());
+    }
     let ops = ctx.func.inst_raw_operands(&inst);
     let a_v = ValueId::new(ops[0]);
     let b_v = ValueId::new(ops[1]);
@@ -267,10 +274,49 @@ fn lower_vec_shuffle(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenEr
         )));
     }
     let limit = 2u16 * u16::from(lanes);
+    let is_zero_v = |v: ValueId| -> bool {
+        let mut cur = v;
+        for _ in 0..4 {
+            let Some(m) = ctx.func.value_meta(cur) else {
+                return false;
+            };
+            if m.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                return false;
+            }
+            let Some(di) = ctx.func.insts.get(m.def as usize) else {
+                return false;
+            };
+            match di.op {
+                Opcode::ConstZero => return true,
+                Opcode::Bitcast => {
+                    let dops = ctx.func.inst_raw_operands(di);
+                    if dops.is_empty() {
+                        return false;
+                    }
+                    cur = ValueId::new(dops[0]);
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let fold_zero_v256_i16 = width == VecWidth::V256
+        && ctx.features.supports_avx2()
+        && lane == LaneType::I16;
+    let a_zero = fold_zero_v256_i16 && is_zero_v(a_v);
+    let b_zero = fold_zero_v256_i16 && is_zero_v(b_v);
     let mask_i16: Vec<i16> = sm
         .as_slice()
         .iter()
-        .map(|&m| if u16::from(m) < limit { i16::from(m) } else { -1 })
+        .map(|&m| {
+            let mu = u16::from(m);
+            if mu >= limit || (a_zero && mu < u16::from(lanes)) || (b_zero && mu >= u16::from(lanes))
+            {
+                -1
+            } else {
+                i16::from(m)
+            }
+        })
         .collect();
     let plan = plan_shuffle(width, lane.bytes() as u8, &mask_i16, ctx.features);
     if plan_touches_eflags(&plan) {
@@ -971,6 +1017,13 @@ fn match_vec_pavg(
 }
 
 fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
+    if super::simd_zext::try_lower_vec_load_zext(
+        ctx,
+        inst,
+        super::simd_zext::match_v256_byte_zext_load(ctx, inst),
+    )? {
+        return Ok(());
+    }
     let ops = ctx.func.inst_raw_operands(&inst);
     let ty = ctx.result_ty(inst);
     let is_bitwise = matches!(inst.op, Opcode::And | Opcode::Or | Opcode::Xor);
@@ -984,6 +1037,11 @@ fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             MKind::VecAvg { width, lane },
             &[use_any(a), use_any(b), d],
         );
+        return Ok(());
+    }
+    if super::simd_zext::try_lower_vec_shift_imm(ctx, inst, width, lane)?
+        || super::simd_zext::try_lower_vec_mul_u32_to_u64(ctx, inst, width, lane)?
+    {
         return Ok(());
     }
     let op = match inst.op {
@@ -1405,6 +1463,34 @@ fn lower_vec_swizzle(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenEr
                 lane,
             },
             &[use_any(table), use_any(idx), early_clobber_any(dst)],
+        );
+        return Ok(());
+    }
+
+    // Fast path: 1-instruction `vpermd` for AVX2 `V256_I32`/`F32` when `idx_v` is a constant
+    // index vector with all 8 dword lanes strictly `< 8` (keeps index hoisted in a YMM reg!).
+    if width == VecWidth::V256
+        && matches!(lane, LaneType::I32 | LaneType::F32)
+        && ctx.features.supports_avx2()
+        && let Some(imeta) = ctx.func.value_meta(idx_v)
+        && !imeta.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+        && let Some(iinst) = ctx.func.insts.get(imeta.def as usize)
+        && iinst.op == Opcode::ConstVec
+        && let Some(ConstData::Vec { bytes, len }) = ctx.func.aux_consts.get(iinst.ops_start as usize)
+        && *len == 32
+        && bytes[..32]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&c| u32::from_le_bytes(c) < 8)
+    {
+        ctx.vcode.push_inst(
+            MKind::VecArith {
+                op: VecArithOp::SwizzleVpermd,
+                width,
+                lane,
+            },
+            &[use_any(table), use_any(idx), def_any(dst)],
         );
         return Ok(());
     }

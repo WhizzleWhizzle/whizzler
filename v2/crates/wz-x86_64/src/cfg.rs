@@ -303,15 +303,46 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
         }
     }
 
-    let mut idom = dominators(&blocks);
-    compute_loop_depth(&mut blocks);
-
-    // 3b. Reorder blocks into a loop-contiguous RPO (for non-SEH functions): visit cold and
-    //     lower-loop-depth (loop-exit) successors first in DFS so post-order reversal places
-    //     same-loop bodies contiguously right after their header and before any loop exit.
     let mcount = blocks.len();
     let mut remap: Vec<u32> = (0..mcount as u32).collect();
-    if !has_seh && mcount > 2 {
+    if !has_seh {
+        optimize_rpo_layout(&mut blocks, &mut remap);
+    } else {
+        compute_loop_depth(&mut blocks);
+    }
+
+    let mut ir_to_m = vec![None; n];
+    for (b, slot) in ir_to_m.iter_mut().enumerate() {
+        if reach[b] {
+            *slot = Some(remap[order[b] as usize]);
+        }
+    }
+
+    let edge_target = edge_node
+        .into_iter()
+        .map(|(k, v)| (k, remap[order[v] as usize]))
+        .collect();
+
+    Ok(MachCfg {
+        blocks,
+        ir_to_m,
+        edge_target,
+        ir_preds,
+    })
+}
+
+/// Computes natural loop depths, reorders an RPO machine CFG into loop-contiguous RPO
+/// (keeping loop bodies and backedge split blocks adjacent before loop exits), and sinks
+/// non-dominating cold blocks to the end of the function while preserving valid RPO.
+pub(crate) fn optimize_rpo_layout(blocks: &mut Vec<MBlockInfo>, remap: &mut [u32]) {
+    let mcount = blocks.len();
+    if mcount == 0 {
+        return;
+    }
+    let mut idom = dominators(blocks);
+    compute_loop_depth(blocks);
+
+    if mcount > 2 {
         let mut lvis = vec![false; mcount];
         let mut lpost: Vec<usize> = Vec::with_capacity(mcount);
         let mut lst: Vec<(usize, Vec<usize>, usize)> = Vec::with_capacity(mcount);
@@ -321,14 +352,14 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
             ss
         };
         lvis[0] = true;
-        lst.push((0, sorted_succs(0, &blocks), 0));
+        lst.push((0, sorted_succs(0, blocks), 0));
         while let Some(&mut (b, ref ss, ref mut idx)) = lst.last_mut() {
             if *idx < ss.len() {
                 let s = ss[*idx];
                 *idx += 1;
                 if !lvis[s] {
                     lvis[s] = true;
-                    lst.push((s, sorted_succs(s, &blocks), 0));
+                    lst.push((s, sorted_succs(s, blocks), 0));
                 }
             } else {
                 lpost.push(b);
@@ -359,105 +390,81 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
                     new_blocks[s as usize].preds.push(i as u32);
                 }
             }
-            for r in &mut remap {
+            for r in remap.iter_mut() {
                 *r = lremap[*r as usize];
             }
-            blocks = new_blocks;
-            idom = dominators(&blocks);
-            compute_loop_depth(&mut blocks);
+            *blocks = new_blocks;
+            idom = dominators(blocks);
+            compute_loop_depth(blocks);
         }
     }
 
-    // Sink non-dominating cold blocks to the end of non-SEH functions while preserving valid RPO
-    // (every non-entry block keeps at least one earlier predecessor, and every dominator precedes
-    // all blocks it dominates).
-    if !has_seh {
-        let mut keep_early = vec![false; mcount];
-        keep_early[0] = true;
-        let mark_dom_chain = |mut cur: usize, keep: &mut [bool], idom: &[u32]| {
-            while !keep[cur] {
-                keep[cur] = true;
-                if cur == 0 {
-                    break;
-                }
-                cur = idom[cur] as usize;
+    let mut keep_early = vec![false; mcount];
+    keep_early[0] = true;
+    let mark_dom_chain = |mut cur: usize, keep: &mut [bool], idom: &[u32]| {
+        while !keep[cur] {
+            keep[cur] = true;
+            if cur == 0 {
+                break;
             }
-        };
-        for (b, blk) in blocks.iter().enumerate().take(mcount) {
-            if !blk.cold {
-                mark_dom_chain(b, &mut keep_early, &idom);
-            }
+            cur = idom[cur] as usize;
         }
-        for b in (1..mcount).rev() {
-            if keep_early[b] {
-                let has_earlier = blocks[b]
+    };
+    for (b, blk) in blocks.iter().enumerate().take(mcount) {
+        if !blk.cold {
+            mark_dom_chain(b, &mut keep_early, &idom);
+        }
+    }
+    for b in (1..mcount).rev() {
+        if keep_early[b] {
+            let has_earlier = blocks[b]
+                .preds
+                .iter()
+                .any(|&p| (p as usize) < b && keep_early[p as usize]);
+            if !has_earlier
+                && let Some(p_min) = blocks[b]
                     .preds
                     .iter()
-                    .any(|&p| (p as usize) < b && keep_early[p as usize]);
-                if !has_earlier
-                    && let Some(p_min) = blocks[b]
-                        .preds
-                        .iter()
-                        .copied()
-                        .filter(|&p| (p as usize) < b)
-                        .min()
-                {
-                    mark_dom_chain(p_min as usize, &mut keep_early, &idom);
-                }
+                    .copied()
+                    .filter(|&p| (p as usize) < b)
+                    .min()
+            {
+                mark_dom_chain(p_min as usize, &mut keep_early, &idom);
             }
-        }
-        if (1..mcount).any(|b| !keep_early[b]) {
-            let mut new_blocks = Vec::with_capacity(mcount);
-            let mut cold_remap = vec![0u32; mcount];
-            for b in 0..mcount {
-                if keep_early[b] {
-                    cold_remap[b] = new_blocks.len() as u32;
-                    new_blocks.push(blocks[b].clone());
-                }
-            }
-            for b in 1..mcount {
-                if !keep_early[b] {
-                    cold_remap[b] = new_blocks.len() as u32;
-                    new_blocks.push(blocks[b].clone());
-                }
-            }
-            for blk in &mut new_blocks {
-                for s in &mut blk.succs {
-                    *s = cold_remap[*s as usize];
-                }
-                blk.preds.clear();
-            }
-            for i in 0..new_blocks.len() {
-                let ss = new_blocks[i].succs.clone();
-                for s in ss {
-                    new_blocks[s as usize].preds.push(i as u32);
-                }
-            }
-            for r in &mut remap {
-                *r = cold_remap[*r as usize];
-            }
-            blocks = new_blocks;
         }
     }
-
-    let mut ir_to_m = vec![None; n];
-    for (b, slot) in ir_to_m.iter_mut().enumerate() {
-        if reach[b] {
-            *slot = Some(remap[order[b] as usize]);
+    if (1..mcount).any(|b| !keep_early[b]) {
+        let mut new_blocks = Vec::with_capacity(mcount);
+        let mut cold_remap = vec![0u32; mcount];
+        for b in 0..mcount {
+            if keep_early[b] {
+                cold_remap[b] = new_blocks.len() as u32;
+                new_blocks.push(blocks[b].clone());
+            }
         }
+        for b in 1..mcount {
+            if !keep_early[b] {
+                cold_remap[b] = new_blocks.len() as u32;
+                new_blocks.push(blocks[b].clone());
+            }
+        }
+        for blk in &mut new_blocks {
+            for s in &mut blk.succs {
+                *s = cold_remap[*s as usize];
+            }
+            blk.preds.clear();
+        }
+        for i in 0..new_blocks.len() {
+            let ss = new_blocks[i].succs.clone();
+            for s in ss {
+                new_blocks[s as usize].preds.push(i as u32);
+            }
+        }
+        for r in remap.iter_mut() {
+            *r = cold_remap[*r as usize];
+        }
+        *blocks = new_blocks;
     }
-
-    let edge_target = edge_node
-        .into_iter()
-        .map(|(k, v)| (k, remap[order[v] as usize]))
-        .collect();
-
-    Ok(MachCfg {
-        blocks,
-        ir_to_m,
-        edge_target,
-        ir_preds,
-    })
 }
 
 /// Iterative dominators (Cooper–Harvey–Kennedy) over RPO-numbered blocks.

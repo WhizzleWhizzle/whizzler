@@ -829,6 +829,22 @@ fn emit_one_shuffle_op(
                         return Ok(());
                     }
                 }
+                if width == VecWidth::V256
+                    && features.supports_avx2()
+                    && (*elem_bytes == 1 || *elem_bytes == 2)
+                    && byte_off < 32
+                {
+                    let qword = (byte_off / 8) as u8;
+                    let in_q = (byte_off % 8) as u8;
+                    asm.vpermq(dst, VecRm::Reg(sreg), qword * 0x55)?;
+                    let mut ctrl = vec![0u8; 32];
+                    for (i, slot) in ctrl.iter_mut().enumerate() {
+                        *slot = in_q + ((i as u8) % *elem_bytes);
+                    }
+                    let lbl = asm.add_const_pool(32, ctrl);
+                    asm.vpshufb(VecWidth::V256, dst, dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+                    return Ok(());
+                }
                 return Err(CodegenError::unsupported(
                     "non-zero lane broadcast without SSSE3",
                 ));
@@ -1065,6 +1081,38 @@ fn emit_one_shuffle_op(
             }
             Ok(())
         }
+        ShuffleOp::V256PackEvenWords => {
+            let mut mask = Vec::with_capacity(32);
+            for _ in 0..8 {
+                mask.extend_from_slice(&0x0000_FFFFu32.to_le_bytes());
+            }
+            let lbl = asm.add_const_pool(32, mask);
+            let mem = VecRm::Mem(Mem::rip_label(lbl));
+            if v0 == v1 {
+                asm.vpand(VecWidth::V256, dst, v0, mem)?;
+                asm.vpackusdw(VecWidth::V256, dst, dst, VecRm::Reg(dst))?;
+            } else if dst == v1 {
+                asm.vpand(VecWidth::V256, VEC_SCRATCH, v0, mem)?;
+                asm.vpand(VecWidth::V256, dst, v1, VecRm::Mem(Mem::rip_label(lbl)))?;
+                asm.vpackusdw(VecWidth::V256, dst, VEC_SCRATCH, VecRm::Reg(dst))?;
+            } else {
+                asm.vpand(VecWidth::V256, dst, v0, mem)?;
+                asm.vpand(VecWidth::V256, VEC_SCRATCH, v1, VecRm::Mem(Mem::rip_label(lbl)))?;
+                asm.vpackusdw(VecWidth::V256, dst, dst, VecRm::Reg(VEC_SCRATCH))?;
+            }
+            asm.vpermq(dst, VecRm::Reg(dst), 0xD8)?;
+            Ok(())
+        }
+        ShuffleOp::V256ZextWords { src, hi_half } => {
+            let sreg = pick_src(*src, v0, v1);
+            if *hi_half {
+                asm.vextracti128(VecRm::Reg(dst), sreg, 1)?;
+                asm.vpmovzxwd(VecWidth::V256, dst, VecRm::Reg(dst))?;
+            } else {
+                asm.vpmovzxwd(VecWidth::V256, dst, VecRm::Reg(sreg))?;
+            }
+            Ok(())
+        }
         ShuffleOp::CrossLaneFallback { strategy, byte_map } => {
             emit_cross_lane_fallback(asm, dst, v0, v1, width, *strategy, byte_map, features)
         }
@@ -1084,6 +1132,9 @@ fn emit_cross_lane_fallback(
 ) -> Result<(), CodegenError> {
     match (strategy, width) {
         (FallbackStrategy::Sse2ScalarPack, VecWidth::V128) => {
+            if try_emit_sse2_pack_uzp(asm, dst, v0, v1, byte_map, features)? {
+                return Ok(());
+            }
             // Pure SSE2 16-byte shuffle using stack-free register/GPR byte extraction & word packing.
             // Uses `VEC_SCRATCH` to assemble result safely when `dst` aliases `v0` or `v1`.
             let out_reg = if dst == v0 || dst == v1 {
@@ -1565,9 +1616,10 @@ fn emit_v512_mask_zero_perm(
         let (aliased_idx, other_idx, other_reg) = if dst == v0 && dst == v1 {
             for s in 0..4 {
                 if active[1][s] {
-                    for b in 0..64 {
-                        if ctrls[0][s][b] >= 0x80 && ctrls[1][s][b] < 0x80 {
-                            ctrls[0][s][b] = ctrls[1][s][b];
+                    let [c0, c1] = &mut ctrls;
+                    for (a, &b) in c0[s].iter_mut().zip(&c1[s]) {
+                        if *a >= 0x80 && b < 0x80 {
+                            *a = b;
                         }
                     }
                     active[0][s] = true;
@@ -1675,4 +1727,167 @@ fn extract_sse2_byte_to_r10(
         )?;
     }
     Ok(())
+}
+
+/// Fast pure-SSE2 lowering for 128-bit deinterleave / narrowing `UZP1`/`UZP2` shuffles
+/// on `I16` (`packssdw`) and `I8` (`packuswb`) lanes, replacing the 100+ instruction
+/// scalar `pextrw`/`pinsrw` byte-by-byte fallback on baseline x86-64.
+fn try_emit_sse2_pack_uzp(
+    asm: &mut Assembler,
+    dst: VecReg,
+    v0: VecReg,
+    v1: VecReg,
+    byte_map: &[i16],
+    features: X86_64Features,
+) -> Result<bool, CodegenError> {
+    if byte_map.len() < 16 {
+        return Ok(false);
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum PackKind {
+        I16Even,
+        I16Odd,
+        I8Even,
+        I8Odd,
+    }
+
+    let match_i16_half = |start: usize, odd: i16| -> Option<Option<VecReg>> {
+        let slice = &byte_map[start..start + 8];
+        if slice.iter().all(|&m| m < 0) {
+            return Some(None);
+        }
+        for (src_base, reg) in [(0i16, v0), (16i16, v1)] {
+            let ok = (0..4usize).all(|w| {
+                let b0 = src_base + (w as i16) * 4 + odd * 2;
+                slice[2 * w] == b0 && slice[2 * w + 1] == b0 + 1
+            });
+            if ok {
+                return Some(Some(reg));
+            }
+        }
+        None
+    };
+
+    let match_i8_half = |start: usize, odd: i16| -> Option<Option<VecReg>> {
+        let slice = &byte_map[start..start + 8];
+        if slice.iter().all(|&m| m < 0) {
+            return Some(None);
+        }
+        for (src_base, reg) in [(0i16, v0), (16i16, v1)] {
+            let ok = (0..8usize).all(|i| slice[i] == src_base + (i as i16) * 2 + odd);
+            if ok {
+                return Some(Some(reg));
+            }
+        }
+        None
+    };
+
+    let matched = match_i16_half(0, 0)
+        .zip(match_i16_half(8, 0))
+        .map(|(lo, hi)| (PackKind::I16Even, lo, hi))
+        .or_else(|| {
+            match_i16_half(0, 1)
+                .zip(match_i16_half(8, 1))
+                .map(|(lo, hi)| (PackKind::I16Odd, lo, hi))
+        })
+        .or_else(|| {
+            match_i8_half(0, 0)
+                .zip(match_i8_half(8, 0))
+                .map(|(lo, hi)| (PackKind::I8Even, lo, hi))
+        })
+        .or_else(|| {
+            match_i8_half(0, 1)
+                .zip(match_i8_half(8, 1))
+                .map(|(lo, hi)| (PackKind::I8Odd, lo, hi))
+        });
+
+    let Some((kind, lo_opt, hi_opt)) = matched else {
+        return Ok(false);
+    };
+
+    let mask_00ff = if kind == PackKind::I8Even {
+        let lbl = asm.add_const_pool(16, [0xFFu8, 0x00].repeat(8));
+        Some(VecRm::Mem(Mem::rip_label(lbl)))
+    } else {
+        None
+    };
+
+    let use_vex = features.supports_avx();
+    let prep = |asm: &mut Assembler, reg: VecReg, src: Option<VecReg>| -> Result<(), CodegenError> {
+        let Some(s) = src else {
+            return emit_vec_zero(asm, VecWidth::V128, reg, features);
+        };
+        if use_vex {
+            match kind {
+                PackKind::I16Even => {
+                    asm.vpslld_imm(VecWidth::V128, reg, s, 16)?;
+                    asm.vpsrad_imm(VecWidth::V128, reg, reg, 16)?;
+                }
+                PackKind::I16Odd => {
+                    asm.vpsrad_imm(VecWidth::V128, reg, s, 16)?;
+                }
+                PackKind::I8Even => {
+                    asm.vpand(VecWidth::V128, reg, s, mask_00ff.unwrap())?;
+                }
+                PackKind::I8Odd => {
+                    asm.vpsrlw_imm(VecWidth::V128, reg, s, 8)?;
+                }
+            }
+        } else {
+            if reg != s {
+                emit_vec_mov(asm, VecWidth::V128, reg, s, features)?;
+            }
+            match kind {
+                PackKind::I16Even => {
+                    asm.pslld_imm(reg, 16)?;
+                    asm.psrad_imm(reg, 16)?;
+                }
+                PackKind::I16Odd => {
+                    asm.psrad_imm(reg, 16)?;
+                }
+                PackKind::I8Even => {
+                    asm.pand(reg, mask_00ff.unwrap())?;
+                }
+                PackKind::I8Odd => {
+                    asm.psrlw_imm(reg, 8)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let pack = |asm: &mut Assembler, lhs: VecReg, rhs: VecReg| -> Result<(), CodegenError> {
+        if use_vex {
+            match kind {
+                PackKind::I16Even | PackKind::I16Odd => {
+                    asm.vpackssdw(VecWidth::V128, lhs, lhs, VecRm::Reg(rhs))?;
+                }
+                PackKind::I8Even | PackKind::I8Odd => {
+                    asm.vpackuswb(VecWidth::V128, lhs, lhs, VecRm::Reg(rhs))?;
+                }
+            }
+        } else {
+            match kind {
+                PackKind::I16Even | PackKind::I16Odd => asm.packssdw(lhs, VecRm::Reg(rhs))?,
+                PackKind::I8Even | PackKind::I8Odd => asm.packuswb(lhs, VecRm::Reg(rhs))?,
+            }
+        }
+        Ok(())
+    };
+
+    if lo_opt == hi_opt {
+        prep(asm, dst, lo_opt)?;
+        pack(asm, dst, dst)?;
+    } else if hi_opt == Some(dst) {
+        prep(asm, VEC_SCRATCH, lo_opt)?;
+        prep(asm, dst, hi_opt)?;
+        pack(asm, VEC_SCRATCH, dst)?;
+        emit_vec_mov(asm, VecWidth::V128, dst, VEC_SCRATCH, features)?;
+    } else {
+        prep(asm, dst, lo_opt)?;
+        prep(asm, VEC_SCRATCH, hi_opt)?;
+        pack(asm, dst, VEC_SCRATCH)?;
+    }
+    Ok(true)
 }

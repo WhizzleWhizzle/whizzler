@@ -400,10 +400,7 @@ impl FunctionPass for TinyConstLoopUnrollPass {
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if func.blocks.len() < 3
-            || func.name.ends_with(".__wz_v3")
-            || !has_tiny_ptr_or_peel_candidate(func)
-        {
+        if func.blocks.len() < 3 || !has_tiny_ptr_or_peel_candidate(func) {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -2436,7 +2433,7 @@ fn run_simd_loop_vec_inner(
             break;
         }
         let plan = {
-            let (cfg_info, _dom, loops, cold_tiers) =
+            let (cfg_info, dom, loops, cold_tiers) =
                 analyses.cfg_dom_loops_cold_tiers(func, module);
             let mut found: Option<SimdPlan> = None;
             // Try fused ElemMap + WideReduce / ChunkedWideReduce first.
@@ -2501,11 +2498,9 @@ fn run_simd_loop_vec_inner(
                         found = Some(SimdPlan::Record32(p));
                         break;
                     }
-                    if let Some(p) = analyze_le_slice_copy(func, cfg_info, lp, cold_tiers, cfg)
+                    if let Some(p) = analyze_le_slice_copy(func, cfg_info, dom, lp, cold_tiers, cfg)
                         .or_else(|| {
-                            analyze_le_slice_copy_bottom_tested(
-                                func, cfg_info, lp, cold_tiers, cfg,
-                            )
+                            analyze_le_slice_copy_bottom_tested(func, cfg_info, dom, lp, cold_tiers, cfg)
                         })
                     {
                         found = Some(SimdPlan::LeSliceCopy(p));

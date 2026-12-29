@@ -270,6 +270,14 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
     if !crew_permitted() {
         return Err(None);
     }
+    let cold_tree = is_cold_tree_env(job.env);
+    let cold_forced = job.berths.is_some()
+        || wz_runtime::conductor::env_registry::flag_is_on(job.env.get(names::POOL_COLD))
+        || wz_runtime::conductor::env_registry::flag_is_on(std::env::var_os(names::POOL_COLD).as_deref());
+    let cold_live_only = cold_tree && !job.order.prewarm && !cold_forced;
+    if cold_live_only && !crate::poolmap::crew_quarters(job.home).is_dir() {
+        return Err(None);
+    }
     let Some(mut daemon) = muster_daemon(job) else { return Err(None) };
     berth::ready_quarters(job.home).map_err(Some)?;
     let lane = lane_for(&job.order.args);
@@ -278,7 +286,6 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
         (parsed > 0).then_some(parsed)
     });
     let host_cpus = berth::host_berth_cpus();
-    let cold_tree = is_cold_tree_env(job.env);
     let count = effective_berth_count(job.berths, host_cpus, active_seats, cold_tree, host_total_memory_mib());
     let key = affinity_key(job.krate, &job.order.args, job.order.delta_rlib.as_deref());
     let mark_for = |(whizzlerd, loaded): &(PathBuf, PathBuf)| {
@@ -289,6 +296,7 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
             claimed_root: job.claimed_root,
             generic_cache: job.env.present_value(names::GENERIC_CACHE),
             cache_dir: job.env.present_value(names::CACHE_DIR),
+            core_lib: job.env.present_value(names::CORE_LIB),
         }
         .badge_mark()
     };
@@ -301,10 +309,6 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
     } else {
         BUSY_WAIT_TIMEOUT
     };
-    let cold_forced = job.berths.is_some()
-        || wz_runtime::conductor::env_registry::flag_is_on(job.env.get(names::POOL_COLD))
-        || wz_runtime::conductor::env_registry::flag_is_on(std::env::var_os(names::POOL_COLD).as_deref());
-    let cold_live_only = cold_tree && !job.order.prewarm && !cold_forced;
     let Some((hold, mut spawn_gate)) = (if cold_live_only {
         // Automatic cold pooling is opportunistic live-worker reuse only: claim an
         // already-live idle worker immediately (zero spawn, zero wait, zero new RSS),
@@ -1001,6 +1005,7 @@ pub(crate) fn spawn_detached_prewarm(
         claimed_root: claimed_root.as_deref(),
         generic_cache: plan.env.present_value(names::GENERIC_CACHE),
         cache_dir: cache_dir.as_deref().map(Path::as_os_str),
+        core_lib: plan.env.present_value(names::CORE_LIB),
     }
     .badge_mark();
     let count = berth_count(ctx.knobs.pool_size, berth::host_berth_cpus(), None);

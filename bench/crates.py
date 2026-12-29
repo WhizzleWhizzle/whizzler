@@ -2,7 +2,7 @@
 """Cross-platform crate build, size, replay, and runtime benchmark suite.
 
 Benchmarks the README flagship projects (`ripgrep`, `just`, `bat`, `serde_json`)
-offline after `cargo fetch` using the pinned `nightly-2026-11-13` toolchain with
+offline after `cargo fetch` using the pinned `1.101.0` toolchain with
 isolated empty `WHIZZLER_HOME` depots per project.
 
 Usage:
@@ -21,11 +21,16 @@ import tempfile
 import time
 from pathlib import Path
 
-NIGHTLY = "nightly-2026-11-13"
+TOOLCHAIN = os.environ.get("BENCH_TOOLCHAIN", "1.101.0")
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "target/release"
 V2_RELEASE = ROOT / "v2/crates/wz-mir/target/release"
 EXE = ".exe" if sys.platform == "win32" else ""
+CORE_NAME = (
+    "whizzler_core.dll"
+    if sys.platform == "win32"
+    else f"libwhizzler_core.{'dylib' if sys.platform == 'darwin' else 'so'}"
+)
 BACKEND_NAME = (
     "rustc_codegen_whizzler_v2.dll"
     if sys.platform == "win32"
@@ -89,7 +94,7 @@ PROJECTS = {
 def detect_toolchain() -> tuple[Path, Path]:
     rustc = Path(
         subprocess.check_output(
-            ["rustup", "which", "--toolchain", NIGHTLY, "rustc"], text=True
+            ["rustup", "which", "--toolchain", TOOLCHAIN, "rustc"], text=True
         ).strip()
     )
     sysroot = Path(
@@ -131,7 +136,7 @@ def base_env(toolchain: Path) -> dict[str, str]:
         or not k.upper().startswith(("WHIZZLER", "__WHIZZLER", "CARGO_", "RUST", "KACHE_", "SCCACHE"))
     }
     env["PATH"] = os.pathsep.join(p for p in (str(toolchain), env.get("PATH", "")) if p)
-    env["RUSTUP_TOOLCHAIN"] = NIGHTLY
+    env["RUSTUP_TOOLCHAIN"] = TOOLCHAIN
     env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
     env["CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"] = ""
     fallback_sdk = _detect_working_macos_sdk()
@@ -443,6 +448,10 @@ def bench_project(
         extra_env = spec.get("extra_env", {})
         env_cargo = dict(env_base, **extra_env)
         env_wz = dict(env_base, WHIZZLER_HOME=str(home_wz), WHIZZLER_REPLAY_SYNC="1", **extra_env)
+        for core_cand in (TOOLS / CORE_NAME, V2_RELEASE / CORE_NAME):
+            if core_cand.is_file():
+                env_wz["WHIZZLER_CORE_LIB"] = str(core_cand)
+                break
 
         # Fetch deps untimed on src_base so all workspaces share an identical Cargo.lock.
         fetch_cmd = ["cargo", "fetch", "--locked"] if (src_base / "Cargo.lock").is_file() else ["cargo", "fetch"]
@@ -551,6 +560,8 @@ def bench_project(
         shutil.rmtree(ws_wz / "target")
         home_wz_dbg = td / "whizzler-home-dbg"
         env_wz_dbg = dict(env_base, WHIZZLER_HOME=str(home_wz_dbg), CARGO_NET_OFFLINE="true", **extra_env)
+        if "WHIZZLER_CORE_LIB" in env_wz:
+            env_wz_dbg["WHIZZLER_CORE_LIB"] = env_wz["WHIZZLER_CORE_LIB"]
         run(deploy_cmd, ws_wz, env_wz_dbg)
         wz_bin_dbg = str(home_wz_dbg / "bin" / f"whizzler{EXE}")
         env_wz_dbg["PATH"] = os.pathsep.join([str(home_wz_dbg / "bin"), env_wz_dbg["PATH"]])
@@ -639,7 +650,7 @@ def main() -> None:
     toolchain, sysroot = detect_toolchain()
     summary = {
         "platform": platform.platform(),
-        "toolchain": NIGHTLY,
+        "toolchain": TOOLCHAIN,
         "projects": {},
     }
     for name in args.projects:

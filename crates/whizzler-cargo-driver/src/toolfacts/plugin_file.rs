@@ -77,11 +77,25 @@ pub fn adapter_manifest_beside(plugin: &Path) -> PathBuf {
     plugin.parent().unwrap_or_else(|| Path::new(".")).join(ADAPTER_MANIFEST_LEAF)
 }
 
-/// Finds the shared `libwhizzler_core` library paired with `plugin`, checking
-/// `<plugin_dir>/<core>`, `<plugin_dir>/../<core>`, and (when `plugin` lives under
-/// `home`) `<home>/backend/<core>`. Returns `None` during single-plugin transitions
-/// where no shared core library is installed.
+/// Finds the shared `libwhizzler_core` library paired with `plugin`, honoring an explicit
+/// `WHIZZLER_CORE_LIB` override first, then checking `<plugin_dir>/<core>`,
+/// `<plugin_dir>/../<core>`, and (when `plugin` lives under `home`) `<home>/backend/<core>`.
+/// Returns `None` when no shared core library is installed (or when `WHIZZLER_CORE_LIB` is set
+/// to an empty or nonexistent path).
 pub fn core_lib_for_plugin(plugin: &Path, home: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(crate::envplan::names::CORE_LIB) {
+        if explicit.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(explicit);
+        return path.is_file().then_some(path);
+    }
+    core_lib_beside_or_in_home(plugin, home)
+}
+
+/// Finds the shared `libwhizzler_core` library installed beside/above `plugin` or in `home`
+/// (ignoring `WHIZZLER_CORE_LIB`).
+pub fn core_lib_beside_or_in_home(plugin: &Path, home: &Path) -> Option<PathBuf> {
     let leaf = core_lib_name();
     if let Some(dir) = plugin.parent() {
         let beside = dir.join(leaf);
@@ -102,6 +116,41 @@ pub fn core_lib_for_plugin(plugin: &Path, home: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Returns `true` when `plugin` is a thin adapter that requires `libwhizzler_core` at runtime:
+/// either an `adapter.manifest.json` beside it declares a `core_abi_version`, or the plugin
+/// binary embeds the `wz_core_abi_version` FFI loader symbol name.
+pub fn plugin_requires_core_lib(plugin: &Path) -> bool {
+    if read_adapter_manifest(plugin).is_some() {
+        return true;
+    }
+    let Ok(mut file) = File::open(plugin) else {
+        return false;
+    };
+    const NEEDLE: &[u8] = b"wz_core_abi_version";
+    const CHUNK: usize = 64 * 1024;
+    let overlap = NEEDLE.len() - 1;
+    let mut buf = vec![0u8; overlap + CHUNK];
+    let mut carry = 0usize;
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..carry + CHUNK]) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        let filled = carry + n;
+        if buf[..filled].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+            return true;
+        }
+        if filled >= overlap {
+            buf.copy_within(filled - overlap..filled, 0);
+            carry = overlap;
+        } else {
+            carry = filled;
+        }
+    }
 }
 
 /// Metadata written to `<home>/backend/core.manifest.json`.
@@ -252,8 +301,99 @@ pub fn driver_tag_of(plugin: &Path) -> Option<String> {
     {
         return tag;
     }
+    if magic[..2] == *b"MZ"
+        && let Some(tag) = pe_driver_tag_from_open_file(&mut file)
+    {
+        return Some(tag);
+    }
     file.seek(SeekFrom::Start(0)).ok()?;
     scan_for_driver_tag(&mut file)
+}
+
+/// Extracts `rustc_driver-<hash>` from an already-open Windows PE32/PE32+ file's
+/// `IMAGE_DIRECTORY_ENTRY_IMPORT` table in O(1) seeks, avoiding a full multi-MB byte scan.
+/// Returns `None` when headers do not parse cleanly or no static import matches (so callers
+/// can fall back cleanly to a streaming byte scan).
+pub(crate) fn pe_driver_tag_from_open_file(file: &mut File) -> Option<String> {
+    let dos = read_at(file, 0, 64)?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u64::from(u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?));
+    if !(64..=(1 << 20)).contains(&pe_off) {
+        return None;
+    }
+    let coff = read_at(file, pe_off, 24)?;
+    if &coff[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = usize::from(u16::from_le_bytes(coff[6..8].try_into().ok()?));
+    let opt_size = usize::from(u16::from_le_bytes(coff[20..22].try_into().ok()?));
+    if num_sections == 0 || num_sections > 256 || !(112..=4096).contains(&opt_size) {
+        return None;
+    }
+    let opt_off = pe_off.checked_add(24)?;
+    let opt = read_at(file, opt_off, opt_size as u64)?;
+    let opt_magic = u16::from_le_bytes(opt[0..2].try_into().ok()?);
+    let dd_off = match opt_magic {
+        0x10B => 96usize,  // PE32
+        0x20B => 112usize, // PE32+
+        _ => return None,
+    };
+    if opt.len() < dd_off + 16 {
+        return None;
+    }
+    let num_rva_and_sizes = u32::from_le_bytes(opt[dd_off - 4..dd_off].try_into().ok()?);
+    if num_rva_and_sizes < 2 {
+        return None;
+    }
+    // DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT (RVA, Size)
+    let imp_rva = u32::from_le_bytes(opt[dd_off + 8..dd_off + 12].try_into().ok()?);
+    let imp_size = u32::from_le_bytes(opt[dd_off + 12..dd_off + 16].try_into().ok()?);
+    if imp_rva == 0 || imp_size < 20 {
+        return None;
+    }
+    let sec_off = opt_off.checked_add(opt_size as u64)?;
+    let sec_bytes = read_at(file, sec_off, (num_sections as u64).checked_mul(40)?)?;
+    let mut sections: Vec<(u32, u32, u32)> = Vec::with_capacity(num_sections);
+    for chunk in sec_bytes.as_chunks::<40>().0 {
+        let va = u32::from_le_bytes(chunk[12..16].try_into().ok()?);
+        let raw_size = u32::from_le_bytes(chunk[16..20].try_into().ok()?);
+        let raw_ptr = u32::from_le_bytes(chunk[20..24].try_into().ok()?);
+        if raw_size > 0 {
+            sections.push((va, raw_size, raw_ptr));
+        }
+    }
+    let rva_to_off = |rva: u32| -> Option<u64> {
+        sections.iter().find_map(|&(va, raw_size, raw_ptr)| {
+            let delta = rva.checked_sub(va)?;
+            (delta < raw_size).then(|| u64::from(raw_ptr) + u64::from(delta))
+        })
+    };
+    let imp_off = rva_to_off(imp_rva)?;
+    let desc_bytes = read_at(file, imp_off, u64::from(imp_size).min(64 * 1024))?;
+    for entry in desc_bytes.as_chunks::<20>().0 {
+        let orig_ft = u32::from_le_bytes(entry[0..4].try_into().ok()?);
+        let name_rva = u32::from_le_bytes(entry[12..16].try_into().ok()?);
+        let first_thunk = u32::from_le_bytes(entry[16..20].try_into().ok()?);
+        if orig_ft == 0 && name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        let Some(name_off) = rva_to_off(name_rva) else { continue };
+        let Some(name_buf) = read_prefix_at(file, name_off, 128) else { continue };
+        let end = memchr::memchr(0, &name_buf).unwrap_or(name_buf.len());
+        if let Some(tag) = driver_tag_in_bytes(&name_buf[..end]) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn read_prefix_at(file: &mut File, offset: u64, max_len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_len).read_to_end(&mut bytes).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// Extracts `rustc_driver-<hash>` from an already-open ELF file's `DT_NEEDED` entries.
@@ -1015,5 +1155,46 @@ mod tests {
         buf.extend_from_slice(b"rustc_driver-abcdef0123456789.dylib\0");
         let mut cursor = std::io::Cursor::new(buf);
         assert_eq!(scan_for_driver_tag(&mut cursor).as_deref(), Some("rustc_driver-abcdef0123456789"));
+    }
+
+    #[test]
+    fn pe_import_table_extracts_driver_tag_in_o1_seeks() {
+        let dir = scratch("pe-imp");
+        let path = dir.join("plugin.dll");
+        let mut img = vec![0u8; 2048];
+        // DOS header with e_lfanew = 0x80
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature + COFF header (1 section, opt_size = 240 for PE32+)
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        img[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        // PE32+ optional header at 0x98
+        let opt = 0x98;
+        img[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[1] (Import): RVA 0x2000, size 60
+        img[opt + 120..opt + 124].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[opt + 124..opt + 128].copy_from_slice(&60u32.to_le_bytes());
+        // Section header 0 at opt + 240 = 0x188: VA 0x2000, RawSize 0x400, RawPtr 0x400
+        let sec = opt + 240;
+        img[sec..sec + 6].copy_from_slice(b".rdata");
+        img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        // Import descriptor 0: KERNEL32.dll (name RVA 0x2100)
+        img[0x400 + 12..0x400 + 16].copy_from_slice(&0x2100u32.to_le_bytes());
+        img[0x400 + 16..0x400 + 20].copy_from_slice(&0x2200u32.to_le_bytes());
+        // Import descriptor 1: rustc_driver-b695d68a1764dd57.dll (name RVA 0x2120)
+        img[0x414 + 12..0x414 + 16].copy_from_slice(&0x2120u32.to_le_bytes());
+        img[0x414 + 16..0x414 + 20].copy_from_slice(&0x2210u32.to_le_bytes());
+        // Strings at file offsets 0x500 and 0x520
+        img[0x500..0x50D].copy_from_slice(b"KERNEL32.dll\0");
+        img[0x520..0x542].copy_from_slice(b"rustc_driver-b695d68a1764dd57.dll\0");
+        std::fs::write(&path, &img).unwrap();
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(pe_driver_tag_from_open_file(&mut f).as_deref(), Some("rustc_driver-b695d68a1764dd57"));
+        assert_eq!(driver_tag_of(&path).as_deref(), Some("rustc_driver-b695d68a1764dd57"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

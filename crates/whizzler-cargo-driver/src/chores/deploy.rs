@@ -17,8 +17,9 @@ use crate::seams::{Ctx, RunCode};
 use crate::surface::parse::Matches;
 use crate::toolfacts::plugin_file::{
     AdapterManifest, BACKEND_DIR, CoreManifest, DEFAULT_CORE_ABI_VERSION, adapter_manifest_beside,
-    core_lib_name, core_lib_path, core_manifest_path, read_adapter_manifest, slot_whizzlerd_path,
-    sysroot_driver_tags, v2_dylib_leaf, vv_marker_beside, vv_marker_text,
+    core_lib_name, core_lib_path, core_manifest_path, plugin_requires_core_lib,
+    read_adapter_manifest, slot_whizzlerd_path, sysroot_driver_tags, v2_dylib_leaf,
+    vv_marker_beside, vv_marker_text,
 };
 use crate::toolfacts::run::{exe_leaf, run_bounded};
 use crate::toolfacts::rustup::{RUSTUP_ASK_SPAN, compiler_banner, installed_rustc, toolchain_for_driver, toolchain_sysroot};
@@ -273,8 +274,18 @@ struct PluginPlan {
     adapter_abi: Option<u32>,
 }
 
-/// Finds a built `libwhizzler_core.*` alongside the plugin(s) or running binary, if present.
+/// Finds a built `libwhizzler_core.*` from `WHIZZLER_CORE_LIB`, alongside/above the
+/// plugin(s), in a sibling workspace `target/{release,debug}/` (when deploying from
+/// `v2/crates/wz-mir/target/{release,debug}/`), or alongside the running `whizzler` binary.
 fn resolve_core_source(plugin_sources: &[PathBuf], here: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os(crate::envplan::names::CORE_LIB)
+        && !explicit.is_empty()
+    {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let leaf = core_lib_name();
     for plugin in plugin_sources {
         if let Some(dir) = plugin.parent() {
@@ -286,6 +297,17 @@ fn resolve_core_source(plugin_sources: &[PathBuf], here: &Path) -> Option<PathBu
                 let up = parent.join(leaf);
                 if up.is_file() {
                     return Some(up);
+                }
+            }
+            // Source checkout layout: `<repo>/v2/crates/wz-mir/target/<profile>/<plugin>`
+            // pairs with `<repo>/target/<profile>/<core_lib>`.
+            if let Some(profile) = dir.file_name()
+                && dir.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("target")
+                && let Some(repo_root) = dir.ancestors().nth(5)
+            {
+                let workspace_core = repo_root.join("target").join(profile).join(leaf);
+                if workspace_core.is_file() {
+                    return Some(workspace_core);
                 }
             }
         }
@@ -554,6 +576,13 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     }
     if let Some(why) = daemon_skip {
         ctx.voice.say_warn(&lines::whizzlerd_not_installed(&why));
+    }
+
+    if core_source.is_none()
+        && !core_dest.is_file()
+        && plans.iter().any(|p| plugin_requires_core_lib(&p.source))
+    {
+        ctx.voice.say_warn(&lines::core_lib_not_installed(core_lib_name()));
     }
 
     if !bin_dir_reachable(&bin_dir) {
