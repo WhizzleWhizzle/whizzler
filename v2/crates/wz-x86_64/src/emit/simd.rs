@@ -310,12 +310,10 @@ fn emit_vec_splat(
         LaneType::F64 => {
             let (s, _) = vec_op(alloc, inst_id, 0)?;
             match width {
-                VecWidth::V128 if !f.supports_avx() => asm.pshufd(dst, VecRm::Reg(s), 0x44)?,
-                VecWidth::V128 => asm.vpshufd(VecWidth::V128, dst, VecRm::Reg(s), 0x44)?,
+                VecWidth::V128 if !f.supports_avx() => if f.sse3 { asm.movddup(dst, VecRm::Reg(s))? } else { asm.pshufd(dst, VecRm::Reg(s), 0x44)? },
+                VecWidth::V128 => asm.vmovddup(VecWidth::V128, dst, VecRm::Reg(s))?,
                 VecWidth::V256 if f.supports_avx2() => asm.vbroadcastsd(dst, VecRm::Reg(s))?,
-                VecWidth::V512 => {
-                    asm.evex_vpbroadcastq(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(s))?;
-                }
+                VecWidth::V512 => asm.evex_vpbroadcastq(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(s))?,
                 _ => return Err(CodegenError::unsupported("wide f64 splat")),
             }
         }
@@ -495,9 +493,7 @@ fn emit_vec_extract_lane(
             } else if dst.enc() >= 16 {
                 asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
                 emit_vec_mov(asm, VecWidth::V128, dst, VEC_SCRATCH, f)?;
-            } else {
-                asm.pshufd_vex(dst, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
-            }
+            } else if f.supports_avx() { asm.vshufpd(VecWidth::V128, dst, lane_reg, VecRm::Reg(lane_reg), 1)?; } else { asm.pshufd(dst, VecRm::Reg(lane_reg), 0xEE)?; }
         }
         LaneType::F16 => return Err(CodegenError::unsupported("f16 VecExtractLane")),
     }

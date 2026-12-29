@@ -3052,14 +3052,7 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     Ok(())
 }
 
-fn emit_select_single(
-    ctx: &mut LowerCtx<'_>,
-    cond_v: ValueId,
-    tv: VReg,
-    fv: VReg,
-    dst: VReg,
-    ty: TypeId,
-) -> Result<(), CodegenError> {
+fn emit_select_single(ctx: &mut LowerCtx<'_>, cond_v: ValueId, tv: VReg, fv: VReg, dst: VReg, ty: TypeId, tie_true: bool) -> Result<(), CodegenError> {
     if matches!(ty, TypeId::F32 | TypeId::F64) {
         return fp_select::emit_fp_select_single(ctx, cond_v, tv, fv, dst, ty == TypeId::F64);
     }
@@ -3119,13 +3112,8 @@ fn emit_select_single(
     }
 
     let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc,
-            size: GprSize::B64,
-        },
-        &[use_any(fv), use_any(tv), def_tied(dst, 0)],
-    );
+    let (cc, base, alt) = if tie_true { (cc.invert(), tv, fv) } else { (cc, fv, tv) };
+    ctx.vcode.push_inst(MKind::CmovCc { cc, size: GprSize::B64 }, &[use_any(base), use_any(alt), def_tied(dst, 0)]);
     Ok(())
 }
 
@@ -3164,15 +3152,15 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
             let (t0, t1, t2) = ctx.val_triple(t_val)?;
             let (f0, f1, f2) = ctx.val_triple(f_val)?;
             let (d0, d1, d2) = ctx.val_triple(inst.result)?;
-            emit_select_single(ctx, cond_v, t0, f0, d0, TypeId::I64)?;
-            emit_select_single(ctx, cond_v, t1, f1, d1, TypeId::I64)?;
-            emit_select_single(ctx, cond_v, t2, f2, d2, b)?;
+            emit_select_single(ctx, cond_v, t0, f0, d0, TypeId::I64, false)?;
+            emit_select_single(ctx, cond_v, t1, f1, d1, TypeId::I64, false)?;
+            emit_select_single(ctx, cond_v, t2, f2, d2, b, false)?;
         } else {
             let (t0, t1) = ctx.val_pair(t_val)?;
             let (f0, f1) = ctx.val_pair(f_val)?;
             let (d0, d1) = ctx.val_pair(inst.result)?;
-            emit_select_single(ctx, cond_v, t0, f0, d0, a)?;
-            emit_select_single(ctx, cond_v, t1, f1, d1, b)?;
+            emit_select_single(ctx, cond_v, t0, f0, d0, a, false)?;
+            emit_select_single(ctx, cond_v, t1, f1, d1, b, false)?;
         }
         return Ok(());
     }
@@ -3247,7 +3235,8 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
     let tv = ctx.val_reg(t_val)?;
     let fv = ctx.val_reg(f_val)?;
     let dst = ctx.val_reg(inst.result)?;
-    emit_select_single(ctx, cond_v, tv, fv, dst, ty)
+    let tie_true = scalar_i1::should_tie_select_to_true_phi(ctx, t_val, f_val);
+    emit_select_single(ctx, cond_v, tv, fv, dst, ty, tie_true)
 }
 
 fn lower_trunc(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {

@@ -84,6 +84,7 @@ const INSTCOMBINE_ALWAYS_MASK: [u64; OP_WORDS] = op_mask(&[
     Opcode::SExt,
     Opcode::ICmp,
     Opcode::FCmp,
+    Opcode::FDiv,
     Opcode::Select,
 ]);
 
@@ -298,6 +299,7 @@ impl FuncFeatures {
             let check_slp = !is_cold_bb && (feat.flags & F_SLP_CANDIDATE) == 0;
             let (mut s1, mut s2, mut s4, mut s8) = (0u32, 0u32, 0u32, 0u32);
             let (mut r1, mut r2, mut r4) = (0u32, 0u32, 0u32);
+            let (mut fd4, mut fd8) = (0u32, 0u32);
 
             for iid in func.block_insts(bb) {
                 blk_insts = blk_insts.saturating_add(1);
@@ -489,6 +491,15 @@ impl FuncFeatures {
                             feat.flags |= F_ASSOC_CHAIN;
                         }
                     }
+                    Opcode::FDiv => {
+                        if check_slp && let Some(ty) = func.value_type(inst.result) {
+                            match ty {
+                                TypeId::F32 => fd4 += 1,
+                                TypeId::F64 => fd8 += 1,
+                                _ => {}
+                            }
+                        }
+                    }
                     Opcode::FAdd | Opcode::FMul => {
                         if (feat.flags & F_ASSOC_CHAIN) == 0
                             && inst.flags.contains(InstFlags::FM_REASSOC)
@@ -510,7 +521,15 @@ impl FuncFeatures {
             }
 
             if check_slp
-                && (s1 >= 16 || s2 >= 8 || s4 >= 4 || s8 >= 2 || r1 >= 15 || r2 >= 7 || r4 >= 3)
+                && (s1 >= 16
+                    || s2 >= 8
+                    || s4 >= 4
+                    || s8 >= 2
+                    || r1 >= 15
+                    || r2 >= 7
+                    || r4 >= 3
+                    || fd4 >= 4
+                    || fd8 >= 2)
             {
                 feat.flags |= F_SLP_CANDIDATE;
             }

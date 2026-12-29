@@ -28,6 +28,9 @@ use crate::pipeline::{
 /// Maximum recursion depth for bottom-up SLP tree construction.
 const MAX_TREE_DEPTH: u8 = 8;
 
+#[path = "slp_fdiv.rs"]
+mod slp_fdiv;
+
 /// Cross-arch bottom-up SLP vectorizer pass.
 pub struct SlpVectorizePass;
 
@@ -67,6 +70,7 @@ impl FunctionPass for SlpVectorizePass {
         if cfg.level == OptLevel::Aggressive {
             changed |=
                 super::widen_copies::widen_repeated_const_pair_stores(func, cfg.target.target);
+            changed |= slp_fdiv::pack_block_fdivs(func, cfg.target.target);
         }
         if cand_blocks.is_empty() {
             return Ok(if changed {

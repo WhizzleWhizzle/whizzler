@@ -6,7 +6,7 @@
 //! in bits `0..7`) prevents `not al` (`0x00 -> 0xFF`, `0x01 -> 0xFE`), `neg al`,
 //! `add`/`sub`, and signed `cmp` from corrupting boolean comparisons or stores.
 
-use wz_ir::{ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{FCmpPred, ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
@@ -280,6 +280,78 @@ pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
         }
         _ => Ok(None),
     }
+}
+
+/// Fuses `Branch(FCmp(Oeq | One | Ueq | Une))` on `F32`/`F64` into `ucomi + 2×SetCc8 + test/or`,
+/// omitting both `movzx` extensions and the trailing `test r8, 1`.
+pub(in super::super) fn try_emit_scalar_fcmp_two_cc_branch_flags(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+) -> Result<Option<Cc>, CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return Ok(None);
+    }
+    let lhs_v = ValueId::new(ops[0]);
+    let rhs_v = ValueId::new(ops[1]);
+    let double = match ctx.val_ty(lhs_v) {
+        TypeId::F32 => false,
+        TypeId::F64 => true,
+        _ => return Ok(None),
+    };
+    let Some(pred) = FCmpPred::from_u16(inst.aux) else {
+        return Ok(None);
+    };
+    let (cc1, cc2, is_and) = match pred {
+        FCmpPred::Oeq => (Cc::E, Cc::Np, true),
+        FCmpPred::One => (Cc::Ne, Cc::Np, true),
+        FCmpPred::Ueq => (Cc::E, Cc::P, false),
+        FCmpPred::Une => (Cc::Ne, Cc::P, false),
+        _ => return Ok(None),
+    };
+    ctx.flush_carry_before_clobber();
+    let (first_v, second_v) = if super::fp_select::nonzero_fp_const_bits(ctx, rhs_v, double).is_none()
+        && super::fp_select::nonzero_fp_const_bits(ctx, lhs_v, double).is_some()
+    {
+        (rhs_v, lhs_v)
+    } else {
+        (lhs_v, rhs_v)
+    };
+    super::fp_select::emit_ucomi_vals(ctx, double, first_v, second_v)?;
+    let t1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+    let t2 = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(MKind::SetCc8 { cc: cc1 }, &[def_any(t1)]);
+    ctx.vcode.push_inst(MKind::SetCc8 { cc: cc2 }, &[def_any(t2)]);
+    if is_and {
+        ctx.vcode.push_inst(
+            MKind::Test { size: GprSize::B8, imm: None },
+            &[use_any(t1), use_any(t2)],
+        );
+    } else {
+        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::AluRR { op: AluOp::Or, size: GprSize::B8 },
+            &[use_any(t1), use_any(t2), def_tied(tmp, 0)],
+        );
+    }
+    Ok(Some(Cc::Ne))
+}
+
+/// Returns `true` when `t_val` is a `Phi` defined in `ctx.cur_ir_bb` while `f_val` is not,
+/// signaling `CmovCc` to invert `cc` and tie `dst` to `t_val` for zero-copy loop Phi updates.
+pub(super) fn should_tie_select_to_true_phi(
+    ctx: &LowerCtx<'_>,
+    t_val: ValueId,
+    f_val: ValueId,
+) -> bool {
+    let is_cur_phi = |v: ValueId| -> bool {
+        ctx.func.value_meta(v).is_some_and(|m| {
+            !m.flags.contains(ValueFlags::IS_PARAM)
+                && ctx.func.inst_links[m.def as usize].block == ctx.cur_ir_bb
+                && ctx.func.insts[m.def as usize].op == Opcode::Phi
+        })
+    };
+    is_cur_phi(t_val) && !is_cur_phi(f_val)
 }
 
 /// Returns `true` when the upper 64 bits of an `I128` SSA value are provably zero
@@ -597,6 +669,41 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.kind, MKind::AluRR { op: AluOp::Or, size: GprSize::B8 })),
             "expected 8-bit `or` feeding Jcc directly"
+        );
+    }
+
+    #[test]
+    fn fcmp_oeq_branch_fuses_with_setcc8_and_test() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+                let eq = fb.fcmp(wz_ir::FCmpPred::Oeq, ps[0], ps[1]);
+                fb.branch(eq, then_bb, else_bb);
+                fb.switch_to_block(then_bb);
+                let z = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[z]);
+                fb.switch_to_block(else_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+            },
+            vec![TypeId::F64, TypeId::F64],
+            vec![TypeId::I64],
+        );
+        assert_eq!(
+            vc.insts.iter().filter(|i| matches!(i.kind, MKind::SetCc8 { .. })).count(),
+            2,
+            "expected 2 byte-only SetCc8 ops for fused FCmp(Oeq) branch"
+        );
+        assert!(
+            !vc.insts.iter().any(|i| matches!(i.kind, MKind::SetCc { .. })),
+            "fused FCmp(Oeq) branch must not emit zero-extending SetCc"
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::Test { size: GprSize::B8, imm: None })),
+            "expected 8-bit reg-reg `test` feeding Jcc directly"
         );
     }
 }

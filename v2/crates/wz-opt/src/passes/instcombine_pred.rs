@@ -10,7 +10,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId,
+    BlockId, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags,
+    ValueId,
 };
 
 use crate::analysis::{CfgInfo, DomTree};
@@ -22,6 +23,7 @@ use crate::passes::util::{
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;
     changed |= fold_const_overflow_extract(func);
+    changed |= fold_fdiv_pow2(func);
     changed |= narrow_zext_bool_phi_trunc(func);
     changed |= fold_select_neg_sge_zero(func);
     changed |= fold_abs_zero_icmp(func);
@@ -29,6 +31,93 @@ pub(super) fn run(func: &mut Function) -> bool {
     changed |= fold_ascii_case_alpha_range(func);
     changed |= fold_vec_demorgan(func);
     changed
+}
+
+/// Exact IEEE-754 power-of-2 reciprocal: rewrites `FDiv(x, ±2^k)` to `FMul(x, ±2^-k)`
+/// when both `2^k` and `2^-k` are strictly normal finite floats (`|k| <= 125` for `f32`,
+/// `|k| <= 1021` for `f64`), which is bit-identical across all normals, subnormals,
+/// `±0.0`, `±Inf`, and `NaN`.
+fn fold_fdiv_pow2(func: &mut Function) -> bool {
+    let mut rewrites: Vec<(InstId, TypeId, u128)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::FDiv || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(ty) = func.value_type(inst.result) else { continue };
+            if !matches!(ty, TypeId::F32 | TypeId::F64) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let Some((_, c_inst)) = def_inst_id(func, ValueId::new(ops[1])) else { continue };
+            if c_inst.op != Opcode::ConstFloat {
+                continue;
+            }
+            let Some(&ConstData::Float(raw)) = func.aux_consts.get(c_inst.ops_start as usize) else {
+                continue;
+            };
+            let recip_bits = match ty {
+                TypeId::F64 => {
+                    let b = raw as u64;
+                    let s = b >> 63;
+                    let e = (b >> 52) & 0x7FF;
+                    let m = b & ((1u64 << 52) - 1);
+                    if m == 0 && (2..=2044).contains(&e) {
+                        Some(u128::from((s << 63) | ((2046 - e) << 52)))
+                    } else {
+                        None
+                    }
+                }
+                TypeId::F32 => {
+                    let b = raw as u32;
+                    let s = b >> 31;
+                    let e = (b >> 23) & 0xFF;
+                    let m = b & ((1u32 << 23) - 1);
+                    if m == 0 && (2..=252).contains(&e) {
+                        Some(u128::from((s << 31) | ((254 - e) << 23)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(rb) = recip_bits {
+                rewrites.push((iid, ty, rb));
+            }
+        }
+    }
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (iid, ty, recip_bits) in rewrites {
+        let lhs = ValueId::new(func.inst_raw_operands(&func.insts[iid.index()])[0]);
+        let next_iid = func.insts.len() as u32;
+        let c_vid = func.alloc_value(next_iid, ty, ValueFlags::NONE);
+        let cidx = func.aux_consts.len() as u32;
+        func.aux_consts.push(ConstData::Float(recip_bits));
+        let actual = func.insert_inst_before(
+            iid,
+            Inst {
+                op: Opcode::ConstFloat,
+                flags: InstFlags::NONE,
+                result: c_vid,
+                ops_start: cidx,
+                ops_len: 0,
+                aux: 0,
+            },
+        );
+        func.values[c_vid.index()].def = actual.raw();
+        let (os, ol) = func.push_operands(&[lhs.raw(), c_vid.raw()]);
+        let slot = &mut func.insts[iid.index()];
+        slot.op = Opcode::FMul;
+        slot.ops_start = os;
+        slot.ops_len = ol;
+    }
+    true
 }
 
 fn sign_extend_u128(v: u128, w: u8) -> i128 {
@@ -1753,5 +1842,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn folds_pow2_fdiv_bit_exact() {
+        for &x in &[
+            0.0f64, -0.0, 1.0, -3.5, f64::MIN_POSITIVE, f64::from_bits(1),
+            f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ] {
+            for &d in &[64.0f64, -64.0, 0.25, -0.125, 1.0, -1.0] {
+                let a = (x / d).to_bits();
+                let b = (x * (1.0 / d)).to_bits();
+                assert_eq!(a.is_nan_bits(), b.is_nan_bits());
+                if !x.is_nan() {
+                    assert_eq!(a, b, "mismatch for {x} / {d}");
+                }
+            }
+        }
+        trait NanBits { fn is_nan_bits(self) -> bool; }
+        impl NanBits for u64 { fn is_nan_bits(self) -> bool { f64::from_bits(self).is_nan() } }
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "pow2_fdiv",
+            vec![TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let fx = b.param(0);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let c64 = b.const_f64(64.0);
+            let q = b.binop(Opcode::FDiv, InstFlags::NONE, fx, c64);
+            b.ret(&[q]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        let b0 = wz_ir::BlockId::new(0);
+        assert!(!f.block_insts(b0).any(|i| f.insts[i.index()].op == Opcode::FDiv));
+        assert!(f.block_insts(b0).any(|i| f.insts[i.index()].op == Opcode::FMul));
     }
 }

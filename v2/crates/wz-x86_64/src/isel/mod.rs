@@ -952,89 +952,13 @@ impl<'a> LowerCtx<'a> {
                 let fused_branch_cond_pos = scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
                 scalar::fp_select::mark_folded_fp_loads(self, &inst_ids, fused_branch_cond_pos);
                 // Sink pure live-out `Add/Sub(v, imm32)` increments past later same-block uses of `v`
-                // (when the block ends in an unconditional `Jump`) so `v` dies before the increment
-                // and `wz-regalloc` can coalesce `new_v` directly into `v`'s register.
-                let mut deferred_pure_inc: Vec<usize> = Vec::new();
-                if fused_branch_cond_pos.is_none()
-                    && !inst_ids.is_empty()
-                    && self.func.insts[inst_ids[term_idx].index()].op == Opcode::Jump
-                {
-                    let mut last_use_pos: FxHashMap<ValueId, usize> = FxHashMap::default();
-                    for (pos, &iid) in inst_ids.iter().enumerate() {
-                        let inst = self.func.insts[iid.index()];
-                        if inst.op == Opcode::Phi {
-                            continue;
-                        }
-                        match inst.op {
-                            Opcode::ConstInt
-                            | Opcode::ConstFloat
-                            | Opcode::ConstZero
-                            | Opcode::ConstUndef
-                            | Opcode::ConstPoison
-                            | Opcode::ConstVec
-                            | Opcode::Jump
-                            | Opcode::Unreachable
-                            | Opcode::Trap
-                            | Opcode::AddrOfSlot
-                            | Opcode::AddrOfGlobal
-                            | Opcode::LifetimeStart
-                            | Opcode::LifetimeEnd
-                            | Opcode::Fence
-                            | Opcode::LandingPad
-                            | Opcode::CatchSwitch
-                            | Opcode::CatchPad
-                            | Opcode::CleanupPad => {}
-                            Opcode::InlineAsm | Opcode::InlineAsmBr => {
-                                if let Some(asm) = self.func.aux_asm.get(inst.aux as usize) {
-                                    for op in &asm.operands {
-                                        match op {
-                                            AsmOperandKind::In { value, .. } => {
-                                                last_use_pos.insert(*value, pos);
-                                            }
-                                            AsmOperandKind::InOut { in_value, .. }
-                                            | AsmOperandKind::InLateOut { in_value, .. } => {
-                                                last_use_pos.insert(*in_value, pos);
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {
-                                for &w in self.func.inst_raw_operands(&inst) {
-                                    last_use_pos.insert(ValueId::new(w), pos);
-                                }
-                            }
-                        }
-                    }
-                    for (pos, &iid) in inst_ids.iter().enumerate().take(term_idx) {
-                        let inst = self.func.insts[iid.index()];
-                        if matches!(inst.op, Opcode::Add | Opcode::Sub)
-                            && inst.result.is_valid()
-                            && self.result_ty(inst) == TypeId::I64
-                            && !last_use_pos.contains_key(&inst.result)
-                        {
-                            let ops = self.func.inst_raw_operands(&inst);
-                            if ops.len() >= 2 {
-                                let lhs = ValueId::new(ops[0]);
-                                let rhs = ValueId::new(ops[1]);
-                                let is_imm = self.const_imm32(rhs, TypeId::I64).is_some()
-                                    || (inst.op == Opcode::Add
-                                        && self.const_imm32(lhs, TypeId::I64).is_some());
-                                let src = if self.const_imm32(rhs, TypeId::I64).is_some() {
-                                    lhs
-                                } else {
-                                    rhs
-                                };
-                                if is_imm
-                                    && last_use_pos.get(&src).copied().unwrap_or(0) > pos
-                                {
-                                    deferred_pure_inc.push(pos);
-                                }
-                            }
-                        }
-                    }
-                }
+                // (on `Jump` blocks and fused-`ICmp` `Branch` latches) so `v` dies before the increment.
+                let deferred_pure_inc = scalar::scalar_w3a::collect_deferred_pure_incs(
+                    self,
+                    &inst_ids,
+                    term_idx,
+                    fused_branch_cond_pos,
+                );
                 let is_pure_const_op = |op: Opcode| {
                     matches!(
                         op,
@@ -2906,7 +2830,13 @@ impl<'a> LowerCtx<'a> {
             Opcode::FCmp => {
                 let ops = self.func.inst_raw_operands(&inst);
                 if self.val_ty(ValueId::new(ops[0])).is_vec() { return Ok(false); }
-                let Some(cc) = scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? else { return Ok(false); };
+                let cc = match scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? {
+                    Some(cc) => cc,
+                    None => match scalar::scalar_i1::try_emit_scalar_fcmp_two_cc_branch_flags(self, inst)? {
+                        Some(cc) => cc,
+                        None => return Ok(false),
+                    },
+                };
                 self.fused_branch_cc = Some(cc);
                 Ok(true)
             }

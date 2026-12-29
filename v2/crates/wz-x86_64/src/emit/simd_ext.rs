@@ -1797,7 +1797,7 @@ pub(super) fn try_emit_vec_insert_lane_fp_v128(
             }
             if f.supports_avx() {
                 if index == 1 {
-                    asm.vpunpcklqdq(VecWidth::V128, dst, vec_in, VecRm::Reg(s))?;
+                    asm.vshufpd(VecWidth::V128, dst, vec_in, VecRm::Reg(s), 0)?;
                 } else {
                     asm.vshufpd(VecWidth::V128, dst, s, VecRm::Reg(vec_in), 2)?;
                 }
@@ -1811,7 +1811,7 @@ pub(super) fn try_emit_vec_insert_lane_fp_v128(
             };
             emit_vec_mov(asm, VecWidth::V128, dst, vec_in, f)?;
             if index == 1 {
-                asm.punpcklqdq(dst, VecRm::Reg(src_reg))?;
+                asm.shufpd(dst, VecRm::Reg(src_reg), 0)?;
             } else {
                 asm.movsd_rm(dst, VecRm::Reg(src_reg))?;
             }

@@ -443,7 +443,7 @@ fn get_or_emit_fp_mask(
             !m.flags.contains(ValueFlags::IS_PARAM)
                 && matches!(
                     ctx.func.insts[m.def as usize].op,
-                    Opcode::ICmp | Opcode::FCmp
+                    Opcode::ICmp | Opcode::FCmp | Opcode::Trunc | Opcode::Not
                 )
         });
     let bit = if let Some(def) = ctx.same_block_def(cond_v)
