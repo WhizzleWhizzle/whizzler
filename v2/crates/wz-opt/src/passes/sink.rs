@@ -14,6 +14,8 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+#[path = "sink_addresses.rs"]
+mod addresses;
 #[path = "sink_cold_args.rs"]
 mod cold_args;
 #[path = "sink_remat.rs"]
@@ -168,6 +170,9 @@ impl FunctionPass for SinkColdDefsPass {
                 }
                 if has_cold_block {
                     any_changed |= cold_args::sink(func, module, opt_cfg, loops);
+                }
+                if want_post_inc {
+                    any_changed |= addresses::sink(func, cfg, dom, loops);
                 }
             }
 
