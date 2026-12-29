@@ -11,8 +11,24 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use wz_patcher::live_loader::agent::encode_patch_packet;
 use wz_runtime::conductor::driver_contract::delta_dir_for;
+
+#[cfg(not(unix))]
+fn encode_patch_packet(expected_generation: u64, obj_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_PATCH_OBJ_BYTES: usize = 32 * 1024 * 1024;
+    let len = u32::try_from(obj_bytes.len())
+        .ok()
+        .filter(|&n| (n as usize) <= MAX_PATCH_OBJ_BYTES && n > 0)
+        .ok_or_else(|| format!("patch object length {} out of bounds", obj_bytes.len()))?;
+    let mut pkt = Vec::with_capacity(16 + obj_bytes.len());
+    pkt.extend_from_slice(b"WZP1");
+    pkt.extend_from_slice(&expected_generation.to_be_bytes());
+    pkt.extend_from_slice(&len.to_be_bytes());
+    pkt.extend_from_slice(obj_bytes);
+    Ok(pkt)
+}
 
 use crate::chores::live::TreeStamp;
 use crate::chores::live::ipc::{LiveListener, LiveStream};

@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn stage_executable_copies_to_isolated_revision_inode() {
         let dir = crate::chores::burrow::scratch_den("stage-exe");
-        let src = dir.join("app");
+        let src = exe_path(&dir, "app");
         fs::write(&src, b"#!/bin/sh\necho ok\n").unwrap();
         #[cfg(unix)]
         crate::chores::burrow::chmod(&src, 0o755);

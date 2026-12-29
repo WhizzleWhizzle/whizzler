@@ -100,6 +100,7 @@ pub(super) struct SpawnSpec<'a> {
     pub(super) handoff_sock: &'a Path,
     pub(super) checkpoint_path: Option<&'a Path>,
     pub(super) proxy_backend: Option<SocketAddr>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) inherited_listeners: &'a [TcpListener],
     pub(super) extra_env: &'a [(String, String)],
 }
