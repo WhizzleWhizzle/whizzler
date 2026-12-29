@@ -742,11 +742,11 @@ pub(crate) fn can_skip_pass(
             {
                 return true;
             }
-            let arm64_o3_ext = cfg.level == OptLevel::Aggressive
-                && cfg.target.target.arch == Arch::AArch64
+            let simd_o3_ext = cfg.level == OptLevel::Aggressive
+                && matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
                 && cfg.target.target.max_simd_width().bytes() >= 16
                 && feat.block_count >= 6;
-            if !arm64_o3_ext
+            if !simd_o3_ext
                 && (!feat.has(Opcode::ICmp)
                     || (!feat.has(Opcode::Unreachable)
                         && !feat.has(Opcode::Trap)
@@ -906,9 +906,11 @@ pub(crate) fn can_skip_module_pass(
             if any_direct_defined {
                 return false;
             }
-            // On AArch64 `-O3`, `InlinePass` runs `reuse::packed::run` on functions with
+            // On AArch64 and x86-64 `-O3`, `InlinePass` runs `reuse::packed::run` on functions with
             // `VecExtractLane` even without direct defined calls.
-            if cfg.level == OptLevel::Aggressive && module.target.arch == Arch::AArch64 {
+            if cfg.level == OptLevel::Aggressive
+                && matches!(module.target.arch, Arch::AArch64 | Arch::X86_64)
+            {
                 module.functions.iter().all(|f| {
                     cache
                         .func_features_if_cached(f.id)

@@ -7,7 +7,10 @@ use wz_ir::FunctionBuilder;
 
 pub(super) fn eligible(f: &Function, lp: &LoopInfo, cfg: &OptPipelineConfig) -> bool {
     if cfg.level != wz_target::OptLevel::Aggressive
-        || cfg.target.target.arch != wz_target::Arch::AArch64
+        || !matches!(
+            cfg.target.target.arch,
+            wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+        )
         || cfg.target.target.max_simd_width().bytes() < 16
         || f.meta.cold
         || f.blocks[lp.header.index()].cold

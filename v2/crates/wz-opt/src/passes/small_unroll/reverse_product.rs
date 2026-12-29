@@ -73,7 +73,8 @@ mod tests {
             ("aarch64-apple-darwin", true, 16, true),
             ("aarch64-apple-darwin", false, 16, false),
             ("aarch64-apple-darwin", true, 17, false),
-            ("x86_64-unknown-linux-gnu", true, 16, false),
+            ("x86_64-unknown-linux-gnu", true, 16, true),
+            ("wasm32-unknown-unknown", true, 16, false),
         ] {
             let target = TargetSpec::parse(arch).unwrap();
             let mut m = ModuleBuilder::new(target);

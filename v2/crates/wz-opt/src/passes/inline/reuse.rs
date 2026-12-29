@@ -13,7 +13,12 @@ pub(super) fn prepare(
     cfg: &OptPipelineConfig,
     analyses: &mut AnalysisCache,
 ) -> bool {
-    if cfg.level != OptLevel::Aggressive || m.target.arch != wz_target::Arch::AArch64 {
+    if cfg.level != OptLevel::Aggressive
+        || !matches!(
+            m.target.arch,
+            wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+        )
+    {
         return false;
     }
     let mut changed = share::prepare(m);

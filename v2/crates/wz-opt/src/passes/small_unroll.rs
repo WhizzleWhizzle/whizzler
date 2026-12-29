@@ -954,7 +954,7 @@ fn analyze_small_const_loop(
         && !(lp.children.is_empty()
             && cold_tiers.tier(hdr) == Tier::Hot
             && total_insts * trip <= 288
-            && arch == wz_target::Arch::AArch64
+            && matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && (reverse_product::matches(func, lp, iv) || bit_scan::matches(func, lp, iv)))
     {
         let iv = hdr_phis[iv_idx].1;
@@ -1008,7 +1008,7 @@ fn analyze_small_const_loop(
             .blocks
             .iter()
             .any(|b| func.blocks[b.index()].region.is_valid());
-    let share = arch == wz_target::Arch::AArch64
+    let share = matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
         && lp.blocks.len() > MAX_LOOP_BLOCKS
         && lp.children.is_empty()
         && (2..=4).contains(&trip)
