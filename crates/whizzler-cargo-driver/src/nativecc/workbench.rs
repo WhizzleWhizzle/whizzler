@@ -22,7 +22,7 @@ use crate::nativecc::answerbook::{answer_shelf_of, file_answer_sheet, fold_heard
 use crate::nativecc::async_shelve::{
     records_hold_with_memo, try_enqueue_cc_shelve, CachedHeader, CachedStaticDir, CcShelfCache,
 };
-use crate::nativecc::headers::{collapsed_shadow_marks, depfile_inputs, header_placed, read_ladder, HeaderSeen, SearchLadder, ShadowFacts};
+use crate::nativecc::headers::{collapsed_shadow_marks, depfile_inputs, first_unplaced_header, read_ladder, HeaderSeen, SearchLadder, ShadowFacts};
 use crate::nativecc::keying::{
     embeds_debug_comp_dir, forge_keys, plan_masks_and_remaps, CcKeys, DebugRemapPlan, KeyFacts,
     PathMasks, ShelfKind, MASK_MARK,
@@ -986,7 +986,7 @@ pub(crate) fn shelve_staged_with_cache(
     probes.dedup();
     if line.lang != CcLang::Asm {
         let ladder = fetch_ladder(call, &ready.tool, line, cache)?;
-        if let Some(lost) = headers.iter().find(|h| !header_placed(&h.path, &ladder, &line.source)) {
+        if let Some(lost) = first_unplaced_header(&headers, &ladder, &line.source, &ready.tool.sdk_roots) {
             return Err(format!("cannot tell how {} was found", lost.path));
         }
         let mut sealed_dirs: Vec<String> = ladder

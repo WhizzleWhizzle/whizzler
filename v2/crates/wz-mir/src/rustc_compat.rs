@@ -360,7 +360,10 @@ pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> Calli
         CanonAbi::Rust => CallingConv::Rust,
         CanonAbi::RustCold => CallingConv::Cold,
         CanonAbi::RustTail => CallingConv::Tail,
-        CanonAbi::RustPreserveNone => CallingConv::PreserveMost,
+        CanonAbi::RustPreserveNone if target.arch == Arch::AArch64 && target.os != Os::Windows => {
+            CallingConv::PreserveNone
+        }
+        CanonAbi::RustPreserveNone => CallingConv::Tail,
         CanonAbi::Custom => CallingConv::Naked,
         CanonAbi::X86(X86Call::SysV64) => CallingConv::SysV64,
         CanonAbi::X86(X86Call::Win64) => CallingConv::Win64,
@@ -1009,6 +1012,16 @@ pub fn run_rustc_driver_with_callbacks(
     rustc_driver::compiler_entrypoint(args, callbacks);
     #[cfg(not(wz_rustc_1_101_plus))]
     rustc_driver::run_compiler(args, callbacks);
+}
+
+pub fn wasm_import_binding<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Option<String> {
+    let id = instance.def_id();
+    if !tcx.sess.target.is_like_wasm || !tcx.is_foreign_item(id) {
+        return None;
+    }
+    let namespace = tcx.wasm_import_module_map(id.krate).get(&id)?;
+    let field = tcx.codegen_fn_attrs(id).symbol_name.unwrap_or_else(|| tcx.item_name(id));
+    Some(format!("{namespace}\0{field}"))
 }
 
 #[cfg(test)]

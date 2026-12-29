@@ -200,6 +200,9 @@ pub enum CallingConv {
     PreserveMost,
     /// Callee preserves nearly all general-purpose and vector registers across calls.
     PreserveAll,
+    /// Callee preserves only the frame record, and arguments start in the registers other
+    /// calls preserve, so a chain of tail calls never saves or restores anything.
+    PreserveNone,
     /// Naked function with no compiler-generated prologue or epilogue.
     Naked,
     /// WebAssembly C/basic ABI calling convention.
@@ -225,6 +228,7 @@ impl CallingConv {
             Self::Cold => "cold",
             Self::PreserveMost => "preserve-most",
             Self::PreserveAll => "preserve-all",
+            Self::PreserveNone => "preserve-none",
             Self::Naked => "naked",
             Self::Wasm => "wasm",
             Self::Vectorcall => "vectorcall",

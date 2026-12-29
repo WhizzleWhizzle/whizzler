@@ -966,6 +966,7 @@ fn hash_cfi_ops(h: &mut blake3::Hasher, ops: &[CfiOp]) {
             CfiOp::Undefined(reg) => { h.update(&[10]); h.update(&reg.to_le_bytes()); }
             CfiOp::Register { reg, target_reg } => { h.update(&[11]); h.update(&reg.to_le_bytes()); h.update(&target_reg.to_le_bytes()); }
             CfiOp::NegateRaState => { h.update(&[12]); }
+            CfiOp::SignalFrame => { h.update(&[17]); }
             CfiOp::DefCfaExpression(expr) => { h.update(&[13]); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }
             CfiOp::Expression { reg, expr } => { h.update(&[14]); h.update(&reg.to_le_bytes()); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }
             CfiOp::ValExpression { reg, expr } => { h.update(&[15]); h.update(&reg.to_le_bytes()); h.update(&(expr.len() as u64).to_le_bytes()); h.update(expr); }

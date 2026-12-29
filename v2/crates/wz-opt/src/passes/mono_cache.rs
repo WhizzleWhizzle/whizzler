@@ -342,6 +342,7 @@ pub enum CachedCfiOp {
     Undefined(u16),
     Register { reg: u16, target_reg: u16 },
     NegateRaState,
+    SignalFrame,
     DefCfaExpression(Vec<u8>),
     Expression { reg: u16, expr: Vec<u8> },
     ValExpression { reg: u16, expr: Vec<u8> },
@@ -1532,6 +1533,7 @@ fn encode_cfi_ops(enc: &mut ByteEncoder, ops: &[CachedCfiOp]) -> Result<(), Stri
             CachedCfiOp::Undefined(reg) => { enc.u8(9); enc.u16(*reg); }
             CachedCfiOp::Register { reg, target_reg } => { enc.u8(10); enc.u16(*reg); enc.u16(*target_reg); }
             CachedCfiOp::NegateRaState => enc.u8(11),
+            CachedCfiOp::SignalFrame => enc.u8(16),
             CachedCfiOp::DefCfaExpression(expr) => { enc.u8(12); enc.bytes(expr); }
             CachedCfiOp::Expression { reg, expr } => { enc.u8(13); enc.u16(*reg); enc.bytes(expr); }
             CachedCfiOp::ValExpression { reg, expr } => { enc.u8(14); enc.u16(*reg); enc.bytes(expr); }
@@ -1561,6 +1563,7 @@ fn decode_cfi_ops(rd: &mut ByteReader<'_>) -> Option<Vec<CachedCfiOp>> {
             9 => CachedCfiOp::Undefined(rd.read_u16()?),
             10 => CachedCfiOp::Register { reg: rd.read_u16()?, target_reg: rd.read_u16()? },
             11 => CachedCfiOp::NegateRaState,
+            16 => CachedCfiOp::SignalFrame,
             12 => { let n = rd.read_u32()? as usize; CachedCfiOp::DefCfaExpression(rd.read_slice(n)?.to_vec()) }
             13 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::Expression { reg, expr: rd.read_slice(n)?.to_vec() } }
             14 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::ValExpression { reg, expr: rd.read_slice(n)?.to_vec() } }
@@ -2190,6 +2193,7 @@ impl ByteEncoder {
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
             CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14,
+            CallingConv::PreserveNone => 15,
         };
         self.u8(tag);
     }

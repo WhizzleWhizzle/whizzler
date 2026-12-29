@@ -28,6 +28,18 @@ use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAna
 /// Hard per-caller instruction growth cap preventing exponential blowup on diamond call graphs.
 const MAX_CALLER_INLINED_INSTS_OPT: usize = 1600;
 const MAX_CALLER_INLINED_INSTS_SMALL: usize = 2048;
+/// Growth allowed for `#[inline(always)]` callees once a caller has used up its ordinary budget.
+/// The attribute is a request, not a hint, and large dispatch loops rely on it at hundreds of
+/// sites; the cap only stops runaway growth.
+const MAX_ALWAYS_INLINE_FOLLOWUP_INSTS: usize = 24_000;
+/// A body of this many instructions is no larger than the call it replaces, so inlining it never
+/// grows the caller and never counts against a budget.
+const CALL_SIZED_INSTS: usize = 8;
+/// Extra growth a large caller may spend on non-cold callees of up to [`SMALL_HELPER_INSTS`].
+const MAX_SMALL_HELPER_FOLLOWUP_INSTS: usize = 8_192;
+const SMALL_HELPER_INSTS: usize = 24;
+/// Drop glue this small is a check in front of a rare release, such as a reference count.
+const SMALL_DROP_GLUE_INSTS: usize = 32;
 /// Soft total-size cap on `Tier::Default` call sites (measured in caller non-cold substantive insts).
 const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 420;
 /// Soft total-size cap on `Tier::Hot` (non-leaf) and small (`<= 320`-inst) single-caller
@@ -569,7 +581,11 @@ fn inline_into_caller(
             {
                 return false;
             }
-            if !is_same_scc && !callee.meta.always_inline && recursive_funcs.contains(&cid) {
+            if !is_same_scc
+                && !callee.meta.always_inline
+                && !is_drop_glue_name(&callee.name)
+                && recursive_funcs.contains(&cid)
+            {
                 return false;
             }
             get_callee_summary(module, cid, callee_summaries).is_some_and(|s| s.basic_ok)
@@ -630,6 +646,7 @@ fn inline_into_caller(
     let mut feature_unlocked_enqueued = 0usize;
     let mut tiny_leaf_followup_added = 0usize;
     let mut always_inline_followup_added = 0usize;
+    let mut small_helper_followup_added = 0usize;
     let mut single_caller_hot_followup_added = 0usize;
     let mut same_scc_added_insts = 0usize;
     let mut inlined_same_scc: FxHashSet<FuncId> = FxHashSet::default();
@@ -646,7 +663,8 @@ fn inline_into_caller(
         if added_insts >= max_caller_inlined.max(2400)
             && hot_drop_followup_added >= 256
             && tiny_leaf_followup_added >= if feature_unlocked_enqueued > 0 { 2048 } else { 512 }
-            && always_inline_followup_added >= 1200
+            && always_inline_followup_added >= MAX_ALWAYS_INLINE_FOLLOWUP_INSTS
+            && small_helper_followup_added >= MAX_SMALL_HELPER_FOLLOWUP_INSTS
             && (caller_is_recursive || single_caller_hot_followup_added >= 1400)
         {
             break;
@@ -707,8 +725,15 @@ fn inline_into_caller(
             {
                 continue;
             }
+            let is_small_drop_glue = summary.is_drop_glue
+                && summary.live_insts <= SMALL_DROP_GLUE_INSTS
+                && !caller.meta.cold
+                && !callee.meta.cold
+                && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                && block_tiers.get(call_bb.index()).copied() != Some(Tier::Cold);
             if !is_same_scc
                 && !callee.meta.always_inline
+                && !is_small_drop_glue
                 && recursive_funcs.contains(&callee_id)
             {
                 continue;
@@ -796,6 +821,7 @@ fn inline_into_caller(
             if is_same_scc
                 && inlined_same_scc.contains(&callee_id)
                 && !is_always_inline_non_cold
+                && !is_small_drop_glue
             {
                 continue;
             }
@@ -813,14 +839,34 @@ fn inline_into_caller(
             let used_always_followup = added_insts + callee_inst_count > caller_inlined_cap
                 && !used_tiny_followup
                 && is_always_inline_non_cold
-                && always_inline_followup_added + callee_inst_count <= 1200;
+                && always_inline_followup_added + callee_inst_count
+                    <= MAX_ALWAYS_INLINE_FOLLOWUP_INSTS;
             let used_single_hot_followup = !caller_is_recursive
                 && added_insts + callee_inst_count > caller_inlined_cap
                 && !used_tiny_followup
                 && !used_always_followup
                 && (is_single_caller_hot_candidate || is_small_non_fp_default_early)
                 && single_caller_hot_followup_added + callee_inst_count <= 1400;
+            let is_call_sized = callee_inst_count <= CALL_SIZED_INSTS;
+            let is_small_helper = call_site_tier != Tier::Cold
+                && !caller.meta.cold
+                && !is_same_scc
+                && callee.meta.inline_hint
+                && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                && callee_inst_count <= SMALL_HELPER_INSTS
+                || is_small_drop_glue;
+            let used_small_helper_followup = added_insts + callee_inst_count > caller_inlined_cap
+                && !used_tiny_followup
+                && !used_always_followup
+                && (is_call_sized
+                    || (is_small_helper
+                        && small_helper_followup_added + callee_inst_count
+                            <= MAX_SMALL_HELPER_FOLLOWUP_INSTS));
+            let used_tiny_followup = used_tiny_followup && !is_call_sized;
+            let used_small_helper_followup = used_small_helper_followup
+                || (is_call_sized && added_insts + callee_inst_count > caller_inlined_cap);
             if !(added_insts + callee_inst_count <= caller_inlined_cap
+                || used_small_helper_followup
                 || (is_hot_small_drop_glue && hot_drop_followup_added + callee_inst_count <= 256)
                 || used_tiny_followup
                 || used_always_followup
@@ -828,8 +874,8 @@ fn inline_into_caller(
             {
                 continue;
             }
-            let same_scc_cap = if is_always_inline_non_cold {
-                MAX_SAME_SCC_INLINED_INSTS * 5
+            let same_scc_cap = if is_always_inline_non_cold || is_small_drop_glue {
+                MAX_ALWAYS_INLINE_FOLLOWUP_INSTS
             } else if cfg.level == OptLevel::Aggressive
                 && call_site_tier == Tier::Hot
                 && !caller.meta.cold
@@ -880,7 +926,7 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
-            if !(callee.meta.always_inline || mixer) {
+            if !(callee.meta.always_inline || mixer || is_small_drop_glue) {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
@@ -1674,6 +1720,7 @@ fn inline_into_caller(
                 caller_inlined_cap,
                 used_tiny_followup,
                 used_always_followup,
+                used_small_helper_followup,
                 used_single_hot_followup,
                 call_bb,
                 call_site_tier,
@@ -1693,6 +1740,7 @@ fn inline_into_caller(
             caller_inlined_cap,
             used_tiny_followup,
             used_always_followup,
+            used_small_helper_followup,
             used_single_hot_followup,
             call_bb,
             call_site_tier,
@@ -1822,7 +1870,11 @@ fn inline_into_caller(
         if callee_has_itanium_eh { caller_has_itanium_eh_cache = Some(true); }
         if callee_has_fp { caller_has_fp_cache = Some(true); }
         if added_insts + callee_inst_count > caller_inlined_cap {
-            if used_tiny_followup {
+            if used_small_helper_followup {
+                if callee_inst_count > CALL_SIZED_INSTS {
+                    small_helper_followup_added += callee_inst_count;
+                }
+            } else if used_tiny_followup {
                 tiny_leaf_followup_added += callee_inst_count;
             } else if used_always_followup {
                 always_inline_followup_added += callee_inst_count;
@@ -2493,7 +2545,7 @@ fn inline_call_site(
                     let (ops_start, ops_len) = caller.push_operands(&words);
                     let invoke_inst = Inst {
                         op: Opcode::Invoke,
-                        flags: cinst.flags,
+                        flags: InstFlags::NONE,
                         result: new_res,
                         ops_start,
                         ops_len,
@@ -2556,7 +2608,7 @@ fn inline_call_site(
                         } else {
                             Opcode::IndirectCall
                         },
-                        flags: cinst.flags,
+                        flags: InstFlags::NONE,
                         result: new_res,
                         ops_start,
                         ops_len,
@@ -6166,6 +6218,74 @@ mod tests {
             0,
             "Tier::Hot loop caller must still inline small switch callee"
         );
+    }
+
+    #[test]
+    fn a_large_caller_still_inlines_every_always_inline_callee() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let effect = mb.declare_extern(
+            "effect",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let mut meta = FunctionMeta::new(target.features);
+        meta.always_inline = true;
+        let helper = mb.declare_function_with_meta(
+            "helper",
+            Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust),
+            meta,
+        );
+        {
+            let mut fb = mb.build_function(helper);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut value = fb.param(0);
+            let one = fb.const_int(TypeId::I64, 1);
+            for _ in 0..40 {
+                value = fb.add(value, one);
+            }
+            let value = fb.call(effect, &[value], TypeId::I64, None, None).unwrap();
+            fb.ret(&[value]);
+            fb.finish();
+        }
+        let dispatch = mb.declare_function(
+            "dispatch",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(dispatch);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mut value = fb.param(0);
+            for _ in 0..200 {
+                value = fb.call(helper, &[value], TypeId::I64, None, None).unwrap();
+            }
+            fb.ret(&[value]);
+            fb.finish();
+        }
+
+        let mut module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        InlinePass.run(&mut module, &cfg, &mut AnalysisCache::default(), None).unwrap();
+
+        let caller = module.defined_func(dispatch).unwrap();
+        let left = caller
+            .aux_calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| matches!(call.target, CallTarget::Direct(id) if id == helper))
+            .filter(|(aux, _)| {
+                caller.blocks.iter().enumerate().any(|(block, _)| {
+                    caller.block_insts(BlockId::from_usize(block)).any(|id| {
+                        let inst = &caller.insts[id.index()];
+                        inst.op == Opcode::Call && inst.aux as usize == *aux
+                    })
+                })
+            })
+            .count();
+        assert_eq!(left, 0, "every always-inline call must be inlined");
     }
 
     #[test]

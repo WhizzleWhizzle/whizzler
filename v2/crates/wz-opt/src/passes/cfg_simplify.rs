@@ -348,7 +348,28 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
-                if flags.has_switch
+                if flags.has_phi
+                    && flags.has_non_const_branch
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::cfg_empty_thread::fold_forwarding_phi_blocks(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_switch
                     && cfg.level != OptLevel::MinSize
                     && flags.has_phi
                     && thread_phi_switch_blocks(

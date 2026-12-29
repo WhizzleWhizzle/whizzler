@@ -25,7 +25,7 @@ use wz_target::{Arch, CallingConv, TargetSpec, X86_64Features};
 
 use crate::enc::regs::{Gpr, VecWidth};
 use crate::regs::{
-    SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, VECTORCALL_ARG_XMM_IDXS, WIN64_ARG_GPRS,
+    SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, SYSV64_TAIL_ARG_GPRS, VECTORCALL_ARG_XMM_IDXS, WIN64_ARG_GPRS,
     WIN64_ARG_XMM_IDXS, call_clobbers_for_target, preg_gpr, preg_vec, preg_xmm, vec_reg_of,
 };
 
@@ -83,6 +83,7 @@ impl AbiKind {
             | CallingConv::Rust
             | CallingConv::Fast
             | CallingConv::Tail
+            | CallingConv::PreserveNone
             | CallingConv::Cold
             | CallingConv::PreserveMost
             | CallingConv::PreserveAll
@@ -868,6 +869,10 @@ fn plan_sysv64_args(
     sig: &Signature,
     arg_tys: &[TypeId],
 ) -> Result<SysV64ArgsPlan, AbiError> {
+    let arg_gprs: &[Gpr] = match sig.calling_conv {
+        CallingConv::Tail | CallingConv::PreserveNone => &SYSV64_TAIL_ARG_GPRS,
+        _ => &SYSV64_ARG_GPRS,
+    };
     let mut ngpr: usize = 0;
     let mut nxmm: usize = 0;
     let mut stack_off: i32 = 0;
@@ -882,8 +887,8 @@ fn plan_sysv64_args(
         };
 
         if attr.kind == ParamKind::SRet {
-            let loc = if ngpr < SYSV64_ARG_GPRS.len() {
-                let r = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
+            let loc = if ngpr < arg_gprs.len() {
+                let r = preg_gpr(arg_gprs[ngpr]);
                 ngpr += 1;
                 sret_info = Some((i, r));
                 ArgLoc::Indirect(r)
@@ -930,8 +935,8 @@ fn plan_sysv64_args(
                 });
             }
             [AbiPart::Gpr] => {
-                let loc = if ngpr < SYSV64_ARG_GPRS.len() {
-                    let r = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
+                let loc = if ngpr < arg_gprs.len() {
+                    let r = preg_gpr(arg_gprs[ngpr]);
                     ngpr += 1;
                     ArgLoc::Reg(r)
                 } else {
@@ -989,9 +994,9 @@ fn plan_sysv64_args(
             [AbiPart::Gpr, AbiPart::Gpr] => {
                 // SysV64 passes i128 in two consecutive integer registers if >= 2 remain;
                 // otherwise the entire 16-byte value goes on the stack 16-byte aligned.
-                let locs = if ngpr + 2 <= SYSV64_ARG_GPRS.len() {
-                    let r0 = preg_gpr(SYSV64_ARG_GPRS[ngpr]);
-                    let r1 = preg_gpr(SYSV64_ARG_GPRS[ngpr + 1]);
+                let locs = if ngpr + 2 <= arg_gprs.len() {
+                    let r0 = preg_gpr(arg_gprs[ngpr]);
+                    let r1 = preg_gpr(arg_gprs[ngpr + 1]);
                     ngpr += 2;
                     vec![ArgLoc::Reg(r0), ArgLoc::Reg(r1)]
                 } else {
@@ -1013,13 +1018,13 @@ fn plan_sysv64_args(
                 let need_gpr = multi.iter().filter(|p| matches!(p, AbiPart::Gpr)).count();
                 let need_xmm = multi.len() - need_gpr;
                 let mut locs = Vec::with_capacity(multi.len());
-                if ngpr + need_gpr <= SYSV64_ARG_GPRS.len()
+                if ngpr + need_gpr <= arg_gprs.len()
                     && nxmm + need_xmm <= SYSV64_ARG_XMM_IDXS.len()
                 {
                     for part in multi {
                         match *part {
                             AbiPart::Gpr => {
-                                locs.push(ArgLoc::Reg(preg_gpr(SYSV64_ARG_GPRS[ngpr])));
+                                locs.push(ArgLoc::Reg(preg_gpr(arg_gprs[ngpr])));
                                 ngpr += 1;
                             }
                             AbiPart::Fp(_) => {

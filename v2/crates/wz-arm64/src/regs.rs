@@ -135,10 +135,27 @@ const ALL_CSR_VREGS: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7,
 ];
 
+/// GP argument registers of `CallingConv::PreserveNone`, in LLVM's order. Registers an ordinary
+/// call preserves come first, so arguments survive one without being saved. LLVM goes on to
+/// `x10..=x15`; here those stay free, because a stack probe in the prologue uses them.
+pub const PRESERVE_NONE_ARG_GPRS: [PReg; 17] = [
+    px(20), px(21), px(22), px(23), px(24), px(25), px(26), px(27), px(28),
+    px(0), px(1), px(2), px(3), px(4), px(5), px(6), px(7),
+];
+
+/// GP argument registers of `cc`, in the order arguments take them.
+pub const fn arg_gprs_for_cc(cc: CallingConv) -> &'static [PReg] {
+    match cc {
+        CallingConv::PreserveNone => &PRESERVE_NONE_ARG_GPRS,
+        _ => &ARG_GPRS,
+    }
+}
+
 /// Callee-saved GPR numbers for `cc` (excluding `x29`/`x30`, which are managed by the frame record).
 pub const fn callee_saved_gprs_for_cc(cc: CallingConv) -> &'static [u8] {
     match cc {
         CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll => &EXT_CSR_GPRS,
+        CallingConv::PreserveNone => &[],
         _ => &STD_CSR_GPRS,
     }
 }
@@ -147,6 +164,7 @@ pub const fn callee_saved_gprs_for_cc(cc: CallingConv) -> &'static [u8] {
 pub const fn callee_saved_vregs_for_cc(cc: CallingConv) -> &'static [u8] {
     match cc {
         CallingConv::PreserveAll => &ALL_CSR_VREGS,
+        CallingConv::PreserveNone => &[],
         _ => &STD_CSR_VREGS,
     }
 }
@@ -170,6 +188,15 @@ pub fn callee_saved_reg_set_for_cc(cc: CallingConv) -> PRegSet {
 
 /// Builds the AArch64 allocation environment for `(os, cc)`.
 pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
+    if cc == CallingConv::PreserveNone {
+        let mut env = env_for_os(os);
+        for class in [RegClass::Gpr64, RegClass::Vec128] {
+            let regs = &mut env.classes[class.index()];
+            let unsaved = std::mem::take(&mut regs.non_preferred_callee_saved);
+            regs.preferred_caller_saved.extend(unsaved);
+        }
+        return env;
+    }
     if !matches!(
         cc,
         CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
@@ -179,9 +206,6 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     let mut gpr_caller = Vec::new();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     let mut gpr_callee: Vec<PReg> = (19..=28).map(px).collect();
@@ -210,10 +234,7 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
             scratch: vec![pv(31)],
         };
     }
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 
@@ -254,6 +275,9 @@ pub fn caller_clobbers_for_os_and_cc(os: Os, cc: CallingConv) -> PRegSet {
             }
             s
         }
+        CallingConv::PreserveNone => {
+            call_clobbers_for_os(os).union(callee_saved_reg_set_for_cc(CallingConv::C))
+        }
         _ => call_clobbers_for_os(os),
     }
 }
@@ -284,15 +308,12 @@ pub fn apple_env() -> MachineEnv {
 /// Builds the AArch64 allocation environment for `os`.
 ///
 /// - On macOS (`AppleAapcs64`) and Windows ARM64, `x18` is platform-reserved and never allocated.
-/// - On Linux (`Aapcs64`), `x18` is an allocatable caller-saved register (spec 05 §5).
-pub fn env_for_os(os: Os) -> MachineEnv {
+/// - On Linux (`Aapcs64`) it is left alone too: Android keeps its shadow call stack there.
+pub fn env_for_os(_os: Os) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     // Temporaries first, argument registers last (they are mostly pinned by calls).
     let mut gpr_caller: Vec<PReg> = (9..=15).map(px).collect();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     env.classes[RegClass::Gpr64.index()] = ClassRegs {
@@ -311,10 +332,7 @@ pub fn env_for_os(os: Os) -> MachineEnv {
         non_preferred_callee_saved: (8..=15).map(pv).collect(),
         scratch: vec![pv(31)],
     };
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 

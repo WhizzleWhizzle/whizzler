@@ -89,6 +89,7 @@ pub(super) fn encode_cc(cc: CallingConv) -> u8 {
         CallingConv::Wasm => 12,
         CallingConv::Vectorcall => 13,
         CallingConv::EfiApi => 14,
+        CallingConv::PreserveNone => 15,
     }
 }
 
@@ -109,6 +110,7 @@ pub(super) fn decode_cc(raw: u8) -> Result<CallingConv, CodecError> {
         12 => Ok(CallingConv::Wasm),
         13 => Ok(CallingConv::Vectorcall),
         14 => Ok(CallingConv::EfiApi),
+        15 => Ok(CallingConv::PreserveNone),
         _ => Err(CodecError::InvalidTag {
             what: "CallingConv",
             raw: raw as u32,

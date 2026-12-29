@@ -115,12 +115,19 @@ pub(super) struct ModuleEnv {
     pub(super) eh_cpp_tag: Option<(u32, u32)>,
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct LinkSections<'a> {
+    pub functions: Option<&'a rustc_hash::FxHashMap<wz_ir::FuncId, String>>,
+    pub data: Option<&'a rustc_hash::FxHashMap<DataId, String>>,
+}
+
 /// Compiles an entire `wz_ir::Module` into a relocatable WebAssembly `.o` byte vector.
 pub fn compile_module_impl(
     module: &Module,
     extern_data: &FxHashSet<DataId>,
     _pic: bool,
     opt_level: OptLevel,
+    sections: LinkSections,
 ) -> Result<Vec<u8>, WasmError> {
     if module.target.arch != Arch::Wasm32 {
         return Err(WasmError::Unsupported(format!(
@@ -188,6 +195,18 @@ pub fn compile_module_impl(
     builder.import_table = needs_indirect_table;
     builder.import_stack_pointer = needs_stack_pointer;
 
+    if let Some(link_sections) = sections.data {
+        for obj in &module.data_objects {
+            if let Some(section) = link_sections.get(&obj.id)
+                && !extern_data.contains(&obj.id)
+                && obj.relocs.is_empty()
+                && !section.starts_with('.')
+            {
+                builder.custom_sections.push((section.clone(), obj.bytes.clone()));
+            }
+        }
+    }
+
     let total_funcs = module.func_index.len();
     let mut func_wasm_idx = vec![0u32; total_funcs];
     let mut func_sym_idx = vec![0u32; total_funcs];
@@ -209,17 +228,29 @@ pub fn compile_module_impl(
         let wasm_idx = next_func_idx;
         next_func_idx += 1;
 
+        let binding = sections
+            .functions
+            .and_then(|table| table.get(&ext.id))
+            .or(ext.import_module.as_ref());
+        let (namespace, field) = match binding {
+            Some(binding) => binding.split_once('\0').unwrap_or((binding, &ext.name)),
+            None => ("env", ext.name.as_str()),
+        };
         builder.func_imports.push(WasmFuncImport {
-            module: ext.import_module.as_deref().unwrap_or("env").to_owned(),
-            name: ext.name.clone(),
+            module: namespace.to_owned(),
+            name: field.to_owned(),
             type_idx,
         });
 
         let sym_idx = builder.symbols.len() as u32;
+        let mut flags = symbol_flags(ext.linkage, ext.visibility, false);
+        if binding.is_some() {
+            flags |= WASM_SYM_EXPLICIT_NAME;
+        }
         builder.symbols.push(WasmSymbol::Function {
-            flags: symbol_flags(ext.linkage, ext.visibility, false),
+            flags,
             func_idx: wasm_idx,
-            name: None,
+            name: binding.map(|_| ext.name.clone()),
         });
 
         func_wasm_idx[fid_idx] = wasm_idx;

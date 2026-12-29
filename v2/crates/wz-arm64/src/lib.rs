@@ -1195,12 +1195,12 @@ fn cached_prepared_env_for_cc(
     os: Os,
     cc: wz_target::CallingConv,
 ) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static MACOS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
-        [const { OnceLock::new() }; 3];
-    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
-        [const { OnceLock::new() }; 3];
-    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
-        [const { OnceLock::new() }; 3];
+    static MACOS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4] =
+        [const { OnceLock::new() }; 4];
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4] =
+        [const { OnceLock::new() }; 4];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4] =
+        [const { OnceLock::new() }; 4];
     let os_slots = match os {
         Os::MacOs => &MACOS,
         Os::Linux => &LINUX,
@@ -1214,6 +1214,7 @@ fn cached_prepared_env_for_cc(
             (1, wz_target::CallingConv::PreserveMost)
         }
         wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        wz_target::CallingConv::PreserveNone => (3, wz_target::CallingConv::PreserveNone),
         _ => (0, wz_target::CallingConv::C),
     };
     match os_slots[cc_idx].get_or_init(|| {
@@ -1231,10 +1232,10 @@ fn cached_prepared_sve_env_for_cc(
     os: Os,
     cc: wz_target::CallingConv,
 ) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
-        [const { OnceLock::new() }; 3];
-    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
-        [const { OnceLock::new() }; 3];
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4] =
+        [const { OnceLock::new() }; 4];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4] =
+        [const { OnceLock::new() }; 4];
     emit_sve::ensure_sve_target_allowed(os)?;
     let os_slots = match os {
         Os::Linux => &LINUX,
@@ -1248,6 +1249,7 @@ fn cached_prepared_sve_env_for_cc(
             (1, wz_target::CallingConv::PreserveMost)
         }
         wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        wz_target::CallingConv::PreserveNone => (3, wz_target::CallingConv::PreserveNone),
         _ => (0, wz_target::CallingConv::C),
     };
     match os_slots[cc_idx].get_or_init(|| {
@@ -1619,6 +1621,7 @@ fn compile_one(
         wz_target::CallingConv::PreserveMost
             | wz_target::CallingConv::Cold
             | wz_target::CallingConv::PreserveAll
+            | wz_target::CallingConv::PreserveNone
     );
     let func_env = if uses_sve {
         emit_sve::ensure_sve_target_allowed(os)?;

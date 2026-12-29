@@ -514,12 +514,8 @@ fn default_vec_mod(ty: TypeId) -> VecMod {
     }
 }
 
-fn is_allocatable_gpr(n: u8, os: Os) -> bool {
-    match n {
-        0..=15 | 19..=28 => true,
-        18 => os == Os::Linux,
-        _ => false,
-    }
+fn is_allocatable_gpr(n: u8, _os: Os) -> bool {
+    matches!(n, 0..=15 | 19..=28)
 }
 
 fn parse_gpr_reg_name(s: &str) -> Option<(u8, Size)> {
@@ -668,7 +664,7 @@ fn parse_template_with_syms(
     slots: &[ArgSlot],
     sym_lookup: &dyn Fn(&str) -> Option<crate::enc::SymRef>,
 ) -> Result<(Vec<AsmStep>, u32), CodegenError> {
-    let cleaned = strip_asm_comments(template)?;
+    let cleaned = asm_dataproc::label_location_counters(&strip_asm_comments(template)?);
     let mut steps = Vec::new();
     let mut label_count = 0u32;
     let mut defined_labels: Vec<(u32, usize, u32)> = Vec::new();

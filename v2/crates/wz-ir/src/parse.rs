@@ -2805,6 +2805,7 @@ fn parse_cc(s: &str) -> Option<CallingConv> {
         "cold" => Some(CallingConv::Cold),
         "preserve_most" | "preserve-most" => Some(CallingConv::PreserveMost),
         "preserve_all" | "preserve-all" => Some(CallingConv::PreserveAll),
+        "preserve_none" | "preserve-none" => Some(CallingConv::PreserveNone),
         "naked" => Some(CallingConv::Naked),
         "wasm" => Some(CallingConv::Wasm), "vectorcall" => Some(CallingConv::Vectorcall), "efiapi" => Some(CallingConv::EfiApi),
         _ => None,
