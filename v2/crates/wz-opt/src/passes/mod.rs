@@ -28,6 +28,7 @@ pub mod gvn;
 mod gvn_load_pre;
 mod gvn_loop_mem;
 mod gvn_overflow;
+mod gvn_side_block;
 pub mod heap_opt;
 mod hex_encode_simd;
 pub(crate) mod hoist_2d_row_ptrs;
