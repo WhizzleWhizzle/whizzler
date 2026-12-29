@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/whizzler-logo.jpg" alt="Whizzler — The Fastest Rust Compiler" width="380" />
+  <img src="docs/assets/whizzler-logo.jpg" alt="Whizzler — The Fastest Rust Compiler" width="160" />
 </p>
 
 > [!NOTE]
