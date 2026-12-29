@@ -14,7 +14,7 @@ use crate::passes::util::{
     for_each_inst_value_use, replace_terminator_target, replace_use_in_inst, unlink_inst_clean,
 };
 use rustc_hash::FxHashMap;
-use wz_ir::CallTarget;
+use wz_ir::{CallTarget, FuncId};
 
 const MAX_LOOP_BLOCKS: usize = 4;
 const MAX_PTR_STEPS: usize = 32;
@@ -472,16 +472,20 @@ fn heap_alloc_root(func: &Function, module: &Module, mut ptr: ValueId) -> Option
                 else {
                     return None;
                 };
-                return matches!(
-                    classify_callee_allocator(module, callee),
-                    Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
-                )
-                .then_some(ptr);
+                return allocates_memory(module, callee).then_some(ptr);
             }
             _ => return None,
         }
     }
     None
+}
+
+/// Whether `callee` is a declared allocator whose result nothing else points to.
+pub(super) fn allocates_memory(module: &Module, callee: FuncId) -> bool {
+    matches!(
+        classify_callee_allocator(module, callee),
+        Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+    )
 }
 
 fn derived_pointers(func: &Function, root: ValueId) -> FxHashSet<ValueId> {

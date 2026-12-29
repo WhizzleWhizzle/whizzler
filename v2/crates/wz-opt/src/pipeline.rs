@@ -1828,6 +1828,9 @@ impl OptPipeline {
         if !matches!(level, OptLevel::None | OptLevel::Less) {
             pipe.add_module_pass(InvokeToCallPass);
         }
+        if level == OptLevel::Aggressive {
+            pipe.add_function_pass(crate::passes::fill_memset::FreshCopyPass);
+        }
         pipe
     }
 
