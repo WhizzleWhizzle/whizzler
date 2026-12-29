@@ -271,7 +271,10 @@ fn answer_by_order(func: &Function, question: Question, value: ValueId) -> Optio
     let (op, pred) = basis.compare_for(&answers)?;
     let (lhs, rhs) = basis.operands();
     let existing = find_compare(func, value, MAX_EXPR_DEPTH, &|def| {
-        def.op == op && def.aux == pred && func.inst_raw_operands(def) == [lhs.raw(), rhs.raw()]
+        def.op == op
+            && def.aux == pred
+            && def.flags == InstFlags::NONE
+            && func.inst_raw_operands(def) == [lhs.raw(), rhs.raw()]
     });
     Some(existing.map_or(Answer::Compare { op, pred, lhs, rhs }, Answer::Same))
 }

@@ -71,13 +71,28 @@ fn read_bit(fb: &mut FunctionBuilder<'_>, read: Read, word: ValueId, ty: TypeId,
 
 #[test]
 fn branches_and_values_match_the_interpreter() {
+    check_against_interpreter("bool-bit", &[TypeId::I32, TypeId::I64], false);
+}
+
+#[test]
+fn bits_of_narrow_and_computed_words_match_the_interpreter() {
+    let types = [TypeId::I8, TypeId::I16, TypeId::I32, TypeId::I64];
+    check_against_interpreter("bool-bit-computed", &types, true);
+}
+
+/// Runs every read of every tested bit. With `is_computed` the word is the result of arithmetic
+/// that can leave garbage above a narrow type, and the boolean is a truncated word.
+fn check_against_interpreter(scratch: &str, types: &[TypeId], is_computed: bool) {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let mut mb = ModuleBuilder::new(target);
     let mut functions = Vec::new();
-    for ty in [TypeId::I32, TypeId::I64] {
+    for &ty in types {
         let top = u128::from(ty.int_bits().unwrap()) - 1;
-        for bit in [0, 15, top] {
+        for bit in [0, (top / 2).min(15), top] {
             for read in READS {
+                if top < 31 && matches!(read, Read::ByteOfWord(_)) {
+                    continue;
+                }
                 for outer in OUTERS {
                     for returns_value in [false, true] {
                         let name = format!("bool_bit_{}", functions.len());
@@ -86,9 +101,16 @@ fn branches_and_values_match_the_interpreter() {
                             mb.declare_function(&name, params, vec![TypeId::I64], CallingConv::Aapcs64);
                         let mut fb = mb.build_function(fid);
                         let [entry, taken, other] = std::array::from_fn(|_| fb.create_block());
-                        let (x, y, word) = (fb.param(0), fb.param(1), fb.param(2));
+                        let (x, y, mut word) = (fb.param(0), fb.param(1), fb.param(2));
                         fb.switch_to_block(entry);
-                        let less = fb.icmp(ICmpPred::Slt, x, y);
+                        let less = if is_computed {
+                            let five = fb.const_int(ty, 5);
+                            let scaled = fb.binop(Opcode::Mul, InstFlags::NONE, word, five);
+                            word = fb.binop(Opcode::Sub, InstFlags::NONE, scaled, five);
+                            fb.cast(Opcode::Trunc, x, TypeId::I1)
+                        } else {
+                            fb.icmp(ICmpPred::Slt, x, y)
+                        };
                         let tested = read_bit(&mut fb, read, word, ty, bit);
                         if returns_value {
                             let less = fb.cast(Opcode::ZExt, less, TypeId::I64);
@@ -158,7 +180,7 @@ fn branches_and_values_match_the_interpreter() {
     }
     writeln!(c, "int main(void) {{\n{calls}return 0;\n}}").unwrap();
 
-    let dir = common::scratch_dir("bool-bit");
+    let dir = common::scratch_dir(scratch);
     let object = dir.join("bool_bit.o");
     let bytes = common::object_bytes(&module).unwrap();
     let is_eor_lsr_15 = |code: &[u8]| {

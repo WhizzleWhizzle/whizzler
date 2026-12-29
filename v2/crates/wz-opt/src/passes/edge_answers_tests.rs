@@ -535,3 +535,264 @@ fn a_back_edge_reuses_a_compare_but_never_gets_a_new_one() {
     assert!(!answer_tags(&mut module, fid));
     assert_eq!(before, dump(&module, fid));
 }
+
+#[test]
+fn a_fast_math_compare_that_was_never_reached_is_not_reused() {
+    let (mut module, fid) = merged(
+        vec![TypeId::I64, TypeId::F64, TypeId::F64],
+        |fb, arm| {
+            if arm == 0 {
+                return fb.const_int(TypeId::I8, NONE);
+            }
+            let (x, y) = (fb.param(1), fb.param(2));
+            let not_less = fb.fcmp(FCmpPred::Uge, x, y);
+            let at_most = fb.fcmp(FCmpPred::Ole, x, y);
+            let less = fb.fcmp(FCmpPred::Olt, x, y);
+            let [zero, one] = [0, 1].map(|value| fb.const_int(TypeId::I8, value));
+            let unreached = fb.cast(Opcode::ZExt, less, TypeId::I8);
+            let rest = fb.select(at_most, one, unreached);
+            fb.select(not_less, zero, rest)
+        },
+        |fb, tag| {
+            let answer = ask(fb, ICmpPred::Eq, tag, 1, None);
+            return_bool(fb, answer);
+        },
+    );
+    let func = module.defined_func_mut(fid).unwrap();
+    for inst in &mut func.insts {
+        if inst.op == Opcode::FCmp && inst.aux == FCmpPred::Olt as u16 {
+            inst.flags = InstFlags::FM_NNAN;
+        }
+    }
+    assert!(answer_tags(&mut module, fid));
+    let func = module.defined_func(fid).unwrap();
+    let mut answers = 0;
+    for inst in func.insts.iter().filter(|inst| inst.op == Opcode::Phi) {
+        if func.value_type(inst.result) != Some(TypeId::I1) {
+            continue;
+        }
+        func.for_each_phi_incoming(inst, |_, value| {
+            let def = func.insts[func.value_meta(value).unwrap().def as usize];
+            if def.op == Opcode::FCmp {
+                answers += 1;
+                assert_eq!(def.flags, InstFlags::NONE, "{}", dump(&module, fid));
+            }
+        });
+    }
+    assert_eq!(answers, 1, "{}", dump(&module, fid));
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 33) as usize) % limit
+    }
+
+    fn pick<T: Copy>(&mut self, options: &[T]) -> T {
+        options[self.below(options.len())]
+    }
+}
+
+/// The values a random expression may compare.
+struct Inputs {
+    ints: Vec<ValueId>,
+    floats: Vec<ValueId>,
+    /// Answers given earlier.
+    bools: Vec<ValueId>,
+    /// The kinds of leaves to choose from: 0 to 2 compare integers, 3 to 5 floats, 6 reuses.
+    leaves: std::ops::Range<usize>,
+}
+
+fn random_bool(fb: &mut FunctionBuilder<'_>, rng: &mut Rng, inputs: &Inputs, depth: usize) -> ValueId {
+    let leaf = inputs.leaves.start + rng.below(inputs.leaves.len());
+    match if depth == 0 { leaf } else { rng.pick(&[leaf, leaf, 7, 8]) } {
+        0..=2 => {
+            let (a, b) = (rng.pick(&inputs.ints), rng.pick(&inputs.ints));
+            fb.icmp(rng.pick(&ICmpPred::ALL), a, b)
+        }
+        3..=5 => {
+            let (a, b) = (rng.pick(&inputs.floats), rng.pick(&inputs.floats));
+            fb.fcmp(rng.pick(&FCmpPred::ALL), a, b)
+        }
+        6 => rng.pick(&inputs.bools),
+        7 => {
+            let value = random_bool(fb, rng, inputs, depth - 1);
+            fb.unop(Opcode::Not, InstFlags::NONE, value)
+        }
+        _ => {
+            let a = random_bool(fb, rng, inputs, depth - 1);
+            let b = random_bool(fb, rng, inputs, depth - 1);
+            fb.binop(rng.pick(&[Opcode::And, Opcode::Or, Opcode::Xor]), InstFlags::NONE, a, b)
+        }
+    }
+}
+
+fn random_tag(fb: &mut FunctionBuilder<'_>, rng: &mut Rng, inputs: &Inputs, depth: usize) -> ValueId {
+    match rng.below(if depth == 0 { 3 } else { 9 }) {
+        0 => fb.const_int(TypeId::I8, rng.pick(&[0xfe, 0xff, 0, 1, 2, 0x80])),
+        1 | 2 => {
+            let value = random_bool(fb, rng, inputs, 1);
+            fb.cast(rng.pick(&[Opcode::ZExt, Opcode::SExt]), value, TypeId::I8)
+        }
+        _ => {
+            let condition = random_bool(fb, rng, inputs, 1);
+            let a = random_tag(fb, rng, inputs, depth - 1);
+            let b = random_tag(fb, rng, inputs, depth - 1);
+            fb.select(condition, a, b)
+        }
+    }
+}
+
+/// A loop over five arms whose tags meet in nested merges, are asked about in several places and
+/// are carried into the next iteration.
+fn random_merges(rng: &mut Rng) -> (Module, FuncId) {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let params = vec![TypeId::I64, TypeId::I64, TypeId::I64];
+    let fid = mb.declare_function("random", params, vec![TypeId::I64], CallingConv::Rust);
+    {
+        let mut fb = mb.build_function(fid);
+        let [entry, header, a, b, c, d, inner, middle, outer, exit] =
+            std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let [zero, one, six] = [0, 1, 6].map(|value| fb.const_int(TypeId::I64, value));
+        let first_tag = fb.const_int(TypeId::I8, rng.pick(&[0xfe, 0xff, 0, 1]));
+        fb.jump(header);
+
+        fb.switch_to_block(header);
+        let (counter_phi, counter) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let (x_phi, x) = fb.phi(TypeId::I64, &[(entry, fb.param(1))]);
+        let (total_phi, total) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let (carried_phi, carried) = fb.phi(TypeId::I8, &[(entry, first_tag)]);
+        let y = fb.param(2);
+        let mut inputs = Inputs {
+            ints: vec![x, y, one],
+            floats: vec![
+                fb.cast(Opcode::Bitcast, x, TypeId::F64),
+                fb.cast(Opcode::Bitcast, y, TypeId::F64),
+            ],
+            bools: Vec::new(),
+            leaves: 0..7,
+        };
+        let mut answers = Vec::new();
+        let mut question = |fb: &mut FunctionBuilder<'_>, rng: &mut Rng, tag: ValueId| {
+            let pred = rng.pick(&ICmpPred::ALL);
+            let constant = rng.pick(&[-128, -2, -1, 0, 1, 2]);
+            let answer = ask(fb, pred, tag, constant, rng.pick(&ALL_WIDENINGS));
+            answers.push(answer);
+            answer
+        };
+        let answer = question(&mut fb, rng, carried);
+        inputs.bools.push(answer);
+        let selector = fb.binop(Opcode::Add, InstFlags::NONE, fb.param(0), counter);
+        let three = fb.const_int(TypeId::I64, 3);
+        let selector = fb.binop(Opcode::And, InstFlags::NONE, selector, three);
+        fb.switch(selector, d, vec![(0, a), (1, b), (2, c)]);
+
+        let mut tags = Vec::new();
+        for (block, next) in [(a, inner), (b, inner), (c, middle), (d, outer)] {
+            fb.switch_to_block(block);
+            inputs.leaves = [0..3, 3..6, 3..6, 0..7][rng.below(4)].clone();
+            tags.push((block, random_tag(&mut fb, rng, &inputs, 2)));
+            fb.jump(next);
+        }
+        fb.switch_to_block(inner);
+        let (_, inner_tag) = fb.phi(TypeId::I8, &tags[..2]);
+        let answer = question(&mut fb, rng, inner_tag);
+        if rng.below(2) == 0 {
+            fb.branch(answer, outer, middle);
+        } else {
+            let decision = random_bool(&mut fb, rng, &inputs, 1);
+            fb.branch(decision, middle, outer);
+        }
+        fb.switch_to_block(middle);
+        let (_, middle_tag) = fb.phi(TypeId::I8, &[tags[2], (inner, inner_tag)]);
+        let middle_answer = question(&mut fb, rng, middle_tag);
+        fb.jump(outer);
+
+        fb.switch_to_block(outer);
+        let incoming = [tags[3], (inner, inner_tag), (middle, middle_tag)];
+        let (_, outer_tag) = fb.phi(TypeId::I8, &incoming);
+        let (_, seen) = fb.phi(TypeId::I1, &[(d, inputs.bools[0]), (inner, answer), (middle, middle_answer)]);
+        let mut sum = fb.binop(Opcode::Add, InstFlags::NONE, total, total);
+        let mut reached = vec![inputs.bools[0], seen];
+        for _ in 0..=rng.below(3) {
+            let pred = rng.pick(&ICmpPred::ALL);
+            let constant = rng.pick(&[-2, -1, 0, 1]);
+            reached.push(ask(&mut fb, pred, outer_tag, constant, rng.pick(&ALL_WIDENINGS)));
+        }
+        for &answer in &reached {
+            let wide = fb.cast(Opcode::ZExt, answer, TypeId::I64);
+            let doubled = fb.binop(Opcode::Add, InstFlags::NONE, sum, sum);
+            sum = fb.binop(Opcode::Add, InstFlags::NONE, doubled, wide);
+        }
+        inputs.bools = reached;
+        let next_tag = match rng.below(3) {
+            0 => outer_tag,
+            _ => random_tag(&mut fb, rng, &inputs, 2),
+        };
+        let next_counter = fb.binop(Opcode::Add, InstFlags::NONE, counter, one);
+        let next_x = fb.binop(Opcode::Add, InstFlags::NONE, x, one);
+        let is_done = fb.icmp(ICmpPred::Eq, next_counter, six);
+        fb.branch(is_done, exit, header);
+        fb.add_phi_incoming(counter_phi, outer, next_counter);
+        fb.add_phi_incoming(x_phi, outer, next_x);
+        fb.add_phi_incoming(total_phi, outer, sum);
+        fb.add_phi_incoming(carried_phi, outer, next_tag);
+        fb.switch_to_block(exit);
+        fb.ret(&[sum]);
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    (module, fid)
+}
+
+#[test]
+fn random_nested_and_loop_carried_merges_keep_their_answers() {
+    let seeds = std::env::var("WZ_EDGE_ANSWER_SEEDS").map_or(200, |seeds| seeds.parse().unwrap());
+    let nan = f64::NAN.to_bits() as i64;
+    let values = [-1, 0, 1, 5, i64::MAX, 2.5f64.to_bits() as i64, nan];
+    let mut changed = 0;
+    for seed in 1..=seeds {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(seed));
+        let (mut module, fid) = random_merges(&mut rng);
+        let original = module.clone();
+        let mut rounds = 0;
+        while answer_tags(&mut module, fid) {
+            rounds += 1;
+            assert!(rounds < 40, "seed {seed} never settles:\n{}", dump(&module, fid));
+        }
+        changed += usize::from(rounds > 0);
+        let mut simplified = original.clone();
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        for _ in 0..2 {
+            let func = simplified.defined_func_mut(fid).unwrap();
+            CfgSimplifyPass.run(func, None, &cfg, &mut FunctionAnalysisCache::default()).unwrap();
+            DseAdcePass.run(func, None, &cfg, &mut FunctionAnalysisCache::default()).unwrap();
+        }
+        verify_module(&simplified).unwrap();
+        for selector in 0..4 {
+            for x in values {
+                for y in values {
+                    let args = [int(selector), int(x), int(y)];
+                    let expected = run(&original, fid, &args);
+                    for optimised in [&module, &simplified] {
+                        assert_eq!(
+                            run(optimised, fid, &args),
+                            expected,
+                            "seed {seed} on {selector} {x} {y}:\n{}\n{}",
+                            dump(&original, fid),
+                            dump(optimised, fid)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(changed * 4 > seeds as usize, "only {changed} of {seeds} programs changed");
+}
