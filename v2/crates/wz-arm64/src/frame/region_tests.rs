@@ -26,6 +26,16 @@ fn compile_handler(
     cc: CallingConv,
     build: impl FnOnce(&mut FunctionBuilder<'_>, &Callees),
 ) -> CompiledFunction {
+    compile_handler_as(false, triple, opt, cc, build)
+}
+
+fn compile_handler_as(
+    is_cold: bool,
+    triple: &str,
+    opt: OptLevel,
+    cc: CallingConv,
+    build: impl FnOnce(&mut FunctionBuilder<'_>, &Callees),
+) -> CompiledFunction {
     let mut m = Module::new(TargetSpec::parse(triple).unwrap());
     let handler = |cc| Signature::new(vec![TypeId::PTR, TypeId::PTR, TypeId::I64], vec![TypeId::I64], cc);
     let callees = Callees {
@@ -39,6 +49,7 @@ fn compile_handler(
     let id = m.define_function("handler", handler(cc), None);
     let mut fb = FunctionBuilder::new(m.defined_func_mut(id).unwrap());
     build(&mut fb, &callees);
+    m.defined_func_mut(id).unwrap().meta.cold = is_cold;
     let ctx = ModuleCtx {
         func_syms: &[SymRef(0), SymRef(1), SymRef(2), SymRef(3)],
         data_syms: &[],
@@ -650,6 +661,35 @@ fn a_cold_exit_does_not_move_the_prologue() {
             assert_eq!(code.has_frameless_path(), moved, "{:x?}", code.words);
         }
     }
+}
+
+#[test]
+fn a_cold_function_frames_only_the_path_that_calls() {
+    for (exit_is_cold, moved) in [(false, true), (true, false)] {
+        for triple in TARGETS {
+            let build = hot_call(exit_is_cold);
+            let f = compile_handler_as(
+                true, triple, OptLevel::Aggressive, CallingConv::PreserveNone, build,
+            );
+            let code = Code::check(&f);
+            assert_eq!(code.has_frameless_path(), moved, "{:x?}", code.words);
+            assert_eq!(code.prologues(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_cold_function_that_always_calls_keeps_its_entry_prologue() {
+    let f = compile_handler_as(
+        true, TARGETS[0], OptLevel::Aggressive, CallingConv::PreserveNone, |fb, callees| {
+            let [entry] = blocks(fb);
+            fb.switch_to_block(entry);
+            let (vm, code, x) = (fb.param(0), fb.param(1), fb.param(2));
+            fb.call(callees.hook, &[vm], TypeId::VOID, None, None);
+            fb.tail_call(callees.next, &[vm, code, x], None);
+        },
+    );
+    assert!(Code::check(&f).starts_with_prologue());
 }
 
 #[test]

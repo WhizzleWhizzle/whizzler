@@ -487,7 +487,6 @@ impl FrameLayout {
         };
 
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
-            && !is_cold
             && !is_extended_cc
             && !layout.frameless
             && layout.sve.is_empty()
@@ -505,7 +504,8 @@ impl FrameLayout {
             } else {
                 None
             };
-            layout.shrink_wrap = region.or_else(|| compute_shrink_wrap(&l.vcode, alloc));
+            layout.shrink_wrap = region
+                .or_else(|| (!is_cold).then(|| compute_shrink_wrap(&l.vcode, alloc)).flatten());
         }
 
         layout

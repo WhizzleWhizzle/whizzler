@@ -1,6 +1,7 @@
 //! Cost-model function inliner with bottom-up SCC traversal and `cold_tier`
 //! `-O3` auto-tiering (`06-wz-opt.md` §3.9).
 mod feature_followup;
+mod constant_args;
 mod main_path;
 mod resolve;
 mod reuse;
@@ -1246,27 +1247,18 @@ fn inline_into_caller(
                     && !is_large_caller_call_panic_bloat
                     && allow_single_caller_internal_bonus
                     && single_caller_internal_ok;
-                // A local indirect result plus constant inputs exposes the initialized
-                // fields to scalar replacement and folds the constructor's branches.
-                let constant_constructor = cfg.level == OptLevel::Aggressive
+                let constructor_threshold = if cfg.level == OptLevel::Aggressive
                     && call_site_tier != Tier::Cold
-                    && callee.meta.inline_hint
                     && !is_same_scc
                     && !caller_is_recursive
                     && !summary.is_drop_glue
-                    && callee_inst_count <= 200
-                    && caller_site_count <= 4
-                    && callee.sig.sret_index() == Some(0)
-                    && call_arg_operands(caller, &call_inst)
-                        .split_first()
-                        .is_some_and(|(&dst, args)| {
-                            args.len() >= 2
-                                && crate::analysis::ptr_base_slot(caller, ValueId::new(dst))
-                                    .is_some()
-                                && args
-                                    .iter()
-                                    .all(|&a| const_int_of(caller, ValueId::new(a)).is_some())
-                        });
+                {
+                    constant_args::constructor_threshold(
+                        caller, &call_inst, callee, callee_inst_count, caller_site_count,
+                    )
+                } else {
+                    None
+                };
 
                 // Caller total-size cap (gated on `caller_non_cold_insts`, ignoring cold error
                 // blocks such as serde's `duplicate_field`/`missing_field`):
@@ -1293,7 +1285,7 @@ fn inline_into_caller(
                 let total_insts_cap = if is_single_caller_hot_large_ptr {
                     2400
                 } else if call_site_tier == Tier::Hot
-                    || constant_constructor
+                    || constructor_threshold.is_some()
                     || is_dual_caller_cold_call_leaf
                     || is_small_non_fp_default_helper
                     || is_single_caller_internal_eligible
@@ -1780,8 +1772,8 @@ fn inline_into_caller(
                 .saturating_add(bloat_penalty)
                 .saturating_add(deferred_call_penalty)
                 .saturating_add(giant_caller_penalty);
-                if constant_constructor && !is_bloat_callee {
-                    threshold = threshold.max(600);
+                if let Some(least) = constructor_threshold && !is_bloat_callee {
+                    threshold = threshold.max(least);
                 }
                 if pgo_cold_allow {
                     threshold = threshold.max(cost);
