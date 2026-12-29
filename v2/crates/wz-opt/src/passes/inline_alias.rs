@@ -12,6 +12,10 @@ use wz_ir::{AliasScopeTable, BlockId, Function, InstId, Opcode, TypeId, ValueFla
 
 use crate::analysis::alias::compute_noalias_param_safe;
 
+#[path = "inline/last_escape.rs"]
+mod last_escape;
+pub(super) use last_escape::frees_local_slot;
+
 const MAX_ALIAS_SCOPE_BITS: usize = 64;
 
 #[inline]
