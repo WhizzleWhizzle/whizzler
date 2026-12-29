@@ -10,8 +10,10 @@
 //! ranges become `Opcode::Memcpy`.
 
 mod copy;
+mod fresh_copy;
 mod wide;
 
+pub(crate) use fresh_copy::FreshCopyPass;
 use rustc_hash::FxHashSet;
 use wz_ir::{
     BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId,
