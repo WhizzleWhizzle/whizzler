@@ -4,6 +4,9 @@ mod feature_followup;
 mod resolve;
 mod reuse;
 #[cfg(test)]
+mod site_tests;
+mod slot_drop;
+#[cfg(test)]
 mod small_fp_leaf_tests;
 pub(crate) mod tree;
 use std::sync::Arc;
@@ -47,9 +50,9 @@ const SMALL_FP_LEAF_COST_INSTS: usize = 28;
 /// Limits for merging the only call of an internal function that belongs to a recursive cycle. The
 /// original disappears, so this costs no code, but each level of recursion then needs its stack.
 const MAX_SOLE_CALL_INSTS: usize = 1_200;
-const MAX_SOLE_CALL_STACK_BYTES: u64 = 512;
+const MAX_SOLE_CALL_STACK_BYTES: u64 = 1_024;
 /// Drop glue this small is a check in front of a rare release, such as a reference count.
-const SMALL_DROP_GLUE_INSTS: usize = 32;
+const SMALL_DROP_GLUE_INSTS: usize = 40;
 /// Soft total-size cap on `Tier::Default` call sites (measured in caller non-cold substantive insts).
 const MAX_CALLER_TOTAL_INSTS_DEFAULT: usize = 420;
 /// Soft total-size cap on `Tier::Hot` (non-leaf) and small (`<= 320`-inst) single-caller
@@ -783,9 +786,17 @@ fn inline_into_caller(
                 && !callee.aux_calls.iter().any(|call| {
                     matches!(call.target, CallTarget::Direct(target) if target == callee_id)
                 });
-            let is_small_drop_glue = summary.is_drop_glue
+            let is_small_drop_glue = (summary.is_drop_glue
                 && summary.live_insts <= SMALL_DROP_GLUE_INSTS
                 && has_call_free_path(callee)
+                || slot_drop::is_worth_inlining(
+                    module,
+                    caller,
+                    callee,
+                    &summary,
+                    &call_inst,
+                    block_tiers.get(call_bb.index()).copied(),
+                ))
                 && !caller_is_cold
                 && !callee.meta.cold
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
@@ -988,7 +999,17 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
-            if !(callee.meta.always_inline || mixer || is_small_drop_glue || is_sole_call_in_cycle) {
+            let replaces_its_call = is_call_sized
+                && !is_same_scc
+                && call_site_tier != Tier::Cold
+                && !caller.meta.cold
+                && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
+            if !(callee.meta.always_inline
+                || mixer
+                || is_small_drop_glue
+                || is_sole_call_in_cycle
+                || replaces_its_call)
+            {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
@@ -1105,7 +1126,8 @@ fn inline_into_caller(
                 let is_hot_sret_cold_leaf = cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller_is_cold && !is_same_scc && !recursive_funcs.contains(&callee_id) && !has_non_cold_calls && !summary.has_fp_ops && !summary.is_drop_glue && !summary.has_invoke_or_dealloc && callee.sig.sret_index() == Some(0) && has_local_slot_arg && same_caller_sites <= 2 && (caller_site_count <= 4 || (non_cold_insts <= 115 && callee_inst_count <= 280)) && callee_stack_bytes <= 256 && non_cold_insts <= 185 && callee_inst_count <= 560 && !(callee_has_loop && summary.has_calls && (caller_site_count >= 4 || callee.meta.linkage == Linkage::AvailableExternally) && callee_inst_count > 155) && caller_non_cold_insts <= if callee_has_loop && summary.has_calls && (caller_site_count >= 4 || callee.meta.linkage == Linkage::AvailableExternally) && callee_inst_count > 155 { 500 } else if non_cold_insts <= 115 && callee_inst_count <= 280 { 6000 } else { 3500 };
                 let is_small_rec_leaf_loop = (caller_is_recursive && callee_has_loop && is_hot_sret_cold_leaf) || (caller_is_recursive && callee_has_loop && matches!(call_site_tier, Tier::Hot | Tier::Default) && !caller_is_cold && !is_same_scc && !recursive_funcs.contains(&callee_id) && !summary.has_fp_ops && !summary.is_drop_glue && !summary.has_invoke_or_dealloc && !is_cold_heavy && callee_stack_bytes <= 128 && ((!has_non_cold_calls && non_cold_insts <= 145 && callee_inst_count <= 320 && caller_site_count <= 256) || (call_site_tier == Tier::Hot && non_cold_calls <= 1 && non_cold_insts <= 95 && callee_inst_count <= 200 && caller_site_count <= 8) || (non_cold_calls <= 2 && non_cold_insts <= 60 && callee_inst_count <= 95 && callee_stack_bytes <= 64 && caller_non_cold_insts <= 450)));
                 let is_small_rec_single_helper = cfg.level == OptLevel::Aggressive && caller_is_recursive && callee_has_loop && call_site_tier == Tier::Default && !caller_is_cold && !is_same_scc && !recursive_funcs.contains(&callee_id) && !summary.is_drop_glue && !summary.has_invoke_or_dealloc && !is_cold_heavy && summary.has_fp_ops && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && caller_site_count <= 2 && callee_stack_bytes <= 128 && summary.cold_panic_blocks <= 2 && non_cold_calls <= 2 && non_cold_insts <= 380 && callee_inst_count <= 560 && (150..=950).contains(&caller_non_cold_insts);
-                if (caller_is_recursive || caller_is_rec_wrapper) && callee_has_loop && !callee.meta.inline_hint && callee_inst_count > 100 && !is_small_rec_leaf_loop && !is_small_rec_single_helper && !is_sret_const_helper && !is_sret_fwd_wrapper {
+                let is_sole_call_in_loop = call_site_tier == Tier::Hot && is_single_caller_internal && callee_stack_bytes <= MAX_SOLE_CALL_STACK_BYTES;
+                if (caller_is_recursive || caller_is_rec_wrapper) && callee_has_loop && !callee.meta.inline_hint && callee_inst_count > 100 && !is_sole_call_in_loop && !is_small_rec_leaf_loop && !is_small_rec_single_helper && !is_sret_const_helper && !is_sret_fwd_wrapper {
                     continue;
                 }
                 let is_rec_hint_helper = (caller_is_recursive && !is_same_scc && !recursive_funcs.contains(&callee_id) && !caller_is_cold && call_site_tier != Tier::Cold && !summary.is_drop_glue && !is_cold_heavy && callee.meta.inline_hint && caller_site_count <= 3 && non_cold_insts <= 320 && callee_inst_count <= 580 && !(callee_has_loop && callee_inst_count > 160)) || is_small_rec_single_helper;

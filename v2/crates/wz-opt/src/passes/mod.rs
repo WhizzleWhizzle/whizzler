@@ -37,6 +37,7 @@ mod hot_split_sig;
 pub mod icf;
 pub mod inline;
 mod inline_live;
+pub(crate) mod index_bias;
 pub mod instcombine;
 mod instcombine_nonnull;
 mod instcombine_pred;

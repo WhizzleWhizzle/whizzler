@@ -5529,6 +5529,50 @@ mod tests {
         );
     }
 
+    fn load_displacements_below_a_shared_pointer(below: i64) -> Vec<i64> {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "fields_of_the_last_element",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let back = fb.const_int(TypeId::I64, u128::from(below.wrapping_neg() as u64));
+            let last = fb.ptr_offset(fb.param(0), back);
+            let eight = fb.const_int(TypeId::I64, 8);
+            let second = fb.ptr_offset(last, eight);
+            let a = fb.load(last, TypeId::I64, 8);
+            let b = fb.load(second, TypeId::I64, 8);
+            let out = fb.add(a, b);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let (lowered, _) = compile_and_lower(&mb.finish());
+        let mut offsets: Vec<i64> = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter_map(|vi| match vi.kind {
+                MKind::Mem { load: true, off, .. } => Some(off),
+                _ => None,
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets
+    }
+
+    #[test]
+    fn a_shared_pointer_a_short_way_down_folds_into_every_access() {
+        assert_eq!(load_displacements_below_a_shared_pointer(48), [-48, -40]);
+        assert_eq!(load_displacements_below_a_shared_pointer(256), [-256, -248]);
+        assert_ne!(load_displacements_below_a_shared_pointer(512), [-512, -504]);
+    }
+
     #[test]
     fn magic_mul_32_fuses_umull_lsr_and_hoists_loop_magic_consts() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
