@@ -230,6 +230,41 @@ fn is_fmt_debug_display_name(name: &str) -> bool {
         || ((name.contains("Debug") || name.contains("Display")) && name.contains("fmt"))
 }
 
+/// Whether some path through `func` returns without making a call, as in drop glue that first
+/// checks a count or a tag and usually has nothing to release.
+fn has_call_free_path(func: &Function) -> bool {
+    let mut seen = vec![false; func.blocks.len()];
+    let mut pending = vec![BlockId::new(0)];
+    while let Some(bb) = pending.pop() {
+        if std::mem::replace(&mut seen[bb.index()], true) {
+            continue;
+        }
+        let mut calls = false;
+        for iid in func.block_insts(bb) {
+            calls |= matches!(
+                func.insts[iid.index()].op,
+                Opcode::Call | Opcode::Invoke | Opcode::TailCall
+            );
+        }
+        if calls {
+            continue;
+        }
+        let last = func.blocks[bb.index()].last_inst;
+        if last.is_invalid() {
+            continue;
+        }
+        let term = func.insts[last.index()];
+        let ops = func.inst_raw_operands(&term);
+        match term.op {
+            Opcode::Return => return true,
+            Opcode::Jump => pending.push(BlockId::new(ops[0])),
+            Opcode::Branch => pending.extend([BlockId::new(ops[1]), BlockId::new(ops[2])]),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn is_drop_glue_name(name: &str) -> bool {
     if name.contains("drop_glue")
         || name.contains("drop_in_place")
@@ -727,6 +762,7 @@ fn inline_into_caller(
             }
             let is_small_drop_glue = summary.is_drop_glue
                 && summary.live_insts <= SMALL_DROP_GLUE_INSTS
+                && has_call_free_path(callee)
                 && !caller.meta.cold
                 && !callee.meta.cold
                 && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
@@ -6268,7 +6304,7 @@ mod tests {
 
         let mut module = mb.finish();
         let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        InlinePass.run(&mut module, &cfg, &mut AnalysisCache::default(), None).unwrap();
+        InlinePass.run(&mut module, &cfg, &mut AnalysisCache::new(), None).unwrap();
 
         let caller = module.defined_func(dispatch).unwrap();
         let left = caller
