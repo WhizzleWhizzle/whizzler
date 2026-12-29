@@ -2,7 +2,8 @@
 //! `(base + i * 48) - 48`, whose last step is a displacement the memory access carries for free.
 //!
 //! `v.last()`, `v.len -= 1; v[v.len]` and `a[i + 1]` next to `a[i + 2]` all index this way. The
-//! rewrite also lets `v[len]` and `v[len - 1]` share one scaled address.
+//! rewrite also lets `v[len]` and `v[len - 1]` share one scaled address. Displacements stacked on
+//! each other become one, so that fields of a nested struct are read from the outer pointer.
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
@@ -38,7 +39,8 @@ impl FunctionPass for IndexBiasPass {
         {
             return Ok(PreservedAnalyses::ALL);
         }
-        Ok(if split_biased_indices(func) {
+        let split = split_biased_indices(func);
+        Ok(if flatten_displacements(func) || split {
             PreservedAnalyses::CFG
         } else {
             PreservedAnalyses::ALL
@@ -90,6 +92,57 @@ fn split_biased_indices(func: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Takes `(base + 16) + 8` from `base` in one step. The memory accesses at either address then share
+/// `base`, and no register holds the step between them.
+fn flatten_displacements(func: &mut Function) -> bool {
+    let addresses: Vec<InstId> = (0..func.blocks.len())
+        .flat_map(|bb| func.block_insts(BlockId::from_usize(bb)).collect::<Vec<_>>())
+        .collect();
+    let mut changed = false;
+    for address in addresses {
+        let Some((base, displacement)) = match_stacked_displacement(func, address) else { continue };
+        let displacement =
+            insert_const_int_before(func, address, TypeId::I64, u128::from(displacement as u64));
+        let ops_start = push_operands(func, [base, displacement]);
+        func.insts[address.index()].ops_start = ops_start;
+        changed = true;
+    }
+    changed
+}
+
+fn match_stacked_displacement(func: &Function, address: InstId) -> Option<(ValueId, i64)> {
+    let (inner, outer_step) = match_displacement(func, address)?;
+    let (mut base, mut total) = (inner, outer_step);
+    for _ in 0..MAX_BIASES {
+        let Some((next, step)) = pointer_definition(func, base).and_then(|def| match_displacement(func, def))
+        else {
+            break;
+        };
+        base = next;
+        total = total.checked_add(step)?;
+    }
+    (base != inner && DISPLACEMENTS.contains(&total)).then_some((base, total))
+}
+
+fn match_displacement(func: &Function, address: InstId) -> Option<(ValueId, i64)> {
+    let inst = func.insts[address.index()];
+    if inst.op != Opcode::PtrOffset {
+        return None;
+    }
+    let &[base, by] = func.inst_raw_operands(&inst) else {
+        return None;
+    };
+    let (by, 64) = const_int_of(func, ValueId::new(by))? else {
+        return None;
+    };
+    Some((ValueId::new(base), by as u64 as i64))
+}
+
+fn pointer_definition(func: &Function, value: ValueId) -> Option<InstId> {
+    let meta = func.value_meta(value)?;
+    (!meta.flags.contains(ValueFlags::IS_PARAM)).then(|| InstId::new(meta.def))
 }
 
 fn match_biased_address(func: &Function, address: InstId) -> Option<BiasedAddress> {
@@ -346,5 +399,49 @@ mod tests {
         assert!(!optimize(&mut narrow, id));
         let (mut m, id) = sample(48, &[-1], false);
         assert!(!optimize_for(&mut m, id, "x86_64-unknown-linux-gnu"));
+    }
+
+    /// Displacements from the first parameter that the two loads use after the pass.
+    fn load_displacements(steps: [&str; 2]) -> Vec<Option<i64>> {
+        let source = format!(
+            "target = \"aarch64-apple-darwin\"
+func @fields(%p: ptr, %i: i64) -> [i64, i64] {{
+bb0:
+  %a: i64 = const.i64 {}
+  %b: i64 = {}
+  %q: ptr = ptr_offset %p, %a
+  %x: i64 = load %q, align 8
+  %r: ptr = ptr_offset %q, %b
+  %y: i64 = load %r, align 8
+  ret %x, %y
+}}",
+            steps[0], steps[1]
+        );
+        let mut module = wz_ir::parse_module(&source).unwrap();
+        let id = FuncId::new(0);
+        flatten_displacements(module.defined_func_mut(id).unwrap());
+        verify_module(&module).unwrap();
+        let func = module.defined_func(id).unwrap();
+        func.block_insts(BlockId::new(0))
+            .filter(|iid| func.insts[iid.index()].op == Opcode::Load)
+            .map(|iid| {
+                let address = ValueId::new(func.inst_raw_operands(&func.insts[iid.index()])[0]);
+                let (base, step) = match_displacement(func, pointer_definition(func, address)?)?;
+                (base == func.params[0]).then_some(step)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stacked_displacements_become_one() {
+        assert_eq!(load_displacements(["16", "const.i64 8"]), [Some(16), Some(24)]);
+        assert_eq!(load_displacements(["48", "const.i64 -56"]), [Some(48), Some(-8)]);
+    }
+
+    #[test]
+    fn displacements_no_access_reaches_stay_stacked() {
+        assert_eq!(load_displacements(["4000", "const.i64 800"]), [Some(4000), None]);
+        assert_eq!(load_displacements(["16", "const.i64 -400"]), [Some(16), None]);
+        assert_eq!(load_displacements(["16", "add.wrap %i, %a"]), [Some(16), None]);
     }
 }
