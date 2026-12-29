@@ -6,7 +6,7 @@ mod gvn_bool;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
+    AsmOperandKind, AtomicOrder, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
     InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, SlotId, TypeId, ValueFlags, ValueId,
 };
 
@@ -95,6 +95,12 @@ pub(crate) enum MemConst {
     FillByte(u8),
     /// Exact little-endian bytes of a byte-aligned `ConstInt` store (`size` in `1..=16`).
     Int { bits: u128, size: u8 },
+}
+
+/// Whether an atomic load or store orders no other access, so that what is known about other memory
+/// still holds after it.
+fn is_relaxed(inst: &Inst) -> bool {
+    inst.aux == AtomicOrder::Relaxed as u16 && !inst.flags.contains(InstFlags::VOLATILE)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1289,6 +1295,19 @@ impl FunctionPass for GvnPass {
                                 } else {
                                     mem_state.clear();
                                 }
+                                continue;
+                            }
+                            Opcode::AtomicLoad if is_relaxed(&inst) => continue,
+                            Opcode::AtomicStore if is_relaxed(&inst) => {
+                                let ops = func.inst_raw_operands(&inst);
+                                let size = func.value_type(ValueId::new(ops[1])).and_then(|ty| ty.byte_size(ptr_bytes));
+                                let dst = resolve_val(replacements, ValueId::new(ops[0]));
+                                ensure_decomp(decomp_cache, func, module, dst);
+                                mem_state.retain(|e| {
+                                    crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
+                                        || crate::analysis::scoped_noalias(func, inst_id, e.iid)
+                                        || alias_cached(func, module, &escapes, &param_safe, decomp_cache, dst, size.map_or(0, u64::from), e.ptr, e.size) == AliasResult::NoAlias
+                                });
                                 continue;
                             }
                             Opcode::AtomicLoad
@@ -5514,6 +5533,45 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
                 .count();
             assert_eq!(loads, 1, "load before stored offset must NOT wrap-forward");
+        }
+    }
+
+    #[test]
+    fn gvn_forwards_a_load_across_relaxed_atomics_that_cannot_write_it() {
+        for (between, loads) in [
+            ("%t: i64 = atomic_load.relaxed %q, align 8", 1),
+            ("atomic_store.relaxed %q, %x, align 8", 1),
+            ("atomic_store.relaxed %p, %x, align 8", 2),
+            ("atomic_store.relaxed %u, %x, align 8", 2),
+            ("%t: i64 = atomic_load.acquire %q, align 8", 2),
+            ("%t: i64 = atomic_load.seq_cst %q, align 8", 2),
+            ("atomic_store.release %q, %x, align 8", 2),
+            ("fence.acquire", 2),
+        ] {
+            let source = format!(
+                "func @around(%u: ptr, %v: ptr, %x: i64) -> [i64, i64] {{
+bb0:
+  %o: i64 = const.i64 64
+  %p: ptr = ptr_offset %v, %o
+  %n: i64 = const.i64 72
+  %q: ptr = ptr_offset %v, %n
+  %a: i64 = load %p, align 8
+  {between}
+  %b: i64 = load %p, align 8
+  ret %a, %b
+}}"
+            );
+            let module =
+                wz_ir::parse_module(&format!("target = \"aarch64-apple-darwin\"\n{source}")).unwrap();
+            let cfg = OptPipelineConfig::for_level(OptLevel::Default, module.target);
+            let id = FuncId::new(0);
+            let mut func = module.defined_func(id).unwrap().clone();
+            GvnPass.run(&mut func, None, &cfg, &mut FunctionAnalysisCache::new()).unwrap();
+            let kept = (0..func.blocks.len())
+                .flat_map(|b| func.block_insts(BlockId::from_usize(b)))
+                .filter(|i| func.insts[i.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(kept, loads, "{between}");
         }
     }
 }
