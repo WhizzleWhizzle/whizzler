@@ -30,8 +30,25 @@ pub(super) fn merge_return_lane(
             words.push(vals[lane].raw());
         }
         let (ops_start, ops_len) = caller.push_operands(&words);
+        let all_nonnull = ty == TypeId::PTR
+            && ret_edges.iter().all(|(_, vals)| {
+                let v = vals[lane];
+                caller.value_meta(v).is_some_and(|m| {
+                    m.flags.contains(ValueFlags::NON_NULL)
+                        || (!m.flags.contains(ValueFlags::IS_PARAM)
+                            && caller
+                                .insts
+                                .get(m.def as usize)
+                                .is_some_and(|i| i.op == Opcode::AddrOfSlot))
+                })
+            });
+        let flags = if all_nonnull {
+            ValueFlags::NON_NULL
+        } else {
+            ValueFlags::NONE
+        };
         let next_iid = caller.insts.len() as u32;
-        let vid = caller.alloc_value(next_iid, ty, ValueFlags::NONE);
+        let vid = caller.alloc_value(next_iid, ty, flags);
         let phi = Inst {
             op: Opcode::Phi,
             flags: InstFlags::NONE,

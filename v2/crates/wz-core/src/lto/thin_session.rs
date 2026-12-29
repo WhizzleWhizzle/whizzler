@@ -5,9 +5,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
+use rustc_hash::FxHashMap;
 use wz_ir::{Linkage as IrLinkage, Module as IrModule};
+use wz_opt::analysis::FnEffectSummary;
 use wz_target::{OptLevel, TargetSpec};
 
 use crate::emit::artifacts::{
@@ -17,9 +20,11 @@ use crate::emit::artifacts::{
 use crate::emit::{ObjectArtifactKind, WzLtoMode, demote_available_externally_for_module};
 use crate::lto::rlib_scan::{add_standard_runtime_roots, scan_rlib_archive};
 use crate::lto::{
-    LtoInputModule, WzThinData, effective_partition_opt_level, expand_root_name_variants,
-    gc_dead_module_items, import_thin_functions_with_dll, internalize_thin_module_with_keep,
-    merge_lto_modules, select_reachable_modules,
+    LtoInputModule, ThinImportBudget, WzThinData, apply_rodata_map_to_ir,
+    collect_core_modules_rodata_map, compute_core_modules_extern_effects,
+    effective_partition_opt_level, expand_root_name_variants, gc_dead_module_items,
+    import_thin_functions_with_dll, internalize_thin_module_with_keep, merge_lto_modules,
+    select_reachable_modules,
 };
 use crate::module::{CoreDebugUnitInfo, CoreModule};
 use crate::pre_lto::{
@@ -41,6 +46,8 @@ pub struct CoreThinSession {
     pub data: WzThinData,
     pub module_names: Vec<String>,
     pub modules: Vec<CoreModule>,
+    pub extern_effects: Option<Arc<FxHashMap<String, FnEffectSummary>>>,
+    pub rodata_map: FxHashMap<String, (Vec<u8>, u32)>,
 }
 
 impl CoreThinSession {
@@ -149,7 +156,25 @@ impl CoreThinSession {
         expand_root_name_variants(&mut exported);
 
         let exported_vec: Vec<String> = exported.into_iter().collect();
-        let data = WzThinData::build_with_imports(
+        let import_budget = if opt_level == OptLevel::Aggressive {
+            // Match cross-crate `-O3` ThinLTO import budget so hot intra-crate cross-CGU
+            // helpers (e.g. `RawVecInner::try_allocate_in`, parsers, runtime fast paths)
+            // import and inline cleanly across default 16-CGU release builds.
+            ThinImportBudget {
+                max_always: 900,
+                max_hint: 300,
+                max_normal: 165,
+                max_single_caller_insts: 520,
+                max_funcs_per_cgu: 360,
+                max_insts_per_cgu: 24_000,
+                max_depth: 3,
+                max_nounwind_rounds: 6,
+                prioritize_single_caller: true,
+            }
+        } else {
+            ThinImportBudget::for_opt_level(opt_level)
+        };
+        let data = WzThinData::build_with_imports_budget(
             &exported_vec,
             summaries,
             |idx| {
@@ -163,11 +188,26 @@ impl CoreThinSession {
                 })
             },
             opt_level,
+            import_budget,
         );
+        let (extern_effects, rodata_map) = if opt_level.is_optimized() && modules.len() >= 2 {
+            (
+                compute_core_modules_extern_effects(
+                    &modules,
+                    data.extern_nounwind.as_deref(),
+                    2,
+                ),
+                collect_core_modules_rodata_map(&modules),
+            )
+        } else {
+            (None, FxHashMap::default())
+        };
         Ok(Self {
             data,
             module_names,
             modules,
+            extern_effects,
+            rodata_map,
         })
     }
 
@@ -280,6 +320,11 @@ impl CoreThinSession {
             );
         }
 
+        let eff_thin_opt = effective_partition_opt_level(&ir, opt_level);
+        if eff_thin_opt != OptLevel::None && !self.rodata_map.is_empty() {
+            let _ = apply_rodata_map_to_ir(&mut ir, &meta, &self.rodata_map);
+        }
+
         let mut wz_mod = CoreModule::from_ir(name, ir);
         meta.apply_to(&mut wz_mod);
         wz_mod.debug = live_debug;
@@ -289,15 +334,18 @@ impl CoreThinSession {
             .remaining_modules
             .load(AtomicOrdering::Acquire)
             .max(1);
-        let eff_thin_opt = effective_partition_opt_level(&wz_mod.ir, opt_level);
         let opt_lease = acquire_opt_lease(&wz_mod.ir, eff_thin_opt, remaining_thin);
         let opt_threads = opt_lease.as_ref().map_or(1, |l| l.threads());
+        let _fx_guard = wz_opt::analysis::alias_scope::push_scoped_extern_effects(
+            self.extern_effects.clone(),
+        );
         let opt_res = tm.optimize_module_post_lto_with_extern_nounwind(
             &mut wz_mod,
             eff_thin_opt,
             opt_threads,
             self.data.extern_nounwind.clone(),
         );
+        drop(_fx_guard);
         drop(opt_lease);
         opt_res?;
 

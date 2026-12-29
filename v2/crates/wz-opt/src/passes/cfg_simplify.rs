@@ -1,8 +1,11 @@
 //! CFG simplification, unreachable block pruning, trivial phi cleanup,
-//! tiny pure diamond-to-`Select` conversion, and safe correlated jump threading
-//! (`06-wz-opt.md` §3.6).
+//! tiny pure diamond/triangle-to-`Select` conversion, and safe jump threading (`06-wz-opt.md` §3.6).
+mod assume;
 mod guarded_fp;
 mod single_trip;
+#[path = "cfg_switch_dedup.rs"]
+mod switch_dedup;
+mod triangle;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     Block, BlockId, CallTarget, ConstData, EhAux, Function, ICmpPred, Inst, InstFlags, InstId,
@@ -146,12 +149,11 @@ impl FunctionPass for CfgSimplifyPass {
         if func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
-        // Fast-skip 1-block functions that cannot have trivial branches or switches.
+        // Fast-skip 1-block functions without branches, switches, or null-deref UB candidates.
         if func.blocks.len() == 1 {
             let last = func.blocks[0].last_inst;
-            if last.is_invalid()
-                || !matches!(func.insts[last.index()].op, Opcode::Branch | Opcode::Switch)
-            {
+            let has_null = cfg.level != OptLevel::None && func.block_insts(BlockId::new(0)).any(|i| matches!(func.insts[i.index()].op, Opcode::ConstZero | Opcode::IntToPtr));
+            if last.is_invalid() || (!has_null && !matches!(func.insts[last.index()].op, Opcode::Branch | Opcode::Switch)) {
                 return Ok(PreservedAnalyses::ALL);
             }
         }
@@ -241,6 +243,7 @@ impl FunctionPass for CfgSimplifyPass {
                 let mut cheap_changed = false;
                 if super::cfg_empty_thread::thread_empty_jump_targets(func, &mut dirty_bw)
                     || fold_trivial_terminators(func, cfg.level != OptLevel::None, &mut dirty_bw)
+                    || (cfg.level != OptLevel::None && assume::prune_null_deref_ub(func, &mut dirty_bw))
                 {
                     flush_dirty_branch_weights(func, &mut dirty_bw);
                     shared_cfg = None;
@@ -368,13 +371,9 @@ impl FunctionPass for CfgSimplifyPass {
 
                 if !heavy_cfg_mutated && flags.has_switch
                     && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
-                    && unswitch_sparse_loop_invariant_exits(
-                        func,
-                        &mut shared_cfg,
-                        &mut shared_dom,
-                        &mut shared_val_uses,
-                        &mut dirty_bw,
-                    )
+                    && (unswitch_sparse_loop_invariant_exits(
+                        func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses, &mut dirty_bw,
+                    ) || switch_dedup::dedup_identical_switch_arms(func, &mut shared_cfg, &mut shared_val_uses))
                 {
                     flush_dirty_branch_weights(func, &mut dirty_bw);
                     shared_cfg = None;
@@ -391,16 +390,11 @@ impl FunctionPass for CfgSimplifyPass {
                     && func.blocks.len() > 2
                     && flags.has_non_const_branch
                     && (convert_tiny_diamonds_to_select(
-                        func,
-                        &mut shared_cfg,
-                        &mut dirty_bw,
-                        &mut dirty_vr,
+                        func, &mut shared_cfg, &mut dirty_bw, &mut dirty_vr,
+                    ) || triangle::convert_tiny_triangles_to_select(
+                        func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
                     ) || fold_identical_diamond_arms(
-                        func,
-                        &mut shared_cfg,
-                        &mut shared_val_uses,
-                        &mut dirty_bw,
-                        &mut dirty_vr,
+                        func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
                     ))
                 {
                     shared_cfg = None;
@@ -533,12 +527,8 @@ impl FunctionPass for CfgSimplifyPass {
 
                 if !heavy_cfg_mutated
                     && flags.has_non_const_branch
-                    && fold_dominated_branch_conds(
-                        func,
-                        &mut shared_cfg,
-                        &mut shared_dom,
-                        &mut shared_val_uses,
-                    )
+                    && (fold_dominated_branch_conds(func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses)
+                        | assume::fold_dominated_const_range_icmps(func, &mut shared_cfg, &mut shared_dom))
                 {
                     shared_val_uses.invalidate();
                     flags_dirty = true;
@@ -939,9 +929,11 @@ fn prune_unreachable_branch(
             remove_phi_incoming(func, else_bb, bb);
         }
     } else if else_unreach {
+        assume::harvest_assume_branch(func, bb, ValueId::new(func.inst_raw_operands(&func.insts[last.index()])[0]), then_bb, true);
         rewrite_to_jump(func, bb, last, then_bb, dirty_bw);
         remove_phi_incoming(func, else_bb, bb);
     } else {
+        assume::harvest_assume_branch(func, bb, ValueId::new(func.inst_raw_operands(&func.insts[last.index()])[0]), else_bb, false);
         rewrite_to_jump(func, bb, last, else_bb, dirty_bw);
         remove_phi_incoming(func, then_bb, bb);
     }

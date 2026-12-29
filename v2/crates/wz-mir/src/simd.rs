@@ -7939,6 +7939,9 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
     if llvm_name == "llvm.aarch64.neon.pmull64" && args.len() == 2 {
         let a64 = bx.ensure_scalar(args[0].immediate(), TypeId::I64);
         let b64 = bx.ensure_scalar(args[1].immediate(), TypeId::I64);
+        if let Some(product) = crate::vendor_intrinsics::aarch64::native_pmull64(bx, a64, b64) {
+            return Some(product);
+        }
         let a128 = bx.emit_inst(Opcode::ZExt, TypeId::I128, &[a64.raw()], 0, InstFlags::NONE);
         let zero128 = bx.hoist_const_zero(TypeId::I128);
 
@@ -7974,21 +7977,9 @@ pub fn try_lower_vendor_simd_intrinsic<'a, 'tcx>(
         let cur_r = bx.ensure_scalar(cur_r_w, TypeId::I128);
         let one64 = bx.hoist_const_int(TypeId::I64, 1);
         let one128 = bx.hoist_const_int(TypeId::I128, 1);
-        let bit64 = bx.emit_inst(
-            Opcode::And,
-            TypeId::I64,
-            &[cur_b.raw(), one64.raw()],
-            0,
-            InstFlags::NONE,
-        );
+        let bit64 = bx.emit_inst(Opcode::And, TypeId::I64, &[cur_b.raw(), one64.raw()], 0, InstFlags::NONE);
         let bit128 = bx.emit_inst(Opcode::ZExt, TypeId::I128, &[bit64.raw()], 0, InstFlags::NONE);
-        let mask128 = bx.emit_inst(
-            Opcode::Sub,
-            TypeId::I128,
-            &[zero128.raw(), bit128.raw()],
-            0,
-            InstFlags::NONE,
-        );
+        let mask128 = bx.emit_inst(Opcode::Sub, TypeId::I128, &[zero128.raw(), bit128.raw()], 0, InstFlags::NONE);
         let term = bx.emit_inst(
             Opcode::And,
             TypeId::I128,

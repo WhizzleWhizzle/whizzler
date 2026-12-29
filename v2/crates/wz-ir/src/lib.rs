@@ -30,8 +30,8 @@ pub use codec::{
     decode_module, encode_module, scaled_decode_budget,
 };
 pub use func::{
-    Block, BlockInstIter, Function, FunctionMeta, Linkage, Region, RegionKind, StackSlot,
-    ValueRange, Visibility,
+    AliasScopeTable, Block, BlockInstIter, Function, FunctionMeta, Linkage, Region, RegionKind,
+    StackSlot, ValueRange, Visibility,
 };
 pub use fuzz_gen::{FuzzGenConfig, RandomIrGenerator, reduce_module};
 pub use ids::{Align, BlockId, DataId, FuncId, InstId, RegionId, SlotId, ValueId};

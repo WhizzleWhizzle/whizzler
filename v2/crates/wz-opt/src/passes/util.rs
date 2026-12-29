@@ -676,6 +676,9 @@ pub fn batch_replace_uses(
 pub fn unlink_inst_clean(func: &mut Function, inst_id: InstId) {
     let res = func.insts[inst_id.index()].result;
     func.unlink_inst(inst_id);
+    if func.has_alias_scopes() {
+        func.clear_inst_alias_scope(inst_id);
+    }
     if res.is_valid() && !func.value_ranges.is_empty() {
         func.value_ranges.retain(|&(v, _)| v != res);
     }
@@ -688,6 +691,7 @@ pub fn batch_unlink_insts_clean(func: &mut Function, dead: &[InstId]) {
         return;
     }
     let scrub_ranges = !func.value_ranges.is_empty();
+    let scrub_scopes = func.has_alias_scopes();
     let use_dense = scrub_ranges && dead.len().saturating_mul(8) >= func.values.len();
     let mut removed_dense: Vec<bool> = if use_dense {
         vec![false; func.values.len()]
@@ -704,6 +708,9 @@ pub fn batch_unlink_insts_clean(func: &mut Function, dead: &[InstId]) {
         let res = func.insts[inst_id.index()].result;
         if func.inst_links[inst_id.index()].block.is_valid() {
             func.unlink_inst(inst_id);
+        }
+        if scrub_scopes {
+            func.clear_inst_alias_scope(inst_id);
         }
         if scrub_ranges && res.is_valid() {
             if use_dense {

@@ -24,6 +24,10 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+#[path = "sroa_const_fields.rs"]
+mod sroa_const_fields;
+use sroa_const_fields::word_int_ty;
+
 /// Combined SROA and `mem2reg` stack-slot promotion pass (`06-wz-opt.md` §3.1).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SroaMem2RegPass;
@@ -56,7 +60,10 @@ impl FunctionPass for SroaMem2RegPass {
         }
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
-        let mut changed = false;
+        let is_little_endian = matches!(
+            cfg.target.target.arch,
+            wz_target::Arch::AArch64 | wz_target::Arch::X86_64 | wz_target::Arch::Wasm32
+        );
 
         let effects_arc = analyses.module_effects_arc();
         let effects = effects_arc.as_deref();
@@ -64,6 +71,17 @@ impl FunctionPass for SroaMem2RegPass {
         if !saw_addr {
             return Ok(PreservedAnalyses::ALL);
         }
+        let mut changed = is_little_endian
+            && sroa_const_fields::try_forward(func, module, analyses, &mut live_insts);
+        let preserved = |changed: bool| {
+            if changed {
+                PreservedAnalyses::CFG_ONLY
+                    .union(PreservedAnalyses::CALL_GRAPH)
+                    .union(PreservedAnalyses::EFFECTS)
+            } else {
+                PreservedAnalyses::ALL
+            }
+        };
         let mut has_noescape = escapes.contains(&EscapeKind::NoEscape);
         let mut all_noescape = !escapes.iter().any(|&e| e != EscapeKind::NoEscape);
         let mut has_memcpy = live_insts
@@ -73,7 +91,7 @@ impl FunctionPass for SroaMem2RegPass {
             && has_memcpy
             && (has_noescape || func.sig.sret_index().is_some());
         if !has_noescape && !can_try_sret {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(preserved(changed));
         }
 
         if has_noescape
@@ -116,7 +134,7 @@ impl FunctionPass for SroaMem2RegPass {
                     && s.size <= 64
             });
         if traced.0.is_empty() && !can_try_sret && !has_small_dyn_slot {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(preserved(changed));
         }
 
         let mut escape_cleared = false;
@@ -125,7 +143,7 @@ impl FunctionPass for SroaMem2RegPass {
                 break;
             }
             let forwarded_sret = !func.aux_calls.is_empty()
-                && forward_sret_staging_slots(
+                && (forward_sret_staging_slots(
                     func,
                     module,
                     ptr_bytes,
@@ -133,7 +151,20 @@ impl FunctionPass for SroaMem2RegPass {
                     &live_insts,
                     &escapes,
                     &traced.0,
-                );
+                ) || copy_elide::forward_cross_block_sret_slots(
+                    func,
+                    module,
+                    analyses,
+                    &live_insts,
+                ) || copy_elide::forward_byval_moved_arg_slots(
+                    func,
+                    module,
+                    analyses,
+                    &live_insts,
+                    &escapes,
+                    &traced.0,
+                    &traced.1,
+                ));
             let forwarded_staging = if forwarded_sret || traced.0.is_empty() {
                 false
             } else {
@@ -144,15 +175,19 @@ impl FunctionPass for SroaMem2RegPass {
                     &live_insts,
                     &traced.0,
                     &traced.1,
+                ) || copy_elide::forward_cross_block_staging_memcpys(
+                    func,
+                    analyses,
+                    &live_insts,
+                    &escapes,
+                    &traced.0,
+                    &traced.1,
                 )
             };
             if !forwarded_sret && !forwarded_staging {
                 break;
             }
             changed = true;
-            // Only `forward_sret_staging_slots` redirects `Call` arguments and can change
-            // escape states; `forward_staging_slot_memcpys` only forwards/removes memcpy/store
-            // traffic on already-`NoEscape` staging slots without altering escape states.
             if all_noescape || !forwarded_sret {
                 collect_live_insts_into(func, &mut live_insts);
                 let sa2 = live_insts
@@ -217,13 +252,7 @@ impl FunctionPass for SroaMem2RegPass {
                     && s.size <= 64
             });
         if !has_noescape || (traced.0.is_empty() && !has_small_dyn_slot) {
-            return Ok(if changed {
-                PreservedAnalyses::CFG_ONLY
-                    .union(PreservedAnalyses::CALL_GRAPH)
-                    .union(PreservedAnalyses::EFFECTS)
-            } else {
-                PreservedAnalyses::ALL
-            });
+            return Ok(preserved(changed));
         }
 
         if has_memcpy
@@ -292,10 +321,6 @@ impl FunctionPass for SroaMem2RegPass {
             }
         }
 
-        let is_little_endian = matches!(
-            cfg.target.target.arch,
-            wz_target::Arch::AArch64 | wz_target::Arch::X86_64 | wz_target::Arch::Wasm32
-        );
         if matches!(
             cfg.level,
             wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
@@ -657,36 +682,11 @@ fn trace_slot_pointers(
 // Step A-1: Forward same-block NoEscape staging-slot Memcpys
 // ---------------------------------------------------------------------------
 
-#[derive(Copy, Clone, Debug)]
-enum StagingWrite {
-    Memcpy {
-        iid: InstId,
-        bb: BlockId,
-        off: u32,
-        len: u32,
-        src: ValueId,
-        align: u32,
-    },
-    Store {
-        iid: InstId,
-        bb: BlockId,
-        off: u32,
-        size: u32,
-        val: ValueId,
-        align: u32,
-    },
-}
-
-#[derive(Copy, Clone, Debug)]
-struct StagingRead {
-    iid: InstId,
-    bb: BlockId,
-    off: u32,
-    len: u32,
-    dst: ValueId,
-    len_v: ValueId,
-    align: u32,
-}
+#[path = "sroa_staging.rs"]
+mod staging;
+#[path = "sroa_copy_elide.rs"]
+mod copy_elide;
+use staging::{StagingRead, StagingWrite};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum PtrRoot {
@@ -1670,6 +1670,11 @@ fn forward_staging_slot_memcpys(
                 });
             }
         }
+    }
+
+    // Rebuild the access lists before forwarding across a shortened or deleted write.
+    if allow_uninit_padding_gap && staging::trim_unwritten_tails(func, &dq, &slot_writes, &slot_reads) {
+        return true;
     }
 
     let mut block_insts_cache: FxHashMap<BlockId, (Vec<InstId>, FxHashMap<InstId, usize>)> =
@@ -3697,31 +3702,21 @@ fn fold_const_init_slot_loads(
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug)]
-struct SlotAccess {
-    inst_id: InstId,
-    offset: u32,
-    size: u32,
-    align: u32,
-    ty: TypeId,
-    is_load: bool,
+pub(super) struct SlotAccess {
+    pub(super) inst_id: InstId,
+    pub(super) offset: u32,
+    pub(super) size: u32,
+    pub(super) align: u32,
+    pub(super) ty: TypeId,
+    pub(super) is_load: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
-struct WordPartition {
-    off: u32,
-    size: u32,
-    max_align: u32,
-    has_overlap: bool,
-}
-
-fn word_int_ty(bytes: u32) -> Option<TypeId> {
-    match bytes {
-        1 => Some(TypeId::I8),
-        2 => Some(TypeId::I16),
-        4 => Some(TypeId::I32),
-        8 => Some(TypeId::I64),
-        _ => None,
-    }
+pub(super) struct WordPartition {
+    pub(super) off: u32,
+    pub(super) size: u32,
+    pub(super) max_align: u32,
+    pub(super) has_overlap: bool,
 }
 
 fn is_overlapping_scalar_ty(ty: TypeId, ptr_bytes: u32) -> bool {
@@ -6121,22 +6116,15 @@ fn run_sroa(
             new_slot_ids.push(new_slot);
         }
 
-        // For overlapping word partitions, zero-initialize the fresh scalar slot at `bb0`
-        // entry so partial-word read-modify-write loads never observe uninitialized bytes.
-        // (`mem2reg` + `InstCombine` immediately folds away the zero whenever dominated by
-        // a full-word store or masked away.)
-        if let Some(entry_anchor) = first_non_phi_inst(func, BlockId::new(0)) {
-            for (p, &child_slot) in partitions.iter().zip(&new_slot_ids) {
-                if p.has_overlap
-                    && let Some(wty) = word_int_ty(p.size)
-                {
-                    let addr = insert_addr_of_slot_before(func, entry_anchor, child_slot);
-                    let zero = insert_const_int_before(func, entry_anchor, wty, 0);
-                    let align = func.slots[child_slot.index()].align;
-                    insert_store_before(func, entry_anchor, addr, zero, align);
-                }
-            }
-        }
+        // For overlapping word partitions, zero-initialize each child slot at the LCA
+        // dominator of its accesses (skipping when unconditionally full-written first).
+        staging::init_overlapping_word_partitions(
+            func,
+            &partitions,
+            &new_slot_ids,
+            &slot_accesses[di],
+            &slot_zero_memsets[di],
+        );
 
         // Rewrite every Load/Store on this slot onto its owning partition slot.
         for acc in &slot_accesses[di] {
@@ -7013,6 +7001,7 @@ fn run_mem2reg(
     }
 
     // Step 6: Unlink all dead loads, stores, trivial phis, lifetimes, and slot address derivations.
+    staging::propagate_promoted_phi_nonnull(func, &active_new_phis);
     for ps in &promoted {
         let _ = ps.slot_id;
         for &lt_iid in &ps.lifetime_insts {

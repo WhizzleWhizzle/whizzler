@@ -1,7 +1,7 @@
 //! Memory access lowering: loads/stores, address folding, pointer offsets,
 //! `memcpy`/`memmove`/`memset`, and LSE atomics.
 
-use wz_ir::{AtomicOrder, AtomicRmwOp, Inst, Opcode, TypeId, ValueId, VecWidth};
+use wz_ir::{AtomicOrder, AtomicRmwOp, BlockId, Inst, Opcode, TypeId, ValueId, VecWidth};
 use wz_regalloc::{Constraint, Operand, VReg};
 
 use super::{HelperId, Lower, int_bits};
@@ -93,8 +93,16 @@ impl Lower<'_> {
                     if n.unsigned_abs() > (1 << 24) {
                         break;
                     }
+                    let parent = ValueId::new(ops[0]);
+                    if (cur != p || self.use_count(cur) > 1)
+                        && (0..4096).contains(&off)
+                        && !(0..4096).contains(&n)
+                        && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
+                    {
+                        break;
+                    }
                     off = n;
-                    cur = ValueId::new(ops[0]);
+                    cur = parent;
                 }
                 _ => break,
             }
@@ -127,8 +135,16 @@ impl Lower<'_> {
                     if n.unsigned_abs() > (1 << 24) {
                         break;
                     }
+                    let parent = ValueId::new(ops[0]);
+                    if (cur != p || self.use_count(cur) > 1)
+                        && (0..4096).contains(&off)
+                        && !(0..4096).contains(&n)
+                        && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
+                    {
+                        break;
+                    }
                     off = n;
-                    cur = ValueId::new(ops[0]);
+                    cur = parent;
                 }
                 _ => break,
             }
@@ -878,7 +894,7 @@ impl Lower<'_> {
         let limit = if overlap {
             if opt_speed { INLINE_MOVE_MAX_OPT } else { INLINE_MOVE_MAX }
         } else if opt_speed && !is_cold {
-            if in_loop { INLINE_COPY_MAX_OPT } else { 128 }
+            INLINE_COPY_MAX_OPT
         } else {
             INLINE_COPY_MAX
         };
@@ -1162,7 +1178,28 @@ impl Lower<'_> {
             return Ok(());
         }
         let aggressive = self.opt_level == wz_target::OptLevel::Aggressive && !self.f.meta.opt_level.optimize_for_size() && self.f.meta.opt_level.is_optimized();
-        if opt_speed && !is_cold && (in_loop || (aggressive && const_byte.is_some() && self.f.insts.len() <= 500)) {
+        let allow_large_zero_fill = if aggressive && const_byte == Some(0) && !is_cold {
+            let mut live_insts = 0usize;
+            let mut live_memsets = 0usize;
+            for bi in 0..self.f.blocks.len() {
+                let bb = BlockId::from_usize(bi);
+                for iid in self.f.block_insts(bb) {
+                    live_insts += 1;
+                    if self.f.insts[iid.index()].op == Opcode::Memset {
+                        live_memsets += 1;
+                    }
+                }
+            }
+            live_insts <= 3000 && live_memsets <= 4
+        } else {
+            false
+        };
+        if opt_speed
+            && !is_cold
+            && (in_loop
+                || (aggressive && const_byte.is_some() && self.f.insts.len() <= 500)
+                || allow_large_zero_fill)
+        {
             let d = self.reg(dst)?;
             let l = self.reg(len)?;
             let cur = self.new_g();
@@ -1345,10 +1382,10 @@ impl Lower<'_> {
         let bits = self.atomic_bits(val)?;
         let size = mem_size(bits);
         let p = self.reg(ptr)?;
-        let v = self.reg(val)?;
         let rsz = if bits == 64 { Size::X } else { Size::W };
         let old = self.new_g();
         if !self.features.lse || op == AtomicRmwOp::Nand {
+            let v = self.reg(val)?;
             let mut o = OpList::default();
             o.raw(Operand::EarlyClobber(old, Constraint::AnyReg));
             o.raw(Operand::Use(p, Constraint::AnyReg));
@@ -1367,24 +1404,44 @@ impl Lower<'_> {
             return Ok(());
         }
         let (aop, operand) = match op {
-            AtomicRmwOp::Xchg => (AtomicOp::Swp, v),
-            AtomicRmwOp::Add => (AtomicOp::Add, v),
+            AtomicRmwOp::Xchg => (AtomicOp::Swp, self.reg(val)?),
+            AtomicRmwOp::Add => (AtomicOp::Add, self.reg(val)?),
             AtomicRmwOp::Sub => {
-                let n = self.new_g();
-                self.real(|o| A64Inst::neg(rsz, o.dg(n), o.ug(v)));
-                (AtomicOp::Add, n)
+                if let Some(c) = self.const_int(val) {
+                    let neg_c = if bits == 64 {
+                        0u64.wrapping_sub(c as u64)
+                    } else {
+                        u64::from(0u32.wrapping_sub(c as u32))
+                    };
+                    (AtomicOp::Add, self.iconst(neg_c))
+                } else {
+                    let v = self.reg(val)?;
+                    let n = self.new_g();
+                    self.real(|o| A64Inst::neg(rsz, o.dg(n), o.ug(v)));
+                    (AtomicOp::Add, n)
+                }
             }
             AtomicRmwOp::And => {
-                let n = self.new_g();
-                self.real(|o| A64Inst::mvn(rsz, o.dg(n), o.ug(v)));
-                (AtomicOp::Clr, n)
+                if let Some(c) = self.const_int(val) {
+                    let inv_c = if bits == 64 {
+                        !(c as u64)
+                    } else {
+                        u64::from(!(c as u32))
+                    };
+                    (AtomicOp::Clr, self.iconst(inv_c))
+                } else {
+                    let v = self.reg(val)?;
+                    let n = self.new_g();
+                    self.real(|o| A64Inst::mvn(rsz, o.dg(n), o.ug(v)));
+                    (AtomicOp::Clr, n)
+                }
             }
-            AtomicRmwOp::Or => (AtomicOp::Set, v),
-            AtomicRmwOp::Xor => (AtomicOp::Eor, v),
-            AtomicRmwOp::Max => (AtomicOp::Smax, v),
-            AtomicRmwOp::Min => (AtomicOp::Smin, v),
-            AtomicRmwOp::UMax => (AtomicOp::Umax, v),
-            AtomicRmwOp::UMin => (AtomicOp::Umin, v),
+            AtomicRmwOp::Or => (AtomicOp::Set, self.reg(val)?),
+            AtomicRmwOp::Xor => (AtomicOp::Eor, self.reg(val)?),
+            AtomicRmwOp::Max => (AtomicOp::Smax, self.reg(val)?),
+            AtomicRmwOp::Min => (AtomicOp::Smin, self.reg(val)?),
+            AtomicRmwOp::UMax => (AtomicOp::Umax, self.reg(val)?),
+            AtomicRmwOp::UMin => (AtomicOp::Umin, self.reg(val)?),
             other => return Err(CodegenError::unsupported(&format!("atomic rmw {other:?}"))),
         };
         self.real(|o| A64Inst::AtomicRmw {
@@ -1466,6 +1523,7 @@ impl Lower<'_> {
                 cond: Cond::Eq,
             });
             let ok = self.cset(Cond::Eq);
+            self.record_live_flags(res, Cond::Eq);
             self.set(res, vec![old_lo, old_hi, ok]);
             return Ok(());
         }
@@ -1511,6 +1569,7 @@ impl Lower<'_> {
         let csz = if bits == 64 { Size::X } else { Size::W };
         self.real(|o| A64Inst::cmp(csz, o.ug(old), o.ug(e)));
         let ok = self.cset(Cond::Eq);
+        self.record_live_flags(res, Cond::Eq);
         let old = if bits == 1 { self.zext_from(old, 1) } else { old };
         self.set(res, vec![old, ok]);
         Ok(())

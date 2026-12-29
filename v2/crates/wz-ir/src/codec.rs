@@ -1044,7 +1044,7 @@ fn decode_function(
         pgo_block_counts: ext.pgo_block_counts,
         pgo_edge_counts: ext.pgo_edge_counts,
         pgo_cfg_hash: ext.pgo_cfg_hash,
-        locs: ext.locs,
+        locs: ext.locs, alias_scopes: ext.alias_scopes,
     };
     validate_decoded_function(&func, num_funcs, num_data)?;
     func.recompute_cfg();

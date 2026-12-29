@@ -1856,7 +1856,7 @@ fn eliminate_local_overwritten_stores(
 ) -> bool {
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut all_dead: Vec<InstId> = Vec::new();
-    let mut killing_stores: FxHashMap<BaseObj, VecDeque<(ValueId, u64)>> = FxHashMap::default();
+    let mut killing_stores: FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
     let mut insts: Vec<InstId> = Vec::new();
 
     for bi in 0..func.blocks.len() {
@@ -1885,34 +1885,27 @@ fn eliminate_local_overwritten_stores(
         insts.extend(func.block_insts(bb));
         killing_stores.clear();
 
-        let invalidate_read = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64)>>,
+        let invalidate_read = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
                                cache: &FxHashMap<ValueId, PtrDecomp>,
+                               read_iid: InstId,
                                read_ptr: ValueId,
                                read_base: Option<BaseObj>,
                                read_sz: u64| {
             buckets.retain(|&base, queue| {
-                if let Some(rb) = read_base
-                    && bases_provably_disjoint(rb, base)
-                {
-                    return true;
-                }
-                queue.retain(|&(kp, ksz)| {
-                    alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz)
-                        == AliasResult::NoAlias
+                if let Some(rb) = read_base && bases_provably_disjoint(rb, base) { return true; }
+                queue.retain(|&(kp, ksz, kiid)| {
+                    crate::analysis::scoped_noalias(func, read_iid, kiid)
+                        || alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz) == AliasResult::NoAlias
                 });
                 !queue.is_empty()
             });
         };
 
-        let record_kill = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64)>>,
-                           base: BaseObj,
-                           ptr: ValueId,
-                           sz: u64| {
+        let record_kill = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
+                           base: BaseObj, ptr: ValueId, sz: u64, kiid: InstId| {
             let queue = buckets.entry(base).or_default();
-            if queue.len() >= MAX_KILLING_STORES {
-                queue.pop_front();
-            }
-            queue.push_back((ptr, sz));
+            if queue.len() >= MAX_KILLING_STORES { queue.pop_front(); }
+            queue.push_back((ptr, sz, kiid));
         };
 
         for &iid in insts.iter().rev() {
@@ -1939,25 +1932,15 @@ fn eliminate_local_overwritten_stores(
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
                     let overwritten = base.is_some_and(|b| {
                         killing_stores.get(&b).is_some_and(|q| {
-                            q.iter().any(|&(kp, ksz)| {
-                                ksz >= sz
-                                    && alias_cached(
-                                        func,
-                                        module,
-                                        escapes,
-                                        &decomp_cache,
-                                        ptr,
-                                        sz,
-                                        kp,
-                                        sz,
-                                    ) == AliasResult::MustAlias
+                            q.iter().any(|&(kp, ksz, _)| {
+                                ksz >= sz && alias_cached(func, module, escapes, &decomp_cache, ptr, sz, kp, sz) == AliasResult::MustAlias
                             })
                         })
                     });
                     if overwritten {
                         all_dead.push(iid);
                     } else if let Some(b) = base {
-                        record_kill(&mut killing_stores, b, ptr, sz);
+                        record_kill(&mut killing_stores, b, ptr, sz, iid);
                     }
                 }
                 Opcode::Load => {
@@ -1974,7 +1957,7 @@ fn eliminate_local_overwritten_stores(
                         .and_then(|t| t.byte_size(ptr_bytes))
                         .map_or(0, u64::from);
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
-                    invalidate_read(&mut killing_stores, &decomp_cache, ptr, base, sz);
+                    invalidate_read(&mut killing_stores, &decomp_cache, iid, ptr, base, sz);
                 }
                 Opcode::VecMaskedLoad => {
                     if ops.is_empty() {
@@ -1990,7 +1973,7 @@ fn eliminate_local_overwritten_stores(
                         .and_then(|t| t.byte_size(ptr_bytes))
                         .map_or(0, u64::from);
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
-                    invalidate_read(&mut killing_stores, &decomp_cache, ptr, base, sz);
+                    invalidate_read(&mut killing_stores, &decomp_cache, iid, ptr, base, sz);
                 }
                 Opcode::Memcpy | Opcode::Memmove => {
                     if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
@@ -2008,18 +1991,8 @@ fn eliminate_local_overwritten_stores(
                         let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
                         let overwritten = dst_base.is_some_and(|b| {
                             killing_stores.get(&b).is_some_and(|q| {
-                                q.iter().any(|&(kp, ksz)| {
-                                    ksz >= len
-                                        && alias_cached(
-                                            func,
-                                            module,
-                                            escapes,
-                                            &decomp_cache,
-                                            dst,
-                                            len,
-                                            kp,
-                                            len,
-                                        ) == AliasResult::MustAlias
+                                q.iter().any(|&(kp, ksz, _)| {
+                                    ksz >= len && alias_cached(func, module, escapes, &decomp_cache, dst, len, kp, len) == AliasResult::MustAlias
                                 })
                             })
                         });
@@ -2031,27 +2004,18 @@ fn eliminate_local_overwritten_stores(
                         // Reads happen before writes for overlapping memmove: invalidate
                         // later kills that `src` may read before recording `dst`.
                         if !killing_stores.is_empty() {
-                            invalidate_read(&mut killing_stores, &decomp_cache, src, src_base, len);
+                            invalidate_read(&mut killing_stores, &decomp_cache, iid, src, src_base, len);
                         }
                         // Only let `dst` kill earlier writes when provably disjoint from `src`
                         // so overlapping `memmove(p, p + k, n)` never drops writes feeding `src`.
                         if let Some(db) = dst_base
-                            && alias_cached(
-                                func,
-                                module,
-                                escapes,
-                                &decomp_cache,
-                                dst,
-                                len,
-                                src,
-                                len,
-                            ) == AliasResult::NoAlias
+                            && alias_cached(func, module, escapes, &decomp_cache, dst, len, src, len) == AliasResult::NoAlias
                         {
-                            record_kill(&mut killing_stores, db, dst, len);
+                            record_kill(&mut killing_stores, db, dst, len, iid);
                         }
                     } else if !killing_stores.is_empty() {
                         let src_base = ensure_decomp(&mut decomp_cache, func, module, src);
-                        invalidate_read(&mut killing_stores, &decomp_cache, src, src_base, 0);
+                        invalidate_read(&mut killing_stores, &decomp_cache, iid, src, src_base, 0);
                     }
                 }
                 Opcode::Memset => {
@@ -2070,25 +2034,15 @@ fn eliminate_local_overwritten_stores(
                         let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
                         let overwritten = dst_base.is_some_and(|b| {
                             killing_stores.get(&b).is_some_and(|q| {
-                                q.iter().any(|&(kp, ksz)| {
-                                    ksz >= len
-                                        && alias_cached(
-                                            func,
-                                            module,
-                                            escapes,
-                                            &decomp_cache,
-                                            dst,
-                                            len,
-                                            kp,
-                                            len,
-                                        ) == AliasResult::MustAlias
+                                q.iter().any(|&(kp, ksz, _)| {
+                                    ksz >= len && alias_cached(func, module, escapes, &decomp_cache, dst, len, kp, len) == AliasResult::MustAlias
                                 })
                             })
                         });
                         if overwritten {
                             all_dead.push(iid);
                         } else if let Some(db) = dst_base {
-                            record_kill(&mut killing_stores, db, dst, len);
+                            record_kill(&mut killing_stores, db, dst, len, iid);
                         }
                     }
                 }

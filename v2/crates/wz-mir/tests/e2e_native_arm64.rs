@@ -134,6 +134,15 @@ fn run(exe: &Path, env: &[(&str, &str)]) -> Output {
 /// Builds `src` as a binary with both backends, runs both, and returns the wz output
 /// after asserting identical exit status and stdout.
 fn diff_binary(tag: &str, src: &str, args: &[&str]) -> Output {
+    diff_binary_with_ir(tag, src, args, |_| {})
+}
+
+fn diff_binary_with_ir(
+    tag: &str,
+    src: &str,
+    args: &[&str],
+    inspect: impl FnOnce(&Path),
+) -> Output {
     let tmp = TempDir::new(tag);
     let src = program(src);
     let mut outs = Vec::new();
@@ -152,6 +161,7 @@ fn diff_binary(tag: &str, src: &str, args: &[&str]) -> Output {
         String::from_utf8_lossy(&llvm.stdout),
         "{tag}: stdout differs from rustc/LLVM"
     );
+    inspect(&tmp.0.join("ir_wz"));
     outs.swap_remove(0)
 }
 
@@ -351,4 +361,95 @@ fn packed_neon_integer_comparisons() {
     let output = diff_binary("packed_compare", "packed_compare.rs", &["-Copt-level=3"]);
     assert_ok("packed_compare", &output);
     assert!(!output.stdout.is_empty());
+}
+
+#[test]
+fn checksum_intrinsics_match_llvm() {
+    for (features, pmull, crc) in [
+        ("+aes,+crc", true, true),
+        ("-aes,+crc", false, true),
+        ("+aes,-crc", true, false),
+        ("-aes,-crc", false, false),
+    ] {
+        let output = diff_binary_with_ir(
+            "checksum_intrinsics",
+            "checksum_intrinsics.rs",
+            &["-Copt-level=3", &format!("-Ctarget-feature={features}")],
+            |ir| {
+                let module = dumped_module_with(ir, "exercise");
+                let mut ops = std::collections::HashSet::new();
+                for f in &module.functions {
+                    for bb in 0..f.blocks.len() {
+                        for id in f.block_insts(wz_ir::BlockId::from_usize(bb)) {
+                            let inst = &f.insts[id.index()];
+                            if inst.op == wz_ir::Opcode::InlineAsm {
+                                let asm = &f.aux_asm[inst.aux as usize];
+                                ops.extend(asm.template.split_whitespace().next());
+                            }
+                        }
+                    }
+                }
+                assert_eq!(ops.contains("pmull"), pmull, "{features}");
+                for op in [
+                    "crc32b", "crc32h", "crc32w", "crc32x", "crc32cb", "crc32ch", "crc32cw",
+                    "crc32cx",
+                ] {
+                    assert_eq!(ops.contains(op), crc, "{op} with {features}");
+                }
+            },
+        );
+        assert_ok("checksum_intrinsics", &output);
+        assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 25);
+    }
+}
+
+#[test]
+fn unrolled_byte_folds_eliminate_stack_traffic_and_zero_bytes() {
+    let output = diff_binary_with_ir(
+        "unrolled_bytes",
+        "unrolled_bytes.rs",
+        &["-Copt-level=3"],
+        |ir| {
+            use wz_ir::{BlockId, Opcode};
+            let module = dumped_module_with(ir, "byte_tag");
+            for (name, products) in [("byte_tag", 1), ("short_tag", 2)] {
+                let f = module.defined_func(module.find_func_by_name(name).unwrap()).unwrap();
+                let mut count = 0;
+                for bb in 0..f.blocks.len() {
+                    for i in f.block_insts(BlockId::from_usize(bb)) {
+                        let op = f.insts[i.index()].op;
+                        assert!(!matches!(op, Opcode::Load | Opcode::Store), "{name}: {op:?}");
+                        count += usize::from(op == Opcode::Mul);
+                    }
+                }
+                assert_eq!(count, products, "{name}");
+            }
+        },
+    );
+    assert_ok("unrolled_bytes", &output);
+    assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 256);
+}
+
+#[test]
+fn byte_validation_vectorizes_and_matches_llvm() {
+    let output = diff_binary_with_ir(
+        "validate_bytes",
+        "validate_bytes.rs",
+        &["-Copt-level=3"],
+        |ir| {
+            let module = dumped_module_with(ir, "invalid");
+            for name in ["invalid", "valid"] {
+                let id = module.find_func_by_name(name).unwrap();
+                let f = module.defined_func(id).unwrap();
+                assert!(
+                    (0..f.blocks.len()).any(|bb| {
+                        f.block_insts(wz_ir::BlockId::from_usize(bb))
+                            .any(|i| f.insts[i.index()].op == wz_ir::Opcode::VecReduceUMax)
+                    }),
+                    "{name} should reduce NEON comparison masks"
+                );
+            }
+        },
+    );
+    assert_ok("validate_bytes", &output);
 }

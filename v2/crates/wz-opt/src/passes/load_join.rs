@@ -55,6 +55,9 @@ impl FunctionPass for LoadJoinPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        let chain_changed =
+            super::byte_chain_merge::run_byte_chain_merge(func, module, cfg, analyses);
+
         // Fast O(I) pre-scan: require at least 2 non-volatile narrow loads and at least 1 Or/Add.
         let mut narrow_loads = 0usize;
         let mut has_combine = false;
@@ -78,7 +81,11 @@ impl FunctionPass for LoadJoinPass {
             }
         }
         if narrow_loads < 2 || !has_combine {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if chain_changed {
+                PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS)
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
@@ -103,7 +110,9 @@ impl FunctionPass for LoadJoinPass {
             }
         }
 
-        if changed {
+        if chain_changed {
+            Ok(PreservedAnalyses::CALL_GRAPH.union(PreservedAnalyses::EFFECTS))
+        } else if changed {
             Ok(PreservedAnalyses::CFG_ONLY
                 .union(PreservedAnalyses::CALL_GRAPH)
                 .union(PreservedAnalyses::EFFECTS))
@@ -312,6 +321,8 @@ fn coalesce_block_loads(
             escapes,
             effects,
             decomp_cache,
+            &bb_insts,
+            &leaves,
             &bb_insts[first_pos..=last_pos],
             &d_min,
             u64::from(total_bytes),
@@ -555,10 +566,19 @@ fn intervening_safe_for_join(
     escapes: &[EscapeKind],
     effects: Option<&FxHashMap<wz_ir::FuncId, crate::analysis::FnEffectSummary>>,
     decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    bb_insts: &[InstId],
+    leaves: &[LeafLoad],
     slice: &[InstId],
     d_min: &PtrDecomp,
     total_bytes: u64,
 ) -> bool {
+    let all_leaves_scoped_disjoint = |store_iid: InstId| -> bool {
+        func.has_alias_scopes()
+            && !leaves.is_empty()
+            && leaves
+                .iter()
+                .all(|l| crate::analysis::scoped_noalias(func, bb_insts[l.load_pos], store_iid))
+    };
     for &iid in slice {
         let inst = func.insts[iid.index()];
         let ops = func.inst_raw_operands(&inst);
@@ -571,6 +591,9 @@ fn intervening_safe_for_join(
             Opcode::Store => {
                 if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 2 {
                     return false;
+                }
+                if all_leaves_scoped_disjoint(iid) {
+                    continue;
                 }
                 let dst = ValueId::new(ops[0]);
                 let Some(sz) = func
@@ -592,6 +615,9 @@ fn intervening_safe_for_join(
             Opcode::Memset | Opcode::Memcpy | Opcode::Memmove => {
                 if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
                     return false;
+                }
+                if all_leaves_scoped_disjoint(iid) {
+                    continue;
                 }
                 let dst = ValueId::new(ops[0]);
                 let Some(len) = const_int_of(func, ValueId::new(ops[2]))

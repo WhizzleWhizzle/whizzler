@@ -10361,7 +10361,7 @@ mod tests {
                     // Add 16 dispatch blocks so `for view in 0..2` has >24 blocks (exceeding
                     // `TinyConstLoopUnrollPass`'s `max_blocks=24`, just like real multi-arm Rust
                     // match producers) and MUST be handled by `try_splice_consumer_into_two_half_producer_loop`!
-                    let extra_chk: Vec<BlockId> = (0..16).map(|_| fb.create_block()).collect();
+                    let extra_chk: Vec<BlockId> = (0..64).map(|_| fb.create_block()).collect();
                     let arm2_fb = fb.create_block();
                     let latch = fb.create_block();
                     let done = fb.create_block();
@@ -10426,11 +10426,11 @@ mod tests {
                     let is_a1 = fb.icmp(ICmpPred::Eq, arm, c1);
                     fb.branch(is_a1, arm1_hdr, extra_chk[0]);
 
-                    for k in 0..16 {
+                    for k in 0..64 {
                         fb.switch_to_block(extra_chk[k]);
                         let ck = fb.const_int(TypeId::I64, (100 + k) as u128);
                         let eq_k = fb.icmp(ICmpPred::Eq, arm, ck);
-                        let nxt = if k + 1 < 16 { extra_chk[k + 1] } else { arm2_fb };
+                        let nxt = if k + 1 < 64 { extra_chk[k + 1] } else { arm2_fb };
                         fb.branch(eq_k, arm2_fb, nxt);
                     }
 

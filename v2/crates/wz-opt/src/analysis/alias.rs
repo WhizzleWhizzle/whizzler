@@ -162,6 +162,8 @@ pub struct FnEffectSummary {
     pub nounwind: bool,
     /// Function is guaranteed to return normally in finite time.
     pub willreturn: bool,
+    /// Function cannot panic, trap, abort, or unwind (even if it contains loops).
+    pub cannot_panic: bool,
     /// Per-parameter `nocapture` flags (`nocapture_params[i]` is true if param `i` never escapes).
     pub nocapture_params: Vec<bool>,
     /// Per-parameter upper bound on bytes written relative to parameter `i` (`Some(end)` means
@@ -170,6 +172,8 @@ pub struct FnEffectSummary {
     pub param_write_end: Vec<Option<u64>>,
     /// Optional recognized global allocator runtime role.
     pub alloc_kind: Option<AllocatorKind>,
+    /// Bitmask (`bit i` for `i < 8`) of `nocapture` pointer params safe for 24B `Vec` scratch hoisting.
+    pub vec_slot_safe_params: u8,
 }
 
 /// Compact flat bitset table mapping each SSA value (`0..num_vals`) to a set of `SlotId`s
@@ -1927,7 +1931,9 @@ fn alias_decomposed_inner(
                 .get(s.index())
                 .copied()
                 .unwrap_or(EscapeKind::GlobalEscape);
-            if esc != EscapeKind::GlobalEscape && is_non_local_opaque_ptr(func, v) {
+            if esc != EscapeKind::GlobalEscape
+                && crate::analysis::alias_scope::is_non_local_ptr_for_slot(func, s, v)
+            {
                 AliasResult::NoAlias
             } else {
                 AliasResult::MayAlias
@@ -1967,7 +1973,7 @@ fn alias_decomposed_inner(
         // cannot alias a pointer loaded directly from memory (`Load` / `AtomicLoad`);
         // `Select`, `Phi`, `Call`, `IntToPtr`, and depth-truncated chains remain `MayAlias`.
         (BaseObj::Param(p), BaseObj::Value(v)) | (BaseObj::Value(v), BaseObj::Param(p)) => {
-            if is_load_defined_ptr(func, v)
+            if crate::analysis::alias_scope::is_non_local_ptr_for_noalias_param(func, p, v)
                 && param_is_noalias(func, p)
                 && match param_safe {
                     Some(mask) => mask.get(p as usize).copied() == Some(true),
@@ -2241,56 +2247,62 @@ pub fn compute_module_effects_with_extern_nounwind(
     for ext in &module.extern_funcs {
         let mut summary = match classify_callee_allocator(module, ext.id) {
             Some(AllocatorKind::NoAllocShimMarker) => FnEffectSummary {
-                readnone: true,
-                readonly: true,
-                nounwind: true,
-                willreturn: true,
-                nocapture_params: Vec::new(),
-                param_write_end: Vec::new(),
-                alloc_kind: Some(AllocatorKind::NoAllocShimMarker),
+                readnone: true, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
+                nocapture_params: Vec::new(), param_write_end: Vec::new(), alloc_kind: Some(AllocatorKind::NoAllocShimMarker), vec_slot_safe_params: 0,
             },
             Some(kind @ (AllocatorKind::Alloc | AllocatorKind::AllocZeroed)) => FnEffectSummary {
-                readnone: false,
-                readonly: false,
-                // Rust declares `__rust_alloc` / `__rust_alloc_zeroed` with `#[rustc_nounwind]`.
-                nounwind: true,
-                willreturn: false,
-                nocapture_params: vec![false; ext.sig.params.len()],
-                param_write_end: vec![None; ext.sig.params.len()],
-                alloc_kind: Some(kind),
+                readnone: false, readonly: false, nounwind: true, willreturn: false, cannot_panic: false,
+                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0,
             },
             Some(kind @ (AllocatorKind::Dealloc | AllocatorKind::Realloc)) => {
                 let mut nocap = vec![false; ext.sig.params.len()];
-                if !nocap.is_empty() {
-                    nocap[0] = true;
-                }
+                if !nocap.is_empty() { nocap[0] = true; }
                 FnEffectSummary {
-                    readnone: false,
-                    readonly: false,
-                    // Rust declares `__rust_dealloc` / `__rust_realloc` with `#[rustc_nounwind]`.
-                    nounwind: true,
-                    willreturn: false,
-                    nocapture_params: nocap,
-                    param_write_end: vec![None; ext.sig.params.len()],
-                    alloc_kind: Some(kind),
+                    readnone: false, readonly: false, nounwind: true, willreturn: false, cannot_panic: false,
+                    nocapture_params: nocap, param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0,
                 }
             }
-            None => classify_readonly_c_libcall(ext.name.as_str(), &ext.sig).unwrap_or_else(|| {
-                FnEffectSummary {
-                    readnone: false,
-                    readonly: false,
-                    nounwind: false,
-                    willreturn: false,
-                    nocapture_params: vec![false; ext.sig.params.len()],
-                    param_write_end: vec![None; ext.sig.params.len()],
-                    alloc_kind: None,
-                }
+            None => classify_readonly_c_libcall(ext.name.as_str(), &ext.sig)
+                .or_else(|| crate::analysis::alias_scope::classify_known_std_extern(ext.name.as_str(), &ext.sig))
+                .unwrap_or_else(|| FnEffectSummary {
+                readnone: false, readonly: false, nounwind: false, willreturn: false, cannot_panic: false,
+                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: None, vec_slot_safe_params: 0,
             }),
         };
-        if !matches!(
+        let non_interposable = !matches!(
             ext.linkage,
             wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny | wz_ir::Linkage::Common
-        ) && extern_nounwind.is_some_and(|set| set.contains(ext.name.as_str()))
+        );
+        if non_interposable
+            && summary.alloc_kind.is_none()
+        {
+            crate::analysis::alias_scope::with_scoped_extern_effects(|ext_fx| {
+                if let Some(eff) = ext_fx.and_then(|m| m.get(ext.name.as_str()))
+                    && eff.nocapture_params.len() == ext.sig.params.len()
+                    && eff.param_write_end.len() == ext.sig.params.len()
+                {
+                    summary.readnone |= eff.readnone;
+                    summary.readonly |= eff.readonly;
+                    summary.nounwind |= eff.nounwind;
+                    summary.willreturn |= eff.willreturn;
+                    summary.cannot_panic |= eff.cannot_panic;
+                    summary.vec_slot_safe_params |= eff.vec_slot_safe_params;
+                    for (dst, &src) in summary.nocapture_params.iter_mut().zip(&eff.nocapture_params) {
+                        *dst |= src;
+                    }
+                    for (dst, &src) in summary.param_write_end.iter_mut().zip(&eff.param_write_end) {
+                        if let Some(s) = src {
+                            *dst = Some(match *dst {
+                                Some(d) => d.min(s),
+                                None => s,
+                            });
+                        }
+                    }
+                }
+            });
+        }
+        if non_interposable
+            && extern_nounwind.is_some_and(|set| set.contains(ext.name.as_str()))
         {
             summary.nounwind = true;
         }
@@ -2315,18 +2327,10 @@ pub fn compute_module_effects_with_extern_nounwind(
                 continue;
             };
             if func.blocks.is_empty() {
-                summaries.insert(
-                    fid,
-                    FnEffectSummary {
-                        readnone: false,
-                        readonly: false,
-                        nounwind: false,
-                        willreturn: false,
-                        nocapture_params: vec![false; func.params.len()],
-                        param_write_end: vec![None; func.params.len()],
-                        alloc_kind: None,
-                    },
-                );
+                summaries.insert(fid, FnEffectSummary {
+                    readnone: false, readonly: false, nounwind: false, willreturn: false, cannot_panic: false,
+                    nocapture_params: vec![false; func.params.len()], param_write_end: vec![None; func.params.len()], alloc_kind: None, vec_slot_safe_params: 0,
+                });
                 continue;
             }
             let (reachable, has_cycle) = reachable_blocks_and_cycle(func);
@@ -2335,22 +2339,12 @@ pub fn compute_module_effects_with_extern_nounwind(
                 func.meta.linkage,
                 wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny
             );
-            summaries.insert(
-                fid,
-                FnEffectSummary {
-                    readnone: true,
-                    readonly: true,
-                    nounwind: true,
-                    willreturn: !is_recursive && !has_cycle,
-                    nocapture_params: vec![true; func.params.len()],
-                    param_write_end: if interposable {
-                        vec![None; func.params.len()]
-                    } else {
-                        vec![Some(0); func.params.len()]
-                    },
-                    alloc_kind: None,
-                },
-            );
+            summaries.insert(fid, FnEffectSummary {
+                readnone: true, readonly: true, nounwind: true, willreturn: !is_recursive && !has_cycle, cannot_panic: true,
+                nocapture_params: vec![true; func.params.len()],
+                param_write_end: if interposable { vec![None; func.params.len()] } else { vec![Some(0); func.params.len()] },
+                alloc_kind: None, vec_slot_safe_params: 0,
+            });
             scc_info.push((fid, reachable, param_flow));
         }
 
@@ -2420,6 +2414,7 @@ pub fn compute_module_effects_with_extern_nounwind(
         }
     }
 
+    for (fid, sum) in &mut summaries { if let Some(f) = module.defined_func(*fid) { sum.vec_slot_safe_params = crate::analysis::alias_scope::compute_vec_slot_safe_params(module, f, &sum.nocapture_params); } }
     summaries
 }
 
@@ -2979,19 +2974,6 @@ fn value_is_noalias(func: &Function, v: ValueId) -> bool {
         .is_some_and(|m| m.flags.contains(ValueFlags::NO_ALIAS))
 }
 
-fn is_load_defined_ptr(func: &Function, v: ValueId) -> bool {
-    let Some(meta) = func.value_meta(v) else {
-        return false;
-    };
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return false;
-    }
-    matches!(
-        func.insts.get(meta.def as usize).map(|i| i.op),
-        Some(Opcode::Load | Opcode::AtomicLoad)
-    )
-}
-
 /// Summarizes well-known C standard read-only memory/string library calls.
 /// `memchr`/`memrchr` return a pointer into parameter 0, so parameter 0 is conservatively
 /// marked captured (`nocapture_params[0] = false`) while keeping `readonly = true`.
@@ -3023,13 +3005,8 @@ fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnE
     if is_pure_math {
         let n = sig.params.len();
         return Some(FnEffectSummary {
-            readnone: true,
-            readonly: true,
-            nounwind: true,
-            willreturn: true,
-            nocapture_params: vec![true; n],
-            param_write_end: vec![Some(0); n],
-            alloc_kind: None,
+            readnone: true, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
+            nocapture_params: vec![true; n], param_write_end: vec![Some(0); n], alloc_kind: None, vec_slot_safe_params: 0,
         });
     }
     let is_int = |ty: TypeId| ty.int_bits().is_some();
@@ -3112,13 +3089,8 @@ fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnE
         param_write_end[0] = None;
     }
     Some(FnEffectSummary {
-        readnone: false,
-        readonly: true,
-        nounwind: true,
-        willreturn: true,
-        nocapture_params,
-        param_write_end,
-        alloc_kind: None,
+        readnone: false, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
+        nocapture_params, param_write_end, alloc_kind: None, vec_slot_safe_params: 0,
     })
 }
 
@@ -3454,6 +3426,7 @@ fn summary_is_bottom(s: &FnEffectSummary) -> bool {
         && !s.readonly
         && !s.nounwind
         && !s.willreturn
+        && !s.cannot_panic
         && s.nocapture_params.iter().all(|&b| !b)
         && s.param_write_end.iter().all(Option::is_none)
 }
@@ -3588,21 +3561,17 @@ fn refine_func_summary_in_place(
                     }
                 }
                 Opcode::MemSize => { out.readnone = false; }
-                Opcode::SveOp => { out.readnone = false; out.readonly = false; out.willreturn = false; }
+                Opcode::SveOp => { out.readnone = false; out.readonly = false; out.willreturn = false; out.cannot_panic = false; }
                 Opcode::AtomicLoad | Opcode::AtomicStore | Opcode::AtomicRmw
                 | Opcode::AtomicCmpXchg | Opcode::Fence | Opcode::MemGrow
                 | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::VaStart => {
                     out.readnone = false;
                     out.readonly = false;
                 }
-                Opcode::Resume => {
-                    out.nounwind = false;
-                    out.willreturn = false;
-                }
+                Opcode::Resume => { out.nounwind = false; out.willreturn = false; out.cannot_panic = false; }
                 Opcode::CleanupRet => {
                     if !inst.flags.contains(InstFlags::HAS_UNWIND_DEST) {
-                        out.nounwind = false;
-                        out.willreturn = false;
+                        out.nounwind = false; out.willreturn = false; out.cannot_panic = false;
                     }
                 }
                 Opcode::CatchSwitch => {
@@ -3611,16 +3580,15 @@ fn refine_func_summary_in_place(
                         _ => true,
                     };
                     if unwinds_to_caller {
-                        out.nounwind = false;
-                        out.willreturn = false;
+                        out.nounwind = false; out.willreturn = false; out.cannot_panic = false;
                     }
                 }
                 Opcode::Trap | Opcode::Unreachable | Opcode::FPToSI | Opcode::FPToUI => {
-                    out.willreturn = false;
+                    out.willreturn = false; out.cannot_panic = false;
                 }
                 Opcode::SDiv | Opcode::UDiv | Opcode::SRem | Opcode::URem => {
                     if classify_inst_effect(func, &inst, Some(summaries)) == EffectKind::MayTrap {
-                        out.willreturn = false;
+                        out.willreturn = false; out.cannot_panic = false;
                     }
                 }
                 Opcode::Call | Opcode::TailCall | Opcode::Invoke | Opcode::IndirectCall => {
@@ -3630,50 +3598,35 @@ fn refine_func_summary_in_place(
                             if let Some(csum) = summaries.get(callee) {
                                 out.readnone &= csum.readnone;
                                 out.readonly &= csum.readonly;
-                                if inst.op != Opcode::Invoke {
-                                    out.nounwind &= csum.nounwind;
-                                }
+                                if inst.op != Opcode::Invoke { out.nounwind &= csum.nounwind; }
                                 out.willreturn &= csum.willreturn;
+                                out.cannot_panic &= csum.cannot_panic;
                             } else {
-                                out.readnone = false;
-                                out.readonly = false;
-                                if inst.op != Opcode::Invoke {
-                                    out.nounwind = false;
-                                }
-                                out.willreturn = false;
+                                out.readnone = false; out.readonly = false;
+                                if inst.op != Opcode::Invoke { out.nounwind = false; }
+                                out.willreturn = false; out.cannot_panic = false;
                             }
                         }
                         _ => {
-                            out.readnone = false;
-                            out.readonly = false;
-                            if inst.op != Opcode::Invoke {
-                                out.nounwind = false;
-                            }
-                            out.willreturn = false;
+                            out.readnone = false; out.readonly = false;
+                            if inst.op != Opcode::Invoke { out.nounwind = false; }
+                            out.willreturn = false; out.cannot_panic = false;
                         }
                     }
                 }
                 Opcode::InlineAsm | Opcode::InlineAsmBr => {
                     if let Some(asm) = func.aux_asm.get(inst.aux as usize) {
-                        if asm.options.may_unwind {
-                            out.nounwind = false;
-                        }
-                        if asm.options.noreturn {
-                            out.willreturn = false;
-                        }
+                        if asm.options.may_unwind { out.nounwind = false; out.cannot_panic = false; }
+                        if asm.options.noreturn { out.willreturn = false; out.cannot_panic = false; }
                         if asm.options.pure_asm && asm.options.nomem {
-                            // No memory effects.
                         } else if asm.options.readonly {
                             out.readnone = false;
                         } else {
-                            out.readnone = false;
-                            out.readonly = false;
+                            out.readnone = false; out.readonly = false; out.cannot_panic = false;
                         }
                     } else {
-                        out.readnone = false;
-                        out.readonly = false;
-                        out.nounwind = false;
-                        out.willreturn = false;
+                        out.readnone = false; out.readonly = false; out.nounwind = false;
+                        out.willreturn = false; out.cannot_panic = false;
                     }
                 }
                 _ => {}
@@ -3934,9 +3887,47 @@ fn refine_func_summary_in_place(
         }
     }
 
+    if !matches!(
+        func.meta.linkage,
+        wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny | wz_ir::Linkage::Common
+    ) {
+        for (pi, &pv) in func.params.iter().enumerate() {
+            if func.values[pv.index()].flags.contains(ValueFlags::READ_ONLY)
+                && let Some(slot) = out.param_write_end.get_mut(pi)
+            {
+                *slot = Some(0);
+            }
+        }
+    }
+
     if !out.readonly {
         out.readnone = false;
     }
+}
+
+/// Traces `ptr` through constant/dynamic `PtrOffset` and `Bitcast` steps back to a function
+/// parameter annotated with BOTH `ValueFlags::NO_ALIAS` and `ValueFlags::READ_ONLY` (Rust `&T`
+/// where `T: Freeze`). No store, copy, or call anywhere in `func` may mutate memory reached
+/// through such a parameter during `func`'s execution.
+pub(crate) fn ptr_base_readonly_noalias_param(func: &Function, mut ptr: ValueId) -> Option<ValueId> {
+    let want = ValueFlags::IS_PARAM
+        .union(ValueFlags::NO_ALIAS)
+        .union(ValueFlags::READ_ONLY);
+    for _ in 0..8 {
+        let meta = func.value_meta(ptr)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return meta.flags.contains(want).then_some(ptr);
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::PtrOffset | Opcode::Bitcast if !ops.is_empty() => {
+                ptr = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

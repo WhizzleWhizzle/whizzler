@@ -1210,22 +1210,19 @@ fn classify_cold_or_heavy(
         });
     }
 
-    // Criterion (b1): every normal (non-trapping) path through `R` executes a cold/noreturn
-    // or explicit reallocation/growth slow-path callee (`RawVec::grow*`, `handle_alloc_error`, etc.).
-    if region_always_hits_cold_call(func, pre, entry_bb, in_region) {
+    // Criterion (b1): every normal (non-trapping) path through loop-free `R` executes a cold/growth
+    // callee (`RawVec::grow*`, `handle_alloc_error`). Never mark a loop cold via a post-loop `#[cold]` exit.
+    let region_has_inner_loop = pre.subtree_max_loop_depth[ei] > pred_max_loop_depth;
+    if !region_has_inner_loop && region_always_hits_cold_call(func, pre, entry_bb, in_region) {
         return Some(ColdClassification {
             bonus: 800,
             is_cold: true,
         });
     }
-
-    // Compute loop-context and sibling-arm metrics for heuristic criteria (b2) and (c).
-    let region_has_inner_loop = pre.subtree_max_loop_depth[ei] > pred_max_loop_depth;
     let region_has_call_or_loop = pre.subtree_call_blocks[ei] > 0 || region_has_inner_loop;
 
     // Safe `Switch` default fallback: `>= 2` non-bypass case targets, and either `>= 4`
-    // explicit cases or every fast case arm is at least 2x lighter than `default` (prevents
-    // splitting a hot variant out of a symmetric 3-way enum dispatch like `Number::serialize`).
+    // explicit cases or loop-free `default` at least 2x heavier than every fast case arm.
     let is_switch_default_safe = outside_preds.len() == 1 && {
         let p = outside_preds[0];
         let term = func.insts[func.blocks[p.index()].last_inst.index()];
@@ -1239,7 +1236,7 @@ fn classify_cold_or_heavy(
                     non_bypass_cases.push(tgt);
                 }
             }
-            non_bypass_cases.len() >= 2 && (sw.cases.len() >= 4 || max_case_insts.saturating_mul(2) <= region_insts)
+            !region_has_inner_loop && non_bypass_cases.len() >= 2 && (sw.cases.len() >= 4 || max_case_insts.saturating_mul(2) <= region_insts)
         } else { false }
     };
 

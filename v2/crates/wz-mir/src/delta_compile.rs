@@ -34,7 +34,7 @@ use wz_runtime::driver_contract::delta_dir_for;
 use wz_runtime::hash::hex_of;
 use wz_target::CallingConv;
 
-use crate::abi::{compute_noalias_blocked_params, compute_param_deref, lower_fn_abi};
+use crate::abi::{apply_param_deref_and_ranges, compute_noalias_blocked_params, compute_param_deref, compute_param_ranges, lower_fn_abi};
 use crate::builder::WzBuilder;
 use crate::core_ffi::{core_lib, encode_wz_module_parts_wire};
 use crate::cx::{WzCodegenCx, WzModule};
@@ -3468,6 +3468,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
     let fn_abi = cx.fn_abi_of_instance(inst, ty::List::empty());
     let sig_def = lower_fn_abi(cx, fn_abi);
     let param_deref = compute_param_deref(cx, fn_abi, &sig_def);
+    let param_ranges = compute_param_ranges(cx, fn_abi, &sig_def);
     let blocked_noalias = compute_noalias_blocked_params(cx, fn_abi, &sig_def);
     let ir_sig = sig_def.ir_sig.clone();
 
@@ -3546,9 +3547,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
             }
         }
     }
-    for &(param_idx, bytes, align) in &param_deref {
-        f.set_param_deref(param_idx, bytes, align);
-    }
+    apply_param_deref_and_ranges(&mut f, &param_deref, &param_ranges);
 
     let new_fi = st.module.functions.len() as u32;
     st.module.functions.push(f);

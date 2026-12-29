@@ -47,7 +47,9 @@ impl Exits {
             .iter_mut()
             .find(|e| e.dest == to && e.value == v)
         {
-            entry.uses.push(id);
+            if !entry.uses.contains(&id) {
+                entry.uses.push(id);
+            }
         } else {
             if self.values.len() >= 16 {
                 return false;
@@ -60,6 +62,31 @@ impl Exits {
             });
         }
         true
+    }
+
+    /// Records a `Phi` incoming use `(pred_bb, v)` routed through a shared side exit `to`
+    /// when every incoming occurrence of `v` in `phi_id` is dominated by `to`.
+    pub(super) fn record_phi(
+        &mut self,
+        f: &Function,
+        dom: &DomTree,
+        phi_id: InstId,
+        pred_bb: BlockId,
+        v: ValueId,
+    ) -> bool {
+        let Some(&(_, to)) = self.edges.iter().find(|&&(_, to)| dom.dominates(to, pred_bb)) else {
+            return false;
+        };
+        let phi = &f.insts[phi_id.index()];
+        let all_dom = f
+            .inst_raw_operands(phi)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&[p_raw, v_raw]| {
+                ValueId::new(v_raw) != v || dom.dominates(to, BlockId::new(p_raw))
+            });
+        all_dom && self.record(dom, pred_bb, phi_id, v)
     }
 
     pub(super) fn destination(&self, b: BlockId) -> bool {

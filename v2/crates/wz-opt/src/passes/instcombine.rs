@@ -3,9 +3,8 @@
 //! min/max recognition (`06-wz-opt.md` §3.5).
 
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, DataId, EhAux, FCmpPred, FuncEntry, FuncId,
-    Function, ICmpPred, Inst, InstFlags, InstId, Linkage, Module, Opcode, TypeId, ValueFlags,
-    ValueId,
+    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FCmpPred, FuncEntry, Function,
+    ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 
 use crate::passes::util::{
@@ -17,6 +16,8 @@ use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
 };
 
+#[path = "instcombine_mul.rs"]
+mod mul_fold;
 #[path = "instcombine_pack_fold.rs"]
 mod pack_fold;
 #[path = "instcombine_sub_fold.rs"]
@@ -596,6 +597,11 @@ impl KnownBits {
                     (0, 0)
                 }
             }
+            Opcode::PtrToInt if !ops.is_empty() => (
+                super::instcombine_nonnull::ptr_known_zero_low_bits(func, ValueId::new(ops[0]))
+                    & mask,
+                0,
+            ),
             Opcode::Phi => {
                 let mut z = mask;
                 let mut o = mask;
@@ -787,6 +793,13 @@ enum Action {
         flags: InstFlags,
         lhs: ValueId,
         rhs: ValueId,
+    },
+    /// Rewrites `Select(c, false, other)` -> `And(!c, other)` or `Select(c, other, true)`
+    /// -> `Or(!c, other)`, inverting same-block `ICmp` directly to feed ARM64 `ccmp`.
+    RewriteInvertedCondBinop {
+        op: Opcode,
+        cond: ValueId,
+        other: ValueId,
     },
     RewriteUnary {
         op: Opcode,
@@ -1051,7 +1064,8 @@ fn has_any_combinable_inst(func: &Function, has_module: bool) -> bool {
                 | Opcode::ICmp
                 | Opcode::FCmp
                 | Opcode::Select => true,
-                Opcode::Memcpy | Opcode::Load => {
+                Opcode::Memcpy => !inst.flags.contains(InstFlags::VOLATILE),
+                Opcode::Load => {
                     has_module && !inst.flags.contains(InstFlags::VOLATILE)
                 }
                 Opcode::Call => has_module,
@@ -1376,6 +1390,57 @@ impl FunctionPass for InstCombinePass {
                             kb_storage.propagate_from(func, u, &[iid], &mut |ref_iid| {
                                 push_dirty(ref_iid, next_dirty, dirty_stamp);
                             });
+                        }
+                    }
+                    Action::RewriteInvertedCondBinop { op, cond, other } => {
+                        let cur_bb = func.inst_links[iid.index()].block;
+                        let inv_val = match func.value_meta(cond).filter(|m| !m.flags.contains(ValueFlags::IS_PARAM)) {
+                            Some(m) if (m.def as usize) < func.insts.len()
+                                && func.inst_links[m.def as usize].block == cur_bb
+                                && func.insts[m.def as usize].op == Opcode::ICmp
+                                && func.inst_raw_operands(&func.insts[m.def as usize]).len() >= 2
+                                && ICmpPred::from_u16(func.insts[m.def as usize].aux).is_some() =>
+                            {
+                                let pred = ICmpPred::from_u16(func.insts[m.def as usize].aux).unwrap();
+                                let cops: Vec<u32> = func.inst_raw_operands(&func.insts[m.def as usize])[..2].to_vec();
+                                let v = func.alloc_value(func.insts.len() as u32, TypeId::I1, ValueFlags::NONE);
+                                let (os, ol) = func.push_operands(&cops);
+                                let new_iid = func.insert_inst_before(iid, Inst { op: Opcode::ICmp, flags: InstFlags::NONE, result: v, ops_start: os, ops_len: ol, aux: invert_icmp_pred(pred) as u16 });
+                                func.values[v.index()].def = new_iid.raw();
+                                record_user(u, ValueId::new(cops[0]), new_iid);
+                                record_user(u, ValueId::new(cops[1]), new_iid);
+                                push_dirty(new_iid, next_dirty, dirty_stamp);
+                                v
+                            }
+                            _ => {
+                                let v = func.alloc_value(func.insts.len() as u32, TypeId::I1, ValueFlags::NONE);
+                                let (os, ol) = func.push_operands(&[cond.raw()]);
+                                let new_iid = func.insert_inst_before(iid, Inst { op: Opcode::Not, flags: InstFlags::NONE, result: v, ops_start: os, ops_len: ol, aux: 0 });
+                                func.values[v.index()].def = new_iid.raw();
+                                record_user(u, cond, new_iid);
+                                push_dirty(new_iid, next_dirty, dirty_stamp);
+                                v
+                            }
+                        };
+                        let (ops_start, ops_len) = func.push_operands(&[inv_val.raw(), other.raw()]);
+                        let slot = &mut func.insts[iid.index()];
+                        slot.op = op;
+                        slot.flags = InstFlags::NONE;
+                        slot.aux = 0;
+                        slot.ops_start = ops_start;
+                        slot.ops_len = ops_len;
+                        record_user(u, inv_val, iid);
+                        record_user(u, other, iid);
+                        push_dirty(iid, next_dirty, dirty_stamp);
+                        if inst.result.is_valid() && inst.result.index() < u.len() {
+                            for &u_iid in &u[inst.result.index()] {
+                                if func.inst_links[u_iid.index()].block.is_valid() {
+                                    push_dirty(u_iid, next_dirty, dirty_stamp);
+                                }
+                            }
+                        }
+                        if *kb_computed {
+                            kb_storage.propagate_from(func, u, &[iid], &mut |ref_iid| push_dirty(ref_iid, next_dirty, dirty_stamp));
                         }
                     }
                     Action::RewriteUnary { op, src } => {
@@ -2392,7 +2457,8 @@ impl FunctionPass for InstCombinePass {
             });
         }
 
-        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) { any_changed = true; }
+        if super::instcombine_pred::run(func) { any_changed = true; }
+        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) | pack_fold::fold_small_slot_memcpy_loads(func) { any_changed = true; }
         if any_changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))
         } else {
@@ -2740,59 +2806,8 @@ fn try_combine_inst(
             }
             None
         }
-        Opcode::Mul if res_ty.is_int() && ops.len() >= 2 => {
-            let bits = res_ty.int_bits()?;
-            let a = ValueId::new(ops[0]);
-            let b = ValueId::new(ops[1]);
-            let ca = const_int_of(func, a).map(|(c, _)| c);
-            let cb = const_int_of(func, b).map(|(c, _)| c);
-            if let (Some(va), Some(vb)) = (ca, cb)
-                && inst.flags == InstFlags::NONE
-            {
-                return Some(Action::ReplaceWithConst(
-                    res_ty,
-                    mask_bits(va.wrapping_mul(vb), bits),
-                ));
-            }
-            if cb == Some(0) || ca == Some(0) {
-                return Some(Action::ReplaceWithConst(res_ty, 0));
-            }
-            if cb == Some(1) {
-                return Some(Action::ReplaceWithValue(a));
-            }
-            if ca == Some(1) {
-                return Some(Action::ReplaceWithValue(b));
-            }
-            // Strength reduction: x * 2^k -> shl x, k (dropping wrap flags for exactness).
-            if let Some(vb) = cb
-                && vb.is_power_of_two()
-            {
-                let k = vb.trailing_zeros();
-                if k >= 1 && k < u32::from(bits) {
-                    return Some(Action::RewriteBinary {
-                        op: Opcode::Shl,
-                        flags: InstFlags::NONE,
-                        lhs: a,
-                        rhs_const: u128::from(k),
-                        ty: res_ty,
-                    });
-                }
-            }
-            if let Some(va) = ca
-                && va.is_power_of_two()
-            {
-                let k = va.trailing_zeros();
-                if k >= 1 && k < u32::from(bits) {
-                    return Some(Action::RewriteBinary {
-                        op: Opcode::Shl,
-                        flags: InstFlags::NONE,
-                        lhs: b,
-                        rhs_const: u128::from(k),
-                        ty: res_ty,
-                    });
-                }
-            }
-            None
+        Opcode::Mul if res_ty.is_int() => {
+            mul_fold::fold(func, inst, res_ty, users, seen_stamp, use_stamp)
         }
         Opcode::UDiv if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;
@@ -2801,6 +2816,12 @@ fn try_combine_inst(
             let cb = const_int_of(func, b).map(|(c, _)| c)?;
             if cb == 1 {
                 return Some(Action::ReplaceWithValue(a));
+            }
+            if let Some((x, keep_mask)) = super::instcombine_nonnull::fold_exact_udiv_mul(func, inst.flags, a, cb, bits) {
+                return Some(match keep_mask {
+                    None => Action::ReplaceWithValue(x),
+                    Some(m) => Action::RewriteBinary { op: Opcode::And, flags: InstFlags::NONE, lhs: x, rhs_const: m, ty: res_ty },
+                });
             }
             if cb.is_power_of_two() {
                 let k = cb.trailing_zeros();
@@ -3053,6 +3074,38 @@ fn try_combine_inst(
                 return Some(Action::ReplaceWithValue(ValueId::new(inner_raw)));
             }
             pack_fold::try_fold_not_neg_sub_one(func, res_ty, bits, src)
+        }
+        Opcode::Not if res_ty.is_vec() && !ops.is_empty() => {
+            let src = ValueId::new(ops[0]);
+            if let Some(src_inst) = defining_inst(func, src)
+                && src_inst.op == Opcode::Not
+                && let Some(&inner_raw) = func.inst_raw_operands(&src_inst).first()
+            {
+                return Some(Action::ReplaceWithValue(ValueId::new(inner_raw)));
+            }
+            None
+        }
+        Opcode::Xor if res_ty.is_vec() && ops.len() >= 2 => {
+            let (_, lane, _) = res_ty.vec_info()?;
+            let lane_max = if lane.bytes() == 8 { u64::MAX } else { (1u64 << (lane.bytes() * 8)) - 1 };
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if let Some(ls) = const_vec_lanes(func, b, res_ty) {
+                if ls.iter().all(|&x| x == lane_max) {
+                    return Some(Action::RewriteUnary { op: Opcode::Not, src: a });
+                }
+                if ls.iter().all(|&x| x == 0) {
+                    return Some(Action::ReplaceWithValue(a));
+                }
+            }
+            if let Some(ls) = const_vec_lanes(func, a, res_ty) {
+                if ls.iter().all(|&x| x == lane_max) {
+                    return Some(Action::RewriteUnary { op: Opcode::Not, src: b });
+                }
+                if ls.iter().all(|&x| x == 0) {
+                    return Some(Action::ReplaceWithValue(b));
+                }
+            }
+            None
         }
         Opcode::Xor if res_ty.is_int() && ops.len() >= 2 => {
             let bits = res_ty.int_bits()?;
@@ -3383,6 +3436,12 @@ fn try_combine_inst(
                                             rhs: b,
                                         })
                                     }
+                                    (BoolArg::Const(false), BoolArg::Val(b)) => {
+                                        Some(fold_inverted_bool_binop(func, Opcode::And, c, b))
+                                    }
+                                    (BoolArg::Val(b), BoolArg::Const(true)) => {
+                                        Some(fold_inverted_bool_binop(func, Opcode::Or, c, b))
+                                    }
                                     _ => None,
                                 };
                             }
@@ -3564,6 +3623,22 @@ fn try_combine_inst(
                     ptr_int_ty.int_bits().unwrap_or(64),
                 ) {
                     return Some(act);
+                }
+                let ptr_bits = ptr_int_ty.int_bits().unwrap_or(64);
+                let non_zero_other = if is_int_or_ptr_zero(func, b) {
+                    Some(a)
+                } else if is_int_or_ptr_zero(func, a) {
+                    Some(b)
+                } else {
+                    None
+                };
+                if let Some(cand) = non_zero_other
+                    && is_definitely_non_zero(func, module, cand, ptr_bits, 6)
+                {
+                    return Some(Action::ReplaceWithConst(
+                        TypeId::I1,
+                        u128::from(pred == ICmpPred::Ne),
+                    ));
                 }
                 return None;
             }
@@ -4092,6 +4167,12 @@ fn try_combine_inst(
                             lhs: cond,
                             rhs: f_val,
                         });
+                    }
+                    (Some(false), _) => {
+                        return Some(fold_inverted_bool_binop(func, Opcode::And, cond, f_val));
+                    }
+                    (_, Some(true)) => {
+                        return Some(fold_inverted_bool_binop(func, Opcode::Or, cond, t_val));
                     }
                     _ => {}
                 }
@@ -5525,6 +5606,18 @@ fn swap_icmp_pred(p: ICmpPred) -> ICmpPred {
     }
 }
 
+#[inline]
+fn fold_inverted_bool_binop(func: &Function, op: Opcode, cond: ValueId, other: ValueId) -> Action {
+    if let Some(cdef) = defining_inst(func, cond)
+        && cdef.op == Opcode::Not
+        && let Some(&inner_raw) = func.inst_raw_operands(&cdef).first()
+    {
+        Action::RewriteBinaryVals { op, flags: InstFlags::NONE, lhs: ValueId::new(inner_raw), rhs: other }
+    } else {
+        Action::RewriteInvertedCondBinop { op, cond, other }
+    }
+}
+
 fn invert_icmp_pred(p: ICmpPred) -> ICmpPred {
     match p {
         ICmpPred::Eq => ICmpPred::Ne,
@@ -6841,6 +6934,7 @@ fn is_int_or_ptr_zero(func: &Function, v: ValueId) -> bool {
 }
 
 /// Conservatively returns `true` only when `v` is provably non-zero (or non-null for `PTR`).
+#[inline]
 fn is_definitely_non_zero(
     func: &Function,
     module: Option<&Module>,
@@ -6848,105 +6942,7 @@ fn is_definitely_non_zero(
     ptr_bits: u8,
     depth: u8,
 ) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    let Some(meta) = func.value_meta(v) else {
-        return false;
-    };
-    if meta.ty == TypeId::PTR && meta.flags.contains(ValueFlags::NON_NULL) {
-        return true;
-    }
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return false;
-    }
-    let Some(def) = defining_inst(func, v) else {
-        return false;
-    };
-    match def.op {
-        Opcode::ConstInt => const_int_of(func, v).is_some_and(|(c, _)| c != 0),
-        Opcode::AddrOfSlot => true,
-        Opcode::PtrToInt => {
-            if meta.ty.int_bits().is_none_or(|w| w < ptr_bits) {
-                return false;
-            }
-            let ops = func.inst_raw_operands(&def);
-            ops.first().is_some_and(|&p| {
-                is_definitely_non_zero(func, module, ValueId::new(p), ptr_bits, depth - 1)
-            })
-        }
-        Opcode::PtrOffset => {
-            // Only prove non-null when rooted at a local stack slot with a constant byte
-            // offset strictly within `[0, slot.size)` (never assume an arbitrary
-            // `PtrOffset(nonnull_param, off)` without `ValueFlags::NON_NULL` cannot wrap).
-            let ops = func.inst_raw_operands(&def);
-            if ops.len() < 2 {
-                return false;
-            }
-            let Some(base_def) = defining_inst(func, ValueId::new(ops[0])) else {
-                return false;
-            };
-            if base_def.op != Opcode::AddrOfSlot {
-                return false;
-            }
-            let Some(&slot_raw) = func.inst_raw_operands(&base_def).first() else {
-                return false;
-            };
-            let Some(slot) = func.slots.get(slot_raw as usize) else {
-                return false;
-            };
-            let Some((off_bits, off_w)) = const_int_of(func, ValueId::new(ops[1])) else {
-                return false;
-            };
-            let off_s = sign_extend_bits(off_bits, off_w);
-            off_s >= 0 && off_s < i128::from(slot.size)
-        }
-        Opcode::AddrOfGlobal => {
-            // Weak external symbols (`extern_weak` / `Linkage::Weak*` / `LinkOnce*`) can resolve
-            // to NULL at link/load time, so only treat defined symbols or strong non-weak externs
-            // as provably non-null.
-            let Some(m) = module else {
-                return false;
-            };
-            let Some(&raw) = func.inst_raw_operands(&def).first() else {
-                return false;
-            };
-            if def.flags.contains(InstFlags::GLOBAL_IS_FUNC) {
-                let fid = FuncId::new(raw);
-                m.defined_func(fid).is_some()
-                    || m.extern_func(fid).is_some_and(|e| {
-                        matches!(
-                            e.linkage,
-                            Linkage::External | Linkage::Internal | Linkage::Private
-                        )
-                    })
-            } else {
-                let did = DataId::new(raw);
-                m.data_objects.get(did.index()).is_some_and(|d| {
-                    !d.bytes.is_empty()
-                        || matches!(
-                            d.linkage,
-                            Linkage::External | Linkage::Internal | Linkage::Private
-                        )
-                })
-            }
-        }
-        Opcode::Phi => {
-            let mut saw_non_self = false;
-            let mut all_nz = true;
-            func.for_each_phi_incoming(&def, |_, inc_v| {
-                if !all_nz || inc_v == v {
-                    return;
-                }
-                saw_non_self = true;
-                if !is_definitely_non_zero(func, module, inc_v, ptr_bits, depth - 1) {
-                    all_nz = false;
-                }
-            });
-            saw_non_self && all_nz
-        }
-        _ => false,
-    }
+    super::instcombine_nonnull::is_definitely_non_zero(func, module, v, ptr_bits, depth)
 }
 
 fn strip_ptr_bitcast(func: &Function, mut v: ValueId) -> ValueId {
@@ -7735,8 +7731,8 @@ fn replace_all_uses_safe(func: &mut Function, old: ValueId, new_val: ValueId) {
 #[cfg(test)]
 mod tests {
     use wz_ir::{
-        CallingConv, DataSection, ICmpPred, InstFlags, InterpConfig, InterpValue, ModuleBuilder,
-        TargetSpec, TypeId, ValueRange,
+        CallingConv, DataSection, ICmpPred, InstFlags, InterpConfig, InterpValue, Linkage,
+        ModuleBuilder, TargetSpec, TypeId, ValueRange,
     };
     use wz_target::OptLevel;
 

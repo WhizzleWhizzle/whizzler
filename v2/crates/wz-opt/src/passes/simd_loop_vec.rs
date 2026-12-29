@@ -12,6 +12,7 @@ use wz_target::{Arch, TargetSpec};
 mod simd_loop_vec_stencil;
 #[path = "simd_loop_vec_x86.rs"]
 mod simd_loop_vec_x86;
+mod byte_loops;
 mod side_exits;
 
 pub(crate) use simd_loop_vec_x86::can_vectorize_simd_loop_v3;
@@ -2374,7 +2375,7 @@ fn has_simd_loop_candidate(func: &Function) -> bool {
                 ) {
                     has_int_load = true;
                 }
-            } else if matches!(inst.op, Opcode::Store | Opcode::Mul | Opcode::SExt | Opcode::ZExt) {
+            } else if matches!(inst.op, Opcode::Store | Opcode::Mul | Opcode::SExt | Opcode::ZExt | Opcode::Or) {
                 has_store_or_mul = true;
             }
             if has_int_load && has_store_or_mul {
@@ -2427,7 +2428,7 @@ fn run_simd_loop_vec_inner(
 
     let target = &cfg.target.target;
     let orig_blocks = func.blocks.len();
-    let mut changed = false;
+    let mut changed = byte_loops::run(func, module, cfg, analyses);
     let mut claimed: FxHashSet<BlockId> = FxHashSet::default();
 
     for _ in 0..orig_blocks {
@@ -2438,8 +2439,7 @@ fn run_simd_loop_vec_inner(
             let (cfg_info, _dom, loops, cold_tiers) =
                 analyses.cfg_dom_loops_cold_tiers(func, module);
             let mut found: Option<SimdPlan> = None;
-            // First try general fused `ElemMap + WideReduce / ChunkedWideReduce`
-            // (release-only `-O3`, ARM64 NEON + x86-64 SSE2/AVX2).
+            // Try fused ElemMap + WideReduce / ChunkedWideReduce first.
             if cfg.level == wz_target::OptLevel::Aggressive
                 && !crate::optimize_for_size(cfg.level)
                 && WideVecConfig::supports_fused(target)

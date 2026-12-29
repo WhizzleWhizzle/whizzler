@@ -12,6 +12,8 @@
 //!   successor `Phi`s, `branch_weights`, and cached CFG edges.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+#[path = "sccp_range.rs"]
+mod sccp_range;
 use wz_ir::{
     AsmOperandKind, BlockId, ConstData, EhAux, Function, ICmpPred, Inst, InstFlags, InstId, Module,
     Opcode, TypeId, ValueId, ValueRange,
@@ -1919,7 +1921,18 @@ fn eval_int_inst(
             }
             let la = get_lat(lattice, ValueId::new(ops[0]));
             let lb = get_lat(lattice, ValueId::new(ops[1]));
-            eval_int_binop_lattice(inst.op, inst.flags, la, lb, width)
+            let res = eval_int_binop_lattice(inst.op, inst.flags, la, lb, width);
+            if inst.op == Opcode::Sub && res == Lattice::Overdefined {
+                sccp_range::eval_fused_urem_sub(
+                    func,
+                    ValueId::new(ops[0]),
+                    ValueId::new(ops[1]),
+                    la,
+                    width,
+                )
+            } else {
+                res
+            }
         }
         _ => Lattice::Overdefined,
     }
@@ -2087,50 +2100,7 @@ fn eval_int_binop_lattice(
         return eval_int_binop_const(op, flags, a, b, w);
     }
 
-    // Range arithmetic when both operands have known unsigned bounds.
-    if let (Some((a_lo, a_hi, _)), Some((b_lo, b_hi, _))) = (la.bounds(), lb.bounds()) {
-        match op {
-            Opcode::Add => {
-                if let Some(hi) = a_hi.checked_add(b_hi)
-                    && hi <= max_v
-                {
-                    return Lattice::from_range(a_lo + b_lo, hi, w);
-                }
-            }
-            Opcode::Sub => {
-                if a_lo >= b_hi {
-                    return Lattice::from_range(a_lo - b_hi, a_hi - b_lo, w);
-                }
-            }
-            Opcode::Mul => {
-                if let Some(hi) = a_hi.checked_mul(b_hi)
-                    && hi <= max_v
-                {
-                    return Lattice::from_range(a_lo * b_lo, hi, w);
-                }
-            }
-            Opcode::And => {
-                return Lattice::from_range(0, a_hi.min(b_hi), w);
-            }
-            Opcode::LShr if b_lo == b_hi && b_lo < u128::from(w) => {
-                let sh = b_lo as u32;
-                return Lattice::from_range(a_lo >> sh, a_hi >> sh, w);
-            }
-            _ => {}
-        }
-    }
-
-    // Even if only one operand of `And` has an upper bound, `x & c <= c`.
-    if op == Opcode::And {
-        if let Some((_, b_hi, _)) = lb.bounds() {
-            return Lattice::from_range(0, b_hi, w);
-        }
-        if let Some((_, a_hi, _)) = la.bounds() {
-            return Lattice::from_range(0, a_hi, w);
-        }
-    }
-
-    Lattice::Overdefined
+    sccp_range::eval_int_binop_range(op, la, lb, w, max_v)
 }
 
 fn eval_int_binop_const(op: Opcode, flags: InstFlags, a: u128, b: u128, w: u8) -> Lattice {

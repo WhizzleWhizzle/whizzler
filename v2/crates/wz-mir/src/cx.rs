@@ -1697,6 +1697,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
         let fn_abi = self.fn_abi_of_instance(instance, ty::List::empty());
         let sig_def = lower_fn_abi(self, fn_abi);
         let param_deref = crate::abi::compute_param_deref(self, fn_abi, &sig_def);
+        let param_ranges = crate::abi::compute_param_ranges(self, fn_abi, &sig_def);
         let blocked_noalias = crate::abi::compute_noalias_blocked_params(self, fn_abi, &sig_def);
         let ir_sig = sig_def.ir_sig.clone();
 
@@ -1812,9 +1813,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                         }
                     }
                 }
-                for &(param_idx, bytes, align) in &param_deref {
-                    f.set_param_deref(param_idx, bytes, align);
-                }
+                crate::abi::apply_param_deref_and_ranges(f, &param_deref, &param_ranges);
             }
         }
         if let Some(a) = attrs_ref {

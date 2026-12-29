@@ -632,3 +632,26 @@ fn popcnt_of_masked_v64_stays_in_neon_without_fmov_roundtrip() {
     assert!(ws.iter().any(|&w| and_8b(w)), "expected and.8b: {ws:#x?}");
     assert!(ws.iter().any(|&w| cnt_8b(w)), "expected cnt.8b: {ws:#x?}");
 }
+
+#[test]
+fn shift128_one_shl_semantics_and_compact_lowering() {
+    for n in [0u32, 1, 31, 63, 64, 65, 95, 127] {
+        let bit = 1u64 << (n & 63);
+        let (rlo, rhi) = if (n & 64) != 0 { (0u64, bit) } else { (bit, 0u64) };
+        let got = (u128::from(rhi) << 64) | u128::from(rlo);
+        assert_eq!(got, 1u128 << n, "1u128 << {n}");
+    }
+
+    let l = lower_fn("one_shl_128", vec![TypeId::I128], TypeId::I128, |fb, ps| {
+        let one = fb.const_int(TypeId::I128, 1);
+        let res = fb.binop(Opcode::Shl, InstFlags::NONE, one, ps[0]);
+        fb.ret(&[res]);
+    });
+    let has_mvn = l.vcode.insts.iter().any(|vi| {
+        matches!(
+            vi.kind,
+            MKind::Real(A64Inst::LogicalShifted { op: crate::enc::LogicOp::Orn, .. })
+        )
+    });
+    assert!(!has_mvn, "1u128 << n must not emit generic mvn/lsr cross-lane shift");
+}

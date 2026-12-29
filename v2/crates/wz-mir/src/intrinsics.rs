@@ -1295,6 +1295,64 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for WzBuilder<'a, 'tcx> {
             // `prune_dead_blocks_and_eh_pads` / `CfgSimplify` deletes them completely.
             let dead = self.cx.state.borrow_mut().append_block(self.func);
             self.block = dead;
+            return;
+        }
+
+        // Dynamic `assume(cond)` under optimization: emit `Branch(cond, cont_bb, unreach_bb)`
+        // so `CfgSimplifyPass` harvests path-sensitive ranges / `NON_NULL` / dominated bounds
+        // facts before pruning `unreach_bb` cleanly (zero extra branches in final code).
+        if let WzValue::Ssa { func, val: cond_v, .. } = val
+            && func == self.func
+        {
+            let should_emit = {
+                let st = self.cx.state.borrow();
+                st.module.defined_func(self.func).is_some_and(|f| {
+                    if f.meta.opt_level == wz_target::OptLevel::None {
+                        return false;
+                    }
+                    let last = f.blocks[self.block.index()].last_inst;
+                    if last.is_valid() && f.insts[last.index()].op.is_terminator() {
+                        return false;
+                    }
+                    if f.value_type(cond_v) != Some(TypeId::I1) {
+                        return false;
+                    }
+                    if let Some(meta) = f.value_meta(cond_v)
+                        && !meta.flags.contains(ValueFlags::IS_PARAM)
+                        && let Some(inst) = f.insts.get(meta.def as usize)
+                        && matches!(
+                            inst.op,
+                            Opcode::ConstInt
+                                | Opcode::ConstZero
+                                | Opcode::ConstUndef
+                                | Opcode::ConstPoison
+                        )
+                    {
+                        return false;
+                    }
+                    true
+                })
+            };
+            if should_emit {
+                let (cont_bb, unreach_bb) = {
+                    let mut st = self.cx.state.borrow_mut();
+                    let cont = st.append_block(self.func);
+                    let unreach = st.append_block(self.func);
+                    if let Some(f) = st.module.defined_func_mut(self.func) {
+                        f.blocks[unreach.index()].cold = true;
+                    }
+                    (cont, unreach)
+                };
+                self.emit_void(
+                    Opcode::Branch,
+                    InstFlags::NONE,
+                    &[cond_v.raw(), cont_bb.raw(), unreach_bb.raw()],
+                    0,
+                );
+                self.block = unreach_bb;
+                self.emit_void(Opcode::Unreachable, InstFlags::NONE, &[], 0);
+                self.block = cont_bb;
+            }
         }
     }
 

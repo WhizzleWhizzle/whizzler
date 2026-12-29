@@ -1597,16 +1597,15 @@ impl OptPipeline {
 
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
-            BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CarriedValuesPass,
+            AllocZeroedFoldPass, BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CarriedValuesPass,
             CfgSimplifyPass, ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
-            FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
+            FormatOptPass, FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
             LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, MergeColdPanicsPass,
             MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
             PrefixScanPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
             SimdLoopVecPass, SinkColdDefsPass, SlpVectorizePass, SmallConstLoopUnrollPass,
             SroaMem2RegPass, StackColoringPass, StrLenSwitchPass, SwitchBitTestPass, SwitchLutPass,
-            TailRecPass, TinyConstLoopUnrollPass, X86VecExtPass,
-            MemcmpInlinePass, SwarToSimdPass,
+            TailRecPass, TinyConstLoopUnrollPass, X86VecExtPass, MemcmpInlinePass, SwarToSimdPass,
         };
         use crate::passes::range_inclusive::LoopBceVersionPass;
 
@@ -1627,6 +1626,7 @@ impl OptPipeline {
                     Box::new(SroaMem2RegPass),
                 ],
             );
+            pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_pass(TailRecPass);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
@@ -1659,6 +1659,7 @@ impl OptPipeline {
         if matches!(level, OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(PrefixScanPass, vec![Box::new(GvnPass)]);
             pipe.add_function_then_cleanup(FillMemsetPass, vec![Box::new(GvnPass)]);
+            pipe.add_module_then_cleanup(AllocZeroedFoldPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 InstCombinePass,
                 vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)],
@@ -1666,6 +1667,7 @@ impl OptPipeline {
         } else {
             pipe.add_function_pass(PrefixScanPass);
             pipe.add_function_pass(FillMemsetPass);
+            pipe.add_module_pass(AllocZeroedFoldPass);
         }
         pipe.add_function_pass(ByteReductionsPass);
         if target.arch == Arch::X86_64 && level.allows_wide_vectorization() {
@@ -1676,19 +1678,19 @@ impl OptPipeline {
                 RangeInclusiveOptPass,
                 vec![Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)],
             );
-            pipe.add_function_then_cleanup(
-                TinyConstLoopUnrollPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            // Discard dead loop-carried pointers before SROA checks for escaping slot addresses.
+            let unroll_cleanup = || -> Vec<Box<dyn FunctionPass>> {
+                vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass),
+                     Box::new(DseAdcePass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass),
+                     Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]
+            };
+            pipe.add_function_then_cleanup(TinyConstLoopUnrollPass, unroll_cleanup());
             pipe.add_function_then_cleanup(
                 BufferAppendBatchPass,
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             if level == OptLevel::Aggressive {
-                pipe.add_function_then_cleanup(
-                    SmallConstLoopUnrollPass,
-                    vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SccpPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-                );
+                pipe.add_function_then_cleanup(SmallConstLoopUnrollPass, unroll_cleanup());
                 pipe.add_module_then_cleanup(
                     FuseProducerConsumerPass,
                     vec![Box::new(CfgSimplifyPass), Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)],
@@ -1720,31 +1722,29 @@ impl OptPipeline {
                     Box::new(LicmPass),
                     Box::new(InstCombinePass),
                     Box::new(GvnPass),
-                    // One dirty-gated post-exit-threading SIMD retry (runs ONLY on functions
-                    // mutated by `LoopRotatePass`, zero overhead on untouched functions).
+                    // Retry SIMD only on functions changed by loop rotation.
                     Box::new(SimdLoopVecPass),
                     Box::new(CfgSimplifyPass),
                     Box::new(DseAdcePass),
                 ],
             );
-            pipe.add_function_then_cleanup(SwarToSimdPass, vec![Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(SwarToSimdPass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(crate::passes::byte_membership::ByteMembershipPass, vec![Box::new(LicmPass)]);
         }
-        pipe.add_function_pass(CfgSimplifyPass);
+        if level == OptLevel::Aggressive {
+            pipe.add_function_then_cleanup(CfgSimplifyPass, vec![Box::new(InstCombinePass), Box::new(SroaMem2RegPass)]);
+        } else {
+            pipe.add_function_pass(CfgSimplifyPass);
+        }
         pipe.add_function_pass(DseAdcePass);
         if level == OptLevel::Aggressive {
-            // Dirty-gate trailing O3 cleanup (including Sccp/CfgSimplify/DseAdce so unfolded
-            // constant branches left by late InstCombine/GVN/SROA collapse immediately without
-            // re-sweeping untouched functions).
+            // Dirty-gate trailing O3 cleanup so unfolded constant branches and SROA/unroll-exposed
+            // zeroed heap allocations collapse cleanly without re-sweeping untouched functions.
             pipe.add_function_then_cleanup(
                 InstCombinePass,
-                vec![
-                    Box::new(SroaMem2RegPass),
-                    Box::new(GvnPass),
-                    Box::new(SccpPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
-                ],
+                vec![Box::new(SroaMem2RegPass), Box::new(GvnPass), Box::new(SccpPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(SroaMem2RegPass), Box::new(DseAdcePass)],
             );
+            pipe.add_module_then_cleanup(AllocZeroedFoldPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_pass(TailRecPass);
@@ -1754,6 +1754,7 @@ impl OptPipeline {
                 ColdSlotPromotePass,
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
+            pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_module_then_cleanup(
                 crate::passes::FramelessFastPathSplitPass,
                 vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
@@ -1773,9 +1774,8 @@ impl OptPipeline {
                 vec![Box::new(LoopRotatePass), Box::new(CfgSimplifyPass), Box::new(GvnPass), Box::new(DseAdcePass)],
             );
         }
-        // Run SLP vectorization AFTER `ColdSlotPromotePass` and `NarrowLoopArrayPass` so wide
-        // vector stores/loads never inhibit late SROA / cold-slot scalar promotion of structs
-        // like `VecDeque` (`head`/`len` zero-init).
+        // Run SLP after cold-slot promotion and array narrowing so wide
+        // stores never inhibit scalar promotion of structures like VecDeque.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_function_then_cleanup(
                 SlpVectorizePass,
@@ -1791,14 +1791,14 @@ impl OptPipeline {
         }
         // Collapse newly nounwind invokes before merging drop glue.
         pipe.add_module_pass(InvokeToCallPass);
-        pipe.add_module_then_cleanup(
-            SwitchLutPass,
-            vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-        );
+        pipe.add_module_then_cleanup(SwitchLutPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);
+        if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
+            pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
+        }
         pipe.add_function_pass(MaterializeColdBlocksPass);
     }
 
@@ -2277,7 +2277,7 @@ fn pass_needs_module_effects(name: &str) -> bool {
         "gvn"
             | "licm"
             | "dse-adce"
-            | "heap-opt"
+            | "heap-opt" | "format-opt"
             | "stack-coloring"
             | "load-join"
             | "buffer-append-batch"
@@ -2308,7 +2308,7 @@ fn pass_needs_readonly_funcs(name: &str) -> bool {
 
 #[inline]
 fn pass_needs_heap_opt_summary(name: &str) -> bool {
-    matches!(name, "heap-opt" | "cold-slot-promote")
+    matches!(name, "heap-opt" | "cold-slot-promote" | "format-opt")
 }
 
 fn compute_defined_func_sigs(module: &Module) -> FxHashMap<FuncId, Signature> {

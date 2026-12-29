@@ -23,12 +23,13 @@ use crate::emit::{
 };
 use crate::emit::artifacts::CoreTargetMachine;
 use crate::lto::{
-    WzThinData, dedup_cross_partition_rodata, dedup_identical_partition_functions_with_max_rounds,
-    effective_partition_opt_level, gc_and_reinternalize_partitions, gc_dead_module_items,
-    hide_non_exported_exe_symbols, import_immutable_rodata_into_partitions,
-    import_thin_functions_with_dll, internalize_partition_module,
-    mark_partition_non_addr_taken_unnamed_addr, merge_and_icf_post_late_partitions,
-    module_inst_weight, recompute_partitions_extern_nounwind,
+    WzThinData, compute_partitions_extern_effects, dedup_cross_partition_rodata,
+    dedup_identical_partition_functions_with_max_rounds, effective_partition_opt_level,
+    gc_and_reinternalize_partitions, gc_dead_module_items, hide_non_exported_exe_symbols,
+    import_immutable_rodata_into_partitions, import_thin_functions_with_dll,
+    internalize_partition_module, mark_partition_non_addr_taken_unnamed_addr,
+    merge_and_icf_post_late_partitions, module_inst_weight,
+    recompute_partitions_extern_nounwind,
 };
 use crate::lto::rlib_scan::format_temp_artifact_path;
 use crate::module::CoreModule as WzModule;
@@ -985,6 +986,13 @@ pub fn emit_partitions_parallel(
         }
     }
 
+    let pre_early_effects = if tm.opt_level != OptLevel::None && n >= 2 {
+        let pre_nw = thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.as_deref());
+        compute_partitions_extern_effects(&partitions, pre_nw, 2)
+    } else {
+        None
+    };
+
     let mut work_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = partitions
         .into_iter()
         .enumerate()
@@ -996,12 +1004,15 @@ pub fn emit_partitions_parallel(
     work_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let post_early_nounwind: Option<Arc<FxHashSet<String>>>;
+    let mut post_early_effects: Option<Arc<FxHashMap<String, wz_opt::analysis::FnEffectSummary>>> =
+        None;
     let (ready_for_emit, post_early_roots_owned, post_early_ext_roots): (
         Vec<(usize, usize, IrModule, WzModuleMeta)>,
         Option<std::collections::HashSet<String>>,
         Option<FxHashSet<String>>,
     ) = if tm.opt_level != OptLevel::None {
             let pre_early_nounwind = thin_ctx.and_then(|(td, _, _)| td.extern_nounwind.clone());
+            let pre_early_effects_ref = &pre_early_effects;
             let pending_early = Mutex::new(
                 work_items
                     .into_iter()
@@ -1048,6 +1059,9 @@ pub fn emit_partitions_parallel(
                                 meta.apply_to(&mut wz_mod);
                                 let part_opt =
                                     effective_partition_opt_level(&wz_mod.ir, tm.opt_level);
+                                let _fx_guard = wz_opt::analysis::alias_scope::push_scoped_extern_effects(
+                                    pre_early_effects_ref.clone(),
+                                );
                                 tm.optimize_module_post_lto_early_with_extern_nounwind(
                                     &mut wz_mod,
                                     part_opt,
@@ -1123,8 +1137,12 @@ pub fn emit_partitions_parallel(
                         }
                     }
                 }
-                recompute_partitions_extern_nounwind(&post_early, &[], 6)
+                let nw = recompute_partitions_extern_nounwind(&post_early, &[], 6);
+                post_early_effects =
+                    compute_partitions_extern_effects(&post_early, nw.as_deref(), 2);
+                nw
             } else {
+                post_early_effects = pre_early_effects;
                 pre_early_nounwind
             };
             let mut items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_early
@@ -1186,6 +1204,9 @@ pub fn emit_partitions_parallel(
                             meta.apply_to(&mut wz_mod);
                             let part_opt =
                                 effective_partition_opt_level(&wz_mod.ir, tm.opt_level);
+                            let _fx_guard = wz_opt::analysis::alias_scope::push_scoped_extern_effects(
+                                post_early_effects.clone(),
+                            );
                             tm.optimize_module_post_lto_late_with_extern_nounwind(
                                 &mut wz_mod,
                                 part_opt,
@@ -1392,6 +1413,9 @@ pub fn emit_partitions_parallel(
                             if tm.opt_level != OptLevel::None {
                                 let part_opt =
                                     effective_partition_opt_level(&wz_mod.ir, tm.opt_level);
+                                let _fx_guard = wz_opt::analysis::alias_scope::push_scoped_extern_effects(
+                                    post_early_effects.clone(),
+                                );
                                 tm.optimize_module_post_lto_late_with_extern_nounwind(
                                     &mut wz_mod,
                                     part_opt,

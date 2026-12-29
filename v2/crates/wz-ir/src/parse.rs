@@ -3160,7 +3160,7 @@ fn resolve_function(
         pgo_block_counts: Vec::new(),
         pgo_edge_counts: Vec::new(),
         pgo_cfg_hash: pf.pgo_cfg_hash,
-        locs: Vec::new(),
+        locs: Vec::new(), alias_scopes: None,
     };
 
     // Create blocks

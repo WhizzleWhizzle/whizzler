@@ -715,6 +715,7 @@ fn inline_into_caller(
                 caller,
                 callee,
                 &summary,
+                call_bb,
                 &call_inst,
                 invoke_targets,
                 caller_pad,
@@ -798,7 +799,7 @@ fn inline_into_caller(
             }
             let is_single_caller_hot_sret_tiny = cfg.level == OptLevel::Aggressive && !caller_is_recursive && !is_same_scc && !caller.meta.cold && !callee.meta.cold && call_site_tier == Tier::Hot && !summary.is_drop_glue && caller_site_count_early == 1 && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && callee.sig.sret_index() == Some(0) && caller_non_cold_insts <= 850 && callee_inst_count <= 1800 && call_arg_operands(caller, &call_inst).first().is_some_and(|&a| crate::analysis::ptr_base_slot(caller, ValueId::new(a)).is_some());
             let is_single_caller_sret_leaf_early = cfg.level == OptLevel::Aggressive && (!caller_is_recursive || callee_stack_bytes <= 128) && !is_same_scc && !caller.meta.cold && !callee.meta.cold && call_site_tier == Tier::Hot && !summary.is_drop_glue && !summary.has_fp_ops && !summary.has_invoke_or_dealloc && caller_site_count_early == 1 && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && callee.sig.sret_index() == Some(0) && caller_non_cold_insts <= 1100 && callee_inst_count <= 900 && call_arg_operands(caller, &call_inst).first().is_some_and(|&a| crate::analysis::ptr_base_slot(caller, ValueId::new(a)).is_some());
-            let caller_inlined_cap = if is_single_caller_sret_leaf_early || is_single_caller_hot_sret_tiny { max_caller_inlined.max(4000) } else if cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && caller_site_count_early <= 2 && same_caller_sites <= 2 && ((callee_inst_count <= 220 && (callee.sig.sret_index() == Some(0) || callee.sig.params.contains(&TypeId::PTR))) || (matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && callee_inst_count <= 320 && callee.sig.params.contains(&TypeId::PTR) && callee.sig.returns.contains(&TypeId::PTR))) && caller_non_cold_insts <= 1800 { max_caller_inlined.max(2400) } else if is_hot_3caller_leaf_early || is_single_caller_hot_large_ptr_early || (cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && caller_site_count_early <= 2 && callee_inst_count <= 240 && caller_non_cold_insts <= 1400 && (callee.sig.sret_index() == Some(0) || callee.sig.params.contains(&TypeId::PTR))) { max_caller_inlined.max(2000) } else { max_caller_inlined };
+            let caller_inlined_cap = if is_single_caller_sret_leaf_early || is_single_caller_hot_sret_tiny { max_caller_inlined.max(4000) } else if cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && same_caller_sites <= 2 && ((caller_site_count_early <= 4 && callee_inst_count <= 72 && callee.sig.sret_index() == Some(0)) || (caller_site_count_early <= 2 && ((callee_inst_count <= 220 && (callee.sig.sret_index() == Some(0) || callee.sig.params.contains(&TypeId::PTR))) || (matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && callee_inst_count <= 320 && callee.sig.params.contains(&TypeId::PTR) && callee.sig.returns.contains(&TypeId::PTR))))) && caller_non_cold_insts <= 3500 { max_caller_inlined.max(2400) } else if is_hot_3caller_leaf_early || is_single_caller_hot_large_ptr_early || (cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !summary.is_drop_glue && !summary.has_itanium_eh && !summary.has_seh && caller_site_count_early <= 2 && callee_inst_count <= 240 && caller_non_cold_insts <= 1400 && (callee.sig.sret_index() == Some(0) || callee.sig.params.contains(&TypeId::PTR))) { max_caller_inlined.max(2000) } else { max_caller_inlined };
             let used_tiny_followup = added_insts + callee_inst_count > caller_inlined_cap
                 && is_tiny_call_free_leaf
                 && tiny_leaf_followup_added + callee_inst_count <= 512;
@@ -837,10 +838,7 @@ fn inline_into_caller(
 
             let has_local_slot_arg = call_arg_operands(caller, &call_inst)
                 .iter().any(|&raw_arg| crate::analysis::ptr_base_slot(caller, ValueId::new(raw_arg)).is_some());
-            let unescapes_local_slot_leaf = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
-                && !caller.meta.cold && callee.meta.inline_hint
-                && !summary.is_drop_glue && !summary.has_calls && !summary.has_invoke_or_dealloc
-                && callee_inst_count <= 96 && has_local_slot_arg;
+            let unescapes_local_slot_leaf = inline_alias::allow_cold_hint_leaf(matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive), caller.meta.cold, callee.meta.inline_hint, summary.is_drop_glue, summary.has_calls, summary.has_invoke_or_dealloc, has_local_slot_arg, matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private), caller_site_count_early, callee_inst_count);
 
             let pgo_site_count = if caller.pgo_entry_count.is_some() {
                 caller.pgo_block_count(call_bb).or(caller.pgo_entry_count)
@@ -863,12 +861,12 @@ fn inline_into_caller(
             // unless inlining a small call-free `#[inline]` leaf unescapes a local `StackSlot`
             // (e.g. `Skip::next` -> `Enumerate::nth`) so SROA can promote the hot loop's state,
             // or PGO allows single-caller internal / size-reducing cold inlining.
-            if call_site_tier == Tier::Cold
+            if (callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline && !unescapes_local_slot_leaf) || (call_site_tier == Tier::Cold
                 && !unescapes_local_slot_leaf
                 && !pgo_cold_allow
                 && ((summary.is_drop_glue
                     && (summary.has_calls || summary.has_invoke_or_dealloc))
-                    || callee_inst_count > 30)
+                    || callee_inst_count > 30))
             {
                 continue;
             }
@@ -1063,9 +1061,7 @@ fn inline_into_caller(
                         || (non_cold_insts <= if is_single_caller_hot_sret_tiny { 1200 } else { 750 } && callee_inst_count <= if is_single_caller_hot_sret_tiny { 1800 } else { 1100 })
                         || is_single_caller_hot_large_ptr
                 } else {
-                    call_site_tier == Tier::Default
-                        && ((non_cold_insts <= 450 && callee_inst_count <= 550 && caller_non_cold_insts <= 900)
-                            || (non_cold_insts <= 680 && callee_inst_count <= 1050 && caller_non_cold_insts <= 260))
+                    call_site_tier == Tier::Default && inline_alias::single_caller_default_ok(non_cold_insts, callee_inst_count, caller_non_cold_insts, summary.has_fp_ops, summary.is_drop_glue, is_cold_heavy)
                 };
                 let is_tiny_cold_call_leaf = cfg.level == OptLevel::Aggressive
                     && (call_site_tier == Tier::Hot
@@ -1146,11 +1142,76 @@ fn inline_into_caller(
                 } else {
                     MAX_CALLER_TOTAL_INSTS_DEFAULT
                 };
-                let is_small_default_helper = call_site_tier == Tier::Default
-                    && (callee_inst_count <= if caller_site_count <= 1 { 60 } else { 32 } || is_tiny_cold_call_leaf)
+                let is_inline_fast_path_helper = cfg.level == OptLevel::Aggressive
+                    && call_site_tier != Tier::Cold
+                    && !caller.meta.cold
+                    && !caller_is_recursive
+                    && !is_same_scc
+                    && !recursive_funcs.contains(&callee_id)
                     && !summary.is_drop_glue
-                    && caller_non_cold_insts + non_cold_insts <= 900;
+                    && callee.meta.inline_hint
+                    && summary.has_calls
+                    && !has_non_cold_calls
+                    && cold_insts > 0
+                    && !callee_has_loop
+                    && non_cold_insts <= 32
+                    && callee_inst_count <= 110
+                    && caller_non_cold_insts <= 1400;
+                let is_fast_path_drop_glue = cfg.level == OptLevel::Aggressive
+                    && call_site_tier != Tier::Cold
+                    && !caller.meta.cold
+                    && !caller_is_recursive
+                    && !is_same_scc
+                    && summary.is_drop_glue
+                    && !has_non_cold_calls
+                    && !callee_has_loop
+                    && non_cold_insts <= 24
+                    && callee_inst_count <= 64
+                    && caller_non_cold_insts <= 1200;
+                let is_guarded_local_drop = cfg.level == OptLevel::Aggressive
+                    && call_site_tier != Tier::Cold
+                    && !caller.meta.cold
+                    && !caller_is_recursive
+                    && !is_same_scc
+                    && summary.is_drop_glue
+                    && has_local_slot_arg
+                    && !callee_has_loop
+                    && callee_inst_count <= 40
+                    && caller_non_cold_insts <= 1200
+                    && (inline_eh::entry_has_early_ret(callee)
+                        || (callee_inst_count <= 36
+                            && non_cold_calls <= 1
+                            && !summary.has_itanium_eh
+                            && !summary.has_seh
+                            && callee.sig.params.len() == 1));
+                let is_guarded_dealloc_drop = inline_alias::is_small_guarded_dealloc_drop(
+                    matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive),
+                    call_site_tier, caller.meta.cold, caller_is_recursive, is_same_scc,
+                    summary.is_drop_glue, summary.has_invoke_or_dealloc, summary.has_switch,
+                    summary.has_itanium_eh || summary.has_seh, callee_has_loop,
+                    inline_eh::entry_has_early_ret(callee), non_cold_calls, callee_inst_count,
+                    caller_non_cold_insts,
+                );
+                let is_small_default_helper = call_site_tier == Tier::Default
+                    && (callee_inst_count <= if caller_site_count <= 1 { 60 } else { 32 }
+                        || is_tiny_cold_call_leaf
+                        || is_inline_fast_path_helper
+                        || is_fast_path_drop_glue
+                        || is_guarded_local_drop
+                        || is_guarded_dealloc_drop)
+                    && (!summary.is_drop_glue || is_fast_path_drop_glue || is_guarded_local_drop || is_guarded_dealloc_drop)
+                    && caller_non_cold_insts + non_cold_insts <= if is_inline_fast_path_helper || is_fast_path_drop_glue || is_guarded_local_drop { 1400 } else { 900 };
+                let is_hot_leaf_or_alloc_ctor = inline_alias::is_hot_leaf_or_alloc_ctor(
+                    callee, cfg.level == OptLevel::Aggressive, call_site_tier, caller.meta.cold,
+                    caller_is_recursive, is_same_scc, callee.meta.inline_hint, summary.is_drop_glue, summary.has_calls,
+                    summary.has_fp_ops, summary.has_invoke_or_dealloc,
+                    summary.has_itanium_eh || summary.has_seh, callee_has_loop,
+                    callee.sig.sret_index().is_some(), has_local_slot_arg, call_arg_operands(caller, &call_inst).get(1..).map_or(0, |a| a.iter().filter(|&&x| const_int_of(caller, ValueId::new(x)).is_some()).count().min(255) as u8),
+                    non_cold_calls, non_cold_insts, callee_inst_count, caller_non_cold_insts,
+                );
+                let is_small_wrapper_hint = inline_alias::is_small_wrapper_hint_callee(cfg.level == OptLevel::Aggressive, call_site_tier, caller.meta.cold, caller_is_recursive, is_same_scc, recursive_funcs.contains(&callee_id), callee.meta.inline_hint, matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private), summary.is_drop_glue, callee_has_loop, call_arg_operands(caller, &call_inst).iter().any(|&a| const_int_of(caller, ValueId::new(a)).is_some()), caller_site_count, non_cold_insts, callee_inst_count, caller_non_cold_insts);
                 let exceeds_total_cap = if is_tiny_call_free_leaf
+                    || is_hot_leaf_or_alloc_ctor || is_small_wrapper_hint
                     || is_single_caller_hot_internal || is_single_caller_sret_leaf
                     || is_small_non_fp_default_helper
                 {
@@ -1187,6 +1248,9 @@ fn inline_into_caller(
                     16
                 };
                 let block_drop_glue_calls = summary.is_drop_glue
+                    && !is_fast_path_drop_glue
+                    && !is_guarded_local_drop
+                    && !is_guarded_dealloc_drop
                     && (summary.has_calls || summary.has_invoke_or_dealloc)
                     && callee_inst_count > drop_glue_inst_limit;
                 if block_drop_glue_calls && (caller_live_insts > 40 || (is_drop_glue_name(&caller.name) && summary.has_switch && callee_inst_count > 30)) {
@@ -1208,12 +1272,23 @@ fn inline_into_caller(
                 // helpers at `Tier::Hot` so hot-loop parsers such as serde's `parse_str`
                 // do not lose cold-error discounting, except huge cold-heavy panic-dense
                 // helpers with non-cold calls such as `deserialize_struct` / `serialize_entry`).
+                let is_small_leaf_switch = cfg.level == OptLevel::Aggressive
+                    && call_site_tier != Tier::Cold
+                    && !caller.meta.cold
+                    && callee.meta.inline_hint
+                    && summary.has_switch
+                    && !summary.has_calls
+                    && !callee_has_loop
+                    && !summary.is_drop_glue
+                    && non_cold_insts <= 64
+                    && callee_inst_count <= 96;
                 let is_large_switch_callee = (caller_site_count >= 2
                     && call_site_tier != Tier::Hot
                     && !is_rec_hint_helper
                     && !is_small_rec_leaf_loop
                     && !is_rodata_const_slice_loop
                     && !is_sret_const_helper && !is_sret_fwd_wrapper
+                    && !is_small_leaf_switch
                     && (summary.max_switch_cases >= 6
                         || (summary.has_switch && callee_inst_count > 120)))
                     || is_single_caller_large_switch;
@@ -1221,7 +1296,7 @@ fn inline_into_caller(
                     || is_small_rec_leaf_loop
                     || is_compact_hot_no_call_helper
                     || is_rodata_const_slice_loop
-                    || is_hot_fp_parser_helper || is_sret_const_helper || is_sret_fwd_wrapper
+                    || is_hot_fp_parser_helper || is_sret_const_helper || is_sret_fwd_wrapper || is_hot_leaf_or_alloc_ctor || is_small_wrapper_hint
                     || is_dual_caller_cold_call_leaf
                     || (call_site_tier == Tier::Hot
                         && callee.meta.inline_hint
@@ -1272,11 +1347,11 @@ fn inline_into_caller(
                 } else {
                     false
                 };
-                let is_compact_hot_helper = is_compact_hot_no_call_helper || is_sret_fwd_wrapper || (cfg.level == OptLevel::Aggressive && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !is_bloat_callee && !summary.is_drop_glue && !summary.has_fp_ops && !summary.has_invoke_or_dealloc && callee_has_loop && non_cold_calls <= 2 && non_cold_insts <= 95 && callee_inst_count <= 240 && ((call_site_tier == Tier::Hot && caller_site_count <= 3 && summary.cold_panic_blocks == 0 && caller_non_cold_insts <= 900) || (call_site_tier == Tier::Default && caller_site_count <= 2 && !is_cold_heavy && (70..=360).contains(&caller_non_cold_insts))));
+                let is_compact_hot_helper = is_compact_hot_no_call_helper || is_sret_fwd_wrapper || (cfg.level == OptLevel::Aggressive && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !is_bloat_callee && !summary.is_drop_glue && !summary.has_fp_ops && !summary.has_invoke_or_dealloc && callee_has_loop && non_cold_calls <= 2 && non_cold_insts <= 95 && callee_inst_count <= 240 && ((call_site_tier == Tier::Hot && caller_site_count <= 3 && (summary.cold_panic_blocks == 0 || (!has_non_cold_calls && summary.cold_panic_blocks <= 3 && callee_inst_count <= 220)) && caller_non_cold_insts <= 1600) || (call_site_tier == Tier::Default && caller_site_count <= 2 && !is_cold_heavy && (70..=360).contains(&caller_non_cold_insts))));
                 let is_hot_const_len_leaf_loop = is_rodata_const_slice_loop || (cfg.level == OptLevel::Aggressive && call_site_tier == Tier::Hot && !caller.meta.cold && !caller_is_recursive && !is_same_scc && !is_bloat_callee && !has_non_cold_calls && !summary.has_fp_ops && !summary.is_drop_glue && !summary.has_invoke_or_dealloc && callee_has_loop && caller_site_count <= 4 && non_cold_insts <= 145 && callee_inst_count <= 320 && caller_non_cold_insts <= 800 && call_arg_operands(caller, &call_inst).iter().any(|&raw_arg| const_int_of(caller, ValueId::new(raw_arg)).is_some_and(|(c, _)| (1..=32).contains(&c))));
                 let is_hot_3caller_leaf = is_hot_3caller_leaf_early && !is_bloat_callee;
                 let allow_rec_hint_discount = cfg.level == OptLevel::Aggressive
-                    && (is_rec_hint_helper || is_small_rec_leaf_loop || is_compact_hot_helper || is_hot_const_len_leaf_loop || is_sret_const_helper || is_hot_fp_parser_helper);
+                    && (is_rec_hint_helper || is_small_rec_leaf_loop || is_compact_hot_helper || is_hot_const_len_leaf_loop || is_sret_const_helper || is_hot_fp_parser_helper || is_inline_fast_path_helper || is_fast_path_drop_glue || is_hot_leaf_or_alloc_ctor || is_small_wrapper_hint);
                 let no_cold_discount = is_bloat_callee
                     || crate::optimize_for_size(cfg.level)
                     || (invoke_targets.is_some() && !callee_is_nounwind && !allow_rec_hint_discount)
@@ -1315,8 +1390,26 @@ fn inline_into_caller(
                 } else if is_default_slot_leaf_hint {
                     threshold = threshold.max(1100);
                 }
+                let is_small_hint_pure_leaf = inline_alias::is_small_hint_pure_leaf(
+                    callee, cfg.level == OptLevel::Aggressive, call_site_tier, caller.meta.cold,
+                    caller_is_recursive, is_same_scc, callee.meta.inline_hint,
+                    summary.is_drop_glue, summary.has_calls, summary.has_fp_ops,
+                    summary.has_invoke_or_dealloc, callee_has_loop, is_bloat_callee,
+                    call_arg_operands(caller, &call_inst).iter().any(|&a| const_int_of(caller, ValueId::new(a)).is_some()),
+                    callee_inst_count, caller_non_cold_insts,
+                );
+                if is_small_hint_pure_leaf { threshold = threshold.max(360); }
+                if (is_hot_leaf_or_alloc_ctor || is_small_wrapper_hint) && !is_bloat_callee {
+                    threshold = threshold.max(960);
+                }
                 if is_tiny_cold_call_leaf && !is_bloat_callee {
                     threshold = threshold.max(360);
+                }
+                if (is_inline_fast_path_helper || is_small_leaf_switch) && !is_bloat_callee {
+                    threshold = threshold.max(240);
+                }
+                if (is_fast_path_drop_glue && has_local_slot_arg) || is_guarded_local_drop {
+                    threshold = threshold.max(180);
                 }
                 if is_single_caller_internal_eligible && !block_drop_glue_calls {
                     threshold = if is_single_caller_sret_leaf { threshold.max(11000) } else if is_single_caller_hot_sret_tiny { threshold.max(8500) } else if is_single_caller_hot_large_ptr { threshold.max(4900) } else { threshold.max(4400) };
@@ -1428,6 +1521,11 @@ fn inline_into_caller(
                     && !is_hot_const_len_leaf_loop
                     && !is_sret_const_helper && !is_hot_fp_parser_helper
                     && !is_hot_3caller_leaf
+                    && !is_inline_fast_path_helper
+                    && !is_fast_path_drop_glue
+                    && !is_guarded_local_drop
+                    && !is_small_leaf_switch
+                    && !is_small_hint_pure_leaf && !is_hot_leaf_or_alloc_ctor && !is_small_wrapper_hint
                     && ((caller_site_count >= 3
                         && penalty_insts > 80
                         && (is_cold_heavy || penalty_insts > 90))
@@ -1452,7 +1550,7 @@ fn inline_into_caller(
                 // every caller, inflating stack spills.
                 let deferred_call_penalty: u32 = if !callee.meta.inline_hint
                     && !is_compact_hot_helper
-                    && !is_sret_const_helper && !is_hot_fp_parser_helper
+                    && !is_sret_const_helper && !is_hot_fp_parser_helper && !is_hot_leaf_or_alloc_ctor
                     && !summary.is_drop_glue
                     && caller_site_count >= 4
                     && cost_insts >= 30
@@ -1708,7 +1806,7 @@ fn inline_into_caller(
             && hot_drop_followup_added < 256;
         let check_hot_followups = call_site_tier == Tier::Hot
             && cfg.level == OptLevel::Aggressive
-            && added_insts + callee_inst_count < max_caller_inlined
+            && (added_insts + callee_inst_count < max_caller_inlined || tiny_leaf_followup_added < 512)
             && newly_exposed_hot_enqueued < 16;
         if !caller_has_local_alloc || check_hot_drops || check_hot_followups {
             for raw_idx in prev_inst_len..caller.insts.len() {
@@ -1776,6 +1874,7 @@ fn inline_into_caller(
                 }
                 if let Some(target_fn) = module.defined_func(target_fid)
                     && !is_drop_glue_name(&target_fn.name)
+                    && (added_insts + callee_inst_count < max_caller_inlined || inline_alias::is_tiny_call_free_leaf_fn(target_fn))
                 {
                     call_insts.push(new_iid); *caller_callee_sites.entry(target_fid).or_insert(0) += 1;
                     newly_exposed_hot_enqueued += 1;
@@ -1930,75 +2029,12 @@ fn call_arg_operands<'a>(func: &'a Function, call_inst: &Inst) -> &'a [u32] {
     }
 }
 
-/// Inspects `unwind_bb` to verify it is a pure `cleanup=true []` Itanium `LandingPad`
-/// with no `Phi`s and at most one immediately following `ExtractResult(lp, 0)` (exception ptr).
-/// Returns `Some((lp_iid, opt_exn_extract))` if safe to split for inlined `Resume` routing.
-fn inspect_cleanup_landingpad(
-    caller: &Function,
-    unwind_bb: BlockId,
-) -> Option<(InstId, Option<(InstId, ValueId)>)> {
-    let mut iter = caller.block_insts(unwind_bb);
-    let lp_iid = iter.next()?;
-    let lp_inst = caller.insts[lp_iid.index()];
-    if lp_inst.op != Opcode::LandingPad {
-        return None;
-    }
-    let Some(EhAux::LandingPad {
-        is_cleanup: true,
-        clauses,
-        ..
-    }) = caller.aux_eh.get(lp_inst.aux as usize)
-    else {
-        return None;
-    };
-    if !clauses.is_empty() {
-        return None;
-    }
-    let lp_res = lp_inst.result;
-    if lp_res.is_invalid() {
-        return Some((lp_iid, None));
-    }
-
-    // Count all uses of `lp_res` across the entire caller.
-    let mut use_insts: Vec<InstId> = Vec::new();
-    for bi in 0..caller.blocks.len() {
-        for iid in caller.block_insts(BlockId::from_usize(bi)) {
-            let mut uses_lp = false;
-            for_each_inst_value_use(caller, &caller.insts[iid.index()], |v| {
-                if v == lp_res {
-                    uses_lp = true;
-                }
-            });
-            if uses_lp {
-                use_insts.push(iid);
-            }
-        }
-    }
-    if use_insts.is_empty() {
-        return Some((lp_iid, None));
-    }
-    if use_insts.len() == 1 {
-        let exn_iid = use_insts[0];
-        let next_iid = iter.next()?;
-        if exn_iid == next_iid {
-            let exn_inst = caller.insts[exn_iid.index()];
-            if exn_inst.op == Opcode::ExtractResult
-                && exn_inst.aux == 0
-                && exn_inst.result.is_valid()
-                && caller.value_type(exn_inst.result) == Some(TypeId::PTR)
-            {
-                return Some((lp_iid, Some((exn_iid, exn_inst.result))));
-            }
-        }
-    }
-    None
-}
-
 #[allow(clippy::too_many_arguments)]
 fn is_callee_inlinable_with_summary(
     caller: &Function,
     callee: &Function,
     summary: &CalleeSummary,
+    call_bb: BlockId,
     call_inst: &Inst,
     invoke_targets: Option<(BlockId, BlockId)>,
     caller_pad: Option<ValueId>,
@@ -2012,7 +2048,7 @@ fn is_callee_inlinable_with_summary(
     {
         return false;
     }
-    if callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline {
+    if callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline && !(callee.meta.inline_hint && !summary.has_calls && !summary.has_invoke_or_dealloc && !summary.is_drop_glue && matches!(callee.meta.linkage, Linkage::Internal | Linkage::Private) && summary.live_insts <= 32) {
         return false;
     }
     if !callee
@@ -2081,7 +2117,7 @@ fn is_callee_inlinable_with_summary(
         }
         if let Some((_, unwind_bb)) = invoke_targets
             && summary.has_resume
-            && inspect_cleanup_landingpad(caller, unwind_bb).is_none()
+            && inline_eh::inspect_cleanup_landingpad(caller, call_bb, unwind_bb).is_none()
         {
             return false;
         }
@@ -2442,51 +2478,13 @@ fn inline_call_site(
                 .block_insts(BlockId::from_usize(bi))
                 .any(|iid| callee.insts[iid.index()].op == Opcode::Resume)
         });
-    let resume_split: Option<(BlockId, BlockId, Option<ValueId>)> = if callee_has_resume {
-        let u_bb = unwind_dest.unwrap();
-        let (lp_iid, exn_opt) = inspect_cleanup_landingpad(caller, u_bb)
-            .expect("is_callee_inlinable verified cleanup landingpad");
-        let unwind_cont_bb = caller.create_block();
-        caller.blocks[unwind_cont_bb.index()].cold = caller.blocks[u_bb.index()].cold;
-        caller.blocks[unwind_cont_bb.index()].region = caller.blocks[u_bb.index()].region;
-        let u_tier = block_tiers
-            .get(u_bb.index())
-            .copied()
-            .unwrap_or(Tier::Cold);
-        ensure_tier_slot(block_tiers, unwind_cont_bb, u_tier);
-
-        for entry in &mut caller.branch_weights {
-            if entry.0 == u_bb {
-                entry.0 = unwind_cont_bb;
-            }
-        }
-
-        let split_after = exn_opt.map_or(lp_iid, |(exn_iid, _)| exn_iid);
-        let mut after_u = Vec::new();
-        let mut cur = caller.inst_links[split_after.index()].next;
-        while cur.is_valid() {
-            after_u.push(cur);
-            cur = caller.inst_links[cur.index()].next;
-        }
-        for iid in after_u {
-            move_inst_to_block_end(caller, iid, unwind_cont_bb);
-        }
-
-        let cont_last = caller.blocks[unwind_cont_bb.index()].last_inst;
-        if cont_last.is_valid() {
-            let term = caller.insts[cont_last.index()];
-            let mut succs: Vec<BlockId> = Vec::new();
-            caller.for_each_terminator_succ(&term, |succ| {
-                if !succs.contains(&succ) {
-                    succs.push(succ);
-                }
-            });
-            for succ in succs {
-                rename_phi_pred(caller, succ, u_bb, unwind_cont_bb);
-            }
-        }
-        append_jump(caller, u_bb, unwind_cont_bb);
-        Some((u_bb, unwind_cont_bb, exn_opt.map(|(_, v)| v)))
+    let resume_split = if callee_has_resume {
+        Some(inline_eh::split_cleanup_landingpad(
+            caller,
+            call_bb,
+            unwind_dest.unwrap(),
+            block_tiers,
+        ))
     } else {
         None
     };
@@ -2495,6 +2493,8 @@ fn inline_call_site(
     let mut resume_edges: Vec<(BlockId, ValueId)> = Vec::new();
     let mut unwind_sources: Vec<BlockId> = Vec::new();
     let mut cloned_phis: Vec<(InstId, InstId)> = Vec::new();
+    let track_alias_scopes = inline_alias::callee_needs_alias_scopes(callee);
+    let mut cloned_mem_insts: Vec<(InstId, InstId)> = Vec::new();
 
     for bi in 0..callee.blocks.len() {
         let src_bb = BlockId::from_usize(bi);
@@ -2679,12 +2679,12 @@ fn inline_call_site(
             }
 
             if cinst.op == Opcode::Resume
-                && let Some((_, unwind_cont_bb, _)) = resume_split
+                && let Some(ref rs) = resume_split
             {
                 let ops = callee.inst_raw_operands(&cinst);
                 let exn_v = val_map[ValueId::new(ops[0]).index()];
                 resume_edges.push((cur_dst_bb, exn_v));
-                append_jump(caller, cur_dst_bb, unwind_cont_bb);
+                append_jump(caller, cur_dst_bb, rs.unwind_cont_bb);
                 continue;
             }
 
@@ -2765,6 +2765,9 @@ fn inline_call_site(
             if new_res.is_valid() {
                 caller.values[new_res.index()].def = new_iid.raw();
             }
+            if track_alias_scopes && inline_alias::is_scoped_mem_op(cinst.op) {
+                cloned_mem_insts.push((ciid, new_iid));
+            }
             if is_phi {
                 cloned_phis.push((ciid, new_iid));
             }
@@ -2796,30 +2799,20 @@ fn inline_call_site(
         rewrite_phi_pred_multi(caller, u_bb, call_bb, &unwind_sources);
     }
 
-    // Wire inlined `Resume` exception pointers into `unwind_cont_bb` via a Phi.
-    if let Some((u_bb, unwind_cont_bb, Some(orig_exn))) = resume_split
-        && !resume_edges.is_empty()
-    {
-        let mut words = Vec::with_capacity((resume_edges.len() + 1) * 2);
-        words.push(u_bb.raw());
-        words.push(orig_exn.raw());
-        for (r_bb, r_exn) in resume_edges {
-            words.push(r_bb.raw());
-            words.push(r_exn.raw());
-        }
-        let (ops_start, ops_len) = caller.push_operands(&words);
-        let next_iid = caller.insts.len() as u32;
-        let phi_vid = caller.alloc_value(next_iid, TypeId::PTR, ValueFlags::NONE);
-        replace_all_uses_with(caller, orig_exn, phi_vid);
-        let phi = Inst {
-            op: Opcode::Phi,
-            flags: InstFlags::NONE,
-            aux: 0,
-            ops_start,
-            ops_len,
-            result: phi_vid,
-        };
-        insert_at_block_top(caller, unwind_cont_bb, phi);
+    // Wire inlined `Resume` exception pointers, selectors, and leading phis into `unwind_cont_bb`.
+    if let Some(rs) = resume_split {
+        inline_eh::wire_resume_phis(caller, rs, callee_entry, &resume_edges);
+    }
+
+    // Propagate scoped-`noalias` metadata for callee `NO_ALIAS` pointer params and nested scopes.
+    if track_alias_scopes {
+        inline_alias::propagate_inlined_alias_scopes(
+            caller,
+            callee,
+            callee_entry,
+            &block_map,
+            &cloned_mem_insts,
+        );
     }
 
     // Clone branch_weights and non-param value_ranges from callee.
@@ -2894,6 +2887,10 @@ fn inline_call_site(
 #[path = "inline_clone.rs"]
 mod inline_clone;
 use inline_clone::*;
+#[path = "inline_eh.rs"]
+mod inline_eh;
+#[path = "inline_alias.rs"]
+mod inline_alias;
 
 #[cfg(test)]
 mod tests {

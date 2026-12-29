@@ -46,6 +46,7 @@ enum VecHandle {
 
 struct AppendStep {
     grow_bb: BlockId,
+    grow_on_true: bool,
     write_bb: BlockId,
     check_start: InstId,
     branch_iid: InstId,
@@ -252,6 +253,12 @@ fn coalesce_const_vec_appends_inner(
         return false;
     }
 
+    // Apply profile edits in one pass, and only for chains actually rewritten.
+    enum WeightEdit {
+        Remove,
+        Swap,
+    }
+    let mut edits = FxHashMap::default();
     let mut changed = false;
     for chain_bbs in chains {
         let chain: Vec<&AppendStep> = chain_bbs.iter().map(|b| &step_by_check[b]).collect();
@@ -260,10 +267,28 @@ fn coalesce_const_vec_appends_inner(
         }
         if apply_coalesce_chain(func, &chain) {
             changed = true;
+            if !func.branch_weights.is_empty() {
+                // The fused check always takes the true edge to grow.
+                if !chain[0].grow_on_true {
+                    edits.insert(chain_bbs[0], WeightEdit::Swap);
+                }
+                for &bb in &chain_bbs[1..] {
+                    edits.insert(bb, WeightEdit::Remove);
+                }
+            }
         }
     }
 
     if changed {
+        func.branch_weights
+            .retain_mut(|(bb, yes, no)| match edits.get(bb) {
+                Some(WeightEdit::Remove) => false,
+                Some(WeightEdit::Swap) => {
+                    std::mem::swap(yes, no);
+                    true
+                }
+                None => true,
+            });
         func.recompute_cfg();
     }
     changed
@@ -687,6 +712,7 @@ fn match_append_step(
 
     Some(AppendStep {
         grow_bb,
+        grow_on_true,
         write_bb,
         check_start,
         branch_iid,
@@ -1327,6 +1353,15 @@ mod tests {
 
     #[test]
     fn coalesces_consecutive_const_vec_pushes_and_slices_bit_exact() {
+        check_coalesced_appends(false);
+    }
+
+    #[test]
+    fn preserves_cold_growth_weights_when_the_first_check_is_reversed() {
+        check_coalesced_appends(true);
+    }
+
+    fn check_coalesced_appends(reverse_first: bool) {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut mb = ModuleBuilder::new(target);
         let grow_buf_data = mb.add_data("GROW_BUF", 8, DataSection::Bss, vec![0u8; 64]);
@@ -1411,14 +1446,23 @@ mod tests {
                     Chunk::Byte(_) => 1u64,
                     Chunk::Rodata(n) => n as u64,
                 };
-                let need = if k == 1 {
+                let reversed = reverse_first && cur_bb == entry;
+                let condition = if reversed {
+                    fb.icmp(ICmpPred::Ne, cap, len)
+                } else if k == 1 {
                     fb.icmp(ICmpPred::Eq, cap, len)
                 } else {
                     let avail = fb.binop(Opcode::Sub, InstFlags::NONE, cap, len);
                     let ck = fb.const_int(TypeId::I64, u128::from(k));
                     fb.icmp(ICmpPred::Ult, avail, ck)
                 };
-                fb.branch(need, grow_bb, write_bb);
+                if reversed {
+                    fb.branch(condition, write_bb, grow_bb);
+                    fb.set_branch_weight(cur_bb, 2000, 1);
+                } else {
+                    fb.branch(condition, grow_bb, write_bb);
+                    fb.set_branch_weight(cur_bb, 1, 2000);
+                }
 
                 fb.switch_to_block(grow_bb);
                 let ck_g = fb.const_int(TypeId::I64, u128::from(k));
@@ -1464,6 +1508,7 @@ mod tests {
         let emit_idx = opt.functions.iter().position(|f| f.id == fid).unwrap();
         let mut f = opt.functions[emit_idx].clone();
         assert!(coalesce_const_vec_appends(&mut f, Some(&opt), &cfg));
+        assert_eq!(f.branch_weights, [(BlockId::new(0), 1, 2000)]);
         opt.functions[emit_idx] = f;
         verify_module(&opt).unwrap();
 

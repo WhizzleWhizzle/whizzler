@@ -8,8 +8,9 @@ use wz_ir::{BlockId, InstFlags, Opcode, TypeId, ValueId};
 use wz_regalloc::{Constraint, Operand, VReg};
 
 use super::Lower;
-use crate::enc::{A64Inst, AddSubOp, BitfieldOp, CarryOp, LdStOp, Shift, Size};
+use crate::enc::{A64Inst, AddSubOp, BitfieldOp, CarryOp, Cond, Gpr, LdStOp, LogicImmOp, Shift, Size};
 use crate::vcode::MKind;
+use crate::CodegenError;
 
 /// Maps `(load_ty, sext_dst_ty)` to the exact AArch64 sign-extending load opcode.
 #[inline]
@@ -281,6 +282,154 @@ impl<'a> Lower<'a> {
             _ => None,
         }
     }
+
+    /// Snapshots `val` as holding live NZCV flags with condition `cond` so downstream
+    /// `ExtractResult(..., 1)`, `Branch`, `Select`, and `Not(i1)` can reuse the flags
+    /// directly and let dead-instruction elimination drop redundant `cset`s.
+    #[inline]
+    pub(crate) fn record_live_flags(&mut self, val: ValueId, cond: Cond) {
+        if !self.is_o0 {
+            self.live_flags_state = Some((val, cond, self.vc.insts.len()));
+        }
+    }
+
+    /// Forwards live NZCV flags from a multi-value producer (`AddOverflow`, `SubOverflow`,
+    /// `MulOverflow`, `AtomicCmpXchg`, `AddCarry`, `SubBorrow`) to its lane-1 boolean
+    /// `ExtractResult(pair, 1)` when all intervening machine instructions preserve NZCV.
+    #[inline]
+    pub(crate) fn propagate_pair_live_flags(&mut self, pair: ValueId, res: ValueId) {
+        if self.is_o0 {
+            return;
+        }
+        let Some((cval, cond, start_len)) = self.live_flags_state else {
+            return;
+        };
+        if cval == pair
+            && start_len <= self.vc.insts.len()
+            && self.vc.insts[start_len..]
+                .iter()
+                .all(|vi| super::mkind_preserves_nzcv(&vi.kind))
+        {
+            self.live_flags_state = Some((res, cond, start_len));
+        }
+    }
+
+    /// Lowers unsigned 32-bit or 64-bit `MulOverflow(x, 1 << k)` (`1 <= k < bits`) using
+    /// `lsl lo, x, #k` + `tst x, #hi_mask` + `cset ne` instead of `mov` + `mul` + `umulh` + `cmp`.
+    pub(crate) fn try_lower_pow2_umul_overflow(
+        &mut self,
+        bits: u8,
+        a: ValueId,
+        b: ValueId,
+        res: ValueId,
+    ) -> Result<Option<(VReg, VReg)>, CodegenError> {
+        if bits != 64 && bits != 32 {
+            return Ok(None);
+        }
+        let mask = if bits == 64 { u64::MAX } else { 0xffff_ffff };
+        let pow2_k = |v: ValueId| -> Option<u8> {
+            let c = (self.const_int(v)? as u64) & mask;
+            if c >= 2 && c.is_power_of_two() {
+                let k = c.trailing_zeros() as u8;
+                (k < bits).then_some(k)
+            } else {
+                None
+            }
+        };
+        let (x, k) = if let Some(k) = pow2_k(b) {
+            (a, k)
+        } else if let Some(k) = pow2_k(a) {
+            (b, k)
+        } else {
+            return Ok(None);
+        };
+        let size = super::int::sz(bits);
+        let rx = self.reg(x)?;
+        let lo = self.rr(|d, s| A64Inst::lsl_imm(size, d, s, k), rx);
+        let hi_mask = if bits == 64 {
+            !((1u64 << (64 - k)) - 1)
+        } else {
+            u64::from(!((1u32 << (32 - k)) - 1))
+        };
+        self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, size, Gpr::ZR, o.ug(rx), hi_mask).unwrap());
+        let ovf = self.cset(Cond::Ne);
+        self.record_live_flags(res, Cond::Ne);
+        Ok(Some((lo, ovf)))
+    }
+
+    /// Returns `true` if integer value `v` (of width `sb`) is already provably
+    /// zero-extended within `db` bits (`0 <= v < (1 << db)`), allowing `Trunc`
+    /// to skip emitting a redundant `and w, w, #(2^db - 1)` mask.
+    pub(crate) fn already_zero_extended_to(&self, v: ValueId, sb: u8, db: u8) -> bool {
+        self.already_zero_extended_rec(v, sb, db, 3)
+    }
+
+    fn already_zero_extended_rec(&self, v: ValueId, sb: u8, db: u8, depth: u8) -> bool {
+        if db == 0 || db >= 64 || depth == 0 {
+            return false;
+        }
+        let dst_mask = (1u64 << db) - 1;
+        if let Some(c) = self.ir_const_int(v) {
+            return c <= u128::from(dst_mask);
+        }
+        let Some(def) = self.def_inst(v) else {
+            return false;
+        };
+        let ops = self.f.inst_raw_operands(def);
+        match def.op {
+            Opcode::ConstZero => true,
+            Opcode::ICmp | Opcode::FCmp => true,
+            Opcode::And if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                self.already_zero_extended_rec(b, sb, db, depth - 1)
+                    || self.already_zero_extended_rec(a, sb, db, depth - 1)
+            }
+            Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                self.already_zero_extended_rec(a, sb, db, depth - 1)
+                    && self.already_zero_extended_rec(b, sb, db, depth - 1)
+            }
+            Opcode::LShr if ops.len() >= 2 => self
+                .ir_const_int(ValueId::new(ops[1]))
+                .is_some_and(|sh| sh < u128::from(sb) && (sb as u128 - sh) <= u128::from(db)),
+            Opcode::ZExt if !ops.is_empty() => {
+                super::int_bits(self.ty(ValueId::new(ops[0]))).is_some_and(|ib| ib <= db)
+            }
+            Opcode::Select if ops.len() >= 3 => {
+                let (t, f) = (ValueId::new(ops[1]), ValueId::new(ops[2]));
+                self.already_zero_extended_rec(t, sb, db, depth - 1)
+                    && self.already_zero_extended_rec(f, sb, db, depth - 1)
+            }
+            Opcode::Phi => {
+                let mut saw = false;
+                let mut all_ok = true;
+                self.f.for_each_phi_incoming(def, |_, inc| {
+                    if !all_ok || inc == v {
+                        return;
+                    }
+                    saw = true;
+                    if !self.already_zero_extended_rec(inc, sb, db, depth - 1) {
+                        all_ok = false;
+                    }
+                });
+                saw && all_ok
+            }
+            Opcode::ExtractResult if def.aux == 1 && !ops.is_empty() => {
+                self.def_inst(ValueId::new(ops[0])).is_some_and(|p| {
+                    matches!(
+                        p.op,
+                        Opcode::AddOverflow
+                            | Opcode::SubOverflow
+                            | Opcode::MulOverflow
+                            | Opcode::AtomicCmpXchg
+                            | Opcode::AddCarry
+                            | Opcode::SubBorrow
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -295,6 +444,70 @@ mod tests {
 
     fn arm64_target() -> TargetSpec {
         TargetSpec::parse("aarch64-apple-darwin").unwrap()
+    }
+
+    #[test]
+    fn word_reversals_skip_only_unobserved_truncations() {
+        use crate::enc::{DataProc1Op, LogicImmOp, LogicOp};
+        use crate::isel::tests::compile_and_lower_with_opt;
+
+        for (op, ty, rev, shared) in [
+            (Opcode::Bswap, TypeId::I32, DataProc1Op::Rev, false),
+            (Opcode::BitRev, TypeId::I32, DataProc1Op::Rbit, false),
+            (Opcode::Bswap, TypeId::I32, DataProc1Op::Rev, true),
+            (Opcode::Bswap, TypeId::I16, DataProc1Op::Rev16, false),
+        ] {
+            let mut m = Module::new(arm64_target());
+            let sig = Signature::new(vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Aapcs64);
+            let fid = m.define_function("reverse", sig, None);
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb = f.create_block();
+            let ptr = f.params[0];
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(bb);
+            let x = b.load(ptr, TypeId::I64, 8);
+            let narrow = b.cast(Opcode::Trunc, x, ty);
+            let reversed = b.unop(op, wz_ir::InstFlags::NONE, narrow);
+            let mut result = b.cast(Opcode::ZExt, reversed, TypeId::I64);
+            if shared {
+                let original = b.cast(Opcode::ZExt, narrow, TypeId::I64);
+                result = b.add(result, original);
+            }
+            b.ret(&[result]);
+
+            let (l, _, _) = compile_and_lower_with_opt(&m, OptLevel::Aggressive);
+            let mut saw_rev = false;
+            let mut saw_mov = false;
+            let mut saw_mask = false;
+            for vi in &l.vcode.insts {
+                match vi.kind {
+                    MKind::Real(A64Inst::DataProc1 {
+                        op, size: Size::W, ..
+                    }) if op == rev => saw_rev = true,
+                    MKind::Real(A64Inst::LogicalShifted {
+                        op: LogicOp::Orr,
+                        size: Size::W,
+                        rn,
+                        ..
+                    }) if rn.is_zr() => saw_mov = true,
+                    MKind::Real(A64Inst::LogicalImm {
+                        op: LogicImmOp::And,
+                        ..
+                    }) => saw_mask = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_rev);
+            assert_eq!(
+                saw_mov, shared,
+                "a widened second use needs a clean upper half"
+            );
+            assert_eq!(
+                saw_mask,
+                ty == TypeId::I16,
+                "REV16 also reverses bits 31:16"
+            );
+        }
     }
 
     #[test]
@@ -406,5 +619,137 @@ mod tests {
 
         // Full compilation + regalloc verification must succeed cleanly.
         compile_module(&m, &ctx).expect("module must compile and verify regalloc");
+    }
+
+    #[test]
+    fn wave1_overflow_cas_live_flags_pow2_mul_and_zero_ext_trunc() {
+        use wz_ir::AtomicOrder;
+        use crate::enc::{Cond, CondSelOp, LogicImmOp, LogicOp};
+        use crate::isel::tests::compile_and_lower_with_opt;
+
+        // 1. AddOverflow -> ExtractResult(1) -> Branch uses live flags (`adds` + `BrFlags(Hs)`).
+        //    MulOverflow(x, 8) unsigned -> ExtractResult(1) -> Branch uses `lsl` + `tst` + `BrFlags(Ne)`
+        //    with zero `mul`/`umulh`.
+        //    AtomicCmpXchg -> ExtractResult(1) -> Not -> Branch uses `cas` + `cmp` + `BrFlags(Ne)`
+        //    with zero `mvn`.
+        let mut m = Module::new(arm64_target());
+        let sig = Signature::new(
+            vec![TypeId::I64, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        let fid = m.define_function("wave1_flags", sig, None);
+        {
+            let f = m.defined_func_mut(fid).unwrap();
+            let bb0 = f.create_block();
+            let bb1 = f.create_block();
+            let bb2 = f.create_block();
+            let bb_ok = f.create_block();
+            let bb_fail = f.create_block();
+            let (x, y, ptr) = (f.params[0], f.params[1], f.params[2]);
+            let mut b = FunctionBuilder::new(f);
+
+            b.switch_to_block(bb0);
+            let add_ov = b.int_overflow(Opcode::AddOverflow, false, x, y);
+            let sum = b.extract_result(add_ov, 0);
+            let ov1 = b.extract_result(add_ov, 1);
+            b.branch(ov1, bb_fail, bb1);
+
+            b.switch_to_block(bb1);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let mul_ov = b.int_overflow(Opcode::MulOverflow, false, sum, c8);
+            let prod = b.extract_result(mul_ov, 0);
+            let ov2 = b.extract_result(mul_ov, 1);
+            b.branch(ov2, bb_fail, bb2);
+
+            b.switch_to_block(bb2);
+            let cas = b.atomic_cmpxchg(ptr, x, prod, 8, AtomicOrder::AcqRel, AtomicOrder::Acquire, false);
+            let ok = b.extract_result(cas, 1);
+            let not_ok = b.unop(Opcode::Not, wz_ir::InstFlags::NONE, ok);
+            b.branch(not_ok, bb_fail, bb_ok);
+
+            b.switch_to_block(bb_ok);
+            b.ret(&[prod]);
+
+            b.switch_to_block(bb_fail);
+            let z = b.const_int(TypeId::I64, 0);
+            b.ret(&[z]);
+        }
+
+        let (l, _, _) = compile_and_lower_with_opt(&m, OptLevel::Aggressive);
+        let mut br_flags = Vec::new();
+        let mut saw_br_bit = false;
+        let mut saw_mul = false;
+        let mut saw_mvn = false;
+        let mut saw_cset = false;
+        for vi in &l.vcode.insts {
+            match vi.kind {
+                MKind::BrFlags { cond, .. } => br_flags.push(cond),
+                MKind::BrBit { .. } => saw_br_bit = true,
+                MKind::Real(A64Inst::DataProc3 { .. }) => saw_mul = true,
+                MKind::Real(A64Inst::LogicalShifted {
+                    op: LogicOp::Orn, ..
+                }) => saw_mvn = true,
+                MKind::Real(A64Inst::CondSelect {
+                    op: CondSelOp::Csinc,
+                    rn,
+                    rm,
+                    ..
+                }) if rn.is_zr() && rm.is_zr() => saw_cset = true,
+                _ => {}
+            }
+        }
+        assert_eq!(br_flags, vec![Cond::Hs, Cond::Ne, Cond::Ne]);
+        assert!(!saw_br_bit, "live flags should replace BrBit/tbnz on overflow/CAS");
+        assert!(!saw_mul, "power-of-2 unsigned MulOverflow must use lsl+tst, not mul/umulh");
+        assert!(!saw_mvn, "Not(i1) on live flags must invert cond directly, not emit mvn");
+        assert!(!saw_cset, "dead cset feeding only BrFlags must be eliminated");
+
+        // 2. Phi(ConstInt(0), ICmp) -> Trunc(i8 -> i1) must skip redundant `and w, #1`.
+        let mut m2 = Module::new(arm64_target());
+        let sig2 = Signature::new(
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Aapcs64,
+        );
+        let fid2 = m2.define_function("wave1_zext_phi", sig2, None);
+        {
+            let f = m2.defined_func_mut(fid2).unwrap();
+            let b0 = f.create_block();
+            let b1 = f.create_block();
+            let b2 = f.create_block();
+            let bm = f.create_block();
+            let (x, y) = (f.params[0], f.params[1]);
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(b0);
+            let z64 = b.const_int(TypeId::I64, 0);
+            let nz = b.icmp(ICmpPred::Ne, x, z64);
+            b.branch(nz, b1, b2);
+
+            b.switch_to_block(b1);
+            let cmp = b.icmp(ICmpPred::Uge, y, z64);
+            let cmp8 = b.cast(Opcode::ZExt, cmp, TypeId::I8);
+            b.jump(bm);
+
+            b.switch_to_block(b2);
+            let zero8 = b.const_int(TypeId::I8, 0);
+            b.jump(bm);
+
+            b.switch_to_block(bm);
+            let (_, phi) = b.phi(TypeId::I8, &[(b1, cmp8), (b2, zero8)]);
+            let tr = b.cast(Opcode::Trunc, phi, TypeId::I1);
+            b.ret(&[tr]);
+        }
+        let (l2, _, _) = compile_and_lower_with_opt(&m2, OptLevel::Aggressive);
+        let saw_and1 = l2.vcode.insts.iter().any(|vi| {
+            matches!(
+                vi.kind,
+                MKind::Real(A64Inst::LogicalImm {
+                    op: LogicImmOp::And,
+                    ..
+                })
+            )
+        });
+        assert!(!saw_and1, "Trunc(Phi(0, ZExt(ICmp)), i1) must skip redundant `and w, #1`");
     }
 }

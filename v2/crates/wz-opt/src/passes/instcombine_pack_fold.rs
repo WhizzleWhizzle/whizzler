@@ -147,8 +147,12 @@ pub(super) fn try_fold_or_repack(
             return Some(Action::ReplaceWithValue(x1));
         }
     }
-    None
+    repack::identity(func, bits, a, b).map(Action::ReplaceWithValue)
 }
+
+#[path = "instcombine_repack.rs"]
+mod repack;
+pub(super) use repack::fold_small_slot_memcpy_loads;
 
 // A shift by the word width is poison, even for zero. A mask bounds
 // the count but does not make a poison operand defined.
@@ -1097,7 +1101,7 @@ mod tests {
     use crate::passes::{DseAdcePass, InstCombinePass};
     use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig};
 
-    fn run_ic_and_dce(func: &mut wz_ir::Function, target: TargetSpec) {
+    pub(super) fn run_ic_and_dce(func: &mut wz_ir::Function, target: TargetSpec) {
         let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
         let mut cache = FunctionAnalysisCache::new();
         let p1 = InstCombinePass.run(func, None, &cfg, &mut cache).unwrap();

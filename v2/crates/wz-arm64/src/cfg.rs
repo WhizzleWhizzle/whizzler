@@ -856,35 +856,35 @@ pub fn build_with_opt_and_scratch(
         {
             return false;
         }
-        // Keep a compact direct fast latch adjacent to its loop header (including across a
-        // critical-edge split block `hdr -> S_fast -> fast_latch`) even when a multi-block
-        // candidate-verify detour's mismatch tail also merges into `fast_latch`.
-        let header_for_cur = if is_loop_header[cur_b] {
-            Some(cur_b)
-        } else if blocks_ref[cur_b].ir.is_none()
-            && blocks_ref[cur_b].preds.len() == 1
-            && is_loop_header[blocks_ref[cur_b].preds[0] as usize]
-        {
-            Some(blocks_ref[cur_b].preds[0] as usize)
-        } else {
-            None
-        };
+        // Keep a compact direct fast latch adjacent to its branching in-loop block
+        // (including across a critical-edge split block `pred -> S_fast -> fast_latch`)
+        // when every sibling successor is an unweighted non-triangle detour (requiring
+        // exit/call detour status when `br` is not itself the loop header).
+        let branch_for_cur =
+            if blocks_ref[cur_b].loop_depth == d && blocks_ref[cur_b].succs.len() >= 2 {
+                Some(cur_b)
+            } else if blocks_ref[cur_b].ir.is_none() && blocks_ref[cur_b].preds.len() == 1 {
+                let p = blocks_ref[cur_b].preds[0] as usize;
+                (blocks_ref[p].loop_depth == d && blocks_ref[p].succs.len() >= 2).then_some(p)
+            } else {
+                None
+            };
         if d > 0
             && is_direct_backedge_or_latch[s]
             && ir_is_small[s]
-            && let Some(h) = header_for_cur
-            && blocks_ref[h].loop_depth == d
-            && blocks_ref[h].succs.len() >= 2
-            && blocks_ref[h].succs.iter().all(|&alt| {
+            && let Some(br) = branch_for_cur
+            && blocks_ref[br].succs.iter().all(|&alt| {
                 let ai = alt as usize;
                 ai == cur_b
                     || ai == s
-                    || !(is_direct_backedge_or_latch[ai]
-                        || (blocks_ref[ai].preds.len() == 1
-                            && blocks_ref[ai].succs.len() == 1
-                            && blocks_ref[ai].succs[0] == s as u32
-                            && ir_is_small[ai]
-                            && !has_loop_exit_or_call[ai]))
+                    || (edge_weights.get(&(br as u32, alt)).copied().unwrap_or(0) == 0
+                        && (is_loop_header[br] || has_loop_exit_or_call[ai])
+                        && !(is_direct_backedge_or_latch[ai]
+                            || (blocks_ref[ai].preds.len() == 1
+                                && blocks_ref[ai].succs.len() == 1
+                                && blocks_ref[ai].succs[0] == s as u32
+                                && ir_is_small[ai]
+                                && !has_loop_exit_or_call[ai])))
             })
         {
             return false;
@@ -1003,6 +1003,16 @@ pub fn build_with_opt_and_scratch(
                 && scratch.placed[blocks_ref[cur].succs[0] as usize]
             {
                 Some(blocks_ref[cur].preds[0] as usize)
+            } else if cur_depth > 0
+                && blocks_ref[cur].succs.iter().any(|&s| {
+                    scratch.placed[s as usize] && blocks_ref[s as usize].loop_depth >= cur_depth
+                })
+                && blocks_ref[cur]
+                    .succs
+                    .iter()
+                    .any(|&s| !scratch.placed[s as usize] && !blocks_ref[s as usize].cold)
+            {
+                Some(cur)
             } else {
                 None
             };
@@ -1899,5 +1909,63 @@ mod tests {
                 "unexpected real IR block {b} placed between hdr ({m_hdr}) and fast_latch ({m_latch})"
             );
         }
+    }
+
+    #[test]
+    fn in_loop_non_header_fast_latch_precedes_match_detour() {
+        use wz_ir::{FunctionBuilder, InstFlags, Module, Signature};
+
+        // Mirrors `regex_automata::meta::stopat::hybrid_try_search_half_fwd`:
+        // `hdr` -> `check` (non-header) branches between `detour` (can exit or continue to
+        // `fast_latch`) and direct `fast_latch -> hdr`. `fast_latch` must follow `check`.
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::I64], CallingConv::Aapcs64);
+        let fid = m.define_function("hybrid_dfa_layout", sig, None);
+        let f = m.defined_func_mut(fid).unwrap();
+        let (entry, hdr, slow, check, detour, match_exit, match_cont, fast_latch, exit) = (
+            f.create_block(), f.create_block(), f.create_block(), f.create_block(),
+            f.create_block(), f.create_block(), f.create_block(), f.create_block(), f.create_block(),
+        );
+        let [n, tag] = [f.params[0], f.params[1]];
+        {
+            let mut fb = FunctionBuilder::new(f);
+            fb.switch_to_block(entry);
+            let (z, one) = (fb.const_int(TypeId::I64, 0), fb.const_int(TypeId::I64, 1));
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let is_unk = fb.icmp(ICmpPred::Eq, i, n);
+            fb.branch(is_unk, slow, check);
+            fb.switch_to_block(slow);
+            let s1 = fb.binop(Opcode::Add, InstFlags::NONE, i, one);
+            fb.jump(check);
+            fb.switch_to_block(check);
+            let (_, cur_i) = fb.phi(TypeId::I64, &[(hdr, i), (slow, s1)]);
+            let tagged = fb.icmp(ICmpPred::Ne, tag, z);
+            fb.branch(tagged, detour, fast_latch);
+            fb.switch_to_block(detour);
+            let quit = fb.icmp(ICmpPred::Eq, cur_i, tag);
+            fb.branch(quit, match_exit, match_cont);
+            fb.switch_to_block(match_exit);
+            fb.ret(&[cur_i]);
+            fb.switch_to_block(match_cont);
+            let _m1 = fb.binop(Opcode::Add, InstFlags::NONE, cur_i, one);
+            fb.jump(fast_latch);
+            fb.switch_to_block(fast_latch);
+            let next_i = fb.binop(Opcode::Add, InstFlags::NONE, cur_i, one);
+            let done = fb.icmp(ICmpPred::Sge, next_i, n);
+            fb.branch(done, exit, hdr);
+            fb.add_phi_incoming(i_phi, fast_latch, next_i);
+            fb.switch_to_block(exit);
+            fb.ret(&[z]);
+        }
+        let cfg = build_with_opt(f, OptLevel::Default).expect("build cfg");
+        let (m_check, m_latch, m_detour) = (
+            cfg.ir_to_m[check.index()].unwrap(),
+            cfg.ir_to_m[fast_latch.index()].unwrap(),
+            cfg.ir_to_m[detour.index()].unwrap(),
+        );
+        assert!(m_check < m_latch && m_latch < m_detour, "expected check ({m_check}) < fast_latch ({m_latch}) < detour ({m_detour})");
     }
 }

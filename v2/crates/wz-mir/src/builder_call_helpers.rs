@@ -95,26 +95,64 @@ impl super::WzBuilder<'_, '_> {
         ))
     }
 
-    /// Marks a loaded pointer scalar with `ValueFlags::NON_NULL` when its rustc ABI
-    /// `valid_range` excludes `0` (matching `load_operand`'s `Scalar` path for `ScalarPair`).
-    pub(super) fn apply_scalar_nonnull(&mut self, loaded: WzValue, scalar: rustc_abi::Scalar) {
-        if !scalar.is_always_valid(self.cx)
-            && matches!(scalar.primitive(), rustc_abi::Primitive::Pointer(_))
-            && !scalar.valid_range(self.cx).contains(0)
-            && let WzValue::Ssa { func, val, .. } = loaded
-        {
+    /// Attaches a non-wrapping, strictly-narrower Rust ABI `WrappingRange` to an integer SSA value.
+    pub(super) fn apply_int_range(&mut self, val: WzValue, range: rustc_abi::WrappingRange) {
+        if range.start > range.end {
+            return;
+        }
+        if let WzValue::Ssa { func, val: vid, .. } = val {
             let mut st = self.cx.state.borrow_mut();
             if let Some(f) = st.module.defined_func_mut(func)
-                && let Some(meta) = f.values.get_mut(val.index())
-                && meta.ty == TypeId::PTR
+                && let Some(meta) = f.value_meta(vid)
+                && let Some(bits) = meta.ty.int_bits()
             {
-                meta.flags = meta.flags.union(ValueFlags::NON_NULL);
+                let claimed = meta.flags.contains(ValueFlags::IS_PARAM)
+                    || f.inst_links
+                        .get(meta.def as usize)
+                        .is_some_and(|l| l.block.is_valid());
+                if !claimed {
+                    return;
+                }
+                let max_val = if bits == 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << bits) - 1
+                };
+                if range.end <= max_val && (range.start > 0 || range.end < max_val) {
+                    f.set_value_range(vid, wz_ir::ValueRange::new(range.start, range.end));
+                }
             }
         }
     }
 
-    /// Propagates rustc ABI `NonNull` return metadata (`ArgAttribute::NonNull` or non-zero
-    /// scalar pointer `valid_range`) onto direct or pair `TypeId::PTR` call/invoke results.
+    /// Marks a loaded pointer scalar with `ValueFlags::NON_NULL` or an integer scalar with
+    /// `func.value_ranges` when its rustc ABI `valid_range` is strictly narrower than full width.
+    pub(super) fn apply_scalar_nonnull(&mut self, loaded: WzValue, scalar: rustc_abi::Scalar) {
+        if scalar.is_always_valid(self.cx) {
+            return;
+        }
+        let range = scalar.valid_range(self.cx);
+        match scalar.primitive() {
+            rustc_abi::Primitive::Pointer(_) if !range.contains(0) => {
+                if let WzValue::Ssa { func, val, .. } = loaded {
+                    let mut st = self.cx.state.borrow_mut();
+                    if let Some(f) = st.module.defined_func_mut(func)
+                        && let Some(meta) = f.values.get_mut(val.index())
+                        && meta.ty == TypeId::PTR
+                    {
+                        meta.flags = meta.flags.union(ValueFlags::NON_NULL);
+                    }
+                }
+            }
+            rustc_abi::Primitive::Int(..) => {
+                self.apply_int_range(loaded, range);
+            }
+            _ => {}
+        }
+    }
+
+    /// Propagates rustc ABI `NonNull` and integer `valid_range` return metadata onto direct or
+    /// pair call/invoke results.
     pub(super) fn apply_call_return_nonnull<'tcx>(
         &mut self,
         fn_abi: Option<&rustc_target::callconv::FnAbi<'tcx, rustc_middle::ty::Ty<'tcx>>>,
@@ -127,6 +165,11 @@ impl super::WzBuilder<'_, '_> {
             !sc.is_always_valid(self.cx)
                 && matches!(sc.primitive(), rustc_abi::Primitive::Pointer(_))
                 && !sc.valid_range(self.cx).contains(0)
+        };
+        let scalar_int_range = |sc: rustc_abi::Scalar| -> Option<rustc_abi::WrappingRange> {
+            (!sc.is_always_valid(self.cx)
+                && matches!(sc.primitive(), rustc_abi::Primitive::Int(..)))
+            .then(|| sc.valid_range(self.cx))
         };
         let mark_ptr = |module: &mut Module, v: WzValue| {
             if let WzValue::Ssa { func, val, .. } = v
@@ -147,34 +190,51 @@ impl super::WzBuilder<'_, '_> {
                 if nonnull {
                     let mut st = self.cx.state.borrow_mut();
                     mark_ptr(&mut st.module, ret);
+                } else if let rustc_abi::BackendRepr::Scalar(sc) = abi.ret.layout.backend_repr
+                    && let Some(vr) = scalar_int_range(sc)
+                {
+                    self.apply_int_range(ret, vr);
                 }
             }
             rustc_target::callconv::PassMode::Pair(a_attrs, b_attrs) => {
-                let (sc_a, sc_b) = match abi.ret.layout.backend_repr {
-                    rustc_abi::BackendRepr::ScalarPair { a, b, .. } => {
-                        (scalar_ptr_nonnull(a), scalar_ptr_nonnull(b))
-                    }
-                    _ => (false, false),
+                let (sc_a, sc_b, rng_a, rng_b) = match abi.ret.layout.backend_repr {
+                    rustc_abi::BackendRepr::ScalarPair { a, b, .. } => (
+                        scalar_ptr_nonnull(a),
+                        scalar_ptr_nonnull(b),
+                        scalar_int_range(a),
+                        scalar_int_range(b),
+                    ),
+                    _ => (false, false, None, None),
                 };
                 let nn_a =
                     a_attrs.contains(rustc_target::callconv::ArgAttribute::NonNull) || sc_a;
                 let nn_b =
                     b_attrs.contains(rustc_target::callconv::ArgAttribute::NonNull) || sc_b;
-                if (nn_a || nn_b)
+                if (nn_a || nn_b || rng_a.is_some() || rng_b.is_some())
                     && let WzValue::Agg(agg_id) = ret
                 {
-                    let mut st = self.cx.state.borrow_mut();
-                    let elems: Option<(WzValue, WzValue)> = st
-                        .agg_vals
-                        .get(agg_id.0 as usize)
-                        .filter(|av| av.elems.len() == 2)
-                        .map(|av| (av.elems[0], av.elems[1]));
+                    let elems: Option<(WzValue, WzValue)> = {
+                        let st = self.cx.state.borrow();
+                        st.agg_vals
+                            .get(agg_id.0 as usize)
+                            .filter(|av| av.elems.len() == 2)
+                            .map(|av| (av.elems[0], av.elems[1]))
+                    };
                     if let Some((e0, e1)) = elems {
-                        if nn_a {
-                            mark_ptr(&mut st.module, e0);
+                        if nn_a || nn_b {
+                            let mut st = self.cx.state.borrow_mut();
+                            if nn_a {
+                                mark_ptr(&mut st.module, e0);
+                            }
+                            if nn_b {
+                                mark_ptr(&mut st.module, e1);
+                            }
                         }
-                        if nn_b {
-                            mark_ptr(&mut st.module, e1);
+                        if let Some(vr) = rng_a {
+                            self.apply_int_range(e0, vr);
+                        }
+                        if let Some(vr) = rng_b {
+                            self.apply_int_range(e1, vr);
                         }
                     }
                 }

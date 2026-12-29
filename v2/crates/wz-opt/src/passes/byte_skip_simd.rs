@@ -229,7 +229,7 @@ fn is_loop_invariant(func: &Function, v: ValueId, loop_blocks: &FxHashSet<BlockI
     let Some(meta) = func.value_meta(v) else {
         return false;
     };
-    if meta.flags.contains(ValueFlags::IS_PARAM) || meta.flags.contains(ValueFlags::CONST) {
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
         return true;
     }
     let def_iid = meta.def as usize;

@@ -1,6 +1,9 @@
 //! Global Value Numbering (GVN), dominator-scoped CSE, and memory-versioned
 //! redundant load forwarding (`06-wz-opt.md` §3.3).
 
+#[path = "gvn_bool.rs"]
+mod gvn_bool;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
@@ -101,6 +104,7 @@ pub(crate) struct MemEntry {
     pub(crate) ty: TypeId,
     pub(crate) val: ValueId,
     pub(crate) const_mem: Option<MemConst>,
+    pub(crate) iid: InstId,
 }
 
 enum EdgeFact {
@@ -131,6 +135,7 @@ struct GvnScratch {
     div_marks: Vec<usize>,
     divs_to_clear_exact: Vec<ValueId>,
     rems_to_rewrite: Vec<(InstId, TypeId, ValueId, ValueId, u128)>,
+    ovf: super::gvn_overflow::OvfGvnState,
     known_bools: FxHashMap<ValueId, bool>,
     bool_undo: Vec<(ValueId, Option<bool>)>,
     bool_marks: Vec<usize>,
@@ -165,6 +170,7 @@ impl GvnScratch {
         self.div_marks.clear();
         self.divs_to_clear_exact.clear();
         self.rems_to_rewrite.clear();
+        self.ovf.clear();
         self.known_bools.clear();
         self.bool_undo.clear();
         self.bool_marks.clear();
@@ -201,6 +207,7 @@ impl GvnScratch {
         self.div_marks.clear();
         self.divs_to_clear_exact.clear();
         self.rems_to_rewrite.clear();
+        self.ovf.reset_and_trim();
         self.known_bools.clear();
         self.bool_undo.clear();
         self.bool_marks.clear();
@@ -514,6 +521,7 @@ impl FunctionPass for GvnPass {
             div_marks,
             divs_to_clear_exact,
             rems_to_rewrite,
+            ovf,
             known_bools,
             bool_undo,
             bool_marks,
@@ -534,6 +542,7 @@ impl FunctionPass for GvnPass {
             worklist,
         } = scratch;
 
+        let mut select_use_rewrites: Vec<(InstId, ValueId, ValueId)> = Vec::new();
         worklist.push(WalkEvent::Enter(BlockId::new(0), None));
 
         while let Some(ev) = worklist.pop() {
@@ -553,6 +562,7 @@ impl FunctionPass for GvnPass {
                             }
                         }
                     }
+                    ovf.leave_scope();
                     if let Some(mark) = bool_marks.pop() {
                         while bool_undo.len() > mark {
                             if let Some((v, prev)) = bool_undo.pop() {
@@ -599,22 +609,24 @@ impl FunctionPass for GvnPass {
                 WalkEvent::Enter(bb, edge_pred) => {
                     scope_marks.push(undo_log.len());
                     div_marks.push(div_undo.len());
+                    ovf.enter_scope();
                     bool_marks.push(bool_undo.len());
                     const_marks.push(const_undo.len());
                     cmp_marks.push(cmp_undo.len());
 
                     match edge_pred {
                         Some(EdgeFact::Bool(cond, truth)) => {
-                            let prev = known_bools.insert(cond, truth);
-                            bool_undo.push((cond, prev));
-                            if let Some(key) = val_to_cmp_key.get(&cond).cloned() {
-                                let prev_k = known_cmps.insert(key.clone(), truth);
-                                cmp_undo.push((key.clone(), prev_k));
-                                if let Some(inv) = invert_icmp_key(&key) {
-                                    let prev_inv = known_cmps.insert(inv.clone(), !truth);
-                                    cmp_undo.push((inv, prev_inv));
-                                }
-                            }
+                            gvn_bool::record_peeled_bool_facts(
+                                func,
+                                replacements,
+                                cond,
+                                truth,
+                                known_bools,
+                                bool_undo,
+                                val_to_cmp_key,
+                                known_cmps,
+                                cmp_undo,
+                            );
                             branch_eq_facts.clear();
                             extract_branch_eq_consts(
                                 func,
@@ -769,7 +781,8 @@ impl FunctionPass for GvnPass {
                             continue;
                         }
 
-                        // Record dominated `Switch`-case equality constant rewrites for non-Phi uses.
+                        // Record dominated `Switch`-case equality constant rewrites and
+                        // dominated `Select` use-site rewrites for non-Phi uses.
                         if !known_consts.is_empty() {
                             for_each_inst_value_use(func, &inst, |u| {
                                 let ur = resolve_val(replacements, u);
@@ -778,17 +791,22 @@ impl FunctionPass for GvnPass {
                                 }
                             });
                         }
+                        gvn_bool::record_dominated_select_uses(
+                            func, inst_id, &inst, replacements, known_bools, known_consts,
+                            val_to_cmp_key, known_cmps, &mut select_use_rewrites,
+                        );
 
                         // 1b. Fold dominated Select or Branch using dominating branch predicates.
                         if inst.op == Opcode::Select && inst.result.is_valid() {
                             let ops = func.inst_raw_operands(&inst);
                             if ops.len() >= 3 {
                                 let c = resolve_val(replacements, ValueId::new(ops[0]));
-                                if let Some(truth) = lookup_known_bool(
+                                if let Some(truth) = gvn_bool::lookup_peeled_known_bool(
                                     func,
                                     replacements,
                                     c,
                                     known_bools,
+                                    known_consts,
                                     val_to_cmp_key,
                                     known_cmps,
                                 ) {
@@ -808,11 +826,12 @@ impl FunctionPass for GvnPass {
                                 let c = resolve_val(replacements, ValueId::new(ops[0]));
                                 let then_bb = BlockId::new(ops[1]);
                                 let else_bb = BlockId::new(ops[2]);
-                                if let Some(truth) = lookup_known_bool(
+                                if let Some(truth) = gvn_bool::lookup_peeled_known_bool(
                                     func,
                                     replacements,
                                     c,
                                     known_bools,
+                                    known_consts,
                                     val_to_cmp_key,
                                     known_cmps,
                                 ) {
@@ -907,6 +926,7 @@ impl FunctionPass for GvnPass {
                                             ty: res_ty,
                                             val: inst.result,
                                             const_mem: None,
+                                            iid: inst_id,
                                         });
                                     }
                                 }
@@ -928,17 +948,9 @@ impl FunctionPass for GvnPass {
                                         ensure_decomp(decomp_cache, func, module, ptr);
                                         mem_state.retain(|e| {
                                             e.ptr != ptr
-                                                && alias_cached(
-                                                    func,
-                                                    module,
-                                                    &escapes,
-                                                    &param_safe,
-                                                    decomp_cache,
-                                                    ptr,
-                                                    size_u64,
-                                                    e.ptr,
-                                                    e.size,
-                                                ) == AliasResult::NoAlias
+                                                && (crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
+                                                    || crate::analysis::scoped_noalias(func, inst_id, e.iid)
+                                                    || alias_cached(func, module, &escapes, &param_safe, decomp_cache, ptr, size_u64, e.ptr, e.size) == AliasResult::NoAlias)
                                         });
                                         if mem_state.len() >= MAX_MEM_STATE {
                                             mem_state.drain(..MAX_MEM_STATE / 4);
@@ -949,6 +961,7 @@ impl FunctionPass for GvnPass {
                                             ty: val_ty,
                                             val,
                                             const_mem: mem_const_of(func, val, size_u64),
+                                            iid: inst_id,
                                         });
                                     } else {
                                         mem_state.clear();
@@ -1022,6 +1035,7 @@ impl FunctionPass for GvnPass {
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
                                                 || ptr_is_heap_alloc(func, module, e.ptr)
+                                                || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                                 || ptr_base_safe_noalias_param(
                                                     func,
                                                     &param_safe,
@@ -1043,6 +1057,7 @@ impl FunctionPass for GvnPass {
                                         }
                                         mem_state.retain(|e| {
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                                || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                                 || ((ptr_is_heap_alloc(func, module, e.ptr)
                                                     || ptr_base_safe_noalias_param(
                                                         func,
@@ -1107,6 +1122,7 @@ impl FunctionPass for GvnPass {
                                                 e.ptr,
                                             );
                                             ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                                || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                                 || heap_esc == Some(EscapeKind::NoEscape)
                                                 || ((callee_arg_mem_only
                                                     || ptr_base_slot(func, e.ptr).is_some_and(|s| {
@@ -1222,6 +1238,7 @@ impl FunctionPass for GvnPass {
                             Opcode::IndirectCall | Opcode::TailCall => {
                                 mem_state.retain(|e| {
                                     ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
+                                        || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                 });
                                 continue;
                             }
@@ -1241,17 +1258,9 @@ impl FunctionPass for GvnPass {
                                     let len_alias = len_opt.unwrap_or(0);
                                     ensure_decomp(decomp_cache, func, module, dst);
                                     mem_state.retain(|e| {
-                                        alias_cached(
-                                            func,
-                                            module,
-                                            &escapes,
-                                            &param_safe,
-                                            decomp_cache,
-                                            dst,
-                                            len_alias,
-                                            e.ptr,
-                                            e.size,
-                                        ) == AliasResult::NoAlias
+                                        crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
+                                            || crate::analysis::scoped_noalias(func, inst_id, e.iid)
+                                            || alias_cached(func, module, &escapes, &param_safe, decomp_cache, dst, len_alias, e.ptr, e.size) == AliasResult::NoAlias
                                     });
                                     if inst.op == Opcode::Memset
                                         && let Some(len_u64) = len_opt
@@ -1272,6 +1281,7 @@ impl FunctionPass for GvnPass {
                                             const_mem: Some(MemConst::FillByte(
                                                 (fill_bits & 0xFF) as u8,
                                             )),
+                                            iid: inst_id,
                                         });
                                     }
                                 }
@@ -1404,6 +1414,27 @@ impl FunctionPass for GvnPass {
                             }
                         }
 
+                        // 2c. Reuse dominating `*Overflow(a, b)` lane 0 for plain `Add`/`Sub`/`Mul`.
+                        if let Some((ty, ovf_pair)) = ovf.lookup_plain(func, &inst, replacements) {
+                            let ext_key = ExprKey::PureOp {
+                                op: Opcode::ExtractResult,
+                                ty,
+                                flags: InstFlags::NONE,
+                                aux: 0,
+                                ops: KeyOps::Inline([ovf_pair, ValueId::INVALID, ValueId::INVALID], 1),
+                                shuffle: None,
+                            };
+                            if let Some(&leader) = expr_table.get(&ext_key) {
+                                replacements[inst.result.index()] = Some(leader);
+                                dead_insts.push(inst_id);
+                            } else {
+                                ovf.extracts.push((inst_id, ovf_pair));
+                                expr_table.insert(ext_key.clone(), inst.result);
+                                undo_log.push(ext_key);
+                            }
+                            continue;
+                        }
+
                         // 3. Pure expression value numbering.
                         if let Some(key) = build_expr_key(func, &inst, replacements)
                             && inst.result.is_valid()
@@ -1421,6 +1452,7 @@ impl FunctionPass for GvnPass {
                             } else {
                                 expr_table.insert(key.clone(), inst.result);
                                 undo_log.push(key);
+                                ovf.record_overflow(func, &inst, replacements);
                             }
                         }
                     }
@@ -1494,9 +1526,11 @@ impl FunctionPass for GvnPass {
         }
 
         if dead_insts.is_empty() && branches_to_fold.is_empty() && !pre_cfg_changed && rems_to_rewrite.is_empty()
+            && !ovf.has_rewrites()
             && !hoisted_div
             && eq_const_rewrites.is_empty()
             && phi_const_rewrites.is_empty()
+            && select_use_rewrites.is_empty()
         {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -1514,63 +1548,16 @@ impl FunctionPass for GvnPass {
             }
         }
 
-        // Materialize `rem(x, C) -> x - q * C` rewrites before applying replacements.
-        for (rem_iid, ty, raw_x, raw_q, c) in rems_to_rewrite.drain(..) {
-            let x = resolve_val(replacements, raw_x);
-            let q = resolve_val(replacements, raw_q);
-            // Soundness: clear `InstFlags::EXACT` on `q` so `x - q * C` cannot inherit
-            // poison when `x % C != 0`.
-            if let Some(def_idx) = func
-                .value_meta(q)
-                .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
-                .map(|m| m.def as usize)
-                && def_idx < func.insts.len()
-            {
-                let f = &mut func.insts[def_idx].flags;
-                *f = InstFlags(f.raw() & !InstFlags::EXACT.raw());
-            }
-            let rem_res = func.insts[rem_iid.index()].result;
-            let c_val = insert_const_int_before(func, rem_iid, ty, c);
-            let prod_id = func.insts.len() as u32;
-            let prod_v = func.alloc_value(prod_id, ty, ValueFlags::NONE);
-            let (m_start, m_len) = func.push_operands(&[q.raw(), c_val.raw()]);
-            func.insert_inst_before(
-                rem_iid,
-                Inst {
-                    op: Opcode::Mul,
-                    flags: InstFlags::NONE,
-                    result: prod_v,
-                    ops_start: m_start,
-                    ops_len: m_len,
-                    aux: 0,
-                },
-            );
-            let sub_id = func.insts.len() as u32;
-            let sub_v = func.alloc_value(sub_id, ty, ValueFlags::NONE);
-            let (s_start, s_len) = func.push_operands(&[x.raw(), prod_v.raw()]);
-            func.insert_inst_before(
-                rem_iid,
-                Inst {
-                    op: Opcode::Sub,
-                    flags: InstFlags::NONE,
-                    result: sub_v,
-                    ops_start: s_start,
-                    ops_len: s_len,
-                    aux: 0,
-                },
-            );
-            if replacements.len() < func.values.len() {
-                replacements.resize(func.values.len(), None);
-            }
-            replacements[rem_res.index()] = Some(sub_v);
-            dead_insts.push(rem_iid);
-        }
+        // Materialize `rem(x, C) -> x - q * C` and `*Overflow` lane-0 rewrites before applying replacements.
+        super::gvn_overflow::materialize_rem_rewrites(func, rems_to_rewrite, replacements, dead_insts);
+        ovf.apply_rewrites(func, replacements);
 
         // Apply all canonical replacements safely (never modifying raw align/slot/block words).
         if !dead_insts.is_empty() {
             apply_replacements(func, replacements);
             batch_unlink_insts_clean(func, dead_insts);
         }
+        gvn_bool::apply_dominated_select_uses(func, replacements, &mut select_use_rewrites);
 
         // Apply dominator-scoped `Switch`-case constant replacements.
         if !eq_const_rewrites.is_empty() || !phi_const_rewrites.is_empty() {
@@ -1915,14 +1902,15 @@ fn intersect_pred_mem_states(
             });
             if in_all {
                 if all_exact {
-                    common.push(entry);
+                    let mut merged = entry;
+                    if !preds[1..].iter().all(|&p| mem_states[p.index()].as_deref().is_some_and(|v| v.iter().any(|o| o.iid == entry.iid))) {
+                        merged.iid = InstId::INVALID;
+                    }
+                    common.push(merged);
                 } else {
                     common.push(MemEntry {
-                        ptr: entry.ptr,
-                        size: entry.size,
-                        ty: TypeId::VOID,
-                        val: ValueId::INVALID,
-                        const_mem: entry.const_mem,
+                        ptr: entry.ptr, size: entry.size, ty: TypeId::VOID, val: ValueId::INVALID,
+                        const_mem: entry.const_mem, iid: InstId::INVALID,
                     });
                 }
             }
@@ -2743,11 +2731,12 @@ fn extract_branch_eq_consts(
                 let Some(pred) = ICmpPred::from_u16(inst.aux) else {
                     continue;
                 };
+                let lhs = resolve_val(replacements, ValueId::new(ops[0]));
+                let rhs = resolve_val(replacements, ValueId::new(ops[1]));
+                gvn_bool::extract_range_implied_eq_const(func, replacements, pred, truth, lhs, rhs, out);
                 if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
                     continue;
                 }
-                let lhs = resolve_val(replacements, ValueId::new(ops[0]));
-                let rhs = resolve_val(replacements, ValueId::new(ops[1]));
                 let Some((key, c_val)) = (if let Some((c, _)) = const_int_of(func, rhs) {
                     if const_int_of(func, lhs).is_some() {
                         None

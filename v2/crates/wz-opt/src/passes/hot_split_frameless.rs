@@ -882,8 +882,15 @@ pub(super) fn try_frameless_fast_path_split(
             if reach.first().copied() != Some(t) || in_reach[0] || reach.len() > 48 {
                 return None;
             }
-            // Reject if `reach` loops back to `t` itself.
-            if cfg.preds(t).iter().any(|&p| in_reach[p.index()]) {
+            // Reject if `reach` loops back to `t` itself or contains any non-cold inner loop
+            // (e.g. `quick_xml::IterState::next` state-machine loops whose call-bearing arm
+            // is hot, not a cold error path).
+            if cfg.preds(t).iter().any(|&p| in_reach[p.index()])
+                || loops
+                    .loops
+                    .iter()
+                    .any(|lp| in_reach[lp.header.index()] && !func.blocks[lp.header.index()].cold)
+            {
                 return None;
             }
             let mut reach_insts = 0usize;

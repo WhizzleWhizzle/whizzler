@@ -301,6 +301,60 @@ pub(super) fn emit_fixed_asm(
     )
 }
 
+/// Use only target-wide permissions here. In particular, SHA2 or NEON alone
+/// does not imply PMULL. Rust groups the polynomial instruction with `aes`.
+pub(crate) fn native_pmull64(
+    bx: &mut WzBuilder<'_, '_>,
+    a: ValueId,
+    b: ValueId,
+) -> Option<WzValue> {
+    if bx.cx.target.arch != wz_target::Arch::AArch64
+        || !bx.cx.tcx.sess.internal_target_features.iter().any(|f| f.as_str() == "aes")
+    {
+        return None;
+    }
+    let ty = TypeId::V128_I64;
+    let product = emit_fixed_asm(
+        bx,
+        "pmull v0.1q, v1.1d, v2.1d".into(),
+        vec![
+            AsmOperandKind::LateOut { constraint: "v0".into(), ty },
+            AsmOperandKind::In { constraint: "v1".into(), value: a },
+            AsmOperandKind::In { constraint: "v2".into(), value: b },
+        ],
+        ty,
+        pure_opts(),
+    )?;
+    Some(wrap_asm_ret(bx, product, ty, WzType::Ir(TypeId::I128)))
+}
+
+/// `mnemonic` comes from the eight exact matches in the CRC intrinsic table.
+/// Keep the input and output registers allocatable for chains of CRC updates.
+pub(crate) fn native_crc32(
+    bx: &mut WzBuilder<'_, '_>,
+    mnemonic: &str,
+    crc: ValueId,
+    data: ValueId,
+    wide: bool,
+) -> Option<WzValue> {
+    if !matches!(bx.cx.target.features, wz_target::CpuFeatures::AArch64(f) if f.crc) {
+        return None;
+    }
+    let width = if wide { 'x' } else { 'w' };
+    let result = emit_fixed_asm(
+        bx,
+        format!("{mnemonic} ${{0:w}}, ${{1:w}}, ${{2:{width}}}"),
+        vec![
+            AsmOperandKind::LateOut { constraint: "reg".into(), ty: TypeId::I32 },
+            AsmOperandKind::In { constraint: "reg".into(), value: crc },
+            AsmOperandKind::In { constraint: "reg".into(), value: data },
+        ],
+        TypeId::I32,
+        pure_opts(),
+    )?;
+    Some(bx.ssa(result, TypeId::I32))
+}
+
 pub(super) fn emit_fixed_asm_void(
     bx: &mut WzBuilder<'_, '_>,
     template: String,

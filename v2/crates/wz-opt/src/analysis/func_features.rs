@@ -600,7 +600,11 @@ pub(crate) fn can_skip_pass(
     let feat = *analyses.features(func);
     match pass_name {
         "cfg-simplify" => {
-            feat.block_count == 1 && !feat.has(Opcode::Branch) && !feat.has(Opcode::Switch)
+            feat.block_count == 1
+                && !feat.has(Opcode::Branch)
+                && !feat.has(Opcode::Switch)
+                && (cfg.level == OptLevel::None
+                    || (!feat.has(Opcode::ConstZero) && !feat.has(Opcode::IntToPtr)))
         }
         "sroa-mem2reg" => feat.slot_count == 0 || !feat.has(Opcode::AddrOfSlot),
         "stack-coloring" => {
@@ -757,15 +761,43 @@ pub(crate) fn can_skip_pass(
             !analyses.has_rpo_back_edge(func)
         }
         "swar-to-simd" => {
-            !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+            if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 || optimize_for_size(cfg.level)
                 || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
-                || feat.block_count < 4
+            {
+                return true;
+            }
+            if cfg.level == OptLevel::Aggressive
+                && cfg.target.target.arch == Arch::AArch64
+                && has_module
+                && !func.aux_calls.is_empty()
+                && (feat.has(Opcode::Call) || feat.has(Opcode::Invoke))
+            {
+                return false;
+            }
+            if feat.block_count < 3 {
+                return true;
+            }
+            if feat.block_count >= 4 && feat.has(Opcode::Ctz) && feat.has(Opcode::VecExtractLane) {
+                return false;
+            }
+            if !analyses.has_rpo_back_edge(func) {
+                return true;
+            }
+            if !func.meta.cold
+                && feat.has_flag(F_BYTE_LOAD)
+                && (cfg.target.target.arch == Arch::AArch64
+                    || (feat.block_count >= 4
+                        && feat.has(Opcode::LShr)
+                        && feat.has(Opcode::Branch)))
+            {
+                return false;
+            }
+            feat.block_count < 4
                 || !func
                     .aux_consts
                     .iter()
                     .any(|c| matches!(*c, ConstData::Int(v) if (v as u64) == 0x8080_8080_8080_8080))
-                || !analyses.has_rpo_back_edge(func)
         }
         "buffer-append-batch" => {
             !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
@@ -783,7 +815,11 @@ pub(crate) fn can_skip_pass(
                 || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
                 || func.insts.len() < 4
                 || !feat.has_flag(F_TWO_NV_NARROW_LOADS)
-                || (!feat.has(Opcode::Or) && !feat.has(Opcode::Add))
+                || (!feat.has(Opcode::Or)
+                    && !feat.has(Opcode::Add)
+                    && !(feat.block_count >= 3
+                        && feat.has(Opcode::Branch)
+                        && feat.has(Opcode::ICmp)))
         }
         "carried-values" => !feat.has_flag(F_SELECT_OF_ICMP),
         "memcmp-inline" => {
@@ -810,7 +846,7 @@ pub(crate) fn can_skip_pass(
                 || !has_module
                 || feat.slot_count == 0
                 || !feat.has(Opcode::AddrOfSlot)
-                || !func.slots.iter().any(|s| (2..=96).contains(&s.size))
+                || !func.slots.iter().any(|s| (2..=128).contains(&s.size))
         }
         "narrow-loop-array" => {
             cfg.level != OptLevel::Aggressive

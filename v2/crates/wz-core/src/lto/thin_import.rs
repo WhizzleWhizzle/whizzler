@@ -1090,6 +1090,16 @@ pub(super) fn import_or_clone_data(
             Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
         );
     if is_global_vis {
+        let preserve_rodata = !src_is_dllimport
+            && sd.section == DataSection::Rodata
+            && !sd.writable
+            && sd.relocs.is_empty()
+            && !sd.bytes.is_empty()
+            && sd.bytes.len() <= MAX_CROSS_PARTITION_RODATA_BYTES
+            && !matches!(
+                sd.linkage,
+                Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+            );
         if let Some(&existing) = dst_data_by_name.get(&sd.name) {
             if src_is_dllimport
                 && dst_extern_data.contains(&existing)
@@ -1099,15 +1109,35 @@ pub(super) fn import_or_clone_data(
                     .is_some_and(|d| d.linkage != Linkage::AvailableExternally)
             {
                 dst_dllimport_data.insert(existing);
+            } else if preserve_rodata
+                && dst_extern_data.contains(&existing)
+                && !dst_dllimport_data.contains(&existing)
+                && let Some(dst_obj) = dst_ir.data_objects.get_mut(existing.index())
+                && dst_obj.bytes.is_empty()
+                && dst_obj.relocs.is_empty()
+                && dst_obj.linkage == Linkage::External
+                && dst_obj.section != DataSection::Tls
+            {
+                dst_obj.bytes = sd.bytes.clone();
+                dst_obj.section = DataSection::Rodata;
+                dst_obj.writable = false;
+                dst_obj.align = sd.align.max(1);
+                dst_obj.linkage = Linkage::AvailableExternally;
             }
             return Some(existing);
         }
         let new_did = DataId::from_usize(dst_ir.data_objects.len());
         let mut ext_obj = sd.clone();
         ext_obj.id = new_did;
-        ext_obj.linkage = Linkage::External;
-        ext_obj.bytes.clear();
-        ext_obj.relocs.clear();
+        if preserve_rodata {
+            ext_obj.linkage = Linkage::AvailableExternally;
+            ext_obj.writable = false;
+            ext_obj.align = sd.align.max(1);
+        } else {
+            ext_obj.linkage = Linkage::External;
+            ext_obj.bytes.clear();
+            ext_obj.relocs.clear();
+        }
         dst_ir.data_objects.push(ext_obj);
         dst_extern_data.insert(new_did);
         if src_is_dllimport {

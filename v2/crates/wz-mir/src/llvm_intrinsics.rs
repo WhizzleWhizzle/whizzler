@@ -420,6 +420,11 @@ pub(crate) fn try_lower_common_llvm_intrinsic(
         let crc_init = bx.coerce_ir_value(ir_args[0], TypeId::I32);
         let data_ty = if nbits == 64 { TypeId::I64 } else { TypeId::I32 };
         let data_raw = bx.coerce_ir_value(ir_args[1], data_ty);
+        if let Some(value) = crate::vendor_intrinsics::aarch64::native_crc32(
+            bx, sym_name.strip_prefix("llvm.aarch64.")?, crc_init, data_raw, nbits == 64,
+        ) {
+            return Some(CommonLlvmResult::Value(value));
+        }
         let data_init = if data_ty == TypeId::I64 {
             data_raw
         } else {

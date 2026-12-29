@@ -272,6 +272,7 @@ pub(crate) fn filter_and_seed_loop_mem_state(
                         ty: sty,
                         val: inst.result,
                         const_mem: None,
+                        iid: wz_ir::InstId::INVALID,
                     });
                     break;
                 }

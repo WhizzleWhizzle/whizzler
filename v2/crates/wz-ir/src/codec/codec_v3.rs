@@ -6,6 +6,7 @@ use super::*;
 use crate::sve::{SveData, WasmSimdOp};
 
 pub(super) const FUNC_EXT_SVE: u8 = 1 << 3;
+pub(super) const FUNC_EXT_ALIAS_SCOPES: u8 = 1 << 4;
 
 pub(super) fn encode_slots<'a>(
     w: &mut Writer,
@@ -268,6 +269,7 @@ pub(super) struct DecodedFuncExt {
     pub pgo_cfg_hash: u64,
     pub locs: Vec<(BlockId, u32)>,
     pub aux_sve: Vec<SveData>,
+    pub alias_scopes: Option<Box<crate::func::AliasScopeTable>>,
 }
 
 pub(super) fn encode_func_ext(w: &mut Writer, func: &Function) {
@@ -284,6 +286,11 @@ pub(super) fn encode_func_ext(w: &mut Writer, func: &Function) {
         }
         | if !func.aux_sve.is_empty() {
             FUNC_EXT_SVE
+        } else {
+            0
+        }
+        | if func.alias_scopes.as_ref().is_some_and(|t| !t.entries.is_empty() || !t.insts.is_empty()) {
+            FUNC_EXT_ALIAS_SCOPES
         } else {
             0
         };
@@ -336,6 +343,20 @@ pub(super) fn encode_func_ext(w: &mut Writer, func: &Function) {
             w.u32_le(sve.imm as u32);
         }
     }
+    if (ext_bits & FUNC_EXT_ALIAS_SCOPES) != 0
+        && let Some(tbl) = func.alias_scopes.as_deref()
+    {
+        w.uleb(tbl.entries.len() as u64);
+        for &bb in &tbl.entries {
+            w.uleb(bb.raw() as u64);
+        }
+        w.uleb(tbl.insts.len() as u64);
+        for &(iid, scope, noalias) in &tbl.insts {
+            w.uleb(iid.raw() as u64);
+            w.u64_le(scope);
+            w.u64_le(noalias);
+        }
+    }
 }
 
 pub(super) fn decode_func_ext(r: &mut Reader<'_>) -> Result<DecodedFuncExt, CodecError> {
@@ -347,12 +368,17 @@ pub(super) fn decode_func_ext(r: &mut Reader<'_>) -> Result<DecodedFuncExt, Code
         pgo_cfg_hash: 0,
         locs: Vec::new(),
         aux_sve: Vec::new(),
+        alias_scopes: None,
     };
     if r.remaining() == 0 {
         return Ok(out);
     }
     let ext_bits = r.u8()?;
-    let allowed = FUNC_EXT_PARAM_DEREF | FUNC_EXT_PGO_PROFILE | FUNC_EXT_LOCS | FUNC_EXT_SVE;
+    let allowed = FUNC_EXT_PARAM_DEREF
+        | FUNC_EXT_PGO_PROFILE
+        | FUNC_EXT_LOCS
+        | FUNC_EXT_SVE
+        | FUNC_EXT_ALIAS_SCOPES;
     if ext_bits == 0 || (ext_bits & !allowed) != 0 {
         return Err(CodecError::InvalidTag {
             what: "Function.ext_bits",
@@ -428,6 +454,23 @@ pub(super) fn decode_func_ext(r: &mut Reader<'_>) -> Result<DecodedFuncExt, Code
                 imm,
             });
         }
+    }
+    if (ext_bits & FUNC_EXT_ALIAS_SCOPES) != 0 {
+        let ent_count = r.read_count("func.alias_scopes.entries", 64, 1)?;
+        let mut entries = Vec::with_capacity(ent_count);
+        for _ in 0..ent_count {
+            entries.push(BlockId::new(r.uleb_u32()?));
+        }
+        let inst_count = r.read_count("func.alias_scopes.insts", MAX_INSTS, 17)?;
+        let mut insts = Vec::with_capacity(inst_count);
+        for _ in 0..inst_count {
+            let iid = InstId::new(r.uleb_u32()?);
+            let scope = r.u64_le()?;
+            let noalias = r.u64_le()?;
+            insts.push((iid, scope, noalias));
+        }
+        insts.sort_unstable_by_key(|&(id, _, _)| id.raw());
+        out.alias_scopes = Some(Box::new(crate::func::AliasScopeTable { entries, insts }));
     }
     Ok(out)
 }

@@ -2662,7 +2662,7 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.switch_to_block(exit_bb);
     }
 
-    fn range_metadata(&mut self, _load: Self::Value, _range: WrappingRange) {}
+    fn range_metadata(&mut self, load: Self::Value, range: WrappingRange) { self.apply_int_range(load, range); }
 
     fn nonnull_metadata(&mut self, load: Self::Value) {
         if let WzValue::Ssa { func, val, .. } = load {

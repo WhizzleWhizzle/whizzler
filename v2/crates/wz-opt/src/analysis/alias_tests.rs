@@ -161,9 +161,11 @@ fn escape_alias_and_effects_interprocedural() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![true, true],
             param_write_end: vec![Some(0), Some(0)],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
     assert_eq!(
@@ -173,9 +175,11 @@ fn escape_alias_and_effects_interprocedural() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![true],
             param_write_end: vec![Some(0)],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
     assert_eq!(
@@ -185,9 +189,11 @@ fn escape_alias_and_effects_interprocedural() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![false],
             param_write_end: vec![None],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
 
@@ -712,9 +718,11 @@ fn readonly_c_libcall_effect_summaries() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![true, true, true],
             param_write_end: vec![Some(0), Some(0), Some(0)],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
     assert_eq!(
@@ -724,9 +732,11 @@ fn readonly_c_libcall_effect_summaries() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![true],
             param_write_end: vec![Some(0)],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
     // `memchr` returns a pointer derived from arg 0, so arg 0 must remain captured while
@@ -738,9 +748,11 @@ fn readonly_c_libcall_effect_summaries() {
             readonly: true,
             nounwind: true,
             willreturn: true,
+            cannot_panic: true,
             nocapture_params: vec![false, true, true],
             param_write_end: vec![None, Some(0), Some(0)],
             alloc_kind: None,
+            vec_slot_safe_params: 0,
         }
     );
     assert!(!effects[&unknown_fn].readonly);
@@ -1050,5 +1062,117 @@ fn guarded_range_alias_disambiguates_movelist_and_rejects_overlap_wrap_and_signe
     assert_eq!(
         alias_with_bounds(func, Some(&module), &escapes, Some(&b_low), p_base0, 512, p_arr_low, 2),
         AliasResult::NoAlias
+    );
+}
+
+#[test]
+fn non_local_phi_slice_iv_noalias_with_argescape_slot_and_noalias_param() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let nocap_callee = mb.declare_function(
+        "nocap_touch",
+        vec![TypeId::PTR],
+        vec![],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(nocap_callee);
+        let bb0 = fb.create_block();
+        fb.switch_to_block(bb0);
+        let p = fb.param(0);
+        let _v = fb.load(p, TypeId::I64, 8);
+        fb.ret(&[]);
+        fb.finish();
+    }
+
+    let fid = mb.declare_function(
+        "slice_loop_push",
+        vec![TypeId::PTR, TypeId::PTR],
+        vec![TypeId::I64],
+        CallingConv::C,
+    );
+    let (slot_ptr, global_slot_ptr, good_phi, bad_slot_phi, bad_param_phi, out_param);
+    {
+        let mut fb = mb.build_function(fid);
+        out_param = fb.param(0);
+        let slice_holder = fb.param(1);
+        fb.add_value_flags(out_param, ValueFlags::NO_ALIAS);
+
+        let bb_entry = fb.create_block();
+        let bb_loop = fb.create_block();
+        let bb_exit = fb.create_block();
+        fb.switch_to_block(bb_entry);
+
+        let vec_slot = fb.create_slot(24, 8);
+        let esc_slot = fb.create_slot(24, 8);
+        slot_ptr = fb.addr_of_slot(vec_slot);
+        global_slot_ptr = fb.addr_of_slot(esc_slot);
+        // Make `vec_slot` ArgEscape via nocapture call, and `esc_slot` GlobalEscape via store.
+        fb.call(nocap_callee, &[slot_ptr], TypeId::VOID, None, None);
+        fb.store(slice_holder, global_slot_ptr, 8);
+
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c8 = fb.const_int(TypeId::I64, 8);
+        let c72 = fb.const_int(TypeId::I64, 72);
+        let slice_ptr_addr = fb.ptr_offset(slice_holder, c8);
+        let init_ptr = fb.load(slice_ptr_addr, TypeId::PTR, 8);
+        fb.jump(bb_loop);
+
+        fb.switch_to_block(bb_loop);
+        let (phi_good_i, phi_good) = fb.phi(TypeId::PTR, &[(bb_entry, init_ptr)]);
+        let (phi_bad_slot_i, phi_bad_slot) = fb.phi(TypeId::PTR, &[(bb_entry, slot_ptr)]);
+        let (phi_bad_param_i, phi_bad_param) = fb.phi(TypeId::PTR, &[(bb_entry, out_param)]);
+        good_phi = phi_good;
+        bad_slot_phi = phi_bad_slot;
+        bad_param_phi = phi_bad_param;
+
+        let next_good = fb.ptr_offset(phi_good, c72);
+        let next_bad_slot = fb.ptr_offset(phi_bad_slot, c8);
+        let next_bad_param = fb.ptr_offset(phi_bad_param, c8);
+        fb.add_phi_incoming(phi_good_i, bb_loop, next_good);
+        fb.add_phi_incoming(phi_bad_slot_i, bb_loop, next_bad_slot);
+        fb.add_phi_incoming(phi_bad_param_i, bb_loop, next_bad_param);
+
+        let cond = fb.icmp(ICmpPred::Ne, next_good, init_ptr);
+        fb.branch(cond, bb_loop, bb_exit);
+
+        fb.switch_to_block(bb_exit);
+        fb.ret(&[c0]);
+        fb.finish();
+    }
+
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cg = CallGraph::compute(&module);
+    let effects = compute_module_effects(&module, &cg);
+    let func = &module.functions[1];
+    let escapes = compute_escape_map(func, Some(&effects));
+    assert_eq!(escapes[0], EscapeKind::ArgEscape);
+    assert_eq!(escapes[1], EscapeKind::GlobalEscape);
+
+    // 1. Slice-loop `Phi(Load(slice+8), PtrOffset(phi, 72))` vs ArgEscape `vec_slot` => NoAlias!
+    assert_eq!(
+        alias(func, &escapes, slot_ptr, 8, good_phi, 8),
+        AliasResult::NoAlias
+    );
+    // 2. Same `Phi` vs GlobalEscape `esc_slot` => MayAlias!
+    assert_eq!(
+        alias(func, &escapes, global_slot_ptr, 8, good_phi, 8),
+        AliasResult::MayAlias
+    );
+    // 3. `Phi` carrying `vec_slot` itself => MayAlias!
+    assert_eq!(
+        alias(func, &escapes, slot_ptr, 8, bad_slot_phi, 8),
+        AliasResult::MayAlias
+    );
+    // 4. Slice-loop `Phi` vs non-captured `NO_ALIAS` param `out_param` => NoAlias!
+    assert_eq!(
+        alias(func, &escapes, out_param, 8, good_phi, 8),
+        AliasResult::NoAlias
+    );
+    // 5. `Phi` carrying `out_param` itself => MayAlias!
+    assert_eq!(
+        alias(func, &escapes, out_param, 8, bad_param_phi, 8),
+        AliasResult::MayAlias
     );
 }

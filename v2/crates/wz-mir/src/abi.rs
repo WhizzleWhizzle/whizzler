@@ -846,6 +846,112 @@ pub fn compute_param_deref<'tcx>(
     out
 }
 
+/// Extracts `(param_idx, ValueRange)` metadata for direct/pair integer parameters whose Rust
+/// ABI `valid_range` is non-wrapping and strictly narrower than their IR integer width.
+pub fn compute_param_ranges<'tcx>(
+    cx: &WzCodegenCx<'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    sig_def: &WzFnSigDef,
+) -> Vec<(u32, wz_ir::ValueRange)> {
+    let mut ir_idx: usize = match &fn_abi.ret.mode {
+        PassMode::Ignore | PassMode::Pair(_, _) => 0,
+        #[cfg(wz_rustc_1_101_plus)]
+        PassMode::IndirectUnsized { .. } => 0,
+        PassMode::Indirect { .. } => 1,
+        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
+    };
+    let mut out = Vec::new();
+    let ptr_bytes = cx.target.pointer_bytes() as u32;
+    let record = |out: &mut Vec<(u32, wz_ir::ValueRange)>, idx: usize, sc: rustc_abi::Scalar| {
+        if sc.is_always_valid(cx) || !matches!(sc.primitive(), rustc_abi::Primitive::Int(..)) {
+            return;
+        }
+        let Some(&ty) = sig_def.ir_sig.params.get(idx) else {
+            return;
+        };
+        let Some(bits) = ty.int_bits() else {
+            return;
+        };
+        let r = sc.valid_range(cx);
+        let max_val = if bits == 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        if r.start <= r.end && r.end <= max_val && (r.start > 0 || r.end < max_val) {
+            out.push((idx as u32, wz_ir::ValueRange::new(r.start, r.end)));
+        }
+    };
+
+    for (arg_i, arg) in fn_abi.args.iter().enumerate() {
+        if fn_abi.c_variadic && arg_i >= fn_abi.fixed_count as usize {
+            break;
+        }
+        match &arg.mode {
+            PassMode::Ignore => {}
+            PassMode::Direct(_) => {
+                let wz_ty = cx.immediate_backend_type(arg.layout);
+                match wz_ty {
+                    WzType::Ir(_) => {
+                        if let BackendRepr::Scalar(sc) = arg.layout.backend_repr {
+                            record(&mut out, ir_idx, sc);
+                        }
+                        ir_idx += 1;
+                    }
+                    other => {
+                        let (elems, _) = cx.flatten_soft_vec_params(other);
+                        ir_idx += elems.len();
+                    }
+                }
+            }
+            PassMode::Pair(_, _) => {
+                if let BackendRepr::ScalarPair { a, b, .. } = arg.layout.backend_repr {
+                    record(&mut out, ir_idx, a);
+                    record(&mut out, ir_idx + 1, b);
+                }
+                ir_idx += 2;
+            }
+            #[cfg(wz_rustc_1_101_plus)]
+            PassMode::IndirectUnsized { .. } => {
+                ir_idx += 2;
+            }
+            PassMode::Indirect { .. } => {
+                ir_idx += 1;
+            }
+            #[cfg(wz_rustc_1_100_plus)]
+            PassMode::Cast {
+                pad_i32_count,
+                cast,
+            } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32_count) + units.len();
+            }
+            #[cfg(not(wz_rustc_1_100_plus))]
+            PassMode::Cast { pad_i32, cast } => {
+                let (units, _, _, _) = decompose_cast_target(cast, ptr_bytes);
+                ir_idx += usize::from(*pad_i32) + units.len();
+            }
+        }
+    }
+    out
+}
+
+/// Applies computed `param_deref` and integer `param_ranges` metadata onto `f`.
+pub fn apply_param_deref_and_ranges(
+    f: &mut wz_ir::Function,
+    param_deref: &[(u32, u32, u32)],
+    param_ranges: &[(u32, wz_ir::ValueRange)],
+) {
+    for &(param_idx, bytes, align) in param_deref {
+        f.set_param_deref(param_idx, bytes, align);
+    }
+    for &(param_idx, vr) in param_ranges {
+        if let Some(&vid) = f.params.get(param_idx as usize) {
+            f.set_value_range(vid, vr);
+        }
+    }
+}
+
 /// Defense-in-depth per-IR-parameter mask indicating non-`SRet` pointer parameters whose
 /// Rust pointee is `!Freeze` (e.g. `&Cell<T>`, `&UnsafeCell<T>`, `&[Cell<T>]`, or newtype
 /// ADTs wrapping interior-mutable pointers) and therefore MUST NOT receive `ValueFlags::NO_ALIAS`.

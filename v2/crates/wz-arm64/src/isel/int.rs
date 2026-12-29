@@ -82,19 +82,6 @@ impl BitfieldMatch {
     }
 }
 
-/// Matched multi-condition `ccmp` fusion (`And`/`Or` of two single-use same-block scalar `ICmp`s).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CcmpMatch {
-    pub is_and: bool,
-    pub c1: ValueId,
-    pub c2: ValueId,
-    pub p1: ICmpPred,
-    pub a1: ValueId,
-    pub b1: ValueId,
-    pub p2: ICmpPred,
-    pub a2: ValueId,
-    pub b2: ValueId,
-}
 
 /// Matched `(hi + zext(icmp(ult, a + b, a)))` add-with-carry pattern -> `adds` + `cinc hs`.
 #[derive(Clone, Copy, Debug)]
@@ -159,7 +146,7 @@ pub(crate) fn addsub_imm(c: u64) -> Option<(u16, bool)> {
     }
 }
 
-fn sext_u(v: u128, bits: u8) -> i128 {
+pub(crate) fn sext_u(v: u128, bits: u8) -> i128 {
     if bits >= 128 {
         v as i128
     } else {
@@ -169,7 +156,7 @@ fn sext_u(v: u128, bits: u8) -> i128 {
 }
 
 impl Lower<'_> {
-    fn bits_of(&self, v: ValueId) -> Result<u8, CodegenError> {
+    pub(crate) fn bits_of(&self, v: ValueId) -> Result<u8, CodegenError> {
         let ty = self.ty(v);
         int_bits(ty).ok_or_else(|| CodegenError::unsupported(&format!("integer op on {ty}")))
     }
@@ -230,7 +217,7 @@ impl Lower<'_> {
         d
     }
 
-    fn rr(&mut self, build: impl FnOnce(Gpr, Gpr) -> A64Inst, a: VReg) -> VReg {
+    pub(crate) fn rr(&mut self, build: impl FnOnce(Gpr, Gpr) -> A64Inst, a: VReg) -> VReg {
         let d = self.new_g();
         self.real(|o| {
             let rd = o.dg(d);
@@ -494,7 +481,7 @@ impl Lower<'_> {
             Opcode::UDiv | Opcode::URem => {
                 if self.opt_level != wz_ir::OptLevel::MinSize
                     && let Some(c) = self.const_int(b)
-                    && matches!(bits, 32 | 64)
+                    && matches!(bits, 8 | 16 | 32 | 64)
                     && let Some(r) = self.try_magic_udiv_rem(op == Opcode::URem, bits, ra, c as u64)
                 {
                     r
@@ -637,8 +624,25 @@ impl Lower<'_> {
     /// Exact Granlund–Montgomery / Hacker's Delight magic-multiplier strength reduction
     /// for constant unsigned `div`/`rem` by non-power-of-two `d >= 3` (`i32` / `i64`).
     fn try_magic_udiv_rem(&mut self, want_rem: bool, bits: u8, ra: VReg, raw_d: u64) -> Option<VReg> {
-        let size = if bits == 32 { Size::W } else { Size::X };
-        let (q, d_val) = if bits == 32 {
+        let size = if bits <= 32 { Size::W } else { Size::X };
+        let (q, d_val) = if matches!(bits, 8 | 16) {
+            let max_x = (1u64 << bits) - 1;
+            let d = raw_d & max_x;
+            let (m, s) = magic_subword_unsigned(bits, d)?;
+            let km = self.iconst(u64::from(m));
+            let q = if max_x * u64::from(m) <= u64::from(u32::MAX) {
+                let prod = self.rrr(|dst, x, y| A64Inst::mul(Size::W, dst, x, y), ra, km);
+                let qv = self.new_g();
+                self.real(|o| A64Inst::lsr_imm(Size::W, o.dg(qv), o.ug(prod), s));
+                qv
+            } else {
+                let prod = self.rrr(|dst, x, y| A64Inst::mull(false, dst, x, y), ra, km);
+                let qv = self.new_g();
+                self.real(|o| A64Inst::lsr_imm(Size::X, o.dg(qv), o.ug(prod), s));
+                qv
+            };
+            (q, d)
+        } else if bits == 32 {
             let d = raw_d as u32;
             if d < 3 || d.is_power_of_two() {
                 return None;
@@ -1093,6 +1097,20 @@ impl Lower<'_> {
                     amount,
                 });
                 self.set1(res, d);
+                return Ok(());
+            }
+        }
+        if op == Opcode::Not {
+            if let Some(c) = self.const_int(a) {
+                return self.set_const(res, (!c) & super::mask128(bits));
+            }
+            if bits == 1
+                && !self.is_o0
+                && let Some(cc) = self.live_flags_cond(a)
+            {
+                let d = self.cset(cc.invert());
+                self.set1(res, d);
+                self.record_live_flags(res, cc.invert());
                 return Ok(());
             }
         }
@@ -2322,6 +2340,13 @@ impl Lower<'_> {
         if bits == 128 {
             return self.overflow128(op, signed, a, b, res);
         }
+        if op == Opcode::MulOverflow
+            && !signed
+            && let Some((lo, ovf)) = self.try_lower_pow2_umul_overflow(bits, a, b, res)?
+        {
+            self.set(res, vec![lo, ovf]);
+            return Ok(());
+        }
         let (a, b) = if op == Opcode::AddOverflow
             && self.const_int(a).is_some()
             && self.const_int(b).is_none()
@@ -2342,14 +2367,7 @@ impl Lower<'_> {
                         && let Some((imm12, lsl12)) = addsub_imm((c as u64) & mask)
                     {
                         let d = self.new_g();
-                        self.real(|o| A64Inst::AddSubImm {
-                            op: aop,
-                            size,
-                            rd: o.dg(d),
-                            rn: o.ug(ra),
-                            imm12,
-                            lsl12,
-                        });
+                        self.real(|o| A64Inst::AddSubImm { op: aop, size, rd: o.dg(d), rn: o.ug(ra), imm12, lsl12 });
                         d
                     } else {
                         let rb = self.reg(b)?;
@@ -2360,7 +2378,9 @@ impl Lower<'_> {
                         (Opcode::AddOverflow, false) => Cond::Hs,
                         _ => Cond::Lo,
                     };
-                    (d, self.cset(cond))
+                    let c = self.cset(cond);
+                    self.record_live_flags(res, cond);
+                    (d, c)
                 }
                 _ if bits == 64 => {
                     let rb = self.reg(b)?;
@@ -2368,18 +2388,15 @@ impl Lower<'_> {
                     let hi = self.rrr(|d, x, y| A64Inst::mulh(signed, d, x, y), ra, rb);
                     if signed {
                         self.real(|o| A64Inst::AddSubShifted {
-                            op: AddSubOp::Subs,
-                            size: Size::X,
-                            rd: Gpr::ZR,
-                            rn: o.ug(hi),
-                            rm: o.ug(lo),
-                            shift: Shift::Asr,
-                            amount: 63,
+                            op: AddSubOp::Subs, size: Size::X, rd: Gpr::ZR,
+                            rn: o.ug(hi), rm: o.ug(lo), shift: Shift::Asr, amount: 63,
                         });
                     } else {
                         self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(hi), 0));
                     }
-                    (lo, self.cset(Cond::Ne))
+                    let c = self.cset(Cond::Ne);
+                    self.record_live_flags(res, Cond::Ne);
+                    (lo, c)
                 }
                 _ => {
                     let rb = self.reg(b)?;
@@ -2388,13 +2405,8 @@ impl Lower<'_> {
                         self.real(|o| {
                             let r = o.ug(p);
                             A64Inst::AddSubExtended {
-                                op: AddSubOp::Subs,
-                                size: Size::X,
-                                rd: Gpr::ZR,
-                                rn: r,
-                                rm: r,
-                                extend: Extend::Sxtw,
-                                amount: 0,
+                                op: AddSubOp::Subs, size: Size::X, rd: Gpr::ZR,
+                                rn: r, rm: r, extend: Extend::Sxtw, amount: 0,
                             }
                         });
                     } else {
@@ -2403,6 +2415,7 @@ impl Lower<'_> {
                         });
                     }
                     let c = self.cset(Cond::Ne);
+                    self.record_live_flags(res, Cond::Ne);
                     (self.zext_from(p, 32), c)
                 }
             }
@@ -2418,6 +2431,7 @@ impl Lower<'_> {
             let se = self.sext_from(e, bits);
             self.real(|o| A64Inst::cmp(Size::X, o.ug(e), o.ug(se)));
             let c = self.cset(Cond::Ne);
+            self.record_live_flags(res, Cond::Ne);
             (self.zext_from(e, bits), c)
         } else {
             match op {
@@ -2427,29 +2441,17 @@ impl Lower<'_> {
                         .filter(|&c| c <= u128::from(u64::MAX))
                         .and_then(|c| addsub_imm((c as u64) & mask64(bits)));
                     let (c, e) = if let Some((imm12, lsl12)) = imm {
-                        self.real(|o| A64Inst::AddSubImm {
-                            op: AddSubOp::Subs,
-                            size: Size::W,
-                            rd: Gpr::ZR,
-                            rn: o.ug(ra),
-                            imm12,
-                            lsl12,
-                        });
+                        self.real(|o| A64Inst::AddSubImm { op: AddSubOp::Subs, size: Size::W, rd: Gpr::ZR, rn: o.ug(ra), imm12, lsl12 });
                         let c = self.cset(Cond::Lo);
+                        self.record_live_flags(res, Cond::Lo);
                         let e = self.new_g();
-                        self.real(|o| A64Inst::AddSubImm {
-                            op: AddSubOp::Sub,
-                            size: Size::W,
-                            rd: o.dg(e),
-                            rn: o.ug(ra),
-                            imm12,
-                            lsl12,
-                        });
+                        self.real(|o| A64Inst::AddSubImm { op: AddSubOp::Sub, size: Size::W, rd: o.dg(e), rn: o.ug(ra), imm12, lsl12 });
                         (c, e)
                     } else {
                         let rb = self.reg(b)?;
                         self.real(|o| A64Inst::cmp(Size::W, o.ug(ra), o.ug(rb)));
                         let c = self.cset(Cond::Lo);
+                        self.record_live_flags(res, Cond::Lo);
                         let e = self.rrr(|d, x, y| A64Inst::add_reg(AddSubOp::Sub, Size::W, d, x, y), ra, rb);
                         (c, e)
                     };
@@ -2465,14 +2467,7 @@ impl Lower<'_> {
                     };
                     let e = if let Some((imm12, lsl12)) = imm {
                         let e = self.new_g();
-                        self.real(|o| A64Inst::AddSubImm {
-                            op: AddSubOp::Add,
-                            size: Size::W,
-                            rd: o.dg(e),
-                            rn: o.ug(ra),
-                            imm12,
-                            lsl12,
-                        });
+                        self.real(|o| A64Inst::AddSubImm { op: AddSubOp::Add, size: Size::W, rd: o.dg(e), rn: o.ug(ra), imm12, lsl12 });
                         e
                     } else {
                         let rb = self.reg(b)?;
@@ -2485,6 +2480,7 @@ impl Lower<'_> {
                     let hi_mask = !mask64(bits) & 0xffff_ffff;
                     self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, Size::W, Gpr::ZR, o.ug(e), hi_mask).unwrap());
                     let c = self.cset(Cond::Ne);
+                    self.record_live_flags(res, Cond::Ne);
                     (self.zext_from(e, bits), c)
                 }
             }
@@ -2546,7 +2542,9 @@ impl Lower<'_> {
             );
             vals.push(d);
         }
-        let c = self.cset(if add { Cond::Hs } else { Cond::Lo });
+        let cond = if add { Cond::Hs } else { Cond::Lo };
+        let c = self.cset(cond);
+        self.record_live_flags(res, cond);
         vals.push(c);
         self.set(res, vals);
         Ok(())
@@ -2595,6 +2593,12 @@ impl Lower<'_> {
             self.set(res, out);
             return Ok(());
         }
+        if matches!(op, Opcode::Trunc | Opcode::ZExt)
+            && db <= 64
+            && let Some(c) = self.const_int(a)
+        {
+            return self.set_const(res, c & super::mask128(sb) & super::mask128(db));
+        }
         let ra = self.regs(a)?;
         let lo = ra[0];
         let out = match op {
@@ -2632,36 +2636,6 @@ impl Lower<'_> {
         };
         self.set(res, out);
         Ok(())
-    }
-
-    /// Returns `true` if integer value `v` (of width `sb`) is already provably
-    /// zero-extended within `db` bits (`0 <= v < (1 << db)`), allowing `Trunc`
-    /// to skip emitting a redundant `and w, w, #(2^db - 1)` mask.
-    fn already_zero_extended_to(&self, v: ValueId, sb: u8, db: u8) -> bool {
-        if db == 0 || db >= 64 {
-            return false;
-        }
-        let dst_mask = (1u64 << db) - 1;
-        let Some(def) = self.def_inst(v) else {
-            return false;
-        };
-        let ops = self.f.inst_raw_operands(def);
-        match def.op {
-            Opcode::And if ops.len() >= 2 => {
-                self.ir_const_int(ValueId::new(ops[1]))
-                    .is_some_and(|c| (c as u64) <= dst_mask)
-                    || self
-                        .ir_const_int(ValueId::new(ops[0]))
-                        .is_some_and(|c| (c as u64) <= dst_mask)
-            }
-            Opcode::LShr if ops.len() >= 2 => self
-                .ir_const_int(ValueId::new(ops[1]))
-                .is_some_and(|sh| sh < u128::from(sb) && (sb as u128 - sh) <= u128::from(db)),
-            Opcode::ZExt if !ops.is_empty() => {
-                int_bits(self.ty(ValueId::new(ops[0]))).is_some_and(|ib| ib <= db)
-            }
-            _ => false,
-        }
     }
 
     fn lower_bitcast(&mut self, a: ValueId, res: ValueId, st: TypeId, dt: TypeId) -> Result<(), CodegenError> {
@@ -2738,10 +2712,14 @@ impl Lower<'_> {
                 self.call_helper(sym, args, &[px(0), px(1)])
             }
             Opcode::Shl | Opcode::LShr | Opcode::AShr => {
-                let ra = self.regs(a)?;
                 if let Some(raw_k) = self.ir_const_int(b) {
+                    let ra = self.regs(a)?;
                     self.shift128_const(op, &ra, (raw_k as u64) & 127)
+                } else if op == Opcode::Shl && self.ir_const_int(a) == Some(1) {
+                    let n = self.regs(b)?[0];
+                    self.shift128_one_shl(n)
                 } else {
+                    let ra = self.regs(a)?;
                     let n = self.regs(b)?[0];
                     self.shift128(op, &ra, n)
                 }
@@ -3059,6 +3037,17 @@ impl Lower<'_> {
         d
     }
 
+    /// Fast path for `1u128 << (n & 127)`: 5 instructions instead of 13.
+    fn shift128_one_shl(&mut self, n: VReg) -> Vec<VReg> {
+        let x = Size::X;
+        let one = self.iconst(1);
+        let bit = self.rrr(|d, p, q| A64Inst::shift_reg(Shift::Lsl, x, d, p, q), one, n);
+        self.real(|o| A64Inst::logic_imm(LogicImmOp::Ands, x, Gpr::ZR, o.ug(n), 64).unwrap());
+        let rhi = self.rr(|d, p| A64Inst::csel(CondSelOp::Csel, x, d, p, Gpr::ZR, Cond::Ne), bit);
+        let rlo = self.rr(|d, p| A64Inst::csel(CondSelOp::Csel, x, d, Gpr::ZR, p, Cond::Ne), bit);
+        vec![rlo, rhi]
+    }
+
     /// 128-bit shift by the low 7 bits of `n` (larger amounts are poison).
     fn shift128(&mut self, op: Opcode, a: &[VReg], n: VReg) -> Vec<VReg> {
         let (a0, a1) = (a[0], a[1]);
@@ -3195,6 +3184,7 @@ impl Lower<'_> {
                     (false, false) => Cond::Lo,
                 };
                 let c = self.cset(cond);
+                self.record_live_flags(res, cond);
                 vec![lo, hi, c]
             }
             _ if signed => {
@@ -3208,6 +3198,7 @@ impl Lower<'_> {
                 self.load_frame(f, obj, crate::enc::LdStOp::LdrW);
                 self.real(|o| A64Inst::cmp_imm(Size::W, o.ug(f), 0));
                 let c = self.cset(Cond::Ne);
+                self.record_live_flags(res, Cond::Ne);
                 vec![r[0], r[1], c]
             }
             _ => {
@@ -3242,7 +3233,7 @@ impl Lower<'_> {
     }
     // --------------------------------------------------- bottom-up DAG folding
 
-    fn is_single_use_in_block(&self, v: ValueId, bb: BlockId) -> bool {
+    pub(crate) fn is_single_use_in_block(&self, v: ValueId, bb: BlockId) -> bool {
         self.uses.get(v.index()).copied().unwrap_or(0) == 1 && self.in_block(v, bb)
     }
 
@@ -3988,160 +3979,13 @@ impl Lower<'_> {
         });
         Ok(Cond::Ne)
     }
-
-    /// Matches `And(ICmp(a1, b1), ICmp(a2, b2))` or `Or(ICmp(a1, b1), ICmp(a2, b2))`
-    /// on scalar `i1` where both comparisons are single-use, same-block, and `<= 64`-bit.
-    pub(crate) fn match_ccmp_inst(&self, bb: BlockId, inst: &Inst) -> Option<CcmpMatch> {
-        if !matches!(inst.op, Opcode::And | Opcode::Or) {
-            return None;
-        }
-        if !inst.result.is_valid() || self.ty(inst.result) != TypeId::I1 {
-            return None;
-        }
-        let ops = self.f.inst_raw_operands(inst);
-        if ops.len() != 2 {
-            return None;
-        }
-        let (c1, c2) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-        if c1 == c2 || !self.is_single_use_in_block(c1, bb) || !self.is_single_use_in_block(c2, bb)
-        {
-            return None;
-        }
-        let (d1, d2) = (self.def_inst(c1)?, self.def_inst(c2)?);
-        if d1.op != Opcode::ICmp || d2.op != Opcode::ICmp {
-            return None;
-        }
-        if self.match_shrn_icmp_zero(bb, d1).is_some()
-            || self.match_shrn_icmp_zero(bb, d2).is_some()
-        {
-            return None;
-        }
-        let o1 = self.f.inst_raw_operands(d1);
-        let o2 = self.f.inst_raw_operands(d2);
-        let (a1, b1) = (ValueId::new(o1[0]), ValueId::new(o1[1]));
-        let (a2, b2) = (ValueId::new(o2[0]), ValueId::new(o2[1]));
-        if self.is_shrn_movemask_val(a1)
-            || self.is_shrn_movemask_val(b1)
-            || self.is_shrn_movemask_val(a2)
-            || self.is_shrn_movemask_val(b2)
-        {
-            return None;
-        }
-        let bits1 = int_bits(self.ty(a1))?;
-        let bits2 = int_bits(self.ty(a2))?;
-        if bits1 > 64 || bits2 > 64 {
-            return None;
-        }
-        Some(CcmpMatch {
-            is_and: inst.op == Opcode::And,
-            c1,
-            c2,
-            p1: ICmpPred::from_u16(d1.aux)?,
-            a1,
-            b1,
-            p2: ICmpPred::from_u16(d2.aux)?,
-            a2,
-            b2,
-        })
-    }
-
-    /// Emits `cmp_1; ccmp_2 (#nzcv), cond` and returns the final condition `cond2`.
-    pub(crate) fn emit_ccmp_flags(&mut self, cc: CcmpMatch) -> Result<Cond, CodegenError> {
-        // Prepare `cmp_2` operands BEFORE emitting `cmp_1` so no materialization
-        // or extension can come between `cmp_1` and `ccmp_2`.
-        let bits2 = self.bits_of(cc.a2)?;
-        let (p2, a2, b2) = if self.const_int(cc.a2).is_some() && self.const_int(cc.b2).is_none() {
-            (swap_pred(cc.p2), cc.b2, cc.a2)
-        } else {
-            (cc.p2, cc.a2, cc.b2)
-        };
-        let signed2 = matches!(
-            p2,
-            ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge
-        );
-        let widen2 = signed2 && bits2 < 32;
-        let size2 = if widen2 { Size::X } else { sz(bits2) };
-        let ra2_0 = self.reg(a2)?;
-        let ra2 = if widen2 {
-            self.sext_from(ra2_0, bits2)
-        } else {
-            ra2_0
-        };
-        let imm5_opt = self.const_int(b2).and_then(|c| {
-            let v = if signed2 { sext_u(c, bits2) } else { c as i128 };
-            let v = if size2 == Size::W && !signed2 {
-                v & 0xffff_ffff
-            } else {
-                v
-            };
-            if (0..=31).contains(&v) {
-                Some(v as u8)
-            } else {
-                None
-            }
-        });
-        let rb2_opt = if imm5_opt.is_some() {
-            None
-        } else {
-            let r0 = self.reg(b2)?;
-            Some(if widen2 { self.sext_from(r0, bits2) } else { r0 })
-        };
-
-        // Now emit `cmp_1` immediately followed by `ccmp_2`.
-        let cond1 = self.icmp_flags(cc.p1, cc.a1, cc.b1)?;
-        let cond2 = pred_cond(p2);
-        let (ccmp_cond, nzcv) = if cc.is_and {
-            (cond1, nzcv_for(cond2, false))
-        } else {
-            (cond1.invert(), nzcv_for(cond2, true))
-        };
-        self.real(|o| {
-            let rn = o.ug(ra2);
-            let rhs = match (imm5_opt, rb2_opt) {
-                (Some(imm5), _) => CcmpRhs::Imm(imm5),
-                (None, Some(rb2)) => CcmpRhs::Reg(o.ug(rb2)),
-                (None, None) => unreachable!(),
-            };
-            A64Inst::CondCompare {
-                op: CondCmpOp::Ccmp,
-                size: size2,
-                rn,
-                rhs,
-                nzcv,
-                cond: ccmp_cond,
-            }
-        });
-        Ok(cond2)
-    }
-}
-
-/// 4-bit NZCV immediate (`N=8, Z=4, C=2, V=1`) that forces `cond` to evaluate to `want_true`.
-fn nzcv_for(cond: Cond, want_true: bool) -> u8 {
-    let c = if want_true { cond } else { cond.invert() };
-    match c {
-        Cond::Eq => 0b0100, // Z=1
-        Cond::Ne => 0b0000, // Z=0
-        Cond::Hs => 0b0010, // C=1
-        Cond::Lo => 0b0000, // C=0
-        Cond::Mi => 0b1000, // N=1
-        Cond::Pl => 0b0000, // N=0
-        Cond::Vs => 0b0001, // V=1
-        Cond::Vc => 0b0000, // V=0
-        Cond::Hi => 0b0010, // C=1, Z=0
-        Cond::Ls => 0b0100, // C=0 || Z=1
-        Cond::Ge => 0b0000, // N==V
-        Cond::Lt => 0b1000, // N!=V
-        Cond::Gt => 0b0000, // Z=0, N==V
-        Cond::Le => 0b0100, // Z=1 || N!=V
-        Cond::Al | Cond::Nv => 0b0000,
-    }
 }
 
 pub(crate) fn dp1(op: DataProc1Op, size: Size, rd: Gpr, rn: Gpr) -> A64Inst {
     A64Inst::DataProc1 { op, size, rd, rn }
 }
 
-fn swap_pred(p: ICmpPred) -> ICmpPred {
+pub(crate) fn swap_pred(p: ICmpPred) -> ICmpPred {
     match p {
         ICmpPred::Slt => ICmpPred::Sgt,
         ICmpPred::Sle => ICmpPred::Sge,
@@ -4479,6 +4323,53 @@ mod magic_div_tests {
             }
         }
     }
+
+    #[test]
+    fn magic_subword_u8_exhaustive_and_u16_edge_cases() {
+        use super::magic_subword_unsigned;
+        for d in 3u64..=255 {
+            if d.is_power_of_two() {
+                assert_eq!(magic_subword_unsigned(8, d), None);
+                continue;
+            }
+            let (m, s) = magic_subword_unsigned(8, d).expect("u8 magic");
+            assert!(255u64 * u64::from(m) <= u64::from(u32::MAX), "u8 d={d} must fit 32-bit mul");
+            for x in 0u64..=255 {
+                let q = ((x as u32) * m) >> s;
+                assert_eq!(u64::from(q), x / d, "u8 {x} / {d} (m={m}, s={s})");
+            }
+        }
+        assert_eq!(magic_subword_unsigned(8, 10), Some((205, 11)));
+        let u16_divs = [3u64, 5, 6, 7, 9, 10, 11, 12, 13, 15, 17, 25, 100, 1000, 10000, 65534, 65535];
+        let u16_xs = [0u64, 1, 2, 9, 10, 99, 100, 255, 256, 999, 1000, 9999, 10000, 32767, 32768, 65533, 65534, 65535];
+        for &d in &u16_divs {
+            let (m, s) = magic_subword_unsigned(16, d).expect("u16 magic");
+            for &x in &u16_xs {
+                let q = (x * u64::from(m)) >> s;
+                assert_eq!(q, x / d, "u16 {x} / {d} (m={m}, s={s})");
+            }
+        }
+    }
+}
+
+/// Computes exact `(magic, shift)` for unsigned subword division `x / d` (`bits` in `{8, 16}`,
+/// `d >= 3`, `!d.is_power_of_two()`) such that `(x * magic) >> shift == x / d` for all `x < 2^bits`.
+pub(super) fn magic_subword_unsigned(bits: u8, d: u64) -> Option<(u32, u8)> {
+    let max_x = (1u64 << bits) - 1;
+    let d = d & max_x;
+    if d < 3 || d.is_power_of_two() {
+        return None;
+    }
+    let start_s = u32::from(bits) + (63 - d.leading_zeros());
+    for s in start_s..=(u32::from(bits) * 2) {
+        let two_s = 1u128 << s;
+        let m = (two_s + u128::from(d) - 1) / u128::from(d);
+        let err = m * u128::from(d) - two_s;
+        if u128::from(max_x) * err < two_s && m <= u128::from(u32::MAX) {
+            return Some((m as u32, s as u8));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

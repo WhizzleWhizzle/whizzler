@@ -31,6 +31,9 @@ use crate::pipeline::{
 use wz_runtime::ContentCache;
 use wz_target::CallingConv;
 
+#[path = "tail_dispatch_leaf.rs"]
+mod leaf_extract;
+
 use super::util::for_each_inst_value_use;
 
 const MIN_HEAVY_NON_COLD_INSTS: usize = 120;
@@ -39,7 +42,7 @@ const MIN_OUTLINED_ARM_INSTS: usize = 10;
 const MAX_OUTLINED_COMPACT_REC_INSTS: usize = 160;
 const MAX_FAST_ARM_INSTS: usize = 6;
 const MAX_LEAF_ARM_INSTS: usize = 20;
-const MAX_DISPATCH_PARAMS: usize = 6;
+pub(super) const MAX_DISPATCH_PARAMS: usize = 6;
 const MAX_FAST_ARMS: usize = 4;
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -61,10 +64,22 @@ impl ModulePass for FastTailDispatchPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        enum DispatchPlan {
+            Switch(FastTailPlan),
+            GuardedLeaf(leaf_extract::GuardedLeafPlan),
+        }
+
         let candidates: Vec<_> = module
             .functions
             .iter()
-            .filter_map(|func| find_fast_tail_dispatch_plan(func).map(|plan| (func.id, plan)))
+            .filter_map(|func| {
+                find_fast_tail_dispatch_plan(func)
+                    .map(|plan| (func.id, DispatchPlan::Switch(plan)))
+                    .or_else(|| {
+                        leaf_extract::find_guarded_leaf_extract_plan(module, func)
+                            .map(|plan| (func.id, DispatchPlan::GuardedLeaf(plan)))
+                    })
+            })
             .collect();
 
         if candidates.is_empty() {
@@ -79,7 +94,15 @@ impl ModulePass for FastTailDispatchPass {
 
         let mut mutated: Vec<wz_ir::FuncId> = Vec::new();
         for (fid, plan) in candidates {
-            if apply_fast_tail_dispatch(module, fid, &plan, cfg, &mut used_names) {
+            let did = match plan {
+                DispatchPlan::Switch(p) => {
+                    apply_fast_tail_dispatch(module, fid, &p, cfg, &mut used_names)
+                }
+                DispatchPlan::GuardedLeaf(p) => {
+                    leaf_extract::apply_guarded_leaf_extract(module, fid, &p, &mut used_names)
+                }
+            };
+            if did {
                 mutated.push(fid);
             }
         }
@@ -96,7 +119,7 @@ impl ModulePass for FastTailDispatchPass {
 }
 
 #[derive(Clone, Debug)]
-enum ArmRetVal {
+pub(super) enum ArmRetVal {
     Val(ValueId),
     ConstInt(wz_ir::TypeId, u128),
     ConstZero(wz_ir::TypeId),
@@ -413,7 +436,7 @@ fn find_fast_tail_dispatch_plan(func: &Function) -> Option<FastTailPlan> {
     })
 }
 
-fn is_leaf_op_allowed(inst: &Inst, allow_store: bool) -> bool {
+pub(super) fn is_leaf_op_allowed(inst: &Inst, allow_store: bool) -> bool {
     match inst.op {
         Opcode::Load => !inst.flags.contains(InstFlags::VOLATILE),
         Opcode::Store => allow_store && !inst.flags.contains(InstFlags::VOLATILE),
@@ -421,7 +444,12 @@ fn is_leaf_op_allowed(inst: &Inst, allow_store: bool) -> bool {
         | Opcode::ConstFloat
         | Opcode::ConstZero
         | Opcode::PtrOffset
+        | Opcode::PtrToInt
+        | Opcode::IntToPtr
         | Opcode::Bitcast
+        | Opcode::VecSplat
+        | Opcode::VecInsertLane
+        | Opcode::VecExtractLane
         | Opcode::ZExt
         | Opcode::SExt
         | Opcode::Trunc
@@ -441,19 +469,24 @@ fn is_leaf_op_allowed(inst: &Inst, allow_store: bool) -> bool {
     }
 }
 
-fn is_slow_or_cold_block(func: &Function, bb: BlockId) -> bool {
+pub(super) fn is_slow_or_cold_block(func: &Function, bb: BlockId) -> bool {
     func.blocks[bb.index()].cold
         || func.block_insts(bb).any(|iid| {
             matches!(
                 func.insts[iid.index()].op,
-                Opcode::Call | Opcode::IndirectCall | Opcode::Trap | Opcode::Unreachable
+                Opcode::Call
+                    | Opcode::IndirectCall
+                    | Opcode::Invoke
+                    | Opcode::Trap
+                    | Opcode::Unreachable
+                    | Opcode::Resume
             )
         })
 }
 
 /// Resolves the return operands of a leaf arm ending either directly in `Opcode::Return`
 /// or via `Opcode::Jump(ret_bb)` into a pure `Phi`/`Const` + `Return` merge block.
-fn resolve_arm_return(func: &Function, pred_bb: BlockId, last: InstId) -> Option<Vec<ArmRetVal>> {
+pub(super) fn resolve_arm_return(func: &Function, pred_bb: BlockId, last: InstId) -> Option<Vec<ArmRetVal>> {
     let term = func.insts[last.index()];
     match term.op {
         Opcode::Return => Some(
@@ -1077,7 +1110,7 @@ fn apply_fast_tail_dispatch(
     true
 }
 
-fn emit_resolved_return(
+pub(super) fn emit_resolved_return(
     disp: &mut Function,
     bb: BlockId,
     ret_vals: &[ArmRetVal],
@@ -1142,7 +1175,7 @@ fn append_const_int(func: &mut Function, bb: BlockId, ty: wz_ir::TypeId, bits: u
     v
 }
 
-fn clone_inst_into(
+pub(super) fn clone_inst_into(
     orig: &Function,
     dst: &mut Function,
     dst_bb: BlockId,
@@ -1199,6 +1232,21 @@ fn clone_inst_into(
             let (os, ol) = dst.push_operands(&[ptr.raw(), val.raw(), align]);
             Inst {
                 op: Opcode::Store,
+                flags: inst.flags,
+                result: ValueId::INVALID,
+                ops_start: os,
+                ops_len: ol,
+                aux: inst.aux,
+            }
+        }
+        Opcode::Memcpy | Opcode::Memset => {
+            let dst_p = vmap[&ValueId::new(ops[0])];
+            let src_or_val = vmap[&ValueId::new(ops[1])];
+            let len = vmap[&ValueId::new(ops[2])];
+            let align = ops.get(3).copied().unwrap_or(1);
+            let (os, ol) = dst.push_operands(&[dst_p.raw(), src_or_val.raw(), len.raw(), align]);
+            Inst {
+                op: inst.op,
                 flags: inst.flags,
                 result: ValueId::INVALID,
                 ops_start: os,

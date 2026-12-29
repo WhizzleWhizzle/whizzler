@@ -1,31 +1,11 @@
-//! `-O3` Sound Heap-Allocation Scalarization & Loop Scratch Reuse (`HeapOptPass`).
-//!
-//! Strictly gated to `OptLevel::Aggressive` (`-O3`, non-size profiles). Performs three
-//! independent, verifier-clean, per-iteration-honest transforms:
-//!
-//! 1. **Dominated reverse-index bounds folding**: folds `icmp.ult ((n - 1) - i), n` to `true`
-//!    whenever `i <u n` dominates the block, allowing empty reversed-slice loops to vanish once
-//!    their stores are eliminated.
-//! 2. **Dead-`Vec` scalarization**: for a 24-byte `Vec<T>` local stack slot whose heap buffer
-//!    pointer never escapes and has zero observable reads (only writes, self-swaps/self-copies,
-//!    OOM null checks, `RawVec::grow_one`, and `dealloc`/`drop_glue`), deletes all buffer writes,
-//!    allocations, growth calls, and frees while preserving `.len()` and all other scalar uses.
-//! 3. **Loop-scoped scratch buffer reuse**:
-//!    - **Growable `VecDeque<T>` scratch reuse**: for a 32-byte `VecDeque<T>` slot initialized
-//!      and freed on every iteration of a natural loop `L` with trivial buffer-only drop glue,
-//!      hoists slot initialization to `L`'s preheader, keeps `head = 0; len = 0` per iteration,
-//!      guards the initial `VecDeque::grow` with `cap == 0`, suppresses per-iteration `dealloc`,
-//!      and emits a single conditional `dealloc` at `L`'s dedicated normal exit (while existing
-//!      unwind `drop_glue` continues freeing on panic).
-//!    - **Ownership-transferring 1-slot loop allocation cache**: for a loop-local
-//!      `___rust_alloc(size, align)` + matching `___rust_dealloc(ptr, size, align)` pair inside
-//!      a natural loop `L` with no unwinding instruction on any path from `dealloc` back to
-//!      `alloc`, inserts a 1-entry `(ptr, size, align)` scratch cache initialized to null in `L`'s
-//!      preheader, checked at `alloc` (transferring ownership out by nulling the cache), filled
-//!      at `dealloc` (returning ownership when empty), and freed once at `L`'s dedicated normal
-//!      exit. Unique ownership guarantees zero double-free, zero unwind leak, zero-trip safety,
-//!      and exact size/align matching.
-
+//! `-O3` Sound Heap-Allocation Scalarization, Stack Promotion & Loop Scratch Reuse (`HeapOptPass`).
+#[path = "heap_opt_ext.rs"]
+mod heap_opt_ext;
+#[path = "heap_opt_fmt.rs"]
+mod heap_opt_fmt;
+pub use heap_opt_fmt::FormatOptPass;
+#[path = "heap_opt_vec.rs"]
+mod heap_opt_vec;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, CallData, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred, Inst,
@@ -77,8 +57,8 @@ pub struct HeapOptSummary {
     pub alloc_callees: FxHashSet<FuncId>,
     pub alloc_zeroed_callees: FxHashSet<FuncId>,
     pub dealloc_callees: FxHashSet<FuncId>,
+    format: heap_opt_fmt::Facts,
 }
-
 impl HeapOptSummary {
     /// Precomputes all interprocedural predicates needed by [`HeapOptPass`].
     pub fn compute(module: &Module) -> Self {
@@ -102,6 +82,9 @@ impl HeapOptSummary {
         };
         for ef in &module.extern_funcs {
             classify_and_record(ef.id);
+            if heap_opt_ext::is_known_cold_raw_vec_grow_extern(module, ef.id) {
+                summary.cold_or_no_inline.insert(ef.id);
+            }
         }
         for func in &module.functions {
             classify_and_record(func.id);
@@ -163,21 +146,25 @@ impl HeapOptSummary {
             }
         }
 
-        // Precompute non-capturing `(callee_id, param_idx)` only for callees actually reached
-        // at cold-slot candidate call sites across the module.
+        // Precompute non-capturing `(callee_id, param_idx)` for cold-slot candidate call
+        // sites AND for direct callees of functions containing alloc+dealloc pairs (step 3C).
         let mut checked_pairs: FxHashSet<(FuncId, usize)> = FxHashSet::default();
         for func in &module.functions {
             if func.blocks.is_empty() || func.aux_calls.is_empty() {
                 continue;
             }
             let has_cold_slot_shape = func.slots.iter().any(|s| {
-                !s.scalable && s.size >= 8 && s.size <= 96 && s.size.is_multiple_of(8) && s.align >= 8
+                !s.scalable && s.size >= 8 && s.size <= 128 && s.size.is_multiple_of(8) && s.align >= 8
             });
-            if !has_cold_slot_shape {
-                continue;
-            }
-            let has_cold_bb = func.blocks.iter().any(|b| b.cold);
-            let has_cold_callee = func.aux_calls.iter().any(|cd| {
+            let has_alloc_and_dealloc = func.aux_calls.iter().any(|cd| {
+                matches!(cd.target, CallTarget::Direct(cid)
+                    if summary.alloc_callees.contains(&cid) || summary.alloc_zeroed_callees.contains(&cid))
+            }) && func.aux_calls.iter().any(|cd| {
+                matches!(cd.target, CallTarget::Direct(cid)
+                    if summary.dealloc_callees.contains(&cid) || summary.buffer_only_drop_glue.contains(&cid))
+            });
+            let has_cold_bb = has_cold_slot_shape && func.blocks.iter().any(|b| b.cold);
+            let has_cold_callee = has_cold_slot_shape && func.aux_calls.iter().any(|cd| {
                 matches!(
                     cd.target,
                     CallTarget::Direct(cid)
@@ -185,7 +172,7 @@ impl HeapOptSummary {
                             || summary.buffer_only_drop_glue.contains(&cid)
                 )
             });
-            if !has_cold_bb && !has_cold_callee {
+            if !has_alloc_and_dealloc && !has_cold_bb && !has_cold_callee {
                 continue;
             }
             for bi in 0..func.blocks.len() {
@@ -201,7 +188,8 @@ impl HeapOptSummary {
                     let CallTarget::Direct(cid) = cd.target else {
                         continue;
                     };
-                    if !bb_cold
+                    if !has_alloc_and_dealloc
+                        && !bb_cold
                         && !summary.buffer_only_drop_glue.contains(&cid)
                         && !summary.cold_or_no_inline.contains(&cid)
                     {
@@ -235,7 +223,7 @@ impl HeapOptSummary {
                 }
             }
         }
-
+        summary.format = heap_opt_fmt::Facts::compute(module, &summary);
         summary
     }
 }
@@ -287,10 +275,12 @@ pub(crate) fn check_cold_or_no_inline(
 ) -> bool {
     if let Some(s) = summary {
         s.cold_or_no_inline.contains(&callee_id)
+            || heap_opt_ext::is_known_cold_raw_vec_grow_extern(module, callee_id)
     } else {
         module
             .defined_func(callee_id)
             .is_some_and(|c| c.meta.cold || c.meta.no_inline)
+            || heap_opt_ext::is_known_cold_raw_vec_grow_extern(module, callee_id)
     }
 }
 
@@ -303,6 +293,7 @@ pub(crate) fn check_callee_does_not_capture_param(
 ) -> bool {
     if let Some(s) = summary {
         s.nocapture_params.contains(&(callee_id, param_idx))
+            || heap_opt_ext::is_known_nocapture_extern(module, callee_id, param_idx)
     } else {
         let mut visited: FxHashSet<(FuncId, usize)> = FxHashSet::default();
         callee_does_not_capture_param(module, callee_id, param_idx, &mut visited, 8)
@@ -351,7 +342,7 @@ impl FunctionPass for HeapOptPass {
             }
             if !has_cold_slot_shape
                 && s.size >= 8
-                && s.size <= 96
+                && s.size <= 128
                 && s.size.is_multiple_of(8)
                 && s.align >= 8
             {
@@ -362,32 +353,32 @@ impl FunctionPass for HeapOptPass {
             }
         }
         let has_any_call = !func.aux_calls.is_empty();
-        let mut has_alloc_only = false;
         let mut has_alloc_or_zeroed = false;
         let mut has_dealloc_call = false;
+        let mut has_drop_glue_call = false;
         let mut has_cold_callee = false;
         if has_any_call {
             if let Some(s) = summary_ref {
                 let any_alloc_in_mod = !s.alloc_callees.is_empty()
                     || !s.alloc_zeroed_callees.is_empty()
-                    || !s.dealloc_callees.is_empty();
+                    || !s.dealloc_callees.is_empty()
+                    || !s.buffer_only_drop_glue.is_empty();
                 let need_cold = has_cold_slot_shape
                     && (!s.cold_or_no_inline.is_empty() || !s.buffer_only_drop_glue.is_empty());
                 if any_alloc_in_mod || need_cold {
                     for cd in &func.aux_calls {
-                        let CallTarget::Direct(callee) = cd.target else {
-                            continue;
-                        };
+                        let CallTarget::Direct(callee) = cd.target else { continue };
                         if any_alloc_in_mod {
-                            if !has_alloc_only && s.alloc_callees.contains(&callee) {
-                                has_alloc_only = true;
-                                has_alloc_or_zeroed = true;
-                            } else if !has_alloc_or_zeroed
-                                && s.alloc_zeroed_callees.contains(&callee)
+                            if !has_alloc_or_zeroed
+                                && (s.alloc_callees.contains(&callee)
+                                    || s.alloc_zeroed_callees.contains(&callee))
                             {
                                 has_alloc_or_zeroed = true;
                             } else if !has_dealloc_call && s.dealloc_callees.contains(&callee) {
                                 has_dealloc_call = true;
+                            }
+                            if !has_drop_glue_call && s.buffer_only_drop_glue.contains(&callee) {
+                                has_drop_glue_call = true;
                             }
                         }
                         if need_cold
@@ -401,21 +392,16 @@ impl FunctionPass for HeapOptPass {
                 }
             } else {
                 for cd in &func.aux_calls {
-                    let CallTarget::Direct(callee) = cd.target else {
-                        continue;
-                    };
+                    let CallTarget::Direct(callee) = cd.target else { continue };
                     match classify_callee_allocator(module, callee) {
-                        Some(AllocatorKind::Alloc) => {
-                            has_alloc_only = true;
+                        Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed) => {
                             has_alloc_or_zeroed = true;
                         }
-                        Some(AllocatorKind::AllocZeroed) => {
-                            has_alloc_or_zeroed = true;
-                        }
-                        Some(AllocatorKind::Dealloc) => {
-                            has_dealloc_call = true;
-                        }
+                        Some(AllocatorKind::Dealloc) => has_dealloc_call = true,
                         _ => {}
+                    }
+                    if !has_drop_glue_call && is_buffer_only_drop_glue(module, callee) {
+                        has_drop_glue_call = true;
                     }
                     if has_cold_slot_shape
                         && !has_cold_callee
@@ -485,24 +471,24 @@ impl FunctionPass for HeapOptPass {
 
         let can_dead_vec = has_24b_slot && has_alloc_or_zeroed;
         let can_vecdeque = has_32b_slot && has_dealloc_call && func.blocks.len() >= 2;
-        let can_alloc_cache = has_alloc_only && has_dealloc_call && func.blocks.len() >= 2;
+        let can_vec_hoist = has_24b_slot && (has_dealloc_call || has_cold_callee) && func.blocks.len() >= 2;
+        let can_stack_promote = has_alloc_or_zeroed && (has_dealloc_call || has_drop_glue_call);
+        let can_alloc_cache = has_alloc_or_zeroed && has_dealloc_call && func.blocks.len() >= 2;
         let can_cold_slot = has_cold_slot_shape
             && has_any_call
             && (has_cold_callee || func.blocks.iter().any(|b| b.cold));
-
-        if !can_dead_vec && !can_vecdeque && !can_alloc_cache && !has_sub_one_and_ult && !can_cold_slot {
+        if !can_dead_vec && !can_vecdeque && !can_vec_hoist && !can_stack_promote && !can_alloc_cache && !has_sub_one_and_ult && !can_cold_slot {
             return Ok(PreservedAnalyses::ALL);
         }
+        let mut any_changed = false;
 
         // Borrow cached interprocedural effects via `Arc` only when loop passes (3A/3B) may run;
         // zero `FxHashMap` cloning.
-        let effects = if can_vecdeque || can_alloc_cache {
+        let effects = if can_vecdeque || can_vec_hoist || can_alloc_cache {
             analyses.module_effects_arc()
         } else {
             None
         };
-
-        let mut any_changed = false;
 
         // 1. Dead-Vec scalarization (before loop transforms so dead `path` alloc/dealloc/reverse
         //    vanish and simplify the enclosing loop's unwind/dealloc structure).
@@ -534,21 +520,14 @@ impl FunctionPass for HeapOptPass {
             }
         }
 
-        // 3A. Loop-scoped VecDeque scratch buffer reuse.
-        if can_vecdeque {
+        // 3A. Loop-scoped VecDeque & 24-byte Vec/String scratch buffer reuse.
+        if can_vecdeque || can_vec_hoist {
             let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
             let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
             let loops = cached_loops.get_or_insert_with(|| LoopForest::compute(func, cfg_info, dom));
             if !loops.loops.is_empty()
-                && hoist_loop_vecdeque_scratch(
-                    func,
-                    module,
-                    summary_ref,
-                    effects.as_deref(),
-                    cfg_info,
-                    dom,
-                    loops,
-                )
+                && ((can_vecdeque && hoist_loop_vecdeque_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops))
+                    || (can_vec_hoist && heap_opt_vec::hoist_loop_vec_scratch(func, module, summary_ref, effects.as_deref(), cfg_info, dom, loops)))
             {
                 if prune_dead_blocks_and_eh_pads(func).is_none() {
                     func.recompute_cfg();
@@ -560,7 +539,7 @@ impl FunctionPass for HeapOptPass {
             }
         }
 
-        // 3B. Ownership-transferring 1-slot loop allocation cache (`___rust_alloc` / `___rust_dealloc`).
+        // 3B. Ownership-transferring 1-slot loop allocation cache (`___rust_alloc[_zeroed]` / `___rust_dealloc`).
         if can_alloc_cache {
             let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
             let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
@@ -579,6 +558,17 @@ impl FunctionPass for HeapOptPass {
                 if prune_dead_blocks_and_eh_pads(func).is_none() {
                     func.recompute_cfg();
                 }
+                cached_cfg = None; cached_dom = None;
+                any_changed = true;
+            }
+        }
+
+        // 3C. Small non-escaping heap-to-stack promotion (constant <= 256B or dynamic guarded).
+        if can_stack_promote {
+            let cfg_info = cached_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+            let dom = cached_dom.get_or_insert_with(|| DomTree::compute(func, cfg_info));
+            if heap_opt_ext::promote_small_nonescaping_heap_allocs(func, module, summary_ref, cfg_info, dom) {
+                if prune_dead_blocks_and_eh_pads(func).is_none() { func.recompute_cfg(); }
                 any_changed = true;
             }
         }
@@ -628,7 +618,7 @@ impl FunctionPass for ColdSlotPromotePass {
         let Some(module) = module else {
             return Ok(PreservedAnalyses::ALL);
         };
-        let has_cold_slot_shape = func.slots.iter().any(|s| !s.scalable && s.size >= 2 && s.size <= 96);
+        let has_cold_slot_shape = func.slots.iter().any(|s| !s.scalable && s.size >= 2 && s.size <= 128);
         if !has_cold_slot_shape {
             return Ok(PreservedAnalyses::ALL);
         }
@@ -3070,11 +3060,11 @@ fn cache_loop_alloc_pairs(
             let CallTarget::Direct(callee_id) = cd.target else {
                 continue;
             };
-            // Strictly uninitialized `Alloc` only (reusing uninitialized bytes from a prior
-            // iteration is sound for `Alloc`, NOT for `AllocZeroed`!).
-            if classify_callee_allocator(module, callee_id) != Some(AllocatorKind::Alloc) {
-                continue;
-            }
+            let is_zeroed = match classify_callee_allocator(module, callee_id) {
+                Some(AllocatorKind::Alloc) => false,
+                Some(AllocatorKind::AllocZeroed) => true,
+                _ => continue,
+            };
             if try_cache_single_alloc_in_loop(
                 func,
                 module,
@@ -3087,6 +3077,7 @@ fn cache_loop_alloc_pairs(
                 exit_bb,
                 alloc_bb,
                 alloc_iid,
+                is_zeroed,
             ) {
                 changed = true;
                 // Recompute loop/CFG on next iteration if more exist; one per pass is clean.
@@ -3110,6 +3101,7 @@ fn try_cache_single_alloc_in_loop(
     exit_bb: BlockId,
     alloc_bb: BlockId,
     alloc_iid: InstId,
+    is_zeroed: bool,
 ) -> bool {
     let alloc_inst = func.insts[alloc_iid.index()];
     if alloc_inst.op == Opcode::Invoke {
@@ -3312,7 +3304,9 @@ fn try_cache_single_alloc_in_loop(
     insert_store_before(func, init_before, ph_ca, zero_i64, 8);
 
     //    (b) Rewrite `alloc_iid` to check `(c_ptr != null && c_sz == byte_size && c_al == align)`.
-    rewrite_alloc_with_cache(func, alloc_bb, alloc_iid, c_ptr_slot, c_sz_slot, c_al_slot);
+    rewrite_alloc_with_cache(
+        func, alloc_bb, alloc_iid, c_ptr_slot, c_sz_slot, c_al_slot, is_zeroed,
+    );
 
     //    (c) Rewrite each `dealloc_iid` to stash `(d_ptr, d_sz, d_al)` when `c_ptr == null`.
     //        Re-read each instruction's current block because `rewrite_alloc_with_cache` (or an
@@ -3615,6 +3609,7 @@ fn rewrite_alloc_with_cache(
     c_ptr_slot: SlotId,
     c_sz_slot: SlotId,
     c_al_slot: SlotId,
+    is_zeroed: bool,
 ) {
     let alloc_inst = func.insts[alloc_iid.index()];
     let orig_res = alloc_inst.result;
@@ -3698,9 +3693,14 @@ fn rewrite_alloc_with_cache(
     let ok_all = append_binop(func, alloc_bb, Opcode::And, TypeId::I1, ok_12, ok_al);
     append_branch(func, alloc_bb, ok_all, hit_bb, miss_bb);
 
-    // `hit_bb`: null out `c_ptr_slot` (transfer ownership out of cache) and jump to `merge_bb`.
+    // `hit_bb`: null out `c_ptr_slot`, zero if AllocZeroed, and jump to `merge_bb`.
     let null_p = append_const_zero(func, hit_bb, TypeId::PTR);
     append_store(func, hit_bb, cp_addr, null_p, 8);
+    if is_zeroed {
+        let z8 = append_const_int(func, hit_bb, TypeId::I8, 0);
+        let (ms_start, ms_len) = func.push_operands(&[cp.raw(), z8.raw(), byte_size.raw(), 1]);
+        func.append_inst(hit_bb, Inst { op: Opcode::Memset, flags: InstFlags::NONE, aux: 0, ops_start: ms_start, ops_len: ms_len, result: ValueId::INVALID });
+    }
     append_jump(func, hit_bb, merge_bb);
 
     // `merge_bb`: `p_merged = phi [hit_bb: cp], [miss_bb: orig_res]`.
@@ -3843,7 +3843,7 @@ fn promote_cold_call_slots(
     // 8-byte-aligned slot AND at least 4 non-cold `Load`/`Store` instructions in the function.
     let is_eligible_slot = |s_idx: usize| -> bool {
         func.slots.get(s_idx).is_some_and(|sl| {
-            !sl.scalable && sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8
+            !sl.scalable && sl.size >= 8 && sl.size <= 128 && sl.size.is_multiple_of(8) && sl.align >= 8
         })
     };
     let mut has_live_eligible_addr = false;
@@ -3879,7 +3879,7 @@ fn promote_cold_call_slots(
 
     let mut eligible = vec![false; initial_slots];
     for (s_idx, sl) in func.slots.iter().enumerate() {
-        if !sl.scalable && sl.size >= 8 && sl.size <= 96 && sl.size.is_multiple_of(8) && sl.align >= 8 {
+        if !sl.scalable && sl.size >= 8 && sl.size <= 128 && sl.size.is_multiple_of(8) && sl.align >= 8 {
             eligible[s_idx] = true;
         }
     }
@@ -4007,7 +4007,7 @@ fn try_promote_cold_call_slot(
     defer_inlinable_vecdeque: bool,
 ) -> bool {
     let sl = &func.slots[slot.index()];
-    if sl.size < 8 || sl.size > 96 || !sl.size.is_multiple_of(8) || sl.align < 8 {
+    if sl.size < 8 || sl.size > 128 || !sl.size.is_multiple_of(8) || sl.align < 8 {
         return false;
     }
     let slot_size = sl.size;
@@ -4126,6 +4126,7 @@ fn try_promote_cold_call_slot(
     let mut direct_stores: Vec<(InstId, usize)> = Vec::new();
     let mut zero_memsets: Vec<InstId> = Vec::new();
     let mut copy_ins: Vec<(InstId, ValueId, u32)> = Vec::new();
+    let mut copy_outs: Vec<(InstId, ValueId, usize, usize, u32)> = Vec::new();
     let mut cold_calls: Vec<(InstId, bool)> = Vec::new();
     let mut hot_accesses: usize = 0;
 
@@ -4224,20 +4225,17 @@ fn try_promote_cold_call_slot(
                 zero_memsets.push(iid);
             }
             Opcode::Memcpy if ops.len() >= 4 => {
-                if inst.flags.contains(InstFlags::VOLATILE) {
-                    return false;
-                }
-                let dst = ValueId::new(ops[0]);
-                let src = ValueId::new(ops[1]);
-                if ptr_offsets.contains_key(&src)
-                    || ptr_offsets.get(&dst) != Some(&0)
-                    || const_int_of(func, ValueId::new(ops[2])).map(|(b, _)| b)
-                        != Some(u128::from(slot_size))
-                {
-                    return false;
-                }
+                if inst.flags.contains(InstFlags::VOLATILE) { return false; }
+                let (dst, src) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let Some((len_u128, _)) = const_int_of(func, ValueId::new(ops[2])) else { return false; };
                 let word_align = ops[3].clamp(1, 8);
-                copy_ins.push((iid, src, word_align));
+                if !ptr_offsets.contains_key(&src) && ptr_offsets.get(&dst) == Some(&0) && len_u128 == u128::from(slot_size) {
+                    copy_ins.push((iid, src, word_align));
+                } else if !ptr_offsets.contains_key(&dst) && let Some(&src_off) = ptr_offsets.get(&src) && src_off.is_multiple_of(8) && len_u128 > 0 && len_u128.is_multiple_of(8) && src_off.saturating_add(len_u128 as u64) <= u64::from(slot_size) {
+                    copy_outs.push((iid, dst, (src_off / 8) as usize, (len_u128 as u64 / 8) as usize, word_align));
+                } else {
+                    return false;
+                }
             }
             Opcode::Call | Opcode::Invoke => {
                 let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
@@ -4318,20 +4316,13 @@ fn try_promote_cold_call_slot(
         .map(|t| t.unwrap_or(TypeId::I64))
         .collect();
 
-    // 3. Allocate `num_fields` 8-byte non-escaping shadow scalar slots and zero-init at `bb0`.
-    let shadow: Vec<SlotId> = (0..num_fields)
-        .map(|_| func.create_slot(StackSlot::new(8, 8)))
-        .collect();
-
-    let bb0_first = func.blocks[0].first_inst;
-    if !bb0_first.is_valid() {
-        return false;
-    }
-    for k in 0..num_fields {
-        let sa = insert_slot_addr_before(func, bb0_first, shadow[k]);
-        let z = insert_const_zero_before(func, bb0_first, resolved_types[k]);
-        insert_store_before(func, bb0_first, sa, z, 8);
-    }
+    // 3. Allocate `num_fields` 8-byte non-escaping shadow scalar slots and initialize at LCA dominator.
+    let shadow: Vec<SlotId> = (0..num_fields).map(|_| func.create_slot(StackSlot::new(8, 8))).collect();
+    let field_ty_align: Vec<(TypeId, u32)> = resolved_types.iter().map(|&t| (t, 8)).collect();
+    let copy_out_meta: Vec<(InstId, ValueId, u32)> = copy_outs.iter().map(|&(i, d, _, _, a)| (i, d, a)).collect();
+    if !super::cold_slot_promote_mixed::init_shadow_slots_at_dominator(
+        func, &shadow, &field_ty_align, &direct_loads, &direct_stores, &zero_memsets, &copy_ins, &copy_out_meta, &cold_calls,
+    ) { return false; }
 
     // 4. Redirect all direct loads/stores/memsets/memcpys to the shadow slots.
     for (iid, k) in direct_loads {
@@ -4381,6 +4372,7 @@ fn try_promote_cold_call_slot(
         unlink_inst_clean(func, iid);
     }
 
+    super::cold_slot_promote_mixed::rewrite_qword_copy_outs(func, &shadow, &resolved_types, &copy_outs);
     // 5. Wrap each cold call/invoke with pre-call flush and (when `may_write`) post-call reload.
     let mut unwind_reloads: FxHashMap<BlockId, Vec<InstId>> = FxHashMap::default();
     for (call_iid, may_write) in cold_calls {
@@ -6202,7 +6194,9 @@ fn callee_does_not_capture_param(
     if !visited.insert((callee_id, param_idx)) {
         return true;
     }
-    if is_extern_global_allocator_zst_self(module, callee_id, param_idx) {
+    if is_extern_global_allocator_zst_self(module, callee_id, param_idx)
+        || heap_opt_ext::is_known_nocapture_extern(module, callee_id, param_idx)
+    {
         return true;
     }
     let Some(callee) = module.defined_func(callee_id) else {
@@ -6277,7 +6271,9 @@ fn callee_does_not_capture_param(
             | Opcode::ICmp
             | Opcode::Memcpy
             | Opcode::Memmove
-            | Opcode::Memset => {}
+            | Opcode::Memset
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd => {}
             Opcode::Store if ops.len() >= 2 => {
                 if derived.contains(&ValueId::new(ops[1])) {
                     return false;

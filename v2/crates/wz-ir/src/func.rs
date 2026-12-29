@@ -317,6 +317,16 @@ impl ValueRange {
     }
 }
 
+/// Sparse scoped-`noalias` metadata populated when inlining callees with `NO_ALIAS`
+/// pointer parameters (zero heap allocation when `Function::alias_scopes` is `None`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AliasScopeTable {
+    /// Entry basic block for each scope bit `0..64` (`BlockId::INVALID` if invalidated).
+    pub entries: Vec<BlockId>,
+    /// Sorted `(InstId, scope_mask, noalias_mask)` entries for scoped memory instructions.
+    pub insts: Vec<(InstId, u64, u64)>,
+}
+
 /// Flat-arena SSA function representation.
 ///
 /// All instructions, values, blocks, operand words, stack slots, regions, and
@@ -379,6 +389,8 @@ pub struct Function {
     pub pgo_cfg_hash: u64,
     /// Optional sorted/deduped per-block source line locations `(block, source_line)` for Auto-FDO.
     pub locs: Vec<(BlockId, u32)>,
+    /// Optional sparse scoped-`noalias` table populated across inlining (`None` when unused).
+    pub alias_scopes: Option<Box<AliasScopeTable>>,
 }
 
 impl Function {
@@ -436,6 +448,7 @@ impl Function {
             pgo_edge_counts: Vec::new(),
             pgo_cfg_hash: 0,
             locs: Vec::new(),
+            alias_scopes: None,
         }
     }
 
@@ -1045,6 +1058,62 @@ impl Function {
             .map(|&(_, bytes, align)| (bytes, align))
     }
 
+    /// Returns `true` if any scoped-`noalias` metadata is attached to this function.
+    #[inline]
+    pub fn has_alias_scopes(&self) -> bool {
+        self.alias_scopes
+            .as_ref()
+            .is_some_and(|t| !t.insts.is_empty())
+    }
+
+    /// Returns `(scope_mask, noalias_mask)` for `iid`, or `(0, 0)` when unscoped.
+    #[inline]
+    pub fn inst_alias_scope(&self, iid: InstId) -> (u64, u64) {
+        let Some(tbl) = self.alias_scopes.as_deref() else {
+            return (0, 0);
+        };
+        match tbl.insts.binary_search_by_key(&iid.raw(), |&(id, _, _)| id.raw()) {
+            Ok(idx) => {
+                let (_, s, n) = tbl.insts[idx];
+                (s, n)
+            }
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Attaches or updates `(scope_mask, noalias_mask)` for `iid` (maintaining sorted order).
+    pub fn set_inst_alias_scope(&mut self, iid: InstId, scope: u64, noalias: u64) {
+        if scope == 0 && noalias == 0 {
+            self.clear_inst_alias_scope(iid);
+            return;
+        }
+        let tbl = self
+            .alias_scopes
+            .get_or_insert_with(|| Box::new(AliasScopeTable::default()));
+        if tbl.insts.last().is_none_or(|&(last, _, _)| last.raw() < iid.raw()) {
+            tbl.insts.push((iid, scope, noalias));
+            return;
+        }
+        match tbl.insts.binary_search_by_key(&iid.raw(), |&(id, _, _)| id.raw()) {
+            Ok(idx) => tbl.insts[idx] = (iid, scope, noalias),
+            Err(idx) => tbl.insts.insert(idx, (iid, scope, noalias)),
+        }
+    }
+
+    /// Removes any scoped-`noalias` entry attached to `iid` (e.g. upon hoisting or deletion).
+    #[inline]
+    pub fn clear_inst_alias_scope(&mut self, iid: InstId) {
+        let Some(tbl) = self.alias_scopes.as_deref_mut() else {
+            return;
+        };
+        if let Ok(idx) = tbl.insts.binary_search_by_key(&iid.raw(), |&(id, _, _)| id.raw()) {
+            tbl.insts.remove(idx);
+            if tbl.insts.is_empty() && tbl.entries.is_empty() {
+                self.alias_scopes = None;
+            }
+        }
+    }
+
     /// Returns `true` if any PGO profile metadata is attached to this function.
     #[inline]
     pub fn has_pgo_profile(&self) -> bool {
@@ -1176,6 +1245,7 @@ impl PartialEq for Function {
             || self.pgo_edge_counts != other.pgo_edge_counts
             || self.pgo_cfg_hash != other.pgo_cfg_hash
             || self.locs != other.locs
+            || self.alias_scopes != other.alias_scopes
         {
             return false;
         }

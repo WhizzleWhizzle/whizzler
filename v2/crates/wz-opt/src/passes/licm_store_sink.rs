@@ -18,12 +18,14 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, FuncId, Function, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId,
+    BlockId, CallTarget, FuncId, Function, Inst, InstFlags, InstId, Module, Opcode, TypeId,
+    ValueFlags, ValueId,
 };
 
 use crate::analysis::alias::{
     PtrDecomp, alias_decomposed_with_param_safe, compute_noalias_param_safe_in_blocks,
     decompose_ptr, ptr_base_noescape_slot, ptr_base_param, ptr_base_safe_noalias_param,
+    ptr_base_slot,
 };
 use crate::analysis::{AliasResult, CfgInfo, DomTree, EscapeKind, FnEffectSummary, LoopInfo};
 
@@ -34,6 +36,439 @@ use super::util::{
 };
 
 const MAX_STORE_SINK_BLOCKS: usize = 16;
+
+/// Returns `(has_any_call, has_hot_call)` across `blocks` (where a hot call is
+/// a `Call`/`Invoke`/`IndirectCall`/`TailCall` in a non-cold block).
+pub(super) fn classify_loop_calls(func: &Function, blocks: &[BlockId]) -> (bool, bool) {
+    let mut has_call = false;
+    for &b in blocks {
+        let is_cold = func.blocks[b.index()].cold;
+        for id in func.block_insts(b) {
+            if matches!(
+                func.insts[id.index()].op,
+                Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall
+            ) {
+                has_call = true;
+                if !is_cold {
+                    return (true, true);
+                }
+            }
+        }
+    }
+    (has_call, false)
+}
+
+/// Returns `true` when speculatively hoisting `inst` out of `!guaranteed` block
+/// `bb` into the preheader of `lp` is profitable and unlikely to blow live-across-loop
+/// register pressure or execute dead switch-arm work.
+pub(super) fn allow_speculative_hoist(
+    func: &Function,
+    dom: &DomTree,
+    lp: &LoopInfo,
+    bb: BlockId,
+    inst: &Inst,
+    loop_has_hot_call: bool,
+    spec_hoisted: usize,
+) -> bool {
+    if func.blocks[bb.index()].cold {
+        return false;
+    }
+    let dom_all_latches =
+        !lp.latches.is_empty() && lp.latches.iter().all(|&lb| dom.dominates(bb, lb));
+    if dom_all_latches {
+        return !loop_has_hot_call || spec_hoisted < 16;
+    }
+    if loop_has_hot_call {
+        return false;
+    }
+    if lp.blocks.len() > 16 {
+        if spec_hoisted >= 8 {
+            return false;
+        }
+        let is_vec_load = inst.op == Opcode::Load
+            && func.value_type(inst.result).is_some_and(|t| t.is_vec());
+        if !is_vec_load
+            && matches!(
+                inst.op,
+                Opcode::Load
+                    | Opcode::Mul
+                    | Opcode::UDiv
+                    | Opcode::SDiv
+                    | Opcode::URem
+                    | Opcode::SRem
+                    | Opcode::FDiv
+                    | Opcode::FRem
+                    | Opcode::Select
+            )
+        {
+            return false;
+        }
+    } else if spec_hoisted >= 16 {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `inst` consumes a live register/value budget when counted
+/// toward speculative hoist limits.
+#[inline]
+pub(super) fn counts_toward_spec_budget(op: Opcode) -> bool {
+    !matches!(
+        op,
+        Opcode::ConstInt | Opcode::ConstZero | Opcode::ConstFloat | Opcode::ConstUndef | Opcode::Bitcast
+    )
+}
+
+pub(super) fn rewrite_phi_pred_pair(
+    func: &mut Function,
+    bb: BlockId,
+    old_pred: BlockId,
+    new_pred1: BlockId,
+    new_pred2: BlockId,
+) {
+    let phis: Vec<InstId> = func
+        .block_insts(bb)
+        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
+        .collect();
+    for pid in phis {
+        let inst = func.insts[pid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        let mut words = Vec::with_capacity(ops.len() + 2);
+        let mut changed = false;
+        let mut i = 0;
+        while i + 1 < ops.len() {
+            if ops[i] == old_pred.raw() {
+                changed = true;
+                words.push(new_pred1.raw());
+                words.push(ops[i + 1]);
+                words.push(new_pred2.raw());
+                words.push(ops[i + 1]);
+            } else {
+                words.push(ops[i]);
+                words.push(ops[i + 1]);
+            }
+            i += 2;
+        }
+        if changed {
+            let (ops_start, ops_len) = func.push_operands(&words);
+            func.insts[pid.index()].ops_start = ops_start;
+            func.insts[pid.index()].ops_len = ops_len;
+        }
+    }
+}
+
+/// Returns `true` when `iid` in block `bb` is a cold/rare growth barrier (e.g. `RawVec::grow_one`
+/// or a block marked `cold`) so promoting read-only fields across it is strongly profitable.
+pub(super) fn is_cold_barrier_inst(
+    func: &Function,
+    module: Option<&Module>,
+    bb: BlockId,
+    iid: InstId,
+) -> bool {
+    if func.blocks[bb.index()].cold {
+        return true;
+    }
+    let inst = &func.insts[iid.index()];
+    if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+        return false;
+    }
+    let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+        return false;
+    };
+    let CallTarget::Direct(cid) = cd.target else {
+        return false;
+    };
+    let Some(m) = module else {
+        return false;
+    };
+    if m.defined_func(cid)
+        .is_some_and(|f| f.meta.cold || f.meta.no_inline)
+    {
+        return true;
+    }
+    let name = m.func_name(cid).unwrap_or("");
+    (name.contains("RawVec") || name.contains("raw_vec") || name.contains("VecDeque"))
+        && (name.contains("grow") || name.contains("reserve"))
+}
+
+/// Returns `true` if `topo` contains at least one cold `Call`/`Invoke` barrier (enabling
+/// load-only cold-barrier field promotion for e.g. `Vec::cap` and `Vec::ptr`).
+pub(super) fn loop_has_cold_barrier(
+    func: &Function,
+    module: Option<&Module>,
+    topo: &[BlockId],
+) -> bool {
+    for &bb in topo {
+        for iid in func.block_insts(bb) {
+            let op = func.insts[iid.index()].op;
+            if matches!(op, Opcode::Call | Opcode::Invoke)
+                && is_cold_barrier_inst(func, module, bb, iid)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if a loop-invariant load-only field (`!has_store`, `!barriers.is_empty()`)
+/// may be profitably promoted across cold barriers (`barriers.len() <= 2`, every barrier is
+/// cold/grow, and at least one hot load exists outside barrier blocks).
+pub(super) fn allow_readonly_barrier_promote(
+    func: &Function,
+    module: Option<&Module>,
+    topo: &[BlockId],
+    barriers: &FxHashSet<InstId>,
+    matching_ptrs: &FxHashSet<ValueId>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    ptr: ValueId,
+) -> bool {
+    if barriers.is_empty() || barriers.len() > 2 {
+        return false;
+    }
+    let eligible_base = ptr_base_slot(func, ptr)
+        .is_some_and(|s| matches!(escapes.get(s.index()), Some(EscapeKind::NoEscape | EscapeKind::ArgEscape)))
+        || ptr_base_safe_noalias_param(func, param_safe, ptr).is_some();
+    if !eligible_base {
+        return false;
+    }
+    let mut barrier_bbs: FxHashSet<BlockId> = FxHashSet::default();
+    for &biid in barriers {
+        let b = func.inst_links[biid.index()].block;
+        if !b.is_valid() || !is_cold_barrier_inst(func, module, b, biid) {
+            return false;
+        }
+        barrier_bbs.insert(b);
+    }
+    for &bb in topo {
+        if func.blocks[bb.index()].cold || barrier_bbs.contains(&bb) {
+            continue;
+        }
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Load
+                && func
+                    .inst_raw_operands(inst)
+                    .first()
+                    .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Splits any critical normal continuation edge `(invoke_bb -> normal_bb)` of a barrier
+/// `Invoke` where `normal_bb` is inside `loop_blocks` and has multiple predecessors (such as
+/// `if len == cap { Invoke RawVec::grow_one } -> write_elem`), inserting a cold trampoline
+/// block `pad_bb` with sole predecessor `invoke_bb` so post-barrier reloads execute strictly
+/// on the cold path.
+pub(super) fn split_invoke_barrier_critical_edges(
+    func: &mut Function,
+    barriers: &FxHashSet<InstId>,
+    loop_blocks: &mut FxHashSet<BlockId>,
+    topo: &mut Vec<BlockId>,
+    cur_cfg: &mut CfgInfo,
+    cur_dom: &mut Option<DomTree>,
+    cfg_changed: &mut bool,
+) {
+    let mut to_split: Vec<(InstId, BlockId, BlockId)> = Vec::new();
+    for &biid in barriers {
+        let inst = func.insts[biid.index()];
+        if inst.op != Opcode::Invoke {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        if ops.len() < 2 {
+            continue;
+        }
+        let invoke_bb = func.inst_links[biid.index()].block;
+        let normal_bb = BlockId::new(ops[0]);
+        if invoke_bb.is_valid()
+            && loop_blocks.contains(&normal_bb)
+            && cur_cfg.preds(normal_bb).len() > 1
+        {
+            to_split.push((biid, invoke_bb, normal_bb));
+        }
+    }
+    if to_split.is_empty() {
+        return;
+    }
+    for (biid, invoke_bb, normal_bb) in to_split {
+        let pad_bb = func.create_block();
+        func.blocks[pad_bb.index()].cold = true;
+        func.blocks[pad_bb.index()].region = func.blocks[invoke_bb.index()].region;
+        let (j_start, j_len) = func.push_operands(&[normal_bb.raw()]);
+        func.append_inst(
+            pad_bb,
+            Inst {
+                op: Opcode::Jump,
+                flags: InstFlags::NONE,
+                result: ValueId::INVALID,
+                ops_start: j_start,
+                ops_len: j_len,
+                aux: 0,
+            },
+        );
+        let ops_start = func.insts[biid.index()].ops_start as usize;
+        func.operand_pool[ops_start] = pad_bb.raw();
+        rename_phi_pred(func, normal_bb, invoke_bb, pad_bb);
+        loop_blocks.insert(pad_bb);
+        if let Some(pos) = topo.iter().position(|&b| b == invoke_bb) {
+            topo.insert(pos + 1, pad_bb);
+        } else {
+            topo.push(pad_bb);
+        }
+        *cfg_changed = true;
+    }
+    *cur_cfg = CfgInfo::compute(func);
+    *cur_dom = Some(DomTree::compute(func, cur_cfg));
+}
+
+/// Returns `true` when `barriers` is non-empty and every in-loop `Load` of `matching_ptrs`
+/// is already a post-barrier reload and every in-loop `Store` to `matching_ptrs` is already
+/// a pre-barrier flush (direct or via a conditional flush block). Re-promoting such a field
+/// emits identical barrier flushes/reloads while stacking duplicate Phis and `dirty` chains.
+pub(super) fn only_barrier_flush_and_reload(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    loop_blocks: &FxHashSet<BlockId>,
+    matching_ptrs: &FxHashSet<ValueId>,
+    barriers: &FxHashSet<InstId>,
+) -> bool {
+    if barriers.is_empty() {
+        return false;
+    }
+    let is_barrier_reload = |bb: BlockId, load_iid: InstId| -> bool {
+        let mut cur = func.inst_links[load_iid.index()].prev;
+        while cur.is_valid() {
+            if barriers.contains(&cur) {
+                return true;
+            }
+            if !matches!(
+                func.insts[cur.index()].op,
+                Opcode::Load | Opcode::Phi | Opcode::ConstInt | Opcode::ConstZero
+                    | Opcode::PtrOffset | Opcode::Bitcast
+            ) {
+                return false;
+            }
+            cur = func.inst_links[cur.index()].prev;
+        }
+        let preds = cfg_info.preds(bb);
+        if preds.len() == 1 {
+            let last = func.blocks[preds[0].index()].last_inst;
+            if last.is_valid()
+                && barriers.contains(&last)
+                && func.insts[last.index()].op == Opcode::Invoke
+                && func
+                    .inst_raw_operands(&func.insts[last.index()])
+                    .first()
+                    .copied()
+                    == Some(bb.raw())
+            {
+                return true;
+            }
+        }
+        false
+    };
+    let starts_with_barrier = |bb: BlockId| -> bool {
+        let mut steps = 0usize;
+        for iid in func.block_insts(bb) {
+            if barriers.contains(&iid) {
+                return true;
+            }
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                continue;
+            }
+            if steps >= 12 {
+                return false;
+            }
+            steps += 1;
+            let ops = func.inst_raw_operands(inst);
+            match inst.op {
+                Opcode::Store | Opcode::Load
+                    if ops
+                        .first()
+                        .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r))) =>
+                {
+                    return false;
+                }
+                Opcode::ConstInt
+                | Opcode::ConstZero
+                | Opcode::PtrOffset
+                | Opcode::Bitcast
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Trunc
+                | Opcode::Store
+                | Opcode::Load
+                | Opcode::ICmp
+                | Opcode::Select
+                | Opcode::Or
+                | Opcode::And
+                | Opcode::Xor
+                | Opcode::Not => {}
+                _ => return false,
+            }
+        }
+        false
+    };
+    let is_barrier_flush = |store_iid: InstId| -> bool {
+        let mut cur = func.inst_links[store_iid.index()].next;
+        while cur.is_valid() {
+            if barriers.contains(&cur) {
+                return true;
+            }
+            let inst = &func.insts[cur.index()];
+            if inst.op == Opcode::Jump {
+                let Some(&tgt_raw) = func.inst_raw_operands(inst).first() else {
+                    return false;
+                };
+                let tgt = BlockId::new(tgt_raw);
+                return loop_blocks.contains(&tgt) && starts_with_barrier(tgt);
+            }
+            if !matches!(
+                inst.op,
+                Opcode::Store
+                    | Opcode::ConstInt
+                    | Opcode::ConstZero
+                    | Opcode::PtrOffset
+                    | Opcode::Bitcast
+            ) {
+                return false;
+            }
+            cur = func.inst_links[cur.index()].next;
+        }
+        false
+    };
+
+    for &bb in loop_blocks {
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.flags.contains(InstFlags::VOLATILE) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(inst);
+            let hits = ops
+                .first()
+                .is_some_and(|&r| matching_ptrs.contains(&ValueId::new(r)));
+            if !hits {
+                continue;
+            }
+            match inst.op {
+                Opcode::Load if !is_barrier_reload(bb, iid) => return false,
+                Opcode::Store if !is_barrier_flush(iid) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
 
 /// Attempts to sink a single loop-invariant store out of an innermost single-latch
 /// pure/load-only loop to its exit edges.
@@ -655,18 +1090,19 @@ pub(super) fn try_constantize_loop_exit_conds(
     lp: &LoopInfo,
     loop_blocks: &FxHashSet<BlockId>,
 ) -> bool {
+    let changed = sink_single_succ_branch_loads(func, cfg_info, dom, lp, loop_blocks);
     let hdr = lp.header;
     let hdr_term = func.blocks[hdr.index()].last_inst;
     if !hdr_term.is_valid() {
-        return false;
+        return changed;
     }
     let term = func.insts[hdr_term.index()];
     if term.op != Opcode::Branch {
-        return false;
+        return changed;
     }
     let ops = func.inst_raw_operands(&term);
     if ops.len() < 3 {
-        return false;
+        return changed;
     }
     let (cond, t_bb, f_bb) = (
         ValueId::new(ops[0]),
@@ -674,26 +1110,26 @@ pub(super) fn try_constantize_loop_exit_conds(
         BlockId::new(ops[2]),
     );
     if t_bb == f_bb || func.value_type(cond) != Some(TypeId::I1) {
-        return false;
+        return changed;
     }
     let Some(cmeta) = func.value_meta(cond) else {
-        return false;
+        return changed;
     };
     if cmeta.flags.contains(ValueFlags::IS_PARAM)
         || cmeta.flags.contains(ValueFlags::CONST)
     {
-        return false;
+        return changed;
     }
     let cdef = InstId::new(cmeta.def);
     if !cdef.is_valid() || func.inst_links[cdef.index()].block != hdr {
-        return false;
+        return changed;
     }
 
     let (out_bb, out_val, in_val) = match (loop_blocks.contains(&t_bb), loop_blocks.contains(&f_bb))
     {
         (true, false) => (f_bb, false, true),
         (false, true) => (t_bb, true, false),
-        _ => return false,
+        _ => return changed,
     };
 
     // Verify `cond` has NO in-loop uses other than `hdr_term`, and collect outside uses.
@@ -712,14 +1148,14 @@ pub(super) fn try_constantize_loop_exit_conds(
             });
             if uses_cond {
                 if loop_blocks.contains(&bb) {
-                    return false;
+                    return changed;
                 }
                 outside_uses.push((bb, iid));
             }
         }
     }
     if outside_uses.is_empty() {
-        return false;
+        return changed;
     }
 
     // Nearest common dominator of all outside-loop use blocks.
@@ -727,7 +1163,7 @@ pub(super) fn try_constantize_loop_exit_conds(
     for &(ub, _) in &outside_uses[1..] {
         while !dom.dominates(merge_bb, ub) {
             let Some(idom) = dom.idom(merge_bb) else {
-                return false;
+                return changed;
             };
             merge_bb = idom;
         }
@@ -746,19 +1182,19 @@ pub(super) fn try_constantize_loop_exit_conds(
         break;
     }
     if loop_blocks.contains(&merge_bb) {
-        return false;
+        return changed;
     }
     // Reject if a `Phi` directly inside `merge_bb` consumes `cond` (would evaluate before our Phi).
     if outside_uses
         .iter()
         .any(|&(ub, iid)| ub == merge_bb && func.insts[iid.index()].op == Opcode::Phi)
     {
-        return false;
+        return changed;
     }
 
     let preds = cfg_info.preds(merge_bb);
     if preds.is_empty() {
-        return false;
+        return changed;
     }
 
     let resolve_pred_val = |start: BlockId| -> Option<bool> {
@@ -792,7 +1228,7 @@ pub(super) fn try_constantize_loop_exit_conds(
     let mut pred_vals: Vec<(BlockId, bool)> = Vec::with_capacity(preds.len());
     for &p in preds {
         let Some(v) = resolve_pred_val(p) else {
-            return false;
+            return changed;
         };
         pred_vals.push((p, v));
     }
@@ -800,7 +1236,7 @@ pub(super) fn try_constantize_loop_exit_conds(
     // Materialize `i1` constants in `bb0` (which dominates `merge_bb` and all predecessors).
     let entry_term = func.blocks[0].last_inst;
     if !entry_term.is_valid() {
-        return false;
+        return changed;
     }
     let all_same = pred_vals.iter().all(|&(_, v)| v == pred_vals[0].1);
     let replacement = if all_same {
@@ -820,6 +1256,173 @@ pub(super) fn try_constantize_loop_exit_conds(
     }
 
     true
+}
+
+#[inline]
+fn is_pure_non_writing_op(inst: &Inst) -> bool {
+    match inst.op {
+        Opcode::Load => !inst.flags.contains(InstFlags::VOLATILE),
+        Opcode::ConstInt
+        | Opcode::ConstFloat
+        | Opcode::ConstZero
+        | Opcode::ConstUndef
+        | Opcode::ConstPoison
+        | Opcode::ConstVec
+        | Opcode::AddrOfSlot
+        | Opcode::AddrOfGlobal
+        | Opcode::PtrOffset
+        | Opcode::Bitcast
+        | Opcode::PtrToInt
+        | Opcode::IntToPtr
+        | Opcode::ZExt
+        | Opcode::SExt
+        | Opcode::Trunc
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::And
+        | Opcode::Or
+        | Opcode::Xor
+        | Opcode::Shl
+        | Opcode::LShr
+        | Opcode::AShr
+        | Opcode::ICmp
+        | Opcode::FCmp
+        | Opcode::Select
+        | Opcode::ExtractResult
+        | Opcode::Phi => true,
+        _ => false,
+    }
+}
+
+/// Sinks pure non-volatile `Load` instructions in loop blocks ending in `Branch(cond, t, f)`
+/// into a single-predecessor successor (`t` or `f`) when no intervening store/call/barrier
+/// exists before the branch and every live use of the loaded value is strictly dominated by
+/// that successor (eliminating speculative loop-exit-only struct field loads such as
+/// `aho_corasick::dfa::Builder`'s unaligned `ldur` in sparse transition scans).
+fn sink_single_succ_branch_loads(
+    func: &mut Function,
+    cfg_info: &CfgInfo,
+    dom: &DomTree,
+    lp: &LoopInfo,
+    loop_blocks: &FxHashSet<BlockId>,
+) -> bool {
+    let mut use_locs: Option<FxHashMap<ValueId, Vec<(BlockId, InstId)>>> = None;
+    let mut changed = false;
+
+    for &bb in &lp.blocks {
+        let last = func.blocks[bb.index()].last_inst;
+        if !last.is_valid() || func.insts[last.index()].op != Opcode::Branch {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&func.insts[last.index()]);
+        if ops.len() < 3 {
+            continue;
+        }
+        let (t_bb, f_bb) = (BlockId::new(ops[1]), BlockId::new(ops[2]));
+        if t_bb == f_bb {
+            continue;
+        }
+        let is_lower_freq_succ = |s: BlockId| -> bool {
+            s != bb
+                && cfg_info.preds(s) == [bb]
+                && (!loop_blocks.contains(&s) || !lp.latches.iter().any(|&l| dom.dominates(s, l)))
+        };
+        let t_sole = is_lower_freq_succ(t_bb);
+        let f_sole = is_lower_freq_succ(f_bb);
+        if !t_sole && !f_sole {
+            continue;
+        }
+
+        let mut cands: Vec<InstId> = Vec::new();
+        let mut cur = func.inst_links[last.index()].prev;
+        while cur.is_valid() {
+            let inst = func.insts[cur.index()];
+            if !is_pure_non_writing_op(&inst) {
+                break;
+            }
+            if inst.op == Opcode::Load && inst.result.is_valid() {
+                cands.push(cur);
+            }
+            cur = func.inst_links[cur.index()].prev;
+        }
+        if cands.is_empty() {
+            continue;
+        }
+
+        let uses = use_locs.get_or_insert_with(|| {
+            let mut map: FxHashMap<ValueId, Vec<(BlockId, InstId)>> = FxHashMap::default();
+            for bi in 0..func.blocks.len() {
+                let b = BlockId::from_usize(bi);
+                for iid in func.block_insts(b) {
+                    let inst = func.insts[iid.index()];
+                    crate::passes::util::for_each_inst_value_use(func, &inst, |v| {
+                        map.entry(v).or_default().push((b, iid));
+                    });
+                }
+            }
+            map
+        });
+
+        for load_iid in cands {
+            let load_inst = func.insts[load_iid.index()];
+            let res = load_inst.result;
+            let Some(u_list) = uses.get(&res) else {
+                continue;
+            };
+            if u_list.is_empty() {
+                continue;
+            }
+            let fits_succ = |succ: BlockId| -> bool {
+                u_list.iter().all(|&(ub, uiid)| {
+                    ub != bb
+                        && dom.dominates(succ, ub)
+                        && !(ub == succ && func.insts[uiid.index()].op == Opcode::Phi)
+                })
+            };
+            let target_bb = if t_sole && fits_succ(t_bb) {
+                t_bb
+            } else if f_sole && fits_succ(f_bb) {
+                f_bb
+            } else {
+                continue;
+            };
+
+            // Find first non-Phi insertion point in `target_bb`.
+            let mut ins_before = func.blocks[target_bb.index()].first_inst;
+            while ins_before.is_valid() && func.insts[ins_before.index()].op == Opcode::Phi {
+                ins_before = func.inst_links[ins_before.index()].next;
+            }
+            if !ins_before.is_valid() {
+                continue;
+            }
+
+            // If the load's address is a single-use `PtrOffset` in `bb`, sink it right before the load.
+            let addr_v = ValueId::new(func.inst_raw_operands(&load_inst)[0]);
+            let addr_iid = func.value_meta(addr_v).and_then(|m| {
+                if m.flags.contains(ValueFlags::IS_PARAM) {
+                    return None;
+                }
+                let aiid = InstId::new(m.def);
+                (func.inst_links[aiid.index()].block == bb
+                    && func.insts[aiid.index()].op == Opcode::PtrOffset
+                    && uses.get(&addr_v).is_some_and(|au| au.len() == 1 && au[0].1 == load_iid))
+                .then_some(aiid)
+            });
+
+            func.unlink_inst(load_iid);
+            let moved_load = func.insert_inst_before(ins_before, load_inst);
+            func.values[res.index()].def = moved_load.raw();
+            if let Some(aiid) = addr_iid {
+                let addr_inst = func.insts[aiid.index()];
+                func.unlink_inst(aiid);
+                let moved_addr = func.insert_inst_before(moved_load, addr_inst);
+                func.values[addr_v.index()].def = moved_addr.raw();
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -1143,5 +1746,237 @@ mod tests {
             in_bounds,
             "header exit condition must be replaced by a constant exit Phi in merge block"
         );
+    }
+
+    #[test]
+    fn licm_barrier_field_promotion_is_idempotent() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ext = mb.declare_extern(
+            "opaque_barrier",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "barrier_loop",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let p = fb.param(0);
+            let n = fb.param(1);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let slow = fb.create_block();
+            let join = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let cur = fb.load(p, TypeId::I64, 8);
+            let big = fb.icmp(ICmpPred::Uge, cur, c16);
+            fb.branch(big, slow, join);
+
+            fb.switch_to_block(slow);
+            let _r = fb.call(ext, &[cur], TypeId::I64, None, None);
+            fb.jump(join);
+
+            fb.switch_to_block(join);
+            let cur2 = fb.load(p, TypeId::I64, 8);
+            let next_v = fb.add(cur2, c1);
+            fb.store(p, next_v, 8);
+            let next_i = fb.add(i, c1);
+            fb.add_phi_incoming(ip, join, next_i);
+            let more = fb.icmp(ICmpPred::Ult, next_i, n);
+            fb.branch(more, hdr, exit);
+
+            fb.switch_to_block(exit);
+            let out = fb.load(p, TypeId::I64, 8);
+            fb.ret(&[out]);
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(fid).unwrap().clone();
+        let p1 = LicmPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+        assert_ne!(p1, crate::pipeline::PreservedAnalyses::ALL, "first run should promote field");
+        let blocks_after_1 = func.blocks.len();
+        let p2 = LicmPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+        assert_eq!(
+            p2,
+            crate::pipeline::PreservedAnalyses::ALL,
+            "second LicmPass run must NOT re-promote its own barrier flush+reload"
+        );
+        assert_eq!(func.blocks.len(), blocks_after_1);
+        *m.defined_func_mut(fid).unwrap() = func;
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn speculative_hoist_skips_switch_arm_in_hot_call_loop_but_hoists_spine() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let ext = mb.declare_extern(
+            "iter_next",
+            wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "switch_call_loop",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (ph, spine, arm_a, arm_b);
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            let k = fb.param(1);
+            ph = fb.create_block();
+            let hdr = fb.create_block();
+            spine = fb.create_block();
+            arm_a = fb.create_block();
+            arm_b = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c7 = fb.const_int(TypeId::I64, 7);
+            let c13 = fb.const_int(TypeId::I64, 13);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(ph, c0)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, spine, exit);
+
+            fb.switch_to_block(spine);
+            // Loop-invariant Mul on the loop spine (dominates latch): SHOULD hoist!
+            let spine_mul = fb.mul(k, c7);
+            let tag = fb.call(ext, &[i], TypeId::I64, None, None).unwrap();
+            let is_a = fb.icmp(ICmpPred::Eq, tag, c0);
+            fb.branch(is_a, arm_a, arm_b);
+
+            fb.switch_to_block(arm_a);
+            // Loop-invariant Mul inside a conditional arm in a hot-call loop: MUST NOT hoist!
+            let arm_mul = fb.mul(k, c13);
+            let acc_a = fb.add(acc, arm_mul);
+            fb.jump(latch);
+
+            fb.switch_to_block(arm_b);
+            let acc_b = fb.add(acc, spine_mul);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, acc_next) = fb.phi(TypeId::I64, &[(arm_a, acc_a), (arm_b, acc_b)]);
+            let i_next = fb.add(i, c1);
+            fb.add_phi_incoming(ip, latch, i_next);
+            fb.add_phi_incoming(ap, latch, acc_next);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[acc]);
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(fid).unwrap().clone();
+        LicmPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+
+        let ph_muls = func
+            .block_insts(ph)
+            .filter(|id| func.insts[id.index()].op == Opcode::Mul)
+            .count();
+        let spine_muls = func
+            .block_insts(spine)
+            .filter(|id| func.insts[id.index()].op == Opcode::Mul)
+            .count();
+        let arm_a_muls = func
+            .block_insts(arm_a)
+            .filter(|id| func.insts[id.index()].op == Opcode::Mul)
+            .count();
+        assert_eq!(ph_muls, 1, "only the latch-dominating spine Mul should hoist to preheader");
+        assert_eq!(spine_muls, 0, "spine Mul should have hoisted out of spine");
+        assert_eq!(arm_a_muls, 1, "conditional arm Mul in hot-call loop must NOT hoist");
+        let _ = arm_b;
+        *m.defined_func_mut(fid).unwrap() = func;
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn sinks_exit_only_load_past_loop_branch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sparse_scan_sink_load",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I8],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        let (hdr, exit_found);
+        {
+            let mut fb = mb.build_function(fid);
+            let (base, n, key) = (fb.param(0), fb.param(1), fb.param(2));
+            let entry = fb.create_block();
+            hdr = fb.create_block();
+            let latch = fb.create_block();
+            exit_found = fb.create_block();
+            let exit_miss = fb.create_block();
+            fb.switch_to_block(entry);
+            let (c0, c1, c5) = (
+                fb.const_int(TypeId::I64, 0),
+                fb.const_int(TypeId::I64, 1),
+                fb.const_int(TypeId::I64, 5),
+            );
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let off = fb.mul(i, c5);
+            let ep = fb.ptr_offset(base, off);
+            let tag = fb.load(ep, TypeId::I8, 1);
+            let val_p = fb.ptr_offset(ep, c1);
+            let val = fb.load(val_p, TypeId::I32, 1);
+            let hit = fb.icmp(ICmpPred::Eq, tag, key);
+            fb.branch(hit, exit_found, latch);
+            fb.switch_to_block(latch);
+            let inext = fb.add(i, c1);
+            fb.add_phi_incoming(ip, latch, inext);
+            let more = fb.icmp(ICmpPred::Ult, inext, n);
+            fb.branch(more, hdr, exit_miss);
+            fb.switch_to_block(exit_found);
+            fb.ret(&[val]);
+            fb.switch_to_block(exit_miss);
+            let z = fb.const_int(TypeId::I32, 0);
+            fb.ret(&[z]);
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(fid).unwrap().clone();
+        LicmPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+        let hdr_loads = func
+            .block_insts(hdr)
+            .filter(|id| func.insts[id.index()].op == Opcode::Load)
+            .count();
+        let exit_loads = func
+            .block_insts(exit_found)
+            .filter(|id| func.insts[id.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(hdr_loads, 1, "only tag load should stay in loop header");
+        assert_eq!(exit_loads, 1, "exit-only unaligned payload load must sink to exit_found");
+        *m.defined_func_mut(fid).unwrap() = func;
+        verify_module(&m).unwrap();
     }
 }

@@ -70,18 +70,43 @@ impl FunctionPass for SwarToSimdPass {
         if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
             || crate::optimize_for_size(cfg.level)
             || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
-            || func.blocks.len() < 4
         {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let mut changed = super::byte_skip_simd::run_byte_skip_simd(func, module, cfg, analyses);
+        let mut changed = super::ascii_narrow_simd::run_ascii_narrow_simd(func, module, cfg, analyses);
+        if func.blocks.len() < 3 {
+            return Ok(if changed {
+                PreservedAnalyses::NONE
+            } else {
+                PreservedAnalyses::ALL
+            });
+        }
 
-        // O(C) fast reject: Mycroft 8-byte SWAR always tests against `0x8080_8080_8080_8080`.
-        let has_hi_mask = func
-            .aux_consts
-            .iter()
-            .any(|c| matches!(*c, ConstData::Int(v) if (v as u64) == SWAR_HI_MASK));
+        if func.blocks.len() >= 4 && super::vec_mask_ctz::run(func, analyses) {
+            changed = true;
+        }
+        // O(C) check: Mycroft 8-byte SWAR always tests against `0x8080_8080_8080_8080`.
+        let has_hi_mask = func.blocks.len() >= 4
+            && func
+                .aux_consts
+                .iter()
+                .any(|c| matches!(*c, ConstData::Int(v) if (v as u64) == SWAR_HI_MASK));
+        if (has_hi_mask || func.blocks.len() <= 24)
+            && super::byte_skip_simd::run_byte_skip_simd(func, module, cfg, analyses)
+        {
+            changed = true;
+        }
+        if super::byte_class_simd::run_byte_class_simd(func, module, cfg, analyses) {
+            changed = true;
+        }
+        if super::hex_encode_simd::run_hex_encode_simd(func, module, cfg, analyses) {
+            changed = true;
+        }
+        if super::ascii_widen_simd::run_ascii_widen_simd(func, module, cfg, analyses) {
+            changed = true;
+        }
+
         if !has_hi_mask {
             return Ok(if changed {
                 PreservedAnalyses::NONE

@@ -1,6 +1,7 @@
 //! Core compiler analyses for `wz-opt` (`06-wz-opt.md` §2 & §3.9).
 
 pub mod alias;
+pub mod alias_scope;
 pub mod callgraph;
 pub mod cfg;
 pub mod dom;
@@ -14,6 +15,7 @@ pub use alias::{
     compute_escape_map, compute_module_effects, ptr_base_noescape_slot, ptr_base_slot,
     ptr_is_heap_alloc, ptr_is_stack_slot,
 };
+pub use alias_scope::{alias_scope_valid_mask_for_loop, scoped_noalias, scoped_noalias_with_mask};
 pub(crate) use alias::{PtrDecomp, compute_escape_map_with_live, decompose_ptr};
 pub use callgraph::{CallGraph, CallSite, ColdTierMap, Tier};
 pub use cfg::CfgInfo;

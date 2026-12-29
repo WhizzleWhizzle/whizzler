@@ -24,7 +24,7 @@ use crate::lto::rlib_scan::{
 };
 use crate::lto::{
     LtoInputModule, ThinImportBudget, WzThinData, compute_cross_partition_refs,
-    dedup_identical_functions, expand_root_name_variants, gc_dead_module_items,
+    expand_root_name_variants, gc_dead_module_items,
     has_mixed_speed_and_size_modules, hide_non_exported_exe_symbols,
     mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
     merge_lto_modules,
@@ -656,7 +656,7 @@ fn materialize_with_selection(
         let ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
         let _unnamed_marked =
             mark_non_addr_taken_functions_unnamed_addr(&mut reachable, &ext_roots_fx);
-        dedup_removed = dedup_identical_functions(&mut reachable);
+        dedup_removed = super::dedup_pass::dedup_identical_functions_pre_partition(&mut reachable);
         dedup_ms = t_dedup.elapsed().as_millis();
         total_live_funcs = reachable.iter().map(|m| m.ir.functions.len()).sum();
     }
@@ -799,6 +799,21 @@ fn materialize_with_selection(
         let roots_vec: Vec<String> = external_roots.iter().cloned().collect();
         let import_budget = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
             ThinImportBudget::for_fat_cgu1(tm.opt_level)
+        } else if tm.opt_level == OptLevel::Aggressive {
+            // Widen cross-crate `-O3` ThinLTO importing so hot cross-crate helpers
+            // (parsers, regex/HTTP/URL/format helpers, single-caller wrappers) inline
+            // across remaining partition cuts while keeping per-CGU caps bounded.
+            ThinImportBudget {
+                max_always: 900,
+                max_hint: 300,
+                max_normal: 160,
+                max_single_caller_insts: 520,
+                max_funcs_per_cgu: 360,
+                max_insts_per_cgu: 24_000,
+                max_depth: 3,
+                max_nounwind_rounds: 6,
+                prioritize_single_caller: true,
+            }
         } else {
             ThinImportBudget::for_opt_level(tm.opt_level)
         };

@@ -63,13 +63,24 @@ impl FunctionPass for SlpVectorizePass {
                 cand_blocks.push((bb, has_stores, has_reds));
             }
         }
+        let mut changed = false;
+        if cfg.level == OptLevel::Aggressive {
+            changed |=
+                super::widen_copies::widen_repeated_const_pair_stores(func, cfg.target.target);
+        }
         if cand_blocks.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if changed {
+                PreservedAnalyses::CFG_ONLY
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         let cold_tiers = analyses.cold_tiers(func, module).clone();
-        let mut changed = false;
         let mut use_counts: Option<Vec<u32>> = None;
+        let retry_copies = cfg.level == OptLevel::Aggressive
+            && cfg.target.target.arch == wz_target::Arch::AArch64
+            && cand_blocks.iter().any(|&(_, stores, _)| stores);
 
         for (bb, has_stores, has_reds) in cand_blocks {
             if cold_tiers.tier(bb) == Tier::Cold {
@@ -80,6 +91,11 @@ impl FunctionPass for SlpVectorizePass {
             }
         }
 
+        // Loop unrolling comes after NarrowCopies. Short copy runs left by SLP
+        // (e.g. gathers with gaps between runs) may now fit scalar registers.
+        if retry_copies {
+            changed |= super::widen_copies::widen_adjacent_scalar_copies(func, module, cfg.target.target);
+        }
         if changed {
             Ok(PreservedAnalyses::CFG_ONLY)
         } else {

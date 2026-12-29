@@ -712,9 +712,25 @@ pub fn dedup_identical_functions(inputs: &mut [LtoInputModule]) -> usize {
     dedup_identical_functions_with_max_rounds(inputs, DEFAULT_DEDUP_ROUNDS)
 }
 
+/// Pre-partition variant of [`dedup_identical_functions`] used before ThinLTO partitioning
+/// and cross-crate inlining: preserves small/inlinable monomorphizations (such as `tokio`'s
+/// TLS/coop helpers, `core::fmt` formatters, and small `drop_glue`s) locally so inlining and
+/// `FormatOptPass` run at full fidelity while post-opt ICF still deduplicates any survivors.
+pub(super) fn dedup_identical_functions_pre_partition(inputs: &mut [LtoInputModule]) -> usize {
+    dedup_identical_functions_inner(inputs, DEFAULT_DEDUP_ROUNDS, true)
+}
+
 pub(super) fn dedup_identical_functions_with_max_rounds(
     inputs: &mut [LtoInputModule],
     max_rounds: usize,
+) -> usize {
+    dedup_identical_functions_inner(inputs, max_rounds, false)
+}
+
+fn dedup_identical_functions_inner(
+    inputs: &mut [LtoInputModule],
+    max_rounds: usize,
+    preserve_inlinable: bool,
 ) -> usize {
     if inputs.len() < 2 || max_rounds == 0 {
         return 0;
@@ -744,7 +760,7 @@ pub(super) fn dedup_identical_functions_with_max_rounds(
             }
         }
     }
-    dedup_rust_locals_inner(inputs, &mut reserved_names, true, max_rounds)
+    dedup_rust_locals_inner(inputs, &mut reserved_names, true, max_rounds, preserve_inlinable)
 }
 
 /// Deduplicates structurally identical `Internal`/`Private` Rust-mangled monomorphizations
@@ -758,7 +774,57 @@ pub(super) fn dedup_internal_rust_symbols(
     inputs: &mut [LtoInputModule],
     reserved_names: &mut FxHashSet<String>,
 ) {
-    let _ = dedup_rust_locals_inner(inputs, reserved_names, false, DEFAULT_DEDUP_ROUNDS);
+    let _ = dedup_rust_locals_inner(inputs, reserved_names, false, DEFAULT_DEDUP_ROUNDS, false);
+}
+
+#[inline]
+fn should_preserve_inlinable_pre_partition(f: &Function) -> bool {
+    if f.meta.no_inline {
+        return false;
+    }
+    let is_drop_glue = f.name.contains("13drop_in_place")
+        || f.name.contains("9drop_glue")
+        || f.name.contains("4Drop4drop");
+    if f.meta.cold && !is_drop_glue {
+        return false;
+    }
+    if f.meta.always_inline || f.name.contains("4core3fmt") {
+        return true;
+    }
+    let cap = if is_drop_glue {
+        128
+    } else if f.meta.inline_hint {
+        140
+    } else {
+        64
+    };
+    let mut live = 0usize;
+    for bi in 0..f.blocks.len() {
+        for iid in f.block_insts(BlockId::from_usize(bi)) {
+            if !matches!(
+                f.insts[iid.index()].op,
+                Opcode::ConstInt
+                    | Opcode::ConstFloat
+                    | Opcode::ConstZero
+                    | Opcode::ConstUndef
+                    | Opcode::ConstPoison
+                    | Opcode::ConstVec
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd
+                    | Opcode::Jump
+                    | Opcode::Return
+                    | Opcode::ExtractResult
+                    | Opcode::AddrOfSlot
+                    | Opcode::AddrOfGlobal
+            ) {
+                live += 1;
+                if live > cap {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn dedup_rust_locals_inner(
@@ -766,6 +832,7 @@ pub(super) fn dedup_rust_locals_inner(
     reserved_names: &mut FxHashSet<String>,
     post_opt_mode: bool,
     max_rounds: usize,
+    preserve_inlinable: bool,
 ) -> usize {
     if inputs.len() < 2 || max_rounds == 0 {
         return 0;
@@ -827,6 +894,7 @@ pub(super) fn dedup_rust_locals_inner(
                     if !is_local_linkage(f.meta.linkage)
                         || f.meta.opt_level == OptLevel::None
                         || !is_rust_or_promoted_mangled(&f.name)
+                        || (preserve_inlinable && should_preserve_inlinable_pre_partition(f))
                         || (!post_opt_mode
                             && rust_local_counts.get(f.name.as_str()).copied().unwrap_or(0) < 2)
                         || f.blocks.is_empty()

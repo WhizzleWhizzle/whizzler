@@ -209,7 +209,23 @@ pub(super) fn split_single_module(
         let k_by_inst = total_insts.div_ceil(max_insts.max(1));
         let k = k_by_fn.max(k_by_inst).clamp(2, 32).min(fn_count);
 
-        // 1. Greedy LPT assignment of functions weighted by superlinear cost.
+        // 1. Call-graph-affinity LPT assignment of functions weighted by superlinear cost.
+        //    Co-locates direct callers and callees inside the same chunk while staying
+        //    within a 15% balance margin so multi-core compile latency stays even.
+        let mut adj: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); fn_count];
+        for (fi, func) in im.ir.functions.iter().enumerate() {
+            for call in &func.aux_calls {
+                if let CallTarget::Direct(fid) = call.target
+                    && let Some(FuncEntry::Defined(tfi)) = im.ir.func_index.get(fid.index()).copied()
+                {
+                    let ti = tfi as usize;
+                    if ti != fi && ti < fn_count {
+                        *adj[fi].entry(ti).or_insert(0) += 1;
+                        *adj[ti].entry(fi).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
         let mut order: Vec<(usize, usize)> = im
             .ir
             .functions
@@ -219,16 +235,42 @@ pub(super) fn split_single_module(
             .collect();
         order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+        let ideal_chunk = (total_insts / k).max(1);
+        let balance_cap = ideal_chunk.saturating_mul(115) / 100;
         let mut chunk_loads = vec![0usize; k];
         let mut fn_chunk = vec![0usize; fn_count];
+        let mut assigned = vec![false; fn_count];
+        let mut scores = vec![0usize; k];
         for (fi, w) in order {
-            let best = chunk_loads
-                .iter()
-                .enumerate()
-                .min_by_key(|&(c, &lw)| (lw, c))
-                .map(|(c, _)| c)
-                .unwrap();
+            scores.fill(0);
+            let mut has_aff = false;
+            for (&nbr, &ew) in &adj[fi] {
+                if assigned[nbr] {
+                    scores[fn_chunk[nbr]] += ew;
+                    has_aff = true;
+                }
+            }
+            let min_load = *chunk_loads.iter().min().unwrap();
+            let best = if has_aff {
+                (0..k)
+                    .filter(|&c| chunk_loads[c] + w <= balance_cap || chunk_loads[c] == min_load)
+                    .max_by(|&a, &b| {
+                        scores[a]
+                            .cmp(&scores[b])
+                            .then_with(|| chunk_loads[b].cmp(&chunk_loads[a]))
+                            .then_with(|| b.cmp(&a))
+                    })
+                    .unwrap()
+            } else {
+                chunk_loads
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(c, &lw)| (lw, c))
+                    .map(|(c, _)| c)
+                    .unwrap()
+            };
             fn_chunk[fi] = best;
+            assigned[fi] = true;
             chunk_loads[best] += w;
         }
 
@@ -907,24 +949,12 @@ pub(super) fn partition_modules_balanced_inner(
     };
 
     let non_empty: Vec<Vec<LtoInputModule>> = if distinct_tiers.len() <= 1 {
-        buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         let actual_parts = part_count.min(buckets.len());
-        let mut bins: Vec<(usize, Vec<LtoInputModule>)> =
-            (0..actual_parts).map(|_| (0usize, Vec::new())).collect();
-        for (_, w, _, b_mods) in buckets {
-            let lightest = bins
-                .iter()
-                .enumerate()
-                .min_by_key(|(idx, (bw, _))| (*bw, *idx))
-                .map(|(idx, _)| idx)
-                .unwrap();
-            bins[lightest].0 += w;
-            bins[lightest].1.extend(b_mods);
-        }
-        bins.into_iter()
-            .map(|(_, group)| group)
-            .filter(|g| !g.is_empty())
-            .collect()
+        let tier_buckets: Vec<(usize, usize, Vec<LtoInputModule>)> = buckets
+            .into_iter()
+            .map(|(_, w, fc, mods)| (w, fc, mods))
+            .collect();
+        pack_buckets_with_call_affinity(tier_buckets, actual_parts)
     } else {
         let total_bins = part_count.max(distinct_tiers.len()).min(buckets.len());
         let tier_weights: Vec<(ModuleOptTier, usize, usize)> = distinct_tiers
@@ -961,31 +991,14 @@ pub(super) fn partition_modules_balanced_inner(
         }
         let mut groups_out: Vec<Vec<LtoInputModule>> = Vec::new();
         for (tier, t_bins) in tier_alloc {
-            let mut t_buckets: Vec<(usize, usize, Vec<LtoInputModule>)> = buckets
+            let t_buckets: Vec<(usize, usize, Vec<LtoInputModule>)> = buckets
                 .iter_mut()
                 .filter(|b| b.0 == tier)
                 .map(|b| (b.1, b.2, std::mem::take(&mut b.3)))
                 .filter(|b| !b.2.is_empty())
                 .collect();
-            t_buckets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
             let k = t_bins.min(t_buckets.len()).max(1);
-            let mut bins: Vec<(usize, Vec<LtoInputModule>)> =
-                (0..k).map(|_| (0usize, Vec::new())).collect();
-            for (w, _, b_mods) in t_buckets {
-                let lightest = bins
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(idx, (bw, _))| (*bw, *idx))
-                    .map(|(idx, _)| idx)
-                    .unwrap();
-                bins[lightest].0 += w;
-                bins[lightest].1.extend(b_mods);
-            }
-            for (_, g) in bins {
-                if !g.is_empty() {
-                    groups_out.push(g);
-                }
-            }
+            groups_out.extend(pack_buckets_with_call_affinity(t_buckets, k));
         }
         groups_out
     };
@@ -1015,5 +1028,194 @@ pub(super) fn partition_modules_balanced_inner(
         out.push(res?);
     }
     Ok(out)
+}
+
+/// Packs `buckets` into `part_count` load-balanced bins using direct cross-bucket call
+/// affinity so tightly calling crates/modules (e.g. `regex_syntax` + `regex_automata`,
+/// `httparse` + `http` + `hyper`, `toml_parser` + `toml_edit`, `idna` + `url`) co-locate
+/// in the same LTO partition while bounding per-partition weight within 18% of ideal average.
+fn pack_buckets_with_call_affinity(
+    mut buckets: Vec<(usize, usize, Vec<LtoInputModule>)>,
+    part_count: usize,
+) -> Vec<Vec<LtoInputModule>> {
+    let nb = buckets.len();
+    if nb == 0 {
+        return Vec::new();
+    }
+    let k = part_count.clamp(1, nb);
+    if k == 1 {
+        let mut merged = Vec::new();
+        for (_, _, mods) in buckets {
+            merged.extend(mods);
+        }
+        return vec![merged];
+    }
+
+    buckets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    // Map each globally visible defined function symbol to its owning bucket index.
+    let mut sym_to_bucket: FxHashMap<String, usize> = FxHashMap::default();
+    for (bi, (_, _, mods)) in buckets.iter().enumerate() {
+        for m in mods {
+            for f in &m.ir.functions {
+                if f.meta.linkage != Linkage::AvailableExternally
+                    && !is_local_linkage(f.meta.linkage)
+                {
+                    sym_to_bucket.entry(f.name.clone()).or_insert(bi);
+                }
+            }
+        }
+    }
+
+    // Count symmetric direct call edges between distinct buckets.
+    let mut adj: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); nb];
+    for (bi, (_, _, mods)) in buckets.iter().enumerate() {
+        for m in mods {
+            for f in &m.ir.functions {
+                if f.meta.linkage == Linkage::AvailableExternally {
+                    continue;
+                }
+                for call in &f.aux_calls {
+                    let CallTarget::Direct(fid) = call.target else {
+                        continue;
+                    };
+                    let callee_name = match m.ir.func_index.get(fid.index()).copied() {
+                        Some(FuncEntry::Extern(ei)) => {
+                            m.ir.extern_funcs.get(ei as usize).map(|e| e.name.as_str())
+                        }
+                        Some(FuncEntry::Defined(dfi)) => {
+                            m.ir.functions.get(dfi as usize).map(|df| df.name.as_str())
+                        }
+                        None => None,
+                    };
+                    if let Some(name) = callee_name
+                        && let Some(&dst_b) = sym_to_bucket.get(name)
+                        && dst_b != bi
+                    {
+                        *adj[bi].entry(dst_b).or_insert(0) += 1;
+                        *adj[dst_b].entry(bi).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let total_w: usize = buckets.iter().map(|b| b.0).sum();
+    let ideal = (total_w / k).max(1);
+    let balance_cap = ideal.saturating_mul(118) / 100;
+
+    let mut bins: Vec<(usize, Vec<LtoInputModule>)> =
+        (0..k).map(|_| (0usize, Vec::new())).collect();
+    let mut bucket_bin: Vec<Option<usize>> = vec![None; nb];
+    let mut scores = vec![0usize; k];
+
+    for (bi, (w, _, b_mods)) in buckets.into_iter().enumerate() {
+        scores.fill(0);
+        let mut has_aff = false;
+        for (&nbr, &ew) in &adj[bi] {
+            if let Some(bin_idx) = bucket_bin[nbr] {
+                scores[bin_idx] += ew;
+                has_aff = true;
+            }
+        }
+        let min_load = bins.iter().map(|(bw, _)| *bw).min().unwrap_or(0);
+        let chosen = if has_aff {
+            (0..k)
+                .filter(|&c| bins[c].0 + w <= balance_cap || bins[c].0 == min_load)
+                .max_by(|&a, &b| {
+                    scores[a]
+                        .cmp(&scores[b])
+                        .then_with(|| bins[b].0.cmp(&bins[a].0))
+                        .then_with(|| b.cmp(&a))
+                })
+                .unwrap()
+        } else {
+            bins.iter()
+                .enumerate()
+                .min_by_key(|(idx, (bw, _))| (*bw, *idx))
+                .map(|(idx, _)| idx)
+                .unwrap()
+        };
+        bins[chosen].0 += w;
+        bins[chosen].1.extend(b_mods);
+        bucket_bin[bi] = Some(chosen);
+    }
+
+    bins.into_iter()
+        .map(|(_, group)| group)
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod partition_affinity_tests {
+    use super::*;
+    use wz_ir::ModuleBuilder;
+    use wz_target::TargetSpec;
+
+    fn make_crate_mod(
+        crate_name: &str,
+        def_name: &str,
+        callee: Option<&str>,
+        n_calls: usize,
+        pad_nops: usize,
+    ) -> LtoInputModule {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let mut mb = ModuleBuilder::new(target);
+        let ext = callee.map(|c| mb.declare_extern(c, sig.clone()));
+        let fid = mb.declare_function_sig(def_name, sig);
+        {
+            let mut b = mb.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let mut acc = b.param(0);
+            let one = b.const_int(TypeId::I64, 1);
+            for _ in 0..pad_nops {
+                acc = b.binop(Opcode::Add, InstFlags::NONE, acc, one);
+            }
+            if let Some(eid) = ext {
+                for _ in 0..n_calls {
+                    acc = b.call(eid, &[acc], TypeId::I64, None, None).unwrap();
+                }
+            }
+            b.ret(&[acc]);
+            b.finish();
+        }
+        let mut ir = mb.finish();
+        ir.functions[0].meta.linkage = Linkage::External;
+        LtoInputModule {
+            crate_name: crate_name.to_owned(),
+            is_local: false,
+            ir,
+            meta: WzModuleMeta {
+                module_name: format!("{crate_name}.{def_name}"),
+                ..WzModuleMeta::default()
+            },
+        }
+    }
+
+    #[test]
+    fn affinity_colocates_tightly_calling_crates() {
+        // Two heavy crates A1/B1 seed bins 0 and 1; smaller crates A2 (calls A1) and
+        // B2 (calls B1) must co-locate with their respective callees instead of swapping.
+        let mods = vec![
+            make_crate_mod("crate_a1", "fn_a1", None, 0, 220),
+            make_crate_mod("crate_b1", "fn_b1", None, 0, 210),
+            make_crate_mod("crate_a2", "fn_a2", Some("fn_a1"), 6, 40),
+            make_crate_mod("crate_b2", "fn_b2", Some("fn_b1"), 6, 35),
+        ];
+        let parts = partition_modules_balanced_disambiguated(mods, 2).unwrap();
+        assert_eq!(parts.len(), 2);
+        let part_of = |sym: &str| {
+            parts
+                .iter()
+                .position(|(ir, _)| ir.functions.iter().any(|f| f.name == sym))
+                .unwrap()
+        };
+        assert_eq!(part_of("fn_a1"), part_of("fn_a2"));
+        assert_eq!(part_of("fn_b1"), part_of("fn_b2"));
+        assert_ne!(part_of("fn_a1"), part_of("fn_b1"));
+    }
 }
 

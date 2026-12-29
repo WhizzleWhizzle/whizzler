@@ -688,6 +688,7 @@ pub(crate) fn try_merge_load_pre(
                 ty: res_ty,
                 val: phi,
                 const_mem: None,
+                iid: InstId::INVALID,
             });
             continue;
         }
@@ -831,6 +832,7 @@ pub(crate) fn try_merge_load_pre(
             ty: res_ty,
             val: phi,
             const_mem: None,
+            iid: InstId::INVALID,
         });
     }
 

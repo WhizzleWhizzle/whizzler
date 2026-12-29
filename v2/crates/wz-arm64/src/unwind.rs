@@ -316,7 +316,7 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
     }
     for &(ep_start, ep_end) in &offsets.slow_epilog_ranges {
         if ep_start >= cur_pc && ep_end > ep_start {
-            // Epilogue restores `sp` and `x29`/`x30` right before its final `ret` (last 4B).
+            // SP is back at its entry value at the final return or tail branch.
             let ret_at = ep_end.saturating_sub(4).max(ep_start);
             windows.push(Window {
                 start: ep_start,
@@ -327,6 +327,9 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
     }
     windows.sort_by_key(|w| w.start);
 
+    let separate_sp_add = !layout.has_inline_asm
+        && !layout.can_pop_csr_via_sp_post_index()
+        && layout.can_restore_fp_via_sp_offset();
     for w in windows {
         if w.start < cur_pc {
             continue;
@@ -336,6 +339,16 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
             cur_pc = w.start;
         }
         ops.push(CfiOp::RememberState);
+        // The offset LDP has restored the caller's FP at the following ADD.
+        if separate_sp_add && w.restore_at - cur_pc >= 8 {
+            let add_at = w.restore_at - 4;
+            ops.push(CfiOp::AdvanceLoc(add_at - cur_pc));
+            ops.push(CfiOp::DefCfa {
+                reg: DW_SP,
+                offset: layout.total_size(),
+            });
+            cur_pc = add_at;
+        }
         if w.restore_at > cur_pc {
             ops.push(CfiOp::AdvanceLoc(w.restore_at - cur_pc));
             cur_pc = w.restore_at;

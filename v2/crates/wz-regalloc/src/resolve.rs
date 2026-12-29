@@ -183,8 +183,16 @@ impl<'a> Resolver<'a> {
             }
             match to {
                 Loc::Reg(r) => {
+                    let src = match a.vregs[v.index()].remat {
+                        Some(kind @ crate::types::RematKind::ConstInt(c))
+                            if c <= 0xffff || (!c) <= 0xffff =>
+                        {
+                            MSrc::Remat(kind, v)
+                        }
+                        _ => self.src(v, from),
+                    };
                     moves.push(PMove {
-                        src: self.src(v, from),
+                        src,
                         dst: MLoc::Reg(r),
                         class: self.class(v),
                     });
@@ -209,8 +217,16 @@ impl<'a> Resolver<'a> {
                 Loc::Remat => continue,
             };
             if from != to {
+                let src = match (to, a.vregs[u.index()].remat) {
+                    (Loc::Reg(_), Some(kind @ crate::types::RematKind::ConstInt(c)))
+                        if self.class(u) == self.class(d) && (c <= 0xffff || (!c) <= 0xffff) =>
+                    {
+                        MSrc::Remat(kind, u)
+                    }
+                    _ => self.src(u, from),
+                };
                 moves.push(PMove {
-                    src: self.src(u, from),
+                    src,
                     dst,
                     class: self.class(d),
                 });

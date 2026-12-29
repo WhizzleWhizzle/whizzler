@@ -70,7 +70,12 @@ fn preserves_caches_across_single_pred_fallthrough_and_clears_on_merge_or_invoke
         },
     );
     push_const(&mut vc, x1, px(1), 0x1234_5678);
+    // Clobber x0 on the fallthrough. The taken edge must see b0's value.
+    let clobber = vc.new_vreg(RegClass::Gpr64);
+    push_const(&mut vc, clobber, px(0), 0x8765_4321);
     push_none(&mut vc, MKind::Ret);
+    let x2 = vc.new_vreg(RegClass::Gpr64);
+    push_const(&mut vc, x2, px(2), 0x1234_5678);
     push_none(&mut vc, MKind::Ret);
     vc.blocks.push(crate::vcode::VBlock {
         start: 0,
@@ -81,21 +86,21 @@ fn preserves_caches_across_single_pred_fallthrough_and_clears_on_merge_or_invoke
     });
     vc.blocks.push(crate::vcode::VBlock {
         start: 2,
-        end: 4,
-        succs: vec![],
-        preds: vec![wz_regalloc::Block(0)],
-        ..crate::vcode::VBlock::default()
-    });
-    vc.blocks.push(crate::vcode::VBlock {
-        start: 4,
         end: 5,
         succs: vec![],
         preds: vec![wz_regalloc::Block(0)],
         ..crate::vcode::VBlock::default()
     });
+    vc.blocks.push(crate::vcode::VBlock {
+        start: 5,
+        end: 7,
+        succs: vec![],
+        preds: vec![wz_regalloc::Block(0)],
+        ..crate::vcode::VBlock::default()
+    });
     let alloc = AllocOutput {
-        inst_op_start: vec![0, 1, 1, 2, 2, 2],
-        allocs: vec![px(0), px(1)],
+        inst_op_start: vec![0, 1, 1, 2, 3, 3, 4, 4],
+        allocs: vec![px(0), px(1), px(0), px(2)],
         spill_slots: SpillSlotTable {
             slots: vec![SpillSlotDesc {
                 offset: 0,
@@ -165,6 +170,11 @@ fn preserves_caches_across_single_pred_fallthrough_and_clears_on_merge_or_invoke
     assert!(
         ws.contains(&mov_x1_x0),
         "expected gpr_imm_cache reuse across single-pred fallthrough: {ws:#x?}"
+    );
+    let mov_x2_x0 = encode(&A64Inst::mov(Size::X, Gpr::new(2), Gpr::new(0)));
+    assert!(
+        ws.contains(&mov_x2_x0),
+        "expected immediate from the branch source on the taken edge: {ws:#x?}"
     );
     assert!(
         ws.contains(&mov_x10_x9),

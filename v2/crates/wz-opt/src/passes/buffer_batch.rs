@@ -14,8 +14,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags,
-    ValueId,
+    BlockId, CallTarget, DataSection, FuncEntry, Function, ICmpPred, Inst, InstFlags, InstId,
+    Module, Opcode, TypeId, ValueFlags, ValueId,
 };
 use wz_target::{Arch, OptLevel};
 
@@ -116,14 +116,27 @@ impl FunctionPass for BufferAppendBatchPass {
 // Phase 1: Chained capacity-check hoisting (`cap - len >= k`)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufSource {
+    Direct(ValueId),
+    Loaded { addr: ValueId, align: u32 },
+}
+
 #[derive(Clone, Debug)]
 struct PushStage {
     fast_bb: BlockId,
     len_next: ValueId,
+    len_store_iid: InstId,
     byte_val: ValueId,
+    /// Pure ALU + `.rodata` load instructions inside `fast_bb` (in block order) required to
+    /// materialize `byte_val` when `byte_val` does not already dominate `entry_check_bb`.
+    byte_setup: Vec<InstId>,
     store_align: u32,
     len_store_align: u32,
     next_bb: BlockId,
+    /// True when the stage's block ends in a non-capacity `Branch` (e.g. a loop backedge
+    /// after the final `Vec::push`), requiring a post-`len_store_iid` split into `cont_bb`.
+    trailing_branch: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -132,14 +145,308 @@ struct PushChain {
     entry_check_bb: BlockId,
     /// The `ICmp` + `Branch` terminator in `entry_check_bb`.
     entry_branch_iid: InstId,
-    buf_ptr: ValueId,
+    buf_source: BufSource,
     len_ptr: ValueId,
     len0: ValueId,
     cap: ValueId,
     len_ty: TypeId,
     stages: Vec<PushStage>,
-    /// Final continuation block jumped to by the last stage's `fast_bb`.
+    /// Final continuation block jumped to by the last stage's `fast_bb` (`INVALID` if
+    /// the last stage has `trailing_branch = true` and must be split after `len_store_iid`).
     cont_bb: BlockId,
+}
+
+fn load_addr_and_align(func: &Function, v: ValueId) -> Option<(ValueId, u32)> {
+    let m = func.value_meta(v)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(m.def as usize)?;
+    if inst.op != Opcode::Load || inst.flags.contains(InstFlags::VOLATILE) {
+        return None;
+    }
+    let ops = func.inst_raw_operands(inst);
+    (ops.len() >= 2).then(|| (ValueId::new(ops[0]), ops[1].max(1)))
+}
+
+fn is_rodata_ptr(func: &Function, module: Option<&Module>, mut p: ValueId) -> bool {
+    let Some(m) = module else {
+        return false;
+    };
+    for _ in 0..6 {
+        let Some(meta) = func.value_meta(p) else {
+            return false;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            return false;
+        };
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::AddrOfGlobal
+                if !inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) && !ops.is_empty() =>
+            {
+                return m
+                    .data_objects
+                    .get(ops[0] as usize)
+                    .is_some_and(|d| d.section == DataSection::Rodata && !d.writable);
+            }
+            Opcode::PtrOffset | Opcode::Bitcast if !ops.is_empty() => {
+                p = ValueId::new(ops[0]);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn matches_add_const(func: &Function, v: ValueId, base: ValueId, delta: u128) -> bool {
+    let Some(meta) = func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    if inst.op != Opcode::Add {
+        return false;
+    }
+    let ops = func.inst_raw_operands(inst);
+    if ops.len() < 2 {
+        return false;
+    }
+    let a0 = ValueId::new(ops[0]);
+    let a1 = ValueId::new(ops[1]);
+    (a0 == base && const_int_of(func, a1).is_some_and(|(c, _)| c == delta))
+        || (a1 == base && const_int_of(func, a0).is_some_and(|(c, _)| c == delta))
+}
+
+/// If `bb` is a single-predecessor trampoline whose only instruction is `Jump(target)`,
+/// returns `Some(target)`.
+fn skip_empty_jump(
+    func: &Function,
+    cfg_info: &crate::analysis::CfgInfo,
+    pred: BlockId,
+    bb: BlockId,
+) -> Option<BlockId> {
+    if cfg_info.preds(bb) != [pred] {
+        return None;
+    }
+    let first = func.blocks[bb.index()].first_inst;
+    let last = func.blocks[bb.index()].last_inst;
+    if !first.is_valid() || first != last {
+        return None;
+    }
+    let term = func.insts[first.index()];
+    if term.op != Opcode::Jump {
+        return None;
+    }
+    let target = BlockId::new(*func.inst_raw_operands(&term).first()?);
+    (target != bb && target != pred).then_some(target)
+}
+
+/// Returns `Some((vec_ptr, slow_via, slow_tramp))` if `slow_bb` is a single-predecessor `RawVec`
+/// grow/reserve block entered from `chk_bb` that reaches `fast_bb` directly or via a single
+/// empty `Jump` trampoline `slow_tramp`.
+fn match_raw_vec_grow_block(
+    func: &Function,
+    module: Option<&Module>,
+    cfg_info: &crate::analysis::CfgInfo,
+    chk_bb: BlockId,
+    slow_bb: BlockId,
+    fast_bb: BlockId,
+) -> Option<(ValueId, BlockId, Option<BlockId>)> {
+    let m = module?;
+    if cfg_info.preds(slow_bb) != [chk_bb] {
+        return None;
+    }
+    let last = func.blocks[slow_bb.index()].last_inst;
+    if !last.is_valid() {
+        return None;
+    }
+    let term = func.insts[last.index()];
+    let mut vec_ptr: Option<ValueId> = None;
+    let check_call = |inst: &Inst| -> Option<ValueId> {
+        let cd = func.aux_calls.get(inst.aux as usize)?;
+        let CallTarget::Direct(cid) = cd.target else {
+            return None;
+        };
+        let name = match *m.func_index.get(cid.index())? {
+            FuncEntry::Defined(di) => m.functions.get(di as usize)?.name.as_str(),
+            FuncEntry::Extern(ei) => m.extern_funcs.get(ei as usize)?.name.as_str(),
+        };
+        let is_raw_vec_grow = (name.contains("RawVec") || name.contains("raw_vec"))
+            && (name.contains("grow_one")
+                || name.contains("do_reserve_and_handle")
+                || name.contains("reserve"));
+        if !is_raw_vec_grow {
+            return None;
+        }
+        let ops = func.inst_raw_operands(inst);
+        let arg0 = if inst.op == Opcode::Invoke {
+            *ops.get(2)?
+        } else {
+            *ops.first()?
+        };
+        Some(ValueId::new(arg0))
+    };
+    let (slow_via, slow_tramp) = if term.op == Opcode::Invoke {
+        let ops = func.inst_raw_operands(&term);
+        let norm = BlockId::new(*ops.first()?);
+        vec_ptr = check_call(&term);
+        if norm == fast_bb {
+            (slow_bb, None)
+        } else if skip_empty_jump(func, cfg_info, slow_bb, norm) == Some(fast_bb) {
+            (norm, Some(norm))
+        } else {
+            return None;
+        }
+    } else if term.op == Opcode::Jump {
+        let target = BlockId::new(*func.inst_raw_operands(&term).first()?);
+        for iid in func.block_insts(slow_bb) {
+            if iid == last {
+                break;
+            }
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Call {
+                if vec_ptr.is_some() {
+                    return None;
+                }
+                vec_ptr = check_call(&inst);
+                if vec_ptr.is_none() {
+                    return None;
+                }
+            }
+        }
+        if target == fast_bb {
+            (slow_bb, None)
+        } else if skip_empty_jump(func, cfg_info, slow_bb, target) == Some(fast_bb) {
+            (target, Some(target))
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some((vec_ptr?, slow_via, slow_tramp))
+}
+
+/// Checks whether the fast target reached from `chk_bb` (directly or through a single empty
+/// `Jump` trampoline) is entered strictly from `chk_bb` (either alone, or alongside a single-pred
+/// `RawVec` grow `slow_bb` that rejoins directly or via an empty `Jump` trampoline, with no `Phi`s).
+/// Returns `Some((resolved_fast_bb, fast_tramp, opt_raw_vec_ptr, slow_tramp))`.
+fn fast_bb_preds_ok(
+    func: &Function,
+    module: Option<&Module>,
+    cfg_info: &crate::analysis::CfgInfo,
+    chk_bb: BlockId,
+    fast_edge: BlockId,
+    slow_bb: BlockId,
+) -> Option<(BlockId, Option<BlockId>, Option<ValueId>, Option<BlockId>)> {
+    let (fast_bb, fast_via, fast_tramp) =
+        if let Some(target) = skip_empty_jump(func, cfg_info, chk_bb, fast_edge) {
+            (target, fast_edge, Some(fast_edge))
+        } else {
+            (fast_edge, chk_bb, None)
+        };
+    let preds = cfg_info.preds(fast_bb);
+    if preds == [fast_via] {
+        return Some((fast_bb, fast_tramp, None, None));
+    }
+    if preds.len() == 2 {
+        let first = func.blocks[fast_bb.index()].first_inst;
+        if first.is_valid() && func.insts[first.index()].op == Opcode::Phi {
+            return None;
+        }
+        let (vp, slow_via, slow_tramp) =
+            match_raw_vec_grow_block(func, module, cfg_info, chk_bb, slow_bb, fast_bb)?;
+        if (preds[0] == fast_via && preds[1] == slow_via)
+            || (preds[0] == slow_via && preds[1] == fast_via)
+        {
+            return Some((fast_bb, fast_tramp, Some(vp), slow_tramp));
+        }
+    }
+    None
+}
+
+/// Collects the dependency slice of pure ALU + `.rodata` load instructions inside `chain_blocks`
+/// (earlier fast blocks in the same push chain and the current `fast_bb`) needed to compute
+/// `byte_val` when `byte_val` does not already dominate `start_bb`.
+fn collect_byte_setup(
+    func: &Function,
+    module: Option<&Module>,
+    dom: &crate::analysis::DomTree,
+    start_bb: BlockId,
+    chain_blocks: &[BlockId],
+    byte_val: ValueId,
+) -> Option<Vec<InstId>> {
+    if value_dominates_bb(func, dom, byte_val, start_bb) {
+        return Some(Vec::new());
+    }
+    let mut needed: FxHashSet<InstId> = FxHashSet::default();
+    let mut work = vec![byte_val];
+    while let Some(v) = work.pop() {
+        if value_dominates_bb(func, dom, v, start_bb) {
+            continue;
+        }
+        let meta = func.value_meta(v)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            continue;
+        }
+        let iid = InstId::new(meta.def);
+        if !chain_blocks.contains(&func.inst_links[iid.index()].block) {
+            return None;
+        }
+        if !needed.insert(iid) {
+            continue;
+        }
+        if needed.len() > 8 {
+            return None;
+        }
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        match inst.op {
+            Opcode::ConstInt
+            | Opcode::ConstZero
+            | Opcode::AddrOfGlobal
+            | Opcode::PtrOffset
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::LShr
+            | Opcode::Shl
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Trunc
+            | Opcode::Select
+            | Opcode::Bitcast => {
+                crate::passes::util::for_each_inst_value_use(func, &inst, |u| work.push(u));
+            }
+            Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
+                let p = ValueId::new(ops[0]);
+                if !is_rodata_ptr(func, module, p) {
+                    return None;
+                }
+                work.push(p);
+            }
+            _ => return None,
+        }
+    }
+    let mut ordered = Vec::with_capacity(needed.len());
+    for &cb in chain_blocks {
+        for id in func.block_insts(cb) {
+            if needed.contains(&id) {
+                ordered.push(id);
+            }
+        }
+    }
+    Some(ordered)
 }
 
 fn match_capacity_branch(
@@ -197,31 +504,42 @@ fn match_capacity_branch(
 }
 
 struct MatchedFastPush {
-    buf: ValueId,
+    buf_source: BufSource,
+    buf_val: ValueId,
     len_ptr: ValueId,
     byte_val: ValueId,
     len_next: ValueId,
+    len_store_iid: InstId,
     store_align: u32,
     len_store_align: u32,
     next_bb: BlockId,
+    next_slow_bb: Option<BlockId>,
     fused_next_check: bool,
+    trailing_branch: bool,
 }
 
 /// Checks whether `fast_bb` is a clean single-byte append block:
 /// `p = PtrOffset(buf, len_in); Store(p, byte_val); len_next = Add(len_in, 1); Store(len_ptr, len_next); Jump(next_bb)`
-/// (or with `Branch` to the next capacity check directly inside `fast_bb`!).
+/// (or with `Branch` to the next capacity check directly inside `fast_bb`, optional `.rodata`/ALU
+/// byte computation, and optional `buf`/`cap` reloads from the `Vec` header).
+#[allow(clippy::too_many_arguments)]
 fn match_fast_push_block(
     func: &Function,
+    module: Option<&Module>,
     fast_bb: BlockId,
-    expected_buf: Option<ValueId>,
+    expected_buf: Option<BufSource>,
     expected_len_ptr: Option<ValueId>,
+    len0: ValueId,
+    stage_idx: u128,
     expected_len_in: ValueId,
     expected_cap: ValueId,
+    expected_cap_addr: Option<ValueId>,
 ) -> Option<MatchedFastPush> {
     let mut byte_store: Option<(ValueId, ValueId, u32)> = None;
-    let mut len_store: Option<(ValueId, ValueId, u32)> = None;
+    let mut len_store: Option<(InstId, ValueId, ValueId, u32)> = None;
     let mut len_next: Option<ValueId> = None;
-    let mut buf_found: Option<ValueId> = None;
+    let mut buf_source_found: Option<BufSource> = None;
+    let mut buf_val_found: Option<ValueId> = None;
 
     let last = func.blocks[fast_bb.index()].last_inst;
     if !last.is_valid() {
@@ -234,8 +552,37 @@ fn match_fast_push_block(
         let inst = func.insts[iid.index()];
         let ops = func.inst_raw_operands(&inst);
         match inst.op {
-            Opcode::ConstInt | Opcode::ConstZero | Opcode::PtrOffset | Opcode::Add | Opcode::ICmp => {
-                // Allowed pure address / increment / next-check ops.
+            Opcode::ConstInt
+            | Opcode::ConstZero
+            | Opcode::AddrOfGlobal
+            | Opcode::PtrOffset
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::LShr
+            | Opcode::Shl
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Xor
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Trunc
+            | Opcode::Select
+            | Opcode::Bitcast
+            | Opcode::ICmp => {
+                // Allowed pure address / byte-compute / increment / next-check ops.
+            }
+            Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && ops.len() >= 2 => {
+                let p = ValueId::new(ops[0]);
+                let ok_rodata = is_rodata_ptr(func, module, p);
+                let ok_cap = expected_cap_addr == Some(p);
+                let ok_buf = match expected_buf {
+                    Some(BufSource::Loaded { addr, .. }) => p == addr,
+                    None => func.value_type(inst.result) == Some(TypeId::PTR),
+                    Some(BufSource::Direct(_)) => false,
+                };
+                if !ok_rodata && !ok_cap && !ok_buf {
+                    return None;
+                }
             }
             Opcode::Store if !inst.flags.contains(InstFlags::VOLATILE) && ops.len() >= 3 => {
                 let dst = ValueId::new(ops[0]);
@@ -243,7 +590,7 @@ fn match_fast_push_block(
                 let align = ops[2].max(1);
                 let vty = func.value_type(val)?;
                 if vty == TypeId::I8 && byte_store.is_none() {
-                    // `dst` must be `PtrOffset(buf, expected_len_in)`.
+                    // `dst` must be `PtrOffset(buf, expected_len_in)` (or folded `Add(len0, stage_idx)`).
                     let dm = func.value_meta(dst)?;
                     if dm.flags.contains(ValueFlags::IS_PARAM) {
                         return None;
@@ -258,39 +605,50 @@ fn match_fast_push_block(
                     }
                     let b = ValueId::new(pops[0]);
                     let off = ValueId::new(pops[1]);
-                    if off != expected_len_in {
+                    let off_ok = off == expected_len_in
+                        || (stage_idx > 0 && matches_add_const(func, off, len0, stage_idx));
+                    if !off_ok {
                         return None;
                     }
-                    if let Some(eb) = expected_buf
-                        && b != eb
+                    let b_src = if let Some((baddr, balign)) = load_addr_and_align(func, b)
+                        && func
+                            .value_meta(b)
+                            .is_some_and(|m| !m.flags.contains(ValueFlags::IS_PARAM)
+                                && func.inst_links[m.def as usize].block == fast_bb)
                     {
-                        return None;
+                        BufSource::Loaded {
+                            addr: baddr,
+                            align: balign,
+                        }
+                    } else {
+                        BufSource::Direct(b)
+                    };
+                    if let Some(eb) = expected_buf {
+                        let matched = match (eb, b_src) {
+                            (BufSource::Direct(x), BufSource::Direct(y)) => x == y,
+                            (
+                                BufSource::Loaded { addr: a1, .. },
+                                BufSource::Loaded { addr: a2, .. },
+                            ) => a1 == a2,
+                            (BufSource::Loaded { addr: a1, .. }, BufSource::Direct(y)) => {
+                                load_addr_and_align(func, y).is_some_and(|(a2, _)| a1 == a2)
+                            }
+                            _ => false,
+                        };
+                        if !matched {
+                            return None;
+                        }
                     }
-                    buf_found = Some(b);
+                    buf_source_found = Some(b_src);
+                    buf_val_found = Some(b);
                     byte_store = Some((val, dst, align));
                 } else if vty == TypeId::I64
                     && byte_store.is_some()
                     && len_store.is_none()
                 {
-                    // `val` must be `Add(expected_len_in, 1)`.
-                    let vm = func.value_meta(val)?;
-                    if vm.flags.contains(ValueFlags::IS_PARAM) {
-                        return None;
-                    }
-                    let add_inst = func.insts.get(vm.def as usize)?;
-                    if add_inst.op != Opcode::Add {
-                        return None;
-                    }
-                    let aops = func.inst_raw_operands(add_inst);
-                    if aops.len() < 2 {
-                        return None;
-                    }
-                    let a0 = ValueId::new(aops[0]);
-                    let a1 = ValueId::new(aops[1]);
-                    let is_plus_one = (a0 == expected_len_in
-                        && const_int_of(func, a1).is_some_and(|(c, _)| c == 1))
-                        || (a1 == expected_len_in
-                            && const_int_of(func, a0).is_some_and(|(c, _)| c == 1));
+                    // `val` must be `Add(expected_len_in, 1)` or folded `Add(len0, stage_idx + 1)`.
+                    let is_plus_one = matches_add_const(func, val, expected_len_in, 1)
+                        || matches_add_const(func, val, len0, stage_idx + 1);
                     if !is_plus_one {
                         return None;
                     }
@@ -300,7 +658,7 @@ fn match_fast_push_block(
                         return None;
                     }
                     len_next = Some(val);
-                    len_store = Some((dst, val, align));
+                    len_store = Some((iid, dst, val, align));
                 } else {
                     return None;
                 }
@@ -310,42 +668,71 @@ fn match_fast_push_block(
     }
 
     let (byte_val, _, store_align) = byte_store?;
-    let (len_ptr, _, len_store_align) = len_store?;
+    let (len_store_iid, len_ptr, _, len_store_align) = len_store?;
     let ln = len_next?;
-    let buf = buf_found?;
+    let buf_source = buf_source_found?;
+    let buf_val = buf_val_found?;
 
     let term = func.insts[last.index()];
     match term.op {
         Opcode::Jump => {
             let next_bb = BlockId::new(*func.inst_raw_operands(&term).first()?);
             Some(MatchedFastPush {
-                buf,
+                buf_source,
+                buf_val,
                 len_ptr,
                 byte_val,
                 len_next: ln,
+                len_store_iid,
                 store_align,
                 len_store_align,
                 next_bb,
+                next_slow_bb: None,
                 fused_next_check: false,
+                trailing_branch: false,
             })
         }
         Opcode::Branch => {
             // Fused next capacity check at the end of `fast_bb` (`len_next == cap` / `len_next < cap`).
-            let (_, cmp_len, cmp_cap, next_fast, _next_slow) =
-                match_capacity_branch(func, fast_bb)?;
-            if cmp_len == ln && cmp_cap == expected_cap {
+            if let Some((_, cmp_len, cmp_cap, next_fast, next_slow)) =
+                match_capacity_branch(func, fast_bb)
+                && cmp_len == ln
+                && (cmp_cap == expected_cap
+                    || (expected_cap_addr.is_some()
+                        && load_addr_and_align(func, cmp_cap).map(|(a, _)| a)
+                            == expected_cap_addr))
+            {
                 Some(MatchedFastPush {
-                    buf,
+                    buf_source,
+                    buf_val,
                     len_ptr,
                     byte_val,
                     len_next: ln,
+                    len_store_iid,
                     store_align,
                     len_store_align,
                     next_bb: next_fast,
+                    next_slow_bb: Some(next_slow),
                     fused_next_check: true,
+                    trailing_branch: false,
                 })
             } else {
-                None
+                // Non-capacity branch (e.g. loop backedge after the final push): valid ONLY as
+                // the final stage, where we split `fast_bb` right after `len_store_iid`.
+                Some(MatchedFastPush {
+                    buf_source,
+                    buf_val,
+                    len_ptr,
+                    byte_val,
+                    len_next: ln,
+                    len_store_iid,
+                    store_align,
+                    len_store_align,
+                    next_bb: BlockId::INVALID,
+                    next_slow_bb: None,
+                    fused_next_check: false,
+                    trailing_branch: true,
+                })
             }
         }
         _ => None,
@@ -386,96 +773,156 @@ fn hoist_chained_push_checks(
         if visited_blocks.contains(&start_bb) {
             continue;
         }
-        let Some((entry_branch_iid, len0, cap, fast0, _slow0)) =
+        let Some((entry_branch_iid, len0, cap, fast0_edge, slow0)) =
             match_capacity_branch(func, start_bb)
         else {
             continue;
         };
-        if cfg_info.preds(fast0).len() != 1 || cfg_info.preds(fast0)[0] != start_bb {
+        let Some((fast0, fast_tramp0, raw_vec0, slow_tramp0)) =
+            fast_bb_preds_ok(func, module, cfg_info, start_bb, fast0_edge, slow0)
+        else {
             continue;
-        }
-        // Require `start_bb != bb0` OR we have at least one predecessor so we don't complicate
-        // entry-block splitting unnecessarily unless we handle `start_bb`'s preds cleanly.
-        // In fact, splitting a pre-branch block works cleanly for ANY block with >= 1 pred
-        // AND for `bb0` by creating a continuation block if needed; here require `preds >= 1`
-        // or `start_bb` has only the branch + pure setup we can split cleanly.
-        if start_bb == BlockId::new(0) {
-            // We'll split `start_bb` cleanly at `entry_branch_iid` below!
+        };
+        if visited_blocks.contains(&fast0) {
+            continue;
         }
 
         let Some(len_ty) = func.value_type(len0) else {
             continue;
         };
+        let cap_addr = load_addr_and_align(func, cap)
+            .map(|(a, _)| a)
+            .filter(|&a| value_dominates_bb(func, dom, a, start_bb));
 
         let Some(MatchedFastPush {
-            buf,
+            buf_source,
+            buf_val: buf0_val,
             len_ptr,
             byte_val: b0,
             len_next: len1,
+            len_store_iid: ls_iid0,
             store_align: sa0,
             len_store_align: lsa0,
             next_bb: next0,
+            next_slow_bb: next_slow0,
             fused_next_check: fused0,
-        }) = match_fast_push_block(func, fast0, None, None, len0, cap)
+            trailing_branch: trailing0,
+        }) = match_fast_push_block(
+            func, module, fast0, None, None, len0, 0, len0, cap, cap_addr,
+        )
         else {
             continue;
         };
+        if trailing0 {
+            continue;
+        }
 
-        // Verify `buf`, `len_ptr`, `b0`, `len0`, `cap` all dominate `start_bb` (or are defined
-        // in `start_bb` strictly before `entry_branch_iid`).
-        if !value_dominates_bb(func, dom, buf, start_bb)
+        // Verify `buf_source`, `len_ptr`, `len0`, `cap` dominate `start_bb`, and collect any
+        // pure ALU / `.rodata` setup for `b0`.
+        let buf_dom_ok = match buf_source {
+            BufSource::Direct(b) => value_dominates_bb(func, dom, b, start_bb),
+            BufSource::Loaded { addr, .. } => value_dominates_bb(func, dom, addr, start_bb),
+        };
+        let mut chain_blocks = vec![fast0];
+        let Some(b0_setup) = collect_byte_setup(func, module, dom, start_bb, &chain_blocks, b0) else {
+            continue;
+        };
+        if !buf_dom_ok
             || !value_dominates_bb(func, dom, len_ptr, start_bb)
-            || !value_dominates_bb(func, dom, b0, start_bb)
             || !value_dominates_bb(func, dom, len0, start_bb)
             || !value_dominates_bb(func, dom, cap, start_bb)
         {
             continue;
         }
 
-        // Verify `buf` and `len_ptr` are provably `NoAlias`.
-        let d_buf = decompose_ptr(func, module, buf);
+        // Verify `buf` and `len_ptr` (and `buf_addr`/`cap_addr` when loaded from a `Vec` header)
+        // are provably `NoAlias`.
         let d_len = decompose_ptr(func, module, len_ptr);
         let len_sz = u64::from(len_ty.byte_size(ptr_bytes).unwrap_or(8));
-        if alias_decomposed(func, escapes, &d_buf, 0, &d_len, len_sz) != AliasResult::NoAlias {
+        let alias_ok = match buf_source {
+            BufSource::Direct(b) => {
+                let d_buf = decompose_ptr(func, module, b);
+                alias_decomposed(func, escapes, &d_buf, 0, &d_len, len_sz) == AliasResult::NoAlias
+            }
+            BufSource::Loaded { addr, .. } => {
+                let d_baddr = decompose_ptr(func, module, addr);
+                let baddr_disjoint = alias_decomposed(func, escapes, &d_baddr, 8, &d_len, len_sz)
+                    == AliasResult::NoAlias;
+                let d_buf = decompose_ptr(func, module, buf0_val);
+                let direct_noalias =
+                    alias_decomposed(func, escapes, &d_buf, 0, &d_len, len_sz)
+                        == AliasResult::NoAlias;
+                // A Rust `Vec<u8>` whose slow path calls `RawVec::{grow_one,do_reserve_and_handle}`
+                // on the same header object (`d_baddr.base == d_len.base == d_vec.base`) always
+                // stores a heap buffer pointer disjoint from its own header fields (`cap/ptr/len`).
+                let same_raw_vec = raw_vec0.is_some_and(|vp| {
+                    let d_vp = decompose_ptr(func, module, vp);
+                    d_vp.base == d_len.base && d_baddr.base == d_len.base
+                });
+                baddr_disjoint && (direct_noalias || same_raw_vec)
+            }
+        };
+        if !alias_ok {
             continue;
+        }
+        if let Some(ca) = cap_addr {
+            let d_ca = decompose_ptr(func, module, ca);
+            if alias_decomposed(func, escapes, &d_ca, 8, &d_len, len_sz) != AliasResult::NoAlias {
+                continue;
+            }
         }
 
         let mut stages = vec![PushStage {
             fast_bb: fast0,
             len_next: len1,
+            len_store_iid: ls_iid0,
             byte_val: b0,
+            byte_setup: b0_setup,
             store_align: sa0,
             len_store_align: lsa0,
             next_bb: next0,
+            trailing_branch: false,
         }];
         let mut chain_set: FxHashSet<BlockId> = FxHashSet::default();
+        let mut slow_set: FxHashSet<BlockId> = FxHashSet::default();
         chain_set.insert(start_bb);
         chain_set.insert(fast0);
+        if let Some(ft) = fast_tramp0 {
+            chain_set.insert(ft);
+        }
+        slow_set.insert(slow0);
+        if let Some(st) = slow_tramp0 {
+            slow_set.insert(st);
+        }
 
         let mut cur_len = len1;
         let mut cur_next = next0;
+        let mut cur_next_slow = next_slow0;
         let mut cur_fused = fused0;
 
         while stages.len() < MAX_BATCH_STAGES {
-            let (chk_bb, fast_bb) = if cur_fused {
+            let (chk_bb, fast_bb_edge, slow_opt) = if cur_fused {
                 // `fast_{i-1}` ended in `Branch(len_i < cap, next_fast, next_slow)`.
                 let prev_fast = stages.last().unwrap().fast_bb;
-                (prev_fast, cur_next)
+                (prev_fast, cur_next, cur_next_slow)
             } else {
-                // `fast_{i-1}` jumped to a separate check block `cur_next` (which may have
-                // `Phi`s merging `fast_{i-1}` and `slow_{i-1}`, so we only chain through
-                // `cur_next` if `cur_next` has no side effects and checks `cur_len` vs `cap`!).
-                if chain_set.contains(&cur_next) || visited_blocks.contains(&cur_next) {
+                // `fast_{i-1}` jumped to a separate check block `cur_next`.
+                if !cur_next.is_valid()
+                    || chain_set.contains(&cur_next)
+                    || visited_blocks.contains(&cur_next)
+                {
                     break;
                 }
-                let Some((_, chk_l, chk_c, fbb, _sbb)) = match_capacity_branch(func, cur_next)
+                let Some((_, chk_l, chk_c, fbb, sbb)) = match_capacity_branch(func, cur_next)
                 else {
                     break;
                 };
-                if chk_l != cur_len || chk_c != cap {
+                let cap_ok = chk_c == cap
+                    || (cap_addr.is_some()
+                        && load_addr_and_align(func, chk_c).map(|(a, _)| a) == cap_addr);
+                if chk_l != cur_len || !cap_ok {
                     break;
                 }
-                // Ensure `cur_next` contains ONLY pure `ICmp`/`Const*` + `Branch`.
                 let chk_last = func.blocks[cur_next.index()].last_inst;
                 let chk_pure = func.block_insts(cur_next).all(|iid| {
                     iid == chk_last
@@ -483,119 +930,190 @@ fn hoist_chained_push_checks(
                             func.insts[iid.index()].op,
                             Opcode::ICmp | Opcode::ConstInt | Opcode::ConstZero
                         )
+                        || (cap_addr.is_some()
+                            && func.insts[iid.index()].op == Opcode::Load
+                            && !func.insts[iid.index()].flags.contains(InstFlags::VOLATILE)
+                            && func
+                                .inst_raw_operands(&func.insts[iid.index()])
+                                .first()
+                                .copied()
+                                == cap_addr.map(|v| v.raw()))
                 });
                 if !chk_pure {
                     break;
                 }
-                (cur_next, fbb)
+                (cur_next, fbb, Some(sbb))
             };
 
+            let (fast_bb, fast_tramp, slow_tramp) = if let Some(sbb) = slow_opt {
+                let Some((rf, ft, _, st)) =
+                    fast_bb_preds_ok(func, module, cfg_info, chk_bb, fast_bb_edge, sbb)
+                else {
+                    break;
+                };
+                (rf, ft, st)
+            } else if cfg_info.preds(fast_bb_edge) == [chk_bb] {
+                (fast_bb_edge, None, None)
+            } else {
+                break;
+            };
             if chain_set.contains(&fast_bb) || visited_blocks.contains(&fast_bb) {
                 break;
             }
-            if cfg_info.preds(fast_bb).len() != 1 || cfg_info.preds(fast_bb)[0] != chk_bb {
-                break;
-            }
 
+            let stage_idx = stages.len() as u128;
             let Some(MatchedFastPush {
                 byte_val: bi_val,
                 len_next: next_len,
+                len_store_iid: ls_iidi,
                 store_align: sai,
                 len_store_align: lsai,
                 next_bb: after_bb,
+                next_slow_bb: after_slow,
                 fused_next_check: fused_i,
+                trailing_branch: trailing_i,
                 ..
-            }) = match_fast_push_block(func, fast_bb, Some(buf), Some(len_ptr), cur_len, cap)
+            }) = match_fast_push_block(
+                func,
+                module,
+                fast_bb,
+                Some(buf_source),
+                Some(len_ptr),
+                len0,
+                stage_idx,
+                cur_len,
+                cap,
+                cap_addr,
+            )
             else {
                 break;
             };
-            if !value_dominates_bb(func, dom, bi_val, start_bb) {
+            chain_blocks.push(fast_bb);
+            let Some(bi_setup) =
+                collect_byte_setup(func, module, dom, start_bb, &chain_blocks, bi_val)
+            else {
+                chain_blocks.pop();
                 break;
-            }
+            };
 
             chain_set.insert(chk_bb);
             chain_set.insert(fast_bb);
+            if let Some(ft) = fast_tramp {
+                chain_set.insert(ft);
+            }
+            if let Some(sbb) = slow_opt {
+                slow_set.insert(sbb);
+            }
+            if let Some(st) = slow_tramp {
+                slow_set.insert(st);
+            }
             stages.push(PushStage {
                 fast_bb,
                 len_next: next_len,
+                len_store_iid: ls_iidi,
                 byte_val: bi_val,
+                byte_setup: bi_setup,
                 store_align: sai,
                 len_store_align: lsai,
                 next_bb: after_bb,
+                trailing_branch: trailing_i,
             });
             cur_len = next_len;
             cur_next = after_bb;
+            cur_next_slow = after_slow;
             cur_fused = fused_i;
-            if !fused_i {
-                // Continue trying to extend if `after_bb` is another check block!
+            if trailing_i {
+                break;
             }
         }
 
-        // If the last stage had a fused branch at the end, its `next_bb` was the next fast block
-        // that failed to match; we can only safely exit to a `Jump` continuation (or trim the
-        // last stage if it ended in a fused branch).
-        if stages.len() >= 2 {
-            let last_term = func.blocks[stages.last().unwrap().fast_bb.index()].last_inst;
+        if stages.len() < 2 {
+            continue;
+        }
+        let last_stage = stages.last().unwrap();
+        let last_fast_bb = last_stage.fast_bb;
+        let final_len_val = last_stage.len_next;
+        let split_trailing = last_stage.trailing_branch;
+        if !split_trailing {
+            let last_term = func.blocks[last_fast_bb.index()].last_inst;
             if func.insts[last_term.index()].op != Opcode::Jump {
                 continue;
             }
         }
-        if stages.len() < 2 {
+        let cont_bb = last_stage.next_bb;
+        if !split_trailing && (!cont_bb.is_valid() || chain_set.contains(&cont_bb)) {
             continue;
         }
 
-        let cont_bb = stages.last().unwrap().next_bb;
-        if chain_set.contains(&cont_bb) {
-            continue;
-        }
-
-        // Verify no internal SSA value defined inside the skipped fast stages is used in
-        // `cont_bb` (except via `cont_bb` Phis from `last_fast_bb`) or in any block reachable
-        // from `cont_bb` (blocks reachable only from `slow_i` remain dominated by `fast_0..i`).
-        let last_fast_bb = stages.last().unwrap().fast_bb;
-        let final_len_val = stages.last().unwrap().len_next;
-        let internal_vals: FxHashSet<ValueId> = stages
-            .iter()
-            .flat_map(|st| {
-                func.block_insts(st.fast_bb)
-                    .filter_map(|iid| {
-                        let r = func.insts[iid.index()].result;
-                        r.is_valid().then_some(r)
-                    })
-            })
-            .collect();
-        let mut reachable_from_cont: FxHashSet<BlockId> = FxHashSet::default();
-        let mut bfs = vec![cont_bb];
-        reachable_from_cont.insert(cont_bb);
-        while let Some(b) = bfs.pop() {
-            for &succ in cfg_info.succs(b) {
-                if reachable_from_cont.insert(succ) {
-                    bfs.push(succ);
+        // Collect all SSA values defined inside the skipped fast stages (excluding post-`len_store`
+        // trailing instructions in `last_fast_bb` when `split_trailing` is true, since those move
+        // into the shared post-batch `cont_bb`).
+        let mut internal_vals: FxHashSet<ValueId> = FxHashSet::default();
+        let mut tail_insts: Vec<InstId> = Vec::new();
+        for (si, st) in stages.iter().enumerate() {
+            let is_split_last = split_trailing && si + 1 == stages.len();
+            let mut past_len_store = false;
+            for iid in func.block_insts(st.fast_bb) {
+                if is_split_last && past_len_store {
+                    tail_insts.push(iid);
+                    continue;
+                }
+                let r = func.insts[iid.index()].result;
+                if r.is_valid() {
+                    internal_vals.insert(r);
+                }
+                if is_split_last && iid == st.len_store_iid {
+                    past_len_store = true;
                 }
             }
         }
+        if split_trailing && tail_insts.is_empty() {
+            continue;
+        }
+
+        // Verify no value in `internal_vals` escapes outside `(chain_set U slow_set)` — and when
+        // `split_trailing` is true, also verify `tail_insts` do not use any `internal_vals`.
         let mut escapes_unsafely = false;
-        for &bb in &reachable_from_cont {
-            for iid in func.block_insts(bb) {
-                let inst = &func.insts[iid.index()];
-                if inst.op == Opcode::Phi && bb == cont_bb {
-                    func.for_each_phi_incoming(inst, |pred, v| {
-                        if internal_vals.contains(&v)
-                            && !(pred == last_fast_bb && v == final_len_val)
-                        {
-                            escapes_unsafely = true;
-                        }
-                    });
-                } else {
-                    crate::passes::util::for_each_inst_value_use(func, inst, |v| {
-                        if internal_vals.contains(&v) {
-                            escapes_unsafely = true;
-                        }
-                    });
+        if split_trailing {
+            for &tiid in &tail_insts {
+                let inst = &func.insts[tiid.index()];
+                crate::passes::util::for_each_inst_value_use(func, inst, |v| {
+                    if internal_vals.contains(&v) {
+                        escapes_unsafely = true;
+                    }
+                });
+                if escapes_unsafely {
+                    break;
                 }
             }
-            if escapes_unsafely {
-                break;
+        }
+        if !escapes_unsafely {
+            for bi in 0..func.blocks.len() {
+                let bb = BlockId::from_usize(bi);
+                if chain_set.contains(&bb) || slow_set.contains(&bb) {
+                    continue;
+                }
+                for iid in func.block_insts(bb) {
+                    let inst = &func.insts[iid.index()];
+                    if !split_trailing && inst.op == Opcode::Phi && bb == cont_bb {
+                        func.for_each_phi_incoming(inst, |pred, v| {
+                            if internal_vals.contains(&v)
+                                && !(pred == last_fast_bb && v == final_len_val)
+                            {
+                                escapes_unsafely = true;
+                            }
+                        });
+                    } else {
+                        crate::passes::util::for_each_inst_value_use(func, inst, |v| {
+                            if internal_vals.contains(&v) {
+                                escapes_unsafely = true;
+                            }
+                        });
+                    }
+                }
+                if escapes_unsafely {
+                    break;
+                }
             }
         }
         if escapes_unsafely {
@@ -603,21 +1121,23 @@ fn hoist_chained_push_checks(
         }
 
         // Verify `cont_bb` Phis from `last_fast_bb` only reference values dominating `start_bb`
-        // or `final_len_val`.
+        // or `final_len_val` (for non-split Jump continuations).
         let mut cont_phis_ok = true;
-        for iid in func.block_insts(cont_bb) {
-            let inst = &func.insts[iid.index()];
-            if inst.op != Opcode::Phi {
-                break;
-            }
-            func.for_each_phi_incoming(inst, |pred, v| {
-                if pred == last_fast_bb
-                    && v != final_len_val
-                    && !value_dominates_bb(func, dom, v, start_bb)
-                {
-                    cont_phis_ok = false;
+        if !split_trailing {
+            for iid in func.block_insts(cont_bb) {
+                let inst = &func.insts[iid.index()];
+                if inst.op != Opcode::Phi {
+                    break;
                 }
-            });
+                func.for_each_phi_incoming(inst, |pred, v| {
+                    if pred == last_fast_bb
+                        && v != final_len_val
+                        && !value_dominates_bb(func, dom, v, start_bb)
+                    {
+                        cont_phis_ok = false;
+                    }
+                });
+            }
         }
         if !cont_phis_ok {
             continue;
@@ -627,7 +1147,7 @@ fn hoist_chained_push_checks(
         chains.push(PushChain {
             entry_check_bb: start_bb,
             entry_branch_iid,
-            buf_ptr: buf,
+            buf_source,
             len_ptr,
             len0,
             cap,
@@ -771,14 +1291,36 @@ fn hoist_chained_push_checks(
         };
 
         // Populate `batch_fast_bb`:
-        //   base_p = PtrOffset(buf, len0)
-        //   store each byte at base_p + i (Phase 2 will also coalesce constant/wide runs!)
+        //   buf_ptr = (direct or single Load(buf_addr))
+        //   base_p = PtrOffset(buf_ptr, len0)
+        //   store each byte at base_p + i (cloning any pure ALU/.rodata byte_setup)
         //   len_final = Add(len0, k)
         //   Store(len_ptr, len_final, len_store_align)
         //   Jump(cont_bb)
+        let batch_buf_ptr = match chain.buf_source {
+            BufSource::Direct(b) => b,
+            BufSource::Loaded { addr, align } => {
+                let lid = func.insts.len() as u32;
+                let bv = func.alloc_value(lid, TypeId::PTR, ValueFlags::NONE);
+                let (ls, ll) = func.push_operands(&[addr.raw(), align]);
+                let liid = func.append_inst(
+                    batch_fast_bb,
+                    Inst {
+                        op: Opcode::Load,
+                        flags: InstFlags::NONE,
+                        result: bv,
+                        ops_start: ls,
+                        ops_len: ll,
+                        aux: 0,
+                    },
+                );
+                func.values[bv.index()].def = liid.raw();
+                bv
+            }
+        };
         let base_p_est = func.insts.len() as u32;
         let base_p = func.alloc_value(base_p_est, TypeId::PTR, ValueFlags::NONE);
-        let (bp_s, bp_l) = func.push_operands(&[chain.buf_ptr.raw(), chain.len0.raw()]);
+        let (bp_s, bp_l) = func.push_operands(&[batch_buf_ptr.raw(), chain.len0.raw()]);
         let bp_iid = func.append_inst(
             batch_fast_bb,
             Inst {
@@ -793,6 +1335,43 @@ fn hoist_chained_push_checks(
         func.values[base_p.index()].def = bp_iid.raw();
 
         for (i, st) in chain.stages.iter().enumerate() {
+            let mut vmap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+            for &siid in &st.byte_setup {
+                let orig = func.insts[siid.index()];
+                let ty = func.value_type(orig.result).unwrap_or(TypeId::I8);
+                let new_res = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+                let (new_os, new_ol) = if orig.op == Opcode::ConstInt || orig.op == Opcode::ConstZero {
+                    (orig.ops_start, orig.ops_len)
+                } else {
+                    let mut raw = func.inst_raw_operands(&orig).to_vec();
+                    let val_end = match orig.op {
+                        Opcode::Load => 1,
+                        Opcode::AddrOfGlobal => 0,
+                        _ => raw.len(),
+                    };
+                    for slot in raw.iter_mut().take(val_end) {
+                        let uv = ValueId::new(*slot);
+                        if let Some(&mapped) = vmap.get(&uv) {
+                            *slot = mapped.raw();
+                        }
+                    }
+                    func.push_operands(&raw)
+                };
+                let ciid = func.append_inst(
+                    batch_fast_bb,
+                    Inst {
+                        op: orig.op,
+                        flags: orig.flags,
+                        result: new_res,
+                        ops_start: new_os,
+                        ops_len: new_ol,
+                        aux: orig.aux,
+                    },
+                );
+                func.values[new_res.index()].def = ciid.raw();
+                vmap.insert(orig.result, new_res);
+            }
+            let bval = vmap.get(&st.byte_val).copied().unwrap_or(st.byte_val);
             let dst_p = if i == 0 {
                 base_p
             } else {
@@ -830,7 +1409,7 @@ fn hoist_chained_push_checks(
                 func.values[pv.index()].def = p_iid.raw();
                 pv
             };
-            let (st_s, st_l) = func.push_operands(&[dst_p.raw(), st.byte_val.raw(), st.store_align]);
+            let (st_s, st_l) = func.push_operands(&[dst_p.raw(), bval.raw(), st.store_align]);
             func.append_inst(
                 batch_fast_bb,
                 Inst {
@@ -875,7 +1454,69 @@ fn hoist_chained_push_checks(
             },
         );
 
-        let (j_s, j_l) = func.push_operands(&[chain.cont_bb.raw()]);
+        // If the final stage ended in a non-capacity branch (e.g. a loop backedge after the last
+        // `Vec::push`), split `last_fast_bb` immediately after `len_store_iid` into `cont_bb` so
+        // both the slow/fallback chain and `batch_fast_bb` converge into `cont_bb`.
+        let last_fast_bb = chain.stages.last().unwrap().fast_bb;
+        let actual_cont_bb = if chain.cont_bb.is_valid() {
+            chain.cont_bb
+        } else {
+            let split_bb = func.create_block();
+            func.blocks[split_bb.index()].cold = func.blocks[last_fast_bb.index()].cold;
+            func.blocks[split_bb.index()].region = func.blocks[last_fast_bb.index()].region;
+            for entry in &mut func.branch_weights {
+                if entry.0 == last_fast_bb {
+                    entry.0 = split_bb;
+                }
+            }
+            let len_store_iid = chain.stages.last().unwrap().len_store_iid;
+            let mut tail = Vec::new();
+            let mut cur = func.inst_links[len_store_iid.index()].next;
+            while cur.is_valid() {
+                tail.push(cur);
+                cur = func.inst_links[cur.index()].next;
+            }
+            for tiid in tail {
+                func.unlink_inst(tiid);
+                let prev_last = func.blocks[split_bb.index()].last_inst;
+                func.inst_links[tiid.index()] = wz_ir::InstLink {
+                    block: split_bb,
+                    prev: prev_last,
+                    next: InstId::INVALID,
+                };
+                if prev_last.is_valid() {
+                    func.inst_links[prev_last.index()].next = tiid;
+                } else {
+                    func.blocks[split_bb.index()].first_inst = tiid;
+                }
+                func.blocks[split_bb.index()].last_inst = tiid;
+            }
+            if let Some(last) = Some(func.blocks[split_bb.index()].last_inst).filter(|i| i.is_valid())
+            {
+                let term = func.insts[last.index()];
+                let mut seen: FxHashSet<BlockId> = FxHashSet::default();
+                for succ in func.terminator_succs(&term) {
+                    if seen.insert(succ) {
+                        crate::passes::util::rename_phi_pred(func, succ, last_fast_bb, split_bb);
+                    }
+                }
+            }
+            let (sj_s, sj_l) = func.push_operands(&[split_bb.raw()]);
+            func.append_inst(
+                last_fast_bb,
+                Inst {
+                    op: Opcode::Jump,
+                    flags: InstFlags::NONE,
+                    result: ValueId::INVALID,
+                    ops_start: sj_s,
+                    ops_len: sj_l,
+                    aux: 0,
+                },
+            );
+            split_bb
+        };
+
+        let (j_s, j_l) = func.push_operands(&[actual_cont_bb.raw()]);
         func.append_inst(
             batch_fast_bb,
             Inst {
@@ -888,11 +1529,10 @@ fn hoist_chained_push_checks(
             },
         );
 
-        // Add `(batch_fast_bb, ...)` incoming edge to every `Phi` in `cont_bb`.
-        let last_fast_bb = chain.stages.last().unwrap().fast_bb;
+        // Add `(batch_fast_bb, ...)` incoming edge to every `Phi` in `actual_cont_bb`.
         let orig_final_len = chain.stages.last().unwrap().len_next;
         let cont_phis: Vec<InstId> = func
-            .block_insts(chain.cont_bb)
+            .block_insts(actual_cont_bb)
             .take_while(|&id| func.insts[id.index()].op == Opcode::Phi)
             .collect();
         for pid in cont_phis {
@@ -1106,293 +1746,5 @@ fn batch_intra_block_byte_appends(
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{CallingConv, InterpConfig, InterpValue, ModuleBuilder, verify_module};
-    use wz_target::TargetSpec;
-
-    use super::*;
-    use crate::fuzz::diff_check_pass;
-
-    fn test_target() -> TargetSpec {
-        TargetSpec::parse("aarch64-apple-darwin").unwrap()
-    }
-
-    #[test]
-    fn hoists_chained_push_checks_and_batches_4_byte_writes_with_exact_parity() {
-        let target = test_target();
-        let mut mb = ModuleBuilder::new(target);
-
-        // Cold grow stub: doubles capacity in `cap_slot` (simulated by bumping cap by 4).
-        let grow = mb.declare_function(
-            "vec_grow",
-            vec![TypeId::PTR],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(grow);
-            fb.func_mut().meta.no_inline = true;
-            let cap_p = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let old = fb.load(cap_p, TypeId::I64, 8);
-            let c4 = fb.const_int(TypeId::I64, 4);
-            let new_c = fb.add(old, c4);
-            fb.store(cap_p, new_c, 8);
-            fb.ret(&[new_c]);
-            fb.finish();
-        }
-
-        // `push_4_bytes(buf, len_ptr, cap_ptr)` pushes b'A', b'B', b'C', b'D' via 4 guarded pushes.
-        let push4 = mb.declare_function(
-            "push_4_bytes",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::PTR],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(push4);
-            let buf = fb.param(0);
-            let len_p = fb.param(1);
-            let cap_p = fb.param(2);
-            fb.add_value_flags(buf, ValueFlags::NO_ALIAS);
-            fb.add_value_flags(len_p, ValueFlags::NO_ALIAS);
-
-            let bytes = *b"ABCD";
-            let b_entry = fb.create_block();
-            let mut checks = Vec::new();
-            let mut fasts = Vec::new();
-            let mut slows = Vec::new();
-            for _ in 0..4 {
-                checks.push(fb.create_block());
-                fasts.push(fb.create_block());
-                slows.push(fb.create_block());
-            }
-            let done = fb.create_block();
-
-            fb.switch_to_block(b_entry);
-            let len0 = fb.load(len_p, TypeId::I64, 8);
-            let cap0 = fb.load(cap_p, TypeId::I64, 8);
-            let one = fb.const_int(TypeId::I64, 1);
-            let bconsts: Vec<ValueId> = bytes
-                .iter()
-                .map(|&b| fb.const_int(TypeId::I8, u128::from(b)))
-                .collect();
-            fb.jump(checks[0]);
-
-            let mut cur_len = len0;
-            for i in 0..4 {
-                fb.switch_to_block(checks[i]);
-                let need = fb.icmp(ICmpPred::Eq, cur_len, cap0);
-                fb.branch(need, slows[i], fasts[i]);
-
-                fb.switch_to_block(slows[i]);
-                let _ = fb.call(grow, &[cap_p], TypeId::I64, None, None);
-                let p_slow = fb.ptr_offset(buf, cur_len);
-                fb.store(p_slow, bconsts[i], 1);
-                let l_slow = fb.add(cur_len, one);
-                fb.store(len_p, l_slow, 8);
-                fb.ret(&[l_slow]);
-
-                fb.switch_to_block(fasts[i]);
-                let p_fast = fb.ptr_offset(buf, cur_len);
-                fb.store(p_fast, bconsts[i], 1);
-                let l_next = fb.add(cur_len, one);
-                fb.store(len_p, l_next, 8);
-                let next_target = if i + 1 < 4 { checks[i + 1] } else { done };
-                fb.jump(next_target);
-                cur_len = l_next;
-            }
-
-            fb.switch_to_block(done);
-            let (phi_id, final_len) = fb.phi(TypeId::I64, &[(fasts[3], cur_len)]);
-            let _ = phi_id;
-            fb.ret(&[final_len]);
-            fb.finish();
-        }
-
-        // Driver testing BOTH fast-path (`cap = 16`, `cap - len >= 4`) and fallback (`cap = 2`,
-        // `cap - len < 4`, so push 2 triggers grow!).
-        let driver = mb.declare_function(
-            "drv",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(driver);
-            let init_cap = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let buf_s = fb.create_slot(16, 8);
-            let len_s = fb.create_slot(8, 8);
-            let cap_s = fb.create_slot(8, 8);
-            let bp = fb.addr_of_slot(buf_s);
-            let lp = fb.addr_of_slot(len_s);
-            let cp = fb.addr_of_slot(cap_s);
-            let z = fb.const_int(TypeId::I64, 0);
-            fb.store(bp, z, 8);
-            fb.store(lp, z, 8);
-            fb.store(cp, init_cap, 8);
-            let rlen = fb.call(push4, &[bp, lp, cp], TypeId::I64, None, None).unwrap();
-            let word = fb.load(bp, TypeId::I32, 4);
-            let word64 = fb.cast(Opcode::ZExt, word, TypeId::I64);
-            let sh = fb.const_int(TypeId::I64, 32);
-            let shifted_len = fb.binop(Opcode::Shl, InstFlags::NONE, rlen, sh);
-            let out = fb.binop(Opcode::Or, InstFlags::NONE, word64, shifted_len);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-
-        let module = mb.finish();
-        verify_module(&module).unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-
-        for cap in [0i64, 1, 2, 3, 4, 16] {
-            let after = diff_check_pass(
-                &module,
-                &BufferAppendBatchPass,
-                driver,
-                &[InterpValue::i64(cap)],
-                cfg.clone(),
-                InterpConfig::default(),
-            )
-            .unwrap();
-            let pf = after.defined_func(push4).unwrap();
-            // Verify the batched fast block coalesced the 4 constant byte stores into a single I32 Store!
-            let has_i32_store = (0..pf.blocks.len()).any(|bi| {
-                pf.block_insts(BlockId::from_usize(bi)).any(|iid| {
-                    let inst = &pf.insts[iid.index()];
-                    inst.op == Opcode::Store
-                        && pf
-                            .inst_raw_operands(inst)
-                            .get(1)
-                            .and_then(|&v| pf.value_type(ValueId::new(v)))
-                            == Some(TypeId::I32)
-                })
-            });
-            assert!(
-                has_i32_store,
-                "expected 4 batched constant byte pushes to coalesce into a single I32 Store"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_i32_len_near_sign_bit_boundary() {
-        // `PtrOffset` sign-extends `I32` offsets, so `len0 = 0x7FFF_FFFF_i32` wraps to negative
-        // when incremented by 1. `BufferAppendBatchPass` must NOT rewrite `I32` length chains.
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-
-        let grow = mb.declare_function(
-            "grow_i32",
-            vec![TypeId::PTR],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(grow);
-            fb.func_mut().meta.no_inline = true;
-            let cap_p = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let c = fb.load(cap_p, TypeId::I32, 4);
-            let four = fb.const_int(TypeId::I32, 4);
-            let nc = fb.add(c, four);
-            fb.store(cap_p, nc, 4);
-            fb.ret(&[nc]);
-            fb.finish();
-        }
-
-        let push2 = mb.declare_function(
-            "push2_i32",
-            vec![TypeId::PTR, TypeId::PTR, TypeId::PTR],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(push2);
-            let buf = fb.param(0);
-            let len_p = fb.param(1);
-            let cap_p = fb.param(2);
-            fb.add_value_flags(buf, ValueFlags::NO_ALIAS);
-            fb.add_value_flags(len_p, ValueFlags::NO_ALIAS);
-
-            let b_entry = fb.create_block();
-            let c0 = fb.create_block();
-            let f0 = fb.create_block();
-            let s0 = fb.create_block();
-            let c1 = fb.create_block();
-            let f1 = fb.create_block();
-            let s1 = fb.create_block();
-            let done = fb.create_block();
-
-            fb.switch_to_block(b_entry);
-            let len0 = fb.load(len_p, TypeId::I32, 4);
-            let cap0 = fb.load(cap_p, TypeId::I32, 4);
-            let one = fb.const_int(TypeId::I32, 1);
-            let b0 = fb.const_int(TypeId::I8, u128::from(b'A'));
-            let b1 = fb.const_int(TypeId::I8, u128::from(b'B'));
-            fb.jump(c0);
-
-            fb.switch_to_block(c0);
-            let need0 = fb.icmp(ICmpPred::Eq, len0, cap0);
-            fb.branch(need0, s0, f0);
-
-            fb.switch_to_block(s0);
-            let _ = fb.call(grow, &[cap_p], TypeId::I32, None, None);
-            let p_s0 = fb.ptr_offset(buf, len0);
-            fb.store(p_s0, b0, 1);
-            let l_s0 = fb.add(len0, one);
-            fb.store(len_p, l_s0, 4);
-            fb.ret(&[l_s0]);
-
-            fb.switch_to_block(f0);
-            let p_f0 = fb.ptr_offset(buf, len0);
-            fb.store(p_f0, b0, 1);
-            let len1 = fb.add(len0, one);
-            fb.store(len_p, len1, 4);
-            fb.jump(c1);
-
-            fb.switch_to_block(c1);
-            let need1 = fb.icmp(ICmpPred::Eq, len1, cap0);
-            fb.branch(need1, s1, f1);
-
-            fb.switch_to_block(s1);
-            let _ = fb.call(grow, &[cap_p], TypeId::I32, None, None);
-            let p_s1 = fb.ptr_offset(buf, len1);
-            fb.store(p_s1, b1, 1);
-            let l_s1 = fb.add(len1, one);
-            fb.store(len_p, l_s1, 4);
-            fb.ret(&[l_s1]);
-
-            fb.switch_to_block(f1);
-            let p_f1 = fb.ptr_offset(buf, len1);
-            fb.store(p_f1, b1, 1);
-            let len2 = fb.add(len1, one);
-            fb.store(len_p, len2, 4);
-            fb.jump(done);
-
-            fb.switch_to_block(done);
-            let (_phi, flen) = fb.phi(TypeId::I32, &[(f1, len2)]);
-            fb.ret(&[flen]);
-            fb.finish();
-        }
-
-        let mut module = mb.finish();
-        verify_module(&module).unwrap();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut cache = FunctionAnalysisCache::new();
-        let pf = module.defined_func_mut(push2).unwrap();
-        let pres = BufferAppendBatchPass
-            .run(pf, None, &cfg, &mut cache)
-            .unwrap();
-        assert_eq!(
-            pres,
-            PreservedAnalyses::ALL,
-            "BufferAppendBatchPass must reject I32 length chains (e.g. len0 = 0x7FFF_FFFF)"
-        );
-        verify_module(&module).unwrap();
-    }
-}
+#[path = "buffer_batch_tests.rs"]
+mod tests;

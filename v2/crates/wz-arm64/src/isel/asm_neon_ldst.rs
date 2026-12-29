@@ -877,6 +877,8 @@ mod tests {
             ("sqdmull v5.2d, v13.2s, v29.2s", 0x0ebd_d1a5),
             ("sqdmull d5, s13, s29", 0x5ebd_d1a5),
             ("pmull v5.8h, v13.8b, v29.8b", 0x0e3d_e1a5),
+            ("pmull v5.1q, v13.1d, v29.1d", 0x0efd_e1a5),
+            ("pmull v0.1q, v1.1d, v2.1d", 0x0ee2_e020),
             // 2-reg misc integer
             ("abs d5, d13", 0x5ee0_b9a5),
             ("sqabs v5.16b, v13.16b", 0x4e20_79a5),

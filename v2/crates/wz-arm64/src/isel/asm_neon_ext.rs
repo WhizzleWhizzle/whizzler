@@ -397,6 +397,21 @@ fn try_parse_int_neon(
                 }
             }
             "pmull" => {
+                // The 64-bit polynomial form is the only instruction here with
+                // a 1Q destination. Keep it out of the regular lane-size table.
+                if let Some((reg, arr)) = ops[0].trim().split_once('.')
+                    && arr.eq_ignore_ascii_case("1q")
+                {
+                    let rd: u8 = reg.strip_prefix(['v', 'V'])?.parse().ok()?;
+                    let (rn, sa1) = parse_vreg_arr(ops[1])?;
+                    let (rm, sa2) = parse_vreg_arr(ops[2])?;
+                    if rd > 31 || sa1 != ExtVArr::D1 || sa2 != ExtVArr::D1 {
+                        return Some(Err(CodegenError::unsupported(
+                            "inline asm `pmull` requires (1q, 1d, 1d)",
+                        )));
+                    }
+                    return Some(raw_step(enc_rd_rn_rm(0x0ee0_e000, rd, rn, rm)));
+                }
                 let (rd, da) = parse_vreg_arr(ops[0])?;
                 let (rn, sa1) = parse_vreg_arr(ops[1])?;
                 let (rm, sa2) = parse_vreg_arr(ops[2])?;

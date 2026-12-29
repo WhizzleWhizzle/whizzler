@@ -199,6 +199,86 @@ fn only_a_single_direct_body_recursion_is_eligible() {
 }
 
 #[test]
+fn nested_unroll_keeps_dead_inner_edge_only_on_original_exit() {
+    use crate::fuzz::diff_check_pass;
+    use wz_ir::InterpConfig;
+
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let ty = TypeId::I64;
+    let fid = mb.declare_function("nested", vec![], vec![ty], CallingConv::C);
+    let mut b = mb.build_function(fid);
+    let [entry, outer, inner, latch, exit] = std::array::from_fn(|_| b.create_block());
+    b.switch_to_block(entry);
+    let zero = b.const_int(ty, 0);
+    let one = b.const_int(ty, 1);
+    let two = b.const_int(ty, 2);
+    let nine = b.const_int(ty, 9);
+    b.jump(outer);
+
+    b.switch_to_block(outer);
+    let (i_phi, i) = b.phi(ty, &[(entry, zero)]);
+    let (sum_phi, sum) = b.phi(ty, &[(entry, zero)]);
+    b.jump(inner);
+
+    b.switch_to_block(inner);
+    let (j_phi, j) = b.phi(ty, &[(outer, zero)]);
+    let next_j = b.add(j, one);
+    b.add_phi_incoming(j_phi, inner, next_j);
+    let more = b.icmp(ICmpPred::Ult, next_j, two);
+    b.branch(more, inner, latch);
+
+    b.switch_to_block(latch);
+    let (exit_phi, last_j) = b.phi(ty, &[(inner, j)]);
+    // Nine trips require the division exception, available only after inner unrolling.
+    let half = b.binop(Opcode::UDiv, InstFlags::NONE, i, two);
+    let term = b.add(half, last_j);
+    let total = b.add(sum, term);
+    let next_i = b.add(i, one);
+    b.add_phi_incoming(i_phi, latch, next_i);
+    b.add_phi_incoming(sum_phi, latch, total);
+    let more = b.icmp(ICmpPred::Ult, next_i, nine);
+    b.branch(more, outer, exit);
+    b.switch_to_block(exit);
+    b.ret(&[total]);
+    b.finish();
+
+    let before = mb.finish();
+    verify_module(&before).unwrap();
+    let after = diff_check_pass(
+        &before,
+        &SmallConstLoopUnrollPass,
+        fid,
+        &[],
+        OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+        InterpConfig::default(),
+    )
+    .unwrap();
+    let f = after.defined_func(fid).unwrap();
+    let cfg = CfgInfo::compute(f);
+    assert!(!cfg_has_rpo_back_edge(&cfg));
+    let original = f.phi_incomings(&f.insts[exit_phi.index()]);
+    assert_eq!(original.len(), 2);
+    assert!(original.contains(&(inner, j)));
+
+    let mut clones = 0;
+    for &bb in cfg.rpo() {
+        for id in f.block_insts(bb) {
+            let inst = &f.insts[id.index()];
+            if inst.op != Opcode::Phi {
+                break;
+            }
+            let incoming = f.phi_incomings(inst);
+            assert_eq!(incoming.len(), 1);
+            assert_eq!(cfg.preds(bb), &[incoming[0].0]);
+            assert_eq!(const_int_of(f, incoming[0].1), Some((1, 64)));
+            clones += 1;
+        }
+    }
+    assert_eq!(clones, 9);
+}
+
+#[test]
 fn recursive_break_preserves_each_incoming_value() {
     use crate::fuzz::diff_check_pass;
     use wz_ir::{InterpConfig, InterpValue};

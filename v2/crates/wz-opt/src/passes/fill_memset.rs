@@ -16,11 +16,13 @@ use wz_ir::{
     ValueFlags, ValueId,
 };
 
+use crate::analysis::alias::collect_dominating_unsigned_bounds;
 use crate::analysis::{
     CfgInfo, DomTree, EffectKind, EscapeKind, LoopInfo, classify_inst_effect, compute_escape_map,
 };
 use crate::passes::util::{
-    const_int_of, inst_value_uses, insert_const_int_before, mask_bits, rename_phi_pred,
+    const_int_of, inst_value_uses, insert_const_int_before, mask_bits, remove_phi_incoming,
+    rename_phi_pred,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -50,8 +52,7 @@ impl FunctionPass for FillMemsetPass {
         let has_candidate_loop = analyses.loop_forest(func).loops.iter().any(|lp| {
             lp.children.is_empty()
                 && lp.latches.len() == 1
-                && lp.blocks.len() == 2
-                && lp.preheader.is_some()
+                && lp.blocks.len() <= 2
                 && lp.blocks.iter().any(|&bb| {
                     func.block_insts(bb).any(|iid| {
                         let inst = &func.insts[iid.index()];
@@ -66,6 +67,8 @@ impl FunctionPass for FillMemsetPass {
 
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut fills = Vec::new();
+        let mut pair16s = Vec::new();
+        let pair16_ok = wide::const_pair16_eligible(func, cfg);
         let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
         let escapes = compute_escape_map(func, None);
 
@@ -81,17 +84,40 @@ impl FunctionPass for FillMemsetPass {
                     continue;
                 }
                 fills.push(fill);
+            } else if pair16_ok
+                && let Some(plan) = wide::plan_const_pair16_loop(func, cfg_info, dom, lp)
+            {
+                pair16s.push(plan);
             }
         }
 
         // Match on the original graph. Each candidate owns an unconditional
         // preheader and a disjoint innermost loop. Exit phis are extended in
         // place, so sequential fills need only one CFG rebuild.
-        if fills.is_empty() {
+        if fills.is_empty() && pair16s.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
-        for fill in fills {
-            lower_fill_loop(func, fill);
+        let mut safe_flags = Vec::with_capacity(fills.len());
+        for fill in &fills {
+            let max_safe = (i64::MAX as u64) / fill.pattern.elem_bytes.max(1);
+            let mut safe = count_known_le_max_safe(func, fill.pattern.count, max_safe);
+            if !safe {
+                let bounds =
+                    collect_dominating_unsigned_bounds(func, cfg_info, dom, fill.pattern.preheader);
+                if bounds
+                    .get(fill.pattern.count)
+                    .is_some_and(|r| r.max <= max_safe)
+                {
+                    safe = true;
+                }
+            }
+            safe_flags.push(safe);
+        }
+        for (fill, provably_safe) in fills.into_iter().zip(safe_flags) {
+            lower_fill_loop(func, fill, provably_safe);
+        }
+        for pair16 in pair16s {
+            wide::lower_const_pair16_loop(func, pair16);
         }
         func.recompute_cfg();
         Ok(PreservedAnalyses::NONE)
@@ -174,14 +200,61 @@ fn plan_fill_loop(
     Some(FillPlan { pattern, exit_phis })
 }
 
-fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPlan) {
+fn count_known_le_max_safe(func: &Function, count: ValueId, max_safe: u64) -> bool {
+    if let Some((c, _)) = const_int_of(func, count) {
+        return c <= u128::from(max_safe);
+    }
+    if func
+        .value_ranges
+        .iter()
+        .any(|&(v, vr)| v == count && vr.hi <= u128::from(max_safe))
+    {
+        return true;
+    }
+    let Some(meta) = func.value_meta(count) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(def) = func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    let ops = func.inst_raw_operands(def);
+    match def.op {
+        Opcode::ZExt if !ops.is_empty() => {
+            func.value_type(ValueId::new(ops[0]))
+                .and_then(TypeId::int_bits)
+                .is_some_and(|w| w < 64 && ((1u128 << w) - 1) <= u128::from(max_safe))
+        }
+        Opcode::And if ops.len() >= 2 => {
+            const_int_of(func, ValueId::new(ops[0]))
+                .or_else(|| const_int_of(func, ValueId::new(ops[1])))
+                .is_some_and(|(m, _)| m <= u128::from(max_safe))
+        }
+        Opcode::LShr if ops.len() >= 2 => const_int_of(func, ValueId::new(ops[1]))
+            .is_some_and(|(sh, _)| sh > 0 && sh < 64 && (u64::MAX >> sh) <= max_safe),
+        _ => false,
+    }
+}
+
+fn lower_fill_loop(
+    func: &mut Function,
+    FillPlan { pattern, exit_phis }: FillPlan,
+    provably_safe: bool,
+) {
     if let FillValue::Word(v) = pattern.fill_byte {
         wide::lower(func, &pattern, v);
         return;
     }
     let ph_term = func.blocks[pattern.preheader.index()].last_inst;
-    let check_bb = func.create_block();
+    let max_safe = (i64::MAX as u64) / pattern.elem_bytes.max(1);
     let memset_bb = func.create_block();
+    let check_bb = if provably_safe {
+        memset_bb
+    } else {
+        func.create_block()
+    };
     // 1. Skip the fill on a zero trip count.
     let count_ty = TypeId::I64;
     let zero = insert_const_int_before(func, ph_term, count_ty, 0);
@@ -205,19 +278,20 @@ fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPla
         result: ValueId::INVALID,
     };
 
-    // 2. Populate `check_bb`: `br (count <= max_safe_elems), memset_bb, header`.
-    let max_safe = (i64::MAX as u64) / pattern.elem_bytes.max(1);
-    let max_const = append_const_int(func, check_bb, count_ty, u128::from(max_safe));
-    let safe_len = append_inst_val(
-        func,
-        check_bb,
-        Opcode::ICmp,
-        InstFlags::NONE,
-        ICmpPred::Ule as u16,
-        TypeId::I1,
-        &[pattern.count, max_const],
-    );
-    append_branch(func, check_bb, safe_len, memset_bb, pattern.header);
+    // 2. Populate `check_bb` only when `count <= max_safe` is not statically proven.
+    if !provably_safe {
+        let max_const = append_const_int(func, check_bb, count_ty, u128::from(max_safe));
+        let safe_len = append_inst_val(
+            func,
+            check_bb,
+            Opcode::ICmp,
+            InstFlags::NONE,
+            ICmpPred::Ule as u16,
+            TypeId::I1,
+            &[pattern.count, max_const],
+        );
+        append_branch(func, check_bb, safe_len, memset_bb, pattern.header);
+    }
 
     // 3. Populate `memset_bb`: compute i64 byte length, emit `Opcode::Memset`, jump to `exit_bb`.
     let count_i64 = pattern.count;
@@ -272,8 +346,12 @@ fn lower_fill_loop(func: &mut Function, FillPlan { pattern, exit_phis }: FillPla
     );
     append_jump(func, memset_bb, pattern.exit_bb);
 
-    // 4. Update `header` Phis: predecessor `preheader` -> `check_bb`.
-    rename_phi_pred(func, pattern.header, pattern.preheader, check_bb);
+    // 4. Update `header` Phis: predecessor `preheader` -> `check_bb` (or detach when skipped).
+    if provably_safe {
+        remove_phi_incoming(func, pattern.header, pattern.preheader);
+    } else {
+        rename_phi_pred(func, pattern.header, pattern.preheader, check_bb);
+    }
 
     // 5. Update `exit_bb` Phis: add incoming edges from `preheader` and `memset_bb`.
     for (phi_id, inc_val) in exit_phis {

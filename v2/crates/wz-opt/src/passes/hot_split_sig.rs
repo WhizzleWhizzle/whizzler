@@ -379,6 +379,7 @@ pub(super) fn is_post_loop_heavy_tail_fallback(
     if loops.loops.is_empty()
         || outside_preds.is_empty()
         || !(region_has_inner_loop || region_has_calls)
+        || (region_has_inner_loop && region_has_calls)
         || region_insts < if region_has_calls { 10 } else { 20 }
     {
         return false;

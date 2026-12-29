@@ -17,8 +17,8 @@
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
-    BlockId, DataId, DataSection, Function, Inst, InstFlags, InstId, Module, Opcode, TypeId,
-    ValueFlags, ValueId,
+    BlockId, ConstData, DataId, DataSection, Function, Inst, InstFlags, InstId, LaneType, Module,
+    Opcode, SlotId, TypeId, ValueFlags, ValueId, VecWidth,
 };
 use wz_target::{Arch, TargetSpec};
 
@@ -94,20 +94,20 @@ pub(crate) fn widen_adjacent_scalar_copies(
         return false;
     }
 
-    let use_counts = value_use_counts(func);
+    let mut use_counts = value_use_counts(func);
     let mut escapes: Option<Vec<EscapeKind>> = None;
     let mut param_safe: Option<Vec<bool>> = None;
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut changed = false;
 
     for bb in candidate_blocks {
-        // Up to 2 passes per block so `4×I8 -> 2×I16 -> 1×I32` can cascade cleanly.
-        for _ in 0..2 {
+        // A run of eight bytes needs three pairwise steps to reach I64.
+        for _ in 0..3 {
             if !widen_block_copies(
                 func,
                 module,
                 bb,
-                &use_counts,
+                &mut use_counts,
                 &mut escapes,
                 &mut param_safe,
                 &mut decomp_cache,
@@ -137,7 +137,7 @@ fn widen_block_copies(
     func: &mut Function,
     module: Option<&Module>,
     bb: BlockId,
-    use_counts: &[u32],
+    use_counts: &mut Vec<u32>,
     escapes: &mut Option<Vec<EscapeKind>>,
     param_safe: &mut Option<Vec<bool>>,
     decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
@@ -179,6 +179,10 @@ fn widen_block_copies(
                         // Emit `Load(wider_ty, p0.src)` + `Store(wider_ty, p0.dst)` at `cp.store_iid`.
                         let next_id = func.insts.len() as u32;
                         let wide_val = func.alloc_value(next_id, wider_ty, ValueFlags::NONE);
+                        // The newly created load has exactly one user, its store.
+                        // Without this entry the next iteration rejects every pair.
+                        debug_assert_eq!(wide_val.index(), use_counts.len());
+                        use_counts.push(1);
                         let (l_start, l_len) =
                             func.push_operands(&[p0.src.raw(), p0.src_align.min(1)]);
                         let load_id = func.insert_inst_before(
@@ -346,7 +350,13 @@ fn no_intervening_mem_between(
             seen_load1 = true;
         } else {
             let inst = &func.insts[cur.index()];
-            if inst.op == Opcode::Load || is_barrier_or_store_for_widen(inst.op, inst.flags) {
+            // Only move across address computation. This also excludes memory
+            // effects added to the IR after the original barrier list was made.
+            if !matches!(inst.op, Opcode::PtrOffset | Opcode::ConstInt | Opcode::ConstZero
+                | Opcode::AddrOfSlot | Opcode::AddrOfGlobal | Opcode::Add | Opcode::Sub
+                | Opcode::Mul | Opcode::Or | Opcode::Shl | Opcode::Bitcast
+                | Opcode::ZExt | Opcode::SExt | Opcode::Trunc)
+            {
                 return false;
             }
         }
@@ -482,6 +492,10 @@ fn split_ptr_base_idx_const(func: &Function, mut p: ValueId) -> (ValueId, Option
 }
 
 fn split_int_idx_const(func: &Function, v: ValueId) -> (ValueId, i128) {
+    // A narrower wrapping add can roll over before being extended to a pointer.
+    if func.value_type(v) != Some(TypeId::I64) {
+        return (v, 0);
+    }
     let Some(meta) = func.value_meta(v) else {
         return (v, 0);
     };
@@ -546,11 +560,312 @@ fn sign_ext_i128(raw: u128, bits: u32) -> i128 {
     }
 }
 
+/// Extracts exact 64-bit constant bits for `I64` or `PTR` constant store operands
+/// (handling `ConstInt`, `ConstZero`, and `IntToPtr` / `Bitcast` wrappers such as
+/// Rust's `&[]` dangling pointer `1 as *const u8`).
+fn const_u64_store_bits(func: &Function, mut v: ValueId) -> Option<u64> {
+    for _ in 0..4 {
+        let meta = func.value_meta(v)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        let ops = func.inst_raw_operands(inst);
+        match inst.op {
+            Opcode::ConstZero if matches!(meta.ty, TypeId::I64 | TypeId::PTR) => return Some(0),
+            Opcode::ConstInt if meta.ty == TypeId::I64 => {
+                let (raw, _) = const_int_of(func, v)?;
+                return Some(raw as u64);
+            }
+            Opcode::IntToPtr | Opcode::Bitcast if !ops.is_empty() => {
+                v = ValueId::new(ops[0]);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Widens large contiguous runs (`>= 8` repeating 16-byte constant pairs = `>= 128` bytes)
+/// of non-volatile 8-byte `I64`/`PTR` constant stores (e.g. `[IoSlice::new(&[]); 64]` or
+/// `[httparse::EMPTY_HEADER; 16]`) into 16-byte `V128_I64` `ConstVec` stores, which ARM64
+/// pairs into 32-byte `stp q, q` instructions.
+///
+/// Runs after `ColdSlotPromotePass` / `SROA` / loop unrolling inside `SlpVectorizePass` so
+/// it never inhibits scalar slot promotion or causes small-struct STLF stalls.
+pub(crate) fn widen_repeated_const_pair_stores(func: &mut Function, target: TargetSpec) -> bool {
+    const MIN_PAIRS: usize = 8; // >= 128 bytes (>= 16 scalar 8B stores)
+    if !matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+        || target.pointer_bytes() != 8
+        || target.max_simd_width().bytes() < 16
+        || func.blocks.is_empty()
+    {
+        return false;
+    }
+
+    // Zero-allocation O(I) pre-scan: require at least one non-cold block with >= 16
+    // non-volatile 8-byte constant stores before building per-block vectors.
+    let mut cand_blocks: Vec<BlockId> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        if func.blocks[bi].cold {
+            continue;
+        }
+        let bb = BlockId::from_usize(bi);
+        let mut run = 0usize;
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Store && !inst.flags.contains(InstFlags::VOLATILE) {
+                let ops = func.inst_raw_operands(inst);
+                if ops.len() >= 3
+                    && matches!(
+                        func.value_type(ValueId::new(ops[1])),
+                        Some(TypeId::I64 | TypeId::PTR)
+                    )
+                    && const_u64_store_bits(func, ValueId::new(ops[1])).is_some()
+                {
+                    run += 1;
+                    if run >= MIN_PAIRS * 2 {
+                        cand_blocks.push(bb);
+                        break;
+                    }
+                    continue;
+                }
+                run = 0;
+            } else if is_barrier_or_load_for_const_widen(inst.op, inst.flags) {
+                run = 0;
+            }
+        }
+    }
+    if cand_blocks.is_empty() {
+        return false;
+    }
+
+    #[derive(Clone, Copy)]
+    struct CStore {
+        iid: InstId,
+        pos: usize,
+        dst: ValueId,
+        base: ValueId,
+        dyn_idx: Option<ValueId>,
+        off: i128,
+        bits: u64,
+        align: u32,
+    }
+
+    let mut changed = false;
+    for bb in cand_blocks {
+        let mut segments: Vec<Vec<CStore>> = Vec::new();
+        let mut cur_seg: Vec<CStore> = Vec::new();
+        for (pos, iid) in func.block_insts(bb).enumerate() {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Store && !inst.flags.contains(InstFlags::VOLATILE) {
+                let ops = func.inst_raw_operands(inst);
+                if ops.len() >= 3
+                    && matches!(
+                        func.value_type(ValueId::new(ops[1])),
+                        Some(TypeId::I64 | TypeId::PTR)
+                    )
+                    && let Some(bits) = const_u64_store_bits(func, ValueId::new(ops[1]))
+                {
+                    let dst = ValueId::new(ops[0]);
+                    let (base, dyn_idx, off) = split_ptr_base_idx_const(func, dst);
+                    cur_seg.push(CStore {
+                        iid,
+                        pos,
+                        dst,
+                        base,
+                        dyn_idx,
+                        off,
+                        bits,
+                        align: ops[2].max(1),
+                    });
+                    continue;
+                }
+                if cur_seg.len() >= MIN_PAIRS * 2 {
+                    segments.push(std::mem::take(&mut cur_seg));
+                } else {
+                    cur_seg.clear();
+                }
+            } else if is_barrier_or_load_for_const_widen(inst.op, inst.flags) {
+                if cur_seg.len() >= MIN_PAIRS * 2 {
+                    segments.push(std::mem::take(&mut cur_seg));
+                } else {
+                    cur_seg.clear();
+                }
+            }
+        }
+        if cur_seg.len() >= MIN_PAIRS * 2 {
+            segments.push(cur_seg);
+        }
+
+        let mut rewrites: Vec<(InstId, [u8; 16], Vec<(ValueId, u32)>, Vec<InstId>, Option<SlotId>)> =
+            Vec::new();
+        for seg in segments {
+            let mut by_base: FxHashMap<(ValueId, Option<ValueId>), Vec<CStore>> =
+                FxHashMap::default();
+            for st in seg {
+                by_base.entry((st.base, st.dyn_idx)).or_default().push(st);
+            }
+            for ((base, dyn_idx), mut group) in by_base {
+                if group.len() < MIN_PAIRS * 2 {
+                    continue;
+                }
+                group.sort_unstable_by_key(|s| (s.off, s.pos));
+                // Reject duplicate offsets in the same segment conservatively.
+                if group.windows(2).any(|w| w[0].off == w[1].off) {
+                    continue;
+                }
+                let mut i = 0usize;
+                while i + MIN_PAIRS * 2 <= group.len() {
+                    let off0 = group[i].off;
+                    let c0 = group[i].bits;
+                    let c1 = group[i + 1].bits;
+                    if group[i + 1].off != off0 + 8 {
+                        i += 1;
+                        continue;
+                    }
+                    let mut pairs = 1usize;
+                    while i + (pairs + 1) * 2 <= group.len() {
+                        let a = group[i + pairs * 2];
+                        let b = group[i + pairs * 2 + 1];
+                        let want_off = off0 + (pairs as i128) * 16;
+                        if a.off == want_off && b.off == want_off + 8 && a.bits == c0 && b.bits == c1
+                        {
+                            pairs += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if pairs < MIN_PAIRS {
+                        i += 1;
+                        continue;
+                    }
+                    let slice = &group[i..i + pairs * 2];
+                    let anchor_iid = slice.iter().max_by_key(|s| s.pos).unwrap().iid;
+                    let mut bytes = [0u8; 16];
+                    bytes[0..8].copy_from_slice(&c0.to_le_bytes());
+                    bytes[8..16].copy_from_slice(&c1.to_le_bytes());
+                    let mut dsts = Vec::with_capacity(pairs);
+                    for p in 0..pairs {
+                        dsts.push((slice[p * 2].dst, slice[p * 2].align.min(8)));
+                    }
+                    let dead: Vec<InstId> = slice.iter().map(|s| s.iid).collect();
+                    let align_slot = if dyn_idx.is_none()
+                        && off0 >= 0
+                        && off0 % 16 == 0
+                        && let Some(meta) = func.value_meta(base)
+                        && !meta.flags.contains(ValueFlags::IS_PARAM)
+                        && let Some(def_inst) = func.insts.get(meta.def as usize)
+                        && def_inst.op == Opcode::AddrOfSlot
+                        && let Some(&raw) = func.inst_raw_operands(def_inst).first()
+                    {
+                        let s = SlotId::new(raw);
+                        (!func.slots[s.index()].scalable).then_some(s)
+                    } else {
+                        None
+                    };
+                    rewrites.push((anchor_iid, bytes, dsts, dead, align_slot));
+                    i += pairs * 2;
+                }
+            }
+        }
+
+        if rewrites.is_empty() {
+            continue;
+        }
+        let vty = TypeId::vec(VecWidth::V128, LaneType::I64);
+        for (anchor_iid, bytes, dsts, dead, align_slot) in rewrites {
+            if let Some(s) = align_slot {
+                func.slots[s.index()].align = func.slots[s.index()].align.max(16);
+            }
+            let mut arr = [0u8; 64];
+            arr[..16].copy_from_slice(&bytes);
+            let cid = func.aux_consts.len() as u32;
+            func.aux_consts.push(ConstData::Vec { bytes: arr, len: 16 });
+            let next_id = func.insts.len() as u32;
+            let vec_val = func.alloc_value(next_id, vty, ValueFlags::CONST);
+            let cv_id = func.insert_inst_before(
+                anchor_iid,
+                Inst {
+                    op: Opcode::ConstVec,
+                    flags: InstFlags::NONE,
+                    result: vec_val,
+                    ops_start: cid,
+                    ops_len: 0,
+                    aux: 0,
+                },
+            );
+            func.values[vec_val.index()].def = cv_id.raw();
+            for (dst, align) in dsts {
+                let (s_start, s_len) = func.push_operands(&[dst.raw(), vec_val.raw(), align]);
+                func.insert_inst_before(
+                    anchor_iid,
+                    Inst {
+                        op: Opcode::Store,
+                        flags: InstFlags::NONE,
+                        result: ValueId::INVALID,
+                        ops_start: s_start,
+                        ops_len: s_len,
+                        aux: 0,
+                    },
+                );
+            }
+            for d_iid in dead {
+                unlink_inst_clean(func, d_iid);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn is_barrier_or_load_for_const_widen(op: Opcode, flags: InstFlags) -> bool {
+    if op == Opcode::Load {
+        return true;
+    }
+    is_barrier_or_store_for_widen(op, flags)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wz_ir::{ModuleBuilder, verify_module};
     use wz_target::CallingConv;
+
+    #[test]
+    fn coalesces_eight_unaligned_bytes_but_keeps_forward_dependencies() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for overlap in [true, false] {
+            let mut mb = ModuleBuilder::new(target);
+            let id = mb.declare_function("copy", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            {
+                let mut b = mb.build_function(id);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let base = b.param(0);
+                for i in 0..8 {
+                    let offset = b.const_int(TypeId::I64, i + 1);
+                    let src = b.ptr_offset(base, offset);
+                    let v = b.load(src, TypeId::I8, 1);
+                    let index = b.const_int(TypeId::I64, i + if overlap { 2 } else { 9 });
+                    let dst = b.ptr_offset(base, index);
+                    b.store(dst, v, 1);
+                }
+                b.ret(&[]);
+                b.finish();
+            }
+            let mut m = mb.finish();
+            let f = m.defined_func_mut(id).unwrap();
+            assert_eq!(widen_adjacent_scalar_copies(f, None, target), !overlap);
+            let loads: Vec<_> = f.block_insts(BlockId::new(0))
+                .map(|i| &f.insts[i.index()])
+                .filter(|i| i.op == Opcode::Load)
+                .map(|i| f.value_type(i.result).unwrap())
+                .collect();
+            assert_eq!(loads, if overlap { vec![TypeId::I8; 8] } else { vec![TypeId::I64] });
+            verify_module(&m).unwrap();
+        }
+    }
 
     #[test]
     fn widens_itoa_rodata_byte_pair_copy_to_i16() {
@@ -596,5 +911,46 @@ mod tests {
         assert_eq!(loads, vec![TypeId::I16]);
         *m.defined_func_mut(fid).unwrap() = f;
         verify_module(&m).expect("widened IR must verify");
+    }
+
+    #[test]
+    fn widens_repeated_ioslice_const_pair_array_to_v128_stores() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("init_ioslices", vec![], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let slot = fb.create_slot(16 * 16, 8);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let base = fb.addr_of_slot(slot);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let p1 = fb.cast(Opcode::IntToPtr, c1, TypeId::PTR);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            for i in 0..16u128 {
+                let o0 = fb.const_int(TypeId::I64, i * 16);
+                let o1 = fb.const_int(TypeId::I64, i * 16 + 8);
+                let d0 = fb.ptr_offset(base, o0);
+                let d1 = fb.ptr_offset(base, o1);
+                fb.store(d0, p1, 8);
+                fb.store(d1, c0, 8);
+            }
+            fb.ret(&[]);
+        }
+        let mut m = mb.finish();
+        let f = m.defined_func_mut(fid).unwrap();
+        assert!(widen_repeated_const_pair_stores(f, target));
+        assert_eq!(f.slots[0].align, 16, "local array slot must be 16B aligned for STP Q");
+        let stores: Vec<TypeId> = f
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Store)
+            .map(|iid| {
+                let val = ValueId::new(f.inst_raw_operands(&f.insts[iid.index()])[1]);
+                f.value_type(val).unwrap()
+            })
+            .collect();
+        assert_eq!(stores.len(), 16);
+        assert!(stores.iter().all(|&t| t == TypeId::vec(VecWidth::V128, LaneType::I64)));
+        verify_module(&m).expect("widened V128 stores must verify");
     }
 }

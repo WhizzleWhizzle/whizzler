@@ -8,11 +8,16 @@
 //! val: I8@1, err: PTR@8 }` after `HotFastPathSplitPass` outlines cold error blocks
 //! taking `&mut slot` pointers.
 
+use std::collections::VecDeque;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallTarget, Function, InstFlags, InstId, Linkage, Module, Opcode, SlotId, StackSlot,
-    TypeId, ValueId,
+    BlockId, CallTarget, Function, Inst, InstFlags, InstId, Linkage, Module, Opcode, SlotId,
+    StackSlot, TypeId, ValueFlags, ValueId,
 };
+use wz_target::Arch;
+
+use crate::analysis::{CfgInfo, DomTree};
 
 use super::heap_opt::{
     HeapOptSummary, append_binop, append_const_int, append_jump, append_load, append_slot_addr,
@@ -21,10 +26,12 @@ use super::heap_opt::{
     insert_binop_before, insert_const_int_before, insert_const_zero_before, insert_load_before,
     insert_slot_addr_before, insert_store_before, inst_uses_any,
 };
-use super::util::{const_int_of, for_each_inst_value_use, rename_phi_pred, unlink_inst_clean};
+use super::util::{
+    batch_replace_uses, const_int_of, for_each_inst_value_use, rename_phi_pred, unlink_inst_clean,
+};
 
-const MAX_MIXED_FIELDS: usize = 12;
-const MAX_MIXED_SLOT_SIZE: u32 = 96;
+const MAX_MIXED_FIELDS: usize = 16;
+const MAX_MIXED_SLOT_SIZE: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FieldSpec {
@@ -54,7 +61,274 @@ fn effective_field_align(slot_align: u32, off: u64, field_bytes: u32) -> u32 {
     a.max(1)
 }
 
-/// Attempts to promote stack slots (`2..=96` bytes) whose only escaping uses are
+#[inline]
+fn is_int_scalar(ty: TypeId) -> bool {
+    matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64)
+}
+
+#[inline]
+fn same_width_cast_op(src_ty: TypeId, dst_ty: TypeId, ptr_bytes: u32) -> Option<Opcode> {
+    if scalar_field_bytes(src_ty, ptr_bytes) != scalar_field_bytes(dst_ty, ptr_bytes) {
+        return None;
+    }
+    match (src_ty, dst_ty) {
+        (TypeId::PTR, TypeId::I64) if ptr_bytes == 8 => Some(Opcode::PtrToInt),
+        (TypeId::I64, TypeId::PTR) if ptr_bytes == 8 => Some(Opcode::IntToPtr),
+        (TypeId::I64, TypeId::F64)
+        | (TypeId::F64, TypeId::I64)
+        | (TypeId::I32, TypeId::F32)
+        | (TypeId::F32, TypeId::I32) => Some(Opcode::Bitcast),
+        _ => None,
+    }
+}
+
+fn insert_unop_before(
+    func: &mut Function,
+    anchor: InstId,
+    op: Opcode,
+    dst_ty: TypeId,
+    val: ValueId,
+) -> ValueId {
+    let next_id = func.insts.len() as u32;
+    let res = func.alloc_value(next_id, dst_ty, ValueFlags::NONE);
+    let (os, ol) = func.push_operands(&[val.raw()]);
+    let iid = func.insert_inst_before(
+        anchor,
+        Inst {
+            op,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start: os,
+            ops_len: ol,
+            result: res,
+        },
+    );
+    func.values[res.index()].def = iid.raw();
+    res
+}
+
+/// Rewrites 8-byte-aligned `Memcpy(dst, slot + 8*start_k, 8*count_k)` copy-outs
+/// from a cold-call-promoted qword slot into scalar loads from `shadow[k]` + stores to `dst`.
+pub(super) fn rewrite_qword_copy_outs(
+    func: &mut Function,
+    shadow: &[SlotId],
+    resolved_types: &[TypeId],
+    copy_outs: &[(InstId, ValueId, usize, usize, u32)],
+) {
+    for &(iid, dst, start_k, count_k, word_align) in copy_outs {
+        for idx in 0..count_k {
+            let k = start_k + idx;
+            let sa = insert_slot_addr_before(func, iid, shadow[k]);
+            let val = insert_load_before(func, iid, sa, resolved_types[k], 8);
+            let dst_k = if idx == 0 {
+                dst
+            } else {
+                let off_c = insert_const_int_before(func, iid, TypeId::I64, (idx * 8) as u128);
+                insert_binop_before(func, iid, Opcode::PtrOffset, TypeId::PTR, dst, off_c)
+            };
+            insert_store_before(func, iid, dst_k, val, word_align);
+        }
+        unlink_inst_clean(func, iid);
+    }
+}
+
+/// Computes the lowest common dominator of all reachable use blocks of a promoted slot and
+/// initializes each shadow slot right before the first non-Phi/non-LandingPad instruction of
+/// that dominator — skipping any shadow slot that is already unconditionally written in the
+/// dominator before any load, copy-out, or cold call.
+///
+/// This prevents polluting `bb0` (before early-exit checks and outside loop headers) with
+/// dead zero stores and spurious loop-carried Phis when a promoted slot lives in a deeper
+/// branch or loop body.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn init_shadow_slots_at_dominator(
+    func: &mut Function,
+    shadow: &[SlotId],
+    field_ty_align: &[(TypeId, u32)],
+    direct_loads: &[(InstId, usize)],
+    direct_stores: &[(InstId, usize)],
+    zero_memsets: &[InstId],
+    copy_ins: &[(InstId, ValueId, u32)],
+    copy_outs: &[(InstId, ValueId, u32)],
+    cold_calls: &[(InstId, bool)],
+) -> bool {
+    let cfg = CfgInfo::compute(func);
+    let dom = DomTree::compute(func, &cfg);
+    let entry = BlockId::new(0);
+
+    let mut lca: Option<BlockId> = None;
+    let mut record_inst = |iid: InstId| {
+        let bb = func.inst_links[iid.index()].block;
+        if !bb.is_valid() || (bb != entry && dom.idom(bb).is_none()) {
+            return;
+        }
+        lca = Some(match lca {
+            None => bb,
+            Some(mut cur) => {
+                while cur != entry && !dom.dominates(cur, bb) {
+                    let Some(parent) = dom.idom(cur) else {
+                        cur = entry;
+                        break;
+                    };
+                    if parent == cur {
+                        cur = entry;
+                        break;
+                    }
+                    cur = parent;
+                }
+                cur
+            }
+        });
+    };
+
+    for &(iid, _) in direct_loads {
+        record_inst(iid);
+    }
+    for &(iid, _) in direct_stores {
+        record_inst(iid);
+    }
+    for &iid in zero_memsets {
+        record_inst(iid);
+    }
+    for &(iid, _, _) in copy_ins {
+        record_inst(iid);
+    }
+    for &(iid, _, _) in copy_outs {
+        record_inst(iid);
+    }
+    for &(iid, _) in cold_calls {
+        record_inst(iid);
+    }
+
+    let lca_bb = lca.unwrap_or(entry);
+    let mut init_anchor = InstId::INVALID;
+    let mut pos_in_lca: FxHashMap<InstId, usize> = FxHashMap::default();
+    for (idx, iid) in func.block_insts(lca_bb).enumerate() {
+        pos_in_lca.insert(iid, idx);
+        if !init_anchor.is_valid()
+            && !matches!(func.insts[iid.index()].op, Opcode::Phi | Opcode::LandingPad)
+        {
+            init_anchor = iid;
+        }
+    }
+    if !init_anchor.is_valid() {
+        return false;
+    }
+
+    let num_fields = shadow.len();
+    let mut earliest_write = vec![usize::MAX; num_fields];
+    let mut earliest_read = vec![usize::MAX; num_fields];
+
+    for &(iid, k) in direct_stores {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            earliest_write[k] = earliest_write[k].min(pos);
+        }
+    }
+    for &iid in zero_memsets {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            for w in &mut earliest_write {
+                *w = (*w).min(pos);
+            }
+        }
+    }
+    for &(iid, _, _) in copy_ins {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            for w in &mut earliest_write {
+                *w = (*w).min(pos);
+            }
+        }
+    }
+    for &(iid, k) in direct_loads {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            earliest_read[k] = earliest_read[k].min(pos);
+        }
+    }
+    for &(iid, _, _) in copy_outs {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            for r in &mut earliest_read {
+                *r = (*r).min(pos);
+            }
+        }
+    }
+    for &(iid, _) in cold_calls {
+        if let Some(&pos) = pos_in_lca.get(&iid) {
+            for r in &mut earliest_read {
+                *r = (*r).min(pos);
+            }
+        }
+    }
+
+    for (k, &(ty, align)) in field_ty_align.iter().enumerate() {
+        if earliest_write[k] < earliest_read[k] {
+            continue;
+        }
+        let sa = insert_slot_addr_before(func, init_anchor, shadow[k]);
+        let z = insert_const_zero_before(func, init_anchor, ty);
+        insert_store_before(func, init_anchor, sa, z, align);
+    }
+    true
+}
+
+/// Returns `true` if `slot` (`ptr_offsets`) has zero non-lifetime, non-address uses after
+/// `call_iid` inside `call_bb` AND zero such uses in any block reachable from `call_bb`'s
+/// CFG successors (both normal and unwind). When `true`, `call_iid` needs no post-call
+/// reload even if the callee writes through the pointer (e.g. cold unwind `drop_glue`).
+fn slot_dead_after_call(
+    func: &Function,
+    cfg: &CfgInfo,
+    call_iid: InstId,
+    ptr_offsets: &FxHashMap<ValueId, u64>,
+) -> bool {
+    let uses_slot_live = |iid: InstId| -> bool {
+        let inst = func.insts[iid.index()];
+        if matches!(
+            inst.op,
+            Opcode::AddrOfSlot
+                | Opcode::PtrOffset
+                | Opcode::Bitcast
+                | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd
+        ) {
+            return false;
+        }
+        inst_uses_any(func, &inst, |u| ptr_offsets.contains_key(&u))
+    };
+
+    let call_bb = func.inst_links[call_iid.index()].block;
+    let mut cur = func.inst_links[call_iid.index()].next;
+    while cur.is_valid() {
+        if uses_slot_live(cur) {
+            return false;
+        }
+        cur = func.inst_links[cur.index()].next;
+    }
+
+    let n = func.blocks.len();
+    let mut visited = vec![false; n];
+    let mut q = VecDeque::new();
+    for &succ in cfg.succs(call_bb) {
+        if succ.index() < n && !visited[succ.index()] {
+            visited[succ.index()] = true;
+            q.push_back(succ);
+        }
+    }
+    while let Some(bb) = q.pop_front() {
+        for iid in func.block_insts(bb) {
+            if uses_slot_live(iid) {
+                return false;
+            }
+        }
+        for &succ in cfg.succs(bb) {
+            if succ.index() < n && !visited[succ.index()] {
+                visited[succ.index()] = true;
+                q.push_back(succ);
+            }
+        }
+    }
+    true
+}
+
+/// Attempts to promote stack slots (`2..=128` bytes) whose only escaping uses are
 /// non-capturing cold/outlined/no-inline calls and whose direct accesses are
 /// non-overlapping fixed-offset scalar `Load`/`Store` ops (including `I8`/`I16`/`I32`).
 pub(crate) fn promote_mixed_cold_call_slots(
@@ -462,15 +736,24 @@ fn try_promote_mixed_cold_call_slot(
         }
     }
 
-    // 2. Classify every instruction that uses any `ptr_offsets` value.
+    // 2. Two-pass classification: first register all writes, copies, memsets, and cold calls
+    //    (Pass 2a), then classify loads against the written fields (Pass 2b) so `Memcpy`-lowered
+    //    `Load(I64)`s over `PTR` fields, sub-word fields (e.g. `u16` + padding), or unwritten
+    //    padding bytes promote cleanly without rejecting the slot.
     let mut fields: Vec<FieldSpec> = Vec::new();
     let mut direct_loads: Vec<(InstId, usize)> = Vec::new();
+    let mut cast_loads: Vec<(InstId, usize, TypeId, Opcode)> = Vec::new();
+    let mut undef_loads: Vec<(InstId, TypeId)> = Vec::new();
+    let mut subword_loads: Vec<(InstId, u64, TypeId, Vec<usize>)> = Vec::new();
+    let mut pending_loads: Vec<(InstId, BlockId, u64, TypeId, u32)> = Vec::new();
     let mut direct_stores: Vec<(InstId, usize)> = Vec::new();
     let mut zero_memsets: Vec<InstId> = Vec::new();
     let mut copy_ins: Vec<(InstId, ValueId, u32)> = Vec::new();
+    let mut copy_outs: Vec<(InstId, ValueId, u32)> = Vec::new();
     let mut cold_calls: Vec<(InstId, bool)> = Vec::new();
     let mut all_calls_in_cold_blocks = true;
     let mut hot_accesses: usize = 0;
+    let mut cfg_cache: Option<CfgInfo> = None;
 
     let find_or_add_field = |fields: &mut Vec<FieldSpec>, off: u64, ty: TypeId| -> Option<usize> {
         let bytes = scalar_field_bytes(ty, ptr_bytes)?;
@@ -525,13 +808,16 @@ fn try_promote_mixed_cold_call_slot(
                 let Some(ty) = func.value_type(inst.result) else {
                     return false;
                 };
-                let Some(k) = find_or_add_field(&mut fields, off, ty) else {
+                let Some(bytes) = scalar_field_bytes(ty, ptr_bytes) else {
                     return false;
                 };
-                direct_loads.push((iid, k));
-                if !func.blocks[bb.index()].cold {
-                    hot_accesses += 1;
+                if off
+                    .checked_add(u64::from(bytes))
+                    .is_none_or(|e| e > u64::from(slot_size))
+                {
+                    return false;
                 }
+                pending_loads.push((iid, bb, off, ty, bytes));
             }
             Opcode::Store if ops.len() >= 2 => {
                 if inst.flags.contains(InstFlags::VOLATILE) {
@@ -575,15 +861,22 @@ fn try_promote_mixed_cold_call_slot(
                 }
                 let dst = ValueId::new(ops[0]);
                 let src = ValueId::new(ops[1]);
-                if ptr_offsets.contains_key(&src)
-                    || ptr_offsets.get(&dst) != Some(&0)
-                    || const_int_of(func, ValueId::new(ops[2])).map(|(b, _)| b)
-                        != Some(u128::from(slot_size))
+                if const_int_of(func, ValueId::new(ops[2])).map(|(b, _)| b)
+                    != Some(u128::from(slot_size))
                 {
                     return false;
                 }
                 let copy_align = ops[3].clamp(1, 8);
-                copy_ins.push((iid, src, copy_align));
+                if ptr_offsets.get(&dst) == Some(&0) && !ptr_offsets.contains_key(&src) {
+                    copy_ins.push((iid, src, copy_align));
+                } else if ptr_offsets.get(&src) == Some(&0) && !ptr_offsets.contains_key(&dst) {
+                    copy_outs.push((iid, dst, copy_align));
+                    if !func.blocks[bb.index()].cold {
+                        hot_accesses += 1;
+                    }
+                } else {
+                    return false;
+                }
             }
             Opcode::Call | Opcode::Invoke => {
                 let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
@@ -605,17 +898,24 @@ fn try_promote_mixed_cold_call_slot(
                 let Some(arg_idx) = found_arg else {
                     return false;
                 };
-                let may_write = !check_buffer_only_drop_glue(module, summary, cid);
+                let callee_may_write = !check_buffer_only_drop_glue(module, summary, cid);
                 let callee_is_cold = module.defined_func(cid).is_some_and(|c| c.meta.cold);
                 let in_cold_bb = func.blocks[bb.index()].cold;
-                let is_cold_site =
-                    in_cold_bb || !may_write || check_cold_or_no_inline(module, summary, cid);
+                let is_cold_site = in_cold_bb
+                    || !callee_may_write
+                    || check_cold_or_no_inline(module, summary, cid);
                 if !is_cold_site {
                     return false;
                 }
                 if !(in_cold_bb || callee_is_cold) {
                     all_calls_in_cold_blocks = false;
                 }
+                let needs_reload = if !callee_may_write {
+                    false
+                } else {
+                    let cfg = cfg_cache.get_or_insert_with(|| CfgInfo::compute(func));
+                    !slot_dead_after_call(func, cfg, iid, &ptr_offsets)
+                };
                 if inst.op == Opcode::Invoke {
                     if ops.len() < 2 {
                         return false;
@@ -625,16 +925,64 @@ fn try_promote_mixed_cold_call_slot(
                     if normal_bb == unwind_bb {
                         return false;
                     }
-                    if may_write && find_landingpad_inst(func, unwind_bb).is_none() {
+                    if needs_reload && find_landingpad_inst(func, unwind_bb).is_none() {
                         return false;
                     }
                 }
                 if !check_callee_does_not_capture_param(module, summary, cid, arg_idx) {
                     return false;
                 }
-                cold_calls.push((iid, may_write));
+                cold_calls.push((iid, needs_reload));
             }
             _ => return false,
+        }
+    }
+
+    // Pass 2b: classify every Load against the written fields.
+    let stores_only_writers = zero_memsets.is_empty()
+        && copy_ins.is_empty()
+        && cold_calls.iter().all(|&(_, needs_reload)| !needs_reload);
+    let is_little_endian = matches!(module.target.arch, Arch::AArch64 | Arch::X86_64);
+    for (iid, bb, off, ty, bytes) in pending_loads {
+        let end = off + u64::from(bytes);
+        let mut overlaps: Vec<usize> = Vec::new();
+        for (idx, f) in fields.iter().enumerate() {
+            let f_end = f.off + u64::from(f.bytes);
+            if off < f_end && f.off < end {
+                overlaps.push(idx);
+            }
+        }
+        if overlaps.len() == 1 && fields[overlaps[0]].off == off && fields[overlaps[0]].ty == ty {
+            direct_loads.push((iid, overlaps[0]));
+        } else if overlaps.len() == 1
+            && fields[overlaps[0]].off == off
+            && let Some(cast_op) = same_width_cast_op(fields[overlaps[0]].ty, ty, ptr_bytes)
+        {
+            cast_loads.push((iid, overlaps[0], ty, cast_op));
+        } else if overlaps.is_empty() && !stores_only_writers {
+            let Some(k) = find_or_add_field(&mut fields, off, ty) else {
+                return false;
+            };
+            direct_loads.push((iid, k));
+        } else if overlaps.is_empty() && stores_only_writers {
+            undef_loads.push((iid, ty));
+        } else if stores_only_writers
+            && is_little_endian
+            && is_int_scalar(ty)
+            && overlaps.iter().all(|&idx| {
+                let f = fields[idx];
+                f.off >= off
+                    && f.off + u64::from(f.bytes) <= end
+                    && (is_int_scalar(f.ty)
+                        || (f.ty == TypeId::PTR && ptr_bytes == 8 && bytes == 8))
+            })
+        {
+            subword_loads.push((iid, off, ty, overlaps));
+        } else {
+            return false;
+        }
+        if !func.blocks[bb.index()].cold {
+            hot_accesses += 1;
         }
     }
 
@@ -651,13 +999,20 @@ fn try_promote_mixed_cold_call_slot(
     }
 
     // If `Memset` or `Memcpy` initializes the whole slot, require every byte of the slot to
-    // be covered by tracked fields (otherwise `cold_calls` could observe uninitialized bytes
-    // in untracked offsets after we unlink the `Memset`/`Memcpy`).
-    if !zero_memsets.is_empty() || !copy_ins.is_empty() {
-        let covered_bytes: u64 = fields.iter().map(|f| u64::from(f.bytes)).sum();
-        if covered_bytes != u64::from(slot_size) {
-            return false;
-        }
+    // be covered by tracked fields (otherwise `cold_calls` or `copy_outs` could observe
+    // uninitialized bytes in untracked offsets after we unlink the `Memset`/`Memcpy`).
+    let covered_bytes: u64 = fields.iter().map(|f| u64::from(f.bytes)).sum();
+    if (!zero_memsets.is_empty() || !copy_ins.is_empty()) && covered_bytes != u64::from(slot_size) {
+        return false;
+    }
+    // For `copy_outs` (`Memcpy(dst, &slot, N)`), if untracked padding bytes exist, require
+    // that no cold call can write hidden bytes into `slot` before the copy-out (i.e. all cold
+    // calls have `!needs_reload`, so only `direct_stores` initialize `slot`).
+    if !copy_outs.is_empty()
+        && covered_bytes != u64::from(slot_size)
+        && cold_calls.iter().any(|&(_, needs_reload)| needs_reload)
+    {
+        return false;
     }
 
     if defer_inlinable_vecdeque
@@ -698,11 +1053,8 @@ fn try_promote_mixed_cold_call_slot(
         }
     }
 
-    // 3. Allocate one non-escaping scalar shadow slot per tracked field and zero-init at `bb0`.
-    let bb0_first = func.blocks[0].first_inst;
-    if !bb0_first.is_valid() {
-        return false;
-    }
+    // 3. Allocate one non-escaping scalar shadow slot per tracked field and zero-init at
+    //    the lowest common dominator of slot uses (only for fields not already written first).
     let shadow: Vec<SlotId> = fields
         .iter()
         .map(|f| {
@@ -715,11 +1067,31 @@ fn try_promote_mixed_cold_call_slot(
             })
         })
         .collect();
-
-    for (k, f) in fields.iter().enumerate() {
-        let sa = insert_slot_addr_before(func, bb0_first, shadow[k]);
-        let z = insert_const_zero_before(func, bb0_first, f.ty);
-        insert_store_before(func, bb0_first, sa, z, f.bytes.clamp(1, 8));
+    let field_ty_align: Vec<(TypeId, u32)> = fields
+        .iter()
+        .map(|f| (f.ty, f.bytes.clamp(1, 8)))
+        .collect();
+    let mut all_reads: Vec<(InstId, usize)> = direct_loads.clone();
+    for &(iid, k, _, _) in &cast_loads {
+        all_reads.push((iid, k));
+    }
+    for (iid, _, _, ks) in &subword_loads {
+        for &k in ks {
+            all_reads.push((*iid, k));
+        }
+    }
+    if !init_shadow_slots_at_dominator(
+        func,
+        &shadow,
+        &field_ty_align,
+        &all_reads,
+        &direct_stores,
+        &zero_memsets,
+        &copy_ins,
+        &copy_outs,
+        &cold_calls,
+    ) {
+        return false;
     }
 
     // 4. Redirect all direct loads/stores/memsets/memcpys to the shadow slots.
@@ -729,6 +1101,56 @@ fn try_promote_mixed_cold_call_slot(
         let (os, ol) = func.push_operands(&[sa.raw(), f.bytes.clamp(1, 8)]);
         func.insts[iid.index()].ops_start = os;
         func.insts[iid.index()].ops_len = ol;
+    }
+
+    let mut replace_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for (iid, k, dst_ty, cast_op) in cast_loads {
+        let old_res = func.insts[iid.index()].result;
+        let f = fields[k];
+        let sa = insert_slot_addr_before(func, iid, shadow[k]);
+        let raw_val = insert_load_before(func, iid, sa, f.ty, f.bytes.clamp(1, 8));
+        let casted = insert_unop_before(func, iid, cast_op, dst_ty, raw_val);
+        replace_map.insert(old_res, casted);
+        unlink_inst_clean(func, iid);
+    }
+    for (iid, ty) in undef_loads {
+        let old_res = func.insts[iid.index()].result;
+        let z = insert_const_zero_before(func, iid, ty);
+        replace_map.insert(old_res, z);
+        unlink_inst_clean(func, iid);
+    }
+    for (iid, load_off, load_ty, ks) in subword_loads {
+        let old_res = func.insts[iid.index()].result;
+        let mut acc: Option<ValueId> = None;
+        for k in ks {
+            let f = fields[k];
+            let sa = insert_slot_addr_before(func, iid, shadow[k]);
+            let raw_val = insert_load_before(func, iid, sa, f.ty, f.bytes.clamp(1, 8));
+            let wide = if f.ty == load_ty {
+                raw_val
+            } else if f.ty == TypeId::PTR {
+                insert_unop_before(func, iid, Opcode::PtrToInt, load_ty, raw_val)
+            } else {
+                insert_unop_before(func, iid, Opcode::ZExt, load_ty, raw_val)
+            };
+            let bit_shift = (f.off - load_off) * 8;
+            let shifted = if bit_shift == 0 {
+                wide
+            } else {
+                let sh_c = insert_const_int_before(func, iid, load_ty, u128::from(bit_shift));
+                insert_binop_before(func, iid, Opcode::Shl, load_ty, wide, sh_c)
+            };
+            acc = Some(match acc {
+                None => shifted,
+                Some(prev) => insert_binop_before(func, iid, Opcode::Or, load_ty, prev, shifted),
+            });
+        }
+        let rep = acc.unwrap_or_else(|| insert_const_zero_before(func, iid, load_ty));
+        replace_map.insert(old_res, rep);
+        unlink_inst_clean(func, iid);
+    }
+    if !replace_map.is_empty() {
+        batch_replace_uses(func, &replace_map);
     }
 
     for (iid, k) in direct_stores {
@@ -762,6 +1184,22 @@ fn try_promote_mixed_cold_call_slot(
             let val = insert_load_before(func, iid, src_k, f.ty, src_align);
             let dst_k = insert_slot_addr_before(func, iid, shadow[k]);
             insert_store_before(func, iid, dst_k, val, f.bytes.clamp(1, 8));
+        }
+        unlink_inst_clean(func, iid);
+    }
+
+    for (iid, dst, copy_align) in copy_outs {
+        for (k, f) in fields.iter().enumerate() {
+            let sa = insert_slot_addr_before(func, iid, shadow[k]);
+            let val = insert_load_before(func, iid, sa, f.ty, f.bytes.clamp(1, 8));
+            let dst_k = if f.off == 0 {
+                dst
+            } else {
+                let off_c = insert_const_int_before(func, iid, TypeId::I64, u128::from(f.off));
+                insert_binop_before(func, iid, Opcode::PtrOffset, TypeId::PTR, dst, off_c)
+            };
+            let dst_align = effective_field_align(copy_align, f.off, f.bytes);
+            insert_store_before(func, iid, dst_k, val, dst_align);
         }
         unlink_inst_clean(func, iid);
     }
@@ -966,5 +1404,316 @@ mod tests {
         assert!(func.slots.len() > orig_slots, "shadow scalar slots must be created");
         *m.defined_func_mut(caller).unwrap() = func;
         verify_module(&m).expect("promoted IR must verify cleanly");
+    }
+
+    #[test]
+    fn promotes_dead_after_call_unwind_drop_and_copy_out_without_bb0_zero_init() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let ext_unlock = mb.declare_extern(
+            "ext_unlock",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let ext_work = mb.declare_extern(
+            "ext_work",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let panic_cleanup = mb.declare_extern(
+            "panic_in_cleanup",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let personality = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+
+        let drop_guard = mb.declare_function(
+            "drop_guard_like",
+            vec![TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(drop_guard);
+            let p = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let mtx = fb.load(p, TypeId::PTR, 8);
+            fb.call(ext_unlock, &[mtx], TypeId::VOID, None, None);
+            fb.ret(&[]);
+        }
+
+        let caller = mb.declare_function(
+            "bucket_and_guard_caller",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I8, TypeId::I16],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let (mtx, out, flag, hash) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+            // 24B struct with padding at [10..16), written via stores + copied out via Memcpy,
+            // and dropped on unwind via Invoke whose unwind target is a LandingPad-less abort!
+            let bucket = fb.create_slot(24, 8);
+            let [entry, early_ret, body, after_work, lp_bb, lp_done, abort_bb] =
+                std::array::from_fn(|_| fb.create_block());
+            fb.set_block_cold(lp_bb, true);
+            fb.set_block_cold(lp_done, true);
+            fb.set_block_cold(abort_bb, true);
+
+            fb.switch_to_block(entry);
+            let z8 = fb.const_int(TypeId::I8, 0);
+            let skip = fb.icmp(ICmpPred::Eq, flag, z8);
+            fb.branch(skip, early_ret, body);
+
+            fb.switch_to_block(early_ret);
+            fb.ret(&[]);
+
+            fb.switch_to_block(body);
+            let bp = fb.addr_of_slot(bucket);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let bp8 = fb.ptr_offset(bp, c8);
+            let bp16 = fb.ptr_offset(bp, c16);
+            fb.store(bp, mtx, 8);
+            fb.store(bp8, hash, 2);
+            fb.store(bp16, mtx, 8);
+            fb.invoke(ext_work, &[out], TypeId::VOID, after_work, lp_bb, None, None);
+
+            fb.switch_to_block(after_work);
+            let c24 = fb.const_int(TypeId::I64, 24);
+            fb.memcpy(out, bp, c24, 8, false);
+            fb.ret(&[]);
+
+            fb.switch_to_block(lp_bb);
+            let (_, exc) = fb.landingpad(TypeId::PTR, personality, true, vec![]);
+            fb.invoke(drop_guard, &[bp], TypeId::VOID, lp_done, abort_bb, None, None);
+
+            fb.switch_to_block(lp_done);
+            fb.resume(exc);
+
+            fb.switch_to_block(abort_bb);
+            let _ = fb.landingpad(TypeId::PTR, personality, true, vec![]);
+            fb.call(panic_cleanup, &[], TypeId::VOID, None, None);
+            fb.unreachable();
+        }
+
+        let mut m = mb.finish();
+        let summary = HeapOptSummary::compute(&m);
+        let mut func = m.defined_func(caller).unwrap().clone();
+        assert!(promote_mixed_cold_call_slots(&mut func, &m, Some(&summary), false));
+        // Entry block must receive ZERO shadow-slot zero-init stores!
+        let bb0_stores = func
+            .block_insts(BlockId::new(0))
+            .filter(|&iid| func.insts[iid.index()].op == Opcode::Store)
+            .count();
+        assert_eq!(bb0_stores, 0, "must not insert dead shadow-slot zero-inits in bb0");
+        // Copy-out Memcpy must be lowered into field loads/stores!
+        let after_mc = func
+            .block_insts(BlockId::new(3))
+            .filter(|&iid| func.insts[iid.index()].op == Opcode::Memcpy)
+            .count();
+        assert_eq!(after_mc, 0, "copy-out Memcpy must be scalarized");
+        *m.defined_func_mut(caller).unwrap() = func;
+        verify_module(&m).expect("promoted IR must verify cleanly");
+    }
+
+    #[test]
+    fn promotes_bucket_with_memcpy_lowered_i64_loads_over_ptr_subword_and_padding() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+
+        let ext_drop_impl = mb.declare_extern(
+            "ext_drop_bucket",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let ext_grow = mb.declare_extern(
+            "ext_grow_table",
+            Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+        );
+        let personality = mb.declare_extern(
+            "rust_eh_personality",
+            Signature::new(vec![], vec![], CallingConv::C),
+        );
+        let drop_bucket = mb.declare_function(
+            "drop_bucket_like",
+            vec![TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(drop_bucket);
+            let p = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let field_ptr = fb.load(p, TypeId::PTR, 8);
+            fb.call(ext_drop_impl, &[field_ptr], TypeId::VOID, None, None);
+            fb.ret(&[]);
+        }
+
+        let caller = mb.declare_function(
+            "try_insert_entry_like",
+            vec![TypeId::PTR, TypeId::PTR, TypeId::I16],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let (name_ptr, out_bucket, hash) = (fb.param(0), fb.param(1), fb.param(2));
+            // 24B Bucket: PTR @ 0, unwritten padding @ 8..16, u16 hash @ 16..18 + padding @ 18..24.
+            // Lowered memcpy reads all 3 qwords as I64!
+            let bucket = fb.create_slot(24, 8);
+            let [entry, copy_bb, lp_bb, lp_done] = std::array::from_fn(|_| fb.create_block());
+            fb.set_block_cold(lp_bb, true);
+            fb.set_block_cold(lp_done, true);
+
+            fb.switch_to_block(entry);
+            let bp = fb.addr_of_slot(bucket);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let bp8 = fb.ptr_offset(bp, c8);
+            let bp16 = fb.ptr_offset(bp, c16);
+            fb.store(bp, name_ptr, 8);
+            fb.store(bp16, hash, 2);
+            fb.invoke(ext_grow, &[out_bucket], TypeId::VOID, copy_bb, lp_bb, None, None);
+
+            fb.switch_to_block(copy_bb);
+            let q0 = fb.load(bp, TypeId::I64, 8);
+            let q1 = fb.load(bp8, TypeId::I64, 8);
+            let q2 = fb.load(bp16, TypeId::I64, 8);
+            let out8 = fb.ptr_offset(out_bucket, c8);
+            let out16 = fb.ptr_offset(out_bucket, c16);
+            fb.store(out_bucket, q0, 8);
+            fb.store(out8, q1, 8);
+            fb.store(out16, q2, 8);
+            fb.ret(&[]);
+
+            fb.switch_to_block(lp_bb);
+            let (_, exc) = fb.landingpad(TypeId::PTR, personality, true, vec![]);
+            fb.call(drop_bucket, &[bp], TypeId::VOID, None, None);
+            fb.jump(lp_done);
+
+            fb.switch_to_block(lp_done);
+            fb.resume(exc);
+        }
+
+        let mut m = mb.finish();
+        let summary = HeapOptSummary::compute(&m);
+        let mut func = m.defined_func(caller).unwrap().clone();
+        assert!(
+            promote_mixed_cold_call_slots(&mut func, &m, Some(&summary), false),
+            "Bucket with PTR@0, padding@8, u16@16 read via I64 loads must promote"
+        );
+        // Unwritten padding load q1 must become ConstZero, and u16->I64 load q2 must ZExt!
+        let has_zext = func
+            .block_insts(BlockId::new(1))
+            .any(|iid| func.insts[iid.index()].op == Opcode::ZExt);
+        let has_ptrtoint = func
+            .block_insts(BlockId::new(1))
+            .any(|iid| func.insts[iid.index()].op == Opcode::PtrToInt);
+        assert!(has_zext && has_ptrtoint, "expected PtrToInt for PTR@0 and ZExt for u16@16");
+        *m.defined_func_mut(caller).unwrap() = func;
+        verify_module(&m).expect("promoted Bucket IR must verify cleanly");
+    }
+
+    #[test]
+    fn promotes_qword_vec_slot_with_memcpy_copy_out_after_loop() {
+        use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig};
+        use wz_ir::{CallingConv, ICmpPred, ModuleBuilder};
+        use wz_target::{OptLevel, TargetSpec};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let grow = mb.declare_function(
+            "_RNvMs7_NtCs2W0zrHI5lMA_5alloc7raw_vecINtB5_6RawVecyE8grow_one",
+            vec![TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(grow);
+            let p = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let cap = fb.load(p, TypeId::I64, 8);
+            let ncap = fb.add(cap, c8);
+            fb.store(p, ncap, 8);
+            fb.ret(&[]);
+        }
+        let caller = mb.declare_function(
+            "push_and_move_vec",
+            vec![TypeId::PTR, TypeId::I64, TypeId::PTR],
+            vec![],
+            CallingConv::Rust,
+        );
+        let exit;
+        {
+            let mut fb = mb.build_function(caller);
+            let (out_slot, n, buf) = (fb.param(0), fb.param(1), fb.param(2));
+            let vec_slot = fb.create_slot(24, 8);
+            let [entry, hdr, slow, body, exit_bb] = std::array::from_fn(|_| fb.create_block());
+            exit = exit_bb;
+            fb.set_block_cold(slow, true);
+
+            fb.switch_to_block(entry);
+            let vp = fb.addr_of_slot(vec_slot);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let c16 = fb.const_int(TypeId::I64, 16);
+            let vp8 = fb.ptr_offset(vp, c8);
+            let vp16 = fb.ptr_offset(vp, c16);
+            fb.store(vp, c0, 8);
+            fb.store(vp8, buf, 8);
+            fb.store(vp16, c0, 8);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (ip, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let done = fb.icmp(ICmpPred::Uge, i, n);
+            fb.branch(done, exit, body);
+
+            fb.switch_to_block(body);
+            let cur_len = fb.load(vp16, TypeId::I64, 8);
+            let cur_cap = fb.load(vp, TypeId::I64, 8);
+            let full = fb.icmp(ICmpPred::Eq, cur_len, cur_cap);
+            fb.branch(full, slow, hdr);
+
+            fb.switch_to_block(slow);
+            fb.call(grow, &[vp], TypeId::VOID, None, None);
+            let new_len = fb.add(cur_len, c1);
+            fb.store(vp16, new_len, 8);
+            let ni = fb.add(i, c1);
+            fb.add_phi_incoming(ip, body, i);
+            fb.add_phi_incoming(ip, slow, ni);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            // Copy-out 16B (cap, ptr) via Memcpy and 8B (len) via direct Load, mirroring `token_bucket`!
+            let len_v = fb.load(vp16, TypeId::I64, 8);
+            fb.memcpy(out_slot, vp, c16, 8, false);
+            let out16 = fb.ptr_offset(out_slot, c16);
+            fb.store(out16, len_v, 8);
+            fb.ret(&[]);
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(grow).unwrap().meta.cold = true;
+        m.defined_func_mut(grow).unwrap().meta.no_inline = true;
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(caller).unwrap().clone();
+        let pres = super::super::heap_opt::ColdSlotPromotePass
+            .run(&mut func, Some(&m), &cfg, &mut cache)
+            .unwrap();
+        assert_ne!(pres, crate::pipeline::PreservedAnalyses::ALL, "qword Vec slot with 16B Memcpy copy-out must promote");
+        assert!(
+            !func.block_insts(exit).any(|id| func.insts[id.index()].op == Opcode::Memcpy),
+            "copy-out Memcpy must be scalarized to shadow loads"
+        );
+        *m.defined_func_mut(caller).unwrap() = func;
+        verify_module(&m).unwrap();
     }
 }

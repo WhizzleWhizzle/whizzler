@@ -4,6 +4,7 @@
 pub mod cross_crate;
 mod dedup_canon;
 mod dedup_pass;
+pub mod extern_effects;
 mod gc;
 mod merge;
 pub mod parallel_emit;
@@ -14,6 +15,7 @@ pub mod thin_session;
 
 pub use dedup_canon::*;
 pub use dedup_pass::*;
+pub use extern_effects::*;
 pub use gc::*;
 pub use merge::*;
 pub use partition::*;
@@ -379,7 +381,7 @@ impl ThinImportBudget {
         ) = match opt_level {
             OptLevel::Size => (400usize, 140usize, 80usize, 80usize, 64usize, 3_000usize, false),
             OptLevel::Aggressive => {
-                (900usize, 140usize, 70usize, 180usize, 120usize, 6_500usize, true)
+                (900usize, 220usize, 110usize, 320usize, 240usize, 14_000usize, true)
             }
             _ => (600usize, 140usize, 70usize, 150usize, 110usize, 6_000usize, true),
         };
@@ -791,6 +793,21 @@ impl WzThinData {
                         0
                     };
                     initial.push((tier, freq, hinted, eff_sz, ext_sym.clone()));
+                }
+            }
+            // Only adjust ordering when higher-priority imports alone
+            // can exhaust the destination's function budget.
+            if opt_level == OptLevel::Aggressive
+                && prioritize_single_caller
+                && mods_ref[dst_idx]
+                    .is_some_and(|(ir, _, _, _)| ir.target.arch == wz_target::Arch::AArch64)
+                && initial.len() > max_funcs_per_cgu
+                && initial.iter().filter(|row| row.0 > 0).count() >= max_funcs_per_cgu
+            {
+                for (tier, freq, _, size, _) in &mut initial {
+                    if *freq >= 3 && *size <= max_normal / 2 {
+                        *tier = (*tier).max(2);
+                    }
                 }
             }
             initial.sort_by(|a, b| {
@@ -1234,6 +1251,75 @@ mod thin_import_budget_tests {
     use super::*;
     use wz_ir::{FunctionMeta, ModuleBuilder, Signature, TypeId};
     use wz_target::TargetSpec;
+
+    #[test]
+    fn small_reused_import_respects_target_profile_and_budget() {
+        fn first_import(arch: &str, level: OptLevel, calls: usize, limit: usize) -> String {
+            let target = TargetSpec::parse(arch).unwrap();
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![],
+                CallingConv::Rust,
+            );
+            let mut src = ModuleBuilder::new(target);
+            for (name, cost) in [("reused", 1), ("sole", 2)] {
+                let id = src.declare_function_sig(name, sig.clone());
+                let mut b = src.build_function(id);
+                let entry = b.create_block();
+                b.switch_to_block(entry);
+                for _ in 0..cost {
+                    b.memcpy(b.param(0), b.param(1), b.param(2), 1, false);
+                }
+                b.ret(&[]);
+                b.finish();
+            }
+            let mut dst = ModuleBuilder::new(target);
+            let reused = dst.declare_extern("reused", sig.clone());
+            let sole = dst.declare_extern("sole", sig.clone());
+            let root = dst.declare_function_sig("caller", sig);
+            let mut b = dst.build_function(root);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let args = [b.param(0), b.param(1), b.param(2)];
+            for callee in std::iter::once(sole).chain(std::iter::repeat_n(reused, calls)) {
+                let _ = b.call(callee, &args, TypeId::VOID, None, None);
+            }
+            b.ret(&[]);
+            b.finish();
+
+            let modules = [src.finish(), dst.finish()];
+            let summaries = ["src", "dst"]
+                .into_iter()
+                .zip(&modules)
+                .map(|(name, ir)| ModuleSymbolSummary::from_ir(name, ir))
+                .collect();
+            let data = FxHashSet::default();
+            let funcs = FxHashMap::default();
+            let sections = FxHashMap::default();
+            // The exported helper cannot qualify on sole-caller grounds.
+            let plan = WzThinData::build_with_imports_budget(
+                &["reused".into()],
+                summaries,
+                |i| Some((&modules[i], &data, &funcs, &sections)),
+                level,
+                ThinImportBudget {
+                    max_funcs_per_cgu: limit,
+                    ..ThinImportBudget::for_opt_level(level)
+                },
+            );
+            assert_eq!(plan.import_plans[1].len(), limit);
+            plan.import_plans[1][0].1.clone()
+        }
+        let arm = "aarch64-apple-darwin";
+        assert_eq!(first_import(arm, OptLevel::Aggressive, 3, 1), "reused");
+        assert_eq!(first_import(arm, OptLevel::Aggressive, 3, 2), "sole");
+        assert_eq!(first_import(arm, OptLevel::Aggressive, 2, 1), "sole");
+        assert_eq!(first_import(arm, OptLevel::Default, 3, 1), "sole");
+        assert_eq!(
+            first_import("x86_64-unknown-linux-gnu", OptLevel::Aggressive, 3, 1),
+            "sole"
+        );
+    }
 
     #[test]
     fn sole_caller_inline_hint_uses_single_caller_limit_and_o2_prioritizes_single_caller() {

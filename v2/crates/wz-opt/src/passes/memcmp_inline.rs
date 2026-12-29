@@ -13,8 +13,8 @@
 //!    (or branchless `xor|xor` when only tested against `0` / `bcmp`)
 //! 7. `n > 16`: fallback `Call(@memcmp, a, b, n)`
 //!
-//! Compile-time fast path: `O(|aux_calls|)` zero-allocation pre-scan skips 99%+ of
-//! functions immediately when no direct extern `memcmp`/`bcmp` call exists.
+//! Also inlines core's forward byte searches at O3 on AArch64. A shared
+//! zero-allocation pre-scan skips functions without eligible direct callees.
 
 use wz_ir::{
     BlockId, CallTarget, ConstData, FuncEntry, FuncId, Function, ICmpPred, Inst, InstFlags, InstId,
@@ -27,6 +27,9 @@ use crate::passes::util::{const_int_of, for_each_inst_value_use, rename_phi_pred
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
 };
+
+#[path = "memchr_inline.rs"]
+mod memchr_inline;
 
 const MAX_MEMCMP_INLINE_SITES: usize = 6;
 const MAX_CONST_INLINE_LEN: u128 = 16;
@@ -59,13 +62,29 @@ impl FunctionPass for MemcmpInlinePass {
             return Ok(PreservedAnalyses::ALL);
         };
 
-        // O(|aux_calls|) zero-allocation pre-scan: bail out immediately if the
-        // function contains no direct extern `memcmp` / `bcmp` calls.
-        let has_memcmp_aux = func.aux_calls.iter().any(|cd| {
-            matches!(cd.target, CallTarget::Direct(cid) if classify_memcmp_callee(m, cid).is_some())
-        });
+        // TargetSpec only accepts little-endian aarch64 (no aarch64_be).
+        let scan_bytes =
+            cfg.level == OptLevel::Aggressive && cfg.target.target.arch == Arch::AArch64;
+        let mut has_memcmp_aux = false;
+        let mut has_memchr_aux = false;
+        for cd in &func.aux_calls {
+            if let CallTarget::Direct(id) = cd.target {
+                has_memcmp_aux |= classify_memcmp_callee(m, id).is_some();
+                if scan_bytes && !has_memchr_aux {
+                    has_memchr_aux = memchr_inline::matches_callee(m, id);
+                }
+                if has_memcmp_aux && (!scan_bytes || has_memchr_aux) {
+                    break;
+                }
+            }
+        }
+        let mut preserved = PreservedAnalyses::ALL;
+        if has_memchr_aux && memchr_inline::run(func, m) {
+            preserved = PreservedAnalyses::NONE;
+            analyses.invalidate(preserved);
+        }
         if !has_memcmp_aux {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(preserved);
         }
 
         // Collect eligible call sites lazily after confirming at least one exists.
@@ -144,7 +163,7 @@ impl FunctionPass for MemcmpInlinePass {
             }
         }
         if sites.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(preserved);
         }
 
         sites.reverse();

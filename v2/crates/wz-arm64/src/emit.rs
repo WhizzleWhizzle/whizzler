@@ -5,6 +5,8 @@
 //! constants inside edits and pseudos); `x16` is the allocator's scratch and is
 //! only used here *inside* a single pseudo instruction (never across edits).
 
+#[path = "emit_edges.rs"]
+mod emit_edges;
 #[path = "emit_variadic.rs"]
 mod emit_variadic;
 
@@ -700,12 +702,10 @@ pub fn emit_function_with_opt_syms_and_scratch(
     e.last_code_block = last_code_block;
     e.labels = (0..nb).map(|b| raw_labels[resolved_target[b]]).collect();
 
-    // Determine single-predecessor fallthrough blocks across which `gpr_imm_cache`
-    // and `sp_reload_cache` can safely persist (excluding multi-pred merges, loop
-    // headers, `Invoke`, `JumpTable`, `SwitchChain`, landing pads, and shrink-wrap
-    // boundaries).
-    let mut preserve_cache_into = vec![false; nb];
-    let mut resolved_pred_src: Vec<Option<usize>> = vec![None; nb];
+    // Compute single-predecessor edges after jump forwarding. Only fallthrough
+    // can also preserve spill reloads. Exclude merges, loop heads, invokes,
+    // indirect control flow, landing pads and shrink-wrap boundaries.
+    let mut edges = emit_edges::Edges::new(nb);
     if !skip_opts && patchable_min_prefix == 0 {
         let mut pred_count = vec![0u32; nb];
         let mut pred_blocked = vec![false; nb];
@@ -722,7 +722,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 MKind::Jump { target } => {
                     let t = resolved_target[*target as usize];
                     pred_count[t] = pred_count[t].saturating_add(1);
-                    resolved_pred_src[t] = Some(p);
+                    edges.note_pred(t, p);
                 }
                 MKind::BrFlags {
                     taken, not_taken, ..
@@ -736,9 +736,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
                     let t0 = resolved_target[*taken as usize];
                     let t1 = resolved_target[*not_taken as usize];
                     pred_count[t0] = pred_count[t0].saturating_add(1);
-                    resolved_pred_src[t0] = Some(p);
+                    edges.note_pred(t0, p);
                     pred_count[t1] = pred_count[t1].saturating_add(1);
-                    resolved_pred_src[t1] = Some(p);
+                    edges.note_pred(t1, p);
                 }
                 MKind::Invoke { normal, unwind, .. } => {
                     pred_blocked[resolved_target[*normal as usize]] = true;
@@ -779,13 +779,8 @@ pub fn emit_function_with_opt_syms_and_scratch(
             pred_blocked[sw.ret_bb as usize] = true;
         }
         for b in 1..nb {
-            if !skip_block[b]
-                && !pred_blocked[b]
-                && pred_count[b] == 1
-                && let Some(p) = resolved_pred_src[b]
-                && e.next_emitted[p] == Some(b)
-            {
-                preserve_cache_into[b] = true;
+            if !skip_block[b] && !pred_blocked[b] && pred_count[b] == 1 {
+                edges.connect(b, &e);
             }
         }
     }
@@ -805,7 +800,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
     }
     let mut last_ir_inst: Option<u32> = None;
     let mut emit_loop_err: Option<CodegenError> = None;
-    let mut prev_emitted: Option<usize> = None;
     'blocks: for (b, &skipped) in skip_block.iter().enumerate() {
         if skipped {
             continue;
@@ -814,13 +808,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.x17_base = None;
         e.last_trap_imm = None;
         e.last_was_call = false;
-        let keep_caches = preserve_cache_into[b]
-            && prev_emitted.is_some()
-            && prev_emitted == resolved_pred_src[b];
-        if !keep_caches {
-            e.gpr_imm_cache = [None; 31];
-            e.sp_reload_cache = [None; 8];
-        }
+        edges.enter(b, &mut e);
         if let Some(sw) = layout.shrink_wrap
             && b == sw.slow_bb as usize
         {
@@ -877,8 +865,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
                     }
                     e.emit_a64(paired);
                 } else {
-                    let preserve_cache_on_term = i + 1 == blk.end
-                        && e.next_emitted[b].is_some_and(|nxt| preserve_cache_into[nxt]);
+                    let preserve_cache_on_term = i + 1 == blk.end && edges.on_terminator(b, &e);
                     if let Err(err) =
                         e.inst_with_term_cache(i as usize, b, preserve_cache_on_term)
                     {
@@ -900,7 +887,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
             e.a.bind(lbl);
             ret_bb_end_lbl = Some(lbl);
         }
-        prev_emitted = Some(b);
     }
     if let Some(err) = emit_loop_err {
         asm_scratch.asm = e.a;
@@ -2736,7 +2722,9 @@ impl Emitter<'_> {
             }
             MKind::BrFlags { cond, taken, not_taken } => {
                 self.x17_base = None;
-                if self.next_is(b, *taken) {
+                if self.labels[*taken as usize] == self.labels[*not_taken as usize] {
+                    self.jump(b, *taken);
+                } else if self.next_is(b, *taken) {
                     self.a.b_cond(cond.invert(), self.labels[*not_taken as usize]);
                 } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
                     self.a.b_cond(cond.invert(), self.labels[*not_taken as usize]);
@@ -2748,52 +2736,60 @@ impl Emitter<'_> {
             }
             MKind::BrZero { size, nonzero, taken, not_taken } => {
                 self.x17_base = None;
-                let r = gpr(self.op_reg(i, 0));
-                if self.next_is(b, *taken) {
-                    if *nonzero {
-                        self.a.cbz(*size, r, self.labels[*not_taken as usize]);
-                    } else {
-                        self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
-                    }
-                } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
-                    if *nonzero {
-                        self.a.cbz(*size, r, self.labels[*not_taken as usize]);
-                    } else {
-                        self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
-                    }
+                if self.labels[*taken as usize] == self.labels[*not_taken as usize] {
                     self.jump(b, *taken);
                 } else {
-                    if *nonzero {
-                        self.a.cbnz(*size, r, self.labels[*taken as usize]);
+                    let r = gpr(self.op_reg(i, 0));
+                    if self.next_is(b, *taken) {
+                        if *nonzero {
+                            self.a.cbz(*size, r, self.labels[*not_taken as usize]);
+                        } else {
+                            self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
+                        }
+                    } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
+                        if *nonzero {
+                            self.a.cbz(*size, r, self.labels[*not_taken as usize]);
+                        } else {
+                            self.a.cbnz(*size, r, self.labels[*not_taken as usize]);
+                        }
+                        self.jump(b, *taken);
                     } else {
-                        self.a.cbz(*size, r, self.labels[*taken as usize]);
+                        if *nonzero {
+                            self.a.cbnz(*size, r, self.labels[*taken as usize]);
+                        } else {
+                            self.a.cbz(*size, r, self.labels[*taken as usize]);
+                        }
+                        self.jump(b, *not_taken);
                     }
-                    self.jump(b, *not_taken);
                 }
             }
             MKind::BrBit { bit, nonzero, taken, not_taken } => {
                 self.x17_base = None;
-                let r = gpr(self.op_reg(i, 0));
-                if self.next_is(b, *taken) {
-                    if *nonzero {
-                        self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
-                    } else {
-                        self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
-                    }
-                } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
-                    if *nonzero {
-                        self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
-                    } else {
-                        self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
-                    }
+                if self.labels[*taken as usize] == self.labels[*not_taken as usize] {
                     self.jump(b, *taken);
                 } else {
-                    if *nonzero {
-                        self.a.tbnz(r, *bit, self.labels[*taken as usize]);
+                    let r = gpr(self.op_reg(i, 0));
+                    if self.next_is(b, *taken) {
+                        if *nonzero {
+                            self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
+                        } else {
+                            self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
+                        }
+                    } else if self.prefer_invert_two_way(b, *taken, *not_taken) {
+                        if *nonzero {
+                            self.a.tbz(r, *bit, self.labels[*not_taken as usize]);
+                        } else {
+                            self.a.tbnz(r, *bit, self.labels[*not_taken as usize]);
+                        }
+                        self.jump(b, *taken);
                     } else {
-                        self.a.tbz(r, *bit, self.labels[*taken as usize]);
+                        if *nonzero {
+                            self.a.tbnz(r, *bit, self.labels[*taken as usize]);
+                        } else {
+                            self.a.tbz(r, *bit, self.labels[*taken as usize]);
+                        }
+                        self.jump(b, *not_taken);
                     }
-                    self.jump(b, *not_taken);
                 }
             }
             MKind::JumpTable(jt) => {

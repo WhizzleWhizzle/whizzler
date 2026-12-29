@@ -1039,6 +1039,7 @@ fn compact_function_with_blocks(func: &Function, keep_blocks: &[bool]) -> Option
         pgo_edge_counts: Vec::new(),
         pgo_cfg_hash: func.pgo_cfg_hash,
         locs: Vec::new(),
+        alias_scopes: None,
     };
 
     for (old_bb_idx, &keep) in keep_blocks.iter().enumerate() {

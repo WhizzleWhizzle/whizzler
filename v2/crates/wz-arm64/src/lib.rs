@@ -1628,7 +1628,13 @@ fn compile_one(
     } else {
         env
     };
-    let lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
+    let mut lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
+    if opt_level == OptLevel::Aggressive && os != Os::Windows
+        && !uses_sve && !has_custom_cc && !f.meta.cold
+        && ctx.patchable_min_prefix == 0
+    {
+        frame::guard::prepare(&mut lowered);
+    }
     let is_o0 = opt_level == OptLevel::None || ctx.patchable_min_prefix > 0;
     let opts = wz_regalloc::RegallocOptions {
         fast_path: true,

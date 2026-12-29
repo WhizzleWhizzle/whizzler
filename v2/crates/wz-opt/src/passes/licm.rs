@@ -95,7 +95,8 @@ impl FunctionPass for LicmPass {
                 let mut loop_split_ph = false;
 
                 let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
-                let loop_has_call = lp.blocks.iter().any(|&b| func.block_insts(b).any(|id| matches!(func.insts[id.index()].op, Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall)));
+                let (loop_has_call, loop_has_hot_call) = super::licm_store_sink::classify_loop_calls(func, &lp.blocks);
+                let mut spec_hoisted = 0usize;
 
                 // Fixed-point hoisting in RPO order (`lp.blocks` is already sorted in RPO).
                 loop {
@@ -121,6 +122,7 @@ impl FunctionPass for LicmPass {
                                     inst_id,
                                     effects,
                                 );
+                            if !guaranteed && !super::licm_store_sink::allow_speculative_hoist(func, &dom, lp, bb, &inst, loop_has_hot_call, spec_hoisted) { continue; }
 
                             let effect = classify_inst_effect(func, &inst, effects);
                             let can_hoist = match effect {
@@ -193,8 +195,9 @@ impl FunctionPass for LicmPass {
                             };
 
                             // Drop poison-generating wrap/exact flags when hoisting speculatively.
-                            if !guaranteed && effect == EffectKind::Pure {
-                                drop_speculative_flags(&mut func.insts[inst_id.index()]);
+                            if !guaranteed {
+                                if effect == EffectKind::Pure { drop_speculative_flags(&mut func.insts[inst_id.index()]); }
+                                if super::licm_store_sink::counts_toward_spec_budget(inst.op) { spec_hoisted += 1; }
                             }
 
                             move_inst_before(func, inst_id, ph_term);
@@ -698,9 +701,11 @@ fn try_promote_loop_fields(
         return false;
     }
     let (inner_loop_blocks, all_backedges) = collect_loop_nest_backedges(loops, lp);
-    let Some(topo) = loop_dag_topo_order(cfg_info, lp, loop_blocks, &all_backedges) else {
+    let Some(mut topo) = loop_dag_topo_order(cfg_info, lp, loop_blocks, &all_backedges) else {
         return false;
     };
+    let mut loop_blocks = loop_blocks.clone();
+    let loop_blocks = &mut loop_blocks;
 
     // Require header's only non-loop predecessor to be `ph`, and reject loops where
     // any non-header loop block has an outside (e.g. unreachable) predecessor.
@@ -729,6 +734,8 @@ fn try_promote_loop_fields(
     let mut key_matching_ptrs: FxHashMap<FieldAddrKey, FxHashSet<ValueId>> = FxHashMap::default();
     let mut bad_keys: FxHashSet<FieldAddrKey> = FxHashSet::default();
     let mut store_order: Vec<FieldAddrKey> = Vec::new();
+    let mut load_order: Vec<FieldAddrKey> = Vec::new();
+    let mut load_order_seen: FxHashSet<FieldAddrKey> = FxHashSet::default();
     for &bb in &topo {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
@@ -741,6 +748,9 @@ fn try_promote_loop_fields(
                         key_rep_ptr.entry(key).or_insert(p);
                     }
                     key_matching_ptrs.entry(key).or_default().insert(p);
+                    if load_order_seen.insert(key) {
+                        load_order.push(key);
+                    }
                     let Some(ty) = func.value_type(inst.result) else {
                         bad_keys.insert(key);
                         continue;
@@ -797,11 +807,29 @@ fn try_promote_loop_fields(
             candidates.push((key, rep_ptr, ty, u64::from(sz)));
         }
     }
+    if super::licm_store_sink::loop_has_cold_barrier(func, module, &topo) {
+        let mut ro_added = 0usize;
+        for key in load_order {
+            if ro_added >= 4 {
+                break;
+            }
+            if !store_seen.contains(&key)
+                && !bad_keys.contains(&key)
+                && let Some(&rep_ptr) = key_rep_ptr.get(&key)
+                && let Some(&ty) = load_seen.get(&key)
+                && let Some(sz) = ty.byte_size(ptr_bytes)
+            {
+                candidates.push((key, rep_ptr, ty, u64::from(sz)));
+                ro_added += 1;
+            }
+        }
+    }
     if candidates.is_empty() {
         return false;
     }
 
     let mut cur_cfg = cfg_info.clone();
+    let mut cur_dom: Option<DomTree> = None;
     let mut block_bounds_cache: FxHashMap<BlockId, KnownUnsignedBounds> = FxHashMap::default();
     let mut promoted_count = 0usize;
     let mut any_promoted = false;
@@ -817,7 +845,7 @@ fn try_promote_loop_fields(
             func,
             module,
             &cur_cfg,
-            dom,
+            cur_dom.as_ref().unwrap_or(dom),
             loops,
             lp,
             ph,
@@ -843,7 +871,12 @@ fn try_promote_loop_fields(
             store_align,
             barriers,
             read_only_fallback,
+            has_store,
         } = info;
+
+        super::licm_store_sink::split_invoke_barrier_critical_edges(
+            func, &barriers, loop_blocks, &mut topo, &mut cur_cfg, &mut cur_dom, cfg_changed,
+        );
 
         // Collect distinct exiting edges `(exiting_bb, exit_bb)`.
         let mut exit_edges: Vec<(BlockId, BlockId)> = Vec::new();
@@ -858,8 +891,9 @@ fn try_promote_loop_fields(
             continue;
         }
 
-        let is_writable_slot =
-            ptr_base_noescape_slot(func, escapes, ptr).is_some() && is_inbounds_stack_slot(func, ptr, sz);
+        let is_writable_slot = ptr_base_slot(func, ptr).is_some_and(|s| {
+            matches!(escapes.get(s.index()), Some(EscapeKind::NoEscape | EscapeKind::ArgEscape))
+        }) && is_inbounds_stack_slot(func, ptr, sz);
 
         // Compute `DirtyState` fixed point across the loop DAG to decide whether any exit
         // edge or flush barrier needs a runtime `dirty: i1` guard (skipping writes when no
@@ -1106,16 +1140,18 @@ fn try_promote_loop_fields(
                     }
                     Opcode::Call | Opcode::Invoke if barriers.contains(&iid) => {
                         let normal_bb_opt = (inst.op == Opcode::Invoke).then(|| BlockId::new(ops[0]));
-                        // Flush promoted value to memory before the cold Call/Invoke.
-                        let wb_align = if is_writable_slot {
-                            load_align.min(store_align)
-                        } else {
-                            store_align
-                        };
-                        if is_writable_slot || cur_dirty == DirtyState::True {
-                            insert_store_before(func, iid, ptr, cur_val, wb_align);
-                        } else if cur_dirty == DirtyState::Maybe {
-                            cond_flushes.push((iid, cur_val, cur_dirty_val.unwrap()));
+                        // Flush promoted value to memory before the cold Call/Invoke (skipped for read-only fields).
+                        if has_store && !read_only_fallback {
+                            let wb_align = if is_writable_slot {
+                                load_align.min(store_align)
+                            } else {
+                                store_align
+                            };
+                            if is_writable_slot || cur_dirty == DirtyState::True {
+                                insert_store_before(func, iid, ptr, cur_val, wb_align);
+                            } else if cur_dirty == DirtyState::Maybe {
+                                cond_flushes.push((iid, cur_val, cur_dirty_val.unwrap()));
+                            }
                         }
 
                         // Reload promoted value after the Call (or at top of `normal_bb`
@@ -1144,7 +1180,7 @@ fn try_promote_loop_fields(
                 block_out_dirty_val.insert(bb, dv);
             }
         }
-        debug_assert!(any_load && any_store);
+        debug_assert!(any_load && (any_store || !barriers.is_empty()));
 
         // 4. Patch header Phi backedge inputs from every unique latch.
         let mut seen_latches: FxHashSet<BlockId> = FxHashSet::default();
@@ -1243,7 +1279,7 @@ fn try_promote_loop_fields(
                     emit_store_at_end(func, store_bb, ptr, val_out, store_align);
                     emit_jump_at_end(func, store_bb, exit_bb);
                     replace_terminator_target(func, exiting_bb, exit_bb, check_bb);
-                    rewrite_phi_pred_pair(func, exit_bb, exiting_bb, check_bb, store_bb);
+                    super::licm_store_sink::rewrite_phi_pred_pair(func, exit_bb, exiting_bb, check_bb, store_bb);
                     *cfg_changed = true;
                     split_any = true;
                 }
@@ -1285,6 +1321,7 @@ fn try_promote_loop_fields(
         }
         if split_any {
             cur_cfg = CfgInfo::compute(func);
+            cur_dom = Some(DomTree::compute(func, &cur_cfg));
             block_bounds_cache.clear();
         }
     }
@@ -1296,10 +1333,8 @@ struct FieldPromoteInfo {
     load_align: u32,
     store_align: u32,
     barriers: FxHashSet<InstId>,
-    /// When `true`, another `Load` in the loop may alias `ptr` (while no other `Store`,
-    /// memory intrinsic, or writing `Call` may alias it). Promote reads via a preheader
-    /// `Load` + header `Phi`, keeping `Store(val, ptr)` in place so aliasing loads stay exact.
     read_only_fallback: bool,
+    has_store: bool,
 }
 
 /// Validates that `(ptr, ty)` (and all structurally `MustAlias` pointers in `matching_ptrs`)
@@ -1413,7 +1448,7 @@ fn check_field_promotable(
                                 func, cfg_info, loops, lp, bb, iid, effects,
                             ))
                             || (!has_guaranteed_initial_load
-                                && (is_noescape_slot || is_safe_noalias_param)
+                                && (is_noescape_slot || is_argescape_slot || is_safe_noalias_param)
                                 && load_provably_safe_at_preheader(
                                     func,
                                     module,
@@ -1565,9 +1600,7 @@ fn check_field_promotable(
                     if loop_blocks.contains(&unwind_bb) {
                         return None;
                     }
-                    if loop_blocks.contains(&normal_bb)
-                        && (normal_bb == lp.header || cfg_info.preds(normal_bb).len() != 1)
-                    {
+                    if loop_blocks.contains(&normal_bb) && normal_bb == lp.header {
                         return None;
                     }
                     barriers.insert(iid);
@@ -1657,17 +1690,27 @@ fn check_field_promotable(
         may_have_stored_out.insert(bb, stored_so_far);
     }
 
-    if !has_load || !has_store || !has_guaranteed_initial_load {
+    if !has_load || !has_guaranteed_initial_load {
         return None;
     }
-    if has_aliasing_other_load && !barriers.is_empty() {
+    if !has_store
+        && !super::licm_store_sink::allow_readonly_barrier_promote(
+            func, module, topo, &barriers, matching_ptrs, escapes, param_safe, ptr,
+        )
+    {
+        return None;
+    }
+    if (has_store && has_aliasing_other_load && !barriers.is_empty())
+        || super::licm_store_sink::only_barrier_flush_and_reload(func, cfg_info, loop_blocks, matching_ptrs, &barriers)
+    {
         return None;
     }
     Some(FieldPromoteInfo {
         load_align: min_load_align.max(1),
-        store_align: min_store_align.max(1),
+        store_align: if has_store { min_store_align.max(1) } else { min_load_align.max(1) },
         barriers,
-        read_only_fallback: has_aliasing_other_load,
+        read_only_fallback: has_aliasing_other_load || !has_store,
+        has_store,
     })
 }
 
@@ -1849,44 +1892,6 @@ fn emit_jump_at_end(func: &mut Function, bb: BlockId, target: BlockId) {
             aux: 0,
         },
     );
-}
-
-fn rewrite_phi_pred_pair(
-    func: &mut Function,
-    bb: BlockId,
-    old_pred: BlockId,
-    new_pred1: BlockId,
-    new_pred2: BlockId,
-) {
-    let phis: Vec<InstId> = func
-        .block_insts(bb)
-        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-        .collect();
-    for pid in phis {
-        let inst = func.insts[pid.index()];
-        let ops = func.inst_raw_operands(&inst);
-        let mut words = Vec::with_capacity(ops.len() + 2);
-        let mut changed = false;
-        let mut i = 0;
-        while i + 1 < ops.len() {
-            if ops[i] == old_pred.raw() {
-                changed = true;
-                words.push(new_pred1.raw());
-                words.push(ops[i + 1]);
-                words.push(new_pred2.raw());
-                words.push(ops[i + 1]);
-            } else {
-                words.push(ops[i]);
-                words.push(ops[i + 1]);
-            }
-            i += 2;
-        }
-        if changed {
-            let (ops_start, ops_len) = func.push_operands(&words);
-            func.insts[pid.index()].ops_start = ops_start;
-            func.insts[pid.index()].ops_len = ops_len;
-        }
-    }
 }
 
 /// Returns `true` iff the subgraph of `lp.blocks` with the single backedge `(latch -> header)`
@@ -2624,8 +2629,8 @@ fn inst_may_invalidate_deref(
                     DerefBase::Slot(s)
                         if t.escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape)
                 );
-                let is_safe_noalias_param =
-                    ptr_base_safe_noalias_param(func, t.param_safe, t.ptr).is_some();
+                if crate::analysis::alias::ptr_base_readonly_noalias_param(func, t.ptr).is_some() { return false; }
+                let is_safe_noalias_param = ptr_base_safe_noalias_param(func, t.param_safe, t.ptr).is_some();
                 if (is_argescape || is_safe_noalias_param)
                     && call_avoids_load_ptr(
                         func,
@@ -2954,9 +2959,10 @@ fn load_is_loop_memory_invariant(
     let load_noescape_slot = ptr_base_noescape_slot(func, escapes, load_ptr).is_some();
     let load_argescape_slot = ptr_base_slot(func, load_ptr)
         .filter(|s| escapes.get(s.index()).copied() == Some(EscapeKind::ArgEscape));
-    let load_safe_noalias_param =
-        ptr_base_safe_noalias_param(func, param_safe, load_ptr).is_some();
+    let load_safe_noalias_param = ptr_base_safe_noalias_param(func, param_safe, load_ptr).is_some();
+    let load_imm_param = crate::analysis::alias::ptr_base_readonly_noalias_param(func, load_ptr).is_some();
     let load_is_heap = ptr_is_heap_alloc(func, module, load_ptr);
+    let scope_mask = crate::analysis::alias_scope_valid_mask_for_loop(func, dom, lp.header);
     let mut load_decomp: Option<PtrDecomp> = None;
 
     for &bb in &lp.blocks {
@@ -2982,16 +2988,10 @@ fn load_is_loop_memory_invariant(
                     let Some(st_size) = st_ty.byte_size(ptr_bytes) else {
                         return false;
                     };
-                    let quick = alias_with_module_and_param_safe(
-                        func,
-                        module,
-                        escapes,
-                        param_safe,
-                        load_ptr,
-                        load_size,
-                        st_ptr,
-                        u64::from(st_size),
-                    );
+                    if load_imm_param || crate::analysis::scoped_noalias_with_mask(func, scope_mask, load_id, iid) {
+                        continue;
+                    }
+                    let quick = alias_with_module_and_param_safe(func, module, escapes, param_safe, load_ptr, load_size, st_ptr, u64::from(st_size));
                     if quick != AliasResult::NoAlias {
                         let d_load =
                             load_decomp.get_or_insert_with(|| decompose_ptr(func, module, load_ptr));
@@ -3021,7 +3021,7 @@ fn load_is_loop_memory_invariant(
                     }
                 }
                 Opcode::Call | Opcode::Invoke => {
-                    if load_noescape_slot {
+                    if load_noescape_slot || load_imm_param {
                         continue;
                     }
                     let callee_sum = func
@@ -3083,7 +3083,7 @@ fn load_is_loop_memory_invariant(
                     return false;
                 }
                 Opcode::IndirectCall | Opcode::TailCall => {
-                    if !load_noescape_slot {
+                    if !(load_noescape_slot || load_imm_param) {
                         return false;
                     }
                 }
@@ -3095,10 +3095,8 @@ fn load_is_loop_memory_invariant(
                     let dst = ValueId::new(ops[0]);
                     let len = const_int_of(func, ValueId::new(ops[2]))
                         .map_or(0, |(c, _)| u64::try_from(c).unwrap_or(0));
-                    if alias_with_module_and_param_safe(
-                        func, module, escapes, param_safe, load_ptr, load_size, dst, len,
-                    ) != AliasResult::NoAlias
-                    {
+                    if load_imm_param || crate::analysis::scoped_noalias_with_mask(func, scope_mask, load_id, iid) { continue; }
+                    if alias_with_module_and_param_safe(func, module, escapes, param_safe, load_ptr, load_size, dst, len) != AliasResult::NoAlias {
                         return false;
                     }
                 }
@@ -3219,6 +3217,7 @@ fn drop_speculative_flags(inst: &mut Inst) {
 
 fn move_inst_before(func: &mut Function, inst_id: InstId, before: InstId) {
     func.unlink_inst(inst_id);
+    if func.has_alias_scopes() { func.clear_inst_alias_scope(inst_id); }
     let bb = func.inst_links[before.index()].block;
     let prev = func.inst_links[before.index()].prev;
     func.inst_links[inst_id.index()] = InstLink {

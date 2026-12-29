@@ -16,6 +16,7 @@ pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
 mod call;
+mod ccmp;
 mod f128;
 mod fconst_hoist;
 mod float;
@@ -318,9 +319,7 @@ pub(crate) struct Lower<'a> {
     /// sibling use in that same block (multi-use `PtrOffset`/`Add` should stay materialized
     /// so paired loads/stores can share the base address).
     pub(crate) reg_off_no_same_block_fold: Vec<bool>,
-    /// `i8`/`i16` values whose every use across reachable blocks ignores upper bits
-    /// (e.g. `Store` value, same-width `Add`/`Sub`/`Mul`, or narrower `Trunc`), so
-    /// redundant subword `and #0xff`/`#0xffff` masks can be elided.
+    /// `i8`/`i16`/`i32` values whose live uses ignore bits above their declared width.
     pub(crate) low_bits_only: Vec<bool>,
     /// Single-use non-volatile `Load(I8|I16|I32)` values whose sole use is `SExt` to `I32`/`I64`.
     pub(crate) sext_load_dst: Vec<Option<TypeId>>,
@@ -380,7 +379,7 @@ pub(crate) struct Lower<'a> {
     /// still be live: `(cond_val, cc, vc_insts_len_after_emit)`. Reset to `None` at every
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
     /// every intervening instruction strictly preserves NZCV.
-    live_flags_state: Option<(ValueId, Cond, usize)>,
+    pub(crate) live_flags_state: Option<(ValueId, Cond, usize)>,
     /// Active Windows ARM64 MSVC SEH lowering mode (`None` for normal/Itanium functions).
     pub(crate) seh: Option<SehLowerMode>,
 }
@@ -1047,9 +1046,8 @@ impl<'a> Lower<'a> {
                         } else if matches!(inst.op, Opcode::And | Opcode::Or)
                             && let Some(cc) = self.match_ccmp_inst(bb, inst)
                         {
-                            self.fused[cc.c1.index()] = true;
-                            self.fused[cc.c2.index()] = true;
-                            if let Some(d1) = self.def_inst(cc.c1) {
+                            cc.mark_fused(&mut self.fused);
+                            if let Some(d1) = self.def_inst(cc.first_cmp_val()) {
                                 self.fuse_icmp_operands(bb, d1, false);
                             }
                         } else if matches!(inst.op, Opcode::And | Opcode::Or | Opcode::LShr | Opcode::AShr)
@@ -1551,10 +1549,8 @@ impl<'a> Lower<'a> {
         self.plan_hoisted_vconsts_and_fconsts(&block_has_vec_clobber);
     }
 
-    /// Marks `i8`/`i16` values whose every live use across reachable blocks ignores bits above
-    /// their declared width (`Store` stored value, same-width `Add`/`Sub`/`Mul`/`Neg`/`Not`/`Shl`
-    /// LHS, narrowing `Trunc`, or `And` with constant mask `<= mask64(bits)`), allowing isel to
-    /// elide redundant `and #0xff`/`#0xffff` masks.
+    /// Marks narrow values whose live uses across reachable blocks ignore upper bits,
+    /// allowing selection to omit redundant masks and zero-extending word moves.
     fn compute_low_bits_only(&mut self) {
         let f = self.f;
         let mut needs_zext = vec![false; f.values.len()];
@@ -1573,9 +1569,13 @@ impl<'a> Lower<'a> {
                 }
                 let ops = f.inst_raw_operands(inst);
                 match inst.op {
+                    // REV/RBIT W ignore bits 63:32. REV16 W still reads both halfwords.
+                    Opcode::Bswap | Opcode::BitRev
+                        if ops.len() == 1
+                            && self.ty(ValueId::new(ops[0])) == TypeId::I32
+                            && self.use_count(ValueId::new(ops[0])) == 1 => {}
                     Opcode::Store if ops.len() >= 2 => {
-                        // Pointer operand needs full 64-bit value; stored value of `i8`/`i16`
-                        // only reads low 8/16 bits via `strb`/`strh`.
+                        // Only the pointer needs all 64 bits for a narrow store.
                         let ptr = ValueId::new(ops[0]);
                         if let Some(slot) = needs_zext.get_mut(ptr.index()) {
                             *slot = true;
@@ -2138,9 +2138,8 @@ impl<'a> Lower<'a> {
             }
         } else if let Some(cc) = self.match_ccmp_inst(bb, def) {
             self.fused[cond.index()] = true;
-            self.fused[cc.c1.index()] = true;
-            self.fused[cc.c2.index()] = true;
-            if let Some(d1) = self.def_inst(cc.c1) {
+            cc.mark_fused(&mut self.fused);
+            if let Some(d1) = self.def_inst(cc.first_cmp_val()) {
                 self.fuse_icmp_operands(bb, d1, false);
             }
         }
@@ -2575,7 +2574,7 @@ impl<'a> Lower<'a> {
     }
 
     /// Defines `v` as a constant of its type with raw bits `bits`.
-    fn set_const(&mut self, v: ValueId, bits: u128) -> Result<(), CodegenError> {
+    pub(crate) fn set_const(&mut self, v: ValueId, bits: u128) -> Result<(), CodegenError> {
         let ty = self.ty(v);
         let parts = type_parts(ty)?;
         let single: Option<(Part, u64)> = match parts.as_slice() {
@@ -2945,8 +2944,8 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let r = self.regs(pair)?;
-                let sel = if inst.aux == 0 { r[..na].to_vec() } else { r[na..].to_vec() };
-                self.set(res, sel);
+                self.set(res, if inst.aux == 0 { r[..na].to_vec() } else { r[na..].to_vec() });
+                if inst.aux == 1 { self.propagate_pair_live_flags(pair, res); }
                 Ok(())
             }
             Opcode::Jump => {
@@ -4037,7 +4036,7 @@ impl<'a> Lower<'a> {
 
     /// Returns the live AArch64 condition code if `cond` was produced by an earlier scalar
     /// `ICmp` or `FCmp` here and all instructions since then preserve NZCV.
-    fn live_flags_cond(&self, cond: ValueId) -> Option<Cond> {
+    pub(crate) fn live_flags_cond(&self, cond: ValueId) -> Option<Cond> {
         let (cval, cc, start_len) = self.live_flags_state?;
         if cval != cond || start_len > self.vc.insts.len() {
             return None;
