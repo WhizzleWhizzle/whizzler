@@ -29,20 +29,20 @@ WORKLOADS = Path(__file__).resolve().parent / "workloads"
 TRACE = re.compile(r"wz-live-trace rev=(\d+) phase=([a-z0-9_]+) us=(\d+)")
 STATUS = ("Running ", "Patched ", "Switched ")
 REFUSAL = "Escalating to True Restart: "
-VERIFIED_SWITCH = re.compile(
-    r"Switched .+ to revision ([0-9]+) \(draining revision [0-9]+\) — "
-    r"readiness verified by (?:handoff READY|TCP probe)"
+SWITCH_STATUS = re.compile(
+    r"Switched \S+ to revision ([0-9]+) \(draining revision ([0-9]+)\) — readiness "
+    r"(?:(verified by (?:handoff READY|TCP probe))|unverified(?: \(process survived startup\))?)"
 )
 
 
 def unverified(row):
-    status = row.get("status", "")
+    status = row.get("status") or ""
     if "readiness unverified" in status:
         return True
     if row.get("route") != "restart":
         return False
-    match = VERIFIED_SWITCH.fullmatch(status)
-    return not match or match[1] != str(row.get("revision"))
+    match = SWITCH_STATUS.fullmatch(status)
+    return not match or not match[3] or match[1] != str(row.get("revision"))
 
 
 def percentile(rows, fraction):
@@ -133,7 +133,8 @@ class Driver:
               or (line.startswith("Pulse pid=") and " tick=" in line)):
             self.pending.append((stamp, line))
         elif any(key in line for key in ("build failed", "rejected cutover", "panicked at",
-                                          "failed to start", "exited (")):
+                                          "failed to start", "exited (",
+                                          "checkpoint failed", "handoff socket error")):
             raise RuntimeError(line)
 
     def wait(self, prefix):
@@ -190,6 +191,21 @@ def save(work, edits):
     return start
 
 
+def wait_for_retirement(old_pid, deadline):
+    # Switched precedes retirement. Both egui processes inherit the same stdin.
+    if os.name != "posix":
+        raise RuntimeError("checking egui retirement requires POSIX signal 0")
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            os.kill(old_pid, 0)
+        except ProcessLookupError:
+            if time.monotonic() < deadline:
+                return
+            break
+        time.sleep(min(0.01, left))
+    raise TimeoutError(f"previous egui process {old_pid} did not retire")
+
+
 def measure(driver, probe, case, revision, work, timeout):
     alternate = revision % 2 == 0
     row = dict(revision=revision, correct=False, route_ok=False, eligible=False, ms=None)
@@ -197,6 +213,7 @@ def measure(driver, probe, case, revision, work, timeout):
     driver.refusal = None
     driver.deadline = time.monotonic() + timeout
     start = save(work, probe.edit(alternate))
+    phase = "switch"
     try:
         status = driver.wait(("Switched ", "Patched "))
         patched = status.startswith("Patched ")
@@ -209,9 +226,14 @@ def measure(driver, probe, case, revision, work, timeout):
         else:
             if f"revision {revision} " not in status:
                 raise AssertionError(f"wrong revision in {status}")
+            phase = "initial frame 0"
             probe.start(driver.wait, alternate)
             if old_pid == probe.pid:
                 raise AssertionError("restart retained PID")
+            if case in ("egui", "restart"):
+                phase = "retirement"
+                wait_for_retirement(old_pid, driver.deadline)
+        phase = "click response"
         result = probe.invoke(driver.send, driver.wait, alternate)
         if case in PULSE:
             # Record the visible tick independently of the interactive test.
@@ -234,7 +256,8 @@ def measure(driver, probe, case, revision, work, timeout):
                    eligible=row["route_ok"] and not unverified(row)
                    and (case != "pulse-restart" or "interactive_ms" in row))
     except (TimeoutError, RuntimeError, AssertionError, ValueError, OSError) as exc:
-        row["error"] = f"{type(exc).__name__} {exc}"
+        context = f"{phase}: " if case in ("egui", "restart") else ""
+        row["error"] = f"{type(exc).__name__} {context}{exc}"
     return row
 
 
