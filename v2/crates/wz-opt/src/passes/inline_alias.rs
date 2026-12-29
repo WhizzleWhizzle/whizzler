@@ -509,7 +509,7 @@ pub(super) fn single_caller_default_ok(
     is_cold_heavy: bool,
 ) -> bool {
     (non_cold_insts <= 450 && callee_inst_count <= 550 && caller_non_cold_insts <= 900)
-        || (non_cold_insts <= 680 && callee_inst_count <= 1050 && caller_non_cold_insts <= 260)
+        || (non_cold_insts <= 680 && callee_inst_count <= 1050 && caller_non_cold_insts <= 400)
         || (!has_fp
             && !is_drop_glue
             && !is_cold_heavy
@@ -1740,5 +1740,27 @@ mod tests {
             pf, true, crate::Tier::Default, false, false, false, false, false, true, false,
             false, false, false, false, true, 0, 1, 125, 160, 700,
         ));
+    }
+}
+
+#[cfg(test)]
+mod single_caller_tests {
+    use super::single_caller_default_ok;
+
+    fn fits(callee: usize, caller: usize) -> bool {
+        single_caller_default_ok(callee, callee, caller, false, true, true)
+    }
+
+    #[test]
+    fn a_medium_callee_fits_a_medium_caller() {
+        assert!(fits(680, 260));
+        assert!(fits(680, 400));
+    }
+
+    #[test]
+    fn a_medium_callee_stays_out_of_a_large_caller() {
+        assert!(!fits(680, 401));
+        assert!(!fits(681, 400));
+        assert!(!fits(460, 900));
     }
 }
