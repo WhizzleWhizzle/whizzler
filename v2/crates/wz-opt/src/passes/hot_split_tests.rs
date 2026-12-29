@@ -1770,3 +1770,70 @@ fn network_update_pattern_splits_fallback_with_dyn_indexed_slots_and_preserves_f
         }
     }
 }
+
+#[test]
+fn freeing_a_real_allocation_after_a_loop_is_never_split() {
+    let target = test_target();
+    let mut mb = ModuleBuilder::new(target);
+    let free = mb.declare_extern(
+        "mi_free_small",
+        Signature::new(vec![TypeId::I64], vec![], CallingConv::Rust),
+    );
+    let fid = mb.declare_function(
+        "drop_slow",
+        vec![TypeId::I64, TypeId::PTR, TypeId::I64],
+        vec![],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let (address, out, count) = (fb.param(0), fb.param(1), fb.param(2));
+        let entry = fb.create_block();
+        let header = fb.create_block();
+        let body = fb.create_block();
+        let after = fb.create_block();
+        let release = fb.create_block();
+        let done = fb.create_block();
+
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let dangling = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+        fb.jump(header);
+
+        fb.switch_to_block(header);
+        let (index_phi, index) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let more = fb.icmp(ICmpPred::Ult, index, count);
+        fb.branch(more, body, after);
+
+        fb.switch_to_block(body);
+        let work = emit_arith_chain(&mut fb, index, one, 25);
+        fb.store(out, work, 8);
+        let next = fb.add(index, one);
+        fb.add_phi_incoming(index_phi, body, next);
+        fb.jump(header);
+
+        fb.switch_to_block(after);
+        let real = fb.icmp(ICmpPred::Ne, address, dangling);
+        fb.branch(real, release, done);
+
+        fb.switch_to_block(release);
+        let left = emit_arith_chain(&mut fb, address, one, 8);
+        fb.store(out, left, 8);
+        fb.call(free, &[address], TypeId::VOID, None, None);
+        fb.jump(done);
+
+        fb.switch_to_block(done);
+        fb.ret(&[]);
+        fb.finish();
+    }
+
+    let mut module = mb.finish();
+    verify_module(&module).unwrap();
+    let config = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    HotFastPathSplitPass
+        .run(&mut module, &config, &mut AnalysisCache::new(), None)
+        .unwrap();
+    verify_module(&module).unwrap();
+    assert_eq!(module.functions.len(), 1, "the usual release was split off");
+}
