@@ -34,6 +34,10 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+mod fresh_slots;
+
+use fresh_slots::FreshSlots;
+
 /// Maximum number of active killing stores tracked during intra-block backward DSE.
 const MAX_KILLING_STORES: usize = 64;
 
@@ -339,7 +343,7 @@ fn run_dse(
         }
     }
 
-    if eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes) {
+    if eliminate_local_overwritten_stores(func, module, effects, &origins, ptr_bytes) {
         changed = true;
     }
 
@@ -1851,9 +1855,10 @@ fn eliminate_local_overwritten_stores(
     func: &mut Function,
     module: Option<&Module>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    escapes: &[EscapeKind],
+    origins: &EscapeAndOrigins,
     ptr_bytes: u32,
 ) -> bool {
+    let escapes = &origins.escapes[..];
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut all_dead: Vec<InstId> = Vec::new();
     let mut killing_stores: FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
@@ -1884,6 +1889,7 @@ fn eliminate_local_overwritten_stores(
         insts.clear();
         insts.extend(func.block_insts(bb));
         killing_stores.clear();
+        let fresh = FreshSlots::in_block(func, &insts, origins);
 
         let invalidate_read = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
                                cache: &FxHashMap<ValueId, PtrDecomp>,
@@ -1892,7 +1898,12 @@ fn eliminate_local_overwritten_stores(
                                read_base: Option<BaseObj>,
                                read_sz: u64| {
             buckets.retain(|&base, queue| {
-                if let Some(rb) = read_base && bases_provably_disjoint(rb, base) { return true; }
+                if let Some(rb) = read_base
+                    && (bases_provably_disjoint(rb, base)
+                        || fresh.is_unreachable_from(func, read_iid, rb, base))
+                {
+                    return true;
+                }
                 queue.retain(|&(kp, ksz, kiid)| {
                     crate::analysis::scoped_noalias(func, read_iid, kiid)
                         || alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz) == AliasResult::NoAlias
