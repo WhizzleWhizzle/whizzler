@@ -1749,6 +1749,7 @@ impl OptPipeline {
             pipe.add_module_then_cleanup(AllocZeroedFoldPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_function_then_cleanup(crate::passes::tag_decode::TagDecodePass, vec![Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(InstCombinePass), Box::new(DseAdcePass)]);
             pipe.add_function_pass(TailRecPass);
         }
         if level == OptLevel::Aggressive {
@@ -1757,10 +1758,7 @@ impl OptPipeline {
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(LicmPass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_module_then_cleanup(
-                crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_module_then_cleanup(crate::passes::FramelessFastPathSplitPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,
                 vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],

@@ -16,6 +16,7 @@ mod cfg_merge_cold_err;
 pub mod cfg_simplify;
 mod cfg_switch_thread;
 mod edge_answers;
+pub(crate) mod tag_decode;
 mod tag_phis;
 mod cold_slot_promote_mixed;
 pub mod const_specialize;
