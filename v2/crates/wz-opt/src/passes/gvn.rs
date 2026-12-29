@@ -1447,6 +1447,7 @@ impl FunctionPass for GvnPass {
                             }
                             if let Some(&leader) = expr_table.get(&key) {
                                 replacements[inst.result.index()] = Some(leader);
+                                keep_shared_promises(func, leader, &inst);
                                 dead_insts.push(inst_id);
                             } else {
                                 expr_table.insert(key.clone(), inst.result);
@@ -3199,6 +3200,33 @@ pub(super) fn value_strictly_dominates_block(
     dom.strictly_dominates(def_bb, target_bb)
 }
 
+/// The bits of the no-wrap and exactness flags that say what makes the result poison, not what it is.
+fn wrap_promises(op: Opcode) -> u16 {
+    match op {
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Shl => InstFlags::NSW.union(InstFlags::NUW).raw(),
+        Opcode::LShr | Opcode::AShr => InstFlags::EXACT.raw(),
+        _ => 0,
+    }
+}
+
+/// The flags of `inst` that tell its value apart from that of the same operation on the same operands.
+fn without_wrap_promises(inst: &Inst) -> InstFlags {
+    InstFlags(inst.flags.raw() & !wrap_promises(inst.op))
+}
+
+/// Takes from `leader` the promises that `twin`, whose uses it takes over, does not make too.
+fn keep_shared_promises(func: &mut Function, leader: ValueId, twin: &Inst) {
+    let promises = wrap_promises(twin.op);
+    let Some(meta) = func.value_meta(leader).copied() else { return };
+    if promises == 0 || meta.flags.contains(ValueFlags::IS_PARAM) {
+        return;
+    }
+    let def = &mut func.insts[meta.def as usize];
+    if def.op == twin.op {
+        def.flags = InstFlags(def.flags.raw() & (twin.flags.raw() | !promises));
+    }
+}
+
 fn build_expr_key(
     func: &Function,
     inst: &Inst,
@@ -3340,7 +3368,7 @@ fn build_expr_key(
             Some(ExprKey::PureOp {
                 op: inst.op,
                 ty: res_ty,
-                flags: inst.flags,
+                flags: without_wrap_promises(inst),
                 aux,
                 ops,
                 shuffle,
@@ -5533,6 +5561,42 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
                 .count();
             assert_eq!(loads, 1, "load before stored offset must NOT wrap-forward");
+        }
+    }
+
+    fn text_after_gvn(source: &str, args: &[InterpValue]) -> String {
+        let orig = wz_ir::parse_module(&format!("target = \"aarch64-apple-darwin\"\n{source}")).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, orig.target);
+        let id = FuncId::new(0);
+        let opt = diff_check_pass(&orig, &GvnPass, id, args, cfg, InterpConfig::default()).unwrap();
+        wz_ir::print::print_function(&opt, opt.defined_func(id).unwrap())
+    }
+
+    #[test]
+    fn gvn_merges_operations_that_differ_in_wrap_promises_and_keeps_the_shared_ones() {
+        for (op, first, second, merged) in [
+            ("shl", ".nuw", ".wrap", ".wrap"),
+            ("shl", ".wrap", ".nuw", ".wrap"),
+            ("mul", ".nsw.nuw", ".nuw", ".nuw"),
+            ("add", ".nsw", ".nuw", ".wrap"),
+            ("sub", ".nsw", ".nsw", ".nsw"),
+            ("lshr", ".exact", "", ""),
+            ("lshr", ".exact", ".exact", ".exact"),
+        ] {
+            let text = text_after_gvn(
+                &format!(
+                    "func @twins(%x: i64) -> [i64, i64] {{
+bb0:
+  %c: i64 = const.i64 3
+  %a: i64 = {op}{first} %x, %c
+  %b: i64 = {op}{second} %x, %c
+  ret %a, %b
+}}"
+                ),
+                &[InterpValue::int(8, 64)],
+            );
+            assert_eq!(text.matches(&format!(" = {op}")).count(), 1, "{text}");
+            assert!(text.contains(&format!(" = {op}{merged} ")), "{first} {second}\n{text}");
         }
     }
 

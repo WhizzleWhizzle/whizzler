@@ -2103,6 +2103,14 @@ fn eval_int_binop_lattice(
     sccp_range::eval_int_binop_range(op, la, lb, w, max_v)
 }
 
+/// The value of `op` on two `w`-bit constants, or `None` when it is poison under `flags`.
+pub(super) fn fold_int_constants(op: Opcode, flags: InstFlags, a: u128, b: u128, w: u8) -> Option<u128> {
+    match eval_int_binop_const(op, flags, a, b, w) {
+        Lattice::Const(value, _) => Some(value),
+        _ => None,
+    }
+}
+
 fn eval_int_binop_const(op: Opcode, flags: InstFlags, a: u128, b: u128, w: u8) -> Lattice {
     let mask = mask_bits(u128::MAX, w);
     let a = a & mask;

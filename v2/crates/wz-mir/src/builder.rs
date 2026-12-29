@@ -2749,8 +2749,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.gep_stride(stride, ptr, index)
     }
     #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::Inside)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_nuw_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::InsideForward)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
     fn inbounds_ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
-        self.gep_stride_with_inbounds(Size::from_bytes(1), ptr, offset, true)
+        self.gep_stride_with_bounds(Size::from_bytes(1), ptr, offset, ops::GepBounds::Inside)
     }
     #[cfg(not(wz_rustc_1_101_plus))]
     fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {

@@ -2587,6 +2587,19 @@ fn try_combine_inst(
     }
     let res_ty = func.value_type(inst.result)?;
     let ops = func.inst_raw_operands(inst);
+    if inst.flags != InstFlags::NONE
+        && matches!(
+            inst.op,
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Shl | Opcode::LShr | Opcode::AShr
+        )
+        && let &[a, b] = ops
+        && let Some(bits) = res_ty.int_bits()
+        && let Some((va, _)) = const_int_of(func, ValueId::new(a))
+        && let Some((vb, _)) = const_int_of(func, ValueId::new(b))
+        && let Some(value) = super::sccp::fold_int_constants(inst.op, inst.flags, va, vb, bits)
+    {
+        return Some(Action::ReplaceWithConst(res_ty, value));
+    }
 
     match inst.op {
         Opcode::Add if res_ty.is_int() && ops.len() >= 2 => {
@@ -3579,6 +3592,17 @@ fn try_combine_inst(
                 return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(val)));
             }
             let op_ty = func.value_type(a)?;
+            if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+                && const_int_of(func, b).is_some_and(|(c, _)| c == 0)
+                && let Some(factor) = mul_fold::zero_factor(func, a)
+            {
+                return Some(Action::RewriteICmpConst {
+                    pred,
+                    lhs: factor,
+                    rhs_const: 0,
+                    op_ty,
+                });
+            }
             // Pointer equality/inequality against a same-base `PtrOffset`:
             // `ICmp(Eq|Ne, PtrOffset(base, off), base)` <=> `ICmp(Eq|Ne, off, 0)`.
             // Breaks the `lea end, [base + len*scale]` latency chain before empty-slice branches.
