@@ -631,6 +631,28 @@ fn post_lto_pipeline_skips_early_canon_and_retains_hot_passes() {
 }
 
 #[test]
+fn slots_get_a_last_promotion_before_addresses_are_folded() {
+    let arm64 = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let promotes_before_folding = |level| {
+        let post = OptPipeline::for_post_lto(level, arm64);
+        post.stages.windows(2).any(|w| {
+            matches!(
+                (&w[0], &w[1]),
+                (
+                    PipelineStage::FunctionThenCleanup { pass: p0, cleanup },
+                    PipelineStage::FunctionThenCleanup { pass: p1, .. }
+                ) if p0.name() == "sroa-mem2reg"
+                    && cleanup.iter().any(|p| p.name() == "gvn")
+                    && p1.name() == "index-bias"
+            )
+        })
+    };
+    assert!(promotes_before_folding(OptLevel::Aggressive));
+    assert!(promotes_before_folding(OptLevel::Default));
+    assert!(!promotes_before_folding(OptLevel::Less));
+}
+
+#[test]
 fn materialize_cold_blocks_marks_unlikely_and_panic_blocks_cold() {
     use wz_ir::{ICmpPred, Signature};
 
