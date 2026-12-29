@@ -360,10 +360,17 @@ impl FrameLayout {
                 cs.insert(pv(n));
             }
         }
-        for op in &l.vcode.ops {
+        let mut from_call = vec![!l.has_inline_asm; l.vcode.ops.len()];
+        for inst in &l.vcode.insts {
+            if inst.is_call && !matches!(inst.kind, MKind::InlineAsm(_) | MKind::InlineAsmBr(_)) {
+                let start = inst.ops_start as usize;
+                from_call[start..start + usize::from(inst.ops_len)].fill(true);
+            }
+        }
+        for (op, &from_call) in l.vcode.ops.iter().zip(&from_call) {
             if let Operand::CallClobberSet(mask) = *op {
                 let mut destroyed = mask.intersection(abi_cs);
-                if !l.has_inline_asm
+                if from_call
                     && !mask.contains(px(19))
                     && !crate::regs::callee_saved_vregs_are_128bit(cc)
                 {
@@ -1117,6 +1124,50 @@ mod tests {
         assert!(!layout_for(ordinary, true).fpr_pairs.is_empty());
         let preserve_none = PRegSet::from_slice(&[px(0), px(19), pv(8), pv(9)]);
         assert_eq!(layout_for(preserve_none, false).fpr_pairs, [(8, 9)]);
+    }
+
+    #[test]
+    fn inline_asm_elsewhere_does_not_make_a_call_save_vector_registers() {
+        let inst = |kind: MKind, ops_start: u32, is_call: bool| crate::vcode::VInst {
+            kind,
+            ops_start,
+            ops_len: 1,
+            is_call,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+            move_src: crate::vcode::VInst::NO_MOVE,
+            ir_inst: None,
+        };
+        let layout_for = |asm_clobbers: PRegSet| {
+            let mut vcode = VCode::default();
+            let called = PRegSet::from_slice(&[px(0), pv(8), pv(9), pv(15)]);
+            vcode.ops.push(Operand::CallClobberSet(called));
+            vcode.ops.push(Operand::CallClobberSet(asm_clobbers));
+            vcode.insts.push(inst(MKind::Call { tgt: crate::vcode::CallTgt::Reg }, 0, true));
+            let asm = crate::vcode::InlineAsmData {
+                steps: Vec::new(),
+                label_count: 0,
+                pure_asm: false,
+                nomem: false,
+                may_unwind: false,
+                noreturn: false,
+            };
+            vcode.insts.push(inst(MKind::InlineAsm(Box::new(asm)), 1, true));
+            let lowered = Lowered {
+                vcode,
+                frame_objs: Vec::new(),
+                out_args: 0,
+                landing_pads: Vec::new(),
+                itanium_personality: None,
+                itanium_landing_pads: Vec::new(),
+                has_calls: true,
+                has_inline_asm: true,
+                force_fp: false,
+                is_naked: false,
+            };
+            FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs)
+        };
+        assert!(layout_for(PRegSet::from_slice(&[px(0)])).fpr_pairs.is_empty());
+        assert_eq!(layout_for(PRegSet::from_slice(&[pv(9)])).fpr_pairs, [(8, 9)]);
     }
 
     #[test]
