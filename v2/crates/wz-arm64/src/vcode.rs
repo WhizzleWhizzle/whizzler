@@ -1063,6 +1063,9 @@ impl MachineFunc for VCode {
         let b = &self.blocks[block.index()];
         if b.cold { 0 } else { b.loop_depth }
     }
+    fn is_cold(&self, block: Block) -> bool {
+        self.blocks[block.index()].cold
+    }
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]
     }

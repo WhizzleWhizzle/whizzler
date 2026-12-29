@@ -1020,6 +1020,10 @@ impl<'a> Allocator<'a> {
         Ok(())
     }
 
+    pub(crate) fn analysis(&self) -> &Analysis {
+        self.a
+    }
+
     fn try_split(&mut self, id: u32, cands: &[PReg]) -> bool {
         // Cheap constant rematerializations should spill/remat at their uses directly
         // instead of fragmenting into pieces that emit backedge remat edits.
@@ -1050,6 +1054,9 @@ impl<'a> Allocator<'a> {
         let req = self.required_insts(id);
         if req.is_empty() {
             return false;
+        }
+        if !all_remat && self.split_around_rare_calls(id) {
+            return true;
         }
         let (start, end) = {
             let b = &self.bundles[id as usize];
@@ -1277,12 +1284,19 @@ impl<'a> Allocator<'a> {
                 from = to;
             }
         }
+        frags.retain(|f| !f.is_empty());
+        self.replace_by_fragments(id, frags);
+        true
+    }
+
+    /// Retires bundle `id` and queues `frags`, which cover the same ranges, in its place.
+    pub(crate) fn replace_by_fragments(&mut self, id: u32, frags: Vec<Vec<VRange>>) {
         let (class, group, hint) = {
             let b = &mut self.bundles[id as usize];
             b.state = BState::Dead;
             (b.class, b.group, b.hint)
         };
-        for f in frags.into_iter().filter(|f| !f.is_empty()) {
+        for f in frags {
             let nid = self.bundles.len() as u32;
             self.bundles.push(Bundle {
                 ranges: f,
@@ -1298,7 +1312,6 @@ impl<'a> Allocator<'a> {
             self.push(nid);
         }
         self.stats.splits += 1;
-        true
     }
 
     /// Spills bundle `id`: its register-requiring points become minimal `+INF` bundles,

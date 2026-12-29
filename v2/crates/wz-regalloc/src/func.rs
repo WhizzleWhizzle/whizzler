@@ -57,6 +57,11 @@ pub trait MachineFunc {
     }
     /// Loop nesting depth of `block` (0 = not in a loop).
     fn loop_depth(&self, block: Block) -> u32;
+    /// Returns `true` if `block` is expected to run rarely compared with its predecessors.
+    fn is_cold(&self, block: Block) -> bool {
+        let _ = block;
+        false
+    }
     /// Register class of `vreg`.
     fn vreg_class(&self, vreg: VReg) -> RegClass;
     /// How `vreg` can be rematerialized, if at all.

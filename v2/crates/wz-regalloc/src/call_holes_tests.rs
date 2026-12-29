@@ -1,0 +1,138 @@
+use crate::env::{ClassRegs, MachineEnv};
+use crate::output::{AllocOutput, Edit};
+use crate::testing::{TFunc, TestFunc, caller_saved_set};
+use crate::types::Constraint::AnyReg;
+use crate::types::Operand::{CallClobberSet, Def, Use};
+use crate::types::RegClass::Gpr64;
+use crate::types::{Block, PReg, PRegSet, VReg};
+
+/// A machine on which no register survives a call.
+fn env_without_callee_saved() -> MachineEnv {
+    let mut env = MachineEnv::empty();
+    env.classes[Gpr64.index()] = ClassRegs {
+        preferred_caller_saved: (0..=3).map(PReg).collect(),
+        non_preferred_callee_saved: Vec::new(),
+        scratch: vec![PReg(8)],
+    };
+    env.reserved = PRegSet::empty().with(PReg(31));
+    env
+}
+
+fn allocate(f: &TestFunc) -> AllocOutput {
+    let env = env_without_callee_saved();
+    let out = crate::allocate(f, &env).expect("allocate");
+    crate::verify(f, &env, &out).expect("verify");
+    out
+}
+
+/// The blocks with a store to or a load from the stack, one entry per access.
+fn accessed_blocks(f: &TestFunc, out: &AllocOutput) -> (Vec<u32>, Vec<u32>) {
+    let block_of = |point: u32| f.inst_block(crate::types::Inst(point / 2)).0;
+    let (mut stores, mut loads) = (Vec::new(), Vec::new());
+    for placed in &out.edits {
+        match placed.edit {
+            Edit::Spill { .. } => stores.push(block_of(placed.point.0)),
+            Edit::Reload { .. } => loads.push(block_of(placed.point.0)),
+            _ => {}
+        }
+    }
+    (stores, loads)
+}
+
+/// `entry` branches to `calls` or `hot`, `calls` falls into `hot`; `hot` branches to the last
+/// block over a second pair of the same shape. The value is used on every hot block.
+fn two_guarded_calls(cold: bool) -> (TestFunc, [Block; 2]) {
+    let clobbers = caller_saved_set(&env_without_callee_saved());
+    let mut t = TFunc::new();
+    let value = t.vreg(Gpr64);
+    let guarded = |t: &mut TFunc| if cold { t.cold_block() } else { t.block(0) };
+    let entry = t.block(0);
+    let first = guarded(&mut t);
+    let middle_edge = t.block(0);
+    let middle = t.block(0);
+    let second = guarded(&mut t);
+    let last_edge = t.block(0);
+    let last = t.block(0);
+    t.inst(entry, vec![Def(value, AnyReg)]);
+    t.inst(entry, vec![Use(value, AnyReg)]);
+    t.call(first, vec![CallClobberSet(clobbers)]);
+    t.inst(first, vec![]);
+    t.inst(middle_edge, vec![]);
+    t.inst(middle, vec![Use(value, AnyReg)]);
+    t.inst(middle, vec![Use(value, AnyReg)]);
+    t.call(second, vec![CallClobberSet(clobbers)]);
+    t.inst(second, vec![]);
+    t.inst(last_edge, vec![]);
+    t.inst(last, vec![Use(value, AnyReg)]);
+    for (from, to) in [
+        (entry, first),
+        (entry, middle_edge),
+        (first, middle),
+        (middle_edge, middle),
+        (middle, second),
+        (middle, last_edge),
+        (second, last),
+        (last_edge, last),
+    ] {
+        t.edge(from, to);
+    }
+    (t.finish(), [first, second])
+}
+
+#[test]
+fn a_value_visits_the_stack_only_around_cold_calls() {
+    let (f, calls) = two_guarded_calls(true);
+    let (stores, loads) = accessed_blocks(&f, &allocate(&f));
+    let calls: Vec<u32> = calls.iter().map(|block| block.0).collect();
+    assert_eq!(stores, calls);
+    assert_eq!(loads, calls);
+}
+
+#[test]
+fn a_value_is_stored_once_when_the_calls_are_as_common_as_its_definition() {
+    let (f, _) = two_guarded_calls(false);
+    let (stores, _) = accessed_blocks(&f, &allocate(&f));
+    assert_eq!(stores, vec![0]);
+}
+
+#[test]
+fn a_call_on_the_only_path_leaves_the_split_to_the_other_rules() {
+    let clobbers = caller_saved_set(&env_without_callee_saved());
+    let mut t = TFunc::new();
+    let block = t.block(0);
+    let value = t.vreg(Gpr64);
+    t.inst(block, vec![Def(value, AnyReg)]);
+    t.call(block, vec![CallClobberSet(clobbers)]);
+    t.inst(block, vec![Use(value, AnyReg)]);
+    let f = t.finish();
+    let (stores, loads) = accessed_blocks(&f, &allocate(&f));
+    assert_eq!((stores.len(), loads.len()), (1, 1));
+}
+
+#[test]
+fn a_chain_of_cold_calls_stores_and_reloads_once() {
+    let clobbers = caller_saved_set(&env_without_callee_saved());
+    let mut t = TFunc::new();
+    let value: VReg = t.vreg(Gpr64);
+    let entry = t.block(0);
+    let hot = t.block(0);
+    let first = t.cold_block();
+    let second = t.cold_block();
+    let last = t.block(0);
+    t.inst(entry, vec![Def(value, AnyReg)]);
+    t.inst(entry, vec![Use(value, AnyReg)]);
+    t.inst(hot, vec![Use(value, AnyReg)]);
+    t.inst(hot, vec![]);
+    t.call(first, vec![CallClobberSet(clobbers)]);
+    t.inst(first, vec![]);
+    t.call(second, vec![CallClobberSet(clobbers)]);
+    t.inst(second, vec![]);
+    t.inst(last, vec![Use(value, AnyReg)]);
+    for (from, to) in [(entry, hot), (entry, first), (first, second), (hot, last), (second, last)] {
+        t.edge(from, to);
+    }
+    let f = t.finish();
+    let (stores, loads) = accessed_blocks(&f, &allocate(&f));
+    assert_eq!(stores, vec![first.0]);
+    assert_eq!(loads, vec![second.0]);
+}
