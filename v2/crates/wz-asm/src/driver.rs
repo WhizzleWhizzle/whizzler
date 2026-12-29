@@ -228,11 +228,42 @@ impl SymbolResolver for DriverResolver<'_> {
     }
 }
 
+/// Whether an instruction names a label with no code after it. Taking its address is allowed.
+fn jumps_to_the_end(events: &[FnEvent]) -> bool {
+    let code_end = events
+        .iter()
+        .rposition(|event| matches!(event, FnEvent::Instruction { .. } | FnEvent::RawBytes(_)))
+        .map_or(0, |last| last + 1);
+    let trailing: Vec<(String, usize)> = events[code_end..]
+        .iter()
+        .filter_map(|event| match event {
+            FnEvent::NumericLabel(number) => {
+                let since = events[..code_end]
+                    .iter()
+                    .rposition(|event| matches!(event, FnEvent::NumericLabel(other) if other == number));
+                Some((format!("{number}f"), since.map_or(0, |index| index + 1)))
+            }
+            FnEvent::LocalLabel(name) => Some((name.clone(), 0)),
+            _ => None,
+        })
+        .collect();
+    trailing.iter().any(|(label, since)| {
+        events[*since..code_end].iter().any(|event| match event {
+            FnEvent::Instruction { mnemonic, operands, .. } => {
+                !matches!(mnemonic.to_ascii_lowercase().as_str(), "adr" | "lea" | "leaq")
+                    && operands
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')))
+                        .any(|word| word == label)
+            }
+            _ => false,
+        })
+    })
+}
+
 /// Ends a function where another entry point follows, and returns what the next one starts with.
 /// Both become symbols of their own, so the first must not run on into the second.
 fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmError> {
     let leaves = events.iter().rev().find_map(|event| match event {
-        FnEvent::NumericLabel(..) | FnEvent::LocalLabel(..) => Some(false),
         FnEvent::Instruction { mnemonic, .. } => Some(matches!(
             mnemonic.to_ascii_lowercase().as_str(),
             "b" | "br" | "ret" | "brk" | "jmp" | "ud2"
@@ -242,6 +273,9 @@ fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmErro
     });
     if leaves == Some(false) {
         return Err(AsmError::unsupported("`.alt_entry` that the code before it runs into"));
+    }
+    if jumps_to_the_end(events) {
+        return Err(AsmError::unsupported("`.alt_entry` that the code before it jumps to"));
     }
     let open = events.iter().rev().find_map(|event| match event {
         FnEvent::Cfi(CfiDirective::StartProc { .. }) => Some(true),

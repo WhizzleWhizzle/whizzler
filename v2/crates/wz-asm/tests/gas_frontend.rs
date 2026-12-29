@@ -643,4 +643,6 @@ fn an_alternate_entry_is_a_function_of_its_own_unless_code_runs_into_it() {
     assert!(names[0].ends_with("first") && names[1].ends_with("second"));
     assert!(split.functions.iter().all(|f| f.unwind.is_some()));
     assert!(assemble("nop").is_err());
+    assert!(assemble("adr lr, 0f\nbr x3\n0:").is_ok());
+    assert!(assemble("cbz x0, 0f\nret\n0:").is_err());
 }
