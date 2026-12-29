@@ -2494,7 +2494,7 @@ fn inline_call_site(
                     let (ops_start, ops_len) = caller.push_operands(&words);
                     let invoke_inst = Inst {
                         op: Opcode::Invoke,
-                        flags: cinst.flags,
+                        flags: InstFlags::NONE,
                         result: new_res,
                         ops_start,
                         ops_len,
@@ -2557,7 +2557,7 @@ fn inline_call_site(
                         } else {
                             Opcode::IndirectCall
                         },
-                        flags: cinst.flags,
+                        flags: InstFlags::NONE,
                         result: new_res,
                         ops_start,
                         ops_len,

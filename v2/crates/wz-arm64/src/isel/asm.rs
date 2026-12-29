@@ -514,12 +514,8 @@ fn default_vec_mod(ty: TypeId) -> VecMod {
     }
 }
 
-fn is_allocatable_gpr(n: u8, os: Os) -> bool {
-    match n {
-        0..=15 | 19..=28 => true,
-        18 => os == Os::Linux,
-        _ => false,
-    }
+fn is_allocatable_gpr(n: u8, _os: Os) -> bool {
+    matches!(n, 0..=15 | 19..=28)
 }
 
 fn parse_gpr_reg_name(s: &str) -> Option<(u8, Size)> {

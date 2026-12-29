@@ -179,9 +179,6 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     let mut gpr_caller = Vec::new();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     let mut gpr_callee: Vec<PReg> = (19..=28).map(px).collect();
@@ -210,10 +207,7 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
             scratch: vec![pv(31)],
         };
     }
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 
@@ -284,15 +278,12 @@ pub fn apple_env() -> MachineEnv {
 /// Builds the AArch64 allocation environment for `os`.
 ///
 /// - On macOS (`AppleAapcs64`) and Windows ARM64, `x18` is platform-reserved and never allocated.
-/// - On Linux (`Aapcs64`), `x18` is an allocatable caller-saved register (spec 05 §5).
+/// - On Linux (`Aapcs64`) it is left alone too: Android keeps its shadow call stack there.
 pub fn env_for_os(os: Os) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     // Temporaries first, argument registers last (they are mostly pinned by calls).
     let mut gpr_caller: Vec<PReg> = (9..=15).map(px).collect();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     env.classes[RegClass::Gpr64.index()] = ClassRegs {
@@ -311,10 +302,7 @@ pub fn env_for_os(os: Os) -> MachineEnv {
         non_preferred_callee_saved: (8..=15).map(pv).collect(),
         scratch: vec![pv(31)],
     };
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 

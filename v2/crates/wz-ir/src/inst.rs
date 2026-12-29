@@ -747,6 +747,9 @@ impl InstFlags {
     /// `CleanupRet` carries a target `unwind_dest` block operand.
     pub const HAS_UNWIND_DEST: Self = Self(1 << 0);
 
+    /// `TailCall` written as `become`: a backend that can't jump must refuse it, not call and return.
+    pub const MUST_TAIL: Self = Self(1 << 0);
+
     // SIMD flags
     /// `VecSelect` selects per lane by mask MSB instead of bitwise select.
     pub const MSB_SELECT: Self = Self(1 << 0);

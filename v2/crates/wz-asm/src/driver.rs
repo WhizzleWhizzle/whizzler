@@ -232,6 +232,7 @@ impl SymbolResolver for DriverResolver<'_> {
 /// Both become symbols of their own, so the first must not run on into the second.
 fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmError> {
     let leaves = events.iter().rev().find_map(|event| match event {
+        FnEvent::NumericLabel(..) | FnEvent::LocalLabel(..) => Some(false),
         FnEvent::Instruction { mnemonic, .. } => Some(matches!(
             mnemonic.to_ascii_lowercase().as_str(),
             "b" | "br" | "ret" | "brk" | "jmp" | "ud2"

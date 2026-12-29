@@ -282,6 +282,10 @@ impl Lower<'_> {
             return Ok(());
         }
 
+        if inst.op == Opcode::TailCall && inst.flags.contains(wz_ir::InstFlags::MUST_TAIL) {
+            return Err(CodegenError::unsupported("`become` that can't be a jump"));
+        }
+
         // The call itself.
         let reg_uses = self.dedup_fixed(reg_uses);
         let (call_tgt, callee_vreg) = match tgt {
