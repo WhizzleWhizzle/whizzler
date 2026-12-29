@@ -1,14 +1,9 @@
+<p align="center">
+  <img src="docs/assets/whizzler-logo.jpg" alt="Whizzler — The Fastest Rust Compiler" width="380" />
+</p>
+
 > [!NOTE]
-> **[We’re still in Beta]**
-> **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
->
-> - **100% coverage of tracked `stdarch` names.** Whizzler recognizes [all 3,795 ARM64 and x86/x86-64 intrinsic names](CHANGELOG.md#stdarch-intrinsic-coverage) in its Rust 1.101.0 tests, including SVE, SVE2, AVX-VNNI, AVX-512, and AMX.
-> - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16, and selected SVE and SME instructions.
-> - **Faster binaries.** Compared with Cargo/LLVM builds on Apple M4 Pro, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast with identical outputs.
-> - **Hot reload & in-place fast edits.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` (vs **575 ms** restarting), and small edits can [update your app or test binary in place](docs/usage-and-store.md#fast-edits) without a full relink.
-> - **Backend support.** Whizzler lowers Wasm32 SIMD and atomics, Wasm exception handling, and assembly with branch targets. The native backends also support C variadics, `f16`, software `f128`, and Linux GNU cross-linking.
->
-> **Coverage limits.** The [Top 3,000 Crates Report](docs/benchmarks-top3000.md) recorded **5,798 / 5,798 (100.0%)** host-compatible builds with **zero LLVM fallbacks**. Neither the name checks nor the host builds verify execution of every intrinsic on every target.
+> **[We’re still in Beta]** **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
 
 <p align="center">
   <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
