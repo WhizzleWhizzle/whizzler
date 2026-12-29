@@ -1161,4 +1161,61 @@ mod tests {
         assert_eq!(guarded_shift_compares(2, Opcode::Sub, 3, 0), 1);
         assert_eq!(guarded_shift_compares(2, Opcode::Add, 1, 0), 1);
     }
+
+    /// Compares `x + k` with `c` where `lo <= x <= hi` holds, for every byte `x`.
+    fn check_shifted_byte(lo: u8, hi: u8, k: u8, pred: &str, c: u8) {
+        let text = format!(
+            r#"target = "aarch64-apple-darwin"
+func @byte(%x: i8) -> i1 {{
+bb0:
+  %lo: i8 = const.i8 {lo}
+  %hi: i8 = const.i8 {hi}
+  %k: i8 = const.i8 {k}
+  %c: i8 = const.i8 {c}
+  %none: i1 = const_zero
+  %above: i1 = icmp.uge %x, %lo
+  br %above, bb1, bb3
+bb1:
+  %below: i1 = icmp.ule %x, %hi
+  br %below, bb2, bb3
+bb2:
+  %moved: i8 = add.wrap %x, %k
+  %seen: i1 = icmp.{pred} %moved, %c
+  ret %seen
+bb3:
+  ret %none
+}}
+"#
+        );
+        let before = wz_ir::parse_module(&text).unwrap_or_else(|err| panic!("{err:?}\n{text}"));
+        let mut after = before.clone();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, before.target));
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut after, None).unwrap();
+        for x in 0..=u8::MAX {
+            let args = [wz_ir::InterpValue::Int { bits: u128::from(x), width: 8 }];
+            crate::fuzz::diff_check_module(
+                &before,
+                &after,
+                before.functions[0].id,
+                &args,
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap_or_else(|err| panic!("{err:?} for {x}\n{text}"));
+        }
+    }
+
+    #[test]
+    fn shifted_compares_agree_with_every_byte() {
+        for pred in ["eq", "ne", "ult", "uge", "slt", "sle", "sgt", "sge"] {
+            for (lo, hi) in [(2, 255), (0, 3), (120, 140), (1, 127), (128, 255)] {
+                for k in [1, 5, 127, 128, 254, 255] {
+                    for c in [0, 1, 127, 128, 255] {
+                        check_shifted_byte(lo, hi, k, pred, c);
+                    }
+                }
+            }
+        }
+    }
 }

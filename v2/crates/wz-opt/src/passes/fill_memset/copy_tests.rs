@@ -391,3 +391,195 @@ fn keeps_null_exits_that_can_be_taken() {
     );
     assert_eq!(apart.null_exits(), 1);
 }
+
+fn optimised_text(text: &str) -> Module {
+    let before = parse_module(text).unwrap_or_else(|err| panic!("{err:?}\n{text}"));
+    let mut module = before.clone();
+    FillMemsetPass
+        .run(
+            &mut module.functions[0],
+            Some(&before),
+            &config(&before),
+            &mut FunctionAnalysisCache::new(),
+        )
+        .unwrap();
+    verify_module(&module).unwrap();
+    module
+}
+
+/// Two copies in a row, the second one bounded by the final counter of the first.
+fn chained() -> &'static str {
+    r#"target = "aarch64-apple-darwin"
+func @chained(%n: i64) -> i64 {
+  slot %s0: size 16, align 8
+  slot %s1: size 16, align 8
+  slot %s2: size 16, align 8
+bb0:
+  %zero: i64 = const.i64 0
+  %one: i64 = const.i64 1
+  %a: ptr [nonnull] = slot_addr %s0
+  %b: ptr [nonnull] = slot_addr %s1
+  %c: ptr [nonnull] = slot_addr %s2
+  %word: i64 = const.i64 578437695752307201
+  store %a, %word, align 8
+  store %b, %zero, align 8
+  store %c, %zero, align 8
+  jmp bb1
+bb1:
+  %i: i64 = phi [bb0: %zero], [bb2: %i2]
+  %more: i1 = icmp.ult %i, %n
+  br %more, bb2, bb3
+bb2:
+  %from: ptr = ptr_offset %a, %i
+  %to: ptr = ptr_offset %b, %i
+  %x: i8 = load %from, align 1
+  store %to, %x, align 1
+  %i2: i64 = add.wrap %i, %one
+  jmp bb1
+bb3:
+  jmp bb4
+bb4:
+  %j: i64 = phi [bb3: %zero], [bb5: %j2]
+  %again: i1 = icmp.ne %j, %i
+  br %again, bb5, bb6
+bb5:
+  %from2: ptr = ptr_offset %b, %j
+  %to2: ptr = ptr_offset %c, %j
+  %y: i8 = load %from2, align 1
+  store %to2, %y, align 1
+  %j2: i64 = add.wrap %j, %one
+  jmp bb4
+bb6:
+  %last: i64 = phi [bb4: %i]
+  %got: i64 = load %c, align 8
+  %some: i64 = add.wrap %got, %j
+  %out: i64 = add.wrap %some, %last
+  ret %out
+}
+"#
+}
+
+#[test]
+fn a_copy_bounded_by_the_counter_of_another_copy_uses_its_count() {
+    let text = chained();
+    assert_eq!(live_ops(&optimised_text(text), Opcode::Memcpy), 2);
+    let module = parse_module(text).unwrap();
+    for n in [0, 1, 5, 8] {
+        diff_check_pass(
+            &module,
+            &FillMemsetPass,
+            module.functions[0].id,
+            &[InterpValue::i64(n)],
+            config(&module),
+            InterpConfig::default(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn the_memory_routines_do_not_call_themselves() {
+    let copy = Loop::default().module();
+    let text = wz_ir::print_module(&copy);
+    for (name, copies) in [("memcpy", 0), ("memmove", 0), ("copy_all", 1)] {
+        let renamed = text.replace("@copy(", &format!("@{name}("));
+        assert_eq!(
+            live_ops(&optimised_text(&renamed), Opcode::Memcpy),
+            copies,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_target_verifies_and_copies() {
+    let text = wz_ir::print_module(&Loop::default().module());
+    for target in ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        let module = optimised_text(&text.replace("aarch64-apple-darwin", target));
+        assert_eq!(live_ops(&module, Opcode::Memcpy), 1, "{target}");
+    }
+}
+
+/// A buffer allocated in every round of an outer loop, which stores it for the next round at
+/// `publish_first` before the copy or after it.
+fn buffer_per_round(publish_first: bool) -> String {
+    let publish = "  store %holder, %raw, align 8\n";
+    let (before, after) = if publish_first {
+        (publish, "")
+    } else {
+        ("", publish)
+    };
+    format!(
+        r#"target = "aarch64-apple-darwin"
+extern func @__rust_alloc(i64, i64) -> ptr [cc=rust linkage=external vis=default]
+func @rounds(%holder: ptr [nonnull], %n: i64) -> i64 {{
+bb0:
+  %zero: i64 = const.i64 0
+  %one: i64 = const.i64 1
+  jmp bb1
+bb1:
+  %round: i64 = phi [bb0: %zero], [bb4: %round2]
+  %raw: ptr = call @__rust_alloc(%n, %one)
+{before}  %src: ptr = load %holder, align 8
+  jmp bb2
+bb2:
+  %i: i64 = phi [bb1: %zero], [bb3: %i2]
+  %more: i1 = icmp.ult %i, %n
+  br %more, bb3, bb4
+bb3:
+  %from: ptr = ptr_offset %src, %i
+  %to: ptr = ptr_offset %raw, %i
+  %x: i8 = load %from, align 1
+  store %to, %x, align 1
+  %i2: i64 = add.wrap %i, %one
+  jmp bb2
+bb4:
+{after}  %round2: i64 = add.wrap %round, %one
+  %go: i1 = icmp.ult %round2, %n
+  br %go, bb1, bb5
+bb5:
+  ret %round2
+}}
+"#
+    )
+}
+
+#[test]
+fn a_buffer_per_round_is_fresh_until_it_is_stored() {
+    let copies = |publish_first| {
+        live_ops(
+            &optimised_text(&buffer_per_round(publish_first)),
+            Opcode::Memcpy,
+        )
+    };
+    assert_eq!(copies(false), 1);
+    assert_eq!(copies(true), 0);
+}
+
+#[test]
+fn a_buffer_shared_by_all_rounds_is_not_fresh_once_stored_after_the_copy() {
+    let text = buffer_per_round(false)
+        .replace(
+            "  %raw: ptr = call @__rust_alloc(%n, %one)\n",
+            "",
+        )
+        .replace(
+            "  jmp bb1\nbb1:",
+            "  %raw: ptr = call @__rust_alloc(%n, %one)\n  jmp bb1\nbb1:",
+        );
+    assert_eq!(live_ops(&optimised_text(&text), Opcode::Memcpy), 0);
+}
+
+#[test]
+fn a_null_exit_with_its_own_block_and_phi_goes_away() {
+    let split = Loop {
+        exit: "  ret %i\nbb5:\n  %at: i64 = phi [bb2: %i]\n  %out: i64 = add.wrap %at, %n\n  ret %out",
+        ..Loop::default()
+    };
+    let text = wz_ir::print_module(&split.module());
+    let own_exit = text.replacen("bb4, bb3", "bb5, bb3", 1);
+    assert_ne!(text, own_exit);
+    let module = optimised_text(&own_exit);
+    assert_eq!(live_ops(&module, Opcode::Memcpy), 1);
+    assert_eq!(live_ops(&module, Opcode::Branch), 0);
+}

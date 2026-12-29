@@ -13,6 +13,7 @@ use crate::analysis::{
 use crate::passes::util::{
     for_each_inst_value_use, replace_terminator_target, replace_use_in_inst, unlink_inst_clean,
 };
+use rustc_hash::FxHashMap;
 use wz_ir::CallTarget;
 
 const MAX_LOOP_BLOCKS: usize = 4;
@@ -167,6 +168,9 @@ pub(super) fn lower_copy_loops(
     module: Option<&Module>,
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
+    if is_copy_routine(&func.name) {
+        return false;
+    }
     let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
     let mut plans = Vec::new();
     let mut escapes = None;
@@ -182,6 +186,7 @@ pub(super) fn lower_copy_loops(
         }
     }
     let changed = !plans.is_empty();
+    resolve_counters(&mut plans);
     for plan in plans {
         lower_copy_loop(func, plan);
     }
@@ -189,6 +194,29 @@ pub(super) fn lower_copy_loops(
         func.recompute_cfg();
     }
     changed
+}
+
+/// Whether `name` is a copy routine that a `Memcpy` may be lowered to a call of.
+fn is_copy_routine(name: &str) -> bool {
+    name.contains("memcpy") || name.contains("memmove")
+}
+
+/// Replaces the counter of one planned loop by its count wherever another plan reads it, as
+/// when the first loop's final counter bounds the second loop.
+fn resolve_counters(plans: &mut [CopyPlan]) {
+    let counts: FxHashMap<ValueId, ValueId> =
+        plans.iter().map(|plan| (plan.iv, plan.count)).collect();
+    let resolve = |value: &mut ValueId| {
+        while let Some(&count) = counts.get(value) {
+            *value = count;
+        }
+    };
+    for plan in plans {
+        resolve(&mut plan.count);
+        for (_, value) in &mut plan.exit_phis {
+            resolve(value);
+        }
+    }
 }
 
 fn match_copy_loop(
