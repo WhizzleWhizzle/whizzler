@@ -1411,6 +1411,7 @@ fn inline_into_caller(
                     && !is_rodata_const_slice_loop
                     && !is_sret_const_helper && !is_sret_fwd_wrapper
                     && !is_small_leaf_switch
+                    && !(is_tiny_call_free_leaf && !callee_has_loop)
                     && (summary.max_switch_cases >= 6
                         || (summary.has_switch && callee_inst_count > 120)))
                     || is_single_caller_large_switch;
@@ -1639,6 +1640,7 @@ fn inline_into_caller(
                     cost_insts
                 };
                 let apply_multi_caller_penalty = !is_tiny_cold_call_leaf && !is_pure_simd_leaf
+                    && !(is_tiny_call_free_leaf && !callee_has_loop)
                     && !is_default_slot_leaf_hint
                     && !is_compact_hot_helper
                     && !is_small_rec_leaf_loop

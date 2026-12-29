@@ -3018,6 +3018,28 @@ fn try_combine_inst(
                     return Some(Action::ReplaceWithValue(b));
                 }
             }
+            // `Or(And(x, M), C) -> Or(x, C)` when `C` sets every bit that `M` clears.
+            if let Some((masked, set)) = cb.map(|c| (a, c)).or_else(|| ca.map(|c| (b, c)))
+                && let Some(def) = defining_inst(func, masked)
+                && def.op == Opcode::And
+            {
+                let and_ops = func.inst_raw_operands(&def);
+                let (x, y) = (ValueId::new(and_ops[0]), ValueId::new(and_ops[1]));
+                let kept = const_int_of(func, y)
+                    .map(|(m, _)| (x, m))
+                    .or_else(|| const_int_of(func, x).map(|(m, _)| (y, m)));
+                if let Some((source, keep)) = kept
+                    && (keep | set) & mask == mask
+                {
+                    return Some(Action::RewriteBinary {
+                        op: Opcode::Or,
+                        flags: InstFlags::NONE,
+                        lhs: source,
+                        rhs_const: set & mask,
+                        ty: res_ty,
+                    });
+                }
+            }
             // Nested constant mask collapse: `Or(Or(x, C1), C2) -> Or(x, C1 | C2)`.
             if let Some((inner_x, c1, c2)) = match_nested_const_binop(func, Opcode::Or, a, b, ca, cb) {
                 return Some(Action::RewriteBinary {

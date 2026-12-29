@@ -326,10 +326,18 @@ impl FrameLayout {
             cc,
             CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
         );
+        if l.has_calls && crate::regs::callee_saved_vregs_are_128bit(cc) {
+            for n in 8..=15 {
+                cs.insert(pv(n));
+            }
+        }
         for op in &l.vcode.ops {
             if let Operand::CallClobberSet(mask) = *op {
                 let mut destroyed = mask.intersection(abi_cs);
-                if !l.has_inline_asm && !mask.contains(px(19)) {
+                if !l.has_inline_asm
+                    && !mask.contains(px(19))
+                    && !crate::regs::callee_saved_vregs_are_128bit(cc)
+                {
                     for n in 8..=15 {
                         destroyed.remove(pv(n));
                     }

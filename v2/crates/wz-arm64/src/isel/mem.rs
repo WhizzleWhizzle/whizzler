@@ -1144,7 +1144,7 @@ impl Lower<'_> {
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let copy_max = if opt_speed {
             if !is_cold && const_byte == Some(0) {
-                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_MEMSET_MAX_OPT }
+                INLINE_MEMSET_ZERO_MAX_OPT
             } else if in_loop {
                 INLINE_MEMSET_MAX_OPT
             } else {
