@@ -326,8 +326,8 @@ pub(super) struct LowerCtx<'a> {
     pub fp_cmp_mask_cache: FxHashMap<(ValueId, bool), VReg>,
     /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
     pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
-    /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)`.
-    pub folded_cmp_loads: FxHashSet<ValueId>,
+    /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)` or scalar FP op.
+    pub folded_cmp_loads: FxHashSet<ValueId>, pub folded_fp_loads: FxHashSet<ValueId>,
     /// Same-block single-use scalar `Load` (`i8`/`i16`/`i32`) results folded directly into `SExt(..., i64)` (`movsx`/`movsxd`).
     pub folded_sext_loads: FxHashSet<ValueId>,
     /// Same-block single-use `Trunc(..., i8|i16|i32)` results folded directly into an immediately following `Store`.
@@ -459,7 +459,7 @@ pub(crate) fn lower_function_with_cfg(
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
-        folded_cmp_loads: FxHashSet::default(),
+        folded_cmp_loads: FxHashSet::default(), folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
         folded_increments: FxHashSet::default(),
@@ -905,7 +905,7 @@ impl<'a> LowerCtx<'a> {
             self.fused_select_conds.clear();
             self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
-            self.folded_cmp_loads.clear();
+            self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
             self.folded_increments.clear();
@@ -949,8 +949,8 @@ impl<'a> LowerCtx<'a> {
                 scalar::scalar_w3a::mark_fused_select_conds(self, &inst_ids);
                 simd_zext::mark_fused_simd_insts(self, &inst_ids);
                 let term_idx = inst_ids.len().saturating_sub(1);
-                let fused_branch_cond_pos =
-                    scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
+                let fused_branch_cond_pos = scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
+                scalar::fp_select::mark_folded_fp_loads(self, &inst_ids, fused_branch_cond_pos);
                 // Sink pure live-out `Add/Sub(v, imm32)` increments past later same-block uses of `v`
                 // (when the block ends in an unconditional `Jump`) so `v` dies before the increment
                 // and `wz-regalloc` can coalesce `new_v` directly into `v`'s register.
@@ -1215,7 +1215,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if inst.result.is_valid()
                         && (self.fused_select_conds.contains(&inst.result)
-                            || self.folded_cmp_loads.contains(&inst.result)
+                            || self.folded_cmp_loads.contains(&inst.result) || self.folded_fp_loads.contains(&inst.result)
                             || self.folded_sext_loads.contains(&inst.result)
                             || self.folded_trunc_stores.contains(&inst.result)
                             || self.folded_increments.contains(&inst.result)

@@ -1632,24 +1632,15 @@ pub(super) fn emit_scalar_fp_const(
     Ok(())
 }
 
-/// Emits a 1-instruction RIP-relative constant scalar FP binary op (`(v)add/sub/mul/div/min/max{ss,sd}`).
-pub(super) fn emit_scalar_fp_imm(
+fn emit_scalar_fp_mem_raw(
     asm: &mut Assembler,
-    inst_id: Inst,
-    alloc: &AllocOutput,
     op: ScalarFpOp,
     double: bool,
-    bits: u64,
+    dst: VecReg,
+    src: VecReg,
+    mem: VecRm,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
-    let (src, _) = vec_op(alloc, inst_id, 0)?;
-    let (dst, _) = vec_op(alloc, inst_id, 1)?;
-    let lbl = if double {
-        asm.add_const_pool(8, bits.to_le_bytes().to_vec())
-    } else {
-        asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
-    };
-    let mem = VecRm::Mem(Mem::rip_label(lbl));
     if f.supports_avx() {
         match (op, double) {
             (ScalarFpOp::Add, true) => asm.vaddsd(dst, src, mem)?,
@@ -1664,7 +1655,7 @@ pub(super) fn emit_scalar_fp_imm(
             (ScalarFpOp::HwMin, false) => asm.vminss(dst, src, mem)?,
             (ScalarFpOp::HwMax, true) => asm.vmaxsd(dst, src, mem)?,
             (ScalarFpOp::HwMax, false) => asm.vmaxss(dst, src, mem)?,
-            _ => return Err(CodegenError::unsupported("ScalarFpImm op")),
+            _ => return Err(CodegenError::unsupported("ScalarFpMem op")),
         }
     } else {
         if dst != src {
@@ -1683,8 +1674,68 @@ pub(super) fn emit_scalar_fp_imm(
             (ScalarFpOp::HwMin, false) => asm.minss(dst, mem)?,
             (ScalarFpOp::HwMax, true) => asm.maxsd(dst, mem)?,
             (ScalarFpOp::HwMax, false) => asm.maxss(dst, mem)?,
-            _ => return Err(CodegenError::unsupported("ScalarFpImm op")),
+            _ => return Err(CodegenError::unsupported("ScalarFpMem op")),
         }
+    }
+    Ok(())
+}
+
+/// Emits a 1-instruction RIP-relative constant scalar FP binary op (`(v)add/sub/mul/div/min/max{ss,sd}`).
+pub(super) fn emit_scalar_fp_imm(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    op: ScalarFpOp,
+    double: bool,
+    bits: u64,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (src, _) = vec_op(alloc, inst_id, 0)?;
+    let (dst, _) = vec_op(alloc, inst_id, 1)?;
+    let lbl = if double {
+        asm.add_const_pool(8, bits.to_le_bytes().to_vec())
+    } else {
+        asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
+    };
+    emit_scalar_fp_mem_raw(asm, op, double, dst, src, VecRm::Mem(Mem::rip_label(lbl)), f)
+}
+
+/// Emits a 1-instruction memory-operand scalar FP binary op (`(v)add/sub/mul/div/min/max{ss,sd} mem, %xmm`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_scalar_fp_mem(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    frame: &FrameLayout,
+    op: ScalarFpOp,
+    double: bool,
+    addr: VAddr,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let mem = resolve_vaddr(addr, alloc, inst_id, frame)?;
+    let n = addr_op_count(addr);
+    let (src, _) = vec_op(alloc, inst_id, n)?;
+    let (dst, _) = vec_op(alloc, inst_id, n + 1)?;
+    emit_scalar_fp_mem_raw(asm, op, double, dst, src, VecRm::Mem(mem), f)
+}
+
+fn emit_ucomi_mem_raw(
+    asm: &mut Assembler,
+    double: bool,
+    lhs: VecReg,
+    mem: VecRm,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    if f.supports_avx() {
+        if double {
+            asm.vucomisd(lhs, mem)?;
+        } else {
+            asm.vucomiss(lhs, mem)?;
+        }
+    } else if double {
+        asm.ucomisd(lhs, mem)?;
+    } else {
+        asm.ucomiss(lhs, mem)?;
     }
     Ok(())
 }
@@ -1704,17 +1755,20 @@ pub(super) fn emit_ucomi_imm(
     } else {
         asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
     };
-    let mem = VecRm::Mem(Mem::rip_label(lbl));
-    if f.supports_avx() {
-        if double {
-            asm.vucomisd(lhs, mem)?;
-        } else {
-            asm.vucomiss(lhs, mem)?;
-        }
-    } else if double {
-        asm.ucomisd(lhs, mem)?;
-    } else {
-        asm.ucomiss(lhs, mem)?;
-    }
-    Ok(())
+    emit_ucomi_mem_raw(asm, double, lhs, VecRm::Mem(Mem::rip_label(lbl)), f)
+}
+
+/// Emits `(v)ucomi{ss,sd}` with a memory second operand.
+pub(super) fn emit_ucomi_mem(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    frame: &FrameLayout,
+    double: bool,
+    addr: VAddr,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let mem = resolve_vaddr(addr, alloc, inst_id, frame)?;
+    let (lhs, _) = vec_op(alloc, inst_id, addr_op_count(addr))?;
+    emit_ucomi_mem_raw(asm, double, lhs, VecRm::Mem(mem), f)
 }

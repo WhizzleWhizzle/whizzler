@@ -1777,14 +1777,10 @@ impl OptPipeline {
         // Run SLP after cold-slot promotion and array narrowing so wide
         // stores never inhibit scalar promotion of structures like VecDeque.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_function_then_cleanup(
-                SlpVectorizePass,
-                vec![
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                    Box::new(DseAdcePass),
-                ],
-            );
+            pipe.add_function_then_cleanup(SlpVectorizePass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(DseAdcePass)]);
+        }
+        if level == OptLevel::Aggressive {
+            pipe.add_function_then_cleanup(crate::passes::hoist_2d_row_ptrs::Hoist2dRowPtrsPass, vec![Box::new(GvnPass), Box::new(DseAdcePass)]);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
             pipe.add_module_pass(FastTailDispatchPass);

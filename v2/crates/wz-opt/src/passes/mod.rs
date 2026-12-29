@@ -25,6 +25,7 @@ mod gvn_loop_mem;
 mod gvn_overflow;
 pub mod heap_opt;
 mod hex_encode_simd;
+pub(crate) mod hoist_2d_row_ptrs;
 pub mod hot_split;
 mod hot_split_frameless;
 mod hot_split_sig;

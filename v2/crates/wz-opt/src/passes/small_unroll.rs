@@ -540,7 +540,7 @@ fn is_clonable_cold_terminal_block(
             && func
                 .block_insts(unwind)
                 .next()
-                .is_some_and(|i| func.insts[i.index()].op == Opcode::LandingPad);
+                .is_some_and(|i| matches!(func.insts[i.index()].op, Opcode::LandingPad | Opcode::CleanupPad));
     }
     if !matches!(term_op, Opcode::Unreachable | Opcode::Trap) {
         return false;
@@ -918,11 +918,13 @@ fn analyze_loop(
         }
     } else if trip > NORMAL_TRIP
         && !late
-        && !(lp.children.is_empty()
+        && !((lp.children.is_empty()
             && cold_tiers.tier(hdr) == Tier::Hot
             && total_insts * trip <= 288
             && matches!(arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && (reverse_product::matches(func, lp, iv) || bit_scan::matches(func, lp, iv)))
+            || (cold_tiers.tier(hdr) == Tier::Hot
+                && dispatch::wants_extended_unroll(func, lp, iv, total_insts, trip)))
     {
         let iv = hdr_phis[iv_idx].1;
         if total_insts.saturating_mul(trip) > MAX_DIV_EXPANSION

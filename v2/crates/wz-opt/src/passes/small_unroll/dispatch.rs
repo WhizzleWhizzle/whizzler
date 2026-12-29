@@ -91,3 +91,49 @@ pub(crate) fn late_unroll(
     }
     false
 }
+
+/// Returns `true` when an innermost nested hot constant-trip loop (`9..=16`) contains an
+/// IV-indexed shift (`Shl`/`LShr`/`AShr` by `iv` or `iv ± const`, turning variable shifts
+/// into immediates and exposing invariant loads/divisions and SLP vectorization).
+pub(super) fn wants_extended_unroll(
+    func: &Function,
+    lp: &LoopInfo,
+    iv: ValueId,
+    total_insts: usize,
+    trip: usize,
+) -> bool {
+    if !lp.children.is_empty() || lp.parent.is_none() || total_insts.saturating_mul(trip) > 448 {
+        return false;
+    }
+    let is_iv_shift_amt = |v: ValueId| -> bool {
+        if v == iv {
+            return true;
+        }
+        let Some(m) = func.value_meta(v) else {
+            return false;
+        };
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let i = &func.insts[m.def as usize];
+        if !matches!(i.op, Opcode::Add | Opcode::Sub) {
+            return false;
+        }
+        let ops = func.inst_raw_operands(i);
+        ops.len() >= 2
+            && ((ops[0] == iv.raw() && const_int_of(func, ValueId::new(ops[1])).is_some())
+                || (i.op == Opcode::Add
+                    && ops[1] == iv.raw()
+                    && const_int_of(func, ValueId::new(ops[0])).is_some()))
+    };
+    lp.blocks.iter().any(|&bb| {
+        func.block_insts(bb).any(|id| {
+            let inst = &func.insts[id.index()];
+            if matches!(inst.op, Opcode::Shl | Opcode::LShr | Opcode::AShr) {
+                let ops = func.inst_raw_operands(inst);
+                return ops.len() >= 2 && is_iv_shift_amt(ValueId::new(ops[1]));
+            }
+            false
+        })
+    })
+}

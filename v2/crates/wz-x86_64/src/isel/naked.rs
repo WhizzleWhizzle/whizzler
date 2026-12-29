@@ -87,6 +87,7 @@ pub(super) fn lower_naked_function(
         fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(),
+        folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
         folded_increments: FxHashSet::default(),

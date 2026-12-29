@@ -1,7 +1,8 @@
 //! Pure-XMM `f32`/`f64` `Select` lowering (`HwMin`/`HwMax`, `ScalarFpCmpMask` + `ScalarFpBlend`)
 //! and zero-extending `And` mask lowering (`movl`/`movzbl`/`movzwl`).
 
-use wz_ir::{ConstData, FCmpPred, ICmpPred, Opcode, TypeId, ValueFlags, ValueId};
+use rustc_hash::FxHashSet;
+use wz_ir::{ConstData, FCmpPred, ICmpPred, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
@@ -58,8 +59,147 @@ pub(super) fn nonzero_fp_const_bits(
     (bits != 0).then_some(bits)
 }
 
-/// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a non-zero
-/// `ConstFloat` operand into a 1-instruction RIP-relative memory-operand `ScalarFpImm`.
+/// Marks single-use same-block non-volatile `f32`/`f64` `Load`s eligible to fold directly
+/// into a subsequent `FAdd`/`FSub`/`FMul`/`FDiv`/`FCmp` as `ScalarFpMem` / `UcomiMem`.
+pub(in super::super) fn mark_folded_fp_loads(
+    ctx: &mut LowerCtx<'_>,
+    inst_ids: &[InstId],
+    fused_branch_cond_pos: Option<usize>,
+) {
+    if ctx.features.supports_avx512() || !ctx.func.meta.opt_level.is_optimized() {
+        return;
+    }
+    let term_idx = inst_ids.len().saturating_sub(1);
+    let mut used_consumers: FxHashSet<ValueId> = FxHashSet::default();
+    let is_safe_mid = |inst: wz_ir::Inst| -> bool {
+        matches!(
+            inst.op,
+            Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstVec
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal
+                | Opcode::PtrOffset
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Xor
+                | Opcode::Shl
+                | Opcode::LShr
+                | Opcode::AShr
+                | Opcode::Neg
+                | Opcode::Not
+                | Opcode::ICmp
+                | Opcode::FCmp
+                | Opcode::FAdd
+                | Opcode::FSub
+                | Opcode::FMul
+                | Opcode::FDiv
+                | Opcode::FNeg
+                | Opcode::FAbs
+                | Opcode::FSqrt
+                | Opcode::Select
+                | Opcode::Trunc
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Bitcast
+                | Opcode::SIToFP
+                | Opcode::UIToFP
+                | Opcode::FPTrunc
+                | Opcode::FPExt
+                | Opcode::PtrToInt
+                | Opcode::IntToPtr
+        ) || (inst.op == Opcode::Load && !inst.flags.contains(InstFlags::VOLATILE))
+    };
+
+    // Walk backwards so `FMul(load1, load2)` folds `load2` (closest to the consumer).
+    for pos in (0..inst_ids.len()).rev() {
+        let inst = ctx.func.insts[inst_ids[pos].index()];
+        if inst.op != Opcode::Load
+            || inst.flags.contains(InstFlags::VOLATILE)
+            || !inst.result.is_valid()
+            || ctx.total_uses.get(inst.result.index()).copied().unwrap_or(2) != 1
+        {
+            continue;
+        }
+        let ty = ctx.result_ty(inst);
+        let double = match ty {
+            TypeId::F64 => true,
+            TypeId::F32 => false,
+            _ => continue,
+        };
+        let lv = inst.result;
+        let end_k = (pos + 9).min(inst_ids.len());
+        for k in (pos + 1)..end_k {
+            let u = ctx.func.insts[inst_ids[k].index()];
+            let uops = ctx.func.inst_raw_operands(&u);
+            let uses_lv = uops.iter().any(|&w| w == lv.raw());
+            if !uses_lv {
+                if !is_safe_mid(u) {
+                    break;
+                }
+                continue;
+            }
+            if !u.result.is_valid() || used_consumers.contains(&u.result) || uops.len() < 2 {
+                break;
+            }
+            let (a, b) = (ValueId::new(uops[0]), ValueId::new(uops[1]));
+            if a == b {
+                break;
+            }
+            let ok = match u.op {
+                Opcode::FAdd | Opcode::FMul => {
+                    let other = if b == lv { a } else { b };
+                    nonzero_fp_const_bits(ctx, other, double).is_none()
+                }
+                Opcode::FSub | Opcode::FDiv => b == lv,
+                Opcode::FCmp if !ctx.fused_select_conds.contains(&u.result) => {
+                    let used_by_select = ((k + 1)..inst_ids.len()).any(|m| {
+                        let mi = ctx.func.insts[inst_ids[m].index()];
+                        mi.op == Opcode::Select
+                            && ctx
+                                .func
+                                .inst_raw_operands(&mi)
+                                .first()
+                                .copied()
+                                == Some(u.result.raw())
+                    });
+                    let safe_branch = Some(k) != fused_branch_cond_pos
+                        || ((k + 1)..term_idx)
+                            .all(|m| is_safe_mid(ctx.func.insts[inst_ids[m].index()]));
+                    !used_by_select
+                        && safe_branch
+                        && FCmpPred::from_u16(u.aux).is_some_and(|pred| match pred {
+                            FCmpPred::Olt | FCmpPred::Ole | FCmpPred::Ugt | FCmpPred::Uge => {
+                                a == lv && nonzero_fp_const_bits(ctx, b, double).is_none()
+                            }
+                            FCmpPred::Ogt
+                            | FCmpPred::Oge
+                            | FCmpPred::Ult
+                            | FCmpPred::Ule
+                            | FCmpPred::Ord
+                            | FCmpPred::Uno => b == lv,
+                            FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => {
+                                b == lv && nonzero_fp_const_bits(ctx, a, double).is_none()
+                            }
+                        })
+                }
+                _ => false,
+            };
+            if ok {
+                ctx.folded_fp_loads.insert(lv);
+                used_consumers.insert(u.result);
+            }
+            break;
+        }
+    }
+}
+
+/// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a folded
+/// single-use `Load` (`ScalarFpMem`) or non-zero `ConstFloat` (`ScalarFpImm`).
 pub(super) fn try_lower_scalar_fp_imm(
     ctx: &mut LowerCtx<'_>,
     fp_op: ScalarFpOp,
@@ -78,6 +218,33 @@ pub(super) fn try_lower_scalar_fp_imm(
             | ScalarFpOp::HwMax
     ) {
         return Ok(false);
+    }
+    let mem_folded = if ctx.folded_fp_loads.contains(&rhs_v) {
+        Some((lhs_v, rhs_v))
+    } else if matches!(fp_op, ScalarFpOp::Add | ScalarFpOp::Mul)
+        && ctx.folded_fp_loads.contains(&lhs_v)
+    {
+        Some((rhs_v, lhs_v))
+    } else {
+        None
+    };
+    if let Some((reg_v, load_v)) = mem_folded
+        && let Some(load_def) = ctx.same_block_def(load_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut ops) = ctx.lower_addr(ptr)?;
+        let a = ctx.val_reg(reg_v)?;
+        let reg_idx = ops.len();
+        ops.push(use_any(a));
+        ops.push(if ctx.features.supports_avx() {
+            def_any(dst)
+        } else {
+            def_tied(dst, reg_idx)
+        });
+        ctx.vcode
+            .push_inst(MKind::ScalarFpMem { op: fp_op, double, addr }, &ops);
+        return Ok(true);
     }
     let folded = if let Some(bits) = nonzero_fp_const_bits(ctx, rhs_v, double) {
         Some((lhs_v, bits))
@@ -108,13 +275,24 @@ pub(super) fn try_lower_scalar_fp_imm(
     Ok(true)
 }
 
-/// Emits `(v)ucomi{ss,sd}` folding a non-zero `ConstFloat` second operand into `UcomiImm`.
+/// Emits `(v)ucomi{ss,sd}` folding a single-use `Load` (`UcomiMem`) or non-zero `ConstFloat` (`UcomiImm`).
 pub(super) fn emit_ucomi_vals(
     ctx: &mut LowerCtx<'_>,
     double: bool,
     first_v: ValueId,
     second_v: ValueId,
 ) -> Result<(), CodegenError> {
+    if ctx.folded_fp_loads.contains(&second_v)
+        && let Some(load_def) = ctx.same_block_def(second_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut ops) = ctx.lower_addr(ptr)?;
+        let a = ctx.val_reg(first_v)?;
+        ops.push(use_any(a));
+        ctx.vcode.push_inst(MKind::UcomiMem { double, addr }, &ops);
+        return Ok(());
+    }
     let a = ctx.val_reg(first_v)?;
     if let Some(bits) = nonzero_fp_const_bits(ctx, second_v, double) {
         ctx.vcode

@@ -975,8 +975,12 @@ pub enum MKind {
     ScalarFpConst { double: bool, bits: u64 },
     /// Scalar FP binary op with RIP-relative constant RHS (`(v)add/sub/mul/div/min/max{ss,sd} .LCPI(%rip), %xmm`).
     ScalarFpImm { op: ScalarFpOp, double: bool, bits: u64 },
+    /// Scalar FP binary op with memory RHS (`(v)add/sub/mul/div/min/max{ss,sd} mem, %xmm`).
+    ScalarFpMem { op: ScalarFpOp, double: bool, addr: VAddr },
     /// Scalar FP comparison with RIP-relative constant RHS (`(v)ucomi{ss,sd} .LCPI(%rip), %xmm`).
     UcomiImm { double: bool, bits: u64 },
+    /// Scalar FP comparison with memory RHS (`(v)ucomi{ss,sd} mem, %xmm`).
+    UcomiMem { double: bool, addr: VAddr },
 
     // --- Runtime Feature Probe, AVX Hygiene & Allocator Pseudos ---
     /// Dynamic `cpuid` (and optional `xgetbv` for `XCR0`) feature verification probe (`07-wz-x86_64.md` §2.2).
@@ -1181,7 +1185,8 @@ impl MKind {
             | MKind::LeaMem { addr }
             | MKind::VecLoad { addr, .. }
             | MKind::VecLoadZext { addr, .. }
-            | MKind::VecStore { addr, .. } => Some(addr),
+            | MKind::VecStore { addr, .. }
+            | MKind::ScalarFpMem { addr, .. } | MKind::UcomiMem { addr, .. } => Some(addr),
             _ => None,
         }
     }
@@ -1638,7 +1643,7 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         MKind::Cmp { .. }
         | MKind::CmpMemImm { .. }
         | MKind::Test { .. }
-        | MKind::Ucomi { .. } | MKind::UcomiImm { .. }
+        | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
         | MKind::RestoreCarry { .. } => true,

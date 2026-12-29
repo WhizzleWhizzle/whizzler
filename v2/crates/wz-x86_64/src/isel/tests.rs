@@ -1145,3 +1145,66 @@ fn peels_shift_count_mask_fuses_and_test_and_folds_cross_block_scaled_index() {
         lowered.vcode.insts
     );
 }
+
+#[test]
+fn folds_single_use_fp_loads_into_scalar_fp_mem_and_ucomi_mem() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = wz_ir::ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "dot_cmp",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::F64],
+        vec![TypeId::F64],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let idx = fb.param(2);
+        let acc = fb.param(3);
+        let entry = fb.create_block();
+        let hi = fb.create_block();
+        let lo = fb.create_block();
+        fb.switch_to_block(entry);
+        let c3 = fb.const_int(TypeId::I64, 3);
+        let off = fb.binop(Opcode::Shl, InstFlags::NONE, idx, c3);
+        let pa = fb.ptr_offset(a, off);
+        let pb = fb.ptr_offset(b, off);
+        let va = fb.load(pa, TypeId::F64, 8);
+        let vb = fb.load(pb, TypeId::F64, 8);
+        let prod = fb.binop(Opcode::FMul, InstFlags::NONE, va, vb);
+        let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, acc, prod);
+        let vc = fb.load(pa, TypeId::F64, 8);
+        let gt = fb.fcmp(wz_ir::FCmpPred::Ogt, sum, vc);
+        fb.branch(gt, hi, lo);
+        fb.switch_to_block(hi);
+        fb.ret(&[sum]);
+        fb.switch_to_block(lo);
+        fb.ret(&[acc]);
+        fb.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(fid).unwrap().meta.opt_level = wz_target::OptLevel::Aggressive;
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::ScalarFpMem {
+                op: crate::vcode::ScalarFpOp::Mul,
+                double: true,
+                ..
+            }
+        )),
+        "expected FMul(load, load) to fold RHS load into ScalarFpMem: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::UcomiMem { double: true, .. })),
+        "expected FCmp(sum, load) to fold RHS load into UcomiMem: {:?}",
+        lowered.vcode.insts
+    );
+}

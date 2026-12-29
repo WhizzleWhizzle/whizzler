@@ -589,17 +589,51 @@ pub(crate) fn emit_function_detailed(
             }
 
             let effective_kind;
-            let kind_ref = if inst_idx + 1 == blk.end
-                && let Some((eff_taken, eff_not_taken)) =
-                    jcc_promoted_override[bi].or(jcc_trampoline_override[bi])
-                && let MKind::Jcc { cc, .. } = minst.kind
-            {
-                effective_kind = MKind::Jcc {
-                    cc,
-                    taken: eff_taken,
-                    not_taken: eff_not_taken,
-                };
-                &effective_kind
+            let can_thread = inst_idx + 1 == blk.end
+                && !is_fast_ret_block
+                && shrink_wrap.is_none()
+                && alloc
+                    .peek_edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id))
+                    .is_empty();
+            let kind_ref = if inst_idx + 1 == blk.end {
+                match minst.kind {
+                    MKind::Jcc {
+                        cc,
+                        taken,
+                        not_taken,
+                    } => {
+                        let ov = jcc_promoted_override[bi].or(jcc_trampoline_override[bi]);
+                        let (base_t, base_nt) = ov.unwrap_or((taken, not_taken));
+                        if can_thread {
+                            let res_t = resolve_empty_jmp(base_t);
+                            let res_nt = resolve_empty_jmp(base_nt);
+                            effective_kind = if res_t == res_nt {
+                                MKind::Jmp { target: res_t }
+                            } else {
+                                // Never break a fallthrough target into an out-of-line jump.
+                                let eff_t = if Some(base_t) == next_block { base_t } else { res_t };
+                                let eff_nt = if Some(base_nt) == next_block { base_nt } else { res_nt };
+                                MKind::Jcc { cc, taken: eff_t, not_taken: eff_nt }
+                            };
+                            &effective_kind
+                        } else if let Some((eff_taken, eff_not_taken)) = ov {
+                            effective_kind = MKind::Jcc { cc, taken: eff_taken, not_taken: eff_not_taken };
+                            &effective_kind
+                        } else {
+                            &minst.kind
+                        }
+                    }
+                    MKind::Jmp { target } if can_thread => {
+                        let eff_t = resolve_empty_jmp(target);
+                        if Some(target) != next_block && eff_t != target {
+                            effective_kind = MKind::Jmp { target: eff_t };
+                            &effective_kind
+                        } else {
+                            &minst.kind
+                        }
+                    }
+                    _ => &minst.kind,
+                }
             } else {
                 &minst.kind
             };
