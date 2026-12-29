@@ -38,27 +38,19 @@ pub(super) fn emit_simd_inst(
         MKind::VecConst { width, bytes } => {
             let (dst, _) = vec_op(alloc, inst_id, 0)?;
             let n = width.bytes() as usize;
-            if bytes[..n].iter().all(|&b| b == 0) {
-                emit_vec_zero(asm, *width, dst, f)?;
-            } else {
-                emit_vec_load_pool(asm, *width, dst, bytes[..n].to_vec(), f)?;
-            }
+            if bytes[..n].iter().all(|&b| b == 0) { emit_vec_zero(asm, *width, dst, f)?; }
+            else { emit_vec_load_pool(asm, *width, dst, bytes[..n].to_vec(), f)?; }
             Ok(true)
         }
-        MKind::VecLoad { width, aligned, addr } => {
-            let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?;
-            emit_vec_load(asm, *width, *aligned, dst, mem, f)?; Ok(true)
-        }
+        MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
+        MKind::ScalarFpImm { op, double, bits } => { simd_ext::emit_scalar_fp_imm(asm, inst_id, alloc, *op, *double, *bits, f)?; Ok(true) }
+        MKind::UcomiImm { double, bits } => { simd_ext::emit_ucomi_imm(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
+        MKind::VecLoad { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_load(asm, *width, *aligned, dst, mem, f)?; Ok(true) }
         MKind::VecLoadZext { width, src_lane, dst_lane, addr } => { simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?; Ok(true) }
         MKind::VecShiftImm { op, width, lane, imm } => { simd_ext::emit_vec_shift_imm(asm, inst_id, alloc, *op, *width, *lane, *imm, f)?; Ok(true) }
-        MKind::ScalarFpCmpMask { imm, double } => { simd_ext::emit_scalar_fp_cmp_mask(asm, inst_id, alloc, *imm, *double, f)?; Ok(true) }
+        MKind::ScalarFpCmpMask { imm, double, rhs_bits } => { simd_ext::emit_scalar_fp_cmp_mask(asm, inst_id, alloc, *imm, *double, *rhs_bits, f)?; Ok(true) }
         MKind::ScalarFpBlend { double, zero_arm } => { simd_ext::emit_scalar_fp_blend(asm, inst_id, alloc, *double, *zero_arm, f)?; Ok(true) }
-        MKind::VecStore { width, aligned, addr } => {
-            let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?;
-            let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?;
-            emit_vec_store(asm, *width, *aligned, mem, src, f)?;
-            Ok(true)
-        }
+        MKind::VecStore { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_store(asm, *width, *aligned, mem, src, f)?; Ok(true) }
         MKind::VecMaskedLoad { width, lane } => {
             let ptr = gpr_op(alloc, inst_id, 0)?;
             let (mask, _) = vec_op(alloc, inst_id, 1)?;

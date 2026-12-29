@@ -95,12 +95,15 @@ fn concrete(f: &Function, iv: ValueId, mut work: Vec<ValueId>) -> bool {
         if v == iv || !seen.insert(v) {
             continue;
         }
-        if seen.len() > 192 {
+        if seen.len() > 512 {
             return false;
         }
-        if f.value_meta(v)
-            .is_some_and(|m| m.flags.contains(ValueFlags::NO_UNDEF))
-        {
+        if f.value_meta(v).is_some_and(|m| {
+            m.flags.contains(ValueFlags::NO_UNDEF)
+                || (m.flags.contains(ValueFlags::IS_PARAM)
+                    && matches!(f.value_type(v), Some(F | I))
+                    && f.meta.calling_conv == wz_target::CallingConv::Rust)
+        }) {
             continue;
         }
         let Some(i) = def(f, v) else { return false };
@@ -110,11 +113,12 @@ fn concrete(f: &Function, iv: ValueId, mut work: Vec<ValueId>) -> bool {
         match i.op {
             ConstInt | ConstZero | ConstFloat | SRem | URem => continue,
             Load if f.value_type(v) == Some(F) => continue,
+            Phi if matches!(f.value_type(v), Some(F | I)) => {}
             Shl if const_int_of(f, ValueId::new(f.inst_raw_operands(&i)[1]))
                 .is_some_and(|(n, _)| n < 64)
                 && f.value_type(v) == Some(I) => {}
-            FAdd | FSub | FMul | FDiv | FNeg | FAbs | FCmp | Select | Mul | Add | Sub | SIToFP
-            | UIToFP | FPToSISat => {}
+            FAdd | FSub | FMul | FDiv | FNeg | FAbs | FCmp | Select | Mul | Add | Sub | Or
+            | And | Xor | SIToFP | UIToFP | FPToSISat => {}
             _ => return false,
         }
         for_each_inst_value_use(f, &i, |x| work.push(x));
@@ -131,47 +135,151 @@ fn gather(f: &mut Function, at: InstId, a: ValueId, b: ValueId) -> ValueId {
     }
 }
 
-pub(super) fn analyze(f: &Function, root: &Series, second: &Series) -> Option<[Lane; 2]> {
-    let uses = value_use_counts(f);
-    let [a, b] = [lane(f, root, &uses)?, lane(f, second, &uses)?];
-    // The second induction variable is about to be replaced with the first.
-    if ![(&a, root.iv), (&b, second.iv)]
-        .into_iter()
-        .all(|(l, iv)| concrete(f, iv, vec![l.init, l.scale, l.denom]))
-    {
+pub(super) fn analyze_many(f: &Function, series: &[&Series]) -> Option<Vec<Lane>> {
+    if series.len() < 2 {
         return None;
     }
-    Some([a, b])
+    let uses = value_use_counts(f);
+    let mut lanes = Vec::with_capacity(series.len());
+    for &s in series {
+        let l = lane(f, s, &uses)?;
+        if !concrete(f, s.iv, vec![l.init, l.scale, l.denom]) {
+            return None;
+        }
+        lanes.push(l);
+    }
+    Some(lanes)
 }
-pub(super) fn emit(f: &mut Function, root: &Series, [a, b]: [Lane; 2]) {
+
+pub(super) fn emit_many(f: &mut Function, root: &Series, lanes: Vec<Lane>) {
     use Opcode::*;
+    if expand_many(f, root, &lanes).is_some() {
+        return;
+    }
     let at = f.blocks[root.pre.index()].last_inst;
     let top = first_non_phi_inst(f, root.head).unwrap();
     let end = f.blocks[root.head.index()].last_inst;
-    let init = gather(f, at, a.init, b.init);
-    let scale = gather(f, at, a.scale, b.scale);
-    if expand(f, root, &[&a, &b], init, scale).is_some() {
-        return;
-    }
-    let term = before(f, top, Phi, V, &[root.pre.raw(), init.raw()], 0);
-    let sum = before(f, top, Phi, V, &[root.pre.raw(), init.raw()], 0);
-    let denom = gather(f, end, a.denom, b.denom);
-    let ratio = before(f, end, FDiv, V, &[scale.raw(), denom.raw()], 0);
-    let step = before(f, end, FMul, V, &[term.raw(), ratio.raw()], 0);
-    let total = before(f, end, FAdd, V, &[sum.raw(), step.raw()], 0);
-    add_edge(f, term, root.head, step);
-    add_edge(f, sum, root.head, total);
     let mut outputs = FxHashMap::default();
-    outputs.insert(
-        a.total,
-        before(f, end, VecExtractLane, F, &[total.raw()], 0),
-    );
-    outputs.insert(
-        b.total,
-        before(f, end, VecExtractLane, F, &[total.raw()], 1),
-    );
+    let mut dead = Vec::new();
+    for [a, b] in lanes.as_chunks::<2>().0 {
+        let init = gather(f, at, a.init, b.init);
+        let scale = gather(f, at, a.scale, b.scale);
+        let term = before(f, top, Phi, V, &[root.pre.raw(), init.raw()], 0);
+        let sum = before(f, top, Phi, V, &[root.pre.raw(), init.raw()], 0);
+        let denom = gather(f, end, a.denom, b.denom);
+        let ratio = before(f, end, FDiv, V, &[scale.raw(), denom.raw()], 0);
+        let step = before(f, end, FMul, V, &[term.raw(), ratio.raw()], 0);
+        let total = before(f, end, FAdd, V, &[sum.raw(), step.raw()], 0);
+        add_edge(f, term, root.head, step);
+        add_edge(f, sum, root.head, total);
+        outputs.insert(
+            a.total,
+            before(f, end, VecExtractLane, F, &[total.raw()], 0),
+        );
+        outputs.insert(
+            b.total,
+            before(f, end, VecExtractLane, F, &[total.raw()], 1),
+        );
+        dead.extend_from_slice(&a.remove);
+        dead.extend_from_slice(&b.remove);
+    }
+    if !outputs.is_empty() {
+        batch_replace_uses(f, &outputs);
+        batch_unlink_insts_clean(f, &dead);
+    }
+}
+
+fn expand_many(f: &mut Function, root: &Series, lanes: &[Lane]) -> Option<()> {
+    use Opcode::*;
+    if root.end - root.begin > 12 || lanes.is_empty() {
+        return None;
+    }
+    let denoms = (root.begin..root.end)
+        .map(|n| {
+            let x = divisor(f, lanes[0].denom, root.iv, n as u64)?;
+            for l in &lanes[1..] {
+                if x != divisor(f, l.denom, root.iv, n as u64)? {
+                    return None;
+                }
+            }
+            Some(x)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let end = f.blocks[root.head.index()].last_inst;
+    let dead: Vec<_> = f
+        .block_insts(root.head)
+        .take_while(|&id| id != end)
+        .collect();
+    let mut uses = value_use_counts(f);
+    for id in f.block_insts(root.head) {
+        for_each_inst_value_use(f, &f.insts[id.index()], |v| uses[v.index()] -= 1);
+    }
+    // Eliminating the loop must not drop any live-outs, including the IV.
+    if dead.iter().any(|id| {
+        let v = f.insts[id.index()].result;
+        !v.is_valid() || (lanes.iter().all(|l| v != l.total) && uses[v.index()] != 0)
+    }) {
+        return None;
+    }
+    let at = f.blocks[root.pre.index()].last_inst;
+    let scalar_denoms: Vec<ValueId> = denoms
+        .iter()
+        .map(|&d| fraction::factor(f, end, d))
+        .collect();
+    let vec_denoms: Vec<ValueId> = if lanes.len() >= 2 {
+        scalar_denoms
+            .iter()
+            .map(|&c| before(f, end, VecSplat, V, &[c.raw()], 0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut outputs = FxHashMap::default();
+    for chunk in lanes.chunks(2) {
+        let (ty, init, scale, dens) = if let [a, b] = chunk {
+            (
+                V,
+                gather(f, at, a.init, b.init),
+                gather(f, at, a.scale, b.scale),
+                vec_denoms.as_slice(),
+            )
+        } else {
+            let a = &chunk[0];
+            (F, a.init, a.scale, scalar_denoms.as_slice())
+        };
+        let ratios: Vec<ValueId> = dens
+            .iter()
+            .map(|&den| before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0))
+            .collect();
+        let (mut term, mut sum) = (init, init);
+        for ratio in ratios {
+            term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
+            sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+        }
+        for (n, l) in chunk.iter().enumerate() {
+            outputs.insert(
+                l.total,
+                if ty == F {
+                    sum
+                } else {
+                    before(f, end, VecExtractLane, F, &[sum.raw()], n as u16)
+                },
+            );
+        }
+    }
+    let (ops_start, ops_len) = f.push_operands(&[root.out.raw()]);
+    f.insts[end.index()] = Inst {
+        op: Jump,
+        flags: InstFlags::NONE,
+        result: ValueId::INVALID,
+        ops_start,
+        ops_len,
+        aux: 0,
+    };
+    f.branch_weights.retain(|&(b, _, _)| b != root.head);
     batch_replace_uses(f, &outputs);
-    batch_unlink_insts_clean(f, &[a.remove, b.remove].concat());
+    batch_unlink_insts_clean(f, &dead);
+    Some(())
 }
 // Evaluate only wrapping i64 expressions rooted at the counted IV. Keep the
 // work bounded even for expression DAGs with shared subexpressions.
@@ -200,6 +308,7 @@ fn divisor(f: &Function, v: ValueId, iv: ValueId, index: u64) -> Option<f64> {
             Opcode::Add => Some(a.wrapping_add(b)),
             Opcode::Sub => Some(a.wrapping_sub(b)),
             Opcode::Mul => Some(a.wrapping_mul(b)),
+            Opcode::Or => Some(a | b),
             Opcode::Shl if b < 64 => Some(a << b),
             _ => None,
         }

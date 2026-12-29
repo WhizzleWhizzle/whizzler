@@ -231,10 +231,13 @@ fn combine(f: &mut Function, root: Series, others: Vec<(Series, Vec<InstId>)>) {
     // Leave the old exit edges in place for live-outs and PHIs. Reusing
     // the first IV lets ordinary CSE share divisor computations without
     // changing rounding or reassociating any of the floating-point sums.
-    let packed = if let [(second, _)] = others.as_slice() {
-        pair::analyze(f, &root, second)
-    } else {
-        None
+    let packed = {
+        let mut group = Vec::with_capacity(1 + others.len());
+        group.push(&root);
+        for (s, _) in &others {
+            group.push(s);
+        }
+        pair::analyze_many(f, &group)
     };
     let pre_end = f.blocks[root.pre.index()].last_inst;
     let body_end = f.blocks[root.head.index()].last_inst;
@@ -276,7 +279,7 @@ fn combine(f: &mut Function, root: Series, others: Vec<(Series, Vec<InstId>)>) {
     batch_replace_uses(f, &replace);
     batch_unlink_insts_clean(f, &dead);
     if let Some(lanes) = packed {
-        pair::emit(f, &root, lanes);
+        pair::emit_many(f, &root, lanes);
     }
 }
 

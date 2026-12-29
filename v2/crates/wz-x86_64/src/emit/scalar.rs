@@ -488,7 +488,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }
-        | MKind::VecConst { .. } => Err(CodegenError::new(format!(
+        | MKind::VecConst { .. } | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. } | MKind::UcomiImm { .. } => Err(CodegenError::new(format!(
             "wz-x86_64: SIMD instruction {kind:?} was not handled by emit::simd"
         ))),
     }

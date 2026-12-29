@@ -303,44 +303,18 @@ fn lower_const_float(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenEr
         TypeId::F16 => return super::f16::lower_const_f16(ctx, dst, bits as u16),
         TypeId::F32 => {
             let raw = bits as u32;
-            if raw == 0 {
-                ctx.vcode.push_inst(
-                    MKind::VecConst {
-                        width: VecWidth::V128,
-                        bytes: Box::new([0u8; 64]),
-                    },
-                    &[def_any(dst)],
-                );
-            } else {
-                let tmp = ctx.materialize_const(GprSize::B32, u64::from(raw));
-                ctx.vcode.push_inst(
-                    MKind::ScalarCvt {
-                        kind: ScalarCvtKind::GprToXmm32,
-                    },
-                    &[use_any(tmp), def_any(dst)],
-                );
-            }
+            ctx.vcode.push_inst(
+                MKind::ScalarFpConst { double: false, bits: u64::from(raw) },
+                &[def_any(dst)],
+            );
             ctx.vcode.set_remat(dst, RematKind::ConstF32(raw));
         }
         TypeId::F64 => {
             let raw = bits as u64;
-            if raw == 0 {
-                ctx.vcode.push_inst(
-                    MKind::VecConst {
-                        width: VecWidth::V128,
-                        bytes: Box::new([0u8; 64]),
-                    },
-                    &[def_any(dst)],
-                );
-            } else {
-                let tmp = ctx.materialize_const(GprSize::B64, raw);
-                ctx.vcode.push_inst(
-                    MKind::ScalarCvt {
-                        kind: ScalarCvtKind::GprToXmm64,
-                    },
-                    &[use_any(tmp), def_any(dst)],
-                );
-            }
+            ctx.vcode.push_inst(
+                MKind::ScalarFpConst { double: true, bits: raw },
+                &[def_any(dst)],
+            );
             ctx.vcode.set_remat(dst, RematKind::ConstF64(raw));
         }
         other => return Err(CodegenError::unsupported(&format!("ConstFloat {other}"))),
@@ -3765,17 +3739,13 @@ fn lower_scalar_fp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             ],
         );
     } else {
-        let a = ctx.val_reg(ValueId::new(ops[0]))?;
-        let b = ctx.val_reg(ValueId::new(ops[1]))?;
-        let d = if ctx.features.supports_avx() {
-            def_any(dst)
-        } else {
-            def_tied(dst, 0)
-        };
-        ctx.vcode.push_inst(
-            MKind::ScalarFp { op: fp_op, double },
-            &[use_any(a), use_any(b), d],
-        );
+        let (a_v, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if fp_select::try_lower_scalar_fp_imm(ctx, fp_op, double, a_v, b_v, dst)? {
+            return Ok(());
+        }
+        let (a, b) = (ctx.val_reg(a_v)?, ctx.val_reg(b_v)?);
+        let d = if ctx.features.supports_avx() { def_any(dst) } else { def_tied(dst, 0) };
+        ctx.vcode.push_inst(MKind::ScalarFp { op: fp_op, double }, &[use_any(a), use_any(b), d]);
     }
     Ok(())
 }
@@ -4068,15 +4038,8 @@ pub(super) fn try_emit_scalar_fcmp_single_cc_flags(
         FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => return Ok(None),
     };
     ctx.flush_carry_before_clobber();
-    let a = ctx.val_reg(lhs_v)?;
-    let b = ctx.val_reg(rhs_v)?;
-    if swap {
-        ctx.vcode
-            .push_inst(MKind::Ucomi { double }, &[use_any(b), use_any(a)]);
-    } else {
-        ctx.vcode
-            .push_inst(MKind::Ucomi { double }, &[use_any(a), use_any(b)]);
-    }
+    let (first_v, second_v) = if swap { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
+    fp_select::emit_ucomi_vals(ctx, double, first_v, second_v)?;
     Ok(Some(cc))
 }
 
@@ -4094,10 +4057,11 @@ fn lower_fcmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let double = fp_is_double(ctx.val_ty(lhs_v))?;
     let pred = FCmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid FCmpPred".to_owned()))?;
-    let a = ctx.val_reg(lhs_v)?;
-    let b = ctx.val_reg(rhs_v)?;
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(a), use_any(b)]);
+    // All remaining predicates (`Oeq`/`One`/`Ueq`/`Une`) are symmetric; put a ConstFloat second.
+    let (first_v, second_v) = if fp_select::nonzero_fp_const_bits(ctx, rhs_v, double).is_none()
+        && fp_select::nonzero_fp_const_bits(ctx, lhs_v, double).is_some()
+    { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
+    fp_select::emit_ucomi_vals(ctx, double, first_v, second_v)?;
     let (cc1, cc2, combine) = match pred {
         FCmpPred::Oeq => (Cc::E, Cc::Np, AluOp::And),
         FCmpPred::One => (Cc::Ne, Cc::Np, AluOp::And),
@@ -4462,27 +4426,18 @@ fn emit_fp_to_int_core(
 
 fn materialize_fp_const(ctx: &mut LowerCtx<'_>, double: bool, bits: u64) -> VReg {
     let dst = ctx.vcode.new_vreg(RegClass::Vec128);
-    if bits == 0 {
-        ctx.vcode.push_inst(
-            MKind::VecConst {
-                width: VecWidth::V128,
-                bytes: Box::new([0u8; 64]),
-            },
-            &[def_any(dst)],
-        );
-    } else {
-        let g = ctx.materialize_const(if double { GprSize::B64 } else { GprSize::B32 }, bits);
-        ctx.vcode.push_inst(
-            MKind::ScalarCvt {
-                kind: if double {
-                    ScalarCvtKind::GprToXmm64
-                } else {
-                    ScalarCvtKind::GprToXmm32
-                },
-            },
-            &[use_any(g), def_any(dst)],
-        );
-    }
+    ctx.vcode.push_inst(
+        MKind::ScalarFpConst { double, bits },
+        &[def_any(dst)],
+    );
+    ctx.vcode.set_remat(
+        dst,
+        if double {
+            RematKind::ConstF64(bits)
+        } else {
+            RematKind::ConstF32(bits as u32)
+        },
+    );
     dst
 }
 

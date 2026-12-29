@@ -111,12 +111,13 @@ fn exercise_len(count: usize, shape: Shape, trips: u128) {
         .filter(|bb| f.insts[f.blocks[bb.index()].last_inst.index()].op == Opcode::Branch)
         .count();
     if shape == Shape::Paired {
+        let groups = count.div_ceil(2);
         assert_eq!(
             (divisions, branches),
             if trips <= 12 {
-                (trips as usize, 0)
+                (groups * trips as usize, 0)
             } else {
-                (1, 1)
+                (groups, 1)
             }
         );
         assert!(f.block_insts(heads[0]).any(|id| {
@@ -158,6 +159,8 @@ fn leaves_mismatched_dependent_or_effectful_loops_separate() {
 fn paired_series_only_extract_the_finished_sums() {
     exercise(2, Shape::Paired);
     exercise_len(2, Shape::Paired, 13);
+    exercise(4, Shape::Paired);
+    exercise_len(4, Shape::Paired, 13);
 }
 
 #[test]

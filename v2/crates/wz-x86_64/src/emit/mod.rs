@@ -793,8 +793,10 @@ pub(crate) fn emit_function_detailed(
             } else if suppress_naked_term {
                 // Naked functions emit ONLY their `naked_asm!` body: zero compiler epilogue/`ret`
                 // and zero trailing `ud2`.
-            } else if matches!(kind_ref, MKind::MovImm { .. })
-                && remat::is_dead_mov_imm_in_block(vcode, alloc, inst_idx, blk.end)
+            } else if matches!(
+                kind_ref,
+                MKind::MovImm { .. } | MKind::ScalarFpConst { .. } | MKind::VecConst { .. }
+            ) && remat::is_dead_pure_const_in_block(vcode, alloc, inst_idx, blk.end)
             {
                 skipped_dead_mov = true;
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {

@@ -706,20 +706,19 @@ impl<'a> Allocator<'a> {
         !b.ranges.is_empty()
             && b.ranges.iter().all(|r| {
                 let vi = &a.vregs[r.vreg as usize];
+                let s = vi.occ.partition_point(|o| o.0 < r.from);
+                let e = vi.occ.partition_point(|o| o.0 < r.to);
+                let occs = &vi.occ[s..e];
                 let cheap = match vi.remat {
                     Some(RematKind::ConstInt(v)) => v <= 0xffff || (!v) <= 0xffff,
                     Some(RematKind::ConstF32(0) | RematKind::ConstF64(0)) => true,
+                    // Outside loops, rematerializing a 1-2 use FP constant from the RIP
+                    // pool is strictly cheaper than saving+restoring a callee-saved XMM/FPR.
+                    Some(RematKind::ConstF32(_) | RematKind::ConstF64(_)) => occs.len() <= 3,
                     Some(RematKind::ConstVecByte(_)) => true,
                     _ => false,
                 };
-                if !cheap {
-                    return false;
-                }
-                let s = vi.occ.partition_point(|o| o.0 < r.from);
-                let e = vi.occ.partition_point(|o| o.0 < r.to);
-                vi.occ[s..e]
-                    .iter()
-                    .all(|o| a.depth[a.block_of_point(o.0)] == 0)
+                cheap && occs.iter().all(|o| a.depth[a.block_of_point(o.0)] == 0)
             })
     }
 
@@ -857,6 +856,15 @@ impl<'a> Allocator<'a> {
                 continue;
             }
             if let Some(&p) = cands.iter().find(|&&p| self.is_free(id, p)) {
+                if !self.fast_o0
+                    && !self.bundles[id as usize].minimal
+                    && self.info.callee_saved.contains(p)
+                    && !self.dirty_callee.contains(p)
+                    && self.is_trivial_remat_no_loop_uses(id)
+                {
+                    self.spill(id);
+                    continue;
+                }
                 self.assign(id, p);
                 continue;
             }

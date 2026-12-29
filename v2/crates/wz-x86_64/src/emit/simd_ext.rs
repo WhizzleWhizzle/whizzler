@@ -18,7 +18,7 @@ use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{EvexMask, Gpr, GprRm, GprSize, Mem, VecReg, VecRm, VecWidth};
 use crate::frame::FrameLayout;
 use crate::regs::SCRATCH_KREG;
-use crate::vcode::{VAddr, VecArithOp};
+use crate::vcode::{ScalarFpOp, VAddr, VecArithOp};
 
 use super::shuffle::{
     emit_evex_rr, emit_evex_vpshufb_rr, emit_evex_vshufi32x4, emit_vec_mov, emit_vec_zero,
@@ -1439,9 +1439,36 @@ pub(super) fn emit_scalar_fp_cmp_mask(
     alloc: &AllocOutput,
     imm: u8,
     double: bool,
+    rhs_bits: Option<u64>,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
     let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    if let Some(bits) = rhs_bits {
+        let (dst, _) = vec_op(alloc, inst_id, 1)?;
+        let lbl = if double {
+            asm.add_const_pool(8, bits.to_le_bytes().to_vec())
+        } else {
+            asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
+        };
+        let mem = VecRm::Mem(Mem::rip_label(lbl));
+        if f.supports_avx() {
+            if double {
+                asm.vcmpsd(dst, lhs, mem, imm)?;
+            } else {
+                asm.vcmpss(dst, lhs, mem, imm)?;
+            }
+        } else {
+            if dst != lhs {
+                asm.movaps_rm(dst, VecRm::Reg(lhs))?;
+            }
+            if double {
+                asm.cmpsd(dst, mem, imm)?;
+            } else {
+                asm.cmpss(dst, mem, imm)?;
+            }
+        }
+        return Ok(());
+    }
     let (rhs, _) = vec_op(alloc, inst_id, 1)?;
     let (dst, _) = vec_op(alloc, inst_id, 2)?;
     if f.supports_avx() {
@@ -1565,6 +1592,129 @@ pub(super) fn emit_scalar_fp_blend(
             }
             asm.orps(dst, VecRm::Reg(VEC_SCRATCH))?;
         }
+    }
+    Ok(())
+}
+
+/// Emits a scalar `f32`/`f64` constant load (`xorps`/`vpxor` for +0.0, RIP-relative
+/// `(v)movss`/`(v)movsd` for `xmm0..xmm15`, or 16B-padded EVEX load for `xmm16..xmm31`).
+pub(super) fn emit_scalar_fp_const(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    double: bool,
+    bits: u64,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (dst, _) = vec_op(alloc, inst_id, 0)?;
+    if bits == 0 {
+        emit_vec_zero(asm, VecWidth::V128, dst, f)?;
+    } else if dst.enc() < 16 {
+        if double {
+            let lbl = asm.add_const_pool(8, bits.to_le_bytes().to_vec());
+            asm.movsd_rm_vex(dst, Mem::rip_label(lbl), f.supports_avx())?;
+        } else {
+            let lbl = asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec());
+            asm.movss_rm_vex(dst, Mem::rip_label(lbl), f.supports_avx())?;
+        }
+    } else {
+        let mut buf = vec![0u8; 16];
+        if double {
+            buf[..8].copy_from_slice(&bits.to_le_bytes());
+            let lbl = asm.add_const_pool(16, buf);
+            asm.evex_vmovdqu64_rm(EvexConfig::new(VecWidth::V128), dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+        } else {
+            buf[..4].copy_from_slice(&(bits as u32).to_le_bytes());
+            let lbl = asm.add_const_pool(16, buf);
+            asm.evex_vmovdqu32_rm(EvexConfig::new(VecWidth::V128), dst, VecRm::Mem(Mem::rip_label(lbl)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits a 1-instruction RIP-relative constant scalar FP binary op (`(v)add/sub/mul/div/min/max{ss,sd}`).
+pub(super) fn emit_scalar_fp_imm(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    op: ScalarFpOp,
+    double: bool,
+    bits: u64,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (src, _) = vec_op(alloc, inst_id, 0)?;
+    let (dst, _) = vec_op(alloc, inst_id, 1)?;
+    let lbl = if double {
+        asm.add_const_pool(8, bits.to_le_bytes().to_vec())
+    } else {
+        asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
+    };
+    let mem = VecRm::Mem(Mem::rip_label(lbl));
+    if f.supports_avx() {
+        match (op, double) {
+            (ScalarFpOp::Add, true) => asm.vaddsd(dst, src, mem)?,
+            (ScalarFpOp::Add, false) => asm.vaddss(dst, src, mem)?,
+            (ScalarFpOp::Sub, true) => asm.vsubsd(dst, src, mem)?,
+            (ScalarFpOp::Sub, false) => asm.vsubss(dst, src, mem)?,
+            (ScalarFpOp::Mul, true) => asm.vmulsd(dst, src, mem)?,
+            (ScalarFpOp::Mul, false) => asm.vmulss(dst, src, mem)?,
+            (ScalarFpOp::Div, true) => asm.vdivsd(dst, src, mem)?,
+            (ScalarFpOp::Div, false) => asm.vdivss(dst, src, mem)?,
+            (ScalarFpOp::HwMin, true) => asm.vminsd(dst, src, mem)?,
+            (ScalarFpOp::HwMin, false) => asm.vminss(dst, src, mem)?,
+            (ScalarFpOp::HwMax, true) => asm.vmaxsd(dst, src, mem)?,
+            (ScalarFpOp::HwMax, false) => asm.vmaxss(dst, src, mem)?,
+            _ => return Err(CodegenError::unsupported("ScalarFpImm op")),
+        }
+    } else {
+        if dst != src {
+            asm.movaps_rm(dst, VecRm::Reg(src))?;
+        }
+        match (op, double) {
+            (ScalarFpOp::Add, true) => asm.addsd(dst, mem)?,
+            (ScalarFpOp::Add, false) => asm.addss(dst, mem)?,
+            (ScalarFpOp::Sub, true) => asm.subsd(dst, mem)?,
+            (ScalarFpOp::Sub, false) => asm.subss(dst, mem)?,
+            (ScalarFpOp::Mul, true) => asm.mulsd(dst, mem)?,
+            (ScalarFpOp::Mul, false) => asm.mulss(dst, mem)?,
+            (ScalarFpOp::Div, true) => asm.divsd(dst, mem)?,
+            (ScalarFpOp::Div, false) => asm.divss(dst, mem)?,
+            (ScalarFpOp::HwMin, true) => asm.minsd(dst, mem)?,
+            (ScalarFpOp::HwMin, false) => asm.minss(dst, mem)?,
+            (ScalarFpOp::HwMax, true) => asm.maxsd(dst, mem)?,
+            (ScalarFpOp::HwMax, false) => asm.maxss(dst, mem)?,
+            _ => return Err(CodegenError::unsupported("ScalarFpImm op")),
+        }
+    }
+    Ok(())
+}
+
+/// Emits `(v)ucomi{ss,sd}` with a RIP-relative constant second operand.
+pub(super) fn emit_ucomi_imm(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    double: bool,
+    bits: u64,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let (lhs, _) = vec_op(alloc, inst_id, 0)?;
+    let lbl = if double {
+        asm.add_const_pool(8, bits.to_le_bytes().to_vec())
+    } else {
+        asm.add_const_pool(4, (bits as u32).to_le_bytes().to_vec())
+    };
+    let mem = VecRm::Mem(Mem::rip_label(lbl));
+    if f.supports_avx() {
+        if double {
+            asm.vucomisd(lhs, mem)?;
+        } else {
+            asm.vucomiss(lhs, mem)?;
+        }
+    } else if double {
+        asm.ucomisd(lhs, mem)?;
+    } else {
+        asm.ucomiss(lhs, mem)?;
     }
     Ok(())
 }

@@ -77,8 +77,10 @@ fn phi(f: &Function, i: Inst, from: BlockId) -> Option<ValueId> {
 struct Scan {
     pre: BlockId,
     head: BlockId,
+    back: BlockId,
     index: ValueId,
-    len: ValueId,
+    len: Option<ValueId>,
+    invert_cond: bool,
     limit: u128,
     states: Vec<State>,
     mask: Vec<Inst>,
@@ -93,7 +95,7 @@ fn analyze(f: &Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo) -> Option<
     let &[back] = lp.latches.as_slice() else {
         return None;
     };
-    if lp.blocks.len() != 5
+    if !(3..=5).contains(&lp.blocks.len())
         || cfg.preds(head).len() != 2
         || f.blocks[pre.index()].region.is_valid()
         || lp
@@ -114,29 +116,15 @@ fn analyze(f: &Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo) -> Option<
     if again != head || lp.blocks.contains(&exit) || !(64..=i64::MAX as u128).contains(&n) {
         return None;
     }
-    let (condition, guard, skip) = branch(f, head)?;
-    let (checked, take, fail) = branch(f, guard)?;
-    let (ICmpPred::Ult, iv, len) = cmp(f, checked)? else {
-        return None;
-    };
-    if [guard, skip, take].iter().any(|b| !lp.blocks.contains(b))
-        || lp.blocks.contains(&fail)
-        || cfg.preds(guard) != [head]
-        || cfg.preds(skip) != [head]
-        || cfg.preds(take) != [guard]
-        || cfg.succs(skip) != [back]
-        || cfg.succs(take) != [back]
-        || cfg.preds(back).len() != 2
-        || f.value_type(iv) != Some(I)
-        || !tested(f, dom, pre, len)
-    {
-        return None;
-    }
     let (_, inc) = def(f, next)?;
     let &[a, one] = f.inst_raw_operands(&inc) else {
         return None;
     };
-    if inc.op != Opcode::Add || a != iv.raw() || const_int_of(f, ValueId::new(one))? != (1, 64) {
+    if inc.op != Opcode::Add || const_int_of(f, ValueId::new(one))? != (1, 64) {
+        return None;
+    }
+    let iv = ValueId::new(a);
+    if f.value_type(iv) != Some(I) {
         return None;
     }
     let ops = |bb| {
@@ -145,22 +133,86 @@ fn analyze(f: &Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo) -> Option<
             .map(|id| f.insts[id.index()])
             .collect::<Vec<_>>()
     };
-    // The only side exit in the group must be the length check.
+    let is_skip_jump = |bb: BlockId| {
+        bb != head
+            && bb != back
+            && lp.blocks.contains(&bb)
+            && cfg.preds(bb) == [head]
+            && cfg.succs(bb) == [back]
+            && {
+                let s = ops(bb);
+                s.len() == 1 && s[0].op == Opcode::Jump
+            }
+    };
+    let (condition, s1, s2) = branch(f, head)?;
+    let (take, skip_pred, guard_inst, len, invert_cond) = if lp.blocks.len() == 5 {
+        let (guard, skip) = (s1, s2);
+        let (checked, take, fail) = branch(f, guard)?;
+        let (ICmpPred::Ult, checked_iv, len) = cmp(f, checked)? else {
+            return None;
+        };
+        let guard_ops = ops(guard);
+        if checked_iv != iv
+            || [guard, skip, take].iter().any(|b| !lp.blocks.contains(b))
+            || lp.blocks.contains(&fail)
+            || cfg.preds(guard) != [head]
+            || !is_skip_jump(skip)
+            || cfg.preds(take) != [guard]
+            || cfg.succs(take) != [back]
+            || cfg.preds(back).len() != 2
+            || !tested(f, dom, pre, len)
+            || guard_ops.len() != 2
+            || guard_ops[0].result != checked
+        {
+            return None;
+        }
+        (take, skip, Some(guard_ops[0]), Some(len), false)
+    } else if lp.blocks.len() == 4 {
+        let (take, skip, invert) = if is_skip_jump(s2) {
+            (s1, s2, false)
+        } else if is_skip_jump(s1) {
+            (s2, s1, true)
+        } else {
+            return None;
+        };
+        if take == head
+            || take == back
+            || take == skip
+            || !lp.blocks.contains(&take)
+            || cfg.preds(take) != [head]
+            || cfg.succs(take) != [back]
+            || cfg.preds(back).len() != 2
+        {
+            return None;
+        }
+        (take, skip, None, None, invert)
+    } else {
+        // 3-block unchecked shape: `head -> (take, back)` or `head -> (back, take)`.
+        let (take, invert) = if s2 == back {
+            (s1, false)
+        } else if s1 == back {
+            (s2, true)
+        } else {
+            return None;
+        };
+        if take == head
+            || take == back
+            || !lp.blocks.contains(&take)
+            || cfg.preds(take) != [head]
+            || cfg.succs(take) != [back]
+            || cfg.preds(back).len() != 2
+        {
+            return None;
+        }
+        (take, head, None, None, invert)
+    };
+    // The only side exit in the group (if any) must be the length check.
     // Every skipped lane jumps directly to the merge. On a taken lane
-    // clone the checked block as well, so uses of its comparison survive.
+    // clone the checked comparison as well, so uses of it survive.
     let mask_ops = ops(head);
-    let guard_ops = ops(guard);
-    let skip_ops = ops(skip);
     let take_ops = ops(take);
     let latch = ops(back);
-    if mask_ops.len() > 12
-        || take_ops.len() > 10
-        || guard_ops.len() != 2
-        || guard_ops[0].result != checked
-        || skip_ops.len() != 1
-        || skip_ops[0].op != Opcode::Jump
-        || take_ops.last()?.op != Opcode::Jump
-    {
+    if mask_ops.len() > 12 || take_ops.len() > 10 || take_ops.last()?.op != Opcode::Jump {
         return None;
     }
     let mut states = Vec::new();
@@ -203,7 +255,7 @@ fn analyze(f: &Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo) -> Option<
     }
     let mut merge = Vec::new();
     for &p in latch.iter().take_while(|i| i.op == Opcode::Phi) {
-        merge.push((p.result, phi(f, p, skip)?, phi(f, p, take)?));
+        merge.push((p.result, phi(f, p, skip_pred)?, phi(f, p, take)?));
     }
     let rest = &latch[merge.len()..];
     if merge.len() != states.len() - 1
@@ -228,13 +280,18 @@ fn analyze(f: &Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo) -> Option<
     if !mask.iter().any(|i| i.result == next) {
         return None;
     }
-    let mut work = vec![guard_ops[0]];
+    let mut work = Vec::with_capacity(body.len() + usize::from(guard_inst.is_some()));
+    if let Some(gi) = guard_inst {
+        work.push(gi);
+    }
     work.extend_from_slice(body);
     Some(Scan {
         pre,
         head,
+        back,
         index: iv,
         len,
+        invert_cond,
         limit: (n - 1) / WIDTH * WIDTH,
         states,
         mask,
@@ -250,11 +307,16 @@ pub(super) fn run(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo)
     let mut b = FunctionBuilder::new(f);
     let first = b.create_block();
     b.switch_to_block(s.pre);
-    // For every lane in the prefix, index < limit <= len. A short
-    // slice goes straight to the original loop with unchanged state.
+    // For every lane in the prefix, index < limit <= len (or bounds were already
+    // proven statically when `s.len` is `None`). A short slice goes straight to
+    // the original loop with unchanged state.
     let limit = b.const_int(I, s.limit);
-    let ok = b.icmp(ICmpPred::Uge, s.len, limit);
-    b.branch(ok, first, s.head);
+    if let Some(len) = s.len {
+        let ok = b.icmp(ICmpPred::Uge, len, limit);
+        b.branch(ok, first, s.head);
+    } else {
+        b.jump(first);
+    }
     b.switch_to_block(first);
     let mut headers = Vec::new();
     let mut values = Values::default();
@@ -270,7 +332,11 @@ pub(super) fn run(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo)
         let from = b.current_block();
         let take = b.create_block();
         let join = b.create_block();
-        b.branch(mapped(&values, s.condition), take, join);
+        if s.invert_cond {
+            b.branch(mapped(&values, s.condition), join, take);
+        } else {
+            b.branch(mapped(&values, s.condition), take, join);
+        }
         b.switch_to_block(take);
         for &i in &s.take {
             copy_op(&mut b, &mut values, i);
@@ -292,13 +358,21 @@ pub(super) fn run(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, lp: &LoopInfo)
         }
     }
     let last = b.current_block();
+    let again = b.icmp(ICmpPred::Ult, values[&s.index], limit);
+    b.branch(again, first, s.head);
     for (state, ph) in s.states.iter().zip(headers) {
         let x = values[&state.value];
         b.add_phi_incoming(ph, last, x);
-        b.add_phi_incoming(state.id, last, x);
+        if s.len.is_some() {
+            b.add_phi_incoming(state.id, last, x);
+        }
     }
-    let again = b.icmp(ICmpPred::Ult, values[&s.index], limit);
-    b.branch(again, first, s.head);
+    if s.len.is_none() {
+        for state in &s.states {
+            let x = values[&state.value];
+            set_inputs(f, state, last, x, s.back, state.next);
+        }
+    }
     Some(())
 }
 
