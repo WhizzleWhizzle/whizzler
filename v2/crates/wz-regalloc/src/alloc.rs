@@ -13,6 +13,9 @@ use crate::types::{Inst, PReg, PRegSet, RegClass, RematKind, VReg};
 /// Spill weight of non-evictable minimal bundles.
 pub(crate) const INF: u64 = u64::MAX;
 
+/// Registers with more hinted bundles than this take whoever comes first.
+const MAX_HINTED: usize = 64;
+
 /// A live range tagged with its vreg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VRange {
@@ -112,6 +115,8 @@ pub(crate) struct Allocator<'a> {
     /// Bundle assignments per register (payload = bundle id).
     bmap: Vec<RegMap>,
     heap: BinaryHeap<(HeapKey, u32)>,
+    /// The bundles hinted to each register.
+    hinted: Vec<Vec<u32>>,
     dirty_callee: PRegSet,
     group_reg: Vec<Option<PReg>>,
     group_reg_count: Vec<u32>,
@@ -179,6 +184,7 @@ impl<'a> Allocator<'a> {
             res: vec![RegMap::default(); PReg::NUM],
             bmap: vec![RegMap::default(); PReg::NUM],
             heap: BinaryHeap::new(),
+            hinted: vec![Vec::new(); PReg::NUM],
             dirty_callee: PRegSet::empty(),
             group_reg: Vec::new(),
             group_reg_count: Vec::new(),
@@ -517,6 +523,12 @@ impl<'a> Allocator<'a> {
 
     fn push(&mut self, id: u32) {
         let b = &self.bundles[id as usize];
+        if let Some(p) = b.hint
+            && !b.minimal
+            && !self.hinted[p.index()].contains(&id)
+        {
+            self.hinted[p.index()].push(id);
+        }
         let key = (b.minimal, b.weight, b.hint.is_some(), b.len, Reverse(id));
         self.heap.push((key, id));
     }
@@ -860,7 +872,17 @@ impl<'a> Allocator<'a> {
                 self.spill(id);
                 continue;
             }
-            if let Some(&p) = cands.iter().find(|&&p| self.is_free(id, p)) {
+            let free = cands.iter().copied().find(|&p| self.is_free(id, p));
+            if let Some(first) = free
+                && !self.fast_o0
+                && !self.bundles[id as usize].minimal
+                && self.is_wanted(id, first)
+                && let Some(other) = cands.iter().copied().find(|&p| self.is_free(id, p) && !self.is_wanted(id, p))
+            {
+                self.assign(id, other);
+                continue;
+            }
+            if let Some(p) = free {
                 if !self.fast_o0
                     && !self.bundles[id as usize].minimal
                     && self.info.callee_saved.contains(p)
@@ -1018,6 +1040,18 @@ impl<'a> Allocator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a value that is defined or read in `p` still waits for a register and is live
+    /// together with bundle `id`, which has no such tie to `p` itself.
+    fn is_wanted(&self, id: u32, p: PReg) -> bool {
+        let ranges = &self.bundles[id as usize].ranges;
+        self.bundles[id as usize].hint != Some(p)
+            && self.hinted[p.index()].len() <= MAX_HINTED
+            && self.hinted[p.index()].iter().any(|&other| {
+                let waiting = &self.bundles[other as usize];
+                other != id && waiting.state == BState::Unassigned && overlap_sorted(&waiting.ranges, ranges)
+            })
     }
 
     pub(crate) fn analysis(&self) -> &Analysis {
