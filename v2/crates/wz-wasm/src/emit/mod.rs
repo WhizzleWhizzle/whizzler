@@ -244,13 +244,13 @@ pub fn compile_module_impl(
 
         let sym_idx = builder.symbols.len() as u32;
         let mut flags = symbol_flags(ext.linkage, ext.visibility, false);
-        if import.is_some() {
+        if binding.is_some() {
             flags |= WASM_SYM_EXPLICIT_NAME;
         }
         builder.symbols.push(WasmSymbol::Function {
             flags,
             func_idx: wasm_idx,
-            name: import.map(|_| ext.name.clone()),
+            name: binding.map(|_| ext.name.clone()),
         });
 
         func_wasm_idx[fid_idx] = wasm_idx;
