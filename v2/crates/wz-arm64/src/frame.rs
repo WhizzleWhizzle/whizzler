@@ -320,12 +320,12 @@ impl FrameLayout {
             cc,
             CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
         );
-        if is_extended_cc {
-            for op in &l.vcode.ops {
-                if let Operand::CallClobberSet(mask) = *op {
-                    cs = cs.union(mask.intersection(abi_cs));
-                }
+        for op in &l.vcode.ops {
+            if let Operand::CallClobberSet(mask) = *op {
+                cs = cs.union(mask.intersection(abi_cs));
             }
+        }
+        if is_extended_cc {
             if abi_cs.contains(pv(31))
                 && (l.has_calls
                     || l.has_inline_asm
@@ -851,5 +851,26 @@ mod tests {
         );
         assert!(!layout_two.can_pop_csr_via_sp_post_index());
         assert!(layout_two.can_restore_fp_via_sp_offset());
+    }
+
+    #[test]
+    fn registers_an_asm_block_clobbers_are_saved() {
+        let mut vcode = VCode::default();
+        vcode.ops.push(Operand::CallClobberSet(PRegSet::from_slice(&[px(0), px(21), px(28), pv(9), pv(20)])));
+        let lowered = Lowered {
+            vcode,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: true,
+            force_fp: false,
+            is_naked: false,
+        };
+        let layout = FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs);
+        assert_eq!(layout.gpr_pairs, [(21, 22), (27, 28)]);
+        assert_eq!(layout.fpr_pairs, [(8, 9)]);
     }
 }
