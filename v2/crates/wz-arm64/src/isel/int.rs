@@ -227,6 +227,32 @@ impl Lower<'_> {
         d
     }
 
+    /// Whether `a + b` equals `a | b` because `a` is masked clear of the constant `b`, and only
+    /// the logical form can hold `b` as an immediate.
+    fn is_carry_free_logic_imm(&self, a: ValueId, b: ValueId, size: Size) -> bool {
+        let Some(c) = self.const_int(b) else {
+            return false;
+        };
+        let bits = if size == Size::W { u64::from(u32::MAX) } else { u64::MAX };
+        let c = c as u64 & bits;
+        if addsub_imm(c).is_some()
+            || addsub_imm(c.wrapping_neg() & bits).is_some()
+            || crate::enc::BitmaskImm::new(c, size).is_none()
+        {
+            return false;
+        }
+        let Some(masked) = self.def_inst(a) else {
+            return false;
+        };
+        masked.op == Opcode::And
+            && self
+                .f
+                .inst_raw_operands(masked)
+                .iter()
+                .filter_map(|&v| self.const_int(ValueId::new(v)))
+                .any(|mask| mask as u64 & c == 0)
+    }
+
     fn logic(&mut self, op: LogicOp, imm_op: LogicImmOp, size: Size, a: VReg, b: ValueId) -> Result<VReg, CodegenError> {
         if let Some(c) = self.const_int(b) {
             let c = c as u64 & if size == Size::W { 0xffff_ffff } else { u64::MAX };
@@ -412,6 +438,9 @@ impl Lower<'_> {
         let size = sz(bits);
         let ra = self.reg(a)?;
         let r = match op {
+            Opcode::Add if self.is_carry_free_logic_imm(a, b, size) => {
+                self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?
+            }
             Opcode::Add => {
                 let t = self.addsub(AddSubOp::Add, size, ra, b)?;
                 if self.is_low_bits_only(res) {

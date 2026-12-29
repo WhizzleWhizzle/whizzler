@@ -1639,6 +1639,8 @@ fn compile_one(
         frame::guard::prepare(&mut lowered);
     }
     let is_o0 = opt_level == OptLevel::None || ctx.patchable_min_prefix > 0;
+    lowered.vcode.sink_spills =
+        matches!(opt_level, OptLevel::Default | OptLevel::Aggressive) && !f.meta.cold;
     let opts = wz_regalloc::RegallocOptions {
         fast_path: true,
         fast_o0: is_o0,

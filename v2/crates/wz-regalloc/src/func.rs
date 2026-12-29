@@ -57,9 +57,14 @@ pub trait MachineFunc {
     }
     /// Loop nesting depth of `block` (0 = not in a loop).
     fn loop_depth(&self, block: Block) -> u32;
-    /// Returns `true` if `block` is expected to run rarely compared with its predecessors.
+    /// Returns `true` if `block` is expected to run rarely or never.
     fn is_cold(&self, block: Block) -> bool {
         let _ = block;
+        false
+    }
+    /// Returns `true` if a value may be stored to its spill slot in several rarely run places
+    /// instead of once at its definition, trading code size for fewer executed stores.
+    fn may_sink_spills(&self) -> bool {
         false
     }
     /// Register class of `vreg`.
