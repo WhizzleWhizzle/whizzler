@@ -3,6 +3,7 @@
 mod feature_followup;
 mod constant_args;
 mod main_path;
+mod small_leaf;
 mod resolve;
 mod reuse;
 #[cfg(test)]
@@ -860,7 +861,7 @@ fn inline_into_caller(
                 && !summary.is_drop_glue
                 && !summary.has_calls
                 && !summary.has_invoke_or_dealloc
-                && callee_inst_count <= 42;
+                && (callee_inst_count <= 42 || small_leaf::is_small(callee, callee_inst_count));
             let is_always_inline_non_cold = callee.meta.always_inline
                 && call_site_tier != Tier::Cold
                 && !caller_is_cold
@@ -1774,6 +1775,9 @@ fn inline_into_caller(
                 .saturating_add(giant_caller_penalty);
                 if let Some(least) = constructor_threshold && !is_bloat_callee {
                     threshold = threshold.max(least);
+                }
+                if is_tiny_call_free_leaf && !callee_has_loop {
+                    threshold = threshold.max(small_leaf::THRESHOLD);
                 }
                 if pgo_cold_allow {
                     threshold = threshold.max(cost);
