@@ -17,6 +17,7 @@ pub mod cfg_simplify;
 mod cfg_switch_thread;
 mod edge_answers;
 pub mod field_tests;
+pub(crate) mod tag_decode;
 mod tag_phis;
 mod cold_slot_promote_mixed;
 pub mod const_specialize;

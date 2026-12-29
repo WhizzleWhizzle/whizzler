@@ -531,7 +531,7 @@ fn merge_identical_switch_arms(func: &mut Function, shared_cfg: &mut Option<CfgI
     changed
 }
 
-fn merged_values_from(func: &Function, from: BlockId, target: BlockId) -> Vec<ValueId> {
+pub(super) fn merged_values_from(func: &Function, from: BlockId, target: BlockId) -> Vec<ValueId> {
     func.block_insts(target)
         .map(|iid| func.insts[iid.index()])
         .take_while(|inst| inst.op == Opcode::Phi)
@@ -547,7 +547,7 @@ fn merged_values_from(func: &Function, from: BlockId, target: BlockId) -> Vec<Va
         .collect()
 }
 
-fn same_values(func: &Function, left: &[ValueId], right: &[ValueId]) -> bool {
+pub(super) fn same_values(func: &Function, left: &[ValueId], right: &[ValueId]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(&a, &b)| {
             a.is_valid()
