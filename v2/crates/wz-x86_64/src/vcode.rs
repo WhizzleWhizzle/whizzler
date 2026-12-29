@@ -1602,7 +1602,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
             }
             | MKind::ScalarFpCmpMask { .. }
             | MKind::ScalarFpBlend { .. }
-            | MKind::VecConst { .. }
+            | MKind::VecConst { .. } | MKind::VecSplat { .. }
             | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. }
             | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }

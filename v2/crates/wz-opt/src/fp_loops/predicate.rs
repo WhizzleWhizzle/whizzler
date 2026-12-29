@@ -121,6 +121,77 @@ impl Region {
         Some(())
     }
 
+    fn explore_cond(
+        &mut self,
+        f: &Function,
+        bb: BlockId,
+        c: ValueId,
+        targets: (BlockId, BlockId),
+        mut path: Path,
+        depth: u8,
+    ) -> Option<()> {
+        let (y, n) = targets;
+        let resolved = path.resolve(c);
+        let op = def(f, resolved)?;
+        if op.flags != InstFlags::NONE {
+            return None;
+        }
+        match op.op {
+            Opcode::ICmp => {
+                let (a, b, m) = self.test(f, &path, resolved)?;
+                let mut yes = path.clone();
+                if yes.constrain((a, b, m)) {
+                    self.explore(f, y, bb, yes)?
+                }
+                if path.constrain((a, b, 7 ^ m)) {
+                    self.explore(f, n, bb, path)?
+                }
+                Some(())
+            }
+            Opcode::And if depth > 0 => {
+                let &[lhs, rhs] = f.inst_raw_operands(&op) else {
+                    return None;
+                };
+                let (lhs, rhs) = (ValueId::new(lhs), ValueId::new(rhs));
+                let (first, second) = if self.test(f, &path, lhs).is_some() {
+                    (lhs, rhs)
+                } else {
+                    (rhs, lhs)
+                };
+                let (a, b, m) = self.test(f, &path, first)?;
+                let mut yes = path.clone();
+                if yes.constrain((a, b, m)) {
+                    self.explore_cond(f, bb, second, targets, yes, depth - 1)?
+                }
+                if path.constrain((a, b, 7 ^ m)) {
+                    self.explore(f, n, bb, path)?
+                }
+                Some(())
+            }
+            Opcode::Or if depth > 0 => {
+                let &[lhs, rhs] = f.inst_raw_operands(&op) else {
+                    return None;
+                };
+                let (lhs, rhs) = (ValueId::new(lhs), ValueId::new(rhs));
+                let (first, second) = if self.test(f, &path, lhs).is_some() {
+                    (lhs, rhs)
+                } else {
+                    (rhs, lhs)
+                };
+                let (a, b, m) = self.test(f, &path, first)?;
+                let mut yes = path.clone();
+                if yes.constrain((a, b, m)) {
+                    self.explore(f, y, bb, yes)?
+                }
+                if path.constrain((a, b, 7 ^ m)) {
+                    self.explore_cond(f, bb, second, targets, path, depth - 1)?
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
     fn explore(&mut self, f: &Function, bb: BlockId, from: BlockId, mut path: Path) -> Option<()> {
         self.budget = self.budget.checked_sub(1)?;
         if bb == self.latch {
@@ -142,17 +213,14 @@ impl Region {
         let term = f.insts[f.blocks[bb.index()].last_inst.index()];
         match (term.op, f.inst_raw_operands(&term)) {
             (Opcode::Jump, &[dst]) => self.explore(f, BlockId::new(dst), bb, path),
-            (Opcode::Branch, &[c, y, n]) => {
-                let (a, b, m) = self.test(f, &path, ValueId::new(c))?;
-                let mut yes = path.clone();
-                if yes.constrain((a, b, m)) {
-                    self.explore(f, BlockId::new(y), bb, yes)?
-                }
-                if path.constrain((a, b, 7 ^ m)) {
-                    self.explore(f, BlockId::new(n), bb, path)?
-                }
-                Some(())
-            }
+            (Opcode::Branch, &[c, y, n]) => self.explore_cond(
+                f,
+                bb,
+                ValueId::new(c),
+                (BlockId::new(y), BlockId::new(n)),
+                path,
+                4,
+            ),
             _ => None,
         }
     }
@@ -211,7 +279,7 @@ fn analyze(f: &Function, g: &CfgInfo, lp: &LoopInfo) -> Option<Region> {
                 let i = f.insts[id.index()];
                 if count > 64
                     || i.flags != InstFlags::NONE
-                    || !matches!(i.op, Phi | Add | ICmp | Select | Jump | Branch)
+                    || !matches!(i.op, Phi | Add | ICmp | And | Or | Select | Jump | Branch)
                 {
                     return None;
                 }

@@ -204,6 +204,7 @@ impl FunctionPass for FpLoops {
                 if tier == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, tier, 48, 144)
                     && match (lp.blocks.len(), lp.children.len()) {
+                        (3, 1) => row_products::uniform::run_flat(f, graph, lp).is_some(),
                         (4, 1) => {
                             row_products::run(f, graph, lp).is_some()
                                 || row_products::sliding::run(f, graph, lp).is_some()

@@ -1772,3 +1772,66 @@ pub(super) fn emit_ucomi_mem(
     let (lhs, _) = vec_op(alloc, inst_id, addr_op_count(addr))?;
     emit_ucomi_mem_raw(asm, double, lhs, VecRm::Mem(mem), f)
 }
+
+/// Direct XMM-to-XMM `VecInsertLane` fast path for 128-bit `f64` (lanes 0 & 1, SSE2 + AVX)
+/// and baseline SSE2 `f32` lane 0, avoiding XMM->GPR->XMM domain-crossing roundtrips.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_emit_vec_insert_lane_fp_v128(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    lane: LaneType,
+    index: u8,
+    vec_in: VecReg,
+    dst: VecReg,
+    f: X86_64Features,
+) -> Result<bool, CodegenError> {
+    if vec_in.enc() >= 16 || dst.enc() >= 16 {
+        return Ok(false);
+    }
+    match lane {
+        LaneType::F64 => {
+            let (s, _) = vec_op(alloc, inst_id, 1)?;
+            if s.enc() >= 16 {
+                return Ok(false);
+            }
+            if f.supports_avx() {
+                if index == 1 {
+                    asm.vpunpcklqdq(VecWidth::V128, dst, vec_in, VecRm::Reg(s))?;
+                } else {
+                    asm.vshufpd(VecWidth::V128, dst, s, VecRm::Reg(vec_in), 2)?;
+                }
+                return Ok(true);
+            }
+            let src_reg = if dst == s && dst != vec_in {
+                emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, s, f)?;
+                VEC_SCRATCH
+            } else {
+                s
+            };
+            emit_vec_mov(asm, VecWidth::V128, dst, vec_in, f)?;
+            if index == 1 {
+                asm.punpcklqdq(dst, VecRm::Reg(src_reg))?;
+            } else {
+                asm.movsd_rm(dst, VecRm::Reg(src_reg))?;
+            }
+            Ok(true)
+        }
+        LaneType::F32 if index == 0 && !f.supports_avx() => {
+            let (s, _) = vec_op(alloc, inst_id, 1)?;
+            if s.enc() >= 16 {
+                return Ok(false);
+            }
+            let src_reg = if dst == s && dst != vec_in {
+                emit_vec_mov(asm, VecWidth::V128, VEC_SCRATCH, s, f)?;
+                VEC_SCRATCH
+            } else {
+                s
+            };
+            emit_vec_mov(asm, VecWidth::V128, dst, vec_in, f)?;
+            asm.movss_rm(dst, VecRm::Reg(src_reg))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}

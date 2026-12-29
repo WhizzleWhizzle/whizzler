@@ -591,9 +591,8 @@ fn emit_vec_insert_lane(
     dst: VecReg,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
-    if lane == LaneType::F16 {
-        return Err(CodegenError::unsupported("f16 VecInsertLane"));
-    }
+    if lane == LaneType::F16 { return Err(CodegenError::unsupported("f16 VecInsertLane")); }
+    if width == VecWidth::V128 && simd_ext::try_emit_vec_insert_lane_fp_v128(asm, inst_id, alloc, lane, index, vec_in, dst, f)? { return Ok(()); }
 
     // For FP lanes, extract the scalar bits into `SCRATCH_GPR_EMIT` first so aliasing
     // between `dst`/`VEC_SCRATCH` and the scalar XMM operand can never clobber the scalar.

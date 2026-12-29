@@ -437,6 +437,15 @@ fn get_or_emit_fp_mask(
 
     // Fast path: `(x & 1) == 1` or `(x & 1) != 0` on an `i64` already holds `0` or `1` in a GPR,
     // so negating it directly produces the full 64-bit `0`/`-1` mask without `cmp + sete + movzbl`.
+    let already_01_icmp = !ctx.fused_select_conds.contains(&cond_v)
+        && ctx.val_ty(cond_v) == TypeId::I1
+        && ctx.func.value_meta(cond_v).is_some_and(|m| {
+            !m.flags.contains(ValueFlags::IS_PARAM)
+                && matches!(
+                    ctx.func.insts[m.def as usize].op,
+                    Opcode::ICmp | Opcode::FCmp
+                )
+        });
     let bit = if let Some(def) = ctx.same_block_def(cond_v)
         && def.op == Opcode::ICmp
         && let Some(pred) = ICmpPred::from_u16(def.aux)
@@ -455,6 +464,9 @@ fn get_or_emit_fp_mask(
         && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)
     {
         ctx.val_reg(a_v)?
+    } else if already_01_icmp {
+        // Materialized `ICmp`/`FCmp` already zero-extends `0`/`1` into a full 64-bit GPR via `SetCc`.
+        ctx.val_reg(cond_v)?
     } else {
         // General path (`ICmp`, cross-block `i1`, `f16` `FCmp`, `f32` `FCmp` -> `f64` select,
         // or `One`/`Ueq` `FCmp`): produce full 64-bit `0` / `-1` in a GPR and transfer once to XMM.

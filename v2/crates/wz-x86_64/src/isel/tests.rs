@@ -1208,3 +1208,57 @@ fn folds_single_use_fp_loads_into_scalar_fp_mem_and_ucomi_mem() {
         lowered.vcode.insts
     );
 }
+
+#[test]
+fn vec_insert_splat_f64_avoids_gpr_roundtrip_and_lane0_extract_coalesces() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = wz_ir::ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "pack_unpack_f64",
+        vec![TypeId::F64, TypeId::F64, TypeId::I64, TypeId::I64],
+        vec![TypeId::F64],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let (a, b, i, j) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let sp = fb.vec_splat(a, TypeId::V128_F64);
+        let pair = fb.vec_insert_lane(sp, 1, b);
+        let prod = fb.binop(Opcode::FMul, InstFlags::NONE, pair, pair);
+        let ne = fb.icmp(ICmpPred::Ne, i, j);
+        let lo = fb.vec_extract_lane(prod, 0);
+        let hi = fb.vec_extract_lane(prod, 1);
+        let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, lo, hi);
+        let sel = fb.select(ne, sum, lo);
+        fb.ret(&[sel]);
+        fb.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(fid).unwrap().meta.opt_level = wz_target::OptLevel::Aggressive;
+    let lowered = lower_and_compile(&m);
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(mi.kind, MKind::VecSplat { .. })),
+        "dead VecSplat feeding VecInsertLane(1) must be eliminated by VCode DCE"
+    );
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::VecExtractLane {
+                lane: wz_ir::LaneType::F64,
+                index: 0,
+                ..
+            }
+        )),
+        "V128 F64 lane-0 extract must lower to coalescible Copy"
+    );
+    // Only 1 SetCc (from `ne`), never a redundant second `test + setne` in `get_or_emit_fp_mask`.
+    let setcc_cnt = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::SetCc { .. }))
+        .count();
+    assert_eq!(setcc_cnt, 1, "materialized ICmp i1 must negate directly without redundant SetCc");
+}

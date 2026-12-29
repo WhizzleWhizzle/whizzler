@@ -20,10 +20,195 @@ use crate::passes::util::{
 
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;
+    changed |= fold_const_overflow_extract(func);
+    changed |= fold_abs_zero_icmp(func);
     changed |= fold_sign_bit_lshr_icmp(func);
     changed |= fold_ascii_case_alpha_range(func);
     changed |= fold_vec_demorgan(func);
     changed
+}
+
+fn sign_extend_u128(v: u128, w: u8) -> i128 {
+    if w >= 128 {
+        v as i128
+    } else {
+        let shift = 128 - w;
+        ((v << shift) as i128) >> shift
+    }
+}
+
+fn eval_const_overflow(op: Opcode, signed: bool, a: u128, b: u128, w: u8) -> (u128, bool) {
+    let mask = mask_bits(u128::MAX, w);
+    let (a, b) = (a & mask, b & mask);
+    match op {
+        Opcode::AddOverflow => {
+            let res = a.wrapping_add(b) & mask;
+            let ovf = if signed {
+                let (sa, sb, sr) = (sign_extend_u128(a, w), sign_extend_u128(b, w), sign_extend_u128(res, w));
+                (sa >= 0 && sb >= 0 && sr < 0) || (sa < 0 && sb < 0 && sr >= 0)
+            } else if w == 128 {
+                a.overflowing_add(b).1
+            } else {
+                (a + b) > mask
+            };
+            (res, ovf)
+        }
+        Opcode::SubOverflow => {
+            let res = a.wrapping_sub(b) & mask;
+            let ovf = if signed {
+                let (sa, sb, sr) = (sign_extend_u128(a, w), sign_extend_u128(b, w), sign_extend_u128(res, w));
+                (sa >= 0 && sb < 0 && sr < 0) || (sa < 0 && sb >= 0 && sr >= 0)
+            } else {
+                a < b
+            };
+            (res, ovf)
+        }
+        Opcode::MulOverflow => {
+            let res = a.wrapping_mul(b) & mask;
+            let ovf = if signed {
+                if w == 128 {
+                    (a as i128).overflowing_mul(b as i128).1
+                } else {
+                    let (sa, sb) = (sign_extend_u128(a, w), sign_extend_u128(b, w));
+                    let min_v = -(1i128 << (w - 1));
+                    let max_v = (1i128 << (w - 1)) - 1;
+                    sa.checked_mul(sb).is_none_or(|p| p < min_v || p > max_v)
+                }
+            } else if w == 128 {
+                a.overflowing_mul(b).1
+            } else {
+                a.checked_mul(b).is_none_or(|p| p > mask)
+            };
+            (res, ovf)
+        }
+        _ => (0, false),
+    }
+}
+
+/// Constant-folds `ExtractResult(AddOverflow | SubOverflow | MulOverflow (ConstA, ConstB), 0 | 1)`
+/// across all scalar integer widths (e.g., `vec![v; CONST]` layout size checks).
+fn fold_const_overflow_extract(func: &mut Function) -> bool {
+    let mut repls: Vec<(InstId, ValueId, TypeId, u128)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::ExtractResult || !matches!(inst.aux, 0 | 1) || !inst.result.is_valid() {
+                continue;
+            }
+            let Some(res_ty) = func.value_type(inst.result) else { continue };
+            if !res_ty.is_int() {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.is_empty() {
+                continue;
+            }
+            let Some((_, pinst)) = def_inst_id(func, ValueId::new(ops[0])) else { continue };
+            if !matches!(pinst.op, Opcode::AddOverflow | Opcode::SubOverflow | Opcode::MulOverflow) {
+                continue;
+            }
+            let pops = func.inst_raw_operands(&pinst);
+            if pops.len() < 2 {
+                continue;
+            }
+            let Some((la, lw)) = const_int_of(func, ValueId::new(pops[0])) else { continue };
+            let Some((rb, rw)) = const_int_of(func, ValueId::new(pops[1])) else { continue };
+            if lw != rw || lw == 0 {
+                continue;
+            }
+            let (res, ovf) = eval_const_overflow(
+                pinst.op,
+                pinst.flags.contains(InstFlags::SIGNED),
+                la,
+                rb,
+                lw,
+            );
+            let bits = if inst.aux == 0 { res } else { u128::from(ovf) };
+            repls.push((iid, inst.result, res_ty, bits));
+        }
+    }
+    if repls.is_empty() {
+        return false;
+    }
+    let mut map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead: Vec<InstId> = Vec::with_capacity(repls.len());
+    for (iid, old_v, ty, bits) in repls {
+        let c = insert_const_int_before(func, iid, ty, bits);
+        map.insert(old_v, c);
+        dead.push(iid);
+    }
+    batch_replace_uses(func, &map);
+    batch_unlink_insts_clean(func, &dead);
+    true
+}
+
+/// Folds `ICmp(Eq | Ne, Select(_, Neg(x), x), 0)` (and `Select(_, x, Neg(x))` / `Sub(0, x)`)
+/// to `ICmp(Eq | Ne, x, 0)`, which holds bit-exact for every integer width including `MIN`.
+fn fold_abs_zero_icmp(func: &mut Function) -> bool {
+    let is_neg_of = |f: &Function, neg_v: ValueId, x: ValueId| -> bool {
+        let Some((_, ni)) = def_inst_id(f, neg_v) else { return false };
+        let nops = f.inst_raw_operands(&ni);
+        match ni.op {
+            Opcode::Neg => nops.first().copied() == Some(x.raw()),
+            Opcode::Sub => {
+                nops.len() >= 2
+                    && nops[1] == x.raw()
+                    && const_int_of(f, ValueId::new(nops[0])).is_some_and(|(c, _)| c == 0)
+            }
+            _ => false,
+        }
+    };
+    let mut rewrites: Vec<(InstId, ValueId, ValueId)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::ICmp {
+                continue;
+            }
+            if !matches!(ICmpPred::from_u16(inst.aux), Some(ICmpPred::Eq | ICmpPred::Ne)) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let (val, zero_v, val_on_lhs) = if const_int_of(func, b).is_some_and(|(c, _)| c == 0) {
+                (a, b, true)
+            } else if const_int_of(func, a).is_some_and(|(c, _)| c == 0) {
+                (b, a, false)
+            } else {
+                continue;
+            };
+            let Some((_, si)) = def_inst_id(func, val) else { continue };
+            if si.op != Opcode::Select {
+                continue;
+            }
+            let sops = func.inst_raw_operands(&si);
+            if sops.len() < 3 {
+                continue;
+            }
+            let (t_v, f_v) = (ValueId::new(sops[1]), ValueId::new(sops[2]));
+            let x = if is_neg_of(func, t_v, f_v) {
+                f_v
+            } else if is_neg_of(func, f_v, t_v) {
+                t_v
+            } else {
+                continue;
+            };
+            let (nl, nr) = if val_on_lhs { (x, zero_v) } else { (zero_v, x) };
+            rewrites.push((iid, nl, nr));
+        }
+    }
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (iid, nl, nr) in rewrites {
+        let (os, ol) = func.push_operands(&[nl.raw(), nr.raw()]);
+        func.insts[iid.index()].ops_start = os;
+        func.insts[iid.index()].ops_len = ol;
+    }
+    true
 }
 
 #[inline]
@@ -740,5 +925,57 @@ mod tests {
             .filter(|&iid| g.insts[iid.index()].op == Opcode::Not)
             .count();
         assert_eq!(g_nots, 0, "bb90 should eliminate all Not ops into Or(Eq, Ugt)");
+    }
+
+    #[test]
+    fn folds_const_overflow_extract_and_abs_zero_icmp() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let f_ovf = mb.declare_function("const_ovf", vec![], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(f_ovf);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let c16384 = b.const_int(TypeId::I64, 16384);
+            let pair = b.int_overflow(Opcode::MulOverflow, false, c8, c16384);
+            let prod = b.extract_result(pair, 0);
+            let ovf = b.extract_result(pair, 1);
+            let ovf64 = b.cast(Opcode::ZExt, ovf, TypeId::I64);
+            let r = b.add(prod, ovf64);
+            b.ret(&[r]);
+            b.finish();
+        }
+        let f_abs = mb.declare_function(
+            "abs_zero",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I1],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(f_abs);
+            let (a, c) = (b.param(0), b.param(1));
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let d = b.sub(a, c);
+            let z = b.const_int(TypeId::I64, 0);
+            let neg = b.unop(Opcode::Neg, InstFlags::NONE, d);
+            let is_neg = b.icmp(ICmpPred::Slt, d, z);
+            let abs = b.select(is_neg, neg, d);
+            let eq0 = b.icmp(ICmpPred::Eq, abs, z);
+            b.ret(&[eq0]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(InstCombinePass);
+        pipe.add_function_pass(crate::passes::DseAdcePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let fo = m.defined_func(f_ovf).unwrap();
+        assert!(!fo.block_insts(wz_ir::BlockId::new(0)).any(|i| fo.insts[i.index()].op == Opcode::MulOverflow));
+        let fa = m.defined_func(f_abs).unwrap();
+        assert!(!fa.block_insts(wz_ir::BlockId::new(0)).any(|i| matches!(fa.insts[i.index()].op, Opcode::Select | Opcode::Neg)));
     }
 }

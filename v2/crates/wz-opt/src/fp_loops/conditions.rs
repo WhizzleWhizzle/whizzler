@@ -113,6 +113,137 @@ pub(super) fn opposite_signs(
     g: &crate::analysis::CfgInfo,
     lp: &LoopInfo,
 ) -> Option<()> {
+    opposite_signs_4blk(f, g, lp).or_else(|| opposite_signs_and(f, g, lp))
+}
+
+fn emit_opposite_signs(
+    f: &mut Function,
+    [pre, h, hit, miss]: [BlockId; 4],
+    x: ValueId,
+    positive: ValueId,
+    negative: ValueId,
+) -> Option<()> {
+    use Opcode::*;
+    let term = f.blocks[h.index()].last_inst;
+    // For positive y, test x < 0. For negative y, !x < -1 is
+    // equivalent to x > 0, even at MIN. With y == 0 no signed
+    // value can be less than MIN. Only the xor and compare vary.
+    let end = f.blocks[pre.index()].last_inst;
+    let i = TypeId::I64;
+    let min = crate::passes::util::insert_const_int_before(f, end, i, 1 << 63);
+    let mask = before(f, end, SExt, i, &[negative.raw()], 0);
+    let active = before(f, end, Or, TypeId::I1, &[positive.raw(), negative.raw()], 0);
+    let cutoff = before(f, end, Select, i, &[active.raw(), mask.raw(), min.raw()], 0);
+    let flipped = before(f, term, Xor, i, &[x.raw(), mask.raw()], 0);
+    let take = before(
+        f,
+        term,
+        ICmp,
+        TypeId::I1,
+        &[flipped.raw(), cutoff.raw()],
+        ICmpPred::Slt as u16,
+    );
+    let args = f.push_operands(&[take.raw(), hit.raw(), miss.raw()]);
+    (
+        f.insts[term.index()].ops_start,
+        f.insts[term.index()].ops_len,
+    ) = args;
+    f.recompute_cfg();
+    crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(f);
+    Some(())
+}
+
+/// 2-block `And`-flattened variant produced after `cfg_simplify/triangle`:
+/// `h: br ((x < 0) & (y > 0)), hit, r`
+/// `r: br ((x > 0) & (y < 0)), hit, miss`
+fn opposite_signs_and(
+    f: &mut Function,
+    g: &crate::analysis::CfgInfo,
+    lp: &LoopInfo,
+) -> Option<()> {
+    use Opcode::*;
+    let h = lp.header;
+    let pre = lp.preheader?;
+    let term_h = f.insts[f.blocks[h.index()].last_inst.index()];
+    if term_h.op != Branch {
+        return None;
+    }
+    let &[c1, hit_raw, r_raw] = f.inst_raw_operands(&term_h) else {
+        return None;
+    };
+    let (hit, r) = (BlockId::new(hit_raw), BlockId::new(r_raw));
+    if !lp.blocks.contains(&r)
+        || lp.blocks.contains(&hit)
+        || g.preds(r) != [h]
+        || f.block_insts(r).count() != 3
+    {
+        return None;
+    }
+    let term_r = f.insts[f.blocks[r.index()].last_inst.index()];
+    if term_r.op != Branch {
+        return None;
+    }
+    let &[c2, hit2_raw, miss_raw] = f.inst_raw_operands(&term_r) else {
+        return None;
+    };
+    let miss = BlockId::new(miss_raw);
+    if hit2_raw != hit_raw
+        || hit == miss
+        || !lp.blocks.contains(&miss)
+        || [hit, miss]
+            .iter()
+            .any(|b| f.insts[f.blocks[b.index()].first_inst.index()].op == Phi)
+        || [pre, h, r, hit, miss]
+            .iter()
+            .any(|b| f.blocks[b.index()].region.is_valid())
+    {
+        return None;
+    }
+    let cmp_zero = |v: ValueId, pred: ICmpPred| -> Option<ValueId> {
+        let i = def(f, v)?;
+        if i.op != ICmp || i.flags != InstFlags::NONE || i.aux != pred as u16 {
+            return None;
+        }
+        let &[a, b] = f.inst_raw_operands(&i) else {
+            return None;
+        };
+        let (a, b) = (ValueId::new(a), ValueId::new(b));
+        (const_int_of(f, b)? == (0, 64) && f.value_type(a) == Some(TypeId::I64)).then_some(a)
+    };
+    let split_and = |and_v: ValueId, p1: ICmpPred, p2: ICmpPred| -> Option<(ValueId, ValueId, ValueId, ValueId)> {
+        let (a, b) = binary_args(f, and_v, And)?;
+        if let (Some(x), Some(y)) = (cmp_zero(a, p1), cmp_zero(b, p2)) {
+            Some((a, x, b, y))
+        } else if let (Some(x), Some(y)) = (cmp_zero(b, p1), cmp_zero(a, p2)) {
+            Some((b, x, a, y))
+        } else {
+            None
+        }
+    };
+    let (_, x, positive, y) = split_and(ValueId::new(c1), ICmpPred::Slt, ICmpPred::Sgt)?;
+    let (gt, x2, negative, y2) = split_and(ValueId::new(c2), ICmpPred::Sgt, ICmpPred::Slt)?;
+    if x != x2
+        || y != y2
+        || f.inst_links[f.value_meta(gt)?.def as usize].block != r
+        || f.inst_links[f.value_meta(ValueId::new(c2))?.def as usize].block != r
+        || [positive, negative]
+            .iter()
+            .any(|&v| f.inst_links[f.value_meta(v).unwrap().def as usize].block != pre)
+    {
+        return None;
+    }
+    let uses = value_use_counts(f);
+    if uses[gt.index()] != 1 || uses[ValueId::new(c2).index()] != 1 {
+        return None;
+    }
+    emit_opposite_signs(f, [pre, h, hit, miss], x, positive, negative)
+}
+
+fn opposite_signs_4blk(
+    f: &mut Function,
+    g: &crate::analysis::CfgInfo,
+    lp: &LoopInfo,
+) -> Option<()> {
     use super::sparse_store::branch;
     use Opcode::*;
     let h = lp.header;
@@ -162,33 +293,7 @@ pub(super) fn opposite_signs(
     {
         return None;
     }
-    let term = f.blocks[h.index()].last_inst;
-    // For positive y, test x < 0. For negative y, !x < -1 is
-    // equivalent to x > 0, even at MIN. With y == 0 no signed
-    // value can be less than MIN. Only the xor and compare vary.
-    let end = f.blocks[pre.index()].last_inst;
-    let i = TypeId::I64;
-    let min = crate::passes::util::insert_const_int_before(f, end, i, 1 << 63);
-    let mask = before(f, end, SExt, i, &[negative.raw()], 0);
-    let active = before(f, end, Or, TypeId::I1, &[positive.raw(), negative.raw()], 0);
-    let cutoff = before(f, end, Select, i, &[active.raw(), mask.raw(), min.raw()], 0);
-    let flipped = before(f, term, Xor, i, &[x.raw(), mask.raw()], 0);
-    let take = before(
-        f,
-        term,
-        ICmp,
-        TypeId::I1,
-        &[flipped.raw(), cutoff.raw()],
-        ICmpPred::Slt as u16,
-    );
-    let args = f.push_operands(&[take.raw(), hit.raw(), miss.raw()]);
-    (
-        f.insts[term.index()].ops_start,
-        f.insts[term.index()].ops_len,
-    ) = args;
-    f.recompute_cfg();
-    crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(f);
-    Some(())
+    emit_opposite_signs(f, [pre, h, hit, miss], x, positive, negative)
 }
 
 // Handle scaled table lookups exposed by the late signed remainder

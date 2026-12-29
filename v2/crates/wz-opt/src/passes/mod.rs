@@ -44,6 +44,7 @@ pub mod materialize_cold;
 pub mod memcmp_inline;
 pub mod mono_cache;
 pub mod multiversion;
+pub(crate) mod multiversion_post_fp;
 pub mod narrow_copies;
 mod widen_copies;
 pub mod once_cse;
