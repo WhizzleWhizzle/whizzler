@@ -572,6 +572,15 @@ pub(super) fn lower_branch(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Cod
         ctx.vcode.push_inst(MKind::Jcc { cc, taken, not_taken }, &[]);
         return Ok(());
     }
+    if let Some((live_cond, live_cc)) = ctx.live_select_flags && live_cond == cond_v {
+        ctx.vcode.push_inst(MKind::Jcc { cc: live_cc, taken, not_taken }, &[]);
+        return Ok(());
+    }
+    if ctx.fused_select_conds.contains(&cond_v) {
+        let cc = emit_select_cond_flags(ctx, cond_v)?;
+        ctx.vcode.push_inst(MKind::Jcc { cc, taken, not_taken }, &[]);
+        return Ok(());
+    }
 
     ctx.flush_carry_before_clobber();
     let cond = ctx.val_reg(cond_v)?;
@@ -862,33 +871,34 @@ fn is_pure_f32_f64_select_ty(sel_ty: TypeId) -> Option<bool> {
 /// across a flag-preserving span, and pure-XMM `f32`/`f64` `FCmp` mask selects) so they fuse
 /// directly into `cmp`/`ucomi` + `cmovcc` or `cmpss`/`cmpsd` + `blend` / `min`/`max`.
 pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids: &[InstId]) {
-    // `(uses, first_pos, last_pos, all_pure_fp, all_f32_only)`
-    let mut cond_uses: FxHashMap<ValueId, (u32, usize, usize, bool, bool)> = FxHashMap::default();
+    // `(uses, first_pos, last_pos, all_pure_fp, all_f32_only, all_gpr_cmov)`
+    let mut cond_uses: FxHashMap<ValueId, (u32, usize, usize, bool, bool, bool)> = FxHashMap::default();
+    let term_br_cond = inst_ids.last().and_then(|&tid| {
+        let t = ctx.func.insts[tid.index()];
+        let tops = ctx.func.inst_raw_operands(&t);
+        (t.op == Opcode::Branch && tops.len() >= 3 && tops[1] != tops[2]).then(|| ValueId::new(tops[0]))
+    });
     for (pos, &iid) in inst_ids.iter().enumerate() {
         let inst = ctx.func.insts[iid.index()];
         if let Some(cond_v) = is_fusable_select(ctx, inst) {
-            let fp_kind = is_pure_f32_f64_select_ty(ctx.result_ty(inst));
-            let is_fp = fp_kind.is_some();
-            let is_f32 = fp_kind == Some(true);
+            let sel_ty = ctx.result_ty(inst);
+            let fp_kind = is_pure_f32_f64_select_ty(sel_ty);
+            let (is_fp, is_f32, is_gpr) = (fp_kind.is_some(), fp_kind == Some(true), scalar_i1::is_gpr_cmov_select_ty(sel_ty));
             cond_uses
                 .entry(cond_v)
-                .and_modify(|e| {
-                    e.0 += 1;
-                    e.2 = pos;
-                    e.3 &= is_fp;
-                    e.4 &= is_f32;
-                })
-                .or_insert((1, pos, pos, is_fp, is_f32));
+                .and_modify(|e| { e.0 += 1; e.2 = pos; e.3 &= is_fp; e.4 &= is_f32; e.5 &= is_gpr; })
+                .or_insert((1, pos, pos, is_fp, is_f32, is_gpr));
         }
     }
-    for (cond_v, (uses, first_pos, last_pos, all_pure_fp, all_f32_only)) in cond_uses {
+    for (cond_v, (uses, first_pos, last_pos, all_pure_fp, all_f32_only, all_gpr_cmov)) in cond_uses {
         let total = ctx.total_uses.get(cond_v.index()).copied().unwrap_or(0);
-        if uses == 0 || uses != total {
+        let br_uses = u32::from(term_br_cond == Some(cond_v));
+        if uses == 0 || uses + br_uses != total {
             continue;
         }
         // Pure-XMM `f32`/`f64` selects fed by a single-`cmpss`/`cmpsd` `FCmp` (including `Oeq`/`Une`)
         // or a `(x & 1) == 1` / `!= 0` bit test never read EFLAGS and cache the XMM mask across ops.
-        if all_pure_fp
+        if br_uses == 0 && all_pure_fp
             && (is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only)
                 || fp_select::match_fp_mask_zero_one_bit_icmp(ctx, cond_v).is_some())
         {
@@ -898,8 +908,16 @@ pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids
         if !is_fusable_select_cmp_def(ctx, cond_v) {
             continue;
         }
-        if uses == 1 {
+        if uses == 1 && br_uses == 0 {
             ctx.fused_select_conds.insert(cond_v);
+            continue;
+        }
+        if br_uses != 0 {
+            if all_gpr_cmov
+                && scalar_i1::span_preserves_eflags_for_branch(ctx, &inst_ids[first_pos..inst_ids.len() - 1], cond_v, is_fusable_select)
+            {
+                ctx.fused_select_conds.insert(cond_v);
+            }
             continue;
         }
         // For multi-select conditions (e.g. argmin updating both `best_val` and `best_idx`),
@@ -1027,40 +1045,34 @@ pub(in super::super) fn find_fusible_branch_cmp(
         .rposition(|&iid| ctx.func.insts[iid.index()].result == cond_v)?;
     let c_inst = ctx.func.insts[inst_ids[cond_pos].index()];
     let cops = ctx.func.inst_raw_operands(&c_inst);
-    if cops.len() < 2 {
-        return None;
-    }
-    let lhs_ty = ctx.val_ty(ValueId::new(cops[0]));
-    let fusible = match c_inst.op {
-        Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
-        Opcode::FCmp => {
-            matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
-                && FCmpPred::from_u16(c_inst.aux).is_some_and(|pred| {
-                    matches!(
-                        pred,
-                        FCmpPred::Ogt
-                            | FCmpPred::Oge
-                            | FCmpPred::Olt
-                            | FCmpPred::Ole
-                            | FCmpPred::Ult
-                            | FCmpPred::Ule
-                            | FCmpPred::Ugt
-                            | FCmpPred::Uge
-                            | FCmpPred::Ord
-                            | FCmpPred::Uno
-                    ) || (matches!(lhs_ty, TypeId::F32 | TypeId::F64)
-                        && matches!(
+    let fusible = if c_inst.op == Opcode::Trunc {
+        !cops.is_empty() && ctx.result_ty(c_inst) == TypeId::I1
+            && matches!(ctx.val_ty(ValueId::new(cops[0])), TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64)
+    } else if cops.len() < 2 {
+        false
+    } else {
+        let lhs_ty = ctx.val_ty(ValueId::new(cops[0]));
+        match c_inst.op {
+            Opcode::ICmp => !lhs_ty.is_vec() && lhs_ty != TypeId::I128,
+            Opcode::FCmp => {
+                matches!(lhs_ty, TypeId::F16 | TypeId::F32 | TypeId::F64)
+                    && FCmpPred::from_u16(c_inst.aux).is_some_and(|pred| {
+                        matches!(
                             pred,
-                            FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une
-                        ))
-                })
+                            FCmpPred::Ogt | FCmpPred::Oge | FCmpPred::Olt | FCmpPred::Ole
+                                | FCmpPred::Ult | FCmpPred::Ule | FCmpPred::Ugt | FCmpPred::Uge
+                                | FCmpPred::Ord | FCmpPred::Uno
+                        ) || (matches!(lhs_ty, TypeId::F32 | TypeId::F64)
+                            && matches!(pred, FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une))
+                    })
+            }
+            Opcode::Or | Opcode::And | Opcode::Xor => {
+                lhs_ty == TypeId::I1
+                    && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[0]), 3)
+                    && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[1]), 3)
+            }
+            _ => false,
         }
-        Opcode::Or | Opcode::And | Opcode::Xor => {
-            lhs_ty == TypeId::I1
-                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[0]), 3)
-                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[1]), 3)
-        }
-        _ => false,
     };
     if !fusible {
         return None;

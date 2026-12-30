@@ -79,6 +79,7 @@ pub(super) fn analyze(
     f: &Function,
     b: &CountedLoopBase,
     uses: &OnceCell<Vec<u32>>,
+    arch: Arch,
 ) -> Option<Plan> {
     use Opcode::*;
     if b.top_tested || b.hdr != b.latch {
@@ -157,7 +158,7 @@ pub(super) fn analyze(
         } else {
             return None;
         };
-        let mut dag = LaneDagBuilder::new_for_arch(TypeId::I8, Arch::AArch64, false, vec![]);
+        let mut dag = LaneDagBuilder::new_for_arch(TypeId::I8, arch, false, vec![]);
         let mapped = dag.build(f, val, b.iv_phi, &defs, 0)?;
         let flags = dag.build(f, term, b.iv_phi, &defs, 0)?;
         if dag.bases.is_empty() || dag.nodes.len() > 32 {

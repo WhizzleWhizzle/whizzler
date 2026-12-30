@@ -37,6 +37,7 @@ pub(super) fn analyze(
     graph: &CfgInfo,
     h: BlockId,
     uses: &OnceCell<Vec<u32>>,
+    arch: Arch,
 ) -> Option<Plan> {
     use Opcode::*;
     let preds = graph.preds(h);
@@ -426,7 +427,7 @@ pub(super) fn analyze(
         }
     };
 
-    let mut dag = LaneDagBuilder::new_for_arch(TypeId::I8, Arch::AArch64, false, vec![]);
+    let mut dag = LaneDagBuilder::new_for_arch(TypeId::I8, arch, false, vec![]);
     let load = dag.push_node(LaneNode::Load { base_idx: 0 });
     dag.cache.insert(byte.result, load);
     fn build_mask_ext(

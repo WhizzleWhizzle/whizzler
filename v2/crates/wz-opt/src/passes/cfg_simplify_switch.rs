@@ -886,3 +886,127 @@ pub(super) fn unswitch_sparse_loop_invariant_exits(
 
     false
 }
+
+/// Extracts `(cond_i1, true_const, false_const)` (already masked to `v`'s bit width) when `v`
+/// is a `Select(cond_i1, const_t, const_f)`, `ZExt(cond_i1)`, `SExt(cond_i1)`, or an integer
+/// cast (`ZExt`/`SExt`/`Trunc`) of one.
+fn extract_two_const_switch_key(
+    func: &Function,
+    v: ValueId,
+    depth: u8,
+) -> Option<(ValueId, u128, u128)> {
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let w = func.value_type(v)?.int_bits()?;
+    if w == 0 || w > 128 {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::Select if ops.len() >= 3 => {
+            let cond = ValueId::new(ops[0]);
+            if func.value_type(cond) != Some(TypeId::I1) {
+                return None;
+            }
+            let (ct, _) = eval_const_int_expr(func, ValueId::new(ops[1]), 4)?;
+            let (cf, _) = eval_const_int_expr(func, ValueId::new(ops[2]), 4)?;
+            Some((cond, mask_bits(ct, w), mask_bits(cf, w)))
+        }
+        Opcode::ZExt if !ops.is_empty() => {
+            let src = ValueId::new(ops[0]);
+            if func.value_type(src) == Some(TypeId::I1) {
+                return Some((src, 1, 0));
+            }
+            if depth >= 4 {
+                return None;
+            }
+            let sw = func.value_type(src)?.int_bits()?;
+            let (cond, ct, cf) = extract_two_const_switch_key(func, src, depth + 1)?;
+            Some((cond, mask_bits(ct, sw), mask_bits(cf, sw)))
+        }
+        Opcode::SExt if !ops.is_empty() => {
+            let src = ValueId::new(ops[0]);
+            if func.value_type(src) == Some(TypeId::I1) {
+                return Some((src, mask_bits(u128::MAX, w), 0));
+            }
+            if depth >= 4 {
+                return None;
+            }
+            let sw = func.value_type(src)?.int_bits()?;
+            let (cond, ct, cf) = extract_two_const_switch_key(func, src, depth + 1)?;
+            let st = crate::passes::util::sign_extend_bits(ct, sw) as u128;
+            let sf = crate::passes::util::sign_extend_bits(cf, sw) as u128;
+            Some((cond, mask_bits(st, w), mask_bits(sf, w)))
+        }
+        Opcode::Trunc if !ops.is_empty() && depth < 4 => {
+            let src = ValueId::new(ops[0]);
+            let (cond, ct, cf) = extract_two_const_switch_key(func, src, depth + 1)?;
+            Some((cond, mask_bits(ct, w), mask_bits(cf, w)))
+        }
+        _ => None,
+    }
+}
+
+/// Folds `Switch(Select(cond_i1, ct, cf), default_bb, cases)` (and `Switch(ZExt/SExt(cond_i1))`)
+/// directly into `Branch(cond_i1, t_tgt, f_tgt)` (or `Jump(t_tgt)` when both arms resolve to
+/// the same block), pruning unreachable arms (e.g. `SearchStep::Done` in `str::trim_matches`).
+pub(super) fn fold_select_switch_terminator(
+    func: &mut Function,
+    bb: BlockId,
+    last: InstId,
+    key: ValueId,
+    default_bb: BlockId,
+    sw_aux: u16,
+    dirty_bw: &mut FxHashSet<BlockId>,
+) -> bool {
+    let Some(w) = func.value_type(key).and_then(|t| t.int_bits()) else {
+        return false;
+    };
+    let Some((cond, ct, cf)) = extract_two_const_switch_key(func, key, 0) else {
+        return false;
+    };
+    let cases_slice = func
+        .aux_switches
+        .get(sw_aux as usize)
+        .map(|sw| sw.cases.as_slice())
+        .unwrap_or(&[]);
+    let lookup = |val: u128| -> BlockId {
+        let mv = mask_bits(val, w);
+        cases_slice
+            .iter()
+            .find(|&&(k, _)| mask_bits(k, w) == mv)
+            .map_or(default_bb, |&(_, t)| t)
+    };
+    let t_tgt = lookup(ct);
+    let f_tgt = lookup(cf);
+    let mut dropped: FxHashSet<BlockId> = FxHashSet::default();
+    if default_bb != t_tgt && default_bb != f_tgt {
+        dropped.insert(default_bb);
+    }
+    for &(_, tgt) in cases_slice {
+        if tgt != t_tgt && tgt != f_tgt {
+            dropped.insert(tgt);
+        }
+    }
+    if t_tgt == f_tgt {
+        rewrite_to_jump(func, bb, last, t_tgt, dirty_bw);
+    } else {
+        let (ops_start, ops_len) = func.push_operands(&[cond.raw(), t_tgt.raw(), f_tgt.raw()]);
+        func.insts[last.index()] = Inst {
+            op: Opcode::Branch,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        };
+        dirty_bw.insert(bb);
+    }
+    for d in dropped {
+        remove_phi_incoming(func, d, bb);
+    }
+    true
+}

@@ -899,6 +899,129 @@ fn block_is_fast_path_clean(
     true
 }
 
+/// Returns `true` iff any emitted instruction in `vcode` or register-allocator edit in
+/// `alloc` may write `xmm15` (`SCRATCH_VEC_IDX`). Used on Win64 (where `xmm15` is
+/// callee-saved) to avoid saving/restoring `xmm15` in functions that only perform simple
+/// vector loads/stores/copies/zero-inits (`InlineCopy`, `InlineFill`, `VecLoad`/`VecStore`,
+/// `VecConst`, `VecCmp(Eq/Ule/Uge)`).
+pub(crate) fn vcode_may_touch_vec_scratch(
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    features: wz_target::X86_64Features,
+) -> bool {
+    if features.supports_avx512() {
+        return true;
+    }
+    if alloc.edits.iter().any(|pe| {
+        pe.edit.written_reg().is_some_and(|p| {
+            crate::regs::vec_reg_of(p)
+                .is_some_and(|(vr, _)| vr.enc() == crate::regs::SCRATCH_VEC_IDX)
+        })
+    }) {
+        return true;
+    }
+    let use_vex128 = features.supports_avx();
+    vcode.insts.iter().any(|mi| {
+        !match &mi.kind {
+            MKind::AluRR { .. }
+            | MKind::AluRI { .. }
+            | MKind::UnaryR { .. }
+            | MKind::DoubleShiftCl { .. }
+            | MKind::ImulWide { .. }
+            | MKind::DivRem { .. }
+            | MKind::DivRem128 { .. }
+            | MKind::MovImm { .. }
+            | MKind::MovExtend { .. }
+            | MKind::Bmi1 { .. }
+            | MKind::Bmi2 { .. }
+            | MKind::AddCarry { .. }
+            | MKind::SubBorrow { .. }
+            | MKind::MaterializeCarry { .. }
+            | MKind::RestoreCarry { .. }
+            | MKind::Cmp { .. }
+            | MKind::CmpMemImm { .. }
+            | MKind::CmpMemReg { .. }
+            | MKind::Test { .. }
+            | MKind::Ucomi { .. }
+            | MKind::SetCc { .. }
+            | MKind::SetCc8 { .. }
+            | MKind::CmovCc { .. }
+            | MKind::Load { .. }
+            | MKind::Store { .. }
+            | MKind::IncMem { .. }
+            | MKind::BitMem { .. }
+            | MKind::LockRmw { .. }
+            | MKind::LockCmpXchg { .. }
+            | MKind::LockCmpXchg16B { .. }
+            | MKind::LockStore16B { .. }
+            | MKind::LockRmw128 { .. }
+            | MKind::Atomic128MinMaxLibcall { .. }
+            | MKind::Fence { .. }
+            | MKind::Prefetch { .. }
+            | MKind::LeaSlot { .. }
+            | MKind::LeaSym { .. }
+            | MKind::LeaRip { .. }
+            | MKind::LeaMem { .. }
+            | MKind::TlsAddr { .. }
+            | MKind::VaStart
+            | MKind::CallDirect { .. }
+            | MKind::CallIndirect { .. }
+            | MKind::InvokeDirect { .. }
+            | MKind::InvokeIndirect { .. }
+            | MKind::TailCallDirect { .. }
+            | MKind::TailCallIndirect { .. }
+            | MKind::Jmp { .. }
+            | MKind::Jcc { .. }
+            | MKind::JccPair { .. }
+            | MKind::SwitchJumpTable { .. }
+            | MKind::Switch128 { .. }
+            | MKind::Ret
+            | MKind::SehCatchRet { .. }
+            | MKind::Trap { .. }
+            | MKind::Ud2
+            | MKind::VecLoad { .. }
+            | MKind::VecStore { .. }
+            | MKind::VecLoadZext { .. }
+            | MKind::VecConst { .. }
+            | MKind::VecArithConst { .. }
+            | MKind::VecArithMem { .. }
+            | MKind::ScalarFpConst { .. }
+            | MKind::ScalarFpImm { .. }
+            | MKind::ScalarFpMem { .. }
+            | MKind::UcomiImm { .. }
+            | MKind::UcomiMem { .. }
+            | MKind::CpuidXgetbvProbe { .. }
+            | MKind::InlineFill { .. }
+            | MKind::InlineFillDyn { .. }
+            | MKind::InlineCopy { .. }
+            | MKind::Vzeroupper
+            | MKind::FixedDefs
+            | MKind::FixedUses
+            | MKind::Copy
+            | MKind::Nop => true,
+            MKind::VecShiftImm { width, .. } => *width != crate::enc::regs::VecWidth::V512,
+            MKind::VecCmp {
+                width,
+                lane,
+                pred: crate::vcode::VecCmpPred::Int(ip),
+            } => {
+                use wz_ir::{ICmpPred, LaneType};
+                *width != crate::enc::regs::VecWidth::V512
+                    && match ip {
+                        ICmpPred::Eq => *lane != LaneType::I64 || features.sse41 || use_vex128,
+                        ICmpPred::Ule | ICmpPred::Uge => {
+                            *lane == LaneType::I8
+                                || ((features.sse41 || use_vex128)
+                                    && matches!(lane, LaneType::I16 | LaneType::I32))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    })
+}
+
 #[inline]
 const fn default_cc_for_abi(abi: AbiKind) -> CallingConv {
     match abi {

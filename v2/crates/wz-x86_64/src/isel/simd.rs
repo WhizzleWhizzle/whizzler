@@ -1304,17 +1304,20 @@ fn lower_vec_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError
     let (width, lane, _) = vec_type_info(ctx.val_ty(lhs_v), ctx.features, true)?;
     let pred = ICmpPred::from_u16(inst.aux)
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid vector ICmpPred".to_owned()))?;
+    if super::simd_zext::try_lower_vec_icmp_const_unsigned(ctx, inst, width, lane, pred)? {
+        return Ok(());
+    }
     let a = ctx.val_reg(lhs_v)?;
     let b = ctx.val_reg(rhs_v)?;
     let dst = ctx.val_reg(inst.result)?;
-    // On non-AVX 2-address SSE, `Slt`/`Sge`/`Ult`/`Uge` evaluate `rhs > lhs` so tying
-    // `dst` to `rhs` (operand 1) avoids 2 `movdqa` register-swap copies in `emit_vec_icmp`.
+    // On non-AVX 2-address SSE, `Slt`/`Sge`/`Ult` (and `Uge` without `pminu`) evaluate
+    // `rhs > lhs` so tying `dst` to `rhs` avoids register-swap copies in `emit_vec_icmp`.
+    let has_minmax_u = lane == LaneType::I8 || (ctx.features.sse41 && matches!(lane, LaneType::I16 | LaneType::I32));
     let d = if ctx.features.supports_avx() {
         def_any(dst)
-    } else if matches!(
-        pred,
-        ICmpPred::Slt | ICmpPred::Sge | ICmpPred::Ult | ICmpPred::Uge
-    ) {
+    } else if matches!(pred, ICmpPred::Slt | ICmpPred::Sge | ICmpPred::Ult)
+        || (pred == ICmpPred::Uge && !has_minmax_u)
+    {
         def_tied(dst, 1)
     } else {
         def_tied(dst, 0)

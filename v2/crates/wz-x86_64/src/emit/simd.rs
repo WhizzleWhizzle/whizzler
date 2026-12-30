@@ -2055,34 +2055,7 @@ fn emit_vec_cmp(
             emit_invert(asm, dst)?;
         }
         ICmpPred::Ugt | ICmpPred::Ult | ICmpPred::Ule | ICmpPred::Uge => {
-            // Bias both operands by sign-bit (`0x80..`) and reuse signed compare.
-            let mut sign = vec![0u8; width.bytes() as usize];
-            let step = lane.bytes() as usize;
-            for i in (step - 1..sign.len()).step_by(step) {
-                sign[i] = 0x80;
-            }
-            let lbl = asm.add_const_pool(width.bytes(), sign);
-            let sign_mem = VecRm::Mem(Mem::rip_label(lbl));
-            // For `Ult`/`Uge` we compare `(rhs ^ sign) > (lhs ^ sign)`, so put the first
-            // `pcmpgt` operand in `dst` and the second in `VEC_SCRATCH` (`d == a` never
-            // triggers `emit_gt`'s scratch-aliasing branch on SSE2!).
-            let swap_for_lt = matches!(ip, ICmpPred::Ult | ICmpPred::Uge);
-            let (first_src, second_src) = if swap_for_lt { (rhs, lhs) } else { (lhs, rhs) };
-            if use_vex {
-                asm.vpxor(width, VEC_SCRATCH, second_src, sign_mem)?;
-                asm.vpxor(width, dst, first_src, sign_mem)?;
-            } else {
-                // Guard `dst == second_src`: compute `VEC_SCRATCH = second_src ^ sign` BEFORE
-                // writing `dst = first_src ^ sign`.
-                emit_vec_mov(asm, width, VEC_SCRATCH, second_src, f)?;
-                asm.pxor(VEC_SCRATCH, sign_mem)?;
-                emit_vec_mov(asm, width, dst, first_src, f)?;
-                asm.pxor(dst, sign_mem)?;
-            }
-            emit_gt(asm, dst, dst, VEC_SCRATCH)?;
-            if matches!(ip, ICmpPred::Ule | ICmpPred::Uge) {
-                emit_invert(asm, dst)?;
-            }
+            simd_const::emit_vec_cmp_unsigned(asm, width, lane, ip, dst, lhs, rhs, use_vex, f, &emit_gt, &emit_invert)?;
         }
     }
     Ok(())

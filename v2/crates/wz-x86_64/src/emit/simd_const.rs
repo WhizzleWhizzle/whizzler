@@ -214,3 +214,109 @@ pub(super) fn emit_vec_shift_imm_i8(
     }
     Ok(())
 }
+
+/// Emits unsigned vector integer comparisons (`Ult`/`Ule`/`Ugt`/`Uge`).
+///
+/// For `Ule`/`Uge` on `I8` (baseline SSE2+) and `I16`/`I32` (SSE4.1+/AVX2), lowers
+/// directly to 2-instruction `(v)pmaxu`/`(v)pminu` + `(v)pcmpeq` with zero memory loads
+/// and zero `VEC_SCRATCH` clobber (`max_u(a, b) == b` iff `a <= b`; `min_u(a, b) == b` iff
+/// `a >= b`). Falls back to sign-bit bias (`^ 0x80..`) + signed compare for other lanes/preds.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_cmp_unsigned(
+    asm: &mut Assembler,
+    width: VecWidth,
+    lane: LaneType,
+    ip: wz_ir::ICmpPred,
+    dst: VecReg,
+    lhs: VecReg,
+    rhs: VecReg,
+    use_vex: bool,
+    f: X86_64Features,
+    emit_gt: &impl Fn(&mut Assembler, VecReg, VecReg, VecReg) -> Result<(), CodegenError>,
+    emit_invert: &impl Fn(&mut Assembler, VecReg) -> Result<(), CodegenError>,
+) -> Result<(), CodegenError> {
+    use wz_ir::ICmpPred;
+    const VEC_SCRATCH: VecReg = VecReg(15);
+
+    let has_minmax = lane == LaneType::I8
+        || ((f.sse41 || use_vex) && matches!(lane, LaneType::I16 | LaneType::I32));
+    if has_minmax && matches!(ip, ICmpPred::Ule | ICmpPred::Uge) {
+        if lhs == rhs {
+            if use_vex {
+                asm.vpcmpeqd(width, dst, dst, VecRm::Reg(dst))?;
+            } else {
+                asm.pcmpeqd(dst, VecRm::Reg(dst))?;
+            }
+            return Ok(());
+        }
+        // `lhs <= rhs` <=> `max_u(lhs, rhs) == rhs` <=> `min_u(lhs, rhs) == lhs`.
+        // `lhs >= rhs` <=> `min_u(lhs, rhs) == rhs` <=> `max_u(lhs, rhs) == lhs`.
+        // Pick the comparison operand (`cmp_ref`) disjoint from `dst` so neither SSE2 nor VEX
+        // ever needs a temporary register or `VEC_SCRATCH`!
+        let cmp_rhs = dst != rhs;
+        let use_max = (ip == ICmpPred::Ule) == cmp_rhs;
+        let (other, cmp_ref) = if cmp_rhs { (lhs, rhs) } else { (rhs, lhs) };
+        if use_vex {
+            match (lane, use_max) {
+                (LaneType::I8, true) => asm.vpmaxub(width, dst, other, VecRm::Reg(cmp_ref))?,
+                (LaneType::I8, false) => asm.vpminub(width, dst, other, VecRm::Reg(cmp_ref))?,
+                (LaneType::I16, true) => asm.vpmaxuw(width, dst, other, VecRm::Reg(cmp_ref))?,
+                (LaneType::I16, false) => asm.vpminuw(width, dst, other, VecRm::Reg(cmp_ref))?,
+                (LaneType::I32, true) => asm.vpmaxud(width, dst, other, VecRm::Reg(cmp_ref))?,
+                (LaneType::I32, false) => asm.vpminud(width, dst, other, VecRm::Reg(cmp_ref))?,
+                _ => unreachable!(),
+            }
+            match lane {
+                LaneType::I8 => asm.vpcmpeqb(width, dst, dst, VecRm::Reg(cmp_ref))?,
+                LaneType::I16 => asm.vpcmpeqw(width, dst, dst, VecRm::Reg(cmp_ref))?,
+                LaneType::I32 => asm.vpcmpeqd(width, dst, dst, VecRm::Reg(cmp_ref))?,
+                _ => unreachable!(),
+            }
+        } else {
+            if dst != other {
+                emit_vec_mov(asm, width, dst, other, f)?;
+            }
+            match (lane, use_max) {
+                (LaneType::I8, true) => asm.pmaxub(dst, VecRm::Reg(cmp_ref))?,
+                (LaneType::I8, false) => asm.pminub(dst, VecRm::Reg(cmp_ref))?,
+                (LaneType::I16, true) => asm.pmaxuw(dst, VecRm::Reg(cmp_ref))?,
+                (LaneType::I16, false) => asm.pminuw(dst, VecRm::Reg(cmp_ref))?,
+                (LaneType::I32, true) => asm.pmaxud(dst, VecRm::Reg(cmp_ref))?,
+                (LaneType::I32, false) => asm.pminud(dst, VecRm::Reg(cmp_ref))?,
+                _ => unreachable!(),
+            }
+            match lane {
+                LaneType::I8 => asm.pcmpeqb(dst, VecRm::Reg(cmp_ref))?,
+                LaneType::I16 => asm.pcmpeqw(dst, VecRm::Reg(cmp_ref))?,
+                LaneType::I32 => asm.pcmpeqd(dst, VecRm::Reg(cmp_ref))?,
+                _ => unreachable!(),
+            }
+        }
+        return Ok(());
+    }
+
+    // Bias both operands by sign-bit (`0x80..`) and reuse signed compare.
+    let mut sign = vec![0u8; width.bytes() as usize];
+    let step = lane.bytes() as usize;
+    for i in (step - 1..sign.len()).step_by(step) {
+        sign[i] = 0x80;
+    }
+    let lbl = asm.add_const_pool(width.bytes(), sign);
+    let sign_mem = VecRm::Mem(Mem::rip_label(lbl));
+    let swap_for_lt = matches!(ip, ICmpPred::Ult | ICmpPred::Uge);
+    let (first_src, second_src) = if swap_for_lt { (rhs, lhs) } else { (lhs, rhs) };
+    if use_vex {
+        asm.vpxor(width, VEC_SCRATCH, second_src, sign_mem)?;
+        asm.vpxor(width, dst, first_src, sign_mem)?;
+    } else {
+        emit_vec_mov(asm, width, VEC_SCRATCH, second_src, f)?;
+        asm.pxor(VEC_SCRATCH, sign_mem)?;
+        emit_vec_mov(asm, width, dst, first_src, f)?;
+        asm.pxor(dst, sign_mem)?;
+    }
+    emit_gt(asm, dst, dst, VEC_SCRATCH)?;
+    if matches!(ip, ICmpPred::Ule | ICmpPred::Uge) {
+        emit_invert(asm, dst)?;
+    }
+    Ok(())
+}
