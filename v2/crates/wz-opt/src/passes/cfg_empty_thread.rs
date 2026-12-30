@@ -1489,11 +1489,15 @@ pub(super) fn thread_partial_phi_merge_branches(
 /// Computes `(known_zeros, known_ones, width)` for an integer SSA value `v` along incoming
 /// edge `pred -> m`, propagating known bits through `Phi` nodes in `m` and through shifts,
 /// masks, and casts (e.g., packed Rust `Result<u32, E>` values `(val << 32) | 0`).
+///
+/// What a `Phi` of `m` takes from `pred` was computed before `m` is entered again, so on a loop's
+/// back edge a `Phi` of `m` found inside it (`in_pred`) still holds the previous iteration's value.
 fn known_bits_along_pred(
     func: &Function,
     m: BlockId,
     pred: BlockId,
     v: ValueId,
+    in_pred: bool,
     depth: u8,
 ) -> Option<(u128, u128, u8)> {
     let bits = func.value_type(v)?.int_bits()?;
@@ -1510,19 +1514,19 @@ fn known_bits_along_pred(
     let inst = func.insts[def_iid.index()];
     let ops = func.inst_raw_operands(&inst);
     match inst.op {
-        Opcode::Phi if def_bb == m => {
+        Opcode::Phi if def_bb == m && !in_pred => {
             let mut inc_v = None;
             func.for_each_phi_incoming(&inst, |p, val| {
                 if inc_v.is_none() && p == pred { inc_v = Some(val); }
             });
-            known_bits_along_pred(func, m, pred, inc_v?, depth + 1)
+            known_bits_along_pred(func, m, pred, inc_v?, true, depth + 1)
         }
         Opcode::Shl if ops.len() >= 2 => {
             if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
                 && sh < u128::from(bits)
             {
                 let sh32 = sh as u32;
-                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
                 let lo = if sh32 == 0 { 0 } else { (1u128 << sh32) - 1 };
                 return Some((((az << sh32) | lo) & mask, (ao << sh32) & mask, bits));
             }
@@ -1533,44 +1537,44 @@ fn known_bits_along_pred(
                 && sh < u128::from(bits)
             {
                 let sh32 = sh as u32;
-                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
                 let hi = if sh32 == 0 { 0 } else { mask & !(mask >> sh32) };
                 return Some((((az >> sh32) | hi) & mask, (ao >> sh32) & mask, bits));
             }
             Some((0, 0, bits))
         }
         Opcode::And if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
             Some(((az | bz) & mask, (ao & bo) & mask, bits))
         }
         Opcode::Or if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
             Some(((az & bz) & mask, (ao | bo) & mask, bits))
         }
         Opcode::Xor if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
+            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
             Some((((az & bz) | (ao & bo)) & mask, ((az & bo) | (ao & bz)) & mask, bits))
         }
         Opcode::Not if !ops.is_empty() => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
             Some((ao & mask, az & mask, bits))
         }
         Opcode::Trunc if !ops.is_empty() => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
             Some((az & mask, ao & mask, bits))
         }
         Opcode::ZExt if !ops.is_empty() => {
-            let (az, ao, sw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
+            let (az, ao, sw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
             let smask = if sw >= 128 { u128::MAX } else { (1u128 << sw) - 1 };
             Some(((az | (mask & !smask)) & mask, ao & smask, bits))
         }
         Opcode::ICmp if ops.len() >= 2 && def_bb == m => {
             let pred_cmp = ICmpPred::from_u16(inst.aux)?;
-            let (lz, lo, lw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), depth + 1)?;
-            let (rz, ro, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), depth + 1)?;
+            let (lz, lo, lw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
+            let (rz, ro, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
             let lmask = if lw >= 128 { u128::MAX } else { (1u128 << lw) - 1 };
             let must_ne = ((lo & rz) | (lz & ro)) != 0;
             let must_eq = (lz | lo) == lmask && (rz | ro) == lmask && lo == ro;
@@ -1588,7 +1592,7 @@ fn known_bits_along_pred(
 
 /// Evaluates an `i1` branch condition `cond` in `m` along `pred -> m` using known bits.
 pub(super) fn eval_known_bits_cond_along_pred(func: &Function, m: BlockId, pred: BlockId, cond: ValueId) -> Option<bool> {
-    let (kz, ko, _) = known_bits_along_pred(func, m, pred, cond, 0)?;
+    let (kz, ko, _) = known_bits_along_pred(func, m, pred, cond, false, 0)?;
     if (ko & 1) != 0 { Some(true) } else if (kz & 1) != 0 { Some(false) } else { None }
 }
 
@@ -1598,6 +1602,48 @@ mod tests {
     use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig};
     use wz_ir::{ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId, verify_module};
     use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn a_shift_on_the_back_edge_is_applied_once_per_iteration() {
+        let text = r#"target = "aarch64-apple-darwin"
+func @halves(%n0: i64) -> i64 {
+bb0:
+  %zero: i64 = const.i64 0
+  %one: i64 = const.i64 1
+  %half: i64 = const.i64 32
+  jmp bb1
+bb1:
+  %n: i64 = phi [bb0: %n0], [bb2: %rest]
+  %seen: i64 = phi [bb0: %zero], [bb2: %more]
+  %left: i1 = icmp.ne %n, %zero
+  br %left, bb2, bb3
+bb2:
+  %more: i64 = add %seen, %one
+  %rest: i64 = lshr %n, %half
+  jmp bb1
+bb3:
+  ret %seen
+}
+"#;
+        let before = wz_ir::parse_module(text).unwrap();
+        let mut after = before.clone();
+        let mut pipe = crate::OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            before.target,
+        ));
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut after, None).unwrap();
+        for n in [0, 5, 7 << 32, 7 << 32 | 5, -1] {
+            crate::fuzz::diff_check_module(
+                &before,
+                &after,
+                before.functions[0].id,
+                &[wz_ir::InterpValue::i64(n)],
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap_or_else(|err| panic!("{err:?} for {n}"));
+        }
+    }
 
     #[test]
     fn forwarding_phi_blocks_expose_a_constant_tag_to_the_compare_behind_them() {
