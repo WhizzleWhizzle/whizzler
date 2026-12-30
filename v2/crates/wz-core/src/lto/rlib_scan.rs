@@ -391,13 +391,13 @@ pub fn scan_rlib_archive_lazy(
             (trimmed.trim_end_matches('/').to_owned(), hdr_end, size)
         };
 
-        // Skip symbol tables and `.rmeta`/`.rmeta-link` metadata without reading payloads into RAM;
+        // Skip symbol tables and `.rmeta` metadata blobs without reading payloads into RAM;
         // preserve all non-`.wzir` archive members (including Windows COFF short-import
         // `*.dll` entries and bundled native libs/objects) when rebuilding eager `.rlib`s.
         let lower_name = name.to_ascii_lowercase();
         if name.starts_with("__.SYMDEF")
+            || lower_name == "lib.rmeta"
             || lower_name.ends_with(".rmeta")
-            || lower_name.ends_with(".rmeta-link")
         {
             let Ok(delta) = i64::try_from(payload_size.saturating_add(pad)) else {
                 return Ok(empty());
@@ -1088,6 +1088,9 @@ pub fn write_native_only_rlib_archive(
     if native_members.is_empty() {
         return Ok(None);
     }
+    let gnu_ld_wants_no_members = target.object_format() == ObjectFormat::Elf
+        && native_members.iter().all(|(name, _)| name.ends_with(".rmeta-link"));
+    let native_members = if gnu_ld_wants_no_members { &[] } else { native_members };
     let out_path = format_temp_artifact_path(rlib_path_template, &format!("{crate_name}.wz_native"));
     let use_bsd = target.object_format() == ObjectFormat::MachO;
 

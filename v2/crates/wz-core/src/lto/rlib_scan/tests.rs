@@ -190,7 +190,6 @@ fn scan_rlib_archive_lazy_defers_wzir_bytes_and_prunes_dead_members_zero_clone()
         &[
             ("live.rcgu.o".to_owned(), live_obj),
             ("dead.rcgu.o".to_owned(), dead_obj),
-            ("lib.rmeta-link".to_owned(), b"for rustc's own link step".to_vec()),
         ],
         &mut temps,
     )
@@ -203,8 +202,6 @@ fn scan_rlib_archive_lazy_defers_wzir_bytes_and_prunes_dead_members_zero_clone()
     let scanned = scan_rlib_archive_lazy(1, "lazy_dep".into(), archive_path.clone(), false).unwrap();
     assert!(scanned.has_wzir);
     assert!(scanned.all_wzir_lazy);
-    // An archive of metadata alone has no symbol index, which GNU ld refuses.
-    assert!(scanned.native_members.is_empty());
     assert_eq!(scanned.pending_wzir.len(), 2);
     for pm in &scanned.pending_wzir {
         assert!(
@@ -461,4 +458,25 @@ fn native_only_rlib_archive_aligns_macho_members_to_8_bytes() {
             "very_long_member_name_exceeding_sixteen_bytes.o"
         ]
     );
+}
+
+#[test]
+fn an_elf_archive_of_link_metadata_alone_is_written_empty() {
+    let dir = std::env::temp_dir().join(format!("wz-rmeta-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = dir.join("__WZ_PART__.rlib").to_string_lossy().into_owned();
+    let metadata = ("lib.rmeta-link".to_owned(), b"for rustc's own link step".to_vec());
+    let object = ("native.o".to_owned(), b"object".to_vec());
+    let written = |triple: &str, name: &str, members: &[(String, Vec<u8>)]| {
+        let target = TargetSpec::parse(triple).unwrap();
+        let path = write_native_only_rlib_archive(&target, &template, name, members, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let linux = "x86_64-unknown-linux-gnu";
+    assert_eq!(written(linux, "metadata", std::slice::from_ref(&metadata)), b"!<arch>\n");
+    assert!(written(linux, "mixed", &[metadata.clone(), object]).len() > 8);
+    assert!(written("aarch64-apple-darwin", "mac", &[metadata]).len() > 8);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
