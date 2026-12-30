@@ -533,6 +533,8 @@ pub(super) fn run_loop_div_opt(
                     };
                     replace_all_uses_with(func, inst.result, repl);
                     unlink_inst_clean(func, iid);
+                    // An inner loop without its own preheader may have picked it for a split.
+                    pow2_splits.retain(|&(_, split_iid)| split_iid != iid);
                     changed = true;
                     continue;
                 }
@@ -823,6 +825,78 @@ mod tests {
             let InterpStatus::Returned(rr) = vr.run(fid, &ar).unwrap().status else { panic!("orig") };
             let InterpStatus::Returned(ro) = vo.run(fid, &ao).unwrap().status else { panic!("opt") };
             assert_eq!(rr[0].as_u64(), ro[0].as_u64(), "d={d}");
+        }
+    }
+
+    /// The inner loop is entered by a branch, so it has no preheader and asks for a split. The
+    /// outer loop has one and replaces the same division.
+    #[test]
+    fn a_division_replaced_by_the_outer_loop_is_not_split_for_the_inner_one() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let word = TypeId::I64;
+        let fid =
+            mb.declare_function("nested", vec![word, word, word], vec![word], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, ph, outer, inner, latch, exit] = std::array::from_fn(|_| b.create_block());
+            let (x, d, n) = (b.param(0), b.param(1), b.param(2));
+            b.switch_to_block(entry);
+            let zero = b.const_int(word, 0);
+            let one = b.const_int(word, 1);
+            let is_zero = b.icmp(ICmpPred::Eq, d, zero);
+            b.branch(is_zero, exit, ph);
+
+            b.switch_to_block(ph);
+            b.jump(outer);
+
+            b.switch_to_block(outer);
+            let (i_phi, i) = b.phi(word, &[(ph, zero)]);
+            let (sum_phi, sum) = b.phi(word, &[(ph, zero)]);
+            let odd = b.binop(Opcode::And, InstFlags::NONE, i, one);
+            let is_odd = b.icmp(ICmpPred::Eq, odd, one);
+            b.branch(is_odd, inner, latch);
+
+            b.switch_to_block(inner);
+            let (j_phi, j) = b.phi(word, &[(outer, zero)]);
+            let (part_phi, part) = b.phi(word, &[(outer, sum)]);
+            let value = b.add(x, j);
+            let rem = b.binop(Opcode::URem, InstFlags::NONE, value, d);
+            let part_next = b.add(part, rem);
+            let j_next = b.add(j, one);
+            b.add_phi_incoming(j_phi, inner, j_next);
+            b.add_phi_incoming(part_phi, inner, part_next);
+            let more_inner = b.icmp(ICmpPred::Ult, j_next, n);
+            b.branch(more_inner, inner, latch);
+
+            b.switch_to_block(latch);
+            let (_, total) = b.phi(word, &[(outer, sum), (inner, part_next)]);
+            let i_next = b.add(i, one);
+            b.add_phi_incoming(i_phi, latch, i_next);
+            b.add_phi_incoming(sum_phi, latch, total);
+            let more = b.icmp(ICmpPred::Ult, i_next, n);
+            b.branch(more, outer, exit);
+
+            b.switch_to_block(exit);
+            let (_, out) = b.phi(word, &[(entry, zero), (latch, total)]);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(LicmPass);
+        pipe.run_module(&mut after, None).unwrap();
+        verify_module(&after).unwrap();
+
+        for d in [0i64, 1, 3, 16, 1009] {
+            let args = [InterpValue::i64(1234567), InterpValue::i64(d), InterpValue::i64(6)];
+            let [want, got] = [&before, &after].map(|module| {
+                Interpreter::new(module, InterpConfig::default()).run(fid, &args).unwrap().status
+            });
+            assert!(matches!(want, InterpStatus::Returned(_)));
+            assert_eq!(got, want, "d={d}");
         }
     }
 }
