@@ -4755,8 +4755,8 @@ fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
                     );
                     return Ok(());
                 }
-            }
-            if !is_volatile && !is_memmove && is_opt {
+            } else if !is_volatile && !is_memmove && is_opt {
+                // Only unknown lengths need the <=64-byte fast path.
                 ctx.flush_carry_before_clobber();
                 let (arg0, arg1_r, arg2_r, out_bytes) = match ctx.abi {
                     crate::abi::AbiKind::Win64 => (

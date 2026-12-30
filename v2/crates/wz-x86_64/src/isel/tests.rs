@@ -425,6 +425,57 @@ fn folds_const_interleaved_cmp_mem_imm_sext_load_and_trunc_store() {
 }
 
 #[test]
+fn memcpy_dispatches_only_for_dynamic_lengths() {
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let target = TargetSpec::parse(triple).unwrap();
+        let lower = |size: Option<u128>| {
+            let mut m = Module::new(target);
+            let sig = Signature::new(
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I64],
+                vec![],
+                target.default_c_call_conv(),
+            );
+            let mut meta = FunctionMeta::new(target.features);
+            meta.opt_level = wz_ir::OptLevel::Default;
+            let fid = m.define_function("copy", sig, Some(meta));
+            let f = m.defined_func_mut(fid).unwrap();
+            let entry = f.create_block();
+            let (dst, src, n) = (f.params[0], f.params[1], f.params[2]);
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(entry);
+            let len = size.map_or(n, |s| b.const_int(TypeId::I64, s));
+            b.memcpy(dst, src, len, 1, false);
+            b.ret(&[]);
+            lower_and_compile(&m).vcode.insts
+        };
+
+        let small = lower(Some(128));
+        assert!(
+            small
+                .iter()
+                .any(|i| matches!(i.kind, MKind::InlineCopy { len: 128, .. }))
+        );
+        let dynamic = lower(None);
+        assert!(
+            dynamic
+                .iter()
+                .any(|i| matches!(i.kind, MKind::InlineCopyDyn { .. }))
+        );
+        let large = lower(Some(129));
+        assert!(
+            large
+                .iter()
+                .any(|i| matches!(i.kind, MKind::CallDirect { .. }))
+        );
+        assert!(
+            !large
+                .iter()
+                .any(|i| matches!(i.kind, MKind::InlineCopyDyn { .. }))
+        );
+    }
+}
+
+#[test]
 fn cmp_mem_imm_inline_fill_and_early_load_hoist_verify() {
     let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
     // 1. Load + ICmp(load, -1) folds into CmpMemImm.
