@@ -6,15 +6,19 @@ use crate::pipeline::{OptPipeline, OptPipelineConfig};
 
 /// `Clone` of a pointer-sized reference: raise the count behind it, then copy the pointer.
 fn loads_left(place: &str, order: &str) -> usize {
+    loads_left_after(place, order, order)
+}
+
+fn loads_left_after(place: &str, load: &str, store: &str) -> usize {
     let text = format!(
         r#"target = "aarch64-apple-darwin"
 func @clone(%place: ptr [{place}]) -> ptr [cc=rust linkage=internal] {{
 bb0:
   %count: ptr = load %place, align 8
-  %old: i64 = atomic_load.{order} %count, align 8
+  %old: i64 = atomic_load.{load} %count, align 8
   %one: i64 = const.i64 1
   %new: i64 = add %old, %one
-  atomic_store.{order} %count, %new, align 8
+  atomic_store.{store} %count, %new, align 8
   %copy: ptr = load %place, align 8
   ret %copy
 }}
@@ -56,12 +60,24 @@ fn a_reference_that_may_alias_its_count_is_read_again() {
     assert_eq!(loads_left("nonnull", "relaxed"), 3);
 }
 
+#[test]
+fn an_ordered_count_may_publish_a_change_to_the_reference() {
+    for (load, store) in [("acquire", "relaxed"), ("relaxed", "release"), ("seq_cst", "seq_cst")] {
+        let places = "noalias nonnull";
+        assert_eq!(loads_left_after(places, load, store), 3, "{load} {store}");
+    }
+}
+
 /// A list that grows through a helper call, then counts a reference and reads its length again.
 fn length_loads(keeps_the_list: bool) -> usize {
+    length_loads_with(keeps_the_list, "internal")
+}
+
+fn length_loads_with(keeps_the_list: bool, linkage: &str) -> usize {
     let kept = if keeps_the_list { "store %place, %list, align 8" } else { "" };
     loads_in_caller(&format!(
         r#"target = "aarch64-apple-darwin"
-func @grow(%list: ptr [noalias nonnull], %place: ptr) [cc=rust linkage=internal cold=true no_inline=true] {{
+func @grow(%list: ptr [noalias nonnull], %place: ptr) [cc=rust linkage={linkage} cold=true no_inline=true] {{
 bb0:
   %more: i64 = const.i64 64
   store %list, %more, align 8
@@ -103,4 +119,11 @@ fn a_list_that_a_helper_only_grows_stays_apart_from_a_count() {
 #[test]
 fn a_list_that_a_helper_keeps_may_hold_the_count() {
     assert_eq!(length_loads(true), 3);
+}
+
+#[test]
+fn a_helper_that_another_object_may_replace_may_keep_the_list() {
+    for linkage in ["weak_any", "linkonce_any"] {
+        assert_eq!(length_loads_with(false, linkage), 3, "{linkage}");
+    }
 }

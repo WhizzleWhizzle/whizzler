@@ -19,7 +19,6 @@
 
 pub mod abi;
 pub mod cfg;
-mod detours;
 mod emit;
 mod emit_copy;
 mod emit_copy_small;

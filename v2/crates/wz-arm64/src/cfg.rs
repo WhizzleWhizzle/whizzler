@@ -3,174 +3,19 @@
 //! irreducible control flow (retreating edges whose target does not dominate the
 //! source simply do not form a loop).
 
-use wz_ir::{BlockId, ConstData, Function, ICmpPred, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{BlockId, Function, Opcode};
 use wz_target::OptLevel;
 
-use crate::{CodegenError, FxHashMap, detours};
+use crate::{CodegenError, FxHashMap};
 
+mod branch_guess;
 mod cold_layout;
+mod detours;
 mod dispatch;
+#[cfg(test)]
+mod layout_fuzz_tests;
 
-// In a nested traversal, prefer the off-diagonal path when the inner
-// induction variable is compared to an outer phi. Require one outer
-// element per step, including strides folded into the IV by strength reduction.
-fn counter_edge_weights(f: &Function, bb: BlockId, cond: u32) -> Option<(u32, u32)> {
-    use wz_ir::{ConstData, ICmpPred, ValueFlags, ValueId};
-    let definition = |v| {
-        let m = f.value_meta(v)?;
-        if m.flags.contains(ValueFlags::IS_PARAM) {
-            return None;
-        }
-        Some((f.insts[m.def as usize], f.inst_links[m.def as usize].block))
-    };
-    let (cmp, _) = definition(ValueId::new(cond))?;
-    if cmp.op != Opcode::ICmp {
-        return None;
-    }
-    let weights = match ICmpPred::from_u16(cmp.aux)? {
-        ICmpPred::Eq => (1, 16),
-        ICmpPred::Ne => (16, 1),
-        _ => return None,
-    };
-    let &[lhs, rhs] = f.inst_raw_operands(&cmp) else {
-        return None;
-    };
-    // Arrays of records often compare element offsets after applying
-    // the same constant stride to each counter. Look through that scale
-    // for layout only. Never change the comparison itself.
-    let scaled = |raw| {
-        let (op, block) = definition(ValueId::new(raw))?;
-        if op.op != Opcode::Shl {
-            return Some((op, block, 0));
-        }
-        let &[v, k] = f.inst_raw_operands(&op) else {
-            return None;
-        };
-        let (amount, _) = definition(ValueId::new(k))?;
-        if amount.op != Opcode::ConstInt {
-            return None;
-        }
-        let ConstData::Int(n @ 1..=8) = *f.aux_consts.get(amount.ops_start as usize)? else {
-            return None;
-        };
-        let (phi, block) = definition(ValueId::new(v))?;
-        Some((phi, block, n))
-    };
-    let (a, x, ax) = scaled(lhs)?;
-    let (b, y, by) = scaled(rhs)?;
-    if x == y || (x != bb && y != bb) || a.op != Opcode::Phi || b.op != Opcode::Phi {
-        return None;
-    }
-    let (iv, inner, outer) = if x == bb { (a, ax, by) } else { (b, by, ax) };
-    // A remaining left shift scales the increment as well as the index.
-    let step = 1u128 << outer.checked_sub(inner)?;
-    let mut inc = false;
-    let mut init = false;
-    if f.inst_raw_operands(&iv).len() != 4 {
-        return None;
-    }
-    for (_, v) in f.phi_incomings(&iv) {
-        let (op, _) = definition(v)?;
-        match op.op {
-            Opcode::ConstInt | Opcode::ConstZero => init = true,
-            Opcode::Add => {
-                let &[i, k] = f.inst_raw_operands(&op) else { return None };
-                let (delta, _) = definition(ValueId::new(k))?;
-                inc = i == iv.result.raw()
-                    && delta.op == Opcode::ConstInt
-                    && matches!(f.aux_consts.get(delta.ops_start as usize), Some(ConstData::Int(n)) if *n == step);
-            }
-            _ => return None,
-        }
-    }
-    (init && inc).then_some(weights)
-}
-
-/// Static branch-weight fallback for unweighted non-loop diamond branches comparing
-/// a wide integer (`I64`) against `0` (`x != 0` likely) or an unsigned upper bound
-/// `>= 0x7ff` (`x < bound` likely, e.g. IEEE-754 finite-exponent guards).
-fn static_icmp_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32, u32)> {
-    let cond = ValueId::new(cond_raw);
-    let meta = f.value_meta(cond)?;
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return None;
-    }
-    let inst = f.insts.get(meta.def as usize)?;
-    if inst.op != Opcode::ICmp {
-        return None;
-    }
-    let ops = f.inst_raw_operands(inst);
-    if ops.len() < 2 {
-        return None;
-    }
-    let pred = ICmpPred::from_u16(inst.aux)?;
-    let const_u64 = |v: ValueId| -> Option<(u64, u8)> {
-        let vm = f.value_meta(v)?;
-        if vm.flags.contains(ValueFlags::IS_PARAM) {
-            return None;
-        }
-        let bits = vm.ty.int_bits()?;
-        let di = f.insts.get(vm.def as usize)?;
-        match di.op {
-            Opcode::ConstZero => Some((0, bits)),
-            Opcode::ConstInt => match f.aux_consts.get(di.ops_start as usize) {
-                Some(&ConstData::Int(c)) => u64::try_from(c).ok().map(|v| (v, bits)),
-                _ => None,
-            },
-            _ => None,
-        }
-    };
-    let lhs = ValueId::new(ops[0]);
-    let rhs = ValueId::new(ops[1]);
-    let (p, c, bits) = if let Some((c, b)) = const_u64(rhs) {
-        (pred, c, b)
-    } else if let Some((c, b)) = const_u64(lhs) {
-        let swapped = match pred {
-            ICmpPred::Eq => ICmpPred::Eq,
-            ICmpPred::Ne => ICmpPred::Ne,
-            ICmpPred::Ult => ICmpPred::Ugt,
-            ICmpPred::Ule => ICmpPred::Uge,
-            ICmpPred::Ugt => ICmpPred::Ult,
-            ICmpPred::Uge => ICmpPred::Ule,
-            _ => return None,
-        };
-        (swapped, c, b)
-    } else {
-        return None;
-    };
-    match (p, c, bits) {
-        (ICmpPred::Eq, 0, 64) => Some((37, 63)),
-        (ICmpPred::Ne, 0, 64) => Some((63, 37)),
-        (ICmpPred::Ult, 0x7ff..=u64::MAX, 32 | 64) => Some((63, 37)),
-        (ICmpPred::Uge, 0x7ff..=u64::MAX, 32 | 64) => Some((37, 63)),
-        _ => None,
-    }
-}
-
-/// A pointer that is compared with null usually points somewhere.
-fn pointer_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32, u32)> {
-    let definition = |v: ValueId| {
-        let meta = f.value_meta(v)?;
-        (!meta.flags.contains(ValueFlags::IS_PARAM)).then(|| f.insts[meta.def as usize])
-    };
-    let test = definition(ValueId::new(cond_raw))?;
-    if test.op != Opcode::ICmp {
-        return None;
-    }
-    let &[pointer, null] = f.inst_raw_operands(&test) else {
-        return None;
-    };
-    if f.value_type(ValueId::new(pointer)) != Some(TypeId::PTR)
-        || definition(ValueId::new(null))?.op != Opcode::ConstZero
-    {
-        return None;
-    }
-    match ICmpPred::from_u16(test.aux)? {
-        ICmpPred::Eq => Some((24, 40)),
-        ICmpPred::Ne => Some((40, 24)),
-        _ => None,
-    }
-}
+use branch_guess::{counter_edge_weights, pointer_branch_weight, static_icmp_branch_weight};
 
 /// One machine block of the CFG.
 #[derive(Clone, Debug)]
@@ -640,10 +485,8 @@ pub fn build_with_opt_and_scratch(
         }
     }
 
-    let detours = detours::find(f, &out.blocks, |block| {
-        block
-            .ir
-            .is_some_and(|ir| !scratch.bw_by_ir.contains_key(&ir.raw()))
+    let detours = detours::Detours::find(f, &out.blocks, |block| {
+        scratch.bw_by_ir.contains_key(&block.raw())
     });
 
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
@@ -676,8 +519,8 @@ pub fn build_with_opt_and_scratch(
                     if let Some((tw, fw)) = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
                         match out.blocks[u as usize].loop_depth {
                             0 => dispatch_paths.as_ref().and_then(|paths| {
-                                pointer_branch_weight(f, ops[0])
-                                    .or_else(|| paths.branch_weights(&out.blocks, tm, em))
+                                let guess = pointer_branch_weight(f, ops[0]);
+                                paths.branch_weights(&out.blocks, tm, em, guess)
                             }),
                             1 => None,
                             _ => counter_edge_weights(f, bb, ops[0]),
@@ -943,7 +786,7 @@ pub fn build_with_opt_and_scratch(
             if pi == s
                 || !keep_early[pi]
                 || blocks_ref[pi].cold
-                || (detours.blocks[pi] && !detours.blocks[s])
+                || (detours.contains(pi) && !detours.contains(s))
                 || blocks_ref[pi].loop_depth != d
             {
                 continue;
@@ -981,7 +824,7 @@ pub fn build_with_opt_and_scratch(
         let has_ready_warm_non_exit = (1..mcount).any(|b| {
             is_ready(b, &scratch.placed)
                 && !blocks_ref[b].cold
-                && !detours.blocks[b]
+                && !detours.contains(b)
                 && !is_ret_exit(b)
         });
 
@@ -1039,7 +882,7 @@ pub fn build_with_opt_and_scratch(
                     blocks_ref[s].loop_depth,
                     loop_latch,
                     (
-                        !detours.avoids(cur as u32, s as u32),
+                        !detours.avoids(cur, s),
                         !waits_for_merge,
                         is_triangle_arm,
                         std::cmp::Reverse(s),
@@ -1109,7 +952,7 @@ pub fn build_with_opt_and_scratch(
                         !defer_merge,
                         !is_leaf_exit(b),
                         blocks_ref[b].loop_depth,
-                        !detours.blocks[b],
+                        !detours.contains(b),
                         std::cmp::Reverse(b),
                     )
                 })

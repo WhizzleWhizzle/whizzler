@@ -1,4 +1,4 @@
-use wz_ir::{BlockId, CallTarget, Function, Opcode};
+use wz_ir::{BlockId, CallTarget, Function, Inst, Opcode};
 
 use super::MBlockInfo;
 
@@ -19,21 +19,25 @@ pub(super) struct DispatchPaths {
     dispatches: Vec<bool>,
 }
 
-fn dispatches(f: &Function, bb: BlockId) -> bool {
-    let last = f.blocks[bb.index()].last_inst;
-    last.is_valid() && {
-        let inst = &f.insts[last.index()];
-        inst.op == Opcode::TailCall
-            && matches!(
-                f.aux_calls[inst.aux as usize].target,
-                CallTarget::Indirect(_)
-            )
-    }
+fn terminator(f: &Function, bb: BlockId) -> &Inst {
+    &f.insts[f.blocks[bb.index()].last_inst.index()]
 }
 
-fn returns(f: &Function, bb: BlockId) -> bool {
-    let last = f.blocks[bb.index()].last_inst;
-    last.is_valid() && f.insts[last.index()].op == Opcode::Return
+pub(super) fn dispatches(f: &Function, bb: BlockId) -> bool {
+    let last = terminator(f, bb);
+    last.op == Opcode::TailCall
+        && matches!(
+            f.aux_calls[last.aux as usize].target,
+            CallTarget::Indirect(_)
+        )
+}
+
+pub(super) fn tail_calls(f: &Function, bb: BlockId) -> bool {
+    terminator(f, bb).op == Opcode::TailCall
+}
+
+pub(super) fn returns(f: &Function, bb: BlockId) -> bool {
+    terminator(f, bb).op == Opcode::Return
 }
 
 fn is_call(op: Opcode) -> bool {
@@ -223,11 +227,14 @@ impl DispatchPaths {
             .then_some((to, PREFERRED.0))
     }
 
+    /// Weighs the two arms, taking `guess` unless its likelier arm never dispatches and the
+    /// other one does.
     pub(super) fn branch_weights(
         &self,
         blocks: &[MBlockInfo],
         then: u32,
         other: u32,
+        guess: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         let flip =
             |first: bool, (hot, cold): (u32, u32)| if first { (hot, cold) } else { (cold, hot) };
@@ -235,11 +242,14 @@ impl DispatchPaths {
             self.to_dispatch[then as usize] != UNREACHED,
             self.to_dispatch[other as usize] != UNREACHED,
         ) {
-            (true, true) => self
-                .prefers_then(blocks, then, other)
-                .map(|first| flip(first, PREFERRED)),
-            (false, false) => None,
-            (then_goes_on, _) => Some(flip(then_goes_on, ONLY_WAY_ON)),
+            (true, true) => guess.or_else(|| {
+                self.prefers_then(blocks, then, other)
+                    .map(|first| flip(first, PREFERRED))
+            }),
+            (false, false) => guess,
+            (then_goes_on, _) => guess
+                .filter(|&(then_weight, other_weight)| (then_weight > other_weight) == then_goes_on)
+                .or_else(|| Some(flip(then_goes_on, ONLY_WAY_ON))),
         }
     }
 }
