@@ -1502,8 +1502,18 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             return splat;
         }
 
+        // `become` hands the caller's own return slot on, since nothing runs after it.
+        let mut tail_sret = None;
         // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
-        let synthetic_sret_buf = synthetic_sret_info.map(|(size, align)| {
+        let caller_sret = if is_tail {
+            self.cx.state.borrow().func_build[&self.func].synthetic_sret_param
+        } else {
+            None
+        };
+        if let Some(caller_sret) = caller_sret.filter(|_| synthetic_sret_info.is_some()) {
+            tail_sret = Some(caller_sret);
+        }
+        let synthetic_sret_buf = synthetic_sret_info.filter(|_| tail_sret.is_none()).map(|(size, align)| {
             let sz = Size::from_bytes(size);
             let al = Align::from_bytes(u64::from(align)).unwrap_or(Align::EIGHT);
             let buf = self.alloca(sz, al);
@@ -1513,7 +1523,9 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         // 2. Flatten arguments into stack-backed `SmallBuf<ValueId, 16>` (0 heap allocations
         //    for <= 16 args), materializing non-aggregate arguments under a single borrow.
         let mut ir_args: SmallBuf<ValueId, 16> = SmallBuf::new(ValueId::INVALID);
-        if let Some((buf, _)) = synthetic_sret_buf {
+        if let Some(slot) = tail_sret {
+            ir_args.push(slot);
+        } else if let Some((buf, _)) = synthetic_sret_buf {
             ir_args.push(self.materialize_ir(buf));
         }
         if let Some(sret_ptr) = return_slot {
@@ -1765,7 +1777,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 bb,
                 Inst {
                     op,
-                    flags: InstFlags::NONE,
+                    flags: if is_tail { InstFlags::MUST_TAIL } else { InstFlags::NONE },
                     result: ValueId::INVALID,
                     ops_start,
                     ops_len,
@@ -2746,8 +2758,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.gep_stride(stride, ptr, index)
     }
     #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::Inside)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_nuw_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::InsideForward)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
     fn inbounds_ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
-        self.gep_stride_with_inbounds(Size::from_bytes(1), ptr, offset, true)
+        self.gep_stride_with_bounds(Size::from_bytes(1), ptr, offset, ops::GepBounds::Inside)
     }
     #[cfg(not(wz_rustc_1_101_plus))]
     fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {

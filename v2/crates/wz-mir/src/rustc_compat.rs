@@ -360,7 +360,10 @@ pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> Calli
         CanonAbi::Rust => CallingConv::Rust,
         CanonAbi::RustCold => CallingConv::Cold,
         CanonAbi::RustTail => CallingConv::Tail,
-        CanonAbi::RustPreserveNone => CallingConv::PreserveMost,
+        CanonAbi::RustPreserveNone if target.arch == Arch::AArch64 && target.os != Os::Windows => {
+            CallingConv::PreserveNone
+        }
+        CanonAbi::RustPreserveNone => CallingConv::Tail,
         CanonAbi::Custom => CallingConv::Naked,
         CanonAbi::X86(X86Call::SysV64) => CallingConv::SysV64,
         CanonAbi::X86(X86Call::Win64) => CallingConv::Win64,
