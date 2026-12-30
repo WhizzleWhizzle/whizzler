@@ -1,11 +1,13 @@
 //! C-variadic function lowering (`VaStart` & prologue layout) for `wz-x86_64`.
 
 use wz_ir::{Function, Inst, ParamKind, TypeId, ValueId};
-use wz_regalloc::{RegClass, VReg};
+use wz_regalloc::{Constraint, Operand, RegClass, VReg};
 
 use crate::CodegenError;
 use crate::abi::{AbiKind, ArgLoc, FuncAbiLayout, RetLoc};
+use crate::emit::call_args::late_arg_count;
 use crate::enc::regs::Gpr;
+use crate::regs::arg_vreg_home;
 use crate::vcode::{MKind, VAddr, VariadicPrologueInfo, def_any, def_fixed, use_any};
 
 use super::{LowerCtx, ValRep};
@@ -13,6 +15,7 @@ use super::{LowerCtx, ValRep};
 /// Lowers incoming function parameters (including Win64 reg-byval, SysV stack-byval,
 /// and Win64 indirect / implicit `sret` `f128` parameters).
 pub(super) fn lower_entry_params(ctx: &mut LowerCtx<'_>) -> Result<(), CodegenError> {
+    let cc = ctx.func_abi.calling_conv;
     let mut fixed_defs = Vec::new();
     let mut stack_loads: Vec<(VReg, TypeId, i32, bool)> = Vec::new();
     let mut win64_reg_byvals: Vec<(VReg, VReg, u32, i32)> = Vec::new();
@@ -74,7 +77,7 @@ pub(super) fn lower_entry_params(ctx: &mut LowerCtx<'_>) -> Result<(), CodegenEr
                         fixed_defs.push(def_fixed(val_tmp, p));
                         win64_reg_byvals.push((val_tmp, vreg, size, home_disp));
                     } else {
-                        fixed_defs.push(def_fixed(vreg, p));
+                        fixed_defs.push(def_fixed(vreg, arg_vreg_home(cc, p)));
                     }
                 }
                 ArgLoc::Indirect(p) if part_ty == TypeId::F128 => {
@@ -83,7 +86,7 @@ pub(super) fn lower_entry_params(ctx: &mut LowerCtx<'_>) -> Result<(), CodegenEr
                     indirect_f128_loads.push((vreg, ptr));
                 }
                 ArgLoc::Indirect(p) => {
-                    fixed_defs.push(def_fixed(vreg, p));
+                    fixed_defs.push(def_fixed(vreg, arg_vreg_home(cc, p)));
                 }
                 ArgLoc::Stack(disp) => {
                     let is_byval = matches!(slot.kind, ParamKind::ByVal { .. });
@@ -102,6 +105,11 @@ pub(super) fn lower_entry_params(ctx: &mut LowerCtx<'_>) -> Result<(), CodegenEr
         }
     }
 
+    let homes = fixed_defs.iter().filter_map(|op| match *op {
+        Operand::Def(_, Constraint::Fixed(p)) => Some(p),
+        _ => None,
+    });
+    ctx.vcode.late_params = late_arg_count(cc, homes);
     if !fixed_defs.is_empty() {
         ctx.vcode.push_inst(MKind::FixedDefs, &fixed_defs);
     }

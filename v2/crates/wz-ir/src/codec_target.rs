@@ -55,6 +55,7 @@ pub(super) fn encode_abi(abi: Abi) -> u8 {
         Abi::Musl => 2,
         Abi::Msvc => 3,
         Abi::WasiP1 => 4,
+        Abi::Android => 5,
     }
 }
 
@@ -65,6 +66,7 @@ pub(super) fn decode_abi(raw: u8) -> Result<Abi, CodecError> {
         2 => Ok(Abi::Musl),
         3 => Ok(Abi::Msvc),
         4 => Ok(Abi::WasiP1),
+        5 => Ok(Abi::Android),
         _ => Err(CodecError::InvalidTag {
             what: "Abi",
             raw: raw as u32,
@@ -89,6 +91,7 @@ pub(super) fn encode_cc(cc: CallingConv) -> u8 {
         CallingConv::Wasm => 12,
         CallingConv::Vectorcall => 13,
         CallingConv::EfiApi => 14,
+        CallingConv::PreserveNone => 15,
     }
 }
 
@@ -109,6 +112,7 @@ pub(super) fn decode_cc(raw: u8) -> Result<CallingConv, CodecError> {
         12 => Ok(CallingConv::Wasm),
         13 => Ok(CallingConv::Vectorcall),
         14 => Ok(CallingConv::EfiApi),
+        15 => Ok(CallingConv::PreserveNone),
         _ => Err(CodecError::InvalidTag {
             what: "CallingConv",
             raw: raw as u32,
@@ -471,6 +475,8 @@ pub(super) fn encode_param_attrs(w: &mut Writer, a: ParamAttrs) {
         ParamKind::Plain => 0,
         ParamKind::SRet => 1,
         ParamKind::ByVal { .. } => 2,
+        ParamKind::Block { last: false } => 3,
+        ParamKind::Block { last: true } => 4,
     };
     w.u8(encode_abi_ext(a.ext) | (kind_tag << 2));
     if let ParamKind::ByVal { size, align } = a.kind {
@@ -489,6 +495,8 @@ pub(super) fn decode_param_attrs(r: &mut Reader<'_>) -> Result<ParamAttrs, Codec
             size: r.uleb_u32()?,
             align: r.uleb_u32()?,
         },
+        3 => ParamKind::Block { last: false },
+        4 => ParamKind::Block { last: true },
         _ => {
             return Err(CodecError::InvalidTag {
                 what: "ParamAttrs",

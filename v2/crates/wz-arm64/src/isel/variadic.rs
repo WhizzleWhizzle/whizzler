@@ -73,7 +73,7 @@ impl Lower<'_> {
                 for (&loc, g) in locs.iter().zip([lo, hi]) {
                     match loc {
                         abi::ArgLoc::Reg(r) => {
-                            o.raw(def_fixed(g, r));
+                            o.push_unbounded(def_fixed(g, r));
                         }
                         abi::ArgLoc::Stack { off, size } => stack_loads.push((g, off, size, Part::Gpr)),
                     }
@@ -88,11 +88,11 @@ impl Lower<'_> {
                 match (*loc, *p) {
                     (abi::ArgLoc::Reg(r), Part::Fp(sz)) if !is_vec(r) => {
                         let g = self.new_g();
-                        o.raw(def_fixed(g, r));
+                        o.push_unbounded(def_fixed(g, r));
                         gpr_to_fp.push((v, g, sz));
                     }
                     (abi::ArgLoc::Reg(r), _) => {
-                        o.raw(def_fixed(v, r));
+                        o.push_unbounded(def_fixed(v, r));
                     }
                     (abi::ArgLoc::Stack { off, size }, _) => stack_loads.push((v, off, size, *p)),
                 }
@@ -145,7 +145,12 @@ impl Lower<'_> {
             let ty = f.sig.params[i];
             let skip_zext = f.sig.param_attr(i).ext == wz_ir::AbiExt::Zext;
             let regs = match int_bits(ty) {
-                Some(b) if b < 32 && skip_zext => vec![self.zext_from(regs[0], 32)],
+                Some(32) if self.is_low_bits_only(pv) => regs,
+                Some(b) if b < 32 && skip_zext => {
+                    let cleared = self.zext_from(regs[0], 32);
+                    self.narrow_args.push(cleared);
+                    vec![cleared]
+                }
                 Some(b) if b < 64 => vec![self.zext_from(regs[0], b)],
                 _ => regs,
             };

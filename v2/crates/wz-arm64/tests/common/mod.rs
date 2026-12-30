@@ -8,12 +8,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use wz_arm64::enc::SymRef;
-use wz_arm64::{ModuleCtx, compile_module};
+use wz_arm64::{ModuleCtx, compile_module_with_opt};
 use wz_ir::{DataSection, FuncEntry, GlobalRef, Linkage as IrLinkage, Module};
 use wz_obj::{
     DataObject, DefinedFunction, Linkage, ObjSymbolId, ObjectModule, ObjectOptions, RelocKind, Relocation,
     SectionKind, SymbolDecl, SymbolKind, Visibility, write_object,
 };
+use wz_target::OptLevel;
 
 fn decl(id: u32, name: &str, linkage: Linkage, kind: SymbolKind) -> SymbolDecl {
     SymbolDecl {
@@ -36,6 +37,11 @@ fn defined_linkage(l: IrLinkage) -> Linkage {
 
 /// Compiles `m` with wz-arm64 and serializes a Mach-O object.
 pub fn object_bytes(m: &Module) -> Result<Vec<u8>, String> {
+    object_bytes_with_opt(m, OptLevel::Default)
+}
+
+/// [`object_bytes`] at optimization level `opt`.
+pub fn object_bytes_with_opt(m: &Module, opt: OptLevel) -> Result<Vec<u8>, String> {
     let nf = m.func_index.len() as u32;
     let nd = m.data_objects.len() as u32;
     let func_syms: Vec<SymRef> = (0..nf).map(SymRef).collect();
@@ -52,7 +58,7 @@ pub fn object_bytes(m: &Module) -> Result<Vec<u8>, String> {
         patchable_min_prefix: 0,
         outline_size_opt: false,
     };
-    let compiled = compile_module(m, &ctx).map_err(|e| e.to_string())?;
+    let compiled = compile_module_with_opt(m, &ctx, opt).map_err(|e| e.to_string())?;
     let mut obj = ObjectModule::new(m.target);
     obj.options = ObjectOptions::default();
     for (i, e) in m.func_index.iter().enumerate() {

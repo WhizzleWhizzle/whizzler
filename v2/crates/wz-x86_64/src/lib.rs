@@ -987,9 +987,12 @@ fn compile_one(
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)
         .map_err(|e| CodegenError::new(format!("wz-x86_64 regalloc failed: {e}")))?;
 
-    // If wide AVX2/AVX-512 spills warrant dynamic 32B/64B stack realignment, force RBP FP
-    // (re-allocating with `reserve_fp = true` only if regalloc actually clobbered RBP).
-    let want_realign = FrameLayout::desired_stack_realign(&alloc.spill_slots) > 0;
+    // If wide AVX2/AVX-512 spills or stack arguments warrant dynamic stack realignment, force
+    // RBP FP (re-allocating with `reserve_fp = true` only if regalloc actually clobbered RBP).
+    let want_realign = {
+        let out_arg_align = lowered.vcode.out_arg_align;
+        FrameLayout::desired_stack_realign(&alloc.spill_slots, out_arg_align) > 0
+    };
     let mut effective_force_fp = lowered.force_fp || want_realign;
     if want_realign
         && !lowered.force_fp
@@ -1023,6 +1026,7 @@ fn compile_one(
         clobbered,
         lowered.has_calls,
         lowered.max_out_stack,
+        lowered.vcode.out_arg_align,
         effective_force_fp,
         allow_red_zone,
     );

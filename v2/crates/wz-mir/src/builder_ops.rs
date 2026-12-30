@@ -2,7 +2,53 @@ use super::*;
 use crate::cx::align_up;
 use wz_target::Arch;
 
+/// What rustc promises about an element address relative to its base pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GepBounds {
+    /// Nothing: the address wraps around.
+    Unknown,
+    /// The address stays inside the object the base points into.
+    #[cfg_attr(not(wz_rustc_1_101_plus), allow(dead_code))]
+    Inside,
+    /// Inside the object, and not below the base.
+    #[cfg_attr(not(wz_rustc_1_101_plus), allow(dead_code))]
+    InsideForward,
+}
+
+impl GepBounds {
+    /// The no-wrap flags of `index * stride` that follow for an unsigned index.
+    fn product_flags(self) -> InstFlags {
+        match self {
+            Self::Unknown | Self::Inside => InstFlags::NONE,
+            Self::InsideForward => InstFlags::NUW,
+        }
+    }
+}
+
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
+    /// Coerces an integer `ValueId` from `from` to `to` with explicit signedness.
+    pub fn coerce_int_width(
+        &mut self,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+        signed: bool,
+    ) -> ValueId {
+        if from == to {
+            return v;
+        }
+        if let (Some(sb), Some(db)) = (from.int_bits(), to.int_bits()) {
+            if db > sb {
+                let op = if signed { Opcode::SExt } else { Opcode::ZExt };
+                return self.emit_inst(op, to, &[v.raw()], 0, InstFlags::NONE);
+            }
+            if db < sb {
+                return self.emit_inst(Opcode::Trunc, to, &[v.raw()], 0, InstFlags::NONE);
+            }
+        }
+        self.coerce_ir_value(v, to)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invoke_inner(
         &mut self,
@@ -111,15 +157,15 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
     }
 
     pub(crate) fn gep_stride(&mut self, stride: Size, ptr: WzValue, index: WzValue) -> WzValue {
-        self.gep_stride_with_inbounds(stride, ptr, index, false)
+        self.gep_stride_with_bounds(stride, ptr, index, GepBounds::Unknown)
     }
 
-    pub(crate) fn gep_stride_with_inbounds(
+    pub(crate) fn gep_stride_with_bounds(
         &mut self,
         stride: Size,
         ptr: WzValue,
         index: WzValue,
-        inbounds: bool,
+        bounds: GepBounds,
     ) -> WzValue {
         let mut st = self.cx.state.borrow_mut();
         let base = match Self::try_materialize_simple_in(&mut st, self.func, ptr) {
@@ -187,7 +233,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             self.emit_val_in(
                 &mut st,
                 Opcode::Shl,
-                InstFlags::NONE,
+                bounds.product_flags(),
                 TypeId::I64,
                 ValueFlags::NONE,
                 &[idx64.raw(), shift.raw()],
@@ -202,7 +248,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             self.emit_val_in(
                 &mut st,
                 Opcode::Mul,
-                InstFlags::NONE,
+                bounds.product_flags(),
                 TypeId::I64,
                 ValueFlags::NONE,
                 &[idx64.raw(), s.raw()],
@@ -210,7 +256,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             )
             .1
         };
-        let base_nonnull = inbounds
+        let base_nonnull = bounds != GepBounds::Unknown
             && st.module.defined_func(self.func).is_some_and(|f| {
                 f.value_meta(base).is_some_and(|m| {
                     (m.ty == TypeId::PTR && m.flags.contains(ValueFlags::NON_NULL))
@@ -906,5 +952,17 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 ty: target_ty,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_forward_address_promises_an_unwrapped_product() {
+        assert_eq!(GepBounds::InsideForward.product_flags(), InstFlags::NUW);
+        assert_eq!(GepBounds::Inside.product_flags(), InstFlags::NONE);
+        assert_eq!(GepBounds::Unknown.product_flags(), InstFlags::NONE);
     }
 }

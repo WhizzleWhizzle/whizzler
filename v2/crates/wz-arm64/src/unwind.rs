@@ -84,10 +84,31 @@ const DW_SP: u16 = 31;
 pub struct ShrinkWrapOffsets {
     /// Byte offset where `slow_bb`'s prologue begins.
     pub slow_prolog_offset: u32,
-    /// `(start, end)` byte range of the fast-path early-return block `ret_bb`.
-    pub ret_bb_range: (u32, u32),
+    /// Code that runs without the frame, in address order, including the instructions that
+    /// tear the frame down on the way in.
+    pub unframed_ranges: Vec<UnframedRange>,
     /// `(start, end)` byte ranges of every slow-path epilogue (`sub sp..; ldp..; ret`).
     pub slow_epilog_ranges: Vec<(u32, u32)>,
+}
+
+/// Byte range `start..end` that leaves the frame region of a shrink-wrapped function: the
+/// frame is torn down in `start..restored` and gone in `restored..end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnframedRange {
+    pub start: u32,
+    pub restored: u32,
+    pub end: u32,
+}
+
+impl UnframedRange {
+    /// Code that never had a frame.
+    pub fn frameless(start: u32, end: u32) -> Self {
+        Self {
+            start,
+            restored: start,
+            end,
+        }
+    }
 }
 
 /// Whether `layout` uses the parallel non-Windows prologue/epilogue
@@ -280,7 +301,7 @@ pub fn frame_cfi(layout: &FrameLayout) -> Vec<CfiOp> {
 }
 
 /// Builds accurate DWARF CFI for a shrink-wrapped function using `RememberState`
-/// and `RestoreState` around the fast-path `ret_bb` and slow-path epilogues.
+/// and `RestoreState` around every unframed range and slow-path epilogue.
 pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec<CfiOp> {
     let mut ops = Vec::new();
     if offsets.slow_prolog_offset > 0 {
@@ -297,8 +318,8 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
     let prolog_cfi_bytes = 4 * (prolog_base + layout.gpr_pairs.len() + layout.fpr_pairs.len()) as u32;
     let mut cur_pc = offsets.slow_prolog_offset + prolog_cfi_bytes;
 
-    // Collect every region after the slow prologue where the frame is inactive (`ret_bb`
-    // if laid out after `slow_bb`, plus each slow-path epilogue).
+    // Collect every region after the slow prologue where the frame is inactive (unframed
+    // ranges laid out after `slow_bb`, plus each slow-path epilogue).
     #[derive(Clone, Copy)]
     struct Window {
         start: u32,
@@ -306,13 +327,14 @@ pub fn shrink_wrap_cfi(layout: &FrameLayout, offsets: &ShrinkWrapOffsets) -> Vec
         end: u32,
     }
     let mut windows: Vec<Window> = Vec::new();
-    let (r_start, r_end) = offsets.ret_bb_range;
-    if r_start >= cur_pc && r_end > r_start {
-        windows.push(Window {
-            start: r_start,
-            restore_at: r_start,
-            end: r_end,
-        });
+    for r in &offsets.unframed_ranges {
+        if r.start >= cur_pc && r.end > r.start {
+            windows.push(Window {
+                start: r.start,
+                restore_at: r.restored,
+                end: r.end,
+            });
+        }
     }
     for &(ep_start, ep_end) in &offsets.slow_epilog_ranges {
         if ep_start >= cur_pc && ep_end > ep_start {
@@ -1015,10 +1037,7 @@ mod tests {
         ));
 
         let sw = FrameLayout {
-            shrink_wrap: Some(ShrinkWrapPlan {
-                ret_bb: 1,
-                slow_bb: 2,
-            }),
+            shrink_wrap: Some(ShrinkWrapPlan::early_return(3, 1, 2)),
             ..Default::default()
         };
         let sw_rec = macho_record_with_shrink(&sw, None, false, None, None);
@@ -1085,7 +1104,7 @@ mod tests {
             &darwin,
             &ShrinkWrapOffsets {
                 slow_prolog_offset: 8,
-                ret_bb_range: (0, 8),
+                unframed_ranges: vec![UnframedRange::frameless(0, 8)],
                 slow_epilog_ranges: vec![(40, 64)],
             },
         );
@@ -1119,7 +1138,7 @@ mod tests {
             &no_csr,
             &ShrinkWrapOffsets {
                 slow_prolog_offset: 8,
-                ret_bb_range: (0, 8),
+                unframed_ranges: vec![UnframedRange::frameless(0, 8)],
                 slow_epilog_ranges: vec![(28, 40)],
             },
         );

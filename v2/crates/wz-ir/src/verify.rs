@@ -417,7 +417,7 @@ fn verify_signature_abi_attrs(
     let mut sret_count = 0usize;
     for (idx, (attr, &ty)) in sig.param_attrs.iter().zip(&sig.params).enumerate() {
         match attr.kind {
-            ParamKind::Plain => {}
+            ParamKind::Plain | ParamKind::Block { .. } => {}
             ParamKind::SRet => {
                 sret_count += 1;
                 if ty != TypeId::PTR {
@@ -446,7 +446,7 @@ fn verify_signature_abi_attrs(
         if attr.ext != AbiExt::None {
             if attr.kind != ParamKind::Plain {
                 err(format!(
-                    "param {idx}: zext/sext cannot be combined with sret/byval"
+                    "param {idx}: zext/sext cannot be combined with sret/byval/block"
                 ));
             } else if !ext_allowed_on(ty) {
                 err(format!(

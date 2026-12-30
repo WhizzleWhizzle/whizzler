@@ -959,6 +959,7 @@ impl WasmEmitter {
         target: &TargetSpec,
         opts: &EmitOptions,
         already_demoted: bool,
+        sections: wz_wasm::emit::LinkSections,
     ) -> Result<Vec<u8>, String> {
         if !Self::supports(target) {
             return Err(format!(
@@ -980,7 +981,7 @@ impl WasmEmitter {
             ));
         }
         if already_demoted {
-            wz_wasm::compile_module_with_extern_data(module, extern_data, opts.pic, opts.opt_level)
+            wz_wasm::emit::compile_module_impl(module, extern_data, opts.pic, opts.opt_level, sections)
                 .map_err(|e| format!("wz-wasm emission failed: {e}"))
         } else {
             let mut all_extern = extern_data.clone();
@@ -990,11 +991,12 @@ impl WasmEmitter {
                 }
             }
             let lowered = demote_available_externally(module);
-            wz_wasm::compile_module_with_extern_data(
+            wz_wasm::emit::compile_module_impl(
                 &lowered,
                 &all_extern,
                 opts.pic,
                 opts.opt_level,
+                sections,
             )
             .map_err(|e| format!("wz-wasm emission failed: {e}"))
         }
@@ -1021,7 +1023,7 @@ impl CodegenEmitter for WasmEmitter {
         opts: &EmitOptions,
     ) -> Result<Vec<u8>, String> {
         let empty = rustc_hash::FxHashSet::default();
-        self.emit_ir(module, &empty, target, opts, false)
+        self.emit_ir(module, &empty, target, opts, false, Default::default())
     }
 
     fn emit_wz_object(
@@ -1030,7 +1032,10 @@ impl CodegenEmitter for WasmEmitter {
         target: &TargetSpec,
         opts: &EmitOptions,
     ) -> Result<Vec<u8>, String> {
-        self.emit_ir(&module.ir, &module.extern_data, target, opts, false)
+        self.emit_ir(&module.ir, &module.extern_data, target, opts, false, wz_wasm::emit::LinkSections {
+            functions: Some(&module.fn_link_sections),
+            data: Some(&module.data_link_sections),
+        })
     }
 
     fn emit_wz_object_with_wzir_and_threads(
@@ -1041,7 +1046,10 @@ impl CodegenEmitter for WasmEmitter {
         _wzir: Option<&[u8]>,
         _threads: usize,
     ) -> Result<Vec<u8>, String> {
-        self.emit_ir(&module.ir, &module.extern_data, target, opts, false)
+        self.emit_ir(&module.ir, &module.extern_data, target, opts, false, wz_wasm::emit::LinkSections {
+            functions: Some(&module.fn_link_sections),
+            data: Some(&module.data_link_sections),
+        })
     }
 
     fn emit_wz_object_with_mono_and_threads(
@@ -1053,7 +1061,10 @@ impl CodegenEmitter for WasmEmitter {
         _mono: Option<&MonoEmitInfo>,
         _threads: usize,
     ) -> Result<Vec<u8>, String> {
-        self.emit_ir(&module.ir, &module.extern_data, target, opts, false)
+        self.emit_ir(&module.ir, &module.extern_data, target, opts, false, wz_wasm::emit::LinkSections {
+            functions: Some(&module.fn_link_sections),
+            data: Some(&module.data_link_sections),
+        })
     }
 
     fn emit_wz_object_with_mono_and_threads_demoted(
@@ -1065,7 +1076,10 @@ impl CodegenEmitter for WasmEmitter {
         _mono: Option<&MonoEmitInfo>,
         _threads: usize,
     ) -> Result<Vec<u8>, String> {
-        self.emit_ir(&module.ir, &module.extern_data, target, opts, true)
+        self.emit_ir(&module.ir, &module.extern_data, target, opts, true, wz_wasm::emit::LinkSections {
+            functions: Some(&module.fn_link_sections),
+            data: Some(&module.data_link_sections),
+        })
     }
 }
 

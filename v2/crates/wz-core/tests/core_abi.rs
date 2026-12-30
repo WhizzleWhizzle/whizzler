@@ -562,6 +562,8 @@ fn custom_section_and_align_preserved_through_opt_and_emit_at_o2() {
         settings: SessionCodegenSettings::default(),
         optimizer: Arc::new(WzOptOptimizer::default()),
         emitter: Arc::new(Arm64Emitter),
+        macho_min_os: None,
+        macho_platform: None,
     };
     tm.optimize_module_with_threads(&mut cm_direct, OptLevel::Default, 1)
         .unwrap();
@@ -763,6 +765,8 @@ fn core_target_machine_emit_options_enables_folding_and_cold_split_at_o1() {
         settings: SessionCodegenSettings::default(),
         optimizer: Arc::new(WzOptOptimizer::default()),
         emitter: Arc::new(Arm64Emitter),
+        macho_min_os: None,
+        macho_platform: None,
     };
 
     let o0 = tm.emit_options(OptLevel::None).object_options;

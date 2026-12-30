@@ -630,29 +630,6 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         self.coerce_ir_value(raw, expected)
     }
 
-    /// Coerces an integer `ValueId` from `from` to `to` with explicit signedness.
-    pub fn coerce_int_width(
-        &mut self,
-        v: ValueId,
-        from: TypeId,
-        to: TypeId,
-        signed: bool,
-    ) -> ValueId {
-        if from == to {
-            return v;
-        }
-        if let (Some(sb), Some(db)) = (from.int_bits(), to.int_bits()) {
-            if db > sb {
-                let op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                return self.emit_inst(op, to, &[v.raw()], 0, InstFlags::NONE);
-            }
-            if db < sb {
-                return self.emit_inst(Opcode::Trunc, to, &[v.raw()], 0, InstFlags::NONE);
-            }
-        }
-        self.coerce_ir_value(v, to)
-    }
-
     /// Hoists an integer constant of type `ty` into `bb0`.
     pub fn hoist_const_int(&mut self, ty: TypeId, bits: u64) -> ValueId {
         self.cx
@@ -1269,31 +1246,22 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 .collect();
             return self.cx.state.borrow_mut().intern_agg_val(ty, elems);
         }
+        let a = self.materialize_ir(lhs);
+        let b_raw = self.materialize_ir(rhs);
         let mut st = self.cx.state.borrow_mut();
-        let a = match Self::try_materialize_simple_in(&mut st, self.func, lhs) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(lhs);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
-        let b_raw = match Self::try_materialize_simple_in(&mut st, self.func, rhs) {
-            Some(v) => v,
-            None => {
-                drop(st);
-                let v = self.materialize_ir(rhs);
-                st = self.cx.state.borrow_mut();
-                v
-            }
-        };
         let ty = st
             .module
             .defined_func(self.func)
             .and_then(|f| f.value_type(a))
             .unwrap_or(TypeId::INVALID);
         let b = self.coerce_ir_value_in(&mut st, b_raw, ty);
+        if op == Opcode::FRem && self.cx.target.arch == wz_target::Arch::Wasm32
+            && matches!(ty, TypeId::F32 | TypeId::F64)
+        {
+            drop(st);
+            let symbol = if ty == TypeId::F32 { "fmodf" } else { "fmod" };
+            return crate::intrinsics::emit_libm_call(self, symbol, &[ty, ty], ty, &[a, b]);
+        }
         let (_, res) =
             self.emit_val_in(&mut st, op, flags, ty, ValueFlags::NONE, &[a.raw(), b.raw()], 0);
         self.ssa(res, ty)
@@ -1502,8 +1470,12 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
             return splat;
         }
 
+        // `become` hands the caller's own return slot on, since nothing runs after it.
+        let tail_sret = synthetic_sret_info
+            .filter(|_| is_tail)
+            .and_then(|_| self.cx.state.borrow().func_build[&self.func].synthetic_sret_param);
         // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
-        let synthetic_sret_buf = synthetic_sret_info.map(|(size, align)| {
+        let synthetic_sret_buf = synthetic_sret_info.filter(|_| tail_sret.is_none()).map(|(size, align)| {
             let sz = Size::from_bytes(size);
             let al = Align::from_bytes(u64::from(align)).unwrap_or(Align::EIGHT);
             let buf = self.alloca(sz, al);
@@ -1513,7 +1485,9 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         // 2. Flatten arguments into stack-backed `SmallBuf<ValueId, 16>` (0 heap allocations
         //    for <= 16 args), materializing non-aggregate arguments under a single borrow.
         let mut ir_args: SmallBuf<ValueId, 16> = SmallBuf::new(ValueId::INVALID);
-        if let Some((buf, _)) = synthetic_sret_buf {
+        if let Some(slot) = tail_sret {
+            ir_args.push(slot);
+        } else if let Some((buf, _)) = synthetic_sret_buf {
             ir_args.push(self.materialize_ir(buf));
         }
         if let Some(sret_ptr) = return_slot {
@@ -1765,7 +1739,7 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
                 bb,
                 Inst {
                     op,
-                    flags: InstFlags::NONE,
+                    flags: if is_tail { InstFlags::MUST_TAIL } else { InstFlags::NONE },
                     result: ValueId::INVALID,
                     ops_start,
                     ops_len,
@@ -2746,8 +2720,16 @@ impl<'a, 'tcx> BuilderMethods<'a, 'tcx> for WzBuilder<'a, 'tcx> {
         self.gep_stride(stride, ptr, index)
     }
     #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::Inside)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
+    fn inbounds_nuw_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.gep_stride_with_bounds(stride, ptr, index, ops::GepBounds::InsideForward)
+    }
+    #[cfg(wz_rustc_1_101_plus)]
     fn inbounds_ptradd(&mut self, ptr: Self::Value, offset: Self::Value) -> Self::Value {
-        self.gep_stride_with_inbounds(Size::from_bytes(1), ptr, offset, true)
+        self.gep_stride_with_bounds(Size::from_bytes(1), ptr, offset, ops::GepBounds::Inside)
     }
     #[cfg(not(wz_rustc_1_101_plus))]
     fn gep(&mut self, ty: Self::Type, ptr: Self::Value, indices: &[Self::Value]) -> Self::Value {

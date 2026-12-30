@@ -144,6 +144,7 @@ impl Lower<'_> {
         // Stack arguments.
         self.out_args = self.out_args.max(plan.stack_size);
         let mut reg_uses: Vec<(VReg, PReg)> = Vec::new();
+        let mut word_regs: Vec<PReg> = Vec::new();
         let is_win_va = self.mi.m.target.os == wz_target::Os::Windows
             && sig.calling_conv != wz_target::CallingConv::EfiApi;
         for (i, locs) in plan.args.iter().enumerate() {
@@ -189,6 +190,9 @@ impl Lower<'_> {
                             reg_uses.push((g, p));
                         } else {
                             reg_uses.push((r, p));
+                            if arg_tys[i] == TypeId::I32 {
+                                word_regs.push(p);
+                            }
                         }
                     }
                     ArgLoc::Stack { off, size } => {
@@ -267,19 +271,25 @@ impl Lower<'_> {
                 CallTarget::Direct(fid) => (direct_call_tgt(fid), self.dedup_fixed(reg_uses)),
                 CallTarget::Indirect(_) => {
                     let callee = self.reg(ValueId::new(ops[0]))?;
-                    // Pin indirect callee to caller-saved `x9` (not an arg reg `x0..x8`
-                    // and untouched by epilogue teardown).
+                    // Pin indirect callee to a register that carries no argument and that
+                    // epilogue teardown leaves alone.
+                    let pin = if sig.calling_conv == wz_target::CallingConv::PreserveNone { 8 } else { 9 };
                     let mut combined = Vec::with_capacity(reg_uses.len() + 1);
-                    combined.push((callee, px(9)));
+                    combined.push((callee, px(pin)));
                     combined.extend(reg_uses);
                     (CallTgt::Reg, self.dedup_fixed(combined))
                 }
             };
             for (v, p) in all_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             self.emit(MKind::TailCall { tgt: call_tgt }, o);
+            self.note_word_args(&word_regs);
             return Ok(());
+        }
+
+        if inst.op == Opcode::TailCall && inst.flags.contains(wz_ir::InstFlags::MUST_TAIL) {
+            return Err(CodegenError::unsupported("`become` that can't be a jump"));
         }
 
         // The call itself.
@@ -296,6 +306,11 @@ impl Lower<'_> {
         }
 
         if is_invoke {
+            if self.mi.m.target.os == wz_target::Os::Linux {
+                // libgcc's unwinder restores only the C convention's callee-saved registers
+                // before it enters a landing pad.
+                clobbers = clobbers.union(self.call_clobber_set());
+            }
             if self.seh.is_some() {
                 return self.lower_seh_invoke(inst, call_tgt, callee_vreg, reg_uses, clobbers, sig, rets);
             }
@@ -304,10 +319,10 @@ impl Lower<'_> {
             }
             let mut o = OpList::default();
             if let Some(callee) = callee_vreg {
-                o.raw(Operand::Use(callee, Constraint::AnyReg));
+                o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
             }
             for (v, p) in reg_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             // The call terminates the block; results are defined at the head of the
             // normal-edge block, the exception at the head of the unwind-edge block.
@@ -340,22 +355,23 @@ impl Lower<'_> {
 
         let mut o = OpList::default();
         if let Some(callee) = callee_vreg {
-            o.raw(Operand::Use(callee, Constraint::AnyReg));
+            o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
         }
         for (v, p) in reg_uses {
-            o.raw(use_fixed(v, p));
+            o.push_unbounded(use_fixed(v, p));
         }
 
         let mut results: Vec<VReg> = Vec::new();
         for regs in &rets {
             for &p in regs {
                 let v = self.new_vreg_for_preg(p);
-                o.raw(def_fixed(v, p));
+                o.push_unbounded(def_fixed(v, p));
                 results.push(v);
             }
         }
         o.clobbers = Some(clobbers);
         self.emit(MKind::Call { tgt: call_tgt }, o);
+        self.note_word_args(&word_regs);
         let ret_exts: Vec<AbiExt> = (0..sig.returns.len()).map(|k| sig.ret_attr(k).ext).collect();
         let canon = self.canon_call_results(&results, &sig.returns, &ret_exts)?;
 
@@ -374,6 +390,12 @@ impl Lower<'_> {
             self.set(inst.result, canon);
         }
         Ok(())
+    }
+
+    /// Records which registers of the call just emitted hold a 32-bit argument.
+    fn note_word_args(&mut self, regs: &[PReg]) {
+        let call = self.vc.insts.len() as u32 - 1;
+        self.word_args.extend(regs.iter().map(|&reg| (call, reg)));
     }
 
     /// Canonicalizes narrow integer call results (their upper bits are unspecified
@@ -406,3 +428,6 @@ impl Lower<'_> {
         Ok(canon)
     }
 }
+
+#[cfg(test)]
+mod tests;
