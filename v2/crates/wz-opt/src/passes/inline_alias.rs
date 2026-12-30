@@ -8,13 +8,22 @@
 //! Pre-existing callee scopes from nested inlines are shifted cleanly into `caller` when bit
 //! budget (`<= 64` bits per caller) permits.
 
-use wz_ir::{AliasScopeTable, BlockId, Function, InstId, Opcode, TypeId, ValueFlags, ValueId};
+use rustc_hash::FxHashMap;
+use wz_ir::{
+    AliasScopeTable, BlockId, CallTarget, FuncId, Function, InstId, Opcode, TypeId, ValueFlags,
+    ValueId,
+};
 
+use crate::analysis::FnEffectSummary;
 use crate::analysis::alias::compute_noalias_param_safe;
 
 #[path = "inline/last_escape.rs"]
 mod last_escape;
 pub(super) use last_escape::frees_local_slot;
+
+#[cfg(test)]
+#[path = "inline/scoped_atomic_tests.rs"]
+mod scoped_atomic_tests;
 
 const MAX_ALIAS_SCOPE_BITS: usize = 64;
 
@@ -24,6 +33,8 @@ pub(super) fn is_scoped_mem_op(op: Opcode) -> bool {
         op,
         Opcode::Load
             | Opcode::Store
+            | Opcode::AtomicLoad
+            | Opcode::AtomicStore
             | Opcode::Memcpy
             | Opcode::Memmove
             | Opcode::Memset
@@ -47,6 +58,16 @@ pub(super) fn callee_needs_alias_scopes(callee: &Function) -> bool {
     })
 }
 
+/// Whether `callee` passes pointers on to other functions, so that only their effect summaries can
+/// tell whether a `NO_ALIAS` parameter stays private to it.
+pub(super) fn scopes_need_capture_facts(callee: &Function) -> bool {
+    callee_needs_alias_scopes(callee)
+        && callee
+            .aux_calls
+            .iter()
+            .any(|call| matches!(call.target, CallTarget::Direct(_)))
+}
+
 /// Populates `caller.alias_scopes` for the cloned memory instructions `cloned_mem_insts`
 /// (`(callee_iid, caller_iid)` pairs) from one inlined call to `callee` entering at `callee_entry`.
 pub(super) fn propagate_inlined_alias_scopes(
@@ -55,6 +76,7 @@ pub(super) fn propagate_inlined_alias_scopes(
     callee_entry: BlockId,
     block_map: &[BlockId],
     cloned_mem_insts: &[(InstId, InstId)],
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) {
     if cloned_mem_insts.is_empty() {
         return;
@@ -75,7 +97,7 @@ pub(super) fn propagate_inlined_alias_scopes(
     let mut all_new_mask: u64 = 0;
 
     if cloned_mem_insts.len() >= 2 {
-        let param_safe = compute_noalias_param_safe(callee, None);
+        let param_safe = compute_noalias_param_safe(callee, effects);
         for (p_idx, &is_safe) in param_safe.iter().enumerate() {
             if !is_safe {
                 continue;
@@ -138,6 +160,8 @@ pub(super) fn propagate_inlined_alias_scopes(
             match cinst.op {
                 Opcode::Load
                 | Opcode::Store
+                | Opcode::AtomicLoad
+                | Opcode::AtomicStore
                 | Opcode::Memset
                 | Opcode::VecMaskedLoad
                 | Opcode::VecMaskedStore => {

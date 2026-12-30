@@ -23,7 +23,7 @@ use wz_ir::{
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
 
-use crate::analysis::{AllocatorKind, CallGraph, Tier, classify_allocator_symbol};
+use crate::analysis::{AllocatorKind, CallGraph, FnEffectSummary, Tier, classify_allocator_symbol};
 use crate::passes::invoke_to_call::{
     compute_interposable_unwind_taint, is_callee_guaranteed_nounwind, is_interposable_linkage,
 };
@@ -1902,6 +1902,18 @@ fn inline_into_caller(
                 None
             };
 
+        let capture_facts = module
+            .defined_func(callee_id)
+            .is_some_and(inline_alias::scopes_need_capture_facts)
+            .then(|| {
+                if (any_inlined || changed) && analyses.effects_if_cached().is_none() {
+                    analyses.invalidate_module(
+                        PreservedAnalyses::EFFECTS.union(PreservedAnalyses::FUNC_CACHES_MANAGED),
+                    );
+                }
+                analyses.effects_arc(module)
+            });
+
         let callee_non_cold_added = if call_site_tier == Tier::Cold {
             0
         } else if let Some(n) = accepted_callee_non_cold {
@@ -1948,6 +1960,7 @@ fn inline_into_caller(
         inline_call_site(
             caller, callee, call_bb, call_iid, call_site_tier, callee_block_tiers.as_deref(),
             &mut block_tiers, pair_extracts, invoke_targets, caller_pad, ptr_int_ty, &callee_nounwind_targets,
+            capture_facts.as_deref(),
         );
 
         if callee.aux_calls.iter().any(|c| matches!(c.target, CallTarget::Indirect(_))) {
@@ -2377,6 +2390,7 @@ fn inline_call_site(
     caller_pad: Option<ValueId>,
     ptr_int_ty: TypeId,
     callee_nounwind_targets: &FxHashSet<FuncId>,
+    effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
 ) {
     let call_inst = caller.insts[call_iid.index()];
     let call_result = call_inst.result;
@@ -2894,6 +2908,7 @@ fn inline_call_site(
             callee_entry,
             &block_map,
             &cloned_mem_insts,
+            effects,
         );
     }
 
