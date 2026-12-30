@@ -8,7 +8,7 @@ pub use heap_opt_fmt::FormatOptPass;
 mod heap_opt_vec;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallData, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred, Inst,
+    AtomicOrder, BlockId, CallData, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred, Inst,
     InstFlags, InstId, InstLink, Linkage, Module, Opcode, SlotId, StackSlot, TypeId, ValueFlags,
     ValueId,
 };
@@ -4923,7 +4923,8 @@ fn loop_may_write_slot(
             }
             Opcode::LifetimeStart | Opcode::LifetimeEnd => first == Some(&slot.raw()),
             op if op.is_terminator() => false,
-            Opcode::Load | Opcode::AtomicLoad | Opcode::VecMaskedLoad => false,
+            Opcode::Load | Opcode::VecMaskedLoad => false,
+            Opcode::AtomicLoad => escaped && inst.aux != AtomicOrder::Relaxed as u16,
             _ if classify_inst_effect(func, &inst, None) <= EffectKind::ReadOnly => false,
             _ => first.is_none_or(reaches_slot),
         }
