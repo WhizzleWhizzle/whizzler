@@ -143,6 +143,16 @@ fn inject_layer3_isolates_release_lto_host_and_opt_out() {
         assert_eq!(d.env.get(names::DEV_EARLY_CUTOFF), None);
     }
 
+    // Older toolchains (< 1.101) do not know `-Zmetadata-crate-hash=no`, so only
+    // `-Zcross-crate-inline-threshold=never` may be injected.
+    let old_tc = make_handoff(&[("__WHIZZLER_TC_RELEASE", "1.99.0")]);
+    let d_old = dress_with(&old_tc, "--crate-name corelib src/lib.rs --crate-type lib --emit=dep-info,metadata,link", true, &on_env);
+    assert!(d_old.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_FLAG), "{:?}", d_old.flags);
+    assert!(!d_old.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_NO_META_HASH_FLAG), "{:?}", d_old.flags);
+    let new_tc = make_handoff(&[("__WHIZZLER_TC_RELEASE", "1.101.0")]);
+    let d_new = dress_with(&new_tc, "--crate-name corelib src/lib.rs --crate-type lib --emit=dep-info,metadata,link", true, &on_env);
+    assert!(d_new.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_NO_META_HASH_FLAG), "{:?}", d_new.flags);
+
     // Stable non-plugin units and closed nightly gate NEVER receive `-Z` flags.
     let stable_llvm = dress_with(&h, "--crate-name a src/lib.rs --crate-type lib", false, &on_env);
     assert!(!stable_llvm.flags.iter().any(|f| f.starts_with("-Z")), "{:?}", stable_llvm.flags);

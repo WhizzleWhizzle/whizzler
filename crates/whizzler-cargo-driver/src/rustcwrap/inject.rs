@@ -461,7 +461,9 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         && !dress.flags.iter().any(|f| f == "-Cprefer-dynamic");
     if dev_cutoff_active {
         push(&mut dress, DEV_EARLY_CUTOFF_FLAG.to_string(), true);
-        push(&mut dress, DEV_EARLY_CUTOFF_NO_META_HASH_FLAG.to_string(), true);
+        if crate::rustcwrap::route::rustc_supports_metadata_crate_hash(handoff.release.as_deref()) {
+            push(&mut dress, DEV_EARLY_CUTOFF_NO_META_HASH_FLAG.to_string(), true);
+        }
         if dress.env.text(names::DEV_EARLY_CUTOFF).is_some_and(wz_runtime::keyword_flag_default_on) {
             dress.env.remove(names::DEV_EARLY_CUTOFF);
         }

@@ -915,7 +915,7 @@ fn hotedit_supports_test_no_run_harnesses_and_rejects_doc_or_runner_args() {
         env_seen: vec![("GEAR_MODE".into(), Some("fast".into()))],
         test_harnesses: Vec::new(), has_doctests: false,
     }
-    .write(&tree.delta_dir)
+    .write_for(&tree.delta_dir, true)
     .unwrap();
 
     tree.touch(&tree.lib_rs, "pub fn v() -> u32 { 42 }\n");

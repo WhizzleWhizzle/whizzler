@@ -36,6 +36,7 @@ pub struct Handoff {
     pub plugin: Option<PathBuf>,
     pub rustc_id: Option<String>,
     pub host: Option<String>,
+    pub release: Option<String>,
     pub commit: Option<String>,
     pub nightly: NightlyGate,
     pub landing_pads: bool,
@@ -78,6 +79,7 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         engine_id,
         rustc_id: text(names::TC_FINGERPRINT),
         host: text(names::TC_HOST),
+        release: text(names::TC_RELEASE),
         commit: text(names::TC_COMMIT),
         nightly,
         landing_pads: flag(names::GEN_EH),
@@ -103,6 +105,24 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         prune_off: flag(names::HOTEDIT_PRUNE_OFF),
         compile_std: flag(names::COMPILE_STD),
     })
+}
+
+/// Returns `true` when the active `rustc` release supports `-Zmetadata-crate-hash=no`
+/// (introduced in Rust 1.101 where `-Zmetadata-crate-hash` defaults to `yes`).
+/// Returns `true` when the release string is absent (e.g. synthetic unit tests).
+pub fn rustc_supports_metadata_crate_hash(release: Option<&str>) -> bool {
+    let Some(raw) = release.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let core = raw.split('-').next().unwrap_or(raw);
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return true;
+    };
+    let Some(minor) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return true;
+    };
+    (major, minor) >= (1, 101)
 }
 
 /// The three routes of §2.4 step 6.

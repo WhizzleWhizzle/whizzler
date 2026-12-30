@@ -113,6 +113,7 @@ pub const SPLICE_COLD: &str = "__WHIZZLER_SPLICE_COLD";
 // ---- build path: internal context (Appendix A §5b) and fixed internals (§3.0) ----
 pub const TC_FINGERPRINT: &str = "__WHIZZLER_TC_FINGERPRINT";
 pub const TC_COMMIT: &str = "__WHIZZLER_TC_COMMIT";
+pub const TC_RELEASE: &str = "__WHIZZLER_TC_RELEASE";
 pub const TC_HOST: &str = "__WHIZZLER_TC_HOST";
 pub const TC_BOOTSTRAP: &str = "__WHIZZLER_TC_BOOTSTRAP";
 pub const GEN_DYLIB: &str = "__WHIZZLER_GEN_DYLIB";

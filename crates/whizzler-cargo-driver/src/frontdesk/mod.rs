@@ -986,6 +986,9 @@ impl BuildErrand<'_> {
         env.set(names::ROLE_WRAPPER, "1");
         env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
         env.set(names::TC_HOST, &host);
+        if !self.pick.release.is_empty() {
+            env.set(names::TC_RELEASE, &self.pick.release);
+        }
         if let Some(commit) = &self.pick.commit {
             env.set(names::TC_COMMIT, commit);
         }
