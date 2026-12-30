@@ -303,6 +303,7 @@ impl DedupEncoder {
                     self.u32(size);
                     self.u32(align);
                 }
+                ParamKind::Block { last } => self.u8(3 + u8::from(last)),
             }
         }
         self.u32(sig.ret_attrs.len() as u32);

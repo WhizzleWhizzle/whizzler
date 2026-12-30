@@ -2255,13 +2255,13 @@ impl ByteEncoder {
         for pa in &sig.param_attrs {
             self.abi_ext(pa.ext);
             match pa.kind {
-                ParamKind::Plain => self.u8(0),
-                ParamKind::SRet => self.u8(1),
+                ParamKind::Plain | ParamKind::SRet => self.u8(u8::from(pa.kind == ParamKind::SRet)),
                 ParamKind::ByVal { size, align } => {
                     self.u8(2);
                     self.u32(size);
                     self.u32(align);
                 }
+                ParamKind::Block { last } => self.u8(3 + u8::from(last)),
             }
         }
         self.u32(sig.ret_attrs.len() as u32);

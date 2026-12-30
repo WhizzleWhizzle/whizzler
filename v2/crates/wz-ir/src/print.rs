@@ -296,6 +296,8 @@ fn write_param_attrs(w: &mut String, a: ParamAttrs) {
         ParamKind::ByVal { size, align } => {
             let _ = write!(w, " byval({size}, {align})");
         }
+        ParamKind::Block { last: false } => w.push_str(" block"),
+        ParamKind::Block { last: true } => w.push_str(" block_end"),
     }
     write_abi_ext(w, a.ext);
 }

@@ -475,6 +475,8 @@ pub(super) fn encode_param_attrs(w: &mut Writer, a: ParamAttrs) {
         ParamKind::Plain => 0,
         ParamKind::SRet => 1,
         ParamKind::ByVal { .. } => 2,
+        ParamKind::Block { last: false } => 3,
+        ParamKind::Block { last: true } => 4,
     };
     w.u8(encode_abi_ext(a.ext) | (kind_tag << 2));
     if let ParamKind::ByVal { size, align } = a.kind {
@@ -493,6 +495,8 @@ pub(super) fn decode_param_attrs(r: &mut Reader<'_>) -> Result<ParamAttrs, Codec
             size: r.uleb_u32()?,
             align: r.uleb_u32()?,
         },
+        3 => ParamKind::Block { last: false },
+        4 => ParamKind::Block { last: true },
         _ => {
             return Err(CodecError::InvalidTag {
                 what: "ParamAttrs",

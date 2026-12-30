@@ -1482,6 +1482,13 @@ pub enum ParamKind {
         /// Non-zero power-of-two aggregate alignment in bytes.
         align: u32,
     },
+    /// One of the equal scalars or vectors an AAPCS64 aggregate is passed as (text: `block`,
+    /// or `block_end` for the final one). The parameters of a block all travel in registers or
+    /// all on the stack; other architectures pass them as `Plain`.
+    Block {
+        /// Whether this parameter completes its aggregate.
+        last: bool,
+    },
 }
 
 /// Per-parameter ABI attributes stored in [`Signature::param_attrs`].
@@ -1518,6 +1525,14 @@ impl ParamAttrs {
         Self {
             ext: AbiExt::None,
             kind: ParamKind::ByVal { size, align },
+        }
+    }
+
+    /// Parameter `idx` of the `len` that one aggregate is passed as.
+    pub const fn block(idx: usize, len: usize) -> Self {
+        Self {
+            ext: AbiExt::None,
+            kind: ParamKind::Block { last: idx + 1 == len },
         }
     }
 

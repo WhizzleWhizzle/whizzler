@@ -4,6 +4,8 @@
 //! - Integer/pointer parts in `x0..=x7`, `f32`/`f64` in `v0..=v7`, then stack.
 //! - `i128` occupies two consecutive registers, starting at an even one except on
 //!   Darwin, or a 16-byte-aligned stack slot; it is never split between the two.
+//! - A `ParamKind::Block` aggregate that no longer fits in the registers left goes to the
+//!   stack whole, and no later argument takes those registers.
 //! - Darwin packs stack arguments to their natural size and alignment (an `i8`
 //!   takes one byte), unlike the 8-byte slots of generic AAPCS64.
 //! - Variadic (anonymous) arguments always go on the stack in 8-byte slots.
@@ -16,7 +18,7 @@
 //!
 //! `CallingConv::PreserveNone` differs in all of this; see [`plan_preserve_none`].
 
-use wz_ir::{ParamKind, Signature, TypeId, VecWidth};
+use wz_ir::{ParamAttrs, ParamKind, Signature, TypeId, VecWidth};
 use wz_regalloc::{PReg, PRegSet};
 use wz_target::{CallingConv, Os};
 
@@ -89,6 +91,16 @@ fn stack_size_align(ty: TypeId) -> (u32, u32) {
     }
 }
 
+/// The number of parameters from `i` on that form one `ParamKind::Block` aggregate, or 0 for a
+/// parameter that travels alone.
+fn block_len(sig: &Signature, parts: &[Part], i: usize) -> usize {
+    let kinds = sig.param_attrs.iter().skip(i).map(|a| a.kind);
+    let more = kinds.clone().take_while(|k| *k == ParamKind::Block { last: false }).count();
+    let ended = kinds.clone().nth(more) == Some(ParamKind::Block { last: true });
+    let len = more + usize::from(ended);
+    if parts.len() == 1 && len > 1 { len } else { 0 }
+}
+
 /// Where one part of an argument lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgLoc {
@@ -158,7 +170,11 @@ pub fn plan_args_for_os(
     let mut nprn = 0usize;
     let mut off = 0u32;
     let mut args = Vec::with_capacity(arg_tys.len());
+    let mut block_end = 0usize;
     for (i, &ty) in arg_tys.iter().enumerate() {
+        if i < args.len() {
+            continue;
+        }
         let parts = type_parts(ty)?;
         let attr = if i < sig.params.len() { sig.param_attr(i) } else { Default::default() };
         if i < fixed && attr.kind == ParamKind::SRet {
@@ -181,6 +197,23 @@ pub fn plan_args_for_os(
             off = (off + size).max(at);
             args.push(locs);
             continue;
+        }
+        let block = if i < block_end { 0 } else { block_len(sig, &parts, i) };
+        if block > 0 {
+            let in_gprs = parts == [Part::Gpr] || (!is_efiapi && os == Os::Windows && sig.variadic);
+            let next = if in_gprs { &mut ngrn } else { &mut nsrn };
+            if *next + block > 8 {
+                *next = 8;
+                let bytes = |ty: TypeId| ty.byte_size(8).unwrap_or(8);
+                let unit = bytes(ty);
+                off = off.next_multiple_of(if darwin_abi { unit } else { unit.max(8) });
+                for &ty in &arg_tys[i..i + block] {
+                    args.push(vec![ArgLoc::Stack { off, size: bytes(ty) }]);
+                    off += unit.max(bytes(ty));
+                }
+                continue;
+            }
+            block_end = i + block;
         }
         match parts.as_slice() {
             [Part::Gpr] => {
@@ -313,8 +346,10 @@ pub fn plan_args_for_os(
             }
         }
     }
-    if sig.calling_conv == CallingConv::Tail && off > 0 {
-        // LLVM's `tailcc` callee pops its stack arguments; ours would not.
+    let by_stack = |a: &ParamAttrs| matches!(a.kind, ParamKind::ByVal { size, .. } if size > 0);
+    if sig.calling_conv == CallingConv::Tail && (off > 0 || sig.param_attrs.iter().any(by_stack)) {
+        // LLVM's `tailcc` callee pops its stack arguments, and finds `byval` ones there; ours
+        // would do neither.
         return Err(CodegenError::unsupported("`tail` stack arguments"));
     }
     Ok(ArgPlan {

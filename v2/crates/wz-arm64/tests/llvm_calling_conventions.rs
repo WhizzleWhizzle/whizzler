@@ -142,6 +142,58 @@ fn tail_stack_arguments_are_refused() {
 }
 
 #[test]
+fn tail_structs_by_value_are_refused() {
+    let mut sig = Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Tail);
+    sig.param_attrs = vec![
+        ParamAttrs { kind: ParamKind::ByVal { size: 40, align: 8 }, ..Default::default() },
+        ParamAttrs::default(),
+    ];
+    for os in [Os::MacOs, Os::Linux, Os::Windows] {
+        let err = plan_args_for_os(os, &sig, &sig.params, 2).unwrap_err();
+        assert!(err.to_string().contains("unsupported"), "{err}");
+    }
+}
+
+/// `before`, one aggregate made of `block`, and `after`.
+fn plan_block(os: Os, before: &[TypeId], block: &[TypeId], after: &[TypeId]) -> Vec<ArgLoc> {
+    let params = [before, block, after].concat();
+    let mut sig = Signature::new(params.clone(), vec![], CallingConv::C);
+    sig.param_attrs = vec![ParamAttrs::default(); params.len()];
+    for k in 0..block.len() {
+        sig.param_attrs[before.len() + k] = ParamAttrs::block(k, block.len());
+    }
+    plan_args_for_os(os, &sig, &params, params.len()).unwrap().args.concat()
+}
+
+#[test]
+fn a_struct_is_never_split_between_registers_and_stack() {
+    let (word, double) = (TypeId::I64, TypeId::F64);
+    let v = |n| ArgLoc::Reg(wz_arm64::regs::pv(n));
+    for os in [Os::MacOs, Os::Linux, Os::Windows] {
+        let args = plan_block(os, &[word; 6], &[word; 2], &[word]);
+        assert_eq!(args[6..], [x(6), x(7), slot(0)], "{os:?}");
+        let args = plan_block(os, &[word; 7], &[word; 2], &[word]);
+        assert_eq!(args[7..], [slot(0), slot(8), slot(16)], "{os:?}");
+        let args = plan_block(os, &[double; 7], &[double; 2], &[double, word]);
+        assert_eq!(args[7..], [slot(0), slot(8), slot(16), x(0)], "{os:?}");
+        let args = plan_block(os, &[double; 4], &[double; 4], &[double]);
+        assert_eq!(args[4..], [v(4), v(5), v(6), v(7), slot(0)], "{os:?}");
+    }
+}
+
+#[test]
+fn struct_members_are_packed_on_the_stack() {
+    let single = TypeId::F32;
+    for os in [Os::MacOs, Os::Linux] {
+        let args = plan_block(os, &[single; 7], &[single; 3], &[single]);
+        let next = if os == Os::MacOs { 12 } else { 16 };
+        assert_eq!(args[7..], [part(0, 4), part(4, 4), part(8, 4), part(next, 4)], "{os:?}");
+        let args = plan_block(os, &[TypeId::I64; 7], &[TypeId::I64, TypeId::I32], &[]);
+        assert_eq!(args[7..], [slot(0), part(8, 4)], "{os:?}");
+    }
+}
+
+#[test]
 fn x18_is_a_temporary_only_where_the_platform_leaves_it() {
     for (triple, free) in [
         ("aarch64-unknown-linux-gnu", true),

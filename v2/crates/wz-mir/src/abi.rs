@@ -18,7 +18,7 @@ use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
 #[cfg(wz_has_indirect_mode)]
 use rustc_target::callconv::IndirectMode;
 use rustc_target::callconv::{
-    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, FnAbi, PassMode,
+    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, PassMode,
 };
 use wz_ir::{AbiExt, ParamAttrs, RetAttrs, Signature, TypeId};
 
@@ -47,6 +47,21 @@ fn abi_ext_for(ir_ty: TypeId, ext: ArgExtension) -> AbiExt {
 /// `wz_ir` parameter attributes for a directly passed IR scalar.
 fn direct_param_attrs(ir_ty: TypeId, attrs: &ArgAttributes) -> ParamAttrs {
     ParamAttrs::ext(abi_ext_for(ir_ty, attrs.arg_ext))
+}
+
+/// `wz_ir` parameter attributes for unit `k` of an aggregate passed as `units`. LLVM keeps a
+/// parameter of array type, such as `[2 x i64]`, together on AArch64 only. The last unit may
+/// be narrower than the array's element.
+fn cast_unit_attrs(cx: &WzCodegenCx<'_>, cast: &CastTarget, units: &[TypeId], k: usize) -> ParamAttrs {
+    if units.len() == 1 {
+        return ParamAttrs::ext(abi_ext_for(units[k], cast.attrs.arg_ext));
+    }
+    let is_array = cast.prefix.is_empty() && cast.rest_offset.is_none();
+    if is_array && cx.target.arch == wz_target::Arch::AArch64 {
+        ParamAttrs::block(k, units.len())
+    } else {
+        ParamAttrs::PLAIN
+    }
 }
 
 /// `wz_ir` return attributes for a directly returned IR scalar.
@@ -478,13 +493,9 @@ fn finish_abi_with_params<'tcx>(
                 let (units, offsets, _, _) = decompose_cast_target(cast, ptr_bytes);
                 let start = ir_params.len();
                 let count = units.len();
-                for &u in &units {
+                for (k, &u) in units.iter().enumerate() {
                     ir_params.push(u);
-                    ir_param_attrs.push(if units.len() == 1 {
-                        ParamAttrs::ext(abi_ext_for(u, cast.attrs.arg_ext))
-                    } else {
-                        ParamAttrs::PLAIN
-                    });
+                    ir_param_attrs.push(cast_unit_attrs(cx, cast, &units, k));
                 }
                 logical_params.push((start, count, cast_ty));
                 param_abis.push(ParamAbi::Cast {
@@ -514,13 +525,9 @@ fn finish_abi_with_params<'tcx>(
                 let (units, offsets, _, _) = decompose_cast_target(cast, ptr_bytes);
                 let start = ir_params.len();
                 let count = units.len();
-                for &u in &units {
+                for (k, &u) in units.iter().enumerate() {
                     ir_params.push(u);
-                    ir_param_attrs.push(if units.len() == 1 {
-                        ParamAttrs::ext(abi_ext_for(u, cast.attrs.arg_ext))
-                    } else {
-                        ParamAttrs::PLAIN
-                    });
+                    ir_param_attrs.push(cast_unit_attrs(cx, cast, &units, k));
                 }
                 logical_params.push((start, count, cast_ty));
                 param_abis.push(ParamAbi::Cast {

@@ -100,6 +100,25 @@ fn build_attr_module() -> (Module, FuncId) {
 }
 
 #[test]
+fn blocks_round_trip_through_text_and_codec() {
+    let mut mb = ModuleBuilder::new(arm64_target());
+    let sig = Signature::new(vec![TypeId::I64; 4], vec![], CallingConv::C).with_param_attrs(vec![
+        ParamAttrs::PLAIN,
+        ParamAttrs::block(0, 3),
+        ParamAttrs::block(1, 3),
+        ParamAttrs::block(2, 3),
+    ]);
+    mb.declare_extern("ext_struct", sig.clone());
+    let module = mb.finish();
+    let text = print_module(&module);
+    let decoded = decode_module(&encode_module(&module)).unwrap();
+    for read_back in [parse_module(&text).unwrap(), decoded] {
+        let ext = read_back.extern_funcs.iter().find(|e| e.name == "ext_struct").unwrap();
+        assert_eq!(ext.sig.param_attrs, sig.param_attrs, "{text}");
+    }
+}
+
+#[test]
 fn signature_attrs_are_canonical_and_queryable() {
     let plain = Signature::new(vec![TypeId::I8], vec![TypeId::I8], CallingConv::C)
         .with_param_attrs(vec![ParamAttrs::PLAIN])

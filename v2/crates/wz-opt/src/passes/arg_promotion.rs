@@ -196,7 +196,7 @@ fn args_fit_registers(sig: &Signature, target: &TargetSpec) -> bool {
             wz_ir::ParamKind::Plain => {}
             wz_ir::ParamKind::SRet if target.arch == Arch::AArch64 => continue,
             wz_ir::ParamKind::SRet => {}
-            wz_ir::ParamKind::ByVal { .. } => return false,
+            wz_ir::ParamKind::ByVal { .. } | wz_ir::ParamKind::Block { .. } => return false,
         }
         match ty {
             TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR => {

@@ -728,39 +728,6 @@ impl Parser {
         Ok(ext)
     }
 
-    /// Parses optional parameter ABI attributes following a parameter type:
-    /// `sret` | `byval(size, align)` then optional `zext` | `sext`.
-    fn parse_param_attrs(&mut self) -> Result<ParamAttrs, ParseError> {
-        let mut attrs = ParamAttrs::PLAIN;
-        let mut kind_set = false;
-        while let TokKind::Ident(kw) = self.peek_kind() {
-            let kind = match kw.as_str() {
-                "sret" => {
-                    self.bump();
-                    ParamKind::SRet
-                }
-                "byval" => {
-                    self.bump();
-                    self.expect(&TokKind::LParen)?;
-                    let size = self.expect_u32()?;
-                    self.expect(&TokKind::Comma)?;
-                    let align = self.expect_u32()?;
-                    self.expect(&TokKind::RParen)?;
-                    ParamKind::ByVal { size, align }
-                }
-                _ => break,
-            };
-            if kind_set {
-                let t = self.cur().clone();
-                return Err(self.err_at(t.line, t.col, "conflicting parameter kind attributes"));
-            }
-            kind_set = true;
-            attrs.kind = kind;
-        }
-        attrs.ext = self.parse_abi_ext()?;
-        Ok(attrs)
-    }
-
     fn parse_features(&mut self, arch: Arch) -> Result<CpuFeatures, ParseError> {
         self.parse_features_ext(arch)
     }

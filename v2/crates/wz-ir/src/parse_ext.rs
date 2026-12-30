@@ -29,6 +29,44 @@ pub(super) fn parse_scalable_type(name: &str) -> Option<TypeId> {
 }
 
 impl Parser {
+    /// Parses optional parameter ABI attributes following a parameter type:
+    /// `sret` | `byval(size, align)` | `block` | `block_end` then optional `zext` | `sext`.
+    pub(super) fn parse_param_attrs(&mut self) -> Result<ParamAttrs, ParseError> {
+        let mut attrs = ParamAttrs::PLAIN;
+        let mut kind_set = false;
+        while let TokKind::Ident(kw) = self.peek_kind() {
+            let kind = match kw.as_str() {
+                "sret" => {
+                    self.bump();
+                    ParamKind::SRet
+                }
+                "byval" => {
+                    self.bump();
+                    self.expect(&TokKind::LParen)?;
+                    let size = self.expect_u32()?;
+                    self.expect(&TokKind::Comma)?;
+                    let align = self.expect_u32()?;
+                    self.expect(&TokKind::RParen)?;
+                    ParamKind::ByVal { size, align }
+                }
+                "block" | "block_end" => {
+                    let last = kw == "block_end";
+                    self.bump();
+                    ParamKind::Block { last }
+                }
+                _ => break,
+            };
+            if kind_set {
+                let t = self.cur().clone();
+                return Err(self.err_at(t.line, t.col, "conflicting parameter kind attributes"));
+            }
+            kind_set = true;
+            attrs.kind = kind;
+        }
+        attrs.ext = self.parse_abi_ext()?;
+        Ok(attrs)
+    }
+
     pub(super) fn parse_features_ext(&mut self, arch: Arch) -> Result<CpuFeatures, ParseError> {
         self.expect(&TokKind::LBracket)?;
         let mut names = Vec::new();
