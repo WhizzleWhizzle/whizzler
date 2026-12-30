@@ -29,12 +29,12 @@ pub struct VaultStats {
     pub ram_opens: u64,
 }
 
-static STAT_PUBLISHES: AtomicU64 = AtomicU64::new(0);
-static STAT_CHANGED: AtomicU64 = AtomicU64::new(0);
-static STAT_COPIED: AtomicU64 = AtomicU64::new(0);
-static STAT_COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
-static STAT_PUBLISH_NS: AtomicU64 = AtomicU64::new(0);
-static STAT_RAM_OPENS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_PUBLISHES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_CHANGED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_COPIED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_PUBLISH_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_RAM_OPENS: AtomicU64 = AtomicU64::new(0);
 
 /// Resets per-compile RAM source-vault counters before starting a daemon compile request.
 pub fn reset_vault_stats() {
@@ -56,6 +56,15 @@ pub fn snapshot_vault_stats() -> VaultStats {
         publish_ns: STAT_PUBLISH_NS.load(Ordering::Relaxed),
         ram_opens: STAT_RAM_OPENS.load(Ordering::Relaxed),
     }
+}
+
+pub(crate) fn record_vault_publish(bytes: u64, t0: Instant) {
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    STAT_PUBLISHES.fetch_add(1, Ordering::Relaxed);
+    STAT_CHANGED.fetch_add(1, Ordering::Relaxed);
+    STAT_COPIED.fetch_add(1, Ordering::Relaxed);
+    STAT_COPIED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    STAT_PUBLISH_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
 /// Upper bound on total UTF-8 byte weight held in the process-wide source vault (32 MiB).
@@ -485,6 +494,7 @@ fn write_unpoisoned(lock: &sync::RwLock<SourceVault>) -> sync::RwLockWriteGuard<
 /// Drops every entry from the process-wide source vault.
 pub fn clear_prune_cache() {
     write_unpoisoned(shared_vault()).clear();
+    crate::targeted_prune::clear_targeted_prune_cache();
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -614,10 +624,10 @@ pub fn verify_or_hash_file_blake3(
 }
 
 pub(crate) const PRUNED_FILE_ALLOW_ATTR: &str = "#![allow(dead_code,unused_variables,unused_imports,unused_mut,unused_assignments,unreachable_code,unreachable_patterns,unused_unsafe,unused_macros)]\n";
-const PRUNED_BODY_STUB: &str = "{ loop {} }";
+pub(crate) const PRUNED_BODY_STUB: &str = "{ loop {} }";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokKind {
+pub(crate) enum TokKind {
     Ident,
     RawIdent,
     Literal,
@@ -625,22 +635,22 @@ enum TokKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Tok {
-    kind: TokKind,
-    start: usize,
-    end: usize,
+pub(crate) struct Tok {
+    pub(crate) kind: TokKind,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 impl Tok {
-    fn text<'a>(&self, src: &'a str) -> &'a str {
+    pub(crate) fn text<'a>(&self, src: &'a str) -> &'a str {
         &src[self.start..self.end]
     }
 
-    fn is_kw(&self, src: &str, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, src: &str, kw: &str) -> bool {
         self.kind == TokKind::Ident && self.text(src) == kw
     }
 
-    fn is_punct(&self, src: &str, p: &str) -> bool {
+    pub(crate) fn is_punct(&self, src: &str, p: &str) -> bool {
         self.kind == TokKind::Punct && self.text(src) == p
     }
 }
@@ -854,7 +864,7 @@ impl<'a> SourceScanner<'a> {
 }
 
 /// Tokenizes Rust source text into non-whitespace, non-comment tokens with byte spans.
-fn lex_tokens(src: &str) -> Vec<Tok> {
+pub(crate) fn lex_tokens(src: &str) -> Vec<Tok> {
     let mut scanner = SourceScanner::new(src);
     let mut tokens = Vec::with_capacity(src.len() / 5 + 8);
     while let Some(tok) = scanner.next_token() {
@@ -864,7 +874,7 @@ fn lex_tokens(src: &str) -> Vec<Tok> {
 }
 
 /// Finds the token index of the delimiter matching `tokens[open_idx]`.
-fn find_matching_delim(src: &str, tokens: &[Tok], open_idx: usize, open: &str, close: &str) -> Option<usize> {
+pub(crate) fn find_matching_delim(src: &str, tokens: &[Tok], open_idx: usize, open: &str, close: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
         if tok.is_punct(src, open) {
@@ -1056,25 +1066,30 @@ fn inner_attr_insert_offset(src: &str) -> usize {
     off
 }
 
-/// Conservative, clean-room Rust function-body pruner for untouched `.rs` files during
-/// speculative delta compilation.
-///
-/// Replaces eligible non-generic, non-`const`, non-`async`, non-`extern`, non-RPIT,
-/// non-inlined function bodies inside file root, `mod`, or non-generic `impl` scopes with
-/// `{ loop {} }`, prepending a narrow `#![allow(...)]` header so pruning never induces
-/// spurious diagnostics. Returns `None` when no body was eligible or when the file uses
-/// `forbid(...)` (so the caller serves verbatim source instead).
+/// Conservative Rust function-body pruner for untouched `.rs` files during speculative
+/// delta compilation (prepends `#![allow(...)]` and skips parent modules with `mod child;`).
 pub fn prune_rust_bodies(src: &str) -> Option<String> {
+    prune_rust_bodies_core(src, false)
+}
+
+/// Shared pruner core for speculative delta (`no_lint_header = false`) and targeted check
+/// (`no_lint_header = true`) modes.
+pub(crate) fn prune_rust_bodies_core(src: &str, no_lint_header: bool) -> Option<String> {
     let tokens = lex_tokens(src);
     if tokens.is_empty() {
         return None;
     }
 
-    // Never inject `#![allow(...)]` into a file that may contain `forbid(...)` lints.
+    // Bail out on `forbid(...)`, `define_opaque(...)`, or TAIT (`type X = impl ...;`).
     for pair in tokens.windows(2) {
-        if pair[0].is_kw(src, "forbid") && pair[1].is_punct(src, "(") {
+        if (pair[0].is_kw(src, "forbid") || pair[0].is_kw(src, "define_opaque"))
+            && pair[1].is_punct(src, "(")
+        {
             return None;
         }
+    }
+    if crate::targeted_prune::contains_tait_alias(src, &tokens) {
+        return None;
     }
 
     let mut replacements: Vec<(usize, usize)> = Vec::new();
@@ -1116,9 +1131,9 @@ pub fn prune_rust_bodies(src: &str) -> Option<String> {
         }
 
         if !in_prunable {
-            // Even inside a skipped inline `mod` (e.g. `#[cfg(...)] mod inner { mod leaf; }`),
-            // an out-of-line child module inherits file-wide `#![allow(...)]`.
-            if tok.is_kw(src, "mod")
+            // With `#![allow(...)]` enabled, out-of-line child modules inherit the header.
+            if !no_lint_header
+                && tok.is_kw(src, "mod")
                 && i + 2 < tokens.len()
                 && matches!(tokens[i + 1].kind, TokKind::Ident | TokKind::RawIdent)
                 && tokens[i + 2].is_punct(src, ";")
@@ -1200,10 +1215,8 @@ pub fn prune_rust_bodies(src: &str) -> Option<String> {
             continue;
         }
 
-        // Module declaration `mod name { ... }` or out-of-line `mod name;`.
-        // Never inject file-wide `#![allow(...)]` into a parent module containing
-        // out-of-line `mod <ident>;` declarations, because inner lint attributes
-        // propagate into child modules and suppress real warnings / `-D warnings`.
+        // Module declaration `mod name { ... }` or out-of-line `mod name;`. Skip parent
+        // modules only when injecting `#![allow(...)]` (`!no_lint_header`).
         if tok.is_kw(src, "mod") {
             let safe_mod = attrs_safe && !mod_const && !mod_async && !mod_extern;
             reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
@@ -1215,7 +1228,7 @@ pub fn prune_rust_bodies(src: &str) -> Option<String> {
                 scopes.push(safe_mod);
                 i = j + 1;
             } else if j < tokens.len() {
-                return None;
+                if no_lint_header { i = j + 1; } else { return None; }
             } else {
                 break;
             }
@@ -1387,10 +1400,13 @@ pub fn prune_rust_bodies(src: &str) -> Option<String> {
         return None;
     }
 
-    let insert_at = inner_attr_insert_offset(src);
-    let mut out = String::with_capacity(src.len() / 2 + PRUNED_FILE_ALLOW_ATTR.len() + 64);
-    out.push_str(&src[..insert_at]);
-    out.push_str(PRUNED_FILE_ALLOW_ATTR);
+    let insert_at = if no_lint_header { 0 } else { inner_attr_insert_offset(src) };
+    let extra = if no_lint_header { 64 } else { PRUNED_FILE_ALLOW_ATTR.len() + 64 };
+    let mut out = String::with_capacity(src.len() / 2 + extra);
+    if !no_lint_header {
+        out.push_str(&src[..insert_at]);
+        out.push_str(PRUNED_FILE_ALLOW_ATTR);
+    }
     let mut cursor = insert_at;
     for (start, end) in replacements {
         if start < cursor {
@@ -1501,6 +1517,12 @@ impl PruningFileLoader {
         }
     }
 
+    fn note_quiesced_digest(&self, canonical: &Path, fp: FileFingerprint, blake3: Option<[u8; 32]>) {
+        if let Some(bytes) = blake3 && fp.is_quiesced(SystemTime::now()) {
+            self.note_read_digest(canonical, fp, bytes);
+        }
+    }
+
     fn load_source(&self, path: &Path) -> io::Result<String> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
@@ -1518,30 +1540,18 @@ impl PruningFileLoader {
                     read_unpoisoned(shared_vault()).get_pruned(&canonical, &fp);
                 match slot {
                     PrunedSlot::Pruned(arc) => {
-                        if let Some(bytes) = cached_blake3
-                            && fp.is_quiesced(SystemTime::now())
-                        {
-                            self.note_read_digest(&canonical, fp, bytes);
-                        }
+                        self.note_quiesced_digest(&canonical, fp, cached_blake3);
                         STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                         self.note_pruned(&canonical);
                         return Ok(arc.as_ref().to_owned());
                     }
                     PrunedSlot::Unchanged(arc) => {
-                        if let Some(bytes) = cached_blake3
-                            && fp.is_quiesced(SystemTime::now())
-                        {
-                            self.note_read_digest(&canonical, fp, bytes);
-                        }
+                        self.note_quiesced_digest(&canonical, fp, cached_blake3);
                         STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                         return Ok(arc.as_ref().to_owned());
                     }
                     PrunedSlot::NeedPrune(verbatim) => {
-                        if let Some(bytes) = cached_blake3
-                            && fp.is_quiesced(SystemTime::now())
-                        {
-                            self.note_read_digest(&canonical, fp, bytes);
-                        }
+                        self.note_quiesced_digest(&canonical, fp, cached_blake3);
                         let pruned = prune_rust_bodies(verbatim.as_ref()).map(sync::Arc::<str>::from);
                         let out = match &pruned {
                             Some(p) => {
@@ -1565,11 +1575,7 @@ impl PruningFileLoader {
             } else {
                 let cached = read_unpoisoned(shared_vault()).get_arc_with_blake3(&canonical, &fp);
                 if let Some((arc, cached_blake3)) = cached {
-                    if let Some(bytes) = cached_blake3
-                        && fp.is_quiesced(SystemTime::now())
-                    {
-                        self.note_read_digest(&canonical, fp, bytes);
-                    }
+                    self.note_quiesced_digest(&canonical, fp, cached_blake3);
                     STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
                     // Copy out of the shared `Arc<str>` only after releasing the read lock.
                     return Ok(arc.as_ref().to_owned());
@@ -1614,12 +1620,7 @@ impl PruningFileLoader {
                     pruned,
                     vault_blake3,
                 );
-                let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                STAT_PUBLISHES.fetch_add(1, Ordering::Relaxed);
-                STAT_CHANGED.fetch_add(1, Ordering::Relaxed);
-                STAT_COPIED.fetch_add(1, Ordering::Relaxed);
-                STAT_COPIED_BYTES.fetch_add(out.len() as u64, Ordering::Relaxed);
-                STAT_PUBLISH_NS.fetch_add(ns, Ordering::Relaxed);
+                record_vault_publish(out.len() as u64, t0);
                 return Ok(out);
             }
             write_unpoisoned(shared_vault()).record_with_blake3(
@@ -1628,12 +1629,7 @@ impl PruningFileLoader {
                 contents.as_str(),
                 vault_blake3,
             );
-            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            STAT_PUBLISHES.fetch_add(1, Ordering::Relaxed);
-            STAT_CHANGED.fetch_add(1, Ordering::Relaxed);
-            STAT_COPIED.fetch_add(1, Ordering::Relaxed);
-            STAT_COPIED_BYTES.fetch_add(contents.len() as u64, Ordering::Relaxed);
-            STAT_PUBLISH_NS.fetch_add(ns, Ordering::Relaxed);
+            record_vault_publish(contents.len() as u64, t0);
         } else {
             write_unpoisoned(shared_vault()).evict_path(&canonical);
             if want_prune && let Some(pruned) = prune_rust_bodies(&contents) {
@@ -1689,24 +1685,10 @@ pub fn make_speculative_pruning_file_loader_with_digests(
 }
 
 impl FileLoader for PruningFileLoader {
-    fn file_exists(&self, path: &Path) -> bool {
-        let disk = RealFileLoader;
-        disk.file_exists(path)
-    }
-
-    fn current_directory(&self) -> io::Result<PathBuf> {
-        let disk = RealFileLoader;
-        disk.current_directory()
-    }
-
-    fn read_binary_file(&self, path: &Path) -> io::Result<sync::Arc<[u8]>> {
-        let disk = RealFileLoader;
-        disk.read_binary_file(path)
-    }
-
-    fn read_file(&self, path: &Path) -> io::Result<String> {
-        self.load_source(path)
-    }
+    fn file_exists(&self, path: &Path) -> bool { RealFileLoader.file_exists(path) }
+    fn current_directory(&self) -> io::Result<PathBuf> { RealFileLoader.current_directory() }
+    fn read_binary_file(&self, path: &Path) -> io::Result<sync::Arc<[u8]>> { RealFileLoader.read_binary_file(path) }
+    fn read_file(&self, path: &Path) -> io::Result<String> { self.load_source(path) }
 }
 
 #[cfg(test)]

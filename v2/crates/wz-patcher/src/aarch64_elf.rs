@@ -55,7 +55,7 @@ use crate::aarch64_elf_reloc::{
 };
 use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp};
 pub use crate::eh_frame::EhFrameDeltaInfo;
-use crate::eh_frame::EH_FRAME_TRAILER_LEN;
+use crate::eh_frame::{EH_FRAME_TRAILER_LEN, verify_elf_require_unwind};
 pub use crate::x86_64_elf::{ELF_PATCH_DATA_SIZE, ELF_PATCH_TEXT_SIZE, ElfPatchOptions};
 use crate::x86_64_elf::{
     ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, Elf64Info, ElfEhRelocTarget, ElfObjEhFrame, ElfPhdr, ElfShdr,
@@ -1241,6 +1241,7 @@ pub fn patch_elf_aarch64_with_options(
         .collect();
 
     struct PendingInPlace {
+        obj_idx: usize,
         name: String,
         vaddr: u64,
         fileoff: usize,
@@ -1332,6 +1333,7 @@ pub fn patch_elf_aarch64_with_options(
                         }
                         if unwind_ok {
                             in_place_patches.push(PendingInPlace {
+                                obj_idx,
                                 name: func.name.clone(),
                                 vaddr: slot.vaddr,
                                 fileoff: slot.fileoff,
@@ -1361,6 +1363,23 @@ pub fn patch_elf_aarch64_with_options(
         return Ok(PatchOutcome::Fallback(
             "no matching ELF64 AArch64 functions to patch".into(),
         ));
+    }
+    if options.require_unwind {
+        let patched: Vec<(usize, &str)> = in_place_patches
+            .iter()
+            .map(|p| (p.obj_idx, p.name.as_str()))
+            .chain(placed.iter().map(|p| {
+                (p.obj_idx, parsed_objs[p.obj_idx].funcs[p.func_idx].name.as_str())
+            }))
+            .collect();
+        if let Err(why) = verify_elf_require_unwind(
+            parsed_objs.iter().map(|o| (!o.funcs.is_empty(), o.eh_frame.as_ref())),
+            &patched,
+            !placed.is_empty(),
+            base_eh_hdr.is_some(),
+        ) {
+            return Ok(PatchOutcome::Fallback(why));
+        }
     }
 
     let has_any_eh_frame = parsed_objs.iter().any(|o| o.eh_frame.is_some());

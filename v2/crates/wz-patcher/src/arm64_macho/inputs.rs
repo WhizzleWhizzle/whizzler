@@ -1,6 +1,6 @@
 //! Driver-only delta contract and shared object requirements.
 use super::{
-    ObjRelocTarget, ParsedObject, PatchError, PatchOutcome, parse_object_file, patch_inner, unwind,
+    ExeInfo, ObjRelocTarget, ParsedObject, PatchError, PatchOutcome, parse_object_file, patch_inner, unwind,
 };
 use rustc_hash::FxHashSet;
 use std::path::Path;
@@ -26,10 +26,40 @@ impl super::TextSlot {
     }
 }
 
+/// Options controlling Apple Silicon Mach-O ARM64 patching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachoArm64PatchOptions {
+    /// When `true`, fail closed unless every patched/placed function carries
+    /// verified unwind metadata (`__LD,__compact_unwind` / `__TEXT,__eh_frame`
+    /// + `__TEXT,__gcc_except_tab`) and valid `__TEXT,__unwind_info` updates.
+    pub require_unwind: bool,
+}
+
+/// Patch `binary_path` with `changed_objects` and `required_roots` under explicit
+/// [`MachoArm64PatchOptions`] (enforcing sound Apple Silicon unwind slack when
+/// `options.require_unwind` is `true`).
+pub fn patch_macho_arm64_with_options(
+    binary_path: &Path,
+    changed_objects: &[&Path],
+    required_roots: &[&str],
+    options: MachoArm64PatchOptions,
+) -> Result<PatchOutcome, PatchError> {
+    patch_inner(binary_path, changed_objects, required_roots, None, false, options.require_unwind)
+}
+
 /// Early rejection only. A successful parse still needs full verification
-/// against the prepared executable at patch time.
+/// against the executable at patch time.
 pub fn has_driver_unwind_record(object: &Path, root: &str) -> bool {
-    std::fs::read(object).is_ok_and(|bytes| unwind::Record::parse(&bytes, root).is_some())
+    has_driver_unwind_records(object, &[root])
+}
+
+/// Multi-root early check: returns `true` when `!roots.is_empty()` and `object`
+/// carries valid Mach-O ARM64 unwind metadata covering every requested root for
+/// either the in-place or `__WHIZZLER_P` unwind slack path.
+pub fn has_driver_unwind_records(object: &Path, roots: &[&str]) -> bool {
+    !roots.is_empty()
+        && std::fs::read(object)
+            .is_ok_and(|bytes| unwind::ObjUnwindTable::has_valid_unwind_for_roots(&bytes, roots))
 }
 
 /// Patch a private copy of a prepared executable with compiler-verified Whizzler
@@ -42,13 +72,9 @@ pub fn patch_driver_delta(
     symidx_path: Option<&Path>,
     require_unwind: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    let root = match (changed_objects, required_roots, symidx_path) {
-        ([_], [root], Some(_)) if !root.is_empty() => Some(*root),
-        _ => None,
-    };
-    if require_unwind && root.is_none() {
+    if require_unwind && required_roots.iter().all(|r| r.is_empty()) {
         return Ok(PatchOutcome::Fallback(
-            "unwind verification requires one prepared driver root".into(),
+            "unwind verification requires at least one non-empty driver root".into(),
         ));
     }
     patch_inner(
@@ -57,52 +83,32 @@ pub fn patch_driver_delta(
         required_roots,
         symidx_path,
         true,
-        Some(Driver {
-            root,
-            require_unwind,
-        }),
+        require_unwind,
     )
 }
 
-pub(super) struct Driver<'a> {
-    root: Option<&'a str>,
-    require_unwind: bool,
-}
-
-fn indirect_rodata(object: &ParsedObject) -> bool {
-    object
-        .funcs
-        .iter()
-        .any(|f| f.uses_local_const_data && !f.uses_local_rodata)
-        && object
-            .const_data_sects
-            .iter()
-            .flat_map(|s| &s.relocs)
-            .any(|r| matches!(r.target, ObjRelocTarget::LocalRodata { .. }))
-}
-
-impl Driver<'_> {
-    fn parse(&self, bytes: &[u8]) -> Result<ParsedObject, String> {
-        if !self.require_unwind {
-            // Preserve ordinary dev patches (including new helpers). The existing
-            // parser rejects any exception table. A table-only reference to
-            // rodata is newly eligible, so require the in-place proof for it too.
-            if let Ok(object) = parse_object_file(bytes, None)
-                && !indirect_rodata(&object)
-            {
-                return Ok(object);
-            }
+pub(super) fn verify_required_roots(exe: &ExeInfo, required_roots: &[&str]) -> Result<(), String> {
+    for &root in required_roots {
+        if root.is_empty() {
+            continue;
         }
-        let root = self
-            .root
-            .ok_or("unwind verification requires a unique prepared root")?;
-        parse_object_file(bytes, Some(root))
+        let found = exe.text_slots.contains_key(root)
+            || exe.text_slots.contains_key(&format!("_{root}"))
+            || root
+                .strip_prefix('_')
+                .is_some_and(|s| exe.text_slots.contains_key(s));
+        if !found {
+            return Err(format!(
+                "required delta root `{root}` not in executable __TEXT,__text"
+            ));
+        }
     }
+    Ok(())
 }
 
 pub(super) fn read_objects(
     paths: &[&Path],
-    driver: Option<Driver<'_>>,
+    require_unwind: bool,
 ) -> Result<Vec<ParsedObject>, String> {
     if paths.is_empty() {
         return Err("no changed object files".into());
@@ -111,11 +117,8 @@ pub(super) fn read_objects(
         .iter()
         .map(|path| {
             let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            match &driver {
-                Some(d) => d.parse(&bytes),
-                None => parse_object_file(&bytes, None),
-            }
-            .map_err(|e| format!("{}: {e}", path.display()))
+            parse_object_file(&bytes, require_unwind)
+                .map_err(|e| format!("{}: {e}", path.display()))
         })
         .collect()
 }
@@ -143,8 +146,10 @@ pub(super) fn collect_needed_symbols<'a>(
 ) -> FxHashSet<&'a [u8]> {
     let mut set: FxHashSet<&'a [u8]> = FxHashSet::default();
     for obj in parsed_objs {
-        if obj.unwind.as_ref().is_some_and(unwind::Record::has_cleanup) {
-            set.insert(unwind::PERSONALITY.as_bytes());
+        if let Some(ut) = &obj.unwind {
+            for pers in ut.personality_names() {
+                set.insert(pers.as_bytes());
+            }
         }
         for f in &obj.funcs {
             set.insert(f.name.as_bytes());

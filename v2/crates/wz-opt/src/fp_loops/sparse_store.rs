@@ -47,6 +47,7 @@ pub(super) fn run(
     module: Option<&Module>,
     g: &CfgInfo,
     lp: &LoopInfo,
+    arch: wz_target::Arch,
 ) -> Option<()> {
     use Opcode::*;
     let head = lp.header;
@@ -162,6 +163,80 @@ pub(super) fn run(
         && f.aux_shuffles.len() + 7 <= u16::MAX as usize
         && let Some((constant, 64)) = const_int_of(f, replacement)
     {
+        if arch == wz_target::Arch::X86_64 {
+            // Fast AVX2 16-element (`4 x V256_I64`) sign-bit skip-scan: bitwise-OR all 4
+            // vectors and check `vmovmskpd(any) == 0` (8 insns for 16 elements, zero shuffles,
+            // zero speculative stores). Only compute the 16-bit mask and store when any lane < 0.
+            let [enter, scan, hit_mask, write, advance, resume] =
+                std::array::from_fn(|_| f.create_block());
+            replace_terminator_target(f, pre, head, enter);
+            let mut b = FunctionBuilder::new(f);
+            b.switch_to_block(enter);
+            let step = b.const_int(I, 16);
+            let full = b.const_int(I, n - 16);
+            let three = b.const_int(I, 3);
+            let unit = b.const_int(I, 1);
+            let value = b.const_int(I, constant);
+            let z32 = b.const_int(TypeId::I32, 0);
+            let sh4 = b.const_int(TypeId::I32, 4);
+            let sh8 = b.const_int(TypeId::I32, 8);
+            let sh12 = b.const_int(TypeId::I32, 12);
+            b.jump(scan);
+            b.switch_to_block(scan);
+            let (counter, i) = b.phi(I, &[(enter, init)]);
+            let off = b.binop(Shl, InstFlags::NONE, i, three);
+            let start = b.ptr_offset(base, off);
+            let chunks: [ValueId; 4] = std::array::from_fn(|k| {
+                let addr = if k == 0 {
+                    start
+                } else {
+                    let offset = b.const_int(I, 32 * k as u128);
+                    b.ptr_offset(start, offset)
+                };
+                b.load(addr, TypeId::V256_I64, 8)
+            });
+            let or01 = b.binop(Or, InstFlags::NONE, chunks[0], chunks[1]);
+            let or23 = b.binop(Or, InstFlags::NONE, chunks[2], chunks[3]);
+            let any = b.binop(Or, InstFlags::NONE, or01, or23);
+            let any_m = b.vec_movemask(any, TypeId::I32);
+            let has_neg = b.icmp(ICmpPred::Ne, any_m, z32);
+            b.branch(has_neg, hit_mask, advance);
+            b.set_branch_weight(scan, 1, 32);
+            b.switch_to_block(hit_mask);
+            let m0 = b.vec_movemask(chunks[0], TypeId::I32);
+            let m1_raw = b.vec_movemask(chunks[1], TypeId::I32);
+            let m1 = b.binop(Shl, InstFlags::NONE, m1_raw, sh4);
+            let m2_raw = b.vec_movemask(chunks[2], TypeId::I32);
+            let m2 = b.binop(Shl, InstFlags::NONE, m2_raw, sh8);
+            let m3_raw = b.vec_movemask(chunks[3], TypeId::I32);
+            let m3 = b.binop(Shl, InstFlags::NONE, m3_raw, sh12);
+            let m01 = b.binop(Or, InstFlags::NONE, m0, m1);
+            let m23 = b.binop(Or, InstFlags::NONE, m2, m3);
+            let m_all = b.binop(Or, InstFlags::NONE, m01, m23);
+            let bits = b.cast(ZExt, m_all, I);
+            b.jump(write);
+            b.switch_to_block(write);
+            let (pending, word) = b.phi(I, &[(hit_mask, bits)]);
+            let pos = b.unop(Ctz, InstFlags::NONE, word);
+            let byte = b.binop(Shl, InstFlags::NONE, pos, three);
+            let dst = b.ptr_offset(start, byte);
+            b.store(dst, value, 8);
+            let dec = b.sub(word, unit);
+            let rest = b.binop(And, InstFlags::NONE, word, dec);
+            b.add_phi_incoming(pending, write, rest);
+            let again = b.icmp(ICmpPred::Ne, rest, init);
+            b.branch(again, write, advance);
+            b.switch_to_block(advance);
+            let index = b.add(i, step);
+            b.add_phi_incoming(counter, advance, index);
+            let more = b.icmp(ICmpPred::Ult, index, full);
+            b.branch(more, scan, resume);
+            b.switch_to_block(resume);
+            b.jump(head);
+            let ops = f.push_operands(&[resume.raw(), full.raw(), latch.raw(), next.raw()]);
+            (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
+            return Some(());
+        }
         if module
             .and_then(|m| initialized::available(f, g, m, head, base, n))
             .is_some()

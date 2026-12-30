@@ -18,6 +18,14 @@ use crate::voice::lines;
 /// `--limit` default.
 pub const TIMELINE_TOP_COUNT: usize = 20;
 
+/// Loads a TSV timing log from `path` and builds an untruncated [`report::ClockReport`]
+/// (all crates included) so `whizzler budget --timeline` can join real build timings.
+pub fn load_report(path: &Path) -> std::io::Result<report::ClockReport> {
+    let text = std::fs::read_to_string(path)?;
+    let tape = tsv::read_tape(&text);
+    Ok(report::build_report(&tape, 0))
+}
+
 pub fn run_timeline(ctx: &Ctx, m: &Matches) -> RunCode {
     let format = m.text("--format").and_then(|f| parse_format(f, TEXT_JSON_HTML)).unwrap_or(ReportFormat::Text);
     let limit = m.text("--limit").and_then(parse_count).map_or(TIMELINE_TOP_COUNT, |n| n as usize);

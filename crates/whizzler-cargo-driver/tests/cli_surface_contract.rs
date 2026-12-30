@@ -58,10 +58,11 @@ fn top_level_help_and_version_surface() {
             "--linker",
             "--no-dev-dylib",
             "--explain-misses",
+            "--all-tests",
         ] {
             assert!(out.contains(flag), "whizzler {args:?} missing build flag {flag}");
         }
-        for cmd in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "pgo", "help"] {
+        for cmd in ["kit", "checkup", "depot", "footprint", "timeline", "budget", "pool", "live", "pgo", "help"] {
             assert!(out.contains(cmd), "whizzler {args:?} missing command {cmd}");
         }
         assert!(!out.contains("--backend"), "whizzler {args:?} must not advertise retired --backend");
@@ -88,6 +89,8 @@ fn all_registered_commands_and_subcommands_respond_to_help() {
         &["depot", "info"],
         &["depot", "where"],
         &["depot", "trim"],
+        &["depot", "cap"],
+        &["depot", "sweep"],
         &["depot", "audit"],
         &["depot", "doctor"],
         &["depot", "explain"],
@@ -96,6 +99,9 @@ fn all_registered_commands_and_subcommands_respond_to_help() {
         &["depot", "unpin"],
         &["footprint"],
         &["timeline"],
+        &["budget"],
+        &["budget", "report"],
+        &["budget", "lock"],
         &["pool"],
         &["pool", "list"],
         &["pool", "shutdown"],

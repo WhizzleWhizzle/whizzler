@@ -270,6 +270,23 @@ pub(super) fn try_lower_scalar_fp_imm(
     } else {
         def_tied(dst, 0)
     };
+    // Exact IEEE-754 identity for all `f32`/`f64` bit patterns (including `±0.0`, subnormals,
+    // overflow, `±Inf`, and NaNs): `x * 2.0 == x + x`, saving 1 cycle + 1 constant-pool load.
+    let two_bits = if double {
+        2.0f64.to_bits()
+    } else {
+        u64::from(2.0f32.to_bits())
+    };
+    if fp_op == ScalarFpOp::Mul && bits == two_bits {
+        ctx.vcode.push_inst(
+            MKind::ScalarFp {
+                op: ScalarFpOp::Add,
+                double,
+            },
+            &[use_any(a), use_any(a), d],
+        );
+        return Ok(true);
+    }
     ctx.vcode
         .push_inst(MKind::ScalarFpImm { op: fp_op, double, bits }, &[use_any(a), d]);
     Ok(true)
@@ -332,19 +349,62 @@ fn is_pos_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
     }
 }
 
+/// Returns `true` iff `v` is IEEE-754 `+0.0` or `-0.0` (both compare identically under `<`/`>`/`<=`/`>=`).
+fn is_any_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
+    let Some(vm) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = ctx.func.insts.get(vm.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstFloat => match ctx.func.aux_consts.get(inst.ops_start as usize) {
+            Some(ConstData::Float(bits)) => {
+                if double {
+                    (*bits as u64 & 0x7FFF_FFFF_FFFF_FFFF) == 0
+                } else {
+                    (*bits as u32 & 0x7FFF_FFFF) == 0
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `Some(x)` if `v` is defined by `Opcode::FNeg(x)` (any dominating block).
+fn fneg_src(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
+    let vm = ctx.func.value_meta(v)?;
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = ctx.func.insts.get(vm.def as usize)?;
+    (inst.op == Opcode::FNeg)
+        .then(|| ctx.func.inst_raw_operands(inst).first().copied().map(ValueId::new))
+        .flatten()
+}
+
 /// Matches a bit-exact hardware `minss`/`minsd` or `maxss`/`maxsd` from `select(fcmp, t, f)`.
 ///
 /// Hardware `minsd(lhs, rhs)` returns `lhs` iff `lhs < rhs` (ordered), otherwise `rhs` (on
 /// `lhs >= rhs`, `±0.0`, or any `NaN`). Hardware `maxsd(lhs, rhs)` returns `lhs` iff `lhs > rhs`,
-/// otherwise `rhs`. All 8 patterns below are 100% bit-exact IEEE-754, including NaN and `±0.0`.
+/// otherwise `rhs`. Also matches bit-exact `if x < ±0.0 { -x } else { x } -> maxsd(-x, x)` and
+/// `if x > ±0.0 { -x } else { x } -> minsd(-x, x)`: for `x = -0.0`, `+0.0 > -0.0` is false so
+/// `maxsd(-x, x)` returns `x = -0.0`, and for any `NaN` it returns `x` unchanged.
 fn match_hw_min_max(
+    ctx: &LowerCtx<'_>,
+    double: bool,
     pred: FCmpPred,
     cmp_a: ValueId,
     cmp_b: ValueId,
     t_val: ValueId,
     f_val: ValueId,
 ) -> Option<(ScalarFpOp, ValueId, ValueId)> {
-    match pred {
+    let direct = match pred {
         FCmpPred::Olt if cmp_a == t_val && cmp_b == f_val => {
             Some((ScalarFpOp::HwMin, t_val, f_val))
         }
@@ -370,7 +430,47 @@ fn match_hw_min_max(
             Some((ScalarFpOp::HwMax, f_val, t_val))
         }
         _ => None,
+    };
+    if direct.is_some() {
+        return direct;
     }
+    // Bit-exact zero-threshold sign-flip select (`if x < 0.0 { -x } else { x }` -> `HwMax(-x, x)`
+    // and `if x > 0.0 { -x } else { x }` -> `HwMin(-x, x)`).
+    if fneg_src(ctx, t_val) == Some(f_val) {
+        return match pred {
+            FCmpPred::Olt if cmp_a == f_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMax, t_val, f_val))
+            }
+            FCmpPred::Ogt if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == f_val => {
+                Some((ScalarFpOp::HwMax, t_val, f_val))
+            }
+            FCmpPred::Ogt if cmp_a == f_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMin, t_val, f_val))
+            }
+            FCmpPred::Olt if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == f_val => {
+                Some((ScalarFpOp::HwMin, t_val, f_val))
+            }
+            _ => None,
+        };
+    }
+    if fneg_src(ctx, f_val) == Some(t_val) {
+        return match pred {
+            FCmpPred::Uge if cmp_a == t_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMax, f_val, t_val))
+            }
+            FCmpPred::Ule if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == t_val => {
+                Some((ScalarFpOp::HwMax, f_val, t_val))
+            }
+            FCmpPred::Ule if cmp_a == t_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMin, f_val, t_val))
+            }
+            FCmpPred::Uge if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == t_val => {
+                Some((ScalarFpOp::HwMin, f_val, t_val))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Computes (or fetches from the same-block cache) an XMM bitmask (all-1s if true, all-0s if
@@ -446,23 +546,7 @@ fn get_or_emit_fp_mask(
                     Opcode::ICmp | Opcode::FCmp | Opcode::Trunc | Opcode::Not
                 )
         });
-    let bit = if let Some(def) = ctx.same_block_def(cond_v)
-        && def.op == Opcode::ICmp
-        && let Some(pred) = ICmpPred::from_u16(def.aux)
-        && matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
-        && let dops = ctx.func.inst_raw_operands(&def)
-        && dops.len() >= 2
-        && let a_v = ValueId::new(dops[0])
-        && let b_v = ValueId::new(dops[1])
-        && ctx.val_ty(a_v) == TypeId::I64
-        && let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 }
-        && ctx.const_int_val(b_v) == Some(want_rhs)
-        && let Some(and_def) = ctx.same_block_def(a_v)
-        && and_def.op == Opcode::And
-        && let aops = ctx.func.inst_raw_operands(&and_def)
-        && aops.len() >= 2
-        && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)
-    {
+    let bit = if let Some(a_v) = match_fp_mask_zero_one_bit_icmp(ctx, cond_v) {
         ctx.val_reg(a_v)?
     } else if already_01_icmp {
         // Materialized `ICmp`/`FCmp` already zero-extends `0`/`1` into a full 64-bit GPR via `SetCc`.
@@ -496,6 +580,41 @@ fn get_or_emit_fp_mask(
     Ok(mask)
 }
 
+/// Returns `Some(a_v)` when `cond_v` is a same-block `ICmp` testing `(a_v) == 1` or `(a_v) != 0`
+/// where `a_v` is a same-block `i64` `And(_, 1)` (already `0` or `1`, so `get_or_emit_fp_mask`
+/// negates `a_v` directly without evaluating the `ICmp`).
+pub(super) fn match_fp_mask_zero_one_bit_icmp(
+    ctx: &LowerCtx<'_>,
+    cond_v: ValueId,
+) -> Option<ValueId> {
+    let def = ctx.same_block_def(cond_v)?;
+    if def.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(def.aux)?;
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return None;
+    }
+    let (a_v, b_v) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
+    if ctx.val_ty(a_v) != TypeId::I64 {
+        return None;
+    }
+    let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 };
+    if ctx.const_int_val(b_v) != Some(want_rhs) {
+        return None;
+    }
+    let and_def = ctx.same_block_def(a_v)?;
+    if and_def.op != Opcode::And {
+        return None;
+    }
+    let aops = ctx.func.inst_raw_operands(&and_def);
+    (aops.len() >= 2 && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)).then_some(a_v)
+}
+
 /// Lowers a scalar `f32`/`f64` `Select` entirely in XMM registers:
 /// 1. 1-instruction hardware `(v)minss/sd` or `(v)maxss/sd` for exact IEEE-754 min/max patterns.
 /// 2. 1-instruction `(v)andp*` / `(v)andnp*` when either arm is exact `+0.0`.
@@ -517,7 +636,7 @@ pub(super) fn try_lower_fp_select(
             let cmp_b = ValueId::new(dops[1]);
             if let Some(pred) = FCmpPred::from_u16(def.aux)
                 && let Some((op, lhs_v, rhs_v)) =
-                    match_hw_min_max(pred, cmp_a, cmp_b, t_val, f_val)
+                    match_hw_min_max(ctx, double, pred, cmp_a, cmp_b, t_val, f_val)
             {
                 let dst = ctx.val_reg(dst_val)?;
                 if try_lower_scalar_fp_imm(ctx, op, double, lhs_v, rhs_v, dst)? {
@@ -714,8 +833,44 @@ pub(super) fn peel_shift_count(ctx: &LowerCtx<'_>, mut rhs_v: ValueId, size: Gpr
     rhs_v
 }
 
-/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)` directly into `MKind::Test` (letting VCode DCE
-/// delete the dead `And`) and reuses flags from an immediately preceding flag-setting
+/// If `src_v` is a same-block `LShr(base_v, k)` where `(raw_mask << k)` fits in a positive
+/// 31-bit immediate (`1..=0x7fff_ffff`) without shifting any set bit off the top, returns
+/// `(base_v, (raw_mask << k) as i32)` so `((base >> k) & mask) ==/!= 0` folds to `test base, mask<<k`.
+fn peel_lshr_const_test(
+    ctx: &LowerCtx<'_>,
+    src_v: ValueId,
+    raw_mask: u128,
+    ty: TypeId,
+) -> Option<(ValueId, i32)> {
+    let bits = ty.int_bits()? as u32;
+    if raw_mask == 0 || raw_mask > 0x7fff_ffff {
+        return None;
+    }
+    let def = ctx.same_block_def(src_v)?;
+    if def.op != Opcode::LShr {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (base_v, sh_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let k = ctx.const_int_val(sh_v)?;
+    if k == 0 || k >= u128::from(bits) || k >= 31 {
+        return None;
+    }
+    let k32 = k as u32;
+    let shifted = raw_mask.checked_shl(k32)?;
+    if shifted <= 0x7fff_ffff && (shifted >> k32) == raw_mask && shifted < (1u128 << bits) {
+        Some((base_v, shifted as i32))
+    } else {
+        None
+    }
+}
+
+/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)`, `ICmp(Eq | Ne, And(x, 1<<k), 1<<k)`, and
+/// `ICmp(Eq | Ne, And(LShr(x, k), mask), 0)` directly into `MKind::Test` (letting VCode DCE
+/// delete the dead `And`/`LShr`), and reuses flags from an immediately preceding flag-setting
 /// `And`/`Or`/`Xor` (all signed/eq preds, since `OF=0`) or `Add`/`Sub` (`Eq`/`Ne`) on `Cmp(_, 0)`.
 pub(super) fn try_emit_icmp_zero_flags(
     ctx: &mut LowerCtx<'_>,
@@ -725,10 +880,50 @@ pub(super) fn try_emit_icmp_zero_flags(
     size: GprSize,
     pred: ICmpPred,
 ) -> Result<Option<Cc>, CodegenError> {
+    // 0. Fold `(x & single_bit) == single_bit` / `!= single_bit` into `test x, single_bit`
+    //    (with inverted Eq/Ne sense), also peeling `LShr(base, k)`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && let Some(rhs_c) = ctx.const_int_val(rhs_v)
+        && rhs_c.is_power_of_two()
+        && rhs_c <= 0x7fff_ffff
+        && let Some(def) = ctx.same_block_def(lhs_v)
+        && def.op == Opcode::And
+    {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let matched = if ctx.const_int_val(b) == Some(rhs_c) {
+                Some(a)
+            } else if ctx.const_int_val(a) == Some(rhs_c) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(src_v) = matched {
+                let inv_pred = if pred == ICmpPred::Eq {
+                    ICmpPred::Ne
+                } else {
+                    ICmpPred::Eq
+                };
+                let (test_v, test_imm) =
+                    peel_lshr_const_test(ctx, src_v, rhs_c, ty).unwrap_or((src_v, rhs_c as i32));
+                let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                let sr = ctx.val_reg(test_v)?;
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: test_size,
+                        imm: Some(test_imm),
+                    },
+                    &[use_any(sr)],
+                );
+                return Ok(Some(icmp_to_cc(inv_pred)));
+            }
+        }
+    }
     if ctx.const_imm32(rhs_v, ty) != Some(0) {
         return Ok(None);
     }
-    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test`.
+    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test` (peeling `LShr(base, k)`).
     if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
         && let Some(def) = ctx.same_block_def(lhs_v)
         && def.op == Opcode::And
@@ -741,6 +936,19 @@ pub(super) fn try_emit_icmp_zero_flags(
                 .map(|m| (a, m))
                 .or_else(|| ctx.const_int_val(a).map(|m| (b, m)))
             {
+                if let Some((base_v, shifted_imm)) = peel_lshr_const_test(ctx, src_v, raw_mask, ty)
+                {
+                    let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                    let sr = ctx.val_reg(base_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::Test {
+                            size: test_size,
+                            imm: Some(shifted_imm),
+                        },
+                        &[use_any(sr)],
+                    );
+                    return Ok(Some(icmp_to_cc(pred)));
+                }
                 let narrow = match (size, raw_mask) {
                     (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
                     (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),
@@ -817,4 +1025,94 @@ pub(super) fn try_emit_icmp_zero_flags(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{InstFlags, ModuleBuilder, Opcode, TypeId};
+    use wz_target::{CallingConv, TargetSpec};
+
+    use crate::SymRef;
+    use crate::isel::{ModuleInfo, lower_function};
+    use crate::vcode::{MKind, ScalarFpOp};
+
+    #[test]
+    fn fmul_by_two_lowers_to_fadd_self_for_f32_and_f64() {
+        for (ty, double, two_bits) in [
+            (TypeId::F32, false, u128::from(2.0f32.to_bits())),
+            (TypeId::F64, true, u128::from(2.0f64.to_bits())),
+        ] {
+            for const_lhs in [false, true] {
+                let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+                let mut mb = ModuleBuilder::new(target);
+                let fid = mb.declare_function("dbl", vec![ty], vec![ty], CallingConv::Win64);
+                {
+                    let mut fb = mb.build_function(fid);
+                    let entry = fb.create_block();
+                    fb.switch_to_block(entry);
+                    let x = fb.param(0);
+                    let two = fb.const_float_bits(ty, two_bits);
+                    let res = if const_lhs {
+                        fb.binop(Opcode::FMul, InstFlags::NONE, two, x)
+                    } else {
+                        fb.binop(Opcode::FMul, InstFlags::NONE, x, two)
+                    };
+                    fb.ret(&[res]);
+                    fb.finish();
+                }
+                let module = mb.finish();
+                let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1)
+                    .with_pic(true);
+                let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+                assert!(
+                    vc.insts.iter().any(|i| matches!(
+                        i.kind,
+                        MKind::ScalarFp { op: ScalarFpOp::Add, double: d } if d == double
+                    )),
+                    "FMul by 2.0 must lower to ScalarFp::Add"
+                );
+                assert!(
+                    !vc.insts
+                        .iter()
+                        .any(|i| matches!(i.kind, MKind::ScalarFpImm { op: ScalarFpOp::Mul, .. })),
+                    "FMul by 2.0 must not emit constant-pool multiply"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abs_branchless_select_lowers_to_hw_max_without_blend() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("absf", vec![TypeId::F64], vec![TypeId::F64], CallingConv::Win64);
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            let z = fb.const_zero(TypeId::F64);
+            let nx = fb.unop(Opcode::FNeg, InstFlags::NONE, x);
+            let lt = fb.fcmp(wz_ir::FCmpPred::Olt, x, z);
+            let res = fb.select(lt, nx, x);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1).with_pic(true);
+        let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::ScalarFp { op: ScalarFpOp::HwMax, double: true }
+            )),
+            "expected select(x < 0.0, -x, x) to lower to HwMax(-x, x)"
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::ScalarFpBlend { .. })),
+            "select(x < 0.0, -x, x) must not emit ScalarFpBlend"
+        );
+    }
 }

@@ -887,8 +887,11 @@ pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids
             continue;
         }
         // Pure-XMM `f32`/`f64` selects fed by a single-`cmpss`/`cmpsd` `FCmp` (including `Oeq`/`Une`)
-        // never read EFLAGS and cache the XMM mask across intervening ops in the block.
-        if all_pure_fp && is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only) {
+        // or a `(x & 1) == 1` / `!= 0` bit test never read EFLAGS and cache the XMM mask across ops.
+        if all_pure_fp
+            && (is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only)
+                || fp_select::match_fp_mask_zero_one_bit_icmp(ctx, cond_v).is_some())
+        {
             ctx.fused_select_conds.insert(cond_v);
             continue;
         }
@@ -1566,6 +1569,12 @@ pub(super) fn try_lower_magic_div_rem(
     }
 
     let emit_mul_d = |ctx: &mut LowerCtx<'_>, q: VReg, d_imm: u64| -> VReg {
+        if size == GprSize::B64 && d_imm > 1 {
+            let prod = ctx.vcode.new_vreg(RegClass::Gpr64);
+            if super::scalar_i1::try_lower_const_mul64(ctx, q, u128::from(d_imm), prod) {
+                return prod;
+            }
+        }
         if size == GprSize::B32 {
             emit_alu_ri(ctx, AluOp::Imul, GprSize::B32, q, d_imm as i32)
         } else if let Ok(imm32) = i32::try_from(d_imm as i64) {
@@ -1719,10 +1728,12 @@ pub(super) fn try_lower_magic_div_rem(
         );
         t = next;
     }
+    // Extract the sign bit before `sar` so `shr` and `sar` execute in parallel (preserving
+    // exact sign-bit parity since arithmetic right shift leaves bit `bits - 1` unchanged).
+    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     if s > 0 {
         t = emit_alu_ri(ctx, AluOp::Sar, size, t, s as i32);
     }
-    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     let q = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::AluRR {

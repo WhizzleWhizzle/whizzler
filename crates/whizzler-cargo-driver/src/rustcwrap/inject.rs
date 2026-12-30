@@ -51,6 +51,15 @@ pub struct DressInputs<'a> {
 /// Environment override for direct `rustc` `-Zthreads` parallelism.
 pub const RUSTC_THREADS_ENV: &str = "WHIZZLER_RUSTC_THREADS";
 
+/// Unstable flag injected for dev/test `-O0` early-cutoff library crates so rustc never
+/// serializes unhashed non-`#[inline]` MIR bodies into `.rmeta`.
+pub const DEV_EARLY_CUTOFF_FLAG: &str = "-Zcross-crate-inline-threshold=never";
+
+/// Unstable flag paired with [`DEV_EARLY_CUTOFF_FLAG`] on rustc 1.101+ (where
+/// `-Zmetadata-crate-hash` defaults to `yes`) so `.rmeta` encodes `tcx.crate_hash(LOCAL_CRATE)`
+/// from our `dev_cutoff` provider instead of bypassing it with a body-sensitive metadata hash.
+pub const DEV_EARLY_CUTOFF_NO_META_HASH_FLAG: &str = "-Zmetadata-crate-hash=no";
+
 /// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off,
 /// the host-macro defaults, and driver-only cold-pool/threading/shelving switches.
 const FRONT_END_ONLY: [&str; 7] = [
@@ -76,6 +85,62 @@ fn explicit_zthreads_override(base: &ConductorEnv) -> Option<u32> {
 
 fn nightly_gate_allows(handoff: &Handoff, plugin_unit: bool) -> bool {
     handoff.nightly == NightlyGate::Open || (plugin_unit && handoff.nightly == NightlyGate::PluginUnits)
+}
+
+fn mir_inliner_requested(line: &RustcLine) -> bool {
+    line.unstable.iter().any(|z| {
+        matches!(z.as_str(), "inline-mir" | "inline-mir=yes" | "inline-mir=y" | "inline-mir=true" | "inline-mir=on")
+            || z.strip_prefix("mir-opt-level=").and_then(|v| v.parse::<u8>().ok()).is_some_and(|lvl| lvl >= 3)
+            || z.strip_prefix("mir-enable-passes=").is_some_and(|list| list.split(',').any(|p| p.trim() == "+Inline"))
+    })
+}
+
+/// Layer-3 release & soundness isolation gate for dev/test-only `-O0` Cargo `.rmeta` early cutoff.
+pub fn dev_early_cutoff_eligible(
+    handoff: &Handoff,
+    line: &RustcLine,
+    place: &UnitPlace<'_>,
+    plugin_unit: bool,
+    base: &ConductorEnv,
+) -> bool {
+    if !plugin_unit || !nightly_gate_allows(handoff, plugin_unit) {
+        return false;
+    }
+    if !handoff.dev_early_cutoff
+        || !base.text(names::DEV_EARLY_CUTOFF).is_none_or(wz_runtime::keyword_flag_default_on)
+    {
+        return false;
+    }
+    if place.host_side
+        || line.makes_macro_lib()
+        || line.is_setup_script()
+        || line.test_harness
+        || !line.only_rlib()
+        || !line.emits_link()
+    {
+        return false;
+    }
+    if line.opt_level().is_some_and(|o| o != "0")
+        || base.text("WHIZZLER_OPT_LEVEL").is_some_and(|v| !matches!(v.trim(), "" | "0"))
+        || line.wants_whole_lto()
+        || handoff.lto_auto
+        || crate::frontdesk::plan::user_lto_is_active(base.text(names::LTO))
+    {
+        return false;
+    }
+    !(line.has_knob("prefer-dynamic")
+        || line.has_knob("profile-generate")
+        || line.has_knob("profile-use")
+        || line.has_knob("profile-sample-use")
+        || base
+            .text(names::PGO)
+            .and_then(wz_runtime::WzPgoMode::parse)
+            .is_some_and(|m| m != wz_runtime::WzPgoMode::Off)
+        || line.has_unstable("cross-crate-inline-threshold")
+        || line.has_unstable("metadata-crate-hash")
+        || line.has_unstable("always-encode-mir")
+        || line.has_unstable("hint-mostly-unused")
+        || mir_inliner_requested(line))
 }
 
 /// Replaces any driver-injected `-Zthreads=...` entry in `flags` (preserving zero duplicates),
@@ -341,20 +406,22 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             }
         }
     }
-    // Non-macOS / explicit fast linker injection (`wild`, `mold`, `lld`, `lld-link`)
-    // when the user did not specify an explicit `-Clinker` or `-Clinker-flavor`.
+    // Non-macOS / explicit fast linker injection (`wild`, `mold`, `lld`, `lld-link`, and
+    // auto-detected Linux/MSVC fast linkers on non-splice links) when the user did not
+    // specify an explicit `-Clinker` or `-Clinker-flavor`.
     if !dress.redirected && line.links_artifact() && !line.user_linker() && !line.has_knob("linker-flavor") {
         match fast_linker {
-            Some("wild") if host.contains("-linux-") && target == host => {
+            Some("wild" | names::FAST_LINKER_AUTO_WILD) if host.contains("-linux-") && target == host => {
                 push(&mut dress, "-Clink-arg=-fuse-ld=wild".to_string(), true);
             }
-            Some("mold") if host.contains("-linux-") && target == host => {
+            Some("mold" | names::FAST_LINKER_AUTO_MOLD) if host.contains("-linux-") && target == host => {
                 push(&mut dress, "-Clink-arg=-fuse-ld=mold".to_string(), true);
             }
+            Some("lld" | names::FAST_LINKER_AUTO_LLD) if host.contains("-linux-") && target == host => {
+                push(&mut dress, "-Clink-arg=-fuse-ld=lld".to_string(), true);
+            }
             Some("lld") if target == host => {
-                if host.contains("-linux-") {
-                    push(&mut dress, "-Clink-arg=-fuse-ld=lld".to_string(), true);
-                } else if host.contains("-apple-darwin") {
+                if host.contains("-apple-darwin") {
                     push(&mut dress, "-Clinker=ld64.lld".to_string(), true);
                     push(&mut dress, "-Clinker-flavor=ld64.lld".to_string(), true);
                 } else if host.ends_with("-windows-gnu") || host.ends_with("-windows-gnullvm") {
@@ -388,6 +455,28 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         ) {
             push(&mut dress, "-Cprefer-dynamic".to_string(), true);
         }
+    }
+    // Layer-3 release/LTO/host isolation gate for dev-only -O0 Cargo .rmeta early cutoff.
+    let dev_cutoff_active = dev_early_cutoff_eligible(handoff, line, place, plugin_unit, base)
+        && !dress.flags.iter().any(|f| f == "-Cprefer-dynamic");
+    if dev_cutoff_active {
+        push(&mut dress, DEV_EARLY_CUTOFF_FLAG.to_string(), true);
+        if crate::rustcwrap::route::rustc_supports_metadata_crate_hash(handoff.release.as_deref()) {
+            push(&mut dress, DEV_EARLY_CUTOFF_NO_META_HASH_FLAG.to_string(), true);
+        }
+        if dress.env.text(names::DEV_EARLY_CUTOFF).is_some_and(wz_runtime::keyword_flag_default_on) {
+            dress.env.remove(names::DEV_EARLY_CUTOFF);
+        }
+    } else if dress.env.text(names::DEV_EARLY_CUTOFF).is_some_and(wz_runtime::keyword_flag_default_on)
+        || line.opt_level().is_some_and(|o| o != "0")
+        || line.wants_whole_lto()
+        || handoff.lto_auto
+        || crate::frontdesk::plan::user_lto_is_active(base.text(names::LTO))
+        || place.host_side
+        || line.makes_macro_lib()
+        || line.is_setup_script()
+    {
+        dress.env.remove(names::DEV_EARLY_CUTOFF);
     }
     #[cfg(target_os = "macos")]
     if !dress.redirected {

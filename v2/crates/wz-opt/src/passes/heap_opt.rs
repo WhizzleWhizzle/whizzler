@@ -1,4 +1,6 @@
 //! `-O3` Sound Heap-Allocation Scalarization, Stack Promotion & Loop Scratch Reuse (`HeapOptPass`).
+#[path = "heap_opt_dead.rs"]
+pub(crate) mod heap_opt_dead;
 #[path = "heap_opt_ext.rs"]
 mod heap_opt_ext;
 #[path = "heap_opt_fmt.rs"]
@@ -468,7 +470,7 @@ impl FunctionPass for HeapOptPass {
             false
         };
 
-        let can_dead_vec = has_24b_slot && has_alloc_or_zeroed;
+        let can_dead_vec = has_alloc_or_zeroed && (has_24b_slot || has_dealloc_call);
         let can_vecdeque = has_32b_slot && has_dealloc_call && func.blocks.len() >= 2;
         let can_vec_hoist = has_24b_slot && (has_dealloc_call || has_drop_glue_call || has_cold_callee);
         let can_stack_promote = has_alloc_or_zeroed && (has_dealloc_call || has_drop_glue_call);
@@ -489,20 +491,15 @@ impl FunctionPass for HeapOptPass {
             None
         };
 
-        // 1. Dead-Vec scalarization (before loop transforms so dead `path` alloc/dealloc/reverse
-        //    vanish and simplify the enclosing loop's unwind/dealloc structure).
-        if can_dead_vec && scalarize_dead_vec_slots(func, module, summary_ref) {
-            if prune_dead_blocks_and_eh_pads(func).is_none() {
-                func.recompute_cfg();
-            }
+        // 1. Dead-Vec scalarization + dead SSA alloc/dealloc elimination.
+        if can_dead_vec
+            && ((has_24b_slot && scalarize_dead_vec_slots(func, module, summary_ref))
+                | (has_dealloc_call && heap_opt_dead::eliminate_dead_ssa_allocs(func, module)))
+        {
+            if prune_dead_blocks_and_eh_pads(func).is_none() { func.recompute_cfg(); }
             any_changed = true;
         }
-
-        // Lazily compute CfgInfo / DomTree / LoopForest at most once across steps 2, 3A, 3B,
-        // recomputing only when a step actually mutates the function.
-        let mut cached_cfg: Option<CfgInfo> = None;
-        let mut cached_dom: Option<DomTree> = None;
-        let mut cached_loops: Option<LoopForest> = None;
+        let (mut cached_cfg, mut cached_dom, mut cached_loops): (Option<CfgInfo>, Option<DomTree>, Option<LoopForest>) = (None, None, None);
 
         // 2. Dominated reverse-index bounds check folding (`(n - 1) - i <u n` under `i <u n`).
         if has_sub_one_and_ult {

@@ -19,9 +19,72 @@ fn index(f: &Function, ptr: u32, h: BlockId) -> Option<(ValueId, ValueId)> {
 
 struct Carry {
     base: ValueId,
+    row_offset: Option<ValueId>,
     load: InstId,
     stored: ValueId,
     ty: TypeId,
+}
+
+fn is_inv_in_header(f: &Function, v: ValueId, h: BlockId) -> bool {
+    f.value_meta(v).is_some_and(|m| {
+        m.flags.contains(ValueFlags::IS_PARAM) || f.inst_links[m.def as usize].block != h
+    })
+}
+
+/// Decomposes an index `idx` into `(row_offset, iv_with_optional_step)`:
+/// - `idx == iv` -> `(None, 0)`
+/// - `idx == iv + inv` (or `inv + iv`) -> `(Some(inv), 0)`
+/// - `idx == p - 1` or `p + (-1)` where `p` is `iv` or `iv + inv` -> `(row_offset, -1)`
+/// - `idx == p + 1` where `p` is `iv` or `iv + inv` -> `(row_offset, +1)`
+fn decompose_row_iv(f: &Function, idx: ValueId, iv: ValueId, h: BlockId) -> Option<(Option<ValueId>, i8)> {
+    use Opcode::*;
+    if idx == iv {
+        return Some((None, 0));
+    }
+    let ins = def(f, idx)?;
+    if ins.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[a_raw, b_raw] = f.inst_raw_operands(&ins) else {
+        return None;
+    };
+    let (a, b) = (ValueId::new(a_raw), ValueId::new(b_raw));
+    match ins.op {
+        Add => {
+            // Check constant ±1 offset FIRST so `Add(iv, 1)` / `Add(iv, -1)` isn't misclassified
+            // as an invariant `row_offset` with delta 0.
+            for (base_idx, c_val) in [(a, b), (b, a)] {
+                if let Some((c, 64)) = const_int_of(f, c_val) {
+                    let delta = if c == 1 {
+                        1i8
+                    } else if c as u64 == u64::MAX {
+                        -1i8
+                    } else {
+                        continue;
+                    };
+                    if let Some((row, 0)) = decompose_row_iv(f, base_idx, iv, h) {
+                        return Some((row, delta));
+                    }
+                }
+            }
+            if a == iv && is_inv_in_header(f, b, h) {
+                return Some((Some(b), 0));
+            }
+            if b == iv && is_inv_in_header(f, a, h) {
+                return Some((Some(a), 0));
+            }
+            None
+        }
+        Sub => {
+            if const_int_of(f, b) == Some((1, 64))
+                && let Some((row, 0)) = decompose_row_iv(f, a, iv, h)
+            {
+                return Some((row, -1));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn run(
@@ -85,11 +148,12 @@ fn forward(
     {
         return None;
     }
-    let reverse = match step.op {
-        Add => Sub,
-        Sub => Add,
+    let want_delta: i8 = match step.op {
+        Add => -1,
+        Sub => 1,
         _ => return None,
     };
+    let reverse = if want_delta < 0 { Sub } else { Add };
     let term = f.insts[f.blocks[h.index()].last_inst.index()];
     let &[cond, back, end] = f.inst_raw_operands(&term) else {
         return None;
@@ -107,7 +171,8 @@ fn forward(
         }
         match ins.op {
             Phi if n == 0 => {}
-            Add | Sub | Mul | Shl | PtrOffset | FMul | FAdd | FSub | FDiv | ICmp | Branch => {}
+            Add | Sub | Mul | Shl | PtrOffset | FMul | FAdd | FSub | FDiv | ICmp | Branch
+            | ConstInt | ConstFloat | ConstZero => {}
             Load => {
                 let &[p, 8] = f.inst_raw_operands(&ins) else {
                     return None;
@@ -117,14 +182,10 @@ fn forward(
                     return None;
                 }
                 if let Some((base, idx)) = index(f, p, h)
-                    && let Some(prev) = def(f, idx)
-                    && prev.op == reverse
-                    && prev.flags == InstFlags::NONE
-                    && let &[x, k] = f.inst_raw_operands(&prev)
-                    && x == iv.raw()
-                    && const_int_of(f, ValueId::new(k)) == Some((1, 64))
+                    && let Some((row_offset, delta)) = decompose_row_iv(f, idx, iv, h)
+                    && delta == want_delta
                 {
-                    reads.push((base, id, ty));
+                    reads.push((base, row_offset, id, ty));
                 }
             }
             Store => {
@@ -134,12 +195,18 @@ fn forward(
                 let (base, idx) = index(f, p, h)?;
                 let stored = ValueId::new(v);
                 let ty = f.value_type(stored)?;
-                if idx != iv || ins.aux != 0 || carries.len() >= 2 {
+                let Some((row_offset, 0)) = decompose_row_iv(f, idx, iv, h) else {
+                    return None;
+                };
+                if ins.aux != 0 || carries.len() >= 2 {
                     return None;
                 }
-                let &(_, load, _) = reads.iter().find(|(b, _, t)| *b == base && *t == ty)?;
+                let &(_, _, load, _) = reads
+                    .iter()
+                    .find(|(b, ro, _, t)| *b == base && *ro == row_offset && *t == ty)?;
                 carries.push(Carry {
                     base,
+                    row_offset,
                     load,
                     stored,
                     ty,
@@ -153,6 +220,8 @@ fn forward(
         [_] => pre,
         [a, b]
             if a.base != b.base
+                && a.row_offset.is_none()
+                && b.row_offset.is_none()
                 && !escapes.get_or_insert_with(|| live_out_blocks(f))[h.index()] =>
         {
             // A clobber can only come from the same index after the store
@@ -207,8 +276,13 @@ fn forward(
     let end = f.blocks[entry.index()].last_inst;
     let initial = before(f, end, reverse, I, &[first.raw(), one], 0);
     let three = crate::passes::util::insert_const_int_before(f, end, I, 3);
-    let offset = before(f, end, Shl, I, &[initial.raw(), three.raw()], 0);
     for c in carries {
+        let idx0 = if let Some(row) = c.row_offset {
+            before(f, end, Add, I, &[row.raw(), initial.raw()], 0)
+        } else {
+            initial
+        };
+        let offset = before(f, end, Shl, I, &[idx0.raw(), three.raw()], 0);
         let ptr = before(
             f,
             end,

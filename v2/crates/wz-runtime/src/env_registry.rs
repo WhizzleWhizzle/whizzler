@@ -216,6 +216,8 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_LTO_RAW", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Emit raw pre-LTO WZIR envelopes without LTO compression" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DYLIB_LTO", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Enable LTO across dylib crate boundaries" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEV_LAZY", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy dev-mode codegen on demand" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_DEV_EARLY_CUTOFF", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Dev/test-only -O0 Cargo rmeta early cutoff and downstream depot reuse (default on; 0 disables)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_SCOPED_TESTS", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Default-on compiler call-graph test scoping for warm whizzler test runs (0 disables)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_LAZY_LIBS", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Enable lazy rlib materialization for dev builds" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_DEBUGINFO", kind: CanonicalKind::Codegen, readers: Readers::COMPILER, lto_cache_safe: false, description: "Whizzler v2 debug information emission override" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_FALLBACK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Fallback policy for unsupported backend constructs: off, llvm (or 1), or forbid" },
@@ -1166,5 +1168,26 @@ mod tests {
             ordinary.with_override("WHIZZLER_LIVE_DISPATCH", "1").unwrap().codegen_fingerprint(),
             live.codegen_fingerprint(),
         );
+    }
+
+    #[test]
+    fn dev_early_cutoff_is_codegen_affecting_and_separates_fingerprints() {
+        use crate::conductor::env_registry as conductor_reg;
+
+        assert_eq!(class_of("WHIZZLER_DEV_EARLY_CUTOFF"), Some(EnvClass::CodegenAffecting));
+        assert!(affects_codegen("WHIZZLER_DEV_EARLY_CUTOFF"));
+        assert!(disables_lto_object_cache("WHIZZLER_DEV_EARLY_CUTOFF"));
+
+        let var = conductor_reg::lookup("WHIZZLER_DEV_EARLY_CUTOFF")
+            .expect("WHIZZLER_DEV_EARLY_CUTOFF registered in conductor registry");
+        assert_eq!(var.class, ConductorEnvClass::AffectsCodegen);
+        assert!(!var.lto_cache_safe);
+        assert!(var.readers.contains(Readers::DRIVER));
+        assert!(var.readers.contains(Readers::COMPILER));
+
+        let reg = EnvRegistry::global();
+        let default_env = ChildEnv::from_source(&EnvSource::from_pairs::<[(&str, &str); 0], &str, &str>([]), reg);
+        let off_env = ChildEnv::from_source(&EnvSource::from_pairs([("WHIZZLER_DEV_EARLY_CUTOFF", "0")]), reg);
+        assert_ne!(default_env.codegen_fingerprint(), off_env.codegen_fingerprint());
     }
 }

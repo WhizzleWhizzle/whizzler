@@ -5,11 +5,13 @@ pub mod aliases;
 mod analysis;
 pub mod cargo_facts;
 mod cast_helpers;
+mod check_fast;
 pub mod config_layers;
 pub mod install_fast;
 pub mod plan;
 pub mod retry;
 pub mod shelf_worker;
+pub mod slot_lock;
 pub mod summary;
 pub(crate) mod upkeep;
 
@@ -39,10 +41,10 @@ use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremen
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    dev_dylib_eligible_for_build, hand_depot, hands_out_rlib, has_flag, host_macros_by_default, is_no_run_test_build,
-    jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
+    dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
+    host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
     profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
-    silence_cargo_lto, sync_shelf_config_id, targets_of, wholelib_note_text, with_jobs,
+    shelf_config_id, silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
     DevDylibBuildInputs,
 };
 use crate::frontdesk::retry::{failed_crates, next_retry, note_retry, RetryCause, RetryLedger, RETRY_LIMIT_COUNT};
@@ -610,39 +612,25 @@ fn profile_chooses_incremental_with_manifest(
     profile_chooses_incremental(env, None, layers, profile)
 }
 
-/// Calls `adopt_restored_hot_shape` only when `hot-state.json` exists and its
-/// recorded top-level `"shape"` differs from the current worktree's shape.
-/// When `restored_shape` is supplied by `CastTry::Restored`, skips re-reading
-/// `hot-state.json` from disk.
-fn maybe_adopt_restored_hot_shape(
-    shelf: &Path,
-    restored_shape: Option<&str>,
-    shape_fn: impl FnOnce() -> Option<String>,
-) {
+#[cfg(test)]
+fn maybe_adopt_restored_hot_shape(shelf: &Path, restored_shape: Option<&str>, shape_fn: impl FnOnce() -> Option<String>) {
+    maybe_adopt_restored_hot_shape_for(shelf, false, restored_shape, shape_fn);
+}
+
+fn maybe_adopt_restored_hot_shape_for(shelf: &Path, is_test: bool, restored_shape: Option<&str>, shape_fn: impl FnOnce() -> Option<String>) {
     if let Some(known) = restored_shape {
-        let Some(shape) = shape_fn() else {
-            return;
-        };
-        if known != shape {
-            crate::hotedit::adopt_restored_hot_shape(shelf, &shape);
+        if let Some(shape) = shape_fn() && known != shape {
+            crate::hotedit::state::adopt_restored_hot_shape_for(shelf, &shape, is_test);
         }
         return;
     }
     let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let state_path = crate::hotedit::state::hot_state_file(&delta_dir);
-    if !state_path.is_file() {
-        return;
+    let state_path = crate::hotedit::state::hot_state_file_for(&delta_dir, is_test);
+    if !state_path.is_file() { return; }
+    let Some(shape) = shape_fn() else { return };
+    if let Ok(bytes) = std::fs::read(&state_path) && hot_state_top_level_shape(&bytes) != Some(shape.as_str()) {
+        crate::hotedit::state::adopt_restored_hot_shape_for(shelf, &shape, is_test);
     }
-    let Some(shape) = shape_fn() else {
-        return;
-    };
-    let Ok(bytes) = std::fs::read(&state_path) else {
-        return;
-    };
-    if hot_state_top_level_shape(&bytes) == Some(shape.as_str()) {
-        return;
-    }
-    crate::hotedit::adopt_restored_hot_shape(shelf, &shape);
 }
 
 /// Computes optional config-path and canonical-cwd overrides from pre-discovered
@@ -754,28 +742,26 @@ struct BuildErrand<'a> {
 /// The codegen policy that enters the configuration ID.
 struct Policy {
     eh: bool,
+    explicit_eh: bool,
     eh_msvc: bool,
     foreign: bool,
     relocate: bool,
     profile: String,
 }
 
-fn refresh_setup(plan: &mut BuildPlan, policy: &Policy) {
+fn refresh_setup(plan: &mut BuildPlan, policy: &Policy) -> String {
     let epoch = plan.env.text(names::GEN_MACRO_EPOCH).map(str::to_string);
     let opt = plan.env.text(names::GEN_MACRO_OPT).map(str::to_string);
-    let print = setup_print(&SetupFacts {
-        engine_id: &plan.engine_id,
-        landing_pads: policy.eh,
-        landing_pads_msvc: policy.eh_msvc,
-        foreign: policy.foreign,
-        macro_epoch: epoch.as_deref(),
-        macro_opt: opt.as_deref(),
-        tier: Some(&policy.profile),
-        relocate: policy.relocate,
-        env: &plan.env,
-    });
+    let facts = SetupFacts {
+        engine_id: &plan.engine_id, landing_pads: policy.eh, landing_pads_msvc: policy.eh_msvc,
+        foreign: policy.foreign, macro_epoch: epoch.as_deref(), macro_opt: opt.as_deref(),
+        tier: Some(&policy.profile), relocate: policy.relocate, env: &plan.env,
+    };
+    let print = setup_print(&facts);
+    let shelf_id = shelf_config_id(&facts, policy.explicit_eh);
     plan.env.set(names::SETUP_PRINT_ID, &print);
     plan.setup_print = print;
+    shelf_id
 }
 
 fn put_switch(env: &mut ConductorEnv, name: &str, on: bool) {
@@ -936,6 +922,7 @@ impl BuildErrand<'_> {
         let targets = targets_of(&words);
         let profile = profile_of(&sub, &words);
         let explicit_yard = option_values(&words, "--target-dir", None).pop().map(|d| effective_cwd.join(d));
+        let has_explicit_yard = explicit_yard.is_some();
         let scratch = sub == "install"
             && explicit_yard.is_none()
             && env.present_value(names::CARGO_TARGET_DIR).is_none()
@@ -957,9 +944,24 @@ impl BuildErrand<'_> {
         }
         shelf.push(profile_folder(&profile));
 
+        let _slot_lease = slot_lock::maybe_lease_slot(
+            &ctx.home, &sub, has_explicit_yard, yard_is_scratch, &yard, &shelf,
+            tree_top.as_deref().unwrap_or(&project), profile_folder(&profile), targets.first().map(String::as_str), &env,
+        );
+        let (yard, shelf) = match &_slot_lease {
+            Some(lease) => {
+                env.set(names::CARGO_TARGET_DIR, &lease.yard);
+                let mut s = lease.yard.clone();
+                if let Some(target) = targets.first() { s.push(target); }
+                s.push(profile_folder(&profile));
+                (lease.yard.clone(), s)
+            }
+            None => (yard, shelf),
+        };
         let host = self.pick.host.clone();
         let policy = Policy {
             eh: self.flags.landing_pads || tests,
+            explicit_eh: self.flags.landing_pads,
             eh_msvc: (self.flags.landing_pads || tests) && (host.ends_with("-windows-msvc") || targets.iter().any(|t| t.ends_with("-windows-msvc"))),
             foreign: targets.iter().any(|t| *t != host),
             relocate: !knobs.remap_off && tree_top.is_some(),
@@ -984,6 +986,9 @@ impl BuildErrand<'_> {
         env.set(names::ROLE_WRAPPER, "1");
         env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
         env.set(names::TC_HOST, &host);
+        if !self.pick.release.is_empty() {
+            env.set(names::TC_RELEASE, &self.pick.release);
+        }
         if let Some(commit) = &self.pick.commit {
             env.set(names::TC_COMMIT, commit);
         }
@@ -1126,6 +1131,14 @@ impl BuildErrand<'_> {
                 silence_cargo_lto(&mut env, &profile);
             }
         }
+        let lto_active = user_lto_is_active(env.text(names::LTO));
+        let pgo_active = env
+            .text(names::PGO)
+            .and_then(wz_runtime::WzPgoMode::parse)
+            .is_some_and(|m| m != wz_runtime::WzPgoMode::Off);
+        if !dev_early_cutoff_eligible_for_build(release, lto_active, pgo_active, true) {
+            env.set(names::DEV_EARLY_CUTOFF, "0");
+        }
         let user_lazy = env.get(names::LAZY_LIBS).is_some();
         if self.flags.on_demand {
             env.set(names::DEV_LAZY, "1");
@@ -1196,7 +1209,8 @@ impl BuildErrand<'_> {
             && self.pick.cargo.parent() == Some(self.pick.tools_dir().as_path())
             && analysis::supports_build_dir(&self.pick.release)
             && analysis::isolate(&mut plan, &mut ctx_configs, cargo_home.as_deref());
-        refresh_setup(&mut plan, &policy);
+        let mut shelf_cfg_id = refresh_setup(&mut plan, &policy);
+        let is_test_sub = crate::hotedit::state::is_test_subcommand(&sub);
         clock_frontend_phase("plan", build_started_us);
 
         let quiet = quiet_of(&words);
@@ -1210,7 +1224,7 @@ impl BuildErrand<'_> {
         let facts = CachedCargoFacts::new(&raw_facts);
         let mut cast = None;
         let fast_edit_eligible = (matches!(sub.as_str(), "build" | "b")
-            || (matches!(sub.as_str(), "test" | "t") && is_no_run_test_build(&words)))
+            || (matches!(sub.as_str(), "test" | "t") && crate::test_fast::parse_test_invocation(&words, false).is_some()))
             && !self.flags.uncached
             && crate::hotedit::fast_edit_applies(&plan);
         let analysis_eligible = separate_analysis && crate::hotedit::analysis::eligible(ctx, &plan);
@@ -1251,7 +1265,7 @@ impl BuildErrand<'_> {
             (Some(flag_files), Some(top)) if fast_edit_eligible || analysis_eligible => {
                 let mut handed = shape_env.pairs();
                 handed.retain(|(name, _)| name != names::DELTA && !(inc_hinted && name == names::CARGO_INCREMENTAL));
-                let words: Vec<OsString> = crate::hotedit::state::words_without_jobs(&plan.cargo_words).into_iter().map(OsString::from).collect();
+                let words: Vec<OsString> = crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words).into_iter().map(OsString::from).collect();
                 Some(whizzler_depot::hot_shape_print(&whizzler_depot::HotShapeFacts {
                     cargo_words: &words,
                     cwd: &ctx.cwd,
@@ -1270,9 +1284,9 @@ impl BuildErrand<'_> {
             hot_shape(&plan, &plan.env, false).map(|shape| crate::hotedit::analysis::Analysis::new(&plan, shape))
         } else { None };
         if let Some(trial) = &analysis {
-            if trial.hit(ctx, &plan) {
-                clock_build(build_started_us, 0);
-                return RunCode::OK;
+            if let Some(code) = check_fast::try_fast_check(ctx, &plan, trial) {
+                clock_build(build_started_us, code.0);
+                return code;
             }
             if trial.can_verify {
                 plan.env.set(crate::hotedit::analysis::SHELF, plan.shelf.clone());
@@ -1329,11 +1343,7 @@ impl BuildErrand<'_> {
                     }
                     CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } => {
                         if hot_state_restored {
-                            maybe_adopt_restored_hot_shape(
-                                &plan.shelf,
-                                restored_hot_shape.as_deref(),
-                                || hot_shape(&plan, &plan.env, false),
-                            );
+                            maybe_adopt_restored_hot_shape_for(&plan.shelf, is_test_sub, restored_hot_shape.as_deref(), || hot_shape(&plan, &plan.env, false));
                         }
                         clock_build(build_started_us, 0);
                         if !release && !cfg!(test) && !knobs.pool_off && plan.plugin.is_some() {
@@ -1351,16 +1361,11 @@ impl BuildErrand<'_> {
                     CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
                         let adopted = hot_state_restored
                             && hot_shape(&plan, &plan.env, false).is_some_and(|shape| {
-                                crate::hotedit::state::adopt_ancestor_hot_state(
-                                    &plan.shelf,
-                                    found.checkout_top(),
-                                    &shape,
-                                    &dirty_paths,
-                                )
+                                crate::hotedit::state::adopt_ancestor_hot_state_for(&plan.shelf, found.checkout_top(), &shape, &dirty_paths, is_test_sub)
                             });
                         if !adopted {
                             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-                            let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file(&delta_dir));
+                            let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file_for(&delta_dir, is_test_sub));
                         }
                     }
                     CastTry::NotRestored => {}
@@ -1460,8 +1465,8 @@ impl BuildErrand<'_> {
         let mut deferred_hot_state: Option<crate::hotedit::state::HotState> = None;
         if early_hot_ready {
             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-            crate::hotedit::wait_for_pending_hot_state(&delta_dir);
-            let preloaded = crate::hotedit::state::HotState::read(&delta_dir);
+            crate::hotedit::wait_for_pending_hot_state_for(&delta_dir, is_test_sub);
+            let preloaded = crate::hotedit::state::HotState::read_for(&delta_dir, is_test_sub);
             let watches_ccache = preloaded.as_ref().is_some_and(|st| {
                 st.env_seen
                     .iter()
@@ -1480,12 +1485,15 @@ impl BuildErrand<'_> {
                     apply_native_alias_path(&mut plan.env, ctx, plan.depot.as_ref(), layers.as_ref());
                 }
                 let early_cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: SystemTime::now() };
+                let pre_changes = is_test_sub.then(|| preloaded.as_ref().map(|st| crate::hotedit::test_scope::PrePatchChanges::capture(st, &delta_dir))).flatten();
                 let hot_started_us = crate::session::epoch_micros();
                 let (outcome, kept_candidate, unchanged_clean) = crate::hotedit::attempt_and_capture_fast(ctx, &plan, &early_cue, preloaded);
                 clock_frontend_phase("hotedit", hot_started_us);
-                if outcome == HotOutcome::Patched || unchanged_clean {
-                    clock_build(build_started_us, 0);
-                    return RunCode::OK;
+                if (outcome == HotOutcome::Patched || unchanged_clean)
+                    && let Some(run_code) = crate::hotedit::test_scope::finish_hot_hit_scoped(&plan, kept_candidate.as_ref(), layers.as_ref(), &self.pick.lib_dir(), self.flags.all_tests, pre_changes.as_ref())
+                {
+                    clock_build(build_started_us, run_code.0);
+                    return run_code;
                 }
                 // Restore original unshaped PATH before `nativecc::prepare` runs.
                 match saved_path {
@@ -1494,6 +1502,20 @@ impl BuildErrand<'_> {
                 }
                 early_hot = Some((outcome, early_cue, kept_candidate));
             }
+        }
+        if tests
+            && let Some(test_inv) = crate::test_fast::parse_test_invocation(&plan.cargo_words, true)
+            && let crate::test_slice::SliceOutcome::Handled(run_code) = crate::test_slice::try_sliced_test(
+                ctx, &test_inv, &plan.cargo, &self.pick.lib_dir(), &plan.env, self.flags.codegen, self.flags.uncached,
+            )
+        {
+            clock_build(build_started_us, run_code.0);
+            return run_code;
+        }
+        if let Some(lease) = &_slot_lease
+            && !quiet && !words.iter().any(|w| w.to_string_lossy().contains("json"))
+        {
+            voice.note(&format!("target directory busy; using lock-free slot {} (depot-backed)", lease.slot_index));
         }
 
         let tmp = session_tmp_dir(&plan.env);
@@ -1590,11 +1612,7 @@ impl BuildErrand<'_> {
                         }
                         CastTry::Restored { hot_state_restored, hot_shape: restored_hot_shape, .. } => {
                             if hot_state_restored {
-                                maybe_adopt_restored_hot_shape(
-                                    &plan.shelf,
-                                    restored_hot_shape.as_deref(),
-                                    || hot_shape(&plan, &plan.env, incremental_hinted),
-                                );
+                                maybe_adopt_restored_hot_shape_for(&plan.shelf, is_test_sub, restored_hot_shape.as_deref(), || hot_shape(&plan, &plan.env, incremental_hinted));
                             }
                             clock_build(build_started_us, 0);
                             if !release {
@@ -1605,16 +1623,11 @@ impl BuildErrand<'_> {
                         CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
                             let adopted = hot_state_restored
                                 && hot_shape(&plan, &plan.env, incremental_hinted).is_some_and(|shape| {
-                                    crate::hotedit::state::adopt_ancestor_hot_state(
-                                        &plan.shelf,
-                                        found.checkout_top(),
-                                        &shape,
-                                        &dirty_paths,
-                                    )
+                                    crate::hotedit::state::adopt_ancestor_hot_state_for(&plan.shelf, found.checkout_top(), &shape, &dirty_paths, is_test_sub)
                                 });
                             if !adopted {
                                 let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-                                let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file(&delta_dir));
+                                let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file_for(&delta_dir, is_test_sub));
                             }
                         }
                         CastTry::NotRestored => {}
@@ -1640,22 +1653,26 @@ impl BuildErrand<'_> {
                 let mut candidate = None;
                 let mut outcome = HotOutcome::Skipped;
                 if fast_edit_eligible {
-                    let (out, kept, unchanged_clean) = match deferred_hot_state.take() {
-                        Some(state) => crate::hotedit::attempt_and_capture_fast(ctx, &plan, &cue, Some(state)),
-                        None => {
-                            let (o, k) = crate::hotedit::attempt_and_capture_loading(ctx, &plan, &cue);
-                            (o, k, false)
-                        }
-                    };
+                    let d = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+                    let preloaded = deferred_hot_state.take().or_else(|| {
+                        crate::hotedit::wait_for_pending_hot_state_for(&d, is_test_sub);
+                        crate::hotedit::state::HotState::read_for(&d, is_test_sub)
+                    });
+                    let pre_changes = is_test_sub.then(|| preloaded.as_ref().map(|st| crate::hotedit::test_scope::PrePatchChanges::capture(st, &d))).flatten();
+                    let (out, kept, unchanged_clean) = crate::hotedit::attempt_and_capture_fast(ctx, &plan, &cue, preloaded);
                     outcome = out;
                     match outcome {
                         HotOutcome::Patched => {
-                            clock_build(build_started_us, 0);
-                            return RunCode::OK;
+                            if let Some(run_code) = crate::hotedit::test_scope::finish_hot_hit_scoped(&plan, kept.as_ref(), layers.as_ref(), &self.pick.lib_dir(), self.flags.all_tests, pre_changes.as_ref()) {
+                                clock_build(build_started_us, run_code.0);
+                                return run_code;
+                            }
                         }
                         HotOutcome::Unchanged if unchanged_clean => {
-                            clock_build(build_started_us, 0);
-                            return RunCode::OK;
+                            if let Some(run_code) = crate::hotedit::test_scope::finish_hot_hit_scoped(&plan, kept.as_ref(), layers.as_ref(), &self.pick.lib_dir(), self.flags.all_tests, pre_changes.as_ref()) {
+                                clock_build(build_started_us, run_code.0);
+                                return run_code;
+                            }
                         }
                         HotOutcome::NeedsRefresh => {
                             plan.env.set(names::DELTA, "refresh");
@@ -1712,7 +1729,7 @@ impl BuildErrand<'_> {
         let mut warned: Vec<String> = Vec::new();
         let (mut code, records) = loop {
             // A retry may have changed setup_print since the previous attempt.
-            if let Err(e) = sync_shelf_config_id(&plan.shelf, &plan.setup_print) {
+            if let Err(e) = sync_shelf_config_id(&plan.shelf, &shelf_cfg_id) {
                 voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
                 break (RunCode::FAILED, Vec::new());
             }
@@ -1754,7 +1771,7 @@ impl BuildErrand<'_> {
                 {
                     let _ = whizzler_depot::swap_in_owner_file(note, wholelib_note_text(top).as_bytes());
                 }
-                refresh_setup(&mut plan, &policy);
+                shelf_cfg_id = refresh_setup(&mut plan, &policy);
                 if let Some(c) = cast.as_mut() {
                     c.suppress();
                 }
@@ -1786,7 +1803,7 @@ impl BuildErrand<'_> {
                 }
                 RetryCause::HostMacro(krate) => {
                     plan.env.remove(names::GEN_MACRO_EPOCH);
-                    refresh_setup(&mut plan, &policy);
+                    shelf_cfg_id = refresh_setup(&mut plan, &policy);
                     if let Some(c) = cast.as_mut() {
                         c.suppress();
                     }
@@ -1805,7 +1822,7 @@ impl BuildErrand<'_> {
             worker.drain();
         }
         plan.env.remove(shelf_worker::SHELF_SOCK_ENV);
-        if code == RunCode::OK && let Err(e) = sync_shelf_config_id(&plan.shelf, &plan.setup_print) {
+        if code == RunCode::OK && let Err(e) = sync_shelf_config_id(&plan.shelf, &shelf_cfg_id) {
             voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
             code = RunCode::FAILED;
         }
@@ -1842,14 +1859,13 @@ impl BuildErrand<'_> {
 
         if code != RunCode::OK && hot_outcome == HotOutcome::Unchanged {
             let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-            let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file(&delta_dir));
+            let _ = std::fs::remove_file(crate::hotedit::state::hot_state_file_for(&delta_dir, is_test_sub));
         }
-        // Fast edit's listing runs first: Cargo re-uplifts every executable even when
-        // nothing is rebuilt, and the whole-tree recorder snapshots the outputs it checks.
-        // On synchronous cast recording (or spawn fallback), capture one Cargo JSON
-        // listing and one `build_env_names` pass and feed both consumers; on the async
-        // path keep both detached workers (`spawn_cast_recorder` and `note_build_async`).
-        let hot_cue_post = if code == RunCode::OK && fast_edit_eligible {
+        let test_compiled_then_failed = is_test_sub && code == RunCode(101) && ledger.attempts == 0 && failed_crates(&records).is_empty();
+        if test_compiled_then_failed && !release {
+            crate::hotedit::test_scope::note_cargo_test_failure(&plan.shelf);
+        }
+        let hot_cue_post = if (code == RunCode::OK || test_compiled_then_failed) && fast_edit_eligible {
             let cue = crate::hotedit::HotCue { shape: hot_shape(&plan, &plan.env, incremental_hinted), started: hot_cue.started };
             let unchanged_noop = hot_outcome == HotOutcome::Unchanged
                 && ledger.attempts == 0

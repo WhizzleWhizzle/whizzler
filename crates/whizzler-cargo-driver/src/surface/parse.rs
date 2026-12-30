@@ -429,6 +429,12 @@ fn check_combinations(found: &Matches) -> Result<(), Said> {
                 return Err(lines::render_combined("--keep-log"));
             }
         }
+        ["budget", "lock"] if found.has("--check") && found.has("--update") => {
+            return Err(Said {
+                text: "`--check` cannot be combined with `--update`".into(),
+                hint: Some("use `--check` to verify the lockfile in CI, or `--update` to rewrite it".into()),
+            });
+        }
         // A RELEASE that is not text is refused, never read as "latest".
         ["kit", "upgrade"] if found.positionals.first().is_some_and(|r| !r.to_str().is_some_and(release_word_fits)) => {
             let release = found.positionals[0].to_string_lossy();

@@ -223,6 +223,8 @@ fn hot_state_top_level_shape_handles_nesting_duplicates_and_escapes() {
         open_packages: Vec::new(),
         open_scripts: Vec::new(),
         env_seen: Vec::new(),
+        test_harnesses: Vec::new(),
+        has_doctests: false,
     };
     std::fs::create_dir_all(&delta_dir).unwrap();
     state.write(&delta_dir).unwrap();

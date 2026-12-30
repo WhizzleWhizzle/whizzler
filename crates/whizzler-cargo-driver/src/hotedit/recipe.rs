@@ -329,7 +329,7 @@ impl SourceStamp {
         }
     }
 
-    fn render(self) -> Value {
+    pub(crate) fn render(self) -> Value {
         json!({
             "len": self.len,
             "mod_ns": self.mod_ns.to_string(),
@@ -340,7 +340,7 @@ impl SourceStamp {
         })
     }
 
-    fn parse(v: &Value) -> Option<SourceStamp> {
+    pub(crate) fn parse(v: &Value) -> Option<SourceStamp> {
         let dev = v.get("dev").and_then(Value::as_u64).unwrap_or(0);
         let ino = v.get("ino").and_then(Value::as_u64).unwrap_or(0);
         let ctime_ns = v.get("ctime_ns").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);

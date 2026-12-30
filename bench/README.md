@@ -25,6 +25,7 @@ Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzle
 
 ## Build-Time, Worktree & Hot-Reload Harnesses
 
+- **[`fast_dev_loop.py`](fast_dev_loop.py)** — Public-repo fast testing, warm `check`, lock-free target slots, dev `.rmeta` early cutoff, and `whizzler budget` benchmark (`casey/just` `1.40.0`, `sharkdp/bat` `v0.27.0`, `BurntSushi/ripgrep` `14.1.1`, plus a 3-crate workspace) under `WHIZZLER_STRICT=1`. Run with `python3 bench/fast_dev_loop.py`.
 - **[`multi_tool.py`](multi_tool.py)** — Track A cold debug/release and worktree scaling (`omp-diff`, `ripgrep`, `just`, `helix`).
 - **[`crates.py`](crates.py)** — Flagship crate build, binary size, replay, and runtime suite (`ripgrep`, `just`, `bat`, `serde_json`).
 - **[`bevy.py`](bevy.py)** — Bevy `3d_scene` cold debug, incremental edit, replay, and binary size harness.

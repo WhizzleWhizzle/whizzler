@@ -347,6 +347,16 @@ pub fn lto_mapping(setting: LtoSetting, release: bool, on_demand: bool) -> Optio
     }
 }
 
+/// Evaluates whether an explicit user `WHIZZLER_LTO` value (including `"local"`,
+/// `"thin"`, `"fat"`, `"auto"`, `"1"`) actively enables Whizzler LTO (as opposed
+/// to being unset or explicitly turned off with `"0"`/`"off"`/`"false"`/`"no"`).
+pub fn user_lto_is_active(value: Option<&str>) -> bool {
+    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
 /// Probes whether the active C compiler driver (`$CC`, defaulting to `cc`) accepts
 /// `-fuse-ld=<linker_name>` by running `<cc> -fuse-ld=<linker_name> -Wl,--version`.
 /// Results are cached in memory per `(cc, PATH, linker_name)`.
@@ -412,7 +422,7 @@ fn cc_supports_fuse_ld_in(
 /// on `host` (only for native host builds; cross-targets stay untouched).
 ///
 /// - macOS: `"ld64"` (`auto`/`ld64`), `"lld"` (if `ld64.lld` found), or `"system"`
-/// - Linux: `wild` -> `mold` -> `lld` (`ld.lld` / `lld`), each verified via `cc -fuse-ld=<ld>`, -> `"system"`
+/// - Linux: `"auto:wild"` -> `"auto:mold"` -> `"auto:lld"` (`auto`, keeping ELF `splice` active for dev exes) or explicit `"wild"`/`"mold"`/`"lld"`, each verified via `cc -fuse-ld=<ld>`, -> `"system"`
 /// - Windows MSVC (`*-windows-msvc`): `"auto:lld-link"` (`auto`) / `"lld-link"` (explicit `lld`) -> `"system"` (`link.exe`)
 /// - Windows GNU / `gnullvm` (`*-windows-gnu`, `*-windows-gnullvm`): `"system"` (`auto`) or `"lld"` (explicit `lld` when `ld.lld`/`rust-lld` found; never forces MSVC `lld-link`)
 pub fn resolve_fast_linker(
@@ -428,7 +438,7 @@ pub fn resolve_fast_linker(
     })
 }
 
-pub(crate) fn resolve_fast_linker_with_probe<F>(
+pub fn resolve_fast_linker_with_probe<F>(
     choice: crate::seams::LinkerChoice,
     host: &str,
     targets: &[String],
@@ -476,14 +486,14 @@ where
                 Some("ld64")
             } else if effective_target.contains("-linux-") {
                 if find_on_path("wild", path_var, pathext).is_some() && driver_supports_fuse_ld("wild") {
-                    Some("wild")
+                    Some(names::FAST_LINKER_AUTO_WILD)
                 } else if find_on_path("mold", path_var, pathext).is_some() && driver_supports_fuse_ld("mold") {
-                    Some("mold")
+                    Some(names::FAST_LINKER_AUTO_MOLD)
                 } else if (find_on_path("ld.lld", path_var, pathext).is_some()
                     || find_on_path("lld", path_var, pathext).is_some())
                     && driver_supports_fuse_ld("lld")
                 {
-                    Some("lld")
+                    Some(names::FAST_LINKER_AUTO_LLD)
                 } else {
                     Some("system")
                 }
@@ -530,6 +540,13 @@ pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
     native_os_ok && inputs.targets.iter().all(|target| target == inputs.host)
 }
 
+/// Layer-2 frontdesk release/LTO/PGO isolation gate for dev-only `.rmeta` early cutoff.
+///
+/// Never activates for `--release` / `bench` / release-like profiles, or when LTO or PGO is active.
+pub fn dev_early_cutoff_eligible_for_build(release: bool, lto_active: bool, pgo_active: bool, env_enabled: bool) -> bool {
+    !release && !lto_active && !pgo_active && env_enabled
+}
+
 /// Per-unit fail-closed check for third-party registry `-O0` dev-dylib linking:
 /// returns `false` (falling back to static `rlib`) for workspace crates, proc-macros,
 /// build scripts, `cdylib`/`staticlib`, optimized crates, or custom linkers.
@@ -561,6 +578,32 @@ pub fn dev_dylib_eligible_for_unit(
 }
 
 pub(super) const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
+
+/// Computes the shelf-level configuration ID written to `<shelf>/.wz-config-id` for
+/// [`sync_shelf_config_id`].
+///
+/// Normalizes profiles that share a Cargo output folder (`dev` and `test` -> `"debug"`,
+/// `release` and `bench` -> `"release"`) and ignores the implicit `eh` (`GEN_EH`)
+/// toggle enabled automatically for `whizzler test`, so alternating `whizzler build`
+/// and `whizzler test` does not wipe `<shelf>/incremental`. Explicit `--landing-pads`,
+/// engine/backend changes, relocation, host-macro settings, cross-target flags, and
+/// codegen-shaping environment variables still change the ID and invalidate stale
+/// incremental sessions.
+pub fn shelf_config_id(facts: &crate::keys::SetupFacts<'_>, explicit_landing_pads: bool) -> String {
+    let normalized_tier = facts.tier.map(profile_folder);
+    let shelf_facts = crate::keys::SetupFacts {
+        engine_id: facts.engine_id,
+        landing_pads: explicit_landing_pads,
+        landing_pads_msvc: explicit_landing_pads && facts.landing_pads_msvc,
+        foreign: facts.foreign,
+        macro_epoch: facts.macro_epoch,
+        macro_opt: facts.macro_opt,
+        tier: normalized_tier,
+        relocate: facts.relocate,
+        env: facts.env,
+    };
+    crate::keys::setup_print(&shelf_facts)
+}
 
 /// Stamps `<shelf>/.wz-config-id` with `config_id`. If a previous stamp exists and differs
 /// from `config_id`, purges stale `<shelf>/incremental` sessions so Cargo/rustc never reuse
@@ -1091,7 +1134,7 @@ mod tests {
                 name == "lld"
             },
         );
-        assert_eq!(picked, Some("lld"));
+        assert_eq!(picked, Some(names::FAST_LINKER_AUTO_LLD));
         assert_eq!(probed, vec!["wild", "mold", "lld"]);
 
         // Driver rejects `wild` (e.g. GCC) but accepts `mold` -> picks `mold` without probing `lld`.
@@ -1107,7 +1150,7 @@ mod tests {
                 name == "mold"
             },
         );
-        assert_eq!(picked, Some("mold"));
+        assert_eq!(picked, Some(names::FAST_LINKER_AUTO_MOLD));
         assert_eq!(probed, vec!["wild", "mold"]);
 
         // Driver rejects all three -> falls back to `"system"`.
@@ -1144,5 +1187,14 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_early_cutoff_build_gate_isolates_release_lto_and_pgo() {
+        assert!(dev_early_cutoff_eligible_for_build(false, false, false, true));
+        assert!(!dev_early_cutoff_eligible_for_build(true, false, false, true));
+        assert!(!dev_early_cutoff_eligible_for_build(false, true, false, true));
+        assert!(!dev_early_cutoff_eligible_for_build(false, false, true, true));
+        assert!(!dev_early_cutoff_eligible_for_build(false, false, false, false));
     }
 }

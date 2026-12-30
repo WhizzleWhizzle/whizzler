@@ -391,6 +391,105 @@ fn clippy_config(job: &UnitJob<'_>) -> Option<PathBuf> {
     }
 }
 
+fn is_rlib_or_rmeta(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rmeta") || e.eq_ignore_ascii_case("rlib"))
+}
+
+/// Resolves an `--extern` artifact's identity. For an `.rlib` whose valid `.wzid` came
+/// from async shelving without `iface`, inherits `iface` from the sibling `.rmeta.wzid`
+/// only when both `.wzid` stamps match disk and share the exact same complete `unit` ID.
+fn extern_artifact_identity(
+    abs: &Path,
+    probe_rmeta_iface: bool,
+) -> Option<crate::rustcwrap::wzid::WzidStamp> {
+    let mut id = artifact_identity(abs)?;
+    if probe_rmeta_iface
+        && id.iface.is_none()
+        && id.complete
+        && let Some(unit) = id.unit
+        && abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+    {
+        let sibling_rmeta = abs.with_extension("rmeta");
+        if let Some(rmeta_id) = crate::rustcwrap::wzid::read_wzid(&sibling_rmeta)
+            && rmeta_id.complete
+            && rmeta_id.unit == Some(unit)
+            && rmeta_id.iface.is_some()
+        {
+            id.iface = rmeta_id.iface;
+        }
+    }
+    Some(id)
+}
+
+fn dev_cutoff_unit_shape(job: &UnitJob<'_>) -> bool {
+    let line = job.line;
+    if line.links_artifact()
+        || !line.only_rlib()
+        || line.test_harness
+        || line.makes_macro_lib()
+        || line.is_setup_script()
+        || crate::rustcwrap::backend_choice::host_side(job.handoff, line)
+    {
+        return false;
+    }
+    if line.opt_level().is_some_and(|o| o != "0")
+        || job.base_env.text("WHIZZLER_OPT_LEVEL").is_some_and(|v| !matches!(v.trim(), "" | "0"))
+        || line.wants_whole_lto()
+        || job.handoff.lto_auto
+        || crate::frontdesk::plan::user_lto_is_active(job.base_env.text(names::LTO))
+    {
+        return false;
+    }
+    !(line.has_knob("prefer-dynamic")
+        || job.dress.flags.iter().any(|f| f == "-Cprefer-dynamic")
+        || line.has_knob("profile-generate")
+        || line.has_knob("profile-use")
+        || line.has_knob("profile-sample-use")
+        || line.has_unstable("metadata-crate-hash")
+        || line.has_unstable("always-encode-mir")
+        || line.has_unstable("hint-mostly-unused")
+        || job
+            .base_env
+            .text(names::PGO)
+            .and_then(wz_runtime::WzPgoMode::parse)
+            .is_some_and(|m| m != wz_runtime::WzPgoMode::Off))
+}
+
+/// True when a non-linking dev `-O0` library unit is eligible for `extern-iface` keying.
+pub fn dev_cutoff_keying_eligible(job: &UnitJob<'_>) -> bool {
+    job.handoff.dev_early_cutoff
+        && job.base_env.text(names::DEV_EARLY_CUTOFF).is_none_or(wz_runtime::keyword_flag_default_on)
+        && dev_cutoff_unit_shape(job)
+}
+
+/// True when a warm `-O0` non-linking dev library crate carrying `-C incremental=...` should
+/// promote from `UnitRoute::Direct` to `UnitRoute::Depot` because every `.rmeta`/`.rlib`
+/// `--extern` dependency carries a valid `iface` digest in `.wzid`.
+pub fn can_promote_incremental_to_depot(job: &UnitJob<'_>) -> bool {
+    if !job.line.incremental()
+        || !dev_cutoff_keying_eligible(job)
+        || job.line.has_response_file
+        || job.line.words.iter().any(|w| w.starts_with('@'))
+    {
+        return false;
+    }
+    let mut has_rlib_or_rmeta = false;
+    for (_, path) in &job.line.externs {
+        let Some(path) = path else { continue };
+        let abs = job.cwd.join(path);
+        if !is_rlib_or_rmeta(&abs) {
+            continue;
+        }
+        has_rlib_or_rmeta = true;
+        if !extern_artifact_identity(&abs, true).is_some_and(|id| id.iface.is_some()) {
+            return false;
+        }
+    }
+    has_rlib_or_rmeta
+}
+
 /// Builds the level-1 key, or says why the unit is uncacheable.
 pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
     let line = job.line;
@@ -417,6 +516,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
     keyer.field("cwd", t.apply(text_of(&job.cwd)?));
 
     let words = &line.words;
+    let skip_incremental = dev_cutoff_keying_eligible(job);
     let mut prev_was_option = false;
     let mut i = 0;
     while i < words.len() {
@@ -430,6 +530,19 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
             i += 1;
             prev_was_option = false;
             continue;
+        }
+        if skip_incremental {
+            if word.starts_with("-Cincremental=") || word.starts_with("--codegen=incremental=") {
+                prev_was_option = false;
+                continue;
+            }
+            if matches!(word.as_str(), "-C" | "--codegen")
+                && words.get(i).is_some_and(|n| n.starts_with("incremental="))
+            {
+                i += 1;
+                prev_was_option = false;
+                continue;
+            }
         }
         keyer.field("arg", t.apply(word));
         if let Some(value) = option_value(word, prev_was_option) {
@@ -449,15 +562,40 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
 
     let mut complete = true;
     let linking = line.links_artifact();
+    let probe_rmeta_iface = !linking && skip_incremental;
+    let mut resolved_externs = Vec::with_capacity(line.externs.len());
+    let mut has_rlib_or_rmeta = false;
+    let mut all_rlib_or_rmeta_have_iface = true;
     for (name, path) in &line.externs {
-        keyer.field("extern", name);
-        let Some(path) = path else { continue };
+        let Some(path) = path else {
+            resolved_externs.push((name.as_str(), None));
+            continue;
+        };
         let abs = job.cwd.join(path);
         let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = extern_artifact_identity(&abs, probe_rmeta_iface)
+            .ok_or_else(|| format!("cannot read dependency {}", abs.display()))?;
+        if is_rlib_or_rmeta(&abs) {
+            has_rlib_or_rmeta = true;
+            if id.iface.is_none() {
+                all_rlib_or_rmeta_have_iface = false;
+            }
+        }
+        resolved_externs.push((name.as_str(), Some((abs, leaf, id))));
+    }
+    let use_extern_iface =
+        !linking && skip_incremental && has_rlib_or_rmeta && all_rlib_or_rmeta_have_iface;
+    for (name, info) in resolved_externs {
+        keyer.field("extern", name);
+        let Some((abs, leaf, id)) = info else { continue };
         keyer.field("extern-leaf", &leaf);
-        let id = artifact_identity(&abs).ok_or_else(|| format!("cannot read dependency {}", abs.display()))?;
         let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
-        if !linking && is_rmeta {
+        if use_extern_iface
+            && is_rlib_or_rmeta(&abs)
+            && let Some(iface) = id.iface
+        {
+            keyer.field("extern-iface", iface.as_str());
+        } else if !linking && is_rmeta {
             // Non-linking crate reading `.rmeta` only: Cargo pipelining may start this unit
             // before upstream writes `<name>.rmeta.wzid`, so key the level-1 lookup on the
             // exact `.rmeta` content SHA (cached in `.wzid` once written). Downstream link
@@ -512,6 +650,12 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
                     | names::PGO_PROFILE
                     | names::PGO_OUT
             ) {
+                continue;
+            }
+            if name == names::DEV_EARLY_CUTOFF
+                && (!dev_cutoff_unit_shape(job)
+                    || value.to_str().is_some_and(wz_runtime::keyword_flag_default_on))
+            {
                 continue;
             }
             match class_of(name) {
@@ -814,7 +958,14 @@ pub fn reap_outputs(job: &UnitJob<'_>, started: SystemTime) -> Result<Vec<PathBu
         let ours = [stem.as_str(), lib_stem.as_str()]
             .iter()
             .any(|s| name.strip_prefix(s).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
-        if !ours || name.ends_with(".d") || name.ends_with(".wzid") || name.contains(".whizzler-native") || name.starts_with(".wz~") {
+        if !ours
+            || name.ends_with(".d")
+            || name.ends_with(".wzid")
+            || crate::rustcwrap::wzid::is_iface_sidecar(Path::new(name))
+            || name.contains(".whizzler-native")
+            || name.ends_with(".whizzler-testgraph")
+            || name.starts_with(".wz~")
+        {
             continue;
         }
         let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
@@ -895,16 +1046,22 @@ pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey)
     if job.line.links_artifact() {
         return (Some(base), true);
     }
-    let mut rmeta_units: Vec<(&str, String, HexKey)> = Vec::new();
+    let fold_rlib_units = dev_cutoff_keying_eligible(job);
+    let mut dep_units = Vec::new();
     for (name, path) in &job.line.externs {
         let Some(path) = path else { continue };
         let abs = job.cwd.join(path);
-        if !abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta")) {
+        let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
+        let is_rlib = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"));
+        if !is_rmeta && !(fold_rlib_units && is_rlib) {
             continue;
         }
-        let Some(id) = artifact_identity(&abs) else {
+        let Some(id) = extern_artifact_identity(&abs, fold_rlib_units) else {
             return (None, false);
         };
+        if !is_rmeta && id.iface.is_none() {
+            continue;
+        }
         if !id.complete {
             return (None, false);
         }
@@ -912,17 +1069,20 @@ pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey)
             return (None, false);
         };
         let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
-        rmeta_units.push((name.as_str(), leaf, unit));
+        dep_units.push((name.as_str(), leaf, unit, id.iface.is_some().then_some(id.sha)));
     }
-    if rmeta_units.is_empty() {
+    if dep_units.is_empty() {
         return (Some(base), true);
     }
     let mut keyer = Keyer::new("whizzler-link-unit-v1", false);
     keyer.field("base-unit", base.as_str());
-    for (name, leaf, unit) in rmeta_units {
+    for (name, leaf, unit, sha) in dep_units {
         keyer.field("extern", name);
         keyer.field("extern-leaf", &leaf);
         keyer.field("extern-unit", unit.as_str());
+        if let Some(sha) = sha {
+            keyer.field("extern-sha", sha.as_str());
+        }
     }
     let (link_unit, _) = keyer.finish();
     (Some(link_unit), true)

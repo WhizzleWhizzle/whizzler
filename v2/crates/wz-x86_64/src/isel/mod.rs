@@ -1530,6 +1530,10 @@ impl<'a> LowerCtx<'a> {
             )
         };
 
+        let many_gpr_loads = inst_ids[first_non_phi..term_idx].iter().filter(|id| {
+            let x = self.func.insts[id.index()];
+            x.op == Opcode::Load && x.result.is_valid() && self.result_ty(x).int_bits().is_some()
+        }).count() >= 12;
         let mut i = first_non_phi + 1;
         while i < term_idx {
             let load_inst = self.func.insts[inst_ids[i].index()];
@@ -1596,36 +1600,32 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            // Only curb load piling in blocks with >=12 integer loads (prevents GPR spills).
+            let skip_pile = many_gpr_loads
+                && (i.saturating_sub(barrier) > 10
+                    || (barrier > first_non_phi
+                        && self.func.insts[inst_ids[barrier - 1].index()].op == Opcode::Load));
             let mut shares_operand_with_passed = false;
-            for pos in barrier..i {
-                if hoist_mask[pos] {
-                    continue;
-                }
-                let p_inst = self.func.insts[inst_ids[pos].index()];
-                if has_value_operands(p_inst.op)
-                    && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
+            if !skip_pile {
+                for pos in barrier..i {
+                    if hoist_mask[pos] { continue; }
+                    let p_inst = self.func.insts[inst_ids[pos].index()];
+                    if has_value_operands(p_inst.op) && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
                         let v = ValueId::new(w);
                         needed_vals.contains(&v) && !hoisted_defs.contains(&v)
-                    })
-                {
-                    shares_operand_with_passed = true;
-                    break;
+                    }) {
+                        shares_operand_with_passed = true;
+                        break;
+                    }
                 }
             }
-
             if shares_operand_with_passed {
                 let mut hoisted = Vec::new();
                 let mut rest = Vec::new();
                 for pos in barrier..=i {
-                    if hoist_mask[pos] {
-                        hoisted.push(inst_ids[pos]);
-                    } else {
-                        rest.push(inst_ids[pos]);
-                    }
+                    if hoist_mask[pos] { hoisted.push(inst_ids[pos]); } else { rest.push(inst_ids[pos]); }
                 }
-                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) {
-                    inst_ids[dst] = id;
-                }
+                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) { inst_ids[dst] = id; }
             }
             i += 1;
         }
@@ -2226,7 +2226,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypeId::F128 => {
                 ops.push(def_any(dst));
-                self.vcode.push_inst(MKind::VecLoad { width: VecWidth::V128, aligned: false, addr }, &ops);
+                self.vcode.push_inst(MKind::VecLoad { width: VecWidth::V128, aligned: false, fp: false, addr }, &ops);
             }
             TypeId::I32 | TypeId::F32 => {
                 ops.push(def_any(dst));
@@ -2251,13 +2251,12 @@ impl<'a> LowerCtx<'a> {
                 );
             }
             other => {
-                if let Some((w, _, _)) = other.vec_info() {
+                if let Some((w, lane, _)) = other.vec_info() {
                     let vw = simd::ir_vec_width(w, self.features)?;
                     ops.push(def_any(dst));
                     self.vcode.push_inst(
                         MKind::VecLoad {
-                            width: vw,
-                            aligned: false,
+                            width: vw, aligned: false, fp: lane.is_float(),
                             addr,
                         },
                         &ops,
@@ -2299,7 +2298,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypeId::F128 => {
                 ops.push(use_any(val));
-                self.vcode.push_inst(MKind::VecStore { width: VecWidth::V128, aligned: false, addr }, &ops);
+                self.vcode.push_inst(MKind::VecStore { width: VecWidth::V128, aligned: false, fp: false, addr }, &ops);
             }
             TypeId::I32 | TypeId::F32 => {
                 ops.push(use_any(val));
@@ -2322,13 +2321,12 @@ impl<'a> LowerCtx<'a> {
                 );
             }
             other => {
-                if let Some((w, _, _)) = other.vec_info() {
+                if let Some((w, lane, _)) = other.vec_info() {
                     let vw = simd::ir_vec_width(w, self.features)?;
                     ops.push(use_any(val));
                     self.vcode.push_inst(
                         MKind::VecStore {
-                            width: vw,
-                            aligned: false,
+                            width: vw, aligned: false, fp: lane.is_float(),
                             addr,
                         },
                         &ops,
@@ -2840,7 +2838,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(false)
             }
-            Opcode::Or | Opcode::And | Opcode::Xor => {
+            Opcode::Or | Opcode::And | Opcode::Xor | Opcode::Trunc => {
                 let Some(cc) = scalar::scalar_i1::try_emit_fused_i1_binop_branch_flags(self, inst)? else { return Ok(false); };
                 self.fused_branch_cc = Some(cc);
                 Ok(true)

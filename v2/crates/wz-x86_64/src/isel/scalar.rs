@@ -328,27 +328,15 @@ fn lower_const_zero(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
         ValRep::None => Ok(()),
         ValRep::Single(v) => {
             if ty.is_float() {
-                ctx.vcode.push_inst(
-                    MKind::VecConst {
-                        width: VecWidth::V128,
-                        bytes: Box::new([0u8; 64]),
-                    },
-                    &[def_any(v)],
-                );
+                ctx.vcode.push_inst(MKind::VecConst { width: VecWidth::V128, fp: true, bytes: Box::new([0u8; 64]) }, &[def_any(v)]);
                 if matches!(ty, TypeId::F16 | TypeId::F32) {
                     ctx.vcode.set_remat(v, RematKind::ConstF32(0));
                 } else if ty == TypeId::F64 {
                     ctx.vcode.set_remat(v, RematKind::ConstF64(0));
                 }
-            } else if let Some((w, _, _)) = ty.vec_info() {
+            } else if let Some((w, lane, _)) = ty.vec_info() {
                 let vw = super::simd::ir_vec_width(w, ctx.features)?;
-                ctx.vcode.push_inst(
-                    MKind::VecConst {
-                        width: vw,
-                        bytes: Box::new([0u8; 64]),
-                    },
-                    &[def_any(v)],
-                );
+                ctx.vcode.push_inst(MKind::VecConst { width: vw, fp: lane.is_float(), bytes: Box::new([0u8; 64]) }, &[def_any(v)]);
             } else {
                 ctx.materialize_const_into(v, GprSize::B32, 0);
             }
@@ -377,7 +365,7 @@ fn zero_one_vreg(ctx: &mut LowerCtx<'_>, v: VReg) {
                 RegClass::Vec256 => VecWidth::V256,
                 _ => VecWidth::V512,
             };
-            ctx.vcode.push_inst(MKind::VecConst { width, bytes: Box::new([0u8; 64]) }, &[def_any(v)]);
+            ctx.vcode.push_inst(MKind::VecConst { width, fp: false, bytes: Box::new([0u8; 64]) }, &[def_any(v)]);
         }
         RegClass::Predicate => {
             ctx.vcode.push_inst(MKind::MovImm { size: GprSize::B32, imm: 0 }, &[def_any(v)]);
@@ -902,60 +890,7 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 return Ok(());
             }
         }
-        let k = c.trailing_zeros();
-        let odd = c >> k;
-        if let Some(scale) = match odd {
-            3 => Some(Scale::S2),
-            5 => Some(Scale::S4),
-            9 => Some(Scale::S8),
-            _ => None,
-        } && k <= 60
-        {
-            if k == 0 {
-                ctx.vcode.push_inst(
-                    MKind::LeaMem {
-                        addr: VAddr::BaseIndexDisp {
-                            base_op: 0,
-                            index_op: 1,
-                            scale,
-                            disp: 0,
-                            seg: None,
-                        },
-                    },
-                    &[use_any(lhs), use_any(lhs), def_any(dst)],
-                );
-                ctx.vcode.set_lea_remat(
-                    dst,
-                    crate::vcode::LeaRematDesc {
-                        base: Some(lhs),
-                        index: lhs,
-                        scale,
-                        disp: 0,
-                    },
-                );
-            } else {
-                let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::LeaMem {
-                        addr: VAddr::BaseIndexDisp {
-                            base_op: 0,
-                            index_op: 1,
-                            scale,
-                            disp: 0,
-                            seg: None,
-                        },
-                    },
-                    &[use_any(lhs), use_any(lhs), def_any(tmp)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shl,
-                        size: GprSize::B64,
-                        imm: k as i32,
-                    },
-                    &[use_any(tmp), def_tied(dst, 0)],
-                );
-            }
+        if scalar_i1::try_lower_const_mul64(ctx, lhs, c, dst) {
             return Ok(());
         }
     }
@@ -989,11 +924,10 @@ fn match_not(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
 
 fn match_neg_of(ctx: &LowerCtx<'_>, x: ValueId, maybe_neg: ValueId) -> Option<ValueId> {
     let def = ctx.same_block_def(maybe_neg)?;
-    if def.op == Opcode::Neg && ValueId::new(ctx.func.inst_raw_operands(&def)[0]) == x {
-        Some(x)
-    } else {
-        None
-    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    let is_neg = (def.op == Opcode::Neg && !ops.is_empty() && ValueId::new(ops[0]) == x)
+        || (def.op == Opcode::Sub && ops.len() >= 2 && ctx.const_int_val(ValueId::new(ops[0])) == Some(0) && ValueId::new(ops[1]) == x);
+    is_neg.then_some(x)
 }
 
 fn match_dec_of(ctx: &LowerCtx<'_>, x: ValueId, maybe_dec: ValueId) -> Option<ValueId> {
@@ -3164,8 +3098,8 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         return Ok(());
     }
 
-    if matches!(ty, TypeId::F32 | TypeId::F64)
-        && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?
+    if (matches!(ty, TypeId::F32 | TypeId::F64) && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?)
+        || scalar_i1::try_lower_int_abs_select(ctx, cond_v, t_val, f_val, inst.result, ty)?
     {
         return Ok(());
     }
@@ -3527,10 +3461,7 @@ fn lower_bitcast(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError>
         let z = ctx.vcode.new_vreg(RegClass::Vec128);
         let t = ctx.vcode.new_vreg(RegClass::Vec128);
         ctx.vcode.push_inst(
-            MKind::VecConst {
-                width: VecWidth::V128,
-                bytes: Box::new([0u8; 64]),
-            },
+            MKind::VecConst { width: VecWidth::V128, fp: false, bytes: Box::new([0u8; 64]) },
             &[def_any(z)],
         );
         let d0 = if ctx.features.supports_avx() {
@@ -4509,45 +4440,28 @@ fn lower_fp_to_int_sat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
 
     let raw = ctx.vcode.new_vreg(RegClass::Gpr64);
     emit_fp_to_int_core(ctx, src, double, dst_ty, signed, raw)?;
-
+    let c_max = ctx.materialize_const(GprSize::B64, max_i);
+    let c_zero = ctx.materialize_const(GprSize::B64, 0);
+    if signed && dst_ty == TypeId::I64 {
+        // `cvtt{ss,sd}2si r64` already returns `i64::MIN` for `src <= -2^63` and `-Inf`.
+        // One `ucomi src, 2^63` sets `CF=0,PF=0` for `src >= 2^63` and `CF=1,PF=1` for `NaN`.
+        let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(MKind::UcomiImm { double, bits: max_f_bits }, &[use_any(src)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_max), def_tied(s1, 0)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s1), use_any(c_zero), def_tied(dst, 0)]);
+        return Ok(());
+    }
     let min_f = materialize_fp_const(ctx, double, min_f_bits);
     let max_f = materialize_fp_const(ctx, double, max_f_bits);
     let c_min = ctx.materialize_const(GprSize::B64, min_i);
-    let c_max = ctx.materialize_const(GprSize::B64, max_i);
-    let c_zero = ctx.materialize_const(GprSize::B64, 0);
-
-    // Clamp <= min -> min_i (swap: ucomi min_f, src; ae -> min_f >= src && ordered).
     let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(raw), use_any(c_min), def_tied(s1, 0)],
-    );
-    // Clamp >= max -> max_i (`ucomi src, max_f; ae -> src >= max_f && ordered`).
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_min), def_tied(s1, 0)]);
     let s2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(s1), use_any(c_max), def_tied(s2, 0)],
-    );
-    // Clamp NaN -> 0 (`ucomi src, src; p -> unordered`).
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::P,
-            size: GprSize::B64,
-        },
-        &[use_any(s2), use_any(c_zero), def_tied(dst, 0)],
-    );
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(s1), use_any(c_max), def_tied(s2, 0)]);
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s2), use_any(c_zero), def_tied(dst, 0)]);
     Ok(())
 }
 

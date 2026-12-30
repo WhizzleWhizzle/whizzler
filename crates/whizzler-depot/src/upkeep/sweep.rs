@@ -26,10 +26,10 @@ pub const SWEEP_GRACE: Duration = Duration::from_secs(3600);
 /// Minimum interval between detached background sweeps per profile shelf (15 minutes).
 pub const SWEEP_COOLDOWN: Duration = Duration::from_secs(900);
 
-const CARGO_LOCK_LEAF: &str = ".cargo-lock";
+const CARGO_LOCK_LEAVES: [&str; 2] = [".cargo-lock", ".cargo-build-lock"];
 const DELTA_DIR_LEAF: &str = ".whizzler-delta";
-const HOT_STATE_LEAF: &str = "hot-state.json";
-const HOT_PENDING_LEAF: &str = "hot-state.pending";
+const HOT_STATE_LEAVES: [&str; 2] = ["hot-state.json", "hot-state-test.json"];
+const HOT_PENDING_LEAVES: [&str; 2] = ["hot-state.pending", "hot-state-test.pending"];
 const NOOP_SEAL_LEAF: &str = ".wz-noop-seal";
 const PENDING_BUSY_MAX_AGE: Duration = Duration::from_secs(600);
 const PIN_JSON_LIMIT_BYTES: u64 = 16 << 20;
@@ -70,14 +70,16 @@ enum LockAttempt {
 }
 
 fn find_cargo_lock(shelf: &Path) -> Option<PathBuf> {
-    let mut cursor = shelf.parent();
-    for _ in 0..3 {
+    let mut cursor = Some(shelf);
+    for _ in 0..4 {
         let Some(dir) = cursor else { break };
-        let cand = dir.join(CARGO_LOCK_LEAF);
-        if let Ok(meta) = std::fs::symlink_metadata(&cand)
-            && meta.is_file()
-        {
-            return Some(cand);
+        for leaf in CARGO_LOCK_LEAVES {
+            let cand = dir.join(leaf);
+            if let Ok(meta) = std::fs::symlink_metadata(&cand)
+                && meta.is_file()
+            {
+                return Some(cand);
+            }
         }
         cursor = dir.parent();
     }
@@ -169,11 +171,11 @@ fn try_lock_cargo_target(_shelf: &Path) -> LockAttempt {
 }
 
 fn hot_state_pending_busy(shelf: &Path, now: SystemTime) -> bool {
-    let pending = shelf.join(DELTA_DIR_LEAF).join(HOT_PENDING_LEAF);
-    match std::fs::symlink_metadata(&pending) {
-        Ok(meta) => age_of(&meta, now) < PENDING_BUSY_MAX_AGE,
-        Err(_) => false,
-    }
+    let delta = shelf.join(DELTA_DIR_LEAF);
+    HOT_PENDING_LEAVES.iter().any(|leaf| {
+        std::fs::symlink_metadata(delta.join(leaf))
+            .is_ok_and(|meta| age_of(&meta, now) < PENDING_BUSY_MAX_AGE)
+    })
 }
 
 #[derive(Default)]
@@ -217,28 +219,38 @@ fn read_json_capped(path: &Path) -> io::Result<Option<serde_json::Value>> {
 /// `.wz-noop-seal`. Fails closed (`None`) if either exists on disk but cannot be parsed.
 fn collect_pins(shelf: &Path) -> Option<PinSet> {
     let mut pins = PinSet::default();
-    let hot_path = shelf.join(DELTA_DIR_LEAF).join(HOT_STATE_LEAF);
-    match read_json_capped(&hot_path) {
-        Ok(Some(doc)) => {
-            if let Some(gears) = doc.get("gears").and_then(|v| v.as_array()) {
-                for gear in gears {
-                    if let Some(outputs) = gear.get("outputs").and_then(|v| v.as_array()) {
-                        for out in outputs.iter().filter_map(|v| v.as_str()) {
-                            pins.pin_path_str(out);
+    let delta = shelf.join(DELTA_DIR_LEAF);
+    for leaf in HOT_STATE_LEAVES {
+        let hot_path = delta.join(leaf);
+        match read_json_capped(&hot_path) {
+            Ok(Some(doc)) => {
+                if let Some(gears) = doc.get("gears").and_then(|v| v.as_array()) {
+                    for gear in gears {
+                        if let Some(outputs) = gear.get("outputs").and_then(|v| v.as_array()) {
+                            for out in outputs.iter().filter_map(|v| v.as_str()) {
+                                pins.pin_path_str(out);
+                            }
+                        }
+                    }
+                }
+                if let Some(scripts) = doc.get("open_scripts").and_then(|v| v.as_array()) {
+                    for script in scripts {
+                        if let Some(exe) = script.get("exe").and_then(|v| v.as_str()) {
+                            pins.pin_path_str(exe);
+                        }
+                    }
+                }
+                if let Some(harnesses) = doc.get("test_harnesses").and_then(|v| v.as_array()) {
+                    for h in harnesses {
+                        if let Some(exe) = h.get("exe").and_then(|v| v.as_str()) {
+                            pins.pin_path_str(exe);
                         }
                     }
                 }
             }
-            if let Some(scripts) = doc.get("open_scripts").and_then(|v| v.as_array()) {
-                for script in scripts {
-                    if let Some(exe) = script.get("exe").and_then(|v| v.as_str()) {
-                        pins.pin_path_str(exe);
-                    }
-                }
-            }
+            Ok(None) => {}
+            Err(_) => return None,
         }
-        Ok(None) => {}
-        Err(_) => return None,
     }
     let seal_path = shelf.join(NOOP_SEAL_LEAF);
     match read_json_capped(&seal_path) {

@@ -302,6 +302,8 @@ pub fn drop_sidecars(artifact: &Path) {
     let dir = delta_dir_for(artifact);
     let _ = std::fs::remove_file(dir.join(".wz-delta-abi.json"));
     let _ = std::fs::remove_file(dir.join("delta.o"));
+    let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::testgraph_path(artifact));
+    let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::sidecar_testgraph_path(artifact));
 }
 
 /// Marks an rlib or rmeta put back from its baseline after a delta hit. The restored file
@@ -398,6 +400,15 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
     verdict
 }
 
+/// Builds [`wz_patcher::x86_64_elf::ElfPatchOptions`] (shared by both Linux x86-64
+/// and Linux AArch64 ELF patchers) with `require_unwind` forwarded verbatim.
+pub fn elf_patch_options(require_unwind: bool) -> wz_patcher::x86_64_elf::ElfPatchOptions {
+    wz_patcher::x86_64_elf::ElfPatchOptions {
+        require_unwind,
+        ..wz_patcher::x86_64_elf::ElfPatchOptions::default()
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, patch_driver_delta, prepared_base_matches_source};
@@ -456,9 +467,9 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
-    use wz_patcher::x86_64_elf::{ElfPatchOptions, patch_elf_x86_64_with_options};
+    use wz_patcher::x86_64_elf::patch_elf_x86_64_with_options;
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -470,7 +481,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_elf_x86_64_with_options(twin, &objs, &root_refs, ElfPatchOptions::default()) {
+    match patch_elf_x86_64_with_options(twin, &objs, &root_refs, elf_patch_options(require_unwind)) {
         Ok(PatchOutcome::Patched(rep)) => {
             let patched = rep.functions_trampolined + rep.functions_patched_in_place;
             if patched == 0 {
@@ -536,8 +547,8 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], _require_unwind: bool) -> GraftVerdict {
-    use wz_patcher::aarch64_elf::{ElfPatchOptions, patch_elf_aarch64_with_options, prepare_patchable_elf_aarch64_base};
+fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+    use wz_patcher::aarch64_elf::{patch_elf_aarch64_with_options, prepare_patchable_elf_aarch64_base};
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
@@ -555,7 +566,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_elf_aarch64_with_options(twin, &objs, &root_refs, ElfPatchOptions::default()) {
+    match patch_elf_aarch64_with_options(twin, &objs, &root_refs, elf_patch_options(require_unwind)) {
         Ok(PatchOutcome::Patched(rep)) => {
             let patched = rep.functions_trampolined + rep.functions_patched_in_place;
             if patched == 0 {

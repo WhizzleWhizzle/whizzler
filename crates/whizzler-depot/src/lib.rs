@@ -28,9 +28,10 @@ mod yields;
 mod testkit;
 
 pub use cast::{
-    build_env_names, dep_info_inputs, frozen_roots, hot_shape_print, listed_units, listing_reports_compile,
-    listing_stderr_excerpt, run_cast_recorder, script_link_feeds, script_watches, CargoFacts, CastPlan, CastRecording,
-    CastRequest, CastTry, HotShapeFacts, ListedUnit, Lister, ScriptWatch, UnitRole, LISTING_ONLY_ENV,
+    build_env_names, dep_info_inputs, frozen_roots, hot_shape_print, listed_test_metadata, listed_units,
+    listing_reports_compile, listing_stderr_excerpt, run_cast_recorder, script_link_feeds, script_watches, CargoFacts,
+    CastPlan, CastRecording, CastRequest, CastTry, HotShapeFacts, ListedBuildScript, ListedHarness, ListedTestMeta,
+    ListedUnit, Lister, ScriptWatch, UnitRole, LISTING_ONLY_ENV,
 };
 pub use cow::{
     bytecopy_into, clones_switched_off, duplicate_into, frozen_exec_leaf, hardlink_deps_enabled, readonly_dep_leaf,

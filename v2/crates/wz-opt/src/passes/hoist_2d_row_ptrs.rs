@@ -82,8 +82,36 @@ pub(crate) fn try_hoist_2d_row_ptrs(
                 || !loop_blocks.contains(&f.inst_links[m.def as usize].block)
         })
     };
-    let mut cands: Vec<(BlockId, InstId, ValueId, ValueId, ValueId, u128)> = Vec::new();
+    let mut cands: Vec<(BlockId, InstId, ValueId, ValueId, ValueId, u128, i32)> = Vec::new();
     let mut distinct_rows: Vec<(ValueId, ValueId, u128)> = Vec::new();
+    let peel_const_add_sub = |f: &Function, v: ValueId| -> (ValueId, i64) {
+        let Some(m) = f.value_meta(v) else {
+            return (v, 0);
+        };
+        if m.flags.contains(ValueFlags::IS_PARAM) || f.value_type(v) != Some(TypeId::I64) {
+            return (v, 0);
+        }
+        let inst = f.insts[m.def as usize];
+        if !matches!(inst.op, Opcode::Add | Opcode::Sub) {
+            return (v, 0);
+        }
+        let ops = f.inst_raw_operands(&inst);
+        if ops.len() < 2 {
+            return (v, 0);
+        }
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        if let Some((c, 64)) = const_int_of(f, b) {
+            let sc = c as i64;
+            let disp = if inst.op == Opcode::Add { sc } else { sc.wrapping_neg() };
+            return (a, disp);
+        }
+        if inst.op == Opcode::Add
+            && let Some((c, 64)) = const_int_of(f, a)
+        {
+            return (b, c as i64);
+        }
+        (v, 0)
+    };
     for &bb in &lp.blocks {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
@@ -99,7 +127,8 @@ pub(crate) fn try_hoist_2d_row_ptrs(
             if !is_inv(func, base) || is_inv(func, off) {
                 continue;
             }
-            let Some(om) = func.value_meta(off) else { continue };
+            let (shl_v, byte_disp0) = peel_const_add_sub(func, off);
+            let Some(om) = func.value_meta(shl_v) else { continue };
             if om.flags.contains(ValueFlags::IS_PARAM) {
                 continue;
             }
@@ -111,11 +140,24 @@ pub(crate) fn try_hoist_2d_row_ptrs(
             if oops.len() < 2 {
                 continue;
             }
-            let idx = ValueId::new(oops[0]);
+            let raw_idx = ValueId::new(oops[0]);
             let Some((s, 64)) = const_int_of(func, ValueId::new(oops[1])) else {
                 continue;
             };
-            if !(1..=3).contains(&s) || is_inv(func, idx) {
+            if !(1..=3).contains(&s) || is_inv(func, raw_idx) {
+                continue;
+            }
+            let (idx, elem_disp) = peel_const_add_sub(func, raw_idx);
+            let Some(elem_bytes) = elem_disp.checked_shl(s as u32) else {
+                continue;
+            };
+            let Some(total_disp64) = byte_disp0.checked_add(elem_bytes) else {
+                continue;
+            };
+            let Ok(total_disp) = i32::try_from(total_disp64) else {
+                continue;
+            };
+            if is_inv(func, idx) {
                 continue;
             }
             let Some(im) = func.value_meta(idx) else { continue };
@@ -145,7 +187,7 @@ pub(crate) fn try_hoist_2d_row_ptrs(
                 }
                 distinct_rows.push(key);
             }
-            cands.push((bb, iid, base, inv, var, s));
+            cands.push((bb, iid, base, inv, var, s, total_disp));
         }
     }
     if cands.is_empty() {
@@ -169,7 +211,8 @@ pub(crate) fn try_hoist_2d_row_ptrs(
         row_ptrs.insert((base, inv, s), row_ptr);
     }
     let mut var_shifts: FxHashMap<(BlockId, ValueId, u128), ValueId> = FxHashMap::default();
-    for (bb, iid, base, inv, var, s) in cands {
+    let mut base_var_ptrs: FxHashMap<(BlockId, ValueId, ValueId), ValueId> = FxHashMap::default();
+    for (bb, iid, base, inv, var, s, disp) in cands {
         let row_ptr = row_ptrs[&(base, inv, s)];
         let var_bytes = if let Some(&existing) = var_shifts.get(&(bb, var, s)) {
             existing
@@ -179,9 +222,27 @@ pub(crate) fn try_hoist_2d_row_ptrs(
             var_shifts.insert((bb, var, s), vb);
             vb
         };
-        let (ops_start, ops_len) = func.push_operands(&[row_ptr.raw(), var_bytes.raw()]);
-        func.insts[iid.index()].ops_start = ops_start;
-        func.insts[iid.index()].ops_len = ops_len;
+        if disp == 0 {
+            let (ops_start, ops_len) = func.push_operands(&[row_ptr.raw(), var_bytes.raw()]);
+            func.insts[iid.index()].ops_start = ops_start;
+            func.insts[iid.index()].ops_len = ops_len;
+            base_var_ptrs
+                .entry((bb, row_ptr, var_bytes))
+                .or_insert(func.insts[iid.index()].result);
+        } else {
+            let base_var = if let Some(&existing) = base_var_ptrs.get(&(bb, row_ptr, var_bytes)) {
+                existing
+            } else {
+                let p = insert_bin(func, iid, Opcode::PtrOffset, TypeId::PTR, row_ptr, var_bytes);
+                base_var_ptrs.insert((bb, row_ptr, var_bytes), p);
+                p
+            };
+            let disp_c =
+                insert_const_int_before(func, iid, TypeId::I64, u128::from(disp as i64 as u64));
+            let (ops_start, ops_len) = func.push_operands(&[base_var.raw(), disp_c.raw()]);
+            func.insts[iid.index()].ops_start = ops_start;
+            func.insts[iid.index()].ops_len = ops_len;
+        }
     }
     true
 }
@@ -255,5 +316,74 @@ mod tests {
             .filter(|&iid| f.insts[iid.index()].op == Opcode::PtrOffset)
             .count();
         assert_eq!(pre_ptr_offsets, 2, "both row_i and row_j base pointers must hoist into preheader");
+    }
+
+    #[test]
+    fn hoists_2d_row_base_with_constant_stencil_offsets() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "stencil_row",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::F64],
+            CallingConv::Rust,
+        );
+        let entry;
+        let hdr;
+        {
+            let mut fb = mb.build_function(fid);
+            let base = fb.param(0);
+            let row = fb.param(1);
+            let n = fb.param(2);
+            entry = fb.create_block();
+            hdr = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(entry);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c64 = fb.const_int(TypeId::I64, 64);
+            let zf = fb.const_float_bits(TypeId::F64, u128::from(0.0f64.to_bits()));
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (x_id, x) = fb.phi(TypeId::I64, &[(entry, c1)]);
+            let (s_id, s) = fb.phi(TypeId::F64, &[(entry, zf)]);
+            let p = fb.add(row, x);
+            let p_r = fb.add(p, c1);
+            let p_u = fb.sub(p, c64);
+            let o_r = fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, p_r, c3);
+            let o_u = fb.binop(Opcode::Shl, wz_ir::InstFlags::NONE, p_u, c3);
+            let ptr_r = fb.ptr_offset(base, o_r);
+            let ptr_u = fb.ptr_offset(base, o_u);
+            let v_r = fb.load(ptr_r, TypeId::F64, 8);
+            let v_u = fb.load(ptr_u, TypeId::F64, 8);
+            let sum = fb.binop(Opcode::FAdd, wz_ir::InstFlags::NONE, s, v_r);
+            let sum2 = fb.binop(Opcode::FAdd, wz_ir::InstFlags::NONE, sum, v_u);
+            let x2 = fb.add(x, c1);
+            fb.add_phi_incoming(x_id, hdr, x2);
+            fb.add_phi_incoming(s_id, hdr, sum2);
+            let more = fb.icmp(ICmpPred::Slt, x2, n);
+            fb.branch(more, hdr, exit);
+            fb.switch_to_block(exit);
+            fb.ret(&[sum2]);
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut cache = FunctionAnalysisCache::new();
+        let mut func = m.defined_func(fid).unwrap().clone();
+        Hoist2dRowPtrsPass.run(&mut func, Some(&m), &cfg, &mut cache).unwrap();
+        *m.defined_func_mut(fid).unwrap() = func;
+        verify_module(&m).unwrap();
+        let f = m.defined_func(fid).unwrap();
+        let pre_ptr_offsets = f
+            .block_insts(entry)
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::PtrOffset)
+            .count();
+        assert_eq!(pre_ptr_offsets, 1, "row base pointer must hoist for stencil +/- offsets");
+        let hdr_adds_row = f.block_insts(hdr).any(|iid| {
+            let i = f.insts[iid.index()];
+            i.op == Opcode::PtrOffset && f.inst_raw_operands(&i)[0] == f.params[0].raw()
+        });
+        assert!(!hdr_adds_row, "inner loop loads must reuse hoisted row_ptr, not raw base");
     }
 }

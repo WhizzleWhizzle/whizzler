@@ -100,13 +100,14 @@ impl Tree {
         HotState {
             shape: "shape-1".into(),
             cwd: self.ws.clone(),
-            cargo_words: words_without_jobs(&plan.cargo_words),
+            cargo_words: state::words_without_jobs(&plan.cargo_words),
             sources: all.iter().map(|f| (f.clone(), SourceStamp::of(f))).collect(),
             pinned: pins.iter().map(|f| (f.clone(), SourceStamp::of(f))).collect(),
             gears,
             open_packages: open.iter().map(|p| p.to_path_buf()).collect(),
             open_scripts: Vec::new(),
             env_seen: vec![("GEAR_MODE".into(), Some("fast".into()))],
+            test_harnesses: Vec::new(), has_doctests: false,
         }
         .write(&self.delta_dir)
         .unwrap();
@@ -905,15 +906,16 @@ fn hotedit_supports_test_no_run_harnesses_and_rejects_doc_or_runner_args() {
     HotState {
         shape: "shape-1".into(),
         cwd: tree.ws.clone(),
-        cargo_words: words_without_jobs(&plan.cargo_words),
+        cargo_words: crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words),
         sources: vec![(tree.lib_rs.clone(), SourceStamp::of(&tree.lib_rs))],
         pinned: vec![(tree.ws.join("Cargo.toml"), SourceStamp::of(&tree.ws.join("Cargo.toml")))],
         gears: vec![HotGear { role: GearRole::Bin, name: "gear".into(), outputs: vec![harness.clone()], inputs: vec![0] }],
         open_packages: vec![],
         open_scripts: vec![],
         env_seen: vec![("GEAR_MODE".into(), Some("fast".into()))],
+        test_harnesses: Vec::new(), has_doctests: false,
     }
-    .write(&tree.delta_dir)
+    .write_for(&tree.delta_dir, true)
     .unwrap();
 
     tree.touch(&tree.lib_rs, "pub fn v() -> u32 { 42 }\n");
@@ -923,12 +925,11 @@ fn hotedit_supports_test_no_run_harnesses_and_rejects_doc_or_runner_args() {
     assert_eq!(ready.affected[0].uplift, harness);
     assert_eq!(ready.affected[0].bin.output, harness);
 
-    // Plain `test`, `--doc`, and `--` runner args are skipped; `--release` is quiet.
+    // `--doc` and structured-output test commands are skipped; `--release` is quiet.
     for bad_words in [
-        vec!["test"],
+        vec!["test", "--doc"],
         vec!["test", "--no-run", "--doc"],
-        vec!["test", "--no-run", "--", "--nocapture"],
-        vec!["test", "--no-run", "--"],
+        vec!["test", "--lib", "--message-format=json"],
     ] {
         let mut p = make_test_plan();
         p.cargo_words = bad_words.into_iter().map(OsString::from).collect();

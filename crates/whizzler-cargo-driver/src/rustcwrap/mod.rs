@@ -102,10 +102,12 @@ pub fn run(args: Vec<OsString>) -> RunCode {
     let Some(handoff) = read_handoff(&env) else {
         return RunCode(run_verbatim(&split.programs, &split.rest));
     };
+    let has_response_file = split.rest.iter().any(|w| w.to_string_lossy().starts_with('@'));
     let Some(mut line) = unfold_response_files(&split.rest).and_then(read_rustc_line) else {
         crate::hotedit::record_unit_activity(crate::hotedit::UnitActivity::Full);
         return RunCode(run_verbatim(&split.programs, &split.rest));
     };
+    line.has_response_file = has_response_file;
     // A cold build runs without incremental (§3.2.2). The front end hints it rather
     // than setting CARGO_INCREMENTAL=0, which would change every unit's metadata hash.
     let mut split = split;
@@ -333,6 +335,7 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
 /// Runs one compile: the pool when it takes the unit, else a spawned compiler.
 fn run_compile(
     job: &UnitJob<'_>,
+    compile_line: &RustcLine,
     words: &[OsString],
     route: UnitRoute,
     env: &ConductorEnv,
@@ -340,19 +343,19 @@ fn run_compile(
     active_units: usize,
 ) -> (CompileVerdict, bool) {
     let mut relay = DiagRelay::new(keep);
-    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, job.line, active_units);
+    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, compile_line, active_units);
     let poolable = job.plugin_unit
         && job.programs.len() == 1
-        && !job.line.wants_whole_lto()
+        && !compile_line.wants_whole_lto()
         && !job.handoff.pool_off
         && !skip_pool_for_cold;
     if poolable && let Some(plugin) = job.handoff.plugin.as_deref() {
         let mut pool_flags = job.dress.flags.clone();
-        if let Some(pool_z) = resolve_pool_zthreads(job.handoff, job.line, job.base_env, job.plugin_unit) {
+        if let Some(pool_z) = resolve_pool_zthreads(job.handoff, compile_line, job.base_env, job.plugin_unit) {
             set_injected_zthreads(&mut pool_flags, pool_z);
         }
-        let args: Vec<String> = job.line.words.iter().cloned().chain(pool_flags.iter().cloned()).collect();
-        let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
+        let args: Vec<String> = compile_line.words.iter().cloned().chain(pool_flags.iter().cloned()).collect();
+        let delta_rlib = (route == UnitRoute::Direct).then(|| compile_line.rlib_target()).flatten().filter(|p| p.exists());
         let ask = CompileAsk {
             rustc: &job.programs[0],
             args: &args,
@@ -385,7 +388,7 @@ fn run_compile(
     let mut direct_flags = job.dress.flags.clone();
     if let Some(direct_z) = resolve_direct_zthreads(
         job.handoff,
-        job.line,
+        compile_line,
         job.base_env,
         job.plugin_unit,
         active_units,
@@ -397,8 +400,8 @@ fn run_compile(
         && job.programs.len() == 1
         && let Some(plugin) = job.handoff.plugin.as_deref()
     {
-        let args: Vec<String> = job.line.words.iter().cloned().chain(direct_flags.iter().cloned()).collect();
-        let delta_rlib = (route == UnitRoute::Direct).then(|| job.line.rlib_target()).flatten().filter(|p| p.exists());
+        let args: Vec<String> = compile_line.words.iter().cloned().chain(direct_flags.iter().cloned()).collect();
+        let delta_rlib = (route == UnitRoute::Direct).then(|| compile_line.rlib_target()).flatten().filter(|p| p.exists());
         let ask = CompileAsk {
             rustc: &job.programs[0],
             args: &args,
@@ -536,7 +539,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         timings_tag: timings_tag.as_deref(),
     };
     let dress = dress_unit(&inputs, env);
-    let route = choose_route(handoff, line, depot.is_some());
+    let mut route = choose_route(handoff, line, depot.is_some());
     let job = UnitJob {
         handoff,
         line,
@@ -551,6 +554,11 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         target: target.clone(),
         plugin_unit,
     };
+    let promoted_incremental =
+        route == UnitRoute::Direct && depot.is_some() && depot_route::can_promote_incremental_to_depot(&job);
+    if promoted_incremental {
+        route = UnitRoute::Depot;
+    }
     let backend = job.backend_name();
     let tag = timings_tag.unwrap_or_default();
     let start_us = crate::session::epoch_micros();
@@ -625,7 +633,8 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), ""));
                     say_explain(&job, lines::explain_depot(&job.krate, "hit"));
                     let (unit, complete) = resolve_link_unit(&job, key, &found.spot.variant);
-                    postunit::record_ids(&restored.outputs, unit.as_ref(), complete);
+                    let restored_iface = restored_unit_iface(&job, &restored.outputs);
+                    record_output_ids(&restored.outputs, unit.as_ref(), complete, restored_iface.as_ref());
                     let settled_depinfo = restored
                         .depinfo
                         .as_ref()
@@ -644,7 +653,18 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                         method: restored.method,
                     });
                     postunit::shim_build_script(&job, Some(depot.root()));
-                    let paths: Vec<PathBuf> = restored.outputs.iter().map(|(p, _)| p.clone()).collect();
+                    let paths: Vec<PathBuf> = restored
+                        .outputs
+                        .iter()
+                        .map(|(p, _)| p.clone())
+                        .filter(|p| !wzid::is_iface_sidecar(p))
+                        .collect();
+                    // Purge any stale `.whizzler-testgraph` left on disk from an earlier
+                    // commit/profile so restored test binaries fail closed to full suite.
+                    for p in &paths {
+                        let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::testgraph_path(p));
+                        let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::sidecar_testgraph_path(p));
+                    }
                     postunit::note_for_hotedit(&job, &paths, settled_depinfo.as_deref());
                     postunit::clock_unit(&job, start_us, true, route.label(), &tag);
                     return 0;
@@ -672,7 +692,19 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     // hard links) before rustc runs so it neither fails with `EACCES` nor writes through a hard
     // link into the depot.
     unlink_readonly_or_hardlinked_outputs(job.line, &job.cwd);
-    let (outcome, pooled) = run_compile(&job, &split.rest, route, &child_env, capture_diag, active_units);
+    if let Some(rmeta) = expected_rmeta_path(job.line, &job.cwd) {
+        let _ = std::fs::remove_file(wzid::iface_sidecar_path(&rmeta));
+    }
+    if !job.plugin_unit || matches!(job.dress.env.text(names::DELTA), Some("0" | "refresh")) {
+        purge_stale_testgraph_for_line(job.line, &job.cwd);
+    }
+    let stripped_line: Option<RustcLine> =
+        promoted_incremental.then(|| strip_incremental_line(job.line));
+    let compile_line = stripped_line.as_ref().unwrap_or(job.line);
+    let stripped_rest: Option<Vec<OsString>> =
+        promoted_incremental.then(|| strip_incremental_args(&split.rest));
+    let compile_args = stripped_rest.as_deref().unwrap_or(&split.rest);
+    let (outcome, pooled) = run_compile(&job, compile_line, compile_args, route, &child_env, capture_diag, active_units);
     drop(seat);
     drop(active_guard);
     say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));
@@ -700,6 +732,10 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
             let path = depinfo_path.as_deref().ok_or("no dep-info")?;
             let variant = gather_variant(&job, text, Some(started))?;
             produced = reap_outputs(&job, started)?;
+            let (iface_sidecar, unit_iface) = match compiled_unit_iface(&job, &produced) {
+                Some((sidecar, iface)) => (Some(sidecar), Some(iface)),
+                None => (None, None),
+            };
             let variant_key = variant.key();
             if uses_proc_macro_extern
                 && let Some(out_dir) = job.line.out_dir.as_deref()
@@ -727,9 +763,13 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                         lines::explain_depot(&job.krate, &format!("auto-isolated impure proc-macro ({reason})")),
                     );
                     let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
-                    postunit::record_ids(&out_hashes, unit.as_ref(), complete);
+                    record_output_ids(&out_hashes, unit.as_ref(), complete, unit_iface.as_ref());
                     return Ok(());
                 }
+            }
+            let mut shelve_outputs = produced.clone();
+            if let Some(sidecar) = &iface_sidecar {
+                shelve_outputs.push(sidecar.clone());
             }
             let harvest = Harvest {
                 key,
@@ -738,7 +778,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                 depinfo_text: text,
                 stderr: &outcome.stderr,
                 stdout: &outcome.stdout,
-                outputs: &produced,
+                outputs: &shelve_outputs,
                 compile_ms: outcome.millis,
             };
             let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
@@ -755,7 +795,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     .cloned()
                     .partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta")));
                 let (rmeta_ids, _) = raw_ids(&sync_wzids);
-                postunit::record_ids(&rmeta_ids, unit.as_ref(), complete);
+                record_output_ids(&rmeta_ids, unit.as_ref(), complete, unit_iface.as_ref());
                 let total_len: u64 = produced
                     .iter()
                     .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
@@ -779,17 +819,17 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                             Ok(Some(shelved)) => {
                                 stored = true;
                                 bytes = shelved.bytes;
-                                postunit::record_ids(&shelved.identities, unit.as_ref(), complete);
+                                record_output_ids(&shelved.identities, unit.as_ref(), complete, unit_iface.as_ref());
                             }
                             Ok(None) => {
                                 let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
-                                postunit::record_ids(&ids, unit.as_ref(), complete);
+                                record_output_ids(&ids, unit.as_ref(), complete, unit_iface.as_ref());
                                 bytes = harvested_bytes;
                             }
                             Err(why) => {
                                 say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
                                 let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
-                                postunit::record_ids(&ids, unit.as_ref(), complete);
+                                record_output_ids(&ids, unit.as_ref(), complete, unit_iface.as_ref());
                                 bytes = harvested_bytes;
                             }
                         }
@@ -798,7 +838,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                     Err(why) => {
                         say_explain(&job, lines::explain_depot(&job.krate, &format!("not stored ({why})")));
                         let (ids, harvested_bytes) = raw_ids(&deferred_wzids);
-                        postunit::record_ids(&ids, unit.as_ref(), complete);
+                        record_output_ids(&ids, unit.as_ref(), complete, unit_iface.as_ref());
                         bytes = harvested_bytes;
                         return Ok(());
                     }
@@ -817,7 +857,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
                 }
             };
             bytes = harvested_bytes;
-            postunit::record_ids(&ids, unit.as_ref(), complete);
+            record_output_ids(&ids, unit.as_ref(), complete, unit_iface.as_ref());
             Ok(())
         })();
         if let Err(why) = harvested {
@@ -826,6 +866,19 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
             say_explain(&job, lines::explain_depot(&job.krate, "miss, stored"));
         }
         journal(&JournalEntry::Miss { krate: &job.krate, bytes, ms: outcome.millis, stored });
+    } else if job.plugin_unit
+        && depot_route::dev_cutoff_keying_eligible(&job)
+        && job.dress.flags.iter().any(|f| f == inject::DEV_EARLY_CUTOFF_FLAG)
+        && let Some(rmeta) = expected_rmeta_path(job.line, &job.cwd)
+        && rmeta.is_file()
+        && let Some(iface) = wzid::read_iface_sidecar(&rmeta)
+    {
+        let mut direct_outputs = vec![rmeta];
+        if let Some(rlib) = job.line.rlib_target().map(|p| resolve_path(&job.cwd, &p)).filter(|p| p.is_file()) {
+            direct_outputs.push(rlib);
+        }
+        let (ids, _) = raw_ids(&direct_outputs);
+        record_output_ids(&ids, None, false, Some(&iface));
     }
     let settled_depinfo = match (depinfo_path.as_deref(), depinfo_text.as_deref()) {
         (Some(path), Some(text)) => Some(postunit::settle_depinfo(&job, path, text)),
@@ -835,6 +888,147 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     postunit::note_for_hotedit(&job, &produced, settled_depinfo.as_deref());
     postunit::clock_unit(&job, start_us, false, route.label(), &tag);
     outcome.exit
+}
+
+fn expected_rmeta_path(line: &RustcLine, cwd: &Path) -> Option<PathBuf> {
+    if let Some(explicit) = line.emits.iter().find_map(|e| e.strip_prefix("metadata=")) {
+        return Some(resolve_path(cwd, Path::new(explicit)));
+    }
+    if !line.only_rlib() {
+        return None;
+    }
+    let out_dir = line.out_dir.as_deref()?;
+    let stem = line.artifact_stem()?;
+    Some(resolve_path(cwd, out_dir).join(format!("lib{stem}.rmeta")))
+}
+
+fn purge_stale_testgraph_for_line(line: &RustcLine, cwd: &Path) {
+    let remove_pair = |exe: &Path| {
+        let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::testgraph_path(exe));
+        let _ = std::fs::remove_file(crate::hotedit::test_scope::graph::sidecar_testgraph_path(exe));
+    };
+    if let Some(out_file) = line.out_file.as_deref() {
+        remove_pair(&resolve_path(cwd, out_file));
+    }
+    if let (Some(out_dir), Some(stem)) = (line.out_dir.as_deref(), line.artifact_stem()) {
+        let abs_out = resolve_path(cwd, out_dir);
+        remove_pair(&abs_out.join(&stem));
+        if !std::env::consts::EXE_SUFFIX.is_empty() {
+            remove_pair(&abs_out.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)));
+        }
+    }
+}
+
+fn compiled_unit_iface(job: &UnitJob<'_>, outputs: &[PathBuf]) -> Option<(PathBuf, whizzler_depot::HexKey)> {
+    if !job.plugin_unit
+        || !depot_route::dev_cutoff_keying_eligible(job)
+        || !job.dress.flags.iter().any(|f| f == inject::DEV_EARLY_CUTOFF_FLAG)
+    {
+        return None;
+    }
+    for path in outputs {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"))
+            && let Some(iface) = wzid::read_iface_sidecar(path)
+        {
+            return Some((wzid::iface_sidecar_path(path), iface));
+        }
+    }
+    None
+}
+
+fn strip_incremental_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].to_string_lossy();
+        if matches!(s.as_ref(), "-C" | "--codegen")
+            && args
+                .get(i + 1)
+                .is_some_and(|v| v.to_string_lossy().starts_with("incremental="))
+        {
+            i += 2;
+            continue;
+        }
+        if s.starts_with("-Cincremental=") || s.starts_with("--codegen=incremental=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn strip_incremental_line(line: &RustcLine) -> RustcLine {
+    let mut stripped = line.clone();
+    let mut words = Vec::with_capacity(line.words.len());
+    let mut i = 0usize;
+    while i < line.words.len() {
+        let w = &line.words[i];
+        if matches!(w.as_str(), "-C" | "--codegen")
+            && line.words.get(i + 1).is_some_and(|v| v.starts_with("incremental="))
+        {
+            i += 2;
+            continue;
+        }
+        if w.starts_with("-Cincremental=") || w.starts_with("--codegen=incremental=") {
+            i += 1;
+            continue;
+        }
+        words.push(w.clone());
+        i += 1;
+    }
+    stripped.words = words;
+    stripped.codegen.retain(|(k, _)| k != "incremental");
+    stripped
+}
+
+fn restored_unit_iface(
+    job: &UnitJob<'_>,
+    outputs: &[(PathBuf, whizzler_depot::HexKey)],
+) -> Option<whizzler_depot::HexKey> {
+    let mut found = None;
+    for (path, _) in outputs {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta")) {
+            let sidecar = wzid::iface_sidecar_path(path);
+            let sidecar_restored = outputs.iter().any(|(p, _)| p == &sidecar);
+            if !sidecar_restored {
+                // Purge any stale `<rmeta>.wz-iface` left from an earlier build so a
+                // restored non-cutoff unit never poisons downstream depot keys.
+                let _ = std::fs::remove_file(&sidecar);
+                continue;
+            }
+            if depot_route::dev_cutoff_keying_eligible(job)
+                && found.is_none()
+                && let Some(iface) = wzid::read_iface_sidecar(path)
+            {
+                found = Some(iface);
+            }
+        }
+    }
+    found
+}
+
+fn record_output_ids(
+    outputs: &[(PathBuf, whizzler_depot::HexKey)],
+    unit: Option<&whizzler_depot::HexKey>,
+    complete: bool,
+    iface: Option<&whizzler_depot::HexKey>,
+) {
+    for (path, sha) in outputs {
+        if wzid::is_iface_sidecar(path) {
+            continue;
+        }
+        let is_lib = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rmeta") || e.eq_ignore_ascii_case("rlib"));
+        if is_lib && iface.is_some() {
+            wzid::write_wzid_with_iface(path, sha, unit, complete, iface);
+        } else {
+            wzid::write_wzid(path, sha, unit, complete);
+        }
+    }
 }
 
 fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
@@ -892,8 +1086,10 @@ fn unlink_readonly_or_hardlinked_outputs(line: &RustcLine, cwd: &Path) {
         if !ours
             || name.ends_with(".d")
             || name.ends_with(".wzid")
+            || name.ends_with(wzid::IFACE_SIDECAR_SUFFIX)
             || name.ends_with(".whizzler-abi")
             || name.ends_with(".whizzler-inputs")
+            || name.ends_with(".whizzler-testgraph")
             || name.contains(".whizzler-native")
             || name.ends_with(".wz-inner")
             || name.ends_with(".wz-shim")

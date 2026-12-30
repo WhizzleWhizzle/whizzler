@@ -53,11 +53,12 @@ impl FunctionPass for BuildInPlacePass {
         }
         let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut changed = false;
+        let mut escapes = compute_escape_map(func, None);
         for copy in copies {
-            let escapes = compute_escape_map(func, None);
             let plan = plan(func, module, analyses.cfg(func), &escapes, &copy, ptr_bytes);
             if let Some(plan) = plan {
                 apply(func, &copy, plan);
+                escapes = compute_escape_map(func, None);
                 changed = true;
             }
         }

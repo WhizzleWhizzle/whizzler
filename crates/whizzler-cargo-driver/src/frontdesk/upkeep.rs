@@ -104,7 +104,10 @@ pub(super) fn finish_post_build_cast(
     let spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
     if !spawned {
         let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-        crate::hotedit::wait_for_pending_hot_state(&delta_dir);
+        crate::hotedit::wait_for_pending_hot_state_for(
+            &delta_dir,
+            crate::hotedit::state::is_test_subcommand(&plan.subcommand),
+        );
         if found.is_suppressed() {
             let _ = depot.record_cast(found, &[]);
         } else if let Some(listing) =
@@ -194,6 +197,7 @@ pub(crate) fn run_auto_trim_job(depot_root: &Path, home: &Path) {
 /// Entry point for detached `whizzler __sweep-target <shelf> [<home>]`.
 /// Skips silently if Cargo holds `.cargo-lock` or a hot-state update is pending.
 pub(crate) fn run_sweep_target_job(home: &Path, shelf: &Path) {
+    let _ = crate::frontdesk::slot_lock::gc_idle_slots(home, crate::frontdesk::slot_lock::SLOT_GC_MAX_AGE);
     let plan = SweepPlan { grace: SWEEP_GRACE, dry_run: false };
     if let Ok(report) = sweep_profile_dir(shelf, &plan)
         && !report.skipped_busy

@@ -46,7 +46,7 @@ pub fn redirect_for(shape: &UnitShape<'_>) -> Option<LinkerRedirect> {
 
 /// Like [`redirect_for`], coordinating direct macOS `ld64` linking when `direct_ld64`
 /// carries a validated `ld` path from `direct_macos_ld64_eligible`.
-pub(crate) fn redirect_for_with_ld64(
+pub fn redirect_for_with_ld64(
     shape: &UnitShape<'_>,
     env: &crate::envplan::child::ConductorEnv,
     direct_ld64: Option<&Path>,
@@ -62,11 +62,12 @@ pub(crate) fn redirect_for_with_ld64(
         return None;
     }
     // Explicit fast-linker overrides (`--linker lld|wild|mold`) disable the patch-linker,
-    // while `auto:lld-link` on Windows MSVC keeps PE64 splice enabled for dev executables.
+    // while auto-detected fast linkers (`auto:wild|auto:mold|auto:lld` on Linux and
+    // `auto:lld-link` on Windows MSVC) keep splice enabled for dev executables.
     if env.text(names::FAST_LINKER).is_some_and(|v| matches!(v, "lld" | "lld-link" | "wild" | "mold"))
         || env
             .text(names::LINKER)
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "lld" | "lld-link"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "lld" | "lld-link" | "wild" | "mold"))
     {
         return None;
     }
@@ -105,6 +106,13 @@ pub(crate) fn redirect_for_with_ld64(
         rustc_args.push("-Clink-arg=-Wl,-headerpad,0x200".to_string());
     } else if shape.host.contains("-windows-") {
         rustc_args.push("-Clinker-flavor=msvc".to_string());
+    } else if shape.host.contains("-linux-") {
+        match env.text(names::FAST_LINKER) {
+            Some(names::FAST_LINKER_AUTO_WILD) => rustc_args.push("-Clink-arg=-fuse-ld=wild".to_string()),
+            Some(names::FAST_LINKER_AUTO_MOLD) => rustc_args.push("-Clink-arg=-fuse-ld=mold".to_string()),
+            Some(names::FAST_LINKER_AUTO_LLD) => rustc_args.push("-Clink-arg=-fuse-ld=lld".to_string()),
+            _ => {}
+        }
     }
     Some(LinkerRedirect {
         rustc_args,

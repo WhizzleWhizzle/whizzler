@@ -1,7 +1,7 @@
 //! Pass manager (`OptPipeline`), target cost model, [`PreservedAnalyses`],
 //! [`AnalysisCache`], and centralized `-Os`/`-Oz` expansion oracle.
 #[path = "fp_loops.rs"]
-mod fp_loops;
+pub(crate) mod fp_loops;
 #[path = "allocation_region.rs"]
 mod allocation_region;
 #[path = "pipeline_refold.rs"]

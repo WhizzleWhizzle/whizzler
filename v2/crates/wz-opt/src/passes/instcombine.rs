@@ -2459,7 +2459,7 @@ impl FunctionPass for InstCombinePass {
         }
 
         if super::instcombine_pred::run(func) { any_changed = true; }
-        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) | pack_fold::fold_small_slot_memcpy_loads(func) { any_changed = true; }
+        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) | pack_fold::fold_small_slot_memcpy_loads(func) | pack_fold::fold_sub_lowbit_to_blsr(func) { any_changed = true; }
         if any_changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))
         } else {

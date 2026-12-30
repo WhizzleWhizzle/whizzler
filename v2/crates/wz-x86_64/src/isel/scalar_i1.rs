@@ -237,13 +237,52 @@ pub(super) fn emit_icmp_setcc(ctx: &mut LowerCtx<'_>, inst: Inst, cc: Cc, dst: V
     ctx.vcode.push_inst(kind, &[def_any(dst)]);
 }
 
-/// Fuses `Branch(Or | And | Xor (canonical_i1, canonical_i1))` directly onto `EFLAGS` (`ZF`),
-/// eliminating the redundant `test r8, 1` before `jcc`.
+/// Fuses `Branch(Or | And | Xor (canonical_i1, canonical_i1))` or `Branch(Trunc(LShr(x, k), I1))`
+/// directly onto `EFLAGS` (`ZF`), eliminating redundant `shr` / `test r8, 1` before `jcc`.
 pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
 ) -> Result<Option<Cc>, CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
+    if inst.op == Opcode::Trunc {
+        if ops.is_empty() || ctx.result_ty(inst) != TypeId::I1 {
+            return Ok(None);
+        }
+        let src_v = ValueId::new(ops[0]);
+        let src_ty = ctx.val_ty(src_v);
+        if !matches!(src_ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) {
+            return Ok(None);
+        }
+        let bits = src_ty.int_bits().unwrap_or(0) as u32;
+        if let Some(sdef) = ctx.same_block_def(src_v)
+            && sdef.op == Opcode::LShr
+        {
+            let sops = ctx.func.inst_raw_operands(&sdef);
+            if sops.len() >= 2
+                && let Some(k) = ctx.const_int_val(ValueId::new(sops[1]))
+                && k > 0
+                && k < u128::from(bits)
+                && k < 31
+            {
+                ctx.flush_carry_before_clobber();
+                let base_r = ctx.val_reg(ValueId::new(sops[0]))?;
+                let tsize = if src_ty == TypeId::I64 {
+                    GprSize::B32
+                } else {
+                    int_gpr_size(src_ty)?
+                };
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: tsize,
+                        imm: Some(1i32 << (k as u32)),
+                    },
+                    &[use_any(base_r)],
+                );
+                return Ok(Some(Cc::Ne));
+            }
+        }
+        return Ok(None);
+    }
     if ops.len() < 2 {
         return Ok(None);
     }
@@ -280,6 +319,96 @@ pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
         }
         _ => Ok(None),
     }
+}
+
+/// Lowers exact two's-complement integer absolute value `Select(x <s 0 | x <=s 0, -x, x)` (and
+/// mirrored `>s 0 | >=s 0`) on `I32`/`I64` to 3 instructions (`mov + neg + cmovs`), using `neg`'s
+/// own sign flag (`SF = 1` iff `x > 0` or `x == INT_MIN`, which is bit-exact for all `2^N` values
+/// including `0` and `INT_MIN`) with no separate `test`/`cmp`.
+pub(super) fn try_lower_int_abs_select(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+    dst_v: ValueId,
+    ty: TypeId,
+) -> Result<bool, CodegenError> {
+    let size = match ty {
+        TypeId::I32 => GprSize::B32,
+        TypeId::I64 => GprSize::B64,
+        _ => return Ok(false),
+    };
+    let is_neg_of = |cand: ValueId, x: ValueId| -> bool {
+        let Some(def) = ctx.same_block_def(cand) else {
+            return false;
+        };
+        let ops = ctx.func.inst_raw_operands(&def);
+        match def.op {
+            Opcode::Neg => ops.first().copied() == Some(x.raw()),
+            Opcode::Sub if ops.len() >= 2 => {
+                ValueId::new(ops[1]) == x && ctx.const_int_val(ValueId::new(ops[0])) == Some(0)
+            }
+            _ => false,
+        }
+    };
+    let (x, neg_on_true) = if is_neg_of(t_val, f_val) {
+        (f_val, true)
+    } else if is_neg_of(f_val, t_val) {
+        (t_val, false)
+    } else {
+        return Ok(false);
+    };
+    let Some(cdef) = ctx.same_block_def(cond_v) else {
+        return Ok(false);
+    };
+    if cdef.op != Opcode::ICmp {
+        return Ok(false);
+    }
+    let Some(pred) = ICmpPred::from_u16(cdef.aux) else {
+        return Ok(false);
+    };
+    let cops = ctx.func.inst_raw_operands(&cdef);
+    if cops.len() < 2 {
+        return Ok(false);
+    }
+    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    let norm = if cl == x && ctx.const_int_val(cr) == Some(0) {
+        pred
+    } else if cr == x && ctx.const_int_val(cl) == Some(0) {
+        match pred {
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            other => other,
+        }
+    } else {
+        return Ok(false);
+    };
+    let matches_abs = if neg_on_true {
+        matches!(norm, ICmpPred::Slt | ICmpPred::Sle)
+    } else {
+        matches!(norm, ICmpPred::Sgt | ICmpPred::Sge)
+    };
+    if !matches_abs {
+        return Ok(false);
+    }
+    ctx.live_select_flags = None;
+    let xr = ctx.val_reg(x)?;
+    let dst = ctx.val_reg(dst_v)?;
+    let neg_r = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::UnaryR {
+            op: UnaryOp::Neg,
+            size,
+        },
+        &[use_any(xr), def_tied(neg_r, 0)],
+    );
+    ctx.vcode.push_inst(
+        MKind::CmovCc { cc: Cc::S, size },
+        &[use_any(neg_r), use_any(xr), def_tied(dst, 0)],
+    );
+    Ok(true)
 }
 
 /// Fuses `Branch(FCmp(Oeq | One | Ueq | Une))` on `F32`/`F64` into `ucomi` + `MKind::JccPair`
@@ -474,6 +603,155 @@ pub(super) fn lower_i128_mul(
             );
         }
     }
+}
+
+/// Strength-reduces 64-bit constant integer multiplies into `lea` or `shl`+`add`/`sub`:
+/// - `odd in {3, 5, 9}` (with optional power-of-two scale `2^k`): `lea` (+ `shl`).
+/// - `2^m + 1` (`m in 4..=62`, e.g. `65537`) -> `(x << m) + x` (2 cycles, off port-1 imul).
+/// - `2^m - 1` (`m in 3..=62`, e.g. `0x7fffffff`) -> `(x << m) - x` (2 cycles, off port-1 imul).
+pub(super) fn try_lower_const_mul64(
+    ctx: &mut LowerCtx<'_>,
+    lhs: VReg,
+    c: u128,
+    dst: VReg,
+) -> bool {
+    use crate::enc::regs::Scale;
+    use crate::vcode::VAddr;
+    let c64 = c as u64;
+    let k = c64.trailing_zeros();
+    let odd = c64 >> k;
+    if let Some(scale) = match odd {
+        3 => Some(Scale::S2),
+        5 => Some(Scale::S4),
+        9 => Some(Scale::S8),
+        _ => None,
+    } && k <= 60
+    {
+        if k == 0 {
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::BaseIndexDisp {
+                        base_op: 0,
+                        index_op: 1,
+                        scale,
+                        disp: 0,
+                        seg: None,
+                    },
+                },
+                &[use_any(lhs), use_any(lhs), def_any(dst)],
+            );
+            ctx.vcode.set_lea_remat(
+                dst,
+                crate::vcode::LeaRematDesc {
+                    base: Some(lhs),
+                    index: lhs,
+                    scale,
+                    disp: 0,
+                },
+            );
+        } else {
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::BaseIndexDisp {
+                        base_op: 0,
+                        index_op: 1,
+                        scale,
+                        disp: 0,
+                        seg: None,
+                    },
+                },
+                &[use_any(lhs), use_any(lhs), def_any(tmp)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRI {
+                    op: AluOp::Shl,
+                    size: GprSize::B64,
+                    imm: k as i32,
+                },
+                &[use_any(tmp), def_tied(dst, 0)],
+            );
+        }
+        return true;
+    }
+    // Two-`lea` exact multipliers (2 cycles, off port-1 `imul`, no EFLAGS clobber):
+    // `odd = a * b` or `odd = 1 + a * s` for `a in {3, 5, 9}` and `s in {2, 4, 8}`.
+    if k == 0
+        && let Some((s1, second_base_lhs, s2)) = match odd {
+            11 => Some((Scale::S4, true, Scale::S2)),  // x + (5x)*2
+            13 => Some((Scale::S2, true, Scale::S4)),  // x + (3x)*4
+            15 => Some((Scale::S2, false, Scale::S4)), // (3x) + (3x)*4
+            19 => Some((Scale::S8, true, Scale::S2)),  // x + (9x)*2
+            21 => Some((Scale::S4, true, Scale::S4)),  // x + (5x)*4
+            25 => Some((Scale::S4, false, Scale::S4)), // (5x) + (5x)*4
+            27 => Some((Scale::S2, false, Scale::S8)), // (3x) + (3x)*8
+            37 => Some((Scale::S8, true, Scale::S4)),  // x + (9x)*4
+            41 => Some((Scale::S4, true, Scale::S8)),  // x + (5x)*8
+            45 => Some((Scale::S4, false, Scale::S8)), // (5x) + (5x)*8
+            73 => Some((Scale::S8, true, Scale::S8)),  // x + (9x)*8
+            81 => Some((Scale::S8, false, Scale::S8)), // (9x) + (9x)*8
+            _ => None,
+        }
+    {
+        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::LeaMem {
+                addr: VAddr::BaseIndexDisp {
+                    base_op: 0,
+                    index_op: 1,
+                    scale: s1,
+                    disp: 0,
+                    seg: None,
+                },
+            },
+            &[use_any(lhs), use_any(lhs), def_any(tmp)],
+        );
+        let base2 = if second_base_lhs { lhs } else { tmp };
+        ctx.vcode.push_inst(
+            MKind::LeaMem {
+                addr: VAddr::BaseIndexDisp {
+                    base_op: 0,
+                    index_op: 1,
+                    scale: s2,
+                    disp: 0,
+                    seg: None,
+                },
+            },
+            &[use_any(base2), use_any(tmp), def_any(dst)],
+        );
+        return true;
+    }
+    // `x * (2^m + 1) == (x << m) + x`, `x * (2^m - 1) == (x << m) - x` (exact mod 2^64).
+    if k == 0 && c64 >= 7 {
+        let (op, pow) = if (c64 - 1).is_power_of_two() {
+            (AluOp::Add, c64 - 1)
+        } else if c64.checked_add(1).is_some_and(u64::is_power_of_two) {
+            (AluOp::Sub, c64 + 1)
+        } else {
+            return false;
+        };
+        let m = pow.trailing_zeros();
+        if (3..=62).contains(&m) {
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRI {
+                    op: AluOp::Shl,
+                    size: GprSize::B64,
+                    imm: m as i32,
+                },
+                &[use_any(lhs), def_tied(tmp, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op,
+                    size: GprSize::B64,
+                },
+                &[use_any(tmp), use_any(lhs), def_tied(dst, 0)],
+            );
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -687,5 +965,106 @@ mod tests {
                 .any(|i| matches!(i.kind, MKind::SetCc { .. } | MKind::SetCc8 { .. } | MKind::Test { .. })),
             "fused FCmp(Oeq) branch must emit JccPair with zero SetCc/Test ops"
         );
+    }
+
+    #[test]
+    fn bit_test_folds_lshr_and_single_bit_eq_and_int_abs_uses_neg_cmovs() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+                let c2 = fb.const_int(TypeId::I64, 2);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                let sh = fb.binop(Opcode::LShr, wz_ir::InstFlags::NONE, ps[0], c2);
+                let bit = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, sh, c1);
+                let eq = fb.icmp(ICmpPred::Eq, bit, c1);
+                fb.branch(eq, then_bb, else_bb);
+                fb.switch_to_block(then_bb);
+                let neg = fb.sub(c0, ps[1]);
+                let lt0 = fb.icmp(ICmpPred::Slt, ps[1], c0);
+                let abs = fb.select(lt0, neg, ps[1]);
+                fb.ret(&[abs]);
+                fb.switch_to_block(else_bb);
+                fb.ret(&[c0]);
+            },
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::Test { imm: Some(4), .. })),
+            "((x >> 2) & 1) == 1 must fold to Test(x, 4)"
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::CmovCc { cc: Cc::S, size: GprSize::B64 })),
+            "abs(i64) select must lower to neg + cmovs"
+        );
+    }
+
+    #[test]
+    fn const_mul64_strength_reduces_mersenne_and_fermat_constants() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let c_fermat = fb.const_int(TypeId::I64, 65537);
+                let c_mersenne = fb.const_int(TypeId::I64, 0x7fff_ffff);
+                let a = fb.mul(ps[0], c_fermat);
+                let b = fb.mul(a, c_mersenne);
+                fb.ret(&[b]);
+            },
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: AluOp::Shl, size: GprSize::B64, imm: 16 }
+            )),
+            "x * 65537 must lower to (x << 16) + x"
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: AluOp::Shl, size: GprSize::B64, imm: 31 }
+            )),
+            "x * 0x7fffffff must lower to (x << 31) - x"
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. })),
+            "2^k ± 1 multiplies must avoid imul"
+        );
+    }
+
+    #[test]
+    fn const_mul64_strength_reduces_two_lea_multipliers() {
+        for c in [11u128, 13, 15, 19, 21, 25, 27, 37, 41, 45, 73, 81] {
+            let vc = lower_single_func(
+                |fb, ps| {
+                    let k = fb.const_int(TypeId::I64, c);
+                    let r = fb.mul(ps[0], k);
+                    fb.ret(&[r]);
+                },
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+            );
+            let lea_cnt = vc
+                .insts
+                .iter()
+                .filter(|i| matches!(i.kind, MKind::LeaMem { .. }))
+                .count();
+            assert_eq!(lea_cnt, 2, "x * {c} should lower to 2 LEAs");
+            assert!(
+                !vc.insts.iter().any(|i| matches!(
+                    i.kind,
+                    MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. }
+                )),
+                "x * {c} must avoid imul"
+            );
+        }
     }
 }

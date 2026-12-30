@@ -15,6 +15,8 @@ use wz_ir::{
 mod aligned_groups;
 #[path = "fp_loops/arg_extrema.rs"]
 mod arg_extrema;
+#[path = "fp_loops/argmin_unroll.rs"]
+mod argmin_unroll;
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
 #[path = "fp_loops/bit_iters.rs"]
@@ -137,6 +139,18 @@ fn has_hw_fma(target: wz_target::TargetSpec) -> bool {
         wz_target::CpuFeatures::X86_64(f) => f.fma && f.supports_avx(),
         _ => false,
     }
+}
+
+/// Returns true if `f` contains a strict binary64 `FDiv` by `2^k ± 1` eligible for exact FMA
+/// rewriting when compiled for `x86-64-v3` (hardware FMA3).
+pub(crate) fn has_fma_fdiv_candidate(f: &Function) -> bool {
+    fraction::has_candidate(f)
+}
+
+/// Runs FMA3-dependent exact reciprocal rewriting (`x / (2^k ± 1)`) on a cloned `.__wz_v3`
+/// function. Avoids CFG-splitting rewrites here because LICM/block-layout have already run.
+pub(crate) fn run_v3_fma_opts(f: &mut Function, _cfg: &OptPipelineConfig) -> bool {
+    fraction::run(f)
 }
 
 pub(crate) struct FpLoops;
@@ -341,7 +355,7 @@ impl FunctionPass for FpLoops {
             }
         }
         let allow_wrapping_incr = cfg.target.target.arch != wz_target::Arch::X86_64;
-        if conditions::run(f, analyses.cfg(f).rpo(), allow_wrapping_incr) {
+        if conditions::run(f, module, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
         let sunk = latch_iv::run(f, module, analyses);
@@ -459,6 +473,27 @@ impl FunctionPass for FpLoops {
                     f.recompute_cfg();
                     return Ok(PreservedAnalyses::NONE);
                 }
+                if lp.blocks.len() == 2
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
+                if lp.blocks.len() == 3
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && scan::first_match_backward(f, module, graph, lp, cfg.target.target.arch)
+                        .is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if !lp.children.is_empty()
                     || !(3..=24).contains(&lp.blocks.len())
                     || tiers.tier(lp.header) != crate::Tier::Hot
@@ -470,11 +505,11 @@ impl FunctionPass for FpLoops {
                     || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                         && (arg_extrema::neighbors(f, graph, lp).is_some()
                             || bit_iters::run(f, graph, lp).is_some()
-                            || compact::run(f, graph, lp).is_some()
+                            || compact::run(f, graph, lp, cfg.target.target.arch).is_some()
                             || scan::reuse_hit(f, graph, lp).is_some()
                             || probe::run(f, graph, lp).is_some()
                             || probe::filter::run(f, graph, lp).is_some()
-                            || probe::skip_range(f, graph, lp, None).is_some()))
+                            || probe::skip_range(f, graph, lp, None, cfg.target.target.arch).is_some()))
                     || descent::run(f, graph, lp).is_some()
                     || limit::run(f, graph, lp, &mut uses).is_some()
                     || guards::checked_end(f, graph, lp, &mut uses).is_some()
@@ -535,6 +570,9 @@ impl FunctionPass for FpLoops {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
+        }
+        if crate::passes::instcombine_pred::instcombine_range::fold_dom_nonneg_srem_sdiv_to_unsigned(f) {
+            preserved = PreservedAnalyses::NONE;
         }
         if crate::passes::small_unroll::late_unroll(f, module, analyses) {
             return Ok(PreservedAnalyses::NONE);
@@ -690,7 +728,8 @@ impl FpLoops {
                         && (5..=24).contains(&lp.blocks.len())
                         && tiers.tier(lp.header) == crate::Tier::Hot
                         && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
-                        && probe::skip_range(f, graph, lp, Some(m)).is_some()
+                        && probe::skip_range(f, graph, lp, Some(m), cfg.target.target.arch)
+                            .is_some()
                     {
                         f.recompute_cfg();
                         analyses.invalidate(PreservedAnalyses::NONE);
@@ -704,12 +743,20 @@ impl FpLoops {
                 if lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 32, 96)
-                    && sparse_store::run(f, module, graph, lp).is_some()
+                    && sparse_store::run(f, module, graph, lp, cfg.target.target.arch).is_some()
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
             if rare_extremum::run(f, graph, loops, tiers, cfg) {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                changed = true;
+            }
+        }
+        if cfg.target.target.arch == wz_target::Arch::X86_64 {
+            let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if argmin_unroll::run(f, graph, dom, loops, tiers, cfg) {
                 f.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
                 changed = true;
@@ -768,6 +815,7 @@ impl FpLoops {
             return Ok(preserved);
         }
         let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+        let mut windows_changed = false;
         for lp in loops.loops.iter().rev() {
             let tier = tiers.tier(lp.header);
             if !lp.children.is_empty()
@@ -801,7 +849,7 @@ impl FpLoops {
             }
             if lp.blocks.len() == 3
                 && allow_loop_expansion(cfg.level, tier, 64, 320)
-                && excluded::transform(f, graph, lp)
+                && excluded::transform(f, graph, lp, cfg.target.target.arch)
             {
                 return Ok(PreservedAnalyses::NONE);
             }
@@ -825,10 +873,16 @@ impl FpLoops {
                 && cfg.target.target.max_simd_width().bytes() >= 16
                 && let Some(parent) = lp.parent
                 && allow_loop_expansion(cfg.level, tier, 64, 512)
-                && (windows::run(f, graph, lp, &loops.loops[parent.index()]).is_some()
-                    || nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()]))
             {
-                return Ok(PreservedAnalyses::NONE);
+                if windows::run(f, graph, lp, &loops.loops[parent.index()]).is_some() {
+                    // Fall through so sibling loops in the same function (e.g. setup `series`)
+                    // still receive their optimizations.
+                    windows_changed = true;
+                    break;
+                }
+                if nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()]) {
+                    return Ok(PreservedAnalyses::NONE);
+                }
             }
             if lp.latches.len() == 2
                 && allow_loop_expansion(cfg.level, tier, 64, 96)
@@ -845,9 +899,19 @@ impl FpLoops {
                 return Ok(PreservedAnalyses::NONE);
             }
         }
-        if !products {
-            return Ok(preserved);
+        if windows_changed {
+            changed = true;
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
         }
+        if !products {
+            return Ok(if changed {
+                PreservedAnalyses::NONE
+            } else {
+                preserved
+            });
+        }
+        let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
         if cfg.target.target.max_simd_width().bytes() >= 16 {
             let mut uses = None;
             for lp in loops.loops.iter().rev() {
@@ -887,7 +951,8 @@ impl FpLoops {
             for lp in &loops.loops {
                 if lp.blocks.len() == 1
                     && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 240)
-                    && ordered::transform(f, lp, tiers, &mut uses).is_some()
+                    && ordered::transform(f, graph, lp, tiers, cfg.target.target.arch, &mut uses)
+                        .is_some()
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
@@ -910,11 +975,17 @@ impl FpLoops {
                 }
                 if lp.blocks.len() == 1
                     && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 512)
-                    && distance::nearest::transform(f, lp)
+                    && distance::nearest::transform(f, lp, cfg.target.target.arch)
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
-                if distance::nearest::straight_line(f, graph, &lp.blocks, &mut pair_counts) {
+                if distance::nearest::straight_line(
+                    f,
+                    graph,
+                    &lp.blocks,
+                    &mut pair_counts,
+                    cfg.target.target.arch,
+                ) {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
@@ -968,7 +1039,7 @@ impl FpLoops {
                     .iter()
                     .any(|bb| f.blocks[bb.index()].region.is_valid())
                 && allow_loop_expansion(cfg.level, tier, 64, 128)
-                && streams::transform(f, graph, lp)
+                && streams::transform(f, graph, lp, cfg.target.target.arch)
             {
                 changed = true;
             }

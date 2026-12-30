@@ -1,5 +1,6 @@
 //! The utility commands ("chores"): everything that is not a Cargo command.
 
+pub mod budget;
 pub mod burrow;
 pub mod checkup;
 pub mod deploy;
@@ -41,6 +42,8 @@ pub fn run_chore(ctx: &Ctx, m: &Matches) -> RunCode {
         ["depot", "unpin"] => depot_cmd::depot_unpin(ctx, m),
         ["footprint"] => footprint::show_footprint(ctx, m),
         ["timeline"] => timeline::run_timeline(ctx, m),
+        ["budget"] | ["budget", "report"] => budget::run_report(ctx, m),
+        ["budget", "lock"] => budget::run_lock(ctx, m),
         ["pool"] | ["pool", "list"] => pool_cmd::list_pool(ctx, m),
         ["pool", "shutdown"] => pool_cmd::shutdown_pool(ctx),
         ["live"] => live::run_live(ctx, m),

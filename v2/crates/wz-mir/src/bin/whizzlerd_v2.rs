@@ -883,6 +883,7 @@ struct DaemonRequest {
     incremental_dir: Option<PathBuf>,
     strip_incremental: Option<bool>,
     prewarm: bool,
+    targeted_check: bool,
     changed_files: Vec<PathBuf>,
     prune_untouched: bool,
     delta_base_dir: Option<PathBuf>,
@@ -994,70 +995,29 @@ impl DaemonRequest {
             ),
         };
 
-        let prewarm = match obj.get("prewarm") {
-            None | Some(serde_json::Value::Null) => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| "request `prewarm` must be a boolean".to_string())?,
+        let opt_bool = |k: &str, default: bool| match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(v) => v.as_bool().ok_or_else(|| format!("request `{k}` must be a boolean")),
         };
-
+        let opt_path = |k: &str| obj.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let (prewarm, targeted_check, framed) =
+            (opt_bool("prewarm", false)?, opt_bool("targeted_check", false)?, opt_bool("framed", true)?);
         let changed_files = obj
             .get("changed_files")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(PathBuf::from))
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(PathBuf::from)).collect())
             .unwrap_or_default();
-
-        let prune_untouched = obj
-            .get("prune_untouched")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let delta_base_dir = obj
-            .get("delta_base_dir")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let delta_rlib = obj
-            .get("delta_rlib")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let hotpatch_base = obj
-            .get("hotpatch_base")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-
-        let hotpatch_out = obj
-            .get("hotpatch_out")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let prune_untouched = obj.get("prune_untouched").and_then(|v| v.as_bool()).unwrap_or(false);
+        let (delta_base_dir, delta_rlib, hotpatch_base, hotpatch_out) = (
+            opt_path("delta_base_dir"),
+            opt_path("delta_rlib"),
+            opt_path("hotpatch_base"),
+            opt_path("hotpatch_out"),
+        );
         let live_patch = obj.get("live_patch").and_then(|v| v.as_bool()).unwrap_or(false)
             || env.get("WHIZZLER_LIVE_PATCH_MODE").is_some_and(|v| v == "1");
-
-        let ram_cache_mb = obj
-            .get("ram_cache_mb")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| usize::try_from(n).ok());
-
-        let reset_caches = obj
-            .get("reset_caches")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let framed = match obj.get("framed") {
-            None | Some(serde_json::Value::Null) => true,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| "request `framed` must be a boolean".to_string())?,
-        };
+        let ram_cache_mb = obj.get("ram_cache_mb").and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok());
+        let reset_caches = obj.get("reset_caches").and_then(|v| v.as_bool()).unwrap_or(false);
 
         Ok(Self {
             args,
@@ -1066,6 +1026,7 @@ impl DaemonRequest {
             incremental_dir,
             strip_incremental,
             prewarm,
+            targeted_check,
             changed_files,
             prune_untouched,
             delta_base_dir,
@@ -2115,6 +2076,9 @@ impl Callbacks for DaemonCallbacks<'_> {
                     ));
                     self.pending_incr_finalize = Some((working_dir, finalized_dir));
                 }
+                rustc_codegen_whizzler_v2::test_graph::update_test_graph_for_delta(
+                    tcx, self.delta_rlib.as_deref().or(self.hotpatch_base.as_deref()), &self.changed_files,
+                );
                 Compilation::Stop
             }
             Err(reason) => {
@@ -2764,6 +2728,47 @@ fn execute_compile_request(
         enable_ram_body_cache(mb.saturating_mul(1024 * 1024));
     }
 
+    let _scoped_env = match ScopedProcessEnv::apply(req.cwd.as_deref(), &req.env) {
+        Ok(s) => s,
+        Err(e) => {
+            let resp = serde_json::json!({
+                "ok": false,
+                "exit_code": 1,
+                "compile_ms": start.elapsed().as_millis() as u64,
+                "delta_hit": false,
+                "error": format!("failed to apply request cwd/env: {e}"),
+            });
+            return (Vec::new(), Vec::new(), resp);
+        }
+    };
+
+    if req.targeted_check {
+        use rustc_codegen_whizzler_v2::targeted_check::{
+            run_targeted_check, run_targeted_check_session,
+        };
+        let (out, err, outcome) = run_targeted_check(
+            &req.args,
+            req.cwd.as_deref(),
+            &req.env,
+            &req.changed_files,
+            |prepared| {
+                #[cfg(any(unix, windows))]
+                let cap = CapturedStdio::start().ok();
+                let (cb, ok) = run_targeted_check_session(prepared, req.cwd.clone());
+                #[cfg(any(unix, windows))]
+                let (o, e) = cap.map_or_else(|| (Vec::new(), Vec::new()), CapturedStdio::finish);
+                #[cfg(not(any(unix, windows)))]
+                let (o, e) = (Vec::new(), Vec::new());
+                (o, e, cb, ok)
+            },
+        );
+        if let Some(sink) = &stream_sink {
+            if !out.is_empty() { let _ = sink.emit_frame(b'O', &out); }
+            if !err.is_empty() { let _ = sink.emit_frame(b'E', &err); }
+        }
+        return (out, err, outcome.to_response_json(start.elapsed().as_millis() as u64));
+    }
+
     // Normalize args using authoritative `wz_runtime::driver_contract` helpers
     // and honor `incremental_dir`, `strip_incremental`, and `prewarm` cleanly.
     let mut rustc_args = prepare_rustc_args(
@@ -2788,20 +2793,6 @@ fn execute_compile_request(
             .unwrap_or_else(|| Path::new("."));
         hashed_delta_dir_for(base, key)
     });
-
-    let _scoped_env = match ScopedProcessEnv::apply(req.cwd.as_deref(), &req.env) {
-        Ok(s) => s,
-        Err(e) => {
-            let resp = serde_json::json!({
-                "ok": false,
-                "exit_code": 1,
-                "compile_ms": start.elapsed().as_millis() as u64,
-                "delta_hit": false,
-                "error": format!("failed to apply request cwd/env: {e}"),
-            });
-            return (Vec::new(), Vec::new(), resp);
-        }
-    };
 
     if let Some(plugin_path) = extract_codegen_backend_path(&rustc_args) {
         set_canonical_backend_image(plugin_path);
@@ -4535,13 +4526,15 @@ mod tests {
         let defaults = DaemonRequest::from_json(r#"{"args":["src/lib.rs"]}"#).unwrap();
         assert_eq!(defaults.strip_incremental, None);
         assert!(!defaults.prewarm);
+        assert!(!defaults.targeted_check);
 
         let prewarm = DaemonRequest::from_json(
-            r#"{"args":["--emit=metadata","src/lib.rs"],"strip_incremental":true,"prewarm":true}"#,
+            r#"{"args":["--emit=metadata","src/lib.rs"],"strip_incremental":true,"prewarm":true,"targeted_check":true}"#,
         )
         .unwrap();
         assert_eq!(prewarm.strip_incremental, Some(true));
         assert!(prewarm.prewarm);
+        assert!(prewarm.targeted_check);
 
         let keep = DaemonRequest::from_json(
             r#"{"args":["src/lib.rs"],"strip_incremental":false,"prewarm":false}"#,
@@ -4554,6 +4547,7 @@ mod tests {
             DaemonRequest::from_json(r#"{"args":["src/lib.rs"],"strip_incremental":"yes"}"#).is_err()
         );
         assert!(DaemonRequest::from_json(r#"{"args":["src/lib.rs"],"prewarm":1}"#).is_err());
+        assert!(DaemonRequest::from_json(r#"{"args":["src/lib.rs"],"targeted_check":"yes"}"#).is_err());
     }
 
     #[test]
@@ -5701,6 +5695,7 @@ mod tests {
             ram_cache_mb: None,
             reset_caches: false,
             framed: false,
+            targeted_check: false,
         };
         clear_speculative_delta_outputs(&req, Some(&delta_dir));
         for p in [&drv_obj, &drv_roots, &dir_obj, &hotpatch_out] {

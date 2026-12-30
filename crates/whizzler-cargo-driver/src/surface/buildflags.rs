@@ -21,6 +21,7 @@ pub const FLAG_LINKER: &str = "--linker";
 pub const FLAG_NO_DEV_DYLIB: &str = "--no-dev-dylib";
 pub const FLAG_JOBS_FRONTEND: &str = "--jobs-frontend";
 pub const FLAG_EXPLAIN_MISSES: &str = "--explain-misses";
+pub const FLAG_ALL_TESTS: &str = "--all-tests";
 
 const EXPECT_LINKER: &str = "auto, ld64, wild, mold, lld or system";
 const EXPECT_FRONTEND_JOBS: &str = "a positive number of frontend threads";
@@ -46,7 +47,7 @@ pub fn strip_build_flags(args: &[OsString]) -> Result<(Vec<OsString>, BuildFlags
             _ => (text, None),
         };
         match name {
-            FLAG_LANDING_PADS | FLAG_UNCACHED | FLAG_ON_DEMAND | FLAG_NO_DEV_DYLIB | FLAG_EXPLAIN_MISSES => {
+            FLAG_LANDING_PADS | FLAG_UNCACHED | FLAG_ON_DEMAND | FLAG_NO_DEV_DYLIB | FLAG_EXPLAIN_MISSES | FLAG_ALL_TESTS => {
                 if let Some(value) = inline {
                     return Err(lines::bad_value(value, name, super::values::EXPECT_NO_VALUE));
                 }
@@ -55,7 +56,8 @@ pub fn strip_build_flags(args: &[OsString]) -> Result<(Vec<OsString>, BuildFlags
                     FLAG_UNCACHED => flags.uncached = true,
                     FLAG_ON_DEMAND => flags.on_demand = true,
                     FLAG_NO_DEV_DYLIB => flags.no_dev_dylib = true,
-                    _ => flags.explain_misses = true,
+                    FLAG_EXPLAIN_MISSES => flags.explain_misses = true,
+                    _ => flags.all_tests = true,
                 }
             }
             FLAG_CODEGEN | FLAG_MACROS | FLAG_CPU | FLAG_LINKER | FLAG_JOBS_FRONTEND => {

@@ -75,6 +75,11 @@ impl ConfigLayers {
         ConfigLayers { docs }
     }
 
+    /// Parsed TOML documents across all configuration layers (nearest first).
+    pub fn documents(&self) -> &[DocumentMut] {
+        &self.docs
+    }
+
     /// Some layer sets `build.incremental` (either way).
     pub fn chooses_incremental(&self) -> bool {
         self.docs.iter().any(|doc| doc.get("build").and_then(|b| b.get("incremental")).is_some())

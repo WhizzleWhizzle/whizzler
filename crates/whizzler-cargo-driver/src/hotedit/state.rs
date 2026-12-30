@@ -15,6 +15,11 @@ use wz_runtime::conductor::driver_contract::delta_dir_for;
 use super::recipe::{SourceStamp, hex_decode_32, hex_encode_32};
 
 const STATE_LEAF: &str = "hot-state.json";
+const TEST_STATE_LEAF: &str = "hot-state-test.json";
+const PENDING_LEAF: &str = "hot-state.pending";
+const TEST_PENDING_LEAF: &str = "hot-state-test.pending";
+const LOCK_LEAF: &str = "hot-state.lock";
+const TEST_LOCK_LEAF: &str = "hot-state-test.lock";
 const STATE_FORMAT: u64 = 2;
 
 /// What a local unit of the recorded build is (the listing's view).
@@ -69,6 +74,20 @@ pub struct OpenScript {
     pub stdout: String,
 }
 
+/// Runnable test harness metadata recorded for zero-Cargo direct test execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotHarness {
+    pub exe: PathBuf,
+    pub name: String,
+    pub kind: String,
+    pub src_path: Option<PathBuf>,
+    pub package_dir: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub dylib_paths: Vec<PathBuf>,
+    pub tmp_dir: Option<PathBuf>,
+    pub custom_harness: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotState {
     pub shape: String,
@@ -85,10 +104,37 @@ pub struct HotState {
     pub open_scripts: Vec<OpenScript>,
     /// Every variable the build read (`env!`, `rerun-if-env-changed`), as it was.
     pub env_seen: Vec<(String, Option<String>)>,
+    /// Runnable test harnesses recorded by `test`/`t` commands (optional, backwards-compatible).
+    pub test_harnesses: Vec<HotHarness>,
+    /// True when any selected local library target enables doctests.
+    pub has_doctests: bool,
+}
+
+/// Returns `true` when `subcommand` is Cargo's `test` / `t` verb, which isolates
+/// fast-edit state into `hot-state-test.json` on the shared `target/debug` shelf.
+pub fn is_test_subcommand(subcommand: &str) -> bool {
+    matches!(subcommand, "test" | "t")
 }
 
 pub fn hot_state_file(delta_dir: &Path) -> PathBuf {
-    delta_dir.join(STATE_LEAF)
+    hot_state_file_for(delta_dir, false)
+}
+
+pub fn hot_state_file_for(delta_dir: &Path, is_test: bool) -> PathBuf {
+    delta_dir.join(if is_test { TEST_STATE_LEAF } else { STATE_LEAF })
+}
+
+pub fn hot_state_pending_file_for(delta_dir: &Path, is_test: bool) -> PathBuf {
+    delta_dir.join(if is_test { TEST_PENDING_LEAF } else { PENDING_LEAF })
+}
+
+pub fn hot_state_lock_file_for(delta_dir: &Path, is_test: bool) -> PathBuf {
+    delta_dir.join(if is_test { TEST_LOCK_LEAF } else { LOCK_LEAF })
+}
+
+pub fn hot_state_job_file_for(delta_dir: &Path, is_test: bool, token: &str) -> PathBuf {
+    let prefix = if is_test { "hot-state-test.job." } else { "hot-state.job." };
+    delta_dir.join(format!("{prefix}{token}.json"))
 }
 
 /// The Cargo words with every job-count option removed (`-j N`, `-jN`, `--jobs[=]N`).
@@ -193,6 +239,23 @@ impl HotState {
                 })
             })
             .collect();
+        let test_harnesses: Vec<Value> = self
+            .test_harnesses
+            .iter()
+            .map(|h| {
+                json!({
+                    "exe": h.exe.to_string_lossy(),
+                    "name": h.name,
+                    "kind": h.kind,
+                    "src_path": h.src_path.as_ref().map(|p| p.to_string_lossy()),
+                    "package_dir": h.package_dir.to_string_lossy(),
+                    "env": h.env,
+                    "dylib_paths": h.dylib_paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+                    "tmp_dir": h.tmp_dir.as_ref().map(|p| p.to_string_lossy()),
+                    "custom_harness": h.custom_harness,
+                })
+            })
+            .collect();
         json!({
             "hot_state": STATE_FORMAT,
             "shape": self.shape,
@@ -204,6 +267,8 @@ impl HotState {
             "open_packages": self.open_packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "open_scripts": open_scripts,
             "env_seen": self.env_seen,
+            "test_harnesses": test_harnesses,
+            "has_doctests": self.has_doctests,
         })
         .to_string()
     }
@@ -256,6 +321,34 @@ impl HotState {
             None => Vec::new(),
             _ => return None,
         };
+        let test_harnesses = match v.get("test_harnesses") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|item| {
+                    let env = item
+                        .get("env")?
+                        .as_array()?
+                        .iter()
+                        .map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())))
+                        .collect::<Option<Vec<_>>>()?;
+                    let dylib_paths = texts(item.get("dylib_paths")?)?.into_iter().map(PathBuf::from).collect();
+                    Some(HotHarness {
+                        exe: PathBuf::from(item.get("exe")?.as_str()?),
+                        name: item.get("name")?.as_str()?.to_string(),
+                        kind: item.get("kind")?.as_str()?.to_string(),
+                        src_path: item.get("src_path").and_then(Value::as_str).map(PathBuf::from),
+                        package_dir: PathBuf::from(item.get("package_dir")?.as_str()?),
+                        env,
+                        dylib_paths,
+                        tmp_dir: item.get("tmp_dir").and_then(Value::as_str).map(PathBuf::from),
+                        custom_harness: item.get("custom_harness").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+            _ => return None,
+        };
+        let has_doctests = v.get("has_doctests").and_then(Value::as_bool).unwrap_or(false);
         Some(HotState {
             shape: v.get("shape")?.as_str()?.to_string(),
             cwd: PathBuf::from(v.get("cwd")?.as_str()?),
@@ -266,15 +359,27 @@ impl HotState {
             open_packages: texts(v.get("open_packages")?)?.into_iter().map(PathBuf::from).collect(),
             open_scripts,
             env_seen,
+            test_harnesses,
+            has_doctests,
         })
     }
 
     pub fn read(delta_dir: &Path) -> Option<HotState> {
-        HotState::parse(&std::fs::read_to_string(hot_state_file(delta_dir)).ok()?)
+        Self::read_for(delta_dir, false)
+    }
+
+    pub fn read_for(delta_dir: &Path, is_test: bool) -> Option<HotState> {
+        std::fs::read_to_string(hot_state_file_for(delta_dir, is_test))
+            .ok()
+            .and_then(|text| HotState::parse(&text))
     }
 
     pub fn write(&self, delta_dir: &Path) -> std::io::Result<()> {
-        whizzler_depot::swap_in_owner_note(&hot_state_file(delta_dir), self.render().as_bytes())
+        self.write_for(delta_dir, false)
+    }
+
+    pub fn write_for(&self, delta_dir: &Path, is_test: bool) -> std::io::Result<()> {
+        whizzler_depot::swap_in_owner_note(&hot_state_file_for(delta_dir, is_test), self.render().as_bytes())
     }
 
     /// True when any `.whizzler-delta.o` currently exists in this build's delta directory.
@@ -389,6 +494,39 @@ pub(super) fn gear_outputs(role: GearRole, filenames: &[PathBuf]) -> Vec<PathBuf
     outputs
 }
 
+/// Adopts the current worktree's `shape` into a restored hot-state file after a
+/// whole-tree `cast` restore so the next warm edit in this worktree hits fast edit
+/// instead of missing on the seed worktree's `shape` hash.
+pub fn adopt_restored_hot_shape_for(shelf: &Path, new_shape: &str, is_test: bool) {
+    let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let Some(mut state) = HotState::read_for(&delta_dir, is_test) else {
+        return;
+    };
+    if state.shape == new_shape {
+        return;
+    }
+    state.shape = new_shape.to_string();
+    let _ = state.write_for(&delta_dir, is_test);
+}
+
+/// Updates the hot-state file's `sources` stamps for `changed` indices after a successful
+/// `HotOutcome::Patched` (edit or pristine revert), so a subsequent unchanged build hits
+/// `HotOutcome::Unchanged` and a subsequent revert back to baseline detects the change.
+pub(crate) fn advance_hot_state_after_patch_for(
+    delta_dir: &Path,
+    state: &HotState,
+    changed: &[usize],
+    is_test: bool,
+) {
+    let mut updated = state.clone();
+    for &idx in changed {
+        let Some((path, slot)) = updated.sources.get_mut(idx) else { continue };
+        let Some(stamp) = SourceStamp::of(path) else { return };
+        *slot = Some(stamp);
+    }
+    let _ = updated.write_for(delta_dir, is_test);
+}
+
 /// Adopts an ancestor-seeded `hot-state.json` after a dirty-worktree `cast` seed so
 /// `hotedit` can immediately fast-patch a body-only edit without spawning Cargo.
 ///
@@ -402,9 +540,19 @@ pub fn adopt_ancestor_hot_state(
     new_shape: &str,
     dirty_paths: &[String],
 ) -> bool {
+    adopt_ancestor_hot_state_for(shelf, checkout_top, new_shape, dirty_paths, false)
+}
+
+pub fn adopt_ancestor_hot_state_for(
+    shelf: &Path,
+    checkout_top: &Path,
+    new_shape: &str,
+    dirty_paths: &[String],
+    is_test: bool,
+) -> bool {
     let canonical_or_same = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let Some(mut state) = HotState::read(&delta_dir) else {
+    let Some(mut state) = HotState::read_for(&delta_dir, is_test) else {
         return false;
     };
     let all_tracked_rs = !dirty_paths.is_empty()
@@ -421,13 +569,13 @@ pub fn adopt_ancestor_hot_state(
     if !all_tracked_rs {
         // Fail closed: remove restored `hot-state.json` so `hotedit` cannot see a stale
         // ancestor state and falsely short-circuit a dirty worktree as `unchanged_clean`.
-        let _ = std::fs::remove_file(hot_state_file(&delta_dir));
+        let _ = std::fs::remove_file(hot_state_file_for(&delta_dir, is_test));
         return false;
     }
     if state.shape != new_shape {
         state.shape = new_shape.to_string();
-        if state.write(&delta_dir).is_err() {
-            let _ = std::fs::remove_file(hot_state_file(&delta_dir));
+        if state.write_for(&delta_dir, is_test).is_err() {
+            let _ = std::fs::remove_file(hot_state_file_for(&delta_dir, is_test));
             return false;
         }
     }
@@ -441,7 +589,9 @@ pub(crate) fn sweep_stale_job_files(delta_dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
-        if text.starts_with("hot-state.job.") && text.ends_with(".json") {
+        if (text.starts_with("hot-state.job.") || text.starts_with("hot-state-test.job."))
+            && text.ends_with(".json")
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -482,6 +632,8 @@ mod tests {
             open_packages: vec![dir.clone()],
             open_scripts: Vec::new(),
             env_seen: [("FOO", Some("1")), ("BAR", None)].map(|(k, v)| (k.to_owned(), v.map(String::from))).to_vec(),
+            test_harnesses: Vec::new(),
+            has_doctests: false,
         };
         state.write(&dir).unwrap();
         let read = HotState::read(&dir).expect("the state just written reads back");

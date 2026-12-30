@@ -79,7 +79,7 @@ fn default_layout(configs: &DiscoveredConfigs) -> bool {
                     })
                     && !doc
                         .get("env")
-                        .is_some_and(|e| BUILD_OVERRIDES.iter().any(|name| e.get(name).is_some()))
+                        .is_some_and(|e| e.as_table().is_none_or(|t| !t.is_empty()))
             }
             _ => false,
         })
@@ -200,6 +200,7 @@ mod tests {
             "[build]\nbuild-dir='custom'",
             "include=['extra.toml']",
             "[env]\nCARGO_BUILD_BUILD_DIR='override'",
+            "[env]\nAPP_TAG='v1'",
             "[build]\ntarget='foreign'",
             "[build]\nprofile='release'",
             "bad toml",

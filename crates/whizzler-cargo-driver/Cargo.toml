@@ -28,9 +28,9 @@ wz-patcher = { workspace = true }
 serde_json = { workspace = true }
 memchr = { workspace = true, features = ["std"] }
 toml_edit = { workspace = true, features = ["display"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "3", features = ["full", "visit"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 object = { workspace = true }
-proc-macro2 = { version = "1", features = ["span-locations"] }
-syn = { version = "3", features = ["full", "visit"] }

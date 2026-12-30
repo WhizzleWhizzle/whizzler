@@ -40,35 +40,43 @@ fn is_ordered_icmp(op: Opcode, aux: u16) -> bool {
         )
 }
 
-fn is_compound_extremum_cond(f: &Function, bb: BlockId, comb: ValueId, group: &[SplitPhi]) -> bool {
-    let Some(meta) = f.value_meta(comb) else {
-        return false;
-    };
+struct EarlyExitSpec {
+    best_new_val: ValueId,
+    best_ty: TypeId,
+    stop_pred: ICmpPred,
+    optimal: i64,
+}
+
+fn match_compound_extremum_cond(
+    f: &Function,
+    bb: BlockId,
+    comb: ValueId,
+    group: &[SplitPhi],
+) -> Option<Option<EarlyExitSpec>> {
+    let meta = f.value_meta(comb)?;
     if meta.flags.contains(ValueFlags::IS_PARAM)
         || meta.ty != TypeId::I1
         || f.inst_links[meta.def as usize].block != bb
     {
-        return false;
+        return None;
     }
     let inst = f.insts[meta.def as usize];
     if inst.op != Opcode::And || inst.flags != InstFlags::NONE {
-        return false;
+        return None;
     }
     let &[g1, g2] = f.inst_raw_operands(&inst) else {
-        return false;
+        return None;
     };
-    let check_pair = |ext_v: ValueId, guard_v: ValueId| -> bool {
-        let (Some(ei), Some(gi)) = (def(f, ext_v), def(f, guard_v)) else {
-            return false;
-        };
+    let check_pair = |ext_v: ValueId, guard_v: ValueId| -> Option<Option<EarlyExitSpec>> {
+        let (ei, gi) = (def(f, ext_v)?, def(f, guard_v)?);
         if !is_ordered_icmp(ei.op, ei.aux) || gi.op != Opcode::ICmp {
-            return false;
+            return None;
         }
         let &[ea, eb] = f.inst_raw_operands(&ei) else {
-            return false;
+            return None;
         };
         let &[ga, gb] = f.inst_raw_operands(&gi) else {
-            return false;
+            return None;
         };
         let ext_uses_phi = ea != eb
             && group
@@ -77,10 +85,135 @@ fn is_compound_extremum_cond(f: &Function, bb: BlockId, comb: ValueId, group: &[
         let guard_uses_phi = group
             .iter()
             .any(|s| s.phi_res.raw() == ga || s.phi_res.raw() == gb);
-        ext_uses_phi && !guard_uses_phi
+        if !ext_uses_phi || guard_uses_phi {
+            return None;
+        }
+        // Check if `guard` imposes a hard constant floor/ceiling on the extremum candidate
+        // so reaching `optimal` makes all future updates mathematically impossible.
+        let mut early = None;
+        if let (Some(ep_raw), Some(gp_raw)) = (ICmpPred::from_u16(ei.aux), ICmpPred::from_u16(gi.aux)) {
+            // Normalize `ext` to `(cand, pred_on_cand, best_phi)`.
+            let (cand, ep, best_phi) = if let Some(s) = group.iter().find(|s| s.phi_res.raw() == eb) {
+                (ValueId::new(ea), ep_raw, s)
+            } else if let Some(s) = group.iter().find(|s| s.phi_res.raw() == ea) {
+                let swapped = match ep_raw {
+                    ICmpPred::Slt => ICmpPred::Sgt,
+                    ICmpPred::Sle => ICmpPred::Sge,
+                    ICmpPred::Sgt => ICmpPred::Slt,
+                    ICmpPred::Sge => ICmpPred::Sle,
+                    other => other,
+                };
+                (ValueId::new(eb), swapped, s)
+            } else {
+                return Some(None);
+            };
+            if best_phi.new_val == cand && f.value_type(cand) == Some(TypeId::I64) {
+                // Normalize `guard` to `(gp_on_cand, limit_const)`.
+                let (gp, limit_u) = if ga == cand.raw() {
+                    if let Some((k, 64)) = crate::passes::util::const_int_of(f, ValueId::new(gb)) {
+                        (gp_raw, Some(k as u64 as i64))
+                    } else {
+                        (gp_raw, None)
+                    }
+                } else if gb == cand.raw() {
+                    let swapped = match gp_raw {
+                        ICmpPred::Slt => ICmpPred::Sgt,
+                        ICmpPred::Sle => ICmpPred::Sge,
+                        ICmpPred::Sgt => ICmpPred::Slt,
+                        ICmpPred::Sge => ICmpPred::Sle,
+                        other => other,
+                    };
+                    if let Some((k, 64)) = crate::passes::util::const_int_of(f, ValueId::new(ga)) {
+                        (swapped, Some(k as u64 as i64))
+                    } else {
+                        (swapped, None)
+                    }
+                } else {
+                    (gp_raw, None)
+                };
+                if let Some(lim) = limit_u {
+                    let spec = match (ep, gp) {
+                        // `cand > lim && cand < best` => once `best <= lim + 1`, no `cand` can satisfy both.
+                        (ICmpPred::Slt, ICmpPred::Sgt) => lim.checked_add(1).map(|opt| (ICmpPred::Sle, opt)),
+                        // `cand >= lim && cand < best` => once `best <= lim`, impossible.
+                        (ICmpPred::Slt, ICmpPred::Sge) => Some((ICmpPred::Sle, lim)),
+                        // `cand < lim && cand > best` => once `best >= lim - 1`, impossible.
+                        (ICmpPred::Sgt, ICmpPred::Slt) => lim.checked_sub(1).map(|opt| (ICmpPred::Sge, opt)),
+                        // `cand <= lim && cand > best` => once `best >= lim`, impossible.
+                        (ICmpPred::Sgt, ICmpPred::Sle) => Some((ICmpPred::Sge, lim)),
+                        _ => None,
+                    };
+                    if let Some((stop_pred, optimal)) = spec {
+                        early = Some(EarlyExitSpec {
+                            best_new_val: cand,
+                            best_ty: TypeId::I64,
+                            stop_pred,
+                            optimal,
+                        });
+                    }
+                }
+            }
+        }
+        Some(early)
     };
     let (v1, v2) = (ValueId::new(g1), ValueId::new(g2));
-    check_pair(v1, v2) || check_pair(v2, v1)
+    check_pair(v1, v2).or_else(|| check_pair(v2, v1))
+}
+
+fn loop_pure_for_early_exit(f: &Function, bb: BlockId, sel_set: &FxHashSet<ValueId>) -> bool {
+    let mut bb_defs: FxHashSet<ValueId> = FxHashSet::default();
+    for iid in f.block_insts(bb) {
+        let i = f.insts[iid.index()];
+        if i.flags != InstFlags::NONE {
+            return false;
+        }
+        if !matches!(
+            i.op,
+            Opcode::Phi
+                | Opcode::ICmp
+                | Opcode::Branch
+                | Opcode::Select
+                | Opcode::Load
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Xor
+                | Opcode::Not
+                | Opcode::Neg
+                | Opcode::Shl
+                | Opcode::AShr
+                | Opcode::LShr
+                | Opcode::Popcnt
+                | Opcode::Clz
+                | Opcode::Ctz
+                | Opcode::PtrOffset
+                | Opcode::ConstInt
+                | Opcode::ConstZero
+        ) {
+            return false;
+        }
+        if i.result.is_valid() && !sel_set.contains(&i.result) {
+            bb_defs.insert(i.result);
+        }
+    }
+    // Every value defined in `bb` that escapes outside `bb` must be in `sel_set`.
+    for bi in 0..f.blocks.len() {
+        let ob = BlockId::from_usize(bi);
+        if ob == bb {
+            continue;
+        }
+        for iid in f.block_insts(ob) {
+            let inst = f.insts[iid.index()];
+            let mut escapes = false;
+            for_each_inst_value_use(f, &inst, |u| escapes |= bb_defs.contains(&u));
+            if escapes {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn move_inst_to_block_end(f: &mut Function, bb: BlockId, iid: InstId) {
@@ -159,17 +292,19 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
         });
     }
 
-    let mut chosen: Option<(ValueId, Vec<SplitPhi>)> = None;
+    let mut chosen: Option<(ValueId, Vec<SplitPhi>, Option<EarlyExitSpec>)> = None;
     let mut keys: Vec<ValueId> = by_cond.keys().copied().collect();
     keys.sort_by_key(|v| v.raw());
     for comb in keys {
         let group = by_cond.remove(&comb).unwrap();
-        if group.len() >= 2 && is_compound_extremum_cond(f, bb, comb, &group) {
-            chosen = Some((comb, group));
+        if group.len() >= 2
+            && let Some(early) = match_compound_extremum_cond(f, bb, comb, &group)
+        {
+            chosen = Some((comb, group, early));
             break;
         }
     }
-    let Some((comb, group)) = chosen else {
+    let Some((comb, group, early_cand)) = chosen else {
         return false;
     };
 
@@ -186,6 +321,7 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
             return false;
         }
     }
+    let early_exit = early_cand.filter(|_| loop_pure_for_early_exit(f, bb, &sel_set));
 
     // Identify optional clean latch IV step (`next_iv = add/sub iv, inv`) and loop condition
     // (`icmp next_iv, limit`) to move into `bb_latch` for in-place counter update.
@@ -229,19 +365,37 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
 
     let bb_upd = f.create_block();
     let bb_latch = f.create_block();
-    let mut repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let bb_out = early_exit.as_ref().map(|_| f.create_block());
+    let mut back_repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut exit_repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut dead_sels: Vec<InstId> = Vec::with_capacity(group.len());
 
     {
         let mut b = FunctionBuilder::new(f);
         b.switch_to_block(bb_upd);
-        b.jump(bb_latch);
+        if let (Some(spec), Some(out_bb)) = (&early_exit, bb_out) {
+            let cut = b.const_int(spec.best_ty, spec.optimal as u64 as u128);
+            let done = b.icmp(spec.stop_pred, spec.best_new_val, cut);
+            b.branch(done, out_bb, bb_latch);
+        } else {
+            b.jump(bb_latch);
+        }
         b.switch_to_block(bb_latch);
+        let mut merged_vals = Vec::with_capacity(group.len());
         for s in &group {
             let ty = b.func().value_type(s.phi_res).unwrap_or(TypeId::I64);
             let (_, merged) = b.phi(ty, &[(bb, s.phi_res), (bb_upd, s.new_val)]);
-            repl.insert(s.sel_res, merged);
+            back_repl.insert(s.sel_res, merged);
+            merged_vals.push((s.sel_res, ty, merged, s.new_val));
             dead_sels.push(s.sel_iid);
+        }
+        if let Some(out_bb) = bb_out {
+            b.switch_to_block(out_bb);
+            for (sel_res, ty, merged, new_val) in merged_vals {
+                let (_, out_v) = b.phi(ty, &[(bb_latch, merged), (bb_upd, new_val)]);
+                exit_repl.insert(sel_res, out_v);
+            }
+            b.jump(exit_bb);
         }
     }
 
@@ -251,6 +405,16 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
     }
     if let Some(cid) = move_cond {
         move_inst_to_block_end(f, bb_latch, cid);
+    }
+    if let Some(out_bb) = bb_out {
+        let term_inst = f.insts[term_id.index()];
+        let s = term_inst.ops_start as usize;
+        if f.operand_pool[s + 1] == exit_bb.raw() {
+            f.operand_pool[s + 1] = out_bb.raw();
+        }
+        if f.operand_pool[s + 2] == exit_bb.raw() {
+            f.operand_pool[s + 2] = out_bb.raw();
+        }
     }
     move_inst_to_block_end(f, bb_latch, term_id);
 
@@ -268,10 +432,23 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
     }
     f.branch_weights.push((bb, 1, 1000));
 
-    // Retarget backedge Phis in `bb` and exit Phis in `exit_bb` from `bb` -> `bb_latch`.
+    // Retarget backedge Phis in `bb` and exit Phis in `exit_bb`.
     rename_phi_pred(f, bb, bb, bb_latch);
-    rename_phi_pred(f, exit_bb, bb, bb_latch);
-    batch_replace_uses(f, &repl);
+    rename_phi_pred(f, exit_bb, bb, bb_out.unwrap_or(bb_latch));
+    if bb_out.is_some() {
+        // Update `bb`'s own backedge Phis to `merged`, and all external uses to `out_v`.
+        for iid in f.block_insts(bb).collect::<Vec<_>>() {
+            if f.insts[iid.index()].op != Opcode::Phi {
+                break;
+            }
+            for (&old_v, &new_v) in &back_repl {
+                crate::passes::util::replace_use_in_inst(f, iid, old_v, new_v);
+            }
+        }
+        batch_replace_uses(f, &exit_repl);
+    } else {
+        batch_replace_uses(f, &back_repl);
+    }
     batch_unlink_insts_clean(f, &dead_sels);
     true
 }
@@ -368,6 +545,8 @@ mod tests {
         assert!(run(f, &cfg, &loops, &tiers, &opt_cfg));
         f.recompute_cfg();
         verify_module(&after).unwrap();
+        // Verify optimal-floor early exit (`n <= 2`) was emitted in `bb_upd` (5 blocks total).
+        assert_eq!(after.defined_func(fid).unwrap().blocks.len(), 6);
         for seed in [0i64, 1, 2, 3, 5, 7, 13, 42] {
             diff_check_module(&before, &after, fid, &[InterpValue::i64(seed)], InterpConfig::default())
                 .unwrap();

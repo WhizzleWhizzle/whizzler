@@ -36,14 +36,21 @@ pub fn timeline_html_page(report: &ClockReport) -> String {
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>whizzler timeline</title>\
          <style>{STYLE}</style></head><body>\n<h1>whizzler timeline</h1>\n"
     );
-    out += &format!("<h2>crates (top {})</h2>\n<table><tr><th>crate</th><th>ms</th><th>backend</th><th>hits</th><th></th></tr>\n", report.crates.len());
+    out += &format!(
+        "<h2>crates (top {})</h2>\n<table><tr><th>crate</th><th>ms</th><th>fe</th><th>be</th><th>lto</th><th>link</th><th>backend</th><th>hits</th><th></th></tr>\n",
+        report.crates.len()
+    );
     for c in &report.crates {
         let width = c.ms * 300 / widest;
         out += &format!(
-            "<tr><td>{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{}/{}</td>\
+            "<tr><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td><td class=\"n\">{}/{}</td>\
              <td><div class=\"bar\" style=\"width:{width}px\"></div></td></tr>\n",
             escape(&c.krate),
             c.ms,
+            c.frontend_ms,
+            c.backend_ms,
+            c.lto_ms,
+            c.link_ms,
             escape(&c.backend),
             c.hits,
             c.units

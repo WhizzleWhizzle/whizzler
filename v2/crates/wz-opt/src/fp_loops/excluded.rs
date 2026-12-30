@@ -301,7 +301,11 @@ fn analyze(f: &Function, g: &CfgInfo, lp: &LoopInfo) -> Option<Plan> {
     })
 }
 
-fn emit(f: &mut Function, p: Plan) {
+fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
+    if arch == wz_target::Arch::X86_64 && f.aux_shuffles.len() <= u16::MAX as usize - 16 {
+        emit_v256(f, p);
+        return;
+    }
     let term = |f: &mut Function, bb, op, args: &[u32]| {
         let (ops_start, ops_len) = f.push_operands(args);
         f.append_inst(
@@ -497,13 +501,305 @@ fn emit(f: &mut Function, p: Plan) {
     f.recompute_cfg();
 }
 
-pub(super) fn transform(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> bool {
+pub(super) fn transform(
+    f: &mut Function,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+    arch: wz_target::Arch,
+) -> bool {
     if let Some(plan) = analyze(f, g, lp) {
-        emit(f, plan);
+        emit(f, plan, arch);
         true
     } else {
         false
     }
+}
+
+/// 4-wide `V256_F64` AVX2 emission for x86-64: computes 4 items in one `vsqrtpd`/`vdivpd`,
+/// uses `2 x V256_F64` loads + `vshufpd` de-interleave for `width == 2` (extracting in
+/// `[0, 2, 1, 3]` order to preserve exact scalar accumulation), and branches past the
+/// 4 per-lane `Select` masks on the `>95%` of chunks not containing `p.excluded`.
+fn emit_v256(f: &mut Function, p: Plan) {
+    use wz_ir::ShuffleMask;
+    const V4: TypeId = TypeId::V256_F64;
+    let term = |f: &mut Function, bb: BlockId, op: Opcode, args: &[u32]| {
+        let (ops_start, ops_len) = f.push_operands(args);
+        f.append_inst(
+            bb,
+            Inst {
+                op,
+                flags: InstFlags::NONE,
+                aux: 0,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+            },
+        )
+    };
+    let [check, start, chunk, fast_acc, slow_acc, latch, out] =
+        std::array::from_fn(|_| f.create_block());
+    replace_terminator_target(f, p.pre, p.header, check);
+    rename_phi_pred(f, p.header, p.pre, check);
+    let guard = term(f, check, Opcode::Branch, &[0, start.raw(), p.header.raw()]);
+    let init = term(f, start, Opcode::Jump, &[chunk.raw()]);
+    let split_br = term(f, chunk, Opcode::Branch, &[0, slow_acc.raw(), fast_acc.raw()]);
+    let fast_jmp = term(f, fast_acc, Opcode::Jump, &[latch.raw()]);
+    let slow_jmp = term(f, slow_acc, Opcode::Jump, &[latch.raw()]);
+    let step = term(f, latch, Opcode::Branch, &[0, chunk.raw(), out.raw()]);
+    let end = term(f, out, Opcode::Jump, &[p.exit.raw()]);
+
+    let pos = |f: &mut Function, v: ValueId| before(f, guard, Opcode::PtrToInt, I, &[v.raw()], 0);
+    let cmp_ult = |f: &mut Function, a: ValueId, b: ValueId| {
+        before(f, guard, Opcode::ICmp, BIT, &[a.raw(), b.raw()], ICmpPred::Ult as u16)
+    };
+    let and_b = |f: &mut Function, a: ValueId, b: ValueId| {
+        before(f, guard, Opcode::And, BIT, &[a.raw(), b.raw()], 0)
+    };
+    let n = const_int_of(f, p.length).unwrap().0;
+    let bytes = insert_const_int_before(f, guard, I, 8 * n * p.width as u128);
+    let eight = insert_const_int_before(f, guard, I, 8);
+    let base = pos(f, p.base);
+    let high = before(f, guard, Opcode::Add, I, &[base.raw(), bytes.raw()], 0);
+    let mut ok = cmp_ult(f, p.excluded, p.length);
+    let nowrap = cmp_ult(f, base, high);
+    ok = and_b(f, ok, nowrap);
+    let mut ranges = vec![(base, high)];
+    for u in &p.updates {
+        let addr = pos(f, u.ptr);
+        let past = before(f, guard, Opcode::Add, I, &[addr.raw(), eight.raw()], 0);
+        let valid = cmp_ult(f, addr, past);
+        ok = and_b(f, ok, valid);
+        for &(a, b) in &ranges {
+            let left = before(
+                f,
+                guard,
+                Opcode::ICmp,
+                BIT,
+                &[past.raw(), a.raw()],
+                ICmpPred::Ule as u16,
+            );
+            let right = before(
+                f,
+                guard,
+                Opcode::ICmp,
+                BIT,
+                &[b.raw(), addr.raw()],
+                ICmpPred::Ule as u16,
+            );
+            let apart = before(f, guard, Opcode::Or, BIT, &[left.raw(), right.raw()], 0);
+            ok = and_b(f, ok, apart);
+        }
+        ranges.push((addr, past));
+    }
+    f.operand_pool[f.insts[guard.index()].ops_start as usize] = ok.raw();
+
+    let zero = insert_const_int_before(f, init, I, 0);
+    let stride = insert_const_int_before(f, init, I, 4);
+    let shift = insert_const_int_before(f, init, I, (p.width * 8).trailing_zeros() as u128);
+    let c32 = insert_const_int_before(f, init, I, 32);
+    let index = before(f, split_br, Opcode::Phi, I, &[start.raw(), zero.raw()], 0);
+    let mut constants = FxHashMap::default();
+    for &(v, ptr) in &p.references {
+        let x = before(f, init, Opcode::Load, F, &[ptr.raw(), 8], 0);
+        constants.insert(v, before(f, init, Opcode::VecSplat, V4, &[x.raw()], 0));
+    }
+    let mut acc_phis = Vec::new();
+    for u in &p.updates {
+        let value = before(f, init, Opcode::Load, F, &[u.ptr.raw(), 8], 0);
+        let phi = before(f, split_br, Opcode::Phi, F, &[start.raw(), value.raw()], 0);
+        acc_phis.push((u, phi));
+    }
+
+    let offset = before(f, split_br, Opcode::Shl, I, &[index.raw(), shift.raw()], 0);
+    let addr = before(
+        f,
+        split_br,
+        Opcode::PtrOffset,
+        TypeId::PTR,
+        &[p.base.raw(), offset.raw()],
+        0,
+    );
+    let mut values = FxHashMap::default();
+    let lane_order: [u16; 4] = if p.width == 2 {
+        let p01 = before(f, split_br, Opcode::Load, V4, &[addr.raw(), 8], 0);
+        let addr32 = before(
+            f,
+            split_br,
+            Opcode::PtrOffset,
+            TypeId::PTR,
+            &[addr.raw(), c32.raw()],
+            0,
+        );
+        let p23 = before(f, split_br, Opcode::Load, V4, &[addr32.raw(), 8], 0);
+        let m_even = f.aux_shuffles.len() as u16;
+        f.aux_shuffles.push(ShuffleMask::from_slice(&[0, 4, 2, 6]).unwrap());
+        let m_odd = f.aux_shuffles.len() as u16;
+        f.aux_shuffles.push(ShuffleMask::from_slice(&[1, 5, 3, 7]).unwrap());
+        let mut cache: [Option<ValueId>; 2] = [None, None];
+        for &(v, k) in &p.streams {
+            let vec_val = *cache[k].get_or_insert_with(|| {
+                let m = if k == 0 { m_even } else { m_odd };
+                before(f, split_br, Opcode::VecShuffle, V4, &[p01.raw(), p23.raw()], m)
+            });
+            values.insert(v, vec_val);
+        }
+        [0, 2, 1, 3]
+    } else if p.width == 1 {
+        let loaded = before(f, split_br, Opcode::Load, V4, &[addr.raw(), 8], 0);
+        for &(v, _) in &p.streams {
+            values.insert(v, loaded);
+        }
+        [0, 1, 2, 3]
+    } else {
+        let m_pair = f.aux_shuffles.len() as u16;
+        f.aux_shuffles.push(ShuffleMask::from_slice(&[0, 4, 2, 6]).unwrap());
+        let m_join = f.aux_shuffles.len() as u16;
+        f.aux_shuffles.push(ShuffleMask::from_slice(&[0, 1, 4, 5]).unwrap());
+        for &(v, k) in &p.streams {
+            let mut s = [ValueId::INVALID; 4];
+            for (idx_s, slot) in s.iter_mut().enumerate() {
+                let off = insert_const_int_before(f, init, I, (8 * (p.width * idx_s + k)) as u128);
+                let ptr = before(
+                    f,
+                    split_br,
+                    Opcode::PtrOffset,
+                    TypeId::PTR,
+                    &[addr.raw(), off.raw()],
+                    0,
+                );
+                let val = before(f, split_br, Opcode::Load, F, &[ptr.raw(), 8], 0);
+                *slot = before(f, split_br, Opcode::VecSplat, V4, &[val.raw()], 0);
+            }
+            let ab = before(f, split_br, Opcode::VecShuffle, V4, &[s[0].raw(), s[1].raw()], m_pair);
+            let cd = before(f, split_br, Opcode::VecShuffle, V4, &[s[2].raw(), s[3].raw()], m_pair);
+            let vec_val = before(f, split_br, Opcode::VecShuffle, V4, &[ab.raw(), cd.raw()], m_join);
+            values.insert(v, vec_val);
+        }
+        [0, 1, 2, 3]
+    };
+
+    for op in &p.math {
+        let inputs = f.inst_raw_operands(op).to_vec();
+        let args: Vec<_> = inputs
+            .iter()
+            .map(|&val| {
+                let v = ValueId::new(val);
+                if let Some(&r) = values.get(&v) {
+                    return r.raw();
+                }
+                constants
+                    .entry(v)
+                    .or_insert_with(|| before(f, init, Opcode::VecSplat, V4, &[val], 0))
+                    .raw()
+            })
+            .collect();
+        values.insert(op.result, before(f, split_br, op.op, V4, &args, op.aux));
+    }
+
+    // Check whether `p.excluded` lies in `[index, index + 4)` (unsigned `excluded - index < 4`).
+    let diff = before(f, split_br, Opcode::Sub, I, &[p.excluded.raw(), index.raw()], 0);
+    let has_excl = before(
+        f,
+        split_br,
+        Opcode::ICmp,
+        BIT,
+        &[diff.raw(), stride.raw()],
+        ICmpPred::Ult as u16,
+    );
+    f.operand_pool[f.insts[split_br.index()].ops_start as usize] = has_excl.raw();
+    f.branch_weights.push((chunk, 1, 32));
+
+    // Fast path (`fast_acc`): no lane equals `p.excluded`; accumulate all 4 lanes in exact order.
+    let mut fast_sums: Vec<ValueId> = acc_phis.iter().map(|&(_, phi)| phi).collect();
+    for &lane in &lane_order {
+        for (idx_u, &(u, _)) in acc_phis.iter().enumerate() {
+            let item = before(
+                f,
+                fast_jmp,
+                Opcode::VecExtractLane,
+                F,
+                &[values[&u.term].raw()],
+                lane,
+            );
+            fast_sums[idx_u] = before(f, fast_jmp, u.op, F, &[fast_sums[idx_u].raw(), item.raw()], 0);
+        }
+    }
+
+    // Slow path (`slow_acc`): mask out the single excluded lane in exact order.
+    let mut slow_sums: Vec<ValueId> = acc_phis.iter().map(|&(_, phi)| phi).collect();
+    for (step_k, &lane) in lane_order.iter().enumerate() {
+        let k_c = insert_const_int_before(f, init, I, step_k as u128);
+        let cur_i = before(f, slow_jmp, Opcode::Add, I, &[index.raw(), k_c.raw()], 0);
+        let active = before(
+            f,
+            slow_jmp,
+            Opcode::ICmp,
+            BIT,
+            &[cur_i.raw(), p.excluded.raw()],
+            ICmpPred::Ne as u16,
+        );
+        for (idx_u, &(u, _)) in acc_phis.iter().enumerate() {
+            let item = before(
+                f,
+                slow_jmp,
+                Opcode::VecExtractLane,
+                F,
+                &[values[&u.term].raw()],
+                lane,
+            );
+            let added = before(f, slow_jmp, u.op, F, &[slow_sums[idx_u].raw(), item.raw()], 0);
+            slow_sums[idx_u] = before(
+                f,
+                slow_jmp,
+                Opcode::Select,
+                F,
+                &[active.raw(), added.raw(), slow_sums[idx_u].raw()],
+                0,
+            );
+        }
+    }
+
+    for (idx_u, &(u, phi)) in acc_phis.iter().enumerate() {
+        let merged = before(
+            f,
+            step,
+            Opcode::Phi,
+            F,
+            &[
+                fast_acc.raw(),
+                fast_sums[idx_u].raw(),
+                slow_acc.raw(),
+                slow_sums[idx_u].raw(),
+            ],
+            0,
+        );
+        add_edge(f, phi, latch, merged);
+        let (ops_start, ops_len) = f.push_operands(&[u.ptr.raw(), merged.raw(), 8]);
+        f.insert_inst_before(
+            end,
+            Inst {
+                op: Opcode::Store,
+                flags: InstFlags::NONE,
+                aux: 0,
+                result: ValueId::INVALID,
+                ops_start,
+                ops_len,
+            },
+        );
+    }
+    let next = before(f, step, Opcode::Add, I, &[index.raw(), stride.raw()], 0);
+    add_edge(f, index, latch, next);
+    let more = before(
+        f,
+        step,
+        Opcode::ICmp,
+        BIT,
+        &[next.raw(), p.length.raw()],
+        ICmpPred::Ult as u16,
+    );
+    f.operand_pool[f.insts[step.index()].ops_start as usize] = more.raw();
+    f.branch_weights.push((latch, 32, 1));
+    f.recompute_cfg();
 }
 
 #[cfg(test)]

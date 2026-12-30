@@ -38,3 +38,20 @@ fn incremental_mode_tag_isolates_live_dispatch() {
     assert!(!incremental_dir_matches_mode(&b, &ordinary));
     assert_eq!(scope_incremental_dir(&b, &live).unwrap(), b);
 }
+
+#[test]
+fn incremental_mode_tag_isolates_dev_early_cutoff() {
+    let parse = |value: Option<&str>| {
+        WzBackendEnv::parse(|key| match key {
+            "WHIZZLER_DEV_EARLY_CUTOFF" => value.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let root = Path::new("incremental");
+    let default_on = parse(None);
+    let off = parse(Some("0"));
+    assert_eq!(scope_incremental_dir(root, &default_on), scope_incremental_dir(root, &parse(Some("1"))));
+    assert_ne!(scope_incremental_dir(root, &default_on), scope_incremental_dir(root, &off));
+    assert_eq!(scope_incremental_dir(root, &off), scope_incremental_dir(root, &parse(Some("false"))));
+}

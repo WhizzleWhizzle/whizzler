@@ -9,13 +9,14 @@
 //! keeping full baseline SSE2 fallback parity on older x86-64 CPUs.
 
 use rustc_hash::FxHashSet;
-use wz_ir::{CallTarget, FuncId, Function, Linkage, Module, Opcode, TypeId, Visibility};
+use wz_ir::{CallTarget, FuncId, Function, Linkage, Module, Opcode, TypeId, ValueFlags, ValueId, Visibility};
 use wz_target::{Arch, CpuFeatures, X86_64Features};
 
 use crate::passes::multiversion::{
     V3_FUNC_SUFFIX, ensure_v3_probe_func, ensure_v3_state_data, is_multiversion_candidate,
     rewrite_entry_with_dispatch,
 };
+use crate::passes::util::const_int_of;
 use crate::pipeline::{
     AnalysisCache, FunctionAnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses,
     cfg_has_rpo_back_edge,
@@ -61,6 +62,15 @@ fn func_benefits_from_late_v3(func: &Function) -> bool {
                     return true;
                 }
                 match inst.op {
+                    Opcode::Ctz | Opcode::Clz | Opcode::Popcnt => return true,
+                    Opcode::And if matches!(res_ty, Some(TypeId::I32 | TypeId::I64)) => {
+                        let ops = func.inst_raw_operands(&inst);
+                        if ops.len() >= 2
+                            && is_bmi1_bit_trick(func, ValueId::new(ops[0]), ValueId::new(ops[1]))
+                        {
+                            return true;
+                        }
+                    }
                     Opcode::Select
                         if matches!(res_ty, Some(TypeId::F32 | TypeId::F64)) =>
                     {
@@ -83,7 +93,43 @@ fn func_benefits_from_late_v3(func: &Function) -> bool {
             }
         }
     }
-    false
+    crate::pipeline::fp_loops::has_fma_fdiv_candidate(func)
+}
+
+/// Returns `true` when `And(a, b)` matches a BMI1 single-instruction bit-manipulation idiom
+/// (`x & -x` -> `blsi`, `x & (x - 1)` -> `blsr`, `x & !y` -> `andn`).
+fn is_bmi1_bit_trick(func: &Function, a: ValueId, b: ValueId) -> bool {
+    let check = |x: ValueId, y: ValueId| -> bool {
+        let Some(m) = func.value_meta(y) else {
+            return false;
+        };
+        if m.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let d = func.insts[m.def as usize];
+        let dops = func.inst_raw_operands(&d);
+        match d.op {
+            Opcode::Neg => !dops.is_empty() && ValueId::new(dops[0]) == x,
+            Opcode::Sub if dops.len() >= 2 => {
+                (const_int_of(func, ValueId::new(dops[0])).is_some_and(|(c, _)| c == 0)
+                    && ValueId::new(dops[1]) == x)
+                    || (ValueId::new(dops[0]) == x
+                        && const_int_of(func, ValueId::new(dops[1])).is_some_and(|(c, _)| c == 1))
+            }
+            Opcode::Add if dops.len() >= 2 => {
+                let is_m1 = |v: ValueId| {
+                    const_int_of(func, v).is_some_and(|(c, w)| {
+                        let mask = if w >= 64 { u128::from(u64::MAX) } else { (1u128 << w) - 1 };
+                        (c & mask) == mask
+                    })
+                };
+                (ValueId::new(dops[0]) == x && is_m1(ValueId::new(dops[1])))
+                    || (ValueId::new(dops[1]) == x && is_m1(ValueId::new(dops[0])))
+            }
+            _ => false,
+        }
+    };
+    check(a, b) || check(b, a)
 }
 
 impl ModulePass for MultiversionX86PostFpPass {
@@ -152,6 +198,11 @@ impl ModulePass for MultiversionX86PostFpPass {
             v3_fn.meta.address_significant = false;
             v3_fn.meta.no_inline = true;
             v3_fn.meta.target_features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
+            // Run FMA3-dependent exact reciprocal/scale optimizations on the `v3` clone
+            // (baseline SSE2 fallback keeps hardware `FDiv` for bit-exact IEEE-754 parity).
+            if crate::pipeline::fp_loops::run_v3_fma_opts(&mut v3_fn, cfg) {
+                v3_fn.recompute_cfg();
+            }
             // Keep direct self-recursion inside the `v3` clone without re-dispatching.
             for cd in &mut v3_fn.aux_calls {
                 if cd.target == CallTarget::Direct(orig_fid) {
@@ -271,6 +322,57 @@ mod tests {
                 .iter()
                 .any(|f| f.name == format!("plain_int_loop{V3_FUNC_SUFFIX}")),
             "plain integer loop must not be cloned"
+        );
+    }
+
+    #[test]
+    fn clones_portable_x86_bmi1_fenwick_loop_to_v3() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "fenwick_query",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (ptr, init_i) = (fb.param(0), fb.param(1));
+            let [entry, hdr, exit] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let cm1 = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+            let c3 = fb.const_int(TypeId::I64, 3);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (i_id, i) = fb.phi(TypeId::I64, &[(entry, init_i)]);
+            let (s_id, s) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let off = fb.binop(wz_ir::Opcode::Shl, wz_ir::InstFlags::NONE, i, c3);
+            let p = fb.ptr_offset(ptr, off);
+            let v = fb.load(p, TypeId::I64, 8);
+            let s2 = fb.add(s, v);
+            let im1 = fb.add(i, cm1);
+            let i2 = fb.binop(wz_ir::Opcode::And, wz_ir::InstFlags::NONE, i, im1);
+            fb.add_phi_incoming(i_id, hdr, i2);
+            fb.add_phi_incoming(s_id, hdr, s2);
+            let more = fb.icmp(ICmpPred::Sgt, i2, c0);
+            fb.branch(more, hdr, exit);
+            fb.switch_to_block(exit);
+            fb.ret(&[s2]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        MultiversionX86PostFpPass
+            .run(&mut m, &cfg, &mut AnalysisCache::new(), None)
+            .unwrap();
+        verify_module(&m).unwrap();
+        assert!(
+            m.functions
+                .iter()
+                .any(|f| f.name == format!("fenwick_query{V3_FUNC_SUFFIX}")),
+            "BMI1 lowbit loop must get a v3 clone"
         );
     }
 }

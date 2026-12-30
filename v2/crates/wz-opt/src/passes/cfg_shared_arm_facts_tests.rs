@@ -45,7 +45,7 @@ fn pipeline() -> OptPipeline {
     OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target))
 }
 
-fn assert_folded_alike(text: &str, mut passes: OptPipeline) {
+fn assert_folded_alike(text: &str, passes: OptPipeline) {
     let mut module = parse(text);
     let expected = run(&module);
     let blocks = |m: &Module| {

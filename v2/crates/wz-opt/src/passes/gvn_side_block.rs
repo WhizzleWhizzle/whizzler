@@ -10,6 +10,8 @@ use wz_ir::{BlockId, Function, InstId, InstLink, Opcode, ValueFlags, ValueId};
 use crate::analysis::CfgInfo;
 use crate::passes::util::const_int_of;
 
+use super::gvn_promises::forget_wrap_promises;
+
 /// Instructions of each block that are compared.
 const MAX_SCANNED: usize = 48;
 
@@ -23,7 +25,7 @@ pub(super) fn hoist_shared(func: &mut Function, cfg: &CfgInfo) -> bool {
             continue;
         };
         for (moved, copy) in shared_expressions(func, side, meet) {
-            forget_facts_missing_from(func, moved, copy);
+            forget_promises(func, moved, copy);
             move_before(func, moved, func.blocks[branch.index()].last_inst);
             changed = true;
         }
@@ -42,6 +44,7 @@ fn surroundings(func: &Function, cfg: &CfgInfo, side: BlockId) -> Option<(BlockI
     let paths = cfg.succs(branch);
     let all_meet = branch != meet
         && meet != side
+        && cfg.preds(meet).len() >= 2
         && !func.blocks[side.index()].cold
         && func.insts[func.blocks[branch.index()].last_inst.index()].op == Opcode::Branch
         && paths.iter().all(|&s| s == meet || through(s) == Some((branch, meet)))
@@ -140,13 +143,13 @@ fn computes_same(
         })
 }
 
-/// Keeps only facts about the value that hold on both sides of the branch.
-fn forget_facts_missing_from(func: &mut Function, moved: InstId, copy: InstId) {
-    let result = func.insts[moved.index()].result;
-    let known = func.values[func.insts[copy.index()].result.index()].flags;
-    let flags = &mut func.values[result.index()].flags;
-    *flags = ValueFlags(flags.raw() & known.raw());
-    func.value_ranges.retain(|&(v, _)| v != result);
+/// Drops what either place promised about the value: a call in one of the blocks between may never
+/// return, so neither place is certain to be reached from the branch.
+fn forget_promises(func: &mut Function, moved: InstId, copy: InstId) {
+    for iid in [moved, copy] {
+        forget_wrap_promises(func, iid);
+        forget_all_facts(func, func.insts[iid.index()].result);
+    }
 }
 
 /// Drops what is known about `value` from the place it was computed at.
@@ -185,6 +188,7 @@ mod tests {
         EmptyOtherSide,
         ColdSide,
         SecondEntry,
+        BothTargets,
     }
 
     /// Computes `side(x)` on one path and `meet(x)` where the paths join again, and returns how
@@ -218,7 +222,11 @@ mod tests {
         }
         b.switch_to_block(start);
         let skip = b.icmp(ICmpPred::Eq, y, zero);
-        let other = if shape == Shape::EmptyOtherSide { other_side } else { meet_block };
+        let other = match shape {
+            Shape::EmptyOtherSide => other_side,
+            Shape::BothTargets => side_block,
+            _ => meet_block,
+        };
         b.branch(skip, other, side_block);
         b.switch_to_block(other_side);
         if shape == Shape::EmptyOtherSide {
@@ -296,5 +304,55 @@ mod tests {
     fn a_cold_side_block_does_not_move_work() {
         let count = multiplications(Shape::ColdSide, |b, x| scaled(b, x, 1), |b, x, _| scaled(b, x, 1));
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn a_block_both_targets_lead_to_is_not_a_side() {
+        let scaled = |b: &mut FunctionBuilder<'_>, x| scaled(b, x, 1);
+        assert_eq!(multiplications(Shape::BothTargets, scaled, |b, x, _| scaled(b, x)), 1);
+    }
+
+    /// The other side may end the program, so the hoisted copy must not promise that `x - 1` does
+    /// not wrap.
+    #[test]
+    fn a_hoisted_expression_promises_nothing() {
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let fid = mb.declare_function("f", vec![TypeId::I64; 2], vec![TypeId::I64], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let (x, y) = (b.param(0), b.param(1));
+        let slot = b.create_slot(8, 8);
+        let (entry, side, meet) = (b.create_block(), b.create_block(), b.create_block());
+        let shared = |b: &mut FunctionBuilder<'_>| {
+            let one = b.const_int(TypeId::I64, 1);
+            let less = b.binop(Opcode::Sub, InstFlags::NUW, x, one);
+            let size = b.const_int(TypeId::I64, 48);
+            b.binop(Opcode::Mul, InstFlags::NUW, less, size)
+        };
+        b.switch_to_block(entry);
+        let zero = b.const_int(TypeId::I64, 0);
+        let address = b.addr_of_slot(slot);
+        let skip = b.icmp(ICmpPred::Eq, y, zero);
+        b.branch(skip, meet, side);
+        b.switch_to_block(side);
+        let value = shared(&mut b);
+        b.store_with_flags(address, value, 8, InstFlags::VOLATILE);
+        b.jump(meet);
+        b.switch_to_block(meet);
+        let value = shared(&mut b);
+        b.ret(&[value]);
+        b.finish();
+        let module = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, TargetSpec::host());
+        let args = [9, 1].map(|bits| InterpValue::Int { bits, width: 64 });
+        let after =
+            diff_check_pass(&module, &GvnPass, fid, &args, cfg, InterpConfig::default()).unwrap();
+        let func = after.defined_func(fid).unwrap();
+        let hoisted: Vec<_> = func
+            .block_insts(BlockId::from_usize(0))
+            .map(|iid| func.insts[iid.index()])
+            .filter(|inst| matches!(inst.op, Opcode::Sub | Opcode::Mul))
+            .collect();
+        assert_eq!(hoisted.len(), 2);
+        assert!(hoisted.iter().all(|inst| !inst.flags.contains(InstFlags::NUW)));
     }
 }

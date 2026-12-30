@@ -1,5 +1,7 @@
 # Usage, Depot & Replay Guide
 
+> New to Whizzler? Start with the plain-English **[Beginner's Guide, Fast Dev Loop & Testing README](README.md)** for cheat sheets, diagrams, and a glossary.
+
 `whizzler` wraps `cargo` transparently. Workspaces, `-p`, `--features`, profiles, `build.rs`, proc-macros, and `Cargo.lock` behave identically to Cargo.
 
 ---
@@ -30,45 +32,14 @@ pinned Cargo binaries and `--uncached`.
 
 ### Fast edits
 
-On Unix with the pinned nightly, plain dev `whizzler check --lib` and
-`whizzler clippy --lib` record a successful Cargo run. You can also select
-a package with `-p`. For one Rust source edit in a single local library,
-Whizzler runs that library's compiler or Clippy again in a private directory.
-It can reuse the downstream checks if the compiler metadata matches, apart
-from the crate and source hashes. For a changed integer constant it also
-requires the compiler to verify a local comparison inside a private function
-and checks that replacing just the literal restores the original file hash.
+Whizzler accelerates everyday `check`, `clippy`, `test`, and `build` loops across five fail-closed layers:
 
-Some insertions also qualify. For example, a change from `n + 1` to
-`n + 11` can shift byte positions throughout the metadata. Whizzler checks
-that removing the insertion restores the exact source hash. In a separate
-compiler process it puts the extra width after the original statement as
-spaces. Rust must confirm that the edit is inside a private function's
-local initializer. Whizzler compares that reference with the real check
-or Clippy output. It never writes the reference over your source file.
-
-The fast path prints the saved downstream diagnostics. It leaves Cargo's
-metadata and fingerprints at their last full build. Commands requesting
-machine-readable artifacts, verbose output, fixes or other targets go through
-Cargo. A new diagnostic in the edited library, a changed input graph, an
-unsupported compiler or an edit that fails verification also sends the
-command through Cargo. The first full check and the private incremental compiler
-cache cost extra time and disk space.
-
-Set `WHIZZLER_HOTEDIT_EXPLAIN=1` to see the library Whizzler verified or
-the reason it returned to Cargo. Set `WHIZZLER_HOTEDIT_OFF=1` to disable
-the analysis shortcut and executable patches.
-
-`whizzler build` and `whizzler test --no-run` can patch a previously built
-unoptimized executable or test harness directly.
-Plain `whizzler test` still runs through Cargo and can reuse compiled changes
-while building the test executable.
-
-On Apple Silicon, a function with panic cleanup can stay at its original
-address when the compiler identifies one changed body and the patcher verifies
-its size, stack frame, exception handler and cleanup table. If that proof
-fails, Whizzler rebuilds normally. A successful direct patch prints
-`Fast-patched`.
+- **Targeted `whizzler check` & dirty-crate `whizzler clippy`:** Across both stable (`1.101.0`, zero `-Z` flags) and nightly toolchains—and across `--lib`, `--bins`, `--tests`, and `--workspace`—warm body-only edits run through the resident `whizzlerd-v2` daemon (`after_expansion` targeted check, zero `.rmeta`/`.o` writes, pruning unchanged files in RAM) while `whizzler clippy` runs `clippy-driver` only on dirty crate(s) and replays cached warnings for untouched targets. Signature, struct, macro, `Cargo.toml`, custom `RUSTFLAGS`, or `-D`/`forbid` lint ambiguities fail closed to full Cargo. Set `WHIZZLER_HOTEDIT_EXPLAIN=1` to inspect routing or `WHIZZLER_HOTEDIT_OFF=1` to disable.
+- **Zero-Cargo fast-patch & direct `whizzler test`:** `whizzler build` (`hot-state.json`) and `whizzler test` (`hot-state-test.json`) maintain separate hot state so alternating builds and tests never wipe caches. Unchanged test runs and filter switches execute the compiled test harness directly without Cargo or `.cargo-lock`; body-only edits patch the executable or test harness in place (including Apple Silicon ARM64 `__TEXT,__unwind_info` slack for functions with `Drop`/`String`/`Vec`/`catch_unwind`/growing bodies, plus Linux ELF and Windows PE64 patchers) and preserve hot state even on exit `101`. Set `WHIZZLER_FAST_TEST_OFF=1` to disable direct test execution.
+- **Default-on call-graph scoped tests:** `--test` builds emit a compiler (`tcx`) reverse call graph (`<exe>.whizzler-testgraph`) alongside the test binary. On warm body edits, plain `whizzler test` runs only impacted tests plus `always_run` and persisted prior failures (`test-failures.json`) via `--exact`, failing closed to the full suite on >80% impact or ambiguous state. Pass `--all-tests` or set `WHIZZLER_SCOPED_TESTS=0` to run every test.
+- **Automatic cold AST test slicing:** For targeted `--lib` unit tests in heavy crates (`build.rs`, `>= 20` direct deps, or `>= 25` files), `whizzler test` slices only items reachable from matched `#[test]` functions (recursing across heavy workspace crates), drops unused heavy deps/features, compiles a minimal synthetic workspace using your exact `Cargo.lock` and depot, and runs with your original `cwd` and `CARGO_MANIFEST_DIR`. Any soundness hazard (`OUT_DIR`, FFI, `#[ctor]`, custom `#[cfg]`, >4 files) or compile error fails closed to a full test build. Configure with `WHIZZLER_TEST_SLICE=auto|1|0` and `WHIZZLER_TEST_SLICE_EXPLAIN=1`.
+- **Lock-free concurrent target slots:** When another process holds `.cargo-lock`, `.cargo-build-lock`, or `.cargo-artifact-lock` on `target/`, `test`, `check`, and `clippy` automatically lease an unlocked depot-backed slot under `$WHIZZLER_HOME/slots/` (up to 16 slots, 24h idle GC). Configure with `WHIZZLER_LOCK_SLOTS=0` or `WHIZZLER_LOCK_SLOTS=all` (skipped when `--target-dir` or `CARGO_TARGET_DIR` is explicitly set).
+- **Dev-only `.rmeta` early cutoff:** In `-O0` dev/test `rlib` builds only (`WHIZZLER_DEV_EARLY_CUTOFF`, default on; `0` disables), Whizzler hashes only public interfaces (`<lib>.rmeta.wz-iface` + `-Zcross-crate-inline-threshold=never`) so body-only edits let downstream crates hit the depot while binaries relink cleanly and `--release`/LTO/proc-macros remain completely untouched.
 
 ### Build Flags
 
@@ -82,6 +53,11 @@ whizzler removes these before `cargo` runs. They are recognized anywhere before 
 | `--uncached` | Bypass the depot (shared build store) entirely: no reuse, no whole-build replay, no fast edit and no C/C++ cache. |
 | `--on-demand` | Demand-driven dev codegen (same as `WHIZZLER_DEV_LAZY=1`). |
 | `--cpu adaptive\|quiet\|full\|N` | CPU budget. `adaptive` (the default) leaves cores free for interactive use, drops to `quiet` on battery, and uses every core when unattended (`CI` set or no display; SSH counts as attended); `quiet` uses a quarter of the cores at background priority; `full` uses every core; `N` uses N cores. Overrides `WHIZZLER_CPU_BUDGET`. |
+| `--jobs-frontend N` | Override parallel `rustc` frontend threads (`-Zthreads`). |
+| `--linker auto\|ld64\|wild\|mold\|lld\|system` | Fast linker selection (`auto` preserves splice patching on dev builds and uses detected fast linkers for cold/release links). |
+| `--no-dev-dylib` | Disable automatic dev-dylib linking for third-party `-O0` crates. |
+| `--explain-misses` | Explain why unit cache keys missed after a build. |
+| `--all-tests` | Run the full test suite on `whizzler test` (bypass default-on call-graph test scoping). |
 
 Help (`whizzler help [COMMAND]` or `whizzler COMMAND --help`) prints to stdout and exits `0`; `whizzler help env` lists every environment variable. A usage error prints a `[wz error] …` line and a `[wz hint] …` line to stderr and exits `2`. A failed whizzler command exits `1`, a missing tool `127`, and Cargo's or `rustc`'s own exit codes pass through unchanged. `whizzler --version` (or `-V`) prints the version; `whizzler -vV` also lists the commit, channel, supported toolchains and host.
 
@@ -103,13 +79,24 @@ With `WHIZZLER_STRICT=1` or `WHIZZLER_FALLBACK=forbid`, all LLVM fallbacks are r
 
 ### `whizzler timeline`
 
-Runs a build and reports where the time went, crate by crate: depot hits, frontend/opt/codegen/link phases, C/C++ cache hits, parallelism, and critical path. Options come first; the Cargo command (default `build`) and its arguments follow. `--render` reports from a kept log instead of building.
+Runs a build and reports where the time went, crate by crate: depot hits, per-crate frontend (`fe`), backend (`be`), `lto`, and `link` phase timings, C/C++ cache hits, parallelism, and critical path. Options come first; the Cargo command (default `build`) and its arguments follow. `--render` reports from a kept log instead of building, and `--keep-log FILE` saves a TSV log that can also be joined into `whizzler budget --timeline FILE`.
 
 ```sh
 whizzler timeline [--format text|json|html] [-o FILE] [--limit N] [--keep-log FILE | --render FILE] [CARGO-CMD [ARGS...]]
 ```
 
 `--format html` writes a self-contained timeline report (to stdout unless `-o FILE` is given), for example `whizzler timeline --format html -o timeline.html build --release`.
+
+### `whizzler budget`
+
+Scans workspace crate graphs and Rust ASTs in parallel (with a stat-stamped AST cache) to rank compile-speed hotspots (`monolith`, `pub_fanout`, `rmeta_leak`, `alloc_in_loop`, `unfinished`) and enforce zero-regression CI compile budgets.
+
+```sh
+whizzler budget [report] [--dir DIR] [--timeline FILE] [--limit N] [--format text|json|html] [-o FILE]
+whizzler budget lock [--dir DIR] [--file FILE] [--check|--update] [--timeline FILE] [--format text|json]
+```
+
+`whizzler budget lock --update` writes or tightens a sorted, line-number-free `.whizzler/budget.lock` baseline; `whizzler budget lock --check` fails with exit `1` in CI if any new finding appears.
 
 ### `whizzler depot`
 

@@ -350,8 +350,30 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         || caller_rec
         || same_scc
         || is_drop_glue
-        || has_fp
     {
+        return false;
+    }
+    // Small crate-local FP `sret` array-init loop constructors called with a constant integer
+    // length (e.g. `noise(seed, 512) -> Vec<f64>`): inlining exposes the constant `len` and
+    // fresh `HeapAlloc` pointer to SROA, bounds-check elimination, alias analysis, and SLP.
+    if has_fp
+        && callee_has_loop
+        && has_sret
+        && has_local_slot_arg
+        && const_int_args >= 1
+        && matches!(
+            callee.meta.linkage,
+            wz_ir::Linkage::Internal | wz_ir::Linkage::Private
+        )
+        && callee.blocks.len() <= 28
+        && non_cold_calls <= 2
+        && non_cold_insts <= 180
+        && callee_inst_count <= 320
+        && caller_non_cold_insts <= 1200
+    {
+        return true;
+    }
+    if has_fp {
         return false;
     }
     let is_hot = tier == crate::Tier::Hot;

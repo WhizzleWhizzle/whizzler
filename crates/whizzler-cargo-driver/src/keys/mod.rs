@@ -334,7 +334,7 @@ fn classify_field_diff(label: &str, before: Option<&str>, after: Option<&str>) -
             }
         }
         "clippy-driver" | "clippy-stamp" => KeyDiffCategory::RustcUpgrade,
-        "extern" | "extern-leaf" | "extern-unit" | "extern-sha" | "search-archives" | "search-tree" => {
+        "extern" | "extern-leaf" | "extern-unit" | "extern-sha" | "extern-iface" | "search-archives" | "search-tree" => {
             KeyDiffCategory::DepChanged
         }
         "input" | "hash" => KeyDiffCategory::SourceEdit,

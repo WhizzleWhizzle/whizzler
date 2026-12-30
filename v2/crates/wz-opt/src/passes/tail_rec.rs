@@ -521,102 +521,78 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             .collect();
 
         if !base_rets.is_empty() {
-            let scale_hdr = func.create_block();
+            let zero_chk_bb = func.create_block();
+            let peel_bb = func.create_block();
+            let scale_pre = func.create_block();
             let scale_body = func.create_block();
             let scale_exit = func.create_block();
             let region = func.blocks[entry_bb.index()].region;
-            for b in [scale_hdr, scale_body, scale_exit] {
+            for b in [zero_chk_bb, peel_bb, scale_pre, scale_body, scale_exit] {
                 func.blocks[b.index()].region = region;
             }
-
-            let (val_phi_iid, val_phi_vid) = insert_empty_phi_at_top(func, scale_hdr, ty);
-            let (rem_phi_iid, rem_phi_vid) = insert_empty_phi_at_top(func, scale_hdr, TypeId::I64);
-            let done_vid = append_icmp(func, scale_hdr, ICmpPred::Eq, rem_phi_vid, c_zero);
-            let (br_s, br_l) =
-                func.push_operands(&[done_vid.raw(), scale_exit.raw(), scale_body.raw()]);
-            func.append_inst(
-                scale_hdr,
-                Inst {
-                    op: Opcode::Branch,
-                    flags: InstFlags::NONE,
-                    result: ValueId::INVALID,
-                    ops_start: br_s,
-                    ops_len: br_l,
-                    aux: 0,
-                },
-            );
-
-            let (fl, fr) = if const_on_lhs {
-                (c_scale, val_phi_vid)
-            } else {
-                (val_phi_vid, c_scale)
-            };
-            let (fm_s, fm_l) = func.push_operands(&[fl.raw(), fr.raw()]);
-            let next_val_iid = func.insts.len() as u32;
-            let next_val_vid = func.alloc_value(next_val_iid, ty, ValueFlags::NONE);
-            let actual_fm = func.append_inst(
-                scale_body,
-                Inst {
-                    op: Opcode::FMul,
-                    flags: fmul_flags,
-                    result: next_val_vid,
-                    ops_start: fm_s,
-                    ops_len: fm_l,
-                    aux: 0,
-                },
-            );
-            func.values[next_val_vid.index()].def = actual_fm.raw();
-
-            let (sub_s, sub_l) = func.push_operands(&[rem_phi_vid.raw(), c_one.raw()]);
-            let next_rem_iid = func.insts.len() as u32;
-            let next_rem_vid = func.alloc_value(next_rem_iid, TypeId::I64, ValueFlags::NONE);
-            let actual_sub = func.append_inst(
-                scale_body,
-                Inst {
-                    op: Opcode::Sub,
-                    flags: InstFlags::NONE,
-                    result: next_rem_vid,
-                    ops_start: sub_s,
-                    ops_len: sub_l,
-                    aux: 0,
-                },
-            );
-            func.values[next_rem_vid.index()].def = actual_sub.raw();
-            append_jump(func, scale_body, scale_hdr);
-
-            let (ret_s, ret_l) = func.push_operands(&[val_phi_vid.raw()]);
-            func.append_inst(
-                scale_exit,
-                Inst {
-                    op: Opcode::Return,
-                    flags: InstFlags::NONE,
-                    result: ValueId::INVALID,
-                    ops_start: ret_s,
-                    ops_len: ret_l,
-                    aux: 0,
-                },
-            );
-
-            let mut val_words = Vec::with_capacity((base_rets.len() + 1) * 2);
-            let mut rem_words = Vec::with_capacity((base_rets.len() + 1) * 2);
+            let mut val_in: Vec<(BlockId, ValueId)> = Vec::with_capacity(base_rets.len());
+            let mut rem_in: Vec<(BlockId, ValueId)> = Vec::with_capacity(base_rets.len());
             for (ret_bb, ret_id, base_val) in base_rets {
                 unlink_inst_clean(func, ret_id);
-                append_jump(func, ret_bb, scale_hdr);
-                val_words.push(ret_bb.raw());
-                val_words.push(base_val.raw());
-                rem_words.push(ret_bb.raw());
-                rem_words.push(count_vid.raw());
+                append_jump(func, ret_bb, zero_chk_bb);
+                val_in.push((ret_bb, base_val));
+                rem_in.push((ret_bb, count_vid));
             }
-            val_words.push(scale_body.raw());
-            val_words.push(next_val_vid.raw());
-            rem_words.push(scale_body.raw());
-            rem_words.push(next_rem_vid.raw());
-            let (vs, vl) = func.push_operands(&val_words);
-            func.insts[val_phi_iid.index()].ops_start = vs;
-            func.insts[val_phi_iid.index()].ops_len = vl;
-            let (rs, rl) = func.push_operands(&rem_words);
-            func.insts[rem_phi_iid.index()].ops_start = rs;
-            func.insts[rem_phi_iid.index()].ops_len = rl;
+            // Fast-skip zero recursion depth (no multiplies/blends on base-case exits),
+            // followed by a bit-exact IEEE-754 branchless 1..=3 peel and loop for `rem > 3`.
+            let mut fb = wz_ir::FunctionBuilder::new(func);
+            fb.switch_to_block(zero_chk_bb);
+            let (_, v0) = fb.phi(ty, &val_in);
+            let (_, rem0) = fb.phi(TypeId::I64, &rem_in);
+            let is_zero = fb.icmp(ICmpPred::Eq, rem0, c_zero);
+            fb.branch(is_zero, scale_exit, peel_bb);
+
+            fb.switch_to_block(peel_bb);
+            let c_two = fb.const_int(TypeId::I64, 2);
+            let c_three = fb.const_int(TypeId::I64, 3);
+            let scale_once = |fb: &mut wz_ir::FunctionBuilder<'_>, x: ValueId| {
+                if const_on_lhs {
+                    fb.binop(Opcode::FMul, fmul_flags, c_scale, x)
+                } else {
+                    fb.binop(Opcode::FMul, fmul_flags, x, c_scale)
+                }
+            };
+            let p1 = scale_once(&mut fb, v0);
+            let p2 = scale_once(&mut fb, p1);
+            let p3 = scale_once(&mut fb, p2);
+            let ge3 = fb.icmp(ICmpPred::Uge, rem0, c_three);
+            let r23 = fb.select(ge3, p3, p2);
+            let ge2 = fb.icmp(ICmpPred::Uge, rem0, c_two);
+            let peeled = fb.select(ge2, r23, p1);
+            let le3 = fb.icmp(ICmpPred::Ule, rem0, c_three);
+            fb.branch(le3, scale_exit, scale_pre);
+
+            fb.switch_to_block(scale_pre);
+            let rem_left = fb.binop(Opcode::Sub, InstFlags::NONE, rem0, c_three);
+            fb.jump(scale_body);
+
+            fb.switch_to_block(scale_body);
+            let (val_phi_iid, val_phi_vid) = fb.phi(ty, &[(scale_pre, p3)]);
+            let (rem_phi_iid, rem_phi_vid) = fb.phi(TypeId::I64, &[(scale_pre, rem_left)]);
+            let next_val_vid = scale_once(&mut fb, val_phi_vid);
+            let next_rem_vid = fb.binop(Opcode::Sub, InstFlags::NONE, rem_phi_vid, c_one);
+            fb.add_phi_incoming(val_phi_iid, scale_body, next_val_vid);
+            fb.add_phi_incoming(rem_phi_iid, scale_body, next_rem_vid);
+            let more = fb.icmp(ICmpPred::Ne, next_rem_vid, c_zero);
+            fb.branch(more, scale_body, scale_exit);
+
+            fb.switch_to_block(scale_exit);
+            let (_, final_val) = fb.phi(
+                ty,
+                &[
+                    (zero_chk_bb, v0),
+                    (peel_bb, peeled),
+                    (scale_body, next_val_vid),
+                ],
+            );
+            fb.ret(&[final_val]);
+            func.branch_weights.push((zero_chk_bb, 70, 30));
+            func.branch_weights.push((peel_bb, 1000, 1));
         }
     }
 
@@ -1554,31 +1530,6 @@ fn insert_const_float_before(
             ops_start: cidx,
             ops_len: 0,
             aux: 0,
-        },
-    );
-    func.values[vid.index()].def = actual.raw();
-    vid
-}
-
-fn append_icmp(
-    func: &mut Function,
-    bb: BlockId,
-    pred: ICmpPred,
-    a: ValueId,
-    b: ValueId,
-) -> ValueId {
-    let (ops_start, ops_len) = func.push_operands(&[a.raw(), b.raw()]);
-    let next_iid = func.insts.len() as u32;
-    let vid = func.alloc_value(next_iid, TypeId::I1, ValueFlags::NONE);
-    let actual = func.append_inst(
-        bb,
-        Inst {
-            op: Opcode::ICmp,
-            flags: InstFlags::NONE,
-            result: vid,
-            ops_start,
-            ops_len,
-            aux: pred as u16,
         },
     );
     func.values[vid.index()].def = actual.raw();

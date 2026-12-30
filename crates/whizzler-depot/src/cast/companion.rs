@@ -1180,14 +1180,11 @@ fn reseal_whizzler_inputs(text: &str) -> String {
     format!("{body}end\t{m_count}\t{r_count}\t{print:016x}\n")
 }
 
-/// Waits briefly (bounded at 400 ms) if a detached `__note-hotedit` worker is still
-/// finishing `hot-state.json`.
-fn wait_for_hot_state(delta_dir: &Path) {
-    let pending = delta_dir.join("hot-state.pending");
-    let state = delta_dir.join("hot-state.json");
-    if !pending.exists() || state.exists() {
-        return;
-    }
+/// Waits briefly (bounded at 400 ms) if a detached `__note-hotedit` worker is still finishing hot-state.
+fn wait_for_hot_state(delta_dir: &Path, test_mode: bool) {
+    let (p, s) = if test_mode { ("hot-state-test.pending", "hot-state-test.json") } else { ("hot-state.pending", "hot-state.json") };
+    let (pending, state) = (delta_dir.join(p), delta_dir.join(s));
+    if !pending.exists() || state.exists() { return; }
     let deadline = Instant::now() + HOT_STATE_WAIT;
     while pending.exists() && !state.exists() && Instant::now() < deadline {
         std::thread::sleep(HOT_STATE_POLL);
@@ -3384,8 +3381,8 @@ impl Depot {
         // 2. Capture `.whizzler-delta/`
         let delta_root = scene.shelf.join(DELTA_DIR);
         if std::fs::symlink_metadata(&delta_root).is_ok_and(|m| m.is_dir()) {
-            wait_for_hot_state(&delta_root);
-            self.collect_delta_dir(&delta_root, &scene.shelf, &shelf_real, &rules, &mut bundle, &mut referenced_shelf_bins)?;
+            wait_for_hot_state(&delta_root, scene.test_mode);
+            self.collect_delta_dir(&delta_root, &scene.shelf, &shelf_real, scene.test_mode, &rules, &mut bundle, &mut referenced_shelf_bins)?;
         }
 
         // 3. Stage any referenced `deps/` or `build/*/out/` artifacts not already in `CastRecord::artifacts`
@@ -3433,15 +3430,12 @@ impl Depot {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_delta_dir(
-        &self,
-        delta_root: &Path,
-        shelf: &Path,
-        shelf_real: &Path,
-        rules: &[(String, &'static str)],
-        bundle: &mut CompanionBundle,
-        referenced_bins: &mut BTreeSet<String>,
+        &self, delta_root: &Path, shelf: &Path, shelf_real: &Path, test_mode: bool,
+        rules: &[(String, &'static str)], bundle: &mut CompanionBundle, referenced_bins: &mut BTreeSet<String>,
     ) -> Result<(), String> {
+        let (want_hot, skip_hot) = if test_mode { (format!("{DELTA_DIR}/hot-state-test.json"), format!("{DELTA_DIR}/hot-state.json")) } else { (format!("{DELTA_DIR}/hot-state.json"), format!("{DELTA_DIR}/hot-state-test.json")) };
         let mut stack = vec![(delta_root.to_path_buf(), DELTA_DIR.to_string())];
         while let Some((dir, rel_prefix)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -3462,9 +3456,8 @@ impl Depot {
                     continue;
                 }
                 // Skip transient lock/pending/delta files.
-                if leaf == "hot-state.pending"
-                    || leaf == "hot-state.lock"
-                    || leaf.starts_with("hot-state.job.")
+                if matches!(leaf.as_str(), "hot-state.pending" | "hot-state-test.pending" | "hot-state.lock" | "hot-state-test.lock")
+                    || leaf.starts_with("hot-state.job.") || leaf.starts_with("hot-state-test.job.")
                     || leaf.ends_with(".whizzler-delta.o")
                     || leaf.ends_with(".whizzler-delta.roots")
                     || leaf == "delta.o"
@@ -3512,8 +3505,9 @@ impl Depot {
                 if meta.len() > INLINE_FILE_CAP {
                     continue;
                 }
+                if rel == skip_hot { continue; }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let (kind, body) = if rel == format!("{DELTA_DIR}/hot-state.json") {
+                let (kind, body) = if rel == want_hot {
                     ("hot-state", template_json_text(&text, rules))
                 } else if leaf == DELTA_ABI_SIDECAR_FILENAME || leaf.ends_with(DELTA_ABI_SIDECAR_FILENAME) {
                     if !verify_delta_abi_json(&text) {
@@ -4007,7 +4001,9 @@ impl Depot {
             }
         }
 
+        let target_hot_rel = format!("{DELTA_DIR}/{}", if plan.test_mode { "hot-state-test.json" } else { "hot-state.json" });
         for (text, parsed) in other_texts.into_iter().zip(parsed_docs) {
+            if text.kind == "hot-state" && text.rel != target_hot_rel { continue; }
             let dest = ensure_safe_parent_dirs(&plan.shelf, &text.rel)?;
             let rendered = match text.kind.as_str() {
                 "inputs" => reseal_whizzler_inputs(&expand_text(&text.body, plan)),
@@ -4018,7 +4014,7 @@ impl Depot {
                 },
                 "hot-state" => match parsed {
                     Some(doc) => {
-                        if text.rel == format!("{DELTA_DIR}/hot-state.json") {
+                        if text.rel == target_hot_rel {
                             hot_shape = doc.get("shape").and_then(Value::as_str).map(str::to_string);
                         }
                         refresh_hot_state_doc(doc, plan, &mut source_cache)
@@ -4031,7 +4027,7 @@ impl Depot {
                 _ => expand_text(&text.body, plan),
             };
             write_atomic_bytes(&dest, rendered.as_bytes()).map_err(|e| e.to_string())?;
-            if text.kind == "hot-state" && text.rel == format!("{DELTA_DIR}/hot-state.json") {
+            if text.kind == "hot-state" && text.rel == target_hot_rel {
                 hot_state_restored = true;
             }
             written_files.push(dest);

@@ -100,6 +100,7 @@ pub struct BuildFlags {
     pub no_dev_dylib: bool,
     pub jobs_frontend: Option<u32>,
     pub explain_misses: bool,
+    pub all_tests: bool,
 }
 
 /// A Cargo-driving command as the user typed it.

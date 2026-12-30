@@ -1100,7 +1100,7 @@ fn elf64_pie_wide_trampoline_and_on_demand_slack_insertion() {
     .unwrap();
     assert!(prepare_patchable_elf_base_with_sizes(&pie_src, &pie_prep, 0x4000, 0x2000).unwrap());
     fs::copy(&pie_prep, &pie_work).unwrap();
-    match patch_elf_x86_64_with_options(&pie_work, &[delta_o.as_path()], &["target_fn"], ElfPatchOptions { wide_mode: true }).unwrap() {
+    match patch_elf_x86_64_with_options(&pie_work, &[delta_o.as_path()], &["target_fn"], ElfPatchOptions { wide_mode: true, ..Default::default() }).unwrap() {
         PatchOutcome::Patched(rep) => assert_eq!(rep.functions_trampolined, 1),
         PatchOutcome::Fallback(why) => panic!("PIE wide trampoline failed: {why}"),
     }

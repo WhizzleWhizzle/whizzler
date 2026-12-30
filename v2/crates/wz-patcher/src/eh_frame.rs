@@ -106,11 +106,28 @@ pub(crate) struct ParsedCie {
     pub start: usize,
     /// Exclusive end offset of this CIE record within the source `.eh_frame` section.
     pub end: usize,
+    /// Code alignment factor (ULEB128).
+    #[allow(dead_code)]
+    pub code_align: u64,
+    /// Data alignment factor (SLEB128).
+    #[allow(dead_code)]
+    pub data_align: i64,
+    /// Return address register column.
+    #[allow(dead_code)]
+    pub ret_reg: u64,
     /// FDE pointer encoding byte (`DW_EH_PE_*`).
     pub fde_encoding: u8,
     /// LSDA pointer encoding byte (`DW_EH_PE_OMIT` if absent).
     #[allow(dead_code)]
     pub lsda_encoding: u8,
+    /// Section offset of the personality pointer field inside CIE augmentation data (if `'P'`).
+    #[allow(dead_code)]
+    pub personality_off: Option<usize>,
+    /// Byte offset inside [`ParsedCie::bytes`] where initial CFI instructions begin.
+    #[allow(dead_code)]
+    pub initial_cfi_rel: usize,
+    /// True when the CIE augmentation string starts with `'z'`.
+    pub has_z: bool,
     /// Raw bytes of the complete CIE record (`[start..end]`).
     pub bytes: Vec<u8>,
 }
@@ -139,6 +156,12 @@ pub(crate) struct ParsedFde {
     /// Raw unsigned value stored in `pc_range`.
     #[allow(dead_code)]
     pub pc_range: u64,
+    /// Section offset of the LSDA pointer field inside FDE augmentation data (when present).
+    #[allow(dead_code)]
+    pub lsda_off: Option<usize>,
+    /// Byte offset inside [`ParsedFde::bytes`] where FDE CFI instructions begin.
+    #[allow(dead_code)]
+    pub cfi_rel: usize,
     /// Raw bytes of the complete FDE record (`[start..end]`).
     pub bytes: Vec<u8>,
 }
@@ -192,18 +215,30 @@ fn read_uleb128(buf: &[u8], cursor: &mut usize, limit: usize) -> Result<u64, Str
     Err(".eh_frame ULEB128 exceeds 10 bytes".into())
 }
 
-fn skip_sleb128(buf: &[u8], cursor: &mut usize, limit: usize) -> Result<(), String> {
+fn read_sleb128(buf: &[u8], cursor: &mut usize, limit: usize) -> Result<i64, String> {
+    let mut result = 0i64;
+    let mut shift = 0u32;
     for _ in 0..10 {
         if *cursor >= limit {
             return Err(".eh_frame truncated SLEB128".into());
         }
         let byte = buf[*cursor];
         *cursor += 1;
+        result |= ((byte & 0x7F) as i64) << shift;
+        shift += 7;
         if (byte & 0x80) == 0 {
-            return Ok(());
+            if shift < 64 && (byte & 0x40) != 0 {
+                result |= !0i64 << shift;
+            }
+            return Ok(result);
         }
     }
     Err(".eh_frame SLEB128 exceeds 10 bytes".into())
+}
+
+fn skip_sleb128(buf: &[u8], cursor: &mut usize, limit: usize) -> Result<(), String> {
+    let _ = read_sleb128(buf, cursor, limit)?;
+    Ok(())
 }
 
 fn skip_eh_pe_value(enc: u8, buf: &[u8], cursor: &mut usize, limit: usize) -> Result<(), String> {
@@ -421,21 +456,25 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
                 }
             }
 
-            let _code_align = read_uleb128(data, &mut cur, record_end)?;
-            skip_sleb128(data, &mut cur, record_end)?;
-            if version == 1 {
+            let code_align = read_uleb128(data, &mut cur, record_end)?;
+            let data_align = read_sleb128(data, &mut cur, record_end)?;
+            let ret_reg = if version == 1 {
                 if cur >= record_end {
                     return Err(format!(
                         ".eh_frame CIE at {pos:#x} missing return address register"
                     ));
                 }
+                let r = data[cur] as u64;
                 cur += 1;
+                r
             } else {
-                let _ret_reg = read_uleb128(data, &mut cur, record_end)?;
-            }
+                read_uleb128(data, &mut cur, record_end)?
+            };
 
             let mut fde_encoding = DW_EH_PE_ABSPTR;
             let mut lsda_encoding = DW_EH_PE_OMIT;
+            let mut personality_off = None;
+            let mut initial_cfi_off = cur;
             if aug.first() == Some(&b'z') {
                 let aug_len_u64 = read_uleb128(data, &mut cur, record_end)?;
                 let aug_len = usize::try_from(aug_len_u64)
@@ -477,6 +516,7 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
                             }
                             let pers_enc = data[acur];
                             acur += 1;
+                            personality_off = Some(acur);
                             skip_eh_pe_value(pers_enc, data, &mut acur, aug_end)?;
                         }
                         b'S' => {}
@@ -488,6 +528,7 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
                         }
                     }
                 }
+                initial_cfi_off = aug_end;
             } else if !aug.is_empty() {
                 return Err(format!(
                     ".eh_frame CIE at {pos:#x} unsupported non-'z' augmentation"
@@ -497,8 +538,14 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
             cies.push(ParsedCie {
                 start: pos,
                 end: record_end,
+                code_align,
+                data_align,
+                ret_reg,
                 fde_encoding,
                 lsda_encoding,
+                personality_off,
+                initial_cfi_rel: initial_cfi_off.saturating_sub(pos),
+                has_z: aug.first() == Some(&b'z'),
                 bytes: data[pos..record_end].to_vec(),
             });
         } else {
@@ -513,7 +560,10 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
                     ".eh_frame FDE at {pos:#x} references unknown CIE offset {cie_start:#x}"
                 ));
             };
-            let fde_encoding = cies[cie_idx].fde_encoding;
+            let cie = &cies[cie_idx];
+            let fde_encoding = cie.fde_encoding;
+            let cie_lsda_enc = cie.lsda_encoding;
+            let cie_has_z = cie.has_z;
             let pc_width = eh_pe_fixed_width(fde_encoding)?;
             let pc_begin_off = id_off + id_size;
             let pc_range_end = pc_begin_off
@@ -527,6 +577,25 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
             let raw_pc_begin = read_encoded_signed(data, pc_begin_off, pc_width, fde_encoding)?;
             let pc_range = read_encoded_unsigned(data, pc_begin_off + pc_width, pc_width)?;
 
+            let mut fcur = pc_range_end;
+            let mut lsda_off = None;
+            if cie_has_z {
+                let fde_aug_len = usize::try_from(read_uleb128(data, &mut fcur, record_end)?)
+                    .map_err(|_| ".eh_frame FDE augmentation length overflows usize".to_string())?;
+                let fde_aug_end = fcur
+                    .checked_add(fde_aug_len)
+                    .ok_or_else(|| ".eh_frame FDE augmentation end overflow".to_string())?;
+                if fde_aug_end > record_end {
+                    return Err(format!(
+                        ".eh_frame FDE at {pos:#x} augmentation data exceeds record bounds"
+                    ));
+                }
+                if cie_lsda_enc != DW_EH_PE_OMIT && fde_aug_len > 0 {
+                    lsda_off = Some(fcur);
+                }
+                fcur = fde_aug_end;
+            }
+
             fdes.push(ParsedFde {
                 start: pos,
                 end: record_end,
@@ -538,6 +607,8 @@ pub(crate) fn parse_eh_frame(data: &[u8]) -> Result<ParsedEhFrame, String> {
                 fde_encoding,
                 raw_pc_begin,
                 pc_range,
+                lsda_off,
+                cfi_rel: fcur.saturating_sub(pos),
                 bytes: data[pos..record_end].to_vec(),
             });
         }
@@ -677,6 +748,56 @@ pub(crate) fn decode_fde_pc_begin_vaddr(
             ".eh_frame unsupported pc_begin application {other:#x}"
         )),
     }
+}
+
+/// Fail-closed ELF64 unwind guard used when `ElfPatchOptions::require_unwind` is set.
+/// Rejects patching if any non-empty delta object lacks `.eh_frame`, any patched/placed
+/// function lacks an FDE in its object's `.eh_frame`, or placing code into `.wz.patch`
+/// lacks a base `PT_GNU_EH_FRAME` table to update.
+pub(crate) fn verify_elf_require_unwind<'a>(
+    objs: impl Iterator<Item = (bool, Option<&'a crate::x86_64_elf::ElfObjEhFrame>)>,
+    patched: &[(usize, &str)],
+    has_placed: bool,
+    has_base_eh_hdr: bool,
+) -> Result<(), String> {
+    if has_placed && !has_base_eh_hdr {
+        return Err(
+            "require_unwind: placing ELF functions into .wz.patch requires base PT_GNU_EH_FRAME"
+                .into(),
+        );
+    }
+    let collected: Vec<(bool, Option<&crate::x86_64_elf::ElfObjEhFrame>)> = objs.collect();
+    for (idx, &(has_funcs, eh)) in collected.iter().enumerate() {
+        if has_funcs && eh.is_none() {
+            return Err(format!(
+                "require_unwind: delta ELF object #{idx} lacks .eh_frame unwind metadata"
+            ));
+        }
+    }
+    for &(obj_idx, name) in patched {
+        let Some((_, Some(eh))) = collected.get(obj_idx) else {
+            return Err(format!(
+                "require_unwind: patched ELF function `{name}` lacks .eh_frame section"
+            ));
+        };
+        let has_fde = eh.parsed.fdes.iter().any(|fde| {
+            eh.relocs.iter().any(|r| {
+                r.offset == fde.pc_begin_off
+                    && matches!(
+                        &r.target,
+                        crate::x86_64_elf::ElfEhRelocTarget::FuncName(n)
+                            | crate::x86_64_elf::ElfEhRelocTarget::Symbol(n)
+                            if n == name
+                    )
+            })
+        });
+        if !has_fde {
+            return Err(format!(
+                "require_unwind: patched ELF function `{name}` has no FDE in .eh_frame"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

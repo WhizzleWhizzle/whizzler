@@ -30,6 +30,7 @@ pub struct CrewOrder {
     pub prune_untouched: bool,
     pub strip_incremental: Option<bool>,
     pub prewarm: bool,
+    pub targeted_check: bool,
     pub ram_cache_mb: Option<usize>,
 }
 
@@ -66,6 +67,9 @@ impl CrewOrder {
         }
         if self.prewarm {
             obj.insert("prewarm".into(), true.into());
+        }
+        if self.targeted_check {
+            obj.insert("targeted_check".into(), true.into());
         }
         if let Some(mb) = self.ram_cache_mb {
             obj.insert("ram_cache_mb".into(), (mb as u64).into());
@@ -107,12 +111,18 @@ pub fn parse_reply_with_fallback(bytes: &[u8]) -> Option<(CrewReply, Option<Stri
         delta_hit: obj.get("delta_hit").and_then(serde_json::Value::as_bool).unwrap_or(false),
     };
     let detail = obj
-        .get("delta_fallback")
-        .and_then(|fb| fb.as_object())
-        .map(|fb| {
-            let kind = fb.get("kind").and_then(|s| s.as_str()).unwrap_or("Fallback");
-            let msg = fb.get("detail").and_then(|s| s.as_str()).unwrap_or("");
-            if msg.is_empty() { kind.to_owned() } else { format!("{kind}: {msg}") }
+        .get("fallback_reason")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            obj.get("delta_fallback")
+                .and_then(|fb| fb.as_object())
+                .map(|fb| {
+                    let kind = fb.get("kind").and_then(|s| s.as_str()).unwrap_or("Fallback");
+                    let msg = fb.get("detail").and_then(|s| s.as_str()).unwrap_or("");
+                    if msg.is_empty() { kind.to_owned() } else { format!("{kind}: {msg}") }
+                })
         })
         .or_else(|| obj.get("error").and_then(|s| s.as_str()).map(str::to_owned));
     Some((reply, detail))
@@ -399,9 +409,24 @@ mod tests {
         assert_eq!(v["ram_cache_mb"], 128);
         assert_eq!(v["framed"], true);
         assert!(v.get("prewarm").is_none());
+        assert!(v.get("targeted_check").is_none());
+        let targeted = CrewOrder {
+            args: vec!["x".into()],
+            targeted_check: true,
+            ..CrewOrder::default()
+        }
+        .render_line();
+        let tv: serde_json::Value = serde_json::from_str(targeted.trim()).unwrap();
+        assert_eq!(tv["targeted_check"], true);
         let plain = CrewOrder { args: vec!["x".into()], ..CrewOrder::default() }.render_line();
         let v: serde_json::Value = serde_json::from_str(plain.trim()).unwrap();
-        assert!(v.get("delta_rlib").is_none() && v.get("changed_files").is_none() && v.get("strip_incremental").is_none() && v.get("ram_cache_mb").is_none());
+        assert!(v.get("delta_rlib").is_none() && v.get("changed_files").is_none() && v.get("strip_incremental").is_none() && v.get("ram_cache_mb").is_none() && v.get("targeted_check").is_none());
+        let (fb_reply, fb_detail) = parse_reply_with_fallback(
+            br#"{"ok":true,"exit_code":0,"compile_ms":3,"delta_hit":false,"fallback_reason":"targeted_check: deny lint"}"#,
+        )
+        .unwrap();
+        assert!(fb_reply.ok && !fb_reply.delta_hit);
+        assert_eq!(fb_detail.as_deref(), Some("targeted_check: deny lint"));
     }
 
     #[test]
