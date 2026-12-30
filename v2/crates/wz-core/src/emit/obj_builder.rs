@@ -693,9 +693,12 @@ pub(crate) fn build_object_module_with_meta(
         }
     }
     if !foreign_statics.is_empty() {
-        for (entry, &id) in module.func_index.iter().zip(&func_sym_ids) {
-            let FuncEntry::Extern(ei) = *entry else { continue };
-            let name = module.extern_funcs[ei as usize].name.as_str();
+        let functions = module.func_index.iter().zip(&func_sym_ids).map(|(entry, &id)| match *entry {
+            FuncEntry::Defined(fi) => (module.functions[fi as usize].name.as_str(), id),
+            FuncEntry::Extern(ei) => (module.extern_funcs[ei as usize].name.as_str(), id),
+        });
+        let aliases = module.aliases.iter().zip(&alias_sym_ids).map(|(alias, &id)| (alias.name.as_str(), id));
+        for (name, id) in functions.chain(aliases) {
             let Some(statics) = foreign_statics.remove(&LinkerNameKey::from_raw(name, obj_fmt)) else {
                 continue;
             };
@@ -1896,5 +1899,10 @@ mod tests {
     #[test]
     fn code_and_data_use_the_symbol_that_a_foreign_static_shares_with_a_function() {
         assert_shares_a_symbol(Function::Foreign);
+    }
+
+    #[test]
+    fn a_foreign_static_shares_the_symbol_of_a_defined_function() {
+        assert_shares_a_symbol(Function::Defined);
     }
 }
