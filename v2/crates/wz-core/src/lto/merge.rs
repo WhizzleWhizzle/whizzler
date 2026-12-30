@@ -967,6 +967,7 @@ pub(super) fn select_with_body_check(
     // -O0 structural dedup inspects bodies before this traversal.
     debug_assert!(!run_dedup || skipped.is_empty());
     disambiguate_internal_symbols_inner(&mut inputs, run_dedup);
+    super::named_functions::refer_to_functions(&mut inputs);
 
     // Build canonical global ownership maps.
     let mut fn_owner: FxHashMap<String, (usize, usize, (bool, bool, bool))> = FxHashMap::default();
