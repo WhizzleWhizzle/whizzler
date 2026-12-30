@@ -775,3 +775,62 @@ fn cold_tail_outlining_outlines_mono_cache_hits_with_persisted_meta() {
         assert_eq!(a.relocs, b.relocs);
     }
 }
+
+#[test]
+fn cold_blocks_with_one_ending_are_emitted_once() {
+    let count_last_store = |triple: &str, cold: bool| {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse(triple).unwrap());
+        let params = vec![TypeId::PTR, TypeId::I64, TypeId::I64];
+        let func = mb.declare_function("two_errors", params, vec![], CallingConv::C);
+        let mut fb = mb.build_function(func);
+        let [entry, check, exit, first, second] = std::array::from_fn(|_| fb.create_block());
+        let (out, word, extra) = (fb.param(0), fb.param(1), fb.param(2));
+        for (block, limit, error, next) in [(entry, 1, first, check), (check, 2, second, exit)] {
+            fb.switch_to_block(block);
+            let limit = fb.const_int(TypeId::I64, limit);
+            let equal = fb.icmp(ICmpPred::Eq, word, limit);
+            fb.branch(equal, error, next);
+        }
+        for (block, value) in [(first, word), (second, extra)] {
+            fb.set_block_cold(block, cold);
+            fb.switch_to_block(block);
+            fb.store(out, value, 8);
+            for offset in [32, 64, 96] {
+                let offset = fb.const_int(TypeId::I64, offset);
+                let field = fb.ptr_offset(out, offset);
+                fb.store(field, extra, 8);
+            }
+            fb.ret(&[]);
+        }
+        fb.switch_to_block(exit);
+        fb.ret(&[]);
+        fb.finish();
+        let module = mb.finish();
+        let func_syms: Vec<SymRef> = (0..module.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let compiled = compile_module_with_opt(&module, &ctx, OptLevel::Aggressive).unwrap();
+        compiled.functions[0]
+            .bytes
+            .chunks_exact(4)
+            .filter(|word| *word == 0xF900_3002u32.to_le_bytes())
+            .count()
+    };
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        assert_eq!(count_last_store(triple, true), 1);
+        assert_eq!(count_last_store(triple, false), 2);
+    }
+    assert_eq!(count_last_store("aarch64-pc-windows-msvc", true), 2);
+}
