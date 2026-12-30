@@ -84,6 +84,7 @@ pub(crate) fn expand(f: &mut Function, lp: &crate::analysis::LoopInfo) -> Option
         None,
         TypeId::I64,
         &FxHashSet::default(),
+        None,
     );
     // Forward immutable fields of a borrowed input when the recursive
     // call passes that parameter through unchanged.

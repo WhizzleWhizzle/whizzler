@@ -10,7 +10,7 @@ use wz_ir::{
 use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
-    insert_const_int_before, operand_pool_span, replace_use_in_inst,
+    insert_const_int_before, mask_bits, operand_pool_span, replace_use_in_inst,
 };
 
 use super::{
@@ -544,6 +544,43 @@ fn compute_dom_range_depth(
     }
 }
 
+/// Splits `x + k` or `x - k` with a constant `k` into `x` and the amount added modulo `2^bits`.
+fn unwrap_const_shift(func: &Function, val: ValueId) -> Option<(ValueId, u128)> {
+    let meta = func.value_meta(val)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let bits = meta.ty.int_bits().filter(|&b| b <= 64)?;
+    let inst = func.insts.get(meta.def as usize)?;
+    let ops = func.inst_raw_operands(inst);
+    let (a, b) = (ValueId::new(*ops.first()?), ValueId::new(*ops.get(1)?));
+    match (inst.op, const_int_of(func, a), const_int_of(func, b)) {
+        (Opcode::Add, None, Some((k, _))) => Some((a, mask_bits(k, bits))),
+        (Opcode::Add, Some((k, _)), None) => Some((b, mask_bits(k, bits))),
+        (Opcode::Sub, None, Some((k, _))) => {
+            Some((a, mask_bits(0u128.wrapping_sub(mask_bits(k, bits)), bits)))
+        }
+        _ => None,
+    }
+}
+
+/// Range of `x + k` in `bb` from the guards on `x`, so `x >= 2` proves `x - 1 != 0`.
+/// Gives nothing when adding `k` wraps for only part of the range of `x`.
+fn compute_shifted_dom_range(
+    func: &Function,
+    dom: &DomTree,
+    facts: &FxHashMap<ValueId, Vec<(BlockId, ValueRange)>>,
+    val: ValueId,
+    bb: BlockId,
+) -> Option<ValueRange> {
+    let (base, added) = unwrap_const_shift(func, val)?;
+    let bits = func.value_type(base)?.int_bits()?;
+    let (vr, _) = compute_dom_range(func, dom, facts, base, bb)?;
+    let lo = mask_bits(vr.lo + added, bits);
+    let hi = mask_bits(vr.hi + added, bits);
+    (lo <= hi).then(|| ValueRange::new(lo, hi))
+}
+
 /// Propagates constant unsigned range bounds from non-critical `Branch` edges (both `true_bb`
 /// and `false_bb`, intersecting multiple dominating guards and `func.value_ranges`, and
 /// following `ZExt`/non-wrapping `Trunc`), folds dominated `ICmp(x, K)` comparisons whose
@@ -778,6 +815,15 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
                 if let Some((val, pred, c, w)) = extract_const_icmp(func, &inst)
                     && has_fact_for(func, val)
                     && let Some((vr, _)) = compute_dom_range(func, dom, &facts, val, bb)
+                    && let Some(bval) = eval_range_icmp_const(vr, pred, c, u32::from(w))
+                {
+                    to_fold.push((iid, inst.result, bval));
+                    folded_set.insert(iid);
+                    continue;
+                }
+                if !facts.is_empty()
+                    && let Some((val, pred, c, w)) = extract_const_icmp(func, &inst)
+                    && let Some(vr) = compute_shifted_dom_range(func, dom, &facts, val, bb)
                     && let Some(bval) = eval_range_icmp_const(vr, pred, c, u32::from(w))
                 {
                     to_fold.push((iid, inst.result, bval));
@@ -1148,5 +1194,139 @@ mod tests {
             Some((0, 64)),
             "0/1 counter index under idx != 1 must substitute to constant 0"
         );
+    }
+
+    fn guarded_shift_compares(at_least: u128, op: Opcode, by: u128, eq: u128) -> usize {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "shifted",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let [b0, low, high, hit, miss] = std::array::from_fn(|_| b.create_block());
+            let x = b.param(0);
+            b.switch_to_block(b0);
+            let bound = b.const_int(TypeId::I64, at_least);
+            let below = b.icmp(ICmpPred::Ult, x, bound);
+            b.branch(below, low, high);
+            b.switch_to_block(high);
+            let by = b.const_int(TypeId::I64, by);
+            let moved = b.binop(op, wz_ir::InstFlags::NONE, x, by);
+            let eq = b.const_int(TypeId::I64, eq);
+            let same = b.icmp(ICmpPred::Eq, moved, eq);
+            b.branch(same, hit, miss);
+            for (bb, value) in [(low, 70), (hit, 71)] {
+                b.switch_to_block(bb);
+                let v = b.const_int(TypeId::I64, value);
+                b.ret(&[v]);
+            }
+            b.switch_to_block(miss);
+            b.ret(&[moved]);
+            b.finish();
+        }
+        let m = mb.finish();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(CfgSimplifyPass);
+        let mut compares = 0;
+        for arg in [0i64, 1, 2, 3, 4, 5, -1, -2, i64::MIN] {
+            let after = crate::fuzz::diff_check_pipeline(
+                &m,
+                &pipe,
+                fid,
+                &[wz_ir::InterpValue::i64(arg)],
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(fid).unwrap();
+            compares = (0..f.blocks.len())
+                .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = f.insts[iid.index()];
+                    inst.op == Opcode::ICmp && ICmpPred::from_u16(inst.aux) == Some(ICmpPred::Eq)
+                })
+                .count();
+        }
+        compares
+    }
+
+    #[test]
+    fn a_guard_on_a_value_decides_compares_of_its_neighbours() {
+        assert_eq!(guarded_shift_compares(2, Opcode::Sub, 1, 0), 0);
+        assert_eq!(guarded_shift_compares(4, Opcode::Sub, 2, 1), 0);
+        assert_eq!(guarded_shift_compares(2, Opcode::Add, u128::from(u64::MAX), 0), 0);
+    }
+
+    #[test]
+    fn a_guard_that_leaves_the_neighbour_open_keeps_the_compare() {
+        assert_eq!(guarded_shift_compares(1, Opcode::Sub, 1, 0), 1);
+        assert_eq!(guarded_shift_compares(2, Opcode::Sub, 2, 0), 1);
+    }
+
+    #[test]
+    fn a_neighbour_that_can_wrap_keeps_the_compare() {
+        assert_eq!(guarded_shift_compares(2, Opcode::Sub, 3, 0), 1);
+        assert_eq!(guarded_shift_compares(2, Opcode::Add, 1, 0), 1);
+    }
+
+    /// Compares `x + k` with `c` where `lo <= x <= hi` holds, for every byte `x`.
+    fn check_shifted_byte(lo: u8, hi: u8, k: u8, pred: &str, c: u8) {
+        let text = format!(
+            r#"target = "aarch64-apple-darwin"
+func @byte(%x: i8) -> i1 {{
+bb0:
+  %lo: i8 = const.i8 {lo}
+  %hi: i8 = const.i8 {hi}
+  %k: i8 = const.i8 {k}
+  %c: i8 = const.i8 {c}
+  %none: i1 = const_zero
+  %above: i1 = icmp.uge %x, %lo
+  br %above, bb1, bb3
+bb1:
+  %below: i1 = icmp.ule %x, %hi
+  br %below, bb2, bb3
+bb2:
+  %moved: i8 = add.wrap %x, %k
+  %seen: i1 = icmp.{pred} %moved, %c
+  ret %seen
+bb3:
+  ret %none
+}}
+"#
+        );
+        let before = wz_ir::parse_module(&text).unwrap_or_else(|err| panic!("{err:?}\n{text}"));
+        let mut after = before.clone();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, before.target));
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.run_module(&mut after, None).unwrap();
+        for x in 0..=u8::MAX {
+            let args = [wz_ir::InterpValue::Int { bits: u128::from(x), width: 8 }];
+            crate::fuzz::diff_check_module(
+                &before,
+                &after,
+                before.functions[0].id,
+                &args,
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap_or_else(|err| panic!("{err:?} for {x}\n{text}"));
+        }
+    }
+
+    #[test]
+    fn shifted_compares_agree_with_every_byte() {
+        for pred in ["eq", "ne", "ult", "uge", "slt", "sle", "sgt", "sge"] {
+            for (lo, hi) in [(2, 255), (0, 3), (120, 140), (1, 127), (128, 255)] {
+                for k in [1, 5, 127, 128, 254, 255] {
+                    for c in [0, 1, 127, 128, 255] {
+                        check_shifted_byte(lo, hi, k, pred, c);
+                    }
+                }
+            }
+        }
     }
 }

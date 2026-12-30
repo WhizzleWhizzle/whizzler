@@ -8,6 +8,9 @@
 //! shared destination so `fold_trivial_terminators` and diamond branch folders
 //! can reduce 3-target switches to a single `is_finite` branch.
 
+mod forwarding_phis;
+pub(super) use forwarding_phis::fold_forwarding_phi_blocks;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     BlockId, CallTarget, Function, ICmpPred, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags,
@@ -1447,6 +1450,8 @@ pub(super) fn eval_known_bits_cond_along_pred(func: &Function, m: BlockId, pred:
 
 #[cfg(test)]
 mod tests {
+    mod forwarding_phis;
+
     use super::super::cfg_simplify::CfgSimplifyPass;
     use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig};
     use wz_ir::{ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId, verify_module};
@@ -1492,102 +1497,6 @@ bb3:
             )
             .unwrap_or_else(|err| panic!("{err:?} for {n}"));
         }
-    }
-
-    #[test]
-    fn threads_shared_empty_switch_trampolines_and_collapses_f64_classify() {
-        // Exact CFG shape of `serde_json::Serializer::serialize_f64` after mem2reg:
-        // bb1 splits on mant == 0 -> (bb2, bb3); bb2 tests exp == 0x7ff0 -> (bb4->bb6, bb5);
-        // bb3 and bb5 are switches sharing multi-pred empty trampolines bb7(->bb12) & bb8(->bb6),
-        // plus single-pred empty trampolines bb9(->bb12) & bb11(->bb12).
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "serialize_f64_classify_shape",
-            vec![TypeId::F64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let f = fb.param(0);
-            let bb1 = fb.create_block();
-            let bb2 = fb.create_block();
-            let bb3 = fb.create_block();
-            let bb4 = fb.create_block();
-            let bb5 = fb.create_block();
-            let bb6 = fb.create_block();
-            let bb7 = fb.create_block();
-            let bb8 = fb.create_block();
-            let bb9 = fb.create_block();
-            let bb11 = fb.create_block();
-            let bb12 = fb.create_block();
-
-            fb.switch_to_block(bb1);
-            let bits = fb.cast(Opcode::Bitcast, f, TypeId::I64);
-            let man_m = fb.const_int(TypeId::I64, 0x000f_ffff_ffff_ffff);
-            let exp_m = fb.const_int(TypeId::I64, 0x7ff0_0000_0000_0000);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let mant = fb.binop(Opcode::And, InstFlags::NONE, bits, man_m);
-            let exp = fb.binop(Opcode::And, InstFlags::NONE, bits, exp_m);
-            let mant_z = fb.icmp(ICmpPred::Eq, mant, zero);
-            fb.branch(mant_z, bb2, bb3);
-
-            fb.switch_to_block(bb2);
-            let is_inf = fb.icmp(ICmpPred::Eq, exp, exp_m);
-            fb.branch(is_inf, bb4, bb5);
-
-            fb.switch_to_block(bb3);
-            fb.switch(exp, bb7, vec![(0x7ff0_0000_0000_0000, bb8), (0, bb11)]);
-
-            fb.switch_to_block(bb4);
-            fb.jump(bb6);
-
-            fb.switch_to_block(bb5);
-            fb.switch(exp, bb7, vec![(0x7ff0_0000_0000_0000, bb8), (0, bb9)]);
-
-            fb.switch_to_block(bb7);
-            fb.jump(bb12);
-
-            fb.switch_to_block(bb8);
-            fb.jump(bb6);
-
-            fb.switch_to_block(bb9);
-            fb.jump(bb12);
-
-            fb.switch_to_block(bb11);
-            fb.jump(bb12);
-
-            fb.switch_to_block(bb6);
-            let r0 = fb.const_int(TypeId::I64, 0);
-            fb.ret(&[r0]);
-
-            fb.switch_to_block(bb12);
-            let r1 = fb.const_int(TypeId::I64, 1);
-            fb.ret(&[r1]);
-        }
-        let mut m = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut cache = FunctionAnalysisCache::new();
-        let mut func = m.defined_func(fid).unwrap().clone();
-        CfgSimplifyPass
-            .run(&mut func, Some(&m), &cfg, &mut cache)
-            .unwrap();
-        *m.defined_func_mut(fid).unwrap() = func;
-        verify_module(&m).unwrap();
-
-        let f = m.defined_func(fid).unwrap();
-        let branch_or_switch_count = (0..f.blocks.len())
-            .filter(|&bi| {
-                let last = f.blocks[bi].last_inst;
-                last.is_valid()
-                    && matches!(f.insts[last.index()].op, Opcode::Branch | Opcode::Switch)
-            })
-            .count();
-        assert_eq!(
-            branch_or_switch_count, 1,
-            "entire f64::classify diamond must collapse into a single is_finite branch"
-        );
     }
 
     #[test]

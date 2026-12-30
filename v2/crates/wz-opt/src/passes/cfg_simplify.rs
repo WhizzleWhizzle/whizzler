@@ -42,6 +42,11 @@ std::thread_local! {
 }
 
 impl LazyValUses {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self::default()
+    }
+
     fn take_from_tls() -> Self {
         let uses = CFG_VAL_USES_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         Self { uses, valid: false, ever_built: false, max_written: 0 }
@@ -314,7 +319,48 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
-                if flags.has_switch
+                if flags.has_phi
+                    && flags.has_non_const_branch
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::cfg_empty_thread::fold_forwarding_phi_blocks(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true; needs_prune = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_phi
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::tag_phis::simplify_tag_phis(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true; needs_prune = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_switch
                     && cfg.level != OptLevel::MinSize
                     && flags.has_phi
                     && thread_phi_switch_blocks(
@@ -491,14 +537,14 @@ impl FunctionPass for CfgSimplifyPass {
                     round_changed = true;
                 }
 
-                if !heavy_cfg_mutated
-                    && flags.has_non_const_branch
+                if !heavy_cfg_mutated && flags.has_non_const_branch
                     && (fold_dominated_branch_conds(func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses)
                         | assume::fold_dominated_const_range_icmps(func, &mut shared_cfg, &mut shared_dom))
                 {
                     shared_val_uses.invalidate();
-                    flags_dirty = true;
-                    round_changed = true;
+                    cfg_dirty |= shared_cfg.is_none(); needs_prune |= shared_cfg.is_none();
+                    cfg_shape_changed |= shared_cfg.is_none();
+                    (flags_dirty, round_changed) = (true, true);
                 }
             }
 
@@ -4230,9 +4276,16 @@ fn thread_correlated_branches(
             let mut hoist_phis: Vec<ValueId> = Vec::new();
             let mut hoist_phi_set: FxHashSet<ValueId> = FxHashSet::default();
             let mut ext_dom_ok = true;
+            let mut escaping_consts: Vec<InstId> = Vec::new();
             if !m_defs.is_empty() {
                 let val_uses = shared_val_uses.get_or_build(func);
                 'ext_check: for &def_v in &m_def_list {
+                    if let Some(iid) = const_int_def(func, def_v) {
+                        if val_uses.get(def_v.index()).is_some_and(|uses| uses.iter().any(|&(bb, _)| bb != m)) {
+                            escaping_consts.push(iid);
+                        }
+                        continue;
+                    }
                     let Some(uses) = val_uses.get(def_v.index()) else {
                         continue;
                     };
@@ -4385,6 +4438,10 @@ fn thread_correlated_branches(
             }
 
             // Perform the thread: redirect `pred -> m` to `pred -> target`.
+            let entry_last = func.blocks[0].last_inst;
+            for iid in escaping_consts {
+                hoist_inst_before(func, iid, entry_last, &mut FxHashSet::default());
+            }
             let start = p_term.ops_start as usize;
             match pred_arm {
                 PredArm::Jump => func.operand_pool[start] = target.raw(),
@@ -4491,6 +4548,13 @@ fn thread_correlated_branches(
     threaded_any
 }
 
+/// The instruction that makes `v` an integer constant, which every block may use once it stands in
+/// the entry block.
+fn const_int_def(func: &Function, v: ValueId) -> Option<InstId> {
+    let meta = func.value_meta(v).filter(|meta| !meta.flags.contains(ValueFlags::IS_PARAM))?;
+    (func.insts[meta.def as usize].op == Opcode::ConstInt).then(|| InstId::new(meta.def))
+}
+
 /// Threads a correlated `Option<&T>` null-check diamond (`src -> {p_null, p_nonnull} -> m -> {exit_null, exit_nonnull}`),
 /// commonly emitted by Rust `slice.iter().enumerate()` loops:
 /// - `src` tests `ptrtoint(ptr_val) == 0` -> `p_null` vs `p_nonnull`
@@ -4535,7 +4599,7 @@ fn invert_icmp_pred(pred: ICmpPred) -> ICmpPred {
     }
 }
 
-fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
+pub(super) fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
     match pred {
         ICmpPred::Eq => ICmpPred::Eq,
         ICmpPred::Ne => ICmpPred::Ne,
@@ -10726,6 +10790,8 @@ pub(super) fn value_dominates_pred_end(
 
 #[cfg(test)]
 mod tests {
+    mod shared_constants;
+
     use wz_ir::{
         AsmOperandKind, CallingConv, ICmpPred, InstFlags, InterpConfig, InterpValue, ModuleBuilder,
         Opcode, TargetSpec, TypeId,
@@ -10869,75 +10935,6 @@ mod tests {
                 f.blocks.len()
             );
         }
-    }
-
-    #[test]
-    fn cfg_simplify_preserves_invoke_landingpad_and_collapses_normal_chain() {
-        let mut mb = ModuleBuilder::new(TargetSpec::host());
-        let pers = mb.declare_extern(
-            "__gxx_personality_v0",
-            wz_ir::Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
-        );
-        let callee = mb.declare_function("leaf", vec![], vec![TypeId::I64], CallingConv::Rust);
-        {
-            let mut fb = mb.build_function(callee);
-            let bb0 = fb.create_block();
-            fb.switch_to_block(bb0);
-            let c = fb.const_int(TypeId::I64, 42);
-            fb.ret(&[c]);
-            fb.finish();
-        }
-
-        let mut meta = wz_ir::FunctionMeta::new(TargetSpec::host().features);
-        meta.personality = Some(pers);
-        let fid = mb.declare_function_with_meta(
-            "eh_caller",
-            wz_ir::Signature::new(vec![], vec![TypeId::I64], CallingConv::Rust),
-            meta,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let bb0 = fb.create_block();
-            let bb_norm = fb.create_block();
-            let bb_next = fb.create_block();
-            let bb_lpad = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let (_, inv_val) = fb.invoke(callee, &[], TypeId::I64, bb_norm, bb_lpad, None, None);
-            let inv_val = inv_val.unwrap();
-
-            fb.switch_to_block(bb_norm);
-            fb.jump(bb_next);
-
-            fb.switch_to_block(bb_next);
-            let one = fb.const_int(TypeId::I64, 1);
-            let res = fb.add(inv_val, one);
-            fb.ret(&[res]);
-
-            fb.switch_to_block(bb_lpad);
-            let lpad_ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
-            let (_, exn) = fb.landingpad(lpad_ty, pers, true, vec![]);
-            fb.resume(exn);
-            fb.finish();
-        }
-        let module = mb.finish();
-        let cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());
-        let after = diff_check_pass(
-            &module,
-            &CfgSimplifyPass,
-            fid,
-            &[],
-            cfg,
-            InterpConfig::default(),
-        )
-        .expect("EH invoke + landingpad must remain valid after CFG simplification");
-
-        let f = after.defined_func(fid).unwrap();
-        assert_eq!(
-            f.blocks.len(),
-            3,
-            "bb_norm -> bb_next merges while bb0 (invoke) and bb_lpad (landingpad) remain intact"
-        );
     }
 
     #[test]

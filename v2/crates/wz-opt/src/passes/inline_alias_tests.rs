@@ -37,8 +37,7 @@ bb0:
 "#;
     let mut m = wz_ir::parse_module(text).unwrap_or_else(|err| panic!("{err:?}"));
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-    let mut pipe =
-        OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
     pipe.add_module_pass(InlinePass);
     pipe.add_function_pass(GvnPass);
     pipe.run_module(&mut m, None).unwrap();
@@ -49,7 +48,10 @@ bb0:
         .count();
 
     assert!(caller.has_alias_scopes(), "the call was not inlined");
-    assert_eq!(loads, 3, "the copied value was taken for the zero before it");
+    assert_eq!(
+        loads, 3,
+        "the copied value was taken for the zero before it"
+    );
 }
 
 /// The second access may go to the parameter or to a place that has nothing to do with it, so
@@ -79,8 +81,7 @@ bb0:
 "#;
     let mut m = wz_ir::parse_module(text).unwrap_or_else(|err| panic!("{err:?}"));
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-    let mut pipe =
-        OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
     pipe.add_module_pass(InlinePass);
     pipe.add_function_pass(GvnPass);
     pipe.run_module(&mut m, None).unwrap();
@@ -137,7 +138,9 @@ fn scoped_noalias_survives_inlining_for_gvn_and_dse() {
         let p_src = b.load(ctx, TypeId::PTR, 8);
         let ctx8 = b.ptr_offset(ctx, c8);
         let p_dst = b.load(ctx8, TypeId::PTR, 8);
-        let res = b.call(helper, &[p_src, p_dst], TypeId::I64, None, None).unwrap();
+        let res = b
+            .call(helper, &[p_src, p_dst], TypeId::I64, None, None)
+            .unwrap();
         b.ret(&[res]);
         b.finish();
     }
@@ -166,8 +169,14 @@ fn scoped_noalias_survives_inlining_for_gvn_and_dse() {
         .flat_map(|bi| cf.block_insts(wz_ir::BlockId::from_usize(bi)))
         .filter(|&i| cf.insts[i.index()].op == Opcode::Store)
         .count();
-    assert_eq!(i64_loads, 1, "GVN must forward *src across noalias store to *dst");
-    assert_eq!(i64_stores, 1, "DSE must eliminate overwritten store to *dst across *src load");
+    assert_eq!(
+        i64_loads, 1,
+        "GVN must forward *src across noalias store to *dst"
+    );
+    assert_eq!(
+        i64_stores, 1,
+        "DSE must eliminate overwritten store to *dst across *src load"
+    );
 }
 
 #[test]
@@ -572,7 +581,9 @@ fn inlines_17inst_guarded_rawvec_drop_and_36inst_hint_pure_leaf_at_default_tier(
         "36-inst inline_hint leaf must inline into multi-caller Default site; calls={remaining_calls:?}"
     );
     assert!(
-        !remaining_calls.iter().any(|n| n.contains("RawVecDrop4drop")),
+        !remaining_calls
+            .iter()
+            .any(|n| n.contains("RawVecDrop4drop")),
         "17-inst guarded RawVec::drop must inline into >40-inst caller; calls={remaining_calls:?}"
     );
 }
@@ -803,9 +814,7 @@ fn inlines_hot_cold_call_leaf_like_put_bits_and_pure_66_inst_hint_leaf() {
             }
             let cd = cf.aux_calls.get(inst.aux as usize)?;
             match cd.target {
-                wz_ir::CallTarget::Direct(fid) => m
-                    .defined_func(fid)
-                    .map(|f| f.name.clone()),
+                wz_ir::CallTarget::Direct(fid) => m.defined_func(fid).map(|f| f.name.clone()),
                 _ => None,
             }
         })
@@ -961,7 +970,13 @@ fn accepts_local_sret_consumer_const_sret_alloc_ctor_and_tiny_leaf_fn() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let mut mb = ModuleBuilder::new(target);
     let mut sret_sig = wz_ir::Signature::new(
-        vec![TypeId::PTR, TypeId::I64, TypeId::I64, TypeId::I64, TypeId::I64],
+        vec![
+            TypeId::PTR,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+            TypeId::I64,
+        ],
         vec![],
         CallingConv::Rust,
     );
@@ -984,26 +999,116 @@ fn accepts_local_sret_consumer_const_sret_alloc_ctor_and_tiny_leaf_fn() {
     assert!(super::is_tiny_call_free_leaf_fn(f));
     // Multi-const small sret alloc ctor (e.g. `RawVecInner::try_allocate_in`).
     assert!(super::is_hot_leaf_or_alloc_ctor(
-        f, true, crate::Tier::Default, false, false, false, false, false, true, false,
-        false, false, false, true, true, 3, 2, 68, 110, 1100,
+        f,
+        true,
+        crate::Tier::Default,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        3,
+        2,
+        68,
+        110,
+        1100,
     ));
     assert!(!super::is_hot_leaf_or_alloc_ctor(
-        f, true, crate::Tier::Default, false, false, false, false, false, true, false,
-        false, false, false, true, true, 2, 2, 68, 110, 1100,
+        f,
+        true,
+        crate::Tier::Default,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        2,
+        2,
+        68,
+        110,
+        1100,
     ));
     // Hot crate-local small-loop sret consumer (e.g. `Captures::extract<4>`).
     assert!(super::is_hot_leaf_or_alloc_ctor(
-        f, true, crate::Tier::Hot, false, false, false, false, false, true, false,
-        false, false, true, true, true, 0, 2, 120, 240, 1400,
+        f,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+        true,
+        0,
+        2,
+        120,
+        240,
+        1400,
     ));
     assert!(!super::is_hot_leaf_or_alloc_ctor(
-        f, true, crate::Tier::Hot, false, false, false, false, false, true, false,
-        false, false, true, true, true, 0, 3, 120, 240, 1400,
+        f,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+        true,
+        0,
+        3,
+        120,
+        240,
+        1400,
     ));
     f.meta.linkage = Linkage::External;
     assert!(!super::is_hot_leaf_or_alloc_ctor(
-        f, true, crate::Tier::Hot, false, false, false, false, false, true, false,
-        false, false, true, true, true, 0, 2, 120, 240, 1400,
+        f,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        true,
+        true,
+        0,
+        2,
+        120,
+        240,
+        1400,
     ));
     // Call-free loop-free multi-block value-returning local-slot cursor helper
     // (e.g. `httparse::parse_version`).
@@ -1032,32 +1137,113 @@ fn accepts_local_sret_consumer_const_sret_alloc_ctor_and_tiny_leaf_fn() {
     let pm = parse_mb.finish();
     let pf = pm.defined_func(pid).unwrap();
     assert!(super::is_hot_leaf_or_alloc_ctor(
-        pf, true, crate::Tier::Default, false, false, false, false, false, false, false,
-        false, false, false, false, true, 0, 0, 125, 160, 700,
+        pf,
+        true,
+        crate::Tier::Default,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+        0,
+        125,
+        160,
+        700,
     ));
     assert!(!super::is_hot_leaf_or_alloc_ctor(
-        pf, true, crate::Tier::Default, false, false, false, false, false, true, false,
-        false, false, false, false, true, 0, 1, 125, 160, 700,
+        pf,
+        true,
+        crate::Tier::Default,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        0,
+        1,
+        125,
+        160,
+        700,
     ));
 }
 
 #[test]
 fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-    assert!(super::single_caller_default_ok(180, 320, 2000, false, false, false));
-    assert!(!super::single_caller_default_ok(181, 320, 2000, false, false, false));
-    assert!(!super::single_caller_default_ok(180, 320, 2401, false, false, false));
+    assert!(super::single_caller_default_ok(
+        180, 320, 2000, false, false, false
+    ));
+    assert!(!super::single_caller_default_ok(
+        181, 320, 2000, false, false, false
+    ));
+    assert!(!super::single_caller_default_ok(
+        180, 320, 2401, false, false, false
+    ));
     assert!(super::is_small_wrapper_hint_callee(
-        true, crate::Tier::Hot, false, false, false, false, false, true, false, true, false,
-        1, 180, 320, 2000,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        1,
+        180,
+        320,
+        2000,
     ));
     assert!(!super::is_small_wrapper_hint_callee(
-        true, crate::Tier::Hot, false, false, false, false, false, true, false, true, false,
-        2, 180, 320, 2000,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        2,
+        180,
+        320,
+        2000,
     ));
     assert!(!super::is_small_wrapper_hint_callee(
-        true, crate::Tier::Hot, false, false, false, false, true, true, false, false, false,
-        1, 69, 282, 2000,
+        true,
+        crate::Tier::Hot,
+        false,
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+        false,
+        false,
+        1,
+        69,
+        282,
+        2000,
     ));
 
     let mut mb = ModuleBuilder::new(target);
@@ -1065,48 +1251,72 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
         "ext_slow_wb1",
         wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
     );
-    let add_loop_caller = |mb: &mut ModuleBuilder, name: &str, pad: usize, callee: wz_ir::FuncId| {
-        let cid = mb.declare_function(name, vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
-        let mut b = mb.build_function(cid);
-        let mut acc = b.param(0);
-        let [b0, hdr, body, exit] = std::array::from_fn(|_| b.create_block());
-        b.switch_to_block(b0);
-        let (c0, c1) = (b.const_int(TypeId::I64, 0), b.const_int(TypeId::I64, 1));
-        for _ in 0..pad { acc = b.add(acc, c1); }
-        b.jump(hdr);
-        b.switch_to_block(hdr);
-        let ((ip, iv), (ap, av)) = (b.phi(TypeId::I64, &[(b0, c0)]), b.phi(TypeId::I64, &[(b0, acc)]));
-        let more = b.icmp(ICmpPred::Ult, iv, acc);
-        b.branch(more, body, exit);
-        b.switch_to_block(body);
-        let nv = b.call(callee, &[av], TypeId::I64, None, None).unwrap();
-        let ni = b.add(iv, c1);
-        b.add_phi_incoming(ip, body, ni);
-        b.add_phi_incoming(ap, body, nv);
-        b.jump(hdr);
-        b.switch_to_block(exit);
-        b.ret(&[av]);
-        b.finish();
-        cid
-    };
+    let add_loop_caller =
+        |mb: &mut ModuleBuilder, name: &str, pad: usize, callee: wz_ir::FuncId| {
+            let cid = mb.declare_function(
+                name,
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let mut b = mb.build_function(cid);
+            let mut acc = b.param(0);
+            let [b0, hdr, body, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(b0);
+            let (c0, c1) = (b.const_int(TypeId::I64, 0), b.const_int(TypeId::I64, 1));
+            for _ in 0..pad {
+                acc = b.add(acc, c1);
+            }
+            b.jump(hdr);
+            b.switch_to_block(hdr);
+            let ((ip, iv), (ap, av)) = (
+                b.phi(TypeId::I64, &[(b0, c0)]),
+                b.phi(TypeId::I64, &[(b0, acc)]),
+            );
+            let more = b.icmp(ICmpPred::Ult, iv, acc);
+            b.branch(more, body, exit);
+            b.switch_to_block(body);
+            let nv = b.call(callee, &[av], TypeId::I64, None, None).unwrap();
+            let ni = b.add(iv, c1);
+            b.add_phi_incoming(ip, body, ni);
+            b.add_phi_incoming(ap, body, nv);
+            b.jump(hdr);
+            b.switch_to_block(exit);
+            b.ret(&[av]);
+            b.finish();
+            cid
+        };
 
     // 1A: single-caller internal closure (~143 non-cold insts) called in a 1500-inst builder loop.
-    let s0_closure = mb.declare_function("finish_build_s0_0_like", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    let s0_closure = mb.declare_function(
+        "finish_build_s0_0_like",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
     {
         let mut b = mb.build_function(s0_closure);
         let mut acc = b.param(0);
         let bb = b.create_block();
         b.switch_to_block(bb);
         let c1 = b.const_int(TypeId::I64, 1);
-        for _ in 0..140 { acc = b.add(acc, c1); }
+        for _ in 0..140 {
+            acc = b.add(acc, c1);
+        }
         let r = b.call(ext_slow, &[acc], TypeId::I64, None, None).unwrap();
         b.ret(&[r]);
         b.finish();
     }
-    let builder_caller = add_loop_caller(&mut mb, "finish_build_both_starts_like", 1500, s0_closure);
+    let builder_caller =
+        add_loop_caller(&mut mb, "finish_build_both_starts_like", 1500, s0_closure);
 
     // 1B: call-free loop-free leaf (43 non-cold, 106 total) -> inlines in loop, stays out at Default.
-    let raw_str_leaf = mb.declare_function("source_get_raw_str_like", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+    let raw_str_leaf = mb.declare_function(
+        "source_get_raw_str_like",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
     {
         let mut b = mb.build_function(raw_str_leaf);
         let mut x = b.param(0);
@@ -1117,25 +1327,38 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
         let bad = b.icmp(ICmpPred::Eq, x, c0);
         b.branch(bad, b_cold, b_ok);
         b.switch_to_block(b_ok);
-        for _ in 0..40 { x = b.add(x, c1); }
+        for _ in 0..40 {
+            x = b.add(x, c1);
+        }
         b.ret(&[x]);
         b.switch_to_block(b_cold);
         let mut cx = b.param(0);
-        for _ in 0..60 { cx = b.add(cx, c1); }
+        for _ in 0..60 {
+            cx = b.add(cx, c1);
+        }
         let _ = cx;
         b.unreachable();
         b.finish();
     }
     let mut def_raw_callers = Vec::new();
     for ci in 0..2usize {
-        let cid = mb.declare_function(format!("toml_def_caller_{ci}"), vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let cid = mb.declare_function(
+            format!("toml_def_caller_{ci}"),
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
         let mut b = mb.build_function(cid);
         let mut acc = b.param(0);
         let bb = b.create_block();
         b.switch_to_block(bb);
         let c1 = b.const_int(TypeId::I64, 1);
-        for _ in 0..400 { acc = b.add(acc, c1); }
-        let r = b.call(raw_str_leaf, &[acc], TypeId::I64, None, None).unwrap();
+        for _ in 0..400 {
+            acc = b.add(acc, c1);
+        }
+        let r = b
+            .call(raw_str_leaf, &[acc], TypeId::I64, None, None)
+            .unwrap();
         b.ret(&[r]);
         b.finish();
         def_raw_callers.push(cid);
@@ -1144,12 +1367,21 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
 
     // 1C: `#[inline]` local-slot 1-call helpers in 2000-inst callers (fast-ret inlines, non-fast-ret stays out).
     let build_slot_helper = |mb: &mut ModuleBuilder, name: &str, fast_ret: bool| {
-        let fid = mb.declare_function(name, vec![TypeId::PTR, TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let fid = mb.declare_function(
+            name,
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
         let mut b = mb.build_function(fid);
         let (p, mut x) = (b.param(0), b.param(1));
         let b0 = b.create_block();
         b.switch_to_block(b0);
-        let (c0, c1, v) = (b.const_int(TypeId::I64, 0), b.const_int(TypeId::I64, 1), b.load(p, TypeId::I64, 8));
+        let (c0, c1, v) = (
+            b.const_int(TypeId::I64, 0),
+            b.const_int(TypeId::I64, 1),
+            b.load(p, TypeId::I64, 8),
+        );
         if fast_ret {
             let [bf, bs] = std::array::from_fn(|_| b.create_block());
             let empty = b.icmp(ICmpPred::Eq, v, c0);
@@ -1158,7 +1390,9 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
             b.ret(&[c0]);
             b.switch_to_block(bs);
         }
-        for _ in 0..75 { x = b.add(x, c1); }
+        for _ in 0..75 {
+            x = b.add(x, c1);
+        }
         let r = b.call(ext_slow, &[x], TypeId::I64, None, None).unwrap();
         b.ret(&[r]);
         b.finish();
@@ -1168,17 +1402,31 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
     let no_fast_ret_slot = build_slot_helper(&mut mb, "header_get2_no_fast_ret", false);
     let mut big_slot_callers = Vec::new();
     for ci in 0..2usize {
-        let cid = mb.declare_function(format!("http_big_caller_{ci}"), vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let cid = mb.declare_function(
+            format!("http_big_caller_{ci}"),
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
         let mut b = mb.build_function(cid);
         let mut acc = b.param(0);
         let bb = b.create_block();
         b.switch_to_block(bb);
-        let sp = { let s = b.create_slot(8, 8); b.addr_of_slot(s) };
+        let sp = {
+            let s = b.create_slot(8, 8);
+            b.addr_of_slot(s)
+        };
         b.store(sp, acc, 8);
         let c1 = b.const_int(TypeId::I64, 1);
-        for _ in 0..2000 { acc = b.add(acc, c1); }
-        let a = b.call(fast_ret_slot, &[sp, acc], TypeId::I64, None, None).unwrap();
-        let r = b.call(no_fast_ret_slot, &[sp, a], TypeId::I64, None, None).unwrap();
+        for _ in 0..2000 {
+            acc = b.add(acc, c1);
+        }
+        let a = b
+            .call(fast_ret_slot, &[sp, acc], TypeId::I64, None, None)
+            .unwrap();
+        let r = b
+            .call(no_fast_ret_slot, &[sp, a], TypeId::I64, None, None)
+            .unwrap();
         b.ret(&[r]);
         b.finish();
         big_slot_callers.push(cid);
@@ -1208,9 +1456,24 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
                 ))
         })
     };
-    assert!(!calls_in(builder_caller, "finish_build_s0_0_like"), "1A closure must inline");
-    assert!(!calls_in(loop_raw_caller, "source_get_raw_str_like"), "1B loop leaf must inline");
-    assert!(calls_in(def_raw_callers[0], "source_get_raw_str_like"), "1B default >36 stays out");
-    assert!(!calls_in(big_slot_callers[0], "header_get2_fast_ret"), "1C fast-ret must inline");
-    assert!(calls_in(big_slot_callers[0], "header_get2_no_fast_ret"), "1C no-fast-ret stays out");
+    assert!(
+        !calls_in(builder_caller, "finish_build_s0_0_like"),
+        "1A closure must inline"
+    );
+    assert!(
+        !calls_in(loop_raw_caller, "source_get_raw_str_like"),
+        "1B loop leaf must inline"
+    );
+    assert!(
+        calls_in(def_raw_callers[0], "source_get_raw_str_like"),
+        "1B default >36 stays out"
+    );
+    assert!(
+        !calls_in(big_slot_callers[0], "header_get2_fast_ret"),
+        "1C fast-ret must inline"
+    );
+    assert!(
+        calls_in(big_slot_callers[0], "header_get2_no_fast_ret"),
+        "1C no-fast-ret stays out"
+    );
 }

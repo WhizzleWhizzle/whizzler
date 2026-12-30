@@ -35,6 +35,12 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+mod slot_uses;
+use slot_uses::inst_uses_slot_real;
+
+mod fresh_slots;
+
+use fresh_slots::FreshSlots;
 #[path = "dce_dse/vec_fwd.rs"]
 mod vec_fwd;
 
@@ -319,7 +325,7 @@ fn run_dse(
         }
     }
 
-    if eliminate_local_overwritten_stores(func, module, effects, &origins.escapes, ptr_bytes) {
+    if eliminate_local_overwritten_stores(func, module, effects, &origins, ptr_bytes) {
         changed = true;
     }
 
@@ -1251,28 +1257,6 @@ fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> 
     true
 }
 
-/// Returns `true` if `inst` touches `slot` beyond pure pointer derivation or lifetime markers.
-#[inline]
-fn inst_uses_slot_real(func: &Function, inst: &wz_ir::Inst, origins: &EscapeAndOrigins, slot: SlotId) -> bool {
-    if matches!(
-        inst.op,
-        Opcode::AddrOfSlot
-            | Opcode::PtrOffset
-            | Opcode::Bitcast
-            | Opcode::LifetimeStart
-            | Opcode::LifetimeEnd
-    ) {
-        return false;
-    }
-    let mut hit = false;
-    for_each_inst_value_use(func, inst, |v| {
-        if !hit && v.is_valid() && origins.val_slots.contains(v.index(), slot) {
-            hit = true;
-        }
-    });
-    hit
-}
-
 /// Local slot-to-slot NRVO: eliminates large (`>= 32B`) full-slot `Memcpy`/`Memmove(dst_s, src_s, sz)`
 /// when `src_s` and `dst_s` have strictly sequential, non-overlapping lifetimes proved by CFG
 /// reachability (`dst_s` is never used on any path from entry before or bypassing `copy_iid`, and
@@ -1836,9 +1820,10 @@ fn eliminate_local_overwritten_stores(
     func: &mut Function,
     module: Option<&Module>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    escapes: &[EscapeKind],
+    origins: &EscapeAndOrigins,
     ptr_bytes: u32,
 ) -> bool {
+    let escapes = &origins.escapes[..];
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut all_dead: Vec<InstId> = Vec::new();
     let mut slot_kills: FxHashMap<SlotId, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
@@ -1862,6 +1847,7 @@ fn eliminate_local_overwritten_stores(
         insts.extend(func.block_insts(bb));
         slot_kills.clear();
         other_kills.clear();
+        let fresh = FreshSlots::in_block(func, &insts, origins);
 
         let retain_queue = |queue: &mut VecDeque<(ValueId, u64, InstId)>, cache: &FxHashMap<ValueId, PtrDecomp>, read_iid: InstId, read_ptr: ValueId, read_sz: u64| -> bool {
             queue.retain(|&(kp, ksz, kiid)| {
@@ -1879,7 +1865,11 @@ fn eliminate_local_overwritten_stores(
                     if let Some(q) = slots.get_mut(&rs) && !retain_queue(q, cache, read_iid, read_ptr, read_sz) { slots.remove(&rs); }
                 }
                 Some(BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_) | BaseObj::HeapAlloc(_)) => {}
-                _ => slots.retain(|_, q| retain_queue(q, cache, read_iid, read_ptr, read_sz)),
+                _ => slots.retain(|&slot, q| {
+                    read_base.is_some_and(|rb| {
+                        fresh.is_unreachable_from(func, read_iid, rb, BaseObj::Slot(slot))
+                    }) || retain_queue(q, cache, read_iid, read_ptr, read_sz)
+                }),
             }
             others.retain(|&base, q| {
                 if let Some(rb) = read_base && bases_provably_disjoint(rb, base) { return true; }

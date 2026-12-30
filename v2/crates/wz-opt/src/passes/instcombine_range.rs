@@ -4,7 +4,8 @@
 //! 2. Dominating-range & signed-lower-bound sentinel `Select(cond, expr, neg) >=s 0` folding
 //!    (covering `Sub(x, c)` under `x >=s c` and `SRem(x, k) >s 0 => x >=s 1`) plus same-depth
 //!    single-use `ICmp` sinking before `Branch`.
-//! 3. Bit-exact associative loop-carried `SMax`/`SMin`/`UMax`/`UMin` reassociation and
+//! 3. Sign-extending round trips `AShr(Shl(x, n), n)` of a value that already fits -> `x`.
+//! 4. Bit-exact associative loop-carried `SMax`/`SMin`/`UMax`/`UMin` reassociation and
 //!    pure loop-backedge `Load` sinking past its paired `Phi`'s last use.
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,8 +22,16 @@ use crate::passes::util::{
 
 use super::{PM_BITCAST, PM_BRANCH, PM_ICMP, PM_PHI, PM_SELECT, PM_SREM_SDIV, def_inst_id, replace_uses_dominated_by, sign_extend_u128};
 
+#[path = "instcombine_range/int_minmax.rs"]
+mod int_minmax;
+use int_minmax::{match_int_minmax, depends_on_val_in_block};
+
+#[path = "instcombine_range/sign_round_trip.rs"]
+mod sign_round_trip;
+
 pub(super) fn run(func: &mut Function, analyses: &mut FunctionAnalysisCache, mut mask: u16) -> bool {
     let mut changed = false;
+    if sign_round_trip::fold(func) { changed = true; mask = u16::MAX; }
     if (mask & PM_BITCAST) != 0 && fold_const_fp_bitcasts(func) { changed = true; mask = u16::MAX; }
     if (mask & PM_SREM_SDIV) != 0 && fold_dom_srem_sdiv_pow2(func, analyses) { changed = true; mask = u16::MAX; }
     if (mask & (PM_ICMP | PM_SELECT)) == (PM_ICMP | PM_SELECT) && fold_select_neg_sge_zero_dom(func) { changed = true; mask = u16::MAX; }
@@ -823,6 +832,41 @@ fn eval_signed_interval(
                     None
                 }
             }
+            Opcode::AShr if ops.len() >= 2 => const_int_of(func, ValueId::new(ops[1]))
+                .filter(|&(sh, _)| sh < u128::from(w))
+                .map(|(sh, _)| {
+                    let x = ValueId::new(ops[0]);
+                    let (lo, hi) = eval_signed_interval(func, x, w, bounds, depth - 1)
+                        .unwrap_or((s_min, s_max));
+                    (lo >> sh, hi >> sh)
+                }),
+            Opcode::SRem if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let whole = (s_min, s_max);
+                let (alo, ahi) =
+                    eval_signed_interval(func, a, w, bounds, depth - 1).unwrap_or(whole);
+                let (blo, bhi) =
+                    eval_signed_interval(func, b, w, bounds, depth - 1).unwrap_or(whole);
+                let largest = (blo.abs().max(bhi.abs()) - 1).max(0);
+                Some((alo.clamp(-largest, 0), ahi.clamp(0, largest)))
+            }
+            Opcode::Select if ops.len() >= 3 => {
+                let arm = |value: u32, taken: bool| {
+                    let mut bounds = bounds.clone();
+                    collect_signed_bounds_from_cond(
+                        func,
+                        ValueId::new(ops[0]),
+                        taken,
+                        w,
+                        2,
+                        &mut bounds,
+                    );
+                    eval_signed_interval(func, ValueId::new(value), w, &bounds, depth - 1)
+                };
+                arm(ops[1], true)
+                    .zip(arm(ops[2], false))
+                    .map(|((lo1, hi1), (lo2, hi2))| (lo1.min(lo2), hi1.max(hi2)))
+            }
             Opcode::ZExt if !ops.is_empty() => func
                 .value_type(ValueId::new(ops[0]))
                 .and_then(|t| t.int_bits())
@@ -1522,81 +1566,6 @@ impl MinMaxOp {
             Self::UMin => ICmpPred::Ult,
         }
     }
-}
-
-/// Recognizes integer `Select(ICmp(pred, a, b), a, b)` (and swapped arm order).
-fn match_int_minmax(
-    func: &Function,
-    sel_iid: InstId,
-) -> Option<(MinMaxOp, InstId, ValueId, ValueId)> {
-    let sel = func.insts[sel_iid.index()];
-    if sel.op != Opcode::Select || !sel.result.is_valid() {
-        return None;
-    }
-    let ty = func.value_type(sel.result)?;
-    ty.int_bits()?;
-    let sops = func.inst_raw_operands(&sel);
-    if sops.len() < 3 {
-        return None;
-    }
-    let (cond, tv, fv) = (
-        ValueId::new(sops[0]),
-        ValueId::new(sops[1]),
-        ValueId::new(sops[2]),
-    );
-    let (cmp_iid, cmp) = def_inst_id(func, cond)?;
-    if cmp.op != Opcode::ICmp {
-        return None;
-    }
-    let pred = ICmpPred::from_u16(cmp.aux)?;
-    let cops = func.inst_raw_operands(&cmp);
-    if cops.len() < 2 {
-        return None;
-    }
-    let (ca, cb) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-    let norm_pred = if (ca, cb) == (tv, fv) {
-        pred
-    } else if (ca, cb) == (fv, tv) {
-        invert_pred(pred)
-    } else {
-        return None;
-    };
-    let kind = match norm_pred {
-        ICmpPred::Sgt | ICmpPred::Sge => MinMaxOp::SMax,
-        ICmpPred::Slt | ICmpPred::Sle => MinMaxOp::SMin,
-        ICmpPred::Ugt | ICmpPred::Uge => MinMaxOp::UMax,
-        ICmpPred::Ult | ICmpPred::Ule => MinMaxOp::UMin,
-        _ => return None,
-    };
-    Some((kind, cmp_iid, tv, fv))
-}
-
-fn depends_on_val_in_block(
-    func: &Function,
-    bb: BlockId,
-    start: ValueId,
-    target: ValueId,
-    depth: u8,
-) -> bool {
-    if start == target {
-        return true;
-    }
-    if depth == 0 {
-        return false;
-    }
-    let Some((iid, inst)) = def_inst_id(func, start) else {
-        return false;
-    };
-    if func.inst_links[iid.index()].block != bb || inst.op == Opcode::Phi {
-        return false;
-    }
-    let mut found = false;
-    for_each_inst_value_use(func, &inst, |u| {
-        if !found && depends_on_val_in_block(func, bb, u, target, depth - 1) {
-            found = true;
-        }
-    });
-    found
 }
 
 /// Optimizes single-block self-loops:

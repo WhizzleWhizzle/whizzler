@@ -124,6 +124,33 @@ pub(super) fn is_sole_caller_dual_sret_leaf(
         && caller_non_cold_insts <= 700
 }
 
+/// Whether inlining `start` can expose another call to `start` through callees that are always
+/// inlined. Recursion that passes through an ordinary function stops there and is fine.
+fn expands_into_itself(module: &Module, start: FuncId) -> bool {
+    let mut seen: FxHashSet<FuncId> = FxHashSet::default();
+    let mut pending = vec![start];
+    while let Some(id) = pending.pop() {
+        let Some(func) = module.defined_func(id) else {
+            continue;
+        };
+        for call in &func.aux_calls {
+            let CallTarget::Direct(target) = call.target else {
+                continue;
+            };
+            if target == start {
+                return true;
+            }
+            let follows = module
+                .defined_func(target)
+                .is_some_and(|f| f.meta.always_inline || is_drop_glue_name(&f.name));
+            if follows && seen.insert(target) {
+                pending.push(target);
+            }
+        }
+    }
+    false
+}
+
 /// Scans `[prev_inst_len..caller.insts.len()]` after an inline site to:
 /// 1. Detect newly exposed allocator calls (`caller_has_local_alloc`).
 /// 2. Enqueue newly exposed hot drop-glue calls (enabling `HeapOptPass`).
@@ -168,7 +195,15 @@ pub(super) fn enqueue_newly_exposed(
         && matches!(level, OptLevel::Default | OptLevel::Aggressive)
         && *feature_unlocked_enqueued < MAX_FEATURE_UNLOCKED_FOLLOWUPS;
 
-    if *caller_has_local_alloc && !check_hot_drops && !check_hot_followups && !check_feature_unlock
+    let check_always = call_site_tier != Tier::Cold
+        && !caller.meta.cold
+        && matches!(level, OptLevel::Default | OptLevel::Aggressive);
+
+    if *caller_has_local_alloc
+        && !check_hot_drops
+        && !check_hot_followups
+        && !check_feature_unlock
+        && !check_always
     {
         return;
     }
@@ -177,6 +212,7 @@ pub(super) fn enqueue_newly_exposed(
     let mut newly_exposed_hot_drops: Vec<(InstId, FuncId)> = Vec::new();
     let mut newly_exposed_hot_calls: Vec<(InstId, FuncId)> = Vec::new();
     let mut newly_unlocked_calls: Vec<(InstId, FuncId)> = Vec::new();
+    let mut newly_exposed_always: Vec<(InstId, FuncId)> = Vec::new();
 
     for raw_idx in prev_inst_len..caller.insts.len() {
         let inst = caller.insts[raw_idx];
@@ -213,6 +249,12 @@ pub(super) fn enqueue_newly_exposed(
                 newly_exposed_hot_calls.push((new_iid, target_fid));
             }
         }
+        if check_always
+            && new_tier != Some(Tier::Cold)
+            && module.defined_func(target_fid).is_some_and(|f| f.meta.always_inline)
+        {
+            newly_exposed_always.push((new_iid, target_fid));
+        }
         if check_feature_unlock
             && new_tier != Some(Tier::Cold)
             && scc_of.get(&target_fid) != scc_of.get(&caller_id)
@@ -242,6 +284,14 @@ pub(super) fn enqueue_newly_exposed(
                 && is_drop_glue_name(&target_fn.name)
                 && pushed_iids.insert(new_iid)
             {
+                call_insts.push(new_iid);
+                *caller_callee_sites.entry(target_fid).or_insert(0) += 1;
+            }
+        }
+    }
+    for (new_iid, target_fid) in newly_exposed_always {
+        if !recursive_funcs.contains(&target_fid) || !expands_into_itself(module, target_fid) {
+            if pushed_iids.insert(new_iid) {
                 call_insts.push(new_iid);
                 *caller_callee_sites.entry(target_fid).or_insert(0) += 1;
             }

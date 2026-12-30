@@ -78,6 +78,7 @@ const INSTCOMBINE_ALWAYS_MASK: [u64; OP_WORDS] = op_mask(&[
     Opcode::PtrToInt,
     Opcode::IntToPtr,
     Opcode::Bitcast,
+    Opcode::PtrOffset,
     Opcode::VecInsertLane,
     Opcode::Trunc,
     Opcode::ZExt,
@@ -860,7 +861,7 @@ pub(crate) fn can_skip_pass(
             !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
                 || optimize_for_size(cfg.level)
                 || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
-                || func.meta.cold
+                || crate::analysis::callgraph::has_cold_body(func)
                 || func.aux_calls.is_empty()
                 || !has_module
                 || !feat.has(Opcode::Call)
@@ -929,7 +930,7 @@ pub(crate) fn can_skip_pass(
         "materialize-cold-blocks" => {
             if !cfg.cold_tier_enabled
                 || !cfg.level.is_optimized()
-                || func.meta.cold
+                || crate::analysis::callgraph::has_cold_body(func)
                 || feat.block_count <= 1
             {
                 return true;

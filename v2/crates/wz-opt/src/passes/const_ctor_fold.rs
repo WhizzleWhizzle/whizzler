@@ -701,7 +701,10 @@ fn run_once(
 ) -> Result<(Vec<u8>, Vec<(usize, AllocId)>, Vec<InterpValue>, Vec<(HeapRec, u64, Vec<u8>)>, Option<u64>), String> {
     ledger_reset(run_two);
     let cfg = InterpConfig { step_fuel: MAX_CTOR_STEP_FUEL, max_call_depth: MAX_CTOR_CALL_DEPTH };
-    let mut interp = Interpreter::new(eval_mod, cfg).with_zero_init_stack_slots(true);
+    // Globals must move between the runs too: a global's address copied through an integer load has
+    // no provenance left, and only a different value in the second run tells it from a constant.
+    let base_addr = if run_two { 0x3000_0000 } else { 0x1000_0000 };
+    let mut interp = Interpreter::new_with_base_addr(eval_mod, cfg, base_addr).with_zero_init_stack_slots(true);
     register_ctor_externs(eval_mod, &mut interp);
 
     if run_two {
@@ -1613,92 +1616,6 @@ pub(crate) fn fold_const_ctors(module: &mut Module) -> Vec<FuncId> {
     mutated
 }
 
-/// At `-O3`, tunes Rust's `RawVecInner::grow_amortized` `MIN_NON_ZERO_CAP` for 1-byte elements
-/// (`String` / `Vec<u8>`) from `8` -> `128` bytes when verified by both `elem_size == 1` and
-/// `elem_size <= 1024` checks, eliminating `8->16->32->64->128` realloc cascades across crates
-/// with zero hot-path overhead and preserving empty `Vec::new()`/`reserve_exact()` semantics.
-pub(super) fn tune_raw_vec_byte_min_cap(module: &mut Module) -> Vec<FuncId> {
-    let mut mutated = Vec::new();
-    for f in &mut module.functions {
-        if f.blocks.is_empty()
-            || !f.name.contains("5alloc7raw_vec")
-            || !f.name.contains("14grow_amortized")
-        {
-            continue;
-        }
-        // Identify parameter `elem_size: I64` tested against both `1` and `1024`.
-        let mut has_1024_cmp: FxHashSet<ValueId> = FxHashSet::default();
-        let mut eq1_conds: FxHashMap<ValueId, (ValueId, bool)> = FxHashMap::default();
-        for bi in 0..f.blocks.len() {
-            for iid in f.block_insts(BlockId::from_usize(bi)) {
-                let inst = f.insts[iid.index()];
-                if inst.op != Opcode::ICmp {
-                    continue;
-                }
-                let ops = f.inst_raw_operands(&inst);
-                if ops.len() < 2 {
-                    continue;
-                }
-                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                let Some(pred) = wz_ir::ICmpPred::from_u16(inst.aux) else {
-                    continue;
-                };
-                if matches!(pred, wz_ir::ICmpPred::Ule | wz_ir::ICmpPred::Ugt | wz_ir::ICmpPred::Ult | wz_ir::ICmpPred::Uge) {
-                    if const_int_of(f, b).is_some_and(|(c, _)| c == 1024) {
-                        has_1024_cmp.insert(a);
-                    } else if const_int_of(f, a).is_some_and(|(c, _)| c == 1024) {
-                        has_1024_cmp.insert(b);
-                    }
-                } else if matches!(pred, wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne) {
-                    let is_eq = pred == wz_ir::ICmpPred::Eq;
-                    if const_int_of(f, b).is_some_and(|(c, _)| c == 1) {
-                        eq1_conds.insert(inst.result, (a, is_eq));
-                    } else if const_int_of(f, a).is_some_and(|(c, _)| c == 1) {
-                        eq1_conds.insert(inst.result, (b, is_eq));
-                    }
-                }
-            }
-        }
-        if has_1024_cmp.is_empty() || eq1_conds.is_empty() {
-            continue;
-        }
-        let mut patch_sites: Vec<(InstId, usize)> = Vec::new();
-        for bi in 0..f.blocks.len() {
-            for iid in f.block_insts(BlockId::from_usize(bi)) {
-                let inst = f.insts[iid.index()];
-                if inst.op != Opcode::Select || f.value_type(inst.result) != Some(TypeId::I64) {
-                    continue;
-                }
-                let ops = f.inst_raw_operands(&inst);
-                if ops.len() < 3 {
-                    continue;
-                }
-                let cond = ValueId::new(ops[0]);
-                let Some(&(es, is_eq)) = eq1_conds.get(&cond) else {
-                    continue;
-                };
-                if !has_1024_cmp.contains(&es) {
-                    continue;
-                }
-                let arm_idx = if is_eq { 1 } else { 2 };
-                if const_int_of(f, ValueId::new(ops[arm_idx])).is_some_and(|(c, _)| c == 8) {
-                    patch_sites.push((iid, arm_idx));
-                }
-            }
-        }
-        if patch_sites.is_empty() {
-            continue;
-        }
-        for (siid, arm_idx) in patch_sites {
-            let c128 = crate::passes::util::insert_const_int_before(f, siid, TypeId::I64, 128);
-            let start = f.insts[siid.index()].ops_start as usize;
-            f.operand_pool[start + arm_idx] = c128.raw();
-        }
-        mutated.push(f.id);
-    }
-    mutated
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1802,6 +1719,73 @@ mod tests {
             let out = interp.run(caller, &[]).unwrap();
             assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::i64(i64::from(b's') + 4)]));
         }
+    }
+
+    #[test]
+    fn keeps_global_addresses_copied_through_integer_loads_out_of_constants() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let text = mb.add_data("TEXT", 1, DataSection::Rodata, b"content-type".to_vec());
+        let vtable = mb.add_data("VTABLE", 8, DataSection::Rodata, vec![0; 16]);
+        let ctor = mb.declare_function("from_static", vec![TypeId::PTR, TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(ctor);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let (sret, sptr, slen) = (b.param(0), b.param(1), b.param(2));
+            let pair = b.addr_of_data(vtable);
+            let words = b.load(pair, TypeId::I128, 8);
+            b.store(sret, words, 8);
+            let mut sum = slen;
+            for i in 0..4 {
+                let at = b.const_int(TypeId::I64, i);
+                let byte_ptr = b.ptr_offset(sptr, at);
+                let byte = b.load(byte_ptr, TypeId::I8, 1);
+                let wide = b.cast(Opcode::ZExt, byte, TypeId::I64);
+                sum = b.add(sum, wide);
+            }
+            let c16 = b.const_int(TypeId::I64, 16);
+            let tail = b.ptr_offset(sret, c16);
+            b.store(tail, sum, 8);
+            b.ret(&[]);
+            b.finish();
+        }
+        let caller = mb.declare_function("call_from_static", vec![], vec![TypeId::PTR], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(caller);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let slot = b.create_slot(24, 8);
+            let sret = b.addr_of_slot(slot);
+            let sp = b.addr_of_data(text);
+            let len = b.const_int(TypeId::I64, 12);
+            b.call(ctor, &[sret, sp, len], TypeId::VOID, None, None);
+            let p = b.load(sret, TypeId::PTR, 8);
+            b.ret(&[p]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(ctor).unwrap().sig.param_attrs = vec![
+            wz_ir::ParamAttrs { kind: wz_ir::ParamKind::SRet, ..Default::default() },
+            wz_ir::ParamAttrs::default(),
+            wz_ir::ParamAttrs::default(),
+        ];
+        for id in [text, vtable] {
+            m.data_objects[id.index()].linkage = Linkage::Private;
+        }
+        m.data_objects[vtable.index()].relocs.push(wz_ir::DataReloc {
+            offset: 0,
+            target: wz_ir::GlobalRef::Data(text),
+            addend: 0,
+            kind: wz_ir::DataRelocKind::AbsPtr,
+        });
+        verify_module(&m).unwrap();
+
+        fold_const_ctors(&mut m);
+        verify_module(&m).unwrap();
+
+        let caller_fn = m.defined_func(caller).unwrap();
+        assert!(!caller_fn.aux_consts.iter().any(|c| matches!(c, ConstData::Int(bits) if *bits >= 0x1000_0000)));
     }
 
     #[test]

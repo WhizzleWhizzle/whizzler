@@ -6,10 +6,14 @@
 //! loops copying a constant/splattable local slot into `base + i * elem_sz`—and
 //! lowers them to a guarded `Opcode::Memset` fast path while keeping exact
 //! zero-trip and overflow-safe semantics. ARM64 can also broadcast a full
-//! integer word when its bytes differ.
+//! integer word when its bytes differ. Loops that copy bytes between disjoint
+//! ranges become `Opcode::Memcpy`.
 
+mod copy;
+mod fresh_copy;
 mod wide;
 
+pub(crate) use fresh_copy::FreshCopyPass;
 use rustc_hash::FxHashSet;
 use wz_ir::{
     BlockId, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId,
@@ -49,6 +53,16 @@ impl FunctionPass for FillMemsetPass {
         {
             return Ok(PreservedAnalyses::ALL);
         }
+        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
+        let mut unchanged = PreservedAnalyses::ALL;
+        if copy::drop_dead_null_exits(func, analyses, ptr_bytes) {
+            unchanged = PreservedAnalyses::NONE;
+            analyses.invalidate(PreservedAnalyses::EFFECTS);
+        }
+        if copy::lower_copy_loops(func, module, analyses) {
+            unchanged = PreservedAnalyses::NONE;
+            analyses.invalidate(PreservedAnalyses::EFFECTS);
+        }
         let has_candidate_loop = analyses.loop_forest(func).loops.iter().any(|lp| {
             lp.children.is_empty()
                 && lp.latches.len() == 1
@@ -62,10 +76,9 @@ impl FunctionPass for FillMemsetPass {
                 })
         });
         if !has_candidate_loop {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(unchanged);
         }
 
-        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let mut fills = Vec::new();
         let mut pair16s = Vec::new();
         let pair16_ok = wide::const_pair16_eligible(func, cfg);
@@ -108,7 +121,7 @@ impl FunctionPass for FillMemsetPass {
                 func.recompute_cfg();
                 return Ok(PreservedAnalyses::NONE);
             }
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(unchanged);
         }
         let mut safe_flags = Vec::with_capacity(fills.len());
         for fill in &fills {

@@ -118,8 +118,7 @@ impl ModulePass for ConstSpecializePass {
         // Fold constant `.rodata`-slice allocating constructors (e.g. `IntoUrlSealed::into_url` /
         // `Url::parse("http://...")`) via bounded two-run differential interpretation so downstream
         // `HeapOptPass` can stack-promote non-escaping allocations and fold `Result::Ok` checks.
-        let mut ctor_mutated = const_ctor_fold::fold_const_ctors(module);
-        ctor_mutated.extend(const_ctor_fold::tune_raw_vec_byte_min_cap(module));
+        let ctor_mutated = const_ctor_fold::fold_const_ctors(module);
         let ctor_changed = !ctor_mutated.is_empty();
         for &fid in &ctor_mutated {
             analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
@@ -644,7 +643,7 @@ fn zero_selector(f: &Function, caller: &Function, args: &[u32]) -> Option<(usize
     .then_some((idx, 0, ty))
 }
 
-fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
+pub(super) fn call_arg_slice<'a>(func: &'a Function, inst: &Inst) -> &'a [u32] {
     let ops = func.inst_raw_operands(inst);
     if inst.op == Opcode::Invoke {
         ops.get(2..).unwrap_or(&[])
@@ -883,7 +882,7 @@ fn param_benefits_from_const(func: &Function, param: ValueId) -> bool {
 /// Collects every defined function whose address may escape (including vtable relocs,
 /// aliases, global_asm, personalities, `AddrOfGlobal(GLOBAL_IS_FUNC)`, `InlineAsm`, and
 /// `LandingPad` clauses) or whose linkage is externally visible.
-fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
+pub(super) fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
     let mut addr_taken: FxHashSet<FuncId> = FxHashSet::default();
     let has_global_asm = !module.global_asm.is_empty();
 

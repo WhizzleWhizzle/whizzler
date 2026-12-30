@@ -205,7 +205,7 @@ pub(super) fn is_slow_block_inst(
 }
 
 pub(super) fn scan_candidate(module: &Module, f: &Function) -> Option<Candidate> {
-    if f.meta.cold
+    if crate::analysis::callgraph::has_cold_body(f)
         || f.meta.no_inline
         || f.sig.variadic
         || f.blocks.len() < 3

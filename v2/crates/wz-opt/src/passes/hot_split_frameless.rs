@@ -181,7 +181,7 @@ fn fits_in_tail_call_arg_regs(
 /// turns the outer loop into a straight-line fast path whose slow branches can then be
 /// tail-call outlined so the hot entry becomes a zero-frame, zero-CSR leaf function.
 fn peel_self_restart_backedge(target: wz_target::TargetSpec, func: &mut Function) -> bool {
-    if func.meta.cold
+    if crate::analysis::callgraph::has_cold_body(func)
         || func.meta.no_inline
         || func.meta.personality.is_some()
         || func.sig.variadic

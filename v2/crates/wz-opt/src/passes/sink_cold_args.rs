@@ -15,7 +15,7 @@ pub(super) fn sink(
     let Some(m) = module else { return changed };
     if cfg.level != OptLevel::Aggressive
         || !matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
-        || f.meta.cold
+        || crate::analysis::callgraph::has_cold_body(f)
         || m.data_objects.is_empty()
     {
         return changed;
@@ -148,7 +148,7 @@ pub(super) fn sink(
 /// uses onto cold-local clones lets instruction selection fold the hot `PtrOffset` completely
 /// into `[base, #imm]` addressing modes, freeing a live register across the entire hot path.
 fn sink_cold_ptr_offsets(f: &mut Function, cfg: &OptPipelineConfig) -> bool {
-    if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive) || f.meta.cold {
+    if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive) || crate::analysis::callgraph::has_cold_body(f) {
         return false;
     }
     let mut uses_by_val: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();

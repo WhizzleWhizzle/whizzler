@@ -2216,8 +2216,8 @@ pub fn compute_module_effects_with_extern_nounwind(
                 wz_ir::Linkage::WeakAny | wz_ir::Linkage::LinkOnceAny
             );
             summaries.insert(fid, FnEffectSummary {
-                readnone: true, readonly: true, nounwind: true, willreturn: !is_recursive && !has_cycle, cannot_panic: true,
-                nocapture_params: vec![true; func.params.len()],
+                readnone: !interposable, readonly: !interposable, nounwind: true, willreturn: !interposable && !is_recursive && !has_cycle, cannot_panic: !interposable,
+                nocapture_params: vec![!interposable; func.params.len()],
                 param_write_end: if interposable { vec![None; func.params.len()] } else { vec![Some(0); func.params.len()] },
                 alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
             });

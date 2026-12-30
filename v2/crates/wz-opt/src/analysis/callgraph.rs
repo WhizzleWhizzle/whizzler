@@ -86,7 +86,7 @@ impl ColdTierMap {
     /// Classifies every basic block of `func` into `Hot`, `Default`, or `Cold`.
     ///
     /// A block is classified as [`Tier::Cold`] if any of the following hold (`06-wz-opt.md` §3.9):
-    /// 1. `func.meta.cold` is set;
+    /// 1. [`has_cold_body`] holds for the function;
     /// 2. `block.cold` is set (or the block belongs to a `Cold` / `EhScope` region);
     /// 3. The block calls a cold, noreturn, panic, or abort callee (or executes `Trap` / noreturn asm);
     /// 4. The block is post-dominated by a block ending in `Unreachable`;
@@ -122,7 +122,7 @@ impl ColdTierMap {
         if n == 0 {
             return Self { tiers: Vec::new() };
         }
-        if func.meta.cold || func.pgo_entry_count == Some(0) {
+        if has_cold_body(func) || func.pgo_entry_count == Some(0) {
             return Self {
                 tiers: vec![Tier::Cold; n],
             };
@@ -438,6 +438,27 @@ fn is_in_cold_or_eh_region(func: &Function, mut region: wz_ir::RegionId) -> bool
         region = reg.parent;
     }
     false
+}
+
+/// Whether the code inside `func` is as rare as a call to it.
+///
+/// `cold` describes the calls to a function: they are laid out away from the hot path and never
+/// inlined into it. A cold function that comes back, by a `Return` or a guaranteed tail call, is
+/// a slow path of a longer computation rather than an error exit. It may run often enough to be
+/// worth telling its own hot paths from its cold ones, so its body is optimised like ordinary
+/// code. A single block has no paths to tell apart.
+pub fn has_cold_body(func: &Function) -> bool {
+    func.meta.cold && (func.blocks.len() < 2 || !comes_back(func))
+}
+
+fn comes_back(func: &Function) -> bool {
+    func.blocks.iter().any(|block| {
+        block.last_inst.is_valid()
+            && matches!(
+                func.insts[block.last_inst.index()].op,
+                Opcode::TailCall | Opcode::Return
+            )
+    })
 }
 
 /// Precomputes the set of all defined and extern `FuncId`s in `module` that are
@@ -836,6 +857,73 @@ mod tests {
         assert_eq!(tiers.tier(unwind_bb), Tier::Cold);
         assert_eq!(tiers.tier(invoke_bb), Tier::Default);
         assert_eq!(tiers.tier(normal_bb), Tier::Default);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Exit {
+        Returns,
+        Traps,
+    }
+
+    /// Builds a function that loops on its parameter and then leaves through `exit`.
+    fn looping_function(is_cold: bool, exit: Exit) -> (Module, FuncId, BlockId) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let mut meta = FunctionMeta::new(target.features);
+        meta.cold = is_cold;
+        let fid = mb.declare_function_with_meta(
+            "looping",
+            Signature::new(vec![TypeId::I1], vec![], CallingConv::Rust),
+            meta,
+        );
+        let header = {
+            let mut fb = mb.build_function(fid);
+            let again = fb.param(0);
+            let entry = fb.create_block();
+            let header = fb.create_block();
+            let done = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.jump(header);
+            fb.switch_to_block(header);
+            fb.branch(again, header, done);
+            fb.switch_to_block(done);
+            match exit {
+                Exit::Returns => fb.ret(&[]),
+                Exit::Traps => fb.unreachable(),
+            };
+            fb.finish();
+            header
+        };
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        (module, fid, header)
+    }
+
+    #[test]
+    fn a_cold_function_that_comes_back_has_an_ordinary_body() {
+        for (is_cold, exit, expect_cold) in [
+            (true, Exit::Returns, false),
+            (true, Exit::Traps, true),
+            (false, Exit::Returns, false),
+            (false, Exit::Traps, false),
+        ] {
+            let (module, fid, _) = looping_function(is_cold, exit);
+            assert_eq!(has_cold_body(module.defined_func(fid).unwrap()), expect_cold);
+        }
+    }
+
+    #[test]
+    fn a_loop_in_a_cold_function_is_hot_only_when_the_function_comes_back() {
+        for (exit, expected) in [(Exit::Returns, Tier::Hot), (Exit::Traps, Tier::Cold)] {
+            let (module, fid, header) = looping_function(true, exit);
+            let func = module.defined_func(fid).unwrap();
+            let cfg = CfgInfo::compute(func);
+            let dom = DomTree::compute(func, &cfg);
+            let pdom = PostDomTree::compute(func, &cfg);
+            let loops = LoopForest::compute(func, &cfg, &dom);
+            let tiers = ColdTierMap::compute(func, Some(&module), &cfg, &pdom, &loops);
+            assert_eq!(tiers.tier(header), expected);
+        }
     }
 
     #[test]

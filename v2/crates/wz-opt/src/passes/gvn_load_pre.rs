@@ -195,6 +195,50 @@ fn plan_hoist_ptr(
     })
 }
 
+fn decides_branch_for_some_pred(
+    func: &Function,
+    replacements: &[Option<ValueId>],
+    bb: BlockId,
+    loaded: ValueId,
+    avail: &[(BlockId, ValueId)],
+) -> bool {
+    if !avail.iter().any(|&(_, v)| const_int_of(func, v).is_some()) {
+        return false;
+    }
+    let last = func.blocks[bb.index()].last_inst;
+    if last.is_invalid() {
+        return false;
+    }
+    let term = func.insts[last.index()];
+    let Some(&selector) = func.inst_raw_operands(&term).first() else {
+        return false;
+    };
+    let selector = resolve_val(replacements, ValueId::new(selector));
+    match term.op {
+        Opcode::Switch => selector == loaded,
+        Opcode::Branch => {
+            let Some(meta) = func.value_meta(selector) else {
+                return false;
+            };
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return false;
+            }
+            let Some(test) = func.insts.get(meta.def as usize) else {
+                return false;
+            };
+            let ops = func.inst_raw_operands(test);
+            test.op == Opcode::ICmp
+                && ops.len() >= 2
+                && [(ops[0], ops[1]), (ops[1], ops[0])].into_iter().any(|(value, other)| {
+                    resolve_val(replacements, ValueId::new(value)) == loaded
+                        && const_int_of(func, resolve_val(replacements, ValueId::new(other)))
+                            .is_some()
+                })
+        }
+        _ => false,
+    }
+}
+
 fn insert_const_int_before(
     func: &mut Function,
     before: InstId,
@@ -647,6 +691,8 @@ pub(crate) fn try_merge_load_pre(
             continue;
         }
 
+        let decides_branch =
+            !from_succ && decides_branch_for_some_pred(func, replacements, bb, old_res, &avail);
         if missing.is_empty() {
             // If all predecessors agree on one dominating value or one identical constant
             // memory value, let normal GVN / `intersect_pred_mem_states` fold it without a Phi.
@@ -654,7 +700,7 @@ pub(crate) fn try_merge_load_pre(
             let first_v = avail[0].1;
             let same_const = avail_const_mem[0].is_some()
                 && avail_const_mem.iter().all(|&cm| cm == avail_const_mem[0]);
-            if preds.len() < 3
+            if (preds.len() < 3 && !decides_branch)
                 || same_const
                 || (avail.iter().all(|&(_, v)| v == first_v)
                     && val_dominates_block(func, dom, first_v, bb))
@@ -740,7 +786,9 @@ pub(crate) fn try_merge_load_pre(
         let any_missing_cold = missing
             .iter()
             .any(|&mp| is_pred_cold_or_cold_call(func, module, mp));
-        if (from_succ && !any_missing_cold) || (!any_missing_cold && avail.len() <= missing.len()) {
+        if !any_missing_cold
+            && (from_succ || (!decides_branch && avail.len() <= missing.len()))
+        {
             if !from_succ {
                 saw_remaining_trapping = true;
             }
@@ -1215,6 +1263,87 @@ mod tests {
                 }
             };
             assert_eq!(run_one(&orig), run_one(&opt), "mismatch for take_fast={take_fast}");
+        }
+    }
+
+    #[test]
+    fn a_result_tag_known_on_one_path_skips_its_test() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for known_on_both in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let callee =
+                mb.declare_function("fallible", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            let mut fb = mb.build_function(callee);
+            let out = fb.param(0);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let tag = fb.const_int(TypeId::I64, 5);
+            fb.store(out, tag, 8);
+            fb.ret(&[]);
+            fb.finish();
+            let fid = mb.declare_function(
+                "caller",
+                vec![TypeId::PTR, TypeId::I1, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let (slot, direct, other) = (fb.param(0), fb.param(1), fb.param(2));
+            let [entry, ready, call, merge, ok, err] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let success = fb.const_int(TypeId::I64, u128::from(u64::MAX));
+            fb.branch(direct, ready, call);
+            fb.switch_to_block(ready);
+            fb.store(slot, success, 8);
+            fb.jump(merge);
+            fb.switch_to_block(call);
+            if known_on_both {
+                fb.store(slot, other, 8);
+            } else {
+                fb.call(callee, &[slot], TypeId::VOID, None, None);
+            }
+            fb.jump(merge);
+            fb.switch_to_block(merge);
+            let tag = fb.load(slot, TypeId::I64, 8);
+            let is_ok = fb.icmp(ICmpPred::Eq, tag, success);
+            fb.branch(is_ok, ok, err);
+            fb.switch_to_block(ok);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.ret(&[one]);
+            fb.switch_to_block(err);
+            fb.ret(&[tag]);
+            fb.finish();
+            let orig = mb.finish();
+            verify_module(&orig).unwrap();
+
+            let mut opt = orig.clone();
+            let mut pipe =
+                OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut opt, None).unwrap();
+            verify_module(&opt).unwrap();
+            let f = &opt.functions[fid.index()];
+            assert!(f.block_insts(merge).all(|i| f.insts[i.index()].op != Opcode::Load));
+
+            for (direct, other) in [(true, 9), (false, 9), (false, u64::MAX)] {
+                let run = |m: &wz_ir::Module| {
+                    let mut interp = Interpreter::new(m, InterpConfig::default());
+                    let slot = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+                    let args = [
+                        InterpValue::Ptr(slot),
+                        InterpValue::bool_val(direct),
+                        InterpValue::i64(other as i64),
+                    ];
+                    match interp.run(fid, &args).unwrap().status {
+                        InterpStatus::Returned(values) => match values[0] {
+                            InterpValue::Int { bits, .. } => bits,
+                            _ => panic!("expected int"),
+                        },
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                };
+                assert_eq!(run(&orig), run(&opt));
+            }
         }
     }
 
