@@ -9,6 +9,9 @@ mod reuse;
 #[cfg(test)]
 mod site_tests;
 mod slot_drop;
+mod slot_lifetimes;
+#[cfg(test)]
+mod slot_lifetimes_tests;
 #[cfg(test)]
 mod small_fp_leaf_tests;
 pub(crate) mod tree;
@@ -22,6 +25,8 @@ use wz_ir::{
 };
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, OptLevel};
+
+use slot_lifetimes::{CallScopedSlots, copy_by_value};
 
 use crate::analysis::{AllocatorKind, CallGraph, FnEffectSummary, Tier, classify_allocator_symbol};
 use crate::passes::invoke_to_call::{
@@ -2484,61 +2489,14 @@ fn inline_call_site(
     //    jumping into `callee_entry`), and bind the callee parameter to `AddrOfSlot(new_slot)`.
     let callee_entry = block_map[0];
     let mut val_map: Vec<ValueId> = vec![ValueId::INVALID; callee.values.len()];
+    let mut call_scoped = CallScopedSlots::of(callee, &slot_map);
+    let by_value = call_scoped.add_by_value_params(caller, callee);
+    call_scoped.start(caller, call_bb);
     for (idx, &param_vid) in callee.params.iter().enumerate() {
-        if let Some(ParamKind::ByVal { size, align }) =
-            callee.sig.param_attrs.get(idx).map(|a| a.kind)
-        {
-            let new_slot = caller.create_slot(wz_ir::StackSlot { size, align, addr_taken: true, name: None, scalable: false });
-            let addr_iid = caller.insts.len() as u32;
-            let slot_ptr = caller.alloc_value(addr_iid, TypeId::PTR, ValueFlags::NONE);
-            let (a_start, a_len) = caller.push_operands(&[new_slot.raw()]);
-            let actual_addr_iid = caller.append_inst(
-                call_bb,
-                Inst {
-                    op: Opcode::AddrOfSlot,
-                    flags: InstFlags::NONE,
-                    result: slot_ptr,
-                    ops_start: a_start,
-                    ops_len: a_len,
-                    aux: 0,
-                },
-            );
-            caller.values[slot_ptr.index()].def = actual_addr_iid.raw();
-
-            let len_iid = caller.insts.len() as u32;
-            let len_val = caller.alloc_value(len_iid, ptr_int_ty, ValueFlags::NONE);
-            let cidx = caller.aux_consts.len() as u32;
-            caller.aux_consts.push(wz_ir::ConstData::Int(u128::from(size)));
-            let actual_len_iid = caller.append_inst(
-                call_bb,
-                Inst {
-                    op: Opcode::ConstInt,
-                    flags: InstFlags::NONE,
-                    result: len_val,
-                    ops_start: cidx,
-                    ops_len: 0,
-                    aux: 0,
-                },
-            );
-            caller.values[len_val.index()].def = actual_len_iid.raw();
-
-            let (m_start, m_len) =
-                caller.push_operands(&[slot_ptr.raw(), call_args[idx].raw(), len_val.raw(), align]);
-            caller.append_inst(
-                call_bb,
-                Inst {
-                    op: Opcode::Memcpy,
-                    flags: InstFlags::NONE,
-                    result: ValueId::INVALID,
-                    ops_start: m_start,
-                    ops_len: m_len,
-                    aux: 0,
-                },
-            );
-            val_map[param_vid.index()] = slot_ptr;
-        } else {
-            val_map[param_vid.index()] = call_args[idx];
-        }
+        val_map[param_vid.index()] = match by_value[idx] {
+            Some(slot) => copy_by_value(caller, call_bb, slot, call_args[idx], ptr_int_ty),
+            None => call_args[idx],
+        };
     }
     // Terminate `call_bb` with Jump(callee_entry) after any ByVal copies.
     append_jump(caller, call_bb, callee_entry);
@@ -2780,6 +2738,7 @@ fn inline_call_site(
                 let ops = callee.inst_raw_operands(&cinst);
                 let exn_v = val_map[ValueId::new(ops[0]).index()];
                 resume_edges.push((cur_dst_bb, exn_v));
+                call_scoped.end(caller, cur_dst_bb);
                 append_jump(caller, cur_dst_bb, rs.unwind_cont_bb);
                 continue;
             }
@@ -2933,6 +2892,8 @@ fn inline_call_site(
             }
         }
     }
+
+    call_scoped.end_at_top(caller, cont_bb);
 
     // 6. Wire callee return value(s) into `cont_bb` and replace all uses of `call_result`.
     if call_result.is_valid() {
