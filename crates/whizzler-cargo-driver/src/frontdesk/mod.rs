@@ -8,6 +8,7 @@ mod cast_helpers;
 mod check_fast;
 pub mod config_layers;
 pub mod install_fast;
+mod mtime_guard;
 pub mod plan;
 pub mod retry;
 pub mod shelf_worker;
@@ -1690,6 +1691,9 @@ impl BuildErrand<'_> {
                 (cue, candidate, outcome)
             }
         };
+        if plan.shelf.is_dir() {
+            mtime_guard::invalidate_spoofed_fingerprints(&plan.shelf);
+        }
 
         if let Some(c) = cast.as_mut() {
             c.snapshot_git_index_mtime();
@@ -1938,6 +1942,7 @@ impl BuildErrand<'_> {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
         }
         if code == RunCode::OK && !yard_is_scratch {
+            mtime_guard::record(&plan.shelf, tree_top.as_deref(), &plan.yard, &plan.env, None);
             upkeep::maybe_spawn_post_build_upkeep(ctx, plan.depot.as_ref(), &plan.shelf, &plan.env, cast_recorder_spawned);
         }
         if yard_is_scratch {
