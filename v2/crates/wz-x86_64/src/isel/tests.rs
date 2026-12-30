@@ -317,6 +317,87 @@ fn fused_select_i128_and_f64_verify_and_elide_setcc_test() {
 }
 
 #[test]
+fn single_use_constant_store_needs_no_value_register() {
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let mut m = Module::new(target);
+    let sig = Signature::new(vec![TypeId::PTR], vec![], CallingConv::SysV64);
+    let mut meta = FunctionMeta::new(target.features);
+    meta.opt_level = wz_target::OptLevel::Aggressive;
+    let id = m.define_function("store_zero", sig, Some(meta));
+    let f = m.defined_func_mut(id).unwrap();
+    let dst = f.params[0];
+    let bb = f.create_block();
+    let mut b = FunctionBuilder::new(f);
+    b.switch_to_block(bb);
+    let zero = b.const_zero(TypeId::I64);
+    b.store(dst, zero, 8);
+    b.ret(&[]);
+    let lowered = lower_and_compile(&m);
+    assert!(lowered.vcode.insts.iter().any(|mi| matches!(
+        mi.kind,
+        MKind::StoreImm { size: GprSize::B64, imm: 0, .. }
+    )));
+    assert!(!lowered.vcode.insts.iter().any(|mi| matches!(
+        mi.kind,
+        MKind::Store { .. } | MKind::MovImm { .. }
+    )));
+}
+
+#[test]
+fn single_use_constant_store_checks_width_and_sharing() {
+    use wz_target::OptLevel::{Aggressive, Default, Size, MinSize};
+    let lower = |ty, raw, level, flags, shared| {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut m = Module::new(target);
+        let sig = Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::SysV64);
+        let mut meta = FunctionMeta::new(target.features);
+        meta.opt_level = level;
+        let id = m.define_function("store", sig, Some(meta));
+        let f = m.defined_func_mut(id).unwrap();
+        let (base, index) = (f.params[0], f.params[1]);
+        let block = f.create_block();
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(block);
+        let ptr = b.ptr_offset(base, index);
+        let value = b.const_int(ty, raw);
+        b.store_with_flags(ptr, value, 1, flags);
+        if shared {
+            b.store(base, value, 1);
+        }
+        b.ret(&[]);
+        let lowered = lower_and_compile(&m);
+        let mut stores = lowered.vcode.insts.iter().filter_map(|mi| match mi.kind {
+            MKind::StoreImm { size, imm, .. } => Some(Some((size, imm))),
+            MKind::Store { .. } => Some(None),
+            _ => None,
+        });
+        let first = stores.next().expect("missing store");
+        assert_eq!(stores.next(), shared.then_some(None));
+        assert_eq!(stores.next(), None);
+        first
+    };
+
+    let plain = InstFlags::NONE;
+    for (ty, raw, expected) in [
+        (TypeId::I1, 1, Some((GprSize::B8, 1))),
+        (TypeId::I8, 255, Some((GprSize::B8, -1))),
+        (TypeId::I16, 0x8000, Some((GprSize::B16, -32768))),
+        (TypeId::I32, 0xffff_ffff, Some((GprSize::B32, -1))),
+        (TypeId::I64, 0xffff_ffff_8000_0000, Some((GprSize::B64, i32::MIN))),
+        (TypeId::I64, 0x7fff_ffff, Some((GprSize::B64, i32::MAX))),
+        (TypeId::I64, 0x8000_0000, None),
+        (TypeId::I64, 0xffff_ffff, None),
+    ] {
+        assert_eq!(lower(ty, raw, Aggressive, plain, false), expected, "{ty} {raw:#x}");
+    }
+    for level in [Default, Size, MinSize] {
+        assert_eq!(lower(TypeId::I64, 1, level, plain, false), None);
+    }
+    assert_eq!(lower(TypeId::I64, 1, Aggressive, plain, true), None);
+    assert_eq!(lower(TypeId::I64, 1, Aggressive, InstFlags::VOLATILE, false), None);
+}
+
+#[test]
 fn folds_only_single_use_increments_at_the_same_address() {
     for (same_addr, return_sum) in [(true, false), (false, false), (true, true)] {
         let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();

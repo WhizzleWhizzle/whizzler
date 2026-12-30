@@ -1341,6 +1341,7 @@ pub(in super::super) fn all_preserve_eflags(insts: &[crate::vcode::MInst]) -> bo
                 | MKind::MovExtend { .. }
                 | MKind::Load { .. }
                 | MKind::Store { .. }
+                | MKind::StoreImm { .. }
                 | MKind::LeaMem { .. }
                 | MKind::LeaSlot { .. }
                 | MKind::LeaSym { .. }

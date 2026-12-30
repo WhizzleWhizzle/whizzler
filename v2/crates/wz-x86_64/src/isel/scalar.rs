@@ -92,7 +92,7 @@ pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<()
         Opcode::AddrOfGlobal => super::tls::lower_addr_of_global(ctx, inst),
         Opcode::PtrOffset => lower_ptr_offset(ctx, inst),
         Opcode::Load => lower_load(ctx, inst),
-        Opcode::Store => lower_store(ctx, inst),
+        Opcode::Store => store::lower_store(ctx, inst),
         Opcode::Memcpy | Opcode::Memmove | Opcode::Memset => lower_mem_intrinsic(ctx, inst),
         Opcode::LifetimeStart | Opcode::LifetimeEnd => Ok(()),
         Opcode::AtomicLoad => lower_atomic_load(ctx, inst),
@@ -4650,32 +4650,8 @@ fn lower_load(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     ctx.emit_load_typed(dst, ty, addr, &addr_ops)
 }
 
-fn lower_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
-    let ops = ctx.func.inst_raw_operands(&inst);
-    let ptr = ValueId::new(ops[0]);
-    let val_v = ValueId::new(ops[1]);
-    let ty = ctx.val_ty(val_v);
-    let (addr, addr_ops) = ctx.lower_addr(ptr)?;
-    if ty == TypeId::I128 {
-        let (vlo, vhi) = ctx.val_pair(val_v)?;
-        ctx.emit_store_typed(vlo, TypeId::I64, addr, &addr_ops)?;
-        ctx.emit_store_typed(vhi, TypeId::I64, offset_vaddr(addr, 8), &addr_ops)?;
-        return Ok(());
-    }
-    if super::rmw_mem::try_lower_folded_rmw_store(ctx, val_v, ty, addr, &addr_ops)? {
-        return Ok(());
-    }
-    if ctx.folded_trunc_stores.contains(&val_v)
-        && let Some(trunc_def) = ctx.same_block_def(val_v)
-        && trunc_def.op == Opcode::Trunc
-    {
-        let orig_v = ValueId::new(ctx.func.inst_raw_operands(&trunc_def)[0]);
-        let val = ctx.val_reg(orig_v)?;
-        return ctx.emit_store_typed(val, ty, addr, &addr_ops);
-    }
-    let val = ctx.val_reg(val_v)?;
-    ctx.emit_store_typed(val, ty, addr, &addr_ops)
-}
+#[path = "store.rs"]
+mod store;
 
 fn lower_mem_intrinsic(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
