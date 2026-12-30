@@ -32,6 +32,10 @@ struct DiffEdge {
     weight: i128,
     guard_bb: BlockId,
     req_nonzero: Option<ValueId>,
+    /// `to` is `from + c` marked as never wrapping. That mark says something about the sum alone:
+    /// it may sit behind the very overflow check it is asked to remove, so `from` is not bounded
+    /// until the sum itself is used.
+    from_nuw_sum: bool,
 }
 
 /// Non-zero proof guard: `val != 0` holds at any block `bb` where `guard_bb` dominates `bb`
@@ -463,17 +467,23 @@ impl<'a> DiffProver<'a> {
 
     #[inline]
     fn add_edge(&mut self, from: ValueId, to: ValueId, weight: i128, guard_bb: BlockId, req_nonzero: Option<ValueId>) {
-        if from == to {
+        self.push_edge(from, DiffEdge { to, weight, guard_bb, req_nonzero, from_nuw_sum: false });
+    }
+
+    /// Relates `x` to `sum = x + c`, where the addition is marked as never wrapping.
+    fn add_nuw_sum(&mut self, x: ValueId, sum: ValueId, c: i128, guard_bb: BlockId) {
+        let to_sum = DiffEdge { to: sum, weight: -c, guard_bb, req_nonzero: None, from_nuw_sum: true };
+        self.push_edge(x, to_sum);
+        self.add_edge(sum, x, c, guard_bb, None);
+    }
+
+    fn push_edge(&mut self, from: ValueId, edge: DiffEdge) {
+        if from == edge.to {
             return;
         }
         let list = self.edges.entry(from).or_default();
         if list.len() < 16 {
-            list.push(DiffEdge {
-                to,
-                weight,
-                guard_bb,
-                req_nonzero,
-            });
+            list.push(edge);
         }
     }
 
@@ -667,7 +677,7 @@ impl<'a> DiffProver<'a> {
         // Any valid outgoing edge `x -> z` with weight <= -c proves `u(x) + c <= u(z) <= MAX_W`.
         if let Some(adj) = self.edges.get(&x) {
             for &e in adj {
-                if e.weight <= -c && self.edge_active(e, bb) {
+                if e.weight <= -c && !e.from_nuw_sum && self.edge_active(e, bb) {
                     return true;
                 }
             }
@@ -1143,8 +1153,7 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
                 Opcode::Add => {
                     if let Some((x, c, is_nuw)) = match_add_small_const(func, res, w) {
                         if is_nuw {
-                            prover.add_edge(x, res, -c, entry_bb, None);
-                            prover.add_edge(res, x, c, entry_bb, None);
+                            prover.add_nuw_sum(x, res, c, entry_bb);
                         }
                     } else if let Some((x, 1, _)) = match_sub_small_const(func, res, w) {
                         // Canonicalized `x - 1` as `Add(x, all_ones)`.
@@ -1306,6 +1315,34 @@ mod tests {
             .flat_map(|(bi, _)| func.block_insts(wz_ir::BlockId::from_usize(bi)))
             .filter(|&iid| func.insts[iid.index()].op == Opcode::Trap)
             .count()
+    }
+
+    /// `x.checked_add(1).expect(..)`: the sum that cannot wrap is only reached once the check has
+    /// passed, so it must not be what removes the check.
+    #[test]
+    fn a_sum_behind_an_overflow_check_does_not_prove_the_check() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("checked", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let [entry, ok, overflowed] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let one = fb.const_int(TypeId::I64, 1);
+            let sum = fb.int_overflow(Opcode::AddOverflow, false, x, one);
+            let wrapped = fb.extract_result(sum, 1);
+            fb.branch(wrapped, overflowed, ok);
+            fb.switch_to_block(overflowed);
+            fb.trap(wz_ir::TrapCode::BoundsCheck);
+            fb.switch_to_block(ok);
+            let next = fb.binop(Opcode::Add, InstFlags::NUW, x, one);
+            fb.ret(&[next]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        run_cfg_simplify(&mut module, target);
+        assert_eq!(count_traps(&module.functions[0]), 1, "the overflow check was removed");
     }
 
     #[test]
