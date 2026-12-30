@@ -27,9 +27,11 @@
 
 mod alloc;
 mod analysis;
+mod call_holes;
 mod env;
 mod error;
 mod fast_path;
+mod frequency;
 mod func;
 mod liveness;
 mod o0_alloc;
@@ -38,6 +40,7 @@ mod output;
 mod parallel_move;
 mod resolve;
 mod spill_pack;
+mod spill_sites;
 pub mod testing;
 mod types;
 mod verify;

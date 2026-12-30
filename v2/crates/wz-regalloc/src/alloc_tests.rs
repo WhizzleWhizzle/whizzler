@@ -842,3 +842,42 @@ fn call_clobber_of_wider_alias_preserves_narrower_callee_saved_reg() {
         out.edits
     );
 }
+
+/// `early` arrives in `p0` and leaves in `p0`; a busier value is live together with it.
+fn function_passing_a_register_through(uses: usize) -> (crate::testing::TestFunc, VReg) {
+    let mut t = TFunc::new();
+    let b = t.block(0);
+    let early = t.vreg(Gpr64);
+    let busy = t.vreg(Gpr64);
+    t.inst(b, vec![Def(early, Fixed(PReg(0)))]);
+    t.inst(b, vec![Def(busy, AnyReg)]);
+    for _ in 0..uses {
+        t.inst(b, vec![Use(busy, AnyReg)]);
+    }
+    t.inst(b, vec![Use(early, Fixed(PReg(0)))]);
+    (t.finish(), busy)
+}
+
+#[test]
+fn a_busy_value_leaves_the_register_another_one_arrives_in() {
+    let (f, busy) = function_passing_a_register_through(9);
+    let env = test_env();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    assert!(out.edits.is_empty(), "nothing moves: {:?}", out.edits);
+    let first_use = crate::types::Inst(2);
+    assert_eq!(f.inst_data(first_use).ops, vec![Use(busy, AnyReg)]);
+    assert_ne!(out.inst_allocs(first_use), &[PReg(0)]);
+}
+
+#[test]
+fn a_wanted_register_is_still_taken_when_it_is_the_only_free_one() {
+    let (f, busy) = function_passing_a_register_through(9);
+    let mut env = test_env();
+    env.classes[Gpr64.index()].preferred_caller_saved.truncate(1);
+    env.classes[Gpr64.index()].non_preferred_callee_saved.clear();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    assert_eq!(f.inst_data(crate::types::Inst(2)).ops, vec![Use(busy, AnyReg)]);
+    assert_eq!(out.inst_allocs(crate::types::Inst(2)), &[PReg(0)]);
+}

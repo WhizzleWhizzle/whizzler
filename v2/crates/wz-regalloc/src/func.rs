@@ -61,6 +61,11 @@ pub trait MachineFunc {
     fn is_cold(&self, _block: Block) -> bool {
         false
     }
+    /// Returns `true` if a value may be stored to its spill slot in several rarely run places
+    /// instead of once at its definition, trading code size for fewer executed stores.
+    fn may_sink_spills(&self) -> bool {
+        false
+    }
     /// Register class of `vreg`.
     fn vreg_class(&self, vreg: VReg) -> RegClass;
     /// How `vreg` can be rematerialized, if at all.

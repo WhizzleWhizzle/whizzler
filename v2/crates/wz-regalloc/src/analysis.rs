@@ -12,6 +12,7 @@
 
 use crate::env::EnvInfo;
 use crate::error::RegallocError;
+use crate::frequency;
 use crate::func::MachineFunc;
 use crate::liveness::{self, Liveness};
 use crate::types::{Block, Constraint, Inst, Operand, PReg, RegClass, RematKind, VReg};
@@ -88,6 +89,8 @@ pub(crate) struct Analysis {
     pub block_of_inst: Vec<u32>,
     pub depth: Vec<u32>,
     pub cold: Vec<bool>,
+    /// Copy of [`MachineFunc::may_sink_spills`].
+    pub sink_spills: bool,
     pub liveness: Liveness,
     pub op_start: Vec<u32>,
     pub plans: Vec<OpPlan>,
@@ -114,6 +117,8 @@ pub(crate) struct Analysis {
     pub dispatch_arm_div: Vec<u64>,
     /// `true` for loop blocks with `>= 4` successors (switch/dispatch loop headers).
     pub is_dispatch_header: Vec<bool>,
+    /// Estimated runs of each block per call of the function.
+    pub runs: Vec<f64>,
 }
 
 impl Analysis {
@@ -445,11 +450,15 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         }
     }
 
+    let cold: Vec<bool> = (0..nb).map(|bi| f.is_cold(Block(bi as u32))).collect();
+    let runs = frequency::estimate(&succs, &preds, &depth, &cold);
+
     Ok(Analysis {
         block_insts,
         block_of_inst,
         depth,
         cold,
+        sink_spills: f.may_sink_spills(),
         liveness,
         op_start,
         plans,
@@ -466,6 +475,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         zext_moves,
         dispatch_arm_div,
         is_dispatch_header,
+        runs,
     })
 }
 
