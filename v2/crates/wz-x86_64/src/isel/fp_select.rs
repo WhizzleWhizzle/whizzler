@@ -8,8 +8,10 @@ use wz_regalloc::{RegClass, VReg};
 use crate::CodegenError;
 use crate::enc::regs::{Cc, GprSize};
 use crate::vcode::{
-    AluOp, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp, def_any, def_tied, use_any,
+    AluOp, MKind, ScalarCvtKind, ScalarFpOp, UnaryOp, VecArithOp, def_any, def_tied, use_any,
 };
+use crate::enc::regs::VecWidth;
+use wz_ir::LaneType;
 
 use super::super::{LowerCtx, ValRep};
 use super::{icmp_to_cc, scalar_w3a};
@@ -580,6 +582,75 @@ fn get_or_emit_fp_mask(
     Ok(mask)
 }
 
+/// Returns `true` when every lane of `v` is provably either all-1s or all-0s, so bitwise
+/// `VecSelect` is bit-exact with 1-instruction AVX `vblendvpd`/`vblendvps`.
+pub(in super::super) fn is_all_bits_lane_mask(ctx: &LowerCtx<'_>, v: ValueId, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(m) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(i) = ctx.func.insts.get(m.def as usize) else {
+        return false;
+    };
+    let ops = ctx.func.inst_raw_operands(i);
+    match i.op {
+        Opcode::FCmp | Opcode::ICmp => true,
+        Opcode::Not if !ops.is_empty() => {
+            is_all_bits_lane_mask(ctx, ValueId::new(ops[0]), depth - 1)
+        }
+        Opcode::And | Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
+            is_all_bits_lane_mask(ctx, ValueId::new(ops[0]), depth - 1)
+                && is_all_bits_lane_mask(ctx, ValueId::new(ops[1]), depth - 1)
+        }
+        Opcode::VecSplat if !ops.is_empty() => is_scalar_all_bits_mask(ctx, ValueId::new(ops[0])),
+        _ => false,
+    }
+}
+
+fn is_scalar_all_bits_mask(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
+    let Some(m) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(i) = ctx.func.insts.get(m.def as usize) else {
+        return false;
+    };
+    let ops = ctx.func.inst_raw_operands(i);
+    let is_01 = |x: ValueId| -> bool {
+        ctx.func.value_meta(x).is_some_and(|xm| {
+            !xm.flags.contains(ValueFlags::IS_PARAM)
+                && ctx.func.insts.get(xm.def as usize).is_some_and(|xi| {
+                    let xops = ctx.func.inst_raw_operands(xi);
+                    (xi.op == Opcode::ZExt
+                        && xops
+                            .first()
+                            .is_some_and(|&w| ctx.val_ty(ValueId::new(w)) == TypeId::I1))
+                        || (xi.op == Opcode::And
+                            && xops.len() >= 2
+                            && (ctx.const_int_val(ValueId::new(xops[1])) == Some(1)
+                                || ctx.const_int_val(ValueId::new(xops[0])) == Some(1)))
+                })
+        })
+    };
+    match i.op {
+        Opcode::SExt => ops
+            .first()
+            .is_some_and(|&w| ctx.val_ty(ValueId::new(w)) == TypeId::I1),
+        Opcode::Neg => ops.first().is_some_and(|&w| is_01(ValueId::new(w))),
+        Opcode::Sub if ops.len() >= 2 => {
+            ctx.const_int_val(ValueId::new(ops[0])) == Some(0) && is_01(ValueId::new(ops[1]))
+        }
+        _ => false,
+    }
+}
+
 /// Returns `Some(a_v)` when `cond_v` is a same-block `ICmp` testing `(a_v) == 1` or `(a_v) != 0`
 /// where `a_v` is a same-block `i64` `And(_, 1)` (already `0` or `1`, so `get_or_emit_fp_mask`
 /// negates `a_v` directly without evaluating the `ICmp`).
@@ -615,10 +686,162 @@ pub(super) fn match_fp_mask_zero_one_bit_icmp(
     (aops.len() >= 2 && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)).then_some(a_v)
 }
 
+/// Matches `ICmp(Eq|Ne, And(h, 1<<k), 0 | 1<<k)` where `0 <= k <= 30`, returning
+/// `(and_val, bit_pos, is_true_when_bit_set)` so sign-flip `Select(cond, x, -x)` can shift
+/// `and_val` directly into the IEEE-754 sign bit without `cmp`/`setcc`.
+fn match_single_bit_icmp(ctx: &LowerCtx<'_>, cond_v: ValueId) -> Option<(ValueId, u8, bool)> {
+    let def = ctx.same_block_def(cond_v)?;
+    if def.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(def.aux)?;
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return None;
+    }
+    let (lhs_v, rhs_v) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
+    let (and_v, rhs_c) = if let Some(c) = ctx.const_int_val(rhs_v) {
+        (lhs_v, c)
+    } else {
+        let c = ctx.const_int_val(lhs_v)?;
+        (rhs_v, c)
+    };
+    if !matches!(ctx.val_ty(and_v), TypeId::I32 | TypeId::I64) {
+        return None;
+    }
+    let and_def = ctx.same_block_def(and_v)?;
+    if and_def.op != Opcode::And {
+        return None;
+    }
+    let aops = ctx.func.inst_raw_operands(&and_def);
+    if aops.len() < 2 {
+        return None;
+    }
+    let mask = ctx
+        .const_int_val(ValueId::new(aops[1]))
+        .or_else(|| ctx.const_int_val(ValueId::new(aops[0])))?;
+    if !mask.is_power_of_two() || mask > (1u128 << 30) {
+        return None;
+    }
+    let bit_pos = mask.trailing_zeros() as u8;
+    let is_true_when_bit_set = if rhs_c == 0 {
+        pred == ICmpPred::Ne
+    } else if rhs_c == mask {
+        pred == ICmpPred::Eq
+    } else {
+        return None;
+    };
+    Some((and_v, bit_pos, is_true_when_bit_set))
+}
+
+/// Lowers bit-exact IEEE-754 sign-flip `Select(cond, x, FNeg(x))` or `Select(cond, FNeg(x), x)`
+/// (when `cond` is a non-`FCmp` integer condition) via `(neg_bit << (63|31)) -> GprToXmm -> Xor`,
+/// avoiding both materializing `FNeg(x)` (constant-pool sign load) and `vblendvp*`.
+fn try_lower_sign_flip_select(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+    dst_val: ValueId,
+    double: bool,
+) -> Result<bool, CodegenError> {
+    let (x_v, neg_on_true) = if fneg_src(ctx, f_val) == Some(t_val) {
+        (t_val, false)
+    } else if fneg_src(ctx, t_val) == Some(f_val) {
+        (f_val, true)
+    } else {
+        return Ok(false);
+    };
+    // Same-block `FCmp` masks are already pure-XMM without GPR->XMM crossings.
+    if let Some(def) = ctx.same_block_def(cond_v)
+        && def.op == Opcode::FCmp
+    {
+        return Ok(false);
+    }
+    let sign_bit: u8 = if double { 63 } else { 31 };
+    let shift_size = if double { GprSize::B64 } else { GprSize::B32 };
+    let (src_gpr, shift_amt) = if let Some((and_v, bit_pos, true_when_set)) =
+        match_single_bit_icmp(ctx, cond_v)
+        && true_when_set == neg_on_true
+    {
+        // `and_v` holds `0` or `1 << bit_pos`; shifting left by `sign_bit - bit_pos` places
+        // the exact sign bit without `cmp`/`setcc`!
+        (ctx.val_reg(and_v)?, sign_bit - bit_pos)
+    } else {
+        let already_01_icmp = !ctx.fused_select_conds.contains(&cond_v)
+            && ctx.val_ty(cond_v) == TypeId::I1
+            && ctx.func.value_meta(cond_v).is_some_and(|m| {
+                !m.flags.contains(ValueFlags::IS_PARAM)
+                    && matches!(
+                        ctx.func.insts[m.def as usize].op,
+                        Opcode::ICmp | Opcode::FCmp | Opcode::Trunc | Opcode::Not
+                    )
+            });
+        let bit = if neg_on_true && let Some(a_v) = match_fp_mask_zero_one_bit_icmp(ctx, cond_v) {
+            ctx.val_reg(a_v)?
+        } else if neg_on_true && already_01_icmp {
+            ctx.val_reg(cond_v)?
+        } else {
+            let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
+            let neg_cc = if neg_on_true { cc } else { cc.invert() };
+            let b = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(MKind::SetCc { cc: neg_cc }, &[def_any(b)]);
+            b
+        };
+        (bit, sign_bit)
+    };
+    let sign_gpr = if shift_amt == 0 {
+        src_gpr
+    } else {
+        let shifted = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::AluRI {
+                op: AluOp::Shl,
+                size: shift_size,
+                imm: i32::from(shift_amt),
+            },
+            &[use_any(src_gpr), def_tied(shifted, 0)],
+        );
+        ctx.live_select_flags = None;
+        shifted
+    };
+    let mask_xmm = ctx.vcode.new_vreg(RegClass::Vec128);
+    ctx.vcode.push_inst(
+        MKind::ScalarCvt {
+            kind: if double {
+                ScalarCvtKind::GprToXmm64
+            } else {
+                ScalarCvtKind::GprToXmm32
+            },
+        },
+        &[use_any(sign_gpr), def_any(mask_xmm)],
+    );
+    let xv = ctx.val_reg(x_v)?;
+    let dst = ctx.val_reg(dst_val)?;
+    let d = if ctx.features.supports_avx() {
+        def_any(dst)
+    } else {
+        def_tied(dst, 0)
+    };
+    ctx.vcode.push_inst(
+        MKind::VecArith {
+            op: VecArithOp::Xor,
+            width: VecWidth::V128,
+            lane: if double { LaneType::F64 } else { LaneType::F32 },
+        },
+        &[use_any(xv), use_any(mask_xmm), d],
+    );
+    Ok(true)
+}
+
 /// Lowers a scalar `f32`/`f64` `Select` entirely in XMM registers:
 /// 1. 1-instruction hardware `(v)minss/sd` or `(v)maxss/sd` for exact IEEE-754 min/max patterns.
-/// 2. 1-instruction `(v)andp*` / `(v)andnp*` when either arm is exact `+0.0`.
-/// 3. Cached `(v)cmps*` + `(v)blendvp*` / SSE2 FP-domain blend otherwise.
+/// 2. Bit-exact `shl (63|31) + movq/movd + (v)xorps/pxor` for `select(icond, x, -x)`.
+/// 3. 1-instruction `(v)andp*` / `(v)andnp*` when either arm is exact `+0.0`.
+/// 4. Cached `(v)cmps*` + `(v)blendvp*` / SSE2 FP-domain blend otherwise.
 pub(super) fn try_lower_fp_select(
     ctx: &mut LowerCtx<'_>,
     cond_v: ValueId,
@@ -651,6 +874,9 @@ pub(super) fn try_lower_fp_select(
                 return Ok(true);
             }
         }
+    }
+    if try_lower_sign_flip_select(ctx, cond_v, t_val, f_val, dst_val, double)? {
+        return Ok(true);
     }
 
     let mask = get_or_emit_fp_mask(ctx, cond_v, double)?;
@@ -1113,6 +1339,59 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.kind, MKind::ScalarFpBlend { .. })),
             "select(x < 0.0, -x, x) must not emit ScalarFpBlend"
+        );
+    }
+
+    #[test]
+    fn bit_test_sign_flip_select_lowers_to_shl_and_xor() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "flip_bit",
+            vec![TypeId::I64, TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::Win64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let h = fb.param(0);
+            let x = fb.param(1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let masked = fb.binop(Opcode::And, InstFlags::NONE, h, c2);
+            let is_zero = fb.icmp(wz_ir::ICmpPred::Eq, masked, c0);
+            let nx = fb.unop(Opcode::FNeg, InstFlags::NONE, x);
+            let res = fb.select(is_zero, x, nx);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1).with_pic(true);
+        let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: super::AluOp::Shl, size: super::GprSize::B64, imm: 62 }
+            )),
+            "expected direct shl 62 for (h & 2) == 0 ? x : -x: {:?}",
+            vc.insts.iter().map(|i| &i.kind).collect::<Vec<_>>()
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::VecArith {
+                    op: super::VecArithOp::Xor,
+                    width: super::VecWidth::V128,
+                    lane: wz_ir::LaneType::F64
+                }
+            )),
+            "expected V128 Xor sign-flip"
+        );
+        assert!(
+            !vc.insts.iter().any(|i| matches!(i.kind, MKind::ScalarFpBlend { .. })),
+            "sign-flip select must not emit ScalarFpBlend"
         );
     }
 }

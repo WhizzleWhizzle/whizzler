@@ -1214,6 +1214,7 @@ pub(super) fn first_match_backward(
     let dom = crate::analysis::DomTree::compute(f, g);
     let hit_solo = g.preds(exit_hit) == [probe];
     let neg_solo = g.preds(exit_neg) == [latch];
+    let panic_solo = g.preds(panic_bb) == [h];
     let mut direct_hit: Vec<ValueId> = Vec::new();
     let mut direct_neg: Vec<ValueId> = Vec::new();
     let mut outside_hit_users: Vec<InstId> = Vec::new();
@@ -1225,6 +1226,7 @@ pub(super) fn first_match_backward(
         }
         let dom_hit = hit_solo && dom.dominates(exit_hit, bb);
         let dom_neg = neg_solo && dom.dominates(exit_neg, bb);
+        let dom_panic = panic_solo && dom.dominates(panic_bb, bb);
         for id in f.block_insts(bb) {
             if phi_set.contains(&id) {
                 continue;
@@ -1244,6 +1246,8 @@ pub(super) fn first_match_backward(
                             direct_neg.push(v);
                         }
                         uses_neg = true;
+                    } else if dom_panic && (v == iv || v == h_cmp.result) {
+                        // `h` still dominates `panic_bb`; the fast path never enters `panic_bb`.
                     } else {
                         escapes = true;
                     }

@@ -17,6 +17,8 @@ mod aligned_groups;
 mod arg_extrema;
 #[path = "fp_loops/argmin_unroll.rs"]
 mod argmin_unroll;
+#[path = "fp_loops/barycentric.rs"]
+mod barycentric;
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
 #[path = "fp_loops/bit_iters.rs"]
@@ -477,7 +479,10 @@ impl FunctionPass for FpLoops {
                     && lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
-                    && scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                    && (scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                        || (cfg.target.target.max_simd_width().bytes() >= 16
+                            && barycentric::run(f, module, graph, lp, cfg.target.target.arch)
+                                .is_some()))
                 {
                     f.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);

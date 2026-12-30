@@ -91,32 +91,15 @@ pub(super) fn emit_simd_inst(
             emit_vec_movemask(asm, *width, *lane, dst, src, f)?;
             Ok(true)
         }
-        MKind::VecSelect {
-            width,
-            lane,
-            msb_select,
-        } => {
+        MKind::VecSelect { width, lane, msb_select } => {
             let (mask, _) = vec_op(alloc, inst_id, 0)?;
             let (tv, _) = vec_op(alloc, inst_id, 1)?;
             let (fv, _) = vec_op(alloc, inst_id, 2)?;
             let (dst, _) = vec_op(alloc, inst_id, 3)?;
-            let scratch = if *msb_select {
-                Some(vec_op(alloc, inst_id, 4)?.0)
-            } else {
-                None
-            };
-            emit_vec_select(
-                asm,
-                *width,
-                *lane,
-                *msb_select,
-                dst,
-                mask,
-                tv,
-                fv,
-                scratch,
-                f,
-            )?;
+            let use_vblendv = *msb_select && f.supports_avx() && matches!(*width, VecWidth::V128 | VecWidth::V256)
+                && matches!(*lane, LaneType::F64 | LaneType::I64 | LaneType::F32 | LaneType::I32);
+            let scratch = if *msb_select && !use_vblendv { Some(vec_op(alloc, inst_id, 4)?.0) } else { None };
+            emit_vec_select(asm, *width, *lane, *msb_select, dst, mask, tv, fv, scratch, f)?;
             Ok(true)
         }
         MKind::VecArith { op, width, lane } => {
@@ -762,14 +745,19 @@ fn emit_vec_select(
     msb_scratch: Option<VecReg>,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
+    if msb_select && f.supports_avx() && matches!(width, VecWidth::V128 | VecWidth::V256) {
+        match lane {
+            LaneType::F64 | LaneType::I64 => { asm.vblendvpd(width, dst, fv, VecRm::Reg(tv), mask)?; return Ok(()); }
+            LaneType::F32 | LaneType::I32 => { asm.vblendvps(width, dst, fv, VecRm::Reg(tv), mask)?; return Ok(()); }
+            _ => {}
+        }
+    }
     if msb_select && width == VecWidth::V256 && !f.supports_avx2() {
         return Err(CodegenError::unsupported("V256 VecSelect without AVX2"));
     }
     let eff_mask = if msb_select {
         let Some(mreg) = msb_scratch else {
-            return Err(CodegenError::new(
-                "wz-x86_64: VecSelect(MSB_SELECT) missing scratch operand".to_owned(),
-            ));
+            return Err(CodegenError::new("wz-x86_64: VecSelect(MSB_SELECT) missing scratch operand".to_owned()));
         };
         if width == VecWidth::V512 {
             simd_ext::emit_vec_select_v512_msb(asm, lane, mreg, mask, f)?;
@@ -779,27 +767,15 @@ fn emit_vec_select(
             match lane {
                 LaneType::I8 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtb(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtb(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I16 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtw(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtw(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I32 | LaneType::F32 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtd(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtd(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I64 | LaneType::F64 => {
                     if use_vex && width == VecWidth::V256 {
