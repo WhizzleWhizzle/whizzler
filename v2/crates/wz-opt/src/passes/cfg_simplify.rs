@@ -3,6 +3,9 @@
 mod assume;
 mod guarded_fp;
 mod single_trip;
+#[cfg(test)]
+#[path = "cfg_shared_arm_facts_tests.rs"]
+mod shared_arm_facts_tests;
 #[path = "cfg_switch_dedup.rs"]
 mod switch_dedup;
 mod triangle;
@@ -1866,6 +1869,7 @@ fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
     }
     func.branch_weights = new_bw;
     crate::passes::pgo_util::remap_pgo_on_compact_blocks(func, keep, &remap);
+    func.remap_alias_scope_entries(&remap);
 
     // 5. Remap and clean `func.regions` and per-block `region` handles.
     if !func.regions.is_empty() {
@@ -2652,6 +2656,7 @@ fn fold_identical_diamond_arms(
                     continue;
                 }
 
+                crate::passes::util::keep_shared_facts(func, t_body, f_body);
                 for &iid in t_body {
                     hoist_inst_before(func, iid, a_last, dirty_vr);
                 }
@@ -2691,6 +2696,7 @@ fn fold_identical_diamond_arms(
                     continue;
                 }
                 let ret_words: Vec<u32> = to.to_vec();
+                crate::passes::util::keep_shared_facts(func, t_body, f_body);
                 for &iid in t_body {
                     hoist_inst_before(func, iid, a_last, dirty_vr);
                 }

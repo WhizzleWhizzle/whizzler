@@ -35,11 +35,9 @@ pub(super) fn emit_simd_inst(
 ) -> Result<bool, CodegenError> {
     let f = cfg.features;
     match kind {
-        MKind::VecConst { width, bytes } => {
+        MKind::VecConst { width, fp, bytes } => {
             let (dst, _) = vec_op(alloc, inst_id, 0)?;
-            let n = width.bytes() as usize;
-            if bytes[..n].iter().all(|&b| b == 0) { emit_vec_zero(asm, *width, dst, f)?; }
-            else { emit_vec_load_pool(asm, *width, dst, bytes[..n].to_vec(), f)?; }
+            simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?;
             Ok(true)
         }
         MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
@@ -47,12 +45,12 @@ pub(super) fn emit_simd_inst(
         MKind::ScalarFpMem { op, double, addr } => { simd_ext::emit_scalar_fp_mem(asm, inst_id, alloc, frame, *op, *double, *addr, f)?; Ok(true) }
         MKind::UcomiImm { double, bits } => { simd_ext::emit_ucomi_imm(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
         MKind::UcomiMem { double, addr } => { simd_ext::emit_ucomi_mem(asm, inst_id, alloc, frame, *double, *addr, f)?; Ok(true) }
-        MKind::VecLoad { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_load(asm, *width, *aligned, dst, mem, f)?; Ok(true) }
+        MKind::VecLoad { width, aligned, fp, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; simd_ext::emit_vec_load(asm, *width, *aligned, *fp, dst, mem, f)?; Ok(true) }
         MKind::VecLoadZext { width, src_lane, dst_lane, addr } => { simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?; Ok(true) }
         MKind::VecShiftImm { op, width, lane, imm } => { simd_ext::emit_vec_shift_imm(asm, inst_id, alloc, *op, *width, *lane, *imm, f)?; Ok(true) }
         MKind::ScalarFpCmpMask { imm, double, rhs_bits } => { simd_ext::emit_scalar_fp_cmp_mask(asm, inst_id, alloc, *imm, *double, *rhs_bits, f)?; Ok(true) }
         MKind::ScalarFpBlend { double, zero_arm } => { simd_ext::emit_scalar_fp_blend(asm, inst_id, alloc, *double, *zero_arm, f)?; Ok(true) }
-        MKind::VecStore { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_store(asm, *width, *aligned, mem, src, f)?; Ok(true) }
+        MKind::VecStore { width, aligned, fp, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; simd_ext::emit_vec_store(asm, *width, *aligned, *fp, mem, src, f)?; Ok(true) }
         MKind::VecMaskedLoad { width, lane } => {
             let (ptr, (mask, _), (passthru, _), (dst, _)) = (gpr_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?, vec_op(alloc, inst_id, 3)?);
             emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?; Ok(true)
@@ -199,88 +197,6 @@ fn addr_op_count(addr: crate::vcode::VAddr) -> usize {
         crate::vcode::VAddr::BaseIndexDisp { .. } => 2,
         _ => 0,
     }
-}
-
-fn emit_vec_load(
-    asm: &mut Assembler,
-    width: VecWidth,
-    aligned: bool,
-    dst: VecReg,
-    mem: Mem,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    match width {
-        VecWidth::V128 => {
-            if f.supports_avx() {
-                if aligned {
-                    asm.vmovdqa_rm(VecWidth::V128, dst, VecRm::Mem(mem))?;
-                } else {
-                    asm.vmovdqu_rm(VecWidth::V128, dst, VecRm::Mem(mem))?;
-                }
-            } else if aligned {
-                asm.movdqa_rm(dst, VecRm::Mem(mem))?;
-            } else {
-                asm.movdqu_rm(dst, VecRm::Mem(mem))?;
-            }
-        }
-        VecWidth::V256 => {
-            if aligned {
-                asm.vmovdqa_rm(VecWidth::V256, dst, VecRm::Mem(mem))?;
-            } else {
-                asm.vmovdqu_rm(VecWidth::V256, dst, VecRm::Mem(mem))?;
-            }
-        }
-        VecWidth::V512 => {
-            let cfg = EvexConfig::new(VecWidth::V512);
-            if aligned {
-                asm.evex_vmovdqa64_rm(cfg, dst, VecRm::Mem(mem))?;
-            } else {
-                asm.evex_vmovdqu32_rm(cfg, dst, VecRm::Mem(mem))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn emit_vec_store(
-    asm: &mut Assembler,
-    width: VecWidth,
-    aligned: bool,
-    mem: Mem,
-    src: VecReg,
-    f: X86_64Features,
-) -> Result<(), CodegenError> {
-    match width {
-        VecWidth::V128 => {
-            if f.supports_avx() {
-                if aligned {
-                    asm.vmovdqa_mr(VecWidth::V128, mem, src)?;
-                } else {
-                    asm.vmovdqu_mr(VecWidth::V128, mem, src)?;
-                }
-            } else if aligned {
-                asm.movdqa_mr(mem, src)?;
-            } else {
-                asm.movdqu_mr(mem, src)?;
-            }
-        }
-        VecWidth::V256 => {
-            if aligned {
-                asm.vmovdqa_mr(VecWidth::V256, mem, src)?;
-            } else {
-                asm.vmovdqu_mr(VecWidth::V256, mem, src)?;
-            }
-        }
-        VecWidth::V512 => {
-            let cfg = EvexConfig::new(VecWidth::V512);
-            if aligned {
-                asm.evex_vmovdqa64_mr(cfg, mem, src)?;
-            } else {
-                asm.evex_vmovdqu32_mr(cfg, mem, src)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn emit_vec_splat(
@@ -1003,11 +919,8 @@ fn emit_vec_arith(
                         asm.pxor(dst, VecRm::Reg(VEC_SCRATCH))?;
                     }
                 }
-                (VecArithOp::Sqrt, LaneType::F32, VecWidth::V128) => {
-                    asm.sqrtps(dst, VecRm::Reg(src))?;
-                }
-                (VecArithOp::Sqrt, LaneType::F64, VecWidth::V128) => {
-                    asm.sqrtpd(dst, VecRm::Reg(src))?;
+                (VecArithOp::Sqrt, LaneType::F32 | LaneType::F64, VecWidth::V128) => {
+                    simd_ext::emit_vec_sqrt_v128(asm, lane, dst, src, f)?;
                 }
                 (VecArithOp::Sqrt, LaneType::F32, VecWidth::V256) => {
                     asm.vsqrtps(VecWidth::V256, dst, VecRm::Reg(src))?;

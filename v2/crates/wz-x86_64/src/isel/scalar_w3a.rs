@@ -1569,6 +1569,12 @@ pub(super) fn try_lower_magic_div_rem(
     }
 
     let emit_mul_d = |ctx: &mut LowerCtx<'_>, q: VReg, d_imm: u64| -> VReg {
+        if size == GprSize::B64 && d_imm > 1 {
+            let prod = ctx.vcode.new_vreg(RegClass::Gpr64);
+            if super::scalar_i1::try_lower_const_mul64(ctx, q, u128::from(d_imm), prod) {
+                return prod;
+            }
+        }
         if size == GprSize::B32 {
             emit_alu_ri(ctx, AluOp::Imul, GprSize::B32, q, d_imm as i32)
         } else if let Ok(imm32) = i32::try_from(d_imm as i64) {

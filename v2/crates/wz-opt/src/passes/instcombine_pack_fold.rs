@@ -1090,6 +1090,93 @@ pub(super) fn fold_float_load_int_bitcasts(func: &mut Function) -> bool {
     changed || store_changed
 }
 
+/// Folds `x - (x & -x)` (and `x - (-x & x)`, with either `Neg(x)` or `Sub(0, x)`) into
+/// `x & (x - 1)` for 32/64-bit integers. Bit-exact for all two's-complement values including
+/// `0` and `INT_MIN`; enables single-instruction BMI1 `blsr` on x86-64-v3 and 2-cycle
+/// `lea -1 + and` on baseline SSE2 / AArch64 while letting `Neg(x)` and `And(x, -x)` DCE.
+pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
+    let mut hits: Vec<(InstId, ValueId, TypeId, u8)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Sub || inst.result.is_invalid() {
+                continue;
+            }
+            let Some(ty) = func.value_type(inst.result) else {
+                continue;
+            };
+            if !matches!(ty, TypeId::I32 | TypeId::I64) {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 2 {
+                continue;
+            }
+            let x = ValueId::new(ops[0]);
+            let rhs = ValueId::new(ops[1]);
+            let Some(and_inst) = defining_inst(func, rhs) else {
+                continue;
+            };
+            if and_inst.op != Opcode::And {
+                continue;
+            }
+            let aops = func.inst_raw_operands(&and_inst);
+            if aops.len() < 2 {
+                continue;
+            }
+            let (a0, a1) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
+            let neg_cand = if a0 == x {
+                a1
+            } else if a1 == x {
+                a0
+            } else {
+                continue;
+            };
+            let Some(n_inst) = defining_inst(func, neg_cand) else {
+                continue;
+            };
+            let nops = func.inst_raw_operands(&n_inst);
+            let is_neg_x = (n_inst.op == Opcode::Neg
+                && !nops.is_empty()
+                && ValueId::new(nops[0]) == x)
+                || (n_inst.op == Opcode::Sub
+                    && nops.len() >= 2
+                    && const_int_of(func, ValueId::new(nops[0])).is_some_and(|(c, _)| c == 0)
+                    && ValueId::new(nops[1]) == x);
+            if is_neg_x {
+                hits.push((iid, x, ty, ty.int_bits().unwrap_or(64)));
+            }
+        }
+    }
+    if hits.is_empty() {
+        return false;
+    }
+    for (sub_iid, x, ty, bits) in hits {
+        let neg_one = insert_const_int_before(func, sub_iid, ty, mask_bits(u128::MAX, bits));
+        let (a_start, a_len) = func.push_operands(&[x.raw(), neg_one.raw()]);
+        let dec_v = func.alloc_value(func.insts.len() as u32, ty, ValueFlags::NONE);
+        let dec_iid = func.insert_inst_before(
+            sub_iid,
+            Inst {
+                op: Opcode::Add,
+                flags: InstFlags::NONE,
+                result: dec_v,
+                ops_start: a_start,
+                ops_len: a_len,
+                aux: 0,
+            },
+        );
+        func.values[dec_v.index()].def = dec_iid.raw();
+        let (s_start, s_len) = func.push_operands(&[x.raw(), dec_v.raw()]);
+        let sub_slot = &mut func.insts[sub_iid.index()];
+        sub_slot.op = Opcode::And;
+        sub_slot.flags = InstFlags::NONE;
+        sub_slot.ops_start = s_start;
+        sub_slot.ops_len = s_len;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use wz_ir::{
@@ -1764,6 +1851,49 @@ bb0:
         );
         for bits in [0u64, 0x3ff0_0000_0000_0000, 0x7ff8_0000_0000_0001, u64::MAX] {
             let args = [InterpValue::i64(bits as i64)];
+            assert_eq!(
+                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
+                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
+            );
+        }
+    }
+
+    #[test]
+    fn folds_sub_lowbit_to_and_dec_bit_exact() {
+        use wz_ir::BlockId;
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "clear_lowbit",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let x = fb.param(0);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let neg = fb.sub(zero, x);
+            let low = fb.binop(Opcode::And, InstFlags::NONE, x, neg);
+            let out = fb.sub(x, low);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
+        verify_module(&opt).unwrap();
+        let f = opt.defined_func(fid).unwrap();
+        assert!(
+            !f.block_insts(BlockId::new(0))
+                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Sub | Opcode::Neg)),
+            "x - (x & -x) must fold to x & (x + -1) and DCE Neg/Sub"
+        );
+        for v in [0i64, 1, 2, 3, 6, 12, 0x4000, i64::MAX, i64::MIN, -1, -2] {
+            let args = [InterpValue::i64(v)];
             assert_eq!(
                 Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
                 Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,

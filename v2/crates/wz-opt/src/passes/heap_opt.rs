@@ -1,4 +1,6 @@
 //! `-O3` Sound Heap-Allocation Scalarization, Stack Promotion & Loop Scratch Reuse (`HeapOptPass`).
+#[path = "heap_opt_dead.rs"]
+pub(crate) mod heap_opt_dead;
 #[path = "heap_opt_ext.rs"]
 mod heap_opt_ext;
 #[path = "heap_opt_fmt.rs"]
@@ -8,15 +10,15 @@ pub use heap_opt_fmt::FormatOptPass;
 mod heap_opt_vec;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallData, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred, Inst,
+    AtomicOrder, BlockId, CallData, CallTarget, ConstData, DataId, EhAux, FuncId, Function, ICmpPred, Inst,
     InstFlags, InstId, InstLink, Linkage, Module, Opcode, SlotId, StackSlot, TypeId, ValueFlags,
     ValueId,
 };
 use wz_target::OptLevel;
 
 use crate::analysis::{
-    AllocatorKind, CfgInfo, DomTree, EffectKind, FnEffectSummary, LoopForest, LoopInfo,
-    classify_callee_allocator, classify_inst_effect,
+    AliasResult, AllocatorKind, CfgInfo, DomTree, EffectKind, EscapeKind, FnEffectSummary, LoopForest,
+    LoopInfo, alias_with_module, classify_callee_allocator, classify_inst_effect, compute_escape_map,
 };
 use crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads;
 use crate::passes::util::{
@@ -468,7 +470,7 @@ impl FunctionPass for HeapOptPass {
             false
         };
 
-        let can_dead_vec = has_24b_slot && has_alloc_or_zeroed;
+        let can_dead_vec = has_alloc_or_zeroed && (has_24b_slot || has_dealloc_call);
         let can_vecdeque = has_32b_slot && has_dealloc_call && func.blocks.len() >= 2;
         let can_vec_hoist = has_24b_slot && (has_dealloc_call || has_drop_glue_call || has_cold_callee);
         let can_stack_promote = has_alloc_or_zeroed && (has_dealloc_call || has_drop_glue_call);
@@ -489,20 +491,15 @@ impl FunctionPass for HeapOptPass {
             None
         };
 
-        // 1. Dead-Vec scalarization (before loop transforms so dead `path` alloc/dealloc/reverse
-        //    vanish and simplify the enclosing loop's unwind/dealloc structure).
-        if can_dead_vec && scalarize_dead_vec_slots(func, module, summary_ref) {
-            if prune_dead_blocks_and_eh_pads(func).is_none() {
-                func.recompute_cfg();
-            }
+        // 1. Dead-Vec scalarization + dead SSA alloc/dealloc elimination.
+        if can_dead_vec
+            && ((has_24b_slot && scalarize_dead_vec_slots(func, module, summary_ref))
+                | (has_dealloc_call && heap_opt_dead::eliminate_dead_ssa_allocs(func, module)))
+        {
+            if prune_dead_blocks_and_eh_pads(func).is_none() { func.recompute_cfg(); }
             any_changed = true;
         }
-
-        // Lazily compute CfgInfo / DomTree / LoopForest at most once across steps 2, 3A, 3B,
-        // recomputing only when a step actually mutates the function.
-        let mut cached_cfg: Option<CfgInfo> = None;
-        let mut cached_dom: Option<DomTree> = None;
-        let mut cached_loops: Option<LoopForest> = None;
+        let (mut cached_cfg, mut cached_dom, mut cached_loops): (Option<CfgInfo>, Option<DomTree>, Option<LoopForest>) = (None, None, None);
 
         // 2. Dominated reverse-index bounds check folding (`(n - 1) - i <u n` under `i <u n`).
         if has_sub_one_and_ult {
@@ -4889,6 +4886,48 @@ fn narrow_loop_i64_arrays(func: &mut Function, module: &Module) -> bool {
     false
 }
 
+/// Whether anything in `lp` may write to `slot`, which `slot_ptr` points into, whichever way the
+/// address is computed, or passes the slot on to a call.
+fn loop_may_write_slot(
+    func: &Function,
+    module: &Module,
+    lp: &LoopInfo,
+    slot: SlotId,
+    slot_ptr: ValueId,
+) -> bool {
+    let escapes = compute_escape_map(func, None);
+    let escaped = escapes.get(slot.index()) == Some(&EscapeKind::GlobalEscape);
+    let reaches_slot = |raw: &u32| {
+        let ptr = ValueId::new(*raw);
+        func.value_type(ptr) == Some(TypeId::PTR)
+            && alias_with_module(func, Some(module), &escapes, ptr, 0, slot_ptr, 0)
+                != AliasResult::NoAlias
+    };
+    let is_allocator = |inst: &Inst| {
+        func.aux_calls.get(inst.aux as usize).is_some_and(|call| match call.target {
+            CallTarget::Direct(callee) => classify_callee_allocator(module, callee).is_some(),
+            _ => false,
+        })
+    };
+    let mut insts = lp.blocks.iter().flat_map(|&bb| func.block_insts(bb));
+    insts.any(|iid| {
+        let inst = func.insts[iid.index()];
+        let first = func.inst_raw_operands(&inst).first();
+        match inst.op {
+            Opcode::Call | Opcode::Invoke => {
+                (escaped && !is_allocator(&inst))
+                    || call_arg_slice(func, &inst).iter().any(reaches_slot)
+            }
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => first == Some(&slot.raw()),
+            op if op.is_terminator() => false,
+            Opcode::Load | Opcode::VecMaskedLoad => false,
+            Opcode::AtomicLoad => escaped && inst.aux != AtomicOrder::Relaxed as u16,
+            _ if classify_inst_effect(func, &inst, None) <= EffectKind::ReadOnly => false,
+            _ => first.is_none_or(reaches_slot),
+        }
+    })
+}
+
 fn try_narrow_loop_i64_alloc(
     func: &mut Function,
     module: &Module,
@@ -5026,40 +5065,8 @@ fn try_narrow_loop_i64_alloc(
                 let Some((slot, off)) = slot_and_const_offset(func, ValueId::new(dops[0])) else {
                     return false;
                 };
-                // Verify `slot` is never mutated or passed to any call inside `L`.
-                for &bb in &lp.blocks {
-                    for iid in func.block_insts(bb) {
-                        let inst = func.insts[iid.index()];
-                        let ops = func.inst_raw_operands(&inst);
-                        match inst.op {
-                            Opcode::Store if !ops.is_empty() => {
-                                if slot_and_const_offset(func, ValueId::new(ops[0]))
-                                    .is_some_and(|(s, _)| s == slot)
-                                {
-                                    return false;
-                                }
-                            }
-                            Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
-                                if !ops.is_empty() =>
-                            {
-                                if slot_and_const_offset(func, ValueId::new(ops[0]))
-                                    .is_some_and(|(s, _)| s == slot)
-                                {
-                                    return false;
-                                }
-                            }
-                            Opcode::Call | Opcode::Invoke => {
-                                for &a in call_arg_slice(func, &inst) {
-                                    if slot_and_const_offset(func, ValueId::new(a))
-                                        .is_some_and(|(s, _)| s == slot)
-                                    {
-                                        return false;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                if loop_may_write_slot(func, module, lp, slot, ValueId::new(dops[0])) {
+                    return false;
                 }
                 let align = dops.get(1).copied().unwrap_or(8).clamp(1, 8);
                 NSource::HoistSlotLoad {
@@ -8690,3 +8697,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "heap_opt_narrow_tests.rs"]
+mod narrow_tests;

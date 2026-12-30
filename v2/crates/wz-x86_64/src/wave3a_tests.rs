@@ -104,6 +104,7 @@ fn dynamic_32b_and_64b_stack_realignment_emits_aligned_spills_and_fp_unwind() {
                 vc.push_inst(
                     MKind::VecConst {
                         width,
+                        fp: false,
                         bytes: Box::new([0x5Au8; 64]),
                     },
                     &[def_any(v)],

@@ -169,7 +169,11 @@ fn analyze(f: &Function, lp: &LoopInfo) -> Option<(Scan, u32)> {
     ))
 }
 
-pub(in super::super) fn transform(f: &mut Function, lp: &LoopInfo) -> bool {
+pub(in super::super) fn transform(
+    f: &mut Function,
+    lp: &LoopInfo,
+    arch: wz_target::Arch,
+) -> bool {
     use Opcode::*;
     let Some((p, out)) = analyze(f, lp) else {
         return false;
@@ -189,12 +193,27 @@ pub(in super::super) fn transform(f: &mut Function, lp: &LoopInfo) -> bool {
         aux: 0,
     };
     f.branch_weights.retain(|&(b, _, _)| b != lp.header);
-    emit(f, &p, end, &dead, None);
+    emit(f, &p, end, &dead, None, arch);
     true
 }
 
-fn emit(f: &mut Function, p: &Scan, end: InstId, dead: &[InstId], packed: Option<ValueId>) {
+fn emit(
+    f: &mut Function,
+    p: &Scan,
+    end: InstId,
+    dead: &[InstId],
+    packed: Option<ValueId>,
+    arch: wz_target::Arch,
+) {
     use Opcode::*;
+    if arch == wz_target::Arch::X86_64
+        && p.count >= 8
+        && p.count.is_multiple_of(4)
+        && f.aux_shuffles.len() <= u16::MAX as usize - 4
+    {
+        emit_v256(f, p, end, dead);
+        return;
+    }
     let query = packed.unwrap_or_else(|| {
         let x = before(f, end, VecSplat, V, &[p.point[0].raw()], 0);
         before(f, end, VecInsertLane, V, &[x.raw(), p.point[1].raw()], 1)
@@ -269,6 +288,97 @@ fn emit(f: &mut Function, p: &Scan, end: InstId, dead: &[InstId], packed: Option
         FCmpPred::Olt as u16,
     );
     let winner = before(f, end, Select, I, &[less.raw(), y.raw(), x.raw()], 0);
+    let mut outputs = FxHashMap::default();
+    outputs.insert(p.result, winner);
+    batch_replace_uses(f, &outputs);
+    batch_unlink_insts_clean(f, dead);
+}
+
+/// 4-wide `V256_F64` AVX2 emission for x86-64: loads 4 contiguous `(x, y)` pairs in 2 `V256_F64`
+/// loads (`vmovupd`/`vmovdqu`), squares deltas, de-interleaves via two `vshufpd`s, tracks per-lane
+/// `(min, best_idx)` in `V256`, and finishes with exact lexicographic `(min, idx)` reduction so
+/// equal distances always resolve to the globally smallest index.
+fn emit_v256(f: &mut Function, p: &Scan, end: InstId, dead: &[InstId]) {
+    use Opcode::*;
+    const V4: TypeId = TypeId::V256_F64;
+    const M4: TypeId = TypeId::V256_I64;
+    let qx = before(f, end, VecSplat, V4, &[p.point[0].raw()], 0);
+    let qy = before(f, end, VecSplat, V4, &[p.point[1].raw()], 0);
+    let m_even = f.aux_shuffles.len() as u16;
+    f.aux_shuffles.push(ShuffleMask::from_slice(&[0, 4, 2, 6]).unwrap());
+    let m_odd = f.aux_shuffles.len() as u16;
+    f.aux_shuffles.push(ShuffleMask::from_slice(&[1, 5, 3, 7]).unwrap());
+    let query = before(f, end, VecShuffle, V4, &[qx.raw(), qy.raw()], m_even);
+    let mut min = before(f, end, VecSplat, V4, &[p.bound.raw()], 0);
+    let mut best = before(f, end, VecSplat, M4, &[p.zero.raw()], 0);
+
+    let groups = p.count / 4;
+    for g in 0..groups {
+        let base_idx = g * 4;
+        let load_sq = |f: &mut Function, byte_off: u128| {
+            let off = insert_const_int_before(f, end, I, byte_off);
+            let addr = before(
+                f,
+                end,
+                PtrOffset,
+                TypeId::PTR,
+                &[p.base.raw(), off.raw()],
+                0,
+            );
+            let v = before(f, end, Load, V4, &[addr.raw(), 8], 0);
+            let args = if p.reverse {
+                [query.raw(), v.raw()]
+            } else {
+                [v.raw(), query.raw()]
+            };
+            let r = before(f, end, FSub, V4, &args, 0);
+            before(f, end, FMul, V4, &[r.raw(), r.raw()], 0)
+        };
+        let d01 = load_sq(f, base_idx * 16);
+        let d23 = load_sq(f, base_idx * 16 + 32);
+        let xs = before(f, end, VecShuffle, V4, &[d01.raw(), d23.raw()], m_even);
+        let ys = before(f, end, VecShuffle, V4, &[d01.raw(), d23.raw()], m_odd);
+        let dist = before(f, end, FAdd, V4, &[xs.raw(), ys.raw()], 0);
+        let mask = before(f, end, FCmp, M4, &[dist.raw(), min.raw()], FCmpPred::Olt as u16);
+        // `m_even`/`m_odd` produce lane order `[base+0, base+2, base+1, base+3]`.
+        let mut bytes = [0u8; 64];
+        for (lane, delta) in [0u64, 2, 1, 3].into_iter().enumerate() {
+            bytes[lane * 8..(lane + 1) * 8].copy_from_slice(&(base_idx as u64 + delta).to_le_bytes());
+        }
+        let ops_start = f.aux_consts.len() as u32;
+        f.aux_consts.push(wz_ir::ConstData::Vec { bytes, len: 32 });
+        let idx = f.alloc_value(f.insts.len() as u32, M4, ValueFlags::CONST);
+        f.insert_inst_before(
+            end,
+            Inst {
+                op: ConstVec,
+                flags: InstFlags::NONE,
+                result: idx,
+                ops_start,
+                ops_len: 0,
+                aux: 0,
+            },
+        );
+        best = before(f, end, VecSelect, M4, &[mask.raw(), idx.raw(), best.raw()], 0);
+        min = before(f, end, VecSelect, V4, &[mask.raw(), dist.raw(), min.raw()], 0);
+    }
+
+    let d = [0u16, 1, 2, 3].map(|k| before(f, end, VecExtractLane, F, &[min.raw()], k));
+    let x = [0u16, 1, 2, 3].map(|k| before(f, end, VecExtractLane, I, &[best.raw()], k));
+    let merge = |f: &mut Function, (da, xa): (ValueId, ValueId), (db, xb): (ValueId, ValueId)| {
+        let lt = before(f, end, FCmp, TypeId::I1, &[db.raw(), da.raw()], FCmpPred::Olt as u16);
+        let eq = before(f, end, FCmp, TypeId::I1, &[db.raw(), da.raw()], FCmpPred::Oeq as u16);
+        let idx_lt = before(f, end, ICmp, TypeId::I1, &[xb.raw(), xa.raw()], ICmpPred::Slt as u16);
+        let tie = before(f, end, And, TypeId::I1, &[eq.raw(), idx_lt.raw()], 0);
+        let take_b = before(f, end, Or, TypeId::I1, &[lt.raw(), tie.raw()], 0);
+        let dm = before(f, end, Select, F, &[take_b.raw(), db.raw(), da.raw()], 0);
+        let xm = before(f, end, Select, I, &[take_b.raw(), xb.raw(), xa.raw()], 0);
+        (dm, xm)
+    };
+    let m01 = merge(f, (d[0], x[0]), (d[1], x[1]));
+    let m23 = merge(f, (d[2], x[2]), (d[3], x[3]));
+    let (_, winner) = merge(f, m01, m23);
+
     let mut outputs = FxHashMap::default();
     outputs.insert(p.result, winner);
     batch_replace_uses(f, &outputs);
@@ -406,6 +516,7 @@ pub(in super::super) fn straight_line(
     graph: &CfgInfo,
     blocks: &[BlockId],
     uses: &mut Option<Vec<u32>>,
+    arch: wz_target::Arch,
 ) -> bool {
     for &bb in blocks {
         let scan = f.block_insts(bb).find_map(|id| {
@@ -429,7 +540,7 @@ pub(in super::super) fn straight_line(
             if let Some(v) = query {
                 accumulate(f, graph, &p, bb, v, uses.as_ref().unwrap());
             }
-            emit(f, &p, *dead.last().unwrap(), &dead, query);
+            emit(f, &p, *dead.last().unwrap(), &dead, query, arch);
             return true;
         }
     }

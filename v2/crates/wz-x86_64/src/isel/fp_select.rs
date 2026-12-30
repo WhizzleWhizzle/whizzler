@@ -270,6 +270,23 @@ pub(super) fn try_lower_scalar_fp_imm(
     } else {
         def_tied(dst, 0)
     };
+    // Exact IEEE-754 identity for all `f32`/`f64` bit patterns (including `±0.0`, subnormals,
+    // overflow, `±Inf`, and NaNs): `x * 2.0 == x + x`, saving 1 cycle + 1 constant-pool load.
+    let two_bits = if double {
+        2.0f64.to_bits()
+    } else {
+        u64::from(2.0f32.to_bits())
+    };
+    if fp_op == ScalarFpOp::Mul && bits == two_bits {
+        ctx.vcode.push_inst(
+            MKind::ScalarFp {
+                op: ScalarFpOp::Add,
+                double,
+            },
+            &[use_any(a), use_any(a), d],
+        );
+        return Ok(true);
+    }
     ctx.vcode
         .push_inst(MKind::ScalarFpImm { op: fp_op, double, bits }, &[use_any(a), d]);
     Ok(true)
@@ -332,19 +349,62 @@ fn is_pos_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
     }
 }
 
+/// Returns `true` iff `v` is IEEE-754 `+0.0` or `-0.0` (both compare identically under `<`/`>`/`<=`/`>=`).
+fn is_any_zero_fp(ctx: &LowerCtx<'_>, v: ValueId, double: bool) -> bool {
+    let Some(vm) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = ctx.func.insts.get(vm.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ConstZero => true,
+        Opcode::ConstFloat => match ctx.func.aux_consts.get(inst.ops_start as usize) {
+            Some(ConstData::Float(bits)) => {
+                if double {
+                    (*bits as u64 & 0x7FFF_FFFF_FFFF_FFFF) == 0
+                } else {
+                    (*bits as u32 & 0x7FFF_FFFF) == 0
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `Some(x)` if `v` is defined by `Opcode::FNeg(x)` (any dominating block).
+fn fneg_src(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
+    let vm = ctx.func.value_meta(v)?;
+    if vm.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = ctx.func.insts.get(vm.def as usize)?;
+    (inst.op == Opcode::FNeg)
+        .then(|| ctx.func.inst_raw_operands(inst).first().copied().map(ValueId::new))
+        .flatten()
+}
+
 /// Matches a bit-exact hardware `minss`/`minsd` or `maxss`/`maxsd` from `select(fcmp, t, f)`.
 ///
 /// Hardware `minsd(lhs, rhs)` returns `lhs` iff `lhs < rhs` (ordered), otherwise `rhs` (on
 /// `lhs >= rhs`, `±0.0`, or any `NaN`). Hardware `maxsd(lhs, rhs)` returns `lhs` iff `lhs > rhs`,
-/// otherwise `rhs`. All 8 patterns below are 100% bit-exact IEEE-754, including NaN and `±0.0`.
+/// otherwise `rhs`. Also matches bit-exact `if x < ±0.0 { -x } else { x } -> maxsd(-x, x)` and
+/// `if x > ±0.0 { -x } else { x } -> minsd(-x, x)`: for `x = -0.0`, `+0.0 > -0.0` is false so
+/// `maxsd(-x, x)` returns `x = -0.0`, and for any `NaN` it returns `x` unchanged.
 fn match_hw_min_max(
+    ctx: &LowerCtx<'_>,
+    double: bool,
     pred: FCmpPred,
     cmp_a: ValueId,
     cmp_b: ValueId,
     t_val: ValueId,
     f_val: ValueId,
 ) -> Option<(ScalarFpOp, ValueId, ValueId)> {
-    match pred {
+    let direct = match pred {
         FCmpPred::Olt if cmp_a == t_val && cmp_b == f_val => {
             Some((ScalarFpOp::HwMin, t_val, f_val))
         }
@@ -370,7 +430,47 @@ fn match_hw_min_max(
             Some((ScalarFpOp::HwMax, f_val, t_val))
         }
         _ => None,
+    };
+    if direct.is_some() {
+        return direct;
     }
+    // Bit-exact zero-threshold sign-flip select (`if x < 0.0 { -x } else { x }` -> `HwMax(-x, x)`
+    // and `if x > 0.0 { -x } else { x }` -> `HwMin(-x, x)`).
+    if fneg_src(ctx, t_val) == Some(f_val) {
+        return match pred {
+            FCmpPred::Olt if cmp_a == f_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMax, t_val, f_val))
+            }
+            FCmpPred::Ogt if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == f_val => {
+                Some((ScalarFpOp::HwMax, t_val, f_val))
+            }
+            FCmpPred::Ogt if cmp_a == f_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMin, t_val, f_val))
+            }
+            FCmpPred::Olt if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == f_val => {
+                Some((ScalarFpOp::HwMin, t_val, f_val))
+            }
+            _ => None,
+        };
+    }
+    if fneg_src(ctx, f_val) == Some(t_val) {
+        return match pred {
+            FCmpPred::Uge if cmp_a == t_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMax, f_val, t_val))
+            }
+            FCmpPred::Ule if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == t_val => {
+                Some((ScalarFpOp::HwMax, f_val, t_val))
+            }
+            FCmpPred::Ule if cmp_a == t_val && is_any_zero_fp(ctx, cmp_b, double) => {
+                Some((ScalarFpOp::HwMin, f_val, t_val))
+            }
+            FCmpPred::Uge if is_any_zero_fp(ctx, cmp_a, double) && cmp_b == t_val => {
+                Some((ScalarFpOp::HwMin, f_val, t_val))
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 /// Computes (or fetches from the same-block cache) an XMM bitmask (all-1s if true, all-0s if
@@ -536,7 +636,7 @@ pub(super) fn try_lower_fp_select(
             let cmp_b = ValueId::new(dops[1]);
             if let Some(pred) = FCmpPred::from_u16(def.aux)
                 && let Some((op, lhs_v, rhs_v)) =
-                    match_hw_min_max(pred, cmp_a, cmp_b, t_val, f_val)
+                    match_hw_min_max(ctx, double, pred, cmp_a, cmp_b, t_val, f_val)
             {
                 let dst = ctx.val_reg(dst_val)?;
                 if try_lower_scalar_fp_imm(ctx, op, double, lhs_v, rhs_v, dst)? {
@@ -925,4 +1025,94 @@ pub(super) fn try_emit_icmp_zero_flags(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use wz_ir::{InstFlags, ModuleBuilder, Opcode, TypeId};
+    use wz_target::{CallingConv, TargetSpec};
+
+    use crate::SymRef;
+    use crate::isel::{ModuleInfo, lower_function};
+    use crate::vcode::{MKind, ScalarFpOp};
+
+    #[test]
+    fn fmul_by_two_lowers_to_fadd_self_for_f32_and_f64() {
+        for (ty, double, two_bits) in [
+            (TypeId::F32, false, u128::from(2.0f32.to_bits())),
+            (TypeId::F64, true, u128::from(2.0f64.to_bits())),
+        ] {
+            for const_lhs in [false, true] {
+                let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+                let mut mb = ModuleBuilder::new(target);
+                let fid = mb.declare_function("dbl", vec![ty], vec![ty], CallingConv::Win64);
+                {
+                    let mut fb = mb.build_function(fid);
+                    let entry = fb.create_block();
+                    fb.switch_to_block(entry);
+                    let x = fb.param(0);
+                    let two = fb.const_float_bits(ty, two_bits);
+                    let res = if const_lhs {
+                        fb.binop(Opcode::FMul, InstFlags::NONE, two, x)
+                    } else {
+                        fb.binop(Opcode::FMul, InstFlags::NONE, x, two)
+                    };
+                    fb.ret(&[res]);
+                    fb.finish();
+                }
+                let module = mb.finish();
+                let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1)
+                    .with_pic(true);
+                let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+                assert!(
+                    vc.insts.iter().any(|i| matches!(
+                        i.kind,
+                        MKind::ScalarFp { op: ScalarFpOp::Add, double: d } if d == double
+                    )),
+                    "FMul by 2.0 must lower to ScalarFp::Add"
+                );
+                assert!(
+                    !vc.insts
+                        .iter()
+                        .any(|i| matches!(i.kind, MKind::ScalarFpImm { op: ScalarFpOp::Mul, .. })),
+                    "FMul by 2.0 must not emit constant-pool multiply"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abs_branchless_select_lowers_to_hw_max_without_blend() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("absf", vec![TypeId::F64], vec![TypeId::F64], CallingConv::Win64);
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            let z = fb.const_zero(TypeId::F64);
+            let nx = fb.unop(Opcode::FNeg, InstFlags::NONE, x);
+            let lt = fb.fcmp(wz_ir::FCmpPred::Olt, x, z);
+            let res = fb.select(lt, nx, x);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        let mi = ModuleInfo::new(&module, vec![SymRef(0)], Vec::new(), Vec::new(), 1).with_pic(true);
+        let vc = lower_function(&mi, &module.functions[0]).unwrap().vcode;
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::ScalarFp { op: ScalarFpOp::HwMax, double: true }
+            )),
+            "expected select(x < 0.0, -x, x) to lower to HwMax(-x, x)"
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::ScalarFpBlend { .. })),
+            "select(x < 0.0, -x, x) must not emit ScalarFpBlend"
+        );
+    }
 }

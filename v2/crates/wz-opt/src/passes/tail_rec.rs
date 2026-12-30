@@ -521,28 +521,33 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             .collect();
 
         if !base_rets.is_empty() {
+            let zero_chk_bb = func.create_block();
             let peel_bb = func.create_block();
             let scale_pre = func.create_block();
             let scale_body = func.create_block();
             let scale_exit = func.create_block();
             let region = func.blocks[entry_bb.index()].region;
-            for b in [peel_bb, scale_pre, scale_body, scale_exit] {
+            for b in [zero_chk_bb, peel_bb, scale_pre, scale_body, scale_exit] {
                 func.blocks[b.index()].region = region;
             }
             let mut val_in: Vec<(BlockId, ValueId)> = Vec::with_capacity(base_rets.len());
             let mut rem_in: Vec<(BlockId, ValueId)> = Vec::with_capacity(base_rets.len());
             for (ret_bb, ret_id, base_val) in base_rets {
                 unlink_inst_clean(func, ret_id);
-                append_jump(func, ret_bb, peel_bb);
+                append_jump(func, ret_bb, zero_chk_bb);
                 val_in.push((ret_bb, base_val));
                 rem_in.push((ret_bb, count_vid));
             }
-            // Bit-exact IEEE-754 branchless 3-step peel for small recursion depths (`0..=3`),
-            // falling back to `scale_body` with `(p3, rem - 3)` for `rem > 3`.
+            // Fast-skip zero recursion depth (no multiplies/blends on base-case exits),
+            // followed by a bit-exact IEEE-754 branchless 1..=3 peel and loop for `rem > 3`.
             let mut fb = wz_ir::FunctionBuilder::new(func);
-            fb.switch_to_block(peel_bb);
+            fb.switch_to_block(zero_chk_bb);
             let (_, v0) = fb.phi(ty, &val_in);
             let (_, rem0) = fb.phi(TypeId::I64, &rem_in);
+            let is_zero = fb.icmp(ICmpPred::Eq, rem0, c_zero);
+            fb.branch(is_zero, scale_exit, peel_bb);
+
+            fb.switch_to_block(peel_bb);
             let c_two = fb.const_int(TypeId::I64, 2);
             let c_three = fb.const_int(TypeId::I64, 3);
             let scale_once = |fb: &mut wz_ir::FunctionBuilder<'_>, x: ValueId| {
@@ -555,12 +560,10 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             let p1 = scale_once(&mut fb, v0);
             let p2 = scale_once(&mut fb, p1);
             let p3 = scale_once(&mut fb, p2);
-            let ge1 = fb.icmp(ICmpPred::Uge, rem0, c_one);
-            let r01 = fb.select(ge1, p1, v0);
             let ge3 = fb.icmp(ICmpPred::Uge, rem0, c_three);
             let r23 = fb.select(ge3, p3, p2);
             let ge2 = fb.icmp(ICmpPred::Uge, rem0, c_two);
-            let peeled = fb.select(ge2, r23, r01);
+            let peeled = fb.select(ge2, r23, p1);
             let le3 = fb.icmp(ICmpPred::Ule, rem0, c_three);
             fb.branch(le3, scale_exit, scale_pre);
 
@@ -579,8 +582,16 @@ fn convert_self_recursion_to_loop(func: &mut Function) -> bool {
             fb.branch(more, scale_body, scale_exit);
 
             fb.switch_to_block(scale_exit);
-            let (_, final_val) = fb.phi(ty, &[(peel_bb, peeled), (scale_body, next_val_vid)]);
+            let (_, final_val) = fb.phi(
+                ty,
+                &[
+                    (zero_chk_bb, v0),
+                    (peel_bb, peeled),
+                    (scale_body, next_val_vid),
+                ],
+            );
             fb.ret(&[final_val]);
+            func.branch_weights.push((zero_chk_bb, 70, 30));
             func.branch_weights.push((peel_bb, 1000, 1));
         }
     }

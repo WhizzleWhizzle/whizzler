@@ -1912,6 +1912,7 @@ fn forward_staging_slot_memcpys(
                 let slot = &mut func.insts[r_iid.index()];
                 slot.ops_start = ops_start;
                 slot.ops_len = ops_len;
+                func.clear_inst_alias_scope(r_iid);
             }
             StagingRewrite::TagAndPayload {
                 r_iid,
@@ -6124,6 +6125,7 @@ fn run_sroa(
             &new_slot_ids,
             &slot_accesses[di],
             &slot_zero_memsets[di],
+            &slot_lifetime_insts[di],
         );
 
         // Rewrite every Load/Store on this slot onto its owning partition slot.

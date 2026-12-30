@@ -80,7 +80,7 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
         }
         array_index_8(f, ValueId::new(ptr))
     };
-    let (base, i) = read(new, h)?;
+    let (base, i) = read(new, h).or_else(|| read(new, back))?;
     if i != iv || read(old, back)? != (base, idx) {
         return None;
     }

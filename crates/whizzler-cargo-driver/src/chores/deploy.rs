@@ -613,7 +613,11 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
         ctx.voice.status_pair(lines::status_installed_plugin(&plan.toolchain));
     }
 
-    let halted = dismiss_crew(&ctx.home, HAIL_TIMEOUT) + crate::nativecc::metal_tscc::shutdown_daemons(&ctx.home);
+    #[cfg(unix)]
+    let metal_halted = crate::nativecc::metal_tscc::shutdown_daemons(&ctx.home);
+    #[cfg(not(unix))]
+    let metal_halted = 0;
+    let halted = dismiss_crew(&ctx.home, HAIL_TIMEOUT) + metal_halted;
     if halted > 0 {
         ctx.voice.status_pair(lines::status_halted(halted));
     }

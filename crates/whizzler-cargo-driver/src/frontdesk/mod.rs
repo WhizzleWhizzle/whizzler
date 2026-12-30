@@ -1108,9 +1108,7 @@ impl BuildErrand<'_> {
         put_switch(&mut env, names::DEV_DYLIB_ACTIVE, dev_dylib_ok);
 
         if plugin.is_some() {
-            let user_lto_text = env.text(names::LTO).map(str::to_string);
-            let user_lto = user_lto_text.as_deref().is_some_and(|v| !v.trim().is_empty());
-            let user_lto_active = user_lto_is_active(user_lto_text.as_deref());
+            let user_lto = env.text(names::LTO).is_some_and(|v| !v.trim().is_empty());
             let lto_setting = if env.text(&format!("{}LTO", profile_env_prefix(&profile))).is_some() {
                 profile_lto_in(&env, None, &profile)
             } else {
@@ -1124,9 +1122,9 @@ impl BuildErrand<'_> {
             if !user_lto && let Some(value) = mapped {
                 env.set(names::LTO, value);
             }
-            // Explicit `WHIZZLER_LTO=local|thin|fat|auto|1` overrides Cargo's `lto = "off"`
-            // via `silence_cargo_lto()`; mapped LTO also silences Cargo's own LTO.
-            if user_lto_active || (!user_lto && mapped.is_some()) {
+            // Whizzler links across crates itself or, with `WHIZZLER_LTO=off`, not at all. Cargo's
+            // own LTO would drop the native code of the dependencies either way.
+            if user_lto || mapped.is_some() {
                 silence_cargo_lto(&mut env, &profile);
             }
         }
@@ -1442,7 +1440,7 @@ impl BuildErrand<'_> {
         };
         let mut cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
         apply_frontend_jobs_override(&mut cpu, self.flags.jobs_frontend);
-        let explicit_jobs = jobs_given(&words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
+        let explicit_jobs = jobs_given(&sub, &words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
         let _ = apply_memory_ceiling(&mut cpu, probe_host_memory(), explicit_jobs);
         cpu.export(&mut plan.env);
 
@@ -1537,8 +1535,8 @@ impl BuildErrand<'_> {
             board.export(&mut plan.env);
         }
         let user_words = plan.cargo_words.clone();
-        if !jobs_given(&words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
-            plan.cargo_words = with_jobs(&plan.cargo_words, cpu.jobs);
+        if !jobs_given(&sub, &words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
+            plan.cargo_words = with_jobs(&sub, &plan.cargo_words, cpu.jobs);
         }
         #[cfg(target_os = "macos")]
         if plan.env.present_value("TOOLCHAINS").is_none() {

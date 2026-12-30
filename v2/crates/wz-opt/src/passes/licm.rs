@@ -197,6 +197,7 @@ impl FunctionPass for LicmPass {
                             // Drop poison-generating wrap/exact flags when hoisting speculatively.
                             if !guaranteed {
                                 if effect == EffectKind::Pure { drop_speculative_flags(&mut func.insts[inst_id.index()]); }
+                                drop_guarded_result_facts(func, inst.result);
                                 if super::licm_store_sink::counts_toward_spec_budget(inst.op) { spec_hoisted += 1; }
                             }
 
@@ -3215,6 +3216,16 @@ fn drop_speculative_flags(inst: &mut Inst) {
     }
 }
 
+/// Forgets what a result promised under the guard it is hoisted past: its range and that it is not null.
+fn drop_guarded_result_facts(func: &mut Function, result: ValueId) {
+    if !result.is_valid() {
+        return;
+    }
+    func.value_ranges.retain(|&(value, _)| value != result);
+    let meta = &mut func.values[result.index()];
+    meta.flags = meta.flags.without(ValueFlags::NON_NULL);
+}
+
 fn move_inst_before(func: &mut Function, inst_id: InstId, before: InstId) {
     func.unlink_inst(inst_id);
     if func.has_alias_scopes() { func.clear_inst_alias_scope(inst_id); }
@@ -5295,6 +5306,69 @@ mod tests {
             0,
             "preheader must not receive a misaligned speculative .rodata load"
         );
+    }
+
+    #[test]
+    fn licm_forgets_guarded_facts_of_a_speculatively_hoisted_load() {
+        let target = TargetSpec::host();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut mb = ModuleBuilder::new(target);
+        let table = mb.add_data("guarded_table", 16, DataSection::Rodata, vec![0u8; 16]);
+        let fid = mb.declare_function("f", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let (ph, small, pointer);
+        {
+            let mut fb = mb.build_function(fid);
+            let n = fb.param(0);
+            ph = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(ph);
+            let zero = fb.const_zero(TypeId::I64);
+            let one = fb.const_int(TypeId::I64, 1);
+            let eight = fb.const_int(TypeId::I64, 8);
+            let base = fb.addr_of_data(table);
+            let second = fb.ptr_offset(base, eight);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(ph, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(more, body, exit);
+
+            fb.switch_to_block(body);
+            small = fb.load(base, TypeId::I64, 8);
+            pointer = fb.load(second, TypeId::PTR, 8);
+            fb.add_value_flags(pointer, ValueFlags::NON_NULL);
+            let step = fb.add(i, one);
+            let next_i = fb.add(step, small);
+            fb.add_phi_incoming(i_phi, body, next_i);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid)
+            .unwrap()
+            .value_ranges
+            .push((small, wz_ir::ValueRange { lo: 1, hi: 4 }));
+        let before = m.clone();
+        LicmPass
+            .run(m.defined_func_mut(fid).unwrap(), Some(&before), &cfg, &mut FunctionAnalysisCache::new())
+            .unwrap();
+        wz_ir::verify_module(&m).unwrap();
+
+        let f = m.defined_func(fid).unwrap();
+        let hoisted = f
+            .block_insts(ph)
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(hoisted, 2, "both loads of the constant table move in front of the loop");
+        assert!(f.value_ranges.iter().all(|&(value, _)| value != small));
+        assert!(!f.values[pointer.index()].flags.contains(ValueFlags::NON_NULL));
     }
 
     #[test]

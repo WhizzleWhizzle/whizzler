@@ -166,7 +166,9 @@ pub fn default_dev_lazy(
 
 /// The Cargo profile of a command.
 pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
-    if let Some(p) = option_values(words, "--profile", None).pop() {
+    // Nextest's own `--profile` picks a set of test settings.
+    let option = if subcommand == "nextest" { "--cargo-profile" } else { "--profile" };
+    if let Some(p) = option_values(words, option, None).pop() {
         return p;
     }
     if has_flag(words, &["--release", "-r"]) {
@@ -176,7 +178,7 @@ pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
         return "release".into();
     }
     match subcommand {
-        "test" | "t" => "test".into(),
+        "test" | "t" | "nextest" => "test".into(),
         "bench" => "bench".into(),
         _ => "dev".into(),
     }
@@ -194,8 +196,16 @@ pub fn targets_of(words: &[OsString]) -> Vec<String> {
     option_values(words, "--target", None)
 }
 
-pub fn jobs_given(words: &[OsString]) -> bool {
-    !option_values(words, "--jobs", Some("-j")).is_empty()
+/// The option that limits build jobs. Nextest's own `-j` limits how many tests run at once.
+fn jobs_option(subcommand: &str) -> &'static str {
+    if subcommand == "nextest" { "--build-jobs" } else { "-j" }
+}
+
+pub fn jobs_given(subcommand: &str, words: &[OsString]) -> bool {
+    match jobs_option(subcommand) {
+        "-j" => !option_values(words, "--jobs", Some("-j")).is_empty(),
+        long => !option_values(words, long, None).is_empty(),
+    }
 }
 
 pub fn quiet_of(words: &[OsString]) -> bool {
@@ -214,11 +224,11 @@ pub fn manifest_home(words: &[OsString], cwd: &Path) -> PathBuf {
     }
 }
 
-/// Inserts `-j N` before `--` (Cargo's own words stay in order).
-pub fn with_jobs(words: &[OsString], jobs: u32) -> Vec<OsString> {
+/// Inserts the build job limit before `--` (Cargo's own words stay in order).
+pub fn with_jobs(subcommand: &str, words: &[OsString], jobs: u32) -> Vec<OsString> {
     let at = words.iter().position(|w| w == "--").unwrap_or(words.len());
     let mut out = words[..at].to_vec();
-    out.push(OsString::from("-j"));
+    out.push(OsString::from(jobs_option(subcommand)));
     out.push(OsString::from(jobs.to_string()));
     out.extend_from_slice(&words[at..]);
     out
@@ -338,8 +348,8 @@ pub fn lto_mapping(setting: LtoSetting, release: bool, on_demand: bool) -> Optio
 }
 
 /// Evaluates whether an explicit user `WHIZZLER_LTO` value (including `"local"`,
-/// `"thin"`, `"fat"`, `"auto"`, `"1"`) actively requests Whizzler LTO and should
-/// override `lto = "off"` via [`silence_cargo_lto`].
+/// `"thin"`, `"fat"`, `"auto"`, `"1"`) actively enables Whizzler LTO (as opposed
+/// to being unset or explicitly turned off with `"0"`/`"off"`/`"false"`/`"no"`).
 pub fn user_lto_is_active(value: Option<&str>) -> bool {
     let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return false;
@@ -705,13 +715,20 @@ mod tests {
         assert_eq!(profile_of("install", &words("foo")), "release");
         assert_eq!(profile_of("install", &words("foo --debug")), "dev");
         assert_eq!(profile_of("run", &words("-- --release")), "dev");
+        assert_eq!(profile_of("nextest", &words("run --cargo-profile release --profile ci")), "release");
+        assert_eq!(profile_of("nextest", &words("run --profile ci")), "test");
         assert_eq!(profile_folder("test"), "debug");
         assert_eq!(profile_folder("fast"), "fast");
         assert_eq!(["dev", "release", "bench", ""].map(profile_folder), ["debug", "release", "release", ""]);
         assert_eq!(targets_of(&words("--target a --target=b -- --target c")), vec!["a", "b"]);
-        assert!(jobs_given(&words("-j4")) && jobs_given(&words("--jobs 2")) && jobs_given(&words("-j 3")));
-        assert!(!jobs_given(&words("-- -j4")));
-        assert_eq!(with_jobs(&words("--release -- --x"), 6), words("--release -j 6 -- --x"));
+        assert!(["-j4", "--jobs 2", "-j 3"].iter().all(|given| jobs_given("build", &words(given))));
+        assert!(!jobs_given("build", &words("-- -j4")));
+        assert_eq!(with_jobs("build", &words("--release -- --x"), 6), words("--release -j 6 -- --x"));
+        assert!(jobs_given("nextest", &words("run --build-jobs 2")) && !jobs_given("nextest", &words("run -j4")));
+        assert_eq!(
+            with_jobs("nextest", &words("archive --archive-file a.tar.zst"), 6),
+            words("archive --archive-file a.tar.zst --build-jobs 6")
+        );
         assert_eq!(manifest_home(&words("--manifest-path sub/Cargo.toml"), Path::new("/w")), PathBuf::from("/w/sub"));
         assert_eq!(manifest_home(&words("-C other"), Path::new("/w")), PathBuf::from("/w/other"));
     }

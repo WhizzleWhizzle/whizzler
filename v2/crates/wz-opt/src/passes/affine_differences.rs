@@ -1,13 +1,17 @@
-//! Strength-reduce groups of affine expressions sharing a unit-stride
-//! counter. In wrapping arithmetic, A - B * (i - C) advances by -B.
+//! Strength-reduce affine expressions sharing a unit-stride counter:
+//! - `A - B * (i - C)` advances by `-B`,
+//! - `B * (i - C)` advances by `+B` (wrapping 2's-complement arithmetic is bit-exact).
+//!
 //! Start with the same arithmetic at the actual (possibly dynamic) origin.
-//! Only handle groups with multiple runtime multipliers in an inner loop.
 use super::*;
 use crate::analysis::LoopInfo;
 
 struct Line {
     out: ValueId,
-    base: ValueId,
+    /// `Some(base)` for `base - step * (iv - offset)` (advances by `-step`);
+    /// `None` for standalone `step * (iv - offset)` (advances by `+step`).
+    base: Option<ValueId>,
+    mul_val: ValueId,
     step: ValueId,
     offset: ValueId,
     init: ValueId,
@@ -16,10 +20,15 @@ struct Line {
 
 const I: TypeId = TypeId::I64;
 
-fn line(f: &Function, dom: &DomTree, pre: BlockId, lp: &LoopInfo, i: Inst) -> Option<Line> {
-    if i.op != Opcode::Sub || i.flags != InstFlags::NONE || f.value_type(i.result) != Some(I) {
-        return None;
-    }
+fn match_mul_iv_offset(
+    f: &Function,
+    dom: &DomTree,
+    pre: BlockId,
+    lp: &LoopInfo,
+    prod: ValueId,
+    base: Option<ValueId>,
+    out: ValueId,
+) -> Option<Line> {
     let outside = |v: ValueId| {
         f.value_meta(v).is_some_and(|m| {
             m.flags.contains(ValueFlags::IS_PARAM)
@@ -40,10 +49,6 @@ fn line(f: &Function, dom: &DomTree, pre: BlockId, lp: &LoopInfo, i: Inst) -> Op
         };
         Some((ValueId::new(a), ValueId::new(b)))
     };
-    let (base, prod) = args(i)?;
-    if !outside(base) {
-        return None;
-    }
     let (a, b) = args(get(prod, Opcode::Mul)?)?;
     let (step, x) = if outside(a) { (a, b) } else { (b, a) };
     if !outside(step) || const_int_of(f, step).is_some() {
@@ -64,13 +69,40 @@ fn line(f: &Function, dom: &DomTree, pre: BlockId, lp: &LoopInfo, i: Inst) -> Op
     let init = inc.iter().find(|p| p.0 == pre)?.1;
     let next = inc.iter().find(|p| p.0 == lp.latches[0])?.1;
     is_step_plus_one(f, iv, next).then_some(Line {
-        out: i.result,
+        out,
         base,
+        mul_val: prod,
         step,
         offset,
         init,
         iv,
     })
+}
+
+fn line(f: &Function, dom: &DomTree, pre: BlockId, lp: &LoopInfo, i: Inst) -> Option<Line> {
+    if i.flags != InstFlags::NONE || f.value_type(i.result) != Some(I) {
+        return None;
+    }
+    let outside = |v: ValueId| {
+        f.value_meta(v).is_some_and(|m| {
+            m.flags.contains(ValueFlags::IS_PARAM)
+                || dom.dominates(f.inst_links[m.def as usize].block, pre)
+        })
+    };
+    match i.op {
+        Opcode::Sub => {
+            let &[base, prod] = f.inst_raw_operands(&i) else {
+                return None;
+            };
+            let (base, prod) = (ValueId::new(base), ValueId::new(prod));
+            if !outside(base) {
+                return None;
+            }
+            match_mul_iv_offset(f, dom, pre, lp, prod, Some(base), i.result)
+        }
+        Opcode::Mul => match_mul_iv_offset(f, dom, pre, lp, i.result, None, i.result),
+        _ => None,
+    }
 }
 
 fn value(f: &mut Function, site: InstId, op: Opcode, args: &[u32]) -> ValueId {
@@ -110,34 +142,74 @@ pub(super) fn run(f: &mut Function, dom: &DomTree, loops: &LoopForest) -> bool {
         let entry = f.blocks[pre.index()].last_inst;
         let head = f.blocks[lp.header.index()].first_inst;
         let end = f.blocks[back.index()].last_inst;
-        if f.insts[entry.index()].op != Opcode::Jump || f.insts[end.index()].op != Opcode::Jump {
+        let entry_ok = entry.is_valid()
+            && matches!(f.insts[entry.index()].op, Opcode::Jump | Opcode::Branch);
+        let end_ok =
+            end.is_valid() && matches!(f.insts[end.index()].op, Opcode::Jump | Opcode::Branch);
+        if !entry_ok || !end_ok {
             continue;
         }
-        let mut lines = Vec::new();
+        let mut sub_lines = Vec::new();
+        let mut sub_muls = FxHashSet::default();
+        let mut mul_lines = Vec::new();
         for &bb in &lp.blocks {
             if !dom.dominates(bb, back) {
                 continue;
             }
             for id in f.block_insts(bb) {
-                if let Some(x) = line(f, dom, pre, lp, f.insts[id.index()]) {
-                    lines.push(x);
+                let inst = f.insts[id.index()];
+                if inst.op == Opcode::Sub
+                    && let Some(x) = line(f, dom, pre, lp, inst)
+                {
+                    sub_muls.insert(x.mul_val);
+                    sub_lines.push(x);
                 }
             }
         }
-        if !(2..=4).contains(&lines.len()) || lines.iter().any(|x| x.iv != lines[0].iv) {
+        for &bb in &lp.blocks {
+            if !dom.dominates(bb, back) {
+                continue;
+            }
+            for id in f.block_insts(bb) {
+                let inst = f.insts[id.index()];
+                if inst.op == Opcode::Mul
+                    && !sub_muls.contains(&inst.result)
+                    && let Some(x) = line(f, dom, pre, lp, inst)
+                {
+                    mul_lines.push(x);
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        if (2..=4).contains(&sub_lines.len()) {
+            lines.extend(sub_lines);
+        }
+        for x in mul_lines {
+            if lines.len() < 4 {
+                lines.push(x);
+            }
+        }
+        if lines.is_empty() || lines.iter().any(|x| x.iv != lines[0].iv) {
             continue;
         }
         for x in lines {
             let delta = value(f, entry, Opcode::Sub, &[x.init.raw(), x.offset.raw()]);
             let prod = value(f, entry, Opcode::Mul, &[x.step.raw(), delta.raw()]);
-            let first = value(f, entry, Opcode::Sub, &[x.base.raw(), prod.raw()]);
+            let (first, step_op) = if let Some(base) = x.base {
+                (
+                    value(f, entry, Opcode::Sub, &[base.raw(), prod.raw()]),
+                    Opcode::Sub,
+                )
+            } else {
+                (prod, Opcode::Add)
+            };
             let phi = value(
                 f,
                 head,
                 Opcode::Phi,
                 &[pre.raw(), first.raw(), back.raw(), first.raw()],
             );
-            let next = value(f, end, Opcode::Sub, &[phi.raw(), x.step.raw()]);
+            let next = value(f, end, step_op, &[phi.raw(), x.step.raw()]);
             let inst = f.insts[f.value_meta(phi).unwrap().def as usize];
             f.operand_pool[inst.ops_start as usize + 3] = next.raw();
             remap.insert(x.out, phi);
@@ -208,6 +280,59 @@ mod tests {
                     .count();
                 assert_eq!(phis, if stride == 1 { 4 } else { 2 });
             }
+        }
+    }
+
+    #[test]
+    fn standalone_mul_iv_minus_offset_strength_reduces() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut m = ModuleBuilder::new(target);
+        let fid = m.declare_function("single_mul", vec![I; 3], vec![I], CallingConv::Rust);
+        let h;
+        {
+            let mut b = m.build_function(fid);
+            let [pre, hdr, body, end] = std::array::from_fn(|_| b.create_block());
+            h = hdr;
+            b.switch_to_block(pre);
+            let (start, limit, step_y) = (b.param(0), b.param(1), b.param(2));
+            let one = b.const_int(I, 1);
+            let zero = b.const_int(I, 0);
+            let init_j = b.add(start, one);
+            b.jump(hdr);
+            b.switch_to_block(hdr);
+            let (idx, iv) = b.phi(I, &[(pre, init_j)]);
+            let (out, acc) = b.phi(I, &[(pre, zero)]);
+            let cond = b.icmp(ICmpPred::Slt, iv, limit);
+            b.branch(cond, body, end);
+            b.switch_to_block(body);
+            let diff = b.sub(iv, start);
+            let prod = b.mul(step_y, diff);
+            let acc2 = b.add(acc, prod);
+            let next = b.add(iv, one);
+            b.add_phi_incoming(idx, body, next);
+            b.add_phi_incoming(out, body, acc2);
+            b.jump(hdr);
+            b.switch_to_block(end);
+            b.ret(&[acc]);
+            b.finish();
+        }
+        let m = m.finish();
+        for args in [[0, 10, 7], [5, 5, -3], [-4, 12, 1_000_000_007]] {
+            let post = diff_check_pass(
+                &m,
+                &RangeInclusiveOptPass,
+                fid,
+                &args.map(InterpValue::i64),
+                OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = post.defined_func(fid).unwrap();
+            let phis = f
+                .block_insts(h)
+                .filter(|id| f.insts[id.index()].op == Opcode::Phi)
+                .count();
+            assert_eq!(phis, 3, "standalone Mul(step, iv - start) should add 1 additive Phi");
         }
     }
 }

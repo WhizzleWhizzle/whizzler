@@ -140,6 +140,7 @@ pub(super) fn lower_const_f16(
         ctx.vcode.push_inst(
             MKind::VecConst {
                 width: VecWidth::V128,
+                fp: true,
                 bytes: Box::new([0u8; 64]),
             },
             &[def_any(dst)],

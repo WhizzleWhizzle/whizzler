@@ -460,10 +460,14 @@ fn start_ptr(
     b.ptr_offset(base, bytes0)
 }
 
-fn emit(f: &mut Function, p: CopyPlan) {
+fn emit(f: &mut Function, p: CopyPlan, arch: wz_target::Arch) {
+    let const_rem = p.const_count.map_or(0, |n| n % STEP_ELEMS);
+    let full_const_v128_tail =
+        arch == wz_target::Arch::X86_64 && p.const_count.is_some() && const_rem != 0;
     let guard_bb = f.create_block();
     let vec_loop = f.create_block();
     let vec_done = p.const_count.is_none().then(|| f.create_block());
+    let vec_tail = full_const_v128_tail.then(|| f.create_block());
 
     replace_terminator_target(f, p.pre, p.header, guard_bb);
     rename_phi_pred(f, p.header, p.pre, guard_bb);
@@ -472,18 +476,18 @@ fn emit(f: &mut Function, p: CopyPlan) {
     b.switch_to_block(guard_bb);
     let mut three = None;
 
-    let (vec_elems, vec_bytes, next_iv, count_ok) = if let Some(n) = p.const_count {
+    let (vec_elems, guard_bytes, next_iv, count_ok) = if let Some(n) = p.const_count {
         let ve = n & !(STEP_ELEMS - 1);
-        let vb = ve << 3;
+        let gb = if full_const_v128_tail { n << 3 } else { ve << 3 };
         let vec_elems = b.const_int(I, u128::from(ve));
-        let vec_bytes = b.const_int(I, u128::from(vb));
-        let next_iv = if ve == n {
+        let guard_bytes = b.const_int(I, u128::from(gb));
+        let next_iv = if ve == n || full_const_v128_tail {
             p.end
         } else {
             let s = p.first_const.expect("const_count implies const first");
             b.const_int(I, u128::from(s.wrapping_add(ve)))
         };
-        (vec_elems, vec_bytes, next_iv, None)
+        (vec_elems, guard_bytes, next_iv, None)
     } else {
         let ordered = b.icmp(
             match p.cmp {
@@ -525,7 +529,7 @@ fn emit(f: &mut Function, p: CopyPlan) {
     );
 
     let mem_ok = crate::passes::util::aarch64_ranges_disjoint(
-        &mut b, src_start, dst_start, vec_bytes, vec_bytes,
+        &mut b, src_start, dst_start, guard_bytes, guard_bytes,
     );
     let ok = match count_ok {
         Some(c) => b.binop(Opcode::And, InstFlags::NONE, c, mem_ok),
@@ -543,6 +547,8 @@ fn emit(f: &mut Function, p: CopyPlan) {
 
     let vec_exit = if let Some(done) = vec_done {
         done
+    } else if let Some(tail) = vec_tail {
+        tail
     } else if p.const_count.is_some_and(|n| n.is_multiple_of(STEP_ELEMS)) {
         p.exit
     } else {
@@ -579,7 +585,35 @@ fn emit(f: &mut Function, p: CopyPlan) {
     b.branch(more, vec_loop, vec_exit);
     b.set_branch_weight(vec_loop, 16, 1);
 
-    if let Some(done) = vec_done {
+    if let Some(tail) = vec_tail {
+        // Complete `const_rem in 1..=7` with 1..=4 `V128_I64` copies (final overlapping at
+        // `end - 16`, safe because `n >= 8` and `mem_ok` proves full `[0, 8*n)` disjointness).
+        // Keeping XMM avoids introducing YMM state / `vzeroupper` into XMM-only functions.
+        b.switch_to_block(tail);
+        let full_pairs = const_rem / 2;
+        for k in 0..full_pairs {
+            let (s_p, d_p) = if k == 0 {
+                (sp_next, dp_next)
+            } else {
+                let off_v = b.const_int(I, u128::from(k * 16));
+                (b.ptr_offset(sp_next, off_v), b.ptr_offset(dp_next, off_v))
+            };
+            let tk = b.load(s_p, V, src_align);
+            b.store(d_p, tk, dst_align);
+        }
+        if const_rem % 2 != 0 {
+            let end_off = (const_rem as i64 - 2) * 8;
+            let off_v = b.const_int(I, end_off as u64 as u128);
+            let s_end = b.ptr_offset(sp_next, off_v);
+            let d_end = b.ptr_offset(dp_next, off_v);
+            let t_end = b.load(s_end, V, src_align);
+            b.store(d_end, t_end, dst_align);
+        }
+        b.jump(p.exit);
+        for &(phi_id, inc_val) in &p.exit_phis {
+            b.add_phi_incoming(phi_id, tail, inc_val);
+        }
+    } else if let Some(done) = vec_done {
         b.switch_to_block(done);
         let has_tail = b.icmp(ICmpPred::Ne, next_iv, p.end);
         b.branch(has_tail, p.header, p.exit);
@@ -631,7 +665,7 @@ pub(super) fn transform_all(
         }
         emitted_headers.insert(plan.header);
         emitted_exits.insert(plan.exit);
-        emit(f, plan);
+        emit(f, plan, cfg.target.target.arch);
         changed = true;
     }
     for shift in shifts {
