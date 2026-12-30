@@ -857,6 +857,35 @@ impl Encoder {
             self.phminposuw(dst, src)
         }
     }
+
+    /// SSE4.1 `pmuldq xmm, xmm/m128` (`66 0F 38 28 /r`): signed 32x32->64 even-lane multiply.
+    pub fn pmuldq(&mut self, dst: VecReg, src: VecRm) -> Result<(), EncodeError> {
+        self.emit_sse_vec_rm(Some(0x66), false, &[0x0F, 0x38, 0x28], dst, src, None)
+    }
+
+    /// AVX/AVX2 `vpmuldq xmm/ymm, xmm/ymm, xmm/ymm/m` (`VEX.128/256.66.0F38.WIG 28 /r`).
+    pub fn vpmuldq(
+        &mut self,
+        width: VecWidth,
+        dst: VecReg,
+        src1: VecReg,
+        src2: VecRm,
+    ) -> Result<(), EncodeError> {
+        let l = vex_l(width)?;
+        self.emit_vex_vec_rm(
+            VexSpec {
+                map: 2,
+                pp: 1,
+                l,
+                w: false,
+                opcode: 0x28,
+            },
+            dst,
+            src1,
+            src2,
+            None,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -983,5 +1012,13 @@ mod tests {
         let mut e = Encoder::new();
         e.vxorpd(VecWidth::V128, VecReg(0), VecReg(1), VecRm::Reg(VecReg(2))).unwrap();
         assert_eq!(e.bytes(), &[0xC5, 0xF1, 0x57, 0xC2]);
+
+        let mut e = Encoder::new();
+        e.pmuldq(VecReg(0), VecRm::Reg(VecReg(1))).unwrap();
+        assert_eq!(e.bytes(), &[0x66, 0x0F, 0x38, 0x28, 0xC1]);
+
+        let mut e = Encoder::new();
+        e.vpmuldq(VecWidth::V256, VecReg(0), VecReg(1), VecRm::Reg(VecReg(2))).unwrap();
+        assert_eq!(e.bytes(), &[0xC4, 0xE2, 0x75, 0x28, 0xC2]);
     }
 }

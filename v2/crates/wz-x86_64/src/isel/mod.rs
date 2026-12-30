@@ -2840,7 +2840,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 Ok(false)
             }
-            Opcode::Or | Opcode::And | Opcode::Xor => {
+            Opcode::Or | Opcode::And | Opcode::Xor | Opcode::Trunc => {
                 let Some(cc) = scalar::scalar_i1::try_emit_fused_i1_binop_branch_flags(self, inst)? else { return Ok(false); };
                 self.fused_branch_cc = Some(cc);
                 Ok(true)

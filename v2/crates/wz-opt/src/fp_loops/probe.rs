@@ -207,6 +207,7 @@ pub(super) fn skip_range(
     g: &CfgInfo,
     lp: &LoopInfo,
     initialized: Option<&Module>,
+    arch: wz_target::Arch,
 ) -> Option<()> {
     use Opcode::*;
     const GROUP: usize = 12;
@@ -335,7 +336,12 @@ pub(super) fn skip_range(
         if !n.is_multiple_of(8) || f.aux_shuffles.len() > u16::MAX as usize - 3 {
             return None;
         }
-        available(f, g, module, h, base, n)?;
+        let readable = available(f, g, module, h, base, n).is_some()
+            || (n <= (u64::MAX / 8) as u128
+                && super::scan::proven_readable_bytes(f, Some(module), g, base) >= (n as u64) * 8);
+        if !readable {
+            return None;
+        }
         for &bb in &lp.blocks {
             for id in f.block_insts(bb) {
                 let op = f.insts[id.index()];
@@ -379,13 +385,85 @@ pub(super) fn skip_range(
         let mut b = FunctionBuilder::new(f);
         b.switch_to_block(entry);
         let zero = carry[driver].2;
+        let scale = b.const_int(I, 3);
+        let chunk = b.const_int(I, 8);
+        let bound = b.const_int(I, n);
+        let wide_x86 = arch == wz_target::Arch::X86_64;
+        if wide_x86 {
+            let lo_c = b.const_int(I, lo);
+            let hi_c = b.const_int(I, hi);
+            let v_lo = b.vec_splat(lo_c, TypeId::V256_I64);
+            let v_hi = b.vec_splat(hi_c, TypeId::V256_I64);
+            let c32 = b.const_int(I, 32);
+            let sh4 = b.const_int(TypeId::I32, 4);
+            let sentinel = b.const_int(I, 1 << 7);
+            b.jump(scan);
+            b.switch_to_block(scan);
+            let states: Vec<_> = carry
+                .iter()
+                .map(|&(_, _, v, _)| b.phi(I, &[(entry, v)]))
+                .collect();
+            let pos = states[driver].1;
+            let off = b.binop(Shl, InstFlags::NONE, pos, scale);
+            let start = b.ptr_offset(base, off);
+            let d0 = b.load(start, TypeId::V256_I64, 8);
+            let p1 = b.ptr_offset(start, c32);
+            let d1 = b.load(p1, TypeId::V256_I64, 8);
+            let gt_lo0 = b.icmp(ICmpPred::Sgt, d0, v_lo);
+            let gt_hi0 = b.icmp(ICmpPred::Sgt, d0, v_hi);
+            let le_hi0 = b.unop(Not, InstFlags::NONE, gt_hi0);
+            let hit0 = b.binop(And, InstFlags::NONE, gt_lo0, le_hi0);
+            let gt_lo1 = b.icmp(ICmpPred::Sgt, d1, v_lo);
+            let gt_hi1 = b.icmp(ICmpPred::Sgt, d1, v_hi);
+            let le_hi1 = b.unop(Not, InstFlags::NONE, gt_hi1);
+            let hit1 = b.binop(And, InstFlags::NONE, gt_lo1, le_hi1);
+            let m0 = b.vec_movemask(hit0, TypeId::I32);
+            let m1_raw = b.vec_movemask(hit1, TypeId::I32);
+            let m1 = b.binop(Shl, InstFlags::NONE, m1_raw, sh4);
+            let m01 = b.binop(Or, InstFlags::NONE, m0, m1);
+            let bits = b.cast(ZExt, m01, I);
+            let step = b.add(pos, chunk);
+            let last = b.icmp(ICmpPred::Eq, step, bound);
+            let marker = b.select(last, sentinel, zero);
+            let active = b.binop(Or, InstFlags::NONE, bits, marker);
+            b.jump(pending);
+            b.switch_to_block(pending);
+            let (rem, word) = b.phi(I, &[(scan, active)]);
+            let data: Vec<_> = carry
+                .iter()
+                .enumerate()
+                .map(|(k, &(_, _, _, u))| {
+                    if k == driver {
+                        return step;
+                    }
+                    b.phi(I, &[(scan, states[k].1), (back, u)]).1
+                })
+                .collect();
+            for (k, &(id, _)) in states.iter().enumerate() {
+                b.add_phi_incoming(id, pending, data[k]);
+            }
+            let more = b.icmp(ICmpPred::Ne, word, zero);
+            b.branch(more, apply, scan);
+            b.switch_to_block(apply);
+            let unit = b.const_int(I, 1);
+            let dec = b.sub(word, unit);
+            let rest = b.binop(And, InstFlags::NONE, word, dec);
+            b.add_phi_incoming(rem, back, rest);
+            let index = b.unop(Ctz, InstFlags::NONE, word);
+            let j = b.add(pos, index);
+            b.jump(h);
+            for (k, (id, _, _, _)) in carry.into_iter().enumerate() {
+                let v = if k == driver { j } else { data[k] };
+                let ops = f.push_operands(&[apply.raw(), v.raw()]);
+                (f.insts[id.index()].ops_start, f.insts[id.index()].ops_len) = ops;
+            }
+            f.branch_weights.retain(|&(bb, _, _)| bb != back);
+            return Some(());
+        }
         let first = b.const_int(I, first);
         let width = b.const_int(I, len);
         let lo = b.vec_splat(first, TypeId::V128_I64);
         let limit = b.vec_splat(width, TypeId::V128_I64);
-        let scale = b.const_int(I, 3);
-        let chunk = b.const_int(I, 8);
-        let bound = b.const_int(I, n);
         let mask = b.const_int(I, 0x0101_0101_0101_0101);
         let sentinel = b.const_int(I, 1 << 56);
         b.jump(scan);

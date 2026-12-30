@@ -1405,19 +1405,24 @@ pub(super) fn emit_vec_shift_imm(
     Ok(())
 }
 
-/// Emits a single `(v)pmuludq` for widening 32x32->64 vector multiply.
+/// Emits a single `(v)pmuludq` or `(v)pmuldq` for widening 32x32->64 vector multiply.
 pub(super) fn emit_vec_mul_low32_to_64(
     asm: &mut Assembler,
     inst_id: Inst,
     alloc: &AllocOutput,
     width: VecWidth,
+    signed: bool,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
     let (lhs, _) = vec_op(alloc, inst_id, 0)?;
     let (rhs, _) = vec_op(alloc, inst_id, 1)?;
     let (dst, _) = vec_op(alloc, inst_id, 2)?;
     if f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2()) {
-        asm.vpmuludq(width, dst, lhs, VecRm::Reg(rhs))?;
+        if signed {
+            asm.vpmuldq(width, dst, lhs, VecRm::Reg(rhs))?;
+        } else {
+            asm.vpmuludq(width, dst, lhs, VecRm::Reg(rhs))?;
+        }
     } else {
         let src_rhs = if dst == lhs {
             rhs
@@ -1427,7 +1432,11 @@ pub(super) fn emit_vec_mul_low32_to_64(
             emit_vec_mov(asm, width, dst, lhs, f)?;
             rhs
         };
-        asm.pmuludq(dst, VecRm::Reg(src_rhs))?;
+        if signed {
+            asm.pmuldq(dst, VecRm::Reg(src_rhs))?;
+        } else {
+            asm.pmuludq(dst, VecRm::Reg(src_rhs))?;
+        }
     }
     Ok(())
 }

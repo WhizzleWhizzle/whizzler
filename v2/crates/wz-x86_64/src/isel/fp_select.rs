@@ -733,8 +733,44 @@ pub(super) fn peel_shift_count(ctx: &LowerCtx<'_>, mut rhs_v: ValueId, size: Gpr
     rhs_v
 }
 
-/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)` directly into `MKind::Test` (letting VCode DCE
-/// delete the dead `And`) and reuses flags from an immediately preceding flag-setting
+/// If `src_v` is a same-block `LShr(base_v, k)` where `(raw_mask << k)` fits in a positive
+/// 31-bit immediate (`1..=0x7fff_ffff`) without shifting any set bit off the top, returns
+/// `(base_v, (raw_mask << k) as i32)` so `((base >> k) & mask) ==/!= 0` folds to `test base, mask<<k`.
+fn peel_lshr_const_test(
+    ctx: &LowerCtx<'_>,
+    src_v: ValueId,
+    raw_mask: u128,
+    ty: TypeId,
+) -> Option<(ValueId, i32)> {
+    let bits = ty.int_bits()? as u32;
+    if raw_mask == 0 || raw_mask > 0x7fff_ffff {
+        return None;
+    }
+    let def = ctx.same_block_def(src_v)?;
+    if def.op != Opcode::LShr {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (base_v, sh_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let k = ctx.const_int_val(sh_v)?;
+    if k == 0 || k >= u128::from(bits) || k >= 31 {
+        return None;
+    }
+    let k32 = k as u32;
+    let shifted = raw_mask.checked_shl(k32)?;
+    if shifted <= 0x7fff_ffff && (shifted >> k32) == raw_mask && shifted < (1u128 << bits) {
+        Some((base_v, shifted as i32))
+    } else {
+        None
+    }
+}
+
+/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)`, `ICmp(Eq | Ne, And(x, 1<<k), 1<<k)`, and
+/// `ICmp(Eq | Ne, And(LShr(x, k), mask), 0)` directly into `MKind::Test` (letting VCode DCE
+/// delete the dead `And`/`LShr`), and reuses flags from an immediately preceding flag-setting
 /// `And`/`Or`/`Xor` (all signed/eq preds, since `OF=0`) or `Add`/`Sub` (`Eq`/`Ne`) on `Cmp(_, 0)`.
 pub(super) fn try_emit_icmp_zero_flags(
     ctx: &mut LowerCtx<'_>,
@@ -744,10 +780,50 @@ pub(super) fn try_emit_icmp_zero_flags(
     size: GprSize,
     pred: ICmpPred,
 ) -> Result<Option<Cc>, CodegenError> {
+    // 0. Fold `(x & single_bit) == single_bit` / `!= single_bit` into `test x, single_bit`
+    //    (with inverted Eq/Ne sense), also peeling `LShr(base, k)`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && let Some(rhs_c) = ctx.const_int_val(rhs_v)
+        && rhs_c.is_power_of_two()
+        && rhs_c <= 0x7fff_ffff
+        && let Some(def) = ctx.same_block_def(lhs_v)
+        && def.op == Opcode::And
+    {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let matched = if ctx.const_int_val(b) == Some(rhs_c) {
+                Some(a)
+            } else if ctx.const_int_val(a) == Some(rhs_c) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(src_v) = matched {
+                let inv_pred = if pred == ICmpPred::Eq {
+                    ICmpPred::Ne
+                } else {
+                    ICmpPred::Eq
+                };
+                let (test_v, test_imm) =
+                    peel_lshr_const_test(ctx, src_v, rhs_c, ty).unwrap_or((src_v, rhs_c as i32));
+                let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                let sr = ctx.val_reg(test_v)?;
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: test_size,
+                        imm: Some(test_imm),
+                    },
+                    &[use_any(sr)],
+                );
+                return Ok(Some(icmp_to_cc(inv_pred)));
+            }
+        }
+    }
     if ctx.const_imm32(rhs_v, ty) != Some(0) {
         return Ok(None);
     }
-    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test`.
+    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test` (peeling `LShr(base, k)`).
     if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
         && let Some(def) = ctx.same_block_def(lhs_v)
         && def.op == Opcode::And
@@ -760,6 +836,19 @@ pub(super) fn try_emit_icmp_zero_flags(
                 .map(|m| (a, m))
                 .or_else(|| ctx.const_int_val(a).map(|m| (b, m)))
             {
+                if let Some((base_v, shifted_imm)) = peel_lshr_const_test(ctx, src_v, raw_mask, ty)
+                {
+                    let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                    let sr = ctx.val_reg(base_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::Test {
+                            size: test_size,
+                            imm: Some(shifted_imm),
+                        },
+                        &[use_any(sr)],
+                    );
+                    return Ok(Some(icmp_to_cc(pred)));
+                }
                 let narrow = match (size, raw_mask) {
                     (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
                     (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),

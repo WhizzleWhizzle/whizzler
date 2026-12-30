@@ -3164,8 +3164,8 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
         return Ok(());
     }
 
-    if matches!(ty, TypeId::F32 | TypeId::F64)
-        && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?
+    if (matches!(ty, TypeId::F32 | TypeId::F64) && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?)
+        || scalar_i1::try_lower_int_abs_select(ctx, cond_v, t_val, f_val, inst.result, ty)?
     {
         return Ok(());
     }

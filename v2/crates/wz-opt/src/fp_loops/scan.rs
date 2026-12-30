@@ -566,7 +566,7 @@ fn proven_readable_bytes_rec(
     }
 }
 
-fn proven_readable_bytes(f: &Function, module: Option<&Module>, g: &CfgInfo, ptr: ValueId) -> u64 {
+pub(super) fn proven_readable_bytes(f: &Function, module: Option<&Module>, g: &CfgInfo, ptr: ValueId) -> u64 {
     let mut visited = FxHashSet::default();
     let b = proven_readable_bytes_rec(f, module, g, ptr, 10, false, &mut visited);
     if b == u64::MAX { 0 } else { b }

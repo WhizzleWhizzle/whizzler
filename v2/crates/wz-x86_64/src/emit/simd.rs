@@ -410,7 +410,7 @@ fn emit_vec_extract_lane(
                         src,
                         1,
                     )?;
-                } else if f.supports_avx2() {
+                } else if f.supports_avx2() && !matches!(lane, LaneType::F32 | LaneType::F64) {
                     asm.vextracti128(VecRm::Reg(VEC_SCRATCH), src, 1)?;
                 } else {
                     asm.vextractf128(VecRm::Reg(VEC_SCRATCH), src, 1)?;
@@ -973,7 +973,7 @@ fn emit_vec_arith(
             let ((table, _), (indices, _), (dst, _)) = (vec_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?);
             return asm.vpermd(dst, indices, VecRm::Reg(table)).map_err(Into::into);
         }
-        VecArithOp::MulLow32To64 => return simd_ext::emit_vec_mul_low32_to_64(asm, inst_id, alloc, width, f),
+        VecArithOp::MulLow32To64 | VecArithOp::MulLowS32To64 => return simd_ext::emit_vec_mul_low32_to_64(asm, inst_id, alloc, width, op == VecArithOp::MulLowS32To64, f),
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
         }

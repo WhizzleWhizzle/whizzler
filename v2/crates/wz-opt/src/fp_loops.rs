@@ -343,7 +343,7 @@ impl FunctionPass for FpLoops {
             }
         }
         let allow_wrapping_incr = cfg.target.target.arch != wz_target::Arch::X86_64;
-        if conditions::run(f, analyses.cfg(f).rpo(), allow_wrapping_incr) {
+        if conditions::run(f, module, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
         let sunk = latch_iv::run(f, module, analyses);
@@ -486,7 +486,7 @@ impl FunctionPass for FpLoops {
                             || scan::reuse_hit(f, graph, lp).is_some()
                             || probe::run(f, graph, lp).is_some()
                             || probe::filter::run(f, graph, lp).is_some()
-                            || probe::skip_range(f, graph, lp, None).is_some()))
+                            || probe::skip_range(f, graph, lp, None, cfg.target.target.arch).is_some()))
                     || descent::run(f, graph, lp).is_some()
                     || limit::run(f, graph, lp, &mut uses).is_some()
                     || guards::checked_end(f, graph, lp, &mut uses).is_some()
@@ -705,7 +705,8 @@ impl FpLoops {
                         && (5..=24).contains(&lp.blocks.len())
                         && tiers.tier(lp.header) == crate::Tier::Hot
                         && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
-                        && probe::skip_range(f, graph, lp, Some(m)).is_some()
+                        && probe::skip_range(f, graph, lp, Some(m), cfg.target.target.arch)
+                            .is_some()
                     {
                         f.recompute_cfg();
                         analyses.invalidate(PreservedAnalyses::NONE);
@@ -719,7 +720,7 @@ impl FpLoops {
                 if lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 32, 96)
-                    && sparse_store::run(f, module, graph, lp).is_some()
+                    && sparse_store::run(f, module, graph, lp, cfg.target.target.arch).is_some()
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
@@ -910,7 +911,8 @@ impl FpLoops {
             for lp in &loops.loops {
                 if lp.blocks.len() == 1
                     && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 240)
-                    && ordered::transform(f, lp, tiers, &mut uses).is_some()
+                    && ordered::transform(f, graph, lp, tiers, cfg.target.target.arch, &mut uses)
+                        .is_some()
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
@@ -991,7 +993,7 @@ impl FpLoops {
                     .iter()
                     .any(|bb| f.blocks[bb.index()].region.is_valid())
                 && allow_loop_expansion(cfg.level, tier, 64, 128)
-                && streams::transform(f, graph, lp)
+                && streams::transform(f, graph, lp, cfg.target.target.arch)
             {
                 changed = true;
             }

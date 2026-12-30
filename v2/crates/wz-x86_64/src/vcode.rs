@@ -206,6 +206,7 @@ pub enum VecArithOp {
     SwizzleInLane16,
     SwizzleVpermd,
     MulLow32To64,
+    MulLowS32To64,
     Floor,
     Ceil,
     Trunc,

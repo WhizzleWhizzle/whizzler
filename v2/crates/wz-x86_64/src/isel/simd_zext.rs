@@ -497,9 +497,64 @@ fn peel_vec_u32_in_i64(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
     }
 }
 
+/// Peels a sign-extending 32-in-64 vector value on `V128_I64` / `V256_I64` so `(v)pmuldq`
+/// can multiply its low signed 32-bit lanes directly (e.g. `AShr(Shl(x, 32), 32)`).
+fn peel_vec_s32_in_i64(ctx: &LowerCtx<'_>, v: ValueId) -> Option<ValueId> {
+    let meta = ctx.func.value_meta(v)?;
+    if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def = *ctx.func.insts.get(meta.def as usize)?;
+    match def.op {
+        Opcode::ConstZero => Some(v),
+        Opcode::ConstVec => {
+            let ConstData::Vec { bytes, .. } = *ctx.func.aux_consts.get(def.ops_start as usize)? else {
+                return None;
+            };
+            let (_, _, lanes) = ctx.val_ty(v).vec_info()?;
+            for lane in 0..usize::from(lanes) {
+                let raw = i64::from_le_bytes(bytes[lane * 8..(lane + 1) * 8].try_into().ok()?);
+                if raw != i64::from(raw as i32) {
+                    return None;
+                }
+            }
+            Some(v)
+        }
+        Opcode::VecSplat => {
+            let s = ValueId::new(*ctx.func.inst_raw_operands(&def).first()?);
+            let raw = ctx.const_int_val(s)? as i64;
+            (raw == i64::from(raw as i32)).then_some(v)
+        }
+        Opcode::AShr => {
+            let ops = ctx.func.inst_raw_operands(&def);
+            if ops.len() < 2
+                || uniform_const_vec_lane(ctx, ValueId::new(ops[1]), LaneType::I64) != Some(32)
+            {
+                return None;
+            }
+            let inner_v = ValueId::new(ops[0]);
+            let imeta = ctx.func.value_meta(inner_v)?;
+            if imeta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let idef = *ctx.func.insts.get(imeta.def as usize)?;
+            if idef.op == Opcode::Shl {
+                let iops = ctx.func.inst_raw_operands(&idef);
+                if iops.len() >= 2
+                    && uniform_const_vec_lane(ctx, ValueId::new(iops[1]), LaneType::I64) == Some(32)
+                {
+                    return Some(ValueId::new(iops[0]));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Lowers `V128_I64` / `V256_I64` `Opcode::Mul` whose operands both have zero upper 32-bit
-/// halves (such as `_mm_mul_epu32` lowered as `(a & 0xFFFF_FFFF) * (b & 0xFFFF_FFFF)`)
-/// to a single `(v)pmuludq` instruction (`VecArithOp::MulLow32To64`).
+/// halves to `(v)pmuludq` (`MulLow32To64`) or sign-extended 32-bit lanes to `(v)pmuldq`
+/// (`MulLowS32To64`).
 pub(super) fn try_lower_vec_mul_u32_to_u64(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
@@ -514,10 +569,21 @@ pub(super) fn try_lower_vec_mul_u32_to_u64(
         return Ok(false);
     }
     let ops = ctx.func.inst_raw_operands(&inst);
-    let (Some(av), Some(bv)) = (
-        peel_vec_u32_in_i64(ctx, ValueId::new(ops[0])),
-        peel_vec_u32_in_i64(ctx, ValueId::new(ops[1])),
-    ) else {
+    let (lhs_v, rhs_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let (av, bv, op) = if let (Some(av), Some(bv)) = (
+        peel_vec_u32_in_i64(ctx, lhs_v),
+        peel_vec_u32_in_i64(ctx, rhs_v),
+    ) {
+        (av, bv, VecArithOp::MulLow32To64)
+    } else if ((width == VecWidth::V128 && (ctx.features.sse41 || ctx.features.supports_avx()))
+        || (width == VecWidth::V256 && ctx.features.supports_avx2()))
+        && let (Some(av), Some(bv)) = (
+            peel_vec_s32_in_i64(ctx, lhs_v),
+            peel_vec_s32_in_i64(ctx, rhs_v),
+        )
+    {
+        (av, bv, VecArithOp::MulLowS32To64)
+    } else {
         return Ok(false);
     };
     let a = ctx.val_reg(av)?;
@@ -525,7 +591,7 @@ pub(super) fn try_lower_vec_mul_u32_to_u64(
     let dst = ctx.val_reg(inst.result)?;
     let d = if ctx.features.supports_avx() { def_any(dst) } else { def_tied(dst, 0) };
     ctx.vcode.push_inst(
-        MKind::VecArith { op: VecArithOp::MulLow32To64, width, lane },
+        MKind::VecArith { op, width, lane },
         &[use_any(a), use_any(b), d],
     );
     Ok(true)
