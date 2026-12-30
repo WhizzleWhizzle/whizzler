@@ -1,5 +1,36 @@
 //! Cache state on single-predecessor forward edges.
 use super::Emitter;
+use crate::enc::asm::tail_merge::Heat;
+
+pub(super) fn merge_tails(e: &mut Emitter<'_>, skip_block: &[bool], func_is_cold: bool) {
+    if e.layout.shrink_wrap.is_some()
+        || !e.invoke_sites.is_empty()
+        || !e.seh_invoke_labels.is_empty()
+        || e.has_inline_asm
+        || e.vc.record_block_offsets
+    {
+        return;
+    }
+    let blocks: Vec<_> = skip_block
+        .iter()
+        .enumerate()
+        .filter(|&(_, &skipped)| !skipped)
+        .map(|(b, _)| {
+            let block = &e.vc.blocks[b];
+            let heat = if func_is_cold || block.cold {
+                Heat::Cold
+            } else if block.loop_depth > 0 {
+                Heat::Loop
+            } else {
+                Heat::Straight
+            };
+            (e.labels[b], heat)
+        })
+        .collect();
+    if let Some(&(entry, _)) = blocks.first() {
+        e.a.merge_tails(&blocks, entry, e.noreturn_syms);
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Incoming {

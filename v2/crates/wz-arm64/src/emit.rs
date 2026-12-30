@@ -917,6 +917,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_tail_merge_mov_ret();
     }
     if !skip_opts && patchable_min_prefix == 0 {
+        if format != ObjectFormat::Coff {
+            emit_edges::merge_tails(&mut e, &skip_block, func_is_cold);
+        }
         let allow_b_to_ret = format != ObjectFormat::Coff
             && e.layout.shrink_wrap.is_none()
             && !e.has_inline_asm;
