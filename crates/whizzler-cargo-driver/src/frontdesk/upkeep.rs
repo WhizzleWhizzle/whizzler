@@ -197,6 +197,7 @@ pub(crate) fn run_auto_trim_job(depot_root: &Path, home: &Path) {
 /// Entry point for detached `whizzler __sweep-target <shelf> [<home>]`.
 /// Skips silently if Cargo holds `.cargo-lock` or a hot-state update is pending.
 pub(crate) fn run_sweep_target_job(home: &Path, shelf: &Path) {
+    let _ = crate::frontdesk::slot_lock::gc_idle_slots(home, crate::frontdesk::slot_lock::SLOT_GC_MAX_AGE);
     let plan = SweepPlan { grace: SWEEP_GRACE, dry_run: false };
     if let Ok(report) = sweep_profile_dir(shelf, &plan)
         && !report.skipped_busy

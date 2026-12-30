@@ -22,6 +22,7 @@ pub mod session;
 pub mod splice;
 pub mod surface;
 pub mod test_fast;
+pub mod test_slice;
 pub mod toolchain;
 pub mod toolfacts;
 pub mod voice;

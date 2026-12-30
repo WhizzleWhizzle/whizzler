@@ -11,6 +11,7 @@ pub mod install_fast;
 pub mod plan;
 pub mod retry;
 pub mod shelf_worker;
+pub mod slot_lock;
 pub mod summary;
 pub(crate) mod upkeep;
 
@@ -921,6 +922,7 @@ impl BuildErrand<'_> {
         let targets = targets_of(&words);
         let profile = profile_of(&sub, &words);
         let explicit_yard = option_values(&words, "--target-dir", None).pop().map(|d| effective_cwd.join(d));
+        let has_explicit_yard = explicit_yard.is_some();
         let scratch = sub == "install"
             && explicit_yard.is_none()
             && env.present_value(names::CARGO_TARGET_DIR).is_none()
@@ -942,6 +944,20 @@ impl BuildErrand<'_> {
         }
         shelf.push(profile_folder(&profile));
 
+        let _slot_lease = slot_lock::maybe_lease_slot(
+            &ctx.home, &sub, has_explicit_yard, yard_is_scratch, &yard, &shelf,
+            tree_top.as_deref().unwrap_or(&project), profile_folder(&profile), targets.first().map(String::as_str), &env,
+        );
+        let (yard, shelf) = match &_slot_lease {
+            Some(lease) => {
+                env.set(names::CARGO_TARGET_DIR, &lease.yard);
+                let mut s = lease.yard.clone();
+                if let Some(target) = targets.first() { s.push(target); }
+                s.push(profile_folder(&profile));
+                (lease.yard.clone(), s)
+            }
+            None => (yard, shelf),
+        };
         let host = self.pick.host.clone();
         let policy = Policy {
             eh: self.flags.landing_pads || tests,
@@ -1485,6 +1501,20 @@ impl BuildErrand<'_> {
                 }
                 early_hot = Some((outcome, early_cue, kept_candidate));
             }
+        }
+        if tests
+            && let Some(test_inv) = crate::test_fast::parse_test_invocation(&plan.cargo_words, true)
+            && let crate::test_slice::SliceOutcome::Handled(run_code) = crate::test_slice::try_sliced_test(
+                ctx, &test_inv, &plan.cargo, &self.pick.lib_dir(), &plan.env, self.flags.codegen, self.flags.uncached,
+            )
+        {
+            clock_build(build_started_us, run_code.0);
+            return run_code;
+        }
+        if let Some(lease) = &_slot_lease
+            && !quiet && !words.iter().any(|w| w.to_string_lossy().contains("json"))
+        {
+            voice.note(&format!("target directory busy; using lock-free slot {} (depot-backed)", lease.slot_index));
         }
 
         let tmp = session_tmp_dir(&plan.env);
