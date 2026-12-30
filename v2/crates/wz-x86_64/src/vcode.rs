@@ -1019,6 +1019,9 @@ pub enum MKind {
     FixedUses,
     /// Register-to-register move (`mov`/`vmovdqa`/`kmovq`); provides coalescing hint via `MachineFunc::is_move`.
     Copy,
+    /// Moves the last `count` arguments of a `CallingConv::PreserveNone` tail call, and the
+    /// `callee` register if they need it, to where that convention wants them.
+    PlaceLateArgs { count: u8, callee: Option<Gpr> },
     /// Zero-code no-op.
     Nop,
 }
@@ -1220,6 +1223,10 @@ pub struct VCode {
     pub uses_wide_avx: bool,
     /// Argument bytes every `Ret` releases (`CallingConv::Tail`).
     pub ret_pop: u16,
+    /// Parameters that arrive in `r11` and `rax` (`CallingConv::PreserveNone`).
+    pub late_params: u8,
+    /// Largest alignment any call needs for its stack arguments.
+    pub out_arg_align: u32,
     /// For Win64 MSVC SEH parent functions: maps each lowered IR `Invoke` call instruction
     /// (`CallDirect`/`CallIndirect`/`InvokeDirect`/`InvokeIndirect`) to its MSVC EH state.
     pub seh_invoke_states: Vec<(Inst, i32)>,

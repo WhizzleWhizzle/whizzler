@@ -1,14 +1,17 @@
 //! Shared call-argument lowering (including `ParamKind::ByVal`) and `Opcode::TailCall`
 //! legality + lowering for `wz-x86_64`.
 
-use wz_ir::{CallData, CallTarget, Inst, ParamKind, Signature, TypeId, ValueId};
-use wz_regalloc::{Operand, PReg, RegClass, VReg};
-use wz_target::CallingConv;
+use wz_ir::{AbiExt, CallData, CallTarget, Inst, ParamKind, Signature, TypeId, ValueId};
+use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
+use wz_target::{CallingConv, Os};
 
 use crate::CodegenError;
-use crate::abi::{AbiKind, ArgLoc, CallAbiLayout, RetLoc, plan_call_abi};
+use crate::abi::{AbiKind, ArgLoc, ArgSlot, CallAbiLayout, RetLoc, plan_call_abi};
+use crate::emit::call_args::late_arg_count;
 use crate::enc::regs::{Gpr, GprSize, SymRef, VecWidth};
-use crate::regs::{callee_saved_reg_set, preg_class, preg_gpr, vec_reg_of};
+use crate::regs::{
+    arg_vreg_home, call_clobbers_for_target, callee_saved_reg_set, preg_class, preg_gpr, vec_reg_of,
+};
 use crate::vcode::{MKind, ScalarCvtKind, VAddr, def_any, def_fixed, use_any, use_fixed};
 
 use super::{LowerCtx, ValRep};
@@ -56,6 +59,29 @@ pub(super) fn resolve_call_target(
     }
 }
 
+/// The largest integer that fits in `rem` bytes, and its size.
+fn copy_chunk(rem: i32) -> (i32, TypeId) {
+    match rem {
+        8.. => (8, TypeId::I64),
+        4.. => (4, TypeId::I32),
+        2.. => (2, TypeId::I16),
+        _ => (1, TypeId::I8),
+    }
+}
+
+/// Loads the `ty` at `[src_ptr + disp]`.
+fn load_chunk(
+    ctx: &mut LowerCtx<'_>,
+    src_ptr: VReg,
+    disp: i32,
+    ty: TypeId,
+) -> Result<VReg, CodegenError> {
+    let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+    let addr = VAddr::BaseDisp { base_op: 0, disp, seg: None };
+    ctx.emit_load_typed(tmp, ty, addr, &[use_any(src_ptr)])?;
+    Ok(tmp)
+}
+
 /// Copies `size` bytes from `[src_ptr + 0..size)` into the outgoing stack argument area
 /// starting at `[rsp + out_disp]`.
 fn emit_copy_ptr_to_out_arg(
@@ -67,31 +93,57 @@ fn emit_copy_ptr_to_out_arg(
     let mut off: i32 = 0;
     let total = size as i32;
     while off < total {
-        let rem = total - off;
-        let (chunk, ty) = if rem >= 8 {
-            (8, TypeId::I64)
-        } else if rem >= 4 {
-            (4, TypeId::I32)
-        } else if rem >= 2 {
-            (2, TypeId::I16)
-        } else {
-            (1, TypeId::I8)
-        };
-        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-        ctx.emit_load_typed(
-            tmp,
-            ty,
-            VAddr::BaseDisp {
-                base_op: 0,
-                disp: off,
-                seg: None,
-            },
-            &[use_any(src_ptr)],
-        )?;
+        let (chunk, ty) = copy_chunk(total - off);
+        let tmp = load_chunk(ctx, src_ptr, off, ty)?;
         ctx.emit_store_typed(tmp, ty, VAddr::OutArg { disp: out_disp + off }, &[])?;
         off += chunk;
     }
     Ok(())
+}
+
+/// Returns the registers that hold argument `v`, extended as its slot demands, with their types.
+fn arg_parts(
+    ctx: &mut LowerCtx<'_>,
+    v: ValueId,
+    ty: TypeId,
+    ext: AbiExt,
+) -> Result<Vec<(VReg, TypeId)>, CodegenError> {
+    Ok(match ctx.val_reps[v.index()] {
+        ValRep::None => Vec::new(),
+        ValRep::Single(_) => {
+            let r = ctx.val_reg(v)?;
+            vec![(ctx.apply_abi_ext(r, ty, ext), ty)]
+        }
+        ValRep::Pair(_, _) => {
+            let (a, b) = ctx.val_pair(v)?;
+            let (t0, t1) = ty.pair_elements().unwrap_or((TypeId::I64, TypeId::I64));
+            vec![(a, t0), (b, t1)]
+        }
+        ValRep::Triple(_, _, _) => {
+            let (a, b, c) = ctx.val_triple(v)?;
+            if let Some((elem, _)) = ty.multi_elements() {
+                vec![(a, elem), (b, elem), (c, elem)]
+            } else {
+                let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
+                vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
+            }
+        }
+    })
+}
+
+/// Returns what a call clobbers. libgcc's unwinder restores only the registers the C convention
+/// preserves before it enters a landing pad, so on Linux an `invoke` can't rely on more.
+pub(super) fn call_site_clobbers(
+    ctx: &LowerCtx<'_>,
+    layout: &CallAbiLayout,
+    is_invoke: bool,
+) -> PRegSet {
+    let target = &ctx.mi.module.target;
+    if !is_invoke || target.os != Os::Linux {
+        return layout.clobbers;
+    }
+    let c = call_clobbers_for_target(target, CallingConv::C, ctx.features);
+    layout.clobbers.union(c)
 }
 
 /// Lowers all arguments for a `Call`, `Invoke`, or fallback `TailCall` into `call_ops` and
@@ -131,6 +183,12 @@ pub(super) fn lower_call_args(
     for (i, slot) in layout.args.iter().enumerate() {
         let v = args[i];
         let ty = arg_tys[i];
+        let on_stack = slot.locs.iter().any(|l| matches!(l, ArgLoc::Stack(_)));
+        if let ParamKind::ByVal { align, .. } = slot.kind {
+            ctx.vcode.out_arg_align = ctx.vcode.out_arg_align.max(align);
+        } else if on_stack {
+            ctx.vcode.out_arg_align = ctx.vcode.out_arg_align.max(slot.align);
+        }
         if let ParamKind::ByVal { size, align } = slot.kind {
             let src_ptr = ctx.val_reg(v)?;
             let Some(&loc) = slot.locs.first() else {
@@ -217,33 +275,7 @@ pub(super) fn lower_call_args(
             continue;
         }
 
-        let parts: Vec<(VReg, TypeId)> = match ctx.val_reps[v.index()] {
-            ValRep::None => Vec::new(),
-            ValRep::Single(_) => {
-                let r = ctx.val_reg(v)?;
-                let r = ctx.apply_abi_ext(r, ty, slot.ext);
-                vec![(r, ty)]
-            }
-            ValRep::Pair(_, _) => {
-                let (a, b) = ctx.val_pair(v)?;
-                if ty == TypeId::I128 {
-                    vec![(a, TypeId::I64), (b, TypeId::I64)]
-                } else if let Some((t0, t1)) = ty.pair_elements() {
-                    vec![(a, t0), (b, t1)]
-                } else {
-                    vec![(a, TypeId::I64), (b, TypeId::I64)]
-                }
-            }
-            ValRep::Triple(_, _, _) => {
-                let (a, b, c) = ctx.val_triple(v)?;
-                if let Some((elem, _)) = ty.multi_elements() {
-                    vec![(a, elem), (b, elem), (c, elem)]
-                } else {
-                    let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                    vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
-                }
-            }
-        };
+        let parts = arg_parts(ctx, v, ty, slot.ext)?;
 
         for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
             match loc {
@@ -259,7 +291,7 @@ pub(super) fn lower_call_args(
                     if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
                         touches_wide_avx = true;
                     }
-                    call_ops.push(use_fixed(vr, p));
+                    call_ops.push(use_fixed(vr, arg_vreg_home(layout.calling_conv, p)));
                     // Win64 variadic FP mirroring: duplicate xmm{i} bits into matching GPR.
                     if let Some(mirror) = slot.mirror_gpr {
                         let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
@@ -291,12 +323,14 @@ pub(super) fn lower_call_args(
     Ok((touches_wide_avx, implicit_f128_sret_off))
 }
 
-/// Returns `true` iff a `TailCall` to `(sig, layout)` may legally be lowered as a direct
+/// Returns `true` iff a `TailCall` to `(sig, layout)` with `args` may legally be lowered as a direct
 /// epilogue-teardown + `jmp` sibling tail call; otherwise it must fall back to `call` + `ret`.
 pub(super) fn can_direct_tail_call(
     ctx: &LowerCtx<'_>,
     sig: &Signature,
     layout: &CallAbiLayout,
+    args: &[ValueId],
+    must_tail: bool,
 ) -> bool {
     let caller_cc = ctx.func_abi.calling_conv;
     let callee_cc = layout.calling_conv;
@@ -343,18 +377,51 @@ pub(super) fn can_direct_tail_call(
         return false;
     }
 
-    // 6. No callee stack arguments, `byval` arguments, SysV64 variadic `al` count, or
-    //    outgoing shadow space exceeding the caller's incoming argument/home area.
-    let has_stack_or_byval_args = layout.args.iter().any(|a| {
-        a.locs
-            .iter()
-            .any(|l| matches!(l, ArgLoc::Stack(_) | ArgLoc::IndirectStack(_)))
-            || matches!(a.kind, ParamKind::ByVal { .. })
+    // 6. The teardown restores the registers the caller preserves, which must not undo what the
+    //    callee gets in one. A parameter that stays where it came in is already right.
+    let preserved = callee_saved_reg_set(ctx.abi, caller_cc);
+    let clobbers_arg = layout.args.iter().zip(args).any(|(slot, &v)| {
+        slot.locs.iter().any(|l| match l {
+            ArgLoc::Reg(p) | ArgLoc::Indirect(p) => preserved.contains(*p),
+            ArgLoc::Stack(_) | ArgLoc::IndirectStack(_) => false,
+        }) && !stays_in_place(ctx, v, slot)
     });
-    let caller_arg_area = ctx.func_abi.shadow_space_bytes + ctx.func_abi.incoming_stack_bytes;
-    !has_stack_or_byval_args
+
+    // 7. No SysV64 variadic `al` count, no pointers to copies in the caller's frame, and all
+    //    stack arguments and shadow space inside the caller's own incoming area.
+    let has_indirect_copy = layout.args.iter().any(|a| {
+        a.locs.iter().any(|l| matches!(l, ArgLoc::IndirectStack(_)))
+            || (matches!(a.kind, ParamKind::ByVal { .. })
+                && !a.locs.iter().all(|l| matches!(l, ArgLoc::Stack(_))))
+    });
+    !clobbers_arg
+        && !has_indirect_copy
         && layout.al_xmm_count.is_none()
-        && layout.outgoing_arg_bytes <= caller_arg_area
+        && stack_args_fit(ctx, layout, must_tail)
+}
+
+/// Returns `true` if `v` is the caller's parameter that arrived just as `slot` passes it on.
+fn stays_in_place(ctx: &LowerCtx<'_>, v: ValueId, slot: &ArgSlot) -> bool {
+    let param = ctx.func.params.iter().position(|&p| p == v);
+    param.is_some_and(|i| {
+        let own = &ctx.func_abi.params[i];
+        own.locs == slot.locs && own.ext == slot.ext && own.kind == ParamKind::Plain
+    })
+}
+
+/// Returns `true` if a jump can leave the callee's stack arguments where the caller's came in.
+/// Other than for a guaranteed tail call it is only worth it where the callee pops them.
+fn stack_args_fit(ctx: &LowerCtx<'_>, layout: &CallAbiLayout, must_tail: bool) -> bool {
+    let on_stack = |a: &&ArgSlot| a.locs.iter().any(|l| matches!(l, ArgLoc::Stack(_)));
+    let caller = &ctx.func_abi;
+    let area = caller.shadow_space_bytes + caller.incoming_stack_bytes;
+    if !layout.args.iter().any(|a| on_stack(&a)) {
+        return layout.outgoing_arg_bytes <= area;
+    }
+    let align = |args: &[ArgSlot]| args.iter().filter(on_stack).map(|a| a.align).max();
+    (must_tail || layout.calling_conv == CallingConv::Tail)
+        && layout.outgoing_arg_bytes <= area
+        && align(&layout.args) <= align(&caller.params).max(Some(16))
 }
 
 impl LowerCtx<'_> {
@@ -384,88 +451,12 @@ impl LowerCtx<'_> {
         // The jump target sits in `rax`, which a teardown that restores `rax` would overwrite.
         let target_survives = callee_vreg.is_none()
             || !callee_saved_reg_set(self.abi, self.func_abi.calling_conv).contains(preg_gpr(Gpr::Rax));
-        if target_survives && can_direct_tail_call(self, &sig, &layout) {
-            let mut fixed_uses = Vec::new();
-            if let Some(r) = callee_vreg {
-                fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
-            }
-            let mut passes_wide_avx = false;
-            for (i, slot) in layout.args.iter().enumerate() {
-                let v = args[i];
-                let ty = arg_tys[i];
-                let parts: Vec<(VReg, TypeId)> = match self.val_reps[v.index()] {
-                    ValRep::None => Vec::new(),
-                    ValRep::Single(_) => {
-                        let r = self.val_reg(v)?;
-                        vec![(self.apply_abi_ext(r, ty, slot.ext), ty)]
-                    }
-                    ValRep::Pair(_, _) => {
-                        let (a, b) = self.val_pair(v)?;
-                        if ty == TypeId::I128 {
-                            vec![(a, TypeId::I64), (b, TypeId::I64)]
-                        } else if let Some((t0, t1)) = ty.pair_elements() {
-                            vec![(a, t0), (b, t1)]
-                        } else {
-                            vec![(a, TypeId::I64), (b, TypeId::I64)]
-                        }
-                    }
-                    ValRep::Triple(_, _, _) => {
-                        let (a, b, c) = self.val_triple(v)?;
-                        if let Some((elem, _)) = ty.multi_elements() {
-                            vec![(a, elem), (b, elem), (c, elem)]
-                        } else {
-                            let t1 = ty.pair_elements().map_or(TypeId::I64, |(_, y)| y);
-                            vec![(a, TypeId::I64), (b, TypeId::I64), (c, t1)]
-                        }
-                    }
-                };
-                for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
-                    if let ArgLoc::Reg(p) | ArgLoc::Indirect(p) = loc {
-                        if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
-                            passes_wide_avx = true;
-                        }
-                        fixed_uses.push(use_fixed(vr, p));
-                        if let Some(mirror) = slot.mirror_gpr {
-                            let tmp = self.vcode.new_vreg(RegClass::Gpr64);
-                            let kind = if pty == TypeId::F32 {
-                                ScalarCvtKind::XmmToGpr32
-                            } else {
-                                ScalarCvtKind::XmmToGpr64
-                            };
-                            self.vcode
-                                .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
-                            fixed_uses.push(use_fixed(tmp, preg_gpr(mirror)));
-                        }
-                    }
-                }
-            }
-            if !fixed_uses.is_empty() {
-                self.vcode.push_inst(MKind::FixedUses, &fixed_uses);
-            }
-            let cc = sig.calling_conv;
-            if let Some(sym) = direct_sym {
-                self.vcode.push_inst(
-                    MKind::TailCallDirect {
-                        sym,
-                        cc,
-                        passes_wide_avx,
-                    },
-                    &[],
-                );
-            } else {
-                self.vcode.push_inst(
-                    MKind::TailCallIndirect {
-                        cc,
-                        target_reg: Gpr::Rax,
-                        passes_wide_avx,
-                    },
-                    &[],
-                );
-            }
-            return Ok(());
+        let must_tail = inst.flags.contains(wz_ir::InstFlags::MUST_TAIL);
+        if target_survives && can_direct_tail_call(self, &sig, &layout, &args, must_tail) {
+            return self.lower_direct_tail_call(callee_vreg, direct_sym, &layout, &args, &arg_tys);
         }
 
-        if inst.flags.contains(wz_ir::InstFlags::MUST_TAIL) {
+        if must_tail {
             return Err(CodegenError::new(
                 "wz-x86_64: unsupported `become` that can't be a jump".to_owned(),
             ));
@@ -555,6 +546,96 @@ impl LowerCtx<'_> {
             }
         }
         self.vcode.push_inst(MKind::Ret, &[]);
+        Ok(())
+    }
+
+    /// Emits a tail call that [`can_direct_tail_call`] allows as teardown and jump, with stack
+    /// arguments written over the caller's own.
+    fn lower_direct_tail_call(
+        &mut self,
+        callee_vreg: Option<VReg>,
+        direct_sym: Option<SymRef>,
+        layout: &CallAbiLayout,
+        args: &[ValueId],
+        arg_tys: &[TypeId],
+    ) -> Result<(), CodegenError> {
+        let cc = layout.calling_conv;
+        let mut fixed_uses = Vec::new();
+        if let Some(r) = callee_vreg {
+            fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
+        }
+        let mut passes_wide_avx = false;
+        // Written only once every argument is read, as reads can be from the same memory.
+        let mut stack_stores: Vec<(VReg, TypeId, i32)> = Vec::new();
+        for (i, slot) in layout.args.iter().enumerate() {
+            if let (ParamKind::ByVal { size, .. }, Some(&ArgLoc::Stack(disp))) =
+                (slot.kind, slot.locs.first())
+            {
+                let src_ptr = self.val_reg(args[i])?;
+                let mut off = 0;
+                while off < size as i32 {
+                    let (chunk, ty) = copy_chunk(size as i32 - off);
+                    stack_stores.push((load_chunk(self, src_ptr, off, ty)?, ty, disp + off));
+                    off += chunk;
+                }
+                continue;
+            }
+            if slot.locs.iter().all(|l| matches!(l, ArgLoc::Stack(_)))
+                && stays_in_place(self, args[i], slot)
+            {
+                continue;
+            }
+            let parts = arg_parts(self, args[i], arg_tys[i], slot.ext)?;
+            for (&loc, (vr, pty)) in slot.locs.iter().zip(parts) {
+                let p = match loc {
+                    ArgLoc::Reg(p) | ArgLoc::Indirect(p) => p,
+                    ArgLoc::Stack(disp) | ArgLoc::IndirectStack(disp) => {
+                        stack_stores.push((vr, pty, disp));
+                        continue;
+                    }
+                };
+                if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
+                    passes_wide_avx = true;
+                }
+                fixed_uses.push(use_fixed(vr, arg_vreg_home(cc, p)));
+                if let Some(mirror) = slot.mirror_gpr {
+                    let tmp = self.vcode.new_vreg(RegClass::Gpr64);
+                    let kind = if pty == TypeId::F32 {
+                        ScalarCvtKind::XmmToGpr32
+                    } else {
+                        ScalarCvtKind::XmmToGpr64
+                    };
+                    self.vcode
+                        .push_inst(MKind::ScalarCvt { kind }, &[use_any(vr), def_any(tmp)]);
+                    fixed_uses.push(use_fixed(tmp, preg_gpr(mirror)));
+                }
+            }
+        }
+        for (vr, ty, disp) in stack_stores {
+            self.emit_store_typed(vr, ty, VAddr::InArg { disp }, &[])?;
+        }
+        if !fixed_uses.is_empty() {
+            self.vcode.push_inst(MKind::FixedUses, &fixed_uses);
+        }
+
+        let homes = fixed_uses.iter().filter_map(|op| match *op {
+            Operand::Use(_, Constraint::Fixed(p)) => Some(p),
+            _ => None,
+        });
+        let count = late_arg_count(cc, homes);
+        let callee = callee_vreg.map(|_| Gpr::Rax);
+        if count > 0 {
+            self.vcode.push_inst(MKind::PlaceLateArgs { count, callee }, &[]);
+        }
+        let kind = match direct_sym {
+            Some(sym) => MKind::TailCallDirect { sym, cc, passes_wide_avx },
+            None => MKind::TailCallIndirect {
+                cc,
+                target_reg: if count > 1 { Gpr::R10 } else { Gpr::Rax },
+                passes_wide_avx,
+            },
+        };
+        self.vcode.push_inst(kind, &[]);
         Ok(())
     }
 }
@@ -803,7 +884,6 @@ mod tests {
         for (triple, cc) in [
             ("x86_64-unknown-linux-gnu", CallingConv::SysV64),
             ("x86_64-pc-windows-msvc", CallingConv::Win64),
-            ("x86_64-unknown-linux-gnu", CallingConv::PreserveAll),
         ] {
             let target = TargetSpec::parse(triple).unwrap();
             let mut mb = ModuleBuilder::new(target);
@@ -837,6 +917,49 @@ mod tests {
                     .any(|mi| matches!(mi.kind, MKind::TailCallDirect { .. })),
                 "{triple} ({cc:?}): valid tail call must still emit MKind::TailCallDirect"
             );
+        }
+    }
+
+    /// What an `invoke` of a function in `cc` clobbers, in a function with a landing pad.
+    fn invoke_clobbers(triple: &str, cc: CallingConv) -> PRegSet {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse(triple).unwrap());
+        let callee = mb.declare_extern("may_throw", Signature::new(vec![TypeId::I64], vec![], cc));
+        let personality = Signature::new(vec![], vec![TypeId::I32], CallingConv::C);
+        let personality = mb.declare_extern("personality", personality);
+        let caller = mb.declare_function("caller", vec![TypeId::I64], vec![], CallingConv::C);
+        {
+            let mut fb = mb.build_function(caller);
+            let [entry, normal, unwind] = [(); 3].map(|()| fb.create_block());
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            fb.invoke(callee, &[x], TypeId::VOID, normal, unwind, None, None);
+            fb.switch_to_block(normal);
+            fb.ret(&[]);
+            fb.switch_to_block(unwind);
+            let ty = TypeId::pair(TypeId::PTR, TypeId::I32).unwrap();
+            let (_, pad) = fb.landingpad(ty, personality, true, vec![]);
+            fb.resume(pad);
+            fb.finish();
+        }
+        let vcode = compile_and_lower(&mb.finish(), true).vcode;
+        let is_invoke = |i: &crate::vcode::MInst| matches!(i.kind, MKind::InvokeDirect { .. });
+        let invoke = vcode.insts.iter().position(is_invoke).unwrap() as u32;
+        let ops = vcode.inst_ops(wz_regalloc::Inst(invoke));
+        ops.iter()
+            .find_map(|op| if let Operand::CallClobberSet(set) = op { Some(*set) } else { None })
+            .unwrap()
+    }
+
+    #[test]
+    fn linux_landing_pads_keep_only_what_the_unwinder_restores() {
+        for (triple, survive) in [("x86_64-unknown-linux-gnu", false), ("x86_64-apple-darwin", true)] {
+            for cc in [CallingConv::PreserveMost, CallingConv::PreserveAll] {
+                let clobbers = invoke_clobbers(triple, cc);
+                for g in [Gpr::Rcx, Gpr::Rsi, Gpr::R8, Gpr::R10] {
+                    assert_eq!(clobbers.contains(preg_gpr(g)), !survive, "{triple} {cc} {g}");
+                }
+                assert!(!clobbers.contains(preg_gpr(Gpr::Rbx)), "{triple} {cc}");
+            }
         }
     }
 }

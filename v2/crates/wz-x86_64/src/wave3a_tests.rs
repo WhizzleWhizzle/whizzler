@@ -167,7 +167,7 @@ fn dynamic_32b_and_64b_stack_realignment_emits_aligned_spills_and_fp_unwind() {
             };
             wz_regalloc::allocate_into(&vc, &env, &opts, &mut alloc).unwrap();
             assert_eq!(
-                FrameLayout::desired_stack_realign(&alloc.spill_slots),
+                FrameLayout::desired_stack_realign(&alloc.spill_slots, 0),
                 expected_align
             );
             let frame = FrameLayout::compute(

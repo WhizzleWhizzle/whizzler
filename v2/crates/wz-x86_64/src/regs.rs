@@ -50,9 +50,9 @@ pub const VECTORCALL_ARG_XMM_IDXS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 /// System V AMD64 integer argument registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
 pub const SYSV64_ARG_GPRS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 /// `CallingConv::PreserveNone` argument registers for integers of 32 bits and more, in LLVM's
-/// order. LLVM goes on to `r11` and `rax`; those are scratch here, so signatures that need them
-/// are refused.
-pub const PRESERVE_NONE_ARG_GPRS: [Gpr; 10] = [
+/// order. Code between a function's entry and its calls keeps the last two elsewhere, see
+/// [`arg_vreg_home`].
+pub const PRESERVE_NONE_ARG_GPRS: [Gpr; 12] = [
     Gpr::R12,
     Gpr::R13,
     Gpr::R14,
@@ -63,7 +63,21 @@ pub const PRESERVE_NONE_ARG_GPRS: [Gpr; 10] = [
     Gpr::Rcx,
     Gpr::R8,
     Gpr::R9,
+    Gpr::R11,
+    Gpr::Rax,
 ];
+
+/// The register that holds the argument passed in `reg` right after function entry and right
+/// before a call. `r11` is scratch and `rax` holds the target of an indirect tail call, so
+/// `CallingConv::PreserveNone` moves them to and from two registers it passes nothing in.
+pub fn arg_vreg_home(cc: CallingConv, reg: PReg) -> PReg {
+    match gpr_of(reg) {
+        Some(Gpr::R11) if cc == CallingConv::PreserveNone => preg_gpr(Gpr::R10),
+        Some(Gpr::Rax) if cc == CallingConv::PreserveNone => preg_gpr(Gpr::Rbx),
+        _ => reg,
+    }
+}
+
 /// System V AMD64 FP/vector argument register indices (`xmm0..xmm7`).
 pub const SYSV64_ARG_XMM_IDXS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -585,7 +599,7 @@ pub fn env_for_func(
         CallingConv::PreserveNone => (
             [Gpr::R10, Gpr::Rbx]
                 .into_iter()
-                .chain(PRESERVE_NONE_ARG_GPRS.into_iter().rev())
+                .chain(PRESERVE_NONE_ARG_GPRS[..10].iter().rev().copied())
                 .chain([Gpr::Rax])
                 .map(preg_gpr)
                 .collect(),

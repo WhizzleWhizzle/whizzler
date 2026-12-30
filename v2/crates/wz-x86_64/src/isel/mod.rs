@@ -2409,7 +2409,7 @@ impl<'a> LowerCtx<'a> {
         }
         let func = self.func;
         let raw_ops = func.inst_raw_operands(&inst);
-        let (callee_vreg, arg_vals, sig, direct_sym, is_extern) =
+        let (callee_vreg, arg_vals, sig, direct_sym, _) =
             tail_call::resolve_call_target(self, &cd.target, raw_ops, "call")?;
         self.emit_call_impl(
             callee_vreg,
@@ -2418,7 +2418,6 @@ impl<'a> LowerCtx<'a> {
             &arg_vals,
             cd.fixed_arg_count.map(usize::from),
             inst.result,
-            is_extern,
             None,
         )?;
         Ok(())
@@ -2443,7 +2442,7 @@ impl<'a> LowerCtx<'a> {
         }
         let normal_ir = BlockId::new(raw_ops[0]);
         let unwind_ir = BlockId::new(raw_ops[1]);
-        let (callee_vreg, arg_vals, sig, direct_sym, is_extern) =
+        let (callee_vreg, arg_vals, sig, direct_sym, _) =
             tail_call::resolve_call_target(self, &cd.target, &raw_ops[2..], "invoke")?;
         let normal_m = self.edge_target(normal_ir)?;
 
@@ -2469,7 +2468,6 @@ impl<'a> LowerCtx<'a> {
                     &arg_vals,
                     cd.fixed_arg_count.map(usize::from),
                     inst.result,
-                    is_extern,
                     None,
                 )?;
                 if let Some(st) = eh_state {
@@ -2487,7 +2485,6 @@ impl<'a> LowerCtx<'a> {
                     &arg_vals,
                     cd.fixed_arg_count.map(usize::from),
                     inst.result,
-                    is_extern,
                     Some((normal_m, unwind_m)),
                 )?;
                 if let Some(st) = eh_state {
@@ -2509,7 +2506,6 @@ impl<'a> LowerCtx<'a> {
             &arg_vals,
             cd.fixed_arg_count.map(usize::from),
             inst.result,
-            is_extern,
             Some((normal_m, unwind_m)),
         )?;
         self.vcode
@@ -2568,7 +2564,6 @@ impl<'a> LowerCtx<'a> {
         args: &[ValueId],
         fixed_arg_count: Option<usize>,
         result: ValueId,
-        is_extern: bool,
         invoke_targets: Option<(MBlock, MBlock)>,
     ) -> Result<VInst, CodegenError> {
         let arg_tys: Vec<TypeId> = args.iter().map(|&v| self.val_ty(v)).collect();
@@ -2586,7 +2581,7 @@ impl<'a> LowerCtx<'a> {
             call_ops.push(use_any(r));
         }
 
-        let (mut touches_wide_avx, implicit_f128_sret_off) =
+        let (_, implicit_f128_sret_off) =
             tail_call::lower_call_args(self, &layout, args, &arg_tys, &mut call_ops)?;
 
         // Return value fixed defs (attached directly to Call, or deferred as EarlyClobber
@@ -2595,11 +2590,6 @@ impl<'a> LowerCtx<'a> {
             match &layout.ret {
                 RetLoc::Void | RetLoc::Indirect { .. } => {}
                 RetLoc::Regs(regs) => {
-                    for &p in regs {
-                        if matches!(vec_reg_of(p), Some((_, VecWidth::V256 | VecWidth::V512))) {
-                            touches_wide_avx = true;
-                        }
-                    }
                     let mut push_ret = |v: VReg, p: PReg| {
                         if let Some((normal_m, _)) = invoke_targets {
                             self.pending_invoke_defs
@@ -2634,8 +2624,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        call_ops.push(Operand::CallClobberSet(layout.clobbers));
-        let _ = (is_extern, touches_wide_avx);
+        let clobbers = tail_call::call_site_clobbers(self, &layout, invoke_targets.is_some());
+        call_ops.push(Operand::CallClobberSet(clobbers));
 
         let cc = sig.calling_conv;
         let pop = layout.callee_pop_bytes;

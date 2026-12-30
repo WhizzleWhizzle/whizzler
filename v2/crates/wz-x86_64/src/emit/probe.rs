@@ -1,8 +1,8 @@
 //! Inline x86-64 4096-byte page-touch stack probing for ELF64 / Mach-O
 //! (and non-`__chkstk` frames `>= 4096` bytes).
 //!
-//! Clobbers only `r11` (always caller-saved and never an argument register across
-//! `SysV64`, `Win64`, `Cold`, `PreserveMost`, and `PreserveAll`) and `EFLAGS`,
+//! Clobbers only `r11` (always caller-saved, and by now free of arguments; see
+//! [`super::call_args`]) and `EFLAGS`,
 //! requires zero external runtime symbols (`__rust_probestack` / `__chkstk`),
 //! and preserves leaf-function status (zero calls).
 

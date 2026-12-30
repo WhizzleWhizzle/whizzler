@@ -98,13 +98,13 @@ pub struct FrameLayout {
 }
 
 impl FrameLayout {
-    /// Returns the dynamic stack realignment (`64`, `32`, or `0`) warranted by wide
-    /// `Vec512`/`Vec256` spill slots in `spills`.
-    pub fn desired_stack_realign(spills: &SpillSlotTable) -> u32 {
-        let mut align = 0u32;
+    /// Returns the dynamic stack realignment, or `0`, warranted by wide `Vec512`/`Vec256` spill
+    /// slots in `spills` and by calls that pass stack arguments aligned to `out_arg_align`.
+    pub fn desired_stack_realign(spills: &SpillSlotTable, out_arg_align: u32) -> u32 {
+        let mut align = if out_arg_align > 16 { out_arg_align } else { 0 };
         for s in &spills.slots {
             match s.class {
-                RegClass::Vec512 => return 64,
+                RegClass::Vec512 => align = align.max(64),
                 RegClass::Vec256 => align = align.max(32),
                 _ => {}
             }
@@ -134,6 +134,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             force_fp,
             allow_red_zone,
             false,
@@ -163,6 +164,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             force_fp,
             allow_red_zone,
             false,
@@ -195,6 +197,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             force_fp,
             allow_red_zone,
             false,
@@ -214,6 +217,7 @@ impl FrameLayout {
         clobbered_callee_saved: PRegSet,
         has_calls: bool,
         max_outgoing_stack_bytes: u32,
+        out_arg_align: u32,
         force_fp: bool,
         allow_red_zone: bool,
     ) -> Self {
@@ -226,6 +230,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            out_arg_align,
             force_fp,
             allow_red_zone,
             false,
@@ -252,6 +257,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             true,
             false,
             true,
@@ -301,6 +307,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             true,
             false,
             true,
@@ -327,6 +334,7 @@ impl FrameLayout {
             clobbered_callee_saved,
             has_calls,
             max_outgoing_stack_bytes,
+            0,
             true,
             false,
             false,
@@ -347,6 +355,7 @@ impl FrameLayout {
         clobbered_callee_saved: PRegSet,
         has_calls: bool,
         max_outgoing_stack_bytes: u32,
+        out_arg_align: u32,
         force_fp: bool,
         allow_red_zone: bool,
         is_seh_parent: bool,
@@ -585,9 +594,9 @@ impl FrameLayout {
         };
 
         // Dynamic 32B/64B stack realignment for wide AVX2/AVX-512 vector spills
-        // (only when RBP frame pointer is active and not a Win64 SEH parent/funclet).
+        // or stack arguments (only when RBP frame pointer is active and not a Win64 SEH parent/funclet).
         let stack_realign = if uses_fp && !is_seh_parent && !is_seh_funclet {
-            Self::desired_stack_realign(spills)
+            Self::desired_stack_realign(spills, out_arg_align)
         } else {
             0
         };
