@@ -66,8 +66,7 @@ impl FunctionPass for StackColoringPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Fast zero-allocation pre-scan: coloring requires at least 2 distinct slots
-        // referenced by AddrOfSlot.
+        // Fast zero-allocation pre-scan: coloring requires at least 2 distinct slots.
         let num_slots = func.slots.len();
         let mut first_slot: Option<usize> = None;
         let mut has_two_slots = false;
@@ -272,7 +271,6 @@ fn color_stack_slots(
     let mut has_start = vec![false; num_slots];
     let mut has_end = vec![false; num_slots];
     let mut blocked: Vec<bool> = func.slots.iter().map(|s| s.scalable).collect();
-    // Slots whose address is stored where this function cannot follow it: only markers bound them.
     let mut stored_away = vec![false; num_slots];
 
     // Any slot referenced in an unreachable block is conservatively left uncolorable.
@@ -666,9 +664,6 @@ fn color_stack_slots(
         }
     }
 
-    // Slots whose every access is visible here: the loads, stores and calls naming them. Their
-    // interference is computed via sound forward-touched ∩ backward-used-before-kill
-    // block+instruction dataflow, where a `LifetimeStart` also discards the old contents.
     let mut is_mb_slot = vec![false; num_slots];
     let mut mb_cand: Vec<bool> = (0..num_slots)
         .map(|si| !blocked[si] && !stored_away[si])
@@ -775,7 +770,6 @@ fn color_stack_slots(
     }
 
     // Phase 2: Partition into exact bit-matrix tier (<= 8192) and interval-sweep fallback (> 8192).
-    // The fallback goes by markers alone, so unmarked slots stay strictly in the exact tier.
     let (exact_slots, fallback_slots) = if candidates.len() <= EXACT_MATRIX_LIMIT {
         (candidates, Vec::new())
     } else {
@@ -793,7 +787,6 @@ fn color_stack_slots(
     };
 
     let mut slot_to_canon: Vec<SlotId> = (0..num_slots).map(SlotId::from_usize).collect();
-    // Merged slots lose their markers: one slot's would cut into the lifetime of another.
     let mut merged_mask = vec![false; num_slots];
     let mut canon_meta: Vec<StackSlot> = func.slots.clone();
     let mut any_merged = false;
@@ -1218,7 +1211,6 @@ fn color_exact_tier(
     // Defensive verification: every memory access to slot `s` must occur while `s` is `must_live`,
     // and no colorable slot may remain `may_live` at a function exit.
     let mut exact_valid = vec![true; s_count];
-    // Whether every access sits between the markers, so that a start discards the contents.
     let mut start_resets = vec![false; s_count];
     let mut cur_may = vec![0u64; words];
     let mut cur_must = vec![0u64; words];
@@ -2379,7 +2371,6 @@ mod tests {
             fb.store(p1, v0, 8);
             let v1 = fb.load(p1, TypeId::I64, 8);
 
-            // s2: valid lifetime markers.
             let s2 = fb.create_slot(8, 8);
             let p2 = fb.addr_of_slot(s2);
             fb.lifetime_start(s2);
@@ -2403,7 +2394,6 @@ mod tests {
         .expect("coloring keeps the result");
 
         let f = after.defined_func(fid).unwrap();
-        // Every access is visible, so each slot is dead after its last load.
         assert_eq!(f.slots.len(), 1);
     }
 
@@ -2454,7 +2444,6 @@ mod tests {
         }
         let module = mb.finish();
 
-        // Execute along `cond = true` where runtime execution is defined.
         let after = diff_check_pass(
             &module,
             &StackColoringPass,
@@ -2952,7 +2941,6 @@ mod tests {
             );
         }
 
-        // Positive: unmarked slot dead by its last read in the second block.
         {
             let mut mb = ModuleBuilder::new(target);
             let fid = mb.declare_function(
