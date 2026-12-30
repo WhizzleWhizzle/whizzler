@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AbiExt, AsmOperandKind, BlockId, CallData, CallTarget, ConstData, DataId, DataRelocKind,
     DataSection, EhAux, EhClause, FuncEntry, FuncId, Function, GlobalRef, Inst, InstFlags,
-    Linkage, Module, Opcode, ParamKind, Signature, TypeId, ValueId, Visibility,
+    Linkage, Module, Opcode, ParamKind, Signature, TypeId, ValueFlags, ValueId, Visibility,
 };
 use wz_runtime::ContentCache;
 use wz_target::{CallingConv, CpuFeatures, ObjectFormat, OptLevel};
@@ -637,6 +637,19 @@ fn encode_global_ref(
         }
         GlobalRef::Func(fid) => {
             encode_func_ref(module, enc, defined_refs, fid, is_address_observable);
+        }
+    }
+}
+
+/// Drops what `func` was promised but `canonicalize_function` does not compare, since the
+/// functions folded into it were never promised the same.
+fn forget_unshared_facts(func: &mut Function) {
+    func.value_ranges.clear();
+    func.alias_scopes = None;
+    func.param_deref.clear();
+    for meta in &mut func.values {
+        if !meta.flags.contains(ValueFlags::IS_PARAM) {
+            meta.flags = meta.flags.without(ValueFlags::NON_NULL);
         }
     }
 }
@@ -1658,7 +1671,7 @@ fn apply_folding(module: &mut Module, level: OptLevel, classes: Vec<Vec<FuncId>>
     }
     for canon_id in touched_canons {
         if let Some(canon_fn) = module.defined_func_mut(canon_id) {
-            canon_fn.value_ranges.clear();
+            forget_unshared_facts(canon_fn);
             if warm_canons.contains(&canon_id) {
                 canon_fn.meta.cold = false;
             }
