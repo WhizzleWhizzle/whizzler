@@ -279,6 +279,7 @@ fn parse_emit_options(v: &serde_json::Value) -> EmitOptions {
             debug_format: parse_debug_format(&oo["debug_format"]),
             macho_min_os: parse_os_ver(&oo["macho_min_os"]),
             macho_sdk: parse_os_ver(&oo["macho_sdk"]),
+            macho_platform: oo["macho_platform"].as_u64().and_then(|v| u32::try_from(v).ok()),
         },
     }
 }
