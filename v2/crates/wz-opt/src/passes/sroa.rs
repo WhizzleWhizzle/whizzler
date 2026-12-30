@@ -6124,6 +6124,7 @@ fn run_sroa(
             &new_slot_ids,
             &slot_accesses[di],
             &slot_zero_memsets[di],
+            &slot_lifetime_insts[di],
         );
 
         // Rewrite every Load/Store on this slot onto its owning partition slot.
