@@ -77,6 +77,7 @@ pub struct Knobs {
     pub fast_install_off: bool,
     pub linker: Option<String>,
     pub dev_dylib: Option<bool>,
+    pub dev_early_cutoff: Option<bool>,
     pub pgo: Option<String>,
     pub pgo_profile: Option<PathBuf>,
     pub pgo_out: Option<PathBuf>,
@@ -129,6 +130,11 @@ impl Knobs {
                 .get(names::DEV_DYLIB)
                 .filter(|v| !v.is_empty())
                 .map(|v| flag_is_on(Some(v))),
+            dev_early_cutoff: env
+                .text(names::DEV_EARLY_CUTOFF)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(wz_runtime::keyword_flag_default_on),
             pgo: text(names::PGO),
             pgo_profile: path(names::PGO_PROFILE),
             pgo_out: path(names::PGO_OUT),
@@ -193,5 +199,17 @@ mod tests {
         }
         assert_eq!(Knobs::read(&env_of(&[("WHIZZLER_FALLBACK", "llvm")])).fallback, FallbackPolicy::Llvm);
         assert_eq!(Knobs::read(&env_of(&[("WHIZZLER_FALLBACK", "forbid")])).fallback, FallbackPolicy::Forbid);
+    }
+
+    #[test]
+    fn dev_early_cutoff_knob_defaults_on_and_honors_off_keywords() {
+        assert_eq!(Knobs::read(&env_of(&[])).dev_early_cutoff, None);
+        assert_eq!(Knobs::read(&env_of(&[(names::DEV_EARLY_CUTOFF, "")])).dev_early_cutoff, None);
+        for off in ["0", "false", "FALSE", "no", "off"] {
+            assert_eq!(Knobs::read(&env_of(&[(names::DEV_EARLY_CUTOFF, off)])).dev_early_cutoff, Some(false), "{off}");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            assert_eq!(Knobs::read(&env_of(&[(names::DEV_EARLY_CUTOFF, on)])).dev_early_cutoff, Some(true), "{on}");
+        }
     }
 }

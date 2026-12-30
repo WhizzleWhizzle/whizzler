@@ -59,6 +59,7 @@ use crate::core_ffi::{
 };
 use crate::cx::{WzCodegenCx, WzModule};
 use crate::debuginfo::COVERAGE_UNSUPPORTED_MSG;
+use crate::dev_cutoff::{install_dev_cutoff_providers, parse_dev_early_cutoff_env};
 use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
 use crate::lto::WzThinData;
 use crate::pgo::CorePgoMode;
@@ -803,20 +804,11 @@ pub fn opt_level_from_sess(sess: &Session) -> OptLevel {
 }
 
 fn is_mono_cache_enabled_for(opt_level: OptLevel) -> bool {
-    if std::env::var("WHIZZLER_DISABLE_MONO_CACHE")
-        .ok()
-        .as_deref()
-        .is_some_and(wz_runtime::keyword_flag_is_on)
-    {
+    let flag = |k| std::env::var(k).ok().as_deref().is_some_and(wz_runtime::keyword_flag_is_on);
+    if flag("WHIZZLER_DISABLE_MONO_CACHE") {
         return false;
     }
-    if opt_level != OptLevel::None {
-        return true;
-    }
-    std::env::var("WHIZZLER_ENABLE_MONO_CACHE")
-        .ok()
-        .as_deref()
-        .is_some_and(wz_runtime::keyword_flag_is_on)
+    opt_level != OptLevel::None || flag("WHIZZLER_ENABLE_MONO_CACHE")
 }
 
 // ---------------------------------------------------------------------------
@@ -847,11 +839,12 @@ pub fn compiler_build_id(rustc_version: &str) -> Option<[u8; 32]> {
 pub fn incremental_mode_tag(env: &WzBackendEnv) -> Option<String> {
     let image = backend_image_digest()?;
     let mut h = blake3::Hasher::new();
-    hash_field(&mut h, b"wz-incr-mode-v3");
+    hash_field(&mut h, b"wz-incr-mode-v4");
     hash_field(&mut h, &image);
     hash_field(&mut h, &[u8::from(env.dev_lazy)]);
     hash_field(&mut h, &[u8::from(env.live_dispatch)]);
     hash_field(&mut h, &[u8::from(env.lazy_libs)]);
+    hash_field(&mut h, &[u8::from(env.dev_early_cutoff)]);
     let lto_byte = match env.lto_mode {
         None => 0u8,
         Some(WzLtoMode::Off) => 1u8,
@@ -1002,6 +995,7 @@ impl WzLtoMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WzBackendEnv {
     pub fast_deps: bool,
+    pub dev_early_cutoff: bool,
     pub rmeta_cache_mb: Option<u64>,
     pub cache_dir: Option<PathBuf>,
     pub ir_only_emitter: bool,
@@ -1021,6 +1015,7 @@ impl Default for WzBackendEnv {
     fn default() -> Self {
         Self {
             fast_deps: true,
+            dev_early_cutoff: true,
             rmeta_cache_mb: None,
             cache_dir: None,
             ir_only_emitter: false,
@@ -1041,6 +1036,7 @@ impl Default for WzBackendEnv {
 impl WzBackendEnv {
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let fast_deps = parse_fast_deps_env(lookup("WHIZZLER_FAST_DEPS").as_deref())?;
+        let dev_early_cutoff = parse_dev_early_cutoff_env(lookup("WHIZZLER_DEV_EARLY_CUTOFF").as_deref())?;
         let rmeta_cache_mb = match lookup("WHIZZLER_RMETA_CACHE_MB") {
             None => None,
             Some(v) => match v.trim().parse::<u64>() {
@@ -1119,6 +1115,7 @@ impl WzBackendEnv {
             .map(PathBuf::from);
         Ok(Self {
             fast_deps,
+            dev_early_cutoff,
             rmeta_cache_mb,
             cache_dir,
             ir_only_emitter,
@@ -1605,15 +1602,13 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn provide(&self, providers: &mut Providers) {
-        install_fast_deps_providers(providers, self.env().fast_deps);
+        let env = self.env();
+        install_fast_deps_providers(providers, env.fast_deps);
+        install_dev_cutoff_providers(providers, env.dev_early_cutoff);
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
-        sess.opts
-            .cg
-            .target_cpu
-            .clone()
-            .unwrap_or_else(|| sess.target.cpu.to_string())
+        sess.opts.cg.target_cpu.clone().unwrap_or_else(|| sess.target.cpu.to_string())
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
@@ -1653,6 +1648,7 @@ impl CodegenBackend for WzCodegenBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pending);
         }
+        crate::test_graph::emit_test_graph_if_applicable(tcx);
         ongoing_box
     }
 

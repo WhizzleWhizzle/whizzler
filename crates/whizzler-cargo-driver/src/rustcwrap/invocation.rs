@@ -41,6 +41,7 @@ pub struct RustcLine {
     pub cap_lints: Option<String>,
     pub test_harness: bool,
     pub lints: Vec<String>,
+    pub has_response_file: bool,
 }
 
 impl RustcLine {
@@ -53,7 +54,11 @@ impl RustcLine {
     }
 
     pub fn has_unstable(&self, prefix: &str) -> bool {
-        self.unstable.iter().any(|z| z == prefix || z.starts_with(&format!("{prefix}=")))
+        let want = prefix.replace('_', "-");
+        self.unstable.iter().any(|z| {
+            let norm = z.replace('_', "-");
+            norm == want || norm.starts_with(&format!("{want}="))
+        })
     }
 
     /// A probe: no source input to compile (`-vV`, `--print …` reading stdin or nothing).

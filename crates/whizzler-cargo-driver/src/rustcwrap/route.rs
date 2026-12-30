@@ -56,6 +56,7 @@ pub struct Handoff {
     pub keylog: Option<PathBuf>,
     pub lazy_libs_off: bool,
     pub lto_auto: bool,
+    pub dev_early_cutoff: bool,
     pub pool_off: bool,
     pub prune_off: bool,
     pub compile_std: bool,
@@ -97,6 +98,7 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         keylog: path(names::KEYLOG_DIR),
         lazy_libs_off: env.text(names::LAZY_LIBS) == Some("0"),
         lto_auto: env.text(names::LTO) == Some("auto"),
+        dev_early_cutoff: env.text(names::DEV_EARLY_CUTOFF).is_none_or(wz_runtime::keyword_flag_default_on),
         pool_off: flag(names::POOL_OFF),
         prune_off: flag(names::HOTEDIT_PRUNE_OFF),
         compile_std: flag(names::COMPILE_STD),
@@ -154,9 +156,13 @@ mod tests {
         .unwrap();
         assert_eq!(h.plugin, None, "an llvm build never loads the plugin");
         assert_eq!(h.nightly, NightlyGate::Open);
+        assert!(h.dev_early_cutoff, "dev early cutoff defaults on");
         let h = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "whizzler:ab"), ("__WHIZZLER_GEN_DYLIB", "/p/x"), ("__WHIZZLER_TC_BOOTSTRAP", "1")])).unwrap();
         assert_eq!(h.plugin, Some(PathBuf::from("/p/x")));
         assert_eq!(h.nightly, NightlyGate::PluginUnits);
+        assert!(h.dev_early_cutoff);
+        let off = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "whizzler:ab"), (names::DEV_EARLY_CUTOFF, "0")])).unwrap();
+        assert!(!off.dev_early_cutoff);
     }
 
     #[test]

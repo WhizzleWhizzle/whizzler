@@ -181,6 +181,173 @@ pub fn listed_units(listing: &[u8]) -> Vec<ListedUnit> {
     out
 }
 
+/// Per-harness metadata extracted from Cargo's JSON listing for direct test execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedHarness {
+    pub exe: PathBuf,
+    pub name: String,
+    /// Primary Cargo target kind (`"lib"`, `"bin"`, `"test"`, `"example"`, `"bench"`).
+    pub kind: String,
+    pub src_path: Option<PathBuf>,
+    pub package_dir: PathBuf,
+    pub package_id: String,
+    /// Whether this target uses Cargo's built-in test harness (`target.test == true`
+    /// and `profile.test == true`). Custom harnesses (`harness = false`) are marked false.
+    pub uses_builtin_harness: bool,
+}
+
+/// Build-script runtime metadata (`build-script-executed`) keyed by `package_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListedBuildScript {
+    pub out_dir: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub linked_paths: Vec<PathBuf>,
+}
+
+/// Supplemental test-execution metadata parsed from Cargo's JSON listing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListedTestMeta {
+    pub harnesses: Vec<ListedHarness>,
+    pub has_doctests: bool,
+    pub build_scripts: std::collections::BTreeMap<String, ListedBuildScript>,
+}
+
+/// Extracts runnable test harness metadata, doctest presence, and build-script
+/// runtime env/link paths from Cargo's `--message-format=json` listing.
+pub fn listed_test_metadata(listing: &[u8]) -> ListedTestMeta {
+    let artifact_finder = memchr::memmem::Finder::new(ARTIFACT_REASON.as_bytes());
+    let script_finder = memchr::memmem::Finder::new(b"build-script-executed");
+    let mut meta = ListedTestMeta::default();
+
+    for line in listing.split(|b| *b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_artifact = artifact_finder.find(trimmed).is_some();
+        let is_script = !is_artifact && script_finder.find(trimmed).is_some();
+        if !is_artifact && !is_script {
+            continue;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        match message.get("reason").and_then(Value::as_str) {
+            Some("build-script-executed") => {
+                let Some(pkg_id) = message.get("package_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut entry = ListedBuildScript {
+                    out_dir: message
+                        .get("out_dir")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from),
+                    ..ListedBuildScript::default()
+                };
+                if let Some(env_arr) = message.get("env").and_then(Value::as_array) {
+                    for pair in env_arr {
+                        if let Some(arr) = pair.as_array()
+                            && let (Some(k), Some(v)) =
+                                (arr.first().and_then(Value::as_str), arr.get(1).and_then(Value::as_str))
+                        {
+                            entry.env.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+                if let Some(paths) = message.get("linked_paths").and_then(Value::as_array) {
+                    for p in paths.iter().filter_map(Value::as_str) {
+                        // Strip Cargo's `native=`, `all=`, `dependency=`, `framework=` kind prefix.
+                        let cleaned = match p.split_once('=') {
+                            Some(("native" | "all" | "dependency" | "crate", rest)) => rest,
+                            Some(("framework", _)) => continue,
+                            _ => p,
+                        };
+                        if !cleaned.is_empty() {
+                            entry.linked_paths.push(PathBuf::from(cleaned));
+                        }
+                    }
+                }
+                meta.build_scripts.insert(pkg_id.to_string(), entry);
+            }
+            Some(r) if r == ARTIFACT_REASON => {
+                let local = message
+                    .get("package_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with(PATH_SOURCE_PREFIX));
+                if !local {
+                    continue;
+                }
+                let pkg_id = message
+                    .get("package_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let Some(manifest) = message.get("manifest_path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let package_dir = Path::new(manifest).parent().map(Path::to_path_buf).unwrap_or_default();
+                let target = message.get("target");
+                let kinds: Vec<&str> = target
+                    .and_then(|t| t.get("kind"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let is_lib_like = kinds.iter().any(|k| matches!(*k, "lib" | "rlib" | "proc-macro"));
+                if is_lib_like
+                    && target.and_then(|t| t.get("doctest")).and_then(Value::as_bool).unwrap_or(false)
+                {
+                    meta.has_doctests = true;
+                }
+                let profile_test = message
+                    .get("profile")
+                    .and_then(|p| p.get("test"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !profile_test {
+                    continue;
+                }
+                let Some(exe) = message.get("executable").and_then(Value::as_str).map(PathBuf::from) else {
+                    continue;
+                };
+                let name = target
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let src_path = target
+                    .and_then(|t| t.get("src_path"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+                let kind = if kinds.contains(&"test") {
+                    "test"
+                } else if kinds.contains(&"bench") {
+                    "bench"
+                } else if kinds.contains(&"example") {
+                    "example"
+                } else if kinds.contains(&"bin") {
+                    "bin"
+                } else {
+                    "lib"
+                }
+                .to_string();
+                let target_test = target.and_then(|t| t.get("test")).and_then(Value::as_bool).unwrap_or(true);
+                meta.harnesses.push(ListedHarness {
+                    exe,
+                    name,
+                    kind,
+                    src_path,
+                    package_dir,
+                    package_id: pkg_id,
+                    uses_builtin_harness: target_test,
+                });
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
 /// The right-hand side paths of a dep-info file, as written.
 pub fn dep_info_inputs(path: &Path) -> Result<Vec<String>, String> {
     let bytes = open_unfollowed(path)

@@ -1,284 +1,1356 @@
-//! Reuse a linked Rust unwind record only for a verified single-body driver delta.
-//! The entry point, extent, frame encoding, personality and entire exception table
-//! atom must match. We never move the body or publish new unwind metadata.
+//! Mach-O ARM64 (`aarch64-apple-darwin`) delta object unwind parser (`__LD,__compact_unwind`,
+//! `__TEXT,__gcc_except_tab`, and optional DWARF `__TEXT,__eh_frame` fallback) plus
+//! linked `__TEXT,__unwind_info` v1 record decoding.
 
-use super::{ExeInfo, ObjFunc, ObjRelocTarget, ParsedObject, TextSlot, read_le_u32, read_le_u64};
-use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, macho};
+use super::{
+    ARM64_NOP, ObjFunc, TextSlot, cstr_at, cstr_from_fixed, read_le_u32, read_le_u64,
+};
+use crate::eh_frame::{
+    ParsedCie, ParsedEhFrame, ParsedFde, decode_fde_pc_begin_vaddr, parse_eh_frame,
+};
+use object::macho;
 use rustc_hash::FxHashMap;
 
-pub(super) const PERSONALITY: &str = "_rust_eh_personality";
-const HAS_LSDA: u32 = 0x4000_0000;
-const PERSONALITY_MASK: u32 = 0x3000_0000;
-const ARM64_FRAME: u32 = 0x0400_0000;
-const ARM64_FRAMELESS: u32 = 0x0200_0000;
+pub(super) const IS_NOT_FUNCTION_START: u32 = 0x8000_0000;
+pub(super) const HAS_LSDA: u32 = 0x4000_0000;
+pub(super) const PERSONALITY_MASK: u32 = 0x3000_0000;
+pub(super) const MODE_MASK: u32 = 0x0F00_0000;
+pub(super) const ARM64_FRAMELESS: u32 = 0x0200_0000;
+pub(super) const ARM64_DWARF: u32 = 0x0300_0000;
+pub(super) const ARM64_FRAME: u32 = 0x0400_0000;
+pub(super) const ARM64_FRAME_REG_MASK: u32 = 0x0000_0F1F;
+pub(super) const ARM64_FRAMELESS_STACK_MASK: u32 = 0x00FF_F000;
+pub(super) const ARM64_DWARF_OFFSET_MASK: u32 = 0x00FF_FFFF;
 
-/// WZ emits these two forms for plain frames. Do not accept personalities,
-/// DWARF pointers, saved-register flags or an LSDA on that path.
-fn plain_frame(encoding: u32) -> bool {
-    matches!(encoding, ARM64_FRAME | ARM64_FRAMELESS)
+/// Plain compact ARM64 frame encoding with no personality, no LSDA, and no DWARF fallback.
+pub(super) fn is_plain_compact_frame(encoding: u32) -> bool {
+    if (encoding & (IS_NOT_FUNCTION_START | HAS_LSDA | PERSONALITY_MASK)) != 0 {
+        return false;
+    }
+    match encoding & MODE_MASK {
+        ARM64_FRAME => (encoding & !(MODE_MASK | ARM64_FRAME_REG_MASK)) == 0,
+        ARM64_FRAMELESS => (encoding & !(MODE_MASK | ARM64_FRAMELESS_STACK_MASK)) == 0,
+        _ => false,
+    }
 }
 
-pub(super) struct Record {
-    name: String,
-    size: usize,
-    encoding: u32,
-    lsda: Option<Vec<u8>>,
+#[derive(Debug, Clone)]
+pub(super) struct FuncUnwindRange {
+    pub(super) offset_in_func: usize,
+    pub(super) len: usize,
+    /// Normalized ARM64 compact encoding: `PERSONALITY_MASK` cleared, `HAS_LSDA` set iff
+    /// `lsda_off.is_some()` and mode != `ARM64_DWARF`.
+    pub(super) encoding: u32,
+    pub(super) personality: Option<String>,
+    pub(super) lsda_off: Option<usize>,
+    pub(super) dwarf_fde_idx: Option<usize>,
 }
 
-fn word(buf: &[u8], offset: usize) -> Option<u32> {
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(super) enum ObjEhRelocTarget {
+    Func { func_name: String, in_func_off: usize },
+    Lsda { offset: usize },
+    EhFrame { offset: usize },
+    Symbol(String),
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(super) struct ObjEhReloc {
+    pub(super) offset: usize,
+    pub(super) r_type: u8,
+    pub(super) target: ObjEhRelocTarget,
+    pub(super) addend: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ObjMachoEhFrame {
+    pub(super) section_addr: u64,
+    pub(super) parsed: ParsedEhFrame,
+    pub(super) relocs: Vec<ObjEhReloc>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(super) struct ObjUnwindTable {
+    pub(super) has_except_tab: bool,
+    pub(super) lsda_section: Vec<u8>,
+    pub(super) lsda_atom_bounds: Vec<usize>,
+    pub(super) by_func: FxHashMap<String, Vec<FuncUnwindRange>>,
+    pub(super) eh_frame: Option<ObjMachoEhFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LinkedEntry {
+    pub(super) encoding: u32,
+    pub(super) personality_index: u32,
+    pub(super) lsda_off: u32,
+    /// Offset of the 8-byte `(functionOffset, lsdaOffset)` descriptor inside `__TEXT,__unwind_info`.
+    pub(super) lsda_entry_rel_off: Option<usize>,
+    pub(super) personality_off: u32,
+    pub(super) exact_start: bool,
+}
+
+pub(super) fn word(buf: &[u8], offset: usize) -> Option<u32> {
     read_le_u32(buf, offset).ok()
 }
 
-fn half(buf: &[u8], offset: usize) -> Option<usize> {
+pub(super) fn half(buf: &[u8], offset: usize) -> Option<usize> {
     Some(u16::from_le_bytes(buf.get(offset..offset + 2)?.try_into().ok()?) as usize)
 }
 
-fn section<'a, 'data>(
-    file: &'a object::File<'data>,
-    segment: &str,
-    name: &str,
-) -> Option<object::Section<'data, 'a>> {
-    let mut matches = file.sections().filter(|s| s.name().ok() == Some(name));
-    let section = matches.next()?;
-    (matches.next().is_none() && section.segment_name().ok()?? == segment).then_some(section)
+struct RawSect {
+    seg: String,
+    sect: String,
+    addr: u64,
+    size: u64,
+    offset: usize,
+    reloff: usize,
+    nreloc: usize,
 }
 
-impl Record {
-    // Delta roots are externally visible. The compiler also bundles internal
-    // monomorphizations and shims in case a new callee is needed. For this path
-    // they must already resolve in the image. The compiler's ABI check rejects
-    // changed generic/inline bodies and includes dirty callers in its roots.
-    pub(super) fn parse(buf: &[u8], root: &str) -> Option<Self> {
-        let file = object::File::parse(buf).ok()?;
-        let text = section(&file, "__TEXT", "__text")?;
-        let compact = section(&file, "__LD", "__compact_unwind")?;
-        if file
-            .sections()
-            .any(|s| s.name().ok() == Some("__eh_frame") && s.size() != 0)
-        {
+struct RawSym {
+    name: String,
+    n_type: u8,
+    n_sect: u8,
+    n_value: u64,
+}
+
+fn parse_raw_macho_obj(buf: &[u8]) -> Result<(Vec<RawSect>, Vec<RawSym>), String> {
+    if buf.len() < 32 || read_le_u32(buf, 0)? != macho::MH_MAGIC_64 {
+        return Err("not a 64-bit Mach-O object".into());
+    }
+    let ncmds = read_le_u32(buf, 16)?;
+    let mut sections = Vec::new();
+    let mut symoff = 0usize;
+    let mut nsyms = 0usize;
+    let mut stroff = 0usize;
+    let mut strsize = 0usize;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = read_le_u32(buf, pos)?;
+        let cmdsize = read_le_u32(buf, pos + 4)? as usize;
+        if cmd == macho::LC_SEGMENT_64 {
+            let nsects = read_le_u32(buf, pos + 64)?;
+            let mut spos = pos + 72;
+            for _ in 0..nsects {
+                sections.push(RawSect {
+                    sect: cstr_from_fixed(&buf[spos..spos + 16]).to_string(),
+                    seg: cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string(),
+                    addr: read_le_u64(buf, spos + 32)?,
+                    size: read_le_u64(buf, spos + 40)?,
+                    offset: read_le_u32(buf, spos + 48)? as usize,
+                    reloff: read_le_u32(buf, spos + 56)? as usize,
+                    nreloc: read_le_u32(buf, spos + 60)? as usize,
+                });
+                spos += 80;
+            }
+        } else if cmd == macho::LC_SYMTAB {
+            symoff = read_le_u32(buf, pos + 8)? as usize;
+            nsyms = read_le_u32(buf, pos + 12)? as usize;
+            stroff = read_le_u32(buf, pos + 16)? as usize;
+            strsize = read_le_u32(buf, pos + 20)? as usize;
+        }
+        pos += cmdsize;
+    }
+    let mut syms = Vec::with_capacity(nsyms);
+    for i in 0..nsyms {
+        let off = symoff + i * 16;
+        let n_strx = read_le_u32(buf, off)? as usize;
+        let name = if n_strx < strsize {
+            cstr_at(buf, stroff + n_strx).to_string()
+        } else {
+            String::new()
+        };
+        syms.push(RawSym {
+            name,
+            n_type: buf[off + 4],
+            n_sect: buf[off + 5],
+            n_value: read_le_u64(buf, off + 8)?,
+        });
+    }
+    Ok((sections, syms))
+}
+
+fn resolve_sect_reloc_off(
+    r_extern: bool,
+    r_symbolnum: usize,
+    inline_val: u64,
+    target_idx: usize,
+    target_addr: u64,
+    syms: &[RawSym],
+) -> Result<usize, String> {
+    if r_extern {
+        let sym = syms
+            .get(r_symbolnum)
+            .ok_or_else(|| format!("unwind reloc symbol index {r_symbolnum} out of bounds"))?;
+        if (sym.n_type & macho::N_TYPE) != macho::N_SECT || sym.n_sect != (target_idx + 1) as u8 {
+            return Err(format!(
+                "unwind reloc symbol `{}` is not in expected section",
+                sym.name
+            ));
+        }
+        let rel = sym
+            .n_value
+            .checked_sub(target_addr)
+            .and_then(|v| v.checked_add(inline_val))
+            .ok_or_else(|| "unwind reloc offset overflow".to_string())?;
+        usize::try_from(rel).map_err(|_| "unwind reloc offset overflows usize".to_string())
+    } else {
+        if r_symbolnum == 0 || r_symbolnum - 1 != target_idx {
+            return Err(format!(
+                "non-extern unwind reloc targets unexpected section {r_symbolnum}"
+            ));
+        }
+        let rel = inline_val
+            .checked_sub(target_addr)
+            .ok_or_else(|| "non-extern unwind reloc below section base".to_string())?;
+        usize::try_from(rel).map_err(|_| "non-extern unwind reloc overflows usize".to_string())
+    }
+}
+
+fn parse_obj_eh_frame(
+    buf: &[u8],
+    sections: &[RawSect],
+    syms: &[RawSym],
+    eh_idx: usize,
+    text_idx: usize,
+    tab_idx: Option<usize>,
+    func_spans: &[(usize, usize, String)],
+) -> Result<ObjMachoEhFrame, String> {
+    let eh_sec = &sections[eh_idx];
+    let eh_bytes = buf
+        .get(eh_sec.offset..eh_sec.offset + eh_sec.size as usize)
+        .ok_or_else(|| "__TEXT,__eh_frame out of bounds".to_string())?;
+    let parsed = parse_eh_frame(eh_bytes)?;
+    let text_addr = sections[text_idx].addr;
+    let mut relocs = Vec::with_capacity(eh_sec.nreloc);
+    for i in 0..eh_sec.nreloc {
+        let roff = eh_sec.reloff + i * 8;
+        let r_address = read_le_u32(buf, roff)? as usize;
+        let r_info = read_le_u32(buf, roff + 4)?;
+        let r_symbolnum = (r_info & 0x00FF_FFFF) as usize;
+        let r_length = ((r_info >> 25) & 3) as u8;
+        let r_extern = ((r_info >> 27) & 1) != 0;
+        let r_type = ((r_info >> 28) & 0xF) as u8;
+        if !r_extern {
+            return Err("__TEXT,__eh_frame non-extern relocation unsupported".into());
+        }
+        let sym = syms
+            .get(r_symbolnum)
+            .ok_or_else(|| format!("__eh_frame reloc symbol {r_symbolnum} out of bounds"))?;
+        let addend = match r_length {
+            2 => read_le_u32(eh_bytes, r_address)? as i32 as i64,
+            3 => read_le_u64(eh_bytes, r_address)? as i64,
+            _ => return Err(format!("__eh_frame unsupported reloc length {r_length}")),
+        };
+        let target = if (sym.n_type & macho::N_TYPE) == macho::N_SECT && sym.n_sect > 0 {
+            let sidx = (sym.n_sect - 1) as usize;
+            if sidx == text_idx {
+                let text_off = usize::try_from(sym.n_value.saturating_sub(text_addr))
+                    .map_err(|_| "__eh_frame text offset overflow".to_string())?;
+                let Some((fs, _, fname)) = func_spans
+                    .iter()
+                    .find(|&&(s, e, _)| text_off >= s && text_off < e)
+                else {
+                    return Err(format!("__eh_frame text symbol `{}` matches no function", sym.name));
+                };
+                ObjEhRelocTarget::Func {
+                    func_name: fname.clone(),
+                    in_func_off: text_off - *fs,
+                }
+            } else if Some(sidx) == tab_idx {
+                let off = usize::try_from(sym.n_value.saturating_sub(sections[sidx].addr))
+                    .map_err(|_| "__eh_frame LSDA offset overflow".to_string())?;
+                ObjEhRelocTarget::Lsda { offset: off }
+            } else if sidx == eh_idx {
+                let off = usize::try_from(sym.n_value.saturating_sub(eh_sec.addr))
+                    .map_err(|_| "__eh_frame self offset overflow".to_string())?;
+                ObjEhRelocTarget::EhFrame { offset: off }
+            } else {
+                ObjEhRelocTarget::Symbol(sym.name.clone())
+            }
+        } else {
+            ObjEhRelocTarget::Symbol(sym.name.clone())
+        };
+        relocs.push(ObjEhReloc {
+            offset: r_address,
+            r_type,
+            target,
+            addend,
+        });
+    }
+    Ok(ObjMachoEhFrame {
+        section_addr: eh_sec.addr,
+        parsed,
+        relocs,
+    })
+}
+
+fn cfi_read_uleb128(buf: &[u8], cur: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(*cur)?;
+        *cur += 1;
+        let low = (b & 0x7F) as u64;
+        if shift == 63 && low > 1 {
             return None;
         }
-        let name = format!("_{root}");
-        let mut exports = file
-            .symbols()
-            .filter(|s| s.section_index() == Some(text.index()) && s.is_global());
-        let function = exports.next()?;
-        if function.name().ok()? != name || exports.next().is_some() {
-            return None;
+        out |= low << shift;
+        if (b & 0x80) == 0 {
+            return Some(out);
         }
-        // Mach-O 64-bit compact unwind entries are 32 bytes with absolute
-        // symbol relocations at 0 (start), 16 (personality) and 24 (LSDA).
-        let records = compact.data().ok()?;
-        if records.len() % 32 != 0 {
-            return None;
+        shift += 7;
+    }
+    None
+}
+
+fn cfi_read_sleb128(buf: &[u8], cur: &mut usize) -> Option<i64> {
+    let mut out = 0i64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(*cur)?;
+        *cur += 1;
+        out |= ((b & 0x7F) as i64) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 {
+                out |= !0i64 << shift;
+            }
+            return Some(out);
         }
-        let mut symbols = FxHashMap::default();
-        for (offset, reloc) in compact.relocations() {
-            let RelocationTarget::Symbol(idx) = reloc.target() else {
-                return None;
-            };
-            let RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_UNSIGNED,
-                r_pcrel: false,
-                r_length: 3,
-            } = reloc.flags()
-            else {
-                return None;
-            };
-            let offset = usize::try_from(offset).ok()?;
-            if !matches!(offset % 32, 0 | 16 | 24)
-                || offset >= records.len()
-                || read_le_u64(records, offset).ok()? != 0
-                || symbols.insert(offset, idx).is_some()
-            {
-                return None;
+    }
+    None
+}
+
+/// Strictly synthesize an Apple ARM64 compact unwind encoding (`ARM64_FRAME` or
+/// `ARM64_FRAMELESS`) from a standard DWARF `__TEXT,__eh_frame` CIE + FDE, mirroring
+/// `ld64`'s compact-unwind synthesis when LLVM emits `0x0300_0000` (`ARM64_DWARF`) in
+/// `__LD,__compact_unwind`. Returns `None` (fail closed) for any non-standard frame.
+fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option<u32> {
+    if cie.ret_reg != 30 || cie.data_align >= 0 || cie.code_align == 0 {
+        return None;
+    }
+    const MAX_PROLOGUE_PC: u64 = 48;
+    const MAX_PROLOGUE_STEP_GAP: u64 = 8;
+    const MAX_EPILOGUE_STEP_GAP: u64 = 16;
+
+    #[derive(Clone, Default, PartialEq, Eq)]
+    struct CfaState {
+        cfa_reg: u64,
+        cfa_off: i64,
+        saved: Vec<(u64, i64)>,
+    }
+    impl CfaState {
+        fn set_saved(&mut self, reg: u64, off: i64) {
+            if let Some(entry) = self.saved.iter_mut().find(|(r, _)| *r == reg) {
+                entry.1 = off;
+            } else {
+                self.saved.push((reg, off));
             }
         }
-        let mut entries = (0..records.len())
-            .step_by(32)
-            .filter(|i| symbols.get(i) == Some(&function.index()));
-        let offset = entries.next()?;
-        let encoding = word(records, offset + 12)?;
-        if entries.next().is_some() {
-            return None;
+        fn restore_reg(&mut self, reg: u64) {
+            self.saved.retain(|(r, _)| *r != reg);
         }
-        let size = word(records, offset + 8)? as usize;
-        if plain_frame(encoding) {
-            // A caller can unwind through a body even when it owns no drops.
-            // Removing the last cleanup must not silently move such a body.
-            for pos in [offset + 16, offset + 24] {
-                if symbols.contains_key(&pos) || read_le_u64(records, pos).ok()? != 0 {
+        fn is_clean_entry(&self) -> bool {
+            self.cfa_reg == 31 && self.cfa_off == 0 && self.saved.is_empty()
+        }
+    }
+
+    let step_insns = |insns: &[u8],
+                      state: &mut CfaState,
+                      capture_body: bool|
+     -> Option<Option<CfaState>> {
+        let mut cur = 0usize;
+        let mut pc_off = 0u64;
+        let mut has_frame_setup = false;
+        let mut prologue_frozen = false;
+        let mut last_prologue_pc: Option<u64> = None;
+        let mut last_epilogue_pc: Option<u64> = None;
+        let mut stack: Vec<CfaState> = Vec::new();
+        let mut body_state: Option<CfaState> = None;
+        let mut in_epilogue = false;
+
+        let check_prologue_mutation = |has_setup: &mut bool,
+                                       last_pc: &mut Option<u64>,
+                                       pc: u64,
+                                       frozen: bool,
+                                       stack_empty: bool,
+                                       in_epi: bool,
+                                       has_body: bool|
+         -> bool {
+            if !capture_body {
+                return true;
+            }
+            if in_epi || frozen || !stack_empty || has_body {
+                return false;
+            }
+            if !*has_setup {
+                if pc > 4 {
+                    return false;
+                }
+                *has_setup = true;
+                *last_pc = Some(pc);
+                return true;
+            }
+            if pc > MAX_PROLOGUE_PC {
+                return false;
+            }
+            if let Some(prev) = *last_pc
+                && pc.saturating_sub(prev) > MAX_PROLOGUE_STEP_GAP
+            {
+                return false;
+            }
+            *last_pc = Some(pc);
+            true
+        };
+
+        let enter_or_step_epilogue = |state: &CfaState,
+                                      has_setup: bool,
+                                      in_epi: &mut bool,
+                                      frozen: &mut bool,
+                                      last_epi_pc: &mut Option<u64>,
+                                      body: &mut Option<CfaState>,
+                                      pc: u64|
+         -> bool {
+            if !capture_body {
+                return true;
+            }
+            if !has_setup {
+                return false;
+            }
+            if !*in_epi {
+                match body {
+                    None => *body = Some(state.clone()),
+                    Some(prev) if prev != state => return false,
+                    Some(_) => {}
+                }
+                *in_epi = true;
+                *frozen = true;
+                *last_epi_pc = Some(pc);
+                true
+            } else {
+                if let Some(prev) = *last_epi_pc
+                    && pc.saturating_sub(prev) > MAX_EPILOGUE_STEP_GAP
+                {
+                    return false;
+                }
+                *last_epi_pc = Some(pc);
+                true
+            }
+        };
+
+        while cur < insns.len() {
+            let op = insns[cur];
+            cur += 1;
+            let hi = op & 0xC0;
+            let lo = op & 0x3F;
+            if hi == 0x40 {
+                pc_off = pc_off.checked_add((lo as u64).checked_mul(cie.code_align)?)?;
+                continue;
+            } else if hi == 0x80 {
+                if !check_prologue_mutation(
+                    &mut has_frame_setup,
+                    &mut last_prologue_pc,
+                    pc_off,
+                    prologue_frozen,
+                    stack.is_empty(),
+                    in_epilogue,
+                    body_state.is_some(),
+                ) {
                     return None;
                 }
+                let fact = i64::try_from(cfi_read_uleb128(insns, &mut cur)?).ok()?;
+                let off = fact.checked_mul(cie.data_align)?;
+                state.set_saved(lo as u64, off);
+                continue;
+            } else if hi == 0xC0 {
+                if !enter_or_step_epilogue(
+                    state,
+                    has_frame_setup,
+                    &mut in_epilogue,
+                    &mut prologue_frozen,
+                    &mut last_epilogue_pc,
+                    &mut body_state,
+                    pc_off,
+                ) {
+                    return None;
+                }
+                state.restore_reg(lo as u64);
+                continue;
             }
-            if file
-                .sections()
-                .any(|s| s.name().ok() == Some("__gcc_except_tab") && s.size() != 0)
-            {
+            match op {
+                0x00 => {} // DW_CFA_nop
+                0x02 => {
+                    let delta = *insns.get(cur)? as u64;
+                    cur += 1;
+                    pc_off = pc_off.checked_add(delta.checked_mul(cie.code_align)?)?;
+                }
+                0x03 => {
+                    let b: [u8; 2] = insns.get(cur..cur + 2)?.try_into().ok()?;
+                    cur += 2;
+                    let delta = u16::from_le_bytes(b) as u64;
+                    pc_off = pc_off.checked_add(delta.checked_mul(cie.code_align)?)?;
+                }
+                0x04 => {
+                    let b: [u8; 4] = insns.get(cur..cur + 4)?.try_into().ok()?;
+                    cur += 4;
+                    let delta = u32::from_le_bytes(b) as u64;
+                    pc_off = pc_off.checked_add(delta.checked_mul(cie.code_align)?)?;
+                }
+                0x05 => {
+                    if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    let fact = i64::try_from(cfi_read_uleb128(insns, &mut cur)?).ok()?;
+                    state.set_saved(reg, fact.checked_mul(cie.data_align)?);
+                }
+                0x06 => {
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    if !enter_or_step_epilogue(
+                        state,
+                        has_frame_setup,
+                        &mut in_epilogue,
+                        &mut prologue_frozen,
+                        &mut last_epilogue_pc,
+                        &mut body_state,
+                        pc_off,
+                    ) {
+                        return None;
+                    }
+                    state.restore_reg(reg);
+                }
+                0x0A => {
+                    // DW_CFA_remember_state: fail closed if emitted before frame setup or inside epilogue.
+                    if capture_body {
+                        if !has_frame_setup || in_epilogue {
+                            return None;
+                        }
+                        match &body_state {
+                            None => body_state = Some(state.clone()),
+                            Some(prev) if prev != state => return None,
+                            Some(_) => {}
+                        }
+                        prologue_frozen = true;
+                    }
+                    stack.push(state.clone());
+                }
+                0x0B => {
+                    // DW_CFA_restore_state: returns from an epilogue back to body/landing pads.
+                    if capture_body && in_epilogue && !state.is_clean_entry() {
+                        return None;
+                    }
+                    *state = stack.pop()?;
+                    in_epilogue = false;
+                    last_epilogue_pc = None;
+                    prologue_frozen = true;
+                }
+                0x0C => {
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    let off = i64::try_from(cfi_read_uleb128(insns, &mut cur)?).ok()?;
+                    let is_teardown = capture_body
+                        && ((state.cfa_reg == 29 && reg == 31 && off >= 0)
+                            || (state.cfa_reg == 31 && reg == 31 && off >= 0 && off < state.cfa_off));
+                    if is_teardown {
+                        if !enter_or_step_epilogue(
+                            state,
+                            has_frame_setup,
+                            &mut in_epilogue,
+                            &mut prologue_frozen,
+                            &mut last_epilogue_pc,
+                            &mut body_state,
+                            pc_off,
+                        ) {
+                            return None;
+                        }
+                    } else if !(reg == 31 && off == 0 && !capture_body)
+                        && !check_prologue_mutation(
+                            &mut has_frame_setup,
+                            &mut last_prologue_pc,
+                            pc_off,
+                            prologue_frozen,
+                            stack.is_empty(),
+                            in_epilogue,
+                            body_state.is_some(),
+                        )
+                    {
+                        return None;
+                    }
+                    state.cfa_reg = reg;
+                    state.cfa_off = off;
+                }
+                0x0D => {
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    if capture_body && state.cfa_reg == 29 && reg == 31 {
+                        if !enter_or_step_epilogue(
+                            state,
+                            has_frame_setup,
+                            &mut in_epilogue,
+                            &mut prologue_frozen,
+                            &mut last_epilogue_pc,
+                            &mut body_state,
+                            pc_off,
+                        ) {
+                            return None;
+                        }
+                    } else if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    state.cfa_reg = reg;
+                }
+                0x0E => {
+                    let off = i64::try_from(cfi_read_uleb128(insns, &mut cur)?).ok()?;
+                    let is_teardown =
+                        capture_body && state.cfa_reg == 31 && off >= 0 && off < state.cfa_off;
+                    if is_teardown {
+                        if !enter_or_step_epilogue(
+                            state,
+                            has_frame_setup,
+                            &mut in_epilogue,
+                            &mut prologue_frozen,
+                            &mut last_epilogue_pc,
+                            &mut body_state,
+                            pc_off,
+                        ) {
+                            return None;
+                        }
+                    } else if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    state.cfa_off = off;
+                }
+                0x11 => {
+                    if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    let fact = cfi_read_sleb128(insns, &mut cur)?;
+                    state.set_saved(reg, fact.checked_mul(cie.data_align)?);
+                }
+                0x12 => {
+                    let reg = cfi_read_uleb128(insns, &mut cur)?;
+                    let fact = cfi_read_sleb128(insns, &mut cur)?;
+                    let off = fact.checked_mul(cie.data_align)?;
+                    let is_teardown = capture_body
+                        && ((state.cfa_reg == 29 && reg == 31 && off >= 0)
+                            || (state.cfa_reg == 31 && reg == 31 && off >= 0 && off < state.cfa_off));
+                    if is_teardown {
+                        if !enter_or_step_epilogue(
+                            state,
+                            has_frame_setup,
+                            &mut in_epilogue,
+                            &mut prologue_frozen,
+                            &mut last_epilogue_pc,
+                            &mut body_state,
+                            pc_off,
+                        ) {
+                            return None;
+                        }
+                    } else if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    state.cfa_reg = reg;
+                    state.cfa_off = off;
+                }
+                0x13 => {
+                    let fact = cfi_read_sleb128(insns, &mut cur)?;
+                    let off = fact.checked_mul(cie.data_align)?;
+                    let is_teardown =
+                        capture_body && state.cfa_reg == 31 && off >= 0 && off < state.cfa_off;
+                    if is_teardown {
+                        if !enter_or_step_epilogue(
+                            state,
+                            has_frame_setup,
+                            &mut in_epilogue,
+                            &mut prologue_frozen,
+                            &mut last_epilogue_pc,
+                            &mut body_state,
+                            pc_off,
+                        ) {
+                            return None;
+                        }
+                    } else if !check_prologue_mutation(
+                        &mut has_frame_setup,
+                        &mut last_prologue_pc,
+                        pc_off,
+                        prologue_frozen,
+                        stack.is_empty(),
+                        in_epilogue,
+                        body_state.is_some(),
+                    ) {
+                        return None;
+                    }
+                    state.cfa_off = off;
+                }
+                0x2D => {
+                    // DW_CFA_AARCH64_negate_ra_state (PAC — cannot synthesize plain ARM64_FRAME)
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        if !stack.is_empty() {
+            return None;
+        }
+        if capture_body && in_epilogue {
+            // An epilogue at the end of the FDE must finish tearing down to clean entry state.
+            if !state.is_clean_entry() {
                 return None;
             }
-            return Some(Self {
-                name,
-                size,
-                encoding,
-                lsda: None,
+        } else if !in_epilogue && body_state.is_none() {
+            body_state = Some(state.clone());
+        } else if !in_epilogue
+            && let Some(ref bs) = body_state
+            && state != bs
+        {
+            return None;
+        }
+        Some(body_state)
+    };
+
+    let init_insns = cie.bytes.get(cie.initial_cfi_rel..)?;
+    let mut state = CfaState::default();
+    step_insns(init_insns, &mut state, false)?;
+    if state.cfa_reg != 31 || state.cfa_off != 0 || !state.saved.is_empty() {
+        return None;
+    }
+
+    let fde_insns = fde.bytes.get(fde.cfi_rel..)?;
+    let body = step_insns(fde_insns, &mut state, true)??;
+
+    if body.cfa_reg == 29 && body.cfa_off == 16 {
+        // Apple ARM64_FRAME: reg30 at CFA-8, reg29 at CFA-16, optional callee-saved pairs
+        // contiguously below FP (starting at CFA-24) in Apple bit order.
+        let mut by_reg: FxHashMap<u64, i64> = body.saved.into_iter().collect();
+        if by_reg.remove(&30) != Some(-8) || by_reg.remove(&29) != Some(-16) {
+            return None;
+        }
+        const PAIRS: [(u64, u64, u32); 9] = [
+            (19, 20, 0x0000_0001),
+            (21, 22, 0x0000_0002),
+            (23, 24, 0x0000_0004),
+            (25, 26, 0x0000_0008),
+            (27, 28, 0x0000_0010),
+            (72, 73, 0x0000_0100),
+            (74, 75, 0x0000_0200),
+            (76, 77, 0x0000_0400),
+            (78, 79, 0x0000_0800),
+        ];
+        let mut enc = ARM64_FRAME;
+        let mut next_off = -24i64;
+        for (r_hi, r_lo, bit) in PAIRS {
+            match (by_reg.remove(&r_hi), by_reg.remove(&r_lo)) {
+                (None, None) => {}
+                (Some(o_hi), Some(o_lo)) if o_hi == next_off && o_lo == next_off - 8 => {
+                    enc |= bit;
+                    next_off -= 16;
+                }
+                _ => return None,
+            }
+        }
+        if !by_reg.is_empty() {
+            return None;
+        }
+        return Some(enc);
+    }
+
+    if body.cfa_reg == 31 && body.saved.is_empty() && body.cfa_off >= 0 && body.cfa_off % 16 == 0 {
+        let units = (body.cfa_off / 16) as u64;
+        if units <= 0x0FFF {
+            return Some(ARM64_FRAMELESS | ((units as u32) << 12));
+        }
+    }
+
+    None
+}
+
+fn match_dwarf_fde(
+    eh: &ObjMachoEhFrame,
+    text_addr: u64,
+    fn_start: usize,
+    fn_name: &str,
+    offset_in_func: usize,
+    hint_off: usize,
+) -> Option<usize> {
+    if hint_off != 0
+        && let Some(idx) = eh.parsed.fdes.iter().position(|f| f.start == hint_off)
+    {
+        return Some(idx);
+    }
+    let want_va = text_addr.checked_add((fn_start + offset_in_func) as u64)?;
+    for (idx, fde) in eh.parsed.fdes.iter().enumerate() {
+        let mut pc_relocs = eh.relocs.iter().filter(|r| r.offset == fde.pc_begin_off);
+        if let Some(first) = pc_relocs.next() {
+            let second = pc_relocs.next();
+            let matched = [Some(first), second].into_iter().flatten().any(|r| {
+                r.r_type == macho::ARM64_RELOC_UNSIGNED
+                    && matches!(&r.target, ObjEhRelocTarget::Func { func_name, in_func_off }
+                        if func_name == fn_name && *in_func_off == offset_in_func)
             });
+            if matched {
+                return Some(idx);
+            }
+        } else if decode_fde_pc_begin_vaddr(fde, eh.section_addr).ok() == Some(want_va) {
+            return Some(idx);
         }
-        let table = section(&file, "__TEXT", "__gcc_except_tab")?;
-        if encoding != (ARM64_FRAME | HAS_LSDA) || table.relocations().next().is_some() {
-            return None;
-        }
-        let personality = file.symbol_by_index(*symbols.get(&(offset + 16))?).ok()?;
-        if !personality.is_undefined() || personality.name().ok()? != PERSONALITY {
-            return None;
-        }
-        let atom = file.symbol_by_index(*symbols.get(&(offset + 24))?).ok()?;
-        if atom.section_index() != Some(table.index())
-            || !atom.name().ok()?.starts_with("l_wz_lsda_")
-        {
-            return None;
-        }
-        // Include the whole atom, including any filter bytes after the type table.
-        let end = file
-            .symbols()
-            .filter(|s| s.section_index() == Some(table.index()) && s.address() > atom.address())
-            .map(|s| s.address())
-            .min()
-            .unwrap_or(table.address().checked_add(table.size())?);
-        let atom_size = end.checked_sub(atom.address())?;
-        let lsda = table.data_range(atom.address(), atom_size).ok()??;
-        if lsda.is_empty() {
-            return None;
-        }
-        Some(Self {
-            name,
-            size,
-            encoding,
-            lsda: Some(lsda.to_vec()),
-        })
     }
+    None
+}
 
-    pub(super) fn has_cleanup(&self) -> bool {
-        self.lsda.is_some()
+fn is_arm64_padding_tail(tail: &[u8]) -> bool {
+    if !tail.len().is_multiple_of(4) {
+        return false;
     }
+    tail.as_chunks::<4>().0.iter().all(|w| {
+        let insn = u32::from_le_bytes(*w);
+        insn == ARM64_NOP || insn == 0
+    })
+}
 
-    pub(super) fn select_root(&self, funcs: &mut Vec<ObjFunc>) -> Result<(), String> {
-        funcs.retain(|f| f.name == self.name);
-        if funcs.len() != 1 || self.size == 0 || self.size != funcs[0].code.len() {
-            return Err("unwind record does not cover exactly one root".into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn verify(
-        &self,
+impl ObjUnwindTable {
+    /// Parse Mach-O ARM64 unwind metadata for all functions in a delta `.o`.
+    /// When `strict == true`, missing or malformed unwind metadata returns `Err`;
+    /// when `strict == false`, absent or unsupported compact unwind returns `Ok(None)`.
+    pub(super) fn parse(
         buf: &[u8],
-        exe: &ExeInfo,
-        obj: &ParsedObject,
-        f: &ObjFunc,
-    ) -> Option<()> {
-        let slot = exe.text_slots.get(&self.name)?;
-        // Code folding can put unrelated functions at the same address. The
-        // prepared index already checked every text symbol when it was built.
-        if !slot.indexed_unique
-            || slot.slot_size != self.size
-            || exe.sym_addrs.get(&self.name) != Some(&slot.vmaddr)
-        {
-            return None;
+        funcs: &[ObjFunc],
+        func_spans: &[(usize, usize, String)],
+        strict: bool,
+    ) -> Result<Option<Self>, String> {
+        if funcs.is_empty() {
+            return Ok(None);
         }
-        let missing = |target: &ObjRelocTarget| matches!(target, ObjRelocTarget::LocalText(s) if !exe.text_slots.contains_key(s));
-        if f.relocs.iter().any(|r| missing(&r.target))
-            || (f.uses_local_const_data
-                && obj
-                    .const_data_sects
-                    .iter()
-                    .flat_map(|s| &s.relocs)
-                    .any(|r| missing(&r.target)))
-        {
-            return None;
+        match Self::parse_inner(buf, func_spans) {
+            Ok(Some(table)) => Ok(Some(table)),
+            Ok(None) if strict => {
+                Err("delta Mach-O object lacks __LD,__compact_unwind metadata".into())
+            }
+            Ok(None) => Ok(None),
+            Err(why) if strict => Err(why),
+            Err(_) => Ok(None),
         }
-        let image = object::File::parse(buf).ok()?;
-        let text = section(&image, "__TEXT", "__text")?;
-        let (offset, _) = text.file_range()?;
-        if offset.checked_add(slot.vmaddr.checked_sub(text.address())?)? != slot.fileoff as u64
-            || text
-                .data_range(slot.vmaddr, self.size as u64)
-                .ok()?
-                .is_none()
-        {
-            return None;
-        }
-        let info = section(&image, "__TEXT", "__unwind_info")?.data().ok()?;
-        let (encoding, lsda, personality) = linked_record(info, slot, exe.text_vmaddr)?;
-        if encoding != self.encoding {
-            return None;
-        }
-        let Some(atom) = self.lsda.as_deref() else {
-            return plain_frame(encoding).then_some(());
+    }
+
+    fn parse_inner(
+        buf: &[u8],
+        func_spans: &[(usize, usize, String)],
+    ) -> Result<Option<Self>, String> {
+        let (sections, syms) = parse_raw_macho_obj(buf)?;
+        let Some(text_idx) = sections
+            .iter()
+            .position(|s| s.seg == "__TEXT" && s.sect == "__text")
+        else {
+            return Ok(None);
         };
-        let got = section(&image, "__DATA_CONST", "__got")
-            .or_else(|| section(&image, "__DATA", "__got"))?;
-        let ptr = got
-            .data_range(exe.text_vmaddr.checked_add(personality as u64)?, 8)
-            .ok()??;
-        if read_le_u64(ptr, 0).ok()? != *exe.sym_addrs.get(PERSONALITY)? {
+        let tab_idx = sections
+            .iter()
+            .position(|s| s.seg == "__TEXT" && s.sect == "__gcc_except_tab" && s.size > 0);
+        let compact_idx = sections
+            .iter()
+            .position(|s| s.seg == "__LD" && s.sect == "__compact_unwind" && s.size > 0);
+        let eh_idx = sections
+            .iter()
+            .position(|s| s.seg == "__TEXT" && s.sect == "__eh_frame" && s.size > 0);
+
+        let mut lsda_section = Vec::new();
+        let mut lsda_atom_bounds = Vec::new();
+        if let Some(tidx) = tab_idx {
+            let tsec = &sections[tidx];
+            if tsec.nreloc > 0 {
+                return Err("__TEXT,__gcc_except_tab has unsupported relocations".into());
+            }
+            lsda_section = buf
+                .get(tsec.offset..tsec.offset + tsec.size as usize)
+                .ok_or_else(|| "__TEXT,__gcc_except_tab out of bounds".to_string())?
+                .to_vec();
+            let tnum = (tidx + 1) as u8;
+            for sym in &syms {
+                if (sym.n_type & macho::N_STAB) == 0
+                    && (sym.n_type & macho::N_TYPE) == macho::N_SECT
+                    && sym.n_sect == tnum
+                    && let Some(off) = sym.n_value.checked_sub(tsec.addr)
+                    && (off as usize) < lsda_section.len()
+                {
+                    lsda_atom_bounds.push(off as usize);
+                }
+            }
+        }
+        let has_except_tab = !lsda_section.is_empty();
+        let Some(cidx) = compact_idx else {
+            if has_except_tab {
+                return Err("__TEXT,__gcc_except_tab present without __LD,__compact_unwind".into());
+            }
+            return Ok(None);
+        };
+
+        let csec = &sections[cidx];
+        let records = buf
+            .get(csec.offset..csec.offset + csec.size as usize)
+            .ok_or_else(|| "__LD,__compact_unwind out of bounds".to_string())?;
+        if !records.len().is_multiple_of(32) {
+            return Err("__LD,__compact_unwind size is not a multiple of 32 bytes".into());
+        }
+
+        let mut reloc_map: FxHashMap<usize, (bool, usize)> = FxHashMap::default();
+        for i in 0..csec.nreloc {
+            let roff = csec.reloff + i * 8;
+            let r_address = read_le_u32(buf, roff)? as usize;
+            let r_info = read_le_u32(buf, roff + 4)?;
+            let r_symbolnum = (r_info & 0x00FF_FFFF) as usize;
+            let r_pcrel = ((r_info >> 24) & 1) != 0;
+            let r_length = ((r_info >> 25) & 3) as u8;
+            let r_extern = ((r_info >> 27) & 1) != 0;
+            let r_type = ((r_info >> 28) & 0xF) as u8;
+            if r_type != macho::ARM64_RELOC_UNSIGNED
+                || r_pcrel
+                || r_length != 3
+                || !matches!(r_address % 32, 0 | 16 | 24)
+                || r_address + 8 > records.len()
+                || reloc_map.insert(r_address, (r_extern, r_symbolnum)).is_some()
+            {
+                return Err(format!("unsupported __LD,__compact_unwind relocation at {r_address:#x}"));
+            }
+        }
+
+        let text_addr = sections[text_idx].addr;
+        let mut by_func: FxHashMap<String, Vec<FuncUnwindRange>> = FxHashMap::default();
+        let mut dwarf_entries: Vec<(String, usize, usize, usize)> = Vec::new();
+
+        for rec_off in (0..records.len()).step_by(32) {
+            let fn_inline = read_le_u64(records, rec_off)?;
+            let text_off = if let Some(&(r_ext, r_sym)) = reloc_map.get(&rec_off) {
+                resolve_sect_reloc_off(r_ext, r_sym, fn_inline, text_idx, text_addr, &syms)?
+            } else {
+                let rel = fn_inline
+                    .checked_sub(text_addr)
+                    .ok_or_else(|| "compact unwind function address below __text".to_string())?;
+                usize::try_from(rel)
+                    .map_err(|_| "compact unwind function offset overflows usize".to_string())?
+            };
+            let len = read_le_u32(records, rec_off + 8)? as usize;
+            let raw_enc = read_le_u32(records, rec_off + 12)?;
+            if len == 0 {
+                return Err("compact unwind record has zero length".into());
+            }
+
+            let pers_inline = read_le_u64(records, rec_off + 16)?;
+            let personality = if let Some(&(r_ext, r_sym)) = reloc_map.get(&(rec_off + 16)) {
+                if !r_ext {
+                    return Err("compact unwind personality relocation must be extern".into());
+                }
+                let sym = syms.get(r_sym).ok_or_else(|| {
+                    format!("compact unwind personality symbol {r_sym} out of bounds")
+                })?;
+                if sym.name.is_empty() {
+                    return Err("compact unwind personality symbol has empty name".into());
+                }
+                Some(sym.name.clone())
+            } else if pers_inline != 0 {
+                return Err("compact unwind non-zero personality without relocation".into());
+            } else {
+                None
+            };
+
+            let lsda_inline = read_le_u64(records, rec_off + 24)?;
+            let lsda_off = if let Some(&(r_ext, r_sym)) = reloc_map.get(&(rec_off + 24)) {
+                let Some(tidx) = tab_idx else {
+                    return Err("compact unwind LSDA relocation without __gcc_except_tab".into());
+                };
+                let off = resolve_sect_reloc_off(
+                    r_ext,
+                    r_sym,
+                    lsda_inline,
+                    tidx,
+                    sections[tidx].addr,
+                    &syms,
+                )?;
+                if off >= lsda_section.len() {
+                    return Err("compact unwind LSDA offset out of __gcc_except_tab bounds".into());
+                }
+                lsda_atom_bounds.push(off);
+                Some(off)
+            } else if lsda_inline != 0 {
+                return Err("compact unwind non-zero LSDA without relocation".into());
+            } else {
+                None
+            };
+
+            let Some(&(fn_start, fn_end, ref fn_name)) =
+                func_spans.iter().find(|&&(s, e, _)| text_off >= s && text_off < e)
+            else {
+                continue;
+            };
+            let offset_in_func = text_off - fn_start;
+            if text_off.checked_add(len).is_none_or(|end| end > fn_end) {
+                return Err(format!(
+                    "compact unwind range for `{fn_name}` exceeds function bounds"
+                ));
+            }
+            let mode = raw_enc & MODE_MASK;
+            let mut encoding = raw_enc & !(PERSONALITY_MASK | HAS_LSDA);
+            if mode != ARM64_DWARF && lsda_off.is_some() {
+                if personality.is_none() {
+                    return Err(format!("compact unwind LSDA without personality for `{fn_name}`"));
+                }
+                encoding |= HAS_LSDA;
+            }
+            let entry = by_func.entry(fn_name.clone()).or_default();
+            let range_idx = entry.len();
+            entry.push(FuncUnwindRange {
+                offset_in_func,
+                len,
+                encoding,
+                personality,
+                lsda_off,
+                dwarf_fde_idx: None,
+            });
+            if mode == ARM64_DWARF {
+                let hint = (raw_enc & ARM64_DWARF_OFFSET_MASK) as usize;
+                dwarf_entries.push((fn_name.clone(), fn_start, offset_in_func, (range_idx << 24) | (hint & 0x00FF_FFFF)));
+            }
+        }
+
+        lsda_atom_bounds.sort_unstable();
+        lsda_atom_bounds.dedup();
+
+        let eh_frame = if let Some(eidx) = eh_idx {
+            if !dwarf_entries.is_empty() {
+                Some(parse_obj_eh_frame(buf, &sections, &syms, eidx, text_idx, tab_idx, func_spans)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !dwarf_entries.is_empty() {
+            let Some(ref eh) = eh_frame else {
+                return Err("ARM64_DWARF compact unwind entry lacks __TEXT,__eh_frame".into());
+            };
+            for (fn_name, fn_start, off_in_fn, packed) in dwarf_entries {
+                let range_idx = packed >> 24;
+                let hint_off = packed & 0x00FF_FFFF;
+                let Some(fde_idx) = match_dwarf_fde(eh, text_addr, fn_start, &fn_name, off_in_fn, hint_off) else {
+                    return Err(format!("ARM64_DWARF entry for `{fn_name}`+{off_in_fn:#x} has no matching FDE"));
+                };
+                let fde = &eh.parsed.fdes[fde_idx];
+                let cie = &eh.parsed.cies[fde.cie_idx];
+                let fde_pers = cie.personality_off.and_then(|poff| {
+                    eh.relocs.iter().find_map(|rel| {
+                        if rel.offset == poff
+                            && let ObjEhRelocTarget::Symbol(ref sym) = rel.target
+                        {
+                            Some(sym.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let fde_lsda = fde.lsda_off.and_then(|loff| {
+                    let sub_rel = eh.relocs.iter().find(|r| {
+                        r.offset == loff && r.r_type == macho::ARM64_RELOC_SUBTRACTOR
+                    });
+                    eh.relocs.iter().find_map(|rel| {
+                        if rel.offset == loff
+                            && rel.r_type == macho::ARM64_RELOC_UNSIGNED
+                            && let ObjEhRelocTarget::Lsda { offset } = rel.target
+                        {
+                            let base_off = i64::try_from(offset).ok()?;
+                            let resolved = if let Some(sub) = sub_rel {
+                                let ObjEhRelocTarget::EhFrame { offset: sub_off } = sub.target else {
+                                    return None;
+                                };
+                                let delta = i64::try_from(loff)
+                                    .ok()?
+                                    .checked_sub(i64::try_from(sub_off).ok()?)?;
+                                base_off.checked_add(rel.addend)?.checked_add(delta)?
+                            } else {
+                                base_off.checked_add(rel.addend)?
+                            };
+                            usize::try_from(resolved).ok()
+                        } else {
+                            None
+                        }
+                    })
+                });
+                // Fail closed if the CIE/FDE declares a personality or LSDA field we couldn't resolve.
+                let pers_ok = cie.personality_off.is_none() || fde_pers.is_some();
+                let lsda_ok = fde.lsda_off.is_none()
+                    || fde_lsda.is_some_and(|off| off < lsda_section.len());
+                let synthesized = if pers_ok && lsda_ok {
+                    synthesize_arm64_compact_from_fde(cie, fde)
+                } else {
+                    None
+                };
+                if let Some(ranges) = by_func.get_mut(&fn_name)
+                    && let Some(r) = ranges.get_mut(range_idx)
+                {
+                    if let Some(mut enc) = synthesized {
+                        let pers = r.personality.clone().or(fde_pers);
+                        let lsda = r.lsda_off.or(fde_lsda);
+                        if lsda.is_some() && pers.is_none() {
+                            r.dwarf_fde_idx = Some(fde_idx);
+                        } else {
+                            if let Some(off) = lsda {
+                                enc |= HAS_LSDA;
+                                lsda_atom_bounds.push(off);
+                            }
+                            r.encoding = enc;
+                            r.personality = pers;
+                            r.lsda_off = lsda;
+                            r.dwarf_fde_idx = None;
+                        }
+                    } else {
+                        r.dwarf_fde_idx = Some(fde_idx);
+                    }
+                }
+            }
+            lsda_atom_bounds.sort_unstable();
+            lsda_atom_bounds.dedup();
+        }
+
+        for ranges in by_func.values_mut() {
+            ranges.sort_by_key(|r| r.offset_in_func);
+        }
+
+        Ok(Some(ObjUnwindTable {
+            has_except_tab,
+            lsda_section,
+            lsda_atom_bounds,
+            by_func,
+            eh_frame,
+        }))
+    }
+
+    pub(super) fn covers_func(&self, func: &ObjFunc) -> Result<&[FuncUnwindRange], String> {
+        let Some(ranges) = self.by_func.get(&func.name) else {
+            return Err(format!("missing __LD,__compact_unwind record for `{}`", func.name));
+        };
+        if ranges.is_empty() {
+            return Err(format!("empty __LD,__compact_unwind records for `{}`", func.name));
+        }
+        let mut cursor = 0usize;
+        for r in ranges {
+            if r.offset_in_func != cursor {
+                return Err(format!(
+                    "non-contiguous unwind coverage for `{}` at +{:#x} (expected +{:#x})",
+                    func.name, r.offset_in_func, cursor
+                ));
+            }
+            cursor = cursor
+                .checked_add(r.len)
+                .ok_or_else(|| format!("unwind length overflow for `{}`", func.name))?;
+        }
+        if cursor > func.code.len() {
+            return Err(format!(
+                "unwind coverage ({cursor}) exceeds code len ({}) for `{}`",
+                func.code.len(),
+                func.name
+            ));
+        }
+        if cursor < func.code.len() && !is_arm64_padding_tail(&func.code[cursor..]) {
+            return Err(format!(
+                "unwind coverage ({cursor}) leaves non-padding tail in `{}` ({} bytes)",
+                func.name,
+                func.code.len()
+            ));
+        }
+        Ok(ranges)
+    }
+
+    pub(super) fn personality_names(&self) -> impl Iterator<Item = &str> {
+        self.by_func
+            .values()
+            .flat_map(|rs| rs.iter())
+            .filter_map(|r| r.personality.as_deref())
+    }
+
+    pub(super) fn lsda_bytes(&self, lsda_off: usize) -> Option<&[u8]> {
+        if lsda_off >= self.lsda_section.len() {
             return None;
         }
-        let table = section(&image, "__TEXT", "__gcc_except_tab")?;
-        let bytes = table
-            .data_range(exe.text_vmaddr.checked_add(lsda as u64)?, atom.len() as u64)
-            .ok()??;
-        (bytes == atom).then_some(())
+        let next_idx = self.lsda_atom_bounds.partition_point(|&b| b <= lsda_off);
+        let end = self
+            .lsda_atom_bounds
+            .get(next_idx)
+            .copied()
+            .unwrap_or(self.lsda_section.len());
+        self.lsda_section.get(lsda_off..end)
+    }
+
+    pub(super) fn has_valid_unwind_for_roots(buf: &[u8], roots: &[&str]) -> bool {
+        let Ok((sections, syms)) = parse_raw_macho_obj(buf) else {
+            return false;
+        };
+        let Some(text_idx) = sections.iter().position(|s| s.seg == "__TEXT" && s.sect == "__text") else {
+            return false;
+        };
+        let tsec = &sections[text_idx];
+        let tnum = (text_idx + 1) as u8;
+        let mut sym_starts: Vec<(usize, String)> = syms
+            .iter()
+            .filter(|s| {
+                (s.n_type & macho::N_STAB) == 0
+                    && (s.n_type & macho::N_TYPE) == macho::N_SECT
+                    && s.n_sect == tnum
+                    && !s.name.is_empty()
+                    && !s.name.starts_with("ltmp")
+                    && !s.name.starts_with("L")
+            })
+            .filter_map(|s| {
+                let off = usize::try_from(s.n_value.checked_sub(tsec.addr)?).ok()?;
+                (off < tsec.size as usize).then(|| (off, s.name.clone()))
+            })
+            .collect();
+        sym_starts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        sym_starts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let text_len = tsec.size as usize;
+        let mut func_spans = Vec::with_capacity(sym_starts.len());
+        for i in 0..sym_starts.len() {
+            let start = sym_starts[i].0;
+            let end = sym_starts[i + 1..]
+                .iter()
+                .find(|(o, _)| *o > start)
+                .map_or(text_len, |(o, _)| *o);
+            if end > start {
+                func_spans.push((start, end, sym_starts[i].1.clone()));
+            }
+        }
+        let Ok(Some(table)) = Self::parse_inner(buf, &func_spans) else {
+            return false;
+        };
+        let non_empty: Vec<&str> = roots.iter().copied().filter(|r| !r.is_empty()).collect();
+        if non_empty.is_empty() {
+            return false;
+        }
+        non_empty.into_iter().all(|root| {
+            let prefixed = format!("_{root}");
+            let Some(ranges) = table
+                .by_func
+                .get(root)
+                .or_else(|| table.by_func.get(&prefixed))
+                .or_else(|| root.strip_prefix('_').and_then(|s| table.by_func.get(s)))
+            else {
+                return false;
+            };
+            !ranges.is_empty()
+                && ranges[0].offset_in_func == 0
+                && ranges.iter().all(|r| (r.encoding & MODE_MASK) != ARM64_DWARF)
+        })
     }
 }
 
-// Decode only the indexed row for this exact function in Apple's version 1
-// __unwind_info. The last first-level entry is a sentinel bounding the last page.
-fn linked_record(info: &[u8], slot: &TextSlot, base: u64) -> Option<(u32, u32, u32)> {
-    if word(info, 0)? != 1 {
+/// Decode the linked `__TEXT,__unwind_info` v1 record for `slot` using caller-supplied
+/// first-level index rows `(func_off, second_level_off, lsda_off)`.
+pub(super) fn linked_entry_with_index(
+    info: &[u8],
+    rows: &[(u32, u32, u32)],
+    slot: &TextSlot,
+    base: u64,
+) -> Option<LinkedEntry> {
+    if word(info, 0)? != 1 || rows.len() < 2 {
         return None;
     }
     let start = u32::try_from(slot.vmaddr.checked_sub(base)?).ok()?;
     let end = start.checked_add(u32::try_from(slot.slot_size).ok()?)?;
-    let index = word(info, 20)? as usize;
-    let count = word(info, 24)? as usize;
-    let rows = info.get(index..)?.get(..count.checked_mul(12)?)?;
-    for i in 1..count {
-        let prev = (i - 1) * 12;
-        let first = word(rows, prev)?;
-        let limit = word(rows, prev + 12)?;
+    for i in 1..rows.len() {
+        let (first, second_off, lsda_start_u32) = rows[i - 1];
+        let (limit, _, lsda_end_u32) = rows[i];
         if !(first..limit).contains(&start) {
             continue;
         }
-        if end > limit {
+        if end > limit || second_off == 0 {
             return None;
         }
-        let page = info.get(word(rows, prev + 4)? as usize..)?;
+        let page = info.get(second_off as usize..)?;
         let (address, encoding) = page_encoding(info, page, first, start, end)?;
-        let descriptors =
-            info.get(word(rows, prev + 8)? as usize..word(rows, prev + 20)? as usize)?;
+        let lsda_start = lsda_start_u32 as usize;
+        let lsda_end = lsda_end_u32 as usize;
+        let descriptors = info.get(lsda_start..lsda_end)?;
         let (descriptors, []) = descriptors.as_chunks::<8>() else {
             return None;
         };
         let mut matching = descriptors
             .iter()
-            .filter(|&r| word(r, 0).is_some_and(|v| (address..end).contains(&v)));
-        // The linker coalesces adjacent ordinary rows with identical encodings.
-        // A cleanup is function-relative, so it always needs its own exact row.
-        if plain_frame(encoding) {
-            return matching.next().is_none().then_some((encoding, 0, 0));
+            .enumerate()
+            .filter(|(_, r)| word(*r, 0).is_some_and(|v| (address..end).contains(&v)));
+        if is_plain_compact_frame(encoding) {
+            return matching.next().is_none().then_some(LinkedEntry {
+                encoding,
+                personality_index: 0,
+                lsda_off: 0,
+                lsda_entry_rel_off: None,
+                personality_off: 0,
+                exact_start: address == start,
+            });
         }
         let p = (encoding & PERSONALITY_MASK) >> 28;
-        if address != start || p == 0 || p > word(info, 16)? {
+        if p == 0 || p > word(info, 16)? {
             return None;
         }
-        let personality = word(info, word(info, 12)? as usize + (p as usize - 1) * 4)?;
-        let descriptor = matching.next()?;
-        if word(descriptor, 0)? != start || matching.next().is_some() {
-            return None;
-        }
-        let lsda = word(descriptor, 4)?;
-        return Some((encoding & !PERSONALITY_MASK, lsda, personality));
+        let personality_off = word(info, word(info, 12)? as usize + (p as usize - 1) * 4)?;
+        let (lsda_off, lsda_entry_rel_off) = if (encoding & HAS_LSDA) != 0 {
+            let (desc_idx, descriptor) = matching.next()?;
+            if word(descriptor, 0)? != start || matching.next().is_some() {
+                return None;
+            }
+            (word(descriptor, 4)?, Some(lsda_start + desc_idx * 8))
+        } else {
+            if matching.next().is_some() {
+                return None;
+            }
+            (0, None)
+        };
+        return Some(LinkedEntry {
+            encoding: encoding & !PERSONALITY_MASK,
+            personality_index: p,
+            lsda_off,
+            lsda_entry_rel_off,
+            personality_off,
+            exact_start: address == start,
+        });
     }
     None
 }
@@ -326,247 +1398,129 @@ fn page_encoding(info: &[u8], page: &[u8], first: u32, start: u32, end: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arm64_macho::{write_le_u16, write_le_u32};
-    use object::write::{
-        Mangling, Object as Writer, Relocation, StandardSection, Symbol, SymbolSection,
-    };
-    use object::{
-        Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
-    };
 
-    const FRAME: u32 = ARM64_FRAME | HAS_LSDA;
-    const ENCODING: u32 = FRAME | (1 << 28);
-    const PAGE: usize = 68;
-    const BASE: u64 = 0x1_0000_0000;
-
-    // A single compiler root, one local LSDA atom and no DWARF fallback.
-    fn delta(personality: &str, frame: u32, size: u32, addend: i64, second: bool) -> Vec<u8> {
-        let mut file = Writer::new(
-            BinaryFormat::MachO,
-            Architecture::Aarch64,
-            Endianness::Little,
-        );
-        file.set_mangling(Mangling::None);
-        let text = file.section_id(StandardSection::Text);
-        let table = file.add_section(
-            b"__TEXT".to_vec(),
-            b"__gcc_except_tab".to_vec(),
-            SectionKind::ReadOnlyData,
-        );
-        let compact = file.add_section(
-            b"__LD".to_vec(),
-            b"__compact_unwind".to_vec(),
-            SectionKind::ReadOnlyData,
-        );
-        file.append_section_data(text, &[0; 16], 4);
-        file.append_section_data(table, &[0xff, 0xff, 1, 0], 1);
-        let mut record = [0; 32];
-        write_le_u32(&mut record, 8, size);
-        write_le_u32(&mut record, 12, frame);
-        file.append_section_data(compact, &record, 8);
-        let mut symbol = |name: &str, kind, scope, section| {
-            file.add_symbol(Symbol {
-                name: name.as_bytes().to_vec(),
-                value: 0,
-                size: 0,
-                kind,
-                scope,
-                weak: false,
-                section,
-                flags: SymbolFlags::None,
-            })
+    fn mk_cie_and_fde(fde_cfi: &[u8]) -> (ParsedCie, ParsedFde) {
+        // Initial CIE CFI: DW_CFA_def_cfa (reg=31 SP, off=0).
+        let cie = ParsedCie {
+            start: 0,
+            end: 3,
+            code_align: 4,
+            data_align: -8,
+            ret_reg: 30,
+            fde_encoding: 0,
+            lsda_encoding: 0xFF,
+            personality_off: None,
+            initial_cfi_rel: 0,
+            has_z: true,
+            bytes: vec![0x0C, 31, 0],
         };
-        let root = symbol(
-            "_root",
-            SymbolKind::Text,
-            SymbolScope::Linkage,
-            SymbolSection::Section(text),
-        );
-        let pers = symbol(
-            personality,
-            SymbolKind::Unknown,
-            SymbolScope::Unknown,
-            SymbolSection::Undefined,
-        );
-        let lsda = symbol(
-            "l_wz_lsda_0",
-            SymbolKind::Data,
-            SymbolScope::Compilation,
-            SymbolSection::Section(table),
-        );
-        if second {
-            symbol(
-                "_other",
-                SymbolKind::Text,
-                SymbolScope::Linkage,
-                SymbolSection::Section(text),
-            );
-        }
-        for (offset, symbol) in [(0, root), (16, pers), (24, lsda)] {
-            file.add_relocation(
-                compact,
-                Relocation {
-                    offset,
-                    symbol,
-                    addend: if offset == 24 { addend } else { 0 },
-                    flags: RelocationFlags::MachO {
-                        r_type: macho::ARM64_RELOC_UNSIGNED,
-                        r_pcrel: false,
-                        r_length: 3,
-                    },
-                },
-            )
-            .unwrap();
-        }
-        file.write().unwrap()
+        let fde = ParsedFde {
+            start: 0,
+            end: fde_cfi.len(),
+            is_dwarf64: false,
+            cie_idx: 0,
+            cie_ptr_off: 0,
+            pc_begin_off: 0,
+            pc_width: 8,
+            fde_encoding: 0,
+            raw_pc_begin: 0,
+            pc_range: 64,
+            lsda_off: None,
+            cfi_rel: 0,
+            bytes: fde_cfi.to_vec(),
+        };
+        (cie, fde)
     }
 
     #[test]
-    fn only_a_single_driver_root_can_reuse_a_complete_record() {
-        use crate::arm64_macho::parse_object_file;
-
-        let bytes = delta(PERSONALITY, FRAME, 16, 0, false);
-        let parsed = parse_object_file(&bytes, Some("root")).unwrap();
-        assert_eq!(parsed.funcs.len(), 1);
-        assert_eq!(parsed.unwind.unwrap().lsda.unwrap(), [0xff, 0xff, 1, 0]);
-        assert!(parse_object_file(&bytes, None).is_err());
-        assert!(parse_object_file(&bytes, Some("other")).is_err());
-        for bad in [
-            delta("_foreign", FRAME, 16, 0, false),
-            delta(PERSONALITY, ARM64_FRAME, 16, 0, false),
-            delta(PERSONALITY, FRAME, 12, 0, false),
-            delta(PERSONALITY, FRAME, 16, 1, false),
-            delta(PERSONALITY, FRAME, 16, 0, true),
-        ] {
-            assert!(parse_object_file(&bad, Some("root")).is_err());
-        }
+    fn synth_rejects_shrink_wrap_cold_panic_remember_state_before_setup() {
+        // Fast frameless path then DW_CFA_remember_state before any frame setup, followed by
+        // cold branch setting up a 32-byte stack frame and restoring state.
+        let (cie, fde) = mk_cie_and_fde(&[
+            0x42, // DW_CFA_advance_loc 2 (pc_off = 8)
+            0x0A, // DW_CFA_remember_state (before any frame setup -> must reject!)
+            0x0E, 32, // DW_CFA_def_cfa_offset 32
+            0x42, // DW_CFA_advance_loc 2
+            0x0B, // DW_CFA_restore_state
+        ]);
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie, &fde), None);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn prepared_slot_must_fit_the_file() {
-        assert!(
-            TextSlot::indexed(BASE, 4, BASE + 8, 4, true, 16)
-                .unwrap()
-                .indexed_unique
+    fn synth_rejects_delayed_prologue_advance_loc_12() {
+        // Advance 3 instructions (3 * code_align=4 = 12 bytes) before first CFA mutation.
+        let (cie, fde) = mk_cie_and_fde(&[
+            0x43, // DW_CFA_advance_loc 3 (pc_off = 12 > 4)
+            0x0E, 32, // DW_CFA_def_cfa_offset 32
+        ]);
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie, &fde), None);
+    }
+
+    #[test]
+    fn synth_accepts_frameless_def_cfa_sp_zero_epilogue() {
+        // Standard frameless 32-byte stack frame whose epilogue uses DW_CFA_def_cfa(31, 0).
+        let (cie, fde) = mk_cie_and_fde(&[
+            0x41, // DW_CFA_advance_loc 1 (pc_off = 4)
+            0x0E, 32, // DW_CFA_def_cfa_offset 32
+            0x48, // DW_CFA_advance_loc 8 (body)
+            0x0C, 31, 0, // DW_CFA_def_cfa(SP, 0) -> epilogue
+        ]);
+        assert_eq!(
+            synthesize_arm64_compact_from_fde(&cie, &fde),
+            Some(ARM64_FRAMELESS | ((32 / 16) << 12))
         );
-        assert!(
-            !TextSlot::indexed(BASE, 4, BASE + 8, 4, false, 16)
-                .unwrap()
-                .indexed_unique
+    }
+
+    #[test]
+    fn synth_accepts_frameless_two_step_epilogue_32_16_0() {
+        // Frameless 32-byte frame unwound in two SP steps: 32 -> 16 -> 0.
+        let (cie, fde) = mk_cie_and_fde(&[
+            0x41, // DW_CFA_advance_loc 1 (pc_off = 4)
+            0x0E, 32, // DW_CFA_def_cfa_offset 32
+            0x48, // DW_CFA_advance_loc 8 (body)
+            0x0E, 16, // DW_CFA_def_cfa_offset 16 (epilogue step 1)
+            0x41, // DW_CFA_advance_loc 1
+            0x0E, 0, // DW_CFA_def_cfa_offset 0 (epilogue step 2)
+        ]);
+        assert_eq!(
+            synthesize_arm64_compact_from_fde(&cie, &fde),
+            Some(ARM64_FRAMELESS | ((32 / 16) << 12))
         );
-        assert!(TextSlot::indexed(BASE, 4, BASE - 4, 4, true, 16).is_none());
-        assert!(TextSlot::indexed(BASE, 4, BASE + 8, 4, true, 15).is_none());
-        assert!(TextSlot::indexed(0, 4, u64::MAX, 4, true, 16).is_none());
-    }
-
-    fn slot() -> TextSlot {
-        TextSlot {
-            vmaddr: BASE + 0x110,
-            fileoff: 0x110,
-            slot_size: 0x20,
-            indexed_unique: true,
-        }
-    }
-
-    fn image(compressed: bool) -> Vec<u8> {
-        let mut bytes = vec![0; PAGE + 36];
-        // Header, one common encoding, personality, index + sentinel, one LSDA entry.
-        let words = [
-            1,
-            28,
-            1,
-            32,
-            1,
-            36,
-            2,
-            ENCODING,
-            0x900,
-            0x100,
-            PAGE as u32,
-            60,
-            0x300,
-            0,
-            68,
-            0x110,
-            0x800,
-        ];
-        for (i, word) in words.into_iter().enumerate() {
-            write_le_u32(&mut bytes, i * 4, word);
-        }
-        write_le_u32(&mut bytes, PAGE, if compressed { 3 } else { 2 });
-        write_le_u16(&mut bytes, PAGE + 4, 12);
-        write_le_u16(&mut bytes, PAGE + 6, 3);
-        if compressed {
-            write_le_u16(&mut bytes, PAGE + 8, 24);
-            write_le_u16(&mut bytes, PAGE + 10, 1);
-            write_le_u32(&mut bytes, PAGE + 16, (1 << 24) | 0x10);
-            write_le_u32(&mut bytes, PAGE + 20, 0x30);
-            write_le_u32(&mut bytes, PAGE + 24, ENCODING);
-        } else {
-            write_le_u32(&mut bytes, PAGE + 12, 0x100);
-            write_le_u32(&mut bytes, PAGE + 20, 0x110);
-            write_le_u32(&mut bytes, PAGE + 24, ENCODING);
-            write_le_u32(&mut bytes, PAGE + 28, 0x130);
-        }
-        bytes
     }
 
     #[test]
-    fn matches_regular_common_and_page_local_encodings() {
-        let expected = Some((FRAME, 0x800, 0x900));
-        for compressed in [false, true] {
-            let mut bytes = image(compressed);
-            assert_eq!(linked_record(&bytes, &slot(), BASE), expected);
-            if compressed {
-                write_le_u32(&mut bytes, PAGE + 16, 0x10);
-                assert_eq!(linked_record(&bytes, &slot(), BASE), expected);
-            }
-            let mut wrong_slot = slot();
-            wrong_slot.vmaddr += 4;
-            assert_eq!(linked_record(&bytes, &wrong_slot, BASE), None);
-            wrong_slot = slot();
-            wrong_slot.slot_size += 4;
-            assert_eq!(linked_record(&bytes, &wrong_slot, BASE), None);
-        }
-    }
+    fn synth_rejects_mid_body_sp_push_pop_and_cold_framed_post_epilogue() {
+        // Case A: mid-body outgoing-arg SP push/pop in a frameless function (32 -> 48 -> 32 -> 0).
+        let (cie_a, fde_a) = mk_cie_and_fde(&[
+            0x41, 0x0E, 32, // pc=4:  SP+32
+            0x44, 0x0E, 48, // pc=20: SP+48 (16-byte gap > 8 -> must reject)
+            0x42, 0x0E, 32, // pc=28: SP+32
+            0x48, 0x0E, 0,  // pc=60: SP+0
+        ]);
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie_a, &fde_a), None);
 
-    #[test]
-    fn linker_can_coalesce_plain_frames_but_never_cleanups() {
-        for compressed in [true, false] {
-            let mut page = image(compressed);
-            let mut body = slot();
-            body.vmaddr += 4;
-            body.slot_size -= 4;
-            assert_eq!(linked_record(&page, &body, BASE), None);
-            write_le_u32(&mut page, PAGE + 24, ARM64_FRAME);
-            assert_eq!(linked_record(&page, &body, BASE), None, "stale LSDA");
-            write_le_u32(&mut page, 56, 60);
-            assert_eq!(linked_record(&page, &body, BASE), Some((ARM64_FRAME, 0, 0)));
-            body.slot_size += 4;
-            assert_eq!(linked_record(&page, &body, BASE), None, "spans next row");
-        }
-    }
+        // Case B: early-return epilogue followed by cold framed block without RememberState.
+        let (cie_b, fde_b) = mk_cie_and_fde(&[
+            0x41, 0x0E, 16,             // pc=4:  SP+16
+            0x42, 0x0E, 0,              // pc=12: SP+0 (epilogue)
+            0x41, 0x0E, 32,             // pc=16: cold block re-grows stack!
+            0x9E, 1, 0x9D, 2,           // saves x30, x29
+            0x0C, 29, 16,               // switches CFA to FP+16
+        ]);
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie_b, &fde_b), None);
 
-    #[test]
-    fn rejects_missing_out_of_range_and_truncated_records() {
-        let bytes = image(true);
-        for end in 0..PAGE + 28 {
-            assert_eq!(linked_record(&bytes[..end], &slot(), BASE), None);
-        }
-        for (offset, invalid) in [
-            (0, 2),
-            (20, u32::MAX),
-            (24, u32::MAX),
-            (56, 69), // One complete LSDA descriptor and one trailing byte.
-            (60, 0x111),
-            (PAGE, 4),
-            (PAGE + 16, (2 << 24) | 0x10),
-            (PAGE + 24, FRAME),
-        ] {
-            let mut bad = bytes.clone();
-            write_le_u32(&mut bad, offset, invalid);
-            assert_eq!(linked_record(&bad, &slot(), BASE), None, "offset {offset}");
-        }
+        // Case C: delayed mid-function frame setup after initial SP adjust at pc=4.
+        let (cie_c, fde_c) = mk_cie_and_fde(&[
+            0x41, 0x0E, 16,   // pc=4:  SP+16
+            0x4A,             // pc=44: 10 instructions later
+            0x9E, 1, 0x9D, 2, // saves x30, x29 mid-function
+            0x0C, 29, 16,     // switches CFA to FP+16
+        ]);
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie_c, &fde_c), None);
+
+        // Zero code_align must be rejected so pc_off cannot freeze at 0.
+        let (mut cie_z, fde_z) = mk_cie_and_fde(&[0x41, 0x0E, 32, 0x48, 0x0E, 0]);
+        cie_z.code_align = 0;
+        assert_eq!(synthesize_arm64_compact_from_fde(&cie_z, &fde_z), None);
     }
 }

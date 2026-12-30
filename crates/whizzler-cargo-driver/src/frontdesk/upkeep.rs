@@ -104,7 +104,10 @@ pub(super) fn finish_post_build_cast(
     let spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
     if !spawned {
         let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-        crate::hotedit::wait_for_pending_hot_state(&delta_dir);
+        crate::hotedit::wait_for_pending_hot_state_for(
+            &delta_dir,
+            crate::hotedit::state::is_test_subcommand(&plan.subcommand),
+        );
         if found.is_suppressed() {
             let _ = depot.record_cast(found, &[]);
         } else if let Some(listing) =

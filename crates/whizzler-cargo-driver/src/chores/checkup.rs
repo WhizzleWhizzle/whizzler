@@ -350,7 +350,7 @@ fn probe_linker_finding(
 ) -> Finding {
     if host.ends_with("-linux-gnu") || host.ends_with("-linux-musl") {
         return match find_on_path("cc", path_var, pathext) {
-            Some(cc) => match resolved {
+            Some(cc) => match resolved.map(|v| v.strip_prefix("auto:").unwrap_or(v)) {
                 Some(fast @ ("wild" | "mold" | "lld")) => {
                     row("linker", Verdict::Ok, format!("{} (fast linker: {fast})", cc.display()))
                 }

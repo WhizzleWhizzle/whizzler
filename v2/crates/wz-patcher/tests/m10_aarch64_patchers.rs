@@ -833,7 +833,7 @@ fn aarch64_elf_in_place_leaf_near_and_wide_pie_trampolines() {
     fs::write(&wide_o, wobj.write().unwrap()).unwrap();
 
     fs::copy(&pprep, &pwork).unwrap();
-    match patch_elf_aarch64_with_options(&pwork, &[wide_o.as_path()], &["wide_fn"], ElfArm64PatchOptions { wide_mode: true }).unwrap() {
+    match patch_elf_aarch64_with_options(&pwork, &[wide_o.as_path()], &["wide_fn"], ElfArm64PatchOptions { wide_mode: true, ..Default::default() }).unwrap() {
         PatchOutcome::Patched(rep) => assert_eq!(rep.functions_trampolined, 1),
         PatchOutcome::Fallback(why) => panic!("PIE wide trampoline failed: {why}"),
     }

@@ -280,6 +280,7 @@ mod tests {
                 hit: true,
                 backend: "whizzler".into(),
                 detail: "clone x".into(),
+                tag: Some("t1".into()),
             })
         );
         let cc = render_clock_row(&ClockRow::Cc { file: "a.c", start_us: 1, end_us: 2, hit: false });

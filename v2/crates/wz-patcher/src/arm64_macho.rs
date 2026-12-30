@@ -27,10 +27,13 @@ use std::process::Command;
 use object::macho;
 
 mod inputs;
-#[cfg_attr(not(unix), allow(dead_code))]
 mod unwind;
-pub use inputs::{has_driver_unwind_record, patch_driver_delta};
-use inputs::collect_needed_symbols;
+mod unwind_slack;
+pub use inputs::{
+    MachoArm64PatchOptions, has_driver_unwind_record, has_driver_unwind_records,
+    patch_driver_delta, patch_macho_arm64_with_options,
+};
+use inputs::{collect_needed_symbols, verify_required_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::PatchError;
@@ -898,7 +901,7 @@ struct ObjConstDataSect {
 }
 
 struct ParsedObject {
-    unwind: Option<unwind::Record>,
+    unwind: Option<unwind::ObjUnwindTable>,
     funcs: Vec<ObjFunc>,
     rodata_sects: Vec<ObjRodataSect>,
     const_data_sects: Vec<ObjConstDataSect>,
@@ -917,16 +920,16 @@ fn is_const_data_section(segname: &str, sectname: &str) -> bool {
 }
 
 fn is_ignorable_section(segname: &str, sectname: &str) -> bool {
-    // `__gcc_except_tab` (LSDA / cleanup landing pads) is intentionally NOT ignored:
-    // dropping it breaks Rust panic unwinding (causing SIGABRT on catch_unwind / Drop).
+    // `__gcc_except_tab` (LSDA) is handled by `unwind::ObjUnwindTable` and never dropped.
     segname == "__DWARF"
         || sectname == "__compact_unwind"
         || sectname == "__eh_frame"
         || sectname == "__llvm_addrsig"
+        || sectname == "__addrsig"
         || sectname == "__cg_profile"
 }
 
-fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObject, String> {
+fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, String> {
     if buf.len() < 32 {
         return Err("object file too small".into());
     }
@@ -1005,9 +1008,9 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
         });
     }
 
-    let unwind = driver_root
-        .map(|root| unwind::Record::parse(buf, root).ok_or("unsupported Rust unwind record"))
-        .transpose()?;
+    let has_except_tab = sections
+        .iter()
+        .any(|(seg, sect, _, sz, ..)| seg == "__TEXT" && sect == "__gcc_except_tab" && *sz > 0);
     let mut text_sect_idx: Option<usize> = None;
     let mut rodata_sects = Vec::new();
     let mut const_data_indices: Vec<usize> = Vec::new();
@@ -1031,9 +1034,9 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
                 const_data_indices.push(idx);
             }
         } else if is_ignorable_section(seg, sect)
-            || (seg == "__TEXT" && sect == "__gcc_except_tab" && unwind.is_some())
+            || (seg == "__TEXT" && sect == "__gcc_except_tab")
         {
-            // The driver root's compact record was validated above.
+            // Unwind metadata (`__compact_unwind`/`__eh_frame`/`__gcc_except_tab`) is parsed below.
         } else if *size > 0 {
             return Err(format!(
                 "unsupported non-empty section {seg},{sect} ({size} bytes)"
@@ -1043,7 +1046,7 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
 
     let Some(text_idx) = text_sect_idx else {
         return Ok(ParsedObject {
-            unwind,
+            unwind: None,
             funcs: Vec::new(),
             rodata_sects,
             const_data_sects: Vec::new(),
@@ -1267,6 +1270,7 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
     }
 
     let mut funcs = Vec::with_capacity(text_defs.len());
+    let mut func_spans = Vec::with_capacity(text_defs.len());
     for i in 0..text_defs.len() {
         let (start, ref name) = text_defs[i];
         let mut end = text_bytes.len();
@@ -1298,6 +1302,7 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
                 });
             }
         }
+        func_spans.push((start, end, name.clone()));
         funcs.push(ObjFunc {
             name: name.clone(),
             code,
@@ -1307,9 +1312,12 @@ fn parse_object_file(buf: &[u8], driver_root: Option<&str>) -> Result<ParsedObje
         });
     }
 
-    if let Some(record) = &unwind {
-        record.select_root(&mut funcs)?;
-    }
+    let unwind = unwind::ObjUnwindTable::parse(
+        buf,
+        &funcs,
+        &func_spans,
+        require_unwind || has_except_tab,
+    )?;
     Ok(ParsedObject {
         unwind,
         funcs,
@@ -1559,7 +1567,7 @@ fn apply_arm64_relocs(
             macho::ARM64_RELOC_PAGEOFF12 | macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => {
                 let page_off = (target & 0xFFF) as u32;
                 let relaxed_got = r.r_type == macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12
-                    && matches!(&r.target, ObjRelocTarget::Symbol(name) if !exe.got_addrs.contains_key(name));
+                    && !matches!(&r.target, ObjRelocTarget::Symbol(name) if exe.got_addrs.contains_key(name));
                 if relaxed_got {
                     if (insn & 0xFFC0_0000) != 0xF940_0000 {
                         return Err(format!(
@@ -2551,6 +2559,7 @@ fn try_patch_mmap_in_place(
     needed_syms: &FxHashSet<&[u8]>,
     symidx_path: Option<&Path>,
     mutate_directly: bool,
+    require_unwind: bool,
 ) -> Result<Option<PatchOutcome>, PatchError> {
     let Ok(mmap) = MmapRo::open(binary_path) else {
         return Ok(None);
@@ -2570,113 +2579,28 @@ fn try_patch_mmap_in_place(
         Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
     };
 
-    for &root in required_roots {
-        if root.is_empty() {
-            continue;
-        }
-        let found = exe.text_slots.contains_key(root)
-            || exe.text_slots.contains_key(&format!("_{root}"))
-            || root
-                .strip_prefix('_')
-                .is_some_and(|s| exe.text_slots.contains_key(s));
-        if !found {
-            return Ok(Some(PatchOutcome::Fallback(format!(
-                "required delta root `{root}` not in executable __TEXT,__text"
-            ))));
-        }
+    if let Err(reason) = verify_required_roots(&exe, required_roots) {
+        return Ok(Some(PatchOutcome::Fallback(reason)));
     }
 
-    struct PendingInPlace {
-        fileoff: usize,
-        bytes: Vec<u8>,
+    let strict_unwind = require_unwind
+        || parsed_objs
+            .iter()
+            .any(|o| o.unwind.as_ref().is_some_and(|u| u.has_except_tab));
+    let base_unwind = unwind_slack::BaseUnwindInfo::parse(mmap.as_slice(), &exe).ok();
+    if let Err(reason) = unwind_slack::verify_objects_unwind(parsed_objs, strict_unwind) {
+        return Ok(Some(PatchOutcome::Fallback(reason)));
     }
-    struct PendingPlaced {
-        obj_idx: usize,
-        func_idx: usize,
-        trampoline_from: Option<(u64, usize, usize)>,
-    }
+    let classified = match unwind_slack::classify_patch_targets(
+        mmap.as_slice(), &exe, base_unwind.as_ref(), parsed_objs, strict_unwind,
+    ) {
+        Ok(c) => c,
+        Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
+    };
+    let (unchanged, in_place_patches, placed, in_place_lsdas) =
+        (classified.unchanged, classified.in_place, classified.placed, classified.in_place_lsdas);
 
-    let new_func_names: FxHashSet<&str> = parsed_objs
-        .iter()
-        .flat_map(|obj| obj.funcs.iter())
-        .filter(|f| !exe.text_slots.contains_key(&f.name))
-        .map(|f| f.name.as_str())
-        .collect();
-
-    let mut unchanged = 0usize;
-    let mut in_place_patches: Vec<PendingInPlace> = Vec::new();
-    let mut placed: Vec<PendingPlaced> = Vec::new();
-    let empty_rodata = FxHashMap::default();
-    let empty_new_funcs = FxHashMap::default();
-
-    for (obj_idx, obj) in parsed_objs.iter().enumerate() {
-        for (func_idx, func) in obj.funcs.iter().enumerate() {
-            if let Some(record) = &obj.unwind
-                && record.verify(mmap.as_slice(), &exe, obj, func).is_none()
-            {
-                return Ok(Some(PatchOutcome::Fallback("changed or unverified Rust unwind record".into())));
-            }
-            let Some(slot) = exe.text_slots.get(&func.name) else {
-                placed.push(PendingPlaced {
-                    obj_idx,
-                    func_idx,
-                    trampoline_from: None,
-                });
-                continue;
-            };
-
-            if !func.uses_local_rodata
-                && !func.uses_local_const_data
-                && !references_new_func(func, &new_func_names)
-                && func.code.len() <= slot.slot_size
-            {
-                let mut relocated = func.code.clone();
-                match apply_arm64_relocs(
-                    &mut relocated,
-                    slot.vmaddr,
-                    &func.relocs,
-                    &exe,
-                    &empty_rodata,
-                    &empty_rodata,
-                    &empty_new_funcs,
-                    None,
-                    Some((mmap.as_slice(), slot.fileoff)),
-                ) {
-                    Ok(()) => {
-                        let existing = &mmap.as_slice()[slot.fileoff..slot.fileoff + relocated.len()];
-                        if existing == relocated.as_slice() {
-                            unchanged += 1;
-                            continue;
-                        }
-                        in_place_patches.push(PendingInPlace {
-                            fileoff: slot.fileoff,
-                            bytes: relocated,
-                        });
-                        continue;
-                    }
-                    Err(reason)
-                        if reason.contains("out of ±128 MiB range")
-                            || reason.contains("out of range") =>
-                    {
-                        // Needs a branch island in `__WHIZZLER_P`; fall through to `placed`.
-                    }
-                    Err(reason) => {
-                        return Ok(Some(PatchOutcome::Fallback(format!(
-                            "{}: {reason}",
-                            func.name
-                        ))));
-                    }
-                }
-            }
-            placed.push(PendingPlaced {
-                obj_idx,
-                func_idx,
-                trampoline_from: Some((slot.vmaddr, slot.fileoff, slot.slot_size)),
-            });
-        }
-    }
-
-    if in_place_patches.is_empty() && placed.is_empty() {
+    if in_place_patches.is_empty() && placed.is_empty() && in_place_lsdas.is_empty() {
         return Ok(Some(PatchOutcome::Patched(PatchReport {
             functions_unchanged: unchanged,
             functions_patched_in_place: 0,
@@ -2692,8 +2616,9 @@ fn try_patch_mmap_in_place(
     let mut dyld_size_write: Option<(usize, [u8; 4])> = None;
     let mut trampolines: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut patch_segment_bytes = 0u64;
+    let mut unwind_writes: Vec<(usize, Vec<u8>)> = Vec::new();
 
-    if !placed.is_empty() {
+    if !placed.is_empty() || !in_place_lsdas.is_empty() {
         let Some(pidx) = exe.existing_patch_seg_idx else {
             return Ok(None);
         };
@@ -2722,9 +2647,7 @@ fn try_patch_mmap_in_place(
         for t in &placed {
             code_cursor = align_up(code_cursor as u64, 4) as usize;
             func_offsets.push(code_cursor);
-            if parsed_objs[t.obj_idx].unwind.is_none() {
-                code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
-            }
+            code_cursor += parsed_objs[t.obj_idx].funcs[t.func_idx].code.len();
         }
         let max_branch_islands: usize = placed
             .iter()
@@ -2741,7 +2664,6 @@ fn try_patch_mmap_in_place(
         if island_end > seg_filesize {
             return Ok(None);
         }
-        patch_segment_bytes = align_up(island_end as u64, PAGE_SIZE).min(pseg.filesize);
 
         let mut seg_buf = vec![0u8; island_end];
         let mut rodata_addrs: Vec<FxHashMap<usize, u64>> =
@@ -2927,13 +2849,11 @@ fn try_patch_mmap_in_place(
             islands: FxHashMap::default(),
         };
 
+        let mut slack_funcs: Vec<unwind_slack::SlackFuncUnwind> = Vec::with_capacity(placed.len());
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
-            // A root with verified unwind metadata must keep its original PC range.
-            // Only its constants go in the reserved segments.
-            let fixed = t.trampoline_from.filter(|_| parsed_objs[t.obj_idx].unwind.is_some());
-            let new_vmaddr = fixed.map_or(seg_vmaddr + rel_off as u64, |(addr, _, _)| addr);
+            let new_vmaddr = seg_vmaddr + rel_off as u64;
             let mut relocated = func.code.clone();
             if let Err(reason) = apply_arm64_relocs(
                 &mut relocated,
@@ -2944,18 +2864,17 @@ fn try_patch_mmap_in_place(
                 &const_data_addrs[t.obj_idx],
                 &new_func_addrs,
                 Some(&mut island_pool),
-                fixed.map(|(_, fileoff, _)| (mmap.as_slice(), fileoff)),
+                None,
             ) {
-                return Ok(Some(PatchOutcome::Fallback(format!(
-                    "{}: {reason}",
-                    func.name
-                ))));
-            }
-            if let Some((_, fileoff, _)) = fixed {
-                in_place_patches.push(PendingInPlace { fileoff, bytes: relocated });
-                continue;
+                return Ok(Some(PatchOutcome::Fallback(format!("{}: {reason}", func.name))));
             }
             island_pool.binary[rel_off..rel_off + relocated.len()].copy_from_slice(&relocated);
+            slack_funcs.push(unwind_slack::SlackFuncUnwind {
+                func_vmaddr: new_vmaddr,
+                func_len: relocated.len() as u32,
+                obj_idx: t.obj_idx,
+                func_idx: t.func_idx,
+            });
             if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
                 let tramp = match encode_trampoline(old_vmaddr, new_vmaddr, old_slot_size) {
                     Ok(b) => b,
@@ -2964,8 +2883,29 @@ fn try_patch_mmap_in_place(
                 trampolines.push((old_fileoff, tramp));
             }
         }
-        let used_len = island_pool.cursor;
-        seg_buf.truncate(used_len);
+        let tail_off = align_up(island_pool.cursor as u64, 8) as usize;
+        drop(island_pool);
+        if tail_off > seg_filesize {
+            return Ok(None);
+        }
+        seg_buf.resize(tail_off, 0);
+        let uw_out = match unwind_slack::emit_slack_unwind_tables(
+            base_unwind.as_ref(),
+            &exe,
+            mmap.as_slice(),
+            seg_vmaddr + tail_off as u64,
+            seg_filesize - tail_off,
+            &slack_funcs,
+            &in_place_lsdas,
+            parsed_objs,
+            strict_unwind,
+        ) {
+            Ok(out) => out,
+            Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
+        };
+        seg_buf.extend_from_slice(&uw_out.payload);
+        unwind_writes = uw_out.file_patches;
+        patch_segment_bytes = align_up(seg_buf.len() as u64, PAGE_SIZE).min(pseg.filesize);
         patch_seg_write = Some((seg_fileoff, seg_buf));
     }
 
@@ -3030,11 +2970,11 @@ fn try_patch_mmap_in_place(
         dirty_ranges.push((sz_off, sz_bytes.len()));
     }
     let trampolined_count = trampolines.len();
-    for (off, tramp) in trampolines {
+    for (off, bytes) in trampolines.into_iter().chain(unwind_writes) {
         out_file
-            .write_all_at(&tramp, off as u64)
-            .map_err(|e| PatchError::io("pwrite trampoline", e))?;
-        dirty_ranges.push((off, tramp.len()));
+            .write_all_at(&bytes, off as u64)
+            .map_err(|e| PatchError::io("pwrite patch/unwind", e))?;
+        dirty_ranges.push((off, bytes.len()));
     }
 
     let mut code_signature_updated = false;
@@ -3107,7 +3047,7 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
     symidx_path: Option<&Path>,
     mutate_directly: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    patch_inner(binary_path, changed_objects, required_roots, symidx_path, mutate_directly, None)
+    patch_inner(binary_path, changed_objects, required_roots, symidx_path, mutate_directly, false)
 }
 
 fn patch_inner(
@@ -3116,9 +3056,9 @@ fn patch_inner(
     required_roots: &[&str],
     symidx_path: Option<&Path>,
     mutate_directly: bool,
-    driver: Option<inputs::Driver<'_>>,
+    require_unwind: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    let parsed_objs = match inputs::read_objects(changed_objects, driver) {
+    let parsed_objs = match inputs::read_objects(changed_objects, require_unwind) {
         Ok(objects) => objects,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
@@ -3137,15 +3077,12 @@ fn patch_inner(
         &needed_syms,
         symidx_path,
         mutate_directly,
+        require_unwind,
     )? {
         return Ok(outcome);
     }
     #[cfg(not(unix))]
     let _ = mutate_directly;
-
-    if parsed_objs.iter().any(|obj| obj.unwind.is_some()) {
-        return Ok(PatchOutcome::Fallback("unwind reuse requires a prepared in-place patch".into()));
-    }
 
     let mut binary = std::fs::read(binary_path)
         .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
@@ -3154,117 +3091,34 @@ fn patch_inner(
         Ok(info) => info,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
-    for &root in required_roots {
-        if root.is_empty() {
-            continue;
-        }
-        let found = exe.text_slots.contains_key(root)
-            || exe.text_slots.contains_key(&format!("_{root}"))
-            || root
-                .strip_prefix('_')
-                .is_some_and(|s| exe.text_slots.contains_key(s));
-        if !found {
-            return Ok(PatchOutcome::Fallback(format!(
-                "required delta root `{root}` not in executable __TEXT,__text"
-            )));
-        }
+    if let Err(reason) = verify_required_roots(&exe, required_roots) {
+        return Ok(PatchOutcome::Fallback(reason));
     }
 
-    let mut unchanged = 0usize;
-    struct PendingInPlace {
-        fileoff: usize,
-        slot_size: usize,
-        bytes: Vec<u8>,
+    let strict_unwind = require_unwind
+        || parsed_objs
+            .iter()
+            .any(|o| o.unwind.as_ref().is_some_and(|u| u.has_except_tab));
+    let base_unwind = unwind_slack::BaseUnwindInfo::parse(&binary, &exe).ok();
+    if let Err(reason) = unwind_slack::verify_objects_unwind(&parsed_objs, strict_unwind) {
+        return Ok(PatchOutcome::Fallback(reason));
     }
-    struct PendingPlaced {
-        obj_idx: usize,
-        func_idx: usize,
-        trampoline_from: Option<(u64, usize, usize)>,
-    }
-    let mut in_place_patches: Vec<PendingInPlace> = Vec::new();
-    let mut placed: Vec<PendingPlaced> = Vec::new();
-    let empty_rodata = FxHashMap::default();
-    let empty_new_funcs = FxHashMap::default();
-
-    let new_func_names: FxHashSet<&str> = parsed_objs
-        .iter()
-        .flat_map(|pobj| pobj.funcs.iter())
-        .filter(|func| !exe.text_slots.contains_key(&func.name))
-        .map(|func| func.name.as_str())
-        .collect();
-
-    for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
-        for (func_idx, func) in pobj.funcs.iter().enumerate() {
-            let Some(slot) = exe.text_slots.get(&func.name) else {
-                placed.push(PendingPlaced {
-                    obj_idx,
-                    func_idx,
-                    trampoline_from: None,
-                });
-                continue;
-            };
-
-            if !func.uses_local_rodata
-                && !func.uses_local_const_data
-                && !references_new_func(func, &new_func_names)
-                && func.code.len() <= slot.slot_size
-            {
-                let mut relocated = func.code.clone();
-                match apply_arm64_relocs(
-                    &mut relocated,
-                    slot.vmaddr,
-                    &func.relocs,
-                    &exe,
-                    &empty_rodata,
-                    &empty_rodata,
-                    &empty_new_funcs,
-                    None,
-                    Some((&binary, slot.fileoff)),
-                ) {
-                    Ok(()) => {
-                        let existing = &binary[slot.fileoff..slot.fileoff + relocated.len()];
-                        if existing == relocated.as_slice() {
-                            unchanged += 1;
-                            continue;
-                        }
-                        in_place_patches.push(PendingInPlace {
-                            fileoff: slot.fileoff,
-                            slot_size: slot.slot_size,
-                            bytes: relocated,
-                        });
-                        continue;
-                    }
-                    Err(reason)
-                        if reason.contains("out of ±128 MiB range")
-                            || reason.contains("out of range") =>
-                    {
-                        // Needs a branch island in `__WHIZZLER_P`; fall through to `placed`.
-                    }
-                    Err(reason) => {
-                        return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
-                    }
-                }
-            }
-            placed.push(PendingPlaced {
-                obj_idx,
-                func_idx,
-                trampoline_from: Some((slot.vmaddr, slot.fileoff, slot.slot_size)),
-            });
-        }
-    }
+    let classified = match unwind_slack::classify_patch_targets(
+        &binary, &exe, base_unwind.as_ref(), &parsed_objs, strict_unwind,
+    ) {
+        Ok(c) => c,
+        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
+    let (unchanged, in_place_patches, placed, in_place_lsdas) =
+        (classified.unchanged, classified.in_place, classified.placed, classified.in_place_lsdas);
 
     for p in &in_place_patches {
         binary[p.fileoff..p.fileoff + p.bytes.len()].copy_from_slice(&p.bytes);
-        let mut pad_off = p.fileoff + p.bytes.len();
-        while pad_off + 4 <= p.fileoff + p.slot_size {
-            write_le_u32(&mut binary, pad_off, ARM64_NOP);
-            pad_off += 4;
-        }
     }
 
     let mut patch_segment_bytes = 0u64;
     let mut trampolined_count = 0usize;
-    if !placed.is_empty() {
+    if !placed.is_empty() || !in_place_lsdas.is_empty() {
         let mut code_cursor = 0usize;
         let mut data_cursor = 0usize;
         let mut rodata_offsets: Vec<FxHashMap<usize, usize>> =
@@ -3311,7 +3165,13 @@ fn patch_inner(
             .sum();
         let island_start = align_up(code_cursor as u64, 4) as usize;
         let island_end = island_start + max_branch_islands * BranchIslandPool::ISLAND_SIZE;
-        code_cursor = island_end;
+        let unwind_est = unwind_slack::estimate_slack_unwind_bytes(
+            base_unwind.as_ref(),
+            &parsed_objs,
+            placed.len(),
+            in_place_lsdas.len(),
+        );
+        code_cursor = align_up(island_end as u64, 8) as usize + unwind_est;
 
         let segs = match ensure_patch_segments(&mut binary, &exe, code_cursor, data_cursor) {
             Ok(v) => v,
@@ -3409,6 +3269,7 @@ fn patch_inner(
             end: island_end,
             islands: FxHashMap::default(),
         };
+        let mut slack_funcs: Vec<unwind_slack::SlackFuncUnwind> = Vec::with_capacity(placed.len());
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
@@ -3430,6 +3291,12 @@ fn patch_inner(
             island_pool.binary
                 [segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + relocated.len()]
                 .copy_from_slice(&relocated);
+            slack_funcs.push(unwind_slack::SlackFuncUnwind {
+                func_vmaddr: new_vmaddr,
+                func_len: relocated.len() as u32,
+                obj_idx: t.obj_idx,
+                func_idx: t.func_idx,
+            });
             if let Some((old_vmaddr, old_fileoff, old_slot_size)) = t.trampoline_from {
                 let tramp = match encode_trampoline(old_vmaddr, new_vmaddr, old_slot_size) {
                     Ok(b) => b,
@@ -3438,6 +3305,27 @@ fn patch_inner(
                 island_pool.binary[old_fileoff..old_fileoff + tramp.len()].copy_from_slice(&tramp);
                 trampolined_count += 1;
             }
+        }
+        let tail_off = align_up(island_pool.cursor as u64, 8) as usize;
+        drop(island_pool);
+        let uw_out = match unwind_slack::emit_slack_unwind_tables(
+            base_unwind.as_ref(),
+            &exe,
+            &binary,
+            segs.code_vmaddr + tail_off as u64,
+            (segs.code_seg_size as usize).saturating_sub(tail_off),
+            &slack_funcs,
+            &in_place_lsdas,
+            &parsed_objs,
+            strict_unwind,
+        ) {
+            Ok(out) => out,
+            Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+        };
+        let dst_off = segs.code_fileoff + tail_off;
+        binary[dst_off..dst_off + uw_out.payload.len()].copy_from_slice(&uw_out.payload);
+        for (foff, bytes) in uw_out.file_patches {
+            binary[foff..foff + bytes.len()].copy_from_slice(&bytes);
         }
     }
 
@@ -3818,7 +3706,7 @@ mod tests {
                  const char* lookup(int idx) { return TABLE[idx & 1]; }\n",
             ).unwrap();
             run_ok(Command::new("cc").args(["-O0", minos, "-c"]).arg(&helper_c).arg("-o").arg(&helper_o));
-            let obj = parse_object_file(&std::fs::read(&helper_o).unwrap(), None).unwrap();
+            let obj = parse_object_file(&std::fs::read(&helper_o).unwrap(), false).unwrap();
             assert!(obj.funcs.iter().all(|f| !f.uses_local_rodata));
             assert!(obj.funcs.iter().any(|f| f.uses_local_const_data));
             let outcome = patch_macho_arm64_with_roots(&prep, &[&helper_o], &["lookup"]).unwrap();

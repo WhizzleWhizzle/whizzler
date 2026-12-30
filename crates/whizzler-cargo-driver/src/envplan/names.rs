@@ -39,6 +39,8 @@ pub const PIN_RUSTC: &str = "WHIZZLER_PIN_RUSTC";
 pub const FAST_INSTALL_OFF: &str = "WHIZZLER_FAST_INSTALL_OFF";
 pub const LINKER: &str = "WHIZZLER_LINKER";
 pub const DEV_DYLIB: &str = "WHIZZLER_DEV_DYLIB";
+pub const DEV_EARLY_CUTOFF: &str = "WHIZZLER_DEV_EARLY_CUTOFF";
+pub const SCOPED_TESTS: &str = "WHIZZLER_SCOPED_TESTS";
 pub const PGO: &str = "WHIZZLER_PGO";
 pub const PGO_PROFILE: &str = "WHIZZLER_PGO_PROFILE";
 pub const PGO_OUT: &str = "WHIZZLER_PGO_OUT";
@@ -116,8 +118,14 @@ pub const MACOS_LINKER: &str = "__WHIZZLER_MACOS_LINKER";
 /// Cached resolved macOS Xcode/CLT `ld` (`ld64`) path for direct linking without clang driver overhead.
 pub const MACOS_LD: &str = "__WHIZZLER_MACOS_LD";
 /// Resolved fast linker policy/tool handed from frontdesk to `rustcwrap`
-/// (`ld64|wild|mold|lld|lld-link|auto:lld-link|system`).
+/// (`ld64|wild|mold|lld|auto:wild|auto:mold|auto:lld|lld-link|auto:lld-link|system`).
 pub const FAST_LINKER: &str = "__WHIZZLER_FAST_LINKER";
+/// Values of [`FAST_LINKER`] when `LinkerChoice::Auto` detected a Linux fast linker:
+/// preserves ELF `splice` (`cc`) for dev executables while passing `-fuse-ld=<ld>` for
+/// cold and non-splice links.
+pub const FAST_LINKER_AUTO_WILD: &str = "auto:wild";
+pub const FAST_LINKER_AUTO_MOLD: &str = "auto:mold";
+pub const FAST_LINKER_AUTO_LLD: &str = "auto:lld";
 /// Value of [`FAST_LINKER`] when `LinkerChoice::Auto` detected `lld-link` on Windows MSVC:
 /// preserves PE64 `splice` (`link.exe`) for dev executables while using `lld-link` elsewhere.
 pub const FAST_LINKER_AUTO_LLD_LINK: &str = "auto:lld-link";
@@ -318,6 +326,8 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(FAST_INSTALL_OFF, "off", "Send install --path through Cargo every time"),
     knob(LINKER, "auto", "Fast linker policy override: auto, ld64, wild, mold, lld or system"),
     knob(DEV_DYLIB, "off", "Fail-closed auto dev-dylib linking for third-party -O0 crates (0 disables)"),
+    knob(DEV_EARLY_CUTOFF, "on (dev -O0)", "Dev/test-only -O0 Cargo rmeta early cutoff and downstream depot reuse; 0 turns it off"),
+    knob(SCOPED_TESTS, "on", "Call-graph-scoped warm test runs; 0 runs the full test suite"),
     knob(PGO, "off", "Profile-guided optimization mode (off, record, sample, use, auto)"),
     knob(PGO_PROFILE, "unset", "Path to a .wzpgo v1 profile file for PGO use mode"),
     knob(PGO_OUT, "unset", "Output file or directory for recorded .wzpgo profile shards"),

@@ -15,6 +15,7 @@ pub mod leaf;
 pub mod modweb;
 pub mod recipe;
 pub mod state;
+pub mod test_scope;
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -39,7 +40,7 @@ use recipe::{
     Recipe, SourceStamp, StampCheck, meta_changed_at_or_after, read_depinfo, recipe_path, recordable_env,
     stat_path_with_meta,
 };
-use state::{GearRole, HotGear, HotState, delta_dir_has_live_delta, words_without_jobs};
+use state::{GearRole, HotGear, HotState, delta_dir_has_live_delta};
 
 /// Sidecar recording the `(path, inode_stamp)` fingerprint of dirty sources whose
 /// fast-edit delta compile / splice already failed, preventing Cargo's subsequent
@@ -534,7 +535,11 @@ pub fn settle_delta_hit(artifact: &Path, args: &[String], _env: &ConductorEnv) -
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if knob_in(_env, names::GEN_EH)
         && let Some((obj, roots)) = image::pending_delta(artifact, None)
-        && !matches!(roots.as_slice(), [root] if wz_patcher::arm64_macho::has_driver_unwind_record(&obj, root))
+        && (roots.is_empty()
+            || !wz_patcher::arm64_macho::has_driver_unwind_records(
+                &obj,
+                &roots.iter().map(String::as_str).collect::<Vec<_>>(),
+            ))
     {
         forget_baseline(artifact, false);
         return false;
@@ -590,28 +595,12 @@ pub struct HotCue {
 /// How long the listing that records a build may take.
 const GEAR_LISTING_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Whether a `test` / `t` invocation is compile-only (`--no-run`), without `--doc`
-/// or `--` test-runner arguments.
-fn is_no_run_test_build(words: &[std::ffi::OsString]) -> bool {
-    let mut has_no_run = false;
-    for w in words {
-        let s = w.to_string_lossy();
-        if s == "--" || s == "--doc" {
-            return false;
-        }
-        if s == "--no-run" {
-            has_no_run = true;
-        }
-    }
-    has_no_run
-}
-
 /// Whether this subcommand + Cargo arguments can be served by fast edit:
-/// `build`/`b`, or `test`/`t` with `--no-run` (excluding `--doc` and `--` runner args).
+/// `build`/`b`, or any eligible `test`/`t` invocation (`--no-run` or direct run).
 fn hotedit_subcommand_eligible(plan: &BuildPlan) -> bool {
     match plan.subcommand.as_str() {
         "build" | "b" => true,
-        "test" | "t" => is_no_run_test_build(&plan.cargo_words),
+        "test" | "t" => crate::test_fast::parse_test_invocation(&plan.cargo_words, true).is_some(),
         _ => false,
     }
 }
@@ -626,21 +615,13 @@ fn selects_harnesses(words: &[std::ffi::OsString]) -> bool {
     })
 }
 
-/// Marker file present while a detached `__note-hotedit` worker is indexing `hot-state.json`.
-/// Format: `<generation-token>\n<worker-pid>\n`.
-const HOT_STATE_PENDING_LEAF: &str = "hot-state.pending";
-/// Lock file serializing detached `__note-hotedit` workers in the same delta directory.
-const HOT_STATE_LOCK_LEAF: &str = "hot-state.lock";
 /// Maximum time a subsequent build waits for an in-flight detached `__note-hotedit` worker.
-/// Kept tight (600 ms) so an immediate back-to-back edit after a build never stalls for 2 s
-/// if the background listing contends on Cargo's target lock.
 const HOT_STATE_PENDING_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
 /// Pending markers older than this are treated as stale (crashed worker) and removed.
 const HOT_STATE_PENDING_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn hot_state_pending_file(delta_dir: &Path) -> PathBuf {
-    delta_dir.join(HOT_STATE_PENDING_LEAF)
-}
+#[cfg(test)]
+fn hot_state_pending_file(delta_dir: &Path) -> PathBuf { state::hot_state_pending_file_for(delta_dir, false) }
 
 fn write_pending_marker(path: &Path, token: &str, pid: u32) -> std::io::Result<()> {
     let body = format!("{token}\n{pid}\n");
@@ -704,12 +685,12 @@ fn pending_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// If a detached `__note-hotedit` worker from the previous build is still finishing
-/// `hot-state.json`, waits briefly so back-to-back fast edits hit reliably.
-/// Returns immediately when no background indexer is active or if the recorded worker
-/// PID has already exited/crashed.
-pub(crate) fn wait_for_pending_hot_state(delta_dir: &Path) {
-    let pending = hot_state_pending_file(delta_dir);
+#[cfg(test)]
+pub(crate) fn wait_for_pending_hot_state(delta_dir: &Path) { wait_for_pending_hot_state_for(delta_dir, false); }
+
+/// Waits briefly if a detached `__note-hotedit` worker is still finishing hot-state.
+pub(crate) fn wait_for_pending_hot_state_for(delta_dir: &Path, is_test: bool) {
+    let pending = state::hot_state_pending_file_for(delta_dir, is_test);
     if !pending.exists() {
         return;
     }
@@ -747,10 +728,10 @@ pub(crate) struct PreparedNoteBuild {
 /// whether fast edit should record this finished build, loading `recipes` once for
 /// reuse by [`note_build_with_listing`].
 pub(crate) fn prepare_note_build(plan: &BuildPlan, cue: &HotCue) -> Option<PreparedNoteBuild> {
+    let is_test_build = state::is_test_subcommand(&plan.subcommand);
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-    let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
-    let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
+    let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test_build));
+    let _ = std::fs::remove_file(state::hot_state_pending_file_for(&delta_dir, is_test_build));
     if live_dispatch_active(&plan.env) || !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
         return None;
     }
@@ -772,16 +753,8 @@ pub(crate) fn note_build_with_listing(
     listing_stdout: &[u8],
     precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
 ) {
-    if let Some(state) = gather_state_with(
-        ctx,
-        plan,
-        prepared.shape,
-        listing_stdout,
-        cue.started,
-        &prepared.recipes,
-        precomputed_env_names,
-    ) {
-        let _ = state.write(&prepared.delta_dir);
+    if let Some(state) = gather_state_with(ctx, plan, prepared.shape, listing_stdout, cue.started, &prepared.recipes, precomputed_env_names) {
+        let _ = state.write_for(&prepared.delta_dir, state::is_test_subcommand(&plan.subcommand));
     }
 }
 
@@ -809,7 +782,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         return;
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
+    let is_test_build = state::is_test_subcommand(&plan.subcommand);
     let Some(shape) = cue.shape.clone().filter(|_| {
         !live_dispatch_active(&plan.env)
             && fast_edit_applies(plan)
@@ -817,8 +790,8 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
             && (is_test_build || !selects_harnesses(&plan.cargo_words))
             && Recipe::has_any_exe(&delta_dir)
     }) else {
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-        let _ = std::fs::remove_file(hot_state_pending_file(&delta_dir));
+        let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test_build));
+        let _ = std::fs::remove_file(state::hot_state_pending_file_for(&delta_dir, is_test_build));
         return;
     };
     if whizzler_depot::mint_owner_dirs(&delta_dir).is_err() {
@@ -859,8 +832,8 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         note_build(ctx, plan, cue);
         return;
     };
-    let pending = hot_state_pending_file(&delta_dir);
-    let job_path = delta_dir.join(format!("hot-state.job.{token}.json"));
+    let pending = state::hot_state_pending_file_for(&delta_dir, is_test_build);
+    let job_path = state::hot_state_job_file_for(&delta_dir, is_test_build, &token);
     if write_pending_marker(&pending, &token, std::process::id()).is_err()
         || std::fs::write(&job_path, bytes).is_err()
     {
@@ -933,16 +906,10 @@ pub fn run_note_build_job(job_path: &Path) {
         return;
     };
     let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let pending = hot_state_pending_file(&delta_dir);
+    let is_test = state::is_test_subcommand(&subcommand);
+    let pending = state::hot_state_pending_file_for(&delta_dir, is_test);
     let _pending_cleanup = RemovePendingIfTokenMatches { path: pending.clone(), token: token.clone() };
-    let Ok(lock) = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(delta_dir.join(HOT_STATE_LOCK_LEAF))
-    else {
-        return;
-    };
+    let Ok(lock) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(state::hot_state_lock_file_for(&delta_dir, is_test)) else { return };
     if lock.lock().is_err() {
         return;
     }
@@ -1004,36 +971,37 @@ pub fn run_note_build_job(job_path: &Path) {
         toolchain_arg: None,
     };
     let Some(listing) = list_gears(&ctx, &plan) else {
-        if pending_marker_matches(&pending, &token) {
-            let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
-        }
+        if pending_marker_matches(&pending, &token) { let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test)); }
         return;
     };
-    if !pending_marker_matches(&pending, &token) {
-        return;
-    }
+    if !pending_marker_matches(&pending, &token) { return; }
     let recipes = Recipe::read_all(&delta_dir);
     if let Some(state) = gather_state_with(&ctx, &plan, shape, &listing, started, &recipes, None) {
-        if pending_marker_matches(&pending, &token) {
-            let _ = state.write(&delta_dir);
-        }
+        if pending_marker_matches(&pending, &token) { let _ = state.write_for(&delta_dir, is_test); }
     } else if pending_marker_matches(&pending, &token) {
-        let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+        let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test));
     }
 }
 
 /// Runs the build again as a listing (`--message-format=json`); it never compiles: a
 /// stale unit fails it instead (`__WHIZZLER_LISTING`).
 pub(crate) fn list_gears(ctx: &Ctx, plan: &BuildPlan) -> Option<Vec<u8>> {
-    let split = plan.cargo_words.iter().position(|w| w == "--").unwrap_or(plan.cargo_words.len());
-    let (head, tail) = plan.cargo_words.split_at(split);
-    if head.iter().any(|w| w.to_string_lossy().starts_with("--message-format")) {
-        return None;
+    let mut words = if matches!(plan.subcommand.as_str(), "test" | "t") {
+        crate::test_fast::test_listing_words(&plan.cargo_words)?
+    } else {
+        let split = plan.cargo_words.iter().position(|w| w == "--").unwrap_or(plan.cargo_words.len());
+        let (head, tail) = plan.cargo_words.split_at(split);
+        if head.iter().any(|w| w.to_string_lossy().starts_with("--message-format")) { return None; }
+        let mut w = head.to_vec();
+        w.push("--message-format=json".into());
+        w.push("--quiet".into());
+        w.extend_from_slice(tail);
+        w
+    };
+    if matches!(plan.subcommand.as_str(), "test" | "t") {
+        words.push("--message-format=json".into());
+        words.push("--quiet".into());
     }
-    let mut words = head.to_vec();
-    words.push("--message-format=json".into());
-    words.push("--quiet".into());
-    words.extend_from_slice(tail);
     let mut env = plan.env.clone();
     env.remove(names::SESSION);
     env.set(crate::rustcwrap::LISTING_ONLY, "1");
@@ -1086,7 +1054,7 @@ fn gather_state_with(
     let mut index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
     let mut gears = Vec::new();
     let mut manifests = std::collections::BTreeSet::new();
-    let allow_harnesses = matches!(plan.subcommand.as_str(), "test" | "t") && is_no_run_test_build(&plan.cargo_words);
+    let allow_harnesses = matches!(plan.subcommand.as_str(), "test" | "t");
     for unit in whizzler_depot::listed_units(listing) {
         if !unit.local {
             continue;
@@ -1190,19 +1158,18 @@ fn gather_state_with(
             })
             .collect(),
     };
+    let (test_harnesses, has_doctests) = if allow_harnesses {
+        crate::test_fast::build_hot_harnesses(listing, recipes, &recorded_bins, &plan.setup_print)
+    } else {
+        (Vec::new(), false)
+    };
     Some(HotState {
         shape,
         cwd: ctx.cwd.clone(),
-        cargo_words: words_without_jobs(&plan.cargo_words),
+        cargo_words: crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words),
         sources,
-        pinned: pinned.into_iter().map(|p| {
-            let stamp = SourceStamp::of(&p);
-            (p, stamp)
-        }).collect(),
-        gears,
-        open_packages,
-        open_scripts,
-        env_seen,
+        pinned: pinned.into_iter().map(|p| { let stamp = SourceStamp::of(&p); (p, stamp) }).collect(),
+        gears, open_packages, open_scripts, env_seen, test_harnesses, has_doctests,
     })
 }
 
@@ -1327,19 +1294,9 @@ enum PreflightStop {
     Unchanged,
 }
 
-/// Adopts the current worktree's `shape` into a restored `hot-state.json` after a
-/// whole-tree `cast` restore so the next warm edit in this worktree hits fast edit
-/// instead of missing on the seed worktree's `shape` hash.
+/// Adopts the current worktree's `shape` into a restored `hot-state.json` after a `cast` restore.
 pub fn adopt_restored_hot_shape(shelf: &Path, new_shape: &str) {
-    let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    let Some(mut state) = HotState::read(&delta_dir) else {
-        return;
-    };
-    if state.shape == new_shape {
-        return;
-    }
-    state.shape = new_shape.to_string();
-    let _ = state.write(&delta_dir);
+    state::adopt_restored_hot_shape_for(shelf, new_shape, false);
 }
 
 /// Removes stale Cargo `.fingerprint/<crate>-*` cache directories inside `shelf` when
@@ -1485,11 +1442,12 @@ fn invalidate_spoofed_fingerprints_with(shelf: &Path, delta_dir: &Path, preloade
 /// `hotedit_off`, or non-fast-edit Cargo subcommands).
 pub(crate) fn invalidate_spoofed_fingerprints_if_present(shelf: &Path) {
     let delta_dir = shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    if !hot_state_pending_file(&delta_dir).exists() && !state::hot_state_file(&delta_dir).is_file() {
-        return;
+    for is_test in [false, true] {
+        if state::hot_state_pending_file_for(&delta_dir, is_test).exists() || state::hot_state_file_for(&delta_dir, is_test).is_file() {
+            wait_for_pending_hot_state_for(&delta_dir, is_test);
+            if let Some(st) = HotState::read_for(&delta_dir, is_test) { invalidate_spoofed_fingerprints_with(shelf, &delta_dir, Some(&st)); }
+        }
     }
-    wait_for_pending_hot_state(&delta_dir);
-    invalidate_spoofed_fingerprints_with(shelf, &delta_dir, None);
 }
 
 /// Tries to patch the last build in place before Cargo runs.
@@ -1497,37 +1455,31 @@ pub fn attempt(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> HotOutcome {
     attempt_and_capture_loading(ctx, plan, cue).0
 }
 
-/// Like [`attempt`], waiting for and loading `hot-state.json` once and also returning
-/// a refresh candidate when eligible (avoiding duplicate `HotState::read` and hashing).
+/// Like [`attempt`], waiting for and loading hot-state once and returning a refresh candidate.
 pub(crate) fn attempt_and_capture_loading(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> (HotOutcome, Option<HotState>) {
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let is_test = state::is_test_subcommand(&plan.subcommand);
     let route = match check_pre_state(ctx, plan) {
         Ok(route) => route,
         Err(stop) => {
             let outcome = match stop {
                 PreflightStop::Unchanged => HotOutcome::Unchanged,
-                PreflightStop::Holdback(holdback) => {
-                    explain(ctx, &holdback);
-                    HotOutcome::Skipped
-                }
+                PreflightStop::Holdback(holdback) => { explain(ctx, &holdback); HotOutcome::Skipped }
             };
             if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
-                wait_for_pending_hot_state(&delta_dir);
-                invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, None);
-                let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+                wait_for_pending_hot_state_for(&delta_dir, is_test);
+                if let Some(st) = HotState::read_for(&delta_dir, is_test) { invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, Some(&st)); }
+                let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test));
             }
             return (outcome, None);
         }
     };
-    wait_for_pending_hot_state(&delta_dir);
-    let preloaded = HotState::read(&delta_dir);
+    wait_for_pending_hot_state_for(&delta_dir, is_test);
+    let preloaded = HotState::read_for(&delta_dir, is_test);
     attempt_and_capture_with_route(ctx, plan, cue, &delta_dir, route, preloaded)
 }
 
-/// Runs [`attempt`] against an already-loaded `HotState` (skipping redundant waits and
-/// parses), returning `(outcome, refresh_candidate, unchanged_clean)` where
-/// `unchanged_clean` reports whether an `Unchanged` build is clean enough to exit `0`
-/// directly without spawning Cargo.
+/// Runs [`attempt`] against an already-loaded `HotState`.
 pub(crate) fn attempt_and_capture_fast(
     ctx: &Ctx,
     plan: &BuildPlan,
@@ -1535,19 +1487,18 @@ pub(crate) fn attempt_and_capture_fast(
     preloaded: Option<HotState>,
 ) -> (HotOutcome, Option<HotState>, bool) {
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
+    let is_test = state::is_test_subcommand(&plan.subcommand);
     let route = match check_pre_state(ctx, plan) {
         Ok(route) => route,
         Err(stop) => {
             let outcome = match stop {
                 PreflightStop::Unchanged => HotOutcome::Unchanged,
-                PreflightStop::Holdback(holdback) => {
-                    explain(ctx, &holdback);
-                    HotOutcome::Skipped
-                }
+                PreflightStop::Holdback(holdback) => { explain(ctx, &holdback); HotOutcome::Skipped }
             };
             if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
-                invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, preloaded.as_ref());
-                let _ = std::fs::remove_file(state::hot_state_file(&delta_dir));
+                let loaded = preloaded.or_else(|| HotState::read_for(&delta_dir, is_test));
+                if let Some(st) = loaded.as_ref() { invalidate_spoofed_fingerprints_with(&plan.shelf, &delta_dir, Some(st)); }
+                let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test));
             }
             return (outcome, None, false);
         }
@@ -1595,6 +1546,9 @@ fn can_short_circuit_unchanged(plan: &BuildPlan, state: &HotState) -> bool {
     {
         return false;
     }
+    if crate::test_fast::direct_test_blocked(plan, state, None) {
+        return false;
+    }
     state.open_packages.iter().all(|pkg| verify_open_package_script(state, pkg))
 }
 
@@ -1619,36 +1573,34 @@ fn attempt_and_capture_with_route_fast(
     preloaded: Option<HotState>,
 ) -> (HotOutcome, Option<HotState>, bool) {
     let started = Instant::now();
+    let is_test = state::is_test_subcommand(&plan.subcommand);
     let Some(state) = preloaded else {
         explain(ctx, &Holdback::Miss("no previous build to patch".to_string()));
-        let _ = std::fs::remove_file(state::hot_state_file(delta_dir));
+        let _ = std::fs::remove_file(state::hot_state_file_for(delta_dir, is_test));
         return (HotOutcome::Skipped, None, false);
     };
     let (outcome, can_refresh) = match validate_hot_state(ctx, plan, cue, delta_dir, &state) {
         Ok((changed, can_refresh)) => {
-            let outcome = match preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed) {
-                Ok(ready) => apply(ctx, plan, delta_dir, &state, &changed, ready, started),
-                Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
-                Err(PreflightStop::Holdback(holdback)) => {
-                    explain(ctx, &holdback);
-                    HotOutcome::Skipped
+            let outcome = if crate::test_fast::direct_test_blocked(plan, &state, None) {
+                HotOutcome::Skipped
+            } else {
+                match preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed) {
+                    Ok(ready) => apply(ctx, plan, delta_dir, &state, &changed, ready, started),
+                    Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
+                    Err(PreflightStop::Holdback(holdback)) => { explain(ctx, &holdback); HotOutcome::Skipped }
                 }
             };
             (outcome, can_refresh)
         }
         Err(PreflightStop::Unchanged) => (HotOutcome::Unchanged, false),
-        Err(PreflightStop::Holdback(holdback)) => {
-            explain(ctx, &holdback);
-            (HotOutcome::Skipped, false)
-        }
+        Err(PreflightStop::Holdback(holdback)) => { explain(ctx, &holdback); (HotOutcome::Skipped, false) }
     };
     if !matches!(outcome, HotOutcome::Patched | HotOutcome::Unchanged) {
         invalidate_spoofed_fingerprints_with(&plan.shelf, delta_dir, Some(&state));
-        // Cargo runs now; the next fast edit needs a fresh record of a successful build.
-        let _ = std::fs::remove_file(state::hot_state_file(delta_dir));
+        let _ = std::fs::remove_file(state::hot_state_file_for(delta_dir, is_test));
     }
     let unchanged_clean = outcome == HotOutcome::Unchanged && can_short_circuit_unchanged(plan, &state);
-    let kept = (can_refresh && outcome == HotOutcome::Skipped).then_some(state);
+    let kept = (outcome == HotOutcome::Patched || unchanged_clean || (can_refresh && outcome == HotOutcome::Skipped)).then_some(state);
     (outcome, kept, unchanged_clean)
 }
 
@@ -1708,7 +1660,7 @@ fn validate_hot_state(
     if cue.shape.as_deref() != Some(state.shape.as_str()) {
         return miss("configuration changed".to_string());
     }
-    if state.cwd != ctx.cwd || state.cargo_words != words_without_jobs(&plan.cargo_words) {
+    if state.cwd != ctx.cwd || state.cargo_words != crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words) {
         return miss("cargo arguments changed".to_string());
     }
     if let Some(changed) = state.first_pinned_change() {
@@ -1752,8 +1704,9 @@ fn validate_hot_state(
 
 fn preflight_inner(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, delta_dir: &Path) -> Result<Preflight, PreflightStop> {
     let route = check_pre_state(ctx, plan)?;
-    wait_for_pending_hot_state(delta_dir);
-    let Some(state) = HotState::read(delta_dir) else {
+    let is_test = state::is_test_subcommand(&plan.subcommand);
+    wait_for_pending_hot_state_for(delta_dir, is_test);
+    let Some(state) = HotState::read_for(delta_dir, is_test) else {
         return Err(PreflightStop::Holdback(Holdback::Miss("no previous build to patch".to_string())));
     };
     let (changed, _) = validate_hot_state(ctx, plan, cue, delta_dir, &state)?;
@@ -2021,16 +1974,9 @@ fn crate_reverted_to_baseline(recipe: &Recipe) -> bool {
 
 /// Updates `hot-state.json`'s `sources` stamps for `changed` indices after a successful
 /// `HotOutcome::Patched` (edit or pristine revert), so a subsequent unchanged build hits
-/// `HotOutcome::Unchanged` and a subsequent revert back to baseline always detects the
-/// hash change from the patched state.
+#[cfg(test)]
 fn advance_hot_state_after_patch(delta_dir: &Path, state: &HotState, changed: &[usize]) {
-    let mut updated = state.clone();
-    for &idx in changed {
-        let Some((path, slot)) = updated.sources.get_mut(idx) else { continue };
-        let Some(stamp) = SourceStamp::of(path) else { return };
-        *slot = Some(stamp);
-    }
-    let _ = updated.write(delta_dir);
+    state::advance_hot_state_after_patch_for(delta_dir, state, changed, false);
 }
 
 /// Compiles the deltas (or drops deltas on exact revert to baseline) and publishes the
@@ -2138,7 +2084,7 @@ fn apply(
         }
         published.push(shown(ctx, uplift));
     }
-    advance_hot_state_after_patch(delta_dir, state, changed);
+    state::advance_hot_state_after_patch_for(delta_dir, state, changed, state::is_test_subcommand(&plan.subcommand));
     let patch_us = patch_started.elapsed().as_micros() as u64;
     let patch_ms = patch_us / 1000;
     if let Some(path) = plan.env.present_value(names::TIMINGS_LOG) {
@@ -2414,7 +2360,7 @@ pub fn capture_refresh_candidate(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> O
     {
         return None;
     }
-    let is_test_build = matches!(plan.subcommand.as_str(), "test" | "t");
+    let is_test_build = state::is_test_subcommand(&plan.subcommand);
     if !fast_edit_applies(plan) || !hotedit_subcommand_eligible(plan) || (!is_test_build && selects_harnesses(&plan.cargo_words)) {
         return None;
     }
@@ -2422,12 +2368,12 @@ pub fn capture_refresh_candidate(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) -> O
         return None;
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    wait_for_pending_hot_state(&delta_dir);
-    let state = HotState::read(&delta_dir)?;
+    wait_for_pending_hot_state_for(&delta_dir, is_test_build);
+    let state = HotState::read_for(&delta_dir, is_test_build)?;
     if cue.shape.as_deref() != Some(state.shape.as_str()) {
         return None;
     }
-    if state.cwd != ctx.cwd || state.cargo_words != words_without_jobs(&plan.cargo_words) {
+    if state.cwd != ctx.cwd || state.cargo_words != crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words) {
         return None;
     }
     if state.first_pinned_change().is_some() {
@@ -2490,7 +2436,7 @@ pub fn refresh_stamps_only(plan: &BuildPlan, post_cue: &HotCue, mut state: HotSt
         *stamp = now;
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
-    state.write(&delta_dir).is_ok()
+    state.write_for(&delta_dir, state::is_test_subcommand(&plan.subcommand)).is_ok()
 }
 
 /// Strips only `-C incremental=...` / `-Cincremental=...` and `-Z threads=...` /

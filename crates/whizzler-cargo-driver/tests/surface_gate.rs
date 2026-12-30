@@ -94,7 +94,7 @@ const COMMANDS: &[&str] = &[
     "depot pin",
     "depot unpin",
     "footprint",
-    "timeline",
+    "timeline", "budget", "budget report", "budget lock",
     "pool",
     "pool list",
     "pool shutdown",

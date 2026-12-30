@@ -17,6 +17,7 @@ extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_interface;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -36,6 +37,7 @@ pub mod core_ffi;
 pub mod cx;
 pub mod debuginfo;
 pub mod delta_compile;
+pub mod dev_cutoff;
 pub mod driver;
 pub mod fast_deps;
 pub mod intrinsics;
@@ -53,6 +55,9 @@ pub mod rustc_compat;
 pub mod simd;
 pub(crate) mod simd_ext;
 pub(crate) mod simd_param_lanes;
+pub mod targeted_check;
+pub mod targeted_prune;
+pub mod test_graph;
 pub mod timings;
 pub mod types;
 pub(crate) mod va_arg;
@@ -78,6 +83,11 @@ pub use crate::driver::{
 pub use crate::pruning_loader::{
     PruningFileLoader, VaultStats, make_pruning_file_loader, reset_vault_stats,
     snapshot_vault_stats,
+};
+pub use crate::targeted_prune::{
+    PruneOptions, TargetedPruneFileLoader, clear_targeted_prune_cache,
+    make_targeted_check_file_loader, prune_rust_bodies_with_options,
+    prune_rust_bodies_without_header,
 };
 pub use crate::rmeta_loader::{CachingMetadataLoader, retire_if_dylib_replaced};
 

@@ -457,6 +457,94 @@ pub const TIMELINE: VerbSheet = VerbSheet {
     )
 };
 
+pub const BUDGET: VerbSheet = VerbSheet {
+    usage: &["budget [report|lock] [options]"],
+    subcommands: &["report", "lock"],
+    default_sub: Some("report"),
+    ..command(
+        &["budget"],
+        "Rank compile-speed hotspots and enforce CI compile budgets.",
+        "Without a subcommand it runs budget report. Scans workspace crate graphs and Rust ASTs for monoliths, \
+         public-API fan-out, cross-crate .rmeta leaks, and hot-loop allocations, optionally joined with a \
+         whizzler timeline log.",
+    )
+};
+
+pub const BUDGET_REPORT: VerbSheet = VerbSheet {
+    usage: &["budget [report] [--dir <DIR>] [--timeline <FILE>] [--limit <N>] [--format <FORMAT>] [-o <FILE>]"],
+    flags: &[
+        DIR_OPTION_SHEET,
+        SurfaceSwitch {
+            long: "--timeline",
+            short: None,
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Join real per-crate timings and critical-path data from a `whizzler timeline --keep-log` TSV file",
+        },
+        SurfaceSwitch {
+            long: "--limit",
+            short: None,
+            value: Some(("N", SwitchOperand::Count)),
+            help: "Show the N highest-impact crates (default: 20; 0 shows all)",
+        },
+        SurfaceSwitch {
+            long: "--format",
+            short: None,
+            value: Some(("FORMAT", SwitchOperand::Format(TEXT_JSON_HTML))),
+            help: "Output format: text, json or html (default: text)",
+        },
+        SurfaceSwitch {
+            long: "--output",
+            short: Some("-o"),
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Write the report to FILE instead of stdout",
+        },
+    ],
+    ..command(
+        &["budget", "report"],
+        "Rank workspace crates by compile-speed impact and list findings.",
+        "Combines workspace reverse-dependency counts and AST checks (monoliths, pub_fanout, rmeta_leak, \
+         alloc_in_loop, unfinished) with optional --timeline measurements. Read-only.",
+    )
+};
+
+pub const BUDGET_LOCK: VerbSheet = VerbSheet {
+    usage: &["budget lock [--dir <DIR>] [--file <FILE>] [--check|--update] [--timeline <FILE>] [--format <FORMAT>]"],
+    flags: &[
+        DIR_OPTION_SHEET,
+        SurfaceSwitch {
+            long: "--file",
+            short: None,
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Lockfile path (default: <workspace>/.whizzler/budget.lock)",
+        },
+        SurfaceSwitch {
+            long: "--check",
+            short: None,
+            value: None,
+            help: "Fail with exit code 1 if any finding is missing from the lockfile (read-only); cannot be combined with --update",
+        },
+        SurfaceSwitch {
+            long: "--update",
+            short: None,
+            value: None,
+            help: "Write or tighten the sorted lockfile to match current findings (default when --check is omitted)",
+        },
+        SurfaceSwitch {
+            long: "--timeline",
+            short: None,
+            value: Some(("FILE", SwitchOperand::Free)),
+            help: "Optional `whizzler timeline --keep-log` TSV file to include during analysis",
+        },
+        FORMAT_TEXT_JSON,
+    ],
+    ..command(
+        &["budget", "lock"],
+        "Write, tighten or check the workspace compile-budget lockfile.",
+        "Stores sorted, line-number-free finding keys one per line for clean Git merges. Updating removes \
+         resolved findings automatically; --check enforces zero new regressions in CI.",
+    )
+};
+
 pub const POOL: VerbSheet = VerbSheet {
     usage: &["pool [list|shutdown] [options]"],
     subcommands: &["list", "shutdown"],
@@ -708,6 +796,9 @@ pub const COMMANDS: &[VerbSheet] = &[
     DEPOT_UNPIN,
     FOOTPRINT,
     TIMELINE,
+    BUDGET,
+    BUDGET_REPORT,
+    BUDGET_LOCK,
     POOL,
     POOL_LIST,
     POOL_SHUTDOWN,
@@ -747,7 +838,7 @@ mod tests {
                 assert!(spec.subcommands.contains(&default));
             }
         }
-        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "pgo", "help"] {
+        for word in ["kit", "checkup", "depot", "footprint", "timeline", "budget", "pool", "live", "pgo", "help"] {
             assert!(is_utility(word), "{word}");
         }
         assert!(!is_utility("build"));

@@ -46,7 +46,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::PatchError;
 use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp};
 pub use crate::eh_frame::EhFrameDeltaInfo;
-use crate::eh_frame::{EH_FRAME_TRAILER_LEN, ParsedEhFrame};
+use crate::eh_frame::{EH_FRAME_TRAILER_LEN, ParsedEhFrame, verify_elf_require_unwind};
 use crate::x86_64_elf_eh::{
     build_relocated_elf_eh_frame, commit_pt_gnu_eh_frame_phdr, encode_eh_frame_hdr,
     fde_unwind_matches_base, merge_eh_frame_hdr_entries, parse_base_eh_frame_hdr,
@@ -1493,14 +1493,13 @@ fn apply_x86_64_elf_relocs(
     Ok(())
 }
 
-/// Options controlling ELF64 x86-64 trampoline patching.
+/// Options controlling ELF64 trampoline patching.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ElfPatchOptions {
-    /// When `true`, emit 14-byte indirect absolute trampolines
-    /// (`FF 25 00 00 00 00 <u64 target>`) for non-PIE (`ET_EXEC`) binaries even
-    /// when displacement fits in `i32` (requires `slot_size >= 14`; fails closed
-    /// on PIE `ET_DYN` where embedded absolute addresses are not ASLR-safe).
+    /// Emit 14-byte indirect trampolines on `ET_EXEC` (or PIE `.wz.data` slots).
     pub wide_mode: bool,
+    /// Fail closed unless delta objects/functions carry `.eh_frame` (and base `PT_GNU_EH_FRAME` when placed).
+    pub require_unwind: bool,
 }
 
 /// Encode a 14-byte x86-64 indirect absolute jump stub (`jmp qword ptr [rip + 0]; dq target64`).
@@ -1591,29 +1590,18 @@ fn elf_func_refs_new_func(func: &ElfObjFunc, new_func_names: &FxHashSet<&str>) -
         })
 }
 
-/// Patch an ELF64 x86-64 executable or PIE binary (`binary_path`) using one or
-/// more delta ELF64 `.o` objects (`changed_objects`).
-pub fn patch_elf_x86_64(
-    binary_path: &Path,
-    changed_objects: &[&Path],
-) -> Result<PatchOutcome, PatchError> {
+/// Patch an ELF64 x86-64 executable or PIE binary with delta `.o` objects.
+pub fn patch_elf_x86_64(binary_path: &Path, changed_objects: &[&Path]) -> Result<PatchOutcome, PatchError> {
     patch_elf_x86_64_with_roots(binary_path, changed_objects, &[])
 }
 
-/// Variant of [`patch_elf_x86_64`] that enforces every non-empty symbol in
-/// `required_roots` exists in the base binary's `.text` and is defined by the
-/// delta objects, failing closed without touching `binary_path` otherwise.
+/// Patch with explicit `required_roots` verification (fails closed if any root is missing).
 pub fn patch_elf_x86_64_with_roots(
     binary_path: &Path,
     changed_objects: &[&Path],
     required_roots: &[&str],
 ) -> Result<PatchOutcome, PatchError> {
-    patch_elf_x86_64_with_options(
-        binary_path,
-        changed_objects,
-        required_roots,
-        ElfPatchOptions::default(),
-    )
+    patch_elf_x86_64_with_options(binary_path, changed_objects, required_roots, ElfPatchOptions::default())
 }
 
 /// Variant of [`patch_elf_x86_64_with_roots`] with explicit [`ElfPatchOptions`]
@@ -1797,6 +1785,7 @@ pub fn patch_elf_x86_64_with_options(
         .collect();
 
     struct PendingInPlace {
+        obj_idx: usize,
         name: String,
         vaddr: u64,
         fileoff: usize,
@@ -1883,6 +1872,7 @@ pub fn patch_elf_x86_64_with_options(
                         }
                         if unwind_ok {
                             in_place_patches.push(PendingInPlace {
+                                obj_idx,
                                 name: func.name.clone(),
                                 vaddr: slot.vaddr,
                                 fileoff: slot.fileoff,
@@ -1906,13 +1896,20 @@ pub fn patch_elf_x86_64_with_options(
     }
 
     if in_place_patches.is_empty() && placed.is_empty() && unchanged == 0 {
-        return Ok(PatchOutcome::Fallback(
-            "no matching ELF64 functions to patch".into(),
-        ));
+        return Ok(PatchOutcome::Fallback("no matching ELF64 functions to patch".into()));
     }
-
-    // Prepare `.wz.patch` + `.wz.data` + `.eh_frame` / `PT_GNU_EH_FRAME` + trampolines completely
-    // in memory before committing to disk.
+    if options.require_unwind {
+        let patched: Vec<(usize, &str)> = in_place_patches.iter().map(|p| (p.obj_idx, p.name.as_str()))
+            .chain(placed.iter().map(|p| (p.obj_idx, parsed_objs[p.obj_idx].funcs[p.func_idx].name.as_str())))
+            .collect();
+        if let Err(why) = verify_elf_require_unwind(
+            parsed_objs.iter().map(|o| (!o.funcs.is_empty(), o.eh_frame.as_ref())),
+            &patched, !placed.is_empty(), base_eh_hdr.is_some(),
+        ) {
+            return Ok(PatchOutcome::Fallback(why));
+        }
+    }
+    // Prepare `.wz.patch` + `.wz.data` + `.eh_frame` / `PT_GNU_EH_FRAME` + trampolines in memory.
     let has_any_eh_frame = parsed_objs.iter().any(|o| o.eh_frame.is_some());
     let needs_eh_hdr_reset = base_eh_hdr.as_ref().is_some_and(|h| h.had_prior_delta);
     let mut patch_seg_write: Option<(usize, Vec<u8>)> = None;
@@ -3800,7 +3797,7 @@ mod tests {
             &work,
             &[delta_o.as_path()],
             &["wide_fn"],
-            ElfPatchOptions { wide_mode: true },
+            ElfPatchOptions { wide_mode: true, ..Default::default() },
         )
         .unwrap();
         assert!(matches!(out, PatchOutcome::Patched(ref r) if r.functions_trampolined == 1));

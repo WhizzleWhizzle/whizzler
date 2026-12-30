@@ -34,6 +34,7 @@ argument is forwarded to Cargo unchanged, in order.
       --linker <LINKER>           Linker: auto (default), ld64, wild, mold, lld, system
       --no-dev-dylib              Disable automatic dev-dylib linking for third-party crates
       --explain-misses            Explain why unit cache keys missed after the build
+      --all-tests                 Run the full test suite (bypass call-graph test scoping)
 
 Commands:
   kit                 Show the installation
@@ -43,6 +44,8 @@ Commands:
                         info | where | trim | audit | doctor | explain | share | pin | unpin
   footprint [<dir>]   Show the real disk footprint of a directory
   timeline            Run a build and report where the time went
+  budget              Rank compile-speed hotspots and enforce CI compile budgets
+                        report | lock
   pool                List or shut down compile daemon workers
                         list | shutdown
   live                Restart on changes or reload a Rust file or library in place
@@ -227,7 +230,7 @@ mod tests {
 
     #[test]
     fn helptext_top_help_lists_every_command() {
-        for word in ["kit", "checkup", "depot", "footprint", "timeline", "pool", "live", "pgo", "help"] {
+        for word in ["kit", "checkup", "depot", "footprint", "timeline", "budget", "pool", "live", "pgo", "help"] {
             assert!(TOP_HELP.contains(&format!("\n  {word}")), "{word}");
         }
         assert!(TOP_HELP.ends_with("Run 'whizzler <command> --help' for details on a command.\n"));
