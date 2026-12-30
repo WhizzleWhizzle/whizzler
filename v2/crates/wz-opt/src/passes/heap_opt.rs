@@ -1,4 +1,6 @@
 //! `-O3` Sound Heap-Allocation Scalarization, Stack Promotion & Loop Scratch Reuse (`HeapOptPass`).
+#[path = "heap_opt_buffer_glue.rs"]
+mod buffer_glue;
 #[path = "heap_opt_dead.rs"]
 pub(crate) mod heap_opt_dead;
 #[path = "heap_opt_ext.rs"]
@@ -6342,6 +6344,10 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
         }
     }
 
+    if !buffer_glue::frees_only_the_buffer(module, callee, &live, &param_offs, None, allow_nested) {
+        return false;
+    }
+
     // Track pointer values loaded from `param0 + 8` (including through exact `(SlotId, offset)`
     // slots and Phis). Reject any `(slot, off)` slot location that is overwritten with a non-buffer
     // value or overlapped by another store / memory intrinsic.
@@ -6470,78 +6476,7 @@ fn is_buffer_only_drop_glue_inner(module: &Module, callee_id: FuncId, allow_nest
         }
     }
 
-    let mut saw_dealloc = false;
-    for &iid in &live {
-        let inst = callee.insts[iid.index()];
-        let ops = callee.inst_raw_operands(&inst);
-        match inst.op {
-            Opcode::InlineAsm | Opcode::InlineAsmBr
-            | Opcode::IndirectCall
-            | Opcode::AtomicLoad
-            | Opcode::AtomicStore
-            | Opcode::AtomicRmw
-            | Opcode::AtomicCmpXchg
-            | Opcode::Fence => return false,
-            Opcode::Load if !ops.is_empty() => {
-                if inst.flags.contains(InstFlags::VOLATILE) {
-                    return false;
-                }
-                let p = ValueId::new(ops[0]);
-                let ok_param = matches!(param_offs.get(&p), Some(0 | 8 | 16 | 24));
-                let ok_slot = slot_of_ptr_const_offset(callee, p).is_some();
-                if !ok_param && !ok_slot {
-                    return false;
-                }
-            }
-            Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove => {
-                if inst.flags.contains(InstFlags::VOLATILE) {
-                    return false;
-                }
-                if ops
-                    .first()
-                    .and_then(|&w| slot_of_ptr_const_offset(callee, ValueId::new(w)))
-                    .is_none()
-                {
-                    return false;
-                }
-                if matches!(inst.op, Opcode::Memcpy | Opcode::Memmove)
-                    && let Some(&src_raw) = ops.get(1)
-                {
-                    let src = ValueId::new(src_raw);
-                    if !param_offs.contains_key(&src)
-                        && slot_of_ptr_const_offset(callee, src).is_none()
-                    {
-                        return false;
-                    }
-                }
-            }
-            Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
-                let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
-                    return false;
-                };
-                let CallTarget::Direct(sub) = cd.target else {
-                    return false;
-                };
-                let args = call_arg_slice(callee, &inst);
-                if classify_callee_allocator(module, sub) == Some(AllocatorKind::Dealloc) {
-                    if args.len() != 3 || !buf_ptrs.contains(&ValueId::new(args[0])) {
-                        return false;
-                    }
-                    saw_dealloc = true;
-                } else if allow_nested
-                    && args.len() == 1
-                    && param_offs.get(&ValueId::new(args[0])) == Some(&0)
-                    && is_buffer_only_drop_glue_inner(module, sub, false)
-                {
-                    saw_dealloc = true;
-                } else {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    saw_dealloc
+    buffer_glue::frees_only_the_buffer(module, callee, &live, &param_offs, Some(&buf_ptrs), allow_nested)
 }
 
 fn is_raw_vec_grow_one(module: &Module, callee_id: FuncId) -> bool {
