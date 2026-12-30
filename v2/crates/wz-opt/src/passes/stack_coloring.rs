@@ -646,10 +646,10 @@ fn color_stack_slots(
                     continue;
                 }
                 for &c in containers {
-                    if !noescape_load_leaks[c.index()] {
-                        for &s in &container_stored[c.index()] {
-                            push_unique_slot(&mut val_slots[vi], s);
-                        }
+                    if val_slots[vi].is_empty() {
+                        val_slots[vi].clone_from(&container_stored[c.index()]);
+                    } else {
+                        add_slots(&mut val_slots[vi], &container_stored[c.index()]);
                     }
                 }
             }
@@ -2118,12 +2118,12 @@ fn propagate_slots(val_slots: &mut [Vec<SlotId>], src: ValueId, dst: usize) -> b
     if src.is_invalid() || src.index() >= val_slots.len() || src.index() == dst {
         return false;
     }
-    let src_copy = val_slots[src.index()].clone();
-    let mut changed = false;
-    for s in src_copy {
-        changed |= push_unique_slot(&mut val_slots[dst], s);
-    }
-    changed
+    let slots = val_slots[src.index()].clone();
+    add_slots(&mut val_slots[dst], &slots)
+}
+
+fn add_slots(dst: &mut Vec<SlotId>, slots: &[SlotId]) -> bool {
+    slots.iter().fold(false, |changed, &s| push_unique_slot(dst, s) | changed)
 }
 
 fn mark_val_slots_blocked(val_slots: &[Vec<SlotId>], v: ValueId, blocked: &mut [bool]) {

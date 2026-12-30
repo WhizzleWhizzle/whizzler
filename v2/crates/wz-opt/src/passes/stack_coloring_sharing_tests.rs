@@ -1,6 +1,7 @@
 use wz_ir::{
-    CallingConv, FuncId, Function, FunctionBuilder, ICmpPred, InterpConfig, InterpValue,
-    Interpreter, ModuleBuilder, Opcode, SlotId, TargetSpec, TypeId, ValueId,
+    AsmData, AsmOperandKind, AsmOptions, CallingConv, FuncId, Function, FunctionBuilder, ICmpPred,
+    InterpConfig, InterpValue, Interpreter, ModuleBuilder, Opcode, SlotId, TargetSpec, TypeId,
+    ValueId,
 };
 
 use super::{OptLevel, OptPipelineConfig, StackColoringPass};
@@ -120,6 +121,94 @@ fn slot_left_open_across_the_start_of_another_does_not_share() {
         fb.ret(&[kept]);
     });
     assert_eq!(func.slots.len(), 2);
+}
+
+#[test]
+fn one_slot_holding_thousands_of_addresses_is_quick() {
+    let before = std::time::Instant::now();
+    let func = color(|fb| {
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let x = fb.param(0);
+        let holder = fb.create_slot(8, 8);
+        let holder_ptr = fb.addr_of_slot(holder);
+        for _ in 0..3_000 {
+            let slot = fb.create_slot(8, 8);
+            fb.lifetime_start(slot);
+            let ptr = fb.addr_of_slot(slot);
+            fb.store(ptr, x, 8);
+            fb.store(holder_ptr, ptr, 8);
+            let held = fb.load(holder_ptr, TypeId::PTR, 8);
+            fb.load(held, TypeId::I64, 8);
+            fb.lifetime_end(slot);
+        }
+        fb.ret(&[x]);
+    });
+    assert_eq!(func.slots.len(), 3_001);
+    assert!(before.elapsed().as_secs() < 10, "{:?}", before.elapsed());
+}
+
+/// Colors two slots with disjoint lifetimes that `observe` reaches, on a path never taken.
+fn slots_after(observe: impl Fn(&mut FunctionBuilder<'_>, SlotId), is_scalable: bool) -> usize {
+    let func = color(|fb| {
+        let [entry, watch, exit] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let x = fb.param(0);
+        let slots = std::array::from_fn::<_, 2, _>(|_| match is_scalable {
+            true => fb.create_scalable_slot(32, 16),
+            false => fb.create_slot(32, 16),
+        });
+        let far = fb.const_int(TypeId::I64, 1 << 40);
+        let is_far = fb.icmp(ICmpPred::Eq, x, far);
+        fb.branch(is_far, watch, exit);
+        fb.switch_to_block(watch);
+        for slot in slots {
+            fb.lifetime_start(slot);
+            write_and_read(fb, slot, x);
+            observe(fb, slot);
+            fb.lifetime_end(slot);
+        }
+        fb.jump(exit);
+        fb.switch_to_block(exit);
+        fb.ret(&[x]);
+    });
+    func.slots.len()
+}
+
+#[test]
+fn slots_whose_address_is_observed_do_not_share() {
+    let ignore = |_: &mut FunctionBuilder<'_>, _| {};
+    let as_number = |fb: &mut FunctionBuilder<'_>, slot| {
+        let ptr = fb.addr_of_slot(slot);
+        let bits = fb.cast(Opcode::PtrToInt, ptr, TypeId::I64);
+        let out = fb.param(1);
+        fb.store(out, bits, 8);
+    };
+    let compared = |fb: &mut FunctionBuilder<'_>, slot| {
+        let (ptr, out) = (fb.addr_of_slot(slot), fb.param(1));
+        let is_same = fb.icmp(ICmpPred::Eq, ptr, out);
+        fb.store(out, is_same, 1);
+    };
+    let in_assembly = |fb: &mut FunctionBuilder<'_>, slot| {
+        let value = fb.addr_of_slot(slot);
+        let data = AsmData {
+            template: "nop".to_owned(),
+            operands: vec![AsmOperandKind::In { constraint: "r".to_owned(), value }],
+            clobbers: Vec::new(),
+            options: AsmOptions::default(),
+        };
+        fb.inline_asm(data, TypeId::VOID);
+    };
+    let as_arguments = |fb: &mut FunctionBuilder<'_>, slot| {
+        let ptr = fb.addr_of_slot(slot);
+        fb.va_start(ptr);
+    };
+    assert_eq!(slots_after(ignore, false), 1);
+    assert_eq!(slots_after(as_number, false), 2);
+    assert_eq!(slots_after(compared, false), 2);
+    assert_eq!(slots_after(in_assembly, false), 2);
+    assert_eq!(slots_after(as_arguments, false), 2);
+    assert_eq!(slots_after(ignore, true), 2);
 }
 
 #[test]
