@@ -83,7 +83,7 @@ fn is_pure_or_nonvolatile_load(inst: Inst) -> bool {
     }
 }
 
-fn def_inst_any_block(ctx: &LowerCtx<'_>, v: ValueId) -> Option<Inst> {
+pub(super) fn def_inst_any_block(ctx: &LowerCtx<'_>, v: ValueId) -> Option<Inst> {
     let meta = ctx.func.value_meta(v)?;
     if meta.flags.contains(ValueFlags::IS_PARAM) {
         return None;
@@ -378,7 +378,7 @@ pub(super) fn try_lower_vec_load_zext(
 }
 
 /// Extracts a uniform constant integer lane value from a `ConstVec` or `VecSplat(ConstInt)`.
-fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Option<u64> {
+pub(super) fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Option<u64> {
     let def = def_inst_any_block(ctx, v)?;
     match def.op {
         Opcode::ConstZero => Some(0),
@@ -424,8 +424,8 @@ pub(super) fn try_lower_vec_shift_imm(
         return Ok(false);
     }
     let op = match (inst.op, lane) {
-        (Opcode::Shl, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
-        (Opcode::LShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
+        (Opcode::Shl, LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
+        (Opcode::LShr, LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
         (Opcode::AShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::AShr,
         _ => return Ok(false),
     };

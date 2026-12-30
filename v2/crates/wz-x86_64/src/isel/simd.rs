@@ -1476,7 +1476,7 @@ fn lower_vec_masked_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Code
 // =============================================================================
 
 fn is_repeated_16b_const_vec(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
-    let Some(def) = ctx.same_block_def(v) else {
+    let Some(def) = super::simd_zext::def_inst_any_block(ctx, v) else {
         return false;
     };
     if def.op != Opcode::ConstVec {
@@ -1495,7 +1495,7 @@ fn is_repeated_16b_const_vec(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
 }
 
 fn is_all_bytes_le_15(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
-    let Some(def) = ctx.same_block_def(v) else {
+    let Some(def) = super::simd_zext::def_inst_any_block(ctx, v) else {
         return false;
     };
     match def.op {
@@ -1518,7 +1518,7 @@ fn is_all_bytes_le_15(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
 }
 
 fn is_masked_lt16_i8(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
-    let Some(def) = ctx.same_block_def(v) else {
+    let Some(def) = super::simd_zext::def_inst_any_block(ctx, v) else {
         return false;
     };
     if def.op == Opcode::And {
@@ -1526,6 +1526,12 @@ fn is_masked_lt16_i8(ctx: &LowerCtx<'_>, v: ValueId) -> bool {
         return ops.len() >= 2
             && (is_all_bytes_le_15(ctx, ValueId::new(ops[0]))
                 || is_all_bytes_le_15(ctx, ValueId::new(ops[1])));
+    }
+    if def.op == Opcode::LShr {
+        let ops = ctx.func.inst_raw_operands(&def);
+        return ops.len() >= 2
+            && super::simd_zext::uniform_const_vec_lane(ctx, ValueId::new(ops[1]), LaneType::I8)
+                .is_some_and(|c| (c & 7) >= 4);
     }
     is_all_bytes_le_15(ctx, v)
 }

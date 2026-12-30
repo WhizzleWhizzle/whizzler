@@ -1534,7 +1534,7 @@ pub(crate) fn run_byte_class_simd(
 ) -> bool {
     if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
         || crate::optimize_for_size(cfg.level)
-        || cfg.target.target.arch != Arch::AArch64
+        || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
         || func.meta.cold
         || func.blocks.len() < 3
     {
@@ -1620,6 +1620,7 @@ pub(crate) fn run_byte_class_simd(
         return changed;
     }
 
+    let allow_swizzle = crate::passes::multiversion_post_fp::x86_can_use_v3_simd(func, cfg);
     let mut transformed_hdrs: FxHashSet<BlockId> = FxHashSet::default();
     let max_loops = if func.blocks.len() > 64 { 2 } else { MAX_CLASS_LOOPS_PER_FN };
     for _ in 0..max_loops {
@@ -1645,6 +1646,14 @@ pub(crate) fn run_byte_class_simd(
                 }
                 if let Some(m) = match_byte_class_loop(func, module, cfg_info, dom, lp)
                     .or_else(|| utf8::match_loop(func, module, cfg_info, dom, lp))
+                    .filter(|m| {
+                        allow_swizzle
+                            || !matches!(
+                                m.plan,
+                                SimdPredPlan::AsciiAcceptLut { .. }
+                                    | SimdPredPlan::AsciiRejectLut { .. }
+                            )
+                    })
                 {
                     found = Some(m);
                     break;

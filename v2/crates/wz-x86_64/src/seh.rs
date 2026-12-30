@@ -164,6 +164,10 @@ pub(crate) fn compile_seh_function(
     if func.meta.opt_level.is_optimized() {
         crate::vcode_hoist::hoist_loop_movabs(&mut parent_lowered.vcode);
     }
+    parent_lowered.vcode.sink_spills = matches!(
+        func.meta.opt_level,
+        wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+    ) && !func.meta.cold;
     if parent_lowered.abi != AbiKind::Win64 {
         return Err(CodegenError::unsupported(
             "MSVC SEH with non-Win64 calling convention",

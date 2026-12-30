@@ -583,6 +583,20 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         && non_cold_insts <= 48
         && callee_inst_count <= if is_hot { 128 } else { 64 }
         && caller_non_cold_insts <= if is_hot { 600 } else { 36 };
+    // Pure call-free, EH-free, FP-free state-update leaves taking a local stack slot and at
+    // least one constant integer argument (e.g. `SipHasher::write(&mut state, buf, const_len)`):
+    // inlining exposes the local state slot to SROA and constant-folds fixed-width paths.
+    let const_len_local_slot_leaf = has_local_slot_arg
+        && !has_sret
+        && !has_eh
+        && !has_calls
+        && !has_invoke_or_dealloc
+        && const_int_args >= 1
+        && callee.sig.params.len() <= 3
+        && callee.sig.returns.is_empty()
+        && non_cold_insts <= 260
+        && callee_inst_count <= 280
+        && caller_non_cold_insts <= if is_hot { 1800 } else { 800 };
     small_call_free_leaf
         || small_hot_cold_call_leaf
         || small_hint_cold_call_leaf
@@ -594,6 +608,7 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         || const_sret_alloc_ctor
         || call_free_local_slot_helper
         || tiny_caller_pure_leaf
+        || const_len_local_slot_leaf
 }
 
 /// `-O3` size gate for single-caller internal `Tier::Default` callees (which vanish on

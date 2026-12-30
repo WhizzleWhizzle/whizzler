@@ -167,3 +167,50 @@ pub(super) fn emit_extract_half128(
     }
     Ok(())
 }
+
+/// Emits constant-count packed `I8` logical shift (`Shl` / `LShr`) via word shift + byte mask
+/// (`(v)psllw`/`(v)psrlw` + `(v)pand`), avoiding slow variable byte barrel-shifter fallbacks.
+pub(super) fn emit_vec_shift_imm_i8(
+    asm: &mut Assembler,
+    op: VecArithOp,
+    width: VecWidth,
+    dst: VecReg,
+    src: VecReg,
+    imm: u8,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let k = imm & 7;
+    if k == 0 {
+        if dst != src {
+            emit_vec_mov(asm, width, dst, src, f)?;
+        }
+        return Ok(());
+    }
+    let mask_byte = match op {
+        VecArithOp::Shl => 0xFFu8.wrapping_shl(u32::from(k)),
+        VecArithOp::LShr => 0xFFu8 >> k,
+        _ => return Err(CodegenError::unsupported("VecShiftImm I8 op")),
+    };
+    let lbl = asm.add_const_pool(width.bytes(), vec![mask_byte; width.bytes() as usize]);
+    let mask_mem = VecRm::Mem(Mem::rip_label(lbl));
+    let use_vex = f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2());
+    if use_vex {
+        match op {
+            VecArithOp::Shl => asm.vpsllw_imm(width, dst, src, k)?,
+            VecArithOp::LShr => asm.vpsrlw_imm(width, dst, src, k)?,
+            _ => unreachable!(),
+        }
+        asm.vpand(width, dst, dst, mask_mem)?;
+    } else {
+        if dst != src {
+            emit_vec_mov(asm, width, dst, src, f)?;
+        }
+        match op {
+            VecArithOp::Shl => asm.psllw_imm(dst, k)?,
+            VecArithOp::LShr => asm.psrlw_imm(dst, k)?,
+            _ => unreachable!(),
+        }
+        asm.pand(dst, mask_mem)?;
+    }
+    Ok(())
+}

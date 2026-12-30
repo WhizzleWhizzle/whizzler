@@ -982,6 +982,10 @@ fn compile_one(
     if f.meta.opt_level.is_optimized() {
         vcode_hoist::hoist_loop_movabs(&mut lowered.vcode);
     }
+    lowered.vcode.sink_spills = matches!(
+        f.meta.opt_level,
+        wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+    ) && !f.meta.cold;
     let cc = lowered.func_abi.calling_conv;
     let env = regs::env_for_func(lowered.abi, cc, lowered.features, lowered.force_fp);
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)

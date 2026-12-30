@@ -1325,6 +1325,9 @@ pub(super) fn emit_vec_shift_imm(
     let (src, _) = vec_op(alloc, inst_id, 0)?;
     let (dst, _) = vec_op(alloc, inst_id, 1)?;
     let use_vex = f.supports_avx() && (width == VecWidth::V128 || f.supports_avx2());
+    if lane == LaneType::I8 && matches!(op, VecArithOp::Shl | VecArithOp::LShr) {
+        return super::simd_const::emit_vec_shift_imm_i8(asm, op, width, dst, src, imm, f);
+    }
     if op == VecArithOp::AShr && lane == LaneType::I64 {
         let k = imm & 63;
         if k == 0 {

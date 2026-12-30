@@ -1232,6 +1232,7 @@ pub struct VCode {
     pub variadic: Option<VariadicPrologueInfo>,
     cur_ir_inst: Option<u32>,
     next_flag_token: u32,
+    pub sink_spills: bool, // allow regalloc cold spill sinking
 }
 
 impl VCode {
@@ -1723,6 +1724,9 @@ impl MachineFunc for VCode {
         let b = &self.blocks[block.index()];
         if b.cold { 0 } else { b.loop_depth }
     }
+
+    fn is_cold(&self, block: Block) -> bool { self.blocks[block.index()].cold }
+    fn may_sink_spills(&self) -> bool { self.sink_spills }
 
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]

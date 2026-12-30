@@ -776,8 +776,11 @@ mod tests {
         m.functions[0].blocks[0].cold = true;
         assert_eq!(optimize(&mut m, OptLevel::Aggressive), PreservedAnalyses::ALL);
         m.functions[0].blocks[0].cold = false;
-        m.target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        m.target = TargetSpec::parse("wasm32-unknown-unknown").unwrap();
         m.functions[0].meta.target_features = m.target.features;
         assert_eq!(optimize(&mut m, OptLevel::Aggressive), PreservedAnalyses::ALL);
+        m.target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        m.functions[0].meta.target_features = m.target.features;
+        assert_eq!(optimize(&mut m, OptLevel::Aggressive), PreservedAnalyses::NONE);
     }
 }
