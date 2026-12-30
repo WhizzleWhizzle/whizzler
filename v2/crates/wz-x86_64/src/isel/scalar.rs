@@ -2862,16 +2862,8 @@ pub(super) fn emit_scalar_icmp_flags(
         .ok_or_else(|| CodegenError::new("wz-x86_64: invalid ICmpPred".to_owned()))?;
     let pred = scalar_i1::canonicalize_icmp_pred(ty, pred);
     let size = int_gpr_size(ty)?;
-    if ctx.folded_cmp_loads.contains(&lhs_v)
-        && let Some(imm) = ctx.const_imm32(rhs_v, ty)
-        && let Some(load_def) = ctx.same_block_def(lhs_v)
-        && load_def.op == Opcode::Load
-    {
-        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
-        let (addr, addr_ops) = ctx.lower_addr(ptr)?;
-        ctx.vcode
-            .push_inst(MKind::CmpMemImm { size, addr, imm }, &addr_ops);
-        return Ok(icmp_to_cc(pred));
+    if let Some(cc) = fp_select::try_emit_folded_cmp_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
+        return Ok(cc);
     }
     if let Some(cc) = fp_select::try_emit_icmp_zero_flags(ctx, lhs_v, rhs_v, ty, size, pred)? {
         return Ok(cc);

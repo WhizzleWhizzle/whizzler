@@ -39,6 +39,7 @@ pub(super) fn emit_simd_inst(
     match kind {
         MKind::VecConst { width, fp, bytes } => { let (dst, _) = vec_op(alloc, inst_id, 0)?; simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?; Ok(true) }
         MKind::VecArithConst { op, width, lane, bytes } => { simd_const::emit_vec_arith_const(asm, inst_id, alloc, *op, *width, *lane, bytes, f)?; Ok(true) }
+        MKind::VecArithMem { op, width, lane, addr } => { simd_const::emit_vec_arith_mem(asm, inst_id, alloc, frame, *op, *width, *lane, *addr, f)?; Ok(true) }
         MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpImm { op, double, bits } => { simd_ext::emit_scalar_fp_imm(asm, inst_id, alloc, *op, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpMem { op, double, addr } => { simd_ext::emit_scalar_fp_mem(asm, inst_id, alloc, frame, *op, *double, *addr, f)?; Ok(true) }
@@ -50,10 +51,7 @@ pub(super) fn emit_simd_inst(
         MKind::ScalarFpCmpMask { imm, double, rhs_bits } => { simd_ext::emit_scalar_fp_cmp_mask(asm, inst_id, alloc, *imm, *double, *rhs_bits, f)?; Ok(true) }
         MKind::ScalarFpBlend { double, zero_arm } => { simd_ext::emit_scalar_fp_blend(asm, inst_id, alloc, *double, *zero_arm, f)?; Ok(true) }
         MKind::VecStore { width, aligned, fp, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; simd_ext::emit_vec_store(asm, *width, *aligned, *fp, mem, src, f)?; Ok(true) }
-        MKind::VecMaskedLoad { width, lane } => {
-            let (ptr, (mask, _), (passthru, _), (dst, _)) = (gpr_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?, vec_op(alloc, inst_id, 3)?);
-            emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?; Ok(true)
-        }
+        MKind::VecMaskedLoad { width, lane } => { let (ptr, (mask, _), (passthru, _), (dst, _)) = (gpr_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?, vec_op(alloc, inst_id, 3)?); emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?; Ok(true) }
         MKind::VecMaskedStore { width, lane } => {
             let ptr = gpr_op(alloc, inst_id, 0)?;
             let (mask, _) = vec_op(alloc, inst_id, 1)?;
@@ -155,7 +153,7 @@ pub(super) fn emit_simd_inst(
     }
 }
 
-fn addr_op_count(addr: crate::vcode::VAddr) -> usize {
+pub(super) fn addr_op_count(addr: crate::vcode::VAddr) -> usize {
     match addr {
         crate::vcode::VAddr::BaseDisp { .. } => 1,
         crate::vcode::VAddr::BaseIndexDisp { .. } => 2,

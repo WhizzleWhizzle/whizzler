@@ -6,6 +6,9 @@ use super::*;
 use crate::analysis::{ColdTierMap, LoopForest};
 use crate::passes::util::value_use_counts;
 
+#[path = "sweep_single.rs"]
+mod sweep_single;
+
 struct Rows {
     header: BlockId,
     latch: BlockId,
@@ -469,6 +472,7 @@ fn emit_sweep(f: &mut Function, p: Plan) {
 
 pub(in super::super) fn run(
     f: &mut Function,
+    module: Option<&Module>,
     g: &CfgInfo,
     loops: &LoopForest,
     tiers: &ColdTierMap,
@@ -486,7 +490,7 @@ pub(in super::super) fn run(
             return true;
         }
     }
-    false
+    sweep_single::run(f, module, g, loops, tiers, cfg)
 }
 
 #[cfg(test)]
