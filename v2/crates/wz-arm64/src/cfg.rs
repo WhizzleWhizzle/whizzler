@@ -8,6 +8,8 @@ use wz_target::OptLevel;
 
 use crate::{CodegenError, FxHashMap};
 
+mod cold_layout;
+
 // In a nested traversal, prefer the off-diagonal path when the inner
 // induction variable is compared to an outer phi. Require one outer
 // element per step, including strides folded into the IV by strength reduction.
@@ -1055,12 +1057,7 @@ pub fn build_with_opt_and_scratch(
         cur = chosen;
     }
 
-    // Append all sinkable cold blocks at the tail in initial RPO order.
-    for (b, &keep) in scratch.keep_early.iter().enumerate().skip(1) {
-        if !keep {
-            scratch.new_order.push(b);
-        }
-    }
+    cold_layout::append_cold_traces(blocks_ref, &idom, &mut scratch.placed, &mut scratch.new_order);
 
     let order_changed = scratch.new_order.iter().enumerate().any(|(i, &old)| i != old);
     if order_changed {
