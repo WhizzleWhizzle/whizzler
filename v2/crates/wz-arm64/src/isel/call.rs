@@ -281,7 +281,7 @@ impl Lower<'_> {
                 }
             };
             for (v, p) in all_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             self.emit(MKind::TailCall { tgt: call_tgt }, o);
             self.note_word_args(&word_regs);
@@ -306,6 +306,11 @@ impl Lower<'_> {
         }
 
         if is_invoke {
+            if self.mi.m.target.os == wz_target::Os::Linux {
+                // libgcc's unwinder restores only the C convention's callee-saved registers
+                // before it enters a landing pad.
+                clobbers = clobbers.union(self.call_clobber_set());
+            }
             if self.seh.is_some() {
                 return self.lower_seh_invoke(inst, call_tgt, callee_vreg, reg_uses, clobbers, sig, rets);
             }
@@ -314,10 +319,10 @@ impl Lower<'_> {
             }
             let mut o = OpList::default();
             if let Some(callee) = callee_vreg {
-                o.raw(Operand::Use(callee, Constraint::AnyReg));
+                o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
             }
             for (v, p) in reg_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             // The call terminates the block; results are defined at the head of the
             // normal-edge block, the exception at the head of the unwind-edge block.
@@ -350,17 +355,17 @@ impl Lower<'_> {
 
         let mut o = OpList::default();
         if let Some(callee) = callee_vreg {
-            o.raw(Operand::Use(callee, Constraint::AnyReg));
+            o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
         }
         for (v, p) in reg_uses {
-            o.raw(use_fixed(v, p));
+            o.push_unbounded(use_fixed(v, p));
         }
 
         let mut results: Vec<VReg> = Vec::new();
         for regs in &rets {
             for &p in regs {
                 let v = self.new_vreg_for_preg(p);
-                o.raw(def_fixed(v, p));
+                o.push_unbounded(def_fixed(v, p));
                 results.push(v);
             }
         }
@@ -423,3 +428,6 @@ impl Lower<'_> {
         Ok(canon)
     }
 }
+
+#[cfg(test)]
+mod tests;

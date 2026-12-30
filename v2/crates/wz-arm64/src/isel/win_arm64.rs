@@ -280,7 +280,7 @@ impl Lower<'_> {
                 // On Windows ARM64, a catch funclet returns the continuation PC in `x0`.
                 let addr = self.sym_addr(enclosing_sym, i64::from(target_off), false);
                 let mut o = OpList::default();
-                o.raw(use_fixed(addr, px(0)));
+                o.push_unbounded(use_fixed(addr, px(0)));
                 self.emit(MKind::Ret, o);
                 Ok(())
             }
@@ -315,10 +315,10 @@ impl Lower<'_> {
         if succs.len() <= 1 {
             let mut o = OpList::default();
             if let Some(callee) = callee_vreg {
-                o.raw(Operand::Use(callee, Constraint::AnyReg));
+                o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
             }
             for (v, p) in reg_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             let mut results = Vec::new();
             for regs in &rets {
@@ -328,7 +328,7 @@ impl Lower<'_> {
                     } else {
                         self.new_g()
                     };
-                    o.raw(def_fixed(v, p));
+                    o.push_unbounded(def_fixed(v, p));
                     results.push(v);
                 }
             }
@@ -350,10 +350,10 @@ impl Lower<'_> {
             let unwind_m = succs[1];
             let mut o = OpList::default();
             if let Some(callee) = callee_vreg {
-                o.raw(Operand::Use(callee, Constraint::AnyReg));
+                o.push_unbounded(Operand::Use(callee, Constraint::AnyReg));
             }
             for (v, p) in reg_uses {
-                o.raw(use_fixed(v, p));
+                o.push_unbounded(use_fixed(v, p));
             }
             o.clobbers = Some(clobbers);
             let vinst_idx = self.vc.insts.len() as u32;
