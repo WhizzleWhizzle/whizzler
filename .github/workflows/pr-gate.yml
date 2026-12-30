@@ -1,0 +1,157 @@
+name: PR Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WHIZZLER_TOOLCHAIN: "1.101.0"
+  MAX_PR_FILES: "25"
+
+jobs:
+  pr-file-limit:
+    name: PR File Limit (<= 25 files) & Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      changed_files: ${{ steps.gate.outputs.changed_files }}
+      touches_compiler: ${{ steps.gate.outputs.touches_compiler }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run PR gate self-tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_pr_gate.py'
+
+      - name: Enforce <= 25 changed files and < 2,000 lines/file cap
+        id: gate
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/pr_gate.py \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --max-files "${{ env.MAX_PR_FILES }}"
+
+      - name: Verify docs freshness against baselines
+        run: python3 scripts/bench_gate.py --check-docs
+
+  pr-compiler-bench-gate:
+    name: PR Runtime & Parity Gate (macOS ARM64)
+    needs: pr-file-limit
+    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    runs-on: [self-hosted, macOS, ARM64, whizzler]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview, rust-src
+
+      - name: Build release compiler core, wz-mir plugin, daemon, and conductor
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 build --release -p wz-core --lib --locked
+          cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler --locked
+          cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+
+      - name: Stage and codesign isolated PR binaries
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          PR_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/wz-pr-gate.XXXXXX")"
+          mkdir -p "$PR_HOME/bin" "$PR_HOME/backend" v2/crates/wz-mir/target/release
+          rm -f \
+            "$PR_HOME/bin/whizzler" \
+            "$PR_HOME/bin/whizzlerd-v2" \
+            "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib" \
+            "$PR_HOME/backend/libwhizzler_core.dylib" \
+            v2/crates/wz-mir/target/release/libwhizzler_core.dylib
+          cp target/release/whizzler "$PR_HOME/bin/whizzler"
+          cp v2/crates/wz-mir/target/release/whizzlerd-v2 "$PR_HOME/bin/whizzlerd-v2"
+          cp v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib"
+          cp target/release/libwhizzler_core.dylib "$PR_HOME/backend/libwhizzler_core.dylib"
+          cp target/release/libwhizzler_core.dylib v2/crates/wz-mir/target/release/libwhizzler_core.dylib
+          codesign -s - --force \
+            "$PR_HOME/bin/whizzler" \
+            "$PR_HOME/bin/whizzlerd-v2" \
+            "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib" \
+            "$PR_HOME/backend/libwhizzler_core.dylib" \
+            v2/crates/wz-mir/target/release/libwhizzler_core.dylib
+          echo "whizzler_home=$PR_HOME" >> "$GITHUB_OUTPUT"
+
+      - name: Run Assembly & SIMD kernel parity gate
+        env:
+          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
+          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
+          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
+          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
+        run: python3 bench/assembly
+
+      - name: Run paired200 runtime & parity regression gate
+        env:
+          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
+          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
+          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
+          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP:-/tmp}/pr-gate-paired200.json"
+          python3 bench/paired200 --engines llvm,whizzler --trials 3 --json "$OUT"
+          python3 scripts/pr_gate.py --check-paired200 "$OUT" --min-wins 175 --min-speedup 1.25
+
+      - name: Run systems100 golden-seed verification gate (400/400 checksums)
+        env:
+          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
+          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
+          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
+          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
+        run: python3 bench/systems100 --verify-only --seed 0 17 97 4294967295
+
+      - name: Clean up staged PR binaries
+        if: always() && steps.stage.outputs.whizzler_home != ''
+        run: |
+          "${{ steps.stage.outputs.whizzler_home }}/bin/whizzler" pool shutdown || true
+          rm -rf "${{ steps.stage.outputs.whizzler_home }}"
+
+  pr-gate-verdict:
+    name: PR Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [pr-file-limit, pr-compiler-bench-gate]
+    steps:
+      - name: Verify all PR gate jobs passed
+        run: |
+          set -euo pipefail
+          SIZE_RESULT="${{ needs.pr-file-limit.result }}"
+          BENCH_RESULT="${{ needs.pr-compiler-bench-gate.result }}"
+          echo "pr-file-limit=$SIZE_RESULT"
+          echo "pr-compiler-bench-gate=$BENCH_RESULT"
+          if [ "$SIZE_RESULT" != "success" ]; then
+            echo "::error::PR failed the <= 25 changed-files / hygiene gate."
+            exit 1
+          fi
+          if [ "$BENCH_RESULT" != "success" ] && [ "$BENCH_RESULT" != "skipped" ]; then
+            echo "::error::PR failed the compiler parity & runtime regression gate."
+            exit 1
+          fi
