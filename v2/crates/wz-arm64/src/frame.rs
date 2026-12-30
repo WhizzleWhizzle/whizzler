@@ -34,6 +34,7 @@ use crate::regs::{
 use crate::vcode::{MBase, MBlock, MKind, VCode};
 
 pub(crate) mod guard;
+mod region;
 
 /// Threshold at which the prologue probes the stack (Darwin / Windows / Linux).
 pub const PROBE_THRESHOLD: u64 = 4096;
@@ -41,13 +42,41 @@ pub const PROBE_THRESHOLD: u64 = 4096;
 /// Maximum `locals_size` eligible for a frameless leaf frame (spec 05 §7.2).
 pub const FRAMELESS_MAX_LOCALS: u64 = 1024;
 
-/// Callee-saved shrink-wrapping plan (spec 05 §7.3):
-/// entry block `0` branches to either fast-path `ret_bb` (no prologue/epilogue)
-/// or `slow_bb` (where the full frame prologue is emitted).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Shrink-wrapping plan (spec 05 §7.3): the prologue runs at the head of `slow_bb`, and only
+/// the `framed` blocks have a frame. Every block laid out before `slow_bb` is frameless.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShrinkWrapPlan {
-    pub ret_bb: MBlock,
+    /// Block whose head runs the prologue.
     pub slow_bb: MBlock,
+    /// Per machine block: whether its body runs with the frame up.
+    pub framed: Vec<bool>,
+    /// Frameless blocks entered only from framed blocks: the frame comes down at their head.
+    pub head_teardowns: Vec<MBlock>,
+    /// Framed blocks whose final jump leaves for a frameless block that also has frameless
+    /// predecessors: the frame comes down right before that jump.
+    pub tail_teardowns: Vec<MBlock>,
+}
+
+impl ShrinkWrapPlan {
+    /// Entry block `0` branches either to `ret_bb`, which returns without a frame, or to
+    /// `slow_bb`; every other block runs with the frame up.
+    pub fn early_return(num_blocks: usize, ret_bb: MBlock, slow_bb: MBlock) -> Self {
+        let mut framed = vec![true; num_blocks];
+        framed[0] = false;
+        framed[ret_bb as usize] = false;
+        Self {
+            slow_bb,
+            framed,
+            head_teardowns: Vec::new(),
+            tail_teardowns: Vec::new(),
+        }
+    }
+
+    /// Whether the frame goes up or comes down inside block `b`, so `b` must be emitted.
+    pub(crate) fn changes_frame_in(&self, b: usize) -> bool {
+        let b = b as MBlock;
+        b == self.slow_bb || self.head_teardowns.contains(&b) || self.tail_teardowns.contains(&b)
+    }
 }
 
 /// Final frame layout of one function.
@@ -326,12 +355,33 @@ impl FrameLayout {
             cc,
             CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
         );
-        if is_extended_cc {
-            for op in &l.vcode.ops {
-                if let Operand::CallClobberSet(mask) = *op {
-                    cs = cs.union(mask.intersection(abi_cs));
-                }
+        if l.has_calls && crate::regs::callee_saved_vregs_are_128bit(cc) {
+            for n in 8..=15 {
+                cs.insert(pv(n));
             }
+        }
+        let mut from_call = vec![!l.has_inline_asm; l.vcode.ops.len()];
+        for inst in &l.vcode.insts {
+            if inst.is_call && !matches!(inst.kind, MKind::InlineAsm(_) | MKind::InlineAsmBr(_)) {
+                let start = inst.ops_start as usize;
+                from_call[start..start + usize::from(inst.ops_len)].fill(true);
+            }
+        }
+        for (op, &from_call) in l.vcode.ops.iter().zip(&from_call) {
+            if let Operand::CallClobberSet(mask) = *op {
+                let mut destroyed = mask.intersection(abi_cs);
+                if from_call
+                    && !mask.contains(px(19))
+                    && !crate::regs::callee_saved_vregs_are_128bit(cc)
+                {
+                    for n in 8..=15 {
+                        destroyed.remove(pv(n));
+                    }
+                }
+                cs = cs.union(destroyed);
+            }
+        }
+        if is_extended_cc {
             if abi_cs.contains(pv(31))
                 && (l.has_calls
                     || l.has_inline_asm
@@ -352,6 +402,10 @@ impl FrameLayout {
             for p in ret_regs.iter() {
                 cs.remove(p);
             }
+        }
+
+        if cc == CallingConv::PreserveNone {
+            cs = cs.intersection(abi_cs);
         }
 
         let mut gpr_pairs: Vec<(u8, u8)> = CSR_GPR_PAIRS
@@ -433,7 +487,6 @@ impl FrameLayout {
         };
 
         if !matches!(opt_level, wz_target::OptLevel::None | wz_target::OptLevel::Less)
-            && !is_cold
             && !is_extended_cc
             && !layout.frameless
             && layout.sve.is_empty()
@@ -446,10 +499,26 @@ impl FrameLayout {
             && !layout.needs_probe()
             && l.landing_pads.is_empty()
         {
-            layout.shrink_wrap = compute_shrink_wrap(&l.vcode, alloc);
+            let region = if opt_level == wz_target::OptLevel::Aggressive && layout.csr_size == 0 {
+                region::plan(l, alloc)
+            } else {
+                None
+            };
+            layout.shrink_wrap = region
+                .or_else(|| (!is_cold).then(|| compute_shrink_wrap(&l.vcode, alloc)).flatten());
         }
 
         layout
+    }
+
+    /// Whether shrink-wrapping puts the frame up or takes it down inside block `b`.
+    pub(crate) fn changes_frame_in(&self, b: usize) -> bool {
+        self.shrink_wrap.as_ref().is_some_and(|sw| sw.changes_frame_in(b))
+    }
+
+    /// Whether the body of block `b` runs with the frame up.
+    pub(crate) fn is_framed(&self, b: usize) -> bool {
+        self.shrink_wrap.as_ref().is_none_or(|sw| sw.framed[b])
     }
 
     /// Returns `true` when this layout saves non-standard CSRs (`x9..=x15`, odd single GPR,
@@ -556,7 +625,7 @@ fn compute_shrink_wrap(vc: &VCode, alloc: &AllocOutput) -> Option<ShrinkWrapPlan
         if !block_is_shrink_wrap_clean(vc, alloc, ret_bb) {
             continue;
         }
-        return Some(ShrinkWrapPlan { ret_bb, slow_bb });
+        return Some(ShrinkWrapPlan::early_return(vc.blocks.len(), ret_bb, slow_bb));
     }
     None
 }
@@ -809,7 +878,9 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(rows[sw.ret_bb_range.0 as usize / 4], (31, 0));
+            for r in &sw.unframed_ranges {
+                assert_eq!(rows.get(r.restored as usize / 4), Some(&(31, 0)));
+            }
             for (_, end) in sw.slow_epilog_ranges {
                 let ret = end as usize / 4 - 1;
                 assert_eq!(u32::from_le_bytes(words[ret]), 0xd65f_03c0);
@@ -1018,10 +1089,7 @@ mod tests {
         assert_eq!(layout.locals_size, 16);
         assert_eq!(
             layout.shrink_wrap,
-            Some(ShrinkWrapPlan {
-                ret_bb: 1,
-                slow_bb: 2,
-            })
+            Some(ShrinkWrapPlan::early_return(3, 1, 2))
         );
 
         let out = emit_function_with_opt(&mi, &l, &alloc, &layout, false, 0, OptLevel::Aggressive)
@@ -1030,5 +1098,96 @@ mod tests {
         assert!(sw.slow_prolog_offset > 0);
         let cfi = crate::unwind::shrink_wrap_cfi(&layout, &sw);
         assert!(cfi.iter().any(|op| matches!(op, CfiOp::DefCfaOffset(32))));
+    }
+
+    #[test]
+    fn a_call_does_not_save_vector_registers_whose_low_halves_the_callee_preserves() {
+        let layout_for = |clobbers: PRegSet, has_inline_asm: bool| {
+            let mut vcode = VCode::default();
+            vcode.ops.push(Operand::CallClobberSet(clobbers));
+            let lowered = Lowered {
+                vcode,
+                frame_objs: Vec::new(),
+                out_args: 0,
+                landing_pads: Vec::new(),
+                itanium_personality: None,
+                itanium_landing_pads: Vec::new(),
+                has_calls: true,
+                has_inline_asm,
+                force_fp: false,
+                is_naked: false,
+            };
+            FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs)
+        };
+        let ordinary = PRegSet::from_slice(&[px(0), pv(8), pv(9), pv(15), pv(20)]);
+        assert!(layout_for(ordinary, false).fpr_pairs.is_empty());
+        assert!(!layout_for(ordinary, true).fpr_pairs.is_empty());
+        let preserve_none = PRegSet::from_slice(&[px(0), px(19), pv(8), pv(9)]);
+        assert_eq!(layout_for(preserve_none, false).fpr_pairs, [(8, 9)]);
+    }
+
+    #[test]
+    fn inline_asm_elsewhere_does_not_make_a_call_save_vector_registers() {
+        let inst = |kind: MKind, ops_start: u32, is_call: bool| crate::vcode::VInst {
+            kind,
+            ops_start,
+            ops_len: 1,
+            is_call,
+            move_dst: crate::vcode::VInst::NO_MOVE,
+            move_src: crate::vcode::VInst::NO_MOVE,
+            ir_inst: None,
+        };
+        let layout_for = |asm_clobbers: PRegSet| {
+            let mut vcode = VCode::default();
+            let called = PRegSet::from_slice(&[px(0), pv(8), pv(9), pv(15)]);
+            vcode.ops.push(Operand::CallClobberSet(called));
+            vcode.ops.push(Operand::CallClobberSet(asm_clobbers));
+            vcode.insts.push(inst(MKind::Call { tgt: crate::vcode::CallTgt::Reg }, 0, true));
+            let asm = crate::vcode::InlineAsmData {
+                steps: Vec::new(),
+                label_count: 0,
+                pure_asm: false,
+                nomem: false,
+                may_unwind: false,
+                noreturn: false,
+            };
+            vcode.insts.push(inst(MKind::InlineAsm(Box::new(asm)), 1, true));
+            let lowered = Lowered {
+                vcode,
+                frame_objs: Vec::new(),
+                out_args: 0,
+                landing_pads: Vec::new(),
+                itanium_personality: None,
+                itanium_landing_pads: Vec::new(),
+                has_calls: true,
+                has_inline_asm: true,
+                force_fp: false,
+                is_naked: false,
+            };
+            FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs)
+        };
+        assert!(layout_for(PRegSet::from_slice(&[px(0)])).fpr_pairs.is_empty());
+        assert_eq!(layout_for(PRegSet::from_slice(&[pv(9)])).fpr_pairs, [(8, 9)]);
+    }
+
+    #[test]
+    fn registers_an_asm_block_clobbers_are_saved() {
+        let mut vcode = VCode::default();
+        vcode.ops.push(Operand::CallClobberSet(PRegSet::from_slice(&[px(0), px(21), px(28), pv(9), pv(20)])));
+        let lowered = Lowered {
+            vcode,
+            frame_objs: Vec::new(),
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: false,
+            has_inline_asm: true,
+            force_fp: false,
+            is_naked: false,
+        };
+        let layout = FrameLayout::compute(&lowered, &AllocOutput::default(), Os::MacOs);
+        assert_eq!(layout.gpr_pairs, [(21, 22), (27, 28)]);
+        assert_eq!(layout.fpr_pairs, [(8, 9)]);
     }
 }

@@ -227,6 +227,32 @@ impl Lower<'_> {
         d
     }
 
+    /// Whether `a + b` equals `a | b` because `a` is masked clear of the constant `b`, and only
+    /// the logical form can hold `b` as an immediate.
+    fn is_carry_free_logic_imm(&self, a: ValueId, b: ValueId, size: Size) -> bool {
+        let Some(c) = self.const_int(b) else {
+            return false;
+        };
+        let bits = if size == Size::W { u64::from(u32::MAX) } else { u64::MAX };
+        let c = c as u64 & bits;
+        if addsub_imm(c).is_some()
+            || addsub_imm(c.wrapping_neg() & bits).is_some()
+            || crate::enc::BitmaskImm::new(c, size).is_none()
+        {
+            return false;
+        }
+        let Some(masked) = self.def_inst(a) else {
+            return false;
+        };
+        masked.op == Opcode::And
+            && self
+                .f
+                .inst_raw_operands(masked)
+                .iter()
+                .filter_map(|&v| self.const_int(ValueId::new(v)))
+                .any(|mask| mask as u64 & c == 0)
+    }
+
     fn logic(&mut self, op: LogicOp, imm_op: LogicImmOp, size: Size, a: VReg, b: ValueId) -> Result<VReg, CodegenError> {
         if let Some(c) = self.const_int(b) {
             let c = c as u64 & if size == Size::W { 0xffff_ffff } else { u64::MAX };
@@ -412,6 +438,9 @@ impl Lower<'_> {
         let size = sz(bits);
         let ra = self.reg(a)?;
         let r = match op {
+            Opcode::Add if self.is_carry_free_logic_imm(a, b, size) => {
+                self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?
+            }
             Opcode::Add => {
                 let t = self.addsub(AddSubOp::Add, size, ra, b)?;
                 if self.is_low_bits_only(res) {
@@ -1563,6 +1592,65 @@ impl Lower<'_> {
     }
 
     /// Emits flag-setting instructions for `a <pred> b`; returns the condition.
+    /// Compares `x - low <u count` as `x - (low + count) >=u -count` when `low` needs a register of
+    /// its own and `low + count` is an immediate, as for a range of tags that ends at `0x8000`.
+    fn offset_range_flags(
+        &mut self,
+        bb: BlockId,
+        pred: ICmpPred,
+        offset: ValueId,
+        count: ValueId,
+        bits: u8,
+    ) -> Result<Option<Cond>, CodegenError> {
+        if self.is_o0
+            || !matches!(pred, ICmpPred::Ult | ICmpPred::Uge)
+            || !matches!(bits, 32 | 64)
+            || !self.is_single_use_in_block(offset, bb)
+        {
+            return Ok(None);
+        }
+        let width_mask = if bits == 32 { u64::from(u32::MAX) } else { u64::MAX };
+        let Some(count) = self.const_int(count).filter(|count| (1..4096).contains(count)) else {
+            return Ok(None);
+        };
+        let Some(def) = self.def_inst(offset) else {
+            return Ok(None);
+        };
+        let ops = self.f.inst_raw_operands(def);
+        if ops.len() != 2 || !matches!(def.op, Opcode::Sub | Opcode::Add) {
+            return Ok(None);
+        }
+        let (source, amount) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        let Some(amount) = self.ir_const_int(amount) else {
+            return Ok(None);
+        };
+        let low = if def.op == Opcode::Sub { amount as u64 } else { (amount as u64).wrapping_neg() };
+        let low = low & width_mask;
+        let end = low.wrapping_add(count as u64) & width_mask;
+        let Some((imm12, shift12)) = addsub_imm(end) else {
+            return Ok(None);
+        };
+        if self.is_fused(source)
+            || addsub_imm(low).is_some()
+            || addsub_imm(low.wrapping_neg() & width_mask).is_some()
+        {
+            return Ok(None);
+        }
+        let size = sz(bits);
+        let source = self.reg(source)?;
+        let shifted = self.new_g();
+        self.real(|o| A64Inst::AddSubImm {
+            op: AddSubOp::Sub,
+            size,
+            rd: o.dg(shifted),
+            rn: o.ug(source),
+            imm12,
+            lsl12: shift12,
+        });
+        self.real(|o| A64Inst::cmn_imm(size, o.ug(shifted), count as u16));
+        Ok(Some(if pred == ICmpPred::Ult { Cond::Hs } else { Cond::Lo }))
+    }
+
     pub(crate) fn icmp_flags(&mut self, pred: ICmpPred, a: ValueId, b: ValueId) -> Result<Cond, CodegenError> {
         let bb = self.cur_ir();
         // Fast 4-bit-per-lane `shrn` movemask zero check: `ICmp(Eq|Ne, movemask(v16i8_cmp), 0)`.
@@ -1638,6 +1726,9 @@ impl Lower<'_> {
             && self.try_upgrade_last_addsub_to_flag_setting(bb, a, bits)
         {
             return Ok(pred_cond(pred));
+        }
+        if let Some(cond) = self.offset_range_flags(bb, pred, a, b, bits)? {
+            return Ok(cond);
         }
         let signed = matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge);
         let allow_cmn = signed || (matches!(pred, ICmpPred::Eq | ICmpPred::Ne) && matches!(bits, 32 | 64));
@@ -3905,6 +3996,8 @@ impl Lower<'_> {
 
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
     ///
+    /// - A constant range and one value up to 31 beside it: see [`Self::emit_range_and_single`].
+    ///
     /// - Contiguous constant range (`mask == full_span_mask`):
     ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
     /// - Sparse constant or register bitmask (shifted to `min_k = 0` when `min_k + span <= 63`):
@@ -3916,14 +4009,10 @@ impl Lower<'_> {
         let rx = self.reg(bm.x)?;
         let size = sz(bm.bits);
         let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
-        let is_full_span = bm.mask_reg.is_none() && {
-            let full_span_mask = if bm.exclusive_span {
-                u64::MAX >> (64 - bm.span)
-            } else {
-                u64::MAX >> (63 - bm.span)
-            };
-            bm.mask == full_span_mask
-        };
+        if let Some(set) = bm.range_and_single() {
+            return Ok(self.emit_range_and_single(rx, size, set));
+        }
+        let is_full_span = bm.is_full_span();
         let (eff_min_k, eff_span, eff_mask) = if is_full_span {
             (bm.min_k, bm.span, bm.mask)
         } else {

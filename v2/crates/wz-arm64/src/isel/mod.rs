@@ -15,6 +15,8 @@
 pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
+mod bit_sets;
+mod bool_bit;
 mod call;
 mod ccmp;
 mod f128;
@@ -32,6 +34,7 @@ mod simd_lane;
 pub(crate) mod sve;
 mod tls;
 mod variadic;
+mod word_copies;
 pub(crate) mod win_arm64;
 
 pub(crate) use simd::match_vec_movi_bytes;
@@ -380,6 +383,10 @@ pub(crate) struct Lower<'a> {
     /// basic block start; reused only after scanning `self.vc.insts[vc_len..]` to confirm
     /// every intervening instruction strictly preserves NZCV.
     pub(crate) live_flags_state: Option<(ValueId, Cond, usize)>,
+    /// Registers in which calls and tail calls pass 32-bit arguments, by instruction index.
+    pub(crate) word_args: Vec<(u32, PReg)>,
+    /// The cleared copies of zero-extended arguments narrower than 32 bits.
+    pub(crate) narrow_args: Vec<VReg>,
     /// Active Windows ARM64 MSVC SEH lowering mode (`None` for normal/Itanium functions).
     pub(crate) seh: Option<SehLowerMode>,
 }
@@ -673,6 +680,8 @@ pub(crate) fn lower_function_core(
         vec_struct_stores: FxHashMap::default(),
         fused_void_insts: crate::FxHashSet::default(),
         live_flags_state: None,
+        word_args: Vec::new(),
+        narrow_args: Vec::new(),
         seh,
     };
     l.has_v128 = function_has_v128(f);
@@ -708,6 +717,7 @@ pub(crate) fn lower_function_core(
         return Err(err);
     }
     if !fast_o0 {
+        word_copies::forward_word_copies(&mut l.vc, &l.word_args, &l.narrow_args);
         l.vc.eliminate_dead_insts();
         select_opt::reorder_cset_after_csel(&mut l.vc);
     }
@@ -1266,16 +1276,8 @@ impl<'a> Lower<'a> {
                             && self.ty(inst.result) == TypeId::I1
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), inst)
                         {
-                            if bm.mask_reg.is_none() {
-                                let full_span_mask = if bm.exclusive_span {
-                                    u64::MAX >> (64 - bm.span)
-                                } else {
-                                    u64::MAX >> (63 - bm.span)
-                                };
-                                if bm.mask != full_span_mask {
-                                    let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                    record_imm(eff_mask, Size::X, true);
-                                }
+                            if let Some(mask) = bm.table_constant() {
+                                record_imm(mask, Size::X, true);
                             }
                             continue;
                         }
@@ -1431,17 +1433,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Select if ops.len() >= 3 => {
@@ -1452,17 +1446,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Store if ops.len() >= 2 => {
@@ -1574,6 +1560,11 @@ impl<'a> Lower<'a> {
                         if ops.len() == 1
                             && self.ty(ValueId::new(ops[0])) == TypeId::I32
                             && self.use_count(ValueId::new(ops[0])) == 1 => {}
+                    // `lsr`/`asr`/`ubfx`/`sbfx` on W registers ignore bits 63:32.
+                    Opcode::LShr | Opcode::AShr
+                        if ops.len() == 2
+                            && self.ty(inst.result) == TypeId::I32
+                            && self.ir_const_int(ValueId::new(ops[1])).is_some() => {}
                     Opcode::Store if ops.len() >= 2 => {
                         // Only the pointer needs all 64 bits for a narrow store.
                         let ptr = ValueId::new(ops[0]);
@@ -3012,6 +3003,9 @@ impl<'a> Lower<'a> {
                 if self.ty(v(0)).is_vec() {
                     return self.lower_vec_icmp(pred, v(0), v(1), res);
                 }
+                if self.try_lower_bit_test_value(inst)? {
+                    return Ok(());
+                }
                 let cond = self.icmp_flags(pred, v(0), v(1))?;
                 let d = self.cset(cond);
                 self.set1(res, d);
@@ -3414,6 +3408,9 @@ impl<'a> Lower<'a> {
         let (tm, em) = (self.edge(then_b), self.edge(else_b));
         if self.is_fused(cond) {
             let def = self.def_inst(cond).expect("fused branch condition");
+            if self.try_lower_bool_bit_branch(def, tm, em)? {
+                return Ok(());
+            }
             if def.op == Opcode::ICmp {
                 let bb = self.cur_ir();
                 let dops = self.f.inst_raw_operands(def);
@@ -3540,6 +3537,13 @@ impl<'a> Lower<'a> {
                 },
                 OpList::default(),
             );
+            return Ok(());
+        }
+        if self.use_count(cond) == 1
+            && self.in_block(cond, self.cur_ir())
+            && let Some(def) = self.def_inst(cond)
+            && self.try_lower_bool_bit_branch(def, tm, em)?
+        {
             return Ok(());
         }
         let cond = self.strip_brbit0_src(cond);
@@ -5507,6 +5511,50 @@ mod tests {
         );
     }
 
+    fn load_displacements_below_a_shared_pointer(below: i64) -> Vec<i64> {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "fields_of_the_last_element",
+            vec![TypeId::PTR],
+            vec![TypeId::I64],
+            CallingConv::Aapcs64,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let back = fb.const_int(TypeId::I64, u128::from(below.wrapping_neg() as u64));
+            let last = fb.ptr_offset(fb.param(0), back);
+            let eight = fb.const_int(TypeId::I64, 8);
+            let second = fb.ptr_offset(last, eight);
+            let a = fb.load(last, TypeId::I64, 8);
+            let b = fb.load(second, TypeId::I64, 8);
+            let out = fb.add(a, b);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let (lowered, _) = compile_and_lower(&mb.finish());
+        let mut offsets: Vec<i64> = lowered
+            .vcode
+            .insts
+            .iter()
+            .filter_map(|vi| match vi.kind {
+                MKind::Mem { load: true, off, .. } => Some(off),
+                _ => None,
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets
+    }
+
+    #[test]
+    fn a_shared_pointer_a_short_way_down_folds_into_every_access() {
+        assert_eq!(load_displacements_below_a_shared_pointer(48), [-48, -40]);
+        assert_eq!(load_displacements_below_a_shared_pointer(256), [-256, -248]);
+        assert_ne!(load_displacements_below_a_shared_pointer(512), [-512, -504]);
+    }
+
     #[test]
     fn magic_mul_32_fuses_umull_lsr_and_hoists_loop_magic_consts() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
@@ -5604,6 +5652,60 @@ mod tests {
             !hdr_consts.contains(&0xcccc_cccd) && !hdr_consts.contains(&0x1999_9999_9999_9999),
             "loop header must not re-materialize hoisted constants: {hdr_consts:#x?}"
         );
+    }
+
+    /// Counts `mov wD, wS` in `f(x: i32) -> i64`, whose body `build` returns the result.
+    fn word_moves(build: impl Fn(&mut FunctionBuilder<'_>, ValueId) -> ValueId) -> usize {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = wz_ir::ModuleBuilder::new(target);
+        let returns = vec![TypeId::I64];
+        let fid = mb.declare_function("fields", vec![TypeId::I32], returns, CallingConv::Aapcs64);
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let x = fb.param(0);
+        let result = build(&mut fb, x);
+        fb.ret(&[result]);
+        fb.finish();
+        let (lowered, _) = compile_and_lower(&mb.finish());
+        let insts = lowered.vcode.insts.iter();
+        insts
+            .filter(|vi| {
+                matches!(
+                    vi.kind,
+                    MKind::Real(A64Inst::LogicalShifted { size: Size::W, rn: Gpr::ZR, .. })
+                )
+            })
+            .count()
+    }
+
+    fn word_shift(fb: &mut FunctionBuilder<'_>, op: Opcode, x: ValueId, amount: u128) -> ValueId {
+        let amount = fb.const_int(TypeId::I32, amount);
+        fb.binop(op, wz_ir::InstFlags::NONE, x, amount)
+    }
+
+    #[test]
+    fn fields_of_a_word_parameter_need_no_extension() {
+        let moves = word_moves(|fb, x| {
+            let mask = fb.const_int(TypeId::I32, 0xff);
+            let middle = word_shift(fb, Opcode::LShr, x, 16);
+            let middle = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, middle, mask);
+            let top = word_shift(fb, Opcode::AShr, x, 24);
+            let both = fb.binop(Opcode::Xor, wz_ir::InstFlags::NONE, middle, top);
+            fb.cast(Opcode::ZExt, both, TypeId::I64)
+        });
+        assert_eq!(moves, 0);
+    }
+
+    #[test]
+    fn widening_a_word_parameter_extends_it() {
+        let moves = word_moves(|fb, x| {
+            let top = word_shift(fb, Opcode::LShr, x, 24);
+            let top = fb.cast(Opcode::ZExt, top, TypeId::I64);
+            let wide = fb.cast(Opcode::ZExt, x, TypeId::I64);
+            fb.add(top, wide)
+        });
+        assert!(moves > 0);
     }
 
     #[test]

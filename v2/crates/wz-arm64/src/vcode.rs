@@ -531,6 +531,8 @@ pub struct VCode {
     pub pinned_mblocks: Vec<MBlock>,
     /// When `true`, `emit` populates per-machine-block byte offsets for SEH `CatchRet`.
     pub record_block_offsets: bool,
+    /// Whether a spill may be stored at several rarely run places instead of at the definition.
+    pub sink_spills: bool,
 }
 
 impl VCode {
@@ -944,7 +946,7 @@ impl VCode {
     }
 }
 
-fn is_dce_safe_kind(kind: &MKind) -> bool {
+pub(crate) fn is_dce_safe_kind(kind: &MKind) -> bool {
     match kind {
         MKind::Const { .. }
         | MKind::FConst { .. }
@@ -1062,6 +1064,12 @@ impl MachineFunc for VCode {
     fn loop_depth(&self, block: Block) -> u32 {
         let b = &self.blocks[block.index()];
         if b.cold { 0 } else { b.loop_depth }
+    }
+    fn is_cold(&self, block: Block) -> bool {
+        self.blocks[block.index()].cold
+    }
+    fn may_sink_spills(&self) -> bool {
+        self.sink_spills
     }
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]
