@@ -141,6 +141,121 @@ class PrGateTests(unittest.TestCase):
             bad_errs = pr_gate.check_paired200_report(bad)[0]
             self.assertEqual(len(bad_errs), 2)
 
+    def test_assembly_systems100_and_crates_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Assembly SIMD kernel gate
+            asm_ok = root / "asm_ok.json"
+            asm_bad = root / "asm_bad.json"
+            kernels_ok = {
+                k: {"llvm": {"median_ns": 10000.0}, "whizzler": {"median_ns": 1000.0}}
+                for k in pr_gate.REQUIRED_SIMD_KERNELS
+            }
+            asm_ok.write_text(json.dumps({"checks": 30312, "kernels": kernels_ok}), encoding="utf-8")
+            self.assertEqual(pr_gate.check_assembly_report(asm_ok)[0], [])
+
+            kernels_bad = dict(kernels_ok)
+            kernels_bad["wz_find"] = {"llvm": {"median_ns": 1000.0}, "whizzler": {"median_ns": 950.0}}
+            asm_bad.write_text(json.dumps({"checks": 30312, "kernels": kernels_bad}), encoding="utf-8")
+            self.assertEqual(len(pr_gate.check_assembly_report(asm_bad, min_simd_speedup=1.5)[0]), 1)
+
+            # systems100 geomean gate
+            s100_ok = root / "s100_ok.json"
+            s100_bad = root / "s100_bad.json"
+            s100_ok.write_text(
+                json.dumps(
+                    {
+                        "rows": [
+                            {"case": f"c{i}", "seed": 17, "us": {"llvm": 100.0, "whizzler": 95.0}}
+                            for i in range(100)
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(pr_gate.check_systems100_report(s100_ok, min_geomean=0.95)[0], [])
+            s100_bad.write_text(
+                json.dumps(
+                    {
+                        "rows": [
+                            {"case": f"c{i}", "seed": 17, "us": {"llvm": 80.0, "whizzler": 100.0}}
+                            for i in range(100)
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(len(pr_gate.check_systems100_report(s100_bad, min_geomean=0.90)[0]), 1)
+
+            # Flagship 4 crates compile-time gate (release + debug)
+            crates_rel = root / "crates_rel.json"
+            crates_rel.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            name: {
+                                "cold_release_s": {"cargo": 20.0, "whizzler": 10.0},
+                                "release_replay_s": {"replayed": True},
+                                "llvm_fallbacks": {"release": [], "debug": []},
+                            }
+                            for name in ("serde_json", "ripgrep", "just", "bat")
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                pr_gate.main(
+                    [
+                        "--check-crates",
+                        str(crates_rel),
+                        "--crates-profile",
+                        "release",
+                        "--expected-projects",
+                        "serde_json,ripgrep,just,bat",
+                        "--min-compile-speedup",
+                        "1.35",
+                        "--require-replay",
+                    ]
+                ),
+                0,
+            )
+
+            # Regression + fallback failure in debug
+            crates_dbg_bad = root / "crates_dbg_bad.json"
+            crates_dbg_bad.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            "serde_json": {
+                                "cold_debug_s": {"cargo": 10.0, "whizzler": 12.0},
+                                "llvm_fallbacks": {"release": [], "debug": ["LLVM fallback: x"]},
+                            },
+                            "ripgrep": {
+                                "cold_debug_s": {"cargo": 10.0, "whizzler": 11.0},
+                                "llvm_fallbacks": {"release": [], "debug": []},
+                            },
+                            "just": {
+                                "cold_debug_s": {"cargo": 10.0, "whizzler": 11.0},
+                                "llvm_fallbacks": {"release": [], "debug": []},
+                            },
+                            "bat": {
+                                "cold_debug_s": {"cargo": 10.0, "whizzler": 11.0},
+                                "llvm_fallbacks": {"release": [], "debug": []},
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs_dbg, _ = pr_gate.check_crates_report(
+                crates_dbg_bad,
+                profile="debug",
+                expected_projects=["serde_json", "ripgrep", "just", "bat"],
+                min_speedup=1.0,
+            )
+            self.assertEqual(len(errs_dbg), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

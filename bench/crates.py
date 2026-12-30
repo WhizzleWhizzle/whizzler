@@ -8,6 +8,8 @@ isolated empty `WHIZZLER_HOME` depots per project.
 Usage:
   python bench/crates.py [--projects ripgrep just bat serde_json] [--json out.json]
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -421,16 +423,23 @@ def bench_project(
     sysroot: Path,
     use_kache: bool = False,
     hw_runs: int = 3,
+    profile: str = "both",
 ) -> dict:
-    print(f"\n=== {name} ===", flush=True)
+    print(f"\n=== {name} (profile={profile}) ===", flush=True)
+    do_release = profile in ("both", "release")
+    do_debug = profile in ("both", "debug")
     env_base = base_env(toolchain)
     kache_bin = shutil.which("kache", path=env_base.get("PATH", "")) if use_kache else None
     if use_kache and not kache_bin:
         print("  warning: --kache requested but `kache` not found on PATH", flush=True)
-    # Keep Windows temp workspaces on the repo's drive (avoiding C: space pressure)
+    # Keep Windows temp workspaces on RUNNER_TEMP (CI) or the repo's drive (local)
     # and outside the whizzler Cargo workspace so single-package repos like `bat`
     # don't trip Cargo's parent-workspace discovery.
-    tmp_root = (ROOT.parent / ".whizzler-bench-tmp") if sys.platform == "win32" else None
+    if sys.platform == "win32":
+        runner_tmp = os.environ.get("RUNNER_TEMP")
+        tmp_root = (Path(runner_tmp) / "wz-crates-bench") if runner_tmp else (ROOT.parent / ".whizzler-bench-tmp")
+    else:
+        tmp_root = None
     if tmp_root is not None:
         tmp_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"wz-bench-{name}-", dir=tmp_root, ignore_cleanup_errors=True) as tmp:
@@ -481,156 +490,188 @@ def bench_project(
         rel_args = ["build", "--offline", "--release", *spec["cargo_args"]]
         dbg_args = ["build", "--offline", *spec["cargo_args"]]
 
+        t_c_rel: float | None = None
+        t_w_rel: float | None = None
+        t_w_replay: float | None = None
+        out_replay = ""
+        rel_fallbacks: list[str] = []
+        rel_size_c: float | None = None
+        rel_size_w: float | None = None
+        runtimes = None
+        runtime_hw = None
         t_k_rel = None
         t_k_replay = None
         t_k_dbg = None
 
-        try:
-            # 1. Cold release build
-            t_c_rel, _, _ = run(["cargo", *rel_args], ws_cargo, env_cargo)
-            print(f"  cargo cold release:    {t_c_rel:.2f} s", flush=True)
+        if do_release:
+            try:
+                # 1. Cold release build
+                t_c_rel, _, _ = run(["cargo", *rel_args], ws_cargo, env_cargo)
+                print(f"  cargo cold release:    {t_c_rel:.2f} s", flush=True)
 
-            if kache_bin:
-                kache_rel_cache = td / "kache-rel-cache"
-                kache_rel_rt = td / "kache-rel-rt"
-                kache_rel_cache.mkdir()
-                kache_rel_rt.mkdir()
-                env_k_rel = dict(
-                    env_cargo,
-                    CARGO_BUILD_RUSTC_WRAPPER=kache_bin,
-                    KACHE_CACHE_DIR=str(kache_rel_cache),
-                    KACHE_RUNTIME_DIR=str(kache_rel_rt),
+                if kache_bin:
+                    kache_rel_cache = td / "kache-rel-cache"
+                    kache_rel_rt = td / "kache-rel-rt"
+                    kache_rel_cache.mkdir()
+                    kache_rel_rt.mkdir()
+                    env_k_rel = dict(
+                        env_cargo,
+                        CARGO_BUILD_RUSTC_WRAPPER=kache_bin,
+                        KACHE_CACHE_DIR=str(kache_rel_cache),
+                        KACHE_RUNTIME_DIR=str(kache_rel_rt),
+                    )
+                    try:
+                        t_k_rel, _, _ = run(["cargo", *rel_args], ws_kache, env_k_rel)
+                        print(f"  kache cold release:    {t_k_rel:.2f} s", flush=True)
+                        shutil.rmtree(ws_kache / "target")
+                        t_k_replay, _, _ = run(["cargo", *rel_args], ws_kache, env_k_rel)
+                        print(f"  kache warm replay:     {t_k_replay:.2f} s", flush=True)
+                        shutil.rmtree(ws_kache / "target")
+                    finally:
+                        stop_kache(kache_bin, ws_kache, env_k_rel)
+
+                t_w_rel, out_w_rel, _ = run([wz_bin, *rel_args, *wz_extra], ws_wz, env_wz)
+                rel_fallbacks = llvm_fallbacks(out_w_rel)
+                print(
+                    f"  whizzler cold release: {t_w_rel:.2f} s ({t_c_rel / t_w_rel:.2f}x, "
+                    f"llvm_fallbacks={len(rel_fallbacks)})",
+                    flush=True,
                 )
-                try:
-                    t_k_rel, _, _ = run(["cargo", *rel_args], ws_kache, env_k_rel)
-                    print(f"  kache cold release:    {t_k_rel:.2f} s", flush=True)
-                    shutil.rmtree(ws_kache / "target")
-                    t_k_replay, _, _ = run(["cargo", *rel_args], ws_kache, env_k_rel)
-                    print(f"  kache warm replay:     {t_k_replay:.2f} s", flush=True)
-                    shutil.rmtree(ws_kache / "target")
-                finally:
-                    stop_kache(kache_bin, ws_kache, env_k_rel)
+                for fb in rel_fallbacks[:10]:
+                    print(f"    {fb}", flush=True)
 
-            t_w_rel, out_w_rel, _ = run([wz_bin, *rel_args, *wz_extra], ws_wz, env_wz)
-            rel_fallbacks = llvm_fallbacks(out_w_rel)
-            print(
-                f"  whizzler cold release: {t_w_rel:.2f} s ({t_c_rel / t_w_rel:.2f}x, "
-                f"llvm_fallbacks={len(rel_fallbacks)})",
-                flush=True,
-            )
-            for fb in rel_fallbacks[:10]:
-                print(f"    {fb}", flush=True)
+                bin_c_rel = ws_cargo / "target/release" / f"{spec['bin']}{EXE}"
+                bin_w_rel = ws_wz / "target/release" / f"{spec['bin']}{EXE}"
+                rel_size_c = round(bin_c_rel.stat().st_size / 1e6, 2) if bin_c_rel.exists() else None
+                rel_size_w = round(bin_w_rel.stat().st_size / 1e6, 2) if bin_w_rel.exists() else None
+                print(f"  release size (MB): cargo={rel_size_c}, whizzler={rel_size_w}", flush=True)
 
-            bin_c_rel = ws_cargo / "target/release" / f"{spec['bin']}{EXE}"
-            bin_w_rel = ws_wz / "target/release" / f"{spec['bin']}{EXE}"
-            rel_size_c = round(bin_c_rel.stat().st_size / 1e6, 2) if bin_c_rel.exists() else None
-            rel_size_w = round(bin_w_rel.stat().st_size / 1e6, 2) if bin_w_rel.exists() else None
-            print(f"  release size (MB): cargo={rel_size_c}, whizzler={rel_size_w}", flush=True)
+                if spec["version_cmd"] and bin_w_rel.exists():
+                    _, vout, _ = run([str(bin_w_rel), *spec["version_cmd"]], ws_wz, env_wz)
+                    print(f"  whizzler binary check: {vout.splitlines()[0] if vout else 'ok'}", flush=True)
 
-            if spec["version_cmd"] and bin_w_rel.exists():
-                _, vout, _ = run([str(bin_w_rel), *spec["version_cmd"]], ws_wz, env_wz)
-                print(f"  whizzler binary check: {vout.splitlines()[0] if vout else 'ok'}", flush=True)
+                # Runtime benchmarks before removing release binaries
+                if name == "ripgrep" and bin_c_rel.exists() and bin_w_rel.exists():
+                    std_src = sysroot / "lib/rustlib/src/rust/library"
+                    runtimes = bench_ripgrep_runtime(bin_c_rel, bin_w_rel, std_src, env_base, hw_runs=hw_runs)
+                elif name == "serde_json" and bin_c_rel.exists() and bin_w_rel.exists():
+                    runtimes = bench_serde_json_runtime(bin_c_rel, bin_w_rel, ws_cargo)
+                    runtime_hw = bench_serde_json_hw(bin_c_rel, bin_w_rel, ws_cargo, hw_runs=hw_runs)
 
-            # Runtime benchmarks before removing release binaries
-            runtimes = None
-            runtime_hw = None
-            if name == "ripgrep" and bin_c_rel.exists() and bin_w_rel.exists():
-                std_src = sysroot / "lib/rustlib/src/rust/library"
-                runtimes = bench_ripgrep_runtime(bin_c_rel, bin_w_rel, std_src, env_base, hw_runs=hw_runs)
-            elif name == "serde_json" and bin_c_rel.exists() and bin_w_rel.exists():
-                runtimes = bench_serde_json_runtime(bin_c_rel, bin_w_rel, ws_cargo)
-                runtime_hw = bench_serde_json_hw(bin_c_rel, bin_w_rel, ws_cargo, hw_runs=hw_runs)
-
-            # 2. Clean-tree release replay (rm target)
-            if sys.platform == "win32":
-                # Release any proc-macro DLLs mapped by resident whizzlerd workers before deleting target/.
+                # 2. Clean-tree release replay (rm target)
+                if sys.platform == "win32":
+                    # Release any proc-macro DLLs mapped by resident whizzlerd workers before deleting target/.
+                    stop_daemon(wz_bin, ws_wz, env_wz)
+                shutil.rmtree(ws_wz / "target")
+                t_w_replay, out_replay, _ = run([wz_bin, *rel_args, *wz_extra], ws_wz, env_wz)
+                print(
+                    f"  whizzler release replay: {t_w_replay:.2f} s "
+                    f"(replayed={tree_restored(out_replay)}, {t_c_rel / t_w_replay:.1f}x vs cargo)",
+                    flush=True,
+                )
+            finally:
                 stop_daemon(wz_bin, ws_wz, env_wz)
-            shutil.rmtree(ws_wz / "target")
-            t_w_replay, out_replay, _ = run([wz_bin, *rel_args, *wz_extra], ws_wz, env_wz)
-            print(
-                f"  whizzler release replay: {t_w_replay:.2f} s "
-                f"(replayed={tree_restored(out_replay)}, {t_c_rel / t_w_replay:.1f}x vs cargo)",
-                flush=True,
-            )
-        finally:
-            stop_daemon(wz_bin, ws_wz, env_wz)
 
-        # 3. Cold debug build (fresh WHIZZLER_HOME / KACHE_CACHE_DIR so caches are empty)
-        shutil.rmtree(ws_cargo / "target")
-        shutil.rmtree(ws_wz / "target")
-        home_wz_dbg = td / "whizzler-home-dbg"
-        env_wz_dbg = dict(env_base, WHIZZLER_HOME=str(home_wz_dbg), CARGO_NET_OFFLINE="true", **extra_env)
-        if "WHIZZLER_CORE_LIB" in env_wz:
-            env_wz_dbg["WHIZZLER_CORE_LIB"] = env_wz["WHIZZLER_CORE_LIB"]
-        run(deploy_cmd, ws_wz, env_wz_dbg)
-        wz_bin_dbg = str(home_wz_dbg / "bin" / f"whizzler{EXE}")
-        env_wz_dbg["PATH"] = os.pathsep.join([str(home_wz_dbg / "bin"), env_wz_dbg["PATH"]])
+        t_c_dbg: float | None = None
+        t_w_dbg: float | None = None
+        dbg_fallbacks: list[str] = []
+        dbg_size_c: float | None = None
+        dbg_size_w: float | None = None
 
-        try:
-            t_c_dbg, _, _ = run(["cargo", *dbg_args], ws_cargo, env_cargo)
-            print(f"  cargo cold debug:      {t_c_dbg:.2f} s", flush=True)
-            if kache_bin:
-                kache_dbg_cache = td / "kache-dbg-cache"
-                kache_dbg_rt = td / "kache-dbg-rt"
-                kache_dbg_cache.mkdir()
-                kache_dbg_rt.mkdir()
-                env_k_dbg = dict(
-                    env_cargo,
-                    CARGO_BUILD_RUSTC_WRAPPER=kache_bin,
-                    KACHE_CACHE_DIR=str(kache_dbg_cache),
-                    KACHE_RUNTIME_DIR=str(kache_dbg_rt),
+        if do_debug:
+            # 3. Cold debug build (fresh WHIZZLER_HOME / KACHE_CACHE_DIR so caches are empty)
+            if (ws_cargo / "target").exists():
+                shutil.rmtree(ws_cargo / "target")
+            if (ws_wz / "target").exists():
+                shutil.rmtree(ws_wz / "target")
+            home_wz_dbg = td / "whizzler-home-dbg"
+            env_wz_dbg = dict(env_base, WHIZZLER_HOME=str(home_wz_dbg), CARGO_NET_OFFLINE="true", **extra_env)
+            if "WHIZZLER_CORE_LIB" in env_wz:
+                env_wz_dbg["WHIZZLER_CORE_LIB"] = env_wz["WHIZZLER_CORE_LIB"]
+            run(deploy_cmd, ws_wz, env_wz_dbg)
+            wz_bin_dbg = str(home_wz_dbg / "bin" / f"whizzler{EXE}")
+            env_wz_dbg["PATH"] = os.pathsep.join([str(home_wz_dbg / "bin"), env_wz_dbg["PATH"]])
+
+            try:
+                t_c_dbg, _, _ = run(["cargo", *dbg_args], ws_cargo, env_cargo)
+                print(f"  cargo cold debug:      {t_c_dbg:.2f} s", flush=True)
+                if kache_bin:
+                    kache_dbg_cache = td / "kache-dbg-cache"
+                    kache_dbg_rt = td / "kache-dbg-rt"
+                    kache_dbg_cache.mkdir()
+                    kache_dbg_rt.mkdir()
+                    env_k_dbg = dict(
+                        env_cargo,
+                        CARGO_BUILD_RUSTC_WRAPPER=kache_bin,
+                        KACHE_CACHE_DIR=str(kache_dbg_cache),
+                        KACHE_RUNTIME_DIR=str(kache_dbg_rt),
+                    )
+                    try:
+                        t_k_dbg, _, _ = run(["cargo", *dbg_args], ws_kache, env_k_dbg)
+                        print(f"  kache cold debug:      {t_k_dbg:.2f} s", flush=True)
+                    finally:
+                        stop_kache(kache_bin, ws_kache, env_k_dbg)
+                t_w_dbg, out_w_dbg, _ = run([wz_bin_dbg, *dbg_args, *wz_extra], ws_wz, env_wz_dbg)
+                dbg_fallbacks = llvm_fallbacks(out_w_dbg)
+                print(
+                    f"  whizzler cold debug:   {t_w_dbg:.2f} s ({t_c_dbg / t_w_dbg:.2f}x, "
+                    f"llvm_fallbacks={len(dbg_fallbacks)})",
+                    flush=True,
                 )
-                try:
-                    t_k_dbg, _, _ = run(["cargo", *dbg_args], ws_kache, env_k_dbg)
-                    print(f"  kache cold debug:      {t_k_dbg:.2f} s", flush=True)
-                finally:
-                    stop_kache(kache_bin, ws_kache, env_k_dbg)
-            t_w_dbg, out_w_dbg, _ = run([wz_bin_dbg, *dbg_args, *wz_extra], ws_wz, env_wz_dbg)
-            dbg_fallbacks = llvm_fallbacks(out_w_dbg)
-            print(
-                f"  whizzler cold debug:   {t_w_dbg:.2f} s ({t_c_dbg / t_w_dbg:.2f}x, "
-                f"llvm_fallbacks={len(dbg_fallbacks)})",
-                flush=True,
-            )
-            for fb in dbg_fallbacks[:10]:
-                print(f"    {fb}", flush=True)
-        finally:
-            stop_daemon(wz_bin_dbg, ws_wz, env_wz_dbg)
+                for fb in dbg_fallbacks[:10]:
+                    print(f"    {fb}", flush=True)
+            finally:
+                stop_daemon(wz_bin_dbg, ws_wz, env_wz_dbg)
 
-        bin_c_dbg = ws_cargo / "target/debug" / f"{spec['bin']}{EXE}"
-        bin_w_dbg = ws_wz / "target/debug" / f"{spec['bin']}{EXE}"
-        dbg_size_c = round(bin_c_dbg.stat().st_size / 1e6, 2) if bin_c_dbg.exists() else None
-        dbg_size_w = round(bin_w_dbg.stat().st_size / 1e6, 2) if bin_w_dbg.exists() else None
-        print(f"  debug size (MB): cargo={dbg_size_c}, whizzler={dbg_size_w}", flush=True)
+            bin_c_dbg = ws_cargo / "target/debug" / f"{spec['bin']}{EXE}"
+            bin_w_dbg = ws_wz / "target/debug" / f"{spec['bin']}{EXE}"
+            dbg_size_c = round(bin_c_dbg.stat().st_size / 1e6, 2) if bin_c_dbg.exists() else None
+            dbg_size_w = round(bin_w_dbg.stat().st_size / 1e6, 2) if bin_w_dbg.exists() else None
+            print(f"  debug size (MB): cargo={dbg_size_c}, whizzler={dbg_size_w}", flush=True)
+            if spec["version_cmd"] and bin_w_dbg.exists():
+                _, vout, _ = run([str(bin_w_dbg), *spec["version_cmd"]], ws_wz, env_wz_dbg)
+                print(f"  whizzler debug binary check: {vout.splitlines()[0] if vout else 'ok'}", flush=True)
 
         return {
             "name": name,
             "ref": ref,
             "crates": crates,
-            "cold_release_s": {
-                "cargo": round(t_c_rel, 2),
-                "kache": round(t_k_rel, 2) if t_k_rel is not None else None,
-                "whizzler": round(t_w_rel, 2),
-                "speedup": round(t_c_rel / t_w_rel, 2),
-                "speedup_vs_kache": round(t_k_rel / t_w_rel, 2) if t_k_rel is not None else None,
-            },
-            "release_replay_s": {
-                "cargo": round(t_c_rel, 2),
-                "kache": round(t_k_replay, 2) if t_k_replay is not None else None,
-                "whizzler": round(t_w_replay, 2),
-                "speedup": round(t_c_rel / t_w_replay, 1),
-                "speedup_vs_kache": round(t_k_replay / t_w_replay, 1) if t_k_replay is not None else None,
-                "replayed": tree_restored(out_replay),
-            },
-            "cold_debug_s": {
-                "cargo": round(t_c_dbg, 2),
-                "kache": round(t_k_dbg, 2) if t_k_dbg is not None else None,
-                "whizzler": round(t_w_dbg, 2),
-                "speedup": round(t_c_dbg / t_w_dbg, 2),
-                "speedup_vs_kache": round(t_k_dbg / t_w_dbg, 2) if t_k_dbg is not None else None,
-            },
-            "release_size_mb": {"cargo": rel_size_c, "whizzler": rel_size_w},
-            "debug_size_mb": {"cargo": dbg_size_c, "whizzler": dbg_size_w},
+            "cold_release_s": (
+                {
+                    "cargo": round(t_c_rel, 2),
+                    "kache": round(t_k_rel, 2) if t_k_rel is not None else None,
+                    "whizzler": round(t_w_rel, 2),
+                    "speedup": round(t_c_rel / t_w_rel, 2),
+                    "speedup_vs_kache": round(t_k_rel / t_w_rel, 2) if t_k_rel is not None else None,
+                }
+                if t_c_rel is not None and t_w_rel is not None
+                else None
+            ),
+            "release_replay_s": (
+                {
+                    "cargo": round(t_c_rel, 2),
+                    "kache": round(t_k_replay, 2) if t_k_replay is not None else None,
+                    "whizzler": round(t_w_replay, 2),
+                    "speedup": round(t_c_rel / t_w_replay, 1),
+                    "speedup_vs_kache": round(t_k_replay / t_w_replay, 1) if t_k_replay is not None else None,
+                    "replayed": tree_restored(out_replay),
+                }
+                if t_c_rel is not None and t_w_replay is not None
+                else None
+            ),
+            "cold_debug_s": (
+                {
+                    "cargo": round(t_c_dbg, 2),
+                    "kache": round(t_k_dbg, 2) if t_k_dbg is not None else None,
+                    "whizzler": round(t_w_dbg, 2),
+                    "speedup": round(t_c_dbg / t_w_dbg, 2),
+                    "speedup_vs_kache": round(t_k_dbg / t_w_dbg, 2) if t_k_dbg is not None else None,
+                }
+                if t_c_dbg is not None and t_w_dbg is not None
+                else None
+            ),
+            "release_size_mb": {"cargo": rel_size_c, "whizzler": rel_size_w} if do_release else None,
+            "debug_size_mb": {"cargo": dbg_size_c, "whizzler": dbg_size_w} if do_debug else None,
             "llvm_fallbacks": {"release": rel_fallbacks, "debug": dbg_fallbacks},
             "runtimes": runtimes,
             **({"runtime_hw": runtime_hw} if runtime_hw is not None else {}),
@@ -640,6 +681,7 @@ def bench_project(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--projects", nargs="+", default=["ripgrep", "just", "bat", "helix", "nushell", "serde_json"])
+    parser.add_argument("--profile", choices=["both", "release", "debug"], default="both", help="Build profile(s) to benchmark")
     parser.add_argument("--kache", action="store_true", help="Also benchmark Cargo + kache")
     parser.add_argument("--hw-runs", type=int, default=3, help="Separate paired hardware-counter/RSS runs (0 disables)")
     parser.add_argument("--json", type=Path)
@@ -651,6 +693,7 @@ def main() -> None:
     summary = {
         "platform": platform.platform(),
         "toolchain": TOOLCHAIN,
+        "profile": args.profile,
         "projects": {},
     }
     for name in args.projects:
@@ -658,7 +701,13 @@ def main() -> None:
             raise SystemExit(f"Unknown project: {name}")
         try:
             summary["projects"][name] = bench_project(
-                name, PROJECTS[name], toolchain, sysroot, use_kache=args.kache, hw_runs=args.hw_runs
+                name,
+                PROJECTS[name],
+                toolchain,
+                sysroot,
+                use_kache=args.kache,
+                hw_runs=args.hw_runs,
+                profile=args.profile,
             )
         except Exception as exc:
             print(f"  ERROR benchmarking {name}: {exc}", flush=True)

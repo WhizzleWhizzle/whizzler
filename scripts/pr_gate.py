@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -20,6 +21,16 @@ from pathlib import Path
 
 DEFAULT_MAX_FILES = 25
 DEFAULT_MAX_LINES = 1999
+
+REQUIRED_SIMD_KERNELS = (
+    "wz_bit_distance",
+    "wz_sum",
+    "wz_count",
+    "wz_digits",
+    "wz_find",
+    "wz_delimiters",
+    "wz_min_plus",
+)
 
 SOURCE_EXTENSIONS = {
     ".rs", ".py", ".sh", ".bash", ".zsh",
@@ -39,6 +50,7 @@ COMPILER_PREFIXES = (
 COMPILER_EXACT = {
     "Cargo.toml",
     "Cargo.lock",
+    "bench/crates.py",
     "scripts/pr_gate.py",
     ".github/workflows/pr-gate.yml",
 }
@@ -164,6 +176,160 @@ def check_paired200_report(
     return errors, summary
 
 
+def check_assembly_report(
+    report_path: Path,
+    *,
+    min_checks: int = 30312,
+    min_simd_speedup: float = 1.5,
+) -> tuple[list[str], dict]:
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    checks = int(data.get("checks", 0))
+    kernels = data.get("kernels", {})
+    errors: list[str] = []
+    if checks < min_checks:
+        errors.append(f"assembly checks={checks}, expected >= {min_checks}")
+    kernel_rows: list[dict] = []
+    for k in REQUIRED_SIMD_KERNELS:
+        entry = kernels.get(k)
+        if not isinstance(entry, dict) or "llvm" not in entry or "whizzler" not in entry:
+            errors.append(f"assembly missing kernel {k}")
+            continue
+        ll_ns = float(entry["llvm"].get("median_ns", 0.0))
+        wz_ns = float(entry["whizzler"].get("median_ns", 0.0))
+        speedup = (ll_ns / wz_ns) if wz_ns > 0.0 else 0.0
+        kernel_rows.append({"name": k, "llvm_ns": ll_ns, "whizzler_ns": wz_ns, "speedup": speedup})
+        if speedup < min_simd_speedup:
+            errors.append(
+                f"assembly kernel {k} speedup={speedup:.2f}x ({wz_ns:.1f}ns vs {ll_ns:.1f}ns LLVM) "
+                f"is below gate minimum {min_simd_speedup:.2f}x"
+            )
+    return errors, {"checks": checks, "kernels": kernel_rows}
+
+
+def check_systems100_report(
+    report_path: Path,
+    *,
+    expected_count: int = 100,
+    min_geomean: float = 0.90,
+    min_wins: int = 0,
+) -> tuple[list[str], dict]:
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    rows = data.get("rows", [])
+    errors: list[str] = []
+    # Keep seed 17 (or first seen entry per case) for timing summary.
+    by_case: dict[str, tuple[float, float]] = {}
+    for r in rows:
+        name = r.get("case")
+        us = r.get("us") or {}
+        if not name or "llvm" not in us or "whizzler" not in us:
+            continue
+        if name not in by_case or r.get("seed") == 17:
+            by_case[name] = (float(us["llvm"]), float(us["whizzler"]))
+    count = len(by_case)
+    if count != expected_count:
+        errors.append(f"systems100 timed count={count}, expected {expected_count}")
+    ratios: list[float] = []
+    wins = 0
+    tot_ll = 0.0
+    tot_wz = 0.0
+    for name, (ll_us, wz_us) in sorted(by_case.items()):
+        if ll_us <= 0.0 or wz_us <= 0.0:
+            errors.append(f"systems100 invalid timing for {name}: llvm={ll_us}, whizzler={wz_us}")
+            continue
+        tot_ll += ll_us
+        tot_wz += wz_us
+        ratio = ll_us / wz_us
+        ratios.append(ratio)
+        if ratio >= 1.0:
+            wins += 1
+    geomean = math.exp(sum(math.log(r) for r in ratios) / len(ratios)) if ratios else 0.0
+    total_speedup = (tot_ll / tot_wz) if tot_wz > 0.0 else 0.0
+    if geomean < min_geomean:
+        errors.append(
+            f"systems100 geomean={geomean:.4f}x is below gate minimum {min_geomean:.2f}x"
+        )
+    if wins < min_wins:
+        errors.append(
+            f"systems100 wins={wins}/{count} is below gate minimum {min_wins}/{expected_count}"
+        )
+    return errors, {
+        "count": count,
+        "wins": wins,
+        "geomean": geomean,
+        "total_speedup": total_speedup,
+        "total_llvm_ms": tot_ll / 1000.0,
+        "total_whizzler_ms": tot_wz / 1000.0,
+    }
+
+
+def check_crates_report(
+    report_path: Path,
+    *,
+    profile: str,
+    expected_projects: list[str],
+    min_speedup: float,
+    require_replay: bool = False,
+) -> tuple[list[str], dict]:
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    projects = data.get("projects", {})
+    key = "cold_release_s" if profile == "release" else "cold_debug_s"
+    errors: list[str] = []
+    rows: list[dict] = []
+    tot_cargo = 0.0
+    tot_wz = 0.0
+    total_fallbacks = 0
+    for name in expected_projects:
+        entry = projects.get(name)
+        if not isinstance(entry, dict):
+            errors.append(f"crates({profile}) missing project {name}")
+            continue
+        if "error" in entry:
+            errors.append(f"crates({profile}) project {name} failed: {entry['error']}")
+            continue
+        fbs = (entry.get("llvm_fallbacks") or {}).get(profile) or []
+        total_fallbacks += len(fbs)
+        if fbs:
+            errors.append(f"crates({profile}) project {name} had {len(fbs)} LLVM fallback(s)")
+        timings = entry.get(key)
+        if not isinstance(timings, dict) or not timings.get("cargo") or not timings.get("whizzler"):
+            errors.append(f"crates({profile}) project {name} missing {key}")
+            continue
+        c_s = float(timings["cargo"])
+        w_s = float(timings["whizzler"])
+        tot_cargo += c_s
+        tot_wz += w_s
+        replayed = None
+        if profile == "release":
+            rep = entry.get("release_replay_s") or {}
+            replayed = bool(rep.get("replayed", False))
+            if require_replay and not replayed:
+                errors.append(f"crates(release) project {name} did not restore whole tree on replay")
+        rows.append(
+            {
+                "name": name,
+                "cargo_s": c_s,
+                "whizzler_s": w_s,
+                "speedup": c_s / w_s if w_s > 0.0 else 0.0,
+                "fallbacks": len(fbs),
+                "replayed": replayed,
+            }
+        )
+    agg_speedup = (tot_cargo / tot_wz) if tot_wz > 0.0 else 0.0
+    if len(rows) == len(expected_projects) and agg_speedup < min_speedup:
+        errors.append(
+            f"crates({profile}) aggregate speedup={agg_speedup:.2f}x "
+            f"({tot_wz:.1f}s vs {tot_cargo:.1f}s Cargo) is below gate minimum {min_speedup:.2f}x"
+        )
+    return errors, {
+        "profile": profile,
+        "rows": rows,
+        "total_cargo_s": tot_cargo,
+        "total_whizzler_s": tot_wz,
+        "aggregate_speedup": agg_speedup,
+        "total_fallbacks": total_fallbacks,
+    }
+
+
 def write_github_outputs(outputs: dict[str, str]) -> None:
     out_file = os.environ.get("GITHUB_OUTPUT")
     if not out_file:
@@ -206,6 +372,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--min-wins", type=int, default=175, help="Minimum paired200 wins vs LLVM.")
     p.add_argument("--min-speedup", type=float, default=1.25, help="Minimum paired200 total speedup.")
+    p.add_argument("--check-assembly", type=Path, default=None, help="Validate bench/assembly results.json.")
+    p.add_argument("--min-simd-speedup", type=float, default=1.5, help="Minimum per-kernel assembly SIMD speedup.")
+    p.add_argument("--check-systems100", type=Path, default=None, help="Validate bench/systems100 JSON report.")
+    p.add_argument("--min-geomean", type=float, default=0.90, help="Minimum systems100 geomean speedup.")
+    p.add_argument("--min-s100-wins", type=int, default=0, help="Minimum systems100 wins vs LLVM.")
+    p.add_argument("--check-crates", type=Path, default=None, help="Validate bench/crates.py JSON report.")
+    p.add_argument("--crates-profile", choices=["release", "debug"], default="release")
+    p.add_argument("--expected-projects", type=str, default="serde_json,ripgrep,just,bat")
+    p.add_argument("--min-compile-speedup", type=float, default=1.0, help="Minimum aggregate compile speedup vs Cargo.")
+    p.add_argument("--require-replay", action="store_true", help="Require whole-tree replay on release flagship crates.")
+    p.add_argument("--label", type=str, default="", help="Optional platform label for step summary headings.")
     return p.parse_args(argv)
 
 
@@ -250,6 +427,33 @@ def main(argv: list[str] | None = None) -> int:
             ]
         )
 
+    tag = f" ({args.label})" if args.label else ""
+    if args.check_assembly is not None:
+        a_errs, a_sum = check_assembly_report(
+            args.check_assembly, min_simd_speedup=args.min_simd_speedup
+        )
+        errors.extend(a_errs)
+        status = "PASS" if not a_errs else "FAIL"
+        print(
+            f"[pr-gate] assembly{tag} checks={a_sum['checks']} "
+            f"kernels={len(a_sum['kernels'])}/{len(REQUIRED_SIMD_KERNELS)} status={status}"
+        )
+        summary_lines.extend(
+            [
+                f"### PR Gate — Assembly & SIMD Kernels{tag}",
+                "",
+                "| Kernel | LLVM (ns) | Whizzler (ns) | Speedup | Gate | Status |",
+                "| --- | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for kr in a_sum["kernels"]:
+            ok = kr["speedup"] >= args.min_simd_speedup
+            summary_lines.append(
+                f"| `{kr['name']}` | {kr['llvm_ns']:.1f} | {kr['whizzler_ns']:.1f} | "
+                f"{kr['speedup']:.2f}x | >= {args.min_simd_speedup:.2f}x | {'PASS' if ok else 'FAIL'} |"
+            )
+        summary_lines.append("")
+
     if args.check_paired200 is not None:
         p_errs, p_sum = check_paired200_report(
             args.check_paired200,
@@ -264,18 +468,84 @@ def main(argv: list[str] | None = None) -> int:
         llvm_ms = p_sum.get("total_llvm_ms", 0.0)
         status = "PASS" if not p_errs else "FAIL"
         print(
-            f"[pr-gate] paired200 wins={wins}/{count} (min {args.min_wins}) "
+            f"[pr-gate] paired200{tag} wins={wins}/{count} (min {args.min_wins}) "
             f"speedup={speedup:.4f}x (min {args.min_speedup:.2f}x) "
             f"time={wz_ms:.2f}ms vs {llvm_ms:.2f}ms status={status}"
         )
         summary_lines.extend(
             [
-                "### PR Gate — paired200 Runtime Floor",
+                f"### PR Gate — paired200 Runtime Floor{tag}",
                 "",
                 "| Metric | Measured | Gate | Status |",
                 "| --- | ---: | ---: | --- |",
                 f"| Wins vs LLVM | {wins}/{count} | >= {args.min_wins}/200 | {'PASS' if wins >= args.min_wins and count == 200 else 'FAIL'} |",
                 f"| Total speedup | {speedup:.4f}x ({wz_ms:.2f} ms vs {llvm_ms:.2f} ms) | >= {args.min_speedup:.2f}x | {'PASS' if speedup >= args.min_speedup else 'FAIL'} |",
+                "",
+            ]
+        )
+
+    if args.check_systems100 is not None:
+        s_errs, s_sum = check_systems100_report(
+            args.check_systems100,
+            min_geomean=args.min_geomean,
+            min_wins=args.min_s100_wins,
+        )
+        errors.extend(s_errs)
+        status = "PASS" if not s_errs else "FAIL"
+        print(
+            f"[pr-gate] systems100{tag} count={s_sum['count']}/100 wins={s_sum['wins']}/100 "
+            f"geomean={s_sum['geomean']:.4f}x (min {args.min_geomean:.2f}x) "
+            f"total={s_sum['total_speedup']:.4f}x status={status}"
+        )
+        summary_lines.extend(
+            [
+                f"### PR Gate — systems100 Parity & Runtime Floor{tag}",
+                "",
+                "| Metric | Measured | Gate | Status |",
+                "| --- | ---: | ---: | --- |",
+                f"| Cases timed | {s_sum['count']}/100 | 100/100 | {'PASS' if s_sum['count'] == 100 else 'FAIL'} |",
+                f"| Geomean speedup | {s_sum['geomean']:.4f}x | >= {args.min_geomean:.2f}x | {'PASS' if s_sum['geomean'] >= args.min_geomean else 'FAIL'} |",
+                f"| Wins vs LLVM | {s_sum['wins']}/100 | >= {args.min_s100_wins}/100 | {'PASS' if s_sum['wins'] >= args.min_s100_wins else 'FAIL'} |",
+                "",
+            ]
+        )
+
+    if args.check_crates is not None:
+        expected = [p.strip() for p in args.expected_projects.split(",") if p.strip()]
+        c_errs, c_sum = check_crates_report(
+            args.check_crates,
+            profile=args.crates_profile,
+            expected_projects=expected,
+            min_speedup=args.min_compile_speedup,
+            require_replay=args.require_replay,
+        )
+        errors.extend(c_errs)
+        status = "PASS" if not c_errs else "FAIL"
+        print(
+            f"[pr-gate] flagship-{args.crates_profile}{tag} "
+            f"total={c_sum['total_whizzler_s']:.2f}s vs {c_sum['total_cargo_s']:.2f}s Cargo "
+            f"({c_sum['aggregate_speedup']:.2f}x, min {args.min_compile_speedup:.2f}x) "
+            f"fallbacks={c_sum['total_fallbacks']} status={status}"
+        )
+        summary_lines.extend(
+            [
+                f"### PR Gate — Flagship 4 Compile Time ({args.crates_profile}){tag}",
+                "",
+                "| Project | Cargo (s) | Whizzler (s) | Speedup | Fallbacks | Replay |",
+                "| --- | ---: | ---: | ---: | ---: | --- |",
+            ]
+        )
+        for cr in c_sum["rows"]:
+            rep_s = "—" if cr["replayed"] is None else ("PASS" if cr["replayed"] else "FAIL")
+            summary_lines.append(
+                f"| `{cr['name']}` | {cr['cargo_s']:.2f} | {cr['whizzler_s']:.2f} | "
+                f"{cr['speedup']:.2f}x | {cr['fallbacks']} | {rep_s} |"
+            )
+        summary_lines.extend(
+            [
+                f"| **Total ({len(c_sum['rows'])}/{len(expected)})** | **{c_sum['total_cargo_s']:.2f}** | "
+                f"**{c_sum['total_whizzler_s']:.2f}** | **{c_sum['aggregate_speedup']:.2f}x** (min {args.min_compile_speedup:.2f}x) | "
+                f"**{c_sum['total_fallbacks']}** | **{'PASS' if not c_errs else 'FAIL'}** |",
                 "",
             ]
         )
