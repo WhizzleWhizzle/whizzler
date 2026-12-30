@@ -107,6 +107,15 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
         run: |
           set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
+            echo "Windows linker: $(command -v link)"
+          fi
           cargo +1.101.0 build --release -p wz-core --lib --locked
           cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler -p whizzler-cc --bin whizzler-cc --locked
           cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
@@ -217,6 +226,12 @@ jobs:
           ASM_DIR="$RUNNER_TEMP/assembly-out"
           rm -rf "$ASM_DIR"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             ASM_DIR="$(cygpath -w "$ASM_DIR")"
             export TEMP="$(cygpath -w "$RUNNER_TEMP")"
             export TMP="$TEMP"
@@ -236,6 +251,12 @@ jobs:
           export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
           export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
             WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
             WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
@@ -340,6 +361,12 @@ jobs:
           export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
           export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
             WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
             WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
@@ -451,7 +478,15 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-debug.json"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
           fi
           ${{ matrix.py }} bench/crates.py \
             --projects ${{ env.FLAGSHIP_PROJECTS }} \
@@ -556,7 +591,15 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-release.json"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
           fi
           ${{ matrix.py }} bench/crates.py \
             --projects ${{ env.FLAGSHIP_PROJECTS }} \
@@ -574,7 +617,7 @@ jobs:
   pr-gate-verdict:
     name: PR Gate
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ always() && !cancelled() }}
     needs:
       - pr-file-limit
       - pr-build-compiler
