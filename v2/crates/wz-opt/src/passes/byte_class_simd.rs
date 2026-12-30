@@ -3,7 +3,7 @@
 //! Recognizes innermost side-effect-free byte-scanning loops (both bottom-tested and
 //! top-tested, with either pointer IV or index IV plus optional parallel `±1`/invariant
 //! induction variables) whose per-byte keep-going predicate is a pure function of the
-//! loaded byte (including reads from private immutable `Rodata` 256-byte lookup tables).
+//! loaded byte (including reads from immutable `Rodata` lookup tables and bitsets).
 //!
 //! Exhaustively evaluates the loop's decision DAG across all 256 byte values `0..=255`
 //! at compile time to obtain the exact acceptance truth table `accept: [bool; 256]`, then
@@ -22,11 +22,15 @@
 mod byte_class_simd_short;
 #[path = "byte_lut_simd.rs"]
 mod byte_lut_simd;
+#[path = "byte_class_simd_rodata.rs"]
+mod rodata;
+#[path = "byte_class_simd_utf8.rs"]
+mod utf8;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, DataSection, Function, ICmpPred, Inst, InstFlags, InstId, Linkage, Module,
-    Opcode, TypeId, ValueFlags, ValueId,
+    BlockId, ConstData, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId,
+    ValueFlags, ValueId,
 };
 use wz_target::{Arch, OptLevel};
 
@@ -34,20 +38,24 @@ use crate::analysis::{CfgInfo, DomTree, LoopInfo, Tier};
 use crate::passes::util::{
     const_int_of, mask_bits, replace_terminator_target, resolve_rodata_ptr, sign_extend_bits,
 };
-use crate::pipeline::{FunctionAnalysisCache, OptPipelineConfig};
+use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 const MAX_CLASS_LOOPS_PER_FN: usize = 6;
 const MAX_LOOP_BLOCKS: usize = 14;
+const MAX_LOOP_INSTS: usize = 64;
 const MAX_EVAL_STEPS: usize = 64;
-const MAX_NON_COLD_INSTS: usize = 650;
+const MAX_NON_COLD_INSTS: usize = 2400;
+const MAX_BITSET_INSTS: usize = 4096;
+const MAX_SCAN_BLOCKS: usize = 512;
 const PEEL_BYTES: u128 = 4;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum AuxIvKind {
     AddOne,
     SubOne,
     PtrAddOne,
     Invariant,
+    CondInvariant,
 }
 
 pub(super) enum CursorIv {
@@ -84,7 +92,9 @@ pub(super) struct ByteClassLoop {
     pub(super) hdr: BlockId,
     pub(super) latch: BlockId,
     pub(super) is_top_tested: bool,
-    short_eof: Option<BlockId>,
+    short_eof: Option<byte_class_simd_short::ShortEof>,
+    short_hit: Option<byte_class_simd_short::ShortHit>,
+    byte_val: ValueId,
     pub(super) outside_preds: Vec<BlockId>,
     pub(super) cursor: CursorIv,
     pub(super) aux_ivs: Vec<(InstId, ValueId, ValueId, AuxIvKind)>,
@@ -206,6 +216,7 @@ fn match_step_ptr_1(func: &Function, next: ValueId, phi: ValueId) -> bool {
 
 /// Checks `Branch(cond, t, f)` testing `iv != bound` / `iv <u bound` (continue to `cont_bb`,
 /// exit to `eof_exit`). Returns `Some((bound, eof_exit))`.
+#[allow(clippy::too_many_arguments)]
 fn match_bound_branch(
     func: &Function,
     dom: &DomTree,
@@ -268,47 +279,6 @@ fn match_bound_branch(
     Some((bound, cont_bb, eof_exit))
 }
 
-fn eval_rodata_byte(
-    func: &Function,
-    module: Option<&Module>,
-    ptr: ValueId,
-    byte_val: ValueId,
-    b: u8,
-    memo: &mut FxHashMap<ValueId, (u128, u8)>,
-    depth: u8,
-) -> Option<(u128, u8)> {
-    let m = module?;
-    let pinst = def_inst(func, ptr)?;
-    if pinst.op != Opcode::PtrOffset {
-        return None;
-    }
-    let pops = func.inst_raw_operands(&pinst);
-    if pops.len() < 2 {
-        return None;
-    }
-    let (data_id, base_off) = resolve_rodata_ptr(func, ValueId::new(pops[0]))?;
-    let dobj = m.data_object(data_id)?;
-    if dobj.writable
-        || dobj.section != DataSection::Rodata
-        || !matches!(
-            dobj.linkage,
-            Linkage::Internal
-                | Linkage::Private
-                | Linkage::External
-                | Linkage::LinkOnceOdr
-                | Linkage::WeakOdr
-                | Linkage::AvailableExternally
-        )
-        || !dobj.relocs.is_empty()
-    {
-        return None;
-    }
-    let (idx, _) = eval_scalar(func, module, ValueId::new(pops[1]), byte_val, b, memo, depth + 1)?;
-    let off = base_off.checked_add(usize::try_from(idx).ok()?)?;
-    let val = *dobj.bytes.get(off)?;
-    Some((u128::from(val), 8))
-}
-
 fn eval_scalar(
     func: &Function,
     module: Option<&Module>,
@@ -337,8 +307,10 @@ fn eval_scalar(
     let ops = func.inst_raw_operands(&inst);
     let mut ev = |raw: u32| eval_scalar(func, module, ValueId::new(raw), byte_val, b, memo, depth + 1);
     let res: (u128, u8) = match inst.op {
-        Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && out_w == 8 && !ops.is_empty() => {
-            eval_rodata_byte(func, module, ValueId::new(ops[0]), byte_val, b, memo, depth + 1)?
+        Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) => {
+            rodata::eval_rodata_int(func, module, ValueId::new(*ops.first()?), out_w, |idx| {
+                eval_scalar(func, module, idx, byte_val, b, memo, depth + 2)
+            })?
         }
         Opcode::ZExt if ops.len() == 1 => {
             let (x, xw) = ev(ops[0])?;
@@ -453,6 +425,7 @@ fn eval_scalar(
 
 /// Evaluates the loop's decision DAG starting at `load_bb` for every byte `0..=255`.
 /// Returns `Some([bool; 256])` where `accept[b] == true` iff byte `b` reaches `latch`.
+#[allow(clippy::too_many_arguments)]
 fn eval_byte_predicate(
     func: &Function,
     module: Option<&Module>,
@@ -461,6 +434,7 @@ fn eval_byte_predicate(
     latch: BlockId,
     byte_val: ValueId,
     loop_blocks: &FxHashSet<BlockId>,
+    cond_invs: &[(ValueId, ValueId)],
 ) -> Option<[bool; 256]> {
     let mut accept = [false; 256];
     let mut memo: FxHashMap<ValueId, (u128, u8)> = FxHashMap::default();
@@ -474,7 +448,12 @@ fn eval_byte_predicate(
         let mut decided = None;
         for _step in 0..MAX_EVAL_STEPS {
             if cur == latch {
-                decided = Some(true);
+                let ok = cond_invs.iter().all(|&(phi, from_latch)| {
+                    rodata::cond_inv_preserved(
+                        func, module, phi, from_latch, latch, prev, &visited, byte_val, b, &mut memo,
+                    )
+                });
+                decided = Some(ok);
                 break;
             }
             if !loop_blocks.contains(&cur) {
@@ -500,8 +479,9 @@ fn eval_byte_predicate(
                         .phi_incomings(&pinst)
                         .into_iter()
                         .find_map(|(p, v)| (p == prev).then_some(v))?;
-                    let ev = eval_scalar(func, module, inc_v, byte_val, b, &mut memo, 0)?;
-                    phi_vals.push((pinst.result, ev));
+                    if let Some(ev) = eval_scalar(func, module, inc_v, byte_val, b, &mut memo, 0) {
+                        phi_vals.push((pinst.result, ev));
+                    }
                 }
                 for (res, ev) in phi_vals {
                     memo.insert(res, ev);
@@ -605,10 +585,14 @@ fn build_simd_plan(accept: &[bool; 256]) -> Option<SimdPredPlan> {
         }
     }
 
+    build_ascii_plan(accept)
+}
+
+fn build_ascii_plan(accept: &[bool; 256]) -> Option<SimdPredPlan> {
     let hi_accept = (128u8..=255).filter(|&b| accept[usize::from(b)]).count();
     let mut hi_tbl = [0u8; 16];
-    for h in 0..8usize {
-        hi_tbl[h] = 1u8 << h;
+    for (h, slot) in hi_tbl.iter_mut().enumerate().take(8) {
+        *slot = 1u8 << h;
     }
     if hi_accept == 0 {
         let mut lo_tbl = [0u8; 16];
@@ -661,7 +645,7 @@ fn match_byte_class_loop(
     if latch == hdr
         || hdr.index() == 0
         || func.blocks[hdr.index()].cold
-        || (func.blocks.len() > 36 && lp.parent.is_none())
+        || func.blocks.len() > MAX_SCAN_BLOCKS
     {
         return None;
     }
@@ -692,7 +676,9 @@ fn match_byte_class_loop(
         }
     }
 
-    // Reject any loop containing side effects, calls, stores, or existing vector ops.
+    // Reject any loop exceeding the per-loop instruction cap or containing side effects,
+    // calls, stores, or existing vector ops.
+    let mut scalar_insts = 0usize;
     for &bb in &lp.blocks {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
@@ -704,12 +690,27 @@ fn match_byte_class_loop(
             match inst.op {
                 Opcode::Phi | Opcode::Branch | Opcode::Jump | Opcode::Switch => {}
                 Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) => {
-                    if func.value_type(inst.result) != Some(TypeId::I8) {
+                    if func.value_type(inst.result) != Some(TypeId::I8)
+                        && !rodata::is_rodata_const_int_load(func, module, &inst)
+                    {
                         return None;
                     }
                 }
                 op if is_pure_op(op) => {}
                 _ => return None,
+            }
+            if !matches!(
+                inst.op,
+                Opcode::Phi
+                    | Opcode::ConstInt
+                    | Opcode::ConstZero
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd
+            ) {
+                scalar_insts += 1;
+                if scalar_insts > MAX_LOOP_INSTS {
+                    return None;
+                }
             }
         }
     }
@@ -742,7 +743,7 @@ fn match_byte_class_loop(
         let mut found: Option<(ValueId, ValueId)> = None;
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
-            if inst.op != Opcode::Load {
+            if inst.op != Opcode::Load || func.value_type(inst.result) != Some(TypeId::I8) {
                 continue;
             }
             let ptr = ValueId::new(*func.inst_raw_operands(&inst).first()?);
@@ -879,6 +880,7 @@ fn match_byte_class_loop(
 
     // Classify all auxiliary `hdr` Phis.
     let mut aux_ivs: Vec<(InstId, ValueId, ValueId, AuxIvKind)> = Vec::new();
+    let mut cond_invs: Vec<(ValueId, ValueId)> = Vec::new();
     for &(piid, phi, from_latch) in &hdr_phis {
         if phi == cursor_phi {
             continue;
@@ -892,6 +894,9 @@ fn match_byte_class_loop(
             AuxIvKind::AddOne
         } else if match_step_int(func, from_latch, phi, -1) {
             AuxIvKind::SubOne
+        } else if rodata::is_cond_invariant_latch_val(func, phi, from_latch, &loop_blocks) {
+            cond_invs.push((phi, from_latch));
+            AuxIvKind::CondInvariant
         } else {
             return None;
         };
@@ -899,21 +904,14 @@ fn match_byte_class_loop(
     }
 
     // Exhaustively evaluate the byte predicate across all 256 byte values.
-    let accept = eval_byte_predicate(func, module, hdr, load_bb, latch, byte_val, &loop_blocks)?;
+    let accept =
+        eval_byte_predicate(func, module, hdr, load_bb, latch, byte_val, &loop_blocks, &cond_invs)?;
     let plan = build_simd_plan(&accept)?;
-    let scalar_insts: usize = loop_blocks
-        .iter()
-        .flat_map(|&bb| func.block_insts(bb))
-        .filter(|&iid| {
-            !matches!(
-                func.insts[iid.index()].op,
-                Opcode::Phi | Opcode::ConstInt | Opcode::ConstZero | Opcode::LifetimeStart | Opcode::LifetimeEnd
-            )
-        })
-        .count();
-
+    let has_cond_inv = !cond_invs.is_empty();
     let mut matched = ByteClassLoop {
         short_eof: None,
+        short_hit: None,
+        byte_val,
         hdr,
         latch,
         is_top_tested,
@@ -925,6 +923,9 @@ fn match_byte_class_loop(
     };
     if !is_top_tested {
         matched.short_eof = byte_class_simd_short::clean_eof(func, cfg_info, dom, &loop_blocks, &matched);
+    }
+    if !has_cond_inv {
+        matched.short_hit = byte_class_simd_short::clean_hit(func, cfg_info, dom, &loop_blocks, &matched);
     }
     Some(matched)
 }
@@ -1028,16 +1029,22 @@ fn add_phi_inc(func: &mut Function, phi_iid: InstId, pred: BlockId, val: ValueId
 
 fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
     let hdr = m.hdr;
+    if let Some(ref sh) = m.short_hit {
+        byte_class_simd_short::materialize_short_hit_lcssa(func, sh);
+    }
 
     // 1. Create a single preheader merging all outside predecessors of `hdr`, and peel
     //    `PEEL_BYTES` scalar iteration(s) on `m.latch -> simd_trip4` for cheap predicates.
-    //    Skip the 4-byte scalar peel for expensive multi-check ASCII LUT predicates
-    //    (`>= 14` scalar insts/byte, e.g. `form_urlencoded::append_encoded`) where 4 scalar
-    //    iterations cost 60+ instructions before reaching the 4B/8B/16B NEON fast path.
-    let zero_peel = matches!(
-        m.plan,
-        SimdPredPlan::AsciiAcceptLut { .. } | SimdPredPlan::AsciiRejectLut { .. }
-    ) && m.scalar_insts >= 14;
+    //    Skip the 4-byte scalar peel when `full` covers EOF and the predicate is an ASCII LUT
+    //    (`>= 5` insts/byte) or `BadRangePlus` (`>= 6` insts/byte), or expensive `!full` LUTs.
+    let full = m.is_top_tested || m.short_eof.is_some();
+    let zero_peel = match m.plan {
+        SimdPredPlan::AsciiAcceptLut { .. } | SimdPredPlan::AsciiRejectLut { .. } => {
+            m.scalar_insts >= if full { 5 } else { 10 }
+        }
+        SimdPredPlan::BadRangePlus { .. } => full && m.scalar_insts >= 6,
+        _ => false,
+    };
     let pre_bb = func.create_block();
     let simd_trip4 = if zero_peel {
         BlockId::INVALID
@@ -1159,9 +1166,9 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
         &latch_val_of
     };
 
-    // The main bottom-tested vector loop still leaves a scalar tail. At exactly
-    // 16 bytes the two overlapping loads can cover the full range on a clean EOF.
-    let threshold: u128 = if m.is_top_tested { 16 } else { 17 };
+    // When `full`, overlapping 4..=16B paths and the >=17B overlapping tail cover
+    // the full range without falling back to the scalar loop on EOF.
+    let threshold: u128 = 17;
 
     // 3. `simd_guard`: wrap-safe `cur_start < end` -> `simd_guard_len` else `hdr`.
     let (start_ptr, end_ptr_opt, idx_start_opt) = match m.cursor {
@@ -1255,42 +1262,23 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
             .1
         }
     };
-    let c_thresh = append_const_int(func, simd_guard_len, TypeId::I64, threshold);
-    let enough = append_val(
-        func,
-        simd_guard_len,
-        Opcode::ICmp,
-        TypeId::I1,
-        &[rem.raw(), c_thresh.raw()],
-        ICmpPred::Uge as u16,
-        ValueFlags::NONE,
-    )
-    .1;
-    let short_check8 = byte_class_simd_short::emit_short_neon_paths(
-        func,
-        m,
-        start_ptr,
-        rem,
-        &hdr_phi_iids,
-        entry_val_of,
-    );
-    append_term(
-        func,
-        simd_guard_len,
-        Opcode::Branch,
-        &[enough.raw(), simd_setup.raw(), short_check8.raw()],
+    byte_class_simd_short::emit_short_neon_paths(
+        func, m, simd_guard_len, simd_setup, threshold, zero_peel,
+        start_ptr, rem, &hdr_phi_iids, entry_val_of,
     );
     for &piid in &hdr_phi_iids {
         add_phi_inc(func, piid, simd_guard, entry_val_of[&piid]);
     }
 
-    // 5. `simd_setup`: materialize vector constants & `vec_limit = start_ptr + (rem - threshold)`.
+    // 5. `simd_setup`: materialize vector constants & `vec_limit = start_ptr + (rem - span_sub)`.
+    let c_16 = append_const_int(func, simd_setup, TypeId::I64, 16);
+    let span_sub = if full { c_16 } else { append_const_int(func, simd_setup, TypeId::I64, threshold) };
     let span = append_val(
         func,
         simd_setup,
         Opcode::Sub,
         TypeId::I64,
-        &[rem.raw(), c_thresh.raw()],
+        &[rem.raw(), span_sub.raw()],
         0,
         ValueFlags::NONE,
     )
@@ -1306,7 +1294,6 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
     )
     .1;
     let c_zero16 = append_const_int(func, simd_setup, TypeId::I16, 0);
-    let c_16 = append_const_int(func, simd_setup, TypeId::I64, 16);
     let consts = byte_class_simd_short::emit_plan_consts(func, simd_setup, m.plan);
     append_term(func, simd_setup, Opcode::Jump, &[simd_loop.raw()]);
 
@@ -1351,11 +1338,12 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
         ValueFlags::NONE,
     )
     .1;
+    let simd_loop_hit = if full { func.create_block() } else { simd_hit };
     append_term(
         func,
         simd_loop,
         Opcode::Branch,
-        &[has_hit.raw(), simd_hit.raw(), simd_step.raw()],
+        &[has_hit.raw(), simd_loop_hit.raw(), simd_step.raw()],
     );
 
     // 5. `simd_step`: advance by 16 and loop while `next_ptr <= vec_limit`.
@@ -1376,7 +1364,7 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
         Opcode::ICmp,
         TypeId::I1,
         &[next_ptr.raw(), vec_limit.raw()],
-        ICmpPred::Ule as u16,
+        (if full { ICmpPred::Ult } else { ICmpPred::Ule }) as u16,
         ValueFlags::NONE,
     )
     .1;
@@ -1412,7 +1400,7 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
             let base_v = entry_val_of[&piid];
             let ty = func.value_type(phi).unwrap();
             let updated = match kind {
-                AuxIvKind::Invariant => base_v,
+                AuxIvKind::Invariant | AuxIvKind::CondInvariant => base_v,
                 AuxIvKind::PtrAddOne => append_val(
                     func,
                     bb,
@@ -1451,37 +1439,25 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
         (cursor_val, aux_out)
     };
 
-    // 6. `simd_hit`: `lane = ZExt(Ctz.i16(mask))`, `hit_ptr = cur_ptr + lane`, jump to `hdr`.
-    let lane16 = append_val(
-        func,
-        simd_hit,
-        Opcode::Ctz,
-        TypeId::I16,
-        &[mask.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let lane_off = append_val(
-        func,
-        simd_hit,
-        Opcode::ZExt,
-        TypeId::I64,
-        &[lane16.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let hit_ptr = append_val(
-        func,
-        simd_hit,
-        Opcode::PtrOffset,
-        TypeId::PTR,
-        &[cur_ptr.raw(), lane_off.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
+    // 6. `simd_hit`: `hit_ptr` (with per-predecessor `Ctz` when `full` so `VecMovemask`
+    // stays off any `Phi` and lowers to 2-inst `shrn.8b; fmov` on AArch64), jump to `hdr`.
+    let hit_ptr = if full {
+        byte_class_simd_short::emit_full_simd_tail(
+            func, m, simd_loop_hit, simd_tail, simd_hit, cur_ptr, mask, rem, vec_limit, c_zero16,
+            &consts, entry_val_of,
+        )
+    } else {
+        let lane16 = append_val(
+            func, simd_hit, Opcode::Ctz, TypeId::I16, &[mask.raw()], 0, ValueFlags::NONE,
+        ).1;
+        let lane_off = append_val(
+            func, simd_hit, Opcode::ZExt, TypeId::I64, &[lane16.raw()], 0, ValueFlags::NONE,
+        ).1;
+        append_val(
+            func, simd_hit, Opcode::PtrOffset, TypeId::PTR, &[cur_ptr.raw(), lane_off.raw()], 0,
+            ValueFlags::NONE,
+        ).1
+    };
     let hit_int = append_val(
         func,
         simd_hit,
@@ -1503,17 +1479,23 @@ fn apply_byte_class_simd(func: &mut Function, m: &ByteClassLoop) {
     )
     .1;
     let (hit_cursor, hit_aux) = emit_updated_ivs(func, simd_hit, hit_ptr, hit_adv);
-    append_term(func, simd_hit, Opcode::Jump, &[hdr.raw()]);
-
     let cursor_phi_iid = match m.cursor {
         CursorIv::Ptr { ptr_phi_iid, .. } => ptr_phi_iid,
         CursorIv::Idx { idx_phi_iid, .. } => idx_phi_iid,
     };
-    add_phi_inc(func, cursor_phi_iid, simd_hit, hit_cursor);
-    for (piid, val) in hit_aux {
-        add_phi_inc(func, piid, simd_hit, val);
+    if let Some(ref sh) = m.short_hit {
+        byte_class_simd_short::wire_short_hit(func, m, simd_hit, sh, hit_ptr, hit_cursor, &hit_aux);
+    } else {
+        append_term(func, simd_hit, Opcode::Jump, &[hdr.raw()]);
+        add_phi_inc(func, cursor_phi_iid, simd_hit, hit_cursor);
+        for (piid, val) in hit_aux {
+            add_phi_inc(func, piid, simd_hit, val);
+        }
     }
 
+    if full {
+        return;
+    }
     // 7. `simd_tail`: advance by `next_ptr - start_ptr` and transfer to `hdr` for the scalar tail.
     let tail_int = append_val(
         func,
@@ -1558,37 +1540,38 @@ pub(crate) fn run_byte_class_simd(
     {
         return false;
     }
+    let mut changed = false;
     if byte_lut_simd::run_byte_lut_simd(func, module, cfg, analyses) {
-        return true;
+        func.recompute_cfg();
+        analyses.invalidate(crate::pipeline::PreservedAnalyses::NONE);
+        changed = true;
     }
-    // Fast O(I) reject: must have at least one non-volatile `i8` Load, and skip functions
-    // that already contain vectorized SIMD scan loops (prevents stacking a 16B NEON loop
-    // onto the `< 64B` scalar tail of an existing 64B/16B SIMD scan such as `memchr`/`httparse`).
-    let mut has_byte_load = false;
+    if func.blocks.len() > MAX_SCAN_BLOCKS {
+        return changed;
+    }
+    // Fast O(I) reject: must have at least one non-volatile `i8` Load and stay within budget.
+    let mut byte_loads = 0;
+    let mut has_global = false;
+    let mut has_bitset = false;
     let mut non_cold_insts = 0usize;
     for bi in 0..func.blocks.len() {
         let is_cold = func.blocks[bi].cold;
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             let inst = func.insts[iid.index()];
-            if matches!(
-                inst.op,
-                Opcode::VecMovemask
-                    | Opcode::VecSwizzle
-                    | Opcode::VecExtractLane
-                    | Opcode::VecReduceMin
-                    | Opcode::VecReduceMax
-            ) || (inst.op == Opcode::ICmp
-                && inst.result.is_valid()
-                && func.value_type(inst.result).is_some_and(|t| t.is_vec()))
-            {
-                return false;
-            }
             if inst.op == Opcode::Load
                 && !inst.flags.contains(InstFlags::VOLATILE)
                 && inst.result.is_valid()
                 && func.value_type(inst.result) == Some(TypeId::I8)
             {
-                has_byte_load = true;
+                byte_loads += 1;
+            }
+            has_global |= inst.op == Opcode::AddrOfGlobal;
+            if inst.op == Opcode::LShr
+                && func.value_type(inst.result) == Some(TypeId::I64)
+                && let Some(&word) = func.inst_raw_operands(&inst).first()
+                && def_inst(func, ValueId::new(word)).is_some_and(|i| i.op == Opcode::Select)
+            {
+                has_bitset = true;
             }
             if !is_cold
                 && !matches!(
@@ -1604,28 +1587,65 @@ pub(crate) fn run_byte_class_simd(
                 )
             {
                 non_cold_insts += 1;
+                if non_cold_insts > MAX_BITSET_INSTS {
+                    return changed;
+                }
             }
         }
     }
-    if !has_byte_load || non_cold_insts > MAX_NON_COLD_INSTS {
-        return false;
+    if byte_loads == 0 {
+        return changed;
+    }
+    // ByteMembership normally runs later. Expose its two-word predicate now
+    // when an inner slice search may be hiding an outer byte scan.
+    if byte_loads >= 2 && has_global && module.is_some() && cfg.level == OptLevel::Aggressive
+        && analyses.loop_forest(func).loops.iter().any(|lp| {
+            !lp.children.is_empty() && lp.blocks.len() <= MAX_LOOP_BLOCKS
+        })
+        && super::byte_membership::ByteMembershipPass
+            .run(func, module, cfg, analyses)
+            .is_ok_and(|p| p != PreservedAnalyses::ALL)
+    {
+        analyses.invalidate(PreservedAnalyses::NONE);
+        // Remove the now-dead descriptor and membership loads before matching.
+        let cleanup = super::DseAdcePass.run(func, module, cfg, analyses);
+        analyses.invalidate(PreservedAnalyses::NONE);
+        if cleanup.is_err() {
+            return true;
+        }
+        has_bitset = true;
+        changed = true;
+    }
+    if !has_bitset && non_cold_insts > MAX_NON_COLD_INSTS {
+        return changed;
     }
 
     let mut transformed_hdrs: FxHashSet<BlockId> = FxHashSet::default();
-    let mut changed = false;
-    for _ in 0..MAX_CLASS_LOOPS_PER_FN {
+    let max_loops = if func.blocks.len() > 64 { 2 } else { MAX_CLASS_LOOPS_PER_FN };
+    for _ in 0..max_loops {
         let next_match = {
             let (cfg_info, dom, loops, cold_tiers) =
                 analyses.cfg_dom_loops_cold_tiers(func, module);
             let mut found = None;
             for lp in &loops.loops {
-                if transformed_hdrs.contains(&lp.header)
+                if lp.blocks.len() > utf8::MAX_BLOCKS
+                    || transformed_hdrs.contains(&lp.header)
                     || func.blocks[lp.header.index()].cold
                     || cold_tiers.tier(lp.header) == Tier::Cold
+                    || lp.blocks.iter().any(|&bb| {
+                        func.block_insts(bb).any(|iid| {
+                            matches!(
+                                func.insts[iid.index()].op,
+                                Opcode::VecMovemask | Opcode::VecSwizzle
+                            )
+                        })
+                    })
                 {
                     continue;
                 }
-                if let Some(m) = match_byte_class_loop(func, module, cfg_info, dom, lp) {
+                if let Some(m) = match_byte_class_loop(func, module, cfg_info, dom, lp)
+                    .or_else(|| utf8::match_loop(func, module, cfg_info, dom, lp))
+                {
                     found = Some(m);
                     break;
                 }
@@ -1750,7 +1770,7 @@ mod tests {
         let has_swizzle = f.insts.iter().any(|i| i.op == Opcode::VecSwizzle);
         assert!(has_swizzle, "expected ASCII byte-class loop to emit NEON VecSwizzle tbl LUT");
         let exits = f.phi_incomings(&f.insts[f.blocks[eof.index()].first_inst.index()]);
-        assert_eq!(exits.len(), if top { 2 } else { 4 });
+        assert_eq!(exits.len(), if top { 2 } else { 5 });
         for (pred, _) in exits.into_iter().skip(2) {
             let mut lut = false;
             for iid in f.block_insts(pred) {
@@ -1826,6 +1846,141 @@ mod tests {
                 };
                 assert_eq!(r1[0].as_u64(), r2[0].as_u64(), "len={len} stop={stop}");
             }
+        }
+    }
+
+    fn build_large_parser_fn(
+        extra_fn_insts: usize,
+        extra_loop_insts: usize,
+    ) -> (wz_ir::Module, wz_ir::FuncId) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let f_id = mb.declare_function(
+            "large_parser_scan",
+            vec![TypeId::PTR, TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(f_id);
+            let (base, len, rounds) = (b.param(0), b.param(1), b.param(2));
+            let entry = b.create_block();
+            let [outer_hdr, inner_hdr, inner_latch, inner_exit, outer_latch, ret_bb] =
+                std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let z = b.const_int(TypeId::I64, 0);
+            let one = b.const_int(TypeId::I64, 1);
+            let end = b.ptr_offset(base, len);
+            let mut pad = z;
+            for _ in 0..extra_fn_insts {
+                pad = b.binop(Opcode::Xor, InstFlags::NONE, pad, one);
+            }
+            // Add > 36 non-cold blocks to mirror large parser CFGs (parse_url / IterState::next).
+            let mut cur_bb = entry;
+            for _ in 0..38 {
+                let next_bb = b.create_block();
+                b.jump(next_bb);
+                b.switch_to_block(next_bb);
+                cur_bb = next_bb;
+            }
+            let has_rounds = b.icmp(ICmpPred::Ugt, rounds, z);
+            b.branch(has_rounds, outer_hdr, ret_bb);
+
+            b.switch_to_block(outer_hdr);
+            let (r_phi, r) = b.phi(TypeId::I64, &[(cur_bb, z)]);
+            let (s_phi, sum) = b.phi(TypeId::I64, &[(cur_bb, pad)]);
+            let empty = b.icmp(ICmpPred::Eq, len, z);
+            b.branch(empty, inner_exit, inner_hdr);
+
+            b.switch_to_block(inner_hdr);
+            let (p_phi, ptr) = b.phi(TypeId::PTR, &[(outer_hdr, base)]);
+            let (i_phi, idx) = b.phi(TypeId::I64, &[(outer_hdr, z)]);
+            let ch = b.load(ptr, TypeId::I8, 1);
+            let mut extra = z;
+            for _ in 0..extra_loop_insts {
+                extra = b.binop(Opcode::Xor, InstFlags::NONE, extra, one);
+            }
+            let _ = extra;
+            let c_lt = b.const_int(TypeId::I8, u128::from(b'<'));
+            let c_amp = b.const_int(TypeId::I8, u128::from(b'&'));
+            let c_qt = b.const_int(TypeId::I8, u128::from(b'"'));
+            let b0 = b.icmp(ICmpPred::Eq, ch, c_lt);
+            let b1 = b.icmp(ICmpPred::Eq, ch, c_amp);
+            let b2 = b.icmp(ICmpPred::Eq, ch, c_qt);
+            let b01 = b.binop(Opcode::Or, InstFlags::NONE, b0, b1);
+            let is_bad = b.binop(Opcode::Or, InstFlags::NONE, b01, b2);
+            b.branch(is_bad, inner_exit, inner_latch);
+
+            b.switch_to_block(inner_latch);
+            let next_p = b.ptr_offset(ptr, one);
+            let next_i = b.add(idx, one);
+            b.add_phi_incoming(p_phi, inner_latch, next_p);
+            b.add_phi_incoming(i_phi, inner_latch, next_i);
+            let more = b.icmp(ICmpPred::Ne, next_p, end);
+            b.branch(more, inner_hdr, inner_exit);
+
+            b.switch_to_block(inner_exit);
+            let (_, scanned) =
+                b.phi(TypeId::I64, &[(outer_hdr, z), (inner_hdr, idx), (inner_latch, next_i)]);
+            let next_sum = b.add(sum, scanned);
+            b.jump(outer_latch);
+
+            b.switch_to_block(outer_latch);
+            let next_r = b.add(r, one);
+            b.add_phi_incoming(r_phi, outer_latch, next_r);
+            b.add_phi_incoming(s_phi, outer_latch, next_sum);
+            let more_r = b.icmp(ICmpPred::Ult, next_r, rounds);
+            b.branch(more_r, outer_hdr, ret_bb);
+
+            b.switch_to_block(ret_bb);
+            let (_, out) = b.phi(TypeId::I64, &[(cur_bb, pad), (outer_latch, next_sum)]);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        (m, f_id)
+    }
+
+    #[test]
+    fn large_parser_fn_vectorizes_small_inner_byte_class_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let (orig, f_id) = build_large_parser_fn(700, 0);
+        let mut opt = orig.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SwarToSimdPass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+        assert!(
+            opt.defined_func(f_id)
+                .unwrap()
+                .insts
+                .iter()
+                .any(|i| i.op == Opcode::VecMovemask),
+            "expected >650-inst parser fn with small inner loop to emit NEON VecMovemask"
+        );
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 45] {
+            for stop in [0, len / 2, len] {
+                let mut buf = vec![b'x'; len];
+                if stop < len {
+                    buf[stop] = b'<';
+                }
+                let pad = if buf.is_empty() { vec![0u8] } else { buf.clone() };
+                let mut vm_ref = Interpreter::new(&orig, InterpConfig::default());
+                let mut vm_opt = Interpreter::new(&opt, InterpConfig::default());
+                let pr = vm_ref.memory_mut().alloc_external(&pad, 1, false);
+                let po = vm_opt.memory_mut().alloc_external(&pad, 1, false);
+                let ar = [InterpValue::Ptr(pr), InterpValue::i64(len as i64), InterpValue::i64(3)];
+                let ao = [InterpValue::Ptr(po), InterpValue::i64(len as i64), InterpValue::i64(3)];
+                assert_eq!(vm_ref.run(f_id, &ar).unwrap().status, vm_opt.run(f_id, &ao).unwrap().status);
+            }
+        }
+        for (fn_insts, loop_insts) in [(700, 70), (2450, 0)] {
+            let (mut m, fid) = build_large_parser_fn(fn_insts, loop_insts);
+            let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(SwarToSimdPass);
+            pipe.run_module(&mut m, None).unwrap();
+            assert!(!m.defined_func(fid).unwrap().insts.iter().any(|i| i.op == Opcode::VecMovemask));
         }
     }
 }

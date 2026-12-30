@@ -26,9 +26,9 @@ use crate::lto::{
     LtoInputModule, ThinImportBudget, WzThinData, compute_cross_partition_refs,
     expand_root_name_variants, gc_dead_module_items,
     has_mixed_speed_and_size_modules, hide_non_exported_exe_symbols,
-    mark_non_addr_taken_functions_unnamed_addr, mark_partition_non_addr_taken_unnamed_addr,
-    merge_lto_modules,
-    partition_modules_balanced_disambiguated,
+    import_immutable_rodata_into_partitions, mark_non_addr_taken_functions_unnamed_addr,
+    mark_partition_non_addr_taken_unnamed_addr, merge_lto_modules,
+    partition_modules_balanced_disambiguated, promote_thin_importable_private_data,
 };
 use crate::module::CoreModule as WzModule;
 use crate::pre_lto::{
@@ -546,9 +546,11 @@ fn materialize_with_selection(
     // `WZLT_FLAG_PRE_LTO_DONE` during rlib compilation).
     let mut pre_opt_skipped = 0usize;
     let mut pre_opt_gc_removed = 0usize;
+    let mut pre_opt_ms = 0u128;
     let mut dedup_removed = 0usize;
     let mut dedup_ms = 0u128;
     if !reachable.is_empty() && tm.opt_level != OptLevel::None {
+        let t_pre_opt = std::time::Instant::now();
         let mut already_done: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
         let mut need_pre_opt: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
         for (orig_i, im) in reachable.into_iter().enumerate() {
@@ -563,95 +565,96 @@ fn materialize_with_selection(
             let opt_ref = tm.optimizer.as_ref();
             let level = tm.opt_level;
             let max_threads = num_cpus.clamp(1, 16);
-            let mut large_mods: Vec<(usize, crate::lto::LtoInputModule)> = Vec::new();
-            let mut regular_mods: Vec<(usize, crate::lto::LtoInputModule)> =
-                Vec::with_capacity(need_pre_opt.len());
-            for item in need_pre_opt {
-                if max_threads > 1 && item.1.ir.functions.len() >= 1000 {
-                    large_mods.push(item);
-                } else {
-                    regular_mods.push(item);
-                }
-            }
-            // Optimize giant modules with full intra-module parallelism so a single huge
-            // CGU never stalls idle cores behind a 1-thread straggler tail.
-            for (orig_i, mut im) in large_mods {
-                run_opt_preserving_fn_meta_fields(
-                    &mut im.ir,
-                    &im.meta.used_symbols,
-                    &mut im.meta.fn_link_sections,
-                    &mut im.meta.fn_aligns,
-                    &mut im.meta.dllimport_funcs,
-                    &mut im.meta.dllexport_funcs,
-                    &mut im.meta.dllexport_func_aliases,
-                    |ir| opt_ref.optimize_pre_lto_with_threads(ir, level, None, max_threads),
-                )
-                .map_err(|e| {
-                    format!(
-                        "LTO pre-canonicalization failed for `{}`: {e}",
-                        im.meta.module_name
-                    )
-                })?;
-                im.meta.pre_lto_optimized = true;
-                gc_dead_module_items(&mut im.ir, &mut im.meta, None);
-                already_done.push((orig_i, im));
-            }
-            if !regular_mods.is_empty() {
-                let pre_threads = max_threads.min(regular_mods.len());
-                let first_err: Mutex<Option<String>> = Mutex::new(None);
-                // Sort largest modules first so work-stealing eliminates straggler tails.
-                regular_mods.sort_by_key(|(_, im)| im.ir.functions.len());
-                let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
-                    Mutex::new(regular_mods);
-                let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
-                    Mutex::new(Vec::with_capacity(already_done.len() + pre_threads));
-                std::thread::scope(|scope| {
-                    for _ in 0..pre_threads {
-                        scope.spawn(|| loop {
-                            if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                                break;
+            // Sort by total instruction count ascending so `.pop()` dispatches the heaviest
+            // modules first, eliminating straggler tails and overlapping giant CGUs with
+            // regular CGUs under a shared deadlock-free thread-permit budget.
+            need_pre_opt.sort_by_key(|(_, im)| {
+                im.ir.functions.iter().map(|f| f.insts.len()).sum::<usize>()
+            });
+            let pre_threads = max_threads.min(need_pre_opt.len());
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let queue: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> = Mutex::new(need_pre_opt);
+            let done: Mutex<Vec<(usize, crate::lto::LtoInputModule)>> =
+                Mutex::new(Vec::with_capacity(pre_threads));
+            let permits: (Mutex<usize>, std::sync::Condvar) =
+                (Mutex::new(max_threads), std::sync::Condvar::new());
+            std::thread::scope(|scope| {
+                for _ in 0..pre_threads {
+                    scope.spawn(|| loop {
+                        if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                            break;
+                        }
+                        let (next, q_empty) = {
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            let item = q.pop();
+                            (item, q.is_empty())
+                        };
+                        let Some((orig_i, mut im)) = next else {
+                            break;
+                        };
+                        let want = if max_threads > 1 && im.ir.functions.len() >= 1000 {
+                            if q_empty {
+                                max_threads
+                            } else {
+                                (max_threads / 2).max(2).min(max_threads)
                             }
-                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                            let Some((orig_i, mut im)) = next else {
-                                break;
-                            };
-                            if let Err(e) = run_opt_preserving_fn_meta_fields(
-                                &mut im.ir,
-                                &im.meta.used_symbols,
-                                &mut im.meta.fn_link_sections,
-                                &mut im.meta.fn_aligns,
-                                &mut im.meta.dllimport_funcs,
-                                &mut im.meta.dllexport_funcs,
-                                &mut im.meta.dllexport_func_aliases,
-                                |ir| opt_ref.optimize_pre_lto_with_threads(ir, level, None, 1),
-                            ) {
-                                let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                                if g.is_none() {
-                                    *g = Some(format!(
-                                        "LTO pre-canonicalization failed for `{}`: {e}",
-                                        im.meta.module_name
-                                    ));
-                                }
-                                break;
+                        } else {
+                            1
+                        };
+                        let granted = {
+                            let (lock, cv) = &permits;
+                            let mut avail = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while *avail == 0 {
+                                avail = cv.wait(avail).unwrap_or_else(|e| e.into_inner());
                             }
-                            im.meta.pre_lto_optimized = true;
-                            gc_dead_module_items(&mut im.ir, &mut im.meta, None);
-                            done.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push((orig_i, im));
-                        });
-                    }
-                });
-                if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                    return Err(err);
+                            let g = (*avail).min(want).max(1);
+                            *avail -= g;
+                            g
+                        };
+                        let res = run_opt_preserving_fn_meta_fields(
+                            &mut im.ir,
+                            &im.meta.used_symbols,
+                            &mut im.meta.fn_link_sections,
+                            &mut im.meta.fn_aligns,
+                            &mut im.meta.dllimport_funcs,
+                            &mut im.meta.dllexport_funcs,
+                            &mut im.meta.dllexport_func_aliases,
+                            |ir| opt_ref.optimize_pre_lto_with_threads(ir, level, None, granted),
+                        );
+                        {
+                            let (lock, cv) = &permits;
+                            let mut avail = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *avail += granted;
+                            cv.notify_all();
+                        }
+                        if let Err(e) = res {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(format!(
+                                    "LTO pre-canonicalization failed for `{}`: {e}",
+                                    im.meta.module_name
+                                ));
+                            }
+                            break;
+                        }
+                        im.meta.pre_lto_optimized = true;
+                        gc_dead_module_items(&mut im.ir, &mut im.meta, None);
+                        done.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((orig_i, im));
+                    });
                 }
-                already_done.extend(done.into_inner().unwrap_or_else(|e| e.into_inner()));
+            });
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(err);
             }
+            already_done.extend(done.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
         already_done.sort_by_key(|(i, _)| *i);
         reachable = already_done.into_iter().map(|(_, im)| im).collect();
         let post_pre_opt_funcs: usize = reachable.iter().map(|m| m.ir.functions.len()).sum();
         pre_opt_gc_removed = reachable_funcs.saturating_sub(post_pre_opt_funcs);
+        pre_opt_ms = t_pre_opt.elapsed().as_millis();
         let t_dedup = std::time::Instant::now();
         let ext_roots_fx: FxHashSet<String> = external_roots.iter().cloned().collect();
         let _unnamed_marked =
@@ -662,7 +665,7 @@ fn materialize_with_selection(
     }
     let t_emit = std::time::Instant::now();
     log_lto(format!(
-        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} input_mods={input_mods} input_funcs={input_funcs} decoded_funcs={decoded_funcs} select_dropped={select_dropped} pre_opt_gc_removed={pre_opt_gc_removed} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms} rlib_ms={rlib_ms} bodies_skipped={bodies_skipped} reachable_funcs={reachable_funcs}",
+        "[wz-lto] krate={krate} pure_exe={is_pure_exe} mode={mode:?} rlib_total={rlib_total} rlib_pruned={rlib_pruned} pre_opt_skipped={pre_opt_skipped} pre_opt_ms={pre_opt_ms} input_mods={input_mods} input_funcs={input_funcs} decoded_funcs={decoded_funcs} select_dropped={select_dropped} pre_opt_gc_removed={pre_opt_gc_removed} live_mods={} live_funcs={total_live_funcs} dedup_removed={dedup_removed} dedup_ms={dedup_ms} roots={} (lto_exp={n_lto_exp} exports={n_exports} linked={n_linked} native_undefs={n_native_undefs}) reach_ms={reach_ms} rlib_ms={rlib_ms} bodies_skipped={bodies_skipped} reachable_funcs={reachable_funcs}",
         reachable.len(),
         external_roots.len(),
     ));
@@ -751,9 +754,23 @@ fn materialize_with_selection(
             && tm.codegen_units == 1
             && total_live_funcs <= 40_000;
         let t_part = std::time::Instant::now();
-        let partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
+        let mut partitions = partition_modules_balanced_disambiguated(reachable, target_parts)?;
         let part_ms = t_part.elapsed().as_millis();
+        let t_ro = std::time::Instant::now();
+        if partitions.len() >= 2 && tm.opt_level != OptLevel::MinSize {
+            let _promoted_data = promote_thin_importable_private_data(&mut partitions);
+            let _imported_ro = import_immutable_rodata_into_partitions(&mut partitions);
+        }
+        let ro_ms = t_ro.elapsed().as_millis();
+        let t_devirt = std::time::Instant::now();
+        for (ir, _) in &mut partitions {
+            let _ = wz_opt::devirtualize_module(ir);
+        }
+        let devirt_ms = t_devirt.elapsed().as_millis();
+        let t_xref = std::time::Instant::now();
         let cross_refs = compute_cross_partition_refs(&partitions);
+        let xref_ms = t_xref.elapsed().as_millis();
+        let t_sum = std::time::Instant::now();
         let summaries: Vec<ModuleSymbolSummary> = if partitions.len() >= 4 {
             let part_refs = &partitions;
             let krate_ref = krate.as_str();
@@ -796,27 +813,16 @@ fn materialize_with_selection(
                 })
                 .collect()
         };
+        let sum_ms = t_sum.elapsed().as_millis();
         let roots_vec: Vec<String> = external_roots.iter().cloned().collect();
         let import_budget = if mode == WzLtoMode::Fat && tm.codegen_units == 1 {
             ThinImportBudget::for_fat_cgu1(tm.opt_level)
         } else if tm.opt_level == OptLevel::Aggressive {
-            // Widen cross-crate `-O3` ThinLTO importing so hot cross-crate helpers
-            // (parsers, regex/HTTP/URL/format helpers, single-caller wrappers) inline
-            // across remaining partition cuts while keeping per-CGU caps bounded.
-            ThinImportBudget {
-                max_always: 900,
-                max_hint: 300,
-                max_normal: 160,
-                max_single_caller_insts: 520,
-                max_funcs_per_cgu: 360,
-                max_insts_per_cgu: 24_000,
-                max_depth: 3,
-                max_nounwind_rounds: 6,
-                prioritize_single_caller: true,
-            }
+            cross_crate_aggressive_budget()
         } else {
             ThinImportBudget::for_opt_level(tm.opt_level)
         };
+        let t_plan = std::time::Instant::now();
         let thin_data = WzThinData::build_with_imports_budget(
             &roots_vec,
             summaries,
@@ -828,8 +834,9 @@ fn materialize_with_selection(
             tm.opt_level,
             import_budget,
         );
+        let plan_ms = t_plan.elapsed().as_millis();
         log_lto(format!(
-            "[wz-lto] krate={krate} branch=thin-part parts={} merge_post_late={merge_post_late} part_ms={part_ms}",
+            "[wz-lto] krate={krate} branch=thin-part parts={} merge_post_late={merge_post_late} part_ms={part_ms} ro_ms={ro_ms} devirt_ms={devirt_ms} xref_ms={xref_ms} sum_ms={sum_ms} plan_ms={plan_ms}",
             partitions.len(),
         ));
         emit_partitions_parallel(
@@ -997,4 +1004,195 @@ fn materialize_isolated_lazy_rlibs(
         replaced_rlibs,
         temp_archives,
     })
+}
+
+/// Widened cross-crate `-O3` ThinLTO import budget so hot cross-crate helpers
+/// (Tokio runtime/coop, `HeaderMap`, `DuplexStream`, `VecDeque`, parsers, and tiny
+/// wrappers) inline across partition cuts while leaving `-O2` budgets untouched.
+pub(crate) const fn cross_crate_aggressive_budget() -> ThinImportBudget {
+    ThinImportBudget {
+        max_always: 900,
+        max_hint: 300,
+        max_normal: 160,
+        max_single_caller_insts: 520,
+        max_funcs_per_cgu: 720,
+        max_insts_per_cgu: 56_000,
+        max_depth: 5,
+        max_nounwind_rounds: 6,
+        prioritize_single_caller: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustc_hash::FxHashMap;
+    use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, Signature, TypeId, verify_module};
+    use wz_target::TargetSpec;
+
+    fn add_chain_fn(mb: &mut ModuleBuilder, name: &str, sig: Signature, n_adds: usize) {
+        let id = mb.declare_function_sig(name, sig);
+        let mut b = mb.build_function(id);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let mut acc = b.param(0);
+        let one = b.const_int(TypeId::I64, 1);
+        for _ in 0..n_adds {
+            acc = b.add(acc, one);
+        }
+        b.ret(&[acc]);
+        b.finish();
+    }
+
+    #[test]
+    fn o3_tiny_wrapper_fast_lane_never_starved_by_large_single_caller_imports() {
+        let agg = cross_crate_aggressive_budget();
+        assert_eq!(agg.max_funcs_per_cgu, 720);
+        assert_eq!(agg.max_insts_per_cgu, 56_000);
+        let o2 = ThinImportBudget::for_opt_level(OptLevel::Default);
+        assert_eq!((o2.max_normal, o2.max_funcs_per_cgu, o2.max_insts_per_cgu), (70, 110, 6_000));
+
+        for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+            let target = TargetSpec::parse(triple).unwrap();
+            let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+            let mut src = ModuleBuilder::new(target);
+            add_chain_fn(&mut src, "tiny_wrapper", sig.clone(), 12);
+            for i in 0..3 {
+                add_chain_fn(&mut src, &format!("big_sole_{i}"), sig.clone(), 450);
+            }
+            let src_ir = src.finish();
+            verify_module(&src_ir).unwrap();
+
+            let mut dst = ModuleBuilder::new(target);
+            let ext_tiny = dst.declare_extern("tiny_wrapper", sig.clone());
+            let ext_bigs: Vec<_> = (0..3)
+                .map(|i| dst.declare_extern(format!("big_sole_{i}"), sig.clone()))
+                .collect();
+            let root = dst.declare_function_sig("caller", sig);
+            {
+                let mut b = dst.build_function(root);
+                let entry = b.create_block();
+                b.switch_to_block(entry);
+                let mut acc = b.param(0);
+                for eid in ext_bigs {
+                    acc = b.call(eid, &[acc], TypeId::I64, None, None).unwrap();
+                }
+                acc = b.call(ext_tiny, &[acc], TypeId::I64, None, None).unwrap();
+                b.ret(&[acc]);
+                b.finish();
+            }
+            let dst_ir = dst.finish();
+            verify_module(&dst_ir).unwrap();
+
+            let modules = [src_ir, dst_ir];
+            let summaries = ["src", "dst"]
+                .into_iter()
+                .zip(&modules)
+                .map(|(n, ir)| ModuleSymbolSummary::from_ir(n, ir))
+                .collect();
+            let data = FxHashSet::default();
+            let funcs = FxHashMap::default();
+            let secs = FxHashMap::default();
+            let plan = WzThinData::build_with_imports_budget(
+                &["tiny_wrapper".into()],
+                summaries,
+                |i| Some((&modules[i], &data, &funcs, &secs)),
+                OptLevel::Aggressive,
+                ThinImportBudget { max_insts_per_cgu: 905, ..agg },
+            );
+            assert_eq!(plan.import_plans[1][0].1, "tiny_wrapper", "{triple}");
+        }
+    }
+
+    #[test]
+    fn o3_hot_200_inst_callee_imports_for_multi_site_or_loop_while_o2_stays_conservative() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let mut src = ModuleBuilder::new(target);
+        for name in ["hot_multi_200", "hot_loop_200", "single_non_loop_200", "cold_200"] {
+            add_chain_fn(&mut src, name, sig.clone(), 200);
+        }
+        let src_ir = src.finish();
+        verify_module(&src_ir).unwrap();
+
+        let mut dst = ModuleBuilder::new(target);
+        let ext_multi = dst.declare_extern("hot_multi_200", sig.clone());
+        let ext_loop = dst.declare_extern("hot_loop_200", sig.clone());
+        let ext_single = dst.declare_extern("single_non_loop_200", sig.clone());
+        let ext_cold = dst.declare_extern("cold_200", sig.clone());
+        let root = dst.declare_function_sig("caller", sig);
+        {
+            let mut b = dst.build_function(root);
+            let entry = b.create_block();
+            let loop_bb = b.create_block();
+            let cold_bb = b.create_block();
+            let exit_bb = b.create_block();
+            b.set_block_cold(cold_bb, true);
+
+            b.switch_to_block(entry);
+            let p = b.param(0);
+            let zero = b.const_int(TypeId::I64, 0);
+            let one = b.const_int(TypeId::I64, 1);
+            let a = b.call(ext_multi, &[p], TypeId::I64, None, None).unwrap();
+            let a = b.call(ext_multi, &[a], TypeId::I64, None, None).unwrap();
+            let a = b.call(ext_single, &[a], TypeId::I64, None, None).unwrap();
+            let is_zero = b.icmp(ICmpPred::Eq, a, zero);
+            b.branch(is_zero, cold_bb, loop_bb);
+
+            b.switch_to_block(cold_bb);
+            let c1 = b.call(ext_cold, &[a], TypeId::I64, None, None).unwrap();
+            let _ = b.call(ext_cold, &[c1], TypeId::I64, None, None);
+            b.unreachable();
+
+            b.switch_to_block(loop_bb);
+            let (phi_inst, iv) = b.phi(TypeId::I64, &[(entry, a)]);
+            let r = b.call(ext_loop, &[iv], TypeId::I64, None, None).unwrap();
+            let next = b.sub(r, one);
+            b.add_phi_incoming(phi_inst, loop_bb, next);
+            let keep = b.icmp(ICmpPred::Ne, next, zero);
+            b.branch(keep, loop_bb, exit_bb);
+
+            b.switch_to_block(exit_bb);
+            b.ret(&[next]);
+            b.finish();
+        }
+        let dst_ir = dst.finish();
+        verify_module(&dst_ir).unwrap();
+
+        let modules = [src_ir, dst_ir];
+        let exported: Vec<String> = ["hot_multi_200", "hot_loop_200", "single_non_loop_200", "cold_200"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let data = FxHashSet::default();
+        let funcs = FxHashMap::default();
+        let secs = FxHashMap::default();
+        let plan_for = |level: OptLevel, budget: ThinImportBudget| -> Vec<String> {
+            let summaries = ["src", "dst"]
+                .into_iter()
+                .zip(&modules)
+                .map(|(n, ir)| ModuleSymbolSummary::from_ir(n, ir))
+                .collect();
+            WzThinData::build_with_imports_budget(
+                &exported,
+                summaries,
+                |i| Some((&modules[i], &data, &funcs, &secs)),
+                level,
+                budget,
+            )
+            .import_plans[1]
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect()
+        };
+
+        let o3 = plan_for(OptLevel::Aggressive, cross_crate_aggressive_budget());
+        assert!(o3.iter().any(|n| n == "hot_multi_200"));
+        assert!(o3.iter().any(|n| n == "hot_loop_200"));
+        assert!(!o3.iter().any(|n| n == "single_non_loop_200"));
+        assert!(!o3.iter().any(|n| n == "cold_200"));
+
+        assert!(plan_for(OptLevel::Default, ThinImportBudget::for_opt_level(OptLevel::Default)).is_empty());
+        assert!(plan_for(OptLevel::Default, cross_crate_aggressive_budget()).is_empty());
+    }
 }

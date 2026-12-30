@@ -43,6 +43,9 @@ use crate::analysis::{AliasResult, CfgInfo, FnEffectSummary, LoopInfo, Tier};
 use crate::passes::util::{const_int_of, replace_terminator_target};
 use crate::pipeline::{FunctionAnalysisCache, OptPipelineConfig};
 
+#[path = "eq_run_skip_simd.rs"]
+mod eq_run_skip_simd;
+
 const MAX_BYTE_SKIP_LOOPS_PER_FN: usize = 16;
 const MAX_NON_COLD_INSTS_FOR_INLINE_BYTE_SKIP: usize = 950;
 
@@ -117,9 +120,13 @@ pub(crate) fn run_byte_skip_simd(
         || crate::optimize_for_size(cfg.level)
         || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
         || func.meta.cold
-        || func.blocks.len() < 4
+        || func.blocks.len() < 3
     {
         return false;
+    }
+    let eq_changed = eq_run_skip_simd::run(func, module, cfg, analyses);
+    if func.blocks.len() < 4 {
+        return eq_changed;
     }
 
     // O(|aux_consts|) fast reject: SwitchBitTestPass emits a 64-bit bitmask with >= 1 set bit
@@ -135,12 +142,12 @@ pub(crate) fn run_byte_skip_simd(
         }
     });
     if !has_candidate_mask {
-        return false;
+        return eq_changed;
     }
 
     // Fast reject if no `LShr` exists in the function.
     if !func.insts.iter().any(|i| i.op == Opcode::LShr) {
-        return false;
+        return eq_changed;
     }
 
     // Single-pass O(L) batching: every matched loop is an innermost disjoint 3-block
@@ -173,7 +180,7 @@ pub(crate) fn run_byte_skip_simd(
                 }
             }
             if non_cold_insts > MAX_NON_COLD_INSTS_FOR_INLINE_BYTE_SKIP {
-                return false;
+                return eq_changed;
             }
         }
         let mut found: Vec<(u16, ByteSkipLoop)> = Vec::new();
@@ -199,7 +206,7 @@ pub(crate) fn run_byte_skip_simd(
     };
 
     if matches.is_empty() {
-        return false;
+        return eq_changed;
     }
 
     for m in &matches {

@@ -83,6 +83,21 @@ pub(super) fn lower(f: &mut Function, p: &FillPattern, word: ValueId) {
 // 16-byte constant-pair fill loops (e.g. `[IoSlice::new(&[]); 64]`, `[Header; 16]`)
 // ---------------------------------------------------------------------------
 
+#[path = "dead_prefix_init.rs"]
+mod dead_prefix_init;
+
+pub(super) fn is_dead_prefix_init(
+    f: &Function, m: &Module, cfg: &CfgInfo, dom: &DomTree, plan: &ConstPair16Plan,
+) -> bool {
+    dead_prefix_init::prove(f, m, cfg, dom, plan)
+}
+
+pub(super) fn eliminate_dead_vec_prefix_inits(
+    f: &mut Function, m: &Module, cfg: &CfgInfo, dom: &DomTree, loops: &crate::analysis::LoopForest,
+) -> bool {
+    dead_prefix_init::eliminate_lowered_vec_inits(f, m, cfg, dom, loops)
+}
+
 pub(super) struct ConstPair16Plan {
     preheader: BlockId,
     header: BlockId,
@@ -107,6 +122,31 @@ pub(super) fn const_pair16_eligible(f: &Function, cfg: &OptPipelineConfig) -> bo
         && cfg.target.target.pointer_bytes() == 8
         && cfg.target.target.max_simd_width().bytes() >= 16
         && !f.meta.cold
+}
+
+fn const_elem_splat_u64(func: &Function, v: ValueId) -> Option<(u64, u64)> {
+    let ty = func.value_type(v)?;
+    if matches!(ty, TypeId::I64 | TypeId::PTR) {
+        return const_u64_bits(func, v).map(|w| (8, w));
+    }
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let raw = if func.insts.get(meta.def as usize).is_some_and(|i| i.op == Opcode::ConstZero) {
+        0u128
+    } else {
+        const_int_of(func, v)?.0
+    };
+    match ty {
+        TypeId::I8 => Some((1, u64::from(raw as u8).wrapping_mul(0x0101_0101_0101_0101))),
+        TypeId::I16 => Some((2, u64::from(raw as u16).wrapping_mul(0x0001_0001_0001_0001))),
+        TypeId::I32 => {
+            let w = u64::from(raw as u32);
+            Some((4, w | (w << 32)))
+        }
+        _ => None,
+    }
 }
 
 fn const_u64_bits(func: &Function, mut v: ValueId) -> Option<u64> {
@@ -390,7 +430,7 @@ pub(super) fn plan_const_pair16_loop(
             }
         }
     }
-    if stores.len() != 2 || hdr_phis.len() != 1 {
+    if !(stores.len() == 1 || stores.len() == 2) || hdr_phis.len() != 1 {
         return None;
     }
 
@@ -426,18 +466,6 @@ pub(super) fn plan_const_pair16_loop(
         exit_phis.push((iid, inc_val));
     }
 
-    // Decode the two 8-byte constant stores.
-    let s0_ops = func.inst_raw_operands(&func.insts[stores[0].index()]);
-    let s1_ops = func.inst_raw_operands(&func.insts[stores[1].index()]);
-    if s0_ops.len() < 3 || s1_ops.len() < 3 {
-        return None;
-    }
-    let (p0, v0, a0) = (ValueId::new(s0_ops[0]), ValueId::new(s0_ops[1]), s0_ops[2]);
-    let (p1, v1, a1) = (ValueId::new(s1_ops[0]), ValueId::new(s1_ops[1]), s1_ops[2]);
-    let b0 = const_u64_bits(func, v0)?;
-    let b1 = const_u64_bits(func, v1)?;
-    let align = a0.min(a1).clamp(1, 8);
-
     // Match loop-continue `ICmp`.
     let cmp_meta = func.value_meta(cond_val)?;
     if cmp_meta.flags.contains(ValueFlags::IS_PARAM) {
@@ -469,6 +497,114 @@ pub(super) fn plan_const_pair16_loop(
         ICmpPred::Ugt | ICmpPred::Ne if rhs == want_cmp_iv && !loop_defs.contains(&lhs) => lhs,
         _ => return None,
     };
+
+    // Single-store constant-element fill (e.g. `miniz_oxide::inflate::core::init_tree`'s
+    // 1-block rotated `u16` fills of 2048B (`0x031e`), 1152B (`0`), or `576B` `huff.count`).
+    // Strictly requires an exact multiple-of-16 constant byte count handled directly by
+    // Fast Path 2 (`1..=16` chunks) or Fast Path 3 (`>16` chunks: 128B/iter loop + 0..7 16B tail)
+    // so the original scalar loop is never re-entered with a mismatched stride.
+    if stores.len() == 1 {
+        let s0_ops = func.inst_raw_operands(&func.insts[stores[0].index()]);
+        if s0_ops.len() < 3 {
+            return None;
+        }
+        let (p0, v0, a0) = (ValueId::new(s0_ops[0]), ValueId::new(s0_ops[1]), s0_ops[2]);
+        let (elem_bytes, word) = const_elem_splat_u64(func, v0)?;
+        let align = a0.clamp(1, 8);
+        if iv_ty == TypeId::PTR {
+            if !is_ptr_step(func, step_val, iv_val, elem_bytes)
+                || !value_dominates_block(func, dom, init_val, preheader)
+                || peel_ptr_const(func, p0) != (iv_val, 0)
+            {
+                return None;
+            }
+            let (s_root, s_off) = peel_ptr_const(func, init_val);
+            let (e_root, e_off) = peel_ptr_const(func, limit);
+            let total_bytes = if s_root == e_root && e_off > s_off {
+                u64::try_from(e_off - s_off).ok()?
+            } else if let Some(cv) = match_ptr_end_count(func, limit, init_val, elem_bytes)
+                && let Some((c, _)) = const_int_of(func, cv)
+            {
+                u64::try_from(c).ok()?.checked_mul(elem_bytes)?
+            } else {
+                return None;
+            };
+            if total_bytes < 16 || !total_bytes.is_multiple_of(16) {
+                return None;
+            }
+            let n = total_bytes / 16;
+            if n > (i64::MAX as u64) / 16 {
+                return None;
+            }
+            if !value_dominates_block(func, dom, s_root, preheader) {
+                return None;
+            }
+            return Some(ConstPair16Plan {
+                preheader,
+                header,
+                exit_bb,
+                is_bottom_tested,
+                is_ptr_iv: true,
+                iv_phi: iv_phi_iid,
+                base_root: s_root,
+                base_off: s_off,
+                count_val: None,
+                const_count: Some(n),
+                c0: word,
+                c1: word,
+                align,
+                exit_phis,
+            });
+        }
+        if iv_ty == TypeId::I64 {
+            if const_int_of(func, init_val)?.0 != 0 || !is_unit_int_step(func, step_val, iv_val) {
+                return None;
+            }
+            let (c, _) = const_int_of(func, limit)?;
+            let total_bytes = u64::try_from(c).ok()?.checked_mul(elem_bytes)?;
+            if total_bytes < 16 || !total_bytes.is_multiple_of(16) {
+                return None;
+            }
+            let n = total_bytes / 16;
+            if n > (i64::MAX as u64) / 16 {
+                return None;
+            }
+            let base = match_indexed_ptr(func, p0, iv_val, elem_bytes, &loop_defs)?;
+            let (base_root, base_off) = peel_ptr_const(func, base);
+            if !value_dominates_block(func, dom, base_root, preheader) {
+                return None;
+            }
+            return Some(ConstPair16Plan {
+                preheader,
+                header,
+                exit_bb,
+                is_bottom_tested,
+                is_ptr_iv: false,
+                iv_phi: iv_phi_iid,
+                base_root,
+                base_off,
+                count_val: None,
+                const_count: Some(n),
+                c0: word,
+                c1: word,
+                align,
+                exit_phis,
+            });
+        }
+        return None;
+    }
+
+    // Decode the two 8-byte constant stores.
+    let s0_ops = func.inst_raw_operands(&func.insts[stores[0].index()]);
+    let s1_ops = func.inst_raw_operands(&func.insts[stores[1].index()]);
+    if s0_ops.len() < 3 || s1_ops.len() < 3 {
+        return None;
+    }
+    let (p0, v0, a0) = (ValueId::new(s0_ops[0]), ValueId::new(s0_ops[1]), s0_ops[2]);
+    let (p1, v1, a1) = (ValueId::new(s1_ops[0]), ValueId::new(s1_ops[1]), s1_ops[2]);
+    let b0 = const_u64_bits(func, v0)?;
+    let b1 = const_u64_bits(func, v1)?;
+    let align = a0.min(a1).clamp(1, 8);
 
     if iv_ty == TypeId::I64 {
         if const_int_of(func, init_val)?.0 != 0 || !is_unit_int_step(func, step_val, iv_val) {
@@ -607,10 +743,12 @@ fn add_exit_phi_incomings(func: &mut Function, exit_phis: &[(InstId, ValueId)], 
     }
 }
 
-pub(super) fn lower_const_pair16_loop(func: &mut Function, plan: ConstPair16Plan) {
+pub(super) fn lower_const_pair16_loop(
+    func: &mut Function, plan: ConstPair16Plan, dead_prefix_init: bool,
+) {
     // Bump local StackSlot alignment to 16 when `base` is 16-byte aligned within the slot so
     // ARM64 pairs consecutive 16B stores into 32B `stp q, q` instructions.
-    let mut store_align = plan.align.min(8).max(1);
+    let mut store_align = plan.align.clamp(1, 8);
     if plan.base_off % 16 == 0
         && let Some(meta) = func.value_meta(plan.base_root)
         && !meta.flags.contains(ValueFlags::IS_PARAM)
@@ -630,8 +768,8 @@ pub(super) fn lower_const_pair16_loop(func: &mut Function, plan: ConstPair16Plan
     func.blocks[ph.index()].region = func.blocks[plan.header.index()].region;
     replace_terminator_target(func, outside_pred, plan.header, ph);
 
-    // Fast path 1: constant `count == 0` (2-block top-tested only) -> bypass loop completely.
-    if plan.const_count == Some(0) {
+    // Zero trips and proven dead initializations share the exit-phi repair.
+    if dead_prefix_init || plan.const_count == Some(0) {
         let mut b = FunctionBuilder::new(func);
         b.switch_to_block(ph);
         b.jump(plan.exit_bb);
@@ -675,18 +813,20 @@ pub(super) fn lower_const_pair16_loop(func: &mut Function, plan: ConstPair16Plan
         return;
     }
 
-    // Fast path 3: constant multiple of 8 (`count > 16`, e.g. 64) -> 8x (128B/iter) NEON loop.
+    // Fast path 3: constant `count > 16` -> 8x (128B/iter) NEON loop + `n & 7` 16B tail stores.
     if let Some(n) = plan.const_count
         && n > 16
-        && n.is_multiple_of(8)
         && n <= (i64::MAX as u64) / 16
     {
-        let vec_bb = {
+        let loop_chunks = n & !7;
+        let tail_chunks = n & 7;
+        let exit_pred = {
             let mut b = FunctionBuilder::new(func);
             let vec_bb = b.create_block();
+            let tail_bb = if tail_chunks > 0 { Some(b.create_block()) } else { None };
             b.switch_to_block(ph);
             let zero = b.const_int(TypeId::I64, 0);
-            let end_bytes = b.const_int(TypeId::I64, u128::from(n * 16));
+            let end_bytes = b.const_int(TypeId::I64, u128::from(loop_chunks * 16));
             let step_bytes = b.const_int(TypeId::I64, 128);
             b.jump(vec_bb);
 
@@ -705,12 +845,26 @@ pub(super) fn lower_const_pair16_loop(func: &mut Function, plan: ConstPair16Plan
             let next_off = b.add(off, step_bytes);
             b.add_phi_incoming(off_phi, vec_bb, next_off);
             let more = b.icmp(ICmpPred::Ult, next_off, end_bytes);
-            b.branch(more, vec_bb, plan.exit_bb);
-            b.finish();
-            vec_bb
+            let loop_exit = tail_bb.unwrap_or(plan.exit_bb);
+            b.branch(more, vec_bb, loop_exit);
+
+            if let Some(tbb) = tail_bb {
+                b.switch_to_block(tbb);
+                for k in 0..tail_chunks {
+                    let delta = b.const_int(TypeId::I64, u128::from((loop_chunks + k) * 16));
+                    let pk = b.ptr_offset(base, delta);
+                    b.store(pk, v_const, store_align);
+                }
+                b.jump(plan.exit_bb);
+                b.finish();
+                tbb
+            } else {
+                b.finish();
+                vec_bb
+            }
         };
         remove_phi_incoming(func, plan.header, outside_pred);
-        add_exit_phi_incomings(func, &plan.exit_phis, vec_bb);
+        add_exit_phi_incomings(func, &plan.exit_phis, exit_pred);
         return;
     }
 
@@ -1000,5 +1154,169 @@ mod tests {
                     .any(|inst| inst.op == Opcode::ConstVec)
             );
         }
+    }
+
+    #[test]
+    fn rotated_const_u16_fill_loops_lower_to_v128_and_preserve_semantics() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let i = TypeId::I64;
+        // Models `miniz_oxide::inflate::core::init_tree`: two sequential 1-block rotated
+        // pointer-IV u16 fills (2048B of `0x031e` + 1152B of `0`) with surrounding guards.
+        let mut m = ModuleBuilder::new(target);
+        let id = m.declare_function("init_tree_u16_fills", vec![], vec![i], CallingConv::Rust);
+        let mut b = m.build_function(id);
+        let [entry, loop1, mid, loop2, exit] = std::array::from_fn(|_| b.create_block());
+
+        b.switch_to_block(entry);
+        let total = 3232u32; // 16B guard + 2048B + 1152B + 16B guard
+        let slot = b.create_slot(total, 2);
+        let buf = b.addr_of_slot(slot);
+        let sz = b.const_int(i, u128::from(total));
+        let guard = b.const_int(TypeId::I8, 0x5a);
+        b.memset(buf, guard, sz, 2, false);
+        let c16 = b.const_int(i, 16);
+        let c2048 = b.const_int(i, 2048);
+        let c1152 = b.const_int(i, 1152);
+        let c2 = b.const_int(i, 2);
+        let start1 = b.ptr_offset(buf, c16);
+        let end1 = b.ptr_offset(start1, c2048);
+        let fill1 = b.const_int(TypeId::I16, 0x031e);
+        b.jump(loop1);
+
+        b.switch_to_block(loop1);
+        let (p1_phi, p1) = b.phi(TypeId::PTR, &[(entry, start1)]);
+        b.store(p1, fill1, 2);
+        let p1_next = b.ptr_offset(p1, c2);
+        b.add_phi_incoming(p1_phi, loop1, p1_next);
+        let more1 = b.icmp(ICmpPred::Ne, p1_next, end1);
+        b.branch(more1, loop1, mid);
+
+        b.switch_to_block(mid);
+        let end2 = b.ptr_offset(end1, c1152);
+        let fill2 = b.const_zero(TypeId::I16);
+        b.jump(loop2);
+
+        b.switch_to_block(loop2);
+        let (p2_phi, p2) = b.phi(TypeId::PTR, &[(mid, end1)]);
+        b.store(p2, fill2, 2);
+        let p2_next = b.ptr_offset(p2, c2);
+        b.add_phi_incoming(p2_phi, loop2, p2_next);
+        let more2 = b.icmp(ICmpPred::Ne, p2_next, end2);
+        b.branch(more2, loop2, exit);
+
+        b.switch_to_block(exit);
+        let mut acc = b.const_int(i, 0);
+        let mul_k = b.const_int(i, 131);
+        for off in [0u128, 16, 1024, 2062, 2064, 2600, 3214, 3216, 3224] {
+            let co = b.const_int(i, off);
+            let p = b.ptr_offset(buf, co);
+            let v = b.load(p, i, 2);
+            let prev = b.mul(acc, mul_k);
+            acc = b.add(prev, v);
+        }
+        b.ret(&[acc]);
+        b.finish();
+
+        let before = m.finish();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &before,
+            &FillMemsetPass,
+            id,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f = after.defined_func(id).unwrap();
+        let const_vecs = f.insts.iter().filter(|inst| inst.op == Opcode::ConstVec).count();
+        assert_eq!(const_vecs, 2, "both rotated u16 fill loops must lower to 128B/iter ConstVec loops");
+    }
+
+    #[test]
+    fn widens_non_multiple_of_128_const_fills_576b_and_400b() {
+        let target = wz_target::TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut m = ModuleBuilder::new(target);
+        let i = TypeId::I64;
+        let id = m.declare_function("fill_576_400", vec![], vec![i], CallingConv::Rust);
+        let mut b = m.build_function(id);
+        let entry = b.create_block();
+        let loop1 = b.create_block();
+        let mid = b.create_block();
+        let loop2 = b.create_block();
+        let exit = b.create_block();
+        let total = 1040u32;
+        let slot = b.create_slot(total, 16);
+
+        b.switch_to_block(entry);
+        let buf = b.addr_of_slot(slot);
+        let sz = b.const_int(i, u128::from(total));
+        let guard = b.const_int(TypeId::I8, 0x5a);
+        b.memset(buf, guard, sz, 4, false);
+        let c16 = b.const_int(i, 16);
+        let c576 = b.const_int(i, 576);
+        let c2 = b.const_int(i, 2);
+        let start1 = b.ptr_offset(buf, c16);
+        let end1 = b.ptr_offset(start1, c576);
+        let zero16 = b.const_zero(TypeId::I16);
+        b.jump(loop1);
+
+        // Ptr-IV 576B zero fill (288 x u16 = 4 x 128B + 4 x 16B, e.g. huff.count)
+        b.switch_to_block(loop1);
+        let (p1_phi, p1) = b.phi(TypeId::PTR, &[(entry, start1)]);
+        b.store(p1, zero16, 2);
+        let p1_next = b.ptr_offset(p1, c2);
+        b.add_phi_incoming(p1_phi, loop1, p1_next);
+        let more1 = b.icmp(ICmpPred::Ne, p1_next, end1);
+        b.branch(more1, loop1, mid);
+
+        // Int-IV 400B u32 fill (100 x u32 = 3 x 128B + 1 x 16B)
+        b.switch_to_block(mid);
+        let c608 = b.const_int(i, 608);
+        let start2 = b.ptr_offset(buf, c608);
+        let zero64 = b.const_int(i, 0);
+        let one64 = b.const_int(i, 1);
+        let c4 = b.const_int(i, 4);
+        let lim2 = b.const_int(i, 100);
+        let fill32 = b.const_int(TypeId::I32, 0x1234_5678);
+        b.jump(loop2);
+
+        b.switch_to_block(loop2);
+        let (iv_phi, iv) = b.phi(i, &[(mid, zero64)]);
+        let off2 = b.mul(iv, c4);
+        let p2 = b.ptr_offset(start2, off2);
+        b.store(p2, fill32, 4);
+        let iv_next = b.add(iv, one64);
+        b.add_phi_incoming(iv_phi, loop2, iv_next);
+        let more2 = b.icmp(ICmpPred::Ult, iv_next, lim2);
+        b.branch(more2, loop2, exit);
+
+        b.switch_to_block(exit);
+        let mut acc = b.const_int(i, 0);
+        let mul_k = b.const_int(i, 131);
+        for off in [0u128, 16, 520, 528, 584, 592, 600, 608, 984, 992, 1000, 1008] {
+            let co = b.const_int(i, off);
+            let p = b.ptr_offset(buf, co);
+            let v = b.load(p, i, 4);
+            let prev = b.mul(acc, mul_k);
+            acc = b.add(prev, v);
+        }
+        b.ret(&[acc]);
+        b.finish();
+
+        let before = m.finish();
+        let cfg = OptPipelineConfig::for_level(wz_target::OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &before,
+            &FillMemsetPass,
+            id,
+            &[],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f = after.defined_func(id).unwrap();
+        let const_vecs = f.insts.iter().filter(|inst| inst.op == Opcode::ConstVec).count();
+        assert_eq!(const_vecs, 2, "576B and 400B fills must lower to 128B loop + 16B tail ConstVec stores");
     }
 }

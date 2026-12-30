@@ -511,6 +511,75 @@ fn straight(f: &Function, start: InstId, uses: &[u32]) -> Option<(Scan, Vec<Inst
     None
 }
 
+// LICM can leave an unrolled scan with no center loads in the point loop.
+// Pack the invariant coordinates at their definitions. Keep the entire
+// ordered compare/select chain (including the bound and default key).
+fn paired_squares(
+    f: &mut Function,
+    bb: BlockId,
+    blocks: &[BlockId],
+    uses: &mut Option<Vec<u32>>,
+) -> bool {
+    use Opcode::*;
+    let mut coordinate = |v| {
+        let (d, e) = binary(f, def(f, v)?, FMul)?;
+        if d != e {
+            return None;
+        }
+        let (q, c) = binary(f, def(f, d)?, FSub)?;
+        if def(f, c)?.op != Load {
+            return None;
+        }
+        let home = f.inst_links[f.value_meta(c)?.def as usize].block;
+        if blocks.contains(&home) || f.blocks[home.index()].region.is_valid() {
+            return None;
+        }
+        let counts = uses.get_or_insert_with(|| value_use_counts(f));
+        (counts[v.index()] == 1 && counts[d.index()] == 2).then_some((q, c, home))
+    };
+    let mut groups = FxHashMap::default();
+    for id in f.block_insts(bb) {
+        let i = f.insts[id.index()];
+        if i.op == FAdd
+            && f.value_type(i.result) == Some(F)
+            && let Some((a, b)) = binary(f, i, FAdd)
+            && let Some((x, cx, home)) = coordinate(a)
+            && let Some((y, cy, other)) = coordinate(b)
+            && home == other
+        {
+            groups
+                .entry((home, [x, y]))
+                .or_insert_with(Vec::new)
+                .push((id, [cx, cy]));
+        }
+    }
+    let Some(((home, point), sites)) = groups.into_iter().find(|(_, sites)| sites.len() >= 4) else {
+        return false;
+    };
+    let at = f.blocks[home.index()].last_inst;
+    let query = point.map(|v| before(f, sites[0].0, VecSplat, V, &[v.raw()], 0));
+    for pair in sites.as_chunks::<2>().0 {
+        let pos = pair[0].0;
+        let [x, y] = [0, 1].map(|k| {
+            let a = before(f, at, VecSplat, V, &[pair[0].1[k].raw()], 0);
+            let c = before(f, at, VecInsertLane, V, &[a.raw(), pair[1].1[k].raw()], 1);
+            let d = before(f, pos, FSub, V, &[query[k].raw(), c.raw()], 0);
+            before(f, pos, FMul, V, &[d.raw(), d.raw()], 0)
+        });
+        let sum = before(f, pos, FAdd, V, &[x.raw(), y.raw()], 0);
+        for (lane, &(id, _)) in pair.iter().enumerate() {
+            let (ops_start, ops_len) = f.push_operands(&[sum.raw()]);
+            let i = &mut f.insts[id.index()];
+            i.op = VecExtractLane;
+            i.flags = InstFlags::NONE;
+            i.ops_start = ops_start;
+            i.ops_len = ops_len;
+            i.aux = lane as u16;
+        }
+    }
+    true
+}
+
 pub(in super::super) fn straight_line(
     f: &mut Function,
     graph: &CfgInfo,
@@ -544,7 +613,9 @@ pub(in super::super) fn straight_line(
             return true;
         }
     }
-    false
+    arch == wz_target::Arch::AArch64
+        && blocks.len() <= 16
+        && blocks.iter().any(|&bb| paired_squares(f, bb, blocks, uses))
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use crate::analysis::alias::{
     alias_decomposed_with_param_safe, compute_escape_map, compute_noalias_param_safe,
     decompose_ptr,
 };
-use crate::analysis::{AliasResult, CfgInfo, EscapeKind, LoopInfo};
+use crate::analysis::{AliasResult, CfgInfo, DomTree, EscapeKind, LoopInfo};
 use crate::passes::util::{
     const_int_of, mask_bits, replace_all_uses_with, replace_terminator_target, resolve_rodata_ptr,
     sign_extend_bits,
@@ -381,10 +381,24 @@ struct HexEncodeLoop {
     push: Option<Push>,
 }
 
-struct Push {
-    latch: BlockId,
-    init: ValueId,
-    pointer_iv: bool,
+enum Push { Mem(MemPush), Ssa(SsaPush) }
+
+struct MemPush { latch: BlockId, init: ValueId, pointer_iv: bool }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveOutKind { LenFinal, Cap, Ptr, IvEnd }
+
+enum RewriteSite {
+    Inst(InstId, ValueId),
+    PhiIncoming { iid: InstId, pred: BlockId, val: ValueId },
+}
+
+struct SsaPush {
+    latch: BlockId, init: ValueId, end: ValueId, end_outside: bool, pointer_iv: bool,
+    len_phi_iid: InstId, len_init: ValueId, len_next: ValueId,
+    cap_phi: Option<(InstId, ValueId)>, cap_init: ValueId,
+    ptr_phi: Option<(InstId, ValueId)>, static_noalias: bool,
+    live_outs: Vec<(ValueId, LiveOutKind)>, rewrite_sites: Vec<RewriteSite>,
 }
 
 struct ShiftedCopyLoop {
@@ -399,6 +413,7 @@ struct ShiftedCopyLoop {
     end_c: u64,
 }
 
+#[allow(clippy::type_complexity)]
 fn match_single_block_counted_iv(
     func: &Function,
     cfg_info: &CfgInfo,
@@ -698,154 +713,308 @@ fn batch_guard(f: &Function, cond: ValueId, len: ValueId, cap: ValueId) -> bool 
     })
 }
 
+#[derive(Clone, Copy)]
+struct HeaderPhi { iid: InstId, val: ValueId, ty: TypeId, init: ValueId, latch_val: ValueId }
+
+fn add_const_resolved(
+    f: &Function, alias: &FxHashMap<ValueId, ValueId>, v: ValueId, base: ValueId, depth: u8,
+) -> Option<i64> {
+    let v = alias.get(&v).copied().unwrap_or(v);
+    if v == base { return Some(0); }
+    if depth >= 3 { return None; }
+    let inst = def_inst(f, v)?;
+    let [a, b, ..] = *f.inst_raw_operands(&inst) else { return None };
+    let (a, b) = (ValueId::new(a), ValueId::new(b));
+    match inst.op {
+        Opcode::Add => if let Some((c, w)) = const_int_of(f, b) {
+            add_const_resolved(f, alias, a, base, depth + 1)?.checked_add(sign_extend_bits(c, w) as i64)
+        } else if let Some((c, w)) = const_int_of(f, a) {
+            add_const_resolved(f, alias, b, base, depth + 1)?.checked_add(sign_extend_bits(c, w) as i64)
+        } else { None },
+        Opcode::Sub => {
+            let (c, w) = const_int_of(f, b)?;
+            add_const_resolved(f, alias, a, base, depth + 1)?.checked_sub(sign_extend_bits(c, w) as i64)
+        }
+        _ => None,
+    }
+}
+
+fn batch_guard_ssa(
+    f: &Function, alias: &FxHashMap<ValueId, ValueId>, cond: ValueId, len: ValueId,
+) -> Option<ValueId> {
+    let res = |v: ValueId| alias.get(&v).copied().unwrap_or(v);
+    let (a, b) = pair(f, cond, Opcode::And)?;
+    for (ordered, room) in [(a, b), (b, a)] {
+        let Some((p, x, y)) = compare(f, ordered) else { continue };
+        let cap = if p == ICmpPred::Ule && res(x) == len { res(y) }
+            else if p == ICmpPred::Uge && res(y) == len { res(x) } else { continue };
+        let Some((q, d, k)) = compare(f, room) else { continue };
+        let ok = |sv, kv, ge, gt| pair(f, sv, Opcode::Sub)
+            .is_some_and(|(sa, sb)| res(sa) == cap && res(sb) == len)
+            && ((q == ge && constant(f, kv, 2)) || (q == gt && constant(f, kv, 1)));
+        if ok(d, k, ICmpPred::Uge, ICmpPred::Ugt) || ok(k, d, ICmpPred::Ule, ICmpPred::Ult) { return Some(cap); }
+    }
+    None
+}
+
 /// Follow only the edges proved taken when the entire append fits. Slow
 /// successors may contain arbitrary calls, Invoke trampolines and cleanup.
+/// Matches both memory-header (1-Phi) and SSA-promoted (2..=4-Phi) push loops.
 fn match_push(
-    f: &Function,
-    module: Option<&Module>,
-    cfg: &CfgInfo,
-    lp: &LoopInfo,
+    f: &Function, module: Option<&Module>, cfg: &CfgInfo, dom: &DomTree,
+    lp: &LoopInfo, escapes: &[EscapeKind], param_safe: &[bool],
 ) -> Option<HexEncodeLoop> {
     let bb = lp.header;
     let [latch] = *lp.latches.as_slice() else { return None };
-    if !lp.children.is_empty() || !(3..=24).contains(&lp.blocks.len())
+    if !lp.children.is_empty() || !(2..=24).contains(&lp.blocks.len())
         || bb.index() == 0 || f.blocks[bb.index()].cold || cfg.preds(bb).len() != 2
-    {
+    { return None; }
+    let lp_set: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
+    let pre = *cfg.preds(bb).iter().find(|&&p| !lp_set.contains(&p))?;
+    let pre_last = f.blocks[pre.index()].last_inst;
+    if pre_last.is_invalid() || !matches!(f.insts[pre_last.index()].op, Opcode::Jump | Opcode::Branch) {
         return None;
     }
-    let pre = *cfg.preds(bb).iter().find(|&&p| !lp.blocks.contains(&p))?;
-    if !matches!(f.insts[f.blocks[pre.index()].last_inst.index()].op, Opcode::Jump | Opcode::Branch) {
-        return None;
+    let mut phis = Vec::new();
+    for id in f.block_insts(bb) {
+        let inst = f.insts[id.index()];
+        if inst.op != Opcode::Phi { break; }
+        let inc = f.phi_incomings(&inst);
+        if inc.len() != 2 { return None; }
+        let init = inc.iter().find(|&&(p, _)| p == pre)?.1;
+        let latch_val = inc.iter().find(|&&(p, _)| p == latch)?.1;
+        phis.push(HeaderPhi { iid: id, val: inst.result, ty: f.value_type(inst.result)?, init, latch_val });
     }
-    let i_phi_iid = f.block_insts(bb).next()?;
-    let phi = f.insts[i_phi_iid.index()];
-    if phi.op != Opcode::Phi {
-        return None;
-    }
-    let inc = f.phi_incomings(&phi);
-    let init = inc.iter().find(|&&(p, _)| p == pre)?.1;
-    let i_next = inc.iter().find(|&&(p, _)| p == latch)?.1;
-    let iv = phi.result;
-    let term = f.insts[f.blocks[latch.index()].last_inst.index()];
-    if term.op != Opcode::Branch {
-        return None;
-    }
-    let [c, t, u, ..] = *f.inst_raw_operands(&term) else { return None };
+    if phis.is_empty() || phis.len() > 4 { return None; }
+    let is_ssa = phis.len() > 1;
+    if !is_ssa && lp.blocks.len() < 3 { return None; }
+    let latch_last = f.blocks[latch.index()].last_inst;
+    if latch_last.is_invalid() || f.insts[latch_last.index()].op != Opcode::Branch { return None; }
+    let [c, t, u, ..] = *f.inst_raw_operands(&f.insts[latch_last.index()]) else { return None };
     let (pred, x, y) = compare(f, ValueId::new(c))?;
-    let end = if x == i_next { y } else if y == i_next { x } else { return None };
+    let is_iv = |p: &HeaderPhi| (p.ty == TypeId::PTR && field(f, p.latch_val, 1) == Some(p.val))
+        || (p.ty == TypeId::I64 && constant(f, p.init, 0) && match_add_const(f, p.latch_val, p.val) == Some(1));
+    let iv_idx = phis.iter().position(|p| (p.latch_val == x || p.latch_val == y) && is_iv(p))?;
+    let iv_phi = phis[iv_idx];
+    let (i_phi_iid, iv, init, i_next) = (iv_phi.iid, iv_phi.val, iv_phi.init, iv_phi.latch_val);
+    let end = if x == i_next { y } else { x };
     let exit = if t == bb.raw() && (pred == ICmpPred::Ne
         || (x == i_next && pred == ICmpPred::Ult) || (y == i_next && pred == ICmpPred::Ugt))
-    {
-        BlockId::new(u)
-    } else if u == bb.raw() && pred == ICmpPred::Eq {
-        BlockId::new(t)
-    } else {
-        return None;
-    };
-    let outside = |v| f.value_meta(v).is_some_and(|meta| {
+    { BlockId::new(u) } else if u == bb.raw() && (pred == ICmpPred::Eq
+        || (x == i_next && pred == ICmpPred::Uge) || (y == i_next && pred == ICmpPred::Ule))
+    { BlockId::new(t) } else { return None };
+    let outside = |v: ValueId| f.value_meta(v).is_some_and(|meta| {
         meta.flags.contains(ValueFlags::IS_PARAM)
-            || !lp.blocks.contains(&f.inst_links[meta.def as usize].block)
+            || ((meta.def as usize) < f.inst_links.len() && !lp_set.contains(&f.inst_links[meta.def as usize].block))
     });
-    if lp.blocks.contains(&exit) || !outside(init) {
-        return None;
-    }
-    let pointer_iv = f.value_type(iv)? == TypeId::PTR;
-    let bound = if pointer_iv {
-        if field(f, i_next, 1)? != iv {
-            return None;
-        }
-        let (base, n) = pair(f, end, Opcode::PtrOffset)?;
-        if base != init {
-            return None;
-        }
-        n
+    if lp_set.contains(&exit) || !outside(init)
+        || lp.exiting_blocks.iter().any(|&b| b != latch && cfg.succs(b).contains(&exit))
+    { return None; }
+    let pointer_iv = iv_phi.ty == TypeId::PTR;
+    let (bound, const_trip) = if pointer_iv {
+        if let Some((base, n)) = pair(f, end, Opcode::PtrOffset) && base == init {
+            if f.value_type(n)? != TypeId::I64 { return None; }
+            (n, const_int_of(f, n).and_then(|(v, _)| u64::try_from(v).ok()))
+        } else if let Some((b0, o0)) = pair(f, init, Opcode::PtrOffset)
+            && let Some((b1, o1)) = pair(f, end, Opcode::PtrOffset)
+            && b0 == b1 && f.value_type(o0) == Some(TypeId::I64) && f.value_type(o1) == Some(TypeId::I64)
+        {
+            let ct = if let Some(d) = match_add_const(f, o1, o0) { u64::try_from(d).ok()? } else {
+                let ((c0, w0), (c1, w1)) = (const_int_of(f, o0)?, const_int_of(f, o1)?);
+                u64::try_from(sign_extend_bits(c1, w1).checked_sub(sign_extend_bits(c0, w0))?).ok()?
+            };
+            (ValueId::INVALID, Some(ct))
+        } else { return None }
     } else {
-        if !constant(f, init, 0) || match_add_const(f, i_next, iv) != Some(1) {
-            return None;
-        }
-        end
+        if f.value_type(end)? != TypeId::I64 { return None; }
+        (end, const_int_of(f, end).and_then(|(v, _)| u64::try_from(v).ok()))
     };
-    let const_trip = const_int_of(f, bound).and_then(|(c, _)| u64::try_from(c).ok());
-    if f.value_type(bound)? != TypeId::I64 || const_trip.is_some_and(|n| n < 8)
-        || (const_trip.is_none() && !outside(bound))
-    {
+    if const_trip.is_some_and(|n| !(8..=(u64::MAX >> 2)).contains(&n)) || (const_trip.is_none() && !outside(bound)) {
         return None;
     }
 
-    let mut cur = bb;
-    let mut visited = FxHashSet::default();
-    let mut source = None;
-    let mut loads = Vec::new();
-    let mut stores = Vec::new();
-    let mut checks = Vec::new();
+    let (mut cur, mut prev) = (bb, BlockId::INVALID);
+    let (mut visited, mut fast_alias) = (FxHashSet::default(), FxHashMap::default());
+    let (mut source, mut loads, mut stores, mut checks) = (None, Vec::new(), Vec::new(), Vec::new());
     loop {
-        if !lp.blocks.contains(&cur) || !visited.insert(cur) {
-            return None;
-        }
+        if !lp_set.contains(&cur) || !visited.insert(cur) { return None; }
         for id in f.block_insts(cur) {
             let i = f.insts[id.index()];
             let ops = f.inst_raw_operands(&i);
-            if i.flags.contains(InstFlags::VOLATILE) {
-                return None;
-            }
+            if i.flags.contains(InstFlags::VOLATILE) { return None; }
             match i.op {
-                Opcode::Phi if id == i_phi_iid => {}
+                Opcode::Phi if cur == bb => {}
+                Opcode::Phi if is_ssa => {
+                    let mut chosen = None;
+                    for (p, v) in f.phi_incomings(&i) {
+                        if p == prev {
+                            if chosen.is_some_and(|old| old != v) { return None; }
+                            chosen = Some(v);
+                        }
+                    }
+                    let v = chosen?;
+                    let r = fast_alias.get(&v).copied().unwrap_or(v);
+                    fast_alias.insert(i.result, r);
+                }
                 Opcode::Load => {
                     let ptr = ValueId::new(*ops.first()?);
                     let ty = f.value_type(i.result)?;
                     if ty == TypeId::I8 {
-                        if !is_rodata_lut_load(f, module, ptr)
-                            && source.replace((i.result, ptr)).is_some()
-                        {
-                            return None;
-                        }
-                    } else if ty == TypeId::PTR || ty == TypeId::I64 {
+                        if !is_rodata_lut_load(f, module, ptr) && source.replace((i.result, ptr)).is_some() { return None; }
+                    } else if !is_ssa && (ty == TypeId::PTR || ty == TypeId::I64) {
                         loads.push((i.result, ptr, stores.len()));
-                    } else {
-                        return None;
-                    }
+                    } else { return None; }
                 }
-                Opcode::Store => stores.push((ValueId::new(ops[0]), ValueId::new(ops[1]))),
+                Opcode::Store => {
+                    if ops.len() < 2 || (is_ssa && f.value_type(ValueId::new(ops[1])) != Some(TypeId::I8)) { return None; }
+                    stores.push((ValueId::new(ops[0]), ValueId::new(ops[1])));
+                }
                 Opcode::Jump | Opcode::Branch | Opcode::ConstInt | Opcode::ConstZero
-                | Opcode::PtrOffset | Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Or
-                | Opcode::Xor | Opcode::Shl | Opcode::LShr | Opcode::ZExt | Opcode::SExt
-                | Opcode::Trunc | Opcode::ICmp | Opcode::Select | Opcode::Bitcast
-                | Opcode::AddrOfGlobal => {}
+                | Opcode::ConstUndef | Opcode::ConstPoison | Opcode::LifetimeStart
+                | Opcode::LifetimeEnd | Opcode::PtrOffset | Opcode::Add | Opcode::Sub
+                | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Shl
+                | Opcode::LShr | Opcode::ZExt | Opcode::SExt | Opcode::Trunc | Opcode::ICmp
+                | Opcode::Select | Opcode::Bitcast | Opcode::AddrOfGlobal => {}
                 _ => return None,
             }
         }
-        if cur == latch {
-            break;
-        }
-        let i = f.insts[f.blocks[cur.index()].last_inst.index()];
-        let ops = f.inst_raw_operands(&i);
-        cur = match i.op {
-            Opcode::Jump => BlockId::new(ops[0]),
+        if cur == latch { break; }
+        let last = f.blocks[cur.index()].last_inst;
+        if last.is_invalid() { return None; }
+        let term = f.insts[last.index()];
+        let ops = f.inst_raw_operands(&term);
+        prev = cur;
+        cur = match term.op {
+            Opcode::Jump => BlockId::new(*ops.first()?),
             Opcode::Branch => {
+                if ops.len() < 3 || ops[1] == ops[2] { return None; }
                 let cond = ValueId::new(ops[0]);
-                checks.push((cond, stores.len()));
-                let slow_true = matches!(compare(f, cond), Some((ICmpPred::Eq, _, _)));
+                let slow_true = matches!(compare(f, cond), Some((ICmpPred::Eq | ICmpPred::Uge | ICmpPred::Ule, _, _)));
+                checks.push((cond, stores.len(), !slow_true));
                 BlockId::new(if slow_true { ops[2] } else { ops[1] })
             }
             _ => return None,
         };
     }
 
-    let (byte, sp) = source?;
-    let src = if pointer_iv && sp == iv {
-        init
-    } else if !pointer_iv {
-        let (base, off) = pair(f, sp, Opcode::PtrOffset)?;
-        if !outside(base) || off != iv {
+    let resolve = |v: ValueId| fast_alias.get(&v).copied().unwrap_or(v);
+    let (byte, sp_raw) = source?;
+    let sp = resolve(sp_raw);
+    let src = if pointer_iv && sp == iv { init } else if !pointer_iv {
+        let (b, o) = pair(f, sp, Opcode::PtrOffset)?;
+        let (base, off) = (resolve(b), resolve(o));
+        if !outside(base) || off != iv { return None; }
+        base
+    } else { return None };
+    if is_ssa {
+        let &[s0, s1] = stores.as_slice() else { return None };
+        let (buf0_raw, pos0_raw) = pair(f, s0.0, Opcode::PtrOffset)?;
+        let (buf0, pos0) = (resolve(buf0_raw), resolve(pos0_raw));
+        let len_idx = phis.iter().enumerate()
+            .find(|&(idx, p)| idx != iv_idx && p.ty == TypeId::I64 && p.val == pos0)?.0;
+        let len_phi = phis[len_idx];
+        if !outside(len_phi.init) || add_const_resolved(f, &fast_alias, len_phi.latch_val, len_phi.val, 0) != Some(2) {
             return None;
         }
-        base
-    } else {
-        return None;
-    };
-    let (first, mid, second, last) = match stores.as_slice() {
-        &[a, b, c, d] => (a, Some(b), c, d),
-        &[a, b, c] => (a, None, b, c),
+        let phi_or_inv = |val: ValueId, ty: TypeId, skip: Option<usize>| -> Option<(Option<usize>, ValueId)> {
+            if let Some((idx, &p)) = phis.iter().enumerate()
+                .find(|&(idx, p)| idx != iv_idx && idx != len_idx && Some(idx) != skip && p.ty == ty && p.val == val)
+            {
+                if !outside(p.init) || resolve(p.latch_val) != p.val { return None; }
+                Some((Some(idx), p.init))
+            } else if outside(val) && f.value_type(val) == Some(ty) {
+                Some((None, val))
+            } else { None }
+        };
+        let (ptr_idx, ptr_init) = phi_or_inv(buf0, TypeId::PTR, None)?;
+        let (buf1_raw, pos1_raw) = pair(f, s1.0, Opcode::PtrOffset)?;
+        let buf1 = resolve(buf1_raw);
+        if !((buf1 == s0.0 && constant(f, pos1_raw, 1))
+            || (buf1 == buf0 && add_const_resolved(f, &fast_alias, pos1_raw, len_phi.val, 0) == Some(1)))
+        { return None; }
+        let cap_val = match checks.as_slice() {
+            [(c0, 0, f0), (c1, st1, f1)] if *st1 <= 1 => {
+                let mut found_cap = None;
+                for (cond, fast_true, offset) in [(*c0, *f0, 0i64), (*c1, *f1, 1i64)] {
+                    let (pred, x, y) = compare(f, cond)?;
+                    let cand = [(x, y, ICmpPred::Ult, ICmpPred::Uge), (y, x, ICmpPred::Ugt, ICmpPred::Ule)]
+                        .into_iter().find_map(|(iv_v, cv, lt, ge)| {
+                            let ok = if fast_true { pred == ICmpPred::Ne || pred == lt }
+                                else { pred == ICmpPred::Eq || pred == ge };
+                            (ok && add_const_resolved(f, &fast_alias, iv_v, len_phi.val, 0) == Some(offset))
+                                .then(|| resolve(cv))
+                        })?;
+                    if found_cap.is_some_and(|pc| pc != cand) { return None; }
+                    found_cap = Some(cand);
+                }
+                found_cap?
+            }
+            &[(cond, 0, true)] => batch_guard_ssa(f, &fast_alias, cond, len_phi.val)?,
+            _ => return None,
+        };
+        let (cap_idx, cap_init) = phi_or_inv(cap_val, TypeId::I64, ptr_idx)?;
+        let (ptr_phi, cap_phi) = (ptr_idx.map(|i| phis[i]), cap_idx.map(|i| phis[i]));
+        if 2 + usize::from(ptr_idx.is_some()) + usize::from(cap_idx.is_some()) != phis.len() { return None; }
+        let hex_tbl = verify_hex_table(f, module, byte, s0.1, s1.1)?;
+        let (mut exit_reach, mut stack) = (FxHashSet::default(), vec![exit]);
+        while let Some(b) = stack.pop() {
+            if lp_set.contains(&b) || !exit_reach.insert(b) { continue; }
+            for &s in cfg.succs(b) { if !lp_set.contains(&s) && !exit_reach.contains(&s) { stack.push(s); } }
+        }
+        let classify = |v: ValueId| -> Option<LiveOutKind> {
+            if v == i_next { Some(LiveOutKind::IvEnd) }
+            else if v == len_phi.latch_val || add_const_resolved(f, &fast_alias, v, len_phi.val, 0) == Some(2) { Some(LiveOutKind::LenFinal) }
+            else if cap_phi.is_some_and(|c| v == c.val || resolve(v) == c.val) { Some(LiveOutKind::Cap) }
+            else if ptr_phi.is_some_and(|p| v == p.val || resolve(v) == p.val) { Some(LiveOutKind::Ptr) }
+            else { None }
+        };
+        let (mut seen_live, mut live_outs, mut rewrite_sites) = (FxHashMap::default(), Vec::new(), Vec::new());
+        let mut record = |v: ValueId| -> Option<()> {
+            let kind = classify(v)?;
+            if seen_live.insert(v, kind).is_none() { live_outs.push((v, kind)); }
+            Some(())
+        };
+        for &block in &cfg.rpo {
+            if lp_set.contains(&block) { continue; }
+            for id in f.block_insts(block) {
+                let inst = f.insts[id.index()];
+                if inst.op == Opcode::Phi {
+                    for (pred, v) in f.phi_incomings(&inst) {
+                        if outside(v) { continue; }
+                        if (block == exit && pred == latch) || (!lp_set.contains(&pred) && dom.dominates(latch, pred)) {
+                            record(v)?;
+                            rewrite_sites.push(RewriteSite::PhiIncoming { iid: id, pred, val: v });
+                        } else if !lp_set.contains(&pred) && exit_reach.contains(&pred) { return None; }
+                    }
+                } else {
+                    let mut bad = false;
+                    crate::passes::util::for_each_inst_value_use(f, &inst, |v| {
+                        if bad || outside(v) { return; }
+                        if dom.dominates(latch, block) {
+                            if record(v).is_some() { rewrite_sites.push(RewriteSite::Inst(id, v)); } else { bad = true; }
+                        } else if exit_reach.contains(&block) { bad = true; }
+                    });
+                    if bad { return None; }
+                }
+            }
+        }
+        let (d_src, d_dst) = (decompose_ptr(f, module, src), decompose_ptr(f, module, ptr_init));
+        let static_noalias = alias_decomposed_with_param_safe(
+            f, escapes, param_safe, &d_src, const_trip.unwrap_or(u64::MAX), &d_dst, u64::MAX,
+        ) == AliasResult::NoAlias;
+        return Some(HexEncodeLoop {
+            pre, bb, exit, i_phi_iid, i_next, src, dst: ptr_init, bound, const_trip, hex_tbl,
+            push: Some(Push::Ssa(SsaPush {
+                latch, init, end, end_outside: outside(end), pointer_iv,
+                len_phi_iid: len_phi.iid, len_init: len_phi.init, len_next: len_phi.latch_val,
+                cap_phi: cap_phi.map(|c| (c.iid, c.latch_val)), cap_init,
+                ptr_phi: ptr_phi.map(|p| (p.iid, p.latch_val)), static_noalias, live_outs, rewrite_sites,
+            })),
+        });
+    }
+    let (first, mid, second, last) = match *stores.as_slice() {
+        [a, b, c, d] => (a, Some(b), c, d),
+        [a, b, c] => (a, None, b, c),
         _ => return None,
     };
     let header = field(f, last.0, 16)?;
@@ -884,7 +1053,7 @@ fn match_push(
         {
             return None;
         }
-        let [(a, 0), (b, 2)] = *checks.as_slice() else { return None };
+        let [(a, 0, _), (b, 2, _)] = *checks.as_slice() else { return None };
         for (cond, offset) in [(a, 0), (b, 1)] {
             let (pred, x, y) = compare(f, cond)?;
             let index = if caps.contains(&x) { y } else if caps.contains(&y) { x } else { return None };
@@ -895,7 +1064,7 @@ fn match_push(
             }
         }
     } else {
-        let [(cond, 0)] = *checks.as_slice() else { return None };
+        let [(cond, 0, true)] = *checks.as_slice() else { return None };
         if match_add_const(f, last.1, len) != Some(2)
             || !caps.iter().any(|&cap| batch_guard(f, cond, len, cap))
         {
@@ -920,68 +1089,32 @@ fn match_push(
     }
     Some(HexEncodeLoop {
         pre, bb, exit, i_phi_iid, i_next, src, dst: header, bound, const_trip, hex_tbl,
-        push: Some(Push { latch, init, pointer_iv }),
+        push: Some(Push::Mem(MemPush { latch, init, pointer_iv })),
     })
 }
 
 fn append_val(
-    func: &mut Function,
-    bb: BlockId,
-    op: Opcode,
-    ty: TypeId,
-    words: &[u32],
-    aux: u16,
-    vflags: ValueFlags,
+    func: &mut Function, bb: BlockId, op: Opcode, ty: TypeId, words: &[u32], aux: u16, vflags: ValueFlags,
 ) -> (InstId, ValueId) {
     let (ops_start, ops_len) = func.push_operands(words);
-    let est = func.insts.len() as u32;
-    let vid = func.alloc_value(est, ty, vflags);
-    let iid = func.append_inst(
-        bb,
-        Inst {
-            op,
-            flags: InstFlags::NONE,
-            result: vid,
-            ops_start,
-            ops_len,
-            aux,
-        },
-    );
+    let est = func.insts.len() as u32; let vid = func.alloc_value(est, ty, vflags);
+    let iid = func.append_inst(bb, Inst { op, flags: InstFlags::NONE, result: vid, ops_start, ops_len, aux });
     func.values[vid.index()].def = iid.raw();
     (iid, vid)
 }
 
 fn append_void(func: &mut Function, bb: BlockId, op: Opcode, words: &[u32]) {
     let (ops_start, ops_len) = func.push_operands(words);
-    func.append_inst(
-        bb,
-        Inst {
-            op,
-            flags: InstFlags::NONE,
-            result: ValueId::INVALID,
-            ops_start,
-            ops_len,
-            aux: 0,
-        },
-    );
+    func.append_inst(bb, Inst { op, flags: InstFlags::NONE, result: ValueId::INVALID, ops_start, ops_len, aux: 0 });
 }
 
 fn append_const_int(func: &mut Function, bb: BlockId, ty: TypeId, val: u128) -> ValueId {
     let cidx = func.aux_consts.len() as u32;
     func.aux_consts.push(ConstData::Int(val));
-    let est = func.insts.len() as u32;
-    let vid = func.alloc_value(est, ty, ValueFlags::CONST);
-    let iid = func.append_inst(
-        bb,
-        Inst {
-            op: Opcode::ConstInt,
-            flags: InstFlags::NONE,
-            result: vid,
-            ops_start: cidx,
-            ops_len: 0,
-            aux: 0,
-        },
-    );
+    let est = func.insts.len() as u32; let vid = func.alloc_value(est, ty, ValueFlags::CONST);
+    let iid = func.append_inst(bb, Inst {
+        op: Opcode::ConstInt, flags: InstFlags::NONE, result: vid, ops_start: cidx, ops_len: 0, aux: 0,
+    });
     func.values[vid.index()].def = iid.raw();
     vid
 }
@@ -991,19 +1124,10 @@ fn append_const_vec16(func: &mut Function, bb: BlockId, b16: [u8; 16]) -> ValueI
     bytes[..16].copy_from_slice(&b16);
     let cidx = func.aux_consts.len() as u32;
     func.aux_consts.push(ConstData::Vec { bytes, len: 16 });
-    let est = func.insts.len() as u32;
-    let vid = func.alloc_value(est, TypeId::V128_I8, ValueFlags::CONST);
-    let iid = func.append_inst(
-        bb,
-        Inst {
-            op: Opcode::ConstVec,
-            flags: InstFlags::NONE,
-            result: vid,
-            ops_start: cidx,
-            ops_len: 0,
-            aux: 0,
-        },
-    );
+    let est = func.insts.len() as u32; let vid = func.alloc_value(est, TypeId::V128_I8, ValueFlags::CONST);
+    let iid = func.append_inst(bb, Inst {
+        op: Opcode::ConstVec, flags: InstFlags::NONE, result: vid, ops_start: cidx, ops_len: 0, aux: 0,
+    });
     func.values[vid.index()].def = iid.raw();
     vid
 }
@@ -1053,17 +1177,10 @@ fn separate(
     bin(f, bb, Opcode::And, left, right)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_neon_hex_16(
-    func: &mut Function,
-    bb: BlockId,
-    src_ptr: ValueId,
-    dst_ptr: ValueId,
-    v_tbl: ValueId,
-    v_0f: ValueId,
-    v_4: ValueId,
-    zip1_aux: u16,
-    zip2_aux: u16,
-    c16: ValueId,
+    func: &mut Function, bb: BlockId, src_ptr: ValueId, dst_ptr: ValueId,
+    v_tbl: ValueId, v_0f: ValueId, v_4: ValueId, zip1_aux: u16, zip2_aux: u16, c16: ValueId,
 ) {
     let v = append_val(func, bb, Opcode::Load, TypeId::V128_I8, &[src_ptr.raw(), 1], 0, ValueFlags::NONE).1;
     let hi_i = append_val(func, bb, Opcode::LShr, TypeId::V128_I8, &[v.raw(), v_4.raw()], 0, ValueFlags::NONE).1;
@@ -1081,12 +1198,10 @@ fn clear_block(func: &mut Function, bb: BlockId) {
     let mut cur = func.blocks[bb.index()].first_inst;
     while cur.is_valid() {
         let next = func.inst_links[cur.index()].next;
-        func.inst_links[cur.index()].prev = InstId::INVALID;
-        func.inst_links[cur.index()].next = InstId::INVALID;
+        let l = &mut func.inst_links[cur.index()]; l.prev = InstId::INVALID; l.next = InstId::INVALID;
         cur = next;
     }
-    func.blocks[bb.index()].first_inst = InstId::INVALID;
-    func.blocks[bb.index()].last_inst = InstId::INVALID;
+    let b = &mut func.blocks[bb.index()]; b.first_inst = InstId::INVALID; b.last_inst = InstId::INVALID;
 }
 
 fn apply_hex_encode_loop(func: &mut Function, h: &HexEncodeLoop) {
@@ -1094,6 +1209,11 @@ fn apply_hex_encode_loop(func: &mut Function, h: &HexEncodeLoop) {
     func.aux_shuffles.push(ShuffleMask::from_slice(&ZIP1_16B).unwrap());
     let zip2_aux = func.aux_shuffles.len() as u16;
     func.aux_shuffles.push(ShuffleMask::from_slice(&ZIP2_16B).unwrap());
+
+    if let Some(Push::Ssa(ssa)) = &h.push {
+        apply_ssa_push(func, h, ssa, zip1_aux, zip2_aux);
+        return;
+    }
 
     if h.push.is_none() && matches!(h.const_trip, Some(8 | 16)) {
         clear_block(func, h.bb);
@@ -1171,7 +1291,7 @@ fn apply_hex_encode_loop(func: &mut Function, h: &HexEncodeLoop) {
         let new_len = bin(func, done_check, Opcode::Add, len, delta);
         append_void(func, done_check, Opcode::Store, &[lp.raw(), new_len.raw(), 1]);
     }
-    let (init, latch, cursor) = if let Some(p) = &h.push {
+    let (init, latch, cursor) = if let Some(Push::Mem(p)) = &h.push {
         let next = if p.pointer_iv {
             bin(func, done_check, Opcode::PtrOffset, p.init, processed)
         } else {
@@ -1206,6 +1326,108 @@ fn apply_hex_encode_loop(func: &mut Function, h: &HexEncodeLoop) {
             }
         }
     }
+    append_void(func, merge, Opcode::Jump, &[h.exit.raw()]);
+}
+
+fn replace_phi_incoming_val(func: &mut Function, iid: InstId, pred: BlockId, old: ValueId, new: ValueId) {
+    let inst = func.insts[iid.index()];
+    let (start, len) = crate::passes::util::operand_pool_span(func, &inst);
+    for i in (0..len.saturating_sub(1)).step_by(2) {
+        if func.operand_pool[start + i] == pred.raw() && func.operand_pool[start + i + 1] == old.raw() {
+            func.operand_pool[start + i + 1] = new.raw();
+        }
+    }
+}
+
+fn set_phi_incomings(f: &mut Function, iid: InstId, inc: [(BlockId, ValueId); 3]) {
+    let (ps, pl) = f.push_operands(&[
+        inc[0].0.raw(), inc[0].1.raw(), inc[1].0.raw(), inc[1].1.raw(), inc[2].0.raw(), inc[2].1.raw(),
+    ]);
+    let inst = &mut f.insts[iid.index()]; inst.ops_start = ps; inst.ops_len = pl;
+}
+
+fn apply_ssa_push(func: &mut Function, h: &HexEncodeLoop, ssa: &SsaPush, zip1_aux: u16, zip2_aux: u16) {
+    let (guard, setup, fallback, merge) = (func.create_block(), func.create_block(), func.create_block(), func.create_block());
+    let (ptr_init, straight) = (h.dst, h.const_trip.filter(|&k| k == 8 || k == 16));
+    let n = h.const_trip.map_or(h.bound, |k| append_const_int(func, guard, TypeId::I64, u128::from(k)));
+    let valid = cmp(func, guard, ICmpPred::Ule, ssa.len_init, ssa.cap_init);
+    let spare = bin(func, guard, Opcode::Sub, ssa.cap_init, ssa.len_init);
+    let dst = bin(func, guard, Opcode::PtrOffset, ptr_init, ssa.len_init);
+    let (c_aux, mut fast) = if let Some(k) = straight {
+        let c_2n = append_const_int(func, guard, TypeId::I64, u128::from(k * 2));
+        let fits = cmp(func, guard, ICmpPred::Uge, spare, c_2n);
+        (c_2n, bin(func, guard, Opcode::And, valid, fits))
+    } else {
+        let (c8, one) = (append_const_int(func, guard, TypeId::I64, 8), append_const_int(func, guard, TypeId::I64, 1));
+        let pairs = bin(func, guard, Opcode::LShr, spare, one);
+        let fits = cmp(func, guard, ICmpPred::Ule, n, pairs);
+        let mut ok = bin(func, guard, Opcode::And, valid, fits);
+        if h.const_trip.is_none() {
+            let enough = cmp(func, guard, ICmpPred::Uge, n, c8);
+            ok = bin(func, guard, Opcode::And, ok, enough);
+        }
+        (c8, ok)
+    };
+    if !ssa.static_noalias {
+        let bytes = if straight.is_some() { c_aux } else { bin(func, guard, Opcode::Add, n, n) };
+        let safe = separate(func, guard, h.src, n, dst, bytes);
+        fast = bin(func, guard, Opcode::And, fast, safe);
+    }
+    append_void(func, guard, Opcode::Branch, &[fast.raw(), setup.raw(), fallback.raw()]);
+    append_void(func, fallback, Opcode::Jump, &[h.bb.raw()]);
+    let v_tbl = append_const_vec16(func, setup, h.hex_tbl);
+    let (fast_pred, len_final, iv_end) = if let Some(k) = straight {
+        func.blocks[fallback.index()].cold = true;
+        func.blocks[h.bb.index()].cold = true;
+        if k == 8 {
+            emit_neon_hex_8(func, setup, h.src, dst, v_tbl, zip1_aux);
+        } else {
+            let (v_0f, v_4) = (append_const_vec16(func, setup, [0x0f; 16]), append_const_vec16(func, setup, [4; 16]));
+            emit_neon_hex_16(func, setup, h.src, dst, v_tbl, v_0f, v_4, zip1_aux, zip2_aux, n);
+        }
+        let len_f = if ssa.live_outs.iter().any(|&(_, lk)| lk == LiveOutKind::LenFinal) {
+            bin(func, setup, Opcode::Add, ssa.len_init, c_aux)
+        } else { ValueId::INVALID };
+        let iv_e = if ssa.live_outs.iter().any(|&(_, lk)| lk == LiveOutKind::IvEnd) {
+            if ssa.end_outside { ssa.end }
+            else if ssa.pointer_iv { bin(func, setup, Opcode::PtrOffset, ssa.init, n) } else { n }
+        } else { ValueId::INVALID };
+        append_void(func, setup, Opcode::Jump, &[merge.raw()]);
+        crate::passes::util::rename_phi_pred(func, h.bb, h.pre, fallback);
+        (setup, len_f, iv_e)
+    } else {
+        let done_check = func.create_block();
+        let (c0, c16) = (append_const_int(func, setup, TypeId::I64, 0), append_const_int(func, setup, TypeId::I64, 16));
+        let processed = emit_chunks(func, setup, done_check, h.src, dst, n, v_tbl, zip1_aux, zip2_aux, c0, c_aux, c16);
+        let delta = bin(func, done_check, Opcode::Add, processed, processed);
+        let len_after = bin(func, done_check, Opcode::Add, ssa.len_init, delta);
+        let cursor = if ssa.pointer_iv { bin(func, done_check, Opcode::PtrOffset, ssa.init, processed) } else { processed };
+        let done = cmp(func, done_check, ICmpPred::Eq, processed, n);
+        append_void(func, done_check, Opcode::Branch, &[done.raw(), merge.raw(), h.bb.raw()]);
+        set_phi_incomings(func, h.i_phi_iid, [(fallback, ssa.init), (done_check, cursor), (ssa.latch, h.i_next)]);
+        set_phi_incomings(func, ssa.len_phi_iid, [(fallback, ssa.len_init), (done_check, len_after), (ssa.latch, ssa.len_next)]);
+        if let Some((iid, cl)) = ssa.cap_phi { set_phi_incomings(func, iid, [(fallback, ssa.cap_init), (done_check, ssa.cap_init), (ssa.latch, cl)]); }
+        if let Some((iid, pl)) = ssa.ptr_phi { set_phi_incomings(func, iid, [(fallback, ptr_init), (done_check, ptr_init), (ssa.latch, pl)]); }
+        (done_check, len_after, cursor)
+    };
+    replace_terminator_target(func, h.pre, h.bb, guard);
+    let mut merged: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    for &(orig, kind) in &ssa.live_outs {
+        let fast_v = match kind {
+            LiveOutKind::LenFinal => len_final, LiveOutKind::Cap => ssa.cap_init,
+            LiveOutKind::Ptr => ptr_init, LiveOutKind::IvEnd => iv_end,
+        };
+        let ty = func.value_type(orig).unwrap();
+        merged.insert(orig, value(func, merge, Opcode::Phi, ty, &[ssa.latch.raw(), orig.raw(), fast_pred.raw(), fast_v.raw()]));
+    }
+    for site in &ssa.rewrite_sites {
+        match *site {
+            RewriteSite::Inst(iid, orig) => { crate::passes::util::replace_use_in_inst(func, iid, orig, merged[&orig]); }
+            RewriteSite::PhiIncoming { iid, pred, val } => replace_phi_incoming_val(func, iid, pred, val, merged[&val]),
+        }
+    }
+    replace_terminator_target(func, ssa.latch, h.exit, merge);
+    crate::passes::util::rename_phi_pred(func, h.exit, ssa.latch, merge);
     append_void(func, merge, Opcode::Jump, &[h.exit.raw()]);
 }
 
@@ -1293,53 +1515,54 @@ pub(crate) fn run_hex_encode_simd(
         return false;
     }
 
-    let found: Vec<Result<HexEncodeLoop, ShiftedCopyLoop>> = {
-        let escapes = compute_escape_map(func, None);
-        let param_safe = compute_noalias_param_safe(func, None);
-        let (cfg_info, _dom, loops) = analyses.cfg_dom_loops(func);
-        let mut out = Vec::new();
-        for lp in &loops.loops {
-            if let Some(m) = match_hex_or_copy(func, module, cfg_info, lp, &escapes, &param_safe) {
-                out.push(m);
-            } else if let Some(h) = match_push(func, module, cfg_info, lp) {
-                out.push(Ok(h));
-            }
-        }
-        out
-    };
-    if found.is_empty() {
-        return false;
-    }
-
-    let mut dynamic_exits: FxHashSet<BlockId> = FxHashSet::default();
     let mut changed = false;
-    for item in &found {
-        match item {
-            Ok(h) => {
-                if dynamic_exits.contains(&h.bb) {
-                    continue;
+    let mut transformed: FxHashSet<BlockId> = FxHashSet::default();
+    for _ in 0..8 {
+        let found: Vec<Result<HexEncodeLoop, ShiftedCopyLoop>> = {
+            let escapes = compute_escape_map(func, None);
+            let param_safe = compute_noalias_param_safe(func, None);
+            let (cfg_info, dom, loops) = analyses.cfg_dom_loops(func);
+            let mut out = Vec::new();
+            for lp in &loops.loops {
+                if transformed.contains(&lp.header) { continue; }
+                if let Some(m) = match_hex_or_copy(func, module, cfg_info, lp, &escapes, &param_safe) {
+                    out.push(m);
+                } else if let Some(h) = match_push(func, module, cfg_info, dom, lp, &escapes, &param_safe) {
+                    out.push(Ok(h));
                 }
-                if h.push.is_some() || !matches!(h.const_trip, Some(8 | 16)) {
-                    dynamic_exits.insert(h.exit);
-                }
-                apply_hex_encode_loop(func, h);
-                changed = true;
             }
-            Err(c) => {
-                if dynamic_exits.contains(&c.bb) {
-                    continue;
+            out
+        };
+        if found.is_empty() { break; }
+        let mut dynamic_exits: FxHashSet<BlockId> = FxHashSet::default();
+        let (mut round_changed, mut retry_after_ssa) = (false, false);
+        for item in &found {
+            match item {
+                Ok(h) => {
+                    if dynamic_exits.contains(&h.bb) { continue; }
+                    let is_ssa = matches!(h.push, Some(Push::Ssa(_)));
+                    if h.push.is_some() || !matches!(h.const_trip, Some(8 | 16)) {
+                        dynamic_exits.insert(h.exit);
+                    }
+                    transformed.insert(h.bb);
+                    apply_hex_encode_loop(func, h);
+                    round_changed = true; changed = true;
+                    if is_ssa && found.len() > 1 { retry_after_ssa = true; break; }
                 }
-                apply_shifted_copy_loop(func, c);
-                changed = true;
+                Err(c) => {
+                    if dynamic_exits.contains(&c.bb) { continue; }
+                    transformed.insert(c.bb);
+                    apply_shifted_copy_loop(func, c);
+                    round_changed = true; changed = true;
+                }
             }
         }
+        if !round_changed { break; }
+        func.recompute_cfg();
+        analyses.invalidate(crate::pipeline::PreservedAnalyses::NONE);
+        if !retry_after_ssa { break; }
     }
-    if !changed {
-        return false;
-    }
-    func.recompute_cfg();
-    analyses.invalidate(crate::pipeline::PreservedAnalyses::NONE);
-    true
+    changed
 }
 
 #[cfg(test)]
@@ -1591,9 +1814,9 @@ mod tests {
         let mut vr = Interpreter::new(&orig, InterpConfig::default());
         let mut vo = Interpreter::new(&m, InterpConfig::default());
         let sr = vr.memory_mut().alloc_external(&src_bytes, 1, false);
-        let dr = vr.memory_mut().alloc_external(&vec![0u8; 40], 1, true);
+        let dr = vr.memory_mut().alloc_external(&[0u8; 40], 1, true);
         let so = vo.memory_mut().alloc_external(&src_bytes, 1, false);
-        let d_o = vo.memory_mut().alloc_external(&vec![0u8; 40], 1, true);
+        let d_o = vo.memory_mut().alloc_external(&[0u8; 40], 1, true);
         let InterpStatus::Returned(r1) =
             vr.run(f_id, &[InterpValue::Ptr(sr), InterpValue::Ptr(dr)]).unwrap().status
         else {
@@ -1605,5 +1828,146 @@ mod tests {
             panic!("opt failed");
         };
         assert_eq!(r1[0].as_u64(), r2[0].as_u64());
+    }
+
+    #[test]
+    fn ssa_promoted_4phi_hex_push_matches_scalar() {
+        for exact in [true, false] { check_ssa_push(exact); }
+    }
+
+    fn check_ssa_push(exact: bool) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let table = mb.add_data("digits", 1, wz_ir::DataSection::Rodata, super::HEX_LOWER.to_vec());
+        let grow_id = mb.declare_function("grow_one", vec![TypeId::PTR, TypeId::PTR], vec![], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(grow_id);
+            let (slot, grown) = (b.param(0), b.param(1));
+            let [g_entry, g_copy, g_done] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(g_entry);
+            let (c8, c16, c64) = (b.const_int(TypeId::I64, 8), b.const_int(TypeId::I64, 16), b.const_int(TypeId::I64, 64));
+            let (pp, lp) = (b.ptr_offset(slot, c8), b.ptr_offset(slot, c16));
+            let (cap, ptr, len) = (b.load(slot, TypeId::I64, 8), b.load(pp, TypeId::PTR, 8), b.load(lp, TypeId::I64, 8));
+            let same = b.icmp(ICmpPred::Eq, ptr, grown);
+            b.branch(same, g_done, g_copy);
+            b.switch_to_block(g_copy);
+            b.memcpy(grown, ptr, len, 1, false);
+            b.jump(g_done);
+            b.switch_to_block(g_done);
+            let new_cap = b.add(cap, c64);
+            b.store(slot, new_cap, 8); b.store(pp, grown, 8);
+            b.ret(&[]); b.finish();
+        }
+        let id = mb.declare_function(
+            "ssa_hex", vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I64, TypeId::I64, TypeId::PTR],
+            vec![TypeId::I64], CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(id);
+            let (src, out, n_param, len_init, cap_init, grown) = (b.param(0), b.param(1), b.param(2), b.param(3), b.param(4), b.param(5));
+            let [entry, hdr, slow0, join0, slow1, latch, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (c1, c8, c16) = (b.const_int(TypeId::I64, 1), b.const_int(TypeId::I64, 8), b.const_int(TypeId::I64, 16));
+            let (c4_8, c0f_8) = (b.const_int(TypeId::I8, 4), b.const_int(TypeId::I8, 0x0f));
+            let slot = b.create_slot(24, 8);
+            let hdr_p = b.addr_of_slot(slot);
+            let (pp, lp) = (b.ptr_offset(hdr_p, c8), b.ptr_offset(hdr_p, c16));
+            let tbl = b.addr_of_data(table);
+            let bound = if exact { c8 } else { n_param };
+            let end = b.ptr_offset(src, bound);
+            b.jump(hdr);
+            b.switch_to_block(hdr);
+            let (sp_phi, sp) = b.phi(TypeId::PTR, &[(entry, src)]);
+            let (len_phi, len) = b.phi(TypeId::I64, &[(entry, len_init)]);
+            let (cap_phi, cap) = b.phi(TypeId::I64, &[(entry, cap_init)]);
+            let (ptr_phi, ptr) = b.phi(TypeId::PTR, &[(entry, out)]);
+            let byte = b.load(sp, TypeId::I8, 1);
+            let full0 = b.icmp(ICmpPred::Eq, len, cap);
+            b.branch(full0, slow0, join0);
+            b.switch_to_block(slow0);
+            b.store(hdr_p, cap, 8); b.store(pp, ptr, 8); b.store(lp, len, 8);
+            b.call(grow_id, &[hdr_p, grown], TypeId::VOID, None, None);
+            let (cap_s0, ptr_s0) = (b.load(hdr_p, TypeId::I64, 8), b.load(pp, TypeId::PTR, 8));
+            b.jump(join0);
+            b.switch_to_block(join0);
+            let (_, cap0) = b.phi(TypeId::I64, &[(hdr, cap), (slow0, cap_s0)]);
+            let (_, ptr0) = b.phi(TypeId::PTR, &[(hdr, ptr), (slow0, ptr_s0)]);
+            let hi = b.binop(Opcode::LShr, InstFlags::NONE, byte, c4_8);
+            let hi_i = b.cast(Opcode::ZExt, hi, TypeId::I64);
+            let hi_p = b.ptr_offset(tbl, hi_i); let hi_c = b.load(hi_p, TypeId::I8, 1);
+            let d0 = b.ptr_offset(ptr0, len); b.store(d0, hi_c, 1);
+            let len1 = b.add(len, c1);
+            let full1 = b.icmp(ICmpPred::Eq, len1, cap0);
+            b.branch(full1, slow1, latch);
+            b.switch_to_block(slow1);
+            b.store(hdr_p, cap0, 8); b.store(pp, ptr0, 8); b.store(lp, len1, 8);
+            b.call(grow_id, &[hdr_p, grown], TypeId::VOID, None, None);
+            let (cap_s1, ptr_s1) = (b.load(hdr_p, TypeId::I64, 8), b.load(pp, TypeId::PTR, 8));
+            b.jump(latch);
+            b.switch_to_block(latch);
+            let (_, cap1) = b.phi(TypeId::I64, &[(join0, cap0), (slow1, cap_s1)]);
+            let (_, ptr1) = b.phi(TypeId::PTR, &[(join0, ptr0), (slow1, ptr_s1)]);
+            let lo = b.binop(Opcode::And, InstFlags::NONE, byte, c0f_8);
+            let lo_i = b.cast(Opcode::ZExt, lo, TypeId::I64);
+            let lo_p = b.ptr_offset(tbl, lo_i); let lo_c = b.load(lo_p, TypeId::I8, 1);
+            let d1 = b.ptr_offset(ptr1, len1); b.store(d1, lo_c, 1);
+            let len2 = b.add(len1, c1);
+            let sp_next = b.ptr_offset(sp, c1);
+            b.add_phi_incoming(sp_phi, latch, sp_next); b.add_phi_incoming(len_phi, latch, len2);
+            b.add_phi_incoming(cap_phi, latch, cap1); b.add_phi_incoming(ptr_phi, latch, ptr1);
+            let more = b.icmp(ICmpPred::Ne, sp_next, end);
+            b.branch(more, hdr, exit);
+            b.switch_to_block(exit);
+            let mut h = len2;
+            let c0_64 = b.const_int(TypeId::I64, 0);
+            let (h_lp, hb, h_done) = (b.create_block(), b.create_block(), b.create_block());
+            b.jump(h_lp);
+            b.switch_to_block(h_lp);
+            let (ki_p, ki) = b.phi(TypeId::I64, &[(exit, c0_64)]);
+            let (ha_p, ha) = b.phi(TypeId::I64, &[(exit, h)]);
+            let done_h = b.icmp(ICmpPred::Uge, ki, len2);
+            b.branch(done_h, h_done, hb);
+            b.switch_to_block(hb);
+            let cp = b.ptr_offset(ptr1, ki); let cb = b.load(cp, TypeId::I8, 1);
+            let ch = b.cast(Opcode::ZExt, cb, TypeId::I64);
+            let mult = b.const_int(TypeId::I64, 131);
+            let hm = b.mul(ha, mult); let nh = b.add(hm, ch);
+            let nk = b.add(ki, c1);
+            b.add_phi_incoming(ki_p, hb, nk); b.add_phi_incoming(ha_p, hb, nh);
+            b.jump(h_lp);
+            b.switch_to_block(h_done);
+            h = b.binop(Opcode::Xor, InstFlags::NONE, ha, cap1);
+            b.ret(&[h]); b.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let orig = m.clone();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SwarToSimdPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        assert!(m.defined_func(id).unwrap().insts.iter().any(|i| i.op == Opcode::VecSwizzle));
+        let cases: &[(u64, u64, u64, bool)] = if exact {
+            &[(8, 2, 32, false), (8, 2, 18, false), (8, 2, 10, false), (8, 0, 32, true)]
+        } else {
+            &[(5, 1, 32, false), (8, 2, 18, false), (19, 3, 64, false), (25, 0, 64, false), (19, 2, 12, false), (16, 0, 64, true)]
+        };
+        for &(n, l0, c0, overlap) in cases {
+            let src_data: Vec<u8> = (0u8..32).map(|x| x.wrapping_mul(29).wrapping_add(7)).collect();
+            let mut buf_init = vec![0x5au8; 96];
+            if overlap { buf_init[..32].copy_from_slice(&src_data); }
+            let run_one = |mod_ref: &wz_ir::Module| -> u64 {
+                let mut vm = Interpreter::new(mod_ref, InterpConfig::default());
+                let out_p = vm.memory_mut().alloc_external(&buf_init, 1, true);
+                let src_p = if overlap { out_p } else { vm.memory_mut().alloc_external(&src_data, 1, false) };
+                let grown_p = vm.memory_mut().alloc_external(&[0u8; 160], 1, true);
+                let InterpStatus::Returned(r) = vm.run(id, &[
+                    InterpValue::Ptr(src_p), InterpValue::Ptr(out_p), InterpValue::i64(n as i64),
+                    InterpValue::i64(l0 as i64), InterpValue::i64(c0 as i64), InterpValue::Ptr(grown_p),
+                ]).unwrap().status else { panic!("interp failed") };
+                r[0].as_u64().unwrap()
+            };
+            assert_eq!(run_one(&orig), run_one(&m), "exact={exact} n={n} l0={l0} c0={c0} overlap={overlap}");
+        }
     }
 }

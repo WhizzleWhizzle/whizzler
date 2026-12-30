@@ -23,6 +23,15 @@ use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
 };
 
+#[path = "byte_lcp_simd.rs"]
+mod byte_lcp_simd;
+#[path = "lz_overlap_copy.rs"]
+mod lz_overlap_copy;
+#[path = "pmull_neon_opt.rs"]
+mod pmull_neon_opt;
+#[path = "word_popcnt_simd.rs"]
+mod word_popcnt_simd;
+
 const SWAR_HI_MASK: u64 = 0x8080_8080_8080_8080;
 
 /// Upgrades 8-byte Mycroft SWAR scan loops to 16-byte SIMD (`v128_i8`) pre-loops.
@@ -74,7 +83,10 @@ impl FunctionPass for SwarToSimdPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let mut changed = super::ascii_narrow_simd::run_ascii_narrow_simd(func, module, cfg, analyses);
+        let mut changed = pmull_neon_opt::run(func, cfg, analyses);
+        if super::ascii_narrow_simd::run_ascii_narrow_simd(func, module, cfg, analyses) {
+            changed = true;
+        }
         if func.blocks.len() < 3 {
             return Ok(if changed {
                 PreservedAnalyses::NONE
@@ -104,6 +116,15 @@ impl FunctionPass for SwarToSimdPass {
             changed = true;
         }
         if super::ascii_widen_simd::run_ascii_widen_simd(func, module, cfg, analyses) {
+            changed = true;
+        }
+        if lz_overlap_copy::run(func, module, cfg, analyses) {
+            changed = true;
+        }
+        if byte_lcp_simd::run(func, module, cfg, analyses) {
+            changed = true;
+        }
+        if word_popcnt_simd::run(func, cfg, analyses) {
             changed = true;
         }
 

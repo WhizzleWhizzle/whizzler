@@ -100,7 +100,8 @@ struct StencilLoopBase {
     top_tested: bool,
     chain: Vec<BlockId>,
     iv_phi_id: InstId,
-    iv_phi: ValueId,
+    extra_iv_phis: Vec<InstId>,
+    iv_vals: Vec<ValueId>,
     iv_start: ValueId,
     iv_end: ValueId,
     checks: Vec<HoistedCheck>,
@@ -110,6 +111,7 @@ struct StencilLoopBase {
 struct ShiftedPtr {
     base: ValueId,
     inv_off: Option<ValueId>,
+    inv_byte_off: Option<ValueId>,
     const_off: u64,
 }
 
@@ -117,6 +119,7 @@ struct ShiftedPtr {
 struct ReadStream {
     base: ValueId,
     inv_off: Option<ValueId>,
+    inv_byte_off: Option<ValueId>,
     min_c: u64,
     max_c: u64,
 }
@@ -221,10 +224,10 @@ fn as_add_operands(func: &Function, v: ValueId) -> Option<(ValueId, ValueId)> {
 fn match_linear_idx(
     func: &Function,
     v: ValueId,
-    iv_phi: ValueId,
+    iv_vals: &[ValueId],
     loop_defs: &FxHashMap<ValueId, BlockId>,
 ) -> Option<LinearIdx> {
-    if v == iv_phi {
+    if iv_vals.contains(&v) {
         return Some(LinearIdx {
             inv_off: None,
             const_off: 0,
@@ -232,7 +235,7 @@ fn match_linear_idx(
     }
     let (a, b) = as_add_operands(func, v)?;
     // `iv + c` or `c + iv`
-    if a == iv_phi
+    if iv_vals.contains(&a)
         && let Some((c, _)) = const_int_of(func, b)
         && c <= u128::from(MAX_STENCIL_CONST_OFF)
     {
@@ -241,7 +244,7 @@ fn match_linear_idx(
             const_off: c as u64,
         });
     }
-    if b == iv_phi
+    if iv_vals.contains(&b)
         && let Some((c, _)) = const_int_of(func, a)
         && c <= u128::from(MAX_STENCIL_CONST_OFF)
     {
@@ -251,13 +254,13 @@ fn match_linear_idx(
         });
     }
     // `inv + iv` or `iv + inv`
-    if a == iv_phi && is_loop_invariant(b, loop_defs) {
+    if iv_vals.contains(&a) && is_loop_invariant(b, loop_defs) {
         return Some(LinearIdx {
             inv_off: Some(b),
             const_off: 0,
         });
     }
-    if b == iv_phi && is_loop_invariant(a, loop_defs) {
+    if iv_vals.contains(&b) && is_loop_invariant(a, loop_defs) {
         return Some(LinearIdx {
             inv_off: Some(a),
             const_off: 0,
@@ -266,7 +269,7 @@ fn match_linear_idx(
     // `(inv + iv) + c` or `c + (inv + iv)`
     if let Some((c, _)) = const_int_of(func, b)
         && c <= u128::from(MAX_STENCIL_CONST_OFF)
-        && let Some(inner) = match_linear_idx(func, a, iv_phi, loop_defs)
+        && let Some(inner) = match_linear_idx(func, a, iv_vals, loop_defs)
         && inner.const_off.saturating_add(c as u64) <= MAX_STENCIL_CONST_OFF
     {
         return Some(LinearIdx {
@@ -276,7 +279,7 @@ fn match_linear_idx(
     }
     if let Some((c, _)) = const_int_of(func, a)
         && c <= u128::from(MAX_STENCIL_CONST_OFF)
-        && let Some(inner) = match_linear_idx(func, b, iv_phi, loop_defs)
+        && let Some(inner) = match_linear_idx(func, b, iv_vals, loop_defs)
         && inner.const_off.saturating_add(c as u64) <= MAX_STENCIL_CONST_OFF
     {
         return Some(LinearIdx {
@@ -286,7 +289,7 @@ fn match_linear_idx(
     }
     // `inv + (iv + c)` or `(iv + c) + inv`
     if is_loop_invariant(a, loop_defs)
-        && let Some(inner) = match_linear_idx(func, b, iv_phi, loop_defs)
+        && let Some(inner) = match_linear_idx(func, b, iv_vals, loop_defs)
         && inner.inv_off.is_none()
     {
         return Some(LinearIdx {
@@ -295,7 +298,7 @@ fn match_linear_idx(
         });
     }
     if is_loop_invariant(b, loop_defs)
-        && let Some(inner) = match_linear_idx(func, a, iv_phi, loop_defs)
+        && let Some(inner) = match_linear_idx(func, a, iv_vals, loop_defs)
         && inner.inv_off.is_none()
     {
         return Some(LinearIdx {
@@ -306,12 +309,36 @@ fn match_linear_idx(
     None
 }
 
+fn match_scaled_linear_idx(
+    func: &Function,
+    off: ValueId,
+    iv_vals: &[ValueId],
+    elem_bytes: u64,
+    loop_defs: &FxHashMap<ValueId, BlockId>,
+) -> Option<LinearIdx> {
+    if elem_bytes == 1 {
+        return match_linear_idx(func, off, iv_vals, loop_defs);
+    }
+    let shift = elem_bytes.trailing_zeros() as u128;
+    let om = func.value_meta(off).filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))?;
+    let oi = func.insts[om.def as usize];
+    let oops = func.inst_raw_operands(&oi);
+    let (a, b) = (ValueId::new(*oops.first()?), ValueId::new(*oops.get(1)?));
+    let idx = match oi.op {
+        Opcode::Shl if const_int_of(func, b).is_some_and(|(v, _)| v == shift) => a,
+        Opcode::Mul if const_int_of(func, b).is_some_and(|(v, _)| v == u128::from(elem_bytes)) => a,
+        Opcode::Mul if const_int_of(func, a).is_some_and(|(v, _)| v == u128::from(elem_bytes)) => b,
+        _ => return None,
+    };
+    match_linear_idx(func, idx, iv_vals, loop_defs)
+}
+
 /// Matches a shifted/stencil element pointer:
 /// `ptr_offset(base, (inv_off + iv + const_off) * elem_bytes)` (and chained constant `ptr_offset`).
 fn match_shifted_ptr(
     func: &Function,
     ptr: ValueId,
-    iv_phi: ValueId,
+    iv_vals: &[ValueId],
     elem_bytes: u64,
     loop_defs: &FxHashMap<ValueId, BlockId>,
 ) -> Option<ShiftedPtr> {
@@ -336,53 +363,85 @@ fn match_shifted_ptr(
         && c_bytes.is_multiple_of(u128::from(elem_bytes))
     {
         let c_elems = (c_bytes / u128::from(elem_bytes)) as u64;
-        if let Some(inner) = match_shifted_ptr(func, base, iv_phi, elem_bytes, loop_defs)
+        if let Some(inner) = match_shifted_ptr(func, base, iv_vals, elem_bytes, loop_defs)
             && inner.const_off.saturating_add(c_elems) <= MAX_STENCIL_CONST_OFF
         {
             return Some(ShiftedPtr {
                 base: inner.base,
                 inv_off: inner.inv_off,
+                inv_byte_off: inner.inv_byte_off,
                 const_off: inner.const_off + c_elems,
             });
         }
     }
 
     if !is_loop_invariant(base, loop_defs) {
+        // Case 2: `ptr_offset(inner_shifted_ptr, inv_byte_off)`
+        if is_loop_invariant(off, loop_defs)
+            && func.value_type(off) == Some(TypeId::I64)
+            && let Some(inner) = match_shifted_ptr(func, base, iv_vals, elem_bytes, loop_defs)
+            && inner.inv_byte_off.is_none()
+        {
+            return Some(ShiftedPtr { inv_byte_off: Some(off), ..inner });
+        }
+        // Case 3: `ptr_offset(ptr_offset(inv_base, inv_byte_off), lin * elem_bytes)`
+        let bm = func.value_meta(base).filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))?;
+        let bi = func.insts[bm.def as usize];
+        let bops = func.inst_raw_operands(&bi);
+        if bi.op == Opcode::PtrOffset && bops.len() >= 2 {
+            let (ib, io) = (ValueId::new(bops[0]), ValueId::new(bops[1]));
+            if is_loop_invariant(ib, loop_defs)
+                && is_loop_invariant(io, loop_defs)
+                && func.value_type(io) == Some(TypeId::I64)
+                && let Some(lin) = match_scaled_linear_idx(func, off, iv_vals, elem_bytes, loop_defs)
+            {
+                return Some(ShiftedPtr {
+                    base: ib,
+                    inv_off: lin.inv_off,
+                    inv_byte_off: Some(io),
+                    const_off: lin.const_off,
+                });
+            }
+        }
         return None;
     }
 
-    if elem_bytes == 1 {
-        let lin = match_linear_idx(func, off, iv_phi, loop_defs)?;
+    if let Some(lin) = match_scaled_linear_idx(func, off, iv_vals, elem_bytes, loop_defs) {
         return Some(ShiftedPtr {
             base,
             inv_off: lin.inv_off,
+            inv_byte_off: None,
             const_off: lin.const_off,
         });
     }
-
-    let shift = elem_bytes.trailing_zeros() as u128;
-    let om = func.value_meta(off)?;
-    if om.flags.contains(ValueFlags::IS_PARAM) {
-        return None;
+    // Distributed `ptr_offset(base, Add(lin * elem_bytes, inv_byte_off))` (commuted).
+    let (a, b) = as_add_operands(func, off)?;
+    for (scaled, inv_bo) in [(a, b), (b, a)] {
+        if is_loop_invariant(inv_bo, loop_defs)
+            && func.value_type(inv_bo) == Some(TypeId::I64)
+            && let Some(lin) = match_scaled_linear_idx(func, scaled, iv_vals, elem_bytes, loop_defs)
+        {
+            if let Some((cb, _)) = const_int_of(func, inv_bo)
+                && cb.is_multiple_of(u128::from(elem_bytes))
+                && lin.const_off.saturating_add((cb / u128::from(elem_bytes)) as u64)
+                    <= MAX_STENCIL_CONST_OFF
+            {
+                return Some(ShiftedPtr {
+                    base,
+                    inv_off: lin.inv_off,
+                    inv_byte_off: None,
+                    const_off: lin.const_off + (cb / u128::from(elem_bytes)) as u64,
+                });
+            }
+            return Some(ShiftedPtr {
+                base,
+                inv_off: lin.inv_off,
+                inv_byte_off: Some(inv_bo),
+                const_off: lin.const_off,
+            });
+        }
     }
-    let oi = func.insts[om.def as usize];
-    let oops = func.inst_raw_operands(&oi);
-    if oops.len() < 2 {
-        return None;
-    }
-    let (a, b) = (ValueId::new(oops[0]), ValueId::new(oops[1]));
-    let idx = match oi.op {
-        Opcode::Shl if const_int_of(func, b).is_some_and(|(v, _)| v == shift) => a,
-        Opcode::Mul if const_int_of(func, b).is_some_and(|(v, _)| v == u128::from(elem_bytes)) => a,
-        Opcode::Mul if const_int_of(func, a).is_some_and(|(v, _)| v == u128::from(elem_bytes)) => b,
-        _ => return None,
-    };
-    let lin = match_linear_idx(func, idx, iv_phi, loop_defs)?;
-    Some(ShiftedPtr {
-        base,
-        inv_off: lin.inv_off,
-        const_off: lin.const_off,
-    })
+    None
 }
 
 fn match_stencil_counted_loop(
@@ -573,39 +632,50 @@ fn match_stencil_counted_loop(
 
     let loop_defs = block_def_map(func, &chain);
 
-    // Header must have only the single `i64` IV PHI stepping by `+1`.
+    // Header must have 1..=4 lockstep `i64` IV PHIs sharing the same invariant start and `+1` step
+    // (handles inlined `SpecFromIterNested` zip loops with duplicate read/write index IVs).
     let hdr_phis: Vec<InstId> = func
         .block_insts(hdr)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
         .collect();
-    if hdr_phis.len() != 1 {
+    if hdr_phis.is_empty() || hdr_phis.len() > 4 {
         return None;
     }
-    let iv_phi_id = hdr_phis[0];
-    let iv_phi_inst = func.insts[iv_phi_id.index()];
-    if func.value_type(iv_phi_inst.result) != Some(TypeId::I64) {
-        return None;
-    }
-    let incs = func.phi_incomings(&iv_phi_inst);
-    if incs.len() != 2 {
-        return None;
-    }
-    let (mut iv_start, mut iv_next) = (None, None);
-    for (p, v) in incs {
-        if p == ph {
-            iv_start = Some(v);
-        } else if p == latch {
-            iv_next = Some(v);
+    let mut parsed_ivs: Vec<(InstId, ValueId, ValueId, ValueId)> = Vec::with_capacity(hdr_phis.len());
+    for &pid in &hdr_phis {
+        let pinst = func.insts[pid.index()];
+        if func.value_type(pinst.result) != Some(TypeId::I64) {
+            return None;
         }
+        let incs = func.phi_incomings(&pinst);
+        if incs.len() != 2 {
+            return None;
+        }
+        let (mut p_start, mut p_next) = (None, None);
+        for (p, v) in incs {
+            if p == ph {
+                p_start = Some(v);
+            } else if p == latch {
+                p_next = Some(v);
+            }
+        }
+        let (p_start, p_next) = (p_start?, p_next?);
+        if !is_loop_invariant(p_start, &loop_defs) {
+            return None;
+        }
+        let (na, nb) = as_add_operands(func, p_next)?;
+        let is_step1 = (na == pinst.result && const_int_of(func, nb).is_some_and(|(v, _)| v == 1))
+            || (nb == pinst.result && const_int_of(func, na).is_some_and(|(v, _)| v == 1));
+        if !is_step1 {
+            return None;
+        }
+        parsed_ivs.push((pid, pinst.result, p_start, p_next));
     }
-    let (iv_start, iv_next) = (iv_start?, iv_next?);
-    if !is_loop_invariant(iv_start, &loop_defs) {
-        return None;
-    }
-    let (na, nb) = as_add_operands(func, iv_next)?;
-    let is_step1 = (na == iv_phi_inst.result && const_int_of(func, nb).is_some_and(|(v, _)| v == 1))
-        || (nb == iv_phi_inst.result && const_int_of(func, na).is_some_and(|(v, _)| v == 1));
-    if !is_step1 {
+    let iv_start = parsed_ivs[0].2;
+    let start_const = const_int_of(func, iv_start);
+    if parsed_ivs.iter().any(|&(_, _, s, _)| {
+        s != iv_start && !(start_const.is_some() && const_int_of(func, s) == start_const)
+    }) {
         return None;
     }
 
@@ -624,15 +694,31 @@ fn match_stencil_counted_loop(
     };
     let cops = func.inst_raw_operands(&cmp_inst);
     let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
-    let tested = if top_tested { iv_phi_inst.result } else { iv_next };
-    let iv_end = match eff_pred {
-        ICmpPred::Ult | ICmpPred::Ne if cl == tested => cr,
-        ICmpPred::Ugt | ICmpPred::Ne if cr == tested => cl,
-        _ => return None,
-    };
+    let mut matched_primary = None;
+    for (idx, &(_, pres, _, pnext)) in parsed_ivs.iter().enumerate() {
+        let tested = if top_tested { pres } else { pnext };
+        let end = match eff_pred {
+            ICmpPred::Ult | ICmpPred::Ne if cl == tested => Some(cr),
+            ICmpPred::Ugt | ICmpPred::Ne if cr == tested => Some(cl),
+            _ => None,
+        };
+        if let Some(iv_end) = end {
+            matched_primary = Some((idx, iv_end));
+            break;
+        }
+    }
+    let (primary_idx, iv_end) = matched_primary?;
     if !is_loop_invariant(iv_end, &loop_defs) {
         return None;
     }
+    let iv_phi_id = parsed_ivs[primary_idx].0;
+    let extra_iv_phis: Vec<InstId> = parsed_ivs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != primary_idx)
+        .map(|(_, &(pid, _, _, _))| pid)
+        .collect();
+    let iv_vals: Vec<ValueId> = parsed_ivs.iter().map(|&(_, r, _, _)| r).collect();
 
     // Validate every side-exit check in the chain.
     let mut checks = Vec::new();
@@ -657,7 +743,7 @@ fn match_stencil_counted_loop(
             if !is_loop_invariant(len_v, &loop_defs) {
                 return None;
             }
-            let lin = match_linear_idx(func, idx_v, iv_phi_inst.result, &loop_defs)?;
+            let lin = match_linear_idx(func, idx_v, &iv_vals, &loop_defs)?;
             let chk = HoistedCheck::Bounds {
                 inv_off: lin.inv_off,
                 const_off: lin.const_off,
@@ -686,7 +772,7 @@ fn match_stencil_counted_loop(
                 return None;
             }
             let (aa, ab) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
-            let lin = if aa == iv_phi_inst.result
+            let lin = if iv_vals.contains(&aa)
                 && let Some((c, _)) = const_int_of(func, ab)
                 && c <= u128::from(MAX_STENCIL_CONST_OFF)
             {
@@ -694,7 +780,7 @@ fn match_stencil_counted_loop(
                     inv_off: None,
                     const_off: c as u64,
                 }
-            } else if ab == iv_phi_inst.result
+            } else if iv_vals.contains(&ab)
                 && let Some((c, _)) = const_int_of(func, aa)
                 && c <= u128::from(MAX_STENCIL_CONST_OFF)
             {
@@ -702,12 +788,12 @@ fn match_stencil_counted_loop(
                     inv_off: None,
                     const_off: c as u64,
                 }
-            } else if aa == iv_phi_inst.result && is_loop_invariant(ab, &loop_defs) {
+            } else if iv_vals.contains(&aa) && is_loop_invariant(ab, &loop_defs) {
                 LinearIdx {
                     inv_off: Some(ab),
                     const_off: 0,
                 }
-            } else if ab == iv_phi_inst.result && is_loop_invariant(aa, &loop_defs) {
+            } else if iv_vals.contains(&ab) && is_loop_invariant(aa, &loop_defs) {
                 LinearIdx {
                     inv_off: Some(aa),
                     const_off: 0,
@@ -735,7 +821,8 @@ fn match_stencil_counted_loop(
         top_tested,
         chain,
         iv_phi_id,
-        iv_phi: iv_phi_inst.result,
+        extra_iv_phis,
+        iv_vals,
         iv_start,
         iv_end,
         checks,
@@ -767,13 +854,15 @@ impl StencilDagBuilder {
     }
 
     fn intern_stream(&mut self, sp: ShiftedPtr) -> usize {
-        if sp.inv_off.is_some() || sp.const_off != 0 {
+        if sp.inv_off.is_some() || sp.inv_byte_off.is_some() || sp.const_off != 0 {
             self.has_shift_or_stencil = true;
         }
         if let Some(idx) = self
             .streams
             .iter()
-            .position(|s| s.base == sp.base && s.inv_off == sp.inv_off)
+            .position(|s| {
+                s.base == sp.base && s.inv_off == sp.inv_off && s.inv_byte_off == sp.inv_byte_off
+            })
         {
             self.streams[idx].min_c = self.streams[idx].min_c.min(sp.const_off);
             self.streams[idx].max_c = self.streams[idx].max_c.max(sp.const_off);
@@ -783,6 +872,7 @@ impl StencilDagBuilder {
             self.streams.push(ReadStream {
                 base: sp.base,
                 inv_off: sp.inv_off,
+                inv_byte_off: sp.inv_byte_off,
                 min_c: sp.const_off,
                 max_c: sp.const_off,
             });
@@ -840,7 +930,7 @@ impl StencilDagBuilder {
         func: &Function,
         sh_val: ValueId,
         lshr_ty: TypeId,
-        iv_phi: ValueId,
+        iv_vals: &[ValueId],
         loop_defs: &FxHashMap<ValueId, BlockId>,
         depth: usize,
     ) -> Option<usize> {
@@ -861,7 +951,7 @@ impl StencilDagBuilder {
                     return None;
                 };
                 if func.value_type(inner) == Some(TypeId::I8) {
-                    return self.build(func, inner, iv_phi, loop_defs, depth + 1);
+                    return self.build(func, inner, iv_vals, loop_defs, depth + 1);
                 }
                 let im = func.value_meta(inner)?;
                 if im.flags.contains(ValueFlags::IS_PARAM) {
@@ -873,7 +963,7 @@ impl StencilDagBuilder {
                     && !iops.is_empty()
                     && func.value_type(ValueId::new(iops[0])) == Some(TypeId::I8)
                 {
-                    return self.build(func, ValueId::new(iops[0]), iv_phi, loop_defs, depth + 1);
+                    return self.build(func, ValueId::new(iops[0]), iv_vals, loop_defs, depth + 1);
                 }
                 None
             }
@@ -891,15 +981,15 @@ impl StencilDagBuilder {
                     if si.op == Opcode::And && sops.len() >= 2 {
                         let (a, b) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
                         if const_int_of(func, b).is_some_and(|(c, _)| c == 15) {
-                            return self.build(func, a, iv_phi, loop_defs, depth + 1);
+                            return self.build(func, a, iv_vals, loop_defs, depth + 1);
                         }
                         if const_int_of(func, a).is_some_and(|(c, _)| c == 15) {
-                            return self.build(func, b, iv_phi, loop_defs, depth + 1);
+                            return self.build(func, b, iv_vals, loop_defs, depth + 1);
                         }
                     }
                 }
                 if lshr_ty == TypeId::I16 {
-                    return self.build(func, src, iv_phi, loop_defs, depth + 1);
+                    return self.build(func, src, iv_vals, loop_defs, depth + 1);
                 }
                 None
             }
@@ -912,7 +1002,7 @@ impl StencilDagBuilder {
         &mut self,
         func: &Function,
         bit_val: ValueId,
-        iv_phi: ValueId,
+        iv_vals: &[ValueId],
         loop_defs: &FxHashMap<ValueId, BlockId>,
         depth: usize,
     ) -> Option<(usize, Mask16Expr)> {
@@ -985,8 +1075,8 @@ impl StencilDagBuilder {
             if kops.len() < 2 {
                 return None;
             }
-            let ca = self.build(func, ValueId::new(kops[0]), iv_phi, loop_defs, depth + 1)?;
-            let cb = self.build(func, ValueId::new(kops[1]), iv_phi, loop_defs, depth + 1)?;
+            let ca = self.build(func, ValueId::new(kops[0]), iv_vals, loop_defs, depth + 1)?;
+            let cb = self.build(func, ValueId::new(kops[1]), iv_vals, loop_defs, depth + 1)?;
             Mask16Expr::CmpSelect {
                 pred,
                 ca,
@@ -996,7 +1086,7 @@ impl StencilDagBuilder {
             }
         };
 
-        let shift_node = self.match_shift_i8_mod16(func, sh_val, lshr_ty, iv_phi, loop_defs, depth)?;
+        let shift_node = self.match_shift_i8_mod16(func, sh_val, lshr_ty, iv_vals, loop_defs, depth)?;
         Some((shift_node, mask))
     }
 
@@ -1005,7 +1095,7 @@ impl StencilDagBuilder {
         &mut self,
         func: &Function,
         cond_i1: ValueId,
-        iv_phi: ValueId,
+        iv_vals: &[ValueId],
         loop_defs: &FxHashMap<ValueId, BlockId>,
         depth: usize,
     ) -> Option<(usize, Mask16Expr, bool)> {
@@ -1019,7 +1109,7 @@ impl StencilDagBuilder {
             Opcode::Trunc if !cops.is_empty() => {
                 let src = ValueId::new(cops[0]);
                 let (sn, mask) = self
-                    .match_bit_expr_16(func, src, iv_phi, loop_defs, depth)
+                    .match_bit_expr_16(func, src, iv_vals, loop_defs, depth)
                     .or_else(|| {
                         // Also allow `Trunc(LShr(counts, sh), i1)` directly without `& 1`.
                         let sm = func.value_meta(src)?;
@@ -1072,14 +1162,14 @@ impl StencilDagBuilder {
                             let ca = self.build(
                                 func,
                                 ValueId::new(kops[0]),
-                                iv_phi,
+                                iv_vals,
                                 loop_defs,
                                 depth + 1,
                             )?;
                             let cb = self.build(
                                 func,
                                 ValueId::new(kops[1]),
-                                iv_phi,
+                                iv_vals,
                                 loop_defs,
                                 depth + 1,
                             )?;
@@ -1092,7 +1182,7 @@ impl StencilDagBuilder {
                             }
                         };
                         let sn = self.match_shift_i8_mod16(
-                            func, sh_val, lshr_ty, iv_phi, loop_defs, depth,
+                            func, sh_val, lshr_ty, iv_vals, loop_defs, depth,
                         )?;
                         Some((sn, mask))
                     })?;
@@ -1113,7 +1203,7 @@ impl StencilDagBuilder {
                     (ICmpPred::Eq, 0) | (ICmpPred::Ne, 1) => true,
                     _ => return None,
                 };
-                let (sn, mask) = self.match_bit_expr_16(func, bit_v, iv_phi, loop_defs, depth)?;
+                let (sn, mask) = self.match_bit_expr_16(func, bit_v, iv_vals, loop_defs, depth)?;
                 Some((sn, mask, inverted))
             }
             _ => None,
@@ -1124,7 +1214,7 @@ impl StencilDagBuilder {
         &mut self,
         func: &Function,
         val: ValueId,
-        iv_phi: ValueId,
+        iv_vals: &[ValueId],
         loop_defs: &FxHashMap<ValueId, BlockId>,
         depth: usize,
     ) -> Option<usize> {
@@ -1160,7 +1250,7 @@ impl StencilDagBuilder {
                     return None;
                 }
                 let ptr = ValueId::new(*ops.first()?);
-                let sp = match_shifted_ptr(func, ptr, iv_phi, self.elem_bytes, loop_defs)?;
+                let sp = match_shifted_ptr(func, ptr, iv_vals, self.elem_bytes, loop_defs)?;
                 let stream_idx = self.intern_stream(sp);
                 StencilNode::Load {
                     stream_idx,
@@ -1173,8 +1263,8 @@ impl StencilDagBuilder {
             | Opcode::And
             | Opcode::Or
             | Opcode::Xor => {
-                let lhs = self.build(func, ValueId::new(ops[0]), iv_phi, loop_defs, depth + 1)?;
-                let rhs = self.build(func, ValueId::new(ops[1]), iv_phi, loop_defs, depth + 1)?;
+                let lhs = self.build(func, ValueId::new(ops[0]), iv_vals, loop_defs, depth + 1)?;
+                let rhs = self.build(func, ValueId::new(ops[1]), iv_vals, loop_defs, depth + 1)?;
                 StencilNode::BinOp {
                     op: inst.op,
                     lhs,
@@ -1187,7 +1277,7 @@ impl StencilDagBuilder {
                     return None;
                 }
                 let (shift_node, mask, inverted) =
-                    self.match_bit_test16_cond(func, cond_i1, iv_phi, loop_defs, depth + 1)?;
+                    self.match_bit_test16_cond(func, cond_i1, iv_vals, loop_defs, depth + 1)?;
                 let c1 = self.push_const(1);
                 let c0 = self.push_const(0);
                 self.has_bit_test16 = true;
@@ -1202,7 +1292,7 @@ impl StencilDagBuilder {
             Opcode::Trunc if self.elem_ty == TypeId::I8 && !ops.is_empty() => {
                 let src = ValueId::new(ops[0]);
                 let (shift_node, mask) =
-                    self.match_bit_expr_16(func, src, iv_phi, loop_defs, depth + 1)?;
+                    self.match_bit_expr_16(func, src, iv_vals, loop_defs, depth + 1)?;
                 let c1 = self.push_const(1);
                 let c0 = self.push_const(0);
                 self.has_bit_test16 = true;
@@ -1221,10 +1311,10 @@ impl StencilDagBuilder {
                 );
                 if self.elem_ty == TypeId::I8
                     && let Some((shift_node, mask, inverted)) =
-                        self.match_bit_test16_cond(func, cond, iv_phi, loop_defs, depth + 1)
+                        self.match_bit_test16_cond(func, cond, iv_vals, loop_defs, depth + 1)
                 {
-                    let tv = self.build(func, tv_val, iv_phi, loop_defs, depth + 1)?;
-                    let fv = self.build(func, fv_val, iv_phi, loop_defs, depth + 1)?;
+                    let tv = self.build(func, tv_val, iv_vals, loop_defs, depth + 1)?;
+                    let fv = self.build(func, fv_val, iv_vals, loop_defs, depth + 1)?;
                     self.has_bit_test16 = true;
                     let (true_val, false_val) = if inverted { (fv, tv) } else { (tv, fv) };
                     StencilNode::BitTest16 {
@@ -1245,11 +1335,11 @@ impl StencilDagBuilder {
                     let pred = ICmpPred::from_u16(ci.aux)?;
                     let cops = func.inst_raw_operands(&ci);
                     let ca =
-                        self.build(func, ValueId::new(cops[0]), iv_phi, loop_defs, depth + 1)?;
+                        self.build(func, ValueId::new(cops[0]), iv_vals, loop_defs, depth + 1)?;
                     let cb =
-                        self.build(func, ValueId::new(cops[1]), iv_phi, loop_defs, depth + 1)?;
-                    let tv = self.build(func, tv_val, iv_phi, loop_defs, depth + 1)?;
-                    let fv = self.build(func, fv_val, iv_phi, loop_defs, depth + 1)?;
+                        self.build(func, ValueId::new(cops[1]), iv_vals, loop_defs, depth + 1)?;
+                    let tv = self.build(func, tv_val, iv_vals, loop_defs, depth + 1)?;
+                    let fv = self.build(func, fv_val, iv_vals, loop_defs, depth + 1)?;
                     StencilNode::CmpSelect {
                         pred,
                         ca,
@@ -1321,16 +1411,18 @@ pub(super) fn analyze_stencil_map(
         _ => return None,
     };
 
-    let dst = match_shifted_ptr(func, store_ptr, base.iv_phi, elem_bytes, &loop_defs)?;
+    let dst = match_shifted_ptr(func, store_ptr, &base.iv_vals, elem_bytes, &loop_defs)?;
     let mut dag = StencilDagBuilder::new(elem_ty);
-    if dst.inv_off.is_some() || dst.const_off != 0 {
+    if dst.inv_off.is_some() || dst.inv_byte_off.is_some() || dst.const_off != 0 {
         dag.has_shift_or_stencil = true;
     }
-    let root_node = dag.build(func, store_val, base.iv_phi, &loop_defs, 0)?;
+    let root_node = dag.build(func, store_val, &base.iv_vals, &loop_defs, 0)?;
 
-    // Only claim loops that actually need stencil/shifted indexing or `BitTest16`
-    // (plain unshifted `ElemMap` is handled by `analyze_elem_map`).
-    if dag.streams.is_empty() || (!dag.has_shift_or_stencil && !dag.has_bit_test16) {
+    // Only claim loops that actually need stencil/shifted indexing, `BitTest16`,
+    // or lockstep duplicate header IVs (plain 1-IV unshifted `ElemMap` is handled by `analyze_elem_map`).
+    if dag.streams.is_empty()
+        || (!dag.has_shift_or_stencil && !dag.has_bit_test16 && base.extra_iv_phis.is_empty())
+    {
         return None;
     }
     if dag.streams.len() > 8 {
@@ -1360,7 +1452,7 @@ pub(super) fn analyze_stencil_map(
     let escapes = compute_escape_map(func, None);
     let mut alias_check_streams = Vec::new();
     for (idx, s) in dag.streams.iter().enumerate() {
-        if s.base == dst.base && s.inv_off == dst.inv_off {
+        if s.base == dst.base && s.inv_off == dst.inv_off && s.inv_byte_off == dst.inv_byte_off {
             if s.min_c == dst.const_off && s.max_c == dst.const_off {
                 continue; // Exact in-place `a[i + c] = f(a[i + c])`
             }
@@ -1624,6 +1716,198 @@ mod tests {
                 vec_lshr_count >= 2,
                 "expected vectorized V128(I8) LShr in unrolled + cleanup loops, got {vec_lshr_count}"
             );
+        }
+    }
+
+    #[test]
+    fn vectorizes_zip_distributed_byte_offset_and_bitmap() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function(
+            "zip_and",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(f);
+            let (n, inv_bo) = (fb.param(0), fb.param(1));
+            let (sa, sb, so) = (
+                fb.create_slot(256, 16),
+                fb.create_slot(256, 16),
+                fb.create_slot(256, 16),
+            );
+            let (entry, zip_h, zip_b, sum_pre, sum_h, sum_b, done) = (
+                fb.create_block(),
+                fb.create_block(),
+                fb.create_block(),
+                fb.create_block(),
+                fb.create_block(),
+                fb.create_block(),
+                fb.create_block(),
+            );
+            fb.switch_to_block(entry);
+            let (pa, pb, po) = (fb.addr_of_slot(sa), fb.addr_of_slot(sb), fb.addr_of_slot(so));
+            let (c0, c1, c3, c24, c64, c256) = (
+                fb.const_int(TypeId::I64, 0),
+                fb.const_int(TypeId::I64, 1),
+                fb.const_int(TypeId::I64, 3),
+                fb.const_int(TypeId::I64, 24),
+                fb.const_int(TypeId::I64, 64),
+                fb.const_int(TypeId::I64, 256),
+            );
+            let (fa8, fb8) = (fb.const_int(TypeId::I8, 0x5a), fb.const_int(TypeId::I8, 0x3c));
+            fb.memset(pa, fa8, c256, 8, false);
+            fb.memset(pb, fb8, c256, 8, false);
+            let (v1, v2) = (
+                fb.const_int(TypeId::I64, 0xf0f0_a5a5_1234_5678),
+                fb.const_int(TypeId::I64, 0x0ff0_5aa5_8765_4321),
+            );
+            let pa24 = fb.ptr_offset(pa, c24);
+            fb.store(pa24, v1, 8);
+            let pb64 = fb.ptr_offset(pb, c64);
+            fb.store(pb64, v2, 8);
+            fb.jump(zip_h);
+
+            fb.switch_to_block(zip_h);
+            let (ip, i) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let ic = fb.icmp(ICmpPred::Ult, i, n);
+            fb.branch(ic, zip_b, sum_pre);
+
+            fb.switch_to_block(zip_b);
+            let sh = fb.binop(Opcode::Shl, InstFlags::NONE, i, c3);
+            let off_a = fb.add(sh, inv_bo);
+            let p_la = fb.ptr_offset(pa, off_a);
+            let la = fb.load(p_la, TypeId::I64, 8);
+            let pb_sh = fb.ptr_offset(pb, sh);
+            let p_lb = fb.ptr_offset(pb_sh, inv_bo);
+            let lb = fb.load(p_lb, TypeId::I64, 8);
+            let both = fb.binop(Opcode::And, InstFlags::NONE, la, lb);
+            let pd = fb.ptr_offset(po, sh);
+            fb.store(pd, both, 8);
+            let inx = fb.add(i, c1);
+            fb.add_phi_incoming(ip, zip_b, inx);
+            fb.jump(zip_h);
+
+            fb.switch_to_block(sum_pre);
+            fb.jump(sum_h);
+            fb.switch_to_block(sum_h);
+            let (sp, si) = fb.phi(TypeId::I64, &[(sum_pre, c0)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(sum_pre, c0)]);
+            let sc = fb.icmp(ICmpPred::Ult, si, n);
+            fb.branch(sc, sum_b, done);
+            fb.switch_to_block(sum_b);
+            let soff = fb.binop(Opcode::Shl, InstFlags::NONE, si, c3);
+            let p_so = fb.ptr_offset(po, soff);
+            let v = fb.load(p_so, TypeId::I64, 8);
+            let c31 = fb.const_int(TypeId::I64, 31);
+            let am = fb.binop(Opcode::Mul, InstFlags::NONE, acc, c31);
+            let acc_n = fb.add(am, v);
+            let sin = fb.add(si, c1);
+            fb.add_phi_incoming(sp, sum_b, sin);
+            fb.add_phi_incoming(ap, sum_b, acc_n);
+            fb.jump(sum_h);
+            fb.switch_to_block(done);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SimdLoopVecPass);
+        let v128_i64 = TypeId::vec(wz_ir::VecWidth::V128, wz_ir::LaneType::I64);
+        for &(n, bo) in &[(1i64, 0i64), (2, 8), (11, 24), (16, 64)] {
+            let after = diff_check_pipeline(
+                &module,
+                &pipe,
+                f,
+                &[InterpValue::i64(n), InterpValue::i64(bo)],
+                InterpConfig::default(),
+            )
+            .expect("zip distributed byte-offset SIMD must match scalar");
+            verify_module(&after).unwrap();
+            let fa = after.defined_func(f).unwrap();
+            let vec_and = (0..fa.blocks.len())
+                .flat_map(|bi| fa.block_insts(wz_ir::BlockId::from_usize(bi)))
+                .filter(|&iid| {
+                    let inst = fa.insts[iid.index()];
+                    inst.op == Opcode::And && fa.value_type(inst.result) == Some(v128_i64)
+                })
+                .count();
+            assert!(
+                vec_and >= 2,
+                "expected V128(I64) And in unrolled + cleanup loops, got {vec_and}"
+            );
+        }
+    }
+
+    #[test]
+    fn vectorizes_lockstep_dual_iv_u64_bitmap_and_loop() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let f = mb.declare_function("bitmap_dual_iv", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(f);
+            let n = fb.param(0);
+            let [sa, sb, so] = std::array::from_fn(|_| fb.create_slot(256, 8));
+            let [entry, init_h, init_b, pre, hdr, sum_h, sum_b, done] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let (pa, pb, po) = (fb.addr_of_slot(sa), fb.addr_of_slot(sb), fb.addr_of_slot(so));
+            let (c0, c1, c3, c7) = (fb.const_int(TypeId::I64, 0), fb.const_int(TypeId::I64, 1), fb.const_int(TypeId::I64, 3), fb.const_int(TypeId::I64, 7));
+            fb.jump(init_h);
+            fb.switch_to_block(init_h);
+            let (ip, ii) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let ic = fb.icmp(ICmpPred::Ult, ii, n);
+            fb.branch(ic, init_b, pre);
+            fb.switch_to_block(init_b);
+            let ioff = fb.binop(Opcode::Shl, InstFlags::NONE, ii, c3);
+            let (va, vb) = (fb.add(ii, c7), fb.binop(Opcode::Xor, InstFlags::NONE, ii, c3));
+            let (p1, p2) = (fb.ptr_offset(pa, ioff), fb.ptr_offset(pb, ioff));
+            fb.store(p1, va, 8); fb.store(p2, vb, 8);
+            let inx = fb.add(ii, c1); fb.add_phi_incoming(ip, init_b, inx); fb.jump(init_h);
+            fb.switch_to_block(pre);
+            let non_empty = fb.icmp(ICmpPred::Ne, n, c0);
+            fb.branch(non_empty, hdr, sum_h);
+            fb.switch_to_block(hdr);
+            let (p_rd, iv_rd) = fb.phi(TypeId::I64, &[(pre, c0)]);
+            let (p_wr, iv_wr) = fb.phi(TypeId::I64, &[(pre, c0)]);
+            let r_off = fb.binop(Opcode::Shl, InstFlags::NONE, iv_rd, c3);
+            let w_off = fb.binop(Opcode::Shl, InstFlags::NONE, iv_wr, c3);
+            let (pr_a, pr_b, pw_o) = (fb.ptr_offset(pa, r_off), fb.ptr_offset(pb, r_off), fb.ptr_offset(po, w_off));
+            let (la, lb) = (fb.load(pr_a, TypeId::I64, 8), fb.load(pr_b, TypeId::I64, 8));
+            let res = fb.binop(Opcode::And, InstFlags::NONE, la, lb);
+            fb.store(pw_o, res, 8);
+            let (rn, wn) = (fb.add(iv_rd, c1), fb.add(iv_wr, c1));
+            fb.add_phi_incoming(p_rd, hdr, rn); fb.add_phi_incoming(p_wr, hdr, wn);
+            let more = fb.icmp(ICmpPred::Ult, rn, n);
+            fb.branch(more, hdr, sum_h);
+            fb.switch_to_block(sum_h);
+            let (sp, si) = fb.phi(TypeId::I64, &[(pre, c0), (hdr, c0)]);
+            let (ap, acc) = fb.phi(TypeId::I64, &[(pre, c0), (hdr, c0)]);
+            let sc = fb.icmp(ICmpPred::Ult, si, n);
+            fb.branch(sc, sum_b, done);
+            fb.switch_to_block(sum_b);
+            let soff = fb.binop(Opcode::Shl, InstFlags::NONE, si, c3);
+            let po_i = fb.ptr_offset(po, soff);
+            let v = fb.load(po_i, TypeId::I64, 8);
+            let acc_n = fb.add(acc, v);
+            let sin = fb.add(si, c1);
+            fb.add_phi_incoming(sp, sum_b, sin); fb.add_phi_incoming(ap, sum_b, acc_n); fb.jump(sum_h);
+            fb.switch_to_block(done);
+            fb.ret(&[acc]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SimdLoopVecPass);
+        let v128_i64 = TypeId::vec(wz_ir::VecWidth::V128, wz_ir::LaneType::I64);
+        for n in [0i64, 1, 2, 4, 7, 13, 24] {
+            let after = diff_check_pipeline(&module, &pipe, f, &[InterpValue::i64(n)], InterpConfig::default()).unwrap();
+            verify_module(&after).unwrap();
+            let fa = after.defined_func(f).unwrap();
+            assert!((0..fa.blocks.len()).flat_map(|bi| fa.block_insts(wz_ir::BlockId::from_usize(bi)))
+                .any(|i| fa.insts[i.index()].op == Opcode::And && fa.value_type(fa.insts[i.index()].result) == Some(v128_i64)));
         }
     }
 }

@@ -278,12 +278,9 @@ pub enum ExternAction {
 /// Callback type for simulating external function calls in [`Interpreter`].
 pub type ExternHandler = fn(&mut ShadowMemory, &[InterpValue]) -> Result<ExternAction, InterpError>;
 
-// ===========================================================================
-// Shadow Memory Model
-// ===========================================================================
-
+/// Source of a shadow allocation, retained even after its lifetime ends.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum AllocKind {
+pub enum AllocOrigin {
     StackSlot,
     GlobalData(DataId),
     FunctionCode(FuncId),
@@ -297,10 +294,10 @@ struct Allocation {
     size: usize,
     writable: bool,
     live: bool,
-    kind: AllocKind,
+    kind: AllocOrigin,
     bytes: Vec<u8>,
     init: Vec<bool>,
-    /// Pointer provenance tracked at byte offsets where 8-byte pointers were stored.
+    /// Pointer provenance keyed by the first byte of each stored pointer.
     provenance: BTreeMap<usize, AllocId>,
 }
 
@@ -309,6 +306,7 @@ struct Allocation {
 #[derive(Clone, Debug)]
 pub struct ShadowMemory {
     allocs: BTreeMap<AllocId, Allocation>,
+    addr_index: Vec<(u64, u64, AllocId)>,
     next_id: u64,
     next_addr: u64,
     ptr_bytes: usize,
@@ -318,17 +316,12 @@ pub struct ShadowMemory {
 }
 
 impl ShadowMemory {
-    fn new(ptr_bytes: usize) -> Self {
-        Self {
-            allocs: BTreeMap::new(),
-            next_id: 1,
-            next_addr: 0x1000_0000,
-            ptr_bytes,
-            data_allocs: HashMap::new(),
-            func_allocs: HashMap::new(),
-            zero_init_stack_slots: false,
-        }
+    fn new(ptr_bytes: usize, next_addr: u64) -> Self {
+        Self { allocs: BTreeMap::new(), addr_index: Vec::new(), next_id: 1, next_addr, ptr_bytes, data_allocs: HashMap::new(), func_allocs: HashMap::new(), zero_init_stack_slots: false }
     }
+
+    /// Returns the allocation containing `addr`, if any.
+    pub fn find_alloc_for_addr(&self, addr: u64) -> Option<AllocId> { self.addr_to_ptr(addr).alloc }
 
     fn alloc_internal(
         &mut self,
@@ -337,7 +330,7 @@ impl ShadowMemory {
         writable: bool,
         live: bool,
         initialized: bool,
-        kind: AllocKind,
+        kind: AllocOrigin,
     ) -> AllocId {
         let id = AllocId(self.next_id);
         self.next_id += 1;
@@ -345,6 +338,7 @@ impl ShadowMemory {
         let base_addr = (self.next_addr + a - 1) & !(a - 1);
         let stride = (size as u64).max(16);
         self.next_addr = base_addr.saturating_add(stride).saturating_add(64);
+        self.addr_index.push((base_addr, base_addr.saturating_add(size as u64), id));
         self.allocs.insert(
             id,
             Allocation {
@@ -364,21 +358,61 @@ impl ShadowMemory {
 
     /// Allocates an external host buffer initialized with `bytes` and returns its pointer.
     pub fn alloc_external(&mut self, bytes: &[u8], align: u32, writable: bool) -> Pointer {
-        let id = self.alloc_internal(
-            bytes.len(),
-            align,
-            writable,
-            true,
-            true,
-            AllocKind::External,
-        );
+        let id = self.alloc_internal(bytes.len(), align, writable, true, true, AllocOrigin::External);
         if let Some(a) = self.allocs.get_mut(&id) {
             a.bytes.copy_from_slice(bytes);
         }
-        Pointer {
-            alloc: Some(id),
-            offset: 0,
+        Pointer { alloc: Some(id), offset: 0 }
+    }
+
+    pub fn alloc_origin(&self, id: AllocId) -> Option<AllocOrigin> {
+        Some(self.allocs.get(&id)?.kind)
+    }
+
+    pub fn alloc_base_addr(&self, id: AllocId) -> Option<u64> {
+        Some(self.allocs.get(&id)?.base_addr)
+    }
+
+    pub fn read_alloc_provenance(&self, id: AllocId) -> Option<Vec<(usize, AllocId)>> {
+        let a = self.allocs.get(&id)?;
+        Some(a.provenance.iter().map(|(&o, &t)| (o, t)).collect())
+    }
+
+    pub fn mark_alloc_dead(&mut self, id: AllocId) {
+        if let Some(a) = self.allocs.get_mut(&id) {
+            a.live = false;
         }
+    }
+
+    /// Copy a realloc prefix, including uninitialized bytes and complete pointers.
+    pub fn copy_alloc_with_provenance(
+        &mut self,
+        dst: AllocId,
+        src: AllocId,
+        len: usize,
+    ) -> Result<(), InterpError> {
+        let base = |id| Pointer { alloc: Some(id), offset: 0 };
+        self.copy_memory(base(dst), base(src), len, 1, true)
+    }
+
+    pub fn alloc_external_with_relocs(
+        &mut self,
+        bytes: &[u8],
+        align: u32,
+        writable: bool,
+        relocs: &[(usize, Pointer)],
+    ) -> Result<Pointer, InterpError> {
+        if relocs.iter().any(|&(off, _)| bytes.len().saturating_sub(off) < self.ptr_bytes) {
+            return Err(InterpError::InvalidRuntimeState("external relocation out of bounds".into()));
+        }
+        // Apply even unaligned relocations before sealing read-only inputs.
+        let base = self.alloc_external(bytes, align, true);
+        for &(off, ptr) in relocs {
+            self.write_ptr_checked(Pointer { offset: off as i64, ..base }, ptr, 1)?;
+        }
+        let id = base.alloc.ok_or(InterpError::NullOrInvalidPtr)?;
+        self.allocs.get_mut(&id).unwrap().writable = writable;
+        Ok(base)
     }
 
     /// Reads raw bytes from an external allocation (for host inspection).
@@ -400,19 +434,16 @@ impl ShadowMemory {
         if addr == 0 {
             return Pointer::NULL;
         }
-        for alloc in self.allocs.values() {
-            let end = alloc.base_addr.saturating_add(alloc.size as u64);
-            if addr >= alloc.base_addr && addr <= end {
-                return Pointer {
-                    alloc: Some(alloc.id),
-                    offset: (addr - alloc.base_addr) as i64,
-                };
+        if addr >= 0x1000_0000 {
+            let i = self.addr_index.partition_point(|&(b, _, _)| b <= addr);
+            if i > 0 {
+                let (base, end, id) = self.addr_index[i - 1];
+                if addr <= end {
+                    return Pointer { alloc: Some(id), offset: (addr - base) as i64 };
+                }
             }
         }
-        Pointer {
-            alloc: None,
-            offset: addr as i64,
-        }
+        Pointer { alloc: None, offset: addr as i64 }
     }
 
     fn resolve_func_ptr(&self, p: Pointer) -> Option<FuncId> {
@@ -422,7 +453,7 @@ impl ShadowMemory {
         }
         let alloc = self.allocs.get(&id)?;
         match alloc.kind {
-            AllocKind::FunctionCode(fid) => Some(fid),
+            AllocOrigin::FunctionCode(fid) => Some(fid),
             _ => None,
         }
     }
@@ -434,37 +465,10 @@ impl ShadowMemory {
         align: u32,
         write: bool,
     ) -> Result<(AllocId, usize), InterpError> {
-        if align == 0 || !align.is_power_of_two() {
-            return Err(InterpError::MisalignedAccess { addr: 0, align });
-        }
-        let alloc_id = ptr.alloc.ok_or(InterpError::NullOrInvalidPtr)?;
-        let alloc = self
-            .allocs
-            .get(&alloc_id)
-            .ok_or(InterpError::UseAfterFree { alloc: alloc_id })?;
-        if !alloc.live {
-            return Err(InterpError::UseAfterFree { alloc: alloc_id });
-        }
-        let addr = alloc.base_addr.wrapping_add(ptr.offset as u64);
-        if addr % (align as u64) != 0 {
-            return Err(InterpError::MisalignedAccess { addr, align });
-        }
-        if ptr.offset < 0 {
-            return Err(InterpError::OutOfBounds {
-                alloc: alloc_id,
-                offset: ptr.offset,
-                access_size: size,
-                alloc_size: alloc.size,
-            });
-        }
+        let alloc = self.check_base_alignment(ptr, align)?;
+        let alloc_id = alloc.id;
         let off = ptr.offset as usize;
-        let end = off.checked_add(size).ok_or(InterpError::OutOfBounds {
-            alloc: alloc_id,
-            offset: ptr.offset,
-            access_size: size,
-            alloc_size: alloc.size,
-        })?;
-        if end > alloc.size {
+        if ptr.offset < 0 || off.checked_add(size).is_none_or(|end| end > alloc.size) {
             return Err(InterpError::OutOfBounds {
                 alloc: alloc_id,
                 offset: ptr.offset,
@@ -478,7 +482,7 @@ impl ShadowMemory {
         Ok((alloc_id, off))
     }
 
-    fn check_base_alignment(&self, ptr: Pointer, align: u32) -> Result<(), InterpError> {
+    fn check_base_alignment(&self, ptr: Pointer, align: u32) -> Result<&Allocation, InterpError> {
         if align == 0 || !align.is_power_of_two() {
             return Err(InterpError::MisalignedAccess { addr: 0, align });
         }
@@ -494,7 +498,7 @@ impl ShadowMemory {
         if addr % (align as u64) != 0 {
             return Err(InterpError::MisalignedAccess { addr, align });
         }
-        Ok(())
+        Ok(alloc)
     }
 
     fn read_checked(&self, ptr: Pointer, size: usize, align: u32) -> Result<Vec<u8>, InterpError> {
@@ -542,10 +546,8 @@ impl ShadowMemory {
         let end = off + data.len();
         let alloc = self.allocs.get_mut(&alloc_id).unwrap();
         alloc.bytes[off..end].copy_from_slice(data);
-        for b in &mut alloc.init[off..end] {
-            *b = true;
-        }
-        clear_provenance_range(&mut alloc.provenance, off, end);
+        alloc.init[off..end].fill(true);
+        clear_provenance_range(&mut alloc.provenance, off, end, self.ptr_bytes);
         Ok(())
     }
 
@@ -561,10 +563,8 @@ impl ShadowMemory {
         let end = off + pb;
         let alloc = self.allocs.get_mut(&alloc_id).unwrap();
         alloc.bytes[off..end].copy_from_slice(&addr.to_le_bytes()[..pb]);
-        for b in &mut alloc.init[off..end] {
-            *b = true;
-        }
-        clear_provenance_range(&mut alloc.provenance, off, end);
+        alloc.init[off..end].fill(true);
+        clear_provenance_range(&mut alloc.provenance, off, end, pb);
         if let Some(prov) = val.alloc {
             alloc.provenance.insert(off, prov);
         }
@@ -608,7 +608,7 @@ impl ShadowMemory {
         let d = self.allocs.get_mut(&dst_id).unwrap();
         d.bytes[dst_off..dst_off + len].copy_from_slice(&src_bytes);
         d.init[dst_off..dst_off + len].copy_from_slice(&src_init);
-        clear_provenance_range(&mut d.provenance, dst_off, dst_off + len);
+        clear_provenance_range(&mut d.provenance, dst_off, dst_off + len, pb);
         for (rel, prov) in src_provs {
             d.provenance.insert(dst_off + rel, prov);
         }
@@ -627,20 +627,16 @@ impl ShadowMemory {
         }
         let (dst_id, dst_off) = self.check_access(dst, len, align, true)?;
         let d = self.allocs.get_mut(&dst_id).unwrap();
-        for b in &mut d.bytes[dst_off..dst_off + len] {
-            *b = byte;
-        }
-        for i in &mut d.init[dst_off..dst_off + len] {
-            *i = true;
-        }
-        clear_provenance_range(&mut d.provenance, dst_off, dst_off + len);
+        d.bytes[dst_off..dst_off + len].fill(byte);
+        d.init[dst_off..dst_off + len].fill(true);
+        clear_provenance_range(&mut d.provenance, dst_off, dst_off + len, self.ptr_bytes);
         Ok(())
     }
 
     fn compute_writable_global_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         for alloc in self.allocs.values() {
-            if let AllocKind::GlobalData(did) = alloc.kind
+            if let AllocOrigin::GlobalData(did) = alloc.kind
                 && alloc.writable
             {
                 hasher.update(&did.raw().to_le_bytes());
@@ -655,13 +651,9 @@ impl ShadowMemory {
     }
 }
 
-fn clear_provenance_range(prov: &mut BTreeMap<usize, AllocId>, start: usize, end: usize) {
-    let lo = start.saturating_sub(7);
-    let keys: Vec<usize> = prov
-        .range(lo..end)
-        .filter(|&(&k, _)| k + 8 > start && k < end)
-        .map(|(&k, _)| k)
-        .collect();
+fn clear_provenance_range(prov: &mut BTreeMap<usize, AllocId>, start: usize, end: usize, pb: usize) {
+    let lo = start.saturating_sub(pb - 1);
+    let keys: Vec<_> = prov.range(lo..end).map(|(&k, _)| k).collect();
     for k in keys {
         prov.remove(&k);
     }
@@ -727,27 +719,26 @@ impl<'m> Interpreter<'m> {
     /// Initializes a new interpreter with fresh shadow memory populated from `module`'s
     /// static [`DataObject`](crate::DataObject)s and function symbols.
     pub fn new(module: &'m Module, config: InterpConfig) -> Self {
+        Self::new_with_base_addr(module, config, 0x1000_0000)
+    }
+
+    /// Initializes a new interpreter with a custom starting virtual address for shadow allocations.
+    pub fn new_with_base_addr(module: &'m Module, config: InterpConfig, base_addr: u64) -> Self {
         let ptr_bytes = module.target.pointer_bytes();
-        let mut memory = ShadowMemory::new(ptr_bytes);
+        let mut memory = ShadowMemory::new(ptr_bytes, base_addr);
 
         // Allocate immutable function-code stubs so AddrOfGlobal(FuncId) produces valid pointers
         for i in 0..module.func_index.len() {
             let fid = FuncId::from_usize(i);
             let aid =
-                memory.alloc_internal(16, 16, false, true, true, AllocKind::FunctionCode(fid));
+                memory.alloc_internal(16, 16, false, true, true, AllocOrigin::FunctionCode(fid));
             memory.func_allocs.insert(fid, aid);
         }
 
-        // Allocate static data objects
+        // Allocate static data objects (compiler-internal CPUID tier cache stays outside user digest).
         for d in &module.data_objects {
-            let aid = memory.alloc_internal(
-                d.bytes.len(),
-                d.align,
-                d.writable,
-                true,
-                true,
-                AllocKind::GlobalData(d.id),
-            );
+            let origin = if d.name == "__wz_x86_64_v3_state" { AllocOrigin::External } else { AllocOrigin::GlobalData(d.id) };
+            let aid = memory.alloc_internal(d.bytes.len(), d.align, d.writable, true, true, origin);
             if let Some(alloc) = memory.allocs.get_mut(&aid) {
                 alloc.bytes.copy_from_slice(&d.bytes);
             }
@@ -1314,7 +1305,7 @@ impl<'m> Interpreter<'m> {
                 true,
                 born_live,
                 zero_init,
-                AllocKind::StackSlot,
+                AllocOrigin::StackSlot,
             );
             slot_allocs.push(aid);
         }
@@ -1337,9 +1328,7 @@ impl<'m> Interpreter<'m> {
 
     fn kill_frame_slots(&mut self, frame: &Frame) {
         for &aid in &frame.slot_allocs {
-            if let Some(alloc) = self.memory.allocs.get_mut(&aid) {
-                alloc.live = false;
-            }
+            self.memory.mark_alloc_dead(aid);
         }
     }
 

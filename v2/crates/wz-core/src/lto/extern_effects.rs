@@ -10,10 +10,14 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{DataId, DataSection, Linkage, Module};
 use wz_opt::analysis::alias::{compute_module_effects_with_extern_nounwind, FnEffectSummary};
+use wz_opt::analysis::alias_scope::alias_read_bounds::infer_prefix_summary;
 use wz_opt::analysis::alias_scope::push_scoped_extern_effects;
 use wz_opt::analysis::CallGraph;
 
-use crate::lto::{MAX_CROSS_PARTITION_RODATA_BYTES, is_local_linkage};
+use crate::lto::{
+    ImportedRodata, apply_rodata_entries_to_module, extract_importable_rodata, is_local_linkage,
+    merge_rodata_entry,
+};
 use crate::module::CoreModule;
 use crate::pre_lto::WzModuleMeta;
 
@@ -35,6 +39,7 @@ fn has_useful_effect(s: &FnEffectSummary) -> bool {
         || s.nocapture_params.iter().any(|&b| b)
         || s.param_write_end.iter().any(Option::is_some)
         || s.vec_slot_safe_params != 0
+        || s.prefix_summary.is_some()
 }
 
 fn meet_summaries(a: &mut FnEffectSummary, b: &FnEffectSummary) -> bool {
@@ -49,6 +54,9 @@ fn meet_summaries(a: &mut FnEffectSummary, b: &FnEffectSummary) -> bool {
     a.willreturn &= b.willreturn;
     a.cannot_panic &= b.cannot_panic;
     a.vec_slot_safe_params &= b.vec_slot_safe_params;
+    if a.prefix_summary != b.prefix_summary {
+        a.prefix_summary = None;
+    }
     for (da, &db) in a.nocapture_params.iter_mut().zip(&b.nocapture_params) {
         *da &= db;
     }
@@ -138,20 +146,36 @@ fn compute_modules_extern_effects(
     let chunk_size = modules.len().div_ceil(workers);
     let tainted_ref = &tainted;
 
+    let call_graphs: Vec<CallGraph> = if modules.len() >= 2 && workers > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = modules
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || chunk.iter().map(|&ir| CallGraph::compute(ir)).collect::<Vec<_>>()))
+                .collect();
+            let mut all = Vec::with_capacity(modules.len());
+            for h in handles {
+                all.extend(h.join().expect("extern_effects callgraph worker panicked"));
+            }
+            all
+        })
+    } else {
+        modules.iter().map(|&ir| CallGraph::compute(ir)).collect()
+    };
+
     let mut current: Option<Arc<FxHashMap<String, FnEffectSummary>>> = None;
 
     for _round in 0..rounds {
         let prev_arc = current.clone();
-        let per_part: Vec<Vec<(String, FnEffectSummary)>> = if modules.len() >= 4 && workers > 1 {
+        let per_part: Vec<Vec<(String, FnEffectSummary)>> = if modules.len() >= 2 && workers > 1 {
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);
-                for chunk in modules.chunks(chunk_size) {
+                for (mod_chunk, cg_chunk) in modules.chunks(chunk_size).zip(call_graphs.chunks(chunk_size)) {
                     let prev_clone = prev_arc.clone();
                     handles.push(scope.spawn(move || {
                         let _guard = push_scoped_extern_effects(prev_clone);
                         let mut out = Vec::new();
-                        for &ir in chunk {
-                            collect_partition_effects(ir, extern_nounwind, tainted_ref, &mut out);
+                        for (&ir, cg) in mod_chunk.iter().zip(cg_chunk.iter()) {
+                            collect_partition_effects(ir, cg, extern_nounwind, tainted_ref, &mut out);
                         }
                         out
                     }));
@@ -165,8 +189,8 @@ fn compute_modules_extern_effects(
         } else {
             let _guard = push_scoped_extern_effects(prev_arc);
             let mut out = Vec::new();
-            for &ir in modules {
-                collect_partition_effects(ir, extern_nounwind, tainted_ref, &mut out);
+            for (&ir, cg) in modules.iter().zip(call_graphs.iter()) {
+                collect_partition_effects(ir, cg, extern_nounwind, tainted_ref, &mut out);
             }
             vec![out]
         };
@@ -180,10 +204,10 @@ fn compute_modules_extern_effects(
                         e.insert(Some(sum));
                     }
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if let Some(ref mut cur) = *e.get_mut() {
-                            if !meet_summaries(cur, &sum) {
-                                *e.get_mut() = None;
-                            }
+                        if let Some(ref mut cur) = *e.get_mut()
+                            && !meet_summaries(cur, &sum)
+                        {
+                            *e.get_mut() = None;
                         }
                     }
                 }
@@ -214,12 +238,12 @@ fn compute_modules_extern_effects(
 
 fn collect_partition_effects(
     ir: &Module,
+    cg: &CallGraph,
     extern_nounwind: Option<&FxHashSet<String>>,
     tainted: &FxHashSet<String>,
     out: &mut Vec<(String, FnEffectSummary)>,
 ) {
-    let cg = CallGraph::compute(ir);
-    let effects = compute_module_effects_with_extern_nounwind(ir, &cg, extern_nounwind);
+    let effects = compute_module_effects_with_extern_nounwind(ir, cg, extern_nounwind);
     for f in &ir.functions {
         if f.meta.linkage == Linkage::AvailableExternally
             || is_local_linkage(f.meta.linkage)
@@ -230,21 +254,23 @@ fn collect_partition_effects(
             continue;
         }
         if let Some(sum) = effects.get(&f.id) {
-            out.push((f.name.clone(), sum.clone()));
+            let mut sum = sum.clone();
+            sum.prefix_summary = infer_prefix_summary(ir, f).map(Box::new);
+            out.push((f.name.clone(), sum));
         }
     }
 }
 
-/// Collects small, defined, non-interposable, reloc-free immutable `.rodata` objects
-/// across ThinLTO [`CoreModule`]s so parallel CGU workers can import them as
-/// `Linkage::AvailableExternally` without mutating shared session modules.
-pub fn collect_core_modules_rodata_map(
+/// Collects small, defined, non-interposable immutable `.rodata` objects (both reloc-free
+/// and `AbsPtr`-reloc-bearing) across ThinLTO [`CoreModule`]s so parallel CGU workers can
+/// import them as `Linkage::AvailableExternally` without mutating shared session modules.
+pub fn collect_core_modules_rodata_entries(
     modules: &[CoreModule],
-) -> FxHashMap<String, (Vec<u8>, u32)> {
+) -> FxHashMap<String, ImportedRodata> {
     if modules.len() < 2 {
         return FxHashMap::default();
     }
-    let mut rodata_map: FxHashMap<String, Option<(Vec<u8>, u32)>> = FxHashMap::default();
+    let mut rodata_map: FxHashMap<String, Option<ImportedRodata>> = FxHashMap::default();
     for cm in modules {
         let alias_links: FxHashMap<DataId, Linkage> = cm
             .data_aliases
@@ -263,37 +289,45 @@ pub fn collect_core_modules_rodata_map(
                 }
                 continue;
             }
-            let eligible = !is_interposable(eff_link)
-                && d.section == DataSection::Rodata
-                && !d.writable
-                && d.relocs.is_empty()
-                && !d.bytes.is_empty()
-                && d.bytes.len() <= MAX_CROSS_PARTITION_RODATA_BYTES
-                && !cm.data_link_sections.contains_key(&did);
-            if !eligible {
-                rodata_map.insert(d.name.clone(), None);
-                continue;
-            }
-            match rodata_map.entry(d.name.clone()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(Some((d.bytes.clone(), d.align)));
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if let Some((ref prev_bytes, ref mut prev_align)) = *e.get_mut() {
-                        if prev_bytes.as_slice() == d.bytes.as_slice() {
-                            *prev_align = (*prev_align).min(d.align);
-                        } else {
-                            *e.get_mut() = None;
-                        }
-                    }
-                }
-            }
+            let entry = extract_importable_rodata(
+                &cm.ir,
+                &cm.extern_data,
+                &cm.dllimport_funcs,
+                &cm.dllimport_data,
+                &cm.data_link_sections,
+                &alias_links,
+                did,
+                d,
+                eff_link,
+            );
+            merge_rodata_entry(&mut rodata_map, d.name.clone(), entry);
         }
     }
     rodata_map
         .into_iter()
         .filter_map(|(k, v)| v.map(|val| (k, val)))
         .collect()
+}
+
+/// Collects reloc-free immutable `.rodata` payloads across ThinLTO [`CoreModule`]s.
+pub fn collect_core_modules_rodata_map(
+    modules: &[CoreModule],
+) -> FxHashMap<String, (Vec<u8>, u32)> {
+    collect_core_modules_rodata_entries(modules)
+        .into_iter()
+        .filter(|(_, entry)| entry.relocs.is_empty())
+        .map(|(k, entry)| (k, (entry.bytes, entry.align)))
+        .collect()
+}
+
+/// Applies precomputed immutable `.rodata` entries (including `AbsPtr` relocations) to
+/// matching external declarations in `dst_ir` as `Linkage::AvailableExternally`.
+pub fn apply_rodata_entries_to_ir(
+    dst_ir: &mut Module,
+    dst_meta: &mut WzModuleMeta,
+    rodata_map: &FxHashMap<String, ImportedRodata>,
+) -> usize {
+    apply_rodata_entries_to_module(dst_ir, dst_meta, rodata_map)
 }
 
 /// Applies precomputed immutable `.rodata` definitions to matching external declarations

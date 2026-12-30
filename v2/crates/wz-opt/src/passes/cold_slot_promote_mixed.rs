@@ -66,6 +66,32 @@ fn is_int_scalar(ty: TypeId) -> bool {
     matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64)
 }
 
+/// Returns `true` if `iid` is a `Call` immediately followed (ignoring `LifetimeEnd`) by
+/// `Unreachable`/`Trap`, or an `Invoke` whose normal successor immediately ends in
+/// `Unreachable`/`Trap` (e.g. diverging `core::slice::index::RangeError::report(&slot)`).
+fn is_diverging_call(func: &Function, iid: InstId) -> bool {
+    let inst = func.insts[iid.index()];
+    let mut cur = match inst.op {
+        Opcode::Call => func.inst_links[iid.index()].next,
+        Opcode::Invoke => {
+            let ops = func.inst_raw_operands(&inst);
+            let Some(&norm_raw) = ops.first() else {
+                return false;
+            };
+            func.blocks[BlockId::new(norm_raw).index()].first_inst
+        }
+        _ => return false,
+    };
+    while cur.is_valid() {
+        match func.insts[cur.index()].op {
+            Opcode::LifetimeEnd => cur = func.inst_links[cur.index()].next,
+            Opcode::Unreachable | Opcode::Trap => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[inline]
 fn same_width_cast_op(src_ty: TypeId, dst_ty: TypeId, ptr_bytes: u32) -> Option<Opcode> {
     if scalar_field_bytes(src_ty, ptr_bytes) != scalar_field_bytes(dst_ty, ptr_bytes) {
@@ -201,65 +227,125 @@ pub(super) fn init_shadow_slots_at_dominator(
     }
 
     let lca_bb = lca.unwrap_or(entry);
-    let mut init_anchor = InstId::INVALID;
-    let mut pos_in_lca: FxHashMap<InstId, usize> = FxHashMap::default();
-    for (idx, iid) in func.block_insts(lca_bb).enumerate() {
-        pos_in_lca.insert(iid, idx);
-        if !init_anchor.is_valid()
-            && !matches!(func.insts[iid.index()].op, Opcode::Phi | Opcode::LandingPad)
-        {
-            init_anchor = iid;
-        }
-    }
+    let init_anchor = func
+        .block_insts(lca_bb)
+        .find(|&iid| !matches!(func.insts[iid.index()].op, Opcode::Phi | Opcode::LandingPad))
+        .unwrap_or(InstId::INVALID);
     if !init_anchor.is_valid() {
         return false;
     }
 
     let num_fields = shadow.len();
-    let mut earliest_write = vec![usize::MAX; num_fields];
-    let mut earliest_read = vec![usize::MAX; num_fields];
+    let mut touching_bbs: FxHashSet<BlockId> = FxHashSet::default();
+    let mut mark_bb = |iid: InstId| {
+        let bb = func.inst_links[iid.index()].block;
+        if bb.is_valid() {
+            touching_bbs.insert(bb);
+        }
+    };
+    for &(iid, _) in direct_stores { mark_bb(iid); }
+    for &iid in zero_memsets { mark_bb(iid); }
+    for &(iid, _, _) in copy_ins { mark_bb(iid); }
+    for &(iid, _) in direct_loads { mark_bb(iid); }
+    for &(iid, _, _) in copy_outs { mark_bb(iid); }
+    for &(iid, _) in cold_calls { mark_bb(iid); }
 
+    let mut inst_pos: FxHashMap<InstId, (BlockId, usize)> = FxHashMap::default();
+    for &bb in &touching_bbs {
+        for (idx, iid) in func.block_insts(bb).enumerate() {
+            inst_pos.insert(iid, (bb, idx));
+        }
+    }
+    let mut bb_rw: FxHashMap<BlockId, (Vec<usize>, Vec<usize>)> = FxHashMap::default();
+    fn entry_rw(
+        bb_rw: &mut FxHashMap<BlockId, (Vec<usize>, Vec<usize>)>,
+        bb: BlockId,
+        num_fields: usize,
+    ) -> &mut (Vec<usize>, Vec<usize>) {
+        bb_rw
+            .entry(bb)
+            .or_insert_with(|| (vec![usize::MAX; num_fields], vec![usize::MAX; num_fields]))
+    }
     for &(iid, k) in direct_stores {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            earliest_write[k] = earliest_write[k].min(pos);
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (w, _) = entry_rw(&mut bb_rw, bb, num_fields);
+            w[k] = w[k].min(pos);
         }
     }
     for &iid in zero_memsets {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            for w in &mut earliest_write {
-                *w = (*w).min(pos);
-            }
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (w, _) = entry_rw(&mut bb_rw, bb, num_fields);
+            for wk in w { *wk = (*wk).min(pos); }
         }
     }
     for &(iid, _, _) in copy_ins {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            for w in &mut earliest_write {
-                *w = (*w).min(pos);
-            }
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (w, _) = entry_rw(&mut bb_rw, bb, num_fields);
+            for wk in w { *wk = (*wk).min(pos); }
         }
     }
     for &(iid, k) in direct_loads {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            earliest_read[k] = earliest_read[k].min(pos);
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (_, r) = entry_rw(&mut bb_rw, bb, num_fields);
+            r[k] = r[k].min(pos);
         }
     }
     for &(iid, _, _) in copy_outs {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            for r in &mut earliest_read {
-                *r = (*r).min(pos);
-            }
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (_, r) = entry_rw(&mut bb_rw, bb, num_fields);
+            for rk in r { *rk = (*rk).min(pos); }
         }
     }
     for &(iid, _) in cold_calls {
-        if let Some(&pos) = pos_in_lca.get(&iid) {
-            for r in &mut earliest_read {
-                *r = (*r).min(pos);
-            }
+        if let Some(&(bb, pos)) = inst_pos.get(&iid) {
+            let (_, r) = entry_rw(&mut bb_rw, bb, num_fields);
+            for rk in r { *rk = (*rk).min(pos); }
         }
     }
 
+    let n_blocks = func.blocks.len();
+    let mut visited = vec![false; n_blocks];
+    let mut queue: VecDeque<BlockId> = VecDeque::new();
     for (k, &(ty, align)) in field_ty_align.iter().enumerate() {
-        if earliest_write[k] < earliest_read[k] {
+        let mut needs_init = false;
+        let lca_kills = if let Some((w, r)) = bb_rw.get(&lca_bb) {
+            if r[k] != usize::MAX && r[k] <= w[k] {
+                needs_init = true;
+                true
+            } else {
+                w[k] < usize::MAX
+            }
+        } else {
+            false
+        };
+        if !needs_init && !lca_kills {
+            visited.fill(false);
+            queue.clear();
+            for &succ in cfg.succs(lca_bb) {
+                if succ.index() < n_blocks && !visited[succ.index()] {
+                    visited[succ.index()] = true;
+                    queue.push_back(succ);
+                }
+            }
+            while let Some(bb) = queue.pop_front() {
+                if let Some((w, r)) = bb_rw.get(&bb) {
+                    if r[k] != usize::MAX && r[k] <= w[k] {
+                        needs_init = true;
+                        break;
+                    }
+                    if w[k] < usize::MAX {
+                        continue;
+                    }
+                }
+                for &succ in cfg.succs(bb) {
+                    if succ.index() < n_blocks && !visited[succ.index()] {
+                        visited[succ.index()] = true;
+                        queue.push_back(succ);
+                    }
+                }
+            }
+        }
+        if !needs_init {
             continue;
         }
         let sa = insert_slot_addr_before(func, init_anchor, shadow[k]);
@@ -343,7 +429,14 @@ pub(crate) fn promote_mixed_cold_call_slots(
     }
     let ptr_bytes = module.target.pointer_bytes() as u32;
 
-    let has_cold_bb = func.blocks.iter().any(|b| b.cold);
+    let has_cold_bb = func.blocks.iter().any(|b| {
+        b.cold
+            || (b.last_inst.is_valid()
+                && matches!(
+                    func.insts[b.last_inst.index()].op,
+                    Opcode::Unreachable | Opcode::Trap
+                ))
+    });
     let has_cold_or_drop_callee = has_cold_bb
         || func.aux_calls.iter().any(|cd| {
             matches!(
@@ -527,7 +620,9 @@ pub(crate) fn promote_mixed_cold_call_slots(
                                 disqualified[s_idx] = true;
                                 continue;
                             };
+                            let diverges = is_diverging_call(func, iid);
                             let is_cold_site = is_cold_bb
+                                || diverges
                                 || check_buffer_only_drop_glue(module, summary, cid)
                                 || check_cold_or_no_inline(module, summary, cid);
                             if !is_cold_site {
@@ -537,7 +632,7 @@ pub(crate) fn promote_mixed_cold_call_slots(
                             cold_call_sites[s_idx] = cold_call_sites[s_idx].saturating_add(1);
                             let callee_is_cold =
                                 module.defined_func(cid).is_some_and(|c| c.meta.cold);
-                            if !(is_cold_bb || callee_is_cold) {
+                            if !(is_cold_bb || callee_is_cold || diverges) {
                                 all_cold_bb_or_callee[s_idx] = false;
                             }
                         }
@@ -898,16 +993,18 @@ fn try_promote_mixed_cold_call_slot(
                 let Some(arg_idx) = found_arg else {
                     return false;
                 };
+                let diverges = is_diverging_call(func, iid);
                 let callee_may_write = !check_buffer_only_drop_glue(module, summary, cid);
                 let callee_is_cold = module.defined_func(cid).is_some_and(|c| c.meta.cold);
                 let in_cold_bb = func.blocks[bb.index()].cold;
                 let is_cold_site = in_cold_bb
+                    || diverges
                     || !callee_may_write
                     || check_cold_or_no_inline(module, summary, cid);
                 if !is_cold_site {
                     return false;
                 }
-                if !(in_cold_bb || callee_is_cold) {
+                if !(in_cold_bb || callee_is_cold || diverges) {
                     all_calls_in_cold_blocks = false;
                 }
                 let needs_reload = if !callee_may_write {
@@ -929,7 +1026,9 @@ fn try_promote_mixed_cold_call_slot(
                         return false;
                     }
                 }
-                if !check_callee_does_not_capture_param(module, summary, cid, arg_idx) {
+                if !(diverges && !needs_reload)
+                    && !check_callee_does_not_capture_param(module, summary, cid, arg_idx)
+                {
                     return false;
                 }
                 cold_calls.push((iid, needs_reload));
@@ -1713,6 +1812,154 @@ mod tests {
             !func.block_insts(exit).any(|id| func.insts[id.index()].op == Opcode::Memcpy),
             "copy-out Memcpy must be scalarized to shadow loads"
         );
+        *m.defined_func_mut(caller).unwrap() = func;
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn omits_dead_zero_init_at_lca_when_every_reading_branch_writes_first() {
+        use wz_ir::{CallingConv, ICmpPred, ModuleBuilder};
+        use wz_target::TargetSpec;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let cold_fn = mb.declare_function("cold_sink", vec![TypeId::PTR], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(cold_fn);
+            let b0 = fb.create_block();
+            fb.switch_to_block(b0);
+            fb.ret(&[]);
+        }
+        let caller = mb.declare_function(
+            "dispatcher_branch_local_slot",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        let (entry, arm_a, arm_b, cold_bb);
+        {
+            let mut fb = mb.build_function(caller);
+            let (tag, val) = (fb.param(0), fb.param(1));
+            let slot = fb.create_slot(16, 8);
+            [entry, arm_a, arm_b, cold_bb] = std::array::from_fn(|_| fb.create_block());
+            fb.set_block_cold(cold_bb, true);
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c8 = fb.const_int(TypeId::I64, 8);
+            let is_a = fb.icmp(ICmpPred::Eq, tag, c0);
+            fb.branch(is_a, arm_a, arm_b);
+
+            // Arm A writes field 0 & field 1 before reading/flushing.
+            fb.switch_to_block(arm_a);
+            let p0 = fb.addr_of_slot(slot);
+            let p8 = fb.ptr_offset(p0, c8);
+            fb.store(p0, val, 8);
+            fb.store(p8, tag, 8);
+            let do_cold = fb.icmp(ICmpPred::Eq, val, c0);
+            let done_a = fb.create_block();
+            fb.branch(do_cold, cold_bb, done_a);
+
+            fb.switch_to_block(cold_bb);
+            fb.call(cold_fn, &[p0], TypeId::VOID, None, None);
+            fb.jump(done_a);
+
+            fb.switch_to_block(done_a);
+            let r = fb.load(p0, TypeId::I64, 8);
+            fb.ret(&[r]);
+
+            // Arm B only writes field 0 and never reads field 1, and exits cleanly.
+            fb.switch_to_block(arm_b);
+            let pb = fb.addr_of_slot(slot);
+            fb.store(pb, val, 8);
+            let rb = fb.load(pb, TypeId::I64, 8);
+            fb.ret(&[rb]);
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(cold_fn).unwrap().meta.cold = true;
+        m.defined_func_mut(cold_fn).unwrap().meta.no_inline = true;
+        let summary = HeapOptSummary::compute(&m);
+        let mut func = m.defined_func(caller).unwrap().clone();
+        assert!(promote_mixed_cold_call_slots(&mut func, &m, Some(&summary), false));
+        // Entry block (lca) must have ZERO ConstZero shadow stores because every reading
+        // path in Arm A writes both fields first and Arm B writes field 0 first!
+        assert!(
+            !func.block_insts(entry).any(|id| func.insts[id.index()].op == Opcode::ConstZero),
+            "must not emit dead ConstZero shadow init in entry block"
+        );
+        *m.defined_func_mut(caller).unwrap() = func;
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn promotes_range_error_slot_passed_to_diverging_extern_panic() {
+        use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, Signature};
+        use wz_target::TargetSpec;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let report_sig = Signature::new(vec![TypeId::PTR, TypeId::I64], vec![], CallingConv::Rust);
+        let report_fn = mb.declare_extern("core_range_error_report", report_sig);
+        let caller = mb.declare_function(
+            "slice_range_hot",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(caller);
+            let (start, len) = (fb.param(0), fb.param(1));
+            let slot = fb.create_slot(24, 8);
+            let [entry, ok_arm, err_arm, join, panic_bb, done] =
+                std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let p0 = fb.addr_of_slot(slot);
+            let (c0, c2, c4, c8, c16) = (
+                fb.const_int(TypeId::I64, 0),
+                fb.const_int(TypeId::I64, 2),
+                fb.const_int(TypeId::I64, 4),
+                fb.const_int(TypeId::I64, 8),
+                fb.const_int(TypeId::I64, 16),
+            );
+            let end = fb.add(start, c4);
+            let in_bounds = fb.icmp(ICmpPred::Ule, end, len);
+            fb.branch(in_bounds, ok_arm, err_arm);
+
+            fb.switch_to_block(ok_arm);
+            let p8 = fb.ptr_offset(p0, c8);
+            let p16 = fb.ptr_offset(p0, c16);
+            fb.store(p0, c2, 8);
+            fb.store(p8, start, 8);
+            fb.store(p16, end, 8);
+            fb.jump(join);
+
+            fb.switch_to_block(err_arm);
+            let pe8 = fb.ptr_offset(p0, c8);
+            fb.store(p0, c0, 8);
+            fb.store(pe8, end, 8);
+            fb.jump(join);
+
+            fb.switch_to_block(join);
+            let tag = fb.load(p0, TypeId::I64, 8);
+            let is_ok = fb.icmp(ICmpPred::Eq, tag, c2);
+            fb.branch(is_ok, done, panic_bb);
+
+            fb.switch_to_block(panic_bb);
+            fb.call(report_fn, &[p0, len], TypeId::VOID, None, None);
+            fb.unreachable();
+
+            fb.switch_to_block(done);
+            let ps8 = fb.ptr_offset(p0, c8);
+            let ps16 = fb.ptr_offset(p0, c16);
+            let s = fb.load(ps8, TypeId::I64, 8);
+            let e = fb.load(ps16, TypeId::I64, 8);
+            let diff = fb.sub(e, s);
+            fb.ret(&[diff]);
+        }
+        let mut m = mb.finish();
+        let summary = HeapOptSummary::compute(&m);
+        let mut func = m.defined_func(caller).unwrap().clone();
+        assert!(promote_mixed_cold_call_slots(&mut func, &m, Some(&summary), false));
         *m.defined_func_mut(caller).unwrap() = func;
         verify_module(&m).unwrap();
     }

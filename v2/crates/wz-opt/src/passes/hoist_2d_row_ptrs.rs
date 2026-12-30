@@ -56,6 +56,19 @@ impl FunctionPass for Hoist2dRowPtrsPass {
                 changed = true;
             }
         }
+        if cfg_opt.target.target.arch == wz_target::Arch::AArch64
+            && func.blocks.len() >= 4
+            && func.insts.iter().any(|i| i.op == Opcode::FMul)
+        {
+            if changed {
+                analyses.invalidate(PreservedAnalyses::CFG_ONLY);
+                let _ = crate::passes::GvnPass.run(func, _module, cfg_opt, analyses);
+            }
+            if crate::pipeline::fp_loops::wavefront::run(func) {
+                func.recompute_cfg();
+                return Ok(PreservedAnalyses::NONE);
+            }
+        }
         Ok(if changed {
             PreservedAnalyses::CFG_ONLY
         } else {

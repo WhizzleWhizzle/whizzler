@@ -276,7 +276,8 @@ pub(super) fn analyze(
         } else {
             return None;
         }
-    } else if let Some(update) = operands(f, result_val, Or) {
+    } else {
+        let update = operands(f, result_val, Or)?;
         let is_acc_bit = |raw: u32| -> bool {
             if raw == acc.result.raw() {
                 return true;
@@ -344,8 +345,6 @@ pub(super) fn analyze(
         } else {
             return None;
         }
-    } else {
-        return None;
     };
     let raw_i1_live_out = if acc_ty == TypeId::I8
         && let Some(ext_ops) = operands(f, result_val, ZExt)
@@ -409,7 +408,8 @@ pub(super) fn analyze(
             Some(&mut hoist_consts),
         ) {
             ExitMerge::InsertPhi { result_val, result_ty: acc_ty }
-        } else if let Some(raw_i1) = raw_i1_live_out {
+        } else {
+            let raw_i1 = raw_i1_live_out?;
             hoist_consts.clear();
             if !live_outs_ok_with_hoistable_consts(
                 f,
@@ -423,8 +423,6 @@ pub(super) fn analyze(
                 return None;
             }
             ExitMerge::InsertPhi { result_val: raw_i1, result_ty: TypeId::I1 }
-        } else {
-            return None;
         }
     };
 

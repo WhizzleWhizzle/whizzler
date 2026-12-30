@@ -57,9 +57,8 @@ pub trait MachineFunc {
     }
     /// Loop nesting depth of `block` (0 = not in a loop).
     fn loop_depth(&self, block: Block) -> u32;
-    /// Returns `true` if `block` is expected to run rarely or never.
-    fn is_cold(&self, block: Block) -> bool {
-        let _ = block;
+    /// Whether this block is on an infrequently executed path, even outside loops.
+    fn is_cold(&self, _block: Block) -> bool {
         false
     }
     /// Returns `true` if a value may be stored to its spill slot in several rarely run places

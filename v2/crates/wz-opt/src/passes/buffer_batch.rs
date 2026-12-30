@@ -316,10 +316,7 @@ fn match_raw_vec_grow_block(
                 if vec_ptr.is_some() {
                     return None;
                 }
-                vec_ptr = check_call(&inst);
-                if vec_ptr.is_none() {
-                    return None;
-                }
+                vec_ptr = Some(check_call(&inst)?);
             }
         }
         if target == fast_bb {
@@ -339,6 +336,7 @@ fn match_raw_vec_grow_block(
 /// `Jump` trampoline) is entered strictly from `chk_bb` (either alone, or alongside a single-pred
 /// `RawVec` grow `slow_bb` that rejoins directly or via an empty `Jump` trampoline, with no `Phi`s).
 /// Returns `Some((resolved_fast_bb, fast_tramp, opt_raw_vec_ptr, slow_tramp))`.
+#[allow(clippy::type_complexity)]
 fn fast_bb_preds_ok(
     func: &Function,
     module: Option<&Module>,

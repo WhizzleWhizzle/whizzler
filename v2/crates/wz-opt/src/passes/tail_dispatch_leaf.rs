@@ -40,12 +40,12 @@ fn counts_toward_leaf_budget(op: Opcode) -> bool {
     )
 }
 
-struct GuardStep {
+pub(super) struct GuardStep {
     bb: BlockId,
     slow_on_true: bool,
 }
 
-enum LeafBody {
+pub(super) enum LeafBody {
     Single {
         leaf_bb: BlockId,
         ret_vals: Vec<ArmRetVal>,
@@ -56,11 +56,10 @@ enum LeafBody {
     },
 }
 
-pub(super) struct GuardedLeafPlan {
-    guards: Vec<GuardStep>,
-    leaf_entry: BlockId,
-    leaf_phis: Vec<(ValueId, ValueId)>,
-    body: LeafBody,
+pub(super) struct SwitchLeafArm { orig_target: BlockId, leaf_phis: Vec<(ValueId, ValueId)>, body: LeafBody }
+pub(super) enum GuardedLeafPlan {
+    Branch { guards: Vec<GuardStep>, leaf_entry: BlockId, leaf_phis: Vec<(ValueId, ValueId)>, body: LeafBody },
+    Switch { scrut: ValueId, default_bb: BlockId, cases: Vec<(u128, BlockId)>, leaf_arms: Vec<SwitchLeafArm>, unreach_targets: Vec<BlockId> },
 }
 
 fn is_slow_or_cold_block_1hop(func: &Function, bb: BlockId) -> bool {
@@ -149,9 +148,9 @@ pub(super) fn find_guarded_leaf_extract_plan(
 
     let bb0 = BlockId::new(0);
     let bb0_last = func.blocks[0].last_inst;
-    if bb0_last.is_invalid() || func.insts[bb0_last.index()].op != Opcode::Branch {
-        return None;
-    }
+    if bb0_last.is_invalid() { return None; }
+    let bb0_op = func.insts[bb0_last.index()].op;
+    if !matches!(bb0_op, Opcode::Branch | Opcode::Switch) { return None; }
 
     let mut total_insts = 0usize;
     let mut has_calls = false;
@@ -178,12 +177,14 @@ pub(super) fn find_guarded_leaf_extract_plan(
         return None;
     }
     let total_slot_bytes: u32 = func.slots.iter().map(|s| s.size).sum();
-    if !has_eh && total_slot_bytes < 32 && total_insts < 60 && !(has_cold_call_bb && total_insts >= 14)
+    let min_plain = if bb0_op == Opcode::Switch { 24 } else { 60 };
+    if !has_eh && total_slot_bytes < 32 && total_insts < min_plain && !(has_cold_call_bb && total_insts >= 14)
     {
         return None;
     }
 
     let cfg = CfgInfo::compute(func);
+    if bb0_op == Opcode::Switch { return find_switch_leaf_extract_plan(func, &cfg, total_insts, has_cold_call_bb); }
     let mut defs: FxHashSet<ValueId> = func.params.iter().copied().collect();
     let mut visited: FxHashSet<BlockId> = FxHashSet::default();
     let mut guards: Vec<GuardStep> = Vec::new();
@@ -359,7 +360,7 @@ pub(super) fn find_guarded_leaf_extract_plan(
             })
             && total_insts.saturating_sub(single_raw) >= min_slow_rem
         {
-            return Some(GuardedLeafPlan {
+            return Some(GuardedLeafPlan::Branch {
                 guards,
                 leaf_entry,
                 leaf_phis,
@@ -510,7 +511,7 @@ pub(super) fn find_guarded_leaf_extract_plan(
         return None;
     }
 
-    Some(GuardedLeafPlan {
+    Some(GuardedLeafPlan::Branch {
         guards,
         leaf_entry,
         leaf_phis,
@@ -519,6 +520,125 @@ pub(super) fn find_guarded_leaf_extract_plan(
             dyn_memcpy,
         },
     })
+}
+
+fn check_leaf_inst(func: &Function, inst: &Inst, allow_store: bool, defs: &mut FxHashSet<ValueId>, fast: &mut usize, raw: &mut usize) -> bool {
+    let op_ok = is_leaf_op_allowed(inst, allow_store) || inst.op == Opcode::ConstVec || (allow_store && is_inline_leaf_memop(func, inst));
+    if !op_ok || !inst_uses_all_in(func, inst, defs) { return false; }
+    *raw += 1;
+    if counts_toward_leaf_budget(inst.op) { *fast += 1; }
+    if *fast > MAX_GUARDED_LEAF_INSTS || *raw > MAX_GUARDED_LEAF_RAW_INSTS { return false; }
+    if inst.result.is_valid() { defs.insert(inst.result); }
+    true
+}
+
+fn try_switch_leaf_arm(func: &Function, cfg: &CfgInfo, bb0: BlockId, tgt: BlockId, bb0_defs: &FxHashSet<ValueId>, fast_in: usize, raw_in: usize) -> Option<(SwitchLeafArm, usize, usize)> {
+    let (mut base_defs, mut leaf_phis) = (bb0_defs.clone(), Vec::new());
+    for iid in func.block_insts(tgt) {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Phi { break; }
+        let inc = func.inst_raw_operands(&inst).as_chunks::<2>().0.iter()
+            .find_map(|p| (BlockId::new(p[0]) == bb0).then(|| ValueId::new(p[1])))?;
+        if !inst.result.is_valid() || !bb0_defs.contains(&inc) { return None; }
+        leaf_phis.push((inst.result, inc));
+        base_defs.insert(inst.result);
+    }
+    let r_last = func.blocks[tgt.index()].last_inst;
+    if r_last.is_invalid() { return None; }
+    if let Some(ret_vals) = resolve_arm_return(func, tgt, r_last) {
+        let (mut s_defs, mut s_fast, mut s_raw, mut ok) = (base_defs.clone(), fast_in, raw_in, true);
+        for iid in func.block_insts(tgt).take_while(|&i| i != r_last) {
+            let inst = func.insts[iid.index()];
+            if !matches!(inst.op, Opcode::Phi | Opcode::LifetimeStart | Opcode::LifetimeEnd) && !check_leaf_inst(func, &inst, true, &mut s_defs, &mut s_fast, &mut s_raw) { ok = false; break; }
+        }
+        if ok && ret_vals.iter().all(|rv| !matches!(*rv, ArmRetVal::Val(v) if !s_defs.contains(&v))) {
+            return Some((SwitchLeafArm { orig_target: tgt, leaf_phis, body: LeafBody::Single { leaf_bb: tgt, ret_vals } }, s_fast, s_raw));
+        }
+    }
+    let (mut color, mut post, mut dfs) = (vec![0u8; func.blocks.len()], Vec::new(), vec![(tgt, 0usize)]);
+    color[tgt.index()] = 1;
+    while let Some((b, si)) = dfs.last_mut() {
+        let succs = cfg.succs(*b);
+        if *si < succs.len() {
+            let s = succs[*si];
+            *si += 1;
+            if color[s.index()] == 1 { return None; }
+            if color[s.index()] == 0 {
+                if s == bb0 || func.blocks[s.index()].cold { return None; }
+                color[s.index()] = 1;
+                dfs.push((s, 0));
+            }
+        } else { color[b.index()] = 2; post.push(*b); dfs.pop(); }
+    }
+    post.reverse();
+    if post.is_empty() || post.len() > MAX_LEAF_DAG_BLOCKS { return None; }
+    let leaf_set: FxHashSet<BlockId> = post.iter().copied().collect();
+    let (mut defs, mut fast, mut raw, mut has_ret) = (base_defs, fast_in, raw_in, false);
+    for &b in &post {
+        let last = func.blocks[b.index()].last_inst;
+        if last.is_invalid() { return None; }
+        let term = func.insts[last.index()];
+        match term.op {
+            Opcode::Return => has_ret = true,
+            Opcode::Unreachable => {}
+            Opcode::Jump | Opcode::Branch | Opcode::Switch if func.terminator_succs(&term).into_iter().all(|s| leaf_set.contains(&s)) => {}
+            _ => return None,
+        }
+        for iid in func.block_insts(b) {
+            if iid == last { if !inst_uses_all_in(func, &term, &defs) { return None; } break; }
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::Phi if b == tgt => {}
+                Opcode::Phi => {
+                    let (mut ok_p, mut kept) = (inst.result.is_valid(), 0usize);
+                    func.for_each_phi_incoming(&inst, |p, v| if leaf_set.contains(&p) { ok_p &= defs.contains(&v); kept += 1; });
+                    if !ok_p || kept == 0 { return None; }
+                    defs.insert(inst.result);
+                }
+                Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+                _ if !check_leaf_inst(func, &inst, true, &mut defs, &mut fast, &mut raw) => return None,
+                _ => {}
+            }
+        }
+    }
+    has_ret.then_some((SwitchLeafArm { orig_target: tgt, leaf_phis, body: LeafBody::Dag { leaf_rpo: post, dyn_memcpy: None } }, fast, raw))
+}
+
+fn find_switch_leaf_extract_plan(func: &Function, cfg: &CfgInfo, total_insts: usize, has_cold_call_bb: bool) -> Option<GuardedLeafPlan> {
+    let (bb0, bb0_last) = (BlockId::new(0), func.blocks[0].last_inst);
+    let sw_term = func.insts[bb0_last.index()];
+    let sw_ops = func.inst_raw_operands(&sw_term);
+    if func.blocks[0].cold || sw_ops.len() < 2 { return None; }
+    let (scrut, default_bb) = (ValueId::new(sw_ops[0]), BlockId::new(sw_ops[1]));
+    let sw_data = func.aux_switches.get(sw_term.aux as usize)?;
+    if sw_data.cases.is_empty() || default_bb.is_invalid() || default_bb == bb0 || default_bb.index() >= func.blocks.len()
+        || sw_data.cases.iter().any(|&(_, t)| t.is_invalid() || t == bb0 || t.index() >= func.blocks.len())
+    { return None; }
+    let (mut bb0_defs, mut total_fast, mut total_raw) = (func.params.iter().copied().collect::<FxHashSet<_>>(), 0usize, 0usize);
+    for iid in func.block_insts(bb0).take_while(|&i| i != bb0_last) {
+        let inst = func.insts[iid.index()];
+        if !matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd) && !check_leaf_inst(func, &inst, false, &mut bb0_defs, &mut total_fast, &mut total_raw) { return None; }
+    }
+    if !bb0_defs.contains(&scrut) { return None; }
+    let mut unique_targets: Vec<BlockId> = Vec::new();
+    for &(_, tgt) in &sw_data.cases { if !unique_targets.contains(&tgt) { unique_targets.push(tgt); } }
+    if !unique_targets.contains(&default_bb) { unique_targets.push(default_bb); }
+    if unique_targets.len() < 2 { return None; }
+    let (mut leaf_arms, mut unreach_targets, mut has_slow_edge) = (Vec::new(), Vec::new(), false);
+    for tgt in unique_targets {
+        let blk = &func.blocks[tgt.index()];
+        if blk.first_inst.is_valid() && blk.first_inst == blk.last_inst && func.insts[blk.first_inst.index()].op == Opcode::Unreachable {
+            unreach_targets.push(tgt);
+        } else if !blk.cold && let Some((arm, nf, nr)) = try_switch_leaf_arm(func, cfg, bb0, tgt, &bb0_defs, total_fast, total_raw) {
+            (total_fast, total_raw) = (nf, nr);
+            leaf_arms.push(arm);
+        } else {
+            has_slow_edge = true;
+        }
+    }
+    let min_slow_rem = if has_cold_call_bb { MIN_COLD_CALL_SLOW_REMAINING } else { MIN_GUARDED_SLOW_REMAINING };
+    if leaf_arms.is_empty() || !has_slow_edge || total_insts.saturating_sub(total_raw) < min_slow_rem { return None; }
+    Some(GuardedLeafPlan::Switch { scrut, default_bb, cases: sw_data.cases.clone(), leaf_arms, unreach_targets })
 }
 
 fn append_const_i64(func: &mut Function, bb: BlockId, val: u128) -> ValueId {
@@ -711,6 +831,7 @@ pub(super) fn apply_guarded_leaf_extract(
     module: &mut Module,
     fid: wz_ir::FuncId,
     plan: &GuardedLeafPlan,
+    cfg: &super::OptPipelineConfig,
     used_names: &mut FxHashSet<String>,
 ) -> bool {
     let orig = module.defined_func(fid).unwrap().clone();
@@ -736,7 +857,27 @@ pub(super) fn apply_guarded_leaf_extract(
     slow_fn.id = slow_fid;
     slow_fn.name = slow_name;
     slow_fn.meta = slow_meta;
-    slow_fn.recompute_cfg();
+    // Only the wrapper enters this clone. One pure integer guard and
+    // a single leaf imply a unique known outcome at the slow entry.
+    if let GuardedLeafPlan::Branch { guards, body: LeafBody::Single { .. }, .. } = plan
+        && let [step] = guards.as_slice()
+        && cfg.target.target.arch == wz_target::Arch::AArch64
+        && orig.aux_calls.iter().any(|c| c.target == CallTarget::Direct(fid))
+        && CfgInfo::compute(&orig).preds(step.bb).is_empty()
+        && orig.block_insts(step.bb).all(|id| matches!(orig.insts[id.index()].op,
+            Opcode::Sub | Opcode::Add | Opcode::ICmp | Opcode::ConstInt
+                | Opcode::ConstZero | Opcode::Branch))
+    {
+        let end = slow_fn.blocks[step.bb.index()].last_inst;
+        let test = ValueId::new(slow_fn.inst_raw_operands(&slow_fn.insts[end.index()])[0]);
+        let known = super::super::util::insert_const_int_before(
+            &mut slow_fn, end, TypeId::I1, step.slow_on_true as u128,
+        );
+        super::super::util::replace_use_in_inst(&mut slow_fn, end, test, known);
+        super::cleanup_outlined_func(&mut slow_fn, cfg);
+    } else {
+        slow_fn.recompute_cfg();
+    }
     *module.defined_func_mut(slow_fid).unwrap() = slow_fn;
 
     let mut disp_meta = orig.meta.clone();
@@ -751,9 +892,35 @@ pub(super) fn apply_guarded_leaf_extract(
         }
     }
 
+    if let GuardedLeafPlan::Switch { scrut, default_bb, cases, leaf_arms, unreach_targets } = plan {
+        let (d_bb0, d_slow) = (disp.create_block(), disp.create_block());
+        disp.blocks[d_slow.index()].cold = true;
+        let mut base_vmap: FxHashMap<ValueId, ValueId> = orig.params.iter().copied().zip(disp.params.iter().copied()).collect();
+        let bb0_last = orig.blocks[0].last_inst;
+        for iid in orig.block_insts(BlockId::new(0)).take_while(|&i| i != bb0_last) {
+            if !matches!(orig.insts[iid.index()].op, Opcode::LifetimeStart | Opcode::LifetimeEnd) {
+                clone_inst_into(&orig, &mut disp, d_bb0, iid, &mut base_vmap);
+            }
+        }
+        let mut tmap: FxHashMap<BlockId, BlockId> = leaf_arms.iter().map(|a| (a.orig_target, disp.create_block())).collect();
+        for &u_bb in unreach_targets {
+            let du = disp.create_block();
+            append_op(&mut disp, du, Opcode::Unreachable, TypeId::VOID, &[], 0);
+            tmap.insert(u_bb, du);
+        }
+        let map_t = |b: BlockId| tmap.get(&b).copied().unwrap_or(d_slow);
+        let sw_aux = disp.aux_switches.len() as u16;
+        disp.aux_switches.push(SwitchData { cases: cases.iter().map(|&(k, t)| (k, map_t(t))).collect() });
+        append_op(&mut disp, d_bb0, Opcode::Switch, TypeId::VOID, &[base_vmap[scrut].raw(), map_t(*default_bb).raw()], sw_aux);
+        for arm in leaf_arms {
+            disp = emit_leaf_body(&orig, disp, tmap[&arm.orig_target], arm.orig_target, &arm.leaf_phis, &arm.body, base_vmap.clone());
+        }
+        return finish_guarded_leaf_disp(module, fid, slow_fid, disp, d_slow);
+    }
+    let GuardedLeafPlan::Branch { guards, leaf_entry, leaf_phis, body } = plan else { unreachable!() };
     // Create entry guard block first so `BlockId::new(0)` is the entry.
-    let d_guards: Vec<BlockId> = (0..plan.guards.len()).map(|_| disp.create_block()).collect();
-    let dyn_memcpy_info = match &plan.body {
+    let d_guards: Vec<BlockId> = (0..guards.len()).map(|_| disp.create_block()).collect();
+    let dyn_memcpy_info = match body {
         LeafBody::Dag { dyn_memcpy, .. } => *dyn_memcpy,
         LeafBody::Single { .. } => None,
     };
@@ -768,7 +935,7 @@ pub(super) fn apply_guarded_leaf_extract(
     }
 
     let after_guards_tgt = d_len_guard.unwrap_or(d_leaf_entry);
-    for (gi, step) in plan.guards.iter().enumerate() {
+    for (gi, step) in guards.iter().enumerate() {
         let d_bb = d_guards[gi];
         let next_fast = if gi + 1 < d_guards.len() {
             d_guards[gi + 1]
@@ -834,12 +1001,20 @@ pub(super) fn apply_guarded_leaf_extract(
         disp.set_branch_weight(lg_bb, 1, 1000);
     }
 
-    for &(phi_res, inc) in &plan.leaf_phis {
+    disp = emit_leaf_body(&orig, disp, d_leaf_entry, *leaf_entry, leaf_phis, body, vmap);
+    finish_guarded_leaf_disp(module, fid, slow_fid, disp, d_slow)
+}
+
+fn emit_leaf_body(
+    orig: &Function, mut disp: Function, d_leaf_entry: BlockId, leaf_entry: BlockId,
+    leaf_phis: &[(ValueId, ValueId)], body: &LeafBody, mut vmap: FxHashMap<ValueId, ValueId>,
+) -> Function {
+    for &(phi_res, inc) in leaf_phis {
         let mapped = vmap[&inc];
         vmap.insert(phi_res, mapped);
     }
 
-    match &plan.body {
+    match body {
         LeafBody::Single { leaf_bb, ret_vals } => {
             let r_last = orig.blocks[leaf_bb.index()].last_inst;
             for iid in orig.block_insts(*leaf_bb) {
@@ -850,7 +1025,7 @@ pub(super) fn apply_guarded_leaf_extract(
                 if iid == r_last {
                     emit_resolved_return(&mut disp, d_leaf_entry, ret_vals, &vmap);
                 } else {
-                    clone_inst_into(&orig, &mut disp, d_leaf_entry, iid, &mut vmap);
+                    clone_inst_into(orig, &mut disp, d_leaf_entry, iid, &mut vmap);
                 }
             }
         }
@@ -859,7 +1034,7 @@ pub(super) fn apply_guarded_leaf_extract(
             let mut entry_bmap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
             let mut exit_bmap: FxHashMap<BlockId, BlockId> = FxHashMap::default();
             for &ob in leaf_rpo {
-                let db = if ob == plan.leaf_entry {
+                let db = if ob == leaf_entry {
                     d_leaf_entry
                 } else {
                     disp.create_block()
@@ -876,7 +1051,7 @@ pub(super) fn apply_guarded_leaf_extract(
                         continue;
                     }
                     if inst.op == Opcode::Phi {
-                        if ob == plan.leaf_entry {
+                        if ob == leaf_entry {
                             continue;
                         }
                         let mut kept: Vec<(BlockId, ValueId)> = Vec::new();
@@ -974,14 +1149,17 @@ pub(super) fn apply_guarded_leaf_extract(
                         let len_v = vmap[&ValueId::new(ops[2])];
                         cur_bb = emit_inline_le32_memcpy(&mut disp, cur_bb, dst_p, src_p, len_v);
                     } else {
-                        clone_inst_into(&orig, &mut disp, cur_bb, iid, &mut vmap);
+                        clone_inst_into(orig, &mut disp, cur_bb, iid, &mut vmap);
                     }
                 }
                 exit_bmap.insert(ob, cur_bb);
             }
         }
     }
+    disp
+}
 
+fn finish_guarded_leaf_disp(module: &mut Module, fid: wz_ir::FuncId, slow_fid: wz_ir::FuncId, mut disp: Function, d_slow: BlockId) -> bool {
     let slow_aux = disp.aux_calls.len() as u16;
     disp.aux_calls.push(CallData {
         target: CallTarget::Direct(slow_fid),
@@ -1023,8 +1201,13 @@ pub(super) fn apply_guarded_leaf_extract(
 #[cfg(test)]
 mod tests {
     use super::super::FastTailDispatchPass;
-    use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig};
-    use wz_ir::{CallTarget, ICmpPred, ModuleBuilder, Opcode, Signature, TypeId, verify_module};
+    use crate::passes::HotFastPathSplitPass;
+    use crate::passes::hot_split::verify_cold_fragment_invariants;
+    use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
+    use wz_ir::{
+        BlockId, CallTarget, EhClause, ExternAction, ExternHandler, ICmpPred, InterpConfig,
+        InterpValue, Interpreter, ModuleBuilder, Opcode, Pointer, Signature, TypeId, verify_module,
+    };
     use wz_target::{CallingConv, OptLevel, TargetSpec};
 
     #[test]
@@ -1398,5 +1581,173 @@ mod tests {
                 .iter()
                 .any(|f| f.name == "real_string_write_char.__wz_slow_body")
         );
+    }
+
+    fn has_live_op(f: &wz_ir::Function, op: Opcode) -> bool {
+        (0..f.blocks.len()).flat_map(|bi| f.block_insts(BlockId::from_usize(bi))).any(|i| f.insts[i.index()].op == op)
+    }
+
+    #[test]
+    fn hot_split_extracts_non_eh_cold_branch_from_eh_function() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern("rust_eh_personality", Signature::new(vec![], vec![TypeId::I32], CallingConv::C));
+        let may_throw = mb.declare_extern("may_throw", Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust));
+        let fid = mb.declare_function("eh_with_cold_branch", vec![TypeId::I64, TypeId::I1], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let (x, is_cold) = (fb.param(0), fb.param(1));
+            let [bb0, bb_cold, bb_norm, bb_pad, bb_merge] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(bb0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut pre = x;
+            for _ in 0..20 { pre = fb.add(pre, c1); }
+            fb.set_branch_weight(bb0, 1, 2000);
+            fb.branch(is_cold, bb_cold, bb_norm);
+            fb.switch_to_block(bb_cold);
+            fb.set_block_cold(bb_cold, true);
+            let mut cv = pre;
+            for _ in 0..45 { cv = fb.add(cv, c1); }
+            fb.jump(bb_merge);
+            fb.switch_to_block(bb_norm);
+            let (_, nv) = fb.invoke(may_throw, &[pre], TypeId::I64, bb_merge, bb_pad, None, None);
+            fb.switch_to_block(bb_pad);
+            let (_, exn) = fb.landingpad(TypeId::pair(TypeId::PTR, TypeId::I32).unwrap(), pers, true, vec![EhClause::CatchAll]);
+            fb.resume(exn);
+            fb.switch_to_block(bb_merge);
+            let (_, res) = fb.phi(TypeId::I64, &[(bb_cold, cv), (bb_norm, nv.unwrap())]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta.personality = Some(pers);
+        verify_module(&m).unwrap();
+        let run_case = |module: &wz_ir::Module, x: i64, cold: bool| {
+            let mut interp = Interpreter::new(module, InterpConfig::default());
+            let h: ExternHandler = |_, args| {
+                let v = args[0].as_i64().unwrap();
+                if v == 999 { Ok(ExternAction::Unwind { exn_ptr: Pointer::NULL, selector: 7 }) } else { Ok(ExternAction::Return(vec![InterpValue::i64(v + 100)])) }
+            };
+            interp.register_extern("may_throw", h);
+            interp.run(fid, &[InterpValue::i64(x), InterpValue::bool_val(cold)]).unwrap()
+        };
+        let inputs = [(10, false), (10, true), (979, false)];
+        let before: Vec<_> = inputs.iter().map(|&(x, c)| run_case(&m, x, c)).collect();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        assert_eq!(HotFastPathSplitPass.run(&mut m, &cfg, &mut AnalysisCache::new(), None).unwrap(), PreservedAnalyses::NONE);
+        verify_module(&m).unwrap();
+        verify_cold_fragment_invariants(&m).unwrap();
+        assert_eq!(m.functions.len(), 2);
+        let caller = m.defined_func(fid).unwrap();
+        assert!(caller.meta.personality == Some(pers) && has_live_op(caller, Opcode::Invoke) && has_live_op(caller, Opcode::LandingPad) && has_live_op(caller, Opcode::Resume));
+        let helper = m.functions.iter().find(|f| f.name.contains(".__wz_cold_")).unwrap();
+        assert!(helper.meta.cold && helper.meta.no_inline && helper.meta.personality.is_none() && !has_live_op(helper, Opcode::Invoke));
+        for (&(x, c), exp) in inputs.iter().zip(&before) {
+            let after = run_case(&m, x, c);
+            assert_eq!((&after.status, after.memory_digest), (&exp.status, exp.memory_digest));
+        }
+    }
+
+    #[test]
+    fn hot_split_never_extracts_cold_invoke_landingpad() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let pers = mb.declare_extern("rust_eh_personality", Signature::new(vec![], vec![TypeId::I32], CallingConv::C));
+        let may_throw = mb.declare_extern("may_throw", Signature::new(vec![TypeId::I64], vec![], CallingConv::Rust));
+        let fid = mb.declare_function("invoke_cold_landingpad", vec![TypeId::I64, TypeId::I1], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let (x, flag) = (fb.param(0), fb.param(1));
+            let [bb0, bb_norm, bb_pad, bb_clean_a, bb_clean_b, bb_res] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(bb0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let mut pre = x;
+            for _ in 0..20 { pre = fb.add(pre, c1); }
+            let _ = fb.invoke(may_throw, &[pre], TypeId::VOID, bb_norm, bb_pad, None, None);
+            fb.switch_to_block(bb_norm);
+            fb.ret(&[pre]);
+            fb.switch_to_block(bb_pad);
+            fb.set_block_cold(bb_pad, true);
+            let (_, exn) = fb.landingpad(TypeId::pair(TypeId::PTR, TypeId::I32).unwrap(), pers, true, vec![EhClause::CatchAll]);
+            fb.branch(flag, bb_clean_a, bb_clean_b);
+            fb.switch_to_block(bb_clean_a);
+            fb.set_block_cold(bb_clean_a, true);
+            let mut acc = pre;
+            for _ in 0..45 { acc = fb.add(acc, c1); }
+            let _ = acc;
+            fb.jump(bb_res);
+            fb.switch_to_block(bb_clean_b);
+            fb.set_block_cold(bb_clean_b, true);
+            fb.jump(bb_res);
+            fb.switch_to_block(bb_res);
+            fb.resume(exn);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta.personality = Some(pers);
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        assert_eq!(HotFastPathSplitPass.run(&mut m, &cfg, &mut AnalysisCache::new(), None).unwrap(), PreservedAnalyses::ALL);
+        assert_eq!(m.functions.len(), 1);
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn extracts_switch_dispatched_leaf_arms_and_preserves_semantics() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let heavy_callee = mb.declare_function("decode_chunked_helper", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(heavy_callee);
+            let p0 = fb.param(0);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let (c3, c7) = (fb.const_int(TypeId::I64, 3), fb.const_int(TypeId::I64, 7));
+            let p = fb.mul(p0, c3);
+            let r = fb.add(p, c7);
+            fb.ret(&[r]);
+            fb.finish();
+        }
+        let fid = mb.declare_function("decode_switch_like", vec![TypeId::I64, TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(fid);
+            let (tag, val) = (fb.param(0), fb.param(1));
+            let [bb0, bb_light, bb_heavy, bb_def, bb_ret] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(bb0);
+            let (c1, c10) = (fb.const_int(TypeId::I64, 1), fb.const_int(TypeId::I64, 10));
+            fb.switch(tag, bb_def, vec![(0, bb_light), (1, bb_heavy)]);
+            fb.switch_to_block(bb_light);
+            let lv = fb.add(val, c10);
+            fb.jump(bb_ret);
+            fb.switch_to_block(bb_heavy);
+            let mut acc = val;
+            for _ in 0..20 { acc = fb.add(acc, c1); }
+            let hv = fb.call(heavy_callee, &[acc], TypeId::I64, None, None).unwrap();
+            fb.jump(bb_ret);
+            fb.switch_to_block(bb_def);
+            let dv = fb.add(val, c1);
+            fb.jump(bb_ret);
+            fb.switch_to_block(bb_ret);
+            let (_, out) = fb.phi(TypeId::I64, &[(bb_light, lv), (bb_heavy, hv), (bb_def, dv)]);
+            fb.ret(&[out]);
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cases = [[0, 5], [1, 5], [2, 5], [99, 5]];
+        let before: Vec<_> = cases.iter().map(|&[t, v]| Interpreter::new(&m, InterpConfig::default()).run(fid, &[InterpValue::i64(t), InterpValue::i64(v)]).unwrap()).collect();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        FastTailDispatchPass.run(&mut m, &cfg, &mut AnalysisCache::new(), None).unwrap();
+        verify_module(&m).expect("extracted switch dispatcher IR must verify");
+        let slow = m.functions.iter().find(|f| f.name == "decode_switch_like.__wz_slow_body").expect("slow body clone must exist");
+        assert!(slow.meta.no_inline);
+        let disp = m.defined_func(fid).unwrap();
+        assert_eq!(disp.insts[disp.blocks[0].last_inst.index()].op, Opcode::Switch);
+        assert!(!has_live_op(disp, Opcode::Call) && !has_live_op(disp, Opcode::Invoke));
+        assert!(disp.insts.iter().any(|i| i.op == Opcode::TailCall && disp.aux_calls[i.aux as usize].target == CallTarget::Direct(slow.id)));
+        for (&[t, v], exp) in cases.iter().zip(&before) {
+            let after = Interpreter::new(&m, InterpConfig::default()).run(fid, &[InterpValue::i64(t), InterpValue::i64(v)]).unwrap();
+            assert_eq!((&after.status, after.memory_digest), (&exp.status, exp.memory_digest));
+        }
     }
 }

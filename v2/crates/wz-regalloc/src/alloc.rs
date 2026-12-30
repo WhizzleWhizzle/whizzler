@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::analysis::{Analysis, NONE, depth_weight};
+use crate::analysis::{Analysis, NONE, block_weight};
 use crate::env::EnvInfo;
 use crate::error::RegallocError;
 use crate::output::AllocStats;
@@ -296,10 +296,10 @@ impl<'a> Allocator<'a> {
             // Never destroy a cheap constant's rematerializability by coalescing it into a
             // non-remat phi/copy bundle (which would pin a callee-saved register across loops).
             // Conservatively allow single-block, non-loop, call-free `ConstInt(0 | 1)` to
-            // coalesce into a non-loop, call-free copy/phi bundle outside loops (`edge_w == 1`).
+            // coalesce into a non-loop, call-free copy/phi bundle outside loops (`edge_w <= 1`).
             if !force && const_remat[ix] != const_remat[iy] {
                 let (c_root, v_root) = if const_remat[ix] { (ix, iy) } else { (iy, ix) };
-                let allow_const01 = edge_w == 1
+                let allow_const01 = edge_w <= 1
                     && const_01[c_root]
                     && is_single_block(&rr[c_root])
                     && range_non_loop_call_free(&rr[c_root])
@@ -309,8 +309,7 @@ impl<'a> Allocator<'a> {
                 }
             }
             if !force && matches!((hint[ix], hint[iy]), (Some(p), Some(q)) if p != q) {
-                // Allow a strictly hotter loop edge to override a colder fixed hint,
-                // while preserving equal-depth conflict rejection.
+                // Only a strictly hotter edge can override the lower-priority hint.
                 let min_hw = hint_w[ix].min(hint_w[iy]);
                 if hint_w[ix] == hint_w[iy] || edge_w <= min_hw {
                     return false;
@@ -355,7 +354,7 @@ impl<'a> Allocator<'a> {
             let b_depth = a.depth[bi];
             for (k, ins) in a.phi_edges[bi].iter().enumerate() {
                 let p = a.preds[bi][k] as usize;
-                let base_w = depth_weight(a.depth[p]);
+                let base_w = block_weight(a.depth[p], a.cold[p] || a.cold[bi]);
                 // Boost loop-carried backedge phi edges so inner loops coalesce first
                 // and receive strongest soft register affinity when non-coalescable.
                 let w = if b_depth > 0 && a.depth[p] >= b_depth && p >= bi {
@@ -370,12 +369,14 @@ impl<'a> Allocator<'a> {
             }
         }
         for &(d, s, i) in &a.moves {
-            let w = depth_weight(a.depth[a.block_of_inst[i as usize] as usize]);
+            let bi = a.block_of_inst[i as usize] as usize;
+            let w = block_weight(a.depth[bi], a.cold[bi]);
             cands.push((1, Reverse(w), seq, d, s));
             seq += 1;
         }
         for &(d, s, i) in &a.zext_moves {
-            let w = depth_weight(a.depth[a.block_of_inst[i as usize] as usize]);
+            let bi = a.block_of_inst[i as usize] as usize;
+            let w = block_weight(a.depth[bi], a.cold[bi]);
             cands.push((2, Reverse(w), seq, d, s));
             seq += 1;
         }
@@ -450,6 +451,7 @@ impl<'a> Allocator<'a> {
             return;
         }
         let mut sum = 0u64;
+        let mut cold_sum = 0u64;
         let mut all_remat = true;
         let mut all_cheap_recompute = !b.ranges.is_empty();
         let mut remat_scale = 16u64;
@@ -466,6 +468,10 @@ impl<'a> Allocator<'a> {
                     .iter()
                     .map(|o| {
                         let bi = a.block_of_point(o.0);
+                        if a.cold[bi] {
+                            cold_sum = cold_sum.saturating_add(o.1);
+                            return 0;
+                        }
                         let d = a.depth[bi].min(5);
                         if d > 0 {
                             has_loop_occ = true;
@@ -518,7 +524,13 @@ impl<'a> Allocator<'a> {
         // Sublinear length denominator prevents long outer-loop carried values from
         // being starved orders of magnitude below 1-instruction temporaries.
         let denom = isqrt_u64(u64::from(b.len.max(1))).max(1);
-        b.weight = (sum.saturating_mul(scale) / denom).min(INF - 1);
+        let mut weight = sum.saturating_mul(scale) / denom;
+        if cold_sum != 0 {
+            // Discount each cold occurrence, including those in mixed bundles.
+            // All scales are multiples of 16. Round up to keep cold uses positive.
+            weight = weight.saturating_add(cold_sum.saturating_mul(scale / 16).div_ceil(denom));
+        }
+        b.weight = weight.min(INF - 1);
     }
 
     fn push(&mut self, id: u32) {
@@ -598,11 +610,27 @@ impl<'a> Allocator<'a> {
     }
 
     fn crosses_call(&self, id: u32) -> bool {
+        self.first_crossed_call(id).is_some()
+    }
+
+    fn first_crossed_call(&self, id: u32) -> Option<u32> {
         let calls = &self.a.calls;
-        self.bundles[id as usize].ranges.iter().any(|r| {
+        self.bundles[id as usize].ranges.iter().find_map(|r| {
             let k = calls.partition_point(|&c| 2 * c < r.from);
-            k < calls.len() && 2 * calls[k] + 2 <= r.to
+            calls.get(k).copied().filter(|&c| 2 * c + 2 <= r.to)
         })
+    }
+
+    // Search from both ends of the sorted ranges, skipping calls in lifetime holes.
+    // Splitting only needs the two endpoints, even for a long tail of calls.
+    fn crossed_call_bounds(&self, id: u32) -> Option<(u32, u32)> {
+        let first = self.first_crossed_call(id)?;
+        let calls = &self.a.calls;
+        let last = self.bundles[id as usize].ranges.iter().rev().find_map(|r| {
+            let k = calls.partition_point(|&c| 2 * c + 2 <= r.to);
+            calls[..k].last().copied().filter(|&c| r.from <= 2 * c)
+        })?;
+        Some((first, last))
     }
 
     fn max_req_depth(&self, id: u32) -> u32 {
@@ -682,7 +710,8 @@ impl<'a> Allocator<'a> {
         pts
     }
 
-    fn candidates_into(&self, id: u32, out: &mut Vec<PReg>) {
+    /// Returns whether the bundle crosses a call.
+    fn candidates_into(&self, id: u32, out: &mut Vec<PReg>) -> bool {
         out.clear();
         let b = &self.bundles[id as usize];
         let c = b.class.index();
@@ -716,6 +745,7 @@ impl<'a> Allocator<'a> {
         } else {
             self.info.caller[c].iter().copied().chain(dirty).chain(fresh).for_each(|p| add(p, out));
         }
+        crosses
     }
 
     fn is_trivial_remat_no_loop_uses(&self, id: u32) -> bool {
@@ -810,7 +840,7 @@ impl<'a> Allocator<'a> {
                 continue;
             }
             steps += 1;
-            self.candidates_into(id, &mut cands);
+            let id_crosses = self.candidates_into(id, &mut cands);
             // A split-created live-through hole with zero register-requiring uses should only stay
             // in its group's existing register if free; otherwise leave it on the stack so we never
             // reload dead-in-loop values on every loop iteration or steal regs from hot loop values.
@@ -867,7 +897,7 @@ impl<'a> Allocator<'a> {
             // (e.g. small imm16 / 0.0 / byte-splat) that cross a call outside loops.
             if !self.fast_o0
                 && !self.bundles[id as usize].minimal
-                && self.crosses_call(id)
+                && id_crosses
                 && self.is_trivial_remat_no_loop_uses(id)
             {
                 self.spill(id);
@@ -910,7 +940,6 @@ impl<'a> Allocator<'a> {
             // Eviction: cheapest candidate whose conflicts are all lighter than us.
             // Call-free bundles prefer evicting a caller-saved register before disturbing any CSR.
             let weight = self.bundles[id as usize].weight;
-            let id_crosses = self.crosses_call(id);
             let mut best_caller: Option<(u64, PReg)> = None;
             let mut best_any: Option<(u64, PReg)> = None;
             for &p in &cands {
@@ -1067,6 +1096,7 @@ impl<'a> Allocator<'a> {
     }
 
     fn try_split(&mut self, id: u32, cands: &[PReg]) -> bool {
+        let calls = self.crossed_call_bounds(id);
         // Cheap constant rematerializations should spill/remat at their uses directly
         // instead of fragmenting into pieces that emit backedge remat edits.
         let (all_const_remat, all_remat) = {
@@ -1111,11 +1141,14 @@ impl<'a> Allocator<'a> {
         //   locations with zero backedge reloads.
         // - If the bundle passes through a strictly deeper inner loop with zero uses there,
         //   split at that inner loop's boundaries instead of around a cold call inside it.
-        let max_req_depth = req
-            .iter()
-            .map(|&i| self.a.depth[self.a.block_of_inst[i as usize] as usize])
-            .max()
-            .unwrap_or(0);
+        let mut any_non_cold_req = false;
+        let mut max_req_depth = 0;
+        for &i in &req {
+            let bi = self.a.block_of_inst[i as usize] as usize;
+            any_non_cold_req |= !self.a.cold[bi];
+            max_req_depth = max_req_depth.max(self.a.depth[bi]);
+        }
+        let mut last_non_cold_end_pt = 0;
         let mut max_span_depth = 0u32;
         let mut min_span_depth = u32::MAX;
         let mut last_hot_end_pt = 0u32;
@@ -1125,6 +1158,9 @@ impl<'a> Allocator<'a> {
             let end_b = self.a.block_of_point(r.to.saturating_sub(1));
             while b <= end_b {
                 let d = self.a.depth[b];
+                if !self.a.cold[b] {
+                    last_non_cold_end_pt = self.a.block_end_pt(b);
+                }
                 if d > 0 {
                     last_hot_end_pt = last_hot_end_pt.max(self.a.block_end_pt(b));
                 }
@@ -1140,35 +1176,20 @@ impl<'a> Allocator<'a> {
                 b += 1;
             }
         }
-        if max_req_depth == 0 && max_span_depth > 0 {
+        let any_non_cold_span = last_non_cold_end_pt != 0;
+        if (!any_non_cold_req && any_non_cold_span) || (max_req_depth == 0 && max_span_depth > 0) {
             return false;
         }
-        // If all crossed calls live in sunk cold blocks after the bundle's hot loops,
-        // split off the cold-call tail first so the entire call-free hot region can stay
-        // in one caller-saved register across both outer and inner loops.
-        if self.crosses_call(id) && last_hot_end_pt > 0 {
-            let calls: Vec<u32> = self
-                .a
-                .calls
-                .iter()
-                .copied()
-                .filter(|&c| {
-                    self.bundles[id as usize]
-                        .ranges
-                        .iter()
-                        .any(|r| r.from <= 2 * c && 2 * c + 2 <= r.to)
-                })
-                .collect();
-            if let (Some(&cf), Some(&cl)) = (calls.first(), calls.last())
-                && 2 * cf >= last_hot_end_pt
-                && inside(2 * cf)
-            {
-                let mut pts = vec![2 * cf];
-                if req.iter().any(|&r| r > cl) && inside(2 * cl + 2) {
-                    pts.push(2 * cl + 2);
-                }
-                return self.split_at(id, &pts);
-            }
+        // Keep the call-free prefix together under pressure by peeling off sunk
+        // cold calls (or ordinary depth-zero calls after a hot loop) first.
+        if let Some((cf, cl)) = calls
+            && inside(2 * cf)
+            && ((any_non_cold_span && any_non_cold_req && 2 * cf >= last_non_cold_end_pt)
+                || (last_hot_end_pt > 0 && 2 * cf >= last_hot_end_pt))
+        {
+            let pts = [2 * cf, 2 * cl + 2];
+            let after = req.last().is_some_and(|&r| r > cl) && inside(pts[1]);
+            return self.split_at(id, &pts[..1 + usize::from(after)]);
         }
         // If this bundle has uses inside a hotter loop than parts of its live range (e.g. a
         // depth-1 value also used in depth 2/3), peel off the coldest layer first (`target_depth
@@ -1237,30 +1258,16 @@ impl<'a> Allocator<'a> {
             }
         }
         // (a) Around calls.
-        if self.crosses_call(id) {
-            let calls: Vec<u32> = self
-                .a
-                .calls
-                .iter()
-                .copied()
-                .filter(|&c| {
-                    self.bundles[id as usize]
-                        .ranges
-                        .iter()
-                        .any(|r| r.from <= 2 * c && 2 * c + 2 <= r.to)
-                })
-                .collect();
-            if let (Some(&cf), Some(&cl)) = (calls.first(), calls.last()) {
-                let mut pts = Vec::new();
-                if req.iter().any(|&r| r < cf) && inside(2 * cf) {
-                    pts.push(2 * cf);
-                }
-                if req.iter().any(|&r| r > cl) && inside(2 * cl + 2) {
-                    pts.push(2 * cl + 2);
-                }
-                if !pts.is_empty() {
-                    return self.split_at(id, &pts);
-                }
+        if let Some((cf, cl)) = calls {
+            let mut pts = Vec::new();
+            if req[0] < cf && inside(2 * cf) {
+                pts.push(2 * cf);
+            }
+            if req.last().is_some_and(|&r| r > cl) && inside(2 * cl + 2) {
+                pts.push(2 * cl + 2);
+            }
+            if !pts.is_empty() {
+                return self.split_at(id, &pts);
             }
         }
         // (b) At loop-depth boundaries between consecutive register uses.
@@ -1413,7 +1420,10 @@ impl<'a> Allocator<'a> {
             let ranges: Vec<VRange> = pieces[i..j].to_vec();
             let hint = ranges
                 .iter()
-                .find_map(|r| a.vregs[r.vreg as usize].hint)
+                .map(|r| &a.vregs[r.vreg as usize])
+                .filter(|vi| vi.hint.is_some())
+                .min_by_key(|vi| vi.hint_weight == 0)
+                .and_then(|vi| vi.hint)
                 .or(self.group_reg[group as usize]);
             let nid = self.bundles.len() as u32;
             self.bundles.push(Bundle {

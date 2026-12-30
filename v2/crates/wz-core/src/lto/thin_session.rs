@@ -20,11 +20,11 @@ use crate::emit::artifacts::{
 use crate::emit::{ObjectArtifactKind, WzLtoMode, demote_available_externally_for_module};
 use crate::lto::rlib_scan::{add_standard_runtime_roots, scan_rlib_archive};
 use crate::lto::{
-    LtoInputModule, ThinImportBudget, WzThinData, apply_rodata_map_to_ir,
-    collect_core_modules_rodata_map, compute_core_modules_extern_effects,
+    ImportedRodata, LtoInputModule, ThinImportBudget, WzThinData, apply_rodata_entries_to_ir,
+    collect_core_modules_rodata_entries, compute_core_modules_extern_effects,
     effective_partition_opt_level, expand_root_name_variants, gc_dead_module_items,
     import_thin_functions_with_dll, internalize_thin_module_with_keep, merge_lto_modules,
-    select_reachable_modules,
+    promote_thin_importable_private_data_core, select_reachable_modules,
 };
 use crate::module::{CoreDebugUnitInfo, CoreModule};
 use crate::pre_lto::{
@@ -47,7 +47,7 @@ pub struct CoreThinSession {
     pub module_names: Vec<String>,
     pub modules: Vec<CoreModule>,
     pub extern_effects: Option<Arc<FxHashMap<String, FnEffectSummary>>>,
-    pub rodata_map: FxHashMap<String, (Vec<u8>, u32)>,
+    pub rodata_map: FxHashMap<String, ImportedRodata>,
 }
 
 impl CoreThinSession {
@@ -62,7 +62,6 @@ impl CoreThinSession {
     ) -> Result<Self, String> {
         let mut modules: Vec<CoreModule> = Vec::with_capacity(inputs.len());
         let mut module_names: Vec<String> = Vec::with_capacity(inputs.len());
-        let mut summaries: Vec<ModuleSymbolSummary> = Vec::with_capacity(inputs.len());
         let mut exported: HashSet<String> = exported_symbols_for_lto.iter().cloned().collect();
         add_standard_runtime_roots(&mut exported);
 
@@ -98,9 +97,6 @@ impl CoreThinSession {
                     exported.insert(d.name.clone());
                 }
             }
-            let summary =
-                ModuleSymbolSummary::from_ir_with_used(&name, &cm.ir, &cm.used_symbols);
-            summaries.push(summary);
             module_names.push(name);
             modules.push(cm);
         }
@@ -125,11 +121,6 @@ impl CoreThinSession {
                                 name = format!("{base_name}.r{r_idx}_{seq}");
                                 seq += 1;
                             }
-                            let summary = ModuleSymbolSummary::from_ir_with_used(
-                                &name,
-                                &im.ir,
-                                &im.meta.used_symbols,
-                            );
                             let mut cm = CoreModule::from_ir(name.clone(), im.ir);
                             im.meta.apply_to(&mut cm);
                             for &fid in &cm.dllexport_funcs {
@@ -145,7 +136,6 @@ impl CoreThinSession {
                                     exported.insert(d.name.clone());
                                 }
                             }
-                            summaries.push(summary);
                             module_names.push(name);
                             modules.push(cm);
                         }
@@ -154,6 +144,20 @@ impl CoreThinSession {
             }
         }
         expand_root_name_variants(&mut exported);
+
+        if modules.len() >= 2 && opt_level.is_optimized() && opt_level != OptLevel::MinSize {
+            for cm in &mut modules {
+                let _ = wz_opt::devirtualize_module(&mut cm.ir);
+            }
+            let _promoted_data = promote_thin_importable_private_data_core(&mut modules);
+        }
+        let summaries: Vec<ModuleSymbolSummary> = modules
+            .iter()
+            .zip(&module_names)
+            .map(|(cm, name)| {
+                ModuleSymbolSummary::from_ir_with_used(name, &cm.ir, &cm.used_symbols)
+            })
+            .collect();
 
         let exported_vec: Vec<String> = exported.into_iter().collect();
         let import_budget = if opt_level == OptLevel::Aggressive {
@@ -165,9 +169,9 @@ impl CoreThinSession {
                 max_hint: 300,
                 max_normal: 165,
                 max_single_caller_insts: 520,
-                max_funcs_per_cgu: 360,
-                max_insts_per_cgu: 24_000,
-                max_depth: 3,
+                max_funcs_per_cgu: 720,
+                max_insts_per_cgu: 56_000,
+                max_depth: 5,
                 max_nounwind_rounds: 6,
                 prioritize_single_caller: true,
             }
@@ -197,7 +201,7 @@ impl CoreThinSession {
                     data.extern_nounwind.as_deref(),
                     2,
                 ),
-                collect_core_modules_rodata_map(&modules),
+                collect_core_modules_rodata_entries(&modules),
             )
         } else {
             (None, FxHashMap::default())
@@ -322,7 +326,8 @@ impl CoreThinSession {
 
         let eff_thin_opt = effective_partition_opt_level(&ir, opt_level);
         if eff_thin_opt != OptLevel::None && !self.rodata_map.is_empty() {
-            let _ = apply_rodata_map_to_ir(&mut ir, &meta, &self.rodata_map);
+            let _ = apply_rodata_entries_to_ir(&mut ir, &mut meta, &self.rodata_map);
+            let _ = wz_opt::devirtualize_module(&mut ir);
         }
 
         let mut wz_mod = CoreModule::from_ir(name, ir);

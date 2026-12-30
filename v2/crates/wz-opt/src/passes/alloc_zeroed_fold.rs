@@ -235,6 +235,7 @@ fn collect_between_blocks(
 
 /// Checks that no instruction between `alloc_iid` and `memset_iid` in `between` can
 /// read, write, or escape memory reachable via `alloc_ptr`.
+#[allow(clippy::too_many_arguments)]
 fn path_is_clean_for_zeroed_fold(
     func: &Function,
     alloc_bb: BlockId,
@@ -324,13 +325,13 @@ fn path_is_clean_for_zeroed_fold(
                         return false;
                     }
                 }
-                Opcode::Memcpy | Opcode::Memmove | Opcode::Memset if ops.len() >= 2 => {
-                    if ptr_derived.contains(&ValueId::new(ops[0]))
-                        || (inst.op != Opcode::Memset
-                            && ptr_derived.contains(&ValueId::new(ops[1])))
-                    {
-                        return false;
-                    }
+                Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
+                    if ops.len() >= 2
+                        && (ptr_derived.contains(&ValueId::new(ops[0]))
+                            || (inst.op != Opcode::Memset
+                                && ptr_derived.contains(&ValueId::new(ops[1])))) =>
+                {
+                    return false;
                 }
                 _ => {}
             }

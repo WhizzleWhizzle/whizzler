@@ -984,7 +984,7 @@ pub(super) fn run_byte_chain_merge(
             max_off = max_off.max(step.off);
             let k = idx + 1;
             if (max_off - min_off + 1) as usize == k
-                && (max_off as u64) + 1 <= deref_len
+                && (max_off as u64) < deref_len
                 && !cfg.preds(step.match_bb).contains(&head_bb)
                 && step.match_bb != head_bb
             {

@@ -40,10 +40,31 @@ impl ModulePass for LatePgoInlinePass {
         analyses: &mut AnalysisCache,
         wfc6_cache: Option<&ContentCache>,
     ) -> Result<PreservedAnalyses, String> {
-        if cfg.pgo_mode != PgoMode::Use || !cfg.level.is_optimized() {
-            return Ok(PreservedAnalyses::ALL);
+        // Post-LTO `InlinePass` runs after `ConstSpecializePass` and exposes constant-`.rodata`
+        // constructor calls (e.g. `Client::post("http://...")` -> `IntoUrlSealed::into_url`)
+        // right before `HeapOptPass`. Fold them here when the `-O3` ThinLTO oracle is active.
+        let mut ctor_changed = false;
+        if cfg.level == wz_target::OptLevel::Aggressive
+            && !crate::optimize_for_size(cfg.level)
+            && crate::passes::const_specialize::const_ctor_fold::has_scoped_const_ctor_oracle()
+        {
+            let mutated = crate::passes::const_specialize::const_ctor_fold::fold_const_ctors(module);
+            if !mutated.is_empty() {
+                ctor_changed = true;
+                for fid in mutated {
+                    analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+                }
+            }
         }
-        crate::passes::InlinePass.run(module, cfg, analyses, wfc6_cache)
+        if cfg.pgo_mode != PgoMode::Use || !cfg.level.is_optimized() {
+            return Ok(if ctor_changed {
+                PreservedAnalyses::NONE
+            } else {
+                PreservedAnalyses::ALL
+            });
+        }
+        let res = crate::passes::InlinePass.run(module, cfg, analyses, wfc6_cache)?;
+        Ok(if ctor_changed { PreservedAnalyses::NONE } else { res })
     }
 }
 

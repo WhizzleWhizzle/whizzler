@@ -119,10 +119,9 @@ impl Lower<'_> {
             let (next_prefix, leaf_val, (pred, a, b)) =
                 if let Some(leaf) = self.match_single_ccmp_leaf(bb, cur_rhs) {
                     (cur_lhs, cur_rhs, leaf)
-                } else if let Some(leaf) = self.match_single_ccmp_leaf(bb, cur_lhs) {
-                    (cur_rhs, cur_lhs, leaf)
                 } else {
-                    return None;
+                    let leaf = self.match_single_ccmp_leaf(bb, cur_lhs)?;
+                    (cur_rhs, cur_lhs, leaf)
                 };
 
             rev_steps[rev_len] = CcmpCmpStep {

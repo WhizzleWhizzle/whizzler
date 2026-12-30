@@ -23,6 +23,9 @@ use wz_ir::{
 use crate::analysis::{AllocatorKind, DomTree, FnEffectSummary, classify_callee_allocator};
 use crate::passes::util::{const_int_of, for_each_inst_value_use, operand_pool_span};
 
+#[path = "alias_read_bounds.rs"]
+pub mod alias_read_bounds;
+
 thread_local! {
     static SCOPED_EXTERN_EFFECTS: RefCell<Option<Arc<FxHashMap<String, FnEffectSummary>>>> =
         const { RefCell::new(None) };
@@ -157,9 +160,157 @@ pub(crate) fn classify_known_std_extern(name: &str, sig: &Signature) -> Option<F
             param_write_end: vec![None; sig.params.len()],
             alloc_kind: None,
             vec_slot_safe_params: 1,
+            prefix_summary: None,
         });
     }
     None
+}
+
+/// High bit of `FnEffectSummary::vec_slot_safe_params` reserved for 1-parameter (`PTR -> ()`)
+/// buffer-only 1-byte (`String` / `Vec<u8>`) dealloc drop stubs (including cross-partition
+/// Phase-0 deduplicated `__wzdedup_*` drop glues). Never overlaps parameter indices `0..7`.
+pub const BYTES_DROP_GLUE_BIT: u8 = 1u8 << 7;
+
+fn is_bytes_drop_glue_fn(module: &Module, func: &Function) -> bool {
+    if func.blocks.is_empty()
+        || func.sig.variadic
+        || func.sig.sret_index().is_some()
+        || func.sig.params.as_slice() != [TypeId::PTR]
+        || !func.sig.returns.is_empty()
+        || matches!(
+            func.meta.linkage,
+            Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
+        )
+    {
+        return false;
+    }
+    let mut param_offs: FxHashMap<ValueId, u64> = FxHashMap::default();
+    param_offs.insert(func.params[0], 0);
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                if !inst.result.is_valid() || param_offs.contains_key(&inst.result) {
+                    continue;
+                }
+                let ops = func.inst_raw_operands(&inst);
+                match inst.op {
+                    Opcode::PtrOffset if ops.len() >= 2 => {
+                        if let Some(&base) = param_offs.get(&ValueId::new(ops[0])) {
+                            let Some((d, _)) = const_int_of(func, ValueId::new(ops[1])) else {
+                                return false;
+                            };
+                            let Some(no) = u64::try_from(d).ok().and_then(|v| base.checked_add(v))
+                            else {
+                                return false;
+                            };
+                            if !matches!(no, 0 | 8 | 16) {
+                                return false;
+                            }
+                            param_offs.insert(inst.result, no);
+                            progress = true;
+                        }
+                    }
+                    Opcode::Bitcast if !ops.is_empty() => {
+                        if let Some(&base) = param_offs.get(&ValueId::new(ops[0]))
+                            && func.value_type(inst.result) == Some(TypeId::PTR)
+                        {
+                            param_offs.insert(inst.result, base);
+                            progress = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut caps: FxHashSet<ValueId> = FxHashSet::default();
+    let mut buf_ptrs: FxHashSet<ValueId> = FxHashSet::default();
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            if inst.op == Opcode::Load && !ops.is_empty() && !inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
+                match (param_offs.get(&ValueId::new(ops[0])), func.value_type(inst.result)) {
+                    (Some(0), Some(TypeId::I64)) => { caps.insert(inst.result); }
+                    (Some(8), Some(TypeId::PTR)) => { buf_ptrs.insert(inst.result); }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut bp_prog = true;
+    while bp_prog {
+        bp_prog = false;
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                let ops = func.inst_raw_operands(&inst);
+                if inst.op == Opcode::Bitcast
+                    && !ops.is_empty()
+                    && inst.result.is_valid()
+                    && buf_ptrs.contains(&ValueId::new(ops[0]))
+                    && buf_ptrs.insert(inst.result)
+                {
+                    bp_prog = true;
+                }
+            }
+        }
+    }
+    let mut saw_dealloc = false;
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            match inst.op {
+                Opcode::Store
+                | Opcode::Memcpy
+                | Opcode::Memmove
+                | Opcode::Memset
+                | Opcode::InlineAsm
+                | Opcode::InlineAsmBr
+                | Opcode::IndirectCall
+                | Opcode::AtomicLoad
+                | Opcode::AtomicStore
+                | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg
+                | Opcode::Fence => return false,
+                Opcode::Load => {
+                    if inst.flags.contains(wz_ir::InstFlags::VOLATILE)
+                        || ops.is_empty()
+                        || !matches!(param_offs.get(&ValueId::new(ops[0])), Some(0 | 8 | 16))
+                    {
+                        return false;
+                    }
+                }
+                Opcode::Call | Opcode::Invoke | Opcode::TailCall => {
+                    let Some(cd) = func.aux_calls.get(inst.aux as usize) else { return false };
+                    let CallTarget::Direct(sub) = cd.target else { return false };
+                    if classify_callee_allocator(module, sub) != Some(AllocatorKind::Dealloc) {
+                        return false;
+                    }
+                    let args = if inst.op == Opcode::Invoke {
+                        if ops.len() < 2 { return false; }
+                        &ops[2..]
+                    } else {
+                        ops
+                    };
+                    if args.len() != 3
+                        || !buf_ptrs.contains(&ValueId::new(args[0]))
+                        || !caps.contains(&ValueId::new(args[1]))
+                        || const_int_of(func, ValueId::new(args[2])).is_none_or(|(b, _)| b != 1)
+                    {
+                        return false;
+                    }
+                    saw_dealloc = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    saw_dealloc
 }
 
 pub(crate) fn compute_vec_slot_safe_params(
@@ -176,8 +327,11 @@ pub(crate) fn compute_vec_slot_safe_params(
     {
         return 0;
     }
+    if is_bytes_drop_glue_fn(module, func) {
+        return BYTES_DROP_GLUE_BIT;
+    }
     let mut candidate_params: Vec<(usize, ValueId)> = Vec::new();
-    for (pi, &pv) in func.params.iter().enumerate().take(8) {
+    for (pi, &pv) in func.params.iter().enumerate().take(7) {
         if nocapture_params.get(pi) == Some(&true) && func.value_type(pv) == Some(TypeId::PTR) {
             candidate_params.push((pi, pv));
         }
@@ -198,6 +352,21 @@ pub(crate) fn compute_vec_slot_safe_params(
                 return 0;
             }
         }
+    }
+
+    // Fast-reject: any valid 24-byte Vec header access (`+8` or `+16`) must traverse a
+    // `PtrOffset` with constant delta `8` or `16` (intermediate offsets are restricted to `{0,8,16}`).
+    let has_field_off = (0..func.blocks.len()).any(|bi| {
+        func.block_insts(BlockId::from_usize(bi)).any(|iid| {
+            let inst = func.insts[iid.index()];
+            inst.op == Opcode::PtrOffset
+                && func.inst_raw_operands(&inst).get(1).is_some_and(|&r| {
+                    matches!(const_int_of(func, ValueId::new(r)), Some((8 | 16, _)))
+                })
+        })
+    });
+    if !has_field_off {
+        return 0;
     }
 
     let mut mask = 0u8;

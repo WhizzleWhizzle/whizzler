@@ -578,6 +578,18 @@ pub(super) fn pack_block_fdivs(func: &mut Function, target: TargetSpec) -> bool 
             }
         }
 
+        // Three scalar normalizations need six instructions when packed 2+1
+        // (splat, insert, splat, vector divide, extract, scalar divide).
+        if target.arch == Arch::AArch64
+            && target.os == wz_target::Os::MacOs
+            && let Some([x, y, z]) = f64_cands.last_chunk::<3>()
+            && x.den == y.den
+            && x.den == z.den
+            && let Some(&p) = val_def_pos.get(&x.den)
+            && func.insts[bb_insts[p].index()].op == Opcode::FSqrt
+        {
+            f64_cands.truncate(f64_cands.len() - 3);
+        }
         let mut claimed_pos = vec![false; bb_insts.len()];
         if f64_cands.len() >= 2 {
             changed |= pack_fdiv_bundles_for_ty(

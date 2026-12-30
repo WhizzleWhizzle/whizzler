@@ -8,7 +8,11 @@ use crate::passes::util::{const_int_of, insert_const_int_before, replace_use_in_
 
 const I: TypeId = TypeId::I64;
 
-pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
+pub(crate) fn run(
+    f: &mut Function,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+) -> Option<(InstId, ValueId, ValueId, ValueId)> {
     use Opcode::*;
     let h = lp.header;
     let pre = lp.preheader?;
@@ -16,27 +20,31 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
         return None;
     };
     let start = f.blocks[pre.index()].last_inst;
-    if lp.blocks.len() != 2
-        || g.preds(back) != [h]
+    let top = f.insts[f.blocks[back.index()].last_inst.index()].op == Jump;
+    let test_bb = if top { h } else { back };
+    let (test, len, enter, exit) = sparse_store::branch(f, test_bb, ICmpPred::Slt)?;
+    let guard = if top { enter } else { h };
+    let checked = guard != back;
+    if lp.blocks.len() != 1 + top as usize + checked as usize
+        || !lp.blocks.contains(&guard)
+        || lp.blocks.contains(&exit)
+        || (top && g.preds(guard) != [h])
+        || (!top && enter != h)
+        || (checked && g.preds(back) != [guard])
         || g.preds(h).len() != 2
         || f.insts[start.index()].op != Jump
-        || [pre, h, back]
+        || [pre, h, guard, back]
             .iter()
             .any(|b| f.blocks[b.index()].region.is_valid())
     {
         return None;
     }
-    let (idx, n, pass, fail) = sparse_store::branch(f, h, ICmpPred::Ult)?;
-    let (next, len, again, exit) = sparse_store::branch(f, back, ICmpPred::Slt)?;
+    let next = if top { incoming(f, def(f, test)?, back)? } else { test };
     let (iv, one) = binary_args(f, next, Add)?;
-    let (size, 64) = const_int_of(f, n)? else {
+    let (size, 64) = const_int_of(f, len)? else {
         return None;
     };
-    if pass != back
-        || again != h
-        || lp.blocks.contains(&fail)
-        || lp.blocks.contains(&exit)
-        || n != len
+    if (top && test != iv)
         || !(2..=1 << 60).contains(&size)
         || const_int_of(f, one)? != (1, 64)
     {
@@ -50,6 +58,19 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
             && const_int_of(f, incoming(f, p, pre)?)? == (init, 64))
             .then_some(())?;
         incoming(f, p, back)
+    };
+    let idx = if checked {
+        let (idx, n, pass, fail) = sparse_store::branch(f, guard, ICmpPred::Ult)?;
+        if pass != back || lp.blocks.contains(&fail) || const_int_of(f, n)? != (size, 64) {
+            return None;
+        }
+        idx
+    } else {
+        f.block_insts(h)
+            .map(|id| f.insts[id.index()])
+            .take_while(|i| i.op == Phi)
+            .find(|i| carried(i.result, 0).is_some())?
+            .result
     };
     let winner = carried(idx, 0)?;
     let choose = def(f, winner)?;
@@ -80,7 +101,7 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
         }
         array_index_8(f, ValueId::new(ptr))
     };
-    let (base, i) = read(new, h).or_else(|| read(new, back))?;
+    let (base, i) = read(new, guard).or_else(|| read(new, back))?;
     if i != iv || read(old, back)? != (base, idx) {
         return None;
     }
@@ -90,7 +111,7 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     {
         return None;
     }
-    for bb in [h, back] {
+    for &bb in &lp.blocks {
         for id in f.block_insts(bb) {
             let inst = f.insts[id.index()];
             if inst.flags != InstFlags::NONE
@@ -103,6 +124,7 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
                         | ICmp
                         | Select
                         | Branch
+                        | Jump
                         | ConstInt
                         | ConstZero
                 )
@@ -131,11 +153,13 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
         0,
     );
     add_edge(f, key, back, updated);
-    let end = f.blocks[h.index()].last_inst;
-    let guard = ValueId::new(f.inst_raw_operands(&f.insts[end.index()])[0]);
-    let yes = insert_const_int_before(f, end, TypeId::I1, 1);
-    replace_use_in_inst(f, end, guard, yes);
-    Some(())
+    if checked {
+        let end = f.blocks[guard.index()].last_inst;
+        let cond = ValueId::new(f.inst_raw_operands(&f.insts[end.index()])[0]);
+        let yes = insert_const_int_before(f, end, TypeId::I1, 1);
+        replace_use_in_inst(f, end, cond, yes);
+    }
+    Some((InstId::new(f.values[key.index()].def), key, seed, updated))
 }
 
 // Clamped neighbor windows have an interior case with a center seed

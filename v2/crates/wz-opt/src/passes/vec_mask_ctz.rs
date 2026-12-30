@@ -406,6 +406,7 @@ fn match_join_eq16_branch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_plan_join_thread(
     func: &Function,
     cfg: &CfgInfo,
