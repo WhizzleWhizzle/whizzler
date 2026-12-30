@@ -197,7 +197,7 @@ pub(super) fn sink_conditional_loads(
             || !dom.dominates(def_bb, target)
             || loops.loop_depth(target) > loops.loop_depth(def_bb)
             || !is_non_eh_block(func, target)
-            || conditional_sink_hops(def_bb, target, cfg, dom, &no_calls).is_none()
+            || conditional_sink_hops(func, def_bb, target, cfg, dom, &no_calls).is_none()
             || !is_quiet_chain(func, cfg, def_bb, target)
         {
             continue;

@@ -96,7 +96,7 @@ pub(super) fn split_global_addresses(
                 && dom.dominates(def_bb, bb)
                 && loops.loop_depth(bb) <= depth
                 && is_non_eh_block(func, bb)
-                && conditional_sink_hops(def_bb, bb, cfg, dom, &no_calls).is_some()
+                && conditional_sink_hops(func, def_bb, bb, cfg, dom, &no_calls).is_some()
         };
         if !blocks.iter().all(|&bb| is_conditional(bb)) {
             continue;
