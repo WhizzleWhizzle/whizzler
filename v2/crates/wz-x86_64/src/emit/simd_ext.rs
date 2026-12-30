@@ -1844,3 +1844,22 @@ pub(super) fn try_emit_vec_insert_lane_fp_v128(
         _ => Ok(false),
     }
 }
+
+/// Emits 128-bit `F32`/`F64` vector square root using VEX `vsqrtps`/`vsqrtpd` when AVX is
+/// enabled (avoiding legacy SSE-to-AVX transition penalties inside `.__wz_v3` functions).
+pub(super) fn emit_vec_sqrt_v128(
+    asm: &mut Assembler,
+    lane: LaneType,
+    dst: VecReg,
+    src: VecReg,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    match (lane, f.supports_avx()) {
+        (LaneType::F32, true) => asm.vsqrtps(VecWidth::V128, dst, VecRm::Reg(src))?,
+        (LaneType::F32, false) => asm.sqrtps(dst, VecRm::Reg(src))?,
+        (LaneType::F64, true) => asm.vsqrtpd(VecWidth::V128, dst, VecRm::Reg(src))?,
+        (LaneType::F64, false) => asm.sqrtpd(dst, VecRm::Reg(src))?,
+        _ => return Err(CodegenError::unsupported("v128 vector sqrt lane")),
+    }
+    Ok(())
+}

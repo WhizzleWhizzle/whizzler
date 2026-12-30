@@ -902,60 +902,7 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
                 return Ok(());
             }
         }
-        let k = c.trailing_zeros();
-        let odd = c >> k;
-        if let Some(scale) = match odd {
-            3 => Some(Scale::S2),
-            5 => Some(Scale::S4),
-            9 => Some(Scale::S8),
-            _ => None,
-        } && k <= 60
-        {
-            if k == 0 {
-                ctx.vcode.push_inst(
-                    MKind::LeaMem {
-                        addr: VAddr::BaseIndexDisp {
-                            base_op: 0,
-                            index_op: 1,
-                            scale,
-                            disp: 0,
-                            seg: None,
-                        },
-                    },
-                    &[use_any(lhs), use_any(lhs), def_any(dst)],
-                );
-                ctx.vcode.set_lea_remat(
-                    dst,
-                    crate::vcode::LeaRematDesc {
-                        base: Some(lhs),
-                        index: lhs,
-                        scale,
-                        disp: 0,
-                    },
-                );
-            } else {
-                let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
-                ctx.vcode.push_inst(
-                    MKind::LeaMem {
-                        addr: VAddr::BaseIndexDisp {
-                            base_op: 0,
-                            index_op: 1,
-                            scale,
-                            disp: 0,
-                            seg: None,
-                        },
-                    },
-                    &[use_any(lhs), use_any(lhs), def_any(tmp)],
-                );
-                ctx.vcode.push_inst(
-                    MKind::AluRI {
-                        op: AluOp::Shl,
-                        size: GprSize::B64,
-                        imm: k as i32,
-                    },
-                    &[use_any(tmp), def_tied(dst, 0)],
-                );
-            }
+        if scalar_i1::try_lower_const_mul64(ctx, lhs, c, dst) {
             return Ok(());
         }
     }

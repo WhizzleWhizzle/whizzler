@@ -85,8 +85,16 @@ fn operands(f: &Function, i: Inst) -> Option<(ValueId, f64, f64)> {
     Some((x, h, l))
 }
 
+pub(super) fn has_candidate(f: &Function) -> bool {
+    f.insts.iter().enumerate().any(|(n, &i)| {
+        i.op == Opcode::FDiv && f.inst_links[n].block.is_valid() && operands(f, i).is_some()
+    })
+}
+
 pub(super) fn run(f: &mut Function) -> bool {
     let mut changed = false;
+    let entry_pos = f.blocks.first().map(|b| b.last_inst).filter(|i| i.is_valid());
+    let mut hoisted: FxHashMap<u64, ValueId> = FxHashMap::default();
     for n in 0..f.insts.len() {
         let i = f.insts[n];
         if i.op != Opcode::FDiv || !f.inst_links[n].block.is_valid() {
@@ -96,8 +104,26 @@ pub(super) fn run(f: &mut Function) -> bool {
             continue;
         };
         let id = InstId::new(n as u32);
-        let h = factor(f, id, h);
-        let l = factor(f, id, l);
+        let cur_bb = f.inst_links[n].block;
+        let const_pos = if cur_bb != BlockId::new(0) {
+            entry_pos.unwrap_or(id)
+        } else {
+            id
+        };
+        let h = if const_pos != id {
+            *hoisted
+                .entry(h.to_bits())
+                .or_insert_with(|| factor(f, const_pos, h))
+        } else {
+            factor(f, id, h)
+        };
+        let l = if const_pos != id {
+            *hoisted
+                .entry(l.to_bits())
+                .or_insert_with(|| factor(f, const_pos, l))
+        } else {
+            factor(f, id, l)
+        };
         let prod = before(f, id, Opcode::FMul, F, &[x.raw(), h.raw()], 0);
         let (ops_start, ops_len) = f.push_operands(&[x.raw(), l.raw(), prod.raw()]);
         f.insts[n] = Inst {

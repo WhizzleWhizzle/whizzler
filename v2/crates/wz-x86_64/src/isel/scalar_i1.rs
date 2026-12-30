@@ -605,6 +605,108 @@ pub(super) fn lower_i128_mul(
     }
 }
 
+/// Strength-reduces 64-bit constant integer multiplies into `lea` or `shl`+`add`/`sub`:
+/// - `odd in {3, 5, 9}` (with optional power-of-two scale `2^k`): `lea` (+ `shl`).
+/// - `2^m + 1` (`m in 4..=62`, e.g. `65537`) -> `(x << m) + x` (2 cycles, off port-1 imul).
+/// - `2^m - 1` (`m in 3..=62`, e.g. `0x7fffffff`) -> `(x << m) - x` (2 cycles, off port-1 imul).
+pub(super) fn try_lower_const_mul64(
+    ctx: &mut LowerCtx<'_>,
+    lhs: VReg,
+    c: u128,
+    dst: VReg,
+) -> bool {
+    use crate::enc::regs::Scale;
+    use crate::vcode::VAddr;
+    let c64 = c as u64;
+    let k = c64.trailing_zeros();
+    let odd = c64 >> k;
+    if let Some(scale) = match odd {
+        3 => Some(Scale::S2),
+        5 => Some(Scale::S4),
+        9 => Some(Scale::S8),
+        _ => None,
+    } && k <= 60
+    {
+        if k == 0 {
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::BaseIndexDisp {
+                        base_op: 0,
+                        index_op: 1,
+                        scale,
+                        disp: 0,
+                        seg: None,
+                    },
+                },
+                &[use_any(lhs), use_any(lhs), def_any(dst)],
+            );
+            ctx.vcode.set_lea_remat(
+                dst,
+                crate::vcode::LeaRematDesc {
+                    base: Some(lhs),
+                    index: lhs,
+                    scale,
+                    disp: 0,
+                },
+            );
+        } else {
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::LeaMem {
+                    addr: VAddr::BaseIndexDisp {
+                        base_op: 0,
+                        index_op: 1,
+                        scale,
+                        disp: 0,
+                        seg: None,
+                    },
+                },
+                &[use_any(lhs), use_any(lhs), def_any(tmp)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRI {
+                    op: AluOp::Shl,
+                    size: GprSize::B64,
+                    imm: k as i32,
+                },
+                &[use_any(tmp), def_tied(dst, 0)],
+            );
+        }
+        return true;
+    }
+    // `x * (2^m + 1) == (x << m) + x`, `x * (2^m - 1) == (x << m) - x` (exact mod 2^64).
+    if k == 0 && c64 >= 7 {
+        let (op, pow) = if (c64 - 1).is_power_of_two() {
+            (AluOp::Add, c64 - 1)
+        } else if c64.checked_add(1).is_some_and(u64::is_power_of_two) {
+            (AluOp::Sub, c64 + 1)
+        } else {
+            return false;
+        };
+        let m = pow.trailing_zeros();
+        if (3..=62).contains(&m) {
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRI {
+                    op: AluOp::Shl,
+                    size: GprSize::B64,
+                    imm: m as i32,
+                },
+                &[use_any(lhs), def_tied(tmp, 0)],
+            );
+            ctx.vcode.push_inst(
+                MKind::AluRR {
+                    op,
+                    size: GprSize::B64,
+                },
+                &[use_any(tmp), use_any(lhs), def_tied(dst, 0)],
+            );
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use wz_ir::{ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId};
@@ -853,6 +955,41 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.kind, MKind::CmovCc { cc: Cc::S, size: GprSize::B64 })),
             "abs(i64) select must lower to neg + cmovs"
+        );
+    }
+
+    #[test]
+    fn const_mul64_strength_reduces_mersenne_and_fermat_constants() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let c_fermat = fb.const_int(TypeId::I64, 65537);
+                let c_mersenne = fb.const_int(TypeId::I64, 0x7fff_ffff);
+                let a = fb.mul(ps[0], c_fermat);
+                let b = fb.mul(a, c_mersenne);
+                fb.ret(&[b]);
+            },
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: AluOp::Shl, size: GprSize::B64, imm: 16 }
+            )),
+            "x * 65537 must lower to (x << 16) + x"
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::AluRI { op: AluOp::Shl, size: GprSize::B64, imm: 31 }
+            )),
+            "x * 0x7fffffff must lower to (x << 31) - x"
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. })),
+            "2^k ± 1 multiplies must avoid imul"
         );
     }
 }

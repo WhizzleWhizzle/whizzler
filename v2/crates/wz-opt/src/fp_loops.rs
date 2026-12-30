@@ -141,6 +141,18 @@ fn has_hw_fma(target: wz_target::TargetSpec) -> bool {
     }
 }
 
+/// Returns true if `f` contains a strict binary64 `FDiv` by `2^k ± 1` eligible for exact FMA
+/// rewriting when compiled for `x86-64-v3` (hardware FMA3).
+pub(crate) fn has_fma_fdiv_candidate(f: &Function) -> bool {
+    fraction::has_candidate(f)
+}
+
+/// Runs FMA3-dependent exact reciprocal rewriting (`x / (2^k ± 1)`) on a cloned `.__wz_v3`
+/// function. Avoids CFG-splitting rewrites here because LICM/block-layout have already run.
+pub(crate) fn run_v3_fma_opts(f: &mut Function, _cfg: &OptPipelineConfig) -> bool {
+    fraction::run(f)
+}
+
 pub(crate) struct FpLoops;
 impl FunctionPass for FpLoops {
     fn name(&self) -> &'static str {
@@ -466,6 +478,17 @@ impl FunctionPass for FpLoops {
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                     && scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
+                if lp.blocks.len() == 3
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && scan::first_match_backward(f, module, graph, lp, cfg.target.target.arch)
+                        .is_some()
                 {
                     f.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);
@@ -825,7 +848,7 @@ impl FpLoops {
             }
             if lp.blocks.len() == 3
                 && allow_loop_expansion(cfg.level, tier, 64, 320)
-                && excluded::transform(f, graph, lp)
+                && excluded::transform(f, graph, lp, cfg.target.target.arch)
             {
                 return Ok(PreservedAnalyses::NONE);
             }
@@ -935,11 +958,17 @@ impl FpLoops {
                 }
                 if lp.blocks.len() == 1
                     && allow_loop_expansion(cfg.level, tiers.tier(lp.header), 64, 512)
-                    && distance::nearest::transform(f, lp)
+                    && distance::nearest::transform(f, lp, cfg.target.target.arch)
                 {
                     return Ok(PreservedAnalyses::NONE);
                 }
-                if distance::nearest::straight_line(f, graph, &lp.blocks, &mut pair_counts) {
+                if distance::nearest::straight_line(
+                    f,
+                    graph,
+                    &lp.blocks,
+                    &mut pair_counts,
+                    cfg.target.target.arch,
+                ) {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }

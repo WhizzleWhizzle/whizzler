@@ -1003,11 +1003,8 @@ fn emit_vec_arith(
                         asm.pxor(dst, VecRm::Reg(VEC_SCRATCH))?;
                     }
                 }
-                (VecArithOp::Sqrt, LaneType::F32, VecWidth::V128) => {
-                    asm.sqrtps(dst, VecRm::Reg(src))?;
-                }
-                (VecArithOp::Sqrt, LaneType::F64, VecWidth::V128) => {
-                    asm.sqrtpd(dst, VecRm::Reg(src))?;
+                (VecArithOp::Sqrt, LaneType::F32 | LaneType::F64, VecWidth::V128) => {
+                    simd_ext::emit_vec_sqrt_v128(asm, lane, dst, src, f)?;
                 }
                 (VecArithOp::Sqrt, LaneType::F32, VecWidth::V256) => {
                     asm.vsqrtps(VecWidth::V256, dst, VecRm::Reg(src))?;

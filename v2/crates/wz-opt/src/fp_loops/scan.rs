@@ -2,7 +2,7 @@
 use super::sparse_store::branch;
 use super::*;
 use crate::analysis::CfgInfo;
-use crate::passes::util::replace_terminator_target;
+use crate::passes::util::{rename_phi_pred, replace_terminator_target};
 use Opcode::*;
 use wz_ir::FunctionBuilder;
 const I: TypeId = TypeId::I64;
@@ -423,7 +423,7 @@ fn cond_implies_nonnull(f: &Function, cond: ValueId, ptr: ValueId, truth: bool, 
 }
 
 fn edge_checks_nonnull(f: &Function, g: &CfgInfo, mut pred: BlockId, mut target: BlockId, ptr: ValueId) -> bool {
-    for _ in 0..4 {
+    for _ in 0..8 {
         let last = f.blocks[pred.index()].last_inst;
         if last.is_valid() {
             let term = f.insts[last.index()];
@@ -806,6 +806,595 @@ pub(super) fn first_match(
     Some(())
 }
 
+/// Vectorizes a 3-block bounded backward `i64` early-exit scan:
+/// `while j >= 0 && a[j] != target { j -= 1; }` (with per-iteration `j < n` bounds check)
+/// on x86-64. Checks `init < n` once in `vguard`, scans backwards 8 elements (`2 x V256_I64`)
+/// per step using `vpcmpgtq`/`vpcmpeqq` + `vmovmskpd` + `clz`, and finishes via an unchecked
+/// backward scalar tail while routing out-of-bounds `init >= n` to the original loop `h`.
+pub(super) fn first_match_backward(
+    f: &mut Function,
+    module: Option<&Module>,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+    arch: wz_target::Arch,
+) -> Option<()> {
+    use crate::passes::util::const_int_of;
+    if arch != wz_target::Arch::X86_64 || lp.blocks.len() != 3 || !lp.children.is_empty() {
+        return None;
+    }
+    let h = lp.header;
+    let &[latch] = lp.latches.as_slice() else {
+        return None;
+    };
+    if latch == h || g.preds(h).len() != 2 {
+        return None;
+    }
+    let &pre = g.preds(h).iter().find(|&&b| b != latch)?;
+    if lp.blocks.contains(&pre) {
+        return None;
+    }
+    let pre_term = f.insts[f.blocks[pre.index()].last_inst.index()];
+    let pre_ok = match pre_term.op {
+        Jump => true,
+        Branch => {
+            let ops = f.inst_raw_operands(&pre_term);
+            if ops.len() != 3 || (ops[1] == h.raw()) == (ops[2] == h.raw()) {
+                false
+            } else {
+                // Idempotency: do not re-vectorize if `pre` is already `vguard` branching to `vcheck`.
+                let sib = BlockId::new(if ops[1] == h.raw() { ops[2] } else { ops[1] });
+                !f.block_insts(sib).take(16).any(|id| {
+                    let i = &f.insts[id.index()];
+                    i.op == VecSplat && f.value_type(i.result) == Some(TypeId::V256_I64)
+                })
+            }
+        }
+        _ => false,
+    };
+    if latch == h
+        || g.preds(h).len() != 2
+        || !pre_ok
+        || lp
+            .blocks
+            .iter()
+            .chain(std::iter::once(&pre))
+            .any(|b| f.blocks[b.index()].region.is_valid())
+    {
+        return None;
+    }
+    // Header `h`: `iv = phi [pre: init], [latch: next]; ok = Ult(iv, n) | Uge(iv, n); br ...`.
+    let h_term = f.insts[f.blocks[h.index()].last_inst.index()];
+    if h_term.op != Branch {
+        return None;
+    }
+    let &[hc, ht, hf] = f.inst_raw_operands(&h_term) else {
+        return None;
+    };
+    let h_cmp = def(f, ValueId::new(hc))?;
+    if h_cmp.op != ICmp || h_cmp.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[ha, hb] = f.inst_raw_operands(&h_cmp) else {
+        return None;
+    };
+    let (ha, hb) = (ValueId::new(ha), ValueId::new(hb));
+    let (t_bb, f_bb) = (BlockId::new(ht), BlockId::new(hf));
+    let (iv_chk, n_val, probe, panic_bb) = match ICmpPred::from_u16(h_cmp.aux)? {
+        ICmpPred::Ult => (ha, hb, t_bb, f_bb),
+        ICmpPred::Uge => (ha, hb, f_bb, t_bb),
+        ICmpPred::Ugt => (hb, ha, t_bb, f_bb),
+        ICmpPred::Ule => (hb, ha, f_bb, t_bb),
+        _ => return None,
+    };
+    let h_non_const: Vec<_> = f
+        .block_insts(h)
+        .map(|id| f.insts[id.index()])
+        .filter(|i| !matches!(i.op, ConstInt | ConstZero))
+        .collect();
+    if !lp.blocks.contains(&probe)
+        || lp.blocks.contains(&panic_bb)
+        || probe == h
+        || probe == latch
+        || g.preds(probe) != [h]
+        || g.preds(latch) != [probe]
+        || h_non_const.len() != 3
+    {
+        return None;
+    }
+    let (n, 64) = const_int_of(f, n_val)? else {
+        return None;
+    };
+    if !(16..=1 << 28).contains(&n) {
+        return None;
+    }
+    let iv = iv_chk;
+    let iv_phi = def(f, iv)?;
+    if iv_phi.op != Phi
+        || iv_phi.ops_len != 4
+        || f.inst_links[f.value_meta(iv)?.def as usize].block != h
+    {
+        return None;
+    }
+    let init = incoming(f, iv_phi, pre)?;
+    let next = incoming(f, iv_phi, latch)?;
+    // Latch: `next = sub(iv, 1)` (or `add(iv, -1)`), `ge = icmp.sge(next, 0)` (or `sgt(next, -1)`),
+    // `br ge, h, exit_neg`.
+    let latch_insts: Vec<_> = f
+        .block_insts(latch)
+        .map(|id| f.insts[id.index()])
+        .filter(|i| !matches!(i.op, ConstInt | ConstZero))
+        .collect();
+    let [step_i, lcmp_i, lbr_i] = latch_insts.as_slice() else {
+        return None;
+    };
+    let wrap_only = |fl: InstFlags| (fl.raw() & !(InstFlags::NSW.raw() | InstFlags::NUW.raw())) == 0;
+    if !wrap_only(step_i.flags)
+        || lcmp_i.flags != InstFlags::NONE
+        || lbr_i.flags != InstFlags::NONE
+        || step_i.result != next
+        || lcmp_i.op != ICmp
+        || lbr_i.op != Branch
+    {
+        return None;
+    }
+    let &[sa, sb] = f.inst_raw_operands(step_i) else {
+        return None;
+    };
+    let (sa, sb) = (ValueId::new(sa), ValueId::new(sb));
+    let is_dec_one = match step_i.op {
+        Sub => sa == iv && const_int_of(f, sb) == Some((1, 64)),
+        Add => {
+            (sa == iv && const_int_of(f, sb).is_some_and(|(c, bits)| bits == 64 && c as u64 == u64::MAX))
+                || (sb == iv && const_int_of(f, sa).is_some_and(|(c, bits)| bits == 64 && c as u64 == u64::MAX))
+        }
+        _ => false,
+    };
+    if !is_dec_one {
+        return None;
+    }
+    let &[lc_a, lc_b] = f.inst_raw_operands(lcmp_i) else {
+        return None;
+    };
+    let &[lbr_c, lbr_t, lbr_f] = f.inst_raw_operands(lbr_i) else {
+        return None;
+    };
+    if lbr_c != lcmp_i.result.raw() {
+        return None;
+    }
+    let (lcont_true, exit_neg) = if BlockId::new(lbr_t) == h && !lp.blocks.contains(&BlockId::new(lbr_f)) {
+        (true, BlockId::new(lbr_f))
+    } else if BlockId::new(lbr_f) == h && !lp.blocks.contains(&BlockId::new(lbr_t)) {
+        (false, BlockId::new(lbr_t))
+    } else {
+        return None;
+    };
+    let mut lpred = ICmpPred::from_u16(lcmp_i.aux)?;
+    let (l_lhs, l_rhs) = (ValueId::new(lc_a), ValueId::new(lc_b));
+    let l_const = if l_lhs == next {
+        l_rhs
+    } else if l_rhs == next {
+        lpred = match lpred {
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            other => other,
+        };
+        l_lhs
+    } else {
+        return None;
+    };
+    if !lcont_true {
+        lpred = match lpred {
+            ICmpPred::Slt => ICmpPred::Sge,
+            ICmpPred::Sle => ICmpPred::Sgt,
+            ICmpPred::Sgt => ICmpPred::Sle,
+            ICmpPred::Sge => ICmpPred::Slt,
+            other => other,
+        };
+    }
+    let is_ge_zero = match (lpred, const_int_of(f, l_const)) {
+        (ICmpPred::Sge, Some((0, 64))) => true,
+        (ICmpPred::Sgt, Some((c, 64))) if c as u64 == u64::MAX => true,
+        _ => false,
+    };
+    if !is_ge_zero {
+        return None;
+    }
+    // Probe: `sh = Shl(iv, 3); ptr = PtrOffset(base, sh); val = Load(ptr, I, 8); cmp; br`.
+    let p_insts: Vec<_> = f
+        .block_insts(probe)
+        .map(|id| f.insts[id.index()])
+        .filter(|i| !matches!(i.op, ConstInt | ConstZero))
+        .collect();
+    let [s_inst, ptr_inst, ld_inst, cmp_inst, br_inst] = p_insts.as_slice() else {
+        return None;
+    };
+    if !wrap_only(s_inst.flags)
+        || !wrap_only(ptr_inst.flags)
+        || ld_inst.flags != InstFlags::NONE
+        || cmp_inst.flags != InstFlags::NONE
+        || br_inst.flags != InstFlags::NONE
+        || !matches!(s_inst.op, Shl | Mul)
+        || ptr_inst.op != PtrOffset
+        || ld_inst.op != Load
+        || ld_inst.aux != 0
+        || f.value_type(ld_inst.result) != Some(I)
+        || cmp_inst.op != ICmp
+        || br_inst.op != Branch
+    {
+        return None;
+    }
+    let &[br_c, br_t, br_f] = f.inst_raw_operands(br_inst) else {
+        return None;
+    };
+    if br_c != cmp_inst.result.raw() {
+        return None;
+    }
+    let (cont_on_true, exit_hit) = if BlockId::new(br_t) == latch && !lp.blocks.contains(&BlockId::new(br_f)) {
+        (true, BlockId::new(br_f))
+    } else if BlockId::new(br_f) == latch && !lp.blocks.contains(&BlockId::new(br_t)) {
+        (false, BlockId::new(br_t))
+    } else {
+        return None;
+    };
+    let &[ld_ptr, 8] = f.inst_raw_operands(ld_inst) else {
+        return None;
+    };
+    if ld_ptr != ptr_inst.result.raw() {
+        return None;
+    }
+    let &[p_base, p_off] = f.inst_raw_operands(ptr_inst) else {
+        return None;
+    };
+    if p_off != s_inst.result.raw() {
+        return None;
+    }
+    let &[sh_a, sh_b] = f.inst_raw_operands(s_inst) else {
+        return None;
+    };
+    let (sh_a, sh_b) = (ValueId::new(sh_a), ValueId::new(sh_b));
+    let scale_ok = match s_inst.op {
+        Shl => sh_a == iv && const_int_of(f, sh_b) == Some((3, 64)),
+        Mul => {
+            (sh_a == iv && const_int_of(f, sh_b) == Some((8, 64)))
+                || (sh_b == iv && const_int_of(f, sh_a) == Some((8, 64)))
+        }
+        _ => false,
+    };
+    if !scale_ok {
+        return None;
+    }
+    let base = ValueId::new(p_base);
+    let &[ca, cb] = f.inst_raw_operands(cmp_inst) else {
+        return None;
+    };
+    let raw_pred = ICmpPred::from_u16(cmp_inst.aux)?;
+    let (target, mut cont_pred) = if ca == ld_inst.result.raw() {
+        (ValueId::new(cb), raw_pred)
+    } else if cb == ld_inst.result.raw() {
+        let swapped = match raw_pred {
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            other => other,
+        };
+        (ValueId::new(ca), swapped)
+    } else {
+        return None;
+    };
+    if !cont_on_true {
+        cont_pred = match cont_pred {
+            ICmpPred::Eq => ICmpPred::Ne,
+            ICmpPred::Ne => ICmpPred::Eq,
+            ICmpPred::Slt => ICmpPred::Sge,
+            ICmpPred::Sle => ICmpPred::Sgt,
+            ICmpPred::Sgt => ICmpPred::Sle,
+            ICmpPred::Sge => ICmpPred::Slt,
+            other => other,
+        };
+    }
+    let (vec_pred, lhs_is_vec, want_mask): (ICmpPred, bool, u128) = match cont_pred {
+        ICmpPred::Slt => (ICmpPred::Sgt, false, 0xF),
+        ICmpPred::Sgt => (ICmpPred::Sgt, true, 0xF),
+        ICmpPred::Sge => (ICmpPred::Sgt, false, 0x0),
+        ICmpPred::Sle => (ICmpPred::Sgt, true, 0x0),
+        ICmpPred::Eq => (ICmpPred::Eq, true, 0xF),
+        ICmpPred::Ne => (ICmpPred::Eq, true, 0x0),
+        _ => return None,
+    };
+    let invariant = |v: ValueId| {
+        f.value_meta(v).is_some_and(|m| {
+            m.flags.contains(ValueFlags::IS_PARAM)
+                || !lp.blocks.contains(&f.inst_links[m.def as usize].block)
+        })
+    };
+    if !invariant(base) || !invariant(target) || f.value_type(target) != Some(I) {
+        return None;
+    }
+    let needed_bytes = u64::try_from(n).ok()?.checked_mul(8)?;
+    if proven_readable_bytes(f, module, g, base) < needed_bytes {
+        return None;
+    }
+    if f.blocks[exit_hit.index()].region.is_valid() || f.blocks[exit_neg.index()].region.is_valid() {
+        return None;
+    }
+    // Verify every value defined inside `lp` is only consumed outside `lp` either:
+    // (a) via Phis in `exit_hit` (from `probe`) / `exit_neg` (from `latch`), OR
+    // (b) directly in blocks dominated by `exit_hit` (when `g.preds(exit_hit) == [probe]`,
+    //     for `iv`, `s_inst.result`, `ptr_inst.result`, `ld_inst.result`) or dominated by
+    //     `exit_neg` (when `g.preds(exit_neg) == [latch]`, for `iv` / `next`), in which case
+    //     we insert LCSSA Phis at `exit_hit` / `exit_neg` so our fast path merges cleanly.
+    let mut exit_hit_phis: Vec<(InstId, ValueId)> = Vec::new();
+    let mut exit_neg_phis: Vec<(InstId, ValueId)> = Vec::new();
+    let mut phi_set = FxHashSet::default();
+    let sh_val = s_inst.result;
+    let ptr_val = ptr_inst.result;
+    let ld_val = ld_inst.result;
+    let hit_ok = |v: ValueId| v == iv || v == sh_val || v == ptr_val || v == ld_val || invariant(v);
+    let neg_ok = |v: ValueId| v == next || v == iv || invariant(v);
+    for id in f.block_insts(exit_hit) {
+        let ins = f.insts[id.index()];
+        if ins.op != Phi {
+            break;
+        }
+        let inc = incoming(f, ins, probe)?;
+        if !hit_ok(inc) {
+            return None;
+        }
+        exit_hit_phis.push((id, inc));
+        phi_set.insert(id);
+    }
+    for id in f.block_insts(exit_neg) {
+        let ins = f.insts[id.index()];
+        if ins.op != Phi {
+            break;
+        }
+        let inc = incoming(f, ins, latch)?;
+        if !neg_ok(inc) {
+            return None;
+        }
+        exit_neg_phis.push((id, inc));
+        phi_set.insert(id);
+    }
+    let dom = crate::analysis::DomTree::compute(f, g);
+    let hit_solo = g.preds(exit_hit) == [probe];
+    let neg_solo = g.preds(exit_neg) == [latch];
+    let mut direct_hit: Vec<ValueId> = Vec::new();
+    let mut direct_neg: Vec<ValueId> = Vec::new();
+    let mut outside_hit_users: Vec<InstId> = Vec::new();
+    let mut outside_neg_users: Vec<InstId> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        if lp.blocks.contains(&bb) {
+            continue;
+        }
+        let dom_hit = hit_solo && dom.dominates(exit_hit, bb);
+        let dom_neg = neg_solo && dom.dominates(exit_neg, bb);
+        for id in f.block_insts(bb) {
+            if phi_set.contains(&id) {
+                continue;
+            }
+            let mut escapes = false;
+            let mut uses_hit = false;
+            let mut uses_neg = false;
+            for_each_inst_value_use(f, &f.insts[id.index()], |v| {
+                if !invariant(v) {
+                    if dom_hit && hit_ok(v) {
+                        if !direct_hit.contains(&v) {
+                            direct_hit.push(v);
+                        }
+                        uses_hit = true;
+                    } else if dom_neg && neg_ok(v) {
+                        if !direct_neg.contains(&v) {
+                            direct_neg.push(v);
+                        }
+                        uses_neg = true;
+                    } else {
+                        escapes = true;
+                    }
+                }
+            });
+            if escapes {
+                return None;
+            }
+            if uses_hit {
+                outside_hit_users.push(id);
+            }
+            if uses_neg {
+                outside_neg_users.push(id);
+            }
+        }
+    }
+
+    let [vguard, vcheck, vloop, vstep, vhit, fast_scalar, fast_latch] =
+        std::array::from_fn(|_| f.create_block());
+    replace_terminator_target(f, pre, h, vguard);
+    rename_phi_pred(f, h, pre, vguard);
+
+    let (f_iv, f_off, f_ptr, f_val, f_next) = {
+        let mut b = FunctionBuilder::new(f);
+        b.switch_to_block(vguard);
+        let n_c = b.const_int(I, n);
+        let in_bounds = b.icmp(ICmpPred::Ult, init, n_c);
+        b.branch(in_bounds, vcheck, h);
+        b.set_branch_weight(vguard, 64, 1);
+
+        b.switch_to_block(vcheck);
+        let eight = b.const_int(I, 8);
+        let seven = b.const_int(I, 7);
+        let three = b.const_int(I, 3);
+        let thirty_two = b.const_int(I, 32);
+        let one = b.const_int(I, 1);
+        let zero = b.const_int(I, 0);
+        let want = b.const_int(TypeId::I32, want_mask);
+        let can_vec = b.icmp(ICmpPred::Uge, init, eight);
+        let splat = b.vec_splat(target, TypeId::V256_I64);
+        b.branch(can_vec, vloop, fast_scalar);
+
+        // 8-element (`2 x V256_I64`) backward scan over `[vpos - 7 ..= vpos]`.
+        // Invariant: `8 <= vpos < n`, so `vpos - 7 >= 1` and `vpos - 8 >= 0`.
+        b.switch_to_block(vloop);
+        let (vpos_phi, vpos) = b.phi(I, &[(vcheck, init)]);
+        let lo_idx = b.sub(vpos, seven);
+        let off = b.binop(Shl, InstFlags::NONE, lo_idx, three);
+        let ptr0 = b.ptr_offset(base, off);
+        let ptr1 = b.ptr_offset(ptr0, thirty_two);
+        let chunk0 = b.load(ptr0, TypeId::V256_I64, 8);
+        let chunk1 = b.load(ptr1, TypeId::V256_I64, 8);
+        let (va0, vb0, va1, vb1) = if lhs_is_vec {
+            (chunk0, splat, chunk1, splat)
+        } else {
+            (splat, chunk0, splat, chunk1)
+        };
+        let cmp0 = b.icmp(vec_pred, va0, vb0);
+        let cmp1 = b.icmp(vec_pred, va1, vb1);
+        let comb_op = if want_mask == 0xF { And } else { Or };
+        let comb = b.binop(comb_op, InstFlags::NONE, cmp0, cmp1);
+        let mask = b.vec_movemask(comb, TypeId::I32);
+        let all_cont = b.icmp(ICmpPred::Eq, mask, want);
+        b.branch(all_cont, vstep, vhit);
+
+        b.switch_to_block(vstep);
+        let vnext = b.sub(vpos, eight);
+        b.add_phi_incoming(vpos_phi, vstep, vnext);
+        let more_vec = b.icmp(ICmpPred::Uge, vnext, eight);
+        b.branch(more_vec, vloop, fast_scalar);
+
+        // Exact highest matching lane in `[vpos - 7 ..= vpos]`: bit 7 is `vpos`, bit 0 is `vpos - 7`,
+        // so `delta = clz(m8) - 24` gives `hit_pos = vpos - delta`.
+        b.switch_to_block(vhit);
+        let m0 = b.vec_movemask(cmp0, TypeId::I32);
+        let m1 = b.vec_movemask(cmp1, TypeId::I32);
+        let (e0, e1) = if want_mask == 0xF {
+            (
+                b.binop(Xor, InstFlags::NONE, m0, want),
+                b.binop(Xor, InstFlags::NONE, m1, want),
+            )
+        } else {
+            (m0, m1)
+        };
+        let four32 = b.const_int(TypeId::I32, 4);
+        let e1_hi = b.binop(Shl, InstFlags::NONE, e1, four32);
+        let m8 = b.binop(Or, InstFlags::NONE, e0, e1_hi);
+        let lz = b.unop(Clz, InstFlags::NONE, m8);
+        let c24 = b.const_int(TypeId::I32, 24);
+        let delta32 = b.sub(lz, c24);
+        let delta64 = b.cast(ZExt, delta32, I);
+        let hit_pos = b.sub(vpos, delta64);
+        b.jump(fast_scalar);
+
+        // Unchecked backward scalar tail (`0 <= f_iv < n` is proven; zero bounds check!).
+        b.switch_to_block(fast_scalar);
+        let (f_iv_phi, f_iv) = b.phi(I, &[(vcheck, init), (vstep, vnext), (vhit, hit_pos)]);
+        let f_off = b.binop(Shl, InstFlags::NONE, f_iv, three);
+        let f_ptr = b.ptr_offset(base, f_off);
+        let f_val = b.load(f_ptr, I, 8);
+        let f_cont = b.icmp(cont_pred, f_val, target);
+        b.branch(f_cont, fast_latch, exit_hit);
+
+        b.switch_to_block(fast_latch);
+        let f_next = b.sub(f_iv, one);
+        b.add_phi_incoming(f_iv_phi, fast_latch, f_next);
+        let f_more = b.icmp(ICmpPred::Sge, f_next, zero);
+        b.branch(f_more, fast_scalar, exit_neg);
+
+        for (pid, inc) in exit_hit_phis {
+            let mapped = if inc == iv {
+                f_iv
+            } else if inc == sh_val {
+                f_off
+            } else if inc == ptr_val {
+                f_ptr
+            } else if inc == ld_val {
+                f_val
+            } else {
+                inc
+            };
+            b.add_phi_incoming(pid, fast_scalar, mapped);
+        }
+        for (pid, inc) in exit_neg_phis {
+            let mapped = if inc == next {
+                f_next
+            } else if inc == iv {
+                f_iv
+            } else {
+                inc
+            };
+            b.add_phi_incoming(pid, fast_latch, mapped);
+        }
+        (f_iv, f_off, f_ptr, f_val, f_next)
+    };
+    let map_hit = |inc: ValueId| -> ValueId {
+        if inc == iv {
+            f_iv
+        } else if inc == sh_val {
+            f_off
+        } else if inc == ptr_val {
+            f_ptr
+        } else if inc == ld_val {
+            f_val
+        } else {
+            inc
+        }
+    };
+    let map_neg = |inc: ValueId| -> ValueId {
+        if inc == next {
+            f_next
+        } else if inc == iv {
+            f_iv
+        } else {
+            inc
+        }
+    };
+    if !direct_hit.is_empty() {
+        let top = f.blocks[exit_hit.index()].first_inst;
+        let mut repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        for v in direct_hit {
+            let ty = f.value_type(v).unwrap_or(I);
+            let mv = map_hit(v);
+            let lcssa = before(
+                f,
+                top,
+                Phi,
+                ty,
+                &[probe.raw(), v.raw(), fast_scalar.raw(), mv.raw()],
+                0,
+            );
+            repl.insert(v, lcssa);
+        }
+        for uid in outside_hit_users {
+            for (&old, &new) in &repl {
+                crate::passes::util::replace_use_in_inst(f, uid, old, new);
+            }
+        }
+    }
+    if !direct_neg.is_empty() {
+        let top = f.blocks[exit_neg.index()].first_inst;
+        let mut repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+        for v in direct_neg {
+            let ty = f.value_type(v).unwrap_or(I);
+            let mv = map_neg(v);
+            let lcssa = before(
+                f,
+                top,
+                Phi,
+                ty,
+                &[latch.raw(), v.raw(), fast_latch.raw(), mv.raw()],
+                0,
+            );
+            repl.insert(v, lcssa);
+        }
+        for uid in outside_neg_users {
+            for (&old, &new) in &repl {
+                crate::passes::util::replace_use_in_inst(f, uid, old, new);
+            }
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,5 +1541,192 @@ mod tests {
         let bad_f = m.defined_func(f_bad).unwrap();
         let bad_cfg = CfgInfo::compute(bad_f);
         assert_eq!(proven_readable_bytes(bad_f, Some(&m), &bad_cfg, bad_base), 0);
+    }
+
+    #[test]
+    fn first_match_backward_vectorizes_bounded_scan_with_exact_parity_and_panic_boundary() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "find_zero_back",
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, hdr, probe, latch, exit_bb, oob] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let slot = b.create_slot(32 * 8, 8);
+            let base = b.addr_of_slot(slot);
+            let zero = b.const_int(I, 0);
+            let one = b.const_int(I, 1);
+            let three = b.const_int(I, 3);
+            let n = b.const_int(I, 32);
+            let neg99 = b.const_int(I, (-99i64) as u64 as u128);
+            for k in 0..32u64 {
+                let off = b.const_int(I, u128::from(k * 8));
+                let p = b.ptr_offset(base, off);
+                let v = b.const_int(I, if k == 3 || k == 14 || k == 29 { 0 } else { 7 });
+                b.store(p, v, 8);
+            }
+            let init = b.param(0);
+            let enter = b.icmp(ICmpPred::Sge, init, zero);
+            b.branch(enter, hdr, exit_bb);
+
+            b.switch_to_block(hdr);
+            let (iv_phi, iv) = b.phi(I, &[(entry, init)]);
+            let inb = b.icmp(ICmpPred::Ult, iv, n);
+            b.branch(inb, probe, oob);
+
+            b.switch_to_block(probe);
+            let sh = b.binop(Shl, InstFlags::NONE, iv, three);
+            let ptr = b.ptr_offset(base, sh);
+            let val = b.load(ptr, I, 8);
+            let ne = b.icmp(ICmpPred::Ne, val, b.param(1));
+            b.branch(ne, latch, exit_bb);
+
+            b.switch_to_block(latch);
+            let next = b.sub(iv, one);
+            b.add_phi_incoming(iv_phi, latch, next);
+            let ge = b.icmp(ICmpPred::Sge, next, zero);
+            b.branch(ge, hdr, exit_bb);
+
+            b.switch_to_block(exit_bb);
+            let (_, res) = b.phi(I, &[(entry, init), (probe, iv), (latch, next)]);
+            b.ret(&[res]);
+
+            b.switch_to_block(oob);
+            b.ret(&[neg99]);
+            b.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut after = m.clone();
+        {
+            let f = after.defined_func_mut(fid).unwrap();
+            let g = CfgInfo::compute(f);
+            let dom = DomTree::compute(f, &g);
+            let loops = LoopForest::compute(f, &g, &dom);
+            assert!(
+                first_match_backward(f, None, &g, &loops.loops[0], wz_target::Arch::X86_64)
+                    .is_some()
+            );
+            f.recompute_cfg();
+        }
+        verify_module(&after).unwrap();
+        // Idempotent on second run.
+        {
+            let f = after.defined_func_mut(fid).unwrap();
+            let g = CfgInfo::compute(f);
+            let dom = DomTree::compute(f, &g);
+            let loops = LoopForest::compute(f, &g, &dom);
+            assert!(loops.loops.iter().all(|lp| {
+                first_match_backward(f, None, &g, lp, wz_target::Arch::X86_64).is_none()
+            }));
+        }
+        for start in [-1i64, 0, 1, 2, 3, 4, 7, 8, 9, 13, 14, 15, 22, 28, 29, 30, 31, 32] {
+            for target_v in [0i64, 99] {
+                diff_check_module(
+                    &m,
+                    &after,
+                    fid,
+                    &[InterpValue::i64(start), InterpValue::i64(target_v)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn first_match_backward_inserts_lcssa_phi_for_direct_hit_store() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "claim_latest_slot",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, hdr, probe, latch, hit, done, oob] =
+                std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let slot = b.create_slot(32 * 8, 8);
+            let base = b.addr_of_slot(slot);
+            let zero = b.const_int(I, 0);
+            let one = b.const_int(I, 1);
+            let three = b.const_int(I, 3);
+            let n = b.const_int(I, 32);
+            let mark = b.const_int(I, 42);
+            let neg99 = b.const_int(I, (-99i64) as u64 as u128);
+            for k in 0..32u64 {
+                let off = b.const_int(I, u128::from(k * 8));
+                let p = b.ptr_offset(base, off);
+                let v = b.const_int(I, if k == 2 || k == 19 { 0 } else { 1 });
+                b.store(p, v, 8);
+            }
+            let init = b.param(0);
+            let enter = b.icmp(ICmpPred::Sge, init, zero);
+            b.branch(enter, hdr, done);
+
+            b.switch_to_block(hdr);
+            let (iv_phi, iv) = b.phi(I, &[(entry, init)]);
+            let oob_chk = b.icmp(ICmpPred::Uge, iv, n);
+            b.branch(oob_chk, oob, probe);
+
+            b.switch_to_block(probe);
+            let sh = b.binop(
+                Shl,
+                InstFlags(InstFlags::NUW.raw() | InstFlags::NSW.raw()),
+                iv,
+                three,
+            );
+            let ptr = b.ptr_offset(base, sh);
+            let val = b.load(ptr, I, 8);
+            let ne = b.icmp(ICmpPred::Ne, val, zero);
+            b.branch(ne, latch, hit);
+
+            b.switch_to_block(latch);
+            let next = b.binop(Sub, InstFlags::NSW, iv, one);
+            b.add_phi_incoming(iv_phi, latch, next);
+            let ge = b.icmp(ICmpPred::Sge, next, zero);
+            b.branch(ge, hdr, done);
+
+            // `hit` uses `ptr` and `iv` directly without a Phi (matching `job_deadlines`).
+            b.switch_to_block(hit);
+            b.store(ptr, mark, 8);
+            let bonus = b.add(iv, mark);
+            b.jump(done);
+
+            b.switch_to_block(done);
+            let (_, res) = b.phi(I, &[(entry, zero), (latch, zero), (hit, bonus)]);
+            b.ret(&[res]);
+
+            b.switch_to_block(oob);
+            b.ret(&[neg99]);
+            b.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut after = m.clone();
+        {
+            let f = after.defined_func_mut(fid).unwrap();
+            let g = CfgInfo::compute(f);
+            let dom = DomTree::compute(f, &g);
+            let loops = LoopForest::compute(f, &g, &dom);
+            assert!(
+                first_match_backward(f, None, &g, &loops.loops[0], wz_target::Arch::X86_64)
+                    .is_some()
+            );
+            f.recompute_cfg();
+        }
+        verify_module(&after).unwrap();
+        for start in [-1i64, 0, 1, 2, 3, 10, 18, 19, 20, 27, 31, 32] {
+            diff_check_module(&m, &after, fid, &[InterpValue::i64(start)], InterpConfig::default())
+                .unwrap();
+        }
     }
 }

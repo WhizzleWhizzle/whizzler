@@ -84,7 +84,7 @@ fn func_benefits_from_late_v3(func: &Function) -> bool {
             }
         }
     }
-    false
+    crate::pipeline::fp_loops::has_fma_fdiv_candidate(func)
 }
 
 impl ModulePass for MultiversionX86PostFpPass {
@@ -153,6 +153,11 @@ impl ModulePass for MultiversionX86PostFpPass {
             v3_fn.meta.address_significant = false;
             v3_fn.meta.no_inline = true;
             v3_fn.meta.target_features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
+            // Run FMA3-dependent exact reciprocal/scale optimizations on the `v3` clone
+            // (baseline SSE2 fallback keeps hardware `FDiv` for bit-exact IEEE-754 parity).
+            if crate::pipeline::fp_loops::run_v3_fma_opts(&mut v3_fn, cfg) {
+                v3_fn.recompute_cfg();
+            }
             // Keep direct self-recursion inside the `v3` clone without re-dispatching.
             for cd in &mut v3_fn.aux_calls {
                 if cd.target == CallTarget::Direct(orig_fid) {
