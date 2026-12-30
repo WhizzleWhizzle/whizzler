@@ -15,6 +15,8 @@ use wz_ir::{
 mod aligned_groups;
 #[path = "fp_loops/arg_extrema.rs"]
 mod arg_extrema;
+#[path = "fp_loops/argmin_unroll.rs"]
+mod argmin_unroll;
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
 #[path = "fp_loops/bit_iters.rs"]
@@ -723,6 +725,14 @@ impl FpLoops {
                 }
             }
             if rare_extremum::run(f, graph, loops, tiers, cfg) {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                changed = true;
+            }
+        }
+        if cfg.target.target.arch == wz_target::Arch::X86_64 {
+            let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if argmin_unroll::run(f, graph, dom, loops, tiers, cfg) {
                 f.recompute_cfg();
                 analyses.invalidate(PreservedAnalyses::NONE);
                 changed = true;

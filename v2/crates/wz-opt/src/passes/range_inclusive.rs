@@ -1718,7 +1718,7 @@ mod tests {
             let c2 = fb.const_int(TypeId::I64, 2);
             let c3 = fb.const_int(TypeId::I64, 3);
             let c384 = fb.const_int(TypeId::I64, 384);
-            let c385 = fb.const_int(TypeId::I64, 385);
+            let c383 = fb.const_int(TypeId::I64, 383);
             fb.jump(hdr);
             fb.switch_to_block(hdr);
             let (k_id, k) = fb.phi(TypeId::I64, &[(entry, c0)]);
@@ -1738,7 +1738,7 @@ mod tests {
             let ok3 = fb.icmp(ICmpPred::Ult, i3, c384);
             fb.branch(ok3, b3, panic_bb);
             fb.switch_to_block(b3);
-            let ok_unaligned = fb.icmp(ICmpPred::Ult, i3, c385);
+            let ok_unaligned = fb.icmp(ICmpPred::Ult, i3, c383);
             fb.branch(ok_unaligned, latch, panic_bb);
             fb.switch_to_block(latch);
             let acc2 = fb.add(acc, i3);

@@ -21,6 +21,8 @@ pub mod seh;
 pub mod simd;
 pub mod unwind;
 pub mod vcode;
+#[path = "isel/vcode_hoist.rs"]
+pub(crate) mod vcode_hoist;
 pub mod vec_legalize;
 
 use core::cmp::Reverse;
@@ -976,7 +978,10 @@ fn compile_one(
     alloc: &mut AllocOutput,
     external_const_pool: bool,
 ) -> Result<CompiledOne, CodegenError> {
-    let lowered = lower_function(mi, f)?;
+    let mut lowered = lower_function(mi, f)?;
+    if f.meta.opt_level.is_optimized() {
+        vcode_hoist::hoist_loop_movabs(&mut lowered.vcode);
+    }
     let cc = lowered.func_abi.calling_conv;
     let env = regs::env_for_func(lowered.abi, cc, lowered.features, lowered.force_fp);
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)

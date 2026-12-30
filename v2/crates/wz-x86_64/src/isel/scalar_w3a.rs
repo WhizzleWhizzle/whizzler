@@ -1722,10 +1722,12 @@ pub(super) fn try_lower_magic_div_rem(
         );
         t = next;
     }
+    // Extract the sign bit before `sar` so `shr` and `sar` execute in parallel (preserving
+    // exact sign-bit parity since arithmetic right shift leaves bit `bits - 1` unchanged).
+    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     if s > 0 {
         t = emit_alu_ri(ctx, AluOp::Sar, size, t, s as i32);
     }
-    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     let q = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::AluRR {

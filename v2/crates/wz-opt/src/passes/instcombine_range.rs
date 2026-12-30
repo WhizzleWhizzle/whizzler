@@ -22,6 +22,7 @@ use super::{def_inst_id, replace_uses_dominated_by, sign_extend_u128};
 
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;
+    changed |= fold_const_fp_bitcasts(func);
     changed |= fold_dom_srem_sdiv_pow2(func);
     changed |= fold_select_neg_sge_zero_dom(func);
     changed |= fold_dom_icmp_branch_const(func);
@@ -29,6 +30,37 @@ pub(super) fn run(func: &mut Function) -> bool {
     changed |= factor_common_binop_across_select(func);
     changed |= reassociate_loop_minmax_and_sink_phi_load(func);
     changed
+}
+
+fn fold_const_fp_bitcasts(func: &mut Function) -> bool {
+    let (mut repl, mut dead) = (FxHashMap::default(), Vec::new());
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)).collect::<Vec<_>>() {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Bitcast || !inst.result.is_valid() { continue; }
+            let Some(dst_ty) = func.value_type(inst.result) else { continue };
+            let Some(&sraw) = func.inst_raw_operands(&inst).first() else { continue };
+            let src = ValueId::new(sraw);
+            let Some((st, (_, si))) = func.value_type(src).zip(def_inst_id(func, src)) else { continue };
+            if !matches!((st, dst_ty), (TypeId::F16, TypeId::I16) | (TypeId::F32, TypeId::I32) | (TypeId::F64, TypeId::I64)) {
+                continue;
+            }
+            let bits = match si.op {
+                Opcode::ConstZero => 0u128,
+                Opcode::ConstFloat => match func.aux_consts.get(si.ops_start as usize) {
+                    Some(wz_ir::ConstData::Float(b)) => *b,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            repl.insert(inst.result, insert_const_int_before(func, iid, dst_ty, bits));
+            dead.push(iid);
+        }
+    }
+    if repl.is_empty() { return false; }
+    batch_replace_uses(func, &repl);
+    batch_unlink_insts_clean(func, &dead);
+    true
 }
 
 /// Factors a common operand out of `Select(c, Op(a, x), Op(a, y))` -> `Op(a, Select(c, x, y))`

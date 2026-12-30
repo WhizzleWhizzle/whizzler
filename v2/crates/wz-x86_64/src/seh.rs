@@ -153,7 +153,7 @@ pub(crate) fn compile_seh_function(
     //    `CatchRet` continuation block byte offsets are finalized.
     let parent_succs = &scope_succs_map[&None];
     let parent_cfg = build_subgraph_cfg(&func, BlockId::new(0), parent_succs, true)?;
-    let parent_lowered = lower_function_with_cfg(
+    let mut parent_lowered = lower_function_with_cfg(
         mi,
         &func,
         parent_cfg.clone(),
@@ -161,6 +161,9 @@ pub(crate) fn compile_seh_function(
             invoke_states: eh_plan.domains[0].invoke_states.clone(),
         }),
     )?;
+    if func.meta.opt_level.is_optimized() {
+        crate::vcode_hoist::hoist_loop_movabs(&mut parent_lowered.vcode);
+    }
     if parent_lowered.abi != AbiKind::Win64 {
         return Err(CodegenError::unsupported(
             "MSVC SEH with non-Win64 calling convention",

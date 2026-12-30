@@ -32,7 +32,7 @@ const MAX_TREE_DEPTH: u8 = 8;
 mod slp_fdiv;
 #[path = "slp_fp_pair.rs"]
 mod slp_fp_pair;
-use slp_fp_pair::{BaseKey, decompose_ptr};
+use slp_fp_pair::{BaseKey, bases_disjoint, decompose_ptr};
 
 /// Cross-arch bottom-up SLP vectorizer pass.
 pub struct SlpVectorizePass;
@@ -94,7 +94,7 @@ impl FunctionPass for SlpVectorizePass {
             if cold_tiers.tier(bb) == Tier::Cold {
                 continue;
             }
-            if vectorize_block(func, bb, &cfg.target, &mut use_counts, (has_stores, has_reds)) {
+            if vectorize_block(func, module, bb, &cfg.target, &mut use_counts, (has_stores, has_reds)) {
                 changed = true;
             }
         }
@@ -193,6 +193,7 @@ enum SlpNode {
         lane: LaneType,
         width: VecWidth,
         load_insts: Vec<InstId>,
+        emit_before: Option<InstId>,
     },
     ConstVec {
         bytes: Vec<u8>,
@@ -251,6 +252,7 @@ enum SlpNode {
 
 struct BlockCtx<'a> {
     func: &'a Function,
+    module: Option<&'a Module>,
     bb: BlockId,
     tm: &'a TargetCostModel,
     iids: Vec<InstId>,
@@ -264,21 +266,20 @@ type StoreBundleInfo<'a> = (BaseKey, i64, i64, &'a [usize], &'a FxHashSet<InstId
 type CmpBundleMatch = (SlpCmpKind, LaneType, Vec<ValueId>, Vec<ValueId>, Vec<InstId>);
 
 impl<'a> BlockCtx<'a> {
-    fn new(func: &'a Function, bb: BlockId, tm: &'a TargetCostModel, use_counts: &'a [u32]) -> Self {
+    fn new(
+        func: &'a Function,
+        module: Option<&'a Module>,
+        bb: BlockId,
+        tm: &'a TargetCostModel,
+        use_counts: &'a [u32],
+    ) -> Self {
         let iids: Vec<InstId> = func.block_insts(bb).collect();
         let mut inst_pos = FxHashMap::default();
         inst_pos.reserve(iids.len());
         for (pos, &iid) in iids.iter().enumerate() {
             inst_pos.insert(iid, pos);
         }
-        Self {
-            func,
-            bb,
-            tm,
-            iids,
-            inst_pos,
-            use_counts,
-        }
+        Self { func, module, bb, tm, iids, inst_pos, use_counts }
     }
 
     fn val_pos_in_bb(&self, v: ValueId) -> Option<(InstId, usize)> {
@@ -334,7 +335,7 @@ impl<'a> BlockCtx<'a> {
                 if max_load_pos < first_st {
                     continue;
                 }
-                if load_base.definitely_disjoint(st_base) {
+                if bases_disjoint(self.func, self.module, load_base, st_base) {
                     continue;
                 }
                 if load_base == st_base {
@@ -366,7 +367,7 @@ impl<'a> BlockCtx<'a> {
                         .value_type(ValueId::new(ops[1]))
                         .map(|t| i64::from(t.byte_size(8).unwrap_or(16)))
                         .unwrap_or(16);
-                    if load_base.definitely_disjoint(wb) {
+                    if bases_disjoint(self.func, self.module, load_base, wb) {
                         continue;
                     }
                     if load_base == wb
@@ -383,6 +384,56 @@ impl<'a> BlockCtx<'a> {
         true
     }
 
+    /// Checks whether a contiguous load bundle can be safely hoisted to `min_load_pos`
+    /// (right before its earliest lane load) when interleaved stores write to already-loaded lanes.
+    fn load_bundle_hoist_safe(
+        &self,
+        load_base: BaseKey,
+        load_start: i64,
+        stride: i64,
+        load_positions: &[usize],
+        first_ptr: ValueId,
+    ) -> Option<InstId> {
+        let &min_lp = load_positions.iter().min()?;
+        let &max_lp = load_positions.iter().max()?;
+        if !self.available_before(first_ptr, min_lp) {
+            return None;
+        }
+        let load_end = load_start + (load_positions.len() as i64) * stride;
+        for (p, &iid) in self.iids[min_lp..max_lp].iter().enumerate() {
+            let abs_p = min_lp + p;
+            let inst = &self.func.insts[iid.index()];
+            match classify_inst_effect(self.func, inst, None) {
+                EffectKind::Pure | EffectKind::ReadOnly => {}
+                EffectKind::WriteOnly if inst.op == Opcode::Store => {
+                    let ops = self.func.inst_raw_operands(inst);
+                    let (wb, woff) = decompose_ptr(self.func, ValueId::new(ops[0]));
+                    let wsize = self.func.value_type(ValueId::new(ops[1]))
+                        .map(|t| i64::from(t.byte_size(8).unwrap_or(16))).unwrap_or(16);
+                    if bases_disjoint(self.func, self.module, load_base, wb) {
+                        continue;
+                    }
+                    if load_base == wb {
+                        let we = woff.checked_add(wsize)?;
+                        if we <= load_start || load_end <= woff {
+                            continue;
+                        }
+                        let all_before = load_positions.iter().enumerate().all(|(k, &lp)| {
+                            let ls = load_start + (k as i64) * stride;
+                            let le = ls + stride;
+                            (we <= ls || le <= woff) || lp < abs_p
+                        });
+                        if all_before {
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        Some(self.iids[min_lp])
+    }
     /// Builds a bottom-up SLP tree for `vals` (length == `width.bytes() / lane.bytes()`).
     #[allow(clippy::too_many_arguments)]
     fn build_tree(
@@ -487,11 +538,15 @@ impl<'a> BlockCtx<'a> {
                 same_op = false;
                 break;
             };
-            if pos >= anchor_pos || !seen_local.insert(iid) || used_in_tree.contains(&iid) {
+            if pos >= anchor_pos || !seen_local.insert(iid) {
                 same_op = false;
                 break;
             }
             let inst = self.func.insts[iid.index()];
+            if inst.op != Opcode::Load && used_in_tree.contains(&iid) {
+                same_op = false;
+                break;
+            }
             if idx == 0 {
                 first_op = inst.op;
                 first_flags = inst.flags;
@@ -530,26 +585,28 @@ impl<'a> BlockCtx<'a> {
                     min_align = min_align.min(ops.get(1).copied().unwrap_or(1));
                 }
                 let load_end = first_off + (n as i64) * stride;
-                if contiguous
-                    && self.load_bundle_safe(
-                        base,
-                        first_off,
-                        load_end,
-                        &positions,
-                        anchor_pos,
-                        store_info,
-                    )
-                {
-                    for &iid in &iids {
-                        used_in_tree.insert(iid);
-                    }
-                    return SlpNode::Load {
-                        first_ptr,
-                        align: min_align.max(1),
-                        lane,
-                        width,
-                        load_insts: iids,
+                if contiguous {
+                    let emit_before = if self.load_bundle_safe(
+                        base, first_off, load_end, &positions, anchor_pos, store_info,
+                    ) {
+                        Some(None)
+                    } else {
+                        self.load_bundle_hoist_safe(base, first_off, stride, &positions, first_ptr)
+                            .map(Some)
                     };
+                    if let Some(early) = emit_before {
+                        for &iid in &iids {
+                            used_in_tree.insert(iid);
+                        }
+                        return SlpNode::Load {
+                            first_ptr,
+                            align: min_align.max(1),
+                            lane,
+                            width,
+                            load_insts: iids,
+                            emit_before: early,
+                        };
+                    }
                 }
             }
             return SlpNode::Gather {
@@ -1059,26 +1116,38 @@ fn insert_inst_with_val(
     res
 }
 
-fn emit_slp_tree(func: &mut Function, anchor: InstId, node: &SlpNode) -> ValueId {
+fn emit_slp_tree(
+    func: &mut Function,
+    anchor: InstId,
+    node: &SlpNode,
+    load_cache: &mut FxHashMap<Vec<InstId>, ValueId>,
+) -> ValueId {
     match node {
         SlpNode::Load {
             first_ptr,
             align,
             lane,
             width,
-            ..
+            load_insts,
+            emit_before,
         } => {
+            if let Some(&prev) = load_cache.get(load_insts) {
+                return prev;
+            }
             let vty = TypeId::vec(*width, *lane);
-            insert_inst_with_val(
+            let pt = emit_before.unwrap_or(anchor);
+            let v = insert_inst_with_val(
                 func,
-                anchor,
+                pt,
                 Opcode::Load,
                 InstFlags::NONE,
                 0,
                 vty,
                 &[first_ptr.raw(), *align],
                 ValueFlags::NONE,
-            )
+            );
+            load_cache.insert(load_insts.clone(), v);
+            v
         }
         SlpNode::ConstVec { bytes, lane, width } => {
             let vty = TypeId::vec(*width, *lane);
@@ -1148,106 +1217,33 @@ fn emit_slp_tree(func: &mut Function, anchor: InstId, node: &SlpNode) -> ValueId
             }
             cur
         }
-        SlpNode::Unary {
-            op,
-            flags,
-            lane,
-            width,
-            child,
-            ..
-        } => {
-            let c = emit_slp_tree(func, anchor, child);
-            let vty = TypeId::vec(*width, *lane);
-            insert_inst_with_val(func, anchor, *op, *flags, 0, vty, &[c.raw()], ValueFlags::NONE)
+        SlpNode::Unary { op, flags, lane, width, child, .. } => {
+            let c = emit_slp_tree(func, anchor, child, load_cache);
+            insert_inst_with_val(func, anchor, *op, *flags, 0, TypeId::vec(*width, *lane), &[c.raw()], ValueFlags::NONE)
         }
-        SlpNode::Binary {
-            op,
-            flags,
-            lane,
-            width,
-            lhs,
-            rhs,
-            ..
-        } => {
-            let l = emit_slp_tree(func, anchor, lhs);
-            let r = emit_slp_tree(func, anchor, rhs);
-            let vty = TypeId::vec(*width, *lane);
-            insert_inst_with_val(
-                func,
-                anchor,
-                *op,
-                *flags,
-                0,
-                vty,
-                &[l.raw(), r.raw()],
-                ValueFlags::NONE,
-            )
+        SlpNode::Binary { op, flags, lane, width, lhs, rhs, .. } => {
+            let l = emit_slp_tree(func, anchor, lhs, load_cache);
+            let r = emit_slp_tree(func, anchor, rhs, load_cache);
+            insert_inst_with_val(func, anchor, *op, *flags, 0, TypeId::vec(*width, *lane), &[l.raw(), r.raw()], ValueFlags::NONE)
         }
-        SlpNode::Fma {
-            flags,
-            lane,
-            width,
-            a,
-            b,
-            c,
-            ..
-        } => {
-            let va = emit_slp_tree(func, anchor, a);
-            let vb = emit_slp_tree(func, anchor, b);
-            let vc = emit_slp_tree(func, anchor, c);
-            let vty = TypeId::vec(*width, *lane);
-            insert_inst_with_val(
-                func,
-                anchor,
-                Opcode::Fma,
-                *flags,
-                0,
-                vty,
-                &[va.raw(), vb.raw(), vc.raw()],
-                ValueFlags::NONE,
-            )
+        SlpNode::Fma { flags, lane, width, a, b, c, .. } => {
+            let va = emit_slp_tree(func, anchor, a, load_cache);
+            let vb = emit_slp_tree(func, anchor, b, load_cache);
+            let vc = emit_slp_tree(func, anchor, c, load_cache);
+            insert_inst_with_val(func, anchor, Opcode::Fma, *flags, 0, TypeId::vec(*width, *lane), &[va.raw(), vb.raw(), vc.raw()], ValueFlags::NONE)
         }
-        SlpNode::Select {
-            cmp_kind,
-            cmp_lane,
-            val_lane,
-            width,
-            cmp_lhs,
-            cmp_rhs,
-            t_val,
-            f_val,
-            ..
-        } => {
-            let cl = emit_slp_tree(func, anchor, cmp_lhs);
-            let cr = emit_slp_tree(func, anchor, cmp_rhs);
+        SlpNode::Select { cmp_kind, cmp_lane, val_lane, width, cmp_lhs, cmp_rhs, t_val, f_val, .. } => {
+            let cl = emit_slp_tree(func, anchor, cmp_lhs, load_cache);
+            let cr = emit_slp_tree(func, anchor, cmp_rhs, load_cache);
             let mask_ty = TypeId::vec(*width, cmp_lane.mask_lane());
             let (cmp_op, aux) = match *cmp_kind {
                 SlpCmpKind::Int(p) => (Opcode::ICmp, p as u16),
                 SlpCmpKind::Float(p) => (Opcode::FCmp, p as u16),
             };
-            let mask = insert_inst_with_val(
-                func,
-                anchor,
-                cmp_op,
-                InstFlags::NONE,
-                aux,
-                mask_ty,
-                &[cl.raw(), cr.raw()],
-                ValueFlags::NONE,
-            );
-            let tv = emit_slp_tree(func, anchor, t_val);
-            let fv = emit_slp_tree(func, anchor, f_val);
-            let vty = TypeId::vec(*width, *val_lane);
-            insert_inst_with_val(
-                func,
-                anchor,
-                Opcode::VecSelect,
-                InstFlags::NONE,
-                0,
-                vty,
-                &[mask.raw(), tv.raw(), fv.raw()],
-                ValueFlags::NONE,
-            )
+            let mask = insert_inst_with_val(func, anchor, cmp_op, InstFlags::NONE, aux, mask_ty, &[cl.raw(), cr.raw()], ValueFlags::NONE);
+            let tv = emit_slp_tree(func, anchor, t_val, load_cache);
+            let fv = emit_slp_tree(func, anchor, f_val, load_cache);
+            insert_inst_with_val(func, anchor, Opcode::VecSelect, InstFlags::NONE, 0, TypeId::vec(*width, *val_lane), &[mask.raw(), tv.raw(), fv.raw()], ValueFlags::NONE)
         }
     }
 }
@@ -1280,7 +1276,7 @@ fn store_bundle_mem_safe(
                     .value_type(inst.result)
                     .map(|t| i64::from(t.byte_size(8).unwrap_or(16)))
                     .unwrap_or(16);
-                if store_base.definitely_disjoint(lb) {
+                if bases_disjoint(ctx.func, ctx.module, store_base, lb) {
                     continue;
                 }
                 if store_base == lb
@@ -1299,7 +1295,7 @@ fn store_bundle_mem_safe(
                     .value_type(ValueId::new(ops[1]))
                     .map(|t| i64::from(t.byte_size(8).unwrap_or(16)))
                     .unwrap_or(16);
-                if store_base.definitely_disjoint(wb) {
+                if bases_disjoint(ctx.func, ctx.module, store_base, wb) {
                     continue;
                 }
                 if store_base == wb
@@ -1405,6 +1401,7 @@ fn block_slp_candidates(func: &Function, bb: BlockId) -> (bool, bool) {
 
 fn vectorize_block(
     func: &mut Function,
+    module: Option<&Module>,
     bb: BlockId,
     tm: &TargetCostModel,
     use_counts_cache: &mut Option<Vec<u32>>,
@@ -1422,12 +1419,12 @@ fn vectorize_block(
             break;
         }
         let uc = use_counts_cache.get_or_insert_with(|| value_use_counts(func));
-        if has_stores && try_vectorize_one_store_bundle(func, bb, tm, uc) {
+        if has_stores && try_vectorize_one_store_bundle(func, module, bb, tm, uc) {
             *use_counts_cache = None;
             changed = true;
             continue;
         }
-        if has_reds && try_vectorize_one_reduction(func, bb, tm, uc) {
+        if has_reds && try_vectorize_one_reduction(func, module, bb, tm, uc) {
             *use_counts_cache = None;
             changed = true;
             continue;
@@ -1439,11 +1436,12 @@ fn vectorize_block(
 
 fn try_vectorize_one_store_bundle(
     func: &mut Function,
+    module: Option<&Module>,
     bb: BlockId,
     tm: &TargetCostModel,
     use_counts: &[u32],
 ) -> bool {
-    let ctx = BlockCtx::new(func, bb, tm, use_counts);
+    let ctx = BlockCtx::new(func, module, bb, tm, use_counts);
 
     let mut groups: FxHashMap<(BaseKey, LaneType), Vec<StoreCand>> = FxHashMap::default();
     for (pos, &iid) in ctx.iids.iter().enumerate() {
@@ -1581,7 +1579,8 @@ fn try_vectorize_one_store_bundle(
                 let old_stores: Vec<InstId> = slice.iter().map(|c| c.iid).collect();
                 drop(ctx);
 
-                let vec_val = emit_slp_tree(func, anchor_iid, &tree);
+                let mut load_cache = FxHashMap::default();
+                let vec_val = emit_slp_tree(func, anchor_iid, &tree, &mut load_cache);
                 let (ops_start, ops_len) =
                     func.push_operands(&[first_ptr.raw(), vec_val.raw(), min_align]);
                 func.insert_inst_before(
@@ -1636,11 +1635,12 @@ fn flatten_int_reduction(
 
 fn try_vectorize_one_reduction(
     func: &mut Function,
+    module: Option<&Module>,
     bb: BlockId,
     tm: &TargetCostModel,
     use_counts: &[u32],
 ) -> bool {
-    let ctx = BlockCtx::new(func, bb, tm, use_counts);
+    let ctx = BlockCtx::new(func, module, bb, tm, use_counts);
 
     // Scan in reverse so we catch the top root of a reduction tree first.
     for (pos, iid) in ctx.iids.iter().copied().enumerate().rev() {
@@ -1715,7 +1715,8 @@ fn try_vectorize_one_reduction(
 
             // Emit vector tree + horizontal reduction before `iid` and replace all uses of `root_val`.
             drop(ctx);
-            let vec_val = emit_slp_tree(func, iid, &tree);
+            let mut load_cache = FxHashMap::default();
+            let vec_val = emit_slp_tree(func, iid, &tree, &mut load_cache);
             let red_val = insert_inst_with_val(
                 func,
                 iid,

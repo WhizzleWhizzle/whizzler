@@ -9,16 +9,20 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, ConstData, Function, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId,
+    BlockId, ConstData, Function, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags,
+    ValueId,
 };
 use wz_target::{Arch, TargetSpec};
 
-use crate::analysis::{DomTree, EffectKind, LoopForest, classify_inst_effect};
+use crate::analysis::{AliasResult, DomTree, EffectKind, LoopForest, alias_with_module, classify_inst_effect};
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
     value_use_counts,
 };
 use crate::pipeline::FunctionAnalysisCache;
+
+#[path = "slp_fp_phi_pair.rs"]
+mod phi_pair;
 
 /// Canonical pointer base key shared by [`super::slp_vec`] and this module.
 ///
@@ -40,6 +44,32 @@ impl BaseKey {
     pub(super) fn definitely_disjoint(self, other: Self) -> bool {
         matches!((self, other), (Self::Slot(a), Self::Slot(b)) if a != b)
     }
+
+    #[inline]
+    pub(super) fn root_ptr_val(self) -> Option<ValueId> {
+        match self {
+            Self::Ptr(p) | Self::Indexed { base: p, .. } => Some(p),
+            Self::Slot(_) => None,
+        }
+    }
+}
+
+/// Returns `true` if `a` and `b` are provably non-aliasing bases (distinct stack slots,
+/// or `AliasAnalysis::NoAlias` between distinct heap/cache/param/global base pointers).
+pub(super) fn bases_disjoint(
+    func: &Function,
+    module: Option<&Module>,
+    a: BaseKey,
+    b: BaseKey,
+) -> bool {
+    if a.definitely_disjoint(b) {
+        return true;
+    }
+    if let (Some(pa), Some(pb)) = (a.root_ptr_val(), b.root_ptr_val()) {
+        return pa != pb
+            && alias_with_module(func, module, &[], pa, 0, pb, 0) == AliasResult::NoAlias;
+    }
+    false
 }
 
 fn defining_inst(func: &Function, v: ValueId) -> Option<InstId> {
@@ -62,6 +92,76 @@ fn const_offset_i64(func: &Function, v: ValueId) -> Option<i64> {
         TypeId::I32 => Some(raw as u32 as i32 as i64),
         TypeId::I64 => Some(raw as u64 as i64),
         _ => None,
+    }
+}
+
+/// Lower bound on the number of guaranteed trailing zero bits of an `i64` SSA value
+/// (used strictly to prove disjoint-bit `Or(x, c) == Add(x, c)` in pointer decomposition).
+fn known_trailing_zeros_i64(func: &Function, v: ValueId, depth: u8) -> u32 {
+    if let Some(c) = const_offset_i64(func, v) {
+        return if c == 0 { 64 } else { (c as u64).trailing_zeros() };
+    }
+    if depth >= 3 {
+        return 0;
+    }
+    let Some(iid) = defining_inst(func, v) else {
+        return 0;
+    };
+    let inst = func.insts[iid.index()];
+    let ops = func.inst_raw_operands(&inst);
+    match inst.op {
+        Opcode::Shl if ops.len() >= 2 => const_offset_i64(func, ValueId::new(ops[1]))
+            .filter(|&sh| (1..64).contains(&sh))
+            .map_or(0, |sh| sh as u32),
+        Opcode::Mul if ops.len() >= 2 => const_offset_i64(func, ValueId::new(ops[1]))
+            .or_else(|| const_offset_i64(func, ValueId::new(ops[0])))
+            .map_or(0, |k| if k == 0 { 64 } else { (k as u64).trailing_zeros() }),
+        Opcode::And if ops.len() >= 2 => const_offset_i64(func, ValueId::new(ops[1]))
+            .or_else(|| const_offset_i64(func, ValueId::new(ops[0])))
+            .map_or(0, |m| if m == 0 { 64 } else { (m as u64).trailing_zeros() }),
+        Opcode::Add | Opcode::Sub if ops.len() >= 2 => {
+            known_trailing_zeros_i64(func, ValueId::new(ops[0]), depth + 1)
+                .min(known_trailing_zeros_i64(func, ValueId::new(ops[1]), depth + 1))
+        }
+        Opcode::Phi => {
+            let inc = func.phi_incomings(&inst);
+            if inc.is_empty() {
+                return 0;
+            }
+            let mut min_tz = 64u32;
+            for &(_, iv) in &inc {
+                if iv == v {
+                    continue;
+                }
+                if let Some(c) = const_offset_i64(func, iv) {
+                    let tz = if c == 0 { 64 } else { (c as u64).trailing_zeros() };
+                    min_tz = min_tz.min(tz);
+                } else if let Some(siid) = defining_inst(func, iv) {
+                    let sinst = func.insts[siid.index()];
+                    let sops = func.inst_raw_operands(&sinst);
+                    if matches!(sinst.op, Opcode::Add | Opcode::Sub) && sops.len() >= 2 {
+                        let (sa, sb) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
+                        let step = if sa == v {
+                            const_offset_i64(func, sb)
+                        } else if sinst.op == Opcode::Add && sb == v {
+                            const_offset_i64(func, sa)
+                        } else {
+                            None
+                        };
+                        if let Some(st) = step {
+                            let tz = if st == 0 { 64 } else { (st as u64).trailing_zeros() };
+                            min_tz = min_tz.min(tz);
+                            continue;
+                        }
+                    }
+                    return 0;
+                } else {
+                    return 0;
+                }
+            }
+            if min_tz == 64 { 0 } else { min_tz }
+        }
+        _ => 0,
     }
 }
 
@@ -95,6 +195,21 @@ fn decompose_linear_byte_off(
             }
             if let Some(c) = const_offset_i64(func, a) {
                 let (lin, off0) = decompose_linear_byte_off(func, b, depth + 1)?;
+                return Some((lin, off0.wrapping_add(c)));
+            }
+        }
+        Opcode::Or if ops.len() >= 2 => {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let (var, c) = if let Some(c) = const_offset_i64(func, b) {
+                (a, c)
+            } else if let Some(c) = const_offset_i64(func, a) {
+                (b, c)
+            } else {
+                return Some((Some((v, 1)), 0));
+            };
+            let tz = known_trailing_zeros_i64(func, var, 0);
+            if c >= 0 && tz > 0 && tz < 63 && (c as u64) < (1u64 << tz) {
+                let (lin, off0) = decompose_linear_byte_off(func, var, depth + 1)?;
                 return Some((lin, off0.wrapping_add(c)));
             }
         }
@@ -925,6 +1040,10 @@ pub(super) fn vectorize_fp_pair_reductions(
         }
     }
 
+    if phi_pair::vectorize_fp_phi_pairs(func, analyses, target) {
+        changed = true;
+    }
+
     changed
 }
 
@@ -938,7 +1057,8 @@ mod tests {
 
     #[test]
     fn vectorizes_2d_distance_f64_pair_and_hoists_invariant_pair() {
-        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
         let mut mb = ModuleBuilder::new(target);
         let fid = mb.declare_function(
             "dist2d",
@@ -1008,5 +1128,112 @@ mod tests {
                 .any(|id| f.insts[id.index()].op == Opcode::VecInsertLane),
             "expected loop-invariant (ax, ay) pack hoisted into bb0"
         );
+    }
+
+    #[test]
+    fn vectorizes_dual_disjoint_array_hoisted_load_slp_v256() {
+        // Models `matrix_factor`: interleaved 4-lane updates of two disjoint `f64` arrays `u` & `v`
+        // where `v`'s update reads the pre-store values of `u[0..4]` (requiring load hoisting + reuse).
+        let mut target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        target.features = wz_target::CpuFeatures::X86_64(wz_target::X86_64Features::x86_64_v3());
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "mf_update",
+            vec![TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::C,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let err = b.param(0);
+            let entry = b.create_block();
+            let body = b.create_block();
+            b.switch_to_block(entry);
+            let su = b.create_slot(32, 8);
+            let sv = b.create_slot(32, 8);
+            let pu = b.addr_of_slot(su);
+            let pv = b.addr_of_slot(sv);
+            let step = b.const_f64(0.018);
+            let reg = b.const_f64(0.01);
+            for k in 0..4u128 {
+                let off = b.const_int(TypeId::I64, k * 8);
+                let u_ptr = b.ptr_offset(pu, off);
+                let v_ptr = b.ptr_offset(pv, off);
+                let u0 = b.const_f64(1.0 + k as f64 * 0.25);
+                let v0 = b.const_f64(0.5 - k as f64 * 0.1);
+                b.store(u_ptr, u0, 8);
+                b.store(v_ptr, v0, 8);
+            }
+            b.jump(body);
+            b.switch_to_block(body);
+            let mut u_ptrs = Vec::new();
+            let mut v_ptrs = Vec::new();
+            for k in 0..4u128 {
+                let off = b.const_int(TypeId::I64, k * 8);
+                let up = b.ptr_offset(pu, off);
+                let vp = b.ptr_offset(pv, off);
+                u_ptrs.push(up);
+                v_ptrs.push(vp);
+                let x = b.load(up, TypeId::F64, 8);
+                let y = b.load(vp, TypeId::F64, 8);
+                let ey = b.binop(Opcode::FMul, InstFlags::NONE, err, y);
+                let rx = b.binop(Opcode::FMul, InstFlags::NONE, reg, x);
+                let du = b.binop(Opcode::FSub, InstFlags::NONE, ey, rx);
+                let sdu = b.binop(Opcode::FMul, InstFlags::NONE, step, du);
+                let nu = b.binop(Opcode::FAdd, InstFlags::NONE, x, sdu);
+                b.store(up, nu, 8);
+
+                let ex = b.binop(Opcode::FMul, InstFlags::NONE, err, x);
+                let ry = b.binop(Opcode::FMul, InstFlags::NONE, reg, y);
+                let dv = b.binop(Opcode::FSub, InstFlags::NONE, ex, ry);
+                let sdv = b.binop(Opcode::FMul, InstFlags::NONE, step, dv);
+                let nv = b.binop(Opcode::FAdd, InstFlags::NONE, y, sdv);
+                b.store(vp, nv, 8);
+            }
+            let mut sum = b.const_f64(0.0);
+            for k in 0..4 {
+                let lu = b.load(u_ptrs[k], TypeId::F64, 8);
+                let lv = b.load(v_ptrs[k], TypeId::F64, 8);
+                let s1 = b.binop(Opcode::FAdd, InstFlags::NONE, sum, lu);
+                sum = b.binop(Opcode::FAdd, InstFlags::NONE, s1, lv);
+            }
+            b.ret(&[sum]);
+            b.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SlpVectorizePass);
+        pipe.run_module(&mut after, None).unwrap();
+        verify_module(&after).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        let vec_stores = f
+            .block_insts(wz_ir::BlockId::new(1))
+            .filter(|&id| {
+                let inst = f.insts[id.index()];
+                inst.op == Opcode::Store
+                    && f.inst_raw_operands(&inst)
+                        .get(1)
+                        .and_then(|&v| f.value_type(wz_ir::ValueId::new(v)))
+                        == Some(TypeId::V256_F64)
+            })
+            .count();
+        assert_eq!(
+            vec_stores, 2,
+            "both u[0..4] and v[0..4] stores should vectorize to V256_F64"
+        );
+        for err in [-1.5, 0.0, 0.37, 2.25] {
+            crate::fuzz::diff_check_module(
+                &before,
+                &after,
+                fid,
+                &[wz_ir::InterpValue::f64(err)],
+                wz_ir::InterpConfig::default(),
+            )
+            .unwrap();
+        }
     }
 }
