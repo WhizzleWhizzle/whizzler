@@ -68,7 +68,7 @@ use crate::pruning_loader::clear_prune_cache;
 use crate::rmeta_loader::{CachingMetadataLoader, clear_global_rmeta_cache};
 use crate::rustc_compat::{
     BackendInitSession, CrateType, make_compiled_module, non_rlib_crate_types,
-    opt_level_from_rustc, target_spec_from_cgcx, target_spec_from_rustc, target_spec_from_sess,
+    honor_fixed_x18, opt_level_from_rustc, target_spec_from_cgcx, target_spec_from_rustc, target_spec_from_sess,
 };
 #[cfg(wz_rustc_1_101_plus)]
 use crate::rustc_compat::ThinLtoIncrCompSession;
@@ -2541,10 +2541,9 @@ impl WriteBackendMethods for WzCodegenBackend {
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
         let tm = tm_factory(sess.dcx(), TargetMachineFactoryConfig::new(cgcx, "fat-lto"));
-        let target = target_spec_from_cgcx(
-            &cgcx.target_arch, cgcx.target_is_like_darwin, cgcx.is_pe_coff,
-            Some(sess.target.llvm_target.as_ref()),
-        );
+        let target = honor_fixed_x18(target_spec_from_cgcx(
+            &cgcx.target_arch, cgcx.target_is_like_darwin, cgcx.is_pe_coff, Some(sess.target.llvm_target.as_ref()),
+        ), sess);
         let mut blob = Vec::new();
         blob.extend_from_slice(&(modules.len() as u32).to_le_bytes());
         for input in modules {
