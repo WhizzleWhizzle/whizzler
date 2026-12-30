@@ -118,8 +118,7 @@ impl ModulePass for ConstSpecializePass {
         // Fold constant `.rodata`-slice allocating constructors (e.g. `IntoUrlSealed::into_url` /
         // `Url::parse("http://...")`) via bounded two-run differential interpretation so downstream
         // `HeapOptPass` can stack-promote non-escaping allocations and fold `Result::Ok` checks.
-        let mut ctor_mutated = const_ctor_fold::fold_const_ctors(module);
-        ctor_mutated.extend(const_ctor_fold::tune_raw_vec_byte_min_cap(module));
+        let ctor_mutated = const_ctor_fold::fold_const_ctors(module);
         let ctor_changed = !ctor_mutated.is_empty();
         for &fid in &ctor_mutated {
             analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
