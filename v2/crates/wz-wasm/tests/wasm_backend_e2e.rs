@@ -1503,6 +1503,123 @@ const bytes = fs.readFileSync(process.argv[1]);
 }
 
 #[test]
+fn wasm_imports_and_custom_sections_survive_linking() {
+    let mut mb = ModuleBuilder::new(wasm_unknown_target());
+    let import = mb.declare_extern(
+        "rust_symbol",
+        Signature::new(vec![TypeId::I32], vec![TypeId::I32], CallingConv::Wasm),
+    );
+    let metadata = mb.add_data("meta", 1, DataSection::Rodata, vec![3, 5, 7]);
+    let fid = mb.declare_function("observe", vec![TypeId::I32], vec![TypeId::I32], CallingConv::Wasm);
+    let mut fb = mb.build_function(fid);
+    let entry = fb.create_block();
+    fb.switch_to_block(entry);
+    let input = fb.param(0);
+    let output = fb.call(import, &[input], TypeId::I32, None, None).unwrap();
+    fb.ret(&[output]);
+    fb.finish();
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let functions = [(import, "worker\0notify".to_owned())].into_iter().collect();
+    let data = [(metadata, "worker_meta".to_owned())].into_iter().collect();
+    let sections = wz_wasm::emit::LinkSections { functions: Some(&functions), data: Some(&data) };
+    let obj = wz_wasm::emit::compile_module_impl(&module, &FxHashSet::default(), false, OptLevel::None, sections).unwrap();
+    if let (Some(linker), Some(node)) = (discover_rust_lld(), discover_node()) {
+        let js = r#"
+const bytes = require('fs').readFileSync(process.argv[1]);
+const module = new WebAssembly.Module(bytes);
+const meta = WebAssembly.Module.customSections(module, "worker_meta");
+const { observe } = new WebAssembly.Instance(module, {worker: {notify: x => x + 1}}).exports;
+console.log(observe(41), Array.from(new Uint8Array(meta[0])).join(","));
+"#;
+        assert_eq!(link_and_run_node(&linker, &node, &obj, "wasm_import", js), "42 3,5,7");
+    }
+}
+
+#[test]
+fn i128_to_float_preserves_sign_and_rounds_once() {
+    let mut mb = ModuleBuilder::new(wasm_unknown_target());
+    for (name, cast, ty) in [
+        ("signed", Opcode::SIToFP, TypeId::F64),
+        ("unsigned", Opcode::UIToFP, TypeId::F64),
+        ("small", Opcode::UIToFP, TypeId::F32),
+    ] {
+        let fid = mb.declare_function(name, vec![TypeId::I64, TypeId::I64], vec![ty], CallingConv::Wasm);
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let low = fb.param(0);
+        let high = fb.param(1);
+        let low = fb.cast(Opcode::ZExt, low, TypeId::I128);
+        let high = fb.cast(Opcode::ZExt, high, TypeId::I128);
+        let shift = fb.const_int(TypeId::I128, 64);
+        let upper = fb.binop(Opcode::Shl, InstFlags::NONE, high, shift);
+        let value = fb.add(upper, low);
+        let result = fb.cast(cast, value, ty);
+        fb.ret(&[result]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let obj = compile_module(&module, false, OptLevel::None).unwrap();
+    if let (Some(linker), Some(node)) = (discover_rust_lld(), discover_node()) {
+        let js = r#"
+const bytes = require('fs').readFileSync(process.argv[1]);
+const { signed, unsigned, small } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+for (const n of [0n, -1n, -(1n << 127n), (1n << 128n) - 1n, (1n << 100n) + (1n << 47n) + 1n, (1n << 64n) + 2048n]) {
+  const high = n >> 64n;
+  const u = BigInt.asUintN(128, n);
+  if (signed(n, high) !== Number(BigInt.asIntN(128, n)) || unsigned(n, high) !== Number(u) || small(n, high) !== Math.fround(Number(u))) throw Error(String(n));
+}
+console.log("ok");
+"#;
+        assert_eq!(link_and_run_node(&linker, &node, &obj, "signed", js), "ok");
+    }
+}
+
+#[test]
+fn checked_i128_arithmetic_preserves_carries_and_signs() {
+    let mut mb = ModuleBuilder::new(wasm_unknown_target());
+    let fid = mb.declare_function("checked", vec![TypeId::I64], vec![TypeId::I32], CallingConv::Wasm);
+    {
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let arg = fb.param(0);
+        let rhs = fb.cast(Opcode::SExt, arg, TypeId::I128);
+        let mut flags = fb.const_int(TypeId::I32, 0);
+        for (opcode, signed, value) in [
+            (Opcode::AddOverflow, false, u128::MAX),
+            (Opcode::SubOverflow, false, 0),
+            (Opcode::AddOverflow, true, i128::MAX as u128),
+            (Opcode::SubOverflow, true, i128::MIN as u128),
+            (Opcode::MulOverflow, false, u128::MAX),
+            (Opcode::MulOverflow, true, i128::MIN as u128),
+        ] {
+            let lhs = fb.const_int(TypeId::I128, value);
+            let result = fb.int_overflow(opcode, signed, lhs, rhs);
+            let overflow = fb.extract_result(result, 1);
+            let bit = fb.cast(Opcode::ZExt, overflow, TypeId::I32);
+            let doubled = fb.add(flags, flags);
+            flags = fb.add(doubled, bit);
+        }
+        fb.ret(&[flags]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let obj = compile_module(&module, false, OptLevel::None).unwrap();
+    if let (Some(linker), Some(node)) = (discover_rust_lld(), discover_node()) {
+        let js = r#"
+const bytes = require('fs').readFileSync(process.argv[1]);
+const { checked } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+console.log(checked(0n), checked(1n), checked(2n), checked(-1n));
+"#;
+        assert_eq!(link_and_run_node(&linker, &node, &obj, "checked", js), "0 60 63 51");
+    }
+}
+
+#[test]
 fn e2e_zst_addr_of_slot_frameless() {
     let mut mb = ModuleBuilder::new(wasm_unknown_target());
     let fid = mb.declare_function("zst_ptr", vec![], vec![TypeId::I32], CallingConv::Wasm);

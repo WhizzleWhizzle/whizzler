@@ -279,6 +279,7 @@ fn parse_emit_options(v: &serde_json::Value) -> EmitOptions {
             debug_format: parse_debug_format(&oo["debug_format"]),
             macho_min_os: parse_os_ver(&oo["macho_min_os"]),
             macho_sdk: parse_os_ver(&oo["macho_sdk"]),
+            macho_platform: oo["macho_platform"].as_u64().and_then(|v| u32::try_from(v).ok()),
         },
     }
 }
@@ -313,6 +314,8 @@ fn parse_target_machine(v: &serde_json::Value) -> Result<CoreTargetMachine, Stri
         pic: v["pic"].as_bool().unwrap_or(true),
         emit_debug: v["emit_debug"].as_bool().unwrap_or(false),
         strip_local_symbols: v["strip_local_symbols"].as_bool().unwrap_or(false),
+        macho_platform: v["macho_platform"].as_u64().and_then(|v| u32::try_from(v).ok()),
+        macho_min_os: parse_os_ver(&v["macho_min_os"]),
         is_lto: v["is_lto"].as_bool().unwrap_or(false),
         codegen_units: v["codegen_units"].as_u64().unwrap_or(16) as usize,
         embed_wzir: v["embed_wzir"].as_bool().unwrap_or(false),

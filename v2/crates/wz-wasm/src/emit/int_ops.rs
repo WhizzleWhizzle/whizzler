@@ -626,10 +626,83 @@ impl<'a> FuncEmitter<'a> {
                 }
                 Ok(())
             }
+            TypeId::I128 => {
+                let (alo, ahi) = self.emit_val_lo_hi(a)?;
+                let (blo, bhi) = self.emit_val_lo_hi(b)?;
+                let mut arithmetic = *inst;
+                arithmetic.op = match kind {
+                    OverflowKind::Add => Opcode::Add,
+                    OverflowKind::Sub => Opcode::Sub,
+                    OverflowKind::Mul => Opcode::Mul,
+                };
+                self.emit_int_binop(&arithmetic, val_ty, 0)?;
+                let lo = self.alloc_local(ValType::I64);
+                let hi = self.alloc_local(ValType::I64);
+                self.ops.extend([
+                    WasmOp::LocalSet(hi),
+                    WasmOp::LocalTee(lo),
+                    WasmOp::LocalGet(hi),
+                ]);
+                if kind == OverflowKind::Mul {
+                    self.emit_i128_mul_overflow(alo, ahi, blo, bhi, lo, hi, signed);
+                } else if signed {
+                    let other = if kind == OverflowKind::Add { hi } else { ahi };
+                    self.ops.extend([
+                        WasmOp::LocalGet(ahi), WasmOp::LocalGet(hi), WasmOp::I64Xor,
+                        WasmOp::LocalGet(bhi), WasmOp::LocalGet(other), WasmOp::I64Xor,
+                        WasmOp::I64And, WasmOp::I64Const(0), WasmOp::I64LtS,
+                    ]);
+                } else {
+                    let ((lhs_lo, lhs_hi), (rhs_lo, rhs_hi)) = if kind == OverflowKind::Add {
+                        ((lo, hi), (alo, ahi))
+                    } else {
+                        ((alo, ahi), (blo, bhi))
+                    };
+                    self.ops.extend([
+                        WasmOp::LocalGet(lhs_hi), WasmOp::LocalGet(rhs_hi), WasmOp::I64LtU,
+                        WasmOp::LocalGet(lhs_hi), WasmOp::LocalGet(rhs_hi), WasmOp::I64Eq,
+                        WasmOp::LocalGet(lhs_lo), WasmOp::LocalGet(rhs_lo), WasmOp::I64LtU,
+                        WasmOp::I32And, WasmOp::I32Or,
+                    ]);
+                }
+                Ok(())
+            }
             _ => Err(WasmError::Unsupported(format!(
                 "overflow op on `{val_ty}`"
             ))),
         }
+    }
+
+    fn emit_i128_mul_overflow(
+        &mut self,
+        alo: u32,
+        ahi: u32,
+        blo: u32,
+        bhi: u32,
+        lo: u32,
+        hi: u32,
+        signed: bool,
+    ) {
+        let overflow = self.alloc_local(ValType::I32);
+        self.ops.extend([
+            WasmOp::I32Const(0), WasmOp::LocalSet(overflow),
+            WasmOp::LocalGet(blo), WasmOp::LocalGet(bhi), WasmOp::I64Or,
+            WasmOp::I64Eqz, WasmOp::I32Eqz, WasmOp::IfEmpty,
+        ]);
+        self.emit_i128_div_rem(lo, hi, blo, bhi, signed, false);
+        self.ops.extend([
+            WasmOp::LocalGet(ahi), WasmOp::I64Ne, WasmOp::LocalSet(overflow),
+            WasmOp::LocalGet(alo), WasmOp::I64Ne, WasmOp::LocalGet(overflow), WasmOp::I32Or,
+        ]);
+        if signed {
+            self.ops.extend([
+                WasmOp::LocalGet(ahi), WasmOp::I64Const(i64::MIN), WasmOp::I64Eq,
+                WasmOp::LocalGet(alo), WasmOp::I64Eqz, WasmOp::I32And,
+                WasmOp::LocalGet(blo), WasmOp::LocalGet(bhi), WasmOp::I64And,
+                WasmOp::I64Const(-1), WasmOp::I64Eq, WasmOp::I32And, WasmOp::I32Or,
+            ]);
+        }
+        self.ops.extend([WasmOp::LocalSet(overflow), WasmOp::End, WasmOp::LocalGet(overflow)]);
     }
 
     pub(super) fn emit_carry_borrow(

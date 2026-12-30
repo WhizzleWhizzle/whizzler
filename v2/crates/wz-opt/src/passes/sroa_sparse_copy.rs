@@ -234,6 +234,17 @@ pub(super) fn forward_same_block_small_memcpy_to_load(
                                 break;
                             }
                         }
+                        Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                            let slot = ops[0] as usize;
+                            let is_private =
+                                escapes[slot] == EscapeKind::NoEscape && !base_dq[slot];
+                            let is_other =
+                                ptr_map.get(&src).is_some_and(|si| si.slot.index() != slot);
+                            if !is_private && !is_other {
+                                src_clean = false;
+                                break;
+                            }
+                        }
                         Opcode::Call
                         | Opcode::IndirectCall
                         | Opcode::TailCall
@@ -984,6 +995,7 @@ pub(super) fn forward_into_escaped_slot_subslice(
 
     let mut slot_addrs: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
     let mut slot_uses: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
+    let mut is_compared = vec![false; num_slots];
     let mut cands: Vec<(InstId, SlotId, SlotId, i128)> = Vec::new();
 
     for &iid in live_insts {
@@ -1040,6 +1052,8 @@ pub(super) fn forward_into_escaped_slot_subslice(
                 for_each_inst_value_use(func, &inst, |v| {
                     if let Some(&info) = ptr_map.get(&v) {
                         slot_uses[info.slot.index()].push(iid);
+                        is_compared[info.slot.index()] |=
+                            matches!(inst.op, Opcode::ICmp | Opcode::PtrToInt);
                     }
                 });
             }
@@ -1055,7 +1069,7 @@ pub(super) fn forward_into_escaped_slot_subslice(
 
     for (mc_iid, src_slot, dst_slot, dst_off) in cands {
         let mc_bb = func.inst_links[mc_iid.index()].block;
-        if !mc_bb.is_valid() {
+        if !mc_bb.is_valid() || is_compared[src_slot.index()] {
             continue;
         }
         let pos_map = block_pos_cache.entry(mc_bb).or_insert_with(|| {
@@ -1206,8 +1220,8 @@ pub(super) fn forward_into_escaped_slot_subslice(
 #[cfg(test)]
 mod tests {
     use wz_ir::{
-        BlockId, CallingConv, ICmpPred, InterpConfig, InterpValue, ModuleBuilder, Opcode, TypeId,
-        verify_module,
+        BlockId, CallingConv, DataId, DataSection, FunctionBuilder, ICmpPred, InterpConfig,
+        InterpStatus, InterpValue, Interpreter, ModuleBuilder, Opcode, TypeId, verify_module,
     };
     use wz_target::{OptLevel, TargetSpec};
 
@@ -1593,5 +1607,67 @@ mod tests {
             .filter(|&iid| f.insts[iid.index()].op == Opcode::Memcpy)
             .count();
         assert_eq!(mc_count, 0, "staging Memcpy into GlobalEscape dst_slot must be elided");
+    }
+
+    /// Runs SROA over a function that may keep the address of a slot in `kept`.
+    fn returns_41_after_sroa(build: impl Fn(&mut FunctionBuilder<'_>, DataId)) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let kept = mb.add_data("kept", 8, DataSection::Data, vec![0; 8]);
+        let word = || vec![TypeId::I64];
+        let fid = mb.declare_function("run", word(), word(), CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        build(&mut b, kept);
+        b.finish();
+        let before = mb.finish();
+        let mut after = before.clone();
+        let config = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(config);
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.run_module(&mut after, None).unwrap();
+        for module in [&before, &after] {
+            let run = Interpreter::new(module, InterpConfig::default())
+                .run(fid, &[InterpValue::i64(41)])
+                .unwrap();
+            assert_eq!(run.status, InterpStatus::Returned(vec![InterpValue::i64(41)]));
+        }
+    }
+
+    #[test]
+    fn keeps_loads_off_a_source_whose_lifetime_ended() {
+        returns_41_after_sroa(|b, kept| {
+            let (from, to) = (b.create_slot(8, 8), b.create_slot(16, 8));
+            b.lifetime_start(from);
+            let source = b.addr_of_slot(from);
+            let copy = b.addr_of_slot(to);
+            b.store(source, b.param(0), 8);
+            let place = b.addr_of_data(kept);
+            b.store(place, source, 8);
+            let len = b.const_int(TypeId::I64, 8);
+            b.memcpy(copy, source, len, 8, false);
+            b.lifetime_end(from);
+            let result = b.load(copy, TypeId::I64, 8);
+            b.ret(&[result]);
+        });
+    }
+
+    #[test]
+    fn slots_with_compared_addresses_keep_their_own_space() {
+        returns_41_after_sroa(|b, kept| {
+            let (from, to) = (b.create_slot(8, 8), b.create_slot(8, 8));
+            let source = b.addr_of_slot(from);
+            let copy = b.addr_of_slot(to);
+            b.store(source, b.param(0), 8);
+            let is_same = b.icmp(ICmpPred::Eq, source, copy);
+            let len = b.const_int(TypeId::I64, 8);
+            b.memcpy(copy, source, len, 8, false);
+            let place = b.addr_of_data(kept);
+            b.store(place, copy, 8);
+            let zero = b.const_int(TypeId::I64, 0);
+            let result = b.select(is_same, zero, b.param(0));
+            b.ret(&[result]);
+        });
     }
 }

@@ -1027,6 +1027,16 @@ pub fn run_rustc_driver_with_callbacks(
     rustc_driver::run_compiler(args, callbacks);
 }
 
+pub fn wasm_import_binding<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Option<String> {
+    let id = instance.def_id();
+    if !tcx.sess.target.is_like_wasm || !tcx.is_foreign_item(id) {
+        return None;
+    }
+    let namespace = tcx.wasm_import_module_map(id.krate).get(&id)?;
+    let field = tcx.codegen_fn_attrs(id).symbol_name.unwrap_or_else(|| tcx.item_name(id));
+    Some(format!("{namespace}\0{field}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
