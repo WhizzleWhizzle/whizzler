@@ -532,6 +532,7 @@ pub(crate) fn fold_small_slot_memcpy_loads(func: &mut Function) -> bool {
         let base_idx = func.insts[ld_iid.index()].ops_start as usize;
         func.operand_pool[base_idx] = new_ptr.raw();
         func.operand_pool[base_idx + 1] = new_align;
+        func.clear_inst_alias_scope(ld_iid);
     }
     true
 }
