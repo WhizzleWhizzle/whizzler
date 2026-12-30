@@ -410,14 +410,17 @@ pub fn plan_cpu(budget: CpuBudget, knobs: &Knobs, load: &HostLoad) -> CpuPlan {
 ///   hosts, `2` on `4..11` seats or under concurrency), so single-crate edits and
 ///   `parallel_4_edit` always share the same prewarmed `Lane::Many` workers.
 /// - **Cold builds (`cold = true`):** Direct `rustc` runs without pool workers. On solo
-///   unclamped (`!qos_clamp`) Adaptive builds, use full logical cores (`seats = cores`)
-///   and scale frontend threads by `jobs`: full parallelism (`cores.clamp(1, 6)`) when
-///   `jobs <= 1`, `(cores / 2).clamp(2, 6)` when `jobs < 4`, `3` when `jobs >= 4 &&
-///   cores >= 12`, and `2` when `jobs >= 4 && cores < 12` (scaling down to
-///   `(cores / (active_builds * 2)).clamp(1, 2)` when concurrent builds share the machine).
+///   unclamped (`!qos_clamp`) Adaptive builds, AC uses full logical cores (`seats = cores`)
+///   and battery uses half of logical cores (`seats = (cores / 2).max(1)`) at normal
+///   priority (no QoS clamp, honoring explicit `-j N`), scaling frontend threads by `seats`
+///   and `jobs`: full parallelism (`seats.clamp(1, 6)`) when `jobs <= 1`,
+///   `(seats / 2).clamp(2, 6)` when `jobs < 4`, `3` when `jobs >= 4 && seats >= 12`, and `2`
+///   when `jobs >= 4 && seats < 12` (scaling down to `(seats / (active_builds * 2)).clamp(1, 2)`
+///   when concurrent builds share the machine).
 pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, cold: bool) -> CpuPlan {
     let cores = load.logical_cores.max(1);
     let quarter = (cores / 4).max(1);
+    let half = (cores / 2).max(1);
     // On attended AC with a single active build, leave <= 12-core hosts unreserved so
     // 8-10 core machines (e.g. Apple M1 Max) get full parallelism; monotonically reserve
     // up to 2 cores above 12 on warm builds, while solo cold direct-`rustc` builds use
@@ -433,7 +436,7 @@ pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, col
         CpuBudget::Quiet => (quarter, true),
         CpuBudget::Cores(n) => (n.get(), false),
         CpuBudget::Adaptive if !load.attended => (cores, false),
-        CpuBudget::Adaptive if load.on_battery => (quarter, true),
+        CpuBudget::Adaptive if load.on_battery => (half, false),
         CpuBudget::Adaptive => (cores.saturating_sub(res).max(1), false),
     };
     let (mut seats, qos_clamp) = seats_for(reserve);
@@ -450,21 +453,21 @@ pub fn plan_cpu_for_build(budget: CpuBudget, knobs: &Knobs, load: &HostLoad, col
     let solo_jobs = explicit_jobs.unwrap_or(solo_seats);
     let frontend_threads = knobs.cpu_frontend.filter(|n| *n > 0).unwrap_or_else(|| {
         if cold && !qos_clamp && !matches!(budget, CpuBudget::Cores(_)) {
-            if cores < 4 {
+            if seats < 4 {
                 1
             } else if load.active_builds <= 1 {
                 if jobs <= 1 {
-                    cores.clamp(1, COLD_FRONTEND_THREADS_LIMIT)
+                    seats.clamp(1, COLD_FRONTEND_THREADS_LIMIT)
                 } else if jobs < 4 {
-                    (cores / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)
-                } else if cores >= 12 {
+                    (seats / 2).clamp(2, COLD_FRONTEND_THREADS_LIMIT)
+                } else if seats >= 12 {
                     3
                 } else {
                     2
                 }
             } else {
                 let builds = u32::try_from(load.active_builds).unwrap_or(u32::MAX).max(1);
-                (cores / builds.saturating_mul(2)).clamp(1, 2)
+                (seats / builds.saturating_mul(2)).clamp(1, 2)
             }
         } else if !qos_clamp && solo_seats >= 4 && !matches!(budget, CpuBudget::Cores(_)) {
             if load.active_builds <= 1 {
@@ -558,10 +561,16 @@ mod tests {
     }
 
     #[test]
-    fn budget_battery_drops_an_attended_session_to_quiet() {
+    fn budget_battery_uses_half_cores_at_normal_priority_while_quiet_clamps() {
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(8, true, true));
-        assert_eq!((plan.seats, plan.jobs, plan.qos_clamp, plan.backend_threads), (2, 2, true, 1));
-        assert_eq!(plan.frontend_threads, 1);
+        assert_eq!((plan.seats, plan.jobs, plan.qos_clamp, plan.backend_threads), (4, 4, false, 0));
+        assert_eq!(plan.frontend_threads, 2);
+        let quad = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(4, true, true));
+        assert_eq!((quad.seats, quad.jobs, quad.qos_clamp, quad.backend_threads), (2, 2, false, 0));
+        assert_eq!(quad.frontend_threads, 1);
+        let quiet8 = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(8, true, false));
+        assert_eq!((quiet8.seats, quiet8.jobs, quiet8.qos_clamp, quiet8.backend_threads), (2, 2, true, 1));
+        assert_eq!(quiet8.frontend_threads, 1);
         let quiet = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(2, false, false));
         assert_eq!((quiet.seats, quiet.qos_clamp), (1, true));
     }
@@ -606,7 +615,9 @@ mod tests {
             (CpuBudget::Adaptive, 8, true, false, (8, 8, 2)),
             (CpuBudget::Adaptive, 4, true, false, (4, 4, 2)),
             (CpuBudget::Adaptive, 14, false, false, (14, 14, 3)),
-            (CpuBudget::Adaptive, 14, true, true, (3, 3, 1)),
+            (CpuBudget::Adaptive, 14, true, true, (7, 7, 2)),
+            (CpuBudget::Adaptive, 8, true, true, (4, 4, 2)),
+            (CpuBudget::Adaptive, 4, true, true, (2, 2, 1)),
             (CpuBudget::Quiet, 32, false, false, (8, 8, 2)),
             (CpuBudget::Quiet, 14, true, false, (3, 3, 1)),
             (CpuBudget::Full, 14, true, false, (14, 14, 3)),
@@ -707,9 +718,14 @@ mod tests {
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &with_j32);
         assert_eq!((plan.seats, plan.jobs), (14, 32));
 
-        // On battery / Quiet, explicit -j does not lift the quiet seat cap.
+        // On battery Adaptive, explicit -j lifts seats up to logical cores (normal priority).
         let battery_j14 = HostLoad { explicit_jobs: Some(14), ..load(14, true, true) };
         let plan = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &battery_j14);
+        assert_eq!((plan.seats, plan.jobs, plan.qos_clamp, plan.frontend_threads), (14, 14, false, 3));
+
+        // On Quiet, explicit -j does not lift the quiet seat cap.
+        let quiet_j14 = HostLoad { explicit_jobs: Some(14), ..load(14, true, false) };
+        let plan = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &quiet_j14);
         assert_eq!((plan.seats, plan.qos_clamp), (3, true));
 
         // Concurrency scaling on 14-core Adaptive:
@@ -761,27 +777,32 @@ mod tests {
         // between `Lane::One` (`frontend_threads == 1`) and `Lane::Many` (`> 1`).
         for cores in [1u32, 2, 3, 4, 6, 8, 10, 12, 14, 16, 24, 32] {
             for attended in [true, false] {
-                let solo = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(cores, attended, false));
-                for active_builds in [2usize, 3, 4, 8] {
-                    let conc = plan_cpu(
-                        CpuBudget::Adaptive,
-                        &Knobs::default(),
-                        &HostLoad { active_builds, ..load(cores, attended, false) },
-                    );
-                    assert_eq!(
-                        solo.frontend_threads > 1,
-                        conc.frontend_threads > 1,
-                        "lane flipped on {cores} cores (attended={attended}) at active_builds={active_builds}: solo={} conc={}",
-                        solo.frontend_threads,
-                        conc.frontend_threads,
-                    );
+                for on_battery in [false, true] {
+                    let solo = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(cores, attended, on_battery));
+                    for active_builds in [2usize, 3, 4, 8] {
+                        let conc = plan_cpu(
+                            CpuBudget::Adaptive,
+                            &Knobs::default(),
+                            &HostLoad { active_builds, ..load(cores, attended, on_battery) },
+                        );
+                        assert_eq!(
+                            solo.frontend_threads > 1,
+                            conc.frontend_threads > 1,
+                            "lane flipped on {cores} cores (attended={attended}, battery={on_battery}) at active_builds={active_builds}: solo={} conc={}",
+                            solo.frontend_threads,
+                            conc.frontend_threads,
+                        );
+                    }
                 }
             }
         }
 
-        // Battery and Quiet remain unchanged on 10-core hosts; 16-core Quiet keeps zthreads=2.
+        // Battery uses half cores at normal priority; Quiet stays quarter-core + clamped.
         let battery = plan_cpu(CpuBudget::Adaptive, &Knobs::default(), &load(10, true, true));
-        assert_eq!((battery.seats, battery.jobs, battery.qos_clamp, battery.backend_threads), (2, 2, true, 1));
+        assert_eq!(
+            (battery.seats, battery.jobs, battery.frontend_threads, battery.qos_clamp, battery.backend_threads),
+            (5, 5, 2, false, 0)
+        );
         let quiet = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(10, true, false));
         assert_eq!((quiet.seats, quiet.jobs, quiet.qos_clamp, quiet.backend_threads), (2, 2, true, 1));
         let quiet16 = plan_cpu(CpuBudget::Quiet, &Knobs::default(), &load(16, true, false));
@@ -816,9 +837,19 @@ mod tests {
         );
         assert_eq!(conc4.frontend_threads, 1);
 
-        // Battery/Quiet and explicit WHIZZLER_CPU_FRONTEND knob are still honored on cold builds.
+        // Battery cold builds use half cores at normal priority and honor explicit -j;
+        // Quiet and explicit WHIZZLER_CPU_FRONTEND are still honored on cold builds.
         let battery = plan_cpu_for_build(CpuBudget::Adaptive, &Knobs::default(), &load(14, true, true), true);
-        assert_eq!((battery.seats, battery.frontend_threads, battery.qos_clamp), (3, 1, true));
+        assert_eq!((battery.seats, battery.jobs, battery.frontend_threads, battery.qos_clamp), (7, 7, 2, false));
+        let battery8_j8 = plan_cpu_for_build(
+            CpuBudget::Adaptive,
+            &Knobs::default(),
+            &HostLoad { explicit_jobs: Some(8), ..load(8, true, true) },
+            true,
+        );
+        assert_eq!((battery8_j8.seats, battery8_j8.jobs, battery8_j8.frontend_threads, battery8_j8.qos_clamp), (8, 8, 2, false));
+        let quiet = plan_cpu_for_build(CpuBudget::Quiet, &Knobs::default(), &load(14, true, false), true);
+        assert_eq!((quiet.seats, quiet.frontend_threads, quiet.qos_clamp), (3, 1, true));
         let explicit = Knobs { cpu_frontend: Some(2), ..Knobs::default() };
         let pinned = plan_cpu_for_build(CpuBudget::Adaptive, &explicit, &load(14, true, false), true);
         assert_eq!(pinned.frontend_threads, 2);

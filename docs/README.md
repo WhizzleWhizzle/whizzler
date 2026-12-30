@@ -423,7 +423,7 @@ Everything works out of the box with sensible defaults. Override any feature wit
 | `WHIZZLER_LOCK_SLOTS` | `default`, `all`, `0` (`off`) | `test`, `check`, `clippy` | Automatic lock-free target slots when `target/` is busy (`all` includes `build`; `0` disables) |
 | `WHIZZLER_DEV_EARLY_CUTOFF` | `0` / `false` to disable | On (`-O0` dev/test) | Dev-only interface `.rmeta` early cutoff so downstream crates stay cached on body edits |
 | `WHIZZLER_HOTEDIT_OFF` | `1` to disable | Off (feature on) | Disables targeted `check`/`clippy` and zero-Cargo fast-patch edits |
-| `WHIZZLER_CPU_BUDGET` | `adaptive`, `quiet`, `full`, or `N` | `adaptive` | CPU core budget (`--cpu` flag takes precedence; auto-quiets on battery) |
+| `WHIZZLER_CPU_BUDGET` | `adaptive`, `quiet`, `full`, or `N` | `adaptive` | CPU core budget (`--cpu` flag takes precedence; uses half cores at normal priority on battery) |
 | `WHIZZLER_FALLBACK` | `off`, `llvm` (`1`), `forbid` | `off` (fail closed) | Opt into per-crate LLVM fallback on unsupported constructs (`WHIZZLER_STRICT=1` forbids all) |
 
 ---
@@ -442,7 +442,7 @@ Every Whizzler optimization fails closed by design and has a one-command escape 
 | "Disable all fast-test shortcuts for one run" | `WHIZZLER_FAST_TEST_OFF=1 WHIZZLER_TEST_SLICE=0 whizzler test ...` | Forces a standard Cargo-driven test run |
 | "Disable dev early cutoff for one build" | `WHIZZLER_DEV_EARLY_CUTOFF=0 whizzler build` | Uses stock `rustc` crate hashing instead of interface-only hashing |
 | "A crate uses an unsupported backend feature" | `WHIZZLER_FALLBACK=llvm whizzler build` | Retries *only* that crate with LLVM while keeping everything else on Whizzler |
-| "My laptop is on battery / fans are loud" | `whizzler build --cpu quiet` | Uses a quarter of your cores at background priority (`adaptive` already quiets on battery) |
+| "My laptop is on battery / fans are loud" | `whizzler build --cpu quiet` | Uses a quarter of your cores at background priority (`adaptive` defaults to half cores at normal priority on battery) |
 | "Background daemon feels stale" | `whizzler pool shutdown` | Stops all `whizzlerd-v2` workers cleanly (fresh ones start automatically next build) |
 | "Check if any cached object got corrupted" | `whizzler depot audit` | Re-hashes every depot entry and quarantines bad files |
 

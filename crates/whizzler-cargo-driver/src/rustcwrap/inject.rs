@@ -1721,7 +1721,7 @@ mod tests {
         let cpu_frontend = env_of(&[(names::CPU_FRONTEND, "3")]);
         assert_eq!(resolve_direct_zthreads(&h, &plain, &cpu_frontend, true, 1, 14), Some(3));
 
-        // Quiet/battery QoS clamp keeps handoff value instead of widening.
+        // Quiet QoS clamp keeps handoff value instead of widening.
         let quiet = env_of(&[(names::CPU_QOS, "1")]);
         let h_quiet = handoff("aarch64-apple-darwin", &[("__WHIZZLER_CPU_ZTHREADS", "1")]);
         assert_eq!(resolve_direct_zthreads(&h_quiet, &plain, &quiet, true, 1, 14), Some(1));

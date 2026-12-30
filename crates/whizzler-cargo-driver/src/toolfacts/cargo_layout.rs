@@ -12,7 +12,7 @@ use toml_edit::{DocumentMut, Item};
 use wz_runtime::conductor::env_registry::flag_is_on;
 use wz_runtime::conductor::sha256::Sha256;
 
-use super::run::{find_program, run_bounded};
+use super::run::run_bounded;
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::envplan::user_child_env;
@@ -327,7 +327,16 @@ pub fn cargo_layout_for_build(
     timeout: Duration,
 ) -> Option<CargoLayout> {
     let cargo_home = cargo_home_of(env);
-    cargo_layout_for_build_full(dir, cwd, words, env, cargo_home.as_deref(), toolchain, timeout).0
+    cargo_layout_for_build_full(
+        dir,
+        cwd,
+        words,
+        env,
+        cargo_home.as_deref(),
+        ProbeCargo { toolchain, cargo_bin: None },
+        timeout,
+    )
+    .0
 }
 
 /// Result of inspecting, reading, and parsing one Cargo config file once.
@@ -488,6 +497,13 @@ impl DiscoveredConfigs {
     }
 }
 
+/// Toolchain and optional pre-resolved `cargo` executable for ambiguous layout probes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProbeCargo<'a> {
+    pub toolchain: Option<&'a str>,
+    pub cargo_bin: Option<&'a Path>,
+}
+
 /// Like [`cargo_layout_for_build`], also returning the parsed `<tree_top>/Cargo.toml`
 /// and any [`DiscoveredConfigs`] gathered while resolving `target-dir`, so downstream
 /// `ConfigLayers`, `ProjectFacts`, and `CastRequest` skip duplicate ancestor walks.
@@ -497,7 +513,7 @@ pub(crate) fn cargo_layout_for_build_full(
     words: &[OsString],
     env: &ConductorEnv,
     cargo_home: Option<&Path>,
-    toolchain: Option<&str>,
+    probe: ProbeCargo<'_>,
     timeout: Duration,
 ) -> (Option<CargoLayout>, Option<DocumentMut>, Option<DiscoveredConfigs>) {
     let (fast, manifest, discovered) = fast_cargo_layout_with_manifest(dir, cwd, words, env, cargo_home);
@@ -509,8 +525,8 @@ pub(crate) fn cargo_layout_for_build_full(
                 .present_value(names::HOME)
                 .map(PathBuf::from)
                 .unwrap_or_else(whizzler_depot::home_base);
-            let layout = cargo_layout_ambiguous_with_probe(&home, dir, cwd, words, env, toolchain, || {
-                let meta = cargo_metadata(dir, toolchain, timeout)?;
+            let layout = cargo_layout_ambiguous_with_probe(&home, dir, cwd, words, env, probe.toolchain, || {
+                let meta = cargo_metadata_with_cargo(dir, probe.toolchain, probe.cargo_bin, timeout)?;
                 layout_from_metadata(&meta)
             });
             (layout, None, discovered)
@@ -970,13 +986,22 @@ fn normalize_abs_or_rel(p: &Path) -> PathBuf {
 }
 
 /// The parsed `cargo metadata --no-deps --format-version 1` of `dir`.
-/// Cargo is `WHIZZLER_PIN_CARGO`, else `cargo` on `PATH`, with `+toolchain` as `RUSTUP_TOOLCHAIN`.
+/// Cargo is `WHIZZLER_PIN_CARGO`, else `<sysroot>/bin/cargo` for the active toolchain,
+/// else `cargo` on `PATH`, with `+toolchain` as `RUSTUP_TOOLCHAIN`.
 pub fn cargo_metadata(dir: &Path, toolchain: Option<&str>, timeout: Duration) -> Option<serde_json::Value> {
+    cargo_metadata_with_cargo(dir, toolchain, None, timeout)
+}
+
+fn cargo_metadata_with_cargo(
+    dir: &Path,
+    toolchain: Option<&str>,
+    cargo_bin: Option<&Path>,
+    timeout: Duration,
+) -> Option<serde_json::Value> {
     let mut env = user_child_env();
-    let cargo = env
-        .present_value(names::PIN_CARGO)
-        .map(PathBuf::from)
-        .or_else(|| find_program("cargo"))
+    let cargo = cargo_bin
+        .map(Path::to_path_buf)
+        .or_else(|| super::rustup::resolve_cargo_executable(dir, toolchain, &env, timeout))
         .unwrap_or_else(|| PathBuf::from("cargo"));
     if let Some(name) = toolchain {
         env.set(names::RUSTUP_TOOLCHAIN, name);
