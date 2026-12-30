@@ -705,6 +705,14 @@ pub(super) fn vectorize_fp_pair_reductions(
                     PairKind::Splat(_) | PairKind::Pack { .. } => {}
                 }
             }
+            // A lane packed from a scalar needs that scalar, so the tree must not replace it.
+            let packs_replaced_value = bld.nodes.iter().any(|node| {
+                matches!(node.kind, PairKind::Splat(_) | PairKind::Pack { .. })
+                    && (tree_vals.contains(&node.v0) || tree_vals.contains(&node.v1))
+            });
+            if packs_replaced_value {
+                continue;
+            }
             if min_load_pos < root_pos
                 && has_mem_write[min_load_pos..root_pos].iter().any(|&w| w)
             {
@@ -1008,5 +1016,36 @@ mod tests {
                 .any(|id| f.insts[id.index()].op == Opcode::VecInsertLane),
             "expected loop-invariant (ax, ay) pack hoisted into bb0"
         );
+    }
+
+    /// `a[0]` is a lane of the loaded pair and is also packed with `a[2]`, so replacing it would
+    /// leave that pack without a value.
+    #[test]
+    fn keeps_a_scalar_that_another_lane_is_packed_from() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let text = r#"target = "aarch64-apple-darwin"
+func @overlap(%base: ptr [nonnull]) -> f64 {
+bb0:
+  %eight: i64 = const.i64 8
+  %sixteen: i64 = const.i64 16
+  %a0: f64 = load %base, align 8
+  %p1: ptr = ptr_offset %base, %eight
+  %a1: f64 = load %p1, align 8
+  %p2: ptr = ptr_offset %base, %sixteen
+  %a2: f64 = load %p2, align 8
+  %s0: f64 = fadd %a0, %a0
+  %s1: f64 = fadd %a1, %a2
+  %d0: f64 = fsub %s0, %a0
+  %d1: f64 = fsub %s1, %a1
+  %r: f64 = fadd %d0, %d1
+  ret %r
+}
+"#;
+        let mut m = wz_ir::parse_module(text).unwrap();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SlpVectorizePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
     }
 }
