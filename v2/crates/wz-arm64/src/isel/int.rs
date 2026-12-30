@@ -2385,9 +2385,10 @@ impl Lower<'_> {
         let rf = self.regs(f)?;
         let cond = self.select_cond_flags(c)?;
         let mut out = Vec::with_capacity(rt.len());
+        let word = sz(int_bits(self.ty(t)).unwrap_or(64));
         for (&x, &y) in rt.iter().zip(&rf) {
             if self.vc.classes[x.index()] == RegClass::Gpr64 {
-                let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, Size::X, d, p, q, cond), x, y);
+                let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, word, d, p, q, cond), x, y);
                 out.push(d);
             } else {
                 let d = self.new_f();
