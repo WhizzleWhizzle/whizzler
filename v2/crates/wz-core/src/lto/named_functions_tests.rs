@@ -84,3 +84,12 @@ fn a_static_that_names_a_function_of_another_module_keeps_it() {
         }
     }
 }
+
+#[test]
+fn a_foreign_static_stays_as_weak_as_it_was_declared() {
+    for linkage in [Linkage::External, Linkage::WeakAny] {
+        let (ir, _) = merged(vec![module_with_static(linkage)]);
+        let named = ir.data_objects.iter().find(|object| object.name == NAME).unwrap();
+        assert_eq!(named.linkage, linkage);
+    }
+}

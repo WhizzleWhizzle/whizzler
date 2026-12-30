@@ -930,7 +930,9 @@ pub(super) fn compact_single_module(
                 && !d.writable
                 && d.relocs.is_empty()
                 && !d.bytes.is_empty();
-            if !keep_avail_rodata {
+            // The loader may leave an `extern_weak` static without an address.
+            let is_optional = d.linkage == Linkage::WeakAny && d.bytes.is_empty();
+            if !keep_avail_rodata && !is_optional {
                 d.linkage = Linkage::External;
                 d.bytes.clear();
                 d.relocs.clear();
