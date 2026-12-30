@@ -128,13 +128,15 @@ The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggr
 
 **Same Rust source. Different machine code.** In the [200-workload suite](bench/paired200/README.md), Whizzler beat Rust with LLVM on **195/200** workloads and Blood on **200/200**. All 200 checksums matched across the three builds.
 
-| CPU time, single thread on Apple M4 Pro | Rust + LLVM | Blood 0.0.23 | Rust + Whizzler |
+| Runtime, single thread on Apple M4 Pro | Rust + LLVM | Blood 0.0.23 | Rust + Whizzler |
 | --- | ---: | ---: | ---: |
 | [200 compute workloads](bench/paired200/README.md) · sum of medians | 66.68 ms | 71.80 ms | **49.36 ms** |
-| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 seeds × repeat 5) | 4.92 ms | — | **4.78 ms** (`68/100` wins) |
+| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 4.82 ms | — | **4.66 ms** (`70/100` wins) |
 | [Mandelbrot zoom](bench/mandelbrot/README.md) · 180 frames | 4.96 s | 4.92 s | **1.32 s** |
 
-These timings measure the compiled programs with zero LLVM fallbacks. On the [100 real-world systems workloads](bench/systems100/README.md) (`serde_json`, `toml`, `regex`, `url`, `flate2`, `tokio`/`hyper`), Whizzler wins **68/100** cases overall (up to **3.08×** on UTF-16 transcoding and **2.27×** on HTTP conditional GET, **900/900** checksums matching). On Track B and SIMD parity, Whizzler runs `bfs_maze` in **62.18 ms** (**1.82×** vs LLVM), `levenshtein` in **150.11 ms** (**3.14×** vs LLVM, **3.03×** vs `clang -O3`), and passes **30,312/30,312** assembly-suite checks with **7/7** SIMD kernels sweeping **12/12** paired wins.
+These timings measure the compiled programs with zero LLVM fallbacks. In [Systems 100](bench/systems100/README.md), Whizzler took **3.37% less time** overall than LLVM. UTF-16 decoding ran **3.10×** as fast and HTTP conditional GET **2.33×** as fast. All [900 checksum comparisons](bench/systems100/arm64-c3531921.csv) passed.
+
+On Track B and SIMD parity, Whizzler runs `bfs_maze` in **62.18 ms** (**1.82×** vs LLVM), `levenshtein` in **150.11 ms** (**3.14×** vs LLVM, **3.03×** vs `clang -O3`), and passes **30,312/30,312** assembly-suite checks with **7/7** SIMD kernels sweeping **12/12** paired wins.
 
 [Runtime hardware counters](docs/runtime-hardware-counters.md) · [SIMD and assembly](bench/assembly/README.md) · [Verification suites](docs/verification.md)
 
