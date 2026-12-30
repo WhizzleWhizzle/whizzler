@@ -25,6 +25,27 @@ extern "tail" fn tl_step_there(steps: &TailSteps, n: u64, a: u64, b: u64) -> u64
     become next(steps, n - 1, b, a.wrapping_add(n))
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "tail" fn tl_step8_there(steps: &TailSteps8, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    if n == 0 {
+        return mix(&[a, b, c, d, e, f]);
+    }
+    let next = steps.0[(n % 3 == 0) as usize];
+    become next(steps, n - 1, b, c, d, e, f, a.wrapping_add(n))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+extern "tail" fn tl_become_seven(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+    become tl_seven(a1, a2, a3, a4, a6, a5, a0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+extern "tail" fn tl_become_struct(v: Three, n: u64) -> u64 {
+    become tl_struct(Three([v.0[2], v.0[0], n]), v.0[1])
+}
+
 fn values() -> [u64; 26] {
     black_box(std::array::from_fn(|i| 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(i as u64 + 1)))
 }
@@ -115,6 +136,15 @@ fn ordinary() {
     assert_eq!(got, mix(&v[..9]));
     assert_eq!(rust_wide(v[0], wide(v[1], v[2]), v[3], wide(v[4], v[5])), mix(&v[..6]));
 
+    let got = c_words(v[0], v[1], v[2], v[3], v[4], v[5], v[6], Words(v[7], v[8]), v[9], Twelve(v[10], v[11] as u32), v[12] as u8);
+    let mut all = v[..11].to_vec();
+    all.extend([u64::from(v[11] as u32), u64::from(v[12] as u8)]);
+    assert_eq!(got, mix(&all));
+    let fs: [f64; 15] = black_box(std::array::from_fn(|i| i as f64 * 1.5 - 3.0));
+    let singles = Singles(fs[10] as f32, fs[11] as f32, fs[12] as f32);
+    let got = c_doubles(fs[0], fs[1], fs[2], fs[3], fs[4], fs[5], fs[6], Doubles(fs[7], fs[8]), fs[9], singles, fs[13] as f32, fs[14] as u64);
+    assert_eq!(got, mix(&fs.map(f64::to_bits)));
+
     let kept: [f64; 8] = black_box(std::array::from_fn(|i| i as f64 + 0.5));
     let [k0, k1, k2, k3, k4, k5, k6, k7] = kept.map(|k| k * 2.0);
     let mut xs = black_box([2.0; 8]);
@@ -153,6 +183,36 @@ fn past_the_registers() {
     let all = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], u64::from(v[7] as u8)];
     let got = tl_stack_wide(v[0], v[1], v[2], v[3], v[4], wide(v[5], v[6]), v[7] as u8);
     assert_eq!(got, mix(&all));
+
+    assert_eq!(tl_become_seven(v[0], v[1], v[2], v[3], v[4], v[5], v[6]), mix(&[v[1], v[2], v[3], v[4], v[6], v[5], v[0]]));
+    let expected = {
+        let mut s = [1u64, 2, 3, 4, 5, 6];
+        for n in (1..=300_000u64).rev() {
+            s.rotate_left(1);
+            s[5] = s[5].wrapping_add(n);
+        }
+        mix(&s)
+    };
+    for pair in [[tl_step8_here as TlStep8, tl_step8_there], [tl_step8_there, tl_step8_here]] {
+        let steps = black_box(TailSteps8(pair));
+        assert_eq!(steps.0[0](&steps, 300_000, 1, 2, 3, 4, 5, 6), expected);
+    }
+    assert_eq!(tl_become_struct(Three([v[0], v[1], v[2]]), v[3]), mix(&[v[2], v[0], v[3], v[1]]));
+
+    assert_eq!(pn_eleven(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]), mix(&v[..11]));
+    assert_eq!(pn_fourteen(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13]), mix(&v[..14]));
+    assert_eq!(pn_twelve(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]), mix(&v[..12]));
+    let land = black_box(pn_eleven as Step11);
+    assert_eq!(land(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10]), mix(&v[..11]));
+    let mut all = v[..10].to_vec();
+    all.push(7);
+    assert_eq!(pn_jump_11(land as usize as u64, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]), mix(&all));
+
+    let (b, c) = (By32(std::array::from_fn(|i| v[i])), By64(std::array::from_fn(|i| v[i + 4])));
+    for _ in 0..3 {
+        assert_eq!(c_aligned(9, b, c), mix(&[9, v[0], v[3], v[4], v[11]]));
+        assert_eq!(tl_aligned(9, c), mix(&[9, v[4], v[11]]));
+    }
 }
 
 fn main() {

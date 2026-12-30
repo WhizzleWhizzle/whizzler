@@ -117,6 +117,29 @@ pub fn rust_wide(a: u64, b: u128, c: u64, d: u128) -> u64 {
     mix(&[a, b0, b1, c, d0, d1])
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Words(pub u64, pub u64);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Twelve(pub u64, pub u32);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Doubles(pub f64, pub f64);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Singles(pub f32, pub f32, pub f32);
+
+#[inline(never)]
+pub extern "C" fn c_words(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, w: Words, z: u64, t: Twelve, y: u8) -> u64 {
+    mix(&[a0, a1, a2, a3, a4, a5, a6, w.0, w.1, z, t.0, t.1.into(), y.into()])
+}
+
+#[inline(never)]
+pub extern "C" fn c_doubles(a0: f64, a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, d: Doubles, z: f64, s: Singles, y: f32, i: u64) -> u64 {
+    mix(&[a0, a1, a2, a3, a4, a5, a6, d.0, d.1, z, s.0.into(), s.1.into(), s.2.into(), y.into(), i as f64].map(f64::to_bits))
+}
+
 #[inline(never)]
 pub extern "rust-cold" fn cold_scale(xs: &mut [f64; 8], by: &[f64; 8]) {
     for (x, b) in xs.iter_mut().zip(by) {
@@ -175,5 +198,71 @@ pub mod past_the_registers {
     pub extern "tail" fn tl_stack_wide(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, w: u128, b: u8) -> u64 {
         let [w0, w1] = halves(w);
         mix(&[a0, a1, a2, a3, a4, w0, w1, b.into()])
+    }
+
+    pub type TlStep8 = extern "tail" fn(&TailSteps8, u64, u64, u64, u64, u64, u64, u64) -> u64;
+    pub struct TailSteps8(pub [TlStep8; 2]);
+
+    pub extern "tail" fn tl_step8_here(steps: &TailSteps8, n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        if n == 0 {
+            return mix(&[a, b, c, d, e, f]);
+        }
+        let next = steps.0[(n % 3 == 0) as usize];
+        become next(steps, n - 1, b, c, d, e, f, a.wrapping_add(n))
+    }
+
+    #[inline(never)]
+    pub extern "tail" fn tl_seven(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+        mix(&[a0, a1, a2, a3, a4, a5, a6])
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Three(pub [u64; 3]);
+
+    #[inline(never)]
+    pub extern "tail" fn tl_struct(v: Three, n: u64) -> u64 {
+        mix(&[v.0[0], v.0[1], v.0[2], n])
+    }
+
+    #[inline(never)]
+    pub extern "rust-preserve-none" fn pn_eleven(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64) -> u64 {
+        mix(&[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10])
+    }
+
+    #[inline(never)]
+    pub extern "rust-preserve-none" fn pn_fourteen(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64, a11: u64, a12: u64, a13: u64) -> u64 {
+        mix(&[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13])
+    }
+
+    pub type Step11 = extern "rust-preserve-none" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+    #[inline(never)]
+    pub extern "rust-preserve-none" fn pn_twelve(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64, a10: u64, a11: u64) -> u64 {
+        mix(&[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11])
+    }
+
+    #[inline(never)]
+    pub extern "rust-preserve-none" fn pn_jump_11(next: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) -> u64 {
+        let next: Step11 = unsafe { std::mem::transmute(next as usize) };
+        become next(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, 7)
+    }
+
+    #[repr(C, align(32))]
+    #[derive(Clone, Copy)]
+    pub struct By32(pub [u64; 4]);
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    pub struct By64(pub [u64; 8]);
+
+    #[inline(never)]
+    pub extern "C" fn c_aligned(a: u64, b: By32, c: By64) -> u64 {
+        assert_eq!((black_box(&raw const b).addr() % 32, black_box(&raw const c).addr() % 64), (0, 0));
+        mix(&[a, b.0[0], b.0[3], c.0[0], c.0[7]])
+    }
+
+    #[inline(never)]
+    pub extern "tail" fn tl_aligned(a: u64, b: By64) -> u64 {
+        assert_eq!(black_box(&raw const b).addr() % 64, 0);
+        mix(&[a, b.0[0], b.0[7]])
     }
 }
