@@ -33,6 +33,14 @@ impl Emitter<'_> {
         }
     }
 
+    /// Records the epilogue that began at `start`, unless the frame was already gone there.
+    pub(super) fn end_slow_epilogue(&mut self, start: Option<Label>, from: u32) {
+        if let Some(start) = start {
+            let span = self.span_since(start, from);
+            self.slow_epilog_spans.push(span);
+        }
+    }
+
     /// Tears the frame down in block `b`, whose remaining code runs without it.
     pub(super) fn leave_frame_region(&mut self, b: usize) {
         self.x17_base = None;

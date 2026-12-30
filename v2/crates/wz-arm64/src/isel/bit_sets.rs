@@ -76,6 +76,24 @@ impl OrBitmaskMatch {
 }
 
 impl Lower<'_> {
+    /// Returns `(min_k, span, mask)` for a non-contiguous constant [`OrBitmaskMatch`],
+    /// shifting `mask << min_k` so `min_k == 0` whenever the shifted span stays within
+    /// `0..=63` without overflowing `u64` (eliminating `sub diff, x, #min_k`).
+    pub(crate) fn normalize_or_bitmask(bm: &OrBitmaskMatch) -> (u64, u64, u64) {
+        if bm.mask_reg.is_none()
+            && bm.min_k > 0
+            && bm.min_k < 64
+            && bm.span < 64
+            && let Some(shifted_span) = bm.min_k.checked_add(bm.span)
+            && shifted_span <= 63
+            && (bm.mask >> (64 - bm.min_k)) == 0
+        {
+            (0, shifted_span, bm.mask << bm.min_k)
+        } else {
+            (bm.min_k, bm.span, bm.mask)
+        }
+    }
+
     /// `t = x - first; cmp t, #last - first; ccmp x, #single, #0b0100 (Z=1), hi` -> `Cond::Eq`.
     pub(crate) fn emit_range_and_single(&mut self, x: VReg, size: Size, set: RangeAndSingle) -> Cond {
         let RangeAndSingle { first, last, single } = set;

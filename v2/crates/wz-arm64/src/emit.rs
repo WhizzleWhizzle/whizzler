@@ -1335,10 +1335,7 @@ impl Emitter<'_> {
         self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
-        if let Some(ep_lbl) = sw_ep_lbl {
-            let span = self.span_since(ep_lbl, nominal);
-            self.slow_epilog_spans.push(span);
-        }
+        self.end_slow_epilogue(sw_ep_lbl, nominal);
     }
 
     // ------------------------------------------------------------- helpers
@@ -2696,10 +2693,7 @@ impl Emitter<'_> {
                 let sw_ep_lbl = self.epilogue_teardown(b);
                 let reg_tgt = matches!(tgt, CallTgt::Reg).then(|| gpr(self.op_reg(i, 0)));
                 crate::emit_win::emit_tail_call_target(&mut self.a, *tgt, reg_tgt);
-                if let Some(ep_lbl) = sw_ep_lbl {
-                    let span = self.span_since(ep_lbl, nominal);
-                    self.slow_epilog_spans.push(span);
-                }
+                self.end_slow_epilogue(sw_ep_lbl, nominal);
             }
             MKind::Invoke { tgt, normal, unwind, unwind_ir } => {
                 self.x17_base = None;

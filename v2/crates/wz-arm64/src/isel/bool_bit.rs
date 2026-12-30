@@ -106,6 +106,22 @@ impl Lower<'_> {
         Ok(true)
     }
 
+    /// Lowers a branch on `cond` as [`Self::try_lower_bool_bit_branch`] if nothing else reads it.
+    pub(crate) fn try_lower_condition_bit_branch(
+        &mut self,
+        cond: ValueId,
+        taken: MBlock,
+        not_taken: MBlock,
+    ) -> Result<bool, CodegenError> {
+        if self.use_count(cond) != 1 || !self.in_block(cond, self.cur_ir()) {
+            return Ok(false);
+        }
+        match self.def_inst(cond) {
+            Some(def) => self.try_lower_bool_bit_branch(def, taken, not_taken),
+            None => Ok(false),
+        }
+    }
+
     /// The word and bit that a single-use `i1` reads, with shifts and masks looked through.
     fn word_bit(&self, tested: ValueId) -> Option<WordBit> {
         if self.use_count(tested) != 1 || self.is_fused(tested) {
