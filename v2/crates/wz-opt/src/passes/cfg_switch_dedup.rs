@@ -13,7 +13,7 @@ use wz_ir::{
 
 use super::{LazyValUses, block_has_eh_pad};
 use crate::analysis::CfgInfo;
-use crate::passes::util::{for_each_inst_value_use, remove_phi_incoming};
+use crate::passes::util::{for_each_inst_value_use, keep_shared_facts, remove_phi_incoming};
 
 const MAX_ARM_INSTS: usize = 48;
 
@@ -412,6 +412,13 @@ pub(super) fn dedup_identical_switch_arms(
     }
 
     for (_sw_bb, term_id, remap, phi_removes) in edits {
+        for (&dup, &canon) in &remap {
+            let [kept, merged] = [canon, dup].map(|bb| {
+                let insts = func.block_insts(bb);
+                insts.filter(|iid| !is_inline_const_op(func.insts[iid.index()].op)).collect::<Vec<_>>()
+            });
+            keep_shared_facts(func, &kept, &merged);
+        }
         let term = func.insts[term_id.index()];
         let def_idx = term.ops_start as usize + 1;
         let def_bb = BlockId::new(func.operand_pool[def_idx]);

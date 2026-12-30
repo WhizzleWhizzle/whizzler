@@ -13,7 +13,7 @@ use wz_ir::{
 };
 
 use crate::analysis::{CfgInfo, DomTree, LoopForest};
-use crate::passes::util::{for_each_inst_value_use, replace_terminator_target};
+use crate::passes::util::{for_each_inst_value_use, keep_shared_facts, replace_terminator_target};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum OpKey {
@@ -486,6 +486,7 @@ pub(super) fn merge_cold_error_jump_blocks(
                             replace_terminator_target(func, p, dup.bb, keep.bb);
                         }
                     }
+                    keep_shared_facts(func, &keep.template_iids, &dup.template_iids);
                     removed_bbs.insert(dup.bb);
                     dead_blocks.insert(dup.bb);
                 }
@@ -648,6 +649,9 @@ pub(super) fn merge_cold_error_jump_blocks(
             } else if let Some(&inv_v) = invariant_val_map.get(&old_v) {
                 slot_replacements.push((si, old_v, inv_v));
             }
+        }
+        for rep in &reps[1..] {
+            keep_shared_facts(func, &reps[0].template_iids, &rep.template_iids);
         }
         for (ti, &iid) in reps[0].template_iids.iter().enumerate() {
             func.unlink_inst(iid);
