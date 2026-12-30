@@ -3,7 +3,7 @@
 //! GPR cap (AArch64: 10 `x19..x28`; Win64: 7; SysV64: 5).
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use wz_ir::{BlockId, Function, ICmpPred, Inst, InstId, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{BlockId, DataId, DataSection, Function, ICmpPred, Inst, InstId, Module, Opcode, TypeId, ValueFlags, ValueId};
 
 use crate::analysis::{CfgInfo, DomTree, LoopForest};
 use crate::passes::util::{
@@ -12,9 +12,21 @@ use crate::passes::util::{
 
 use super::{is_non_eh_block, replace_phi_incoming_val};
 
-const MAX_BLOCKS: usize = 256;
-const MAX_INSTS: usize = 2048;
-const MAX_CALLS: usize = 64;
+#[inline]
+pub(super) fn is_tls_global(module: Option<&Module>, func: &Function, inst: &Inst) -> bool {
+    inst.op == Opcode::AddrOfGlobal
+        && !inst.flags.contains(wz_ir::InstFlags::GLOBAL_IS_FUNC)
+        && module.is_some_and(|m| {
+            func.inst_raw_operands(inst)
+                .first()
+                .and_then(|&raw| m.data_object(DataId::new(raw)))
+                .is_some_and(|d| d.section == DataSection::Tls)
+        })
+}
+
+const MAX_BLOCKS: usize = 512;
+const MAX_INSTS: usize = 4096;
+const MAX_CALLS: usize = 128;
 const PRESSURE_MIN: usize = 9; // AArch64 has 10 callee-saved GPRs (x19..x28).
 const ADD_SUB_PRESSURE_MIN: usize = 8;
 const X64_SYSV_PRESSURE_MIN: usize = 5; // SysV64 has 5 allocatable callee-saved GPRs (rbx, r12..r15).
@@ -884,13 +896,12 @@ fn remat_add_subs(
         while cur.is_valid() {
             let inst = func.insts[cur.index()];
             let prev = func.inst_links[cur.index()].prev;
-            if matches!(inst.op, Opcode::Add | Opcode::Sub)
+            if matches!(inst.op, Opcode::Add | Opcode::Sub | Opcode::PtrOffset)
                 && inst.flags == wz_ir::InstFlags::NONE
                 && inst.result.is_valid()
-                && matches!(
-                    func.value_type(inst.result),
-                    Some(TypeId::I32 | TypeId::I64)
-                )
+                && ((inst.op == Opcode::PtrOffset && func.value_type(inst.result) == Some(TypeId::PTR))
+                    || (inst.op != Opcode::PtrOffset
+                        && matches!(func.value_type(inst.result), Some(TypeId::I32 | TypeId::I64))))
                 && liveness.call_mask(inst.result) != 0
                 && let &[a, b] = func.inst_raw_operands(&inst)
             {

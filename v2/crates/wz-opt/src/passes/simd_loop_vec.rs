@@ -14,6 +14,7 @@ mod simd_loop_vec_stencil;
 mod simd_loop_vec_x86;
 mod byte_loops;
 mod side_exits;
+mod zip_iv;
 
 pub(crate) use simd_loop_vec_x86::can_vectorize_simd_loop_v3;
 use simd_loop_vec_x86::{
@@ -2473,8 +2474,8 @@ fn run_simd_loop_vec_inner(
                         found = Some(SimdPlan::WideMap(p));
                         break;
                     }
-                    if let Some(p) = analyze_elem_map(func, cfg_info, lp, cold_tiers, cfg) {
-                        found = Some(SimdPlan::ElemMap(p));
+                    if let Some((p, zip)) = analyze_map(func, cfg_info, lp, cold_tiers, cfg, true) {
+                        found = Some(SimdPlan::ElemMap(p, zip));
                         break;
                     }
                     // The stencil alias and overflow guards assume 64-bit addresses.
@@ -2529,9 +2530,9 @@ fn run_simd_loop_vec_inner(
                 claimed.insert(p.base.hdr);
                 emit_wide_map(func, &p);
             }
-            SimdPlan::ElemMap(p) => {
+            SimdPlan::ElemMap(mut p, zip) => {
                 claimed.insert(p.base.hdr);
-                emit_elem_map(func, &p, target);
+                emit_elem_map(func, &mut p, target, zip.as_ref());
             }
             SimdPlan::StencilMap(p) => {
                 claimed.insert(p.header());
@@ -2567,7 +2568,7 @@ enum SimdPlan {
     FusedMapWideReduce(Box<FusedMapWideReducePlan>),
     WideReduce(WideReducePlan),
     WideMap(WideMapPlan),
-    ElemMap(ElemMapPlan),
+    ElemMap(ElemMapPlan, Option<zip_iv::Plan>),
     StencilMap(simd_loop_vec_stencil::StencilMapPlan),
     ByteStruct3(ByteStruct3Plan),
     Record32(Record32LoopPlan),
@@ -6586,13 +6587,29 @@ pub(crate) fn analyze_elem_map(
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
 ) -> Option<ElemMapPlan> {
-    if let Some(base) = match_counted_i64_loop(func, cfg_info, lp, cold_tiers, cfg)
-        && let Some(plan) =
-            analyze_elem_map_with_base(func, base, None, Vec::new(), cfg.target.target.arch)
-    {
-        return Some(plan);
+    analyze_map(func, cfg_info, lp, cold_tiers, cfg, false).map(|(map, _)| map)
+}
+
+fn analyze_map(
+    func: &Function,
+    cfg_info: &CfgInfo,
+    lp: &LoopInfo,
+    cold_tiers: &ColdTierMap,
+    cfg: &OptPipelineConfig,
+    standalone: bool,
+) -> Option<(ElemMapPlan, Option<zip_iv::Plan>)> {
+    let arch = cfg.target.target.arch;
+    if let Some(base) = match_counted_i64_loop(func, cfg_info, lp, cold_tiers, cfg) {
+        if standalone && arch == Arch::AArch64 && cfg.target.target.pointer_bytes() == 8
+            && let Some((p, zip)) = zip_iv::analyze(func, cfg_info, &base)
+        {
+            return Some((p, Some(zip)));
+        }
+        if let Some(p) = analyze_elem_map_with_base(func, base, None, Vec::new(), arch) {
+            return Some((p, None));
+        }
     }
-    analyze_cond_store_elem_map(func, cfg_info, lp, cold_tiers, cfg)
+    analyze_cond_store_elem_map(func, cfg_info, lp, cold_tiers, cfg).map(|p| (p, None))
 }
 
 /// Like `analyze_elem_map`, but also recognizes a scalar tail loop `lp` whose pre-vectorized
@@ -6987,12 +7004,10 @@ fn analyze_elem_map_with_base(
     let loop_set: FxHashSet<BlockId> = base.chain.iter().copied().collect();
     let loop_defs = block_def_map(func, &base.chain);
 
-    // Header must have ONLY the `iv_phi` (no carried scalar accumulators).
-    let hdr_phis: Vec<InstId> = func
-        .block_insts(base.hdr)
+    if func.block_insts(base.hdr)
         .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-        .collect();
-    if hdr_phis.len() != 1 {
+        .count() != 1
+    {
         return None;
     }
 
@@ -7564,7 +7579,7 @@ fn analyze_cond_store_elem_map(
     })
 }
 
-fn emit_elem_map(func: &mut Function, p: &ElemMapPlan, target: &TargetSpec) {
+fn emit_elem_map(func: &mut Function, p: &mut ElemMapPlan, target: &TargetSpec, zip: Option<&zip_iv::Plan>) {
     let ecfg = ElemMapVecConfig::for_plan(target, p);
     let vty = TypeId::vec(ecfg.width, p.lane_ty);
     let lanes = ecfg.lanes;
@@ -7572,12 +7587,6 @@ fn emit_elem_map(func: &mut Function, p: &ElemMapPlan, target: &TargetSpec) {
     let unroll: u64 = ecfg.unroll;
     let stride4 = lanes * unroll;
     let elem_shift = p.elem_bytes.trailing_zeros() as u128;
-
-    let orig_exit_pred = if p.base.top_tested {
-        p.base.hdr
-    } else {
-        p.base.latch
-    };
 
     let guard_bb = func.create_block();
     let fallback_bb = func.create_block();
@@ -7721,6 +7730,9 @@ fn emit_elem_map(func: &mut Function, p: &ElemMapPlan, target: &TargetSpec) {
         guard_bb
     };
 
+    if let Some(zip) = zip {
+        ok = zip.adjust_sources(func, p, gbb, ok);
+    }
     let remap_v = |v: ValueId| reload_map.get(&v).copied().unwrap_or(v);
     let remapped_bases: Vec<ValueId> = p.bases.iter().map(|&b| remap_v(b)).collect();
     let mut all_dsts: Vec<(ValueId, u32, usize)> = Vec::with_capacity(1 + p.extra_dsts.len());
@@ -8816,19 +8828,7 @@ fn emit_elem_map(func: &mut Function, p: &ElemMapPlan, target: &TargetSpec) {
         &[p.base.hdr.raw()],
         0,
     );
-    add_phi_incoming(func, p.base.iv_phi_id, tail_bridge, done_iv);
-
-    // Update any PHIs in `exit_bb` (all their values are loop-invariant).
-    let exit_phis: Vec<InstId> = func
-        .block_insts(p.base.exit_bb)
-        .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
-        .collect();
-    for phi_id in exit_phis {
-        let incs = func.phi_incomings(&func.insts[phi_id.index()]);
-        if let Some(&(_, orig_v)) = incs.iter().find(|&&(pred, _)| pred == orig_exit_pred) {
-            add_phi_incoming(func, phi_id, vec_done, orig_v);
-        }
-    }
+    zip_iv::finish_map(func, &p.base, zip, tail_bridge, vec_done, done_iv);
 }
 
 // =========================================================================

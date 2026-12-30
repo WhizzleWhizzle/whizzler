@@ -166,6 +166,7 @@ fn escape_alias_and_effects_interprocedural() {
             param_write_end: vec![Some(0), Some(0)],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
     assert_eq!(
@@ -180,6 +181,7 @@ fn escape_alias_and_effects_interprocedural() {
             param_write_end: vec![Some(0)],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
     assert_eq!(
@@ -194,6 +196,7 @@ fn escape_alias_and_effects_interprocedural() {
             param_write_end: vec![None],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
 
@@ -723,6 +726,7 @@ fn readonly_c_libcall_effect_summaries() {
             param_write_end: vec![Some(0), Some(0), Some(0)],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
     assert_eq!(
@@ -737,6 +741,7 @@ fn readonly_c_libcall_effect_summaries() {
             param_write_end: vec![Some(0)],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
     // `memchr` returns a pointer derived from arg 0, so arg 0 must remain captured while
@@ -753,6 +758,7 @@ fn readonly_c_libcall_effect_summaries() {
             param_write_end: vec![None, Some(0), Some(0)],
             alloc_kind: None,
             vec_slot_safe_params: 0,
+            prefix_summary: None,
         }
     );
     assert!(!effects[&unknown_fn].readonly);

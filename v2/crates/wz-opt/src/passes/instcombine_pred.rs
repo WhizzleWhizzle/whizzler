@@ -15,6 +15,7 @@ use wz_ir::{
 };
 
 use crate::analysis::{CfgInfo, DomTree};
+use crate::pipeline::FunctionAnalysisCache;
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, insert_const_int_before, mask_bits,
     operand_pool_span, unlink_inst_clean, value_use_counts,
@@ -23,18 +24,96 @@ use crate::passes::util::{
 #[path = "instcombine_range.rs"]
 pub(crate) mod instcombine_range;
 
-pub(super) fn run(func: &mut Function) -> bool {
+pub(super) const PM_EXTRACT: u16 = 1 << 0;
+pub(super) const PM_FDIV: u16 = 1 << 1;
+pub(super) const PM_TRUNC: u16 = 1 << 2;
+pub(super) const PM_PHI: u16 = 1 << 3;
+pub(super) const PM_SELECT: u16 = 1 << 4;
+pub(super) const PM_ICMP: u16 = 1 << 5;
+pub(super) const PM_LSHR: u16 = 1 << 6;
+pub(super) const PM_OR_AND: u16 = 1 << 7;
+pub(super) const PM_VEC_NOT: u16 = 1 << 8;
+pub(super) const PM_BITCAST: u16 = 1 << 9;
+pub(super) const PM_SREM_SDIV: u16 = 1 << 10;
+pub(super) const PM_BRANCH: u16 = 1 << 11;
+pub(super) const PM_MEMCPY: u16 = 1 << 12;
+pub(super) const PM_SUB: u16 = 1 << 13;
+pub(super) const PM_SUB_AND: u16 = PM_SUB | PM_OR_AND;
+
+fn scan_pred_op_mask(func: &Function) -> u16 {
+    let mut mask = 0u16;
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = func.insts[iid.index()];
+            match inst.op {
+                Opcode::ExtractResult => mask |= PM_EXTRACT,
+                Opcode::FDiv => mask |= PM_FDIV,
+                Opcode::Trunc => mask |= PM_TRUNC,
+                Opcode::Phi => mask |= PM_PHI,
+                Opcode::Select => mask |= PM_SELECT,
+                Opcode::ICmp => mask |= PM_ICMP,
+                Opcode::LShr => mask |= PM_LSHR,
+                Opcode::Or | Opcode::And => mask |= PM_OR_AND,
+                Opcode::Not if inst.result.is_valid()
+                    && func.value_type(inst.result).is_some_and(TypeId::is_vec) =>
+                {
+                    mask |= PM_VEC_NOT;
+                }
+                Opcode::Bitcast => mask |= PM_BITCAST,
+                Opcode::SRem | Opcode::SDiv => mask |= PM_SREM_SDIV,
+                Opcode::Branch => mask |= PM_BRANCH,
+                Opcode::Memcpy => mask |= PM_MEMCPY,
+                Opcode::Sub => mask |= PM_SUB,
+                _ => {}
+            }
+        }
+    }
+    mask
+}
+
+pub(super) fn run(func: &mut Function, analyses: &mut FunctionAnalysisCache) -> (bool, u16) {
+    let mut mask = scan_pred_op_mask(func);
+    if mask == 0 {
+        return (false, 0);
+    }
     let mut changed = false;
-    changed |= fold_const_overflow_extract(func);
-    changed |= fold_fdiv_pow2(func);
-    changed |= narrow_zext_bool_phi_trunc(func);
-    changed |= fold_select_neg_sge_zero(func);
-    changed |= instcombine_range::run(func);
-    changed |= fold_abs_zero_icmp(func);
-    changed |= fold_sign_bit_lshr_icmp(func);
-    changed |= fold_ascii_case_alpha_range(func);
-    changed |= fold_vec_demorgan(func);
-    changed
+    if (mask & PM_EXTRACT) != 0 && fold_const_overflow_extract(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & PM_FDIV) != 0 && fold_fdiv_pow2(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & (PM_TRUNC | PM_PHI)) == (PM_TRUNC | PM_PHI) && narrow_zext_bool_phi_trunc(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & (PM_ICMP | PM_SELECT)) == (PM_ICMP | PM_SELECT) && fold_select_neg_sge_zero(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if instcombine_range::run(func, analyses, mask) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & (PM_ICMP | PM_SELECT)) == (PM_ICMP | PM_SELECT) && fold_abs_zero_icmp(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & (PM_ICMP | PM_LSHR)) == (PM_ICMP | PM_LSHR) && fold_sign_bit_lshr_icmp(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & (PM_OR_AND | PM_ICMP)) == (PM_OR_AND | PM_ICMP) && fold_ascii_case_alpha_range(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    if (mask & PM_VEC_NOT) != 0 && fold_vec_demorgan(func) {
+        changed = true;
+        mask = u16::MAX;
+    }
+    (changed, mask)
 }
 
 /// Exact IEEE-754 power-of-2 reciprocal: rewrites `FDiv(x, ±2^k)` to `FMul(x, ±2^-k)`
@@ -1863,8 +1942,8 @@ mod tests {
                 }
             }
         }
-        trait NanBits { fn is_nan_bits(self) -> bool; }
-        impl NanBits for u64 { fn is_nan_bits(self) -> bool { f64::from_bits(self).is_nan() } }
+        trait NanBits { fn is_nan_bits(&self) -> bool; }
+        impl NanBits for u64 { fn is_nan_bits(&self) -> bool { f64::from_bits(*self).is_nan() } }
 
         let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
         let mut mb = ModuleBuilder::new(target);

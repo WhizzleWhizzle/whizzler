@@ -446,7 +446,7 @@ fn hoists_invoke_trampoline_raw_vec_hex_push_pair_with_cross_stage_rodata() {
         let c4 = fb.const_int(TypeId::I64, 4);
         let c8 = fb.const_int(TypeId::I64, 8);
         let c16 = fb.const_int(TypeId::I64, 16);
-        let input = fb.const_int(TypeId::I64, 0x0000_0000_de_ad_be_ef);
+        let input = fb.const_int(TypeId::I64, 0x0000_0000_dead_beef);
         fb.store(sp, input, 8);
         fb.store(bp, c0, 8);
         fb.store(hp, init_cap, 8);

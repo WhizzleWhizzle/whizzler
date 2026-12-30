@@ -139,7 +139,9 @@ fn analyze(
         return None;
     }
 
-    // If 2-block loop, `h` must ONLY be a cold-failing bounds check `ult(iv, limit) -> body | cold`.
+    // The surviving check can guard either load. Validate its lag below.
+    let mut checked = iv;
+    let mut loads = Vec::new();
     if h != body {
         if g.preds(body) != [h] {
             return None;
@@ -149,6 +151,13 @@ fn analyze(
             let ins = f.insts[id.index()];
             match ins.op {
                 Phi | ConstInt | ConstZero => {}
+                Add | Sub | Shl | PtrOffset if ins.flags == InstFlags::NONE => {}
+                Load if ins.flags == InstFlags::NONE
+                    && ins.aux == 0
+                    && f.value_type(ins.result) == Some(I) =>
+                {
+                    loads.push(ins);
+                }
                 _ => h_non_phi.push(ins),
             }
         }
@@ -165,7 +174,8 @@ fn analyze(
         let &[hc_l, hc_r] = f.inst_raw_operands(h_cmp) else {
             return None;
         };
-        if ValueId::new(hc_l) != iv || const_int_of(f, ValueId::new(hc_r)) != Some((limit, 64)) {
+        checked = ValueId::new(hc_l);
+        if const_int_of(f, ValueId::new(hc_r)) != Some((limit, 64)) {
             return None;
         }
         let &[hb_c, hb_t, hb_e] = f.inst_raw_operands(h_br) else {
@@ -183,7 +193,6 @@ fn analyze(
 
     // Scan `body` for exact `a[iv] = (a[iv] + a[iv - lag]) % M` with no other side effects.
     let mut stores: Vec<Inst> = Vec::new();
-    let mut loads: Vec<Inst> = Vec::new();
     for id in f.block_insts(body) {
         let ins = f.insts[id.index()];
         match ins.op {
@@ -268,6 +277,9 @@ fn analyze(
         return None;
     }
     let lag = lag_val?;
+    if checked != iv && binary_args(f, checked, Sub)? != (iv, lag) {
+        return None;
+    }
 
     // Memory safety: prove `base` has `>= limit * 8` readable bytes (or guard non-null).
     let needed_bytes = u64::try_from(limit).ok()?.checked_mul(8)?;
@@ -347,12 +359,18 @@ pub(super) fn run(
         let ptr_b = b.ptr_offset(p.base, off_b);
         let vb = b.load(ptr_b, vec_ty, 8);
 
-        // Single-movemask `[0, M)` check: MSB is 1 iff any lane is `< 0` or `> M - 1`.
-        let gt_a = b.icmp(ICmpPred::Sgt, va, vm1);
-        let gt_b = b.icmp(ICmpPred::Sgt, vb, vm1);
-        let neg_ab = b.binop(Or, InstFlags::NONE, va, vb);
-        let gt_ab = b.binop(Or, InstFlags::NONE, gt_a, gt_b);
-        let oor = b.binop(Or, InstFlags::NONE, neg_ab, gt_ab);
+        // Single-movemask `[0, M)` check: unsigned `>= M` catches both `< 0` and `>= M` on AArch64.
+        let oor = if arch == wz_target::Arch::AArch64 {
+            let bad_a = b.icmp(ICmpPred::Uge, va, vm);
+            let bad_b = b.icmp(ICmpPred::Uge, vb, vm);
+            b.binop(Or, InstFlags::NONE, bad_a, bad_b)
+        } else {
+            let gt_a = b.icmp(ICmpPred::Sgt, va, vm1);
+            let gt_b = b.icmp(ICmpPred::Sgt, vb, vm1);
+            let neg_ab = b.binop(Or, InstFlags::NONE, va, vb);
+            let gt_ab = b.binop(Or, InstFlags::NONE, gt_a, gt_b);
+            b.binop(Or, InstFlags::NONE, neg_ab, gt_ab)
+        };
         let mask = b.vec_movemask(oor, TypeId::I32);
         let any_bad = b.icmp(ICmpPred::Ne, mask, z32);
         b.branch(any_bad, p.header, vstep);
@@ -396,7 +414,11 @@ mod tests {
 
     #[test]
     fn mod_add_vec_matches_scalar_for_in_range_and_out_of_range_inputs() {
-        for triple in ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"] {
+        for (triple, shifted) in [
+            ("x86_64-pc-windows-msvc", false),
+            ("aarch64-apple-darwin", false),
+            ("aarch64-apple-darwin", true),
+        ] {
             let target = TargetSpec::parse(triple).unwrap();
             let mut mb = ModuleBuilder::new(target);
             let id = mb.declare_function("coin_dp", vec![I, I], vec![I], CallingConv::Rust);
@@ -427,13 +449,14 @@ mod tests {
 
             b.switch_to_block(hdr);
             let (iv_phi, iv) = b.phi(I, &[(entry, lag)]);
-            let inb = b.icmp(ICmpPred::Ult, iv, clim);
+            let idx_b = shifted.then(|| b.binop(Sub, InstFlags::NONE, iv, lag));
+            let inb = b.icmp(ICmpPred::Ult, idx_b.unwrap_or(iv), clim);
             b.branch(inb, body, fail);
 
             b.switch_to_block(body);
             let off_a = b.binop(Shl, InstFlags::NONE, iv, c3);
             let ptr_a = b.ptr_offset(base, off_a);
-            let idx_b = b.binop(Sub, InstFlags::NONE, iv, lag);
+            let idx_b = idx_b.unwrap_or_else(|| b.binop(Sub, InstFlags::NONE, iv, lag));
             let va = b.load(ptr_a, I, 8);
             let off_b = b.binop(Shl, InstFlags::NONE, idx_b, c3);
             let ptr_b = b.ptr_offset(base, off_b);

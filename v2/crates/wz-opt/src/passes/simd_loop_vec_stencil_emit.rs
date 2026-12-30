@@ -89,6 +89,26 @@ fn splat_u16_lo_hi(func: &mut Function, bb: BlockId, vty: TypeId, v: ValueId) ->
     (vlo, vhi, false)
 }
 
+fn emit_base_ptr(
+    func: &mut Function,
+    bb: BlockId,
+    base: ValueId,
+    inv_byte_off: Option<ValueId>,
+) -> ValueId {
+    let Some(bo) = inv_byte_off else {
+        return base;
+    };
+    append_val_inst(
+        func,
+        bb,
+        Opcode::PtrOffset,
+        InstFlags::NONE,
+        TypeId::PTR,
+        &[base.raw(), bo.raw()],
+        0,
+    )
+}
+
 fn emit_linear_offset_bytes(
     func: &mut Function,
     bb: BlockId,
@@ -620,13 +640,14 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
             p.dst.const_off,
             elem_shift,
         );
+        let dst_base = emit_base_ptr(func, guard_bb, p.dst.base, p.dst.inv_byte_off);
         let dst_p0 = append_val_inst(
             func,
             guard_bb,
             Opcode::PtrOffset,
             InstFlags::NONE,
             TypeId::PTR,
-            &[p.dst.base.raw(), dst_off0.raw()],
+            &[dst_base.raw(), dst_off0.raw()],
             0,
         );
         let dst_lo = append_val_inst(
@@ -690,13 +711,14 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
                 s.min_c,
                 elem_shift,
             );
+            let src_base = emit_base_ptr(func, guard_bb, s.base, s.inv_byte_off);
             let src_p0 = append_val_inst(
                 func,
                 guard_bb,
                 Opcode::PtrOffset,
                 InstFlags::NONE,
                 TypeId::PTR,
-                &[s.base.raw(), src_off0.raw()],
+                &[src_base.raw(), src_off0.raw()],
                 0,
             );
             let src_lo = append_val_inst(
@@ -939,13 +961,14 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
         .map(|s| {
             let off_b =
                 emit_linear_offset_bytes(func, vec_pre, p.base.iv_start, s.inv_off, 0, elem_shift);
+            let s_base = emit_base_ptr(func, vec_pre, s.base, s.inv_byte_off);
             append_val_inst(
                 func,
                 vec_pre,
                 Opcode::PtrOffset,
                 InstFlags::NONE,
                 TypeId::PTR,
-                &[s.base.raw(), off_b.raw()],
+                &[s_base.raw(), off_b.raw()],
                 0,
             )
         })
@@ -958,13 +981,14 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
         p.dst.const_off,
         elem_shift,
     );
+    let d_base = emit_base_ptr(func, vec_pre, p.dst.base, p.dst.inv_byte_off);
     let init_dst_ptr = append_val_inst(
         func,
         vec_pre,
         Opcode::PtrOffset,
         InstFlags::NONE,
         TypeId::PTR,
-        &[p.dst.base.raw(), dst_off_pre.raw()],
+        &[d_base.raw(), dst_off_pre.raw()],
         0,
     );
 
@@ -1242,6 +1266,9 @@ pub(crate) fn emit_stencil_map(func: &mut Function, p: &StencilMapPlan, target: 
         0,
     );
     add_phi_incoming(func, p.base.iv_phi_id, tail_bridge, vec1_end);
+    for &extra_pid in &p.base.extra_iv_phis {
+        add_phi_incoming(func, extra_pid, tail_bridge, vec1_end);
+    }
 
     // Update any existing PHIs in `exit_bb` that receive an edge from the original loop exit.
     let orig_exit_pred = if p.base.top_tested {

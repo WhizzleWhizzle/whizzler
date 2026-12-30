@@ -13,6 +13,8 @@
 
 #[path = "sroa_sparse_copy.rs"]
 mod sparse_copy;
+#[path = "sroa_xblock_copy.rs"]
+mod xblock_copy;
 
 use std::collections::VecDeque;
 
@@ -152,8 +154,13 @@ pub(super) fn forward_byval_moved_arg_slots(
 ) -> bool {
     let num_slots = func.slots.len();
     let num_vals = func.values.len();
-    if num_slots < 2 || func.aux_calls.is_empty() {
+    if num_slots == 0 {
         return false;
+    }
+    if num_slots < 2 || func.aux_calls.is_empty() {
+        return xblock_copy::forward_cross_block_memcpy_chain(
+            func, module, analyses, live_insts, escapes, ptr_map, base_dq,
+        );
     }
 
     let mut val_exact_slot: Vec<Option<SlotId>> = vec![None; num_vals];
@@ -182,22 +189,12 @@ pub(super) fn forward_byval_moved_arg_slots(
     let mut arg_memcpy: Vec<Vec<(InstId, ValueId)>> = vec![Vec::new(); num_slots];
     let mut arg_call: Vec<Vec<(InstId, usize)>> = vec![Vec::new(); num_slots];
     let mut slot_uses: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
-    let mut slot_lifetime_starts: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
 
     for &iid in live_insts {
         let inst = func.insts[iid.index()];
         let ops = func.inst_raw_operands(&inst);
         match inst.op {
-            Opcode::AddrOfSlot => {}
-            Opcode::LifetimeStart => {
-                if let Some(&raw) = ops.first() {
-                    let s = SlotId::new(raw);
-                    if s.index() < num_slots {
-                        slot_lifetime_starts[s.index()].push(iid);
-                    }
-                }
-            }
-            Opcode::LifetimeEnd => {}
+            Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
             Opcode::Memcpy if ops.len() >= 4 => {
                 let dst = ValueId::new(ops[0]);
                 let src = ValueId::new(ops[1]);
@@ -304,92 +301,48 @@ pub(super) fn forward_byval_moved_arg_slots(
         {
             continue;
         }
-        let mc_bb = func.inst_links[mc_iid.index()].block;
-        let call_bb = func.inst_links[call_iid.index()].block;
-        if mc_bb != call_bb {
+        if !func.inst_links[mc_iid.index()].block.is_valid()
+            || !func.inst_links[call_iid.index()].block.is_valid()
+        {
             continue;
         }
         cands.push((arg_slot, src_slot, mc_iid, call_iid, arg_idx));
     }
     if cands.is_empty() {
-        return false;
+        return xblock_copy::forward_cross_block_memcpy_chain(
+            func, module, analyses, live_insts, escapes, ptr_map, base_dq,
+        );
     }
 
-    let cfg = analyses.cfg(func);
+    let (cfg, dom) = analyses.cfg_and_dom(func);
     let mut block_pos_cache: FxHashMap<BlockId, FxHashMap<InstId, usize>> = FxHashMap::default();
-    let mut bb_in_cycle_cache: FxHashMap<BlockId, bool> = FxHashMap::default();
     let mut touched_slots: FxHashSet<SlotId> = FxHashSet::default();
     let mut applied: Vec<(SlotId, SlotId, InstId, InstId, usize)> = Vec::new();
 
     for (arg_slot, src_slot, mc_iid, call_iid, arg_idx) in cands {
-        if touched_slots.contains(&arg_slot) || touched_slots.contains(&src_slot) {
+        if touched_slots.contains(&arg_slot)
+            || touched_slots.contains(&src_slot)
+            || !xblock_copy::can_forward_byval_moved_arg(
+                func,
+                (cfg, dom),
+                ptr_map,
+                &slot_uses,
+                &mut block_pos_cache,
+                (arg_slot, src_slot),
+                (mc_iid, call_iid),
+            )
+        {
             continue;
         }
-        let bb = func.inst_links[call_iid.index()].block;
-        let pos_map = block_pos_cache.entry(bb).or_insert_with(|| {
-            func.block_insts(bb)
-                .enumerate()
-                .map(|(i, id)| (id, i))
-                .collect()
-        });
-        let (Some(&mc_pos), Some(&call_pos)) = (pos_map.get(&mc_iid), pos_map.get(&call_iid))
-        else {
-            continue;
-        };
-        if mc_pos >= call_pos {
-            continue;
-        }
-        // Every non-lifetime use of `src_slot` must be in `bb` strictly before `mc_iid`
-        // (except `mc_iid` itself). This guarantees `src_slot` is dead after `mc_iid`,
-        // untouched between `mc_iid` and `call_iid`, and not passed as another arg to `call_iid`.
-        let mut first_src_use_pos = usize::MAX;
-        let mut src_dead_after = true;
-        for &u_iid in &slot_uses[src_slot.index()] {
-            if u_iid == mc_iid {
-                continue;
-            }
-            if func.inst_links[u_iid.index()].block != bb {
-                src_dead_after = false;
-                break;
-            }
-            let Some(&u_pos) = pos_map.get(&u_iid) else {
-                src_dead_after = false;
-                break;
-            };
-            if u_pos >= mc_pos {
-                src_dead_after = false;
-                break;
-            }
-            if u_pos < first_src_use_pos {
-                first_src_use_pos = u_pos;
-            }
-        }
-        if !src_dead_after {
-            continue;
-        }
-        // Also ensure no LifetimeStart/End of `src_slot` occurs between `mc_pos` and `call_pos`,
-        // and if `bb` can loop back to itself, require a `LifetimeStart(src_slot)` in `bb`
-        // strictly before `first_src_use_pos` so each iteration owns a fresh slot lifetime.
-        let in_cycle = *bb_in_cycle_cache
-            .entry(bb)
-            .or_insert_with(|| cfg_can_reach(func, cfg, bb, bb));
-        if in_cycle {
-            let has_fresh_start = slot_lifetime_starts[src_slot.index()].iter().any(|&ls| {
-                func.inst_links[ls.index()].block == bb
-                    && pos_map.get(&ls).is_some_and(|&p| p < first_src_use_pos)
-            });
-            if !has_fresh_start {
-                continue;
-            }
-        }
-
         touched_slots.insert(arg_slot);
         touched_slots.insert(src_slot);
         applied.push((arg_slot, src_slot, mc_iid, call_iid, arg_idx));
     }
 
     if applied.is_empty() {
-        return false;
+        return xblock_copy::forward_cross_block_memcpy_chain(
+            func, module, analyses, live_insts, escapes, ptr_map, base_dq,
+        );
     }
 
     let mut dead = Vec::with_capacity(applied.len());
@@ -912,6 +865,8 @@ pub(super) fn forward_cross_block_staging_memcpys(
     if num_slots < 2 {
         return sparse_copy::forward_same_block_small_memcpy_to_load(
             func, live_insts, escapes, ptr_map, base_dq,
+        ) || sparse_copy::forward_same_block_store_to_memcpy(
+            func, live_insts, escapes, ptr_map, base_dq,
         ) || narrow_uninit_slot_memcpys(func, live_insts, escapes, ptr_map, base_dq);
     }
 
@@ -1061,6 +1016,9 @@ pub(super) fn forward_cross_block_staging_memcpys(
             || sparse_copy::forward_same_block_small_memcpy_to_load(
                 func, live_insts, escapes, ptr_map, base_dq,
             )
+            || sparse_copy::forward_same_block_store_to_memcpy(
+                func, live_insts, escapes, ptr_map, base_dq,
+            )
             || sparse_copy::forward_same_block_memcpy_chain(
                 func, live_insts, escapes, ptr_map, base_dq,
             )
@@ -1150,6 +1108,9 @@ pub(super) fn forward_cross_block_staging_memcpys(
             || sparse_copy::forward_same_block_small_memcpy_to_load(
                 func, live_insts, escapes, ptr_map, base_dq,
             )
+            || sparse_copy::forward_same_block_store_to_memcpy(
+                func, live_insts, escapes, ptr_map, base_dq,
+            )
             || sparse_copy::forward_same_block_memcpy_chain(
                 func, live_insts, escapes, ptr_map, base_dq,
             )
@@ -1208,6 +1169,7 @@ fn forward_into_staging_subslice(
     let mut slot_addrs: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
     // For each slot, every live non-addr/non-lifetime instruction that references it: `(iid, Option<(off, size)>)`
     // where `None` means unknown/whole-slot access (Call/Invoke/non-const offset/escape).
+    #[allow(clippy::type_complexity)]
     let mut slot_accesses: Vec<Vec<(InstId, Option<(i128, u64)>)>> = vec![Vec::new(); num_slots];
     let mut cands: Vec<(InstId, SlotId, SlotId, i128, u32)> = Vec::new();
 
@@ -1631,6 +1593,7 @@ fn narrow_uninit_slot_memcpys(
         }
     }
 
+    #[allow(clippy::type_complexity)]
     let mut rewrites: Vec<(InstId, ValueId, ValueId, u32, Vec<(u64, u64)>)> = Vec::new();
     for (mc_iid, src_slot, dst, src, copy_len, align) in cands {
         let s = src_slot.index();
@@ -1716,7 +1679,7 @@ fn narrow_uninit_slot_memcpys(
             let chunk_align = if lo == 0 {
                 align
             } else {
-                let lowbit = lo & lo.wrapping_neg();
+                let lowbit = lo.isolate_lowest_one();
                 (lowbit as u32).min(align).max(1)
             };
             let dp = emit_ptr_off(func, mc_iid, dst, lo);

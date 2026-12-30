@@ -15,16 +15,21 @@ use super::{
     append_jump, append_slot_addr, call_arg_slice, check_buffer_only_drop_glue,
     check_callee_does_not_capture_param, collect_live_insts, const_dangling_ptr_align,
     insert_const_int_before, insert_slot_addr_before, inst_uses_any,
-    neutralize_void_call_or_invoke,
+    is_const_null_ptr, neutralize_void_call_or_invoke,
 };
 use crate::analysis::{AllocatorKind, CfgInfo, DomTree, classify_callee_allocator};
+use crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads;
 use crate::passes::util::{
     const_int_of, remove_phi_incoming, rename_phi_pred, replace_all_uses_with, unlink_inst_clean,
 };
 
+#[path = "heap_opt_composite.rs"]
+mod composite;
+
 const MAX_STACK_PROMOTE_BYTES: u32 = 256;
+const MAX_CONST_STACK_PROMOTE_BYTES: u32 = 1024;
 const MAX_STACK_PROMOTE_ALIGN: u32 = 16;
-const MAX_TOTAL_PROMOTED_STACK_BYTES_PER_FUNC: u32 = 1024;
+const MAX_TOTAL_PROMOTED_STACK_BYTES_PER_FUNC: u32 = 2048;
 
 /// Returns `true` if `callee_id` is a well-known external libc/runtime function that
 /// never captures its pointer argument `param_idx`.
@@ -121,15 +126,17 @@ pub(super) fn promote_small_nonescaping_heap_allocs(
     let mut promoted_bytes = 0u32;
     let mut any_changed = false;
 
-    // Limit to at most 4 promotions per pass invocation (re-runs naturally if more exist).
-    for _ in 0..4 {
+    // Allow up to 8 promotions per invocation (bounded by MAX_TOTAL_PROMOTED_STACK_BYTES_PER_FUNC).
+    for _ in 0..8 {
         if promoted_bytes >= MAX_TOTAL_PROMOTED_STACK_BYTES_PER_FUNC {
             break;
         }
         let cfg_local;
         let dom_local;
         let (cur_cfg, cur_dom) = if any_changed {
-            func.recompute_cfg();
+            if prune_dead_blocks_and_eh_pads(func).is_none() {
+                func.recompute_cfg();
+            }
             cfg_local = CfgInfo::compute(func);
             dom_local = DomTree::compute(func, &cfg_local);
             (&cfg_local, &dom_local)
@@ -166,7 +173,7 @@ struct StackPromotePlan {
     /// Buffer-only `drop_glue(backed_slot)` calls where `(backed_slot, ptr_off)` holds the
     /// promoted buffer pointer (neutralized when unconditional, or guarded by
     /// `*(backed_slot + ptr_off) != &promoted_slot`).
-    drop_glue_sites: Vec<(InstId, SlotId, u64)>,
+    drop_glue_sites: Vec<(InstId, SlotId, u64, Option<u64>)>,
     /// When `true` (and `const_size.is_some()`), every `dealloc_iid` and `drop_glue_site`
     /// strictly frees only this allocation (or dangling/null) and can be neutralized without
     /// a runtime pointer check.
@@ -256,12 +263,12 @@ fn collect_slot_const_ptrs(
                         return None;
                     }
                 }
-                Opcode::Select if ops.len() >= 3 => {
-                    if map.contains_key(&ValueId::new(ops[1]))
-                        || map.contains_key(&ValueId::new(ops[2]))
-                    {
-                        return None;
-                    }
+                Opcode::Select
+                    if ops.len() >= 3
+                        && (map.contains_key(&ValueId::new(ops[1]))
+                            || map.contains_key(&ValueId::new(ops[2]))) =>
+                {
+                    return None;
                 }
                 _ => {}
             }
@@ -480,7 +487,7 @@ fn find_promotable_alloc(
         let const_size = const_int_of(func, sz_val).and_then(|(s, _)| u32::try_from(s).ok());
         let slot_size = match const_size {
             Some(0) => continue,
-            Some(n) if n <= MAX_STACK_PROMOTE_BYTES => n,
+            Some(n) if n <= MAX_CONST_STACK_PROMOTE_BYTES => n,
             Some(_) => continue,
             None => MAX_STACK_PROMOTE_BYTES,
         };
@@ -573,17 +580,15 @@ fn find_promotable_alloc(
                     }
                     Opcode::Select if ops.len() >= 3 && inst.result.is_valid() => {
                         let (t, f) = (ValueId::new(ops[1]), ValueId::new(ops[2]));
-                        if (tracked_ptrs.contains(&t) || tracked_ptrs.contains(&f))
-                            && tracked_ptrs.insert(inst.result)
-                        {
-                            progress = true;
-                        } else if (tracked_int_null_checks.contains(&t)
-                            || tracked_int_null_checks.contains(&f))
-                            && (tracked_int_null_checks.contains(&t)
-                                || is_const_dangling_or_zero_int(func, t))
-                            && (tracked_int_null_checks.contains(&f)
-                                || is_const_dangling_or_zero_int(func, f))
-                            && tracked_int_null_checks.insert(inst.result)
+                        if ((tracked_ptrs.contains(&t) || tracked_ptrs.contains(&f))
+                            && tracked_ptrs.insert(inst.result))
+                            || ((tracked_int_null_checks.contains(&t)
+                                || tracked_int_null_checks.contains(&f))
+                                && (tracked_int_null_checks.contains(&t)
+                                    || is_const_dangling_or_zero_int(func, t))
+                                && (tracked_int_null_checks.contains(&f)
+                                    || is_const_dangling_or_zero_int(func, f))
+                                && tracked_int_null_checks.insert(inst.result))
                         {
                             progress = true;
                         }
@@ -595,8 +600,8 @@ fn find_promotable_alloc(
                             && let Some((sl, off)) = resolve_local_slot_offset(func, dst)
                             && !backed_slots.contains(&(sl, off))
                         {
-                            // At most one tracked pointer field per slot and 2 backed slots total.
-                            if backed_slots.len() < 2
+                            // At most one tracked pointer field per slot and 4 backed slots total.
+                            if backed_slots.len() < 4
                                 && !backed_slots.iter().any(|&(s, _)| s == sl)
                                 && let Some(smap) = collect_slot_const_ptrs(func, &live_insts, sl)
                             {
@@ -606,21 +611,22 @@ fn find_promotable_alloc(
                             }
                         }
                     }
-                    Opcode::Load if !inst.flags.contains(InstFlags::VOLATILE) && !ops.is_empty() => {
-                        if inst.result.is_valid()
-                            && func.value_type(inst.result) == Some(TypeId::PTR)
-                        {
-                            let src = ValueId::new(ops[0]);
-                            for &(sl, off) in &backed_slots {
-                                if slot_ptr_maps
-                                    .get(&sl)
-                                    .and_then(|m| m.get(&src))
-                                    .copied()
-                                    == Some(off)
-                                    && tracked_ptrs.insert(inst.result)
-                                {
-                                    progress = true;
-                                }
+                    Opcode::Load
+                        if !inst.flags.contains(InstFlags::VOLATILE)
+                            && !ops.is_empty()
+                            && inst.result.is_valid()
+                            && func.value_type(inst.result) == Some(TypeId::PTR) =>
+                    {
+                        let src = ValueId::new(ops[0]);
+                        for &(sl, off) in &backed_slots {
+                            if slot_ptr_maps
+                                .get(&sl)
+                                .and_then(|m| m.get(&src))
+                                .copied()
+                                == Some(off)
+                                && tracked_ptrs.insert(inst.result)
+                            {
+                                progress = true;
                             }
                         }
                     }
@@ -635,7 +641,7 @@ fn find_promotable_alloc(
         // 2. Verify EVERY use of `tracked_ptrs`, `tracked_int_null_checks`, and `backed_slots`
         //    is strictly non-escaping, and collect matching `___rust_dealloc` / `drop_glue` sites.
         let mut dealloc_iids: Vec<InstId> = Vec::new();
-        let mut drop_glue_sites: Vec<(InstId, SlotId, u64)> = Vec::new();
+        let mut drop_glue_sites: Vec<(InstId, SlotId, u64, Option<u64>)> = Vec::new();
         let mut has_live_read_or_call = false;
         let mut escapes = false;
 
@@ -871,8 +877,8 @@ fn find_promotable_alloc(
                             .map(u64::from)
                             .unwrap_or(0);
                         let overlaps = sz == 0 || (so < off + 8 && so + sz > off);
-                        if overlaps {
-                            if !(so == off
+                        if overlaps
+                            && !(so == off
                                 && func.value_type(val) == Some(TypeId::PTR)
                                 && (tracked_ptrs.contains(&val)
                                     || ptr_only_from_alloc_or_dangling(
@@ -883,10 +889,9 @@ fn find_promotable_alloc(
                                         &slot_ptr_maps,
                                         0,
                                     )))
-                            {
-                                escapes = true;
-                                break;
-                            }
+                        {
+                            escapes = true;
+                            break;
                         }
                     }
                     Opcode::Call | Opcode::Invoke => {
@@ -900,20 +905,29 @@ fn find_promotable_alloc(
                         };
                         let cargs = call_arg_slice(func, &inst);
                         if cargs.len() == 1
-                            && smap.get(&ValueId::new(cargs[0])) == Some(&0)
-                            && check_buffer_only_drop_glue(module, summary, cid)
+                            && let Some(&call_off) = smap.get(&ValueId::new(cargs[0]))
                         {
-                            if inst.op == Opcode::Invoke {
-                                let iops = func.inst_raw_operands(&inst);
-                                if iops.len() < 2 || BlockId::new(iops[0]) == BlockId::new(iops[1]) {
-                                    escapes = true;
-                                    break;
+                            let buf_only = call_off == 0 && check_buffer_only_drop_glue(module, summary, cid);
+                            let comp_cap = if buf_only {
+                                None
+                            } else {
+                                composite::find_composite_drop_cap_offset(
+                                    module, cid, call_off, off, u64::from(func.slots[sl.index()].size),
+                                )
+                            };
+                            if buf_only || comp_cap.is_some() {
+                                if inst.op == Opcode::Invoke {
+                                    let iops = func.inst_raw_operands(&inst);
+                                    if iops.len() < 2 || BlockId::new(iops[0]) == BlockId::new(iops[1]) {
+                                        escapes = true;
+                                        break;
+                                    }
                                 }
+                                if !drop_glue_sites.iter().any(|&(d, _, _, _)| d == iid) {
+                                    drop_glue_sites.push((iid, sl, off, comp_cap));
+                                }
+                                continue;
                             }
-                            if !drop_glue_sites.iter().any(|&(d, _, _)| d == iid) {
-                                drop_glue_sites.push((iid, sl, off));
-                            }
-                            continue;
                         }
                         let mut all_safe = true;
                         for (k, &raw) in cargs.iter().enumerate() {
@@ -938,6 +952,39 @@ fn find_promotable_alloc(
             }
             if escapes {
                 break;
+            }
+        }
+
+        if !escapes && alloc_in_loop && !backed_slots.is_empty() {
+            for &(sl, off) in &backed_slots {
+                let smap = &slot_ptr_maps[&sl];
+                let stores: Vec<_> = live_insts
+                    .iter()
+                    .copied()
+                    .filter(|&iid| {
+                        let i = func.insts[iid.index()];
+                        let o = func.inst_raw_operands(&i);
+                        i.op == Opcode::Store
+                            && o.len() >= 2
+                            && smap.get(&ValueId::new(o[0])) == Some(&off)
+                    })
+                    .collect();
+                let [st] = stores.as_slice() else {
+                    escapes = true;
+                    break;
+                };
+                let sb = func.inst_links[st.index()].block;
+                if live_insts.iter().any(|&iid| {
+                    let (i, bb) = (func.insts[iid.index()], func.inst_links[iid.index()].block);
+                    iid != *st
+                        && matches!(i.op, Opcode::Load | Opcode::Call | Opcode::Invoke)
+                        && inst_uses_any(func, &i, |u| smap.contains_key(&u))
+                        && (!dom.dominates(sb, bb)
+                            || (bb == sb && !inst_strictly_after_in_block(func, *st, iid)))
+                }) {
+                    escapes = true;
+                    break;
+                }
             }
         }
 
@@ -1124,6 +1171,79 @@ fn int_only_from_alloc_or_dangling(
     }
 }
 
+pub(super) fn fold_nonnull_slot_checks(func: &mut Function, slot_ptr: ValueId) {
+    let live = collect_live_insts(func);
+    let ptis: FxHashSet<_> = live
+        .iter()
+        .filter_map(|&iid| {
+            let i = func.insts[iid.index()];
+            (i.op == Opcode::PtrToInt
+                && i.result.is_valid()
+                && func.inst_raw_operands(&i).first().copied() == Some(slot_ptr.raw()))
+            .then_some(i.result)
+        })
+        .collect();
+    let mut folded = Vec::new();
+    for &iid in &live {
+        if !func.inst_links[iid.index()].block.is_valid() {
+            continue;
+        }
+        let i = func.insts[iid.index()];
+        if i.op != Opcode::ICmp || func.value_type(i.result) != Some(TypeId::I1) {
+            continue;
+        }
+        let Some(pred @ (ICmpPred::Eq | ICmpPred::Ne)) = ICmpPred::from_u16(i.aux) else {
+            continue;
+        };
+        let ops = func.inst_raw_operands(&i);
+        if ops.len() < 2 {
+            continue;
+        }
+        let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+        let is_null = (a == slot_ptr && is_const_null_ptr(func, b))
+            || (b == slot_ptr && is_const_null_ptr(func, a))
+            || (ptis.contains(&a) && const_int_of(func, b).is_some_and(|(c, _)| c == 0))
+            || (ptis.contains(&b) && const_int_of(func, a).is_some_and(|(c, _)| c == 0));
+        if is_null {
+            let is_true = pred == ICmpPred::Ne;
+            let c = insert_const_int_before(func, iid, TypeId::I1, u128::from(is_true));
+            replace_all_uses_with(func, i.result, c);
+            unlink_inst_clean(func, iid);
+            folded.push((c, is_true));
+        }
+    }
+    for (cond, is_true) in folded {
+        for bi in 0..func.blocks.len() {
+            let (bb, last) = (BlockId::from_usize(bi), func.blocks[bi].last_inst);
+            if !last.is_valid() || func.insts[last.index()].op != Opcode::Branch {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&func.insts[last.index()]);
+            if ops.len() < 3 || ops[0] != cond.raw() {
+                continue;
+            }
+            let (live_bb, dead_bb) = if is_true {
+                (BlockId::new(ops[1]), BlockId::new(ops[2]))
+            } else {
+                (BlockId::new(ops[2]), BlockId::new(ops[1]))
+            };
+            let (os, ol) = func.push_operands(&[live_bb.raw()]);
+            func.insts[last.index()] = Inst {
+                op: Opcode::Jump,
+                flags: InstFlags::NONE,
+                aux: 0,
+                ops_start: os,
+                ops_len: ol,
+                result: ValueId::INVALID,
+            };
+            func.branch_weights.retain(|e| e.0 != bb);
+            if dead_bb != live_bb {
+                remove_phi_incoming(func, dead_bb, bb);
+            }
+        }
+    }
+}
+
 fn apply_stack_promotion(func: &mut Function, plan: StackPromotePlan) {
     let slot = func.create_slot(StackSlot::new(plan.slot_size, plan.slot_align));
 
@@ -1164,6 +1284,7 @@ fn apply_stack_promotion(func: &mut Function, plan: StackPromotePlan) {
         } else {
             unlink_inst_clean(func, plan.alloc_iid);
         }
+        fold_nonnull_slot_checks(func, slot_ptr);
 
         for diid in plan.dealloc_iids {
             if !func.inst_links[diid.index()].block.is_valid() {
@@ -1175,11 +1296,17 @@ fn apply_stack_promotion(func: &mut Function, plan: StackPromotePlan) {
                 guard_dealloc_against_slot(func, diid, slot);
             }
         }
-        for (dg_iid, bslot, boff) in plan.drop_glue_sites {
+        for (dg_iid, bslot, boff, comp_cap) in plan.drop_glue_sites {
             if !func.inst_links[dg_iid.index()].block.is_valid() {
                 continue;
             }
-            if plan.unconditional_dealloc_remove {
+            if let Some(cap_off) = comp_cap {
+                if plan.unconditional_dealloc_remove {
+                    composite::zero_cap_before_drop(func, dg_iid, bslot, cap_off);
+                } else {
+                    composite::guard_cap_zero_before_drop(func, dg_iid, bslot, boff, cap_off, slot);
+                }
+            } else if plan.unconditional_dealloc_remove {
                 neutralize_void_call_or_invoke(func, dg_iid);
             } else {
                 guard_drop_glue_against_slot(func, dg_iid, bslot, boff, slot);
@@ -1303,9 +1430,13 @@ fn apply_stack_promotion(func: &mut Function, plan: StackPromotePlan) {
             guard_dealloc_against_slot(func, diid, slot);
         }
     }
-    for (dg_iid, bslot, boff) in plan.drop_glue_sites {
+    for (dg_iid, bslot, boff, comp_cap) in plan.drop_glue_sites {
         if func.inst_links[dg_iid.index()].block.is_valid() {
-            guard_drop_glue_against_slot(func, dg_iid, bslot, boff, slot);
+            if let Some(cap_off) = comp_cap {
+                composite::guard_cap_zero_before_drop(func, dg_iid, bslot, boff, cap_off, slot);
+            } else {
+                guard_drop_glue_against_slot(func, dg_iid, bslot, boff, slot);
+            }
         }
     }
 }
@@ -1722,6 +1853,144 @@ mod tests {
         assert!(
             fd.slots.iter().any(|s| s.size == 256 && s.align == 1),
             "dynamic small alloc through ptrtoint->phi->inttoptr must stack-promote"
+        );
+    }
+
+    #[test]
+    fn promotes_128b_alloc_zeroed_with_oom_guard_and_rejects_escape() {
+        use std::cell::RefCell;
+        use rustc_hash::FxHashMap;
+        use wz_ir::{
+            ExternAction, ICmpPred, InterpConfig, InterpError, InterpStatus, InterpValue as Val,
+            Interpreter, Pointer, ShadowMemory,
+        };
+        thread_local! {
+            static ST: RefCell<(FxHashMap<Pointer, usize>, usize, usize)> = RefCell::default();
+        }
+        fn alloc_cb(mem: &mut ShadowMemory, a: &[Val]) -> Result<ExternAction, InterpError> {
+            let (sz, al) = (a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as u32);
+            let p = mem.alloc_external(&vec![0u8; sz], al, true);
+            ST.with_borrow_mut(|s| {
+                s.0.insert(p, sz);
+                s.1 += 1;
+            });
+            Ok(ExternAction::Return(vec![Val::Ptr(p)]))
+        }
+        fn free_cb(_: &mut ShadowMemory, a: &[Val]) -> Result<ExternAction, InterpError> {
+            let Val::Ptr(p) = a[0] else { panic!("ptr") };
+            ST.with_borrow_mut(|s| {
+                assert_eq!(a[1], Val::i64(s.0.remove(&p).unwrap() as i64));
+                s.2 += 1;
+            });
+            Ok(ExternAction::Return(vec![]))
+        }
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let alloc_z = mb.declare_extern(
+            "___rust_alloc_zeroed",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+        );
+        let dealloc = mb.declare_extern(
+            "___rust_dealloc",
+            Signature::new(vec![TypeId::PTR, TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+        );
+        let oom = mb.declare_extern(
+            "handle_alloc_error",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+        );
+        let pers = mb.declare_extern("personality", Signature::new(vec![], vec![], CallingConv::C));
+        let build = |mb: &mut ModuleBuilder, name: &str, escape: bool| {
+            let params = if escape { vec![TypeId::I64, TypeId::PTR] } else { vec![TypeId::I64] };
+            let fid = mb.declare_function(name, params, vec![TypeId::I64], CallingConv::Rust);
+            let mut b = mb.build_function(fid);
+            b.func_mut().meta.personality = Some(pers);
+            let [entry, oom_bb, unreach, ok_bb, pad] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (v, sz, al) = (
+                b.param(0),
+                b.const_int(TypeId::I64, 128),
+                b.const_int(TypeId::I64, 8),
+            );
+            let p = b.call(alloc_z, &[sz, al], TypeId::PTR, None, None).unwrap();
+            let null_p = b.const_zero(TypeId::PTR);
+            let is_null = b.icmp(ICmpPred::Eq, p, null_p);
+            b.branch(is_null, oom_bb, ok_bb);
+            b.set_branch_weight(entry, 1, 2000);
+            b.switch_to_block(oom_bb);
+            b.invoke(oom, &[al, sz], TypeId::VOID, unreach, pad, None, None);
+            b.switch_to_block(unreach);
+            b.unreachable();
+            b.switch_to_block(ok_bb);
+            if escape {
+                let ep = b.param(1);
+                b.store(ep, p, 8);
+            }
+            let (c8, c24, c120) = (
+                b.const_int(TypeId::I64, 8),
+                b.const_int(TypeId::I64, 24),
+                b.const_int(TypeId::I64, 120),
+            );
+            b.store(p, v, 8);
+            let p3 = b.ptr_offset(p, c24);
+            let v24 = b.add(v, c24);
+            b.store(p3, v24, 8);
+            let l0 = b.load(p, TypeId::I64, 8);
+            let p8 = b.ptr_offset(p, c8);
+            let l8 = b.load(p8, TypeId::I64, 8);
+            let s0 = b.add(l0, l8);
+            let l24 = b.load(p3, TypeId::I64, 8);
+            let p120 = b.ptr_offset(p, c120);
+            let l120 = b.load(p120, TypeId::I64, 8);
+            let s1 = b.add(l24, l120);
+            let out = b.add(s0, s1);
+            b.call(dealloc, &[p, sz, al], TypeId::VOID, None, None);
+            b.ret(&[out]);
+            b.switch_to_block(pad);
+            let (_, exn) = b.landingpad(TypeId::PTR, pers, true, vec![]);
+            b.resume(exn);
+            b.finish();
+            fid
+        };
+        let (f_ok, f_esc) = (
+            build(&mut mb, "bitmap_128b_ok", false),
+            build(&mut mb, "bitmap_128b_esc", true),
+        );
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let run_ok = |m: &wz_ir::Module| {
+            ST.set((FxHashMap::default(), 0, 0));
+            let mut vm = Interpreter::new(m, InterpConfig::default());
+            vm.register_extern("___rust_alloc_zeroed", alloc_cb);
+            vm.register_extern("___rust_dealloc", free_cb);
+            let r = vm.run(f_ok, &[Val::i64(42)]).unwrap();
+            let InterpStatus::Returned(v) = r.status else { panic!("ret") };
+            let (a, f) = ST.with_borrow(|s| {
+                assert!(s.0.is_empty());
+                (s.1, s.2)
+            });
+            (v[0].as_i64().unwrap(), r.memory_digest, a, f)
+        };
+        let (bv, bd, ba, bf) = run_ok(&m);
+        assert_eq!((bv, ba, bf), (108, 1, 1));
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(HeapOptPass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let fo = m.defined_func(f_ok).unwrap();
+        let live: Vec<_> = (0..fo.blocks.len())
+            .flat_map(|bi| fo.block_insts(wz_ir::BlockId::from_usize(bi)))
+            .collect();
+        assert!(!live.iter().any(|&i| matches!(fo.insts[i.index()].op, Opcode::Call | Opcode::Invoke)));
+        assert!(live.iter().any(|&i| fo.insts[i.index()].op == Opcode::Memset));
+        assert!(fo.slots.iter().any(|s| s.size == 128 && s.align == 8));
+        assert_eq!(run_ok(&m), (bv, bd, 0, 0));
+        let fe = m.defined_func(f_esc).unwrap();
+        assert!(
+            (0..fe.blocks.len())
+                .flat_map(|bi| fe.block_insts(wz_ir::BlockId::from_usize(bi)))
+                .filter(|&i| matches!(fe.insts[i.index()].op, Opcode::Call | Opcode::Invoke))
+                .count()
+                >= 2
         );
     }
 }

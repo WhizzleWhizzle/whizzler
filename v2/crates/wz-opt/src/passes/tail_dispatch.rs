@@ -99,7 +99,7 @@ impl ModulePass for FastTailDispatchPass {
                     apply_fast_tail_dispatch(module, fid, &p, cfg, &mut used_names)
                 }
                 DispatchPlan::GuardedLeaf(p) => {
-                    leaf_extract::apply_guarded_leaf_extract(module, fid, &p, &mut used_names)
+                    leaf_extract::apply_guarded_leaf_extract(module, fid, &p, cfg, &mut used_names)
                 }
             };
             if did {

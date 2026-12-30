@@ -176,12 +176,17 @@ pub(super) fn init_overlapping_word_partitions(
     accesses: &[SlotAccess],
     zero_memsets: &[(InstId, u32, u32)],
     lifetimes: &[InstId],
+    cached_cfg_dom: &mut Option<(CfgInfo, DomTree)>,
 ) {
     if !partitions.iter().any(|p| p.has_overlap) {
         return;
     }
-    let cfg = CfgInfo::compute(func);
-    let dom = DomTree::compute(func, &cfg);
+    let (cfg, dom) = cached_cfg_dom.get_or_insert_with(|| {
+        let c = CfgInfo::compute(func);
+        let d = DomTree::compute(func, &c);
+        (c, d)
+    });
+    let (cfg, dom): (&CfgInfo, &DomTree) = (cfg, dom);
     let entry = BlockId::new(0);
 
     let lca_step = |lca: Option<BlockId>, bb: BlockId| -> Option<BlockId> {
@@ -290,8 +295,8 @@ pub(super) fn init_overlapping_word_partitions(
         {
             continue;
         }
-        if in_cycle(&cfg, lca_bb) {
-            while lca_bb != entry && in_cycle(&cfg, lca_bb) {
+        if in_cycle(cfg, lca_bb) {
+            while lca_bb != entry && in_cycle(cfg, lca_bb) {
                 lca_bb = dom.idom(lca_bb).unwrap_or(entry);
             }
             let Some(anchor) = func.block_insts(lca_bb).find(|iid| {

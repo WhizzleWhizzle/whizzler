@@ -36,17 +36,19 @@ impl ModulePass for FramelessFastPathSplitPass {
         if cfg.level != OptLevel::Aggressive {
             return Ok(PreservedAnalyses::ALL);
         }
-        // Reserve the original loop budget even when small fast returns come first.
+        // Reserve separate budgets for loop fast paths, atomic sync fast paths, and
+        // non-loop fast returns so drop glues never starve atomic/loop functions.
         let mut loop_budget = 64;
+        let mut atomic_budget = 64;
         let mut non_loop_budget = 32;
         let mut used_names: Option<FxHashSet<String>> = None;
         let mut changed = false;
         for index in 0..module.functions.len() {
-            if loop_budget == 0 && non_loop_budget == 0 {
+            if loop_budget == 0 && atomic_budget == 0 && non_loop_budget == 0 {
                 break;
             }
             let f = &module.functions[index];
-            let Some(candidate) = eh::scan_candidate(f) else {
+            let Some(candidate) = eh::scan_candidate(module, f) else {
                 continue;
             };
             let caller_id = f.id;
@@ -56,8 +58,9 @@ impl ModulePass for FramelessFastPathSplitPass {
                 module,
                 caller_id,
                 names,
-                candidate.can_peel,
+                candidate,
                 &mut loop_budget,
+                &mut atomic_budget,
                 &mut non_loop_budget,
             );
         }
@@ -109,6 +112,33 @@ fn param_ptr_offset(func: &Function, mut v: ValueId) -> Option<(usize, i64)> {
         }
     }
     None
+}
+
+/// A validated slow result may join the hot path at the final sret stores.
+/// Limit duplication to one small epilogue, with no reads or control flow.
+fn small_sret_return(f: &Function, bb: BlockId) -> bool {
+    let mut stores = 0;
+    for (i, iid) in f.block_insts(bb).enumerate() {
+        if i >= 12 {
+            return false;
+        }
+        let inst = &f.insts[iid.index()];
+        match inst.op {
+            Opcode::Phi | Opcode::LifetimeEnd | Opcode::ConstInt | Opcode::ConstZero
+            | Opcode::Bitcast | Opcode::PtrOffset => {}
+            Opcode::Store if stores < 3 && !inst.flags.contains(InstFlags::VOLATILE) => {
+                let ptr = ValueId::new(f.inst_raw_operands(inst)[0]);
+                let Some((idx, _)) = param_ptr_offset(f, ptr) else { return false };
+                if f.sig.param_attrs.get(idx).is_none_or(|a| a.kind != ParamKind::SRet) {
+                    return false;
+                }
+                stores += 1;
+            }
+            Opcode::Return => return stores != 0,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Returns `true` iff a direct `TailCall` passing `param_tys` (with optional `has_sret`) fits
@@ -504,6 +534,7 @@ fn classify_external_val(
     v: ValueId,
     val_def_block: &[BlockId],
     in_reach: &[bool],
+    slot_info: &eh::HotSlotInfo,
     remat_set: &mut FxHashSet<ValueId>,
     remat_vals: &mut Vec<ValueId>,
     live_in_set: &mut FxHashSet<ValueId>,
@@ -520,15 +551,19 @@ fn classify_external_val(
     if remat_set.contains(&v) || live_in_set.contains(&v) {
         return true;
     }
+    let is_slot_addr = slot_info.slot_root(v).is_some();
     let meta = func.values[v.index()];
     if !meta.flags.contains(ValueFlags::IS_PARAM) {
         let def_inst = func.insts[meta.def as usize];
-        if super::hot_split::is_remat_const_or_global_op(def_inst.op) {
+        if super::hot_split::is_remat_const_or_global_op(def_inst.op)
+            || (def_inst.op == Opcode::AddrOfSlot && is_slot_addr)
+        {
             remat_set.insert(v);
             remat_vals.push(v);
             return true;
         }
-        if depth < 3 && def_inst.op == Opcode::Bitcast {
+        let max_depth = if is_slot_addr { eh::MAX_SLOT_ADDR_DEPTH } else { 3 };
+        if depth < max_depth && def_inst.op == Opcode::Bitcast {
             let ops = func.inst_raw_operands(&def_inst);
             if let Some(&b_raw) = ops.first() {
                 let base = ValueId::new(b_raw);
@@ -539,6 +574,7 @@ fn classify_external_val(
                         base,
                         val_def_block,
                         in_reach,
+                        slot_info,
                         remat_set,
                         remat_vals,
                         live_in_set,
@@ -552,7 +588,7 @@ fn classify_external_val(
                 }
             }
         }
-        if depth < 3 && def_inst.op == Opcode::PtrOffset {
+        if depth < max_depth && def_inst.op == Opcode::PtrOffset {
             let ops = func.inst_raw_operands(&def_inst);
             if ops.len() >= 2 {
                 let base = ValueId::new(ops[0]);
@@ -565,6 +601,7 @@ fn classify_external_val(
                         base,
                         val_def_block,
                         in_reach,
+                        slot_info,
                         remat_set,
                         remat_vals,
                         live_in_set,
@@ -576,6 +613,7 @@ fn classify_external_val(
                         off,
                         val_def_block,
                         in_reach,
+                        slot_info,
                         remat_set,
                         remat_vals,
                         live_in_set,
@@ -590,7 +628,7 @@ fn classify_external_val(
             }
         }
     }
-    if !super::hot_split::is_abi_safe_type(meta.ty) || meta.ty == TypeId::I128 {
+    if is_slot_addr || !super::hot_split::is_abi_safe_type(meta.ty) || meta.ty == TypeId::I128 {
         return false;
     }
     live_in_set.insert(v);
@@ -604,10 +642,12 @@ fn try_frameless_fast_path_split(
     module: &mut Module,
     caller_id: FuncId,
     used_names: &mut FxHashSet<String>,
-    can_peel: bool,
+    candidate: eh::Candidate,
     loop_budget: &mut usize,
+    atomic_budget: &mut usize,
     non_loop_budget: &mut usize,
 ) -> bool {
+    let eh::Candidate { can_peel, large_scan } = candidate;
     let target = module.target;
     let peeled_backup: Option<Function> = {
         let should_try_peel = module.defined_func(caller_id).is_some_and(|f| {
@@ -636,6 +676,7 @@ fn try_frameless_fast_path_split(
         in_reach: Vec<bool>,
         live_in: Vec<ValueId>,
         remat_vals: Vec<ValueId>,
+        sunk_stores: Vec<InstId>,
         entry_phi_subst: Vec<(ValueId, ValueId)>,
         entry_phi_params: FxHashMap<ValueId, FxHashMap<BlockId, ValueId>>,
         is_cold: bool,
@@ -643,13 +684,15 @@ fn try_frameless_fast_path_split(
         resources: eh::RegionResources,
     }
 
-    let Some((plans, has_hot_loop)) = (|| -> Option<(Vec<CutPlan>, bool)> {
+    let Some((plans, has_hot_loop, is_atomic, caller_sunk_stores)) =
+        (|| -> Option<(Vec<CutPlan>, bool, bool, Vec<InstId>)> {
         let func = module.defined_func(caller_id)?;
         let n_blocks = func.blocks.len();
         let cfg = CfgInfo::compute(func);
         let dom = DomTree::compute(func, &cfg);
         let loops = LoopForest::compute(func, &cfg, &dom);
 
+        let slot_info = eh::HotSlotInfo::compute(func);
         let mut slow_bbs = vec![false; n_blocks];
         let mut val_def_block = vec![BlockId::INVALID; func.values.len()];
         for (bi, slow) in slow_bbs.iter_mut().enumerate() {
@@ -662,12 +705,14 @@ fn try_frameless_fast_path_split(
                 if inst.result.is_valid() && inst.result.index() < val_def_block.len() {
                     val_def_block[inst.result.index()] = bb;
                 }
-                *slow |= eh::is_slow_boundary(inst.op);
+                *slow |= eh::is_slow_block_inst(module, func, &inst, &slot_info);
             }
         }
-        if slow_bbs[0] || !slow_bbs.contains(&true)
-            || (can_peel && slow_bbs.iter().filter(|&&slow| slow).count() > 16)
-        {
+        if slow_bbs[0] || !slow_bbs.contains(&true) {
+            return None;
+        }
+        let many_slow = can_peel && slow_bbs.iter().filter(|&&slow| slow).count() > 16;
+        if (large_scan || many_slow) && (loops.loops.is_empty() || *loop_budget == 0) {
             return None;
         }
 
@@ -715,8 +760,35 @@ fn try_frameless_fast_path_split(
         if !hot[0] || !has_hot_return {
             return None;
         }
-        let atomic = eh::validate_hot(func, &hot)?;
-        let remaining = if has_hot_loop { *loop_budget } else { *non_loop_budget };
+        let eh::HotValidation {
+            atomic,
+            lifetime_starts: hot_lifetime_starts,
+            sunk_stores: hot_sunk_stores,
+        } = eh::validate_hot(module, func, &hot, &loops, &slot_info)?;
+        // Only relocate `bb0`/hot-region slot addresses/lifetimes for genuine loop or atomic
+        // fast paths. On non-loop, non-atomic functions (e.g. parsers/hashers), an early-return
+        // `Err`/`None` guard is call-free while the real `Ok` path uses a local stack slot;
+        // splitting there would invert hot/cold and mark the `Ok` path `.__wz_cold`.
+        if !has_hot_loop && !atomic {
+            let hot_has_slot_setup = !hot_lifetime_starts.is_empty()
+                || !hot_sunk_stores.is_empty()
+                || (0..n_blocks).any(|bi| {
+                    hot[bi]
+                        && func
+                            .block_insts(BlockId::from_usize(bi))
+                            .any(|iid| slot_info.is_pure_slot_addr_inst(&func.insts[iid.index()]))
+                });
+            if hot_has_slot_setup {
+                return None;
+            }
+        }
+        let remaining = if has_hot_loop {
+            *loop_budget
+        } else if atomic {
+            *atomic_budget
+        } else {
+            *non_loop_budget
+        };
 
         // Collect all `!hot` boundary targets entered from `hot`.
         let mut cut_targets: Vec<BlockId> = Vec::new();
@@ -742,6 +814,23 @@ fn try_frameless_fast_path_split(
             .position(|a| a.kind == ParamKind::SRet)
             .and_then(|idx| func.params.get(idx).copied());
 
+        let single_atomic_cut = atomic && !has_hot_loop && cut_targets.len() == 1;
+        // Larger sret scans may move more private code. Never widen the ordinary
+        // budgets without proving that the slow paths do not duplicate the scan.
+        let scan_candidate = has_hot_loop && !atomic && hot_sunk_stores.is_empty()
+            && func.aux_calls.len() >= eh::MIN_SCAN_CALLS;
+        let mut needs_scan_proof = many_slow || large_scan;
+        if needs_scan_proof && !scan_candidate {
+            return None;
+        }
+        let (max_reach_blocks, max_reach_insts, max_total) =
+            if scan_candidate && caller_sret_val.is_some() {
+                (128, eh::MAX_SCAN_INSTS, eh::MAX_SCAN_INSTS)
+            } else if single_atomic_cut || scan_candidate {
+                (80, 550, 800)
+            } else {
+                (48, 320, 800)
+            };
         for t in cut_targets {
             let hot_preds: Vec<BlockId> = cfg
                 .preds(t)
@@ -773,7 +862,7 @@ fn try_frameless_fast_path_split(
             }
             post.reverse();
             let reach = post;
-            if reach.first().copied() != Some(t) || in_reach[0] || reach.len() > 48 {
+            if reach.first().copied() != Some(t) || in_reach[0] || reach.len() > max_reach_blocks {
                 return None;
             }
             // Reject if `reach` loops back to `t` itself or contains any non-cold inner loop
@@ -813,9 +902,11 @@ fn try_frameless_fast_path_split(
                 }
             }
             total_cloned_insts += reach_insts;
-            if reach_insts > 320 || total_cloned_insts > 800 {
+            if reach_insts > max_reach_insts || total_cloned_insts > max_total {
                 return None;
             }
+            needs_scan_proof |= scan_candidate
+                && (reach.len() > 48 || reach_insts > 320 || total_cloned_insts > 800);
 
             let mut remat_set: FxHashSet<ValueId> = FxHashSet::default();
             let mut remat_vals: Vec<ValueId> = Vec::new();
@@ -854,6 +945,9 @@ fn try_frameless_fast_path_split(
                     entry_phi_subst.push((inst.result, first_v));
                     entry_phi_map.insert(inst.result, first_v);
                 } else {
+                    if per_hp.values().any(|&v| slot_info.slot_root(v).is_some()) {
+                        return None;
+                    }
                     let phi_ty = func.values[inst.result.index()].ty;
                     if !super::hot_split::is_abi_safe_type(phi_ty) || phi_ty == TypeId::I128 {
                         return None;
@@ -888,6 +982,7 @@ fn try_frameless_fast_path_split(
                     v,
                     &val_def_block,
                     &in_reach,
+                    &slot_info,
                     &mut remat_set,
                     &mut remat_vals,
                     &mut live_in_set,
@@ -929,6 +1024,36 @@ fn try_frameless_fast_path_split(
                     }
                 }
             }
+            let sunk_stores = eh::collect_sunk_stores_for_cut(
+                func,
+                &cfg,
+                &dom,
+                &hot,
+                &slot_info,
+                &hot_sunk_stores,
+                t,
+                &hot_preds,
+                &reach,
+                &remat_vals,
+            )?;
+            for &siid in &sunk_stores {
+                for &raw in &func.inst_raw_operands(&func.insts[siid.index()])[..2] {
+                    if !classify_external_val(
+                        func,
+                        ValueId::new(raw),
+                        &val_def_block,
+                        &in_reach,
+                        &slot_info,
+                        &mut remat_set,
+                        &mut remat_vals,
+                        &mut live_in_set,
+                        &mut live_in,
+                        0,
+                    ) {
+                        return None;
+                    }
+                }
+            }
 
             // On x86-64/Windows ABI, an `SRet` function returning normally must return the `sret`
             // pointer in `rax`; ensure `caller_sret_val` is passed through whenever `reach` returns.
@@ -953,7 +1078,37 @@ fn try_frameless_fast_path_split(
             let reach_has_loop = reach
                 .iter()
                 .any(|&b| loops.loops.iter().any(|lp| lp.header == b));
-            let resources = eh::analyze_region(func, &reach, &live_in, &entry_phi_params)?;
+            let reach_has_ret = reach.iter().any(|&b| {
+                let last = func.blocks[b.index()].last_inst;
+                last.is_valid()
+                    && matches!(func.insts[last.index()].op, Opcode::Return | Opcode::TailCall)
+            });
+            let pred_unlikely = !hot_preds.is_empty()
+                && hot_preds.iter().all(|&p| {
+                    let last = func.blocks[p.index()].last_inst;
+                    if !last.is_valid() || func.insts[last.index()].op != Opcode::Branch {
+                        return false;
+                    }
+                    let ops = func.inst_raw_operands(&func.insts[last.index()]);
+                    let Some(&(_, tw, fw)) = func.branch_weights.iter().find(|&&(bb, _, _)| bb == p) else {
+                        return false;
+                    };
+                    let (ew, ow) = if ops.get(1) == Some(&t.raw()) { (tw, fw) } else { (fw, tw) };
+                    ew.saturating_mul(10) < ow
+                });
+            let has_cold_evidence = func.blocks[t.index()].cold
+                || !shared_cold_callees.is_empty()
+                || !reach_has_ret
+                || pred_unlikely;
+            let resources = eh::analyze_region(
+                func,
+                &cfg,
+                &reach,
+                &in_reach,
+                &remat_vals,
+                &slot_info,
+                &hot_lifetime_starts,
+            )?;
             out_plans.push(CutPlan {
                 resources,
                 target: t,
@@ -962,27 +1117,40 @@ fn try_frameless_fast_path_split(
                 in_reach,
                 live_in,
                 remat_vals,
+                sunk_stores,
                 entry_phi_subst,
                 entry_phi_params,
-                is_cold: !reach_has_loop,
+                is_cold: !reach_has_loop && has_cold_evidence,
                 shared_cold_callees,
             });
         }
+        if needs_scan_proof && !eh::private_scan_exits(
+            func, &hot, &loops, out_plans.iter().map(|p| p.reach.as_slice()),
+        ) {
+            return None;
+        }
         if !has_hot_loop
             && !eh::profitable_non_loop(
-                func, &cfg, &hot, atomic, out_plans.len(), total_cloned_insts,
+                func, &cfg, &hot, &slot_info, atomic, out_plans.len(), total_cloned_insts,
             )
         {
             return None;
         }
-        Some((out_plans, has_hot_loop))
+        let caller_sunk_stores = hot_sunk_stores.into_iter().map(|(_, _, iid)| iid).collect();
+        Some((out_plans, has_hot_loop, atomic, caller_sunk_stores))
     })() else {
         if let Some(backup) = peeled_backup {
             *module.defined_func_mut(caller_id).unwrap() = backup;
         }
         return false;
     };
-    let budget = if has_hot_loop { loop_budget } else { non_loop_budget };
+    let budget = if has_hot_loop {
+        loop_budget
+    } else if is_atomic {
+        atomic_budget
+    } else {
+        non_loop_budget
+    };
     *budget -= plans.len();
 
     // Promote any same-parent `.__wz_cold_*` callees reached by the new helpers to shared
@@ -1071,6 +1239,7 @@ fn try_frameless_fast_path_split(
             let slot_map = eh::allocate_slots(caller, &mut h, &plan.resources);
             let h_bb0 = h.create_block();
             h.blocks[h_bb0.index()].cold = plan.is_cold;
+            eh::emit_hoisted_lifetimes(&mut h, h_bb0, &plan.resources, &slot_map);
 
             let mut block_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
             for &old_bb in &plan.reach {
@@ -1125,6 +1294,19 @@ fn try_frameless_fast_path_split(
                             aux: old_inst.aux,
                         }
                     }
+                    Opcode::AddrOfSlot => {
+                        let raw = caller.inst_raw_operands(&old_inst);
+                        let new_slot = slot_map[&wz_ir::SlotId::new(raw[0])];
+                        let (ops_start, ops_len) = h.push_operands(&[new_slot.raw()]);
+                        Inst {
+                            op: Opcode::AddrOfSlot,
+                            flags: old_inst.flags,
+                            result: new_v,
+                            ops_start,
+                            ops_len,
+                            aux: old_inst.aux,
+                        }
+                    }
                     Opcode::Bitcast => {
                         let raw = caller.inst_raw_operands(&old_inst);
                         let base = val_map[&ValueId::new(raw[0])];
@@ -1164,6 +1346,7 @@ fn try_frameless_fast_path_split(
                     val_map.insert(phi_v, mapped);
                 }
             }
+            eh::emit_sunk_stores(caller, &mut h, h_bb0, &plan.sunk_stores, &val_map);
 
             let mapped_t = block_map[&plan.target];
             let (js, jl) = h.push_operands(&[mapped_t.raw()]);
@@ -1494,6 +1677,9 @@ fn try_frameless_fast_path_split(
                     crate::passes::util::replace_terminator_target(caller, hp, *old_tgt, tramp);
                 }
             }
+        }
+        for siid in caller_sunk_stores {
+            caller.unlink_inst(siid);
         }
         eh::cleanup_caller(caller);
     }

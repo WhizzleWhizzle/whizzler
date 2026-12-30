@@ -1,0 +1,699 @@
+//! Dominating cross-block `Memcpy` copy-chain forwarding (`sroa_xblock_copy`).
+//!
+//! Generalizes `sroa_sparse_copy::forward_same_block_memcpy_chain` across clean dominating
+//! CFG diamonds (such as OOM/null-check branches after `___rust_alloc` in `Box::new`,
+//! `JoinSet::spawn`, and `Request`/`Response` construction):
+//!
+//! ```text
+//! bb1: Memcpy(tmp_slot + off1, src_ptr, N)
+//!      p = Call ___rust_alloc(...)
+//!      Branch(p != null, bb2, oom_bb)
+//! bb2: Memcpy(dst_ptr, tmp_slot + off2, M)   (off2 >= off1, off2 + M <= off1 + N)
+//!   => Memcpy(dst_ptr, src_ptr + (off2 - off1), M)
+//! ```
+//!
+//! Eliminates intermediate 160-496B stack staging copies across allocator OOM checks so
+//! downstream DSE/SROA deletes `tmp_slot` and the first `Memcpy` completely.
+
+use std::collections::VecDeque;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use wz_ir::{BlockId, CallTarget, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId};
+
+use super::sparse_copy::is_mem_barrier_op;
+use super::super::{EscapeKind, SlotPtrInfo, batch_unlink_insts_clean, const_int_of};
+use crate::analysis::{AllocatorKind, CfgInfo, DomTree, classify_callee_allocator};
+use crate::pipeline::FunctionAnalysisCache;
+
+const MAX_SCAN_BLOCKS: usize = 512;
+
+fn is_fresh_alloc_ptr(func: &Function, module: Option<&Module>, mut v: ValueId) -> bool {
+    for _ in 0..4 {
+        let Some(meta) = func.value_meta(v) else {
+            return false;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            return false;
+        };
+        match inst.op {
+            Opcode::Bitcast | Opcode::PtrOffset => {
+                let Some(&raw) = func.inst_raw_operands(inst).first() else {
+                    return false;
+                };
+                v = ValueId::new(raw);
+            }
+            Opcode::Call | Opcode::Invoke => {
+                let Some(m) = module else {
+                    return false;
+                };
+                let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
+                    return false;
+                };
+                let CallTarget::Direct(cid) = cd.target else {
+                    return false;
+                };
+                return matches!(
+                    classify_callee_allocator(m, cid),
+                    Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+                );
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_alloc_only_call(func: &Function, module: Option<&Module>, inst: &Inst) -> bool {
+    if !matches!(inst.op, Opcode::Call | Opcode::Invoke) {
+        return false;
+    }
+    let (Some(m), Some(cd)) = (module, func.aux_calls.get(inst.aux as usize)) else {
+        return false;
+    };
+    let CallTarget::Direct(cid) = cd.target else {
+        return false;
+    };
+    matches!(
+        classify_callee_allocator(m, cid),
+        Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+    )
+}
+
+/// Returns `true` if `inst` may overwrite `tmp_slot`, or (when `src_slot` is `Some(s)`)
+/// overwrite `s`, or (when `src_slot` is `None`) perform any write to non-`NoEscape`-slot memory.
+fn inst_may_clobber(
+    func: &Function,
+    module: Option<&Module>,
+    inst: &Inst,
+    tmp_slot: SlotId,
+    src_slot: Option<SlotId>,
+    escapes: &[EscapeKind],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+) -> bool {
+    let ops = func.inst_raw_operands(inst);
+    match inst.op {
+        Opcode::Store | Opcode::Memcpy | Opcode::Memmove | Opcode::Memset | Opcode::VecMaskedStore => {
+            if inst.flags.contains(InstFlags::VOLATILE) {
+                return true;
+            }
+            let Some(&dst_raw) = ops.first() else {
+                return true;
+            };
+            let dst = ValueId::new(dst_raw);
+            if let Some(info) = ptr_map.get(&dst) {
+                if info.slot == tmp_slot || src_slot == Some(info.slot) {
+                    return true;
+                }
+                if escapes.get(info.slot.index()).copied() == Some(EscapeKind::NoEscape) {
+                    return false;
+                }
+            }
+            // Write to unknown/escaping memory: cannot touch `NoEscape` stack slots,
+            // so safe iff `src` is also a `NoEscape` stack slot.
+            src_slot.is_none()
+        }
+        Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall => {
+            if is_alloc_only_call(func, module, inst) {
+                return false;
+            }
+            // Any general call cannot touch `NoEscape` stack slots; safe iff `src` is a
+            // `NoEscape` stack slot (and `tmp_slot` is already verified `NoEscape`).
+            src_slot.is_none()
+        }
+        Opcode::AtomicStore
+        | Opcode::AtomicRmw
+        | Opcode::AtomicCmpXchg
+        | Opcode::Fence
+        | Opcode::InlineAsm
+        | Opcode::InlineAsmBr => true,
+        Opcode::LifetimeEnd | Opcode::LifetimeStart => {
+            if let Some(&raw) = ops.first() {
+                let sl = SlotId::new(raw);
+                if sl == tmp_slot || src_slot == Some(sl) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Computes all blocks strictly between `start_bb` and `end_bb` on paths that do not re-enter
+/// `start_bb` (returns `None` if any path reaching `end_bb` bypasses `start_bb` or cycles back).
+fn collect_path_blocks(
+    func: &Function,
+    analyses: &mut FunctionAnalysisCache,
+    start_bb: BlockId,
+    end_bb: BlockId,
+) -> Option<Vec<BlockId>> {
+    let n = func.blocks.len();
+    let cfg = analyses.cfg(func);
+    let mut visited = vec![false; n];
+    let mut q = VecDeque::new();
+    let mut mid = Vec::new();
+    visited[end_bb.index()] = true;
+    q.push_back(end_bb);
+    while let Some(bb) = q.pop_front() {
+        for &p in cfg.preds(bb) {
+            if p == start_bb {
+                continue;
+            }
+            if p == end_bb {
+                return None;
+            }
+            if p.index() < n && !visited[p.index()] {
+                visited[p.index()] = true;
+                mid.push(p);
+                q.push_back(p);
+            }
+        }
+    }
+    let dom = analyses.dom_tree(func);
+    if !mid.iter().all(|&b| dom.dominates(start_bb, b)) {
+        return None;
+    }
+    Some(mid)
+}
+
+fn insert_ptr_offset_before(func: &mut Function, before: InstId, base: ValueId, delta: u64) -> ValueId {
+    if delta == 0 {
+        return base;
+    }
+    let c = crate::passes::util::insert_const_int_before(func, before, TypeId::I64, u128::from(delta));
+    let v = func.alloc_value(func.insts.len() as u32, TypeId::PTR, ValueFlags::NONE);
+    let (os, ol) = func.push_operands(&[base.raw(), c.raw()]);
+    let iid = func.insert_inst_before(
+        before,
+        Inst {
+            op: Opcode::PtrOffset,
+            flags: InstFlags::NONE,
+            aux: 0,
+            ops_start: os,
+            ops_len: ol,
+            result: v,
+        },
+    );
+    func.values[v.index()].def = iid.raw();
+    v
+}
+
+/// Forwards cross-block dominating `Memcpy(tmp, src, N)` -> `Memcpy(dst, tmp + delta, M)`
+/// chains into `Memcpy(dst, src + delta, M)`.
+pub(super) fn forward_cross_block_memcpy_chain(
+    func: &mut Function,
+    module: Option<&Module>,
+    analyses: &mut FunctionAnalysisCache,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+) -> bool {
+    if func.blocks.len() < 2 || func.blocks.len() > MAX_SCAN_BLOCKS || func.slots.is_empty() {
+        return false;
+    }
+
+    // Collect candidate `Memcpy` instructions touching `NoEscape` stack slots.
+    struct McWrite {
+        iid: InstId,
+        bb: BlockId,
+        tmp_slot: SlotId,
+        tmp_off: u64,
+        src_val: ValueId,
+        src_slot: Option<SlotId>,
+        len: u64,
+        align: u32,
+    }
+    struct McRead {
+        iid: InstId,
+        bb: BlockId,
+        dst_val: ValueId,
+        tmp_slot: SlotId,
+        tmp_off: u64,
+        len: u64,
+        align: u32,
+    }
+
+    let mut writes_by_slot: FxHashMap<SlotId, Vec<McWrite>> = FxHashMap::default();
+    let mut reads: Vec<McRead> = Vec::new();
+
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if inst.op != Opcode::Memcpy || inst.flags.contains(InstFlags::VOLATILE) {
+            continue;
+        }
+        let ops = func.inst_raw_operands(&inst);
+        if ops.len() < 4 {
+            continue;
+        }
+        let dst = ValueId::new(ops[0]);
+        let src = ValueId::new(ops[1]);
+        let Some((len_bits, _)) = const_int_of(func, ValueId::new(ops[2])) else {
+            continue;
+        };
+        let Ok(len) = u64::try_from(len_bits) else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        let align = ops[3].max(1);
+        let bb = func.inst_links[iid.index()].block;
+
+        if let Some(di) = ptr_map.get(&dst)
+            && escapes.get(di.slot.index()).copied() == Some(EscapeKind::NoEscape)
+            && !base_dq[di.slot.index()]
+            && !func.slots[di.slot.index()].scalable
+            && let Ok(tmp_off) = u64::try_from(di.offset)
+        {
+            let src_slot = ptr_map.get(&src).and_then(|si| {
+                (si.slot != di.slot
+                    && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
+                    && !base_dq[si.slot.index()]
+                    && !func.slots[si.slot.index()].scalable)
+                    .then_some(si.slot)
+            });
+            // If `src` is in `ptr_map` with an escaping or same slot, skip.
+            if ptr_map.get(&src).is_some_and(|si| si.slot == di.slot) {
+                continue;
+            }
+            writes_by_slot.entry(di.slot).or_default().push(McWrite {
+                iid,
+                bb,
+                tmp_slot: di.slot,
+                tmp_off,
+                src_val: src,
+                src_slot,
+                len,
+                align,
+            });
+        }
+        if let Some(si) = ptr_map.get(&src)
+            && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
+            && !base_dq[si.slot.index()]
+            && !func.slots[si.slot.index()].scalable
+            && ptr_map.get(&dst).is_none_or(|di| di.slot != si.slot)
+            && let Ok(tmp_off) = u64::try_from(si.offset)
+        {
+            reads.push(McRead {
+                iid,
+                bb,
+                dst_val: dst,
+                tmp_slot: si.slot,
+                tmp_off,
+                len,
+                align,
+            });
+        }
+    }
+
+    if writes_by_slot.is_empty() || reads.is_empty() {
+        return false;
+    }
+
+    let mut rewrites: Vec<(InstId, ValueId, u64, u32, Option<SlotId>)> = Vec::new();
+    let mut touched_reads: FxHashSet<InstId> = FxHashSet::default();
+
+    for r in &reads {
+        if touched_reads.contains(&r.iid) {
+            continue;
+        }
+        let Some(ws) = writes_by_slot.get(&r.tmp_slot) else {
+            continue;
+        };
+        let mut chosen: Option<&McWrite> = None;
+        for w in ws {
+            if w.bb == r.bb || w.iid == r.iid {
+                continue;
+            }
+            if r.tmp_off < w.tmp_off {
+                continue;
+            }
+            let delta = r.tmp_off - w.tmp_off;
+            if delta.checked_add(r.len).is_none_or(|end| end > w.len) {
+                continue;
+            }
+            // Verify `dst` is provably disjoint from `src` (required for `Memcpy` non-overlap).
+            let dst_disjoint = if let Some(ss) = w.src_slot {
+                ptr_map.get(&r.dst_val).is_none_or(|di| di.slot != ss)
+            } else {
+                // Non-slot `src`: require `dst` to be a fresh allocation or a `NoEscape` stack slot.
+                is_fresh_alloc_ptr(func, module, r.dst_val)
+                    || ptr_map.get(&r.dst_val).is_some_and(|di| {
+                        escapes.get(di.slot.index()).copied() == Some(EscapeKind::NoEscape)
+                    })
+            };
+            if !dst_disjoint {
+                continue;
+            }
+            {
+                let dom = analyses.dom_tree(func);
+                if !dom.dominates(w.bb, r.bb) {
+                    continue;
+                }
+            }
+            let Some(mid_blocks) = collect_path_blocks(func, analyses, w.bb, r.bb) else {
+                continue;
+            };
+            // Check no clobber after `w.iid` in `w.bb`.
+            let mut clobbered = false;
+            let mut cur = func.inst_links[w.iid.index()].next;
+            while cur.is_valid() {
+                if inst_may_clobber(func, module, &func.insts[cur.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                    clobbered = true;
+                    break;
+                }
+                cur = func.inst_links[cur.index()].next;
+            }
+            if clobbered {
+                continue;
+            }
+            // Check no clobber in intermediate blocks.
+            'mid: for &mb in &mid_blocks {
+                for iid in func.block_insts(mb) {
+                    if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                        clobbered = true;
+                        break 'mid;
+                    }
+                }
+            }
+            if clobbered {
+                continue;
+            }
+            // Check no clobber before `r.iid` in `r.bb`.
+            for iid in func.block_insts(r.bb) {
+                if iid == r.iid {
+                    break;
+                }
+                if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if clobbered {
+                continue;
+            }
+            // Prefer the most immediately dominating write if multiple dominate `r.bb`.
+            if let Some(prev) = chosen {
+                let dom = analyses.dom_tree(func);
+                if dom.dominates(prev.bb, w.bb) {
+                    chosen = Some(w);
+                }
+            } else {
+                chosen = Some(w);
+            }
+        }
+        if let Some(w) = chosen {
+            let delta = r.tmp_off - w.tmp_off;
+            let eff_align = if delta == 0 {
+                w.align.min(r.align).max(1)
+            } else {
+                let a = w.align.min(r.align).max(1);
+                if delta % u64::from(a) == 0 { a } else { 1 }
+            };
+            rewrites.push((r.iid, w.src_val, delta, eff_align, w.src_slot));
+            touched_reads.insert(r.iid);
+        }
+    }
+
+    if rewrites.is_empty() {
+        return false;
+    }
+
+    let mut extend_slots: Vec<SlotId> = Vec::new();
+    for (r_iid, src_val, delta, eff_align, src_slot) in rewrites {
+        let new_src = insert_ptr_offset_before(func, r_iid, src_val, delta);
+        let base = func.insts[r_iid.index()].ops_start as usize;
+        func.operand_pool[base + 1] = new_src.raw();
+        func.operand_pool[base + 3] = eff_align;
+        if let Some(ss) = src_slot
+            && !extend_slots.contains(&ss)
+        {
+            extend_slots.push(ss);
+        }
+    }
+
+    // Strip `LifetimeStart`/`LifetimeEnd` on any extended `src_slot` so stack coloring
+    // never aliases its frame region before the forwarded `Memcpy`.
+    if !extend_slots.is_empty() {
+        let mut dead = Vec::new();
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                if matches!(inst.op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+                    && let Some(&raw) = func.inst_raw_operands(&inst).first()
+                    && extend_slots.contains(&SlotId::new(raw))
+                {
+                    dead.push(iid);
+                }
+            }
+        }
+        if !dead.is_empty() {
+            batch_unlink_insts_clean(func, &dead);
+        }
+    }
+    true
+}
+
+/// Validates same- or cross-block moved by-value arg forwarding: `mc_bb` dominates `call_bb`,
+/// no intervening instruction on any path from `mc_iid` to `call_iid` is a call/barrier or
+/// aliases `src_slot`/`arg_slot`, and no use of `src_slot` (including re-entering `mc_iid`)
+/// is reachable after `mc_iid` without crossing a fresh `LifetimeStart(src_slot)`.
+pub(super) fn can_forward_byval_moved_arg(
+    func: &Function,
+    (cfg, dom): (&CfgInfo, &DomTree),
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    slot_uses: &[Vec<InstId>],
+    pos_cache: &mut FxHashMap<BlockId, FxHashMap<InstId, usize>>,
+    (arg_slot, src_slot): (SlotId, SlotId),
+    (mc_iid, call_iid): (InstId, InstId),
+) -> bool {
+    let (mc_bb, call_bb) = (func.inst_links[mc_iid.index()].block, func.inst_links[call_iid.index()].block);
+    if !cfg.is_reachable(mc_bb) || !cfg.is_reachable(call_bb) || !dom.dominates(mc_bb, call_bb) { return false; }
+    let src_uses = &slot_uses[src_slot.index()];
+    if src_uses.iter().any(|&u| !matches!(
+        func.insts[u.index()].op,
+        Opcode::PtrOffset | Opcode::Load | Opcode::Store | Opcode::Memcpy | Opcode::Memmove
+            | Opcode::Memset | Opcode::Call | Opcode::Invoke
+    )) { return false; }
+    let mut pos_of = |bb: BlockId, id: InstId| {
+        pos_cache.entry(bb)
+            .or_insert_with(|| func.block_insts(bb).enumerate().map(|(i, x)| (x, i)).collect())
+            .get(&id).copied()
+    };
+    let (Some(mc_pos), Some(call_pos)) = (pos_of(mc_bb, mc_iid), pos_of(call_bb, call_iid)) else { return false };
+    if mc_bb == call_bb && mc_pos >= call_pos { return false; }
+    let check_mid_inst = |iid: InstId| -> bool {
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        if is_mem_barrier_op(inst.op) { return false; }
+        match inst.op {
+            Opcode::LifetimeStart | Opcode::LifetimeEnd => ops.first().is_none_or(|&r| {
+                let s = SlotId::new(r);
+                s != src_slot && s != arg_slot
+            }),
+            Opcode::Store | Opcode::Memcpy | Opcode::Memmove | Opcode::Memset => ops.first().is_some_and(|&r| {
+                ptr_map.get(&ValueId::new(r)).is_some_and(|i| i.slot != src_slot && i.slot != arg_slot)
+            }),
+            Opcode::Load => ops.first().is_none_or(|&r| ptr_map.get(&ValueId::new(r)).is_none_or(|i| i.slot != arg_slot)),
+            _ => true,
+        }
+    };
+    if mc_bb == call_bb {
+        let mut cur = func.inst_links[mc_iid.index()].next;
+        while cur.is_valid() && cur != call_iid {
+            if !check_mid_inst(cur) { return false; }
+            cur = func.inst_links[cur.index()].next;
+        }
+    } else {
+        let mut between: FxHashSet<BlockId> = FxHashSet::default();
+        let mut work = VecDeque::from([call_bb]);
+        between.insert(call_bb);
+        while let Some(b) = work.pop_front() {
+            if b == mc_bb { continue; }
+            for &p in cfg.preds(b) {
+                if cfg.is_reachable(p) && between.insert(p) { work.push_back(p); }
+            }
+        }
+        if !between.contains(&mc_bb) { return false; }
+        for &b in &between {
+            let mut seen_mc = b != mc_bb;
+            for iid in func.block_insts(b) {
+                if b == mc_bb && iid == mc_iid { seen_mc = true; continue; }
+                if b == call_bb && iid == call_iid { break; }
+                if seen_mc && !check_mid_inst(iid) { return false; }
+            }
+        }
+    }
+    let src_use_set: FxHashSet<InstId> = src_uses.iter().copied().collect();
+    let mut cur = func.inst_links[mc_iid.index()].next;
+    while cur.is_valid() {
+        let inst = func.insts[cur.index()];
+        if inst.op == Opcode::LifetimeStart && func.inst_raw_operands(&inst).first().copied() == Some(src_slot.raw()) {
+            return true;
+        }
+        if src_use_set.contains(&cur) { return false; }
+        cur = func.inst_links[cur.index()].next;
+    }
+    let nb = func.blocks.len();
+    let mut has_src_use_bb = vec![false; nb];
+    for &u in src_uses {
+        let ub = func.inst_links[u.index()].block;
+        if ub.is_valid() && ub.index() < nb { has_src_use_bb[ub.index()] = true; }
+    }
+    let mut reach_vis = vec![false; nb];
+    let mut rq = VecDeque::new();
+    let mut hits_use_bb = false;
+    for &succ in cfg.succs(mc_bb) {
+        if succ.index() < nb && !reach_vis[succ.index()] {
+            reach_vis[succ.index()] = true;
+            if has_src_use_bb[succ.index()] { hits_use_bb = true; break; }
+            rq.push_back(succ);
+        }
+    }
+    while !hits_use_bb && let Some(b) = rq.pop_front() {
+        for &succ in cfg.succs(b) {
+            if succ.index() < nb && !reach_vis[succ.index()] {
+                reach_vis[succ.index()] = true;
+                if has_src_use_bb[succ.index()] { hits_use_bb = true; break; }
+                rq.push_back(succ);
+            }
+        }
+    }
+    if !hits_use_bb { return true; }
+    let mut visited = vec![false; nb];
+    let mut work: VecDeque<BlockId> = VecDeque::new();
+    for &succ in cfg.succs(mc_bb) {
+        if succ.index() < nb && !visited[succ.index()] { visited[succ.index()] = true; work.push_back(succ); }
+    }
+    while let Some(b) = work.pop_front() {
+        let mut killed = false;
+        for iid in func.block_insts(b) {
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::LifetimeStart && func.inst_raw_operands(&inst).first().copied() == Some(src_slot.raw()) {
+                killed = true; break;
+            }
+            if src_use_set.contains(&iid) { return false; }
+        }
+        if !killed {
+            for &succ in cfg.succs(b) {
+                if succ.index() < nb && !visited[succ.index()] { visited[succ.index()] = true; work.push_back(succ); }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::passes::SroaMem2RegPass;
+    use crate::pipeline::{FunctionPass, OptPipelineConfig};
+    use wz_ir::{ICmpPred, InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, Opcode, TypeId, verify_module};
+    use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn forwards_cross_block_memcpy_chain_across_alloc_oom_check_and_rejects_clobber() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let alloc = mb.declare_extern(
+            "___rust_alloc",
+            wz_ir::Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+        );
+
+        // Positive case: `Memcpy(tmp, src_param, 64)` -> `p = ___rust_alloc(64, 8)` -> OOM check -> `Memcpy(p, tmp, 64)`.
+        let pos_id = mb.declare_function("box_copy_ok", vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(pos_id);
+            let [entry, ok_bb, oom_bb] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let src = b.param(0);
+            let tmp = b.create_slot(64, 8);
+            let tp = b.addr_of_slot(tmp);
+            let c64 = b.const_int(TypeId::I64, 64);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let null_p = b.const_zero(TypeId::PTR);
+            b.memcpy(tp, src, c64, 8, false);
+            let p = b.call(alloc, &[c64, c8], TypeId::PTR, None, None).unwrap();
+            let non_null = b.icmp(ICmpPred::Ne, p, null_p);
+            b.branch(non_null, ok_bb, oom_bb);
+            b.switch_to_block(ok_bb);
+            b.memcpy(p, tp, c64, 8, false);
+            let v = b.load(p, TypeId::I64, 8);
+            b.ret(&[v]);
+            b.switch_to_block(oom_bb);
+            let z = b.const_int(TypeId::I64, 0);
+            b.ret(&[z]);
+            b.finish();
+        }
+
+        // Negative case: intervening store mutates `tmp` between the two `Memcpy`s -> must NOT forward.
+        let neg_id = mb.declare_function("box_copy_clobbered", vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(neg_id);
+            let [entry, ok_bb, oom_bb] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let src = b.param(0);
+            let tmp = b.create_slot(64, 8);
+            let tp = b.addr_of_slot(tmp);
+            let c64 = b.const_int(TypeId::I64, 64);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let c99 = b.const_int(TypeId::I64, 99);
+            let null_p = b.const_zero(TypeId::PTR);
+            b.memcpy(tp, src, c64, 8, false);
+            let p = b.call(alloc, &[c64, c8], TypeId::PTR, None, None).unwrap();
+            let non_null = b.icmp(ICmpPred::Ne, p, null_p);
+            b.branch(non_null, ok_bb, oom_bb);
+            b.switch_to_block(ok_bb);
+            b.store(tp, c99, 8);
+            b.memcpy(p, tp, c64, 8, false);
+            let v = b.load(p, TypeId::I64, 8);
+            b.ret(&[v]);
+            b.switch_to_block(oom_bb);
+            let z = b.const_int(TypeId::I64, 0);
+            b.ret(&[z]);
+            b.finish();
+        }
+
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        for fid in [pos_id, neg_id] {
+            let mut ac = crate::pipeline::FunctionAnalysisCache::default();
+            let mut f = after.defined_func(fid).unwrap().clone();
+            SroaMem2RegPass.run(&mut f, Some(&after), &cfg, &mut ac).unwrap();
+            *after.defined_func_mut(fid).unwrap() = f;
+        }
+        verify_module(&after).unwrap();
+
+        // In `pos_id`, `ok_bb`'s `Memcpy` now reads directly from `param(0)` instead of `tmp`.
+        let pf = after.defined_func(pos_id).unwrap();
+        let ok_mc_src: Vec<_> = pf
+            .block_insts(wz_ir::BlockId::new(1))
+            .filter(|&i| pf.insts[i.index()].op == Opcode::Memcpy)
+            .map(|i| wz_ir::ValueId::new(pf.inst_raw_operands(&pf.insts[i.index()])[1]))
+            .collect();
+        assert_eq!(ok_mc_src, vec![pf.params[0]]);
+
+        // Verify bit-identical results on both positive (`42`) and negative (`99`) cases.
+        for (fid, want) in [(pos_id, 42i64), (neg_id, 99i64)] {
+            for mref in [&before, &after] {
+                let mut interp = Interpreter::new(mref, InterpConfig::default());
+                interp.register_extern("___rust_alloc", |mem, a| {
+                    let sz = a[0].as_u64().unwrap() as usize;
+                    let al = a[1].as_u64().unwrap() as u32;
+                    let p = mem.alloc_external(&vec![0u8; sz], al, true);
+                    Ok(wz_ir::ExternAction::Return(vec![InterpValue::Ptr(p)]))
+                });
+                let mut init = vec![0u8; 64];
+                init[..8].copy_from_slice(&42u64.to_le_bytes());
+                let src_p = interp.memory_mut().alloc_external(&init, 8, false);
+                let out = interp.run(fid, &[InterpValue::Ptr(src_p)]).unwrap();
+                assert_eq!(out.status, InterpStatus::Returned(vec![InterpValue::i64(want)]));
+            }
+        }
+    }
+}

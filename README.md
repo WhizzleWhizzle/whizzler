@@ -131,9 +131,10 @@ The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggr
 | CPU time, single thread on Apple M4 Pro | Rust + LLVM | Blood 0.0.23 | Rust + Whizzler |
 | --- | ---: | ---: | ---: |
 | [200 compute workloads](bench/paired200/README.md) · sum of medians | 66.68 ms | 71.80 ms | **49.36 ms** |
+| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 seeds × repeat 5) | 4.92 ms | — | **4.78 ms** (`68/100` wins) |
 | [Mandelbrot zoom](bench/mandelbrot/README.md) · 180 frames | 4.96 s | 4.92 s | **1.32 s** |
 
-These timings measure the compiled programs. The [preview runtime tests](CHANGELOG.md#faster-generated-code) also check the maze trace, Levenshtein output and **30,312** assembly-suite results against LLVM.
+These timings measure the compiled programs with zero LLVM fallbacks. On the [100 real-world systems workloads](bench/systems100/README.md) (`serde_json`, `toml`, `regex`, `url`, `flate2`, `tokio`/`hyper`), Whizzler wins **68/100** cases overall (up to **3.08×** on UTF-16 transcoding and **2.27×** on HTTP conditional GET, **900/900** checksums matching). On Track B and SIMD parity, Whizzler runs `bfs_maze` in **62.18 ms** (**1.82×** vs LLVM), `levenshtein` in **150.11 ms** (**3.14×** vs LLVM, **3.03×** vs `clang -O3`), and passes **30,312/30,312** assembly-suite checks with **7/7** SIMD kernels sweeping **12/12** paired wins.
 
 [Runtime hardware counters](docs/runtime-hardware-counters.md) · [SIMD and assembly](bench/assembly/README.md) · [Verification suites](docs/verification.md)
 
@@ -145,6 +146,7 @@ Start in the repository root with Python 3.10+ and the [preview toolchain](#buil
 python3 bench/fast_dev_loop.py --only workspace,just,ripgrep --trials 5
 python3 bench/multi_tool.py --repos omp-diff,ripgrep,just,helix --tools cargo,whizzler
 python3 bench/paired200 --engines llvm,whizzler --trials 6
+python3 bench/systems100 --seed 101 202 303 404 505 --repeat 5 --trials 5
 python3 bench/runtime_arena.py --platforms macos_arm64
 python3 bench/assembly
 ```

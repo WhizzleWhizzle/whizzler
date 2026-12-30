@@ -221,12 +221,79 @@ pub(super) fn zero_shift(f: &Function, bits: u8, x: ValueId, count: ValueId) -> 
     .then_some(Action::ReplaceWithValue(x))
 }
 
+/// Move a narrow logical shift through its widening cast only if the inner
+/// shift was already wide enough to make every discarded high bit zero.
+pub(super) fn fold_zext_source(f: &Function, ty: TypeId, src: &Inst) -> Option<Action> {
+    match src.op {
+        Opcode::ZExt => Some(Action::RewriteUnary {
+            op: Opcode::ZExt,
+            src: ValueId::new(*f.inst_raw_operands(src).first()?),
+        }),
+        Opcode::LShr => fold_lshr_pair(f, ty, src),
+        _ => None,
+    }
+}
+
+fn fold_lshr_pair(f: &Function, ty: TypeId, outer: &Inst) -> Option<Action> {
+    let &[v, n] = f.inst_raw_operands(outer) else {
+        return None;
+    };
+    let mut v = ValueId::new(v);
+    let sh = u8::try_from(const_int_of(f, ValueId::new(n))?.0).ok()?;
+    if outer.flags != InstFlags::NONE || sh == 0 || sh >= f.value_type(v)?.int_bits()? {
+        return None;
+    }
+    let bits = ty.int_bits()?;
+    let mask = mask_bits(u128::MAX, bits);
+    let mut keep = mask;
+    // Look through at most two bit-preserving wrappers (including zext/trunc).
+    for _ in 0..3 {
+        let def = defining_inst(f, v)?;
+        if def.flags != InstFlags::NONE {
+            return None;
+        }
+        v = match (def.op, f.inst_raw_operands(&def)) {
+            (Opcode::LShr, &[x, k]) => {
+                let x = ValueId::new(x);
+                let k = u8::try_from(const_int_of(f, ValueId::new(k))?.0).ok()?;
+                let sum = k.checked_add(sh)?;
+                if f.value_type(x)? != ty || sum >= bits || ((mask >> k) & !keep) >> sh != 0 {
+                    return None;
+                }
+                return Some(Action::RewriteBinary {
+                    op: Opcode::LShr,
+                    flags: InstFlags::NONE,
+                    lhs: x,
+                    rhs_const: u128::from(sum),
+                    ty,
+                });
+            }
+            (Opcode::And, &[l, r]) => {
+                let (l, r) = (ValueId::new(l), ValueId::new(r));
+                if let Some((m, _)) = const_int_of(f, r) {
+                    keep &= m;
+                    l
+                } else {
+                    keep &= const_int_of(f, l)?.0;
+                    r
+                }
+            }
+            (Opcode::Trunc | Opcode::ZExt, &[x]) => {
+                keep &= mask_bits(u128::MAX, f.value_type(v)?.int_bits()?);
+                ValueId::new(x)
+            }
+            _ => return None,
+        };
+    }
+    None
+}
+
 /// Folds constant-amount `Shl`/`LShr`/`AShr` (`0 < sh < bits`) using `KnownBits`
 /// and packed-integer shift patterns.
 pub(super) fn try_fold_shift_pack(
     func: &Function,
     kb: &mut LazyKnownBits<'_>,
-    op: Opcode,
+    inst: &Inst,
     res_ty: TypeId,
     bits: u8,
     a: ValueId,
@@ -239,13 +306,16 @@ pub(super) fn try_fold_shift_pack(
     let low_sh_mask = (1u128 << sh) - 1;
     let hi_mask = mask & !low_sh_mask;
 
-    match op {
+    match inst.op {
         Opcode::LShr => {
             // Fast path + general KnownBits: if all bits >= `sh` of `a` are known 0,
             // `LShr(a, sh)` is identically 0 (covers `LShr(ZExt(x: T_src -> T_dst), C)` for `C >= T_src`).
             let (az, _) = kb.get(func, a, mask);
             if (az & hi_mask) == hi_mask {
                 return Some(Action::ReplaceWithConst(res_ty, 0));
+            }
+            if let Some(act) = fold_lshr_pair(func, res_ty, inst) {
+                return Some(act);
             }
             // Shift-pack collapse: `(((v << sh) +| c) >>u sh) -> v & (mask >> sh)` (or `v`).
             if let Some(act) = try_fold_lshr_shl_pack(func, kb, res_ty, bits, a, sh, mask, hi_mask)
@@ -1178,726 +1248,5 @@ pub(super) fn fold_sub_lowbit_to_blsr(func: &mut Function) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{
-        CallingConv, InstFlags, InterpConfig, InterpValue, Interpreter, ModuleBuilder, Opcode,
-        TargetSpec, TypeId, verify_module,
-    };
-    use wz_target::OptLevel;
-
-    use crate::passes::{DseAdcePass, InstCombinePass};
-    use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig};
-
-    pub(super) fn run_ic_and_dce(func: &mut wz_ir::Function, target: TargetSpec) {
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut cache = FunctionAnalysisCache::new();
-        let p1 = InstCombinePass.run(func, None, &cfg, &mut cache).unwrap();
-        cache.invalidate(p1);
-        let p2 = DseAdcePass.run(func, None, &cfg, &mut cache).unwrap();
-        cache.invalidate(p2);
-    }
-
-    /// Exact packed `(i32, i32)`-in-`i64` extraction pattern from 2-output remainder loops:
-    /// `zext(lo) -> lshr 32 -> trunc -> or(_, hi) -> zext -> shl 32 -> or(zext(lo), _) -> trunc`
-    /// must simplify directly to `(lo, hi)` with zero shift/or/zext/trunc instructions left.
-    #[test]
-    fn packed_i32_pair_in_i64_folds_completely_to_direct_lo_and_hi() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "unpack_pair",
-            vec![TypeId::I32, TypeId::I32],
-            vec![TypeId::I64, TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let (lo, hi) = (fb.param(0), fb.param(1));
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let c32 = fb.const_int(TypeId::I64, 32);
-            let lo64 = fb.cast(Opcode::ZExt, lo, TypeId::I64);
-            let shifted0 = fb.binop(Opcode::LShr, InstFlags::NONE, lo64, c32);
-            let zero32 = fb.cast(Opcode::Trunc, shifted0, TypeId::I32);
-            let hi_or = fb.binop(Opcode::Or, InstFlags::NONE, zero32, hi);
-            let hi64 = fb.cast(Opcode::ZExt, hi_or, TypeId::I64);
-            let hi_shl = fb.binop(Opcode::Shl, InstFlags::NONE, hi64, c32);
-            let packed = fb.binop(Opcode::Or, InstFlags::NONE, lo64, hi_shl);
-            let lo_out = fb.cast(Opcode::Trunc, packed, TypeId::I32);
-            let lo_sext = fb.cast(Opcode::SExt, lo_out, TypeId::I64);
-            let hi_sext = fb.cast(Opcode::SExt, hi_or, TypeId::I64);
-            fb.ret(&[lo_sext, hi_sext]);
-            fb.finish();
-        }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-
-        let mut opt = orig.clone();
-        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        verify_module(&opt).unwrap();
-
-        let f = opt.defined_func(fid).unwrap();
-        let live_ops: Vec<Opcode> = f
-            .block_insts(wz_ir::BlockId::new(0))
-            .map(|iid| f.insts[iid.index()].op)
-            .collect();
-        assert!(
-            !live_ops.contains(&Opcode::LShr)
-                && !live_ops.contains(&Opcode::Shl)
-                && !live_ops.contains(&Opcode::Or)
-                && !live_ops.contains(&Opcode::ZExt)
-                && !live_ops.contains(&Opcode::Trunc),
-            "expected all packing ops eliminated, got {live_ops:?}"
-        );
-
-        for (a, b) in [
-            (0u32, 0u32),
-            (1, 2),
-            (u32::MAX, 0x8000_0000),
-            (0x7fff_ffff, 0x1234_5678),
-            (0xdead_beef, 0xcafe_babe),
-        ] {
-            let args = vec![
-                InterpValue::int(u128::from(a), 32),
-                InterpValue::int(u128::from(b), 32),
-            ];
-            let s_orig = Interpreter::new(&orig, InterpConfig::default())
-                .run(fid, &args)
-                .unwrap()
-                .status;
-            let s_opt = Interpreter::new(&opt, InterpConfig::default())
-                .run(fid, &args)
-                .unwrap()
-                .status;
-            assert_eq!(s_opt, s_orig, "mismatch for ({a:#x}, {b:#x})");
-        }
-    }
-
-    /// Tests `LShr(ZExt)` boundary (folds when `C >= src_bits`, keeps when `C < src_bits`),
-    /// `Trunc(LShr(Or(ZExt(lo), Shl(ZExt(hi), 32)), 32)) -> hi`,
-    /// `LShr(Or(And(packed, HI_MASK), ZExt(lo)), 32) -> LShr(packed, 32)`,
-    /// and negative cases where low bits are NOT known zero.
-    #[test]
-    fn shift_and_trunc_pack_folds_positive_and_negative_boundaries() {
-        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-
-        // 1. `lshr(zext(x: i16 -> i64), 16) -> 0`, while `lshr(zext(x: i16 -> i64), 15)` must NOT fold to 0.
-        let f_zext_lshr = mb.declare_function(
-            "zext_lshr_boundary",
-            vec![TypeId::I16],
-            vec![TypeId::I64, TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(f_zext_lshr);
-            let x = fb.param(0);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let zx = fb.cast(Opcode::ZExt, x, TypeId::I64);
-            let c16 = fb.const_int(TypeId::I64, 16);
-            let c15 = fb.const_int(TypeId::I64, 15);
-            let r_zero = fb.binop(Opcode::LShr, InstFlags::NONE, zx, c16);
-            let r_keep = fb.binop(Opcode::LShr, InstFlags::NONE, zx, c15);
-            fb.ret(&[r_zero, r_keep]);
-            fb.finish();
-        }
-
-        // 2. `trunc(lshr(or(zext(lo), shl(zext(hi), 32)), 32)) -> hi`
-        let f_hi_extract = mb.declare_function(
-            "pack_unpack_hi",
-            vec![TypeId::I32, TypeId::I32],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(f_hi_extract);
-            let (lo, hi) = (fb.param(0), fb.param(1));
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let c32 = fb.const_int(TypeId::I64, 32);
-            let lo64 = fb.cast(Opcode::ZExt, lo, TypeId::I64);
-            let hi64 = fb.cast(Opcode::ZExt, hi, TypeId::I64);
-            let hi_sh = fb.binop(Opcode::Shl, InstFlags::NONE, hi64, c32);
-            let packed = fb.binop(Opcode::Or, InstFlags::NONE, lo64, hi_sh);
-            let unsh = fb.binop(Opcode::LShr, InstFlags::NONE, packed, c32);
-            let out = fb.cast(Opcode::Trunc, unsh, TypeId::I32);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-
-        // 3. `lshr(or(and(packed, 0xffff_ffff_0000_0000), zext(lo)), 32) -> lshr(packed, 32)`
-        let f_mid_lshr = mb.declare_function(
-            "mid_lshr_strip",
-            vec![TypeId::I64, TypeId::I32],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(f_mid_lshr);
-            let (packed, lo) = (fb.param(0), fb.param(1));
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let hi_mask = fb.const_int(TypeId::I64, 0xFFFF_FFFF_0000_0000);
-            let c32 = fb.const_int(TypeId::I64, 32);
-            let keep_hi = fb.binop(Opcode::And, InstFlags::NONE, packed, hi_mask);
-            let lo64 = fb.cast(Opcode::ZExt, lo, TypeId::I64);
-            let mid = fb.binop(Opcode::Or, InstFlags::NONE, keep_hi, lo64);
-            let shr = fb.binop(Opcode::LShr, InstFlags::NONE, mid, c32);
-            let out = fb.cast(Opcode::Trunc, shr, TypeId::I32);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-
-        // 4. Negative test: `trunc(or(zext(lo), shl(zext(hi), 31)) -> i32)` must NOT drop `shl`!
-        let f_neg_sh31 = mb.declare_function(
-            "neg_trunc_shl31",
-            vec![TypeId::I32, TypeId::I32],
-            vec![TypeId::I32],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(f_neg_sh31);
-            let (lo, hi) = (fb.param(0), fb.param(1));
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let c31 = fb.const_int(TypeId::I64, 31);
-            let lo64 = fb.cast(Opcode::ZExt, lo, TypeId::I64);
-            let hi64 = fb.cast(Opcode::ZExt, hi, TypeId::I64);
-            let hi_sh = fb.binop(Opcode::Shl, InstFlags::NONE, hi64, c31);
-            let packed = fb.binop(Opcode::Or, InstFlags::NONE, lo64, hi_sh);
-            let out = fb.cast(Opcode::Trunc, packed, TypeId::I32);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        for fid in [f_zext_lshr, f_hi_extract, f_mid_lshr, f_neg_sh31] {
-            run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        }
-        verify_module(&opt).unwrap();
-
-        let ops_of = |fid| -> Vec<Opcode> {
-            let f = opt.defined_func(fid).unwrap();
-            f.block_insts(wz_ir::BlockId::new(0))
-                .map(|iid| f.insts[iid.index()].op)
-                .collect()
-        };
-        assert_eq!(
-            ops_of(f_zext_lshr).iter().filter(|&&o| o == Opcode::LShr).count(),
-            1,
-            "shift by 16 must fold to 0, shift by 15 must remain"
-        );
-        assert_eq!(
-            ops_of(f_hi_extract),
-            vec![Opcode::Return],
-            "pack + unpack hi must collapse straight to param hi"
-        );
-        assert!(
-            !ops_of(f_mid_lshr).contains(&Opcode::Or) && !ops_of(f_mid_lshr).contains(&Opcode::And),
-            "mid_lshr_strip must eliminate Or and And, got {:?}",
-            ops_of(f_mid_lshr)
-        );
-        assert!(
-            ops_of(f_neg_sh31).contains(&Opcode::Or),
-            "shift by 31 overlaps bit 31 of i32 and must NOT fold away"
-        );
-
-        // Bit-exact interpreter check across all 4 functions.
-        for x in [0u16, 1, 0x7fff, 0x8000, 0xffff] {
-            let a = vec![InterpValue::int(u128::from(x), 16)];
-            assert_eq!(
-                Interpreter::new(&opt, InterpConfig::default()).run(f_zext_lshr, &a).unwrap().status,
-                Interpreter::new(&orig, InterpConfig::default()).run(f_zext_lshr, &a).unwrap().status,
-            );
-        }
-        for (a, b) in [(0u32, 1u32), (0x1234_5678, 0x8000_0001), (u32::MAX, 0)] {
-            let args = vec![
-                InterpValue::int(u128::from(a), 32),
-                InterpValue::int(u128::from(b), 32),
-            ];
-            for fid in [f_hi_extract, f_neg_sh31] {
-                assert_eq!(
-                    Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
-                    Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
-                );
-            }
-            let args64 = vec![
-                InterpValue::int((u128::from(b) << 32) | u128::from(a), 64),
-                InterpValue::int(u128::from(a ^ 0x5555_aaaa), 32),
-            ];
-            assert_eq!(
-                Interpreter::new(&opt, InterpConfig::default()).run(f_mid_lshr, &args64).unwrap().status,
-                Interpreter::new(&orig, InterpConfig::default()).run(f_mid_lshr, &args64).unwrap().status,
-            );
-        }
-    }
-
-    #[test]
-    fn zero_shift_poison_undef() {
-        let mut orig = wz_ir::parse_module(
-            r#"target = "aarch64-apple-darwin"
-func @masked(%b: i64, %x: i64) -> i64 {
-bb0:
-  %z: i64 = const_zero
-  %m: i64 = const.i64 63
-  %d: i64 = sub.wrap %b, %x
-  %a: i64 = and %d, %m
-  %e: i64 = shl.nuw %z, %a
-  %f: i64 = lshr.exact %z, %a
-  %g: i64 = ashr %z, %a
-  %h: i64 = add.wrap %b, %e
-  %j: i64 = add.wrap %h, %f
-  %o: i64 = add.wrap %j, %g
-  ret %o
-}
-func @hazards(%x: i64, %y: i64) -> [i64, i64, i64, i64] {
-bb0:
-  %z: i64 = const_zero
-  %c: i64 = const.i64 63
-  %k: i64 = const.i64 64
-  %q: i64 = poison
-  %w: i64 = and %x, %k
-  %s: i64 = add.nsw %x, %y
-  %t: i64 = and %s, %c
-  %p: i64 = and %q, %c
-  %e: i64 = shl.wrap %z, %x
-  %f: i64 = shl.wrap %z, %w
-  %g: i64 = shl.wrap %z, %t
-  %h: i64 = shl.wrap %z, %p
-  ret %e, %f, %g, %h
-}
-func @uninitialized() -> i64 {
-bb0:
-  %z: i64 = const_zero
-  %c: i64 = const.i64 63
-  %u: i64 = undef
-  %a: i64 = and %u, %c
-  %r: i64 = shl.wrap %z, %a
-  ret %r
-}"#,
-        )
-        .unwrap();
-        // An unannotated parameter may be poison even after masking.
-        let mut unknown = orig.clone();
-        run_ic_and_dce(&mut unknown.functions[0], orig.target);
-        let f = &unknown.functions[0];
-        assert!(f.block_insts(wz_ir::BlockId::new(0)).any(|id| matches!(
-            f.insts[id.index()].op,
-            Opcode::Shl | Opcode::LShr | Opcode::AShr
-        )));
-        let f = &mut orig.functions[0];
-        for &param in &f.params {
-            let flags = &mut f.values[param.index()].flags;
-            *flags = flags.union(wz_ir::ValueFlags::NO_UNDEF);
-        }
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        for f in &mut opt.functions {
-            run_ic_and_dce(f, orig.target);
-        }
-        verify_module(&opt).unwrap();
-        let (b0, f, i) = (wz_ir::BlockId::new(0), &opt.functions, InterpValue::i64);
-        let shls = |k: usize| {
-            f[k].block_insts(b0)
-                .filter(|&j| f[k].insts[j.index()].op == Opcode::Shl)
-                .count()
-        };
-        assert_eq!((f[0].block_insts(b0).count(), shls(1), shls(2)), (1, 4, 1));
-        let ev = |m: &wz_ir::Module, k: usize, a: &[InterpValue]| {
-            Interpreter::new(m, InterpConfig::default())
-                .run(m.functions[k].id, a)
-                .map(|o| o.status)
-        };
-        for (k, a) in [
-            (0, &[i(7), i(9)][..]),
-            (1, &[i(64), i(0)]),
-            (1, &[i(i64::MAX), i(1)]),
-            (2, &[]),
-        ] {
-            assert_eq!(ev(&opt, k, a), ev(&orig, k, a));
-        }
-    }
-
-    #[test]
-    fn widens_subword_digit_range_check_and_dominated_zext_bit_exact() {
-        use wz_ir::{BlockId, ICmpPred};
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "parse_digit",
-            vec![TypeId::I8, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let (b, acc) = (fb.param(0), fb.param(1));
-            let entry = fb.create_block();
-            let in_range = fb.create_block();
-            let out_range = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let c48 = fb.const_int(TypeId::I8, 48);
-            let d = fb.binop(Opcode::Sub, InstFlags::NONE, b, c48);
-            let c9 = fb.const_int(TypeId::I8, 9);
-            let bad = fb.icmp(ICmpPred::Ugt, d, c9);
-            fb.branch(bad, out_range, in_range);
-
-            fb.switch_to_block(in_range);
-            let d64 = fb.cast(Opcode::ZExt, d, TypeId::I64);
-            let c10 = fb.const_int(TypeId::I64, 10);
-            let mul = fb.binop(Opcode::Mul, InstFlags::NONE, acc, c10);
-            let sum = fb.binop(Opcode::Add, InstFlags::NONE, mul, d64);
-            fb.ret(&[sum]);
-
-            fb.switch_to_block(out_range);
-            fb.ret(&[acc]);
-            fb.finish();
-        }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        verify_module(&opt).unwrap();
-
-        let f = opt.defined_func(fid).unwrap();
-        assert!(
-            !f.block_insts(BlockId::new(0)).any(|iid| {
-                let inst = f.insts[iid.index()];
-                inst.op == Opcode::Sub && f.value_type(inst.result) == Some(TypeId::I8)
-            }),
-            "i8 sub should be widened to i32 to avoid redundant and #0xff"
-        );
-        for byte in 0u8..=255 {
-            let args = vec![InterpValue::int(u128::from(byte), 8), InterpValue::i64(7)];
-            let r_orig = Interpreter::new(&orig, InterpConfig::default())
-                .run(fid, &args)
-                .unwrap()
-                .status;
-            let r_opt = Interpreter::new(&opt, InterpConfig::default())
-                .run(fid, &args)
-                .unwrap()
-                .status;
-            assert_eq!(r_orig, r_opt, "mismatch for byte={byte}");
-        }
-    }
-
-    #[test]
-    fn folds_float_load_bitcast_to_int_load_and_sinks_cold_float_bitcast() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data(
-            "NUM",
-            8,
-            wz_ir::DataSection::Rodata,
-            42.5f64.to_le_bytes().to_vec(),
-        );
-        let fid = mb.declare_function(
-            "parse_num_union",
-            vec![TypeId::PTR, TypeId::I1],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let cold_bb;
-        {
-            let mut fb = mb.build_function(fid);
-            let (p, is_float) = (fb.param(0), fb.param(1));
-            let entry = fb.create_block();
-            let hot_int = fb.create_block();
-            let cold_flt = fb.create_block();
-            cold_bb = cold_flt;
-
-            fb.switch_to_block(entry);
-            let fl = fb.load(p, TypeId::F64, 8);
-            let bits = fb.cast(Opcode::Bitcast, fl, TypeId::I64);
-            fb.branch(is_float, cold_flt, hot_int);
-
-            fb.switch_to_block(hot_int);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let res = fb.binop(Opcode::Add, InstFlags::NONE, bits, c1);
-            fb.ret(&[res]);
-
-            fb.switch_to_block(cold_flt);
-            let doubled = fb.binop(Opcode::FAdd, InstFlags::NONE, fl, fl);
-            let doubled_bits = fb.cast(Opcode::Bitcast, doubled, TypeId::I64);
-            fb.ret(&[doubled_bits]);
-            fb.finish();
-        }
-        let drv = mb.declare_function(
-            "drv",
-            vec![TypeId::I1],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(drv);
-            let flag = fb.param(0);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let p = fb.addr_of_data(data_id);
-            let r = fb.call(fid, &[p, flag], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-        m.defined_func_mut(fid).unwrap().blocks[cold_bb.index()].cold = true;
-        verify_module(&m).unwrap();
-        let orig = m.clone();
-        run_ic_and_dce(m.defined_func_mut(fid).unwrap(), target);
-        verify_module(&m).unwrap();
-
-        let f = m.defined_func(fid).unwrap();
-        assert!(
-            f.block_insts(wz_ir::BlockId::new(0)).any(|iid| {
-                f.insts[iid.index()].op == Opcode::Load
-                    && f.value_type(f.insts[iid.index()].result) == Some(TypeId::I64)
-            }),
-            "hot F64 load only bitcast to I64 on hot path must flip to I64 load"
-        );
-        assert!(
-            !f.block_insts(wz_ir::BlockId::new(0))
-                .any(|iid| f.insts[iid.index()].op == Opcode::Bitcast),
-            "hot block Bitcast(Load(F64), I64) must be eliminated"
-        );
-        for is_flt in [false, true] {
-            let args = [InterpValue::bool_val(is_flt)];
-            let r_orig = Interpreter::new(&orig, InterpConfig::default())
-                .run(drv, &args)
-                .unwrap()
-                .status;
-            let r_opt = Interpreter::new(&m, InterpConfig::default())
-                .run(drv, &args)
-                .unwrap()
-                .status;
-            assert_eq!(r_orig, r_opt, "mismatch for is_flt={is_flt}");
-        }
-    }
-
-    #[test]
-    fn folds_same_block_float_load_bitcast_when_float_arm_not_marked_cold() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let data_id = mb.add_data(
-            "NUM_NONCOLD",
-            8,
-            wz_ir::DataSection::Rodata,
-            13.25f64.to_le_bytes().to_vec(),
-        );
-        let fid = mb.declare_function(
-            "parse_num_noncold",
-            vec![TypeId::PTR, TypeId::I1],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        let flt_bb;
-        {
-            let mut fb = mb.build_function(fid);
-            let (p, is_float) = (fb.param(0), fb.param(1));
-            let entry = fb.create_block();
-            let int_arm = fb.create_block();
-            let flt_arm = fb.create_block();
-            flt_bb = flt_arm;
-
-            fb.switch_to_block(entry);
-            let fl = fb.load(p, TypeId::F64, 8);
-            let bits = fb.cast(Opcode::Bitcast, fl, TypeId::I64);
-            fb.branch(is_float, flt_arm, int_arm);
-
-            fb.switch_to_block(int_arm);
-            let c5 = fb.const_int(TypeId::I64, 5);
-            let res = fb.binop(Opcode::Add, InstFlags::NONE, bits, c5);
-            fb.ret(&[res]);
-
-            fb.switch_to_block(flt_arm);
-            let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, fl, fl);
-            let out = fb.cast(Opcode::Bitcast, sum, TypeId::I64);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        let drv = mb.declare_function(
-            "drv_noncold",
-            vec![TypeId::I1],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(drv);
-            let flag = fb.param(0);
-            let bb = fb.create_block();
-            fb.switch_to_block(bb);
-            let p = fb.addr_of_data(data_id);
-            let r = fb.call(fid, &[p, flag], TypeId::I64, None, None).unwrap();
-            fb.ret(&[r]);
-            fb.finish();
-        }
-        let mut m = mb.finish();
-        // Leave `flt_bb.cold == false` (matches `ParserNumber` before cold block materialization).
-        verify_module(&m).unwrap();
-        let orig = m.clone();
-        run_ic_and_dce(m.defined_func_mut(fid).unwrap(), target);
-        verify_module(&m).unwrap();
-
-        let f = m.defined_func(fid).unwrap();
-        assert!(
-            f.block_insts(wz_ir::BlockId::new(0)).any(|iid| {
-                f.insts[iid.index()].op == Opcode::Load
-                    && f.value_type(f.insts[iid.index()].result) == Some(TypeId::I64)
-            }),
-            "same-block Bitcast(Load(F64), I64) must flip Load to I64 even when float arm is not cold"
-        );
-        assert!(
-            !f.block_insts(wz_ir::BlockId::new(0))
-                .any(|iid| f.insts[iid.index()].op == Opcode::Bitcast),
-            "entry block must not retain Bitcast"
-        );
-        assert_eq!(
-            f.block_insts(flt_bb)
-                .filter(|&iid| {
-                    f.insts[iid.index()].op == Opcode::Bitcast
-                        && f.value_type(f.insts[iid.index()].result) == Some(TypeId::F64)
-                })
-                .count(),
-            1,
-            "float arm must materialize exactly one I64->F64 Bitcast"
-        );
-        for is_flt in [false, true] {
-            let args = [InterpValue::bool_val(is_flt)];
-            assert_eq!(
-                Interpreter::new(&orig, InterpConfig::default()).run(drv, &args).unwrap().status,
-                Interpreter::new(&m, InterpConfig::default()).run(drv, &args).unwrap().status,
-            );
-        }
-    }
-
-    #[test]
-    fn preserves_i8_range_predicate_without_zext_consumer_for_simd_byte_reductions() {
-        use wz_ir::{BlockId, ICmpPred};
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "is_digit_count_step",
-            vec![TypeId::I8, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let (b, acc) = (fb.param(0), fb.param(1));
-            let entry = fb.create_block();
-            fb.switch_to_block(entry);
-            let c48 = fb.const_int(TypeId::I8, 48);
-            let d = fb.binop(Opcode::Sub, InstFlags::NONE, b, c48);
-            let c9 = fb.const_int(TypeId::I8, 9);
-            let is_d = fb.icmp(ICmpPred::Ule, d, c9);
-            let inc = fb.cast(Opcode::ZExt, is_d, TypeId::I64);
-            let out = fb.binop(Opcode::Add, InstFlags::NONE, acc, inc);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        verify_module(&opt).unwrap();
-
-        let f = opt.defined_func(fid).unwrap();
-        assert!(
-            f.block_insts(BlockId::new(0)).any(|iid| {
-                let inst = f.insts[iid.index()];
-                inst.op == Opcode::Sub && f.value_type(inst.result) == Some(TypeId::I8)
-            }),
-            "i8 range check without ZExt(d) consumer must stay i8 so ByteReductionsPass vectorizes wz_digits"
-        );
-    }
-
-    #[test]
-    fn rewrites_store_of_int_to_fp_bitcast_to_direct_int_store_bit_exact() {
-        use wz_ir::BlockId;
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "store_f64_bits",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let bits = fb.param(0);
-            let slot = fb.create_slot(8, 8);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let ptr = fb.addr_of_slot(slot);
-            let fp = fb.cast(Opcode::Bitcast, bits, TypeId::F64);
-            fb.store(ptr, fp, 8);
-            let out = fb.load(ptr, TypeId::I64, 8);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        verify_module(&opt).unwrap();
-
-        let f = opt.defined_func(fid).unwrap();
-        assert!(
-            !f.block_insts(BlockId::new(0))
-                .any(|iid| f.insts[iid.index()].op == Opcode::Bitcast),
-            "Store(ptr, Bitcast(i64 -> f64)) must fold to Store(ptr, i64) and DCE Bitcast"
-        );
-        for bits in [0u64, 0x3ff0_0000_0000_0000, 0x7ff8_0000_0000_0001, u64::MAX] {
-            let args = [InterpValue::i64(bits as i64)];
-            assert_eq!(
-                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
-                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
-            );
-        }
-    }
-
-    #[test]
-    fn folds_sub_lowbit_to_and_dec_bit_exact() {
-        use wz_ir::BlockId;
-        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "clear_lowbit",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::Rust,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let x = fb.param(0);
-            let b0 = fb.create_block();
-            fb.switch_to_block(b0);
-            let zero = fb.const_int(TypeId::I64, 0);
-            let neg = fb.sub(zero, x);
-            let low = fb.binop(Opcode::And, InstFlags::NONE, x, neg);
-            let out = fb.sub(x, low);
-            fb.ret(&[out]);
-            fb.finish();
-        }
-        let orig = mb.finish();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        run_ic_and_dce(opt.defined_func_mut(fid).unwrap(), target);
-        verify_module(&opt).unwrap();
-        let f = opt.defined_func(fid).unwrap();
-        assert!(
-            !f.block_insts(BlockId::new(0))
-                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Sub | Opcode::Neg)),
-            "x - (x & -x) must fold to x & (x + -1) and DCE Neg/Sub"
-        );
-        for v in [0i64, 1, 2, 3, 6, 12, 0x4000, i64::MAX, i64::MIN, -1, -2] {
-            let args = [InterpValue::i64(v)];
-            assert_eq!(
-                Interpreter::new(&orig, InterpConfig::default()).run(fid, &args).unwrap().status,
-                Interpreter::new(&opt, InterpConfig::default()).run(fid, &args).unwrap().status,
-            );
-        }
-    }
-}
+#[path = "instcombine_pack_fold_tests.rs"]
+mod tests;

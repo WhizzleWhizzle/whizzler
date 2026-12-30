@@ -293,6 +293,27 @@ pub fn internalize_thin_module_with_keep(
     exported_symbols: &HashSet<String>,
     keep_external: &HashSet<String>,
 ) {
+    // Always re-internalize speculatively promoted `__wzs_ti_*` data objects that were
+    // not actually referenced by any sibling CGU import (even when `exported_symbols` is
+    // empty, since `__wzs_ti_*` symbols originated as module-private statics).
+    for data in &mut ir.data_objects {
+        if data.linkage == Linkage::External
+            && data.name.starts_with(THIN_PROMOTED_DATA_PREFIX)
+            && !exported_symbols.contains(&data.name)
+            && !keep_external.contains(&data.name)
+        {
+            data.linkage = Linkage::Internal;
+        }
+    }
+    for func in &mut ir.functions {
+        if func.meta.linkage == Linkage::External
+            && func.name.contains(THIN_PROMOTED_DATA_PREFIX)
+            && !exported_symbols.contains(&func.name)
+            && !keep_external.contains(&func.name)
+        {
+            func.meta.linkage = Linkage::Internal;
+        }
+    }
     if exported_symbols.is_empty() {
         return;
     }
@@ -1090,17 +1111,95 @@ pub(super) fn import_or_clone_data(
             Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
         );
     if is_global_vis {
-        let preserve_rodata = !src_is_dllimport
+        let base_rodata_ok = !src_is_dllimport
             && sd.section == DataSection::Rodata
             && !sd.writable
-            && sd.relocs.is_empty()
             && !sd.bytes.is_empty()
-            && sd.bytes.len() <= MAX_CROSS_PARTITION_RODATA_BYTES
-            && !matches!(
-                sd.linkage,
-                Linkage::WeakAny | Linkage::LinkOnceAny | Linkage::Common
-            );
-        if let Some(&existing) = dst_data_by_name.get(&sd.name) {
+            && !is_interposable_linkage(sd.linkage);
+        let preserve_plain = base_rodata_ok
+            && sd.relocs.is_empty()
+            && sd.bytes.len() <= MAX_CROSS_PARTITION_RODATA_BYTES;
+        let ptr_bytes = src_ir.target.pointer_bytes() as u64;
+        let preserve_reloc = base_rodata_ok
+            && !sd.relocs.is_empty()
+            && depth < 2
+            && sd.bytes.len() <= MAX_CROSS_PARTITION_RODATA_RELOC_BYTES
+            && sd.relocs.len() <= MAX_CROSS_PARTITION_RODATA_RELOCS
+            && sd.relocs.iter().all(|r| {
+                if r.kind != wz_ir::DataRelocKind::AbsPtr
+                    || u64::from(r.offset).checked_add(ptr_bytes).is_none_or(|e| e > sd.bytes.len() as u64)
+                {
+                    return false;
+                }
+                match r.target {
+                    GlobalRef::Func(tfid) => match src_ir.func_index.get(tfid.index()).copied() {
+                        Some(FuncEntry::Defined(rfi)) => {
+                            let rf = &src_ir.functions[rfi as usize];
+                            matches!(rf.meta.linkage, Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                                && !rf.name.is_empty()
+                                && !dst_ir.aliases.iter().any(|a| a.name == rf.name)
+                                && !dst_data_by_name.contains_key(&rf.name)
+                                && dst_funcs_by_name.get(&rf.name).is_none_or(|&dfid| {
+                                    match dst_ir.func_index.get(dfid.index()).copied() {
+                                        Some(FuncEntry::Defined(dfi)) => {
+                                            !is_local_linkage(dst_ir.functions[dfi as usize].meta.linkage)
+                                        }
+                                        Some(FuncEntry::Extern(_)) => true,
+                                        None => false,
+                                    }
+                                })
+                        }
+                        Some(FuncEntry::Extern(rei)) => {
+                            let ext = &src_ir.extern_funcs[rei as usize];
+                            !is_interposable_linkage(ext.linkage)
+                                && !is_local_linkage(ext.linkage)
+                                && !ext.name.is_empty()
+                                && !src_dllimport_funcs.contains(&tfid)
+                                && !dst_ir.aliases.iter().any(|a| a.name == ext.name)
+                                && !dst_data_by_name.contains_key(&ext.name)
+                                && dst_funcs_by_name.get(&ext.name).is_none_or(|&dfid| {
+                                    match dst_ir.func_index.get(dfid.index()).copied() {
+                                        Some(FuncEntry::Defined(dfi)) => {
+                                            !is_local_linkage(dst_ir.functions[dfi as usize].meta.linkage)
+                                        }
+                                        Some(FuncEntry::Extern(_)) => true,
+                                        None => false,
+                                    }
+                                })
+                        }
+                        None => false,
+                    },
+                    GlobalRef::Data(tdid) => {
+                        if tdid == sdid {
+                            return false;
+                        }
+                        let Some(td) = src_ir.data_objects.get(tdid.index()) else {
+                            return false;
+                        };
+                        if td.name.is_empty()
+                            || td.name == sd.name
+                            || td.section == DataSection::Tls
+                            || src_dllimport_data.contains(&tdid)
+                        {
+                            return false;
+                        }
+                        let link_ok = if src_ext_data.contains(&tdid) {
+                            !is_interposable_linkage(td.linkage) && !is_local_linkage(td.linkage)
+                        } else {
+                            matches!(td.linkage, Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                        };
+                        link_ok
+                            && !dst_ir.aliases.iter().any(|a| a.name == td.name)
+                            && !dst_funcs_by_name.contains_key(&td.name)
+                            && dst_data_by_name.get(&td.name).is_none_or(|&ddid| {
+                                dst_extern_data.contains(&ddid)
+                                    || !is_local_linkage(dst_ir.data_objects[ddid.index()].linkage)
+                            })
+                    }
+                }
+            });
+        let preserve_rodata = preserve_plain || preserve_reloc;
+        let target_did = if let Some(&existing) = dst_data_by_name.get(&sd.name) {
             if src_is_dllimport
                 && dst_extern_data.contains(&existing)
                 && dst_ir
@@ -1109,42 +1208,85 @@ pub(super) fn import_or_clone_data(
                     .is_some_and(|d| d.linkage != Linkage::AvailableExternally)
             {
                 dst_dllimport_data.insert(existing);
-            } else if preserve_rodata
-                && dst_extern_data.contains(&existing)
-                && !dst_dllimport_data.contains(&existing)
-                && let Some(dst_obj) = dst_ir.data_objects.get_mut(existing.index())
-                && dst_obj.bytes.is_empty()
-                && dst_obj.relocs.is_empty()
-                && dst_obj.linkage == Linkage::External
-                && dst_obj.section != DataSection::Tls
-            {
+                return Some(existing);
+            }
+            existing
+        } else {
+            let new_did = DataId::from_usize(dst_ir.data_objects.len());
+            let mut ext_obj = sd.clone();
+            ext_obj.id = new_did;
+            ext_obj.linkage = Linkage::External;
+            ext_obj.bytes.clear();
+            ext_obj.relocs.clear();
+            dst_ir.data_objects.push(ext_obj);
+            dst_extern_data.insert(new_did);
+            if src_is_dllimport {
+                dst_dllimport_data.insert(new_did);
+            }
+            dst_data_by_name.insert(sd.name.clone(), new_did);
+            new_did
+        };
+        let can_populate = preserve_rodata
+            && dst_extern_data.contains(&target_did)
+            && !dst_dllimport_data.contains(&target_did)
+            && dst_ir.data_objects.get(target_did.index()).is_some_and(|d| {
+                d.bytes.is_empty()
+                    && d.relocs.is_empty()
+                    && d.linkage == Linkage::External
+                    && d.section != DataSection::Tls
+            });
+        if can_populate {
+            let mut remapped_relocs = Vec::with_capacity(sd.relocs.len());
+            let mut ok = true;
+            if preserve_reloc {
+                for r in &sd.relocs {
+                    let mapped_target = match r.target {
+                        GlobalRef::Data(tdid) => import_or_clone_data(
+                            dst_ir,
+                            dst_extern_data,
+                            dst_dllimport_funcs,
+                            dst_dllimport_data,
+                            dst_funcs_by_name,
+                            dst_data_by_name,
+                            cloned_rodata,
+                            src_ir,
+                            src_ext_data,
+                            src_dllimport_funcs,
+                            src_dllimport_data,
+                            src_idx,
+                            dst_idx,
+                            tdid,
+                            depth + 1,
+                        )
+                        .map(GlobalRef::Data),
+                        GlobalRef::Func(tfid) => resolve_global_func_ref(
+                            dst_ir,
+                            dst_dllimport_funcs,
+                            dst_funcs_by_name,
+                            src_ir,
+                            src_dllimport_funcs,
+                            tfid,
+                        )
+                        .map(GlobalRef::Func),
+                    };
+                    if let Some(new_target) = mapped_target {
+                        remapped_relocs.push(DataReloc::abs_ptr(r.offset, new_target, r.addend));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(dst_obj) = dst_ir.data_objects.get_mut(target_did.index()) {
                 dst_obj.bytes = sd.bytes.clone();
                 dst_obj.section = DataSection::Rodata;
                 dst_obj.writable = false;
                 dst_obj.align = sd.align.max(1);
                 dst_obj.linkage = Linkage::AvailableExternally;
+                dst_obj.relocs = remapped_relocs;
             }
-            return Some(existing);
         }
-        let new_did = DataId::from_usize(dst_ir.data_objects.len());
-        let mut ext_obj = sd.clone();
-        ext_obj.id = new_did;
-        if preserve_rodata {
-            ext_obj.linkage = Linkage::AvailableExternally;
-            ext_obj.writable = false;
-            ext_obj.align = sd.align.max(1);
-        } else {
-            ext_obj.linkage = Linkage::External;
-            ext_obj.bytes.clear();
-            ext_obj.relocs.clear();
-        }
-        dst_ir.data_objects.push(ext_obj);
-        dst_extern_data.insert(new_did);
-        if src_is_dllimport {
-            dst_dllimport_data.insert(new_did);
-        }
-        dst_data_by_name.insert(sd.name.clone(), new_did);
-        return Some(new_did);
+        return Some(target_did);
     }
     if let Some(&cached_did) = cloned_rodata.get(&(src_idx, sdid.index())) {
         return Some(cached_did);

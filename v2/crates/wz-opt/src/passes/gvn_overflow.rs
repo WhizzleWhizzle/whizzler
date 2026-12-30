@@ -109,8 +109,8 @@ impl OvfGvnState {
         let r = resolve_val(replacements, ValueId::new(ops[1]));
         let (l, r) = canonical_pair(plain_op, l, r);
         let key = (plain_op, elem_ty, l, r);
-        if !self.table.contains_key(&key) {
-            self.table.insert(key, inst.result);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.table.entry(key) {
+            e.insert(inst.result);
             self.undo.push(key);
         }
     }
