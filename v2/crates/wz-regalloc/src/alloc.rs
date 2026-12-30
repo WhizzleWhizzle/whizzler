@@ -13,6 +13,9 @@ use crate::types::{Inst, PReg, PRegSet, RegClass, RematKind, VReg};
 /// Spill weight of non-evictable minimal bundles.
 pub(crate) const INF: u64 = u64::MAX;
 
+/// Registers with more hinted bundles than this take whoever comes first.
+const MAX_HINTED: usize = 64;
+
 /// A live range tagged with its vreg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct VRange {
@@ -112,6 +115,8 @@ pub(crate) struct Allocator<'a> {
     /// Bundle assignments per register (payload = bundle id).
     bmap: Vec<RegMap>,
     heap: BinaryHeap<(HeapKey, u32)>,
+    /// The bundles hinted to each register.
+    hinted: Vec<Vec<u32>>,
     dirty_callee: PRegSet,
     group_reg: Vec<Option<PReg>>,
     group_reg_count: Vec<u32>,
@@ -179,6 +184,7 @@ impl<'a> Allocator<'a> {
             res: vec![RegMap::default(); PReg::NUM],
             bmap: vec![RegMap::default(); PReg::NUM],
             heap: BinaryHeap::new(),
+            hinted: vec![Vec::new(); PReg::NUM],
             dirty_callee: PRegSet::empty(),
             group_reg: Vec::new(),
             group_reg_count: Vec::new(),
@@ -517,6 +523,12 @@ impl<'a> Allocator<'a> {
 
     fn push(&mut self, id: u32) {
         let b = &self.bundles[id as usize];
+        if let Some(p) = b.hint
+            && !b.minimal
+            && !self.hinted[p.index()].contains(&id)
+        {
+            self.hinted[p.index()].push(id);
+        }
         let key = (b.minimal, b.weight, b.hint.is_some(), b.len, Reverse(id));
         self.heap.push((key, id));
     }
@@ -860,7 +872,23 @@ impl<'a> Allocator<'a> {
                 self.spill(id);
                 continue;
             }
-            if let Some(&p) = cands.iter().find(|&&p| self.is_free(id, p)) {
+            let free = cands.iter().copied().find(|&p| self.is_free(id, p));
+            if let Some(first) = free
+                && !self.fast_o0
+                && !self.bundles[id as usize].minimal
+                && let Some(waiting) = self.waiting_for(id, first)
+            {
+                let is_unclaimed = |p: PReg| self.is_free(id, p) && self.waiting_for(id, p).is_none();
+                if let Some(other) = cands.iter().copied().find(|&p| is_unclaimed(p)) {
+                    self.assign(id, other);
+                    continue;
+                }
+                let move_cost = self.a.runs[self.a.block_of_point(self.bundles[waiting as usize].ranges[0].from)];
+                if !self.is_remat_bundle(id) && self.split_around_calls_below(id, move_cost) {
+                    continue;
+                }
+            }
+            if let Some(p) = free {
                 if !self.fast_o0
                     && !self.bundles[id as usize].minimal
                     && self.info.callee_saved.contains(p)
@@ -1020,6 +1048,23 @@ impl<'a> Allocator<'a> {
         Ok(())
     }
 
+    /// A bundle defined or read in `p` that still waits for a register and is live together with
+    /// bundle `id`, unless `id` itself is tied to `p`.
+    fn waiting_for(&self, id: u32, p: PReg) -> Option<u32> {
+        let ranges = &self.bundles[id as usize].ranges;
+        if self.bundles[id as usize].hint == Some(p) || self.hinted[p.index()].len() > MAX_HINTED {
+            return None;
+        }
+        self.hinted[p.index()].iter().copied().find(|&other| {
+            let waiting = &self.bundles[other as usize];
+            other != id && waiting.state == BState::Unassigned && overlap_sorted(&waiting.ranges, ranges)
+        })
+    }
+
+    pub(crate) fn analysis(&self) -> &Analysis {
+        self.a
+    }
+
     fn try_split(&mut self, id: u32, cands: &[PReg]) -> bool {
         // Cheap constant rematerializations should spill/remat at their uses directly
         // instead of fragmenting into pieces that emit backedge remat edits.
@@ -1050,6 +1095,9 @@ impl<'a> Allocator<'a> {
         let req = self.required_insts(id);
         if req.is_empty() {
             return false;
+        }
+        if !all_remat && self.split_around_rare_calls(id) {
+            return true;
         }
         let (start, end) = {
             let b = &self.bundles[id as usize];
@@ -1277,12 +1325,19 @@ impl<'a> Allocator<'a> {
                 from = to;
             }
         }
+        frags.retain(|f| !f.is_empty());
+        self.replace_by_fragments(id, frags);
+        true
+    }
+
+    /// Retires bundle `id` and queues `frags`, which cover the same ranges, in its place.
+    pub(crate) fn replace_by_fragments(&mut self, id: u32, frags: Vec<Vec<VRange>>) {
         let (class, group, hint) = {
             let b = &mut self.bundles[id as usize];
             b.state = BState::Dead;
             (b.class, b.group, b.hint)
         };
-        for f in frags.into_iter().filter(|f| !f.is_empty()) {
+        for f in frags {
             let nid = self.bundles.len() as u32;
             self.bundles.push(Bundle {
                 ranges: f,
@@ -1298,7 +1353,6 @@ impl<'a> Allocator<'a> {
             self.push(nid);
         }
         self.stats.splits += 1;
-        true
     }
 
     /// Spills bundle `id`: its register-requiring points become minimal `+INF` bundles,

@@ -10,6 +10,7 @@ use crate::types::{Block, Inst, InstRange, Operand, PReg, PRegSet, RegClass, Rem
 #[derive(Clone, Debug, Default)]
 struct BBlock {
     depth: u32,
+    cold: bool,
     insts: Vec<TInst>,
     succs: Vec<Block>,
     preds: Vec<Block>,
@@ -35,12 +36,18 @@ pub struct TFunc {
     blocks: Vec<BBlock>,
     classes: Vec<RegClass>,
     remat: Vec<Option<RematKind>>,
+    spill_at_definitions: bool,
 }
 
 impl TFunc {
     /// New empty builder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes [`MachineFunc::may_sink_spills`] return `false`.
+    pub fn spill_at_definitions(&mut self) {
+        self.spill_at_definitions = true;
     }
 
     /// Creates a vreg of `class`.
@@ -64,6 +71,13 @@ impl TFunc {
             ..Default::default()
         });
         Block(self.blocks.len() as u32 - 1)
+    }
+
+    /// Creates a block outside loops that is expected to run rarely.
+    pub fn cold_block(&mut self) -> Block {
+        let block = self.block(0);
+        self.blocks[block.index()].cold = true;
+        block
     }
 
     /// Appends an instruction to `b`.
@@ -150,6 +164,7 @@ impl TFunc {
             blocks.push(TBlock {
                 range: InstRange::new(start, end),
                 depth: b.depth,
+                cold: b.cold,
                 succs: b.succs,
                 preds: b.preds,
                 phis: b.phis,
@@ -162,6 +177,7 @@ impl TFunc {
             inst_block,
             classes: self.classes,
             remat: self.remat,
+            spill_at_definitions: self.spill_at_definitions,
         }
     }
 }
@@ -170,6 +186,7 @@ impl TFunc {
 struct TBlock {
     range: InstRange,
     depth: u32,
+    cold: bool,
     succs: Vec<Block>,
     preds: Vec<Block>,
     phis: Vec<VReg>,
@@ -184,6 +201,7 @@ pub struct TestFunc {
     inst_block: Vec<Block>,
     classes: Vec<RegClass>,
     remat: Vec<Option<RematKind>>,
+    spill_at_definitions: bool,
 }
 
 impl TestFunc {
@@ -234,6 +252,12 @@ impl MachineFunc for TestFunc {
     }
     fn loop_depth(&self, block: Block) -> u32 {
         self.blocks[block.index()].depth
+    }
+    fn is_cold(&self, block: Block) -> bool {
+        self.blocks[block.index()].cold
+    }
+    fn may_sink_spills(&self) -> bool {
+        !self.spill_at_definitions
     }
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]
