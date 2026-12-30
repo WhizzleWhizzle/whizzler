@@ -10,15 +10,19 @@ use crate::vcode::{MKind, VecArithOp, def_any, def_tied, use_any};
 
 use super::LowerCtx;
 
-/// Extracts a 64-byte constant vector payload if `v` is defined in the current block as a
+/// Extracts a 64-byte constant vector payload if `v` is defined in any dominating block as a
 /// `ConstVec` or as `VecSplat(ConstFloat | ConstInt | ConstZero)`.
-fn same_block_const_vec_bytes(
+fn const_vec_bytes(
     ctx: &LowerCtx<'_>,
     v: ValueId,
     width: VecWidth,
     lane: LaneType,
 ) -> Option<[u8; 64]> {
-    let def = ctx.same_block_def(v)?;
+    let m = ctx.func.value_meta(v)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def = *ctx.func.insts.get(m.def as usize)?;
     let nbytes = width.bytes() as usize;
     match def.op {
         Opcode::ConstVec => {
@@ -107,8 +111,8 @@ fn supports_const_mem_op(
     }
 }
 
-/// Folds a binary vector arithmetic op whose same-block RHS (or commutative non-NaN LHS) is a
-/// constant vector into a single RIP-relative memory-operand instruction (`MKind::VecArithConst`).
+/// Folds a VEX binary vector FP op whose single-use RHS is a folded `Load` (`MKind::VecArithMem`),
+/// or whose constant RHS (or commutative non-NaN LHS) is a `.rodata` constant (`MKind::VecArithConst`).
 pub(super) fn try_lower_vec_arith_const(
     ctx: &mut LowerCtx<'_>,
     inst: Inst,
@@ -116,23 +120,53 @@ pub(super) fn try_lower_vec_arith_const(
     width: VecWidth,
     lane: LaneType,
 ) -> Result<bool, CodegenError> {
-    if !supports_const_mem_op(op, width, lane, ctx.features) {
-        return Ok(false);
-    }
     let ops = ctx.func.inst_raw_operands(&inst);
     if ops.len() < 2 {
         return Ok(false);
     }
     let lhs_v = ValueId::new(ops[0]);
     let rhs_v = ValueId::new(ops[1]);
+    // 1. Fold single-use same-block RHS `Load` into `VecArithMem` (must run before `VecArithConst`
+    // because the `Load` was skipped during block lowering whenever marked in `folded_fp_loads`).
+    if ctx.folded_fp_loads.contains(&rhs_v)
+        && ctx.features.supports_avx()
+        && matches!(width, VecWidth::V128 | VecWidth::V256)
+        && matches!(lane, LaneType::F32 | LaneType::F64)
+        && matches!(
+            op,
+            VecArithOp::Add | VecArithOp::Sub | VecArithOp::Mul | VecArithOp::Div
+        )
+        && let Some(load_def) = ctx.same_block_def(rhs_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut mops) = ctx.lower_addr(ptr)?;
+        let a = ctx.val_reg(lhs_v)?;
+        let dst = ctx.val_reg(inst.result)?;
+        mops.push(use_any(a));
+        mops.push(def_any(dst));
+        ctx.vcode.push_inst(
+            MKind::VecArithMem {
+                op,
+                width,
+                lane,
+                addr,
+            },
+            &mops,
+        );
+        return Ok(true);
+    }
+    if !supports_const_mem_op(op, width, lane, ctx.features) {
+        return Ok(false);
+    }
     let is_comm = matches!(
         op,
         VecArithOp::Add | VecArithOp::Mul | VecArithOp::And | VecArithOp::Or | VecArithOp::Xor
     );
-    let chosen = if let Some(bytes) = same_block_const_vec_bytes(ctx, rhs_v, width, lane) {
+    let chosen = if let Some(bytes) = const_vec_bytes(ctx, rhs_v, width, lane) {
         Some((lhs_v, bytes))
     } else if is_comm
-        && let Some(bytes) = same_block_const_vec_bytes(ctx, lhs_v, width, lane)
+        && let Some(bytes) = const_vec_bytes(ctx, lhs_v, width, lane)
         && (!lane.is_float() || !fp_const_has_nan(&bytes, width, lane))
     {
         Some((rhs_v, bytes))

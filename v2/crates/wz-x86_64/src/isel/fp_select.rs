@@ -114,6 +114,10 @@ pub(in super::super) fn mark_folded_fp_loads(
                 | Opcode::FPExt
                 | Opcode::PtrToInt
                 | Opcode::IntToPtr
+                | Opcode::VecSplat
+                | Opcode::VecShuffle
+                | Opcode::VecExtractLane
+                | Opcode::VecInsertLane
         ) || (inst.op == Opcode::Load && !inst.flags.contains(InstFlags::VOLATILE))
     };
 
@@ -128,9 +132,15 @@ pub(in super::super) fn mark_folded_fp_loads(
             continue;
         }
         let ty = ctx.result_ty(inst);
+        let is_vec_fp = ctx.features.supports_avx()
+            && matches!(
+                ty,
+                TypeId::V128_F32 | TypeId::V128_F64 | TypeId::V256_F32 | TypeId::V256_F64
+            );
         let double = match ty {
             TypeId::F64 => true,
             TypeId::F32 => false,
+            _ if is_vec_fp => matches!(ty, TypeId::V128_F64 | TypeId::V256_F64),
             _ => continue,
         };
         let lv = inst.result;
@@ -152,44 +162,51 @@ pub(in super::super) fn mark_folded_fp_loads(
             if a == b {
                 break;
             }
-            let ok = match u.op {
-                Opcode::FAdd | Opcode::FMul => {
-                    let other = if b == lv { a } else { b };
-                    nonzero_fp_const_bits(ctx, other, double).is_none()
+            let ok = if is_vec_fp {
+                matches!(u.op, Opcode::FAdd | Opcode::FSub | Opcode::FMul | Opcode::FDiv)
+                    && u.flags == InstFlags::NONE
+                    && ctx.result_ty(u) == ty
+                    && b == lv
+            } else {
+                match u.op {
+                    Opcode::FAdd | Opcode::FMul => {
+                        let other = if b == lv { a } else { b };
+                        nonzero_fp_const_bits(ctx, other, double).is_none()
+                    }
+                    Opcode::FSub | Opcode::FDiv => b == lv,
+                    Opcode::FCmp if !ctx.fused_select_conds.contains(&u.result) => {
+                        let used_by_select = ((k + 1)..inst_ids.len()).any(|m| {
+                            let mi = ctx.func.insts[inst_ids[m].index()];
+                            mi.op == Opcode::Select
+                                && ctx
+                                    .func
+                                    .inst_raw_operands(&mi)
+                                    .first()
+                                    .copied()
+                                    == Some(u.result.raw())
+                        });
+                        let safe_branch = Some(k) != fused_branch_cond_pos
+                            || ((k + 1)..term_idx)
+                                .all(|m| is_safe_mid(ctx.func.insts[inst_ids[m].index()]));
+                        !used_by_select
+                            && safe_branch
+                            && FCmpPred::from_u16(u.aux).is_some_and(|pred| match pred {
+                                FCmpPred::Olt | FCmpPred::Ole | FCmpPred::Ugt | FCmpPred::Uge => {
+                                    a == lv && nonzero_fp_const_bits(ctx, b, double).is_none()
+                                }
+                                FCmpPred::Ogt
+                                | FCmpPred::Oge
+                                | FCmpPred::Ult
+                                | FCmpPred::Ule
+                                | FCmpPred::Ord
+                                | FCmpPred::Uno => b == lv,
+                                FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => {
+                                    b == lv && nonzero_fp_const_bits(ctx, a, double).is_none()
+                                }
+                            })
+                    }
+                    _ => false,
                 }
-                Opcode::FSub | Opcode::FDiv => b == lv,
-                Opcode::FCmp if !ctx.fused_select_conds.contains(&u.result) => {
-                    let used_by_select = ((k + 1)..inst_ids.len()).any(|m| {
-                        let mi = ctx.func.insts[inst_ids[m].index()];
-                        mi.op == Opcode::Select
-                            && ctx
-                                .func
-                                .inst_raw_operands(&mi)
-                                .first()
-                                .copied()
-                                == Some(u.result.raw())
-                    });
-                    let safe_branch = Some(k) != fused_branch_cond_pos
-                        || ((k + 1)..term_idx)
-                            .all(|m| is_safe_mid(ctx.func.insts[inst_ids[m].index()]));
-                    !used_by_select
-                        && safe_branch
-                        && FCmpPred::from_u16(u.aux).is_some_and(|pred| match pred {
-                            FCmpPred::Olt | FCmpPred::Ole | FCmpPred::Ugt | FCmpPred::Uge => {
-                                a == lv && nonzero_fp_const_bits(ctx, b, double).is_none()
-                            }
-                            FCmpPred::Ogt
-                            | FCmpPred::Oge
-                            | FCmpPred::Ult
-                            | FCmpPred::Ule
-                            | FCmpPred::Ord
-                            | FCmpPred::Uno => b == lv,
-                            FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => {
-                                b == lv && nonzero_fp_const_bits(ctx, a, double).is_none()
-                            }
-                        })
-                }
-                _ => false,
             };
             if ok {
                 ctx.folded_fp_loads.insert(lv);
@@ -198,6 +215,86 @@ pub(in super::super) fn mark_folded_fp_loads(
             break;
         }
     }
+}
+
+/// Checks whether a single-use integer `Load` immediately preceding `ICmp` (across pure constants)
+/// can fold into `CmpMemImm` (`cmp [mem], imm32`) or `CmpMemReg` (`cmp reg, [mem]` / `[mem], reg`).
+pub(in super::super) fn try_mark_folded_cmp_load(
+    ctx: &mut LowerCtx<'_>,
+    inst_ids: &[InstId],
+    next_pos: usize,
+    term_idx: usize,
+    fused_branch_cond_pos: Option<usize>,
+    load_res: ValueId,
+    ty: TypeId,
+) {
+    let next_inst = ctx.func.insts[inst_ids[next_pos].index()];
+    if next_inst.op != Opcode::ICmp || ctx.fused_select_conds.contains(&next_inst.result) {
+        return;
+    }
+    if !matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::PTR) {
+        return;
+    }
+    let safe_defer = Some(next_pos) != fused_branch_cond_pos
+        || ((next_pos + 1)..term_idx).all(|k| {
+            scalar_w3a::is_pure_non_mem_mid_op(ctx, ctx.func.insts[inst_ids[k].index()])
+        });
+    if !safe_defer {
+        return;
+    }
+    let cops = ctx.func.inst_raw_operands(&next_inst);
+    if cops.len() < 2 {
+        return;
+    }
+    let (a, b) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    if a == b {
+        return;
+    }
+    let can_fold_imm = a == load_res && ctx.const_imm32(b, ty).is_some();
+    let can_fold_reg = ctx.func.meta.opt_level.is_optimized()
+        && ((a == load_res && !ctx.folded_cmp_loads.contains(&b))
+            || (b == load_res && !ctx.folded_cmp_loads.contains(&a)));
+    if can_fold_imm || can_fold_reg {
+        ctx.folded_cmp_loads.insert(load_res);
+    }
+}
+
+/// Emits `CmpMemImm` or `CmpMemReg` when either operand of `ICmp` is a marked folded load.
+pub(super) fn try_emit_folded_cmp_flags(
+    ctx: &mut LowerCtx<'_>,
+    lhs_v: ValueId,
+    rhs_v: ValueId,
+    ty: TypeId,
+    size: GprSize,
+    pred: ICmpPred,
+) -> Result<Option<Cc>, CodegenError> {
+    if ctx.folded_cmp_loads.contains(&lhs_v)
+        && let Some(load_def) = ctx.same_block_def(lhs_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut mops) = ctx.lower_addr(ptr)?;
+        if let Some(imm) = ctx.const_imm32(rhs_v, ty) {
+            ctx.vcode.push_inst(MKind::CmpMemImm { size, addr, imm }, &mops);
+        } else {
+            let r = ctx.val_reg(rhs_v)?;
+            mops.push(use_any(r));
+            ctx.vcode.push_inst(MKind::CmpMemReg { size, addr, reg_lhs: false }, &mops);
+        }
+        return Ok(Some(icmp_to_cc(pred)));
+    }
+    if ctx.folded_cmp_loads.contains(&rhs_v)
+        && let Some(load_def) = ctx.same_block_def(rhs_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut mops) = ctx.lower_addr(ptr)?;
+        let r = ctx.val_reg(lhs_v)?;
+        mops.push(use_any(r));
+        ctx.vcode.push_inst(MKind::CmpMemReg { size, addr, reg_lhs: true }, &mops);
+        return Ok(Some(icmp_to_cc(pred)));
+    }
+    Ok(None)
 }
 
 /// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a folded

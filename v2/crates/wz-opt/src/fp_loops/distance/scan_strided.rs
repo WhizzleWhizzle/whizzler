@@ -12,7 +12,7 @@
 //!   IEEE-754 rounding order stay 100% bit-exact (including NaNs and `j == i`).
 
 use super::*;
-use crate::passes::util::{rename_phi_pred, replace_terminator_target};
+use crate::passes::util::replace_terminator_target;
 use crate::pipeline::fp_loops::scan::{proven_readable_bytes, proven_readable_bytes_if_nonnull};
 use Opcode::*;
 use wz_ir::{FCmpPred, FunctionBuilder};
@@ -46,14 +46,18 @@ fn array_index_8_wrap(f: &Function, ptr: ValueId) -> Option<(ValueId, ValueId)> 
 struct StridedPlan {
     entry: BlockId,
     head: BlockId,
+    cmp_bb: BlockId,
+    active: BlockId,
     latch: BlockId,
     exit: BlockId,
+    head_cmp_on_true: bool,
     iv_phi: InstId,
+    iv_val: ValueId,
     iv_init: ValueId,
     iv_next: ValueId,
     latch_cond: ValueId,
-    /// `(head_phi_id, head_phi_val, entry_init, latch_incoming, ty)`
-    states: Vec<(InstId, ValueId, ValueId, ValueId, TypeId)>,
+    /// `(head_phi_id, head_phi_val, entry_init, latch_incoming, active_incoming, ty)`
+    states: Vec<(InstId, ValueId, ValueId, ValueId, ValueId, TypeId)>,
     base: ValueId,
     reference: ValueId,
     ref_first: bool,
@@ -148,13 +152,14 @@ fn analyze(
         return None;
     };
     let (ht, he) = (BlockId::new(ht_raw), BlockId::new(he_raw));
-    let cmp_bb = if he == latch && lp.blocks.contains(&ht) && ht != head && ht != latch {
-        ht
-    } else if ht == latch && lp.blocks.contains(&he) && he != head && he != latch {
-        he
-    } else {
-        return None;
-    };
+    let (cmp_bb, head_cmp_on_true) =
+        if he == latch && lp.blocks.contains(&ht) && ht != head && ht != latch {
+            (ht, true)
+        } else if ht == latch && lp.blocks.contains(&he) && he != head && he != latch {
+            (he, false)
+        } else {
+            return None;
+        };
     if g.preds(cmp_bb) != [head] {
         return None;
     }
@@ -200,7 +205,7 @@ fn analyze(
 
     // Verify `head` instructions and collect Phis.
     let mut iv_phi_id: Option<(InstId, ValueId)> = None;
-    let mut states: Vec<(InstId, ValueId, ValueId, ValueId, TypeId)> = Vec::new();
+    let mut states: Vec<(InstId, ValueId, ValueId, ValueId, ValueId, TypeId)> = Vec::new();
     let mut loads = 0usize;
     let mut load_val = ValueId::INVALID;
     for id in f.block_insts(head) {
@@ -219,7 +224,7 @@ fn analyze(
                     }
                     iv_phi_id = Some((id, init));
                 } else {
-                    states.push((id, ins.result, init, back, ty));
+                    states.push((id, ins.result, init, back, ValueId::INVALID, ty));
                 }
             }
             Load => {
@@ -257,14 +262,12 @@ fn analyze(
         let ins = f.insts[id.index()];
         match ins.op {
             Phi => {
-                let &(_, s_val, _, _s_back, _) =
-                    states.iter().find(|s| s.3 == ins.result)?;
-                if incoming(f, ins, head) != Some(s_val)
-                    || incoming(f, ins, cmp_bb) != Some(s_val)
-                    || incoming(f, ins, active).is_none()
-                {
+                let s = states.iter_mut().find(|s| s.3 == ins.result)?;
+                let active_in = incoming(f, ins, active)?;
+                if incoming(f, ins, head) != Some(s.1) || incoming(f, ins, cmp_bb) != Some(s.1) {
                     return None;
                 }
+                s.4 = active_in;
                 latch_phi_count += 1;
             }
             Add => {
@@ -367,12 +370,29 @@ fn analyze(
         return None;
     };
 
+    // Verify `active` has no Phis and no values used outside the loop (so cloning into the
+    // dedicated drain path is 100% self-contained).
+    let head_count = f.block_insts(head).count();
+    let active_count = f.block_insts(active).count();
+    if head_count + active_count > 64 {
+        return None;
+    }
+    for id in f.block_insts(active) {
+        if f.insts[id.index()].op == Phi {
+            return None;
+        }
+    }
+
     Some(StridedPlan {
         entry,
         head,
+        cmp_bb,
+        active,
         latch,
         exit,
+        head_cmp_on_true,
         iv_phi,
+        iv_val: iv,
         iv_init,
         iv_next,
         latch_cond,
@@ -399,6 +419,93 @@ fn swap_fcmp_pred(p: FCmpPred) -> Option<FCmpPred> {
     })
 }
 
+/// Clones non-Phi instructions from `src_bb` into `dst_bb`, remapping operand `ValueId`s through
+/// `vmap` and rewriting the terminator according to `term_map`.
+fn clone_block_into(
+    f: &mut Function,
+    src_bb: BlockId,
+    dst_bb: BlockId,
+    vmap: &mut FxHashMap<ValueId, ValueId>,
+    term_map: &[(BlockId, BlockId)],
+) {
+    let src_insts: Vec<InstId> = f.block_insts(src_bb).collect();
+    for iid in src_insts {
+        let mut ins = f.insts[iid.index()];
+        if ins.op == Phi {
+            continue;
+        }
+        let mut ops = f.inst_raw_operands(&ins).to_vec();
+        match ins.op {
+            Jump if !ops.is_empty() => {
+                let tgt = BlockId::new(ops[0]);
+                if let Some(&(_, mapped)) = term_map.iter().find(|&&(o, _)| o == tgt) {
+                    ops[0] = mapped.raw();
+                }
+            }
+            Branch if ops.len() >= 3 => {
+                let c = ValueId::new(ops[0]);
+                if let Some(&mc) = vmap.get(&c) {
+                    ops[0] = mc.raw();
+                }
+                for slot in &mut ops[1..3] {
+                    let tgt = BlockId::new(*slot);
+                    if let Some(&(_, mapped)) = term_map.iter().find(|&&(o, _)| o == tgt) {
+                        *slot = mapped.raw();
+                    }
+                }
+            }
+            Load if ops.len() >= 2 => {
+                let p = ValueId::new(ops[0]);
+                if let Some(&mp) = vmap.get(&p) {
+                    ops[0] = mp.raw();
+                }
+            }
+            Store if ops.len() >= 3 => {
+                for slot in &mut ops[0..2] {
+                    let v = ValueId::new(*slot);
+                    if let Some(&mv) = vmap.get(&v) {
+                        *slot = mv.raw();
+                    }
+                }
+            }
+            ConstInt | ConstFloat | ConstVec | ConstZero | ConstUndef | ConstPoison => {}
+            _ => {
+                let is_val_end = if ins.op == VecShuffle {
+                    ops.len().min(2)
+                } else {
+                    ops.len()
+                };
+                for slot in &mut ops[..is_val_end] {
+                    let v = ValueId::new(*slot);
+                    if let Some(&mv) = vmap.get(&v) {
+                        *slot = mv.raw();
+                    }
+                }
+            }
+        }
+        if !matches!(
+            ins.op,
+            ConstInt | ConstFloat | ConstVec | ConstZero | ConstUndef | ConstPoison
+        ) {
+            let (ops_start, ops_len) = f.push_operands(&ops);
+            ins.ops_start = ops_start;
+            ins.ops_len = ops_len;
+        }
+        let old_res = ins.result;
+        if old_res.is_valid() {
+            let ty = f.value_type(old_res).unwrap();
+            let flags = f.values[old_res.index()].flags;
+            let new_res = f.alloc_value(f.insts.len() as u32, ty, flags);
+            ins.result = new_res;
+            let new_iid = f.append_inst(dst_bb, ins);
+            f.values[new_res.index()].def = new_iid.raw();
+            vmap.insert(old_res, new_res);
+        } else {
+            f.append_inst(dst_bb, ins);
+        }
+    }
+}
+
 pub(in super::super) fn transform(
     f: &mut Function,
     module: Option<&Module>,
@@ -413,12 +520,9 @@ pub(in super::super) fn transform(
         return false;
     };
 
-    let [vguard, top, vprobe, drain, latch_drain_check, latch_tail] =
+    let [vguard, top, vprobe, drain, drain_head, drain_active, drain_latch] =
         std::array::from_fn(|_| f.create_block());
     replace_terminator_target(f, p.entry, p.head, vguard);
-    // Remove `p.latch`'s old `Branch(more, head, exit)` so we can append drain-mode dispatch.
-    let old_latch_term = f.blocks[p.latch.index()].last_inst;
-    f.unlink_inst(old_latch_term);
 
     let (
         cursor,
@@ -427,9 +531,7 @@ pub(in super::super) fn transform(
         d_states,
         rem_next,
         d_grp_base,
-        c0,
         z32,
-        neg1_32,
         c_step8,
         cur_phi,
         top_state_phis,
@@ -446,7 +548,6 @@ pub(in super::super) fn transform(
         let c_bound = b.const_int(I, p.limit - p.stride * 8);
         let z32 = b.const_int(I32, 0);
         let one32 = b.const_int(I32, 1);
-        let neg1_32 = b.const_int(I32, (-1i32) as u32 as u128);
         let c5_32 = b.const_int(I32, 5);
         let c4_32 = b.const_int(I32, 4);
         let c8_32 = b.const_int(I32, 8);
@@ -475,7 +576,7 @@ pub(in super::super) fn transform(
         b.switch_to_block(top);
         let (cur_phi, cursor) = b.phi(I, &[(vguard, p.iv_init)]);
         let mut top_state_phis: Vec<(InstId, ValueId)> = Vec::with_capacity(p.states.len());
-        for &(_, _, init, _, ty) in &p.states {
+        for &(_, _, init, _, _, ty) in &p.states {
             top_state_phis.push(b.phi(ty, &[(vguard, init)]));
         }
         let can_batch = b.icmp(ICmpPred::Ult, cursor, c_bound);
@@ -485,7 +586,6 @@ pub(in super::super) fn transform(
         b.switch_to_block(vprobe);
         let bytes = b.binop(Shl, InstFlags::NONE, cursor, c3);
         let ptr0 = b.ptr_offset(p.base, bytes);
-        let pair_mask: &[u8] = &[0, 1, 4, 5];
         let swap_mask: &[u8] = &[1, 0, 3, 2];
 
         let mut masks = [z32; 4];
@@ -497,9 +597,19 @@ pub(in super::super) fn transform(
                     b.ptr_offset(ptr0, offs_bytes[pair * 2])
                 };
                 let pb = b.ptr_offset(ptr0, offs_bytes[pair * 2 + 1]);
-                let qa = b.load(pa, V256, 8);
-                let qb = b.load(pb, V256, 8);
-                b.vec_shuffle(qa, qb, pair_mask)
+                // Load only the 16-byte `[x, y]` halves and combine via `ConcatHalves`
+                // (`vmovups xmm; vmovups xmm; vinserti128`) — half the L1 load bytes and no `vperm2f128`.
+                let qa = b.load(pa, V, 8);
+                let qb = b.load(pb, V, 8);
+                let a0 = b.vec_extract_lane(qa, 0);
+                let a1 = b.vec_extract_lane(qa, 1);
+                let b0 = b.vec_extract_lane(qb, 0);
+                let b1 = b.vec_extract_lane(qb, 1);
+                let z = b.const_zero(V256);
+                let v0 = b.vec_insert_lane(z, 0, a0);
+                let v1 = b.vec_insert_lane(v0, 1, a1);
+                let v2 = b.vec_insert_lane(v1, 2, b0);
+                b.vec_insert_lane(v2, 3, b1)
             } else {
                 let pa = if pair == 0 {
                     ptr0
@@ -543,7 +653,7 @@ pub(in super::super) fn transform(
         let (d_grp_phi, d_grp_base) = b.phi(I, &[(vprobe, cursor)]);
         let (d_mask_phi, d_mask) = b.phi(I32, &[(vprobe, mask16)]);
         let mut d_state_phis: Vec<(InstId, ValueId)> = Vec::with_capacity(p.states.len());
-        for (idx, &(_, _, _, _, ty)) in p.states.iter().enumerate() {
+        for (idx, &(_, _, _, _, _, ty)) in p.states.iter().enumerate() {
             d_state_phis.push(b.phi(ty, &[(vprobe, top_state_phis[idx].1)]));
         }
         let tz32 = b.unop(Ctz, InstFlags::NONE, d_mask);
@@ -556,7 +666,7 @@ pub(in super::super) fn transform(
         let elem_idx = b.binop(Add, InstFlags::NONE, d_grp_base, elem_off);
         let m_minus1 = b.binop(Sub, InstFlags::NONE, d_mask, one32);
         let rem_next = b.binop(And, InstFlags::NONE, d_mask, m_minus1);
-        b.jump(p.head);
+        b.jump(drain_head);
 
         let top_svs: Vec<ValueId> = top_state_phis.iter().map(|&(_, v)| v).collect();
         let d_svs: Vec<ValueId> = d_state_phis.iter().map(|&(_, v)| v).collect();
@@ -567,9 +677,7 @@ pub(in super::super) fn transform(
             d_svs,
             rem_next,
             d_grp_base,
-            c0,
             z32,
-            neg1_32,
             c_step8,
             cur_phi,
             top_state_phis,
@@ -579,67 +687,61 @@ pub(in super::super) fn transform(
         )
     };
 
-    // Insert `rem_mask` and `grp_base` Phis at top of `p.head` (before `p.iv_phi`).
-    let mut rem_words = vec![
-        top.raw(),
-        neg1_32.raw(),
-        drain.raw(),
-        rem_next.raw(),
-        latch_tail.raw(),
-        neg1_32.raw(),
-    ];
-    let mut grp_words = vec![
-        top.raw(),
-        c0.raw(),
-        drain.raw(),
-        d_grp_base.raw(),
-        latch_tail.raw(),
-        c0.raw(),
-    ];
-    if p.needs_nonnull {
-        rem_words.extend([vguard.raw(), neg1_32.raw()]);
-        grp_words.extend([vguard.raw(), c0.raw()]);
+    // Clone `p.head` -> `drain_head` (skipping `p.cmp_bb` directly into `drain_active` because
+    // `vprobe` already proved the bit-identical IEEE-754 `fcmp` condition is true for every set
+    // mask bit!) and `p.active` -> `drain_active` -> `drain_latch`.
+    let mut vmap: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    vmap.insert(p.iv_val, elem_idx);
+    for (idx, &(_, s_val, _, _, _, _)) in p.states.iter().enumerate() {
+        vmap.insert(s_val, d_states[idx]);
     }
-    let h_rem = before(f, p.iv_phi, Phi, I32, &rem_words, 0);
-    let h_grp = before(f, p.iv_phi, Phi, I, &grp_words, 0);
+    let _ = p.head_cmp_on_true;
+    clone_block_into(
+        f,
+        p.head,
+        drain_head,
+        &mut vmap,
+        &[(p.cmp_bb, drain_active), (p.latch, drain_latch)],
+    );
+    clone_block_into(
+        f,
+        p.active,
+        drain_active,
+        &mut vmap,
+        &[(p.latch, drain_latch)],
+    );
 
     {
         let mut b = FunctionBuilder::new(f);
-        // Dispatch at the end of `p.latch`: tail mode (`h_rem < 0`) vs drain mode (`h_rem >= 0`).
-        b.switch_to_block(p.latch);
-        let is_tail = b.icmp(ICmpPred::Slt, h_rem, z32);
-        b.branch(is_tail, latch_tail, latch_drain_check);
-        b.set_branch_weight(p.latch, 4, 60);
-
-        b.switch_to_block(latch_drain_check);
-        let has_more = b.icmp(ICmpPred::Ne, h_rem, z32);
-        let grp_adv = b.binop(Add, InstFlags::NONE, h_grp, c_step8);
-        b.branch(has_more, drain, top);
-        b.set_branch_weight(latch_drain_check, 32, 32);
-
-        b.add_phi_incoming(d_grp_phi, latch_drain_check, h_grp);
-        b.add_phi_incoming(d_mask_phi, latch_drain_check, h_rem);
-        b.add_phi_incoming(cur_phi, latch_drain_check, grp_adv);
-        for (idx, &(_, _, _, s_back, _)) in p.states.iter().enumerate() {
-            b.add_phi_incoming(d_state_phis[idx].0, latch_drain_check, s_back);
-            b.add_phi_incoming(top_state_phis[idx].0, latch_drain_check, s_back);
+        b.switch_to_block(drain_latch);
+        let mut merged_states = Vec::with_capacity(p.states.len());
+        for (idx, &(_, _, _, _, active_out, ty)) in p.states.iter().enumerate() {
+            let mapped_act = vmap.get(&active_out).copied().unwrap_or(active_out);
+            let (_, mv) = b.phi(
+                ty,
+                &[(drain_head, d_states[idx]), (drain_active, mapped_act)],
+            );
+            merged_states.push(mv);
         }
+        let has_more = b.icmp(ICmpPred::Ne, rem_next, z32);
+        let grp_adv = b.binop(Add, InstFlags::NONE, d_grp_base, c_step8);
+        b.branch(has_more, drain, top);
+        b.set_branch_weight(drain_latch, 32, 32);
 
-        b.switch_to_block(latch_tail);
-        b.branch(p.latch_cond, p.head, p.exit);
-        b.set_branch_weight(latch_tail, 32, 8);
+        b.add_phi_incoming(d_grp_phi, drain_latch, d_grp_base);
+        b.add_phi_incoming(d_mask_phi, drain_latch, rem_next);
+        b.add_phi_incoming(cur_phi, drain_latch, grp_adv);
+        for (idx, &mv) in merged_states.iter().enumerate() {
+            b.add_phi_incoming(d_state_phis[idx].0, drain_latch, mv);
+            b.add_phi_incoming(top_state_phis[idx].0, drain_latch, mv);
+        }
     }
 
-    // Rename any `p.exit` Phi predecessor from `p.latch` to `latch_tail`.
-    rename_phi_pred(f, p.exit, p.latch, latch_tail);
-
-    // Rewire `p.head` Phis from `top` (tail entry), `drain` (batch hits), `latch_tail` (scalar tail), and `vguard`.
+    // Rewire `p.head` Phis cleanly for the scalar tail ONLY (`top`, `p.latch`, optional `vguard`).
     let mut iv_words = vec![
         top.raw(),
         cursor.raw(),
-        drain.raw(),
-        elem_idx.raw(),
-        latch_tail.raw(),
+        p.latch.raw(),
         p.iv_next.raw(),
     ];
     if p.needs_nonnull {
@@ -649,13 +751,11 @@ pub(in super::super) fn transform(
     f.insts[p.iv_phi.index()].ops_start = iv_ops.0;
     f.insts[p.iv_phi.index()].ops_len = iv_ops.1;
 
-    for (idx, &(phi_id, _, init, s_back, _)) in p.states.iter().enumerate() {
+    for (idx, &(phi_id, _, init, s_back, _, _)) in p.states.iter().enumerate() {
         let mut words = vec![
             top.raw(),
             top_states[idx].raw(),
-            drain.raw(),
-            d_states[idx].raw(),
-            latch_tail.raw(),
+            p.latch.raw(),
             s_back.raw(),
         ];
         if p.needs_nonnull {
@@ -666,6 +766,8 @@ pub(in super::super) fn transform(
         f.insts[phi_id.index()].ops_len = ops.1;
     }
 
+    let _ = p.latch_cond;
+    let _ = p.exit;
     true
 }
 

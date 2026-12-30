@@ -58,51 +58,73 @@ fn is_dealloc_call(f: &Function, module: Option<&Module>, inst: &Inst) -> bool {
     name.ends_with("___rust_dealloc") || name.ends_with("__rust_dealloc")
 }
 
-/// Traces `ptr` through `PtrOffset` / `Bitcast` to its base pointer.
-fn trace_base_ptr(f: &Function, mut v: ValueId) -> ValueId {
-    for _ in 0..8 {
-        let Some(i) = def(f, v) else {
-            break;
+/// Traces `ptr` backwards through `PtrOffset`/`Bitcast`/`Phi`/`Select` to all origin roots
+/// and proves that every root is either a local writable allocation (`AddrOfSlot`,
+/// `___rust_alloc`, `___rust_alloc_zeroed`) or a null sentinel (`ConstZero`/`ConstInt(0)`),
+/// with at least one real local allocation root, and that none of the allocation roots escape
+/// to any external call or thread.
+fn is_local_writable_non_escaping(f: &Function, module: Option<&Module>, ptr: ValueId) -> bool {
+    let mut back_visited: FxHashSet<ValueId> = FxHashSet::default();
+    let mut stack = vec![ptr];
+    let mut alloc_roots: Vec<ValueId> = Vec::new();
+    while let Some(v) = stack.pop() {
+        if !back_visited.insert(v) {
+            continue;
+        }
+        if back_visited.len() > 64 {
+            return false;
+        }
+        let Some(inst) = def(f, v) else {
+            return false;
         };
-        match i.op {
+        let ops = f.inst_raw_operands(&inst);
+        match inst.op {
             PtrOffset | Bitcast => {
-                if let Some(&p) = f.inst_raw_operands(&i).first() {
-                    v = ValueId::new(p);
-                } else {
-                    break;
+                let Some(&p) = ops.first() else {
+                    return false;
+                };
+                stack.push(ValueId::new(p));
+            }
+            Phi => {
+                if ops.is_empty() {
+                    return false;
+                }
+                for pair in ops.as_chunks::<2>().0 {
+                    stack.push(ValueId::new(pair[1]));
                 }
             }
-            _ => break,
+            Select if ops.len() >= 3 => {
+                stack.push(ValueId::new(ops[1]));
+                stack.push(ValueId::new(ops[2]));
+            }
+            AddrOfSlot => alloc_roots.push(v),
+            Call if is_alloc_call(f, module, &inst) => alloc_roots.push(v),
+            ConstZero => {}
+            ConstInt if crate::passes::util::const_int_of(f, v).is_some_and(|(b, _)| b == 0) => {}
+            _ => return false,
         }
     }
-    v
-}
-
-/// Proves that `base` is a locally allocated writable buffer (`SlotAddr`, `___rust_alloc`,
-/// `___rust_alloc_zeroed`) that never escapes to any external thread/call.
-fn is_local_writable_non_escaping(f: &Function, module: Option<&Module>, base: ValueId) -> bool {
-    let Some(binst) = def(f, base) else {
-        return false;
-    };
-    if binst.op != AddrOfSlot && !is_alloc_call(f, module, &binst) {
+    if alloc_roots.is_empty() {
         return false;
     }
-    // Collect all derived pointers transitively via `PtrOffset`/`Bitcast`/`Select` and verify
-    // every use is non-escaping (`Load`, `Store` as address only, `ICmp`, or `___rust_dealloc`).
-    let mut tracked: FxHashSet<ValueId> = FxHashSet::default();
-    let mut work = vec![base];
-    tracked.insert(base);
+    // Collect all derived pointers transitively via `PtrOffset`/`Bitcast`/`Phi`/`Select` and
+    // verify every use is non-escaping (`Load`, `Store` as address only, `ICmp`, `Memset`, or
+    // `___rust_dealloc`).
+    let mut tracked: FxHashSet<ValueId> = alloc_roots.into_iter().collect();
     let mut changed = true;
     while changed {
         changed = false;
-        let _ = work.len();
         for bi in 0..f.blocks.len() {
             let bb = BlockId::from_usize(bi);
             for iid in f.block_insts(bb) {
                 let inst = f.insts[iid.index()];
                 let ops = f.inst_raw_operands(&inst);
                 let uses_tracked = match inst.op {
-                    Phi => ops.as_chunks::<2>().0.iter().any(|p| tracked.contains(&ValueId::new(p[1]))),
+                    Phi => ops
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|p| tracked.contains(&ValueId::new(p[1]))),
                     _ => {
                         let mut hit = false;
                         for_each_inst_value_use(f, &inst, |v| hit |= tracked.contains(&v));
@@ -115,13 +137,16 @@ fn is_local_writable_non_escaping(f: &Function, module: Option<&Module>, base: V
                 match inst.op {
                     PtrOffset if ops.len() >= 2 && tracked.contains(&ValueId::new(ops[0])) => {
                         if inst.result.is_valid() && tracked.insert(inst.result) {
-                            work.push(inst.result);
                             changed = true;
                         }
                     }
-                    Bitcast => {
+                    Bitcast | Phi => {
                         if inst.result.is_valid() && tracked.insert(inst.result) {
-                            work.push(inst.result);
+                            changed = true;
+                        }
+                    }
+                    Select if ops.len() >= 3 && !tracked.contains(&ValueId::new(ops[0])) => {
+                        if inst.result.is_valid() && tracked.insert(inst.result) {
                             changed = true;
                         }
                     }
@@ -311,8 +336,7 @@ fn find_relax_diamond(
             if !phis_ok {
                 continue;
             }
-            let base = trace_base_ptr(f, ptr);
-            if !is_local_writable_non_escaping(f, module, base) {
+            if !is_local_writable_non_escaping(f, module, ptr) {
                 continue;
             }
             return Some(RelaxPlan {

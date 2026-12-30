@@ -695,11 +695,9 @@ pub enum MKind {
     /// Integer compare (`cmp r, r` or `cmp r, imm32`) setting `EFLAGS`.
     Cmp { size: GprSize, imm: Option<i32> },
     /// Memory-immediate integer compare (`cmp [mem], imm32`) setting `EFLAGS`.
-    CmpMemImm {
-        size: GprSize,
-        addr: VAddr,
-        imm: i32,
-    },
+    CmpMemImm { size: GprSize, addr: VAddr, imm: i32 },
+    /// Memory-register integer compare (`cmp reg, [mem]` if `reg_lhs`, else `cmp [mem], reg`).
+    CmpMemReg { size: GprSize, addr: VAddr, reg_lhs: bool },
     /// Bitwise test (`test r, r` or `test r, imm32`) setting `EFLAGS`.
     Test { size: GprSize, imm: Option<i32> },
     /// Scalar SSE floating-point compare (`ucomiss`/`ucomisd`) setting `(ZF, PF, CF)`.
@@ -973,6 +971,8 @@ pub enum MKind {
     VecConst { width: VecWidth, fp: bool, bytes: Box<[u8; 64]> },
     /// Binary vector op with RIP-relative aligned constant RHS (`(v)add/sub/mul/div/and/or/xor .LCPI(%rip)`).
     VecArithConst { op: VecArithOp, width: VecWidth, lane: LaneType, bytes: Box<[u8; 64]> },
+    /// VEX binary vector FP op with memory RHS (`vadd/vsub/vmul/vdiv{ps,pd} [mem], %xmm/%ymm`).
+    VecArithMem { op: VecArithOp, width: VecWidth, lane: LaneType, addr: VAddr },
     /// Materialize scalar `f32`/`f64` constant directly into an XMM register (`xorps` or RIP-relative `movss`/`movsd`).
     ScalarFpConst { double: bool, bits: u64 },
     /// Scalar FP binary op with RIP-relative constant RHS (`(v)add/sub/mul/div/min/max{ss,sd} .LCPI(%rip), %xmm`).
@@ -1177,6 +1177,7 @@ impl MKind {
     pub fn mem_vaddr(&self) -> Option<&VAddr> {
         match self {
             MKind::CmpMemImm { addr, .. }
+            | MKind::CmpMemReg { addr, .. }
             | MKind::Load { addr, .. }
             | MKind::Store { addr, .. }
             | MKind::IncMem { addr, .. }
@@ -1190,6 +1191,7 @@ impl MKind {
             | MKind::VecLoad { addr, .. }
             | MKind::VecLoadZext { addr, .. }
             | MKind::VecStore { addr, .. }
+            | MKind::VecArithMem { addr, .. }
             | MKind::ScalarFpMem { addr, .. } | MKind::UcomiMem { addr, .. } => Some(addr),
             _ => None,
         }
@@ -1651,7 +1653,7 @@ fn reads_eflags(kind: &MKind) -> bool {
 fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
     match kind {
         MKind::Cmp { .. }
-        | MKind::CmpMemImm { .. }
+        | MKind::CmpMemImm { .. } | MKind::CmpMemReg { .. }
         | MKind::Test { .. }
         | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }

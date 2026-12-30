@@ -1075,34 +1075,10 @@ impl<'a> LowerCtx<'a> {
                                     }
                                 }
                             }
-                        } else if next_inst.op == Opcode::ICmp
-                            && !self.fused_select_conds.contains(&next_inst.result)
-                        {
-                            // If `ICmp` is fused with the terminator, ensure no non-const inst sits
-                            // between `ICmp` and the terminator so the folded load cannot cross a store.
-                            let safe_defer = Some(next_pos) != fused_branch_cond_pos
-                                || ((next_pos + 1)..term_idx).all(|k| {
-                                    scalar::scalar_w3a::is_pure_non_mem_mid_op(
-                                        self,
-                                        self.func.insts[inst_ids[k].index()],
-                                    )
-                                });
-                            let cops = self.func.inst_raw_operands(&next_inst);
-                            if safe_defer
-                                && matches!(
-                                    ty,
-                                    TypeId::I8
-                                        | TypeId::I16
-                                        | TypeId::I32
-                                        | TypeId::I64
-                                        | TypeId::PTR
-                                )
-                                && cops.len() >= 2
-                                && ValueId::new(cops[0]) == inst.result
-                                && self.const_imm32(ValueId::new(cops[1]), ty).is_some()
-                            {
-                                self.folded_cmp_loads.insert(inst.result);
-                            }
+                        } else if next_inst.op == Opcode::ICmp {
+                            scalar::fp_select::try_mark_folded_cmp_load(
+                                self, &inst_ids, next_pos, term_idx, fused_branch_cond_pos, inst.result, ty,
+                            );
                         } else if next_inst.op == Opcode::SExt
                             && matches!(ty, TypeId::I8 | TypeId::I16 | TypeId::I32)
                             && self.result_ty(next_inst) == TypeId::I64

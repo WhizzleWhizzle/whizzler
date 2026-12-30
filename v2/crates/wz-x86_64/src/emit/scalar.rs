@@ -132,11 +132,8 @@ pub(super) fn emit_scalar_inst(
                 Ok(())
             }
         },
-        MKind::CmpMemImm { size, addr, imm } => {
-            let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
-            asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Mem(mem), *imm)?;
-            Ok(())
-        }
+        MKind::CmpMemImm { size, addr, imm } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; asm.alu_ri(EncAluOp::Cmp, *size, GprRm::Mem(mem), *imm)?; Ok(()) }
+        MKind::CmpMemReg { size, addr, reg_lhs } => { let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?; let r = use_gpr(ctx, inst, super::simd::addr_op_count(*addr))?; if *reg_lhs { asm.alu_rm(EncAluOp::Cmp, *size, r, mem)?; } else { asm.alu_mr(EncAluOp::Cmp, *size, mem, r)?; } Ok(()) }
         MKind::Test { size, imm } => match *imm {
             Some(v) => {
                 let lhs = use_gpr(ctx, inst, 0)?;
@@ -490,7 +487,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }
-        | MKind::VecConst { .. } | MKind::VecArithConst { .. } | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. } | MKind::ScalarFpMem { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. } => Err(CodegenError::new(format!(
+        | MKind::VecConst { .. } | MKind::VecArithConst { .. } | MKind::VecArithMem { .. } | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. } | MKind::ScalarFpMem { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. } => Err(CodegenError::new(format!(
             "wz-x86_64: SIMD instruction {kind:?} was not handled by emit::simd"
         ))),
     }

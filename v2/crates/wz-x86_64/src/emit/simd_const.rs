@@ -7,11 +7,89 @@ use wz_target::X86_64Features;
 
 use crate::CodegenError;
 use crate::enc::Assembler;
-use crate::enc::regs::{Mem, VecRm, VecWidth};
-use crate::vcode::VecArithOp;
+use crate::enc::regs::{Mem, VecReg, VecRm, VecWidth};
+use crate::frame::FrameLayout;
+use crate::vcode::{VAddr, VecArithOp};
 
 use super::shuffle::emit_vec_mov;
-use super::vec_op;
+use super::{addr_op_count, resolve_vaddr, vec_op};
+
+/// Emits a VEX binary vector arithmetic op with a register or memory RHS operand.
+#[allow(clippy::too_many_arguments)]
+fn emit_vex_vec_arith_rm(
+    asm: &mut Assembler,
+    op: VecArithOp,
+    width: VecWidth,
+    lane: LaneType,
+    dst: VecReg,
+    lhs: VecReg,
+    rm: VecRm,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    match (op, lane) {
+        (VecArithOp::Add, LaneType::I8) => asm.vpaddb(width, dst, lhs, rm)?,
+        (VecArithOp::Add, LaneType::I16) => asm.vpaddw(width, dst, lhs, rm)?,
+        (VecArithOp::Add, LaneType::I32) => asm.vpaddd(width, dst, lhs, rm)?,
+        (VecArithOp::Add, LaneType::I64) => asm.vpaddq(width, dst, lhs, rm)?,
+        (VecArithOp::Add, LaneType::F32) => asm.vaddps(width, dst, lhs, rm)?,
+        (VecArithOp::Add, LaneType::F64) => asm.vaddpd(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::I8) => asm.vpsubb(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::I16) => asm.vpsubw(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::I32) => asm.vpsubd(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::I64) => asm.vpsubq(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::F32) => asm.vsubps(width, dst, lhs, rm)?,
+        (VecArithOp::Sub, LaneType::F64) => asm.vsubpd(width, dst, lhs, rm)?,
+        (VecArithOp::Mul, LaneType::I16) => asm.vpmullw(width, dst, lhs, rm)?,
+        (VecArithOp::Mul, LaneType::I32) => asm.vpmulld(width, dst, lhs, rm)?,
+        (VecArithOp::Mul, LaneType::F32) => asm.vmulps(width, dst, lhs, rm)?,
+        (VecArithOp::Mul, LaneType::F64) => asm.vmulpd(width, dst, lhs, rm)?,
+        (VecArithOp::Div, LaneType::F32) => asm.vdivps(width, dst, lhs, rm)?,
+        (VecArithOp::Div, LaneType::F64) => asm.vdivpd(width, dst, lhs, rm)?,
+        (VecArithOp::And, _) => {
+            if width == VecWidth::V256 && !f.supports_avx2() {
+                asm.vandps(width, dst, lhs, rm)?;
+            } else {
+                asm.vpand(width, dst, lhs, rm)?;
+            }
+        }
+        (VecArithOp::Or, _) => {
+            if width == VecWidth::V256 && !f.supports_avx2() {
+                asm.vorps(width, dst, lhs, rm)?;
+            } else {
+                asm.vpor(width, dst, lhs, rm)?;
+            }
+        }
+        (VecArithOp::Xor, _) => {
+            if width == VecWidth::V256 && !f.supports_avx2() {
+                asm.vxorps(width, dst, lhs, rm)?;
+            } else {
+                asm.vpxor(width, dst, lhs, rm)?;
+            }
+        }
+        _ => return Err(CodegenError::unsupported("AVX VecArith mem op/lane")),
+    }
+    Ok(())
+}
+
+/// Emits a VEX binary vector op whose RHS is an unaligned memory operand (`[mem]`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_vec_arith_mem(
+    asm: &mut Assembler,
+    inst_id: Inst,
+    alloc: &AllocOutput,
+    frame: &FrameLayout,
+    op: VecArithOp,
+    width: VecWidth,
+    lane: LaneType,
+    addr: VAddr,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let mem = resolve_vaddr(addr, alloc, inst_id, frame)?;
+    let n = addr_op_count(addr);
+    let (lhs, _) = vec_op(alloc, inst_id, n)?;
+    let (dst, _) = vec_op(alloc, inst_id, n + 1)?;
+    emit_vex_vec_arith_rm(asm, op, width, lane, dst, lhs, VecRm::Mem(mem), f)
+}
 
 /// Emits a binary vector arithmetic op whose RHS is a RIP-relative aligned `.rodata` constant.
 #[allow(clippy::too_many_arguments)]
@@ -59,49 +137,7 @@ pub(super) fn emit_vec_arith_const(
         }
         return Ok(());
     }
-    match (op, lane) {
-        (VecArithOp::Add, LaneType::I8) => asm.vpaddb(width, dst, lhs, rm)?,
-        (VecArithOp::Add, LaneType::I16) => asm.vpaddw(width, dst, lhs, rm)?,
-        (VecArithOp::Add, LaneType::I32) => asm.vpaddd(width, dst, lhs, rm)?,
-        (VecArithOp::Add, LaneType::I64) => asm.vpaddq(width, dst, lhs, rm)?,
-        (VecArithOp::Add, LaneType::F32) => asm.vaddps(width, dst, lhs, rm)?,
-        (VecArithOp::Add, LaneType::F64) => asm.vaddpd(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::I8) => asm.vpsubb(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::I16) => asm.vpsubw(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::I32) => asm.vpsubd(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::I64) => asm.vpsubq(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::F32) => asm.vsubps(width, dst, lhs, rm)?,
-        (VecArithOp::Sub, LaneType::F64) => asm.vsubpd(width, dst, lhs, rm)?,
-        (VecArithOp::Mul, LaneType::I16) => asm.vpmullw(width, dst, lhs, rm)?,
-        (VecArithOp::Mul, LaneType::I32) => asm.vpmulld(width, dst, lhs, rm)?,
-        (VecArithOp::Mul, LaneType::F32) => asm.vmulps(width, dst, lhs, rm)?,
-        (VecArithOp::Mul, LaneType::F64) => asm.vmulpd(width, dst, lhs, rm)?,
-        (VecArithOp::Div, LaneType::F32) => asm.vdivps(width, dst, lhs, rm)?,
-        (VecArithOp::Div, LaneType::F64) => asm.vdivpd(width, dst, lhs, rm)?,
-        (VecArithOp::And, _) => {
-            if width == VecWidth::V256 && !f.supports_avx2() {
-                asm.vandps(width, dst, lhs, rm)?;
-            } else {
-                asm.vpand(width, dst, lhs, rm)?;
-            }
-        }
-        (VecArithOp::Or, _) => {
-            if width == VecWidth::V256 && !f.supports_avx2() {
-                asm.vorps(width, dst, lhs, rm)?;
-            } else {
-                asm.vpor(width, dst, lhs, rm)?;
-            }
-        }
-        (VecArithOp::Xor, _) => {
-            if width == VecWidth::V256 && !f.supports_avx2() {
-                asm.vxorps(width, dst, lhs, rm)?;
-            } else {
-                asm.vpxor(width, dst, lhs, rm)?;
-            }
-        }
-        _ => return Err(CodegenError::unsupported("AVX VecArithConst op/lane")),
-    }
-    Ok(())
+    emit_vex_vec_arith_rm(asm, op, width, lane, dst, lhs, rm, f)
 }
 
 /// Emits `ExtractLo128` (no-op when `dst == src`, else 128-bit domain move) or `ExtractHi128`

@@ -23,6 +23,8 @@ mod barycentric;
 mod best_key;
 #[path = "fp_loops/bit_iters.rs"]
 mod bit_iters;
+#[path = "fp_loops/bounded_peel.rs"]
+mod bounded_peel;
 #[path = "fp_loops/bounded_step.rs"]
 mod bounded_step;
 #[path = "fp_loops/bulk.rs"]
@@ -213,9 +215,25 @@ impl FunctionPass for FpLoops {
             return Ok(PreservedAnalyses::ALL);
         }
         let hw_fma = has_hw_fma(cfg.target.target);
+        let peeled = bounded_peel::run(f);
+        if peeled {
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+            let _ = crate::passes::SccpPass.run(f, module, cfg, analyses);
+            analyses.invalidate(PreservedAnalyses::NONE);
+            let _ = crate::passes::InstCombinePass.run(f, module, cfg, analyses);
+            analyses.invalidate(PreservedAnalyses::NONE);
+            let _ = crate::passes::CfgSimplifyPass.run(f, module, cfg, analyses);
+            analyses.invalidate(PreservedAnalyses::NONE);
+            let _ = crate::passes::DseAdcePass.run(f, module, cfg, analyses);
+            analyses.invalidate(PreservedAnalyses::NONE);
+        }
         // Let the vectorizers see the original induction variables first.
         // Recompute the graph only when a preceding rewrite changed it.
         let mut preserved = Self::run_core(f, module, cfg, analyses)?;
+        if peeled {
+            preserved = PreservedAnalyses::NONE;
+        }
         if scale::remove_unit_scales(f) {
             preserved = PreservedAnalyses::NONE;
         }
@@ -1110,7 +1128,7 @@ impl FpLoops {
             }
         }
 
-        if streams::sweep::run(f, graph, loops, tiers, cfg) {
+        if streams::sweep::run(f, module, graph, loops, tiers, cfg) {
             return Ok(PreservedAnalyses::NONE);
         }
         let fused = streams::fuse::transform(f, graph, loops, tiers, cfg);

@@ -60,6 +60,8 @@ pub struct ConstSpecializePass;
 mod bounded_calls;
 #[path = "const_ctor_fold.rs"]
 pub mod const_ctor_fold;
+#[path = "const_field_ipcp.rs"]
+mod const_field_ipcp;
 #[path = "const_slice_fields.rs"]
 mod const_slice_fields;
 #[path = "fmt_write_direct.rs"]
@@ -301,6 +303,14 @@ impl ModulePass for ConstSpecializePass {
             fold.apply(module.defined_func_mut(id).unwrap(), site);
         }
         if candidates.is_empty() {
+            let cf_addr_taken = collect_ipcp_addr_taken(module);
+            let cf_mutated = const_field_ipcp::run(module, &cf_addr_taken);
+            if !cf_mutated.is_empty() {
+                ipcp_changed = true;
+                for &fid in &cf_mutated {
+                    analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+                }
+            }
             return if folded || ipcp_changed || devirt_changed || csf_changed || ctor_changed {
                 Ok(PreservedAnalyses::NONE)
             } else {
@@ -537,6 +547,15 @@ impl ModulePass for ConstSpecializePass {
                 inst.aux = caller.aux_calls.len() as u16;
                 caller.aux_calls.push(cd);
                 mutated_callers.insert(caller_id);
+            }
+        }
+
+        let cf_addr_taken = collect_ipcp_addr_taken(module);
+        let cf_mutated = const_field_ipcp::run(module, &cf_addr_taken);
+        if !cf_mutated.is_empty() {
+            ipcp_changed = true;
+            for &fid in &cf_mutated {
+                analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
             }
         }
 
