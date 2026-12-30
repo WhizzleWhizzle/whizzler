@@ -165,12 +165,17 @@ pub(super) fn propagate_promoted_phi_nonnull(
 /// Avoiding unconditional `bb0` zero-stores prevents polluting early-exit prologues and
 /// creating spurious loop-carried zero Phis when an overlapping slot lives inside a deeper
 /// branch or loop body.
+///
+/// The store must not run again while the slot still holds a value, so it moves out of every
+/// cycle around the accesses. A `LifetimeStart` ahead of all of them makes it unnecessary: each
+/// one zeroes the child slots itself.
 pub(super) fn init_overlapping_word_partitions(
     func: &mut Function,
     partitions: &[WordPartition],
     new_slot_ids: &[SlotId],
     accesses: &[SlotAccess],
     zero_memsets: &[(InstId, u32, u32)],
+    lifetimes: &[InstId],
 ) {
     if !partitions.iter().any(|p| p.has_overlap) {
         return;
@@ -224,7 +229,22 @@ pub(super) fn init_overlapping_word_partitions(
                 lca = lca_step(lca, bb);
             }
         }
-        let lca_bb = lca.unwrap_or(entry);
+        let mut lca_bb = lca.unwrap_or(entry);
+        let starts_in = |func: &Function, bb: BlockId| {
+            lifetimes.iter().copied().find(|&iid| {
+                func.insts[iid.index()].op == Opcode::LifetimeStart
+                    && func.inst_links[iid.index()].block == bb
+            })
+        };
+        let mut above = lca_bb;
+        let mut started = false;
+        while !started && above != entry {
+            above = dom.idom(above).unwrap_or(entry);
+            started = starts_in(func, above).is_some();
+        }
+        if started {
+            continue;
+        }
         let mut init_anchor = InstId::INVALID;
         let mut pos_in_lca: FxHashMap<InstId, usize> = FxHashMap::default();
         for (idx, iid) in func.block_insts(lca_bb).enumerate() {
@@ -265,12 +285,45 @@ pub(super) fn init_overlapping_word_partitions(
         if earliest_full_write < earliest_need_init {
             continue;
         }
+        if let Some(&start) = starts_in(func, lca_bb).and_then(|iid| pos_in_lca.get(&iid))
+            && start < earliest_full_write.min(earliest_need_init)
+        {
+            continue;
+        }
+        if in_cycle(&cfg, lca_bb) {
+            while lca_bb != entry && in_cycle(&cfg, lca_bb) {
+                lca_bb = dom.idom(lca_bb).unwrap_or(entry);
+            }
+            let Some(anchor) = func.block_insts(lca_bb).find(|iid| {
+                !matches!(
+                    func.insts[iid.index()].op,
+                    Opcode::Phi | Opcode::LandingPad
+                )
+            }) else {
+                continue;
+            };
+            init_anchor = anchor;
+        }
 
         let addr = insert_addr_of_slot_before(func, init_anchor, child_slot);
         let zero = insert_const_int_before(func, init_anchor, wty, 0);
         let align = func.slots[child_slot.index()].align;
         insert_store_before(func, init_anchor, addr, zero, align);
     }
+}
+
+fn in_cycle(cfg: &CfgInfo, bb: BlockId) -> bool {
+    let mut seen: FxHashSet<BlockId> = FxHashSet::default();
+    let mut pending = cfg.succs(bb).to_vec();
+    while let Some(next) = pending.pop() {
+        if next == bb {
+            return true;
+        }
+        if seen.insert(next) {
+            pending.extend_from_slice(cfg.succs(next));
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -1,8 +1,61 @@
 use wz_ir::{CallingConv, ICmpPred, ModuleBuilder, Opcode, TargetSpec, TypeId};
 
 use super::*;
-use crate::pipeline::OptPipelineConfig;
+use crate::pipeline::{OptPipeline, OptPipelineConfig};
 use wz_target::OptLevel;
+
+/// A list that moves to the heap in one round is read as such in the next one. Its tag shares a
+/// word with other fields, so the split sees both a narrow and a full access to it.
+#[test]
+fn sroa_keeps_a_partly_read_word_from_one_loop_round_to_the_next() {
+    for with_lifetime in [false, true] {
+        let start = if with_lifetime { "  lifetime_start %s0\n" } else { "" };
+        let text = format!(
+            r#"target = "aarch64-apple-darwin"
+func @rounds(%next: i64, %n: i64) -> i64 {{
+  slot %s0: size 16, align 8
+bb0:
+{start}  %state: ptr = slot_addr %s0
+  %zero: i64 = const.i64 0
+  %one: i64 = const.i64 1
+  %eight: i64 = const.i64 8
+  store %state, %zero, align 8
+  jmp bb1
+bb1:
+  %i: i64 = phi [bb0: %zero], [bb3: %i2]
+  %seen: i64 = load %state, align 8
+  %first: i1 = icmp.eq %seen, %zero
+  %tag: ptr = ptr_offset %state, %eight
+  br %first, bb3, bb2
+bb2:
+  %low: i8 = load %tag, align 8
+  %whole: i64 = load %tag, align 8
+  %wide: i64 = zext %low
+  %sum: i64 = add.wrap %wide, %whole
+  ret %sum
+bb3:
+  store %state, %one, align 8
+  store %tag, %next, align 8
+  %i2: i64 = add.wrap %i, %one
+  jmp bb1
+}}
+"#
+        );
+        let mut m = wz_ir::parse_module(&text).unwrap_or_else(|err| panic!("{err:?}"));
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(
+            OptLevel::Aggressive,
+            TargetSpec::parse("aarch64-apple-darwin").unwrap(),
+        ));
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.run_module(&mut m, None).unwrap();
+        let printed = wz_ir::print::print_function(&m, &m.functions[0]);
+
+        assert!(!printed.contains("load"), "{printed}");
+        let entry_block = printed.split("bb1:").nth(1).unwrap();
+        assert!(!entry_block.contains("const_zero"), "{printed}");
+        assert!(!entry_block.contains("const.i64 0"), "{printed}");
+    }
+}
 
 #[test]
 fn sroa_promotes_enumerate_into_iter_2_element_array_to_ssa() {
