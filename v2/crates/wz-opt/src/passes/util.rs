@@ -671,6 +671,27 @@ pub fn batch_replace_uses(
     replaced
 }
 
+/// Keeps only what both copies were promised before `kept` runs in place of `merged` as well.
+pub(super) fn keep_shared_facts(func: &mut Function, kept: &[InstId], merged: &[InstId]) {
+    for (&kept, &merged) in kept.iter().zip(merged) {
+        if func.inst_alias_scope(kept) != func.inst_alias_scope(merged) {
+            func.clear_inst_alias_scope(kept);
+        }
+        let (result, other) = (func.insts[kept.index()].result, func.insts[merged.index()].result);
+        if !result.is_valid() || !other.is_valid() {
+            continue;
+        }
+        if !func.values[other.index()].flags.contains(ValueFlags::NON_NULL) {
+            let meta = &mut func.values[result.index()];
+            meta.flags = meta.flags.without(ValueFlags::NON_NULL);
+        }
+        let range_of = |value| func.value_ranges.iter().find(|&&(v, _)| v == value).map(|&(_, range)| range);
+        if range_of(result) != range_of(other) {
+            func.value_ranges.retain(|&(v, _)| v != result);
+        }
+    }
+}
+
 /// Drops the alias scopes of every access through an address computed from one of `bases`, whose
 /// memory a rewrite moves into another object: what the scopes promise was said of the old one.
 pub(super) fn forget_alias_scopes_through(
