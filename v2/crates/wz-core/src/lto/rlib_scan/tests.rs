@@ -190,6 +190,7 @@ fn scan_rlib_archive_lazy_defers_wzir_bytes_and_prunes_dead_members_zero_clone()
         &[
             ("live.rcgu.o".to_owned(), live_obj),
             ("dead.rcgu.o".to_owned(), dead_obj),
+            ("lib.rmeta-link".to_owned(), b"for rustc's own link step".to_vec()),
         ],
         &mut temps,
     )
@@ -202,6 +203,8 @@ fn scan_rlib_archive_lazy_defers_wzir_bytes_and_prunes_dead_members_zero_clone()
     let scanned = scan_rlib_archive_lazy(1, "lazy_dep".into(), archive_path.clone(), false).unwrap();
     assert!(scanned.has_wzir);
     assert!(scanned.all_wzir_lazy);
+    // An archive of metadata alone has no symbol index, which GNU ld refuses.
+    assert!(scanned.native_members.is_empty());
     assert_eq!(scanned.pending_wzir.len(), 2);
     for pm in &scanned.pending_wzir {
         assert!(
