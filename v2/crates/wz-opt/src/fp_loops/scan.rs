@@ -366,6 +366,10 @@ fn is_null_ptr(f: &Function, v: ValueId) -> bool {
     def(f, v).is_some_and(|i| {
         i.op == ConstZero
             || (i.op == ConstInt && crate::passes::util::const_int_of(f, v).is_some_and(|(k, _)| k == 0))
+            || (i.op == IntToPtr
+                && f.inst_raw_operands(&i)
+                    .first()
+                    .is_some_and(|&w| crate::passes::util::const_int_of(f, ValueId::new(w)).is_some_and(|(k, _)| k == 0)))
     })
 }
 
@@ -496,7 +500,7 @@ fn proven_readable_bytes_rec(
                 0
             }
         }
-        Bitcast if !ops.is_empty() => proven_readable_bytes_rec(
+        Bitcast | PtrToInt | IntToPtr if !ops.is_empty() => proven_readable_bytes_rec(
             f,
             module,
             g,
@@ -505,6 +509,24 @@ fn proven_readable_bytes_rec(
             allow_null,
             visited,
         ),
+        Select if ops.len() >= 3 => {
+            let cond = ValueId::new(ops[0]);
+            let t_v = ValueId::new(ops[1]);
+            let f_v = ValueId::new(ops[2]);
+            let t_allow = allow_null || cond_implies_nonnull(f, cond, t_v, true, 4);
+            let f_allow = allow_null || cond_implies_nonnull(f, cond, f_v, false, 4);
+            let bt = if t_allow && is_null_ptr(f, t_v) {
+                u64::MAX
+            } else {
+                proven_readable_bytes_rec(f, module, g, t_v, depth - 1, t_allow, visited)
+            };
+            let bf = if f_allow && is_null_ptr(f, f_v) {
+                u64::MAX
+            } else {
+                proven_readable_bytes_rec(f, module, g, f_v, depth - 1, f_allow, visited)
+            };
+            if bt == 0 || bf == 0 { 0 } else { bt.min(bf) }
+        }
         Phi if ops.len() >= 2 => {
             if !visited.insert(ptr) {
                 return u64::MAX;
@@ -540,7 +562,7 @@ fn proven_readable_bytes_rec(
             visited.remove(&ptr);
             min_b
         }
-        Call => {
+        Call | Invoke => {
             let Some(cd) = f.aux_calls.get(inst.aux as usize) else {
                 return 0;
             };
@@ -548,14 +570,15 @@ fn proven_readable_bytes_rec(
                 return 0;
             };
             let kind = module.and_then(|md| crate::analysis::alias::classify_callee_allocator(md, fid));
+            let arg_start = if inst.op == Invoke { 2 } else { 0 };
             if matches!(
                 kind,
                 Some(
                     crate::analysis::alias::AllocatorKind::Alloc
                         | crate::analysis::alias::AllocatorKind::AllocZeroed
                 )
-            ) && !ops.is_empty()
-                && let Some((sz, 64)) = const_int_of(f, ValueId::new(ops[0]))
+            ) && let Some(&sz_raw) = ops.get(arg_start)
+                && let Some((sz, 64)) = const_int_of(f, ValueId::new(sz_raw))
             {
                 u64::try_from(sz).unwrap_or(0)
             } else {
@@ -1728,5 +1751,41 @@ mod tests {
             diff_check_module(&m, &after, fid, &[InterpValue::i64(start)], InterpConfig::default())
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn proven_readable_bytes_handles_invoke_alloc_zeroed() {
+        use wz_ir::{CallingConv, ModuleBuilder, Signature, TypeId};
+        use wz_target::TargetSpec;
+
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let allocz = mb.declare_extern(
+            "___rust_alloc_zeroed",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+        );
+        let fid = mb.declare_function("inv_alloc", vec![], vec![TypeId::PTR], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, cont, lpad] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let sz = b.const_int(TypeId::I64, 8192);
+            let al = b.const_int(TypeId::I64, 8);
+            let p = b
+                .invoke(allocz, &[sz, al], TypeId::PTR, cont, lpad, None, None)
+                .1
+                .unwrap();
+            b.switch_to_block(cont);
+            b.ret(&[p]);
+            b.switch_to_block(lpad);
+            b.unreachable();
+            b.finish();
+        }
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+        let g = CfgInfo::compute(f);
+        let ret_inst = f.insts[f.blocks[1].last_inst.index()];
+        let p = ValueId::new(f.inst_raw_operands(&ret_inst)[0]);
+        assert_eq!(proven_readable_bytes(f, Some(&m), &g, p), 8192);
     }
 }

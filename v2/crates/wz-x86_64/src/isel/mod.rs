@@ -2226,7 +2226,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypeId::F128 => {
                 ops.push(def_any(dst));
-                self.vcode.push_inst(MKind::VecLoad { width: VecWidth::V128, aligned: false, addr }, &ops);
+                self.vcode.push_inst(MKind::VecLoad { width: VecWidth::V128, aligned: false, fp: false, addr }, &ops);
             }
             TypeId::I32 | TypeId::F32 => {
                 ops.push(def_any(dst));
@@ -2251,13 +2251,12 @@ impl<'a> LowerCtx<'a> {
                 );
             }
             other => {
-                if let Some((w, _, _)) = other.vec_info() {
+                if let Some((w, lane, _)) = other.vec_info() {
                     let vw = simd::ir_vec_width(w, self.features)?;
                     ops.push(def_any(dst));
                     self.vcode.push_inst(
                         MKind::VecLoad {
-                            width: vw,
-                            aligned: false,
+                            width: vw, aligned: false, fp: lane.is_float(),
                             addr,
                         },
                         &ops,
@@ -2299,7 +2298,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypeId::F128 => {
                 ops.push(use_any(val));
-                self.vcode.push_inst(MKind::VecStore { width: VecWidth::V128, aligned: false, addr }, &ops);
+                self.vcode.push_inst(MKind::VecStore { width: VecWidth::V128, aligned: false, fp: false, addr }, &ops);
             }
             TypeId::I32 | TypeId::F32 => {
                 ops.push(use_any(val));
@@ -2322,13 +2321,12 @@ impl<'a> LowerCtx<'a> {
                 );
             }
             other => {
-                if let Some((w, _, _)) = other.vec_info() {
+                if let Some((w, lane, _)) = other.vec_info() {
                     let vw = simd::ir_vec_width(w, self.features)?;
                     ops.push(use_any(val));
                     self.vcode.push_inst(
                         MKind::VecStore {
-                            width: vw,
-                            aligned: false,
+                            width: vw, aligned: false, fp: lane.is_float(),
                             addr,
                         },
                         &ops,

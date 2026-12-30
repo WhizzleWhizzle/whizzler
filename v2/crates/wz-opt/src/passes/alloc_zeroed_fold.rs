@@ -1026,13 +1026,20 @@ impl ModulePass for AllocZeroedFoldPass {
         let mut alloc_fids: FxHashMap<FuncId, String> = FxHashMap::default();
         let mut existing_zeroed: FxHashMap<String, FuncId> = FxHashMap::default();
         let mut shim_markers: FxHashSet<FuncId> = FxHashSet::default();
+        let mut alloc_or_zeroed: FxHashSet<FuncId> = FxHashSet::default();
+        let mut dealloc_fids: FxHashSet<FuncId> = FxHashSet::default();
         for ext in &module.extern_funcs {
             match classify_callee_allocator(module, ext.id) {
                 Some(AllocatorKind::Alloc) => {
                     alloc_fids.insert(ext.id, ext.name.clone());
+                    alloc_or_zeroed.insert(ext.id);
                 }
                 Some(AllocatorKind::AllocZeroed) => {
                     existing_zeroed.insert(ext.name.clone(), ext.id);
+                    alloc_or_zeroed.insert(ext.id);
+                }
+                Some(AllocatorKind::Dealloc) => {
+                    dealloc_fids.insert(ext.id);
                 }
                 Some(AllocatorKind::NoAllocShimMarker) => {
                     shim_markers.insert(ext.id);
@@ -1040,7 +1047,7 @@ impl ModulePass for AllocZeroedFoldPass {
                 _ => {}
             }
         }
-        if alloc_fids.is_empty() {
+        if alloc_fids.is_empty() && existing_zeroed.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
 
@@ -1199,98 +1206,134 @@ impl ModulePass for AllocZeroedFoldPass {
             box_folds.extend(found_box);
         }
 
-        if folds.is_empty() && corr_folds.is_empty() && box_folds.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
-        // Resolve/declare `___rust_alloc_zeroed` externs for each matched `Alloc` callee.
-        let mut alloc_to_zeroed: FxHashMap<FuncId, FuncId> = FxHashMap::default();
-        let all_alloc_fids = folds
-            .iter()
-            .map(|&(_, _, fid, _)| fid)
-            .chain(corr_folds.iter().map(|c| c.alloc_fid))
-            .chain(box_folds.iter().map(|b| b.alloc_fid));
-        for alloc_fid in all_alloc_fids {
-            if alloc_to_zeroed.contains_key(&alloc_fid) {
-                continue;
-            }
-            let Some(alloc_name) = alloc_fids.get(&alloc_fid) else {
-                continue;
-            };
-            let Some(zeroed_name) = derive_alloc_zeroed_symbol(alloc_name) else {
-                continue;
-            };
-            let zeroed_fid = if let Some(&fid) = existing_zeroed.get(&zeroed_name) {
-                fid
-            } else {
-                let Some(ext) = module.extern_func(alloc_fid) else {
+        let mut any_changed = false;
+        if !(folds.is_empty() && corr_folds.is_empty() && box_folds.is_empty()) {
+            // Resolve/declare `___rust_alloc_zeroed` externs for each matched `Alloc` callee.
+            let mut alloc_to_zeroed: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+            let all_alloc_fids = folds
+                .iter()
+                .map(|&(_, _, fid, _)| fid)
+                .chain(corr_folds.iter().map(|c| c.alloc_fid))
+                .chain(box_folds.iter().map(|b| b.alloc_fid));
+            for alloc_fid in all_alloc_fids {
+                if alloc_to_zeroed.contains_key(&alloc_fid) {
+                    continue;
+                }
+                let Some(alloc_name) = alloc_fids.get(&alloc_fid) else {
                     continue;
                 };
-                let sig = ext.sig.clone();
-                let fid = module.declare_extern_func(zeroed_name.clone(), sig);
-                existing_zeroed.insert(zeroed_name, fid);
-                fid
-            };
-            alloc_to_zeroed.insert(alloc_fid, zeroed_fid);
+                let Some(zeroed_name) = derive_alloc_zeroed_symbol(alloc_name) else {
+                    continue;
+                };
+                let zeroed_fid = if let Some(&fid) = existing_zeroed.get(&zeroed_name) {
+                    fid
+                } else {
+                    let Some(ext) = module.extern_func(alloc_fid) else {
+                        continue;
+                    };
+                    let sig = ext.sig.clone();
+                    let fid = module.declare_extern_func(zeroed_name.clone(), sig);
+                    existing_zeroed.insert(zeroed_name, fid);
+                    alloc_or_zeroed.insert(fid);
+                    fid
+                };
+                alloc_to_zeroed.insert(alloc_fid, zeroed_fid);
+            }
+
+            for (fi, alloc_iid, alloc_fid, ms_iid) in folds {
+                let Some(&zeroed_fid) = alloc_to_zeroed.get(&alloc_fid) else {
+                    continue;
+                };
+                let func = &mut module.functions[fi];
+                let aux = func.insts[alloc_iid.index()].aux as usize;
+                if let Some(cd) = func.aux_calls.get_mut(aux) {
+                    cd.target = CallTarget::Direct(zeroed_fid);
+                    unlink_inst_clean(func, ms_iid);
+                    any_changed = true;
+                }
+            }
+            for cf in corr_folds {
+                let Some(&zeroed_fid) = alloc_to_zeroed.get(&cf.alloc_fid) else {
+                    continue;
+                };
+                let func = &mut module.functions[cf.func_idx];
+                let aux = func.insts[cf.alloc_iid.index()].aux as usize;
+                if let Some(cd) = func.aux_calls.get_mut(aux) {
+                    cd.target = CallTarget::Direct(zeroed_fid);
+                    unlink_inst_clean(func, cf.ms_iid);
+                    let mut cfg_modified = false;
+                    for (branch_bb, taken_bb, not_taken_bb) in cf.fold_branches {
+                        let last = func.blocks[branch_bb.index()].last_inst;
+                        if last.is_valid() && func.insts[last.index()].op == Opcode::Branch {
+                            let (ops_start, ops_len) = func.push_operands(&[taken_bb.raw()]);
+                            func.insts[last.index()] = Inst {
+                                op: Opcode::Jump,
+                                flags: InstFlags::NONE,
+                                result: ValueId::INVALID,
+                                ops_start,
+                                ops_len,
+                                aux: 0,
+                            };
+                            if !func.branch_weights.is_empty() {
+                                func.branch_weights.retain(|&(b, _, _)| b != branch_bb);
+                            }
+                            if not_taken_bb != taken_bb {
+                                remove_phi_incoming(func, not_taken_bb, branch_bb);
+                            }
+                            cfg_modified = true;
+                        }
+                    }
+                    if cfg_modified {
+                        func.recompute_cfg();
+                    }
+                    any_changed = true;
+                }
+            }
+            for bf in box_folds {
+                let Some(&zeroed_fid) = alloc_to_zeroed.get(&bf.alloc_fid) else {
+                    continue;
+                };
+                let func = &mut module.functions[bf.func_idx];
+                if box_fold::apply_box_zero_fold(func, bf, zeroed_fid) {
+                    any_changed = true;
+                }
+            }
         }
 
-        let mut any_changed = false;
-        for (fi, alloc_iid, alloc_fid, ms_iid) in folds {
-            let Some(&zeroed_fid) = alloc_to_zeroed.get(&alloc_fid) else {
-                continue;
-            };
-            let func = &mut module.functions[fi];
-            let aux = func.insts[alloc_iid.index()].aux as usize;
-            if let Some(cd) = func.aux_calls.get_mut(aux) {
-                cd.target = CallTarget::Direct(zeroed_fid);
-                unlink_inst_clean(func, ms_iid);
-                any_changed = true;
-            }
-        }
-        for cf in corr_folds {
-            let Some(&zeroed_fid) = alloc_to_zeroed.get(&cf.alloc_fid) else {
-                continue;
-            };
-            let func = &mut module.functions[cf.func_idx];
-            let aux = func.insts[cf.alloc_iid.index()].aux as usize;
-            if let Some(cd) = func.aux_calls.get_mut(aux) {
-                cd.target = CallTarget::Direct(zeroed_fid);
-                unlink_inst_clean(func, cf.ms_iid);
-                let mut cfg_modified = false;
-                for (branch_bb, taken_bb, not_taken_bb) in cf.fold_branches {
-                    let last = func.blocks[branch_bb.index()].last_inst;
-                    if last.is_valid() && func.insts[last.index()].op == Opcode::Branch {
-                        let (ops_start, ops_len) = func.push_operands(&[taken_bb.raw()]);
-                        func.insts[last.index()] = Inst {
-                            op: Opcode::Jump,
-                            flags: InstFlags::NONE,
-                            result: ValueId::INVALID,
-                            ops_start,
-                            ops_len,
-                            aux: 0,
-                        };
-                        if !func.branch_weights.is_empty() {
-                            func.branch_weights.retain(|&(b, _, _)| b != branch_bb);
-                        }
-                        if not_taken_bb != taken_bb {
-                            remove_phi_incoming(func, not_taken_bb, branch_bb);
-                        }
-                        cfg_modified = true;
-                    }
+        // Sweep dead constant-size SSA heap allocations exposed after post-BCE CFG/SROA cleanup
+        // (for example, an unused `vec![0.0; N]` whose SEH unwind cleanup vanished once loop BCE
+        // eliminated panic edges).
+        if cfg.level == OptLevel::Aggressive
+            && !alloc_or_zeroed.is_empty()
+            && !dealloc_fids.is_empty()
+        {
+            for func in &mut module.functions {
+                if func.blocks.is_empty() || func.aux_calls.is_empty() {
+                    continue;
                 }
-                if cfg_modified {
+                let has_pair = func.aux_calls.iter().any(|cd| {
+                    matches!(cd.target, CallTarget::Direct(cid) if alloc_or_zeroed.contains(&cid))
+                }) && func.aux_calls.iter().any(|cd| {
+                    matches!(cd.target, CallTarget::Direct(cid) if dealloc_fids.contains(&cid))
+                });
+                if !has_pair {
+                    continue;
+                }
+                if crate::passes::heap_opt::heap_opt_dead::eliminate_dead_ssa_allocs_with(
+                    func,
+                    |cid| {
+                        if alloc_or_zeroed.contains(&cid) {
+                            Some(AllocatorKind::Alloc)
+                        } else if dealloc_fids.contains(&cid) {
+                            Some(AllocatorKind::Dealloc)
+                        } else {
+                            None
+                        }
+                    },
+                ) {
                     func.recompute_cfg();
+                    any_changed = true;
                 }
-                any_changed = true;
-            }
-        }
-        for bf in box_folds {
-            let Some(&zeroed_fid) = alloc_to_zeroed.get(&bf.alloc_fid) else {
-                continue;
-            };
-            let func = &mut module.functions[bf.func_idx];
-            if box_fold::apply_box_zero_fold(func, bf, zeroed_fid) {
-                any_changed = true;
             }
         }
 

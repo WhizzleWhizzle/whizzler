@@ -1,6 +1,6 @@
 //! `-O3` Sound Heap-Allocation Scalarization, Stack Promotion & Loop Scratch Reuse (`HeapOptPass`).
 #[path = "heap_opt_dead.rs"]
-mod heap_opt_dead;
+pub(crate) mod heap_opt_dead;
 #[path = "heap_opt_ext.rs"]
 mod heap_opt_ext;
 #[path = "heap_opt_fmt.rs"]

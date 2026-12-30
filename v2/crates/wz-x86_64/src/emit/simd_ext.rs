@@ -1863,3 +1863,116 @@ pub(super) fn emit_vec_sqrt_v128(
     }
     Ok(())
 }
+
+/// Domain-aware vector constant materialization (`vxorps`/`vmovups` for FP, `vpxor`/`vmovdqu` for INT).
+pub(super) fn emit_vec_const(
+    asm: &mut Assembler,
+    width: VecWidth,
+    fp: bool,
+    dst: VecReg,
+    bytes: &[u8; 64],
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let n = width.bytes() as usize;
+    if bytes[..n].iter().all(|&b| b == 0) {
+        if fp && dst.enc() < 16 && width != VecWidth::V512 {
+            if f.supports_avx() {
+                asm.vxorps(VecWidth::V128, dst, dst, VecRm::Reg(dst))?;
+            } else {
+                asm.xorps(dst, VecRm::Reg(dst))?;
+            }
+            return Ok(());
+        }
+        return emit_vec_zero(asm, width, dst, f);
+    }
+    if fp && dst.enc() < 16 && width != VecWidth::V512 {
+        let lbl = asm.add_const_pool(width.bytes(), bytes[..n].to_vec());
+        let rm = VecRm::Mem(Mem::rip_label(lbl));
+        if f.supports_avx() {
+            asm.vmovups_rm(width, dst, rm)?;
+        } else {
+            asm.movups_rm(dst, rm)?;
+        }
+        return Ok(());
+    }
+    super::shuffle::emit_vec_load_pool(asm, width, dst, bytes[..n].to_vec(), f)
+}
+
+/// Domain-aware vector memory load (`(v)movaps`/`(v)movups` for FP, `(v)movdqa`/`(v)movdqu` for INT).
+pub(super) fn emit_vec_load(
+    asm: &mut Assembler,
+    width: VecWidth,
+    aligned: bool,
+    fp: bool,
+    dst: VecReg,
+    mem: Mem,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    let rm = VecRm::Mem(mem);
+    match width {
+        VecWidth::V128 => match (f.supports_avx(), fp, aligned) {
+            (true, true, true) => asm.vmovaps_rm(VecWidth::V128, dst, rm)?,
+            (true, true, false) => asm.vmovups_rm(VecWidth::V128, dst, rm)?,
+            (true, false, true) => asm.vmovdqa_rm(VecWidth::V128, dst, rm)?,
+            (true, false, false) => asm.vmovdqu_rm(VecWidth::V128, dst, rm)?,
+            (false, true, true) => asm.movaps_rm(dst, rm)?,
+            (false, true, false) => asm.movups_rm(dst, rm)?,
+            (false, false, true) => asm.movdqa_rm(dst, rm)?,
+            (false, false, false) => asm.movdqu_rm(dst, rm)?,
+        },
+        VecWidth::V256 => match (fp, aligned) {
+            (true, true) => asm.vmovaps_rm(VecWidth::V256, dst, rm)?,
+            (true, false) => asm.vmovups_rm(VecWidth::V256, dst, rm)?,
+            (false, true) => asm.vmovdqa_rm(VecWidth::V256, dst, rm)?,
+            (false, false) => asm.vmovdqu_rm(VecWidth::V256, dst, rm)?,
+        },
+        VecWidth::V512 => {
+            let cfg = EvexConfig::new(VecWidth::V512);
+            match (fp, aligned) {
+                (true, true) => asm.evex_vmovaps_rm(cfg, dst, rm)?,
+                (false, true) => asm.evex_vmovdqa64_rm(cfg, dst, rm)?,
+                (_, false) => asm.evex_vmovdqu32_rm(cfg, dst, rm)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Domain-aware vector memory store (`(v)movaps`/`(v)movups` for FP, `(v)movdqa`/`(v)movdqu` for INT).
+pub(super) fn emit_vec_store(
+    asm: &mut Assembler,
+    width: VecWidth,
+    aligned: bool,
+    fp: bool,
+    mem: Mem,
+    src: VecReg,
+    f: X86_64Features,
+) -> Result<(), CodegenError> {
+    match width {
+        VecWidth::V128 => match (f.supports_avx(), fp, aligned) {
+            (true, true, true) => asm.vmovaps_mr(VecWidth::V128, mem, src)?,
+            (true, true, false) => asm.vmovups_mr(VecWidth::V128, mem, src)?,
+            (true, false, true) => asm.vmovdqa_mr(VecWidth::V128, mem, src)?,
+            (true, false, false) => asm.vmovdqu_mr(VecWidth::V128, mem, src)?,
+            (false, true, true) => asm.movaps_mr(mem, src)?,
+            (false, true, false) => asm.movups_mr(mem, src)?,
+            (false, false, true) => asm.movdqa_mr(mem, src)?,
+            (false, false, false) => asm.movdqu_mr(mem, src)?,
+        },
+        VecWidth::V256 => match (fp, aligned) {
+            (true, true) => asm.vmovaps_mr(VecWidth::V256, mem, src)?,
+            (true, false) => asm.vmovups_mr(VecWidth::V256, mem, src)?,
+            (false, true) => asm.vmovdqa_mr(VecWidth::V256, mem, src)?,
+            (false, false) => asm.vmovdqu_mr(VecWidth::V256, mem, src)?,
+        },
+        VecWidth::V512 => {
+            let cfg = EvexConfig::new(VecWidth::V512);
+            match (fp, aligned) {
+                (true, true) => asm.evex_vmovaps_mr(cfg, mem, src)?,
+                (false, true) => asm.evex_vmovdqa64_mr(cfg, mem, src)?,
+                (_, false) => asm.evex_vmovdqu32_mr(cfg, mem, src)?,
+            }
+        }
+    }
+    Ok(())
+}

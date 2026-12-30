@@ -334,6 +334,7 @@ fn emit_f128_const_bits(ctx: &mut LowerCtx<'_>, bits: u128, dst: VReg) {
     ctx.vcode.push_inst(
         MKind::VecConst {
             width: VecWidth::V128,
+            fp: false,
             bytes: Box::new(buf),
         },
         &[def_any(dst)],

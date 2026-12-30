@@ -5,8 +5,8 @@
 
 use rustc_hash::FxHashSet;
 use wz_ir::{
-    CallTarget, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags,
-    ValueId,
+    CallTarget, FuncId, Function, ICmpPred, Inst, InstFlags, InstId, Module, Opcode, TypeId,
+    ValueFlags, ValueId,
 };
 
 use super::{
@@ -19,6 +19,13 @@ use crate::passes::util::{const_int_of, replace_all_uses_with, unlink_inst_clean
 const MAX_DEAD_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn eliminate_dead_ssa_allocs(func: &mut Function, module: &Module) -> bool {
+    eliminate_dead_ssa_allocs_with(func, |cid| classify_callee_allocator(module, cid))
+}
+
+pub(crate) fn eliminate_dead_ssa_allocs_with(
+    func: &mut Function,
+    classify: impl Fn(FuncId) -> Option<AllocatorKind>,
+) -> bool {
     let live_insts = collect_live_insts(func);
     let mut alloc_cands: Vec<(InstId, ValueId, u64)> = Vec::new();
     for &iid in &live_insts {
@@ -33,7 +40,7 @@ pub(super) fn eliminate_dead_ssa_allocs(func: &mut Function, module: &Module) ->
             continue;
         };
         if !matches!(
-            classify_callee_allocator(module, callee_id),
+            classify(callee_id),
             Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
         ) {
             continue;
@@ -188,7 +195,7 @@ pub(super) fn eliminate_dead_ssa_allocs(func: &mut Function, module: &Module) ->
                         break;
                     };
                     let args = call_arg_slice(func, &inst);
-                    if classify_callee_allocator(module, callee_id) == Some(AllocatorKind::Dealloc)
+                    if classify(callee_id) == Some(AllocatorKind::Dealloc)
                         && !args.is_empty()
                         && heap_ptrs.contains(&ValueId::new(args[0]))
                         && args.iter().skip(1).all(|&w| !heap_ptrs.contains(&ValueId::new(w)))

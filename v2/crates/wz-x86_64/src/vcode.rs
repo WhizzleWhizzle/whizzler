@@ -933,8 +933,7 @@ pub enum MKind {
     },
     /// Vector memory load (`vmovdqu`/`vmovdqa`/`vmovups`/`vmovaps`).
     VecLoad {
-        width: VecWidth,
-        aligned: bool,
+        width: VecWidth, aligned: bool, fp: bool,
         addr: VAddr,
     },
     /// Zero-extending vector memory load (`(v)pmovzxbd`/`vpmovzxbw`/`vpmovzxwd`).
@@ -959,17 +958,16 @@ pub enum MKind {
     ScalarFpBlend { double: bool, zero_arm: u8 },
     /// Vector memory store (`vmovdqu`/`vmovdqa`/`vmovups`/`vmovaps`).
     VecStore {
-        width: VecWidth,
-        aligned: bool,
+        width: VecWidth, aligned: bool, fp: bool,
         addr: VAddr,
     },
     /// Fault-suppressing AVX-512 masked vector load (`[ptr, mask, passthru, dst]`).
     VecMaskedLoad { width: VecWidth, lane: LaneType },
     /// Fault-suppressing AVX-512 masked vector store (`[ptr, mask, val]`).
     VecMaskedStore { width: VecWidth, lane: LaneType },
-    /// Materialize 128/256/512-bit vector constant from `.rodata` pool (or `vpxor` if zero).
+    /// Materialize 128/256/512-bit vector constant from `.rodata` pool (or `vpxor`/`vxorps` if zero).
     VecConst {
-        width: VecWidth,
+        width: VecWidth, fp: bool,
         bytes: Box<[u8; 64]>,
     },
     /// Materialize scalar `f32`/`f64` constant directly into an XMM register (`xorps` or RIP-relative `movss`/`movsd`).

@@ -19,6 +19,42 @@ pub(super) fn emit_vec_reduce(
         VecReduceOp::Min | VecReduceOp::Max | VecReduceOp::UMin | VecReduceOp::UMax
     );
 
+    // Pure-FP horizontal sum for `V128_F64` and `V256_F64` (`vshufpd + vaddsd` / `shufpd + addsd`),
+    // avoiding INT<->FP domain-crossing penalties from `vmovdqa`/`vpshufd 0xEE` + `vaddpd` + `vmovdqa`.
+    if op == VecReduceOp::Add
+        && lane == LaneType::F64
+        && matches!(width, VecWidth::V128 | VecWidth::V256)
+        && src.enc() < 16
+    {
+        let (dst, _) = vec_op(alloc, inst_id, 1)?;
+        if dst.enc() < 16 {
+            match width {
+                VecWidth::V128 => {
+                    if f.supports_avx() {
+                        asm.vshufpd(VecWidth::V128, VEC_SCRATCH, src, VecRm::Reg(src), 1)?;
+                        asm.vaddsd(dst, src, VecRm::Reg(VEC_SCRATCH))?;
+                    } else {
+                        asm.movaps_rm(VEC_SCRATCH, VecRm::Reg(src))?;
+                        asm.shufpd(VEC_SCRATCH, VecRm::Reg(src), 1)?;
+                        if dst != src {
+                            asm.movaps_rm(dst, VecRm::Reg(src))?;
+                        }
+                        asm.addsd(dst, VecRm::Reg(VEC_SCRATCH))?;
+                    }
+                    return Ok(());
+                }
+                VecWidth::V256 => {
+                    asm.vextractf128(VecRm::Reg(VEC_SCRATCH), src, 1)?;
+                    asm.vaddpd(VecWidth::V128, t1, src, VecRm::Reg(VEC_SCRATCH))?;
+                    asm.vshufpd(VecWidth::V128, VEC_SCRATCH, t1, VecRm::Reg(t1), 1)?;
+                    asm.vaddsd(dst, t1, VecRm::Reg(VEC_SCRATCH))?;
+                    return Ok(());
+                }
+                VecWidth::V512 => {}
+            }
+        }
+    }
+
     // Universal GPR-fold path for `I64` min/max (all widths) and baseline SSE2 `I32` min/max (`!sse41`).
     if is_minmax && (lane == LaneType::I64 || (lane == LaneType::I32 && !f.sse41)) {
         let dst = gpr_op(alloc, inst_id, 1)?;
@@ -795,6 +831,55 @@ mod vec_maddwd_tests {
         assert!(
             count_sse2_66_0f(bytes, 0xFE) >= 2,
             "Legalized V256 3-op VecSDot(I16) on SSE2 must emit two `66 0F FE` (paddd), got {bytes:02X?}"
+        );
+    }
+
+    #[test]
+    fn v128_f64_load_and_reduce_add_stay_in_fp_domain_on_avx2() {
+        let mut target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        target.features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function_with_meta(
+            "f64_pair_sum",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![TypeId::F64], CallingConv::Win64),
+            FunctionMeta::new(target.features),
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let v = fb.load(fb.param(0), TypeId::V128_F64, 8);
+            let s = fb.vec_reduce(wz_ir::Opcode::VecReduceAdd, v);
+            fb.ret(&[s]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).expect("IR must verify");
+        let func_syms: Vec<SymRef> = (0..module.func_index.len())
+            .map(|i| SymRef(i as u32))
+            .collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: true,
+            patchable_min_prefix: 0,
+        };
+        let compiled = compile_module(&module, &ctx).expect("compile_module");
+        let bytes = &compiled.functions[fid.index()].bytes;
+        // AVX `vmovups` uses VEX2 `C5 xx 10` (pp=00), `vshufpd` uses `C5/C4 ... C6 ... 01`,
+        // `vaddsd` uses `C5/C4 ... 58`; must NOT contain `vmovdqu` (`F3 0F 6F` / `C5 FA 6F`)
+        // or `vpshufd` (`C5 F9 70`).
+        assert!(
+            !bytes.windows(3).any(|w| w[0] == 0xC5 && (w[1] & 0x03) == 0x02 && w[2] == 0x6F),
+            "V128_F64 load must emit vmovups, not vmovdqu: {bytes:02X?}"
+        );
+        assert!(
+            !bytes.windows(3).any(|w| w[0] == 0xC5 && (w[1] & 0x03) == 0x01 && w[2] == 0x70),
+            "V128_F64 VecReduceAdd must emit vshufpd + vaddsd, not vpshufd: {bytes:02X?}"
         );
     }
 }

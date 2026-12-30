@@ -619,8 +619,12 @@ fn try_vectorize_loop_phi_pairs(
                 continue;
             }
 
-            // Verify ZERO in-loop uses outside `tree_iids`! Collect external uses outside `lp_blocks`.
+            // Verify ZERO in-loop escapes for Phi/BinOp nodes; allow in-loop scalar uses of
+            // `AdjLoad` nodes (materializing `VecExtractLane` right after the widened `V128_F64`
+            // load placed at `min(iid0, iid1)` when `ptr_lo` is available and no trapping op
+            // sits between `iid0` and `iid1`).
             let mut in_loop_escape = false;
+            let mut adj_in_loop_uses: FxHashSet<ValueId> = FxHashSet::default();
             let mut ext_use_bbs: FxHashMap<ValueId, Vec<BlockId>> = FxHashMap::default();
             for bi in 0..func.blocks.len() {
                 let ubb = BlockId::from_usize(bi);
@@ -631,9 +635,13 @@ fn try_vectorize_loop_phi_pairs(
                     }
                     let uinst = func.insts[uiid.index()];
                     for_each_inst_value_use(func, &uinst, |u| {
-                        if tree_vals.contains_key(&u) {
+                        if let Some(&(ni, _)) = tree_vals.get(&u) {
                             if in_lp {
-                                in_loop_escape = true;
+                                if matches!(m.nodes[ni].kind, PhiPairNodeKind::AdjLoad { .. }) {
+                                    adj_in_loop_uses.insert(u);
+                                } else {
+                                    in_loop_escape = true;
+                                }
                             } else {
                                 ext_use_bbs.entry(u).or_default().push(ubb);
                             }
@@ -651,7 +659,7 @@ fn try_vectorize_loop_phi_pairs(
                 continue;
             }
 
-            // Check that `ptr_lo` of every `AdjLoad` is available before the anchor of its block.
+            // Compute instruction positions inside loop blocks.
             let mut block_inst_pos: FxHashMap<InstId, usize> = FxHashMap::default();
             for &bb in &lp.blocks {
                 for (pos, iid) in func.block_insts(bb).enumerate() {
@@ -663,6 +671,64 @@ fn try_vectorize_loop_phi_pairs(
                 let p1 = block_inst_pos.get(&i1).copied().unwrap_or(0);
                 if p0 >= p1 { i0 } else { i1 }
             };
+            let earliest_of = |i0: InstId, i1: InstId| -> InstId {
+                let p0 = block_inst_pos.get(&i0).copied().unwrap_or(0);
+                let p1 = block_inst_pos.get(&i1).copied().unwrap_or(0);
+                if p0 <= p1 { i0 } else { i1 }
+            };
+
+            // Verify every `AdjLoad` with in-loop scalar uses can safely widen at `min(iid0, iid1)`.
+            for node in &m.nodes {
+                if let PhiPairNodeKind::AdjLoad {
+                    bb,
+                    ptr_lo,
+                    iid0,
+                    iid1,
+                    ..
+                } = node.kind
+                    && (adj_in_loop_uses.contains(&node.v0) || adj_in_loop_uses.contains(&node.v1))
+                {
+                    let early = earliest_of(iid0, iid1);
+                    let late = anchor_of(iid0, iid1);
+                    let p_early = block_inst_pos.get(&early).copied().unwrap_or(0);
+                    let p_late = block_inst_pos.get(&late).copied().unwrap_or(0);
+                    let ptr_ok = match defining_inst(func, ptr_lo) {
+                        Some(piid) if func.inst_links[piid.index()].block == bb => {
+                            block_inst_pos.get(&piid).copied().unwrap_or(usize::MAX) < p_early
+                        }
+                        _ => true,
+                    };
+                    let no_trap_between = !func.block_insts(bb).enumerate().any(|(p, id)| {
+                        p > p_early
+                            && p < p_late
+                            && matches!(
+                                func.insts[id.index()].op,
+                                Opcode::Trap
+                                    | Opcode::Unreachable
+                                    | Opcode::Call
+                                    | Opcode::Invoke
+                                    | Opcode::IndirectCall
+                                    | Opcode::InlineAsm
+                                    | Opcode::InlineAsmBr
+                                    | Opcode::UDiv
+                                    | Opcode::SDiv
+                                    | Opcode::URem
+                                    | Opcode::SRem
+                                    | Opcode::AtomicLoad
+                                    | Opcode::AtomicStore
+                                    | Opcode::AtomicRmw
+                                    | Opcode::AtomicCmpXchg
+                            )
+                    });
+                    if !ptr_ok || !no_trap_between {
+                        in_loop_escape = true;
+                        break;
+                    }
+                }
+            }
+            if in_loop_escape {
+                continue;
+            }
 
             // Emit the vectorized `V128_F64` nodes!
             let nodes = m.nodes;
@@ -670,6 +736,7 @@ fn try_vectorize_loop_phi_pairs(
             let mut vec_vals: Vec<ValueId> = vec![ValueId::INVALID; nodes.len()];
             let mut node_bbs: Vec<BlockId> = vec![hdr; nodes.len()];
             let mut dead: Vec<InstId> = Vec::with_capacity(tree_iids.len());
+            let mut repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
 
             // Pass 1: allocate `RootPhi` and `MergePhi` placeholders first so cycles resolve cleanly.
             let mut phi_insts: Vec<(usize, InstId)> = Vec::new();
@@ -736,17 +803,20 @@ fn try_vectorize_loop_phi_pairs(
                         node_bbs[ni] = bb;
                     }
                     PhiPairNodeKind::Splat { bb, scalar } => {
-                        let pt = if let Some(siid) = defining_inst(func, scalar)
-                            && func.inst_links[siid.index()].block == bb
+                        let (pt, splat_bb) = if let Some(siid) = defining_inst(func, scalar)
+                            && lp_blocks.contains(&func.inst_links[siid.index()].block)
                         {
+                            let sbb = func.inst_links[siid.index()].block;
                             let nxt = func.inst_links[siid.index()].next;
-                            if nxt.is_valid() {
+                            let p = if nxt.is_valid() {
                                 nxt
                             } else {
-                                func.blocks[bb.index()].last_inst
-                            }
+                                func.blocks[sbb.index()].last_inst
+                            };
+                            (p, sbb)
                         } else {
-                            pre_anchor
+                            let _ = bb;
+                            (pre_anchor, pre)
                         };
                         vec_vals[ni] = insert_inst_before_with_val(
                             func,
@@ -757,7 +827,7 @@ fn try_vectorize_loop_phi_pairs(
                             &[scalar.raw()],
                             0,
                         );
-                        node_bbs[ni] = if pt == pre_anchor { pre } else { bb };
+                        node_bbs[ni] = splat_bb;
                     }
                     PhiPairNodeKind::AdjLoad {
                         bb,
@@ -766,8 +836,14 @@ fn try_vectorize_loop_phi_pairs(
                         iid0,
                         iid1,
                     } => {
-                        let anchor = anchor_of(iid0, iid1);
-                        vec_vals[ni] = insert_inst_before_with_val(
+                        let has_in_loop = adj_in_loop_uses.contains(&node.v0)
+                            || adj_in_loop_uses.contains(&node.v1);
+                        let anchor = if has_in_loop {
+                            earliest_of(iid0, iid1)
+                        } else {
+                            anchor_of(iid0, iid1)
+                        };
+                        let vload = insert_inst_before_with_val(
                             func,
                             anchor,
                             Opcode::Load,
@@ -776,7 +852,23 @@ fn try_vectorize_loop_phi_pairs(
                             &[ptr_lo.raw(), align],
                             0,
                         );
+                        vec_vals[ni] = vload;
                         node_bbs[ni] = bb;
+                        for (sv, lane) in [(node.v0, 0u16), (node.v1, 1u16)] {
+                            if adj_in_loop_uses.contains(&sv) {
+                                let ext = insert_inst_before_with_val(
+                                    func,
+                                    anchor,
+                                    Opcode::VecExtractLane,
+                                    InstFlags::NONE,
+                                    TypeId::F64,
+                                    &[vload.raw()],
+                                    lane,
+                                );
+                                repl.insert(sv, ext);
+                                ext_use_bbs.remove(&sv);
+                            }
+                        }
                         dead.push(iid0);
                         dead.push(iid1);
                     }
@@ -835,7 +927,6 @@ fn try_vectorize_loop_phi_pairs(
             }
 
             // Pass 4: materialize `VecExtractLane` once per externally-used scalar value outside `lp`.
-            let mut repl: FxHashMap<ValueId, ValueId> = FxHashMap::default();
             let mut ext_entries: Vec<(ValueId, Vec<BlockId>)> = ext_use_bbs.into_iter().collect();
             ext_entries.sort_by_key(|(v, _)| v.raw());
             for (sv, ubbs) in ext_entries {
@@ -1054,6 +1145,91 @@ mod tests {
         );
         for (ax, ay) in [(0.0, 0.0), (0.1, -0.05), (-0.3, 0.4), (0.5, 0.5)] {
             let args = [InterpValue::f64(ax), InterpValue::f64(ay)];
+            diff_check_module(&before, &after, fid, &args, InterpConfig::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn packs_phi_pair_with_shared_in_loop_adj_load_bit_exact() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "ridge_shared_load",
+            vec![TypeId::F64, TypeId::F64],
+            vec![TypeId::F64],
+            CallingConv::C,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let (w0, w1) = (b.param(0), b.param(1));
+            let [entry, hdr, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let slot = b.create_slot(8 * 2 * 8, 8);
+            let base = b.addr_of_slot(slot);
+            for k in 0..16u64 {
+                let off = b.const_int(TypeId::I64, u128::from(k * 8));
+                let p = b.ptr_offset(base, off);
+                let val = b.const_f64((k as f64) * 0.125 - 0.5);
+                b.store(p, val, 8);
+            }
+            let c0 = b.const_int(TypeId::I64, 0);
+            let c1 = b.const_int(TypeId::I64, 1);
+            let c2 = b.const_int(TypeId::I64, 2);
+            let c3 = b.const_int(TypeId::I64, 3);
+            let c16 = b.const_int(TypeId::I64, 16);
+            let z0 = b.const_f64(0.0);
+            b.jump(hdr);
+
+            b.switch_to_block(hdr);
+            let (i_phi, i) = b.phi(TypeId::I64, &[(entry, c0)]);
+            let (g0_phi, g0) = b.phi(TypeId::F64, &[(entry, z0)]);
+            let (g1_phi, g1) = b.phi(TypeId::F64, &[(entry, z0)]);
+            let off0 = b.binop(Opcode::Shl, InstFlags::NONE, i, c3);
+            let p0 = b.ptr_offset(base, off0);
+            let ip1 = b.add(i, c1);
+            let off1 = b.binop(Opcode::Shl, InstFlags::NONE, ip1, c3);
+            let p1 = b.ptr_offset(base, off1);
+            let x0 = b.load(p0, TypeId::F64, 8);
+            // Shared in-loop scalar use of `x0` BEFORE `x1` is loaded!
+            let t0 = b.binop(Opcode::FMul, InstFlags::NONE, w0, x0);
+            let x1 = b.load(p1, TypeId::F64, 8);
+            let t1 = b.binop(Opcode::FMul, InstFlags::NONE, w1, x1);
+            let err = b.binop(Opcode::FAdd, InstFlags::NONE, t0, t1);
+            let ex0 = b.binop(Opcode::FMul, InstFlags::NONE, err, x0);
+            let g0_n = b.binop(Opcode::FAdd, InstFlags::NONE, g0, ex0);
+            let ex1 = b.binop(Opcode::FMul, InstFlags::NONE, err, x1);
+            let g1_n = b.binop(Opcode::FAdd, InstFlags::NONE, g1, ex1);
+            let i_n = b.add(i, c2);
+            b.add_phi_incoming(i_phi, hdr, i_n);
+            b.add_phi_incoming(g0_phi, hdr, g0_n);
+            b.add_phi_incoming(g1_phi, hdr, g1_n);
+            let more = b.icmp(ICmpPred::Slt, i_n, c16);
+            b.branch(more, hdr, exit);
+
+            b.switch_to_block(exit);
+            let out = b.binop(Opcode::FAdd, InstFlags::NONE, g0_n, g1_n);
+            b.ret(&[out]);
+            b.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(SlpVectorizePass);
+        pipe.run_module(&mut after, None).unwrap();
+        verify_module(&after).unwrap();
+
+        let f = after.defined_func(fid).unwrap();
+        assert!(
+            f.block_insts(wz_ir::BlockId::new(1)).any(|id| {
+                let i = f.insts[id.index()];
+                i.op == Opcode::Phi && f.value_type(i.result) == Some(TypeId::V128_F64)
+            }),
+            "expected V128_F64 header Phi for (g0, g1) despite shared in-loop uses of (x0, x1)"
+        );
+        for (w0, w1) in [(0.5, -0.25), (1.25, 0.75), (-0.1, 0.3)] {
+            let args = [InterpValue::f64(w0), InterpValue::f64(w1)];
             diff_check_module(&before, &after, fid, &args, InterpConfig::default()).unwrap();
         }
     }
