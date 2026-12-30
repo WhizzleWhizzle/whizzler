@@ -525,6 +525,7 @@ impl<'a> Allocator<'a> {
         let b = &self.bundles[id as usize];
         if let Some(p) = b.hint
             && !b.minimal
+            && self.hinted[p.index()].len() <= MAX_HINTED
             && !self.hinted[p.index()].contains(&id)
         {
             self.hinted[p.index()].push(id);

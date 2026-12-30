@@ -28,6 +28,8 @@ pub(super) fn forward_word_copies(code: &mut VCode, word_args: &[(u32, PReg)], k
         return;
     }
     reject_redefined(code, &mut source);
+    let mut word_args = word_args.to_vec();
+    word_args.sort_unstable();
     let mut readers: Vec<(usize, VReg)> = Vec::new();
     for index in 0..code.insts.len() {
         let start = code.insts[index].ops_start as usize;
@@ -40,7 +42,7 @@ pub(super) fn forward_word_copies(code: &mut VCode, word_args: &[(u32, PReg)], k
             }
             let ignores_upper = match constraint {
                 Constraint::AnyReg => reads_word(&code.insts[index].kind, position),
-                Constraint::Fixed(reg) => word_args.contains(&(index as u32, reg)),
+                Constraint::Fixed(reg) => word_args.binary_search(&(index as u32, reg)).is_ok(),
                 Constraint::Tied(_) => false,
             };
             if ignores_upper {

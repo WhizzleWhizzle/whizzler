@@ -131,12 +131,18 @@ fn add_call(a: &Analysis, range: &VRange, call: u32, holes: &mut Vec<Hole>) {
     }
 }
 
+/// The range that covers `point`. A bundle's ranges ascend and never overlap.
+fn range_at(ranges: &[VRange], point: u32) -> Option<&VRange> {
+    let next = ranges.partition_point(|range| range.to <= point);
+    ranges.get(next).filter(|range| range.from <= point)
+}
+
 /// Starts the hole at the head of its block when the value arrives in its slot from everywhere
 /// and nothing before the call wants it in a register.
 fn extend_to_block_head(a: &Analysis, ranges: &[VRange], hole: &mut Hole, spilled_at_end: &[u32]) {
     let block = a.block_of_point(hole.from);
     let head = a.block_start_pt(block);
-    let Some(range) = ranges.iter().find(|range| range.from <= hole.from && hole.from < range.to) else {
+    let Some(range) = range_at(ranges, hole.from) else {
         return;
     };
     let value = &a.vregs[range.vreg as usize];
@@ -158,12 +164,14 @@ fn extend_to_block_head(a: &Analysis, ranges: &[VRange], hole: &mut Hole, spille
 fn is_reloaded(a: &Analysis, ranges: &[VRange], hole: &Hole, holes: &[Hole]) -> bool {
     let block = a.block_of_point(hole.from);
     if hole.to < a.block_end_pt(block) {
-        return ranges.iter().any(|range| range.from <= hole.to && hole.to < range.to);
+        return range_at(ranges, hole.to).is_some();
     }
     a.succs[block].iter().any(|&succ| {
         let head = a.block_start_pt(succ as usize);
-        ranges.iter().any(|range| range.from <= head && head < range.to)
-            && !holes.iter().any(|other| other.from == head && other.enters_spilled)
+        range_at(ranges, head).is_some()
+            && !holes
+                .binary_search_by_key(&head, |other| other.from)
+                .is_ok_and(|other| holes[other].enters_spilled)
     })
 }
 
