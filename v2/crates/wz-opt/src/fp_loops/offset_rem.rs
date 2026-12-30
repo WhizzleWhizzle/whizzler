@@ -2,6 +2,7 @@
 //! a constant 0 <= k <= m, at most one subtraction is necessary. Negative
 //! dividends stay negative, as required by Rust's truncating remainder.
 use super::*;
+use crate::analysis::LoopForest;
 use crate::passes::util::{const_int_of, insert_const_int_before};
 
 const I: TypeId = TypeId::I64;
@@ -278,6 +279,332 @@ pub(super) fn indices(f: &mut Function, g: &crate::analysis::CfgInfo) -> bool {
     changed
 }
 
+fn is_halving_update(f: &Function, phi_val: ValueId, next_val: ValueId) -> bool {
+    let Some(i) = def(f, next_val) else {
+        return false;
+    };
+    if i.flags != InstFlags::NONE {
+        return false;
+    }
+    let &[a, b] = f.inst_raw_operands(&i) else {
+        return false;
+    };
+    if ValueId::new(a) != phi_val {
+        return false;
+    }
+    let Some((c, 64)) = const_int_of(f, ValueId::new(b)) else {
+        return false;
+    };
+    match i.op {
+        Opcode::LShr | Opcode::AShr => c == 1,
+        Opcode::UDiv | Opcode::SDiv => c == 2,
+        _ => false,
+    }
+}
+
+fn latch_guarantees_positive(f: &Function, lp: &LoopInfo, latch: BlockId, next_val: ValueId) -> bool {
+    let term = f.insts[f.blocks[latch.index()].last_inst.index()];
+    if term.op != Opcode::Branch {
+        return false;
+    }
+    let &[c_raw, t_raw, e_raw] = f.inst_raw_operands(&term) else {
+        return false;
+    };
+    let (t_bb, e_bb) = (BlockId::new(t_raw), BlockId::new(e_raw));
+    if (t_bb == lp.header) == (e_bb == lp.header) {
+        return false;
+    }
+    let Some(cmp) = def(f, ValueId::new(c_raw)) else {
+        return false;
+    };
+    if cmp.op != Opcode::ICmp || cmp.flags != InstFlags::NONE {
+        return false;
+    }
+    let Some(mut pred) = ICmpPred::from_u16(cmp.aux) else {
+        return false;
+    };
+    if e_bb == lp.header {
+        pred = invert_pred(pred);
+    }
+    let &[lhs_raw, rhs_raw] = f.inst_raw_operands(&cmp) else {
+        return false;
+    };
+    let (lhs, rhs) = (ValueId::new(lhs_raw), ValueId::new(rhs_raw));
+    let k_val = if lhs == next_val {
+        rhs
+    } else if rhs == next_val {
+        pred = swap_pred(pred);
+        lhs
+    } else {
+        return false;
+    };
+    let Some((k, 64)) = const_int_of(f, k_val) else {
+        return false;
+    };
+    match pred {
+        ICmpPred::Sgt => (k as i64) >= 0,
+        ICmpPred::Sge => (k as i64) >= 1,
+        ICmpPred::Ugt => true,
+        ICmpPred::Uge => k >= 1,
+        ICmpPred::Ne => k == 0,
+        _ => false,
+    }
+}
+
+fn bounded_nonneg_upper(
+    f: &Function,
+    v: ValueId,
+    pow2_phis: &FxHashMap<ValueId, u128>,
+    loops: &LoopForest,
+    depth: u8,
+) -> Option<u128> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some((c, 64)) = const_int_of(f, v) {
+        return (c <= i64::MAX as u128).then_some(c);
+    }
+    if let Some(&ub) = pow2_phis.get(&v) {
+        return Some(ub);
+    }
+    let i = def(f, v)?;
+    if i.flags != InstFlags::NONE {
+        return None;
+    }
+    match i.op {
+        Opcode::LShr => {
+            let &[a, b] = f.inst_raw_operands(&i) else {
+                return None;
+            };
+            let (sh, 64) = const_int_of(f, ValueId::new(b))? else {
+                return None;
+            };
+            if sh == 0 || sh >= 64 {
+                return None;
+            }
+            if let Some(ub) = bounded_nonneg_upper(f, ValueId::new(a), pow2_phis, loops, depth - 1) {
+                Some(ub >> sh)
+            } else {
+                Some(u128::from(u64::MAX) >> sh)
+            }
+        }
+        Opcode::Add => {
+            let &[a, b] = f.inst_raw_operands(&i) else {
+                return None;
+            };
+            let ua = bounded_nonneg_upper(f, ValueId::new(a), pow2_phis, loops, depth - 1)?;
+            let ub = bounded_nonneg_upper(f, ValueId::new(b), pow2_phis, loops, depth - 1)?;
+            let sum = ua.checked_add(ub)?;
+            (sum <= i64::MAX as u128).then_some(sum)
+        }
+        Opcode::Phi if i.ops_len == 4 => {
+            let def_bb = f.inst_links[f.value_meta(v)?.def as usize].block;
+            let lp = loops.loops.iter().find(|lp| lp.header == def_bb)?;
+            let &[latch] = lp.latches.as_slice() else {
+                return None;
+            };
+            let (pre, init) = f
+                .phi_incomings(&i)
+                .into_iter()
+                .find(|&(bb, _)| bb != latch)?;
+            if lp.blocks.contains(&pre) {
+                return None;
+            }
+            let init_ub = bounded_nonneg_upper(f, init, pow2_phis, loops, depth - 1)?;
+            let next = incoming(f, i, latch)?;
+            let (a, b) = binary_args(f, next, Opcode::Add)?;
+            let step = if a == v {
+                b
+            } else if b == v {
+                a
+            } else {
+                return None;
+            };
+            let step_ub = bounded_nonneg_upper(f, step, pow2_phis, loops, depth - 1)?;
+            if step_ub > (i64::MAX as u128) / 4 {
+                return None;
+            }
+            let term = f.insts[f.blocks[latch.index()].last_inst.index()];
+            if term.op != Opcode::Branch {
+                return None;
+            }
+            let &[c_raw, t_raw, e_raw] = f.inst_raw_operands(&term) else {
+                return None;
+            };
+            let (t_bb, e_bb) = (BlockId::new(t_raw), BlockId::new(e_raw));
+            if (t_bb == def_bb) == (e_bb == def_bb) {
+                return None;
+            }
+            let cmp = def(f, ValueId::new(c_raw))?;
+            if cmp.op != Opcode::ICmp || cmp.flags != InstFlags::NONE {
+                return None;
+            }
+            let mut pred = ICmpPred::from_u16(cmp.aux)?;
+            if e_bb == def_bb {
+                pred = invert_pred(pred);
+            }
+            let &[cl, cr] = f.inst_raw_operands(&cmp) else {
+                return None;
+            };
+            let (cl, cr) = (ValueId::new(cl), ValueId::new(cr));
+            let k_val = if cl == next {
+                cr
+            } else if cr == next {
+                pred = swap_pred(pred);
+                cl
+            } else {
+                return None;
+            };
+            let (k, 64) = const_int_of(f, k_val)? else {
+                return None;
+            };
+            let bound = match pred {
+                ICmpPred::Sle if (k as i64) >= 0 => k,
+                ICmpPred::Slt if (k as i64) >= 1 => k - 1,
+                ICmpPred::Ule => k,
+                ICmpPred::Ult if k >= 1 => k - 1,
+                _ => return None,
+            };
+            if bound > (i64::MAX as u128) / 4 {
+                return None;
+            }
+            // On backedge `next <= bound`, and `init <= init_ub`, so `v <= max(init_ub, bound)`.
+            // Also verify `init_ub + step_ub <= i64::MAX` so first step never wraps negative.
+            if init_ub.checked_add(step_ub)? > i64::MAX as u128 {
+                return None;
+            }
+            Some(init_ub.max(bound))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites `SRem(x, d)` when `d` is a proven positive power-of-two halving loop Phi,
+/// replacing hardware `idiv` with `x & (d - 1)` (plus exact negative-dividend correction
+/// whenever `x` is not proven non-negative).
+pub(super) fn pow2_phi_srem(f: &mut Function, loops: &LoopForest) -> bool {
+    let mut pow2_phis: FxHashMap<ValueId, u128> = FxHashMap::default();
+    for lp in &loops.loops {
+        let &[latch] = lp.latches.as_slice() else {
+            continue;
+        };
+        if f.blocks[lp.header.index()].cold || f.blocks[lp.header.index()].region.is_valid() {
+            continue;
+        }
+        for id in f
+            .block_insts(lp.header)
+            .take_while(|id| f.insts[id.index()].op == Opcode::Phi)
+        {
+            let phi = f.insts[id.index()];
+            if phi.flags != InstFlags::NONE
+                || phi.ops_len != 4
+                || f.value_type(phi.result) != Some(I)
+            {
+                continue;
+            }
+            let Some(next_val) = incoming(f, phi, latch) else {
+                continue;
+            };
+            let Some((pre, init_val)) = f
+                .phi_incomings(&phi)
+                .into_iter()
+                .find(|&(bb, _)| bb != latch)
+            else {
+                continue;
+            };
+            if lp.blocks.contains(&pre) {
+                continue;
+            }
+            let Some((c, 64)) = const_int_of(f, init_val) else {
+                continue;
+            };
+            if c == 0 || c > (1u128 << 62) || !c.is_power_of_two() {
+                continue;
+            }
+            if is_halving_update(f, phi.result, next_val)
+                && latch_guarantees_positive(f, lp, latch, next_val)
+            {
+                pow2_phis.insert(phi.result, c);
+            }
+        }
+    }
+    if pow2_phis.is_empty() {
+        return false;
+    }
+
+    let mut work: Vec<(InstId, ValueId, ValueId, bool)> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].cold || f.blocks[bi].region.is_valid() {
+            continue;
+        }
+        for id in f.block_insts(BlockId::from_usize(bi)) {
+            let inst = f.insts[id.index()];
+            if inst.op != Opcode::SRem
+                || inst.flags != InstFlags::NONE
+                || f.value_type(inst.result) != Some(I)
+            {
+                continue;
+            }
+            let &[x_raw, d_raw] = f.inst_raw_operands(&inst) else {
+                continue;
+            };
+            let (x, d) = (ValueId::new(x_raw), ValueId::new(d_raw));
+            if pow2_phis.contains_key(&d) {
+                let nonneg = bounded_nonneg_upper(f, x, &pow2_phis, loops, 4).is_some();
+                work.push((id, x, d, nonneg));
+            }
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    for (id, x, d, nonneg) in work {
+        let one = insert_const_int_before(f, id, I, 1);
+        let mask = before(f, id, Opcode::Sub, I, &[d.raw(), one.raw()], 0);
+        if nonneg {
+            let ops = f.push_operands(&[x.raw(), mask.raw()]);
+            let inst = &mut f.insts[id.index()];
+            inst.op = Opcode::And;
+            inst.aux = 0;
+            (inst.ops_start, inst.ops_len) = ops;
+        } else {
+            let zero = insert_const_int_before(f, id, I, 0);
+            let r = before(f, id, Opcode::And, I, &[x.raw(), mask.raw()], 0);
+            let is_neg = before(
+                f,
+                id,
+                Opcode::ICmp,
+                TypeId::I1,
+                &[x.raw(), zero.raw()],
+                ICmpPred::Slt as u16,
+            );
+            let nz = before(
+                f,
+                id,
+                Opcode::ICmp,
+                TypeId::I1,
+                &[r.raw(), zero.raw()],
+                ICmpPred::Ne as u16,
+            );
+            let need_fix = before(
+                f,
+                id,
+                Opcode::And,
+                TypeId::I1,
+                &[is_neg.raw(), nz.raw()],
+                0,
+            );
+            let neg_r = before(f, id, Opcode::Sub, I, &[r.raw(), d.raw()], 0);
+            let ops = f.push_operands(&[need_fix.raw(), neg_r.raw(), r.raw()]);
+            let inst = &mut f.insts[id.index()];
+            inst.op = Opcode::Select;
+            inst.aux = 0;
+            (inst.ops_start, inst.ops_len) = ops;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +721,72 @@ mod tests {
                 diff_check_module(
                     &old,
                     &new,
+                    id,
+                    &[InterpValue::i64(x)],
+                    InterpConfig::default(),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn pow2_phi_srem_matches_signed_truncating_remainder() {
+        use crate::analysis::{CfgInfo, DomTree, LoopForest};
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        for nonneg_dividend in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let id = mb.declare_function("pow2_rem", vec![I], vec![I], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let [entry, hdr, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let x_param = b.param(0);
+            let c256 = b.const_int(I, 256);
+            let c1 = b.const_int(I, 1);
+            let c0 = b.const_int(I, 0);
+            b.jump(hdr);
+
+            b.switch_to_block(hdr);
+            let (sz_phi, sz) = b.phi(I, &[(entry, c256)]);
+            let (acc_phi, acc) = b.phi(I, &[(entry, c0)]);
+            let half = b.binop(Opcode::LShr, InstFlags::NONE, sz, c1);
+            let dividend = if nonneg_dividend {
+                b.add(half, c1)
+            } else {
+                b.add(x_param, half)
+            };
+            let rem = b.binop(Opcode::SRem, InstFlags::NONE, dividend, sz);
+            let next_acc = b.add(acc, rem);
+            let more = b.icmp(ICmpPred::Sgt, half, c1);
+            b.branch(more, hdr, exit);
+            b.add_phi_incoming(sz_phi, hdr, half);
+            b.add_phi_incoming(acc_phi, hdr, next_acc);
+
+            b.switch_to_block(exit);
+            b.ret(&[next_acc]);
+            b.finish();
+
+            let before = mb.finish();
+            verify_module(&before).unwrap();
+            let mut after = before.clone();
+            {
+                let f = after.defined_func_mut(id).unwrap();
+                let g = CfgInfo::compute(f);
+                let dom = DomTree::compute(f, &g);
+                let loops = LoopForest::compute(f, &g, &dom);
+                assert!(pow2_phi_srem(f, &loops));
+            }
+            verify_module(&after).unwrap();
+            let f = after.defined_func(id).unwrap();
+            assert!(!f.insts.iter().any(|i| i.op == Opcode::SRem));
+            assert_eq!(
+                f.insts.iter().any(|i| i.op == Opcode::Select),
+                !nonneg_dividend
+            );
+            for x in [i64::MIN, -1000, -257, -256, -255, -5, -1, 0, 1, 5, 255, 256, 1000, i64::MAX - 256] {
+                diff_check_module(
+                    &before,
+                    &after,
                     id,
                     &[InterpValue::i64(x)],
                     InterpConfig::default(),

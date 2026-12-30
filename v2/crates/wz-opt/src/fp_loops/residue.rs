@@ -3,7 +3,10 @@
 //! and sign restoration feed only the observable uses, not the next multiply.
 use super::*;
 use crate::analysis::LoopForest;
-use crate::passes::util::{const_int_of, insert_const_int_before, value_use_counts};
+use crate::passes::util::{
+    batch_replace_uses, const_int_of, insert_const_int_before, replace_use_in_inst,
+    unlink_inst_clean, value_use_counts,
+};
 
 const I: TypeId = TypeId::I64;
 
@@ -381,8 +384,11 @@ fn collapse(f: &mut Function, at: InstId) -> Option<()> {
 
 pub(super) fn run(f: &mut Function, graph: &crate::analysis::CfgInfo, loops: &LoopForest) -> bool {
     let mut plans = Vec::new();
+    let mut ring_plans = Vec::new();
     let mut chains = Vec::new();
     let mut uses = None;
+    let mut changed = eliminate_redundant_srem(f);
+    let mut ring_phis: FxHashSet<InstId> = FxHashSet::default();
     for lp in &loops.loops {
         if (!lp.children.is_empty() && lp.blocks.len() > 32)
             || f.blocks[lp.header.index()].cold
@@ -405,29 +411,506 @@ pub(super) fn run(f: &mut Function, graph: &crate::analysis::CfgInfo, loops: &Lo
             .block_insts(lp.header)
             .take_while(|id| f.insts[id.index()].op == Opcode::Phi)
         {
-            let Some(p) = analyze(f, lp, id, &mut uses) else {
+            if let Some(p) = analyze(f, lp, id, &mut uses) {
+                // The update in a top-tested loop may be in the block
+                // immediately after the test. A unique predecessor prevents
+                // a nested backedge from executing it twice per outer trip.
+                let site = f.inst_links[p.rem.index()].block;
+                if lp.children.is_empty()
+                    || (f.inst_links[f.values[p.product.index()].def as usize].block == site
+                        && (site == lp.header || graph.preds(site) == [lp.header]))
+                {
+                    plans.push(p);
+                }
                 continue;
-            };
-            // The update in a top-tested loop may be in the block
-            // immediately after the test. A unique predecessor prevents
-            // a nested backedge from executing it twice per outer trip.
-            let site = f.inst_links[p.rem.index()].block;
-            if lp.children.is_empty()
-                || (f.inst_links[f.values[p.product.index()].def as usize].block == site
-                    && (site == lp.header || graph.preds(site) == [lp.header]))
+            }
+            if !ring_phis.contains(&id)
+                && let Some(rp) = analyze_ring(f, lp, id, &mut uses)
             {
-                plans.push(p);
+                let site = f.inst_links[rp.rem.index()].block;
+                if lp.children.is_empty()
+                    || (f.inst_links[f.values[rp.product.index()].def as usize].block == site
+                        && (site == lp.header || graph.preds(site) == [lp.header]))
+                {
+                    for &(pid, _) in &rp.phis {
+                        ring_phis.insert(pid);
+                    }
+                    ring_plans.push(rp);
+                }
             }
         }
     }
-    let mut changed = !plans.is_empty();
+    if !plans.is_empty() || !ring_plans.is_empty() {
+        changed = true;
+    }
     for p in plans {
         emit(f, p);
     }
-    for id in chains {
-        changed |= collapse(f, id).is_some();
+    for rp in ring_plans {
+        emit_ring(f, rp);
     }
+    for id in chains {
+        if f.insts[id.index()].op == Opcode::SRem {
+            changed |= collapse(f, id).is_some();
+        }
+    }
+    changed |= reduce_bounded_mersenne(f);
     changed
+}
+
+/// Eliminates redundant `SRem(x, m)` whenever `|x| < m` is proven by `bounded`.
+fn eliminate_redundant_srem(f: &mut Function) -> bool {
+    let mut repls: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut dead: Vec<InstId> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].cold || f.blocks[bi].region.is_valid() {
+            continue;
+        }
+        let bb = BlockId::from_usize(bi);
+        for id in f.block_insts(bb) {
+            let inst = f.insts[id.index()];
+            if inst.op != Opcode::SRem
+                || inst.flags != InstFlags::NONE
+                || f.value_type(inst.result) != Some(I)
+            {
+                continue;
+            }
+            let &[x_raw, d_raw] = f.inst_raw_operands(&inst) else {
+                continue;
+            };
+            let (x, d) = (ValueId::new(x_raw), ValueId::new(d_raw));
+            let Some((m, 64)) = const_int_of(f, d) else {
+                continue;
+            };
+            if m > 0 && m <= i64::MAX as u128 && bounded(f, x, m) {
+                repls.insert(inst.result, x);
+                dead.push(id);
+            }
+        }
+    }
+    if repls.is_empty() {
+        return false;
+    }
+    batch_replace_uses(f, &repls);
+    for id in dead {
+        unlink_inst_clean(f, id);
+    }
+    true
+}
+
+struct RingPlan {
+    entry: BlockId,
+    header: BlockId,
+    latch: BlockId,
+    /// Ordered ring `(phi_inst_id, entry_init)` where `phis[0]` feeds `Mul(phis[0], k)`,
+    /// `phis[j]` backedge is `phis[j + 1]`, and `phis[D - 1]` backedge is `rem`.
+    phis: Vec<(InstId, ValueId)>,
+    prod_id: InstId,
+    product: ValueId,
+    rem: InstId,
+    divisor: ValueId,
+    bits: u32,
+}
+
+fn same_sign_chain(f: &Function, inits: &[ValueId], m: u128) -> bool {
+    let max_k = i64::MAX as u128 / (m - 1);
+    let mut chain_ok = true;
+    for w in inits.windows(2) {
+        let Some(r) = def(f, w[1]) else {
+            chain_ok = false;
+            break;
+        };
+        if r.op != Opcode::SRem || r.flags != InstFlags::NONE {
+            chain_ok = false;
+            break;
+        }
+        let &[p_raw, d_raw] = f.inst_raw_operands(&r) else {
+            chain_ok = false;
+            break;
+        };
+        if const_int_of(f, ValueId::new(d_raw)) != Some((m, 64)) {
+            chain_ok = false;
+            break;
+        }
+        let Some(mul) = def(f, ValueId::new(p_raw)) else {
+            chain_ok = false;
+            break;
+        };
+        if mul.op != Opcode::Mul || mul.flags != InstFlags::NONE {
+            chain_ok = false;
+            break;
+        }
+        let &[a_raw, b_raw] = f.inst_raw_operands(&mul) else {
+            chain_ok = false;
+            break;
+        };
+        let (a, b) = (ValueId::new(a_raw), ValueId::new(b_raw));
+        let k_val = if a == w[0] {
+            b
+        } else if b == w[0] {
+            a
+        } else {
+            chain_ok = false;
+            break;
+        };
+        let Some((k, 64)) = const_int_of(f, k_val) else {
+            chain_ok = false;
+            break;
+        };
+        if k == 0 || k > max_k {
+            chain_ok = false;
+            break;
+        }
+    }
+    if chain_ok {
+        return true;
+    }
+    // Also allow all-nonneg or all-nonpos constant inits `< m`.
+    let mut all_nonneg = true;
+    let mut all_nonpos = true;
+    for &v in inits {
+        let Some((c, 64)) = const_int_of(f, v) else {
+            return false;
+        };
+        let s = c as i64;
+        if (s.unsigned_abs() as u128) >= m {
+            return false;
+        }
+        all_nonneg &= s >= 0;
+        all_nonpos &= s <= 0;
+    }
+    all_nonneg || all_nonpos
+}
+
+/// Recognizes a `D`-lane (`2..=8`) shift-register Phi ring created by LCG pipelining:
+/// `p[0] <- p[1] <- ... <- p[D-1] <- SRem(Mul(p[0], k), 2^b - 1)`.
+fn analyze_ring(
+    f: &Function,
+    lp: &LoopInfo,
+    last_phi_id: InstId,
+    uses: &mut Option<Vec<u32>>,
+) -> Option<RingPlan> {
+    let &[latch] = lp.latches.as_slice() else {
+        return None;
+    };
+    let last_phi = f.insts[last_phi_id.index()];
+    if f.value_type(last_phi.result)? != I
+        || last_phi.flags != InstFlags::NONE
+        || last_phi.ops_len != 4
+    {
+        return None;
+    }
+    let rem_val = incoming(f, last_phi, latch)?;
+    let rem = def(f, rem_val)?;
+    if rem.op != Opcode::SRem || rem.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[p_raw, d_raw] = f.inst_raw_operands(&rem) else {
+        return None;
+    };
+    let (product, divisor) = (ValueId::new(p_raw), ValueId::new(d_raw));
+    let (m, 64) = const_int_of(f, divisor)? else {
+        return None;
+    };
+    if !(m + 1).is_power_of_two() || m < 0xFFFF || m > i64::MAX as u128 {
+        return None;
+    }
+    let mul = def(f, product)?;
+    if mul.op != Opcode::Mul || mul.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[mx, my] = f.inst_raw_operands(&mul) else {
+        return None;
+    };
+    let (p0_val, k_val) = if const_int_of(f, ValueId::new(mx)).is_some() {
+        (ValueId::new(my), ValueId::new(mx))
+    } else {
+        (ValueId::new(mx), ValueId::new(my))
+    };
+    let (k, 64) = const_int_of(f, k_val)? else {
+        return None;
+    };
+    if k < 2
+        || k >= m
+        || (m - 1)
+            .checked_mul(k)
+            .is_none_or(|prod| prod > i64::MAX as u128)
+    {
+        return None;
+    }
+    let p0_meta = f.value_meta(p0_val)?;
+    if p0_meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let p0_id = InstId::new(p0_meta.def);
+    if p0_id == last_phi_id || f.inst_links[p0_id.index()].block != lp.header {
+        return None;
+    }
+    let (entry, _) = f
+        .phi_incomings(&last_phi)
+        .into_iter()
+        .find(|&(bb, _)| bb != latch)?;
+    if lp.blocks.contains(&entry)
+        || f.blocks[entry.index()].region.is_valid()
+        || !matches!(
+            f.insts[f.blocks[entry.index()].last_inst.index()].op,
+            Opcode::Jump | Opcode::Branch
+        )
+    {
+        return None;
+    }
+
+    // Walk `p[0] -> p[1] -> ... -> p[D-1] == last_phi_id`.
+    let mut phis: Vec<(InstId, ValueId)> = Vec::new();
+    let mut cur_id = p0_id;
+    for _ in 0..8 {
+        let pi = f.insts[cur_id.index()];
+        if pi.op != Opcode::Phi
+            || pi.flags != InstFlags::NONE
+            || pi.ops_len != 4
+            || f.value_type(pi.result) != Some(I)
+            || f.inst_links[cur_id.index()].block != lp.header
+            || phis.iter().any(|&(id, _)| id == cur_id)
+        {
+            return None;
+        }
+        let init = incoming(f, pi, entry)?;
+        phis.push((cur_id, init));
+        if cur_id == last_phi_id {
+            break;
+        }
+        let next_val = incoming(f, pi, latch)?;
+        let nm = f.value_meta(next_val)?;
+        if nm.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        cur_id = InstId::new(nm.def);
+    }
+    if phis.len() < 2 || phis.last()?.0 != last_phi_id {
+        return None;
+    }
+
+    let counts = uses.get_or_insert_with(|| value_use_counts(f));
+    if counts[product.index()] != 1 || counts[rem_val.index()] != 1 {
+        return None;
+    }
+    for &(pid, _) in &phis[1..] {
+        if counts[f.insts[pid.index()].result.index()] != 1 {
+            return None;
+        }
+    }
+    let inits: Vec<ValueId> = phis.iter().map(|&(_, init)| init).collect();
+    if !inits.iter().all(|&init| bounded(f, init, m)) || !same_sign_chain(f, &inits, m) {
+        return None;
+    }
+
+    let prod_id = InstId::new(f.value_meta(product)?.def);
+    let rem_id = InstId::new(f.value_meta(rem_val)?.def);
+    Some(RingPlan {
+        entry,
+        header: lp.header,
+        latch,
+        phis,
+        prod_id,
+        product,
+        rem: rem_id,
+        divisor,
+        bits: (m + 1).trailing_zeros(),
+    })
+}
+
+fn emit_ring(f: &mut Function, p: RingPlan) {
+    let at = f.blocks[p.entry.index()].last_inst;
+    let n = insert_const_int_before(f, at, I, p.bits as u128);
+    let zero = insert_const_int_before(f, at, I, 0);
+    let init0 = p.phis[0].1;
+    let neg = before(
+        f,
+        at,
+        Opcode::ICmp,
+        TypeId::I1,
+        &[init0.raw(), zero.raw()],
+        ICmpPred::Slt as u16,
+    );
+    for &(phi_id, init) in &p.phis {
+        let neg_init = before(f, at, Opcode::Sub, I, &[zero.raw(), init.raw()], 0);
+        let abs_init = before(
+            f,
+            at,
+            Opcode::Select,
+            I,
+            &[neg.raw(), neg_init.raw(), init.raw()],
+            0,
+        );
+        let back_val = incoming(f, f.insts[phi_id.index()], p.latch).unwrap();
+        let edge = f.push_operands(&[p.entry.raw(), abs_init.raw(), p.latch.raw(), back_val.raw()]);
+        let phi = &mut f.insts[phi_id.index()];
+        (phi.ops_start, phi.ops_len) = edge;
+    }
+
+    // Restore original sign for all non-recurrence consumers of `p[0]`.
+    let p0_val = f.insts[p.phis[0].0.index()].result;
+    let first = first_non_phi_inst(f, p.header).unwrap();
+    let minus_p0 = before(f, first, Opcode::Sub, I, &[zero.raw(), p0_val.raw()], 0);
+    let minus_id = InstId::new(f.value_meta(minus_p0).unwrap().def);
+    let signed_p0 = before(
+        f,
+        first,
+        Opcode::Select,
+        I,
+        &[neg.raw(), minus_p0.raw(), p0_val.raw()],
+        0,
+    );
+    let signed_id = InstId::new(f.value_meta(signed_p0).unwrap().def);
+    let inst_ids: Vec<InstId> = (0..f.blocks.len())
+        .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+        .collect();
+    for iid in inst_ids {
+        if iid != p.prod_id && iid != minus_id && iid != signed_id {
+            replace_use_in_inst(f, iid, p0_val, signed_p0);
+        }
+    }
+
+    // Replace `rem = SRem(Mul(abs_p0, k), m)` with 6-op exact Mersenne reduction.
+    let low = before(
+        f,
+        p.rem,
+        Opcode::And,
+        I,
+        &[p.product.raw(), p.divisor.raw()],
+        0,
+    );
+    let high = before(f, p.rem, Opcode::LShr, I, &[p.product.raw(), n.raw()], 0);
+    let sum = before(f, p.rem, Opcode::Add, I, &[low.raw(), high.raw()], 0);
+    let lt = before(
+        f,
+        p.rem,
+        Opcode::ICmp,
+        TypeId::I1,
+        &[sum.raw(), p.divisor.raw()],
+        ICmpPred::Ult as u16,
+    );
+    let sub = before(f, p.rem, Opcode::Sub, I, &[sum.raw(), p.divisor.raw()], 0);
+    let ops = f.push_operands(&[lt.raw(), sum.raw(), sub.raw()]);
+    let rem = &mut f.insts[p.rem.index()];
+    (rem.ops_start, rem.ops_len) = ops;
+    rem.op = Opcode::Select;
+    rem.aux = 0;
+}
+
+/// Rewrites any remaining `SRem(Mul(x, k), 2^b - 1)` where `|x| < 2^b - 1` and
+/// `(m - 1) * k <= i64::MAX` into branchless sign-preserving Mersenne reduction.
+fn reduce_bounded_mersenne(f: &mut Function) -> bool {
+    struct Cand {
+        rem_id: InstId,
+        x: ValueId,
+        k_val: ValueId,
+        divisor: ValueId,
+        bits: u32,
+    }
+    let mut cands = Vec::new();
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].cold || f.blocks[bi].region.is_valid() {
+            continue;
+        }
+        for id in f.block_insts(BlockId::from_usize(bi)) {
+            let inst = f.insts[id.index()];
+            if inst.op != Opcode::SRem
+                || inst.flags != InstFlags::NONE
+                || f.value_type(inst.result) != Some(I)
+            {
+                continue;
+            }
+            let &[p_raw, d_raw] = f.inst_raw_operands(&inst) else {
+                continue;
+            };
+            let (product, divisor) = (ValueId::new(p_raw), ValueId::new(d_raw));
+            let Some((m, 64)) = const_int_of(f, divisor) else {
+                continue;
+            };
+            if !(m + 1).is_power_of_two() || m < 0xFFFF || m > i64::MAX as u128 {
+                continue;
+            }
+            let Some(mul) = def(f, product) else {
+                continue;
+            };
+            if mul.op != Opcode::Mul || mul.flags != InstFlags::NONE {
+                continue;
+            }
+            let &[mx, my] = f.inst_raw_operands(&mul) else {
+                continue;
+            };
+            let (x, k_val) = if const_int_of(f, ValueId::new(mx)).is_some() {
+                (ValueId::new(my), ValueId::new(mx))
+            } else {
+                (ValueId::new(mx), ValueId::new(my))
+            };
+            let Some((k, 64)) = const_int_of(f, k_val) else {
+                continue;
+            };
+            if k < 2
+                || k >= m
+                || (m - 1)
+                    .checked_mul(k)
+                    .is_none_or(|prod| prod > i64::MAX as u128)
+                || !bounded(f, x, m)
+            {
+                continue;
+            }
+            cands.push(Cand {
+                rem_id: id,
+                x,
+                k_val,
+                divisor,
+                bits: (m + 1).trailing_zeros(),
+            });
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+    for c in cands {
+        let c63 = insert_const_int_before(f, c.rem_id, I, 63);
+        let n = insert_const_int_before(f, c.rem_id, I, c.bits as u128);
+        let sign = before(f, c.rem_id, Opcode::AShr, I, &[c.x.raw(), c63.raw()], 0);
+        let x_xor = before(f, c.rem_id, Opcode::Xor, I, &[c.x.raw(), sign.raw()], 0);
+        let ax = before(f, c.rem_id, Opcode::Sub, I, &[x_xor.raw(), sign.raw()], 0);
+        let prod = before(f, c.rem_id, Opcode::Mul, I, &[ax.raw(), c.k_val.raw()], 0);
+        let low = before(
+            f,
+            c.rem_id,
+            Opcode::And,
+            I,
+            &[prod.raw(), c.divisor.raw()],
+            0,
+        );
+        let high = before(f, c.rem_id, Opcode::LShr, I, &[prod.raw(), n.raw()], 0);
+        let sum = before(f, c.rem_id, Opcode::Add, I, &[low.raw(), high.raw()], 0);
+        let lt = before(
+            f,
+            c.rem_id,
+            Opcode::ICmp,
+            TypeId::I1,
+            &[sum.raw(), c.divisor.raw()],
+            ICmpPred::Ult as u16,
+        );
+        let sub = before(f, c.rem_id, Opcode::Sub, I, &[sum.raw(), c.divisor.raw()], 0);
+        let mag = before(
+            f,
+            c.rem_id,
+            Opcode::Select,
+            I,
+            &[lt.raw(), sum.raw(), sub.raw()],
+            0,
+        );
+        let r_xor = before(f, c.rem_id, Opcode::Xor, I, &[mag.raw(), sign.raw()], 0);
+        let ops = f.push_operands(&[r_xor.raw(), sign.raw()]);
+        let rem = &mut f.insts[c.rem_id.index()];
+        (rem.ops_start, rem.ops_len) = ops;
+        rem.op = Opcode::Sub;
+        rem.aux = 0;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -632,6 +1115,101 @@ mod tests {
                 )
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn pipelined_4phi_mersenne_ring_and_redundant_srem_match_exactly() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let m = 2_147_483_647u128; // 2^31 - 1
+        let k1 = 48_271u128;
+        let k4 = 1_914_720_637u128; // 48271^4 mod (2^31 - 1)
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("lcg_ring", vec![I], vec![I], CallingConv::Rust);
+        let mut b = mb.build_function(fid);
+        let [entry, hdr, exit] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let seed = b.param(0);
+        let cm = b.const_int(I, m);
+        let ck1 = b.const_int(I, k1);
+        let ck4 = b.const_int(I, k4);
+        let c0 = b.const_int(I, 0);
+        let c1 = b.const_int(I, 1);
+        let clim = b.const_int(I, 64);
+        let p0 = b.mul(seed, ck1);
+        let s0 = b.binop(Opcode::SRem, InstFlags::NONE, p0, cm);
+        let p1 = b.mul(s0, ck1);
+        let s1 = b.binop(Opcode::SRem, InstFlags::NONE, p1, cm);
+        let p2 = b.mul(s1, ck1);
+        let s2 = b.binop(Opcode::SRem, InstFlags::NONE, p2, cm);
+        let p3 = b.mul(s2, ck1);
+        let s3 = b.binop(Opcode::SRem, InstFlags::NONE, p3, cm);
+        b.jump(hdr);
+
+        b.switch_to_block(hdr);
+        let (ph0, v0) = b.phi(I, &[(entry, s0)]);
+        let (ph1, v1) = b.phi(I, &[(entry, s1)]);
+        let (ph2, v2) = b.phi(I, &[(entry, s2)]);
+        let (ph3, v3) = b.phi(I, &[(entry, s3)]);
+        let (iv_p, iv) = b.phi(I, &[(entry, c0)]);
+        let (acc_p, acc) = b.phi(I, &[(entry, c0)]);
+        let prod = b.mul(v0, ck4);
+        let next_s = b.binop(Opcode::SRem, InstFlags::NONE, prod, cm);
+        let dup_rem = b.binop(Opcode::SRem, InstFlags::NONE, v0, cm);
+        let acc2 = b.add(acc, dup_rem);
+        let next_iv = b.add(iv, c1);
+        let more = b.icmp(ICmpPred::Slt, next_iv, clim);
+        b.branch(more, hdr, exit);
+        b.add_phi_incoming(ph0, hdr, v1);
+        b.add_phi_incoming(ph1, hdr, v2);
+        b.add_phi_incoming(ph2, hdr, v3);
+        b.add_phi_incoming(ph3, hdr, next_s);
+        b.add_phi_incoming(iv_p, hdr, next_iv);
+        b.add_phi_incoming(acc_p, hdr, acc2);
+
+        b.switch_to_block(exit);
+        b.ret(&[acc2]);
+        b.finish();
+
+        let before = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &before,
+            &FpLoops,
+            fid,
+            &[InterpValue::i64(17)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f = after.defined_func(fid).unwrap();
+        // Inside the header, both the redundant `srem` and the ring `srem` must be gone!
+        assert!(
+            !f.block_insts(hdr)
+                .any(|iid| f.insts[iid.index()].op == Opcode::SRem)
+        );
+        for seed_v in [
+            i64::MIN,
+            -2_147_483_648,
+            -2_147_483_647,
+            -2_147_483_646,
+            -17,
+            -1,
+            0,
+            1,
+            17,
+            2_147_483_646,
+            2_147_483_647,
+            i64::MAX,
+        ] {
+            diff_check_module(
+                &before,
+                &after,
+                fid,
+                &[InterpValue::i64(seed_v)],
+                InterpConfig::default(),
+            )
+            .unwrap();
         }
     }
 }

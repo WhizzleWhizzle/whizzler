@@ -9,6 +9,8 @@ use crate::passes::util::{batch_unlink_insts_clean, const_int_of, value_use_coun
 pub(super) mod nearest;
 #[path = "distance/scan.rs"]
 pub(super) mod scan;
+#[path = "distance/scan_strided.rs"]
+pub(super) mod scan_strided;
 #[path = "distance/update.rs"]
 mod update;
 

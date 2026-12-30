@@ -3,7 +3,7 @@
 //! `iv` and `next` coalesce without a backedge copy or trampoline branch.
 use super::*;
 use crate::analysis::{DomTree, LoopForest};
-use crate::passes::util::value_use_counts;
+use crate::passes::util::{const_int_of, insert_const_int_before, value_use_counts};
 use wz_ir::InstLink;
 
 fn is_non_eh(f: &Function, bb: BlockId) -> bool {
@@ -73,13 +73,23 @@ fn latch_cmp(f: &Function, loops: &LoopForest, lp: &LoopInfo) -> Option<(BlockId
         .then_some((latch, cmp_id))
 }
 
+struct MovePlan {
+    next_id: InstId,
+    cmp_id: InstId,
+    iv: ValueId,
+    /// Header `Shl(next_val, shift_v)` feeding only `PtrOffset`s, rewritten to
+    /// `Add(Shl(iv, shift_v), byte_disp)` so `next_id` can sink into `latch`.
+    shl_rewrites: Vec<(InstId, ValueId, i32)>,
+}
+
 fn find_candidate(
     f: &Function,
     dom: &DomTree,
     loops: &LoopForest,
     lp: &LoopInfo,
     counts: &mut Option<Vec<u32>>,
-) -> Option<(InstId, InstId)> {
+    allow_scaled_disp_rewrite: bool,
+) -> Option<MovePlan> {
     let (latch, cmp_id) = latch_cmp(f, loops, lp)?;
     let head = lp.header;
     let &[lhs_raw, rhs_raw] = f.inst_raw_operands(&f.insts[cmp_id.index()]) else {
@@ -116,7 +126,7 @@ fn find_candidate(
         } else {
             &cands[..1]
         };
-        let Some((iv, _)) = pairs.iter().copied().find(|&(iv, step)| {
+        let Some((iv, step_val)) = pairs.iter().copied().find(|&(iv, step)| {
             if iv == step || iv == lhs || iv == rhs {
                 return false;
             }
@@ -169,8 +179,123 @@ fn find_candidate(
             continue;
         }
         let uses = counts.get_or_insert_with(|| value_use_counts(f));
-        if uses.get(next_val.index()).copied() != Some(2) {
-            continue;
+        let next_uses = uses.get(next_val.index()).copied().unwrap_or(0);
+        let mut shl_rewrites: Vec<(InstId, ValueId, i32)> = Vec::new();
+        if next_uses != 2 {
+            if !(3..=8).contains(&next_uses) {
+                continue;
+            }
+            let iv_id = InstId::new(f.value_meta(iv).unwrap().def);
+            let signed_step = if f.value_type(next_val) == Some(TypeId::I64) {
+                const_int_of(f, step_val).and_then(|(c, w)| {
+                    if w != 64 {
+                        return None;
+                    }
+                    let s = c as i64;
+                    if next_inst.op == Opcode::Add {
+                        Some(s)
+                    } else {
+                        s.checked_neg()
+                    }
+                })
+            } else {
+                None
+            };
+            let mut all_ok = true;
+            // Collect insts in `latch` strictly before `cmp_id` to reject non-dominated latch uses.
+            let mut before_cmp: FxHashSet<InstId> = FxHashSet::default();
+            for lid in f.block_insts(latch) {
+                if lid == cmp_id {
+                    break;
+                }
+                before_cmp.insert(lid);
+            }
+            for bi in 0..f.blocks.len() {
+                if !all_ok {
+                    break;
+                }
+                let ubb = BlockId::from_usize(bi);
+                for uid in f.block_insts(ubb) {
+                    let ui = f.insts[uid.index()];
+                    let mut hits = 0u32;
+                    for_each_inst_value_use(f, &ui, |v| hits += u32::from(v == next_val));
+                    if hits == 0 {
+                        continue;
+                    }
+                    if uid == iv_id || uid == cmp_id {
+                        continue;
+                    }
+                    if ui.op == Opcode::Phi {
+                        let mut phi_ok = true;
+                        f.for_each_phi_incoming(&ui, |pred, val| {
+                            if val == next_val && !dom.dominates(latch, pred) {
+                                phi_ok = false;
+                            }
+                        });
+                        if !phi_ok {
+                            all_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if ubb == latch {
+                        if before_cmp.contains(&uid) {
+                            all_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if dom.dominates(latch, ubb) {
+                        continue;
+                    }
+                    if allow_scaled_disp_rewrite
+                        && ubb == head
+                        && ui.op == Opcode::Shl
+                        && ui.flags == InstFlags::NONE
+                        && hits == 1
+                        && let Some(step_i64) = signed_step
+                        && let &[sa, sb] = f.inst_raw_operands(&ui)
+                        && ValueId::new(sa) == next_val
+                        && let Some((sh, 64)) = const_int_of(f, ValueId::new(sb))
+                        && (1..=3).contains(&sh)
+                        && let Some(disp) = step_i64
+                            .checked_shl(sh as u32)
+                            .and_then(|d| i32::try_from(d).ok())
+                    {
+                        // Verify every use of `ui.result` is the offset of a same-block `PtrOffset`.
+                        let shl_res = ui.result;
+                        let mut ptr_only = true;
+                        let mut seen_ptr_uses = 0u32;
+                        for hid in f.block_insts(head) {
+                            let hi = f.insts[hid.index()];
+                            let mut sh_hits = 0u32;
+                            for_each_inst_value_use(f, &hi, |v| {
+                                sh_hits += u32::from(v == shl_res);
+                            });
+                            if sh_hits == 0 {
+                                continue;
+                            }
+                            if hi.op != Opcode::PtrOffset
+                                || sh_hits != 1
+                                || f.inst_raw_operands(&hi).get(1) != Some(&shl_res.raw())
+                            {
+                                ptr_only = false;
+                                break;
+                            }
+                            seen_ptr_uses += 1;
+                        }
+                        if ptr_only && uses.get(shl_res.index()).copied() == Some(seen_ptr_uses) {
+                            shl_rewrites.push((uid, ValueId::new(sb), disp));
+                            continue;
+                        }
+                    }
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
         }
         let (mut early, mut cur) = (1u32, f.blocks[head.index()].first_inst);
         while cur.is_valid() && cur != next_id {
@@ -185,7 +310,12 @@ fn find_candidate(
         if uses.get(iv.index()).copied().unwrap_or(0) <= early {
             continue;
         }
-        return Some((next_id, cmp_id));
+        return Some(MovePlan {
+            next_id,
+            cmp_id,
+            iv,
+            shl_rewrites,
+        });
     }
     None
 }
@@ -213,6 +343,7 @@ pub(super) fn run(
     f: &mut Function,
     module: Option<&Module>,
     analyses: &mut FunctionAnalysisCache,
+    allow_scaled_disp_rewrite: bool,
 ) -> bool {
     if !f.insts.iter().any(|i| i.op == Opcode::Phi) {
         return false;
@@ -233,16 +364,33 @@ pub(super) fn run(
         };
         if tiers.tier(lp.header) == crate::Tier::Hot
             && tiers.tier(latch) == crate::Tier::Hot
-            && let Some(pair) = find_candidate(f, dom, loops, lp, &mut counts)
+            && let Some(plan) =
+                find_candidate(f, dom, loops, lp, &mut counts, allow_scaled_disp_rewrite)
         {
-            moves.push(pair);
+            moves.push(plan);
         }
     }
     if moves.is_empty() {
         return false;
     }
-    for (next_id, cmp_id) in moves {
-        move_inst_before(f, next_id, cmp_id);
+    for plan in moves {
+        for (shl_id, shift_v, disp) in plan.shl_rewrites {
+            let new_shl = before(
+                f,
+                shl_id,
+                Opcode::Shl,
+                TypeId::I64,
+                &[plan.iv.raw(), shift_v.raw()],
+                0,
+            );
+            let c_disp = insert_const_int_before(f, shl_id, TypeId::I64, disp as i64 as u64 as u128);
+            let ops = f.push_operands(&[new_shl.raw(), c_disp.raw()]);
+            let inst = &mut f.insts[shl_id.index()];
+            inst.op = Opcode::Add;
+            inst.aux = 0;
+            (inst.ops_start, inst.ops_len) = ops;
+        }
+        move_inst_before(f, plan.next_id, plan.cmp_id);
     }
     true
 }
@@ -250,7 +398,7 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuzz::diff_check_pass;
+    use crate::fuzz::{diff_check_module, diff_check_pass};
     use wz_ir::{
         CallingConv, InterpConfig, InterpValue, ModuleBuilder, RegionId, RegionKind, TargetSpec,
         verify_module,
@@ -354,6 +502,92 @@ mod tests {
                     PreservedAnalyses::ALL
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sinks_insertion_sort_sub_with_scaled_load_and_exit_phi_on_x86() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let i = TypeId::I64;
+        let mut m = ModuleBuilder::new(target);
+        let id = m.declare_function("ins_shift", vec![i, i], vec![i], CallingConv::Rust);
+        let mut b = m.build_function(id);
+        let [entry, hdr, shift, done_zero, done_cmp, exit] =
+            std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let start = b.param(0);
+        let key = b.param(1);
+        let c0 = b.const_int(i, 0);
+        let c1 = b.const_int(i, 1);
+        let c3 = b.const_int(i, 3);
+        let slot = b.create_slot(16 * 8, 8);
+        let base = b.addr_of_slot(slot);
+        for k in 0..16u128 {
+            let off = b.const_int(i, k * 8);
+            let p = b.ptr_offset(base, off);
+            let v = b.const_int(i, k * 10);
+            b.store(p, v, 8);
+        }
+        b.jump(hdr);
+
+        b.switch_to_block(hdr);
+        let (j_phi, j) = b.phi(i, &[(entry, start)]);
+        let jm1 = b.binop(Opcode::Sub, InstFlags::NONE, j, c1);
+        let sh_jm1 = b.binop(Opcode::Shl, InstFlags::NONE, jm1, c3);
+        let ptr_jm1 = b.ptr_offset(base, sh_jm1);
+        let val = b.load(ptr_jm1, i, 8);
+        let gt = b.icmp(ICmpPred::Sgt, val, key);
+        b.branch(gt, shift, done_cmp);
+
+        b.switch_to_block(shift);
+        let sh_j = b.binop(Opcode::Shl, InstFlags::NONE, j, c3);
+        let ptr_j = b.ptr_offset(base, sh_j);
+        b.store(ptr_j, val, 8);
+        let more = b.icmp(ICmpPred::Sgt, jm1, c0);
+        b.branch(more, hdr, done_zero);
+        b.add_phi_incoming(j_phi, shift, jm1);
+
+        b.switch_to_block(done_zero);
+        b.jump(exit);
+
+        b.switch_to_block(done_cmp);
+        b.jump(exit);
+
+        b.switch_to_block(exit);
+        let (_, pos) = b.phi(i, &[(done_zero, jm1), (done_cmp, j)]);
+        let sh_p = b.binop(Opcode::Shl, InstFlags::NONE, pos, c3);
+        let ptr_p = b.ptr_offset(base, sh_p);
+        b.store(ptr_p, key, 8);
+        let r0 = b.load(base, i, 8);
+        let res = b.add(pos, r0);
+        b.ret(&[res]);
+        b.finish();
+
+        let before = m.finish();
+        verify_module(&before).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(
+            &before,
+            &FpLoops,
+            id,
+            &[InterpValue::i64(8), InterpValue::i64(35)],
+            cfg,
+            InterpConfig::default(),
+        )
+        .unwrap();
+        verify_module(&after).unwrap();
+        let f = after.defined_func(id).unwrap();
+        let jm1_id = InstId::new(f.values[jm1.index()].def);
+        assert_eq!(f.inst_links[jm1_id.index()].block, shift);
+        for (s, k) in [(1, -5), (1, 100), (8, -5), (8, 35), (8, 999), (15, 0)] {
+            diff_check_module(
+                &before,
+                &after,
+                id,
+                &[InterpValue::i64(s), InterpValue::i64(k)],
+                InterpConfig::default(),
+            )
+            .unwrap();
         }
     }
 }

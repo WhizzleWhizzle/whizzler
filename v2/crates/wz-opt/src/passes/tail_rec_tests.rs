@@ -927,3 +927,72 @@ fn tail_rec_converts_const_fp_scale_recursion_with_exact_ieee_parity() {
         assert_eq!(calls, 0, "const FP scale recursion should become a loop");
     }
 }
+
+#[test]
+fn tail_rec_converts_2hop_phi_return_chain() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let f_id = mb.declare_function(
+        "two_hop_tail",
+        vec![TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(f_id);
+        let n = fb.param(0);
+        let best = fb.param(1);
+        let [entry, base, check, rec, skip, mid, exit] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        let done = fb.icmp(ICmpPred::Sle, n, c0);
+        fb.branch(done, base, check);
+
+        fb.switch_to_block(base);
+        let base_val = fb.add(best, c1);
+        fb.jump(exit);
+
+        fb.switch_to_block(check);
+        let take = fb.icmp(ICmpPred::Sgt, best, c0);
+        fb.branch(take, rec, skip);
+
+        fb.switch_to_block(skip);
+        fb.jump(mid);
+
+        fb.switch_to_block(rec);
+        let n1 = fb.sub(n, c1);
+        let b1 = fb.add(best, c1);
+        let call_r = fb.call(f_id, &[n1, b1], TypeId::I64, None, None).unwrap();
+        fb.jump(mid);
+
+        fb.switch_to_block(mid);
+        let (_, m_phi) = fb.phi(TypeId::I64, &[(skip, best), (rec, call_r)]);
+        fb.jump(exit);
+
+        fb.switch_to_block(exit);
+        let (_, r_phi) = fb.phi(TypeId::I64, &[(base, base_val), (mid, m_phi)]);
+        fb.ret(&[r_phi]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    for (n, b) in [(0, 5), (4, 1), (3, 0), (5, -2)] {
+        let after = diff_check_pass(
+            &module,
+            &TailRecPass,
+            f_id,
+            &[InterpValue::i64(n), InterpValue::i64(b)],
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f_after = after.defined_func(f_id).unwrap();
+        let calls = (0..f_after.blocks.len())
+            .flat_map(|bi| f_after.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| matches!(f_after.insts[iid.index()].op, Opcode::Call | Opcode::TailCall))
+            .count();
+        assert_eq!(calls, 0, "2-hop phi tail call should convert to a loop");
+    }
+}

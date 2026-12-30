@@ -64,6 +64,8 @@ mod filtered;
 mod fraction;
 #[path = "fp_loops/guards.rs"]
 mod guards;
+#[path = "fp_loops/insert_shift.rs"]
+mod insert_shift;
 #[path = "fp_loops/latch_iv.rs"]
 mod latch_iv;
 #[path = "fp_loops/limit.rs"]
@@ -72,6 +74,8 @@ mod limit;
 mod masked_fold;
 #[path = "fp_loops/masked_sum.rs"]
 mod masked_sum;
+#[path = "fp_loops/mod_add_vec.rs"]
+mod mod_add_vec;
 #[path = "fp_loops/neighbors.rs"]
 mod neighbors;
 #[path = "fp_loops/nested.rs"]
@@ -149,10 +153,17 @@ pub(crate) fn has_fma_fdiv_candidate(f: &Function) -> bool {
     fraction::has_candidate(f)
 }
 
-/// Runs FMA3-dependent exact reciprocal rewriting (`x / (2^k ± 1)`) on a cloned `.__wz_v3`
-/// function. Avoids CFG-splitting rewrites here because LICM/block-layout have already run.
-pub(crate) fn run_v3_fma_opts(f: &mut Function, _cfg: &OptPipelineConfig) -> bool {
-    fraction::run(f)
+/// Runs `x86-64-v3`-specific post-SLP rewrites on a cloned `.__wz_v3` (or static-AVX2)
+/// function: FMA3 exact reciprocal rewriting (`x / (2^k ± 1)`) and 4-wide AVX2 strided
+/// 2D distance batch probing (`scan_strided`).
+pub(crate) fn run_v3_fma_opts(
+    f: &mut Function,
+    module: Option<&Module>,
+    cfg: &OptPipelineConfig,
+) -> bool {
+    let mut changed = fraction::run(f);
+    changed |= distance::scan_strided::run_on_function(f, module, cfg);
+    changed
 }
 
 pub(crate) struct FpLoops;
@@ -360,7 +371,12 @@ impl FunctionPass for FpLoops {
         if conditions::run(f, module, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
-        let sunk = latch_iv::run(f, module, analyses);
+        let sunk = latch_iv::run(
+            f,
+            module,
+            analyses,
+            cfg.target.target.arch == wz_target::Arch::X86_64,
+        );
         if f.insts
             .iter()
             .any(|i| matches!(i.op, Opcode::Neg | Opcode::Sub))
@@ -475,11 +491,24 @@ impl FunctionPass for FpLoops {
                     f.recompute_cfg();
                     return Ok(PreservedAnalyses::NONE);
                 }
+                if lp.blocks.len() <= 2
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && cfg.target.target.max_simd_width().bytes() >= 16
+                    && mod_add_vec::run(f, module, graph, lp, cfg.target.target.arch).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if lp.blocks.len() == 2
                     && lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                     && (scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                        || insert_shift::run(f, module, graph, lp, cfg.target.target.arch)
+                            .is_some()
                         || (cfg.target.target.max_simd_width().bytes() >= 16
                             && barycentric::run(f, module, graph, lp, cfg.target.target.arch)
                                 .is_some()))
@@ -688,6 +717,7 @@ impl FpLoops {
                     changed |= offset_rem::counted(f, lp).unwrap_or(false);
                 }
             }
+            changed |= offset_rem::pow2_phi_srem(f, loops);
             changed |= srem_dispatch::run(f, analyses);
             let (graph, _, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             changed |= guards::dispatch(f, graph, tiers);
@@ -1017,7 +1047,15 @@ impl FpLoops {
             }
             if lp.blocks.len() == 4
                 && allow_loop_expansion(cfg.level, crate::Tier::Hot, 64, 128)
-                && distance::scan::transform(f, graph, lp)
+                && (distance::scan::transform(f, graph, lp)
+                    || (cfg.target.target.max_simd_width().bytes() >= 16
+                        && distance::scan_strided::transform(
+                            f,
+                            module,
+                            graph,
+                            lp,
+                            cfg.target.target.arch,
+                        )))
             {
                 return Ok(PreservedAnalyses::NONE);
             }
