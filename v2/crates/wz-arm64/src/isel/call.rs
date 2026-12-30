@@ -296,6 +296,11 @@ impl Lower<'_> {
         }
 
         if is_invoke {
+            if self.mi.m.target.os == wz_target::Os::Linux {
+                // libgcc's unwinder restores only the C convention's callee-saved registers
+                // before it enters a landing pad.
+                clobbers = clobbers.union(self.call_clobber_set());
+            }
             if self.seh.is_some() {
                 return self.lower_seh_invoke(inst, call_tgt, callee_vreg, reg_uses, clobbers, sig, rets);
             }
@@ -406,3 +411,6 @@ impl Lower<'_> {
         Ok(canon)
     }
 }
+
+#[cfg(test)]
+mod tests;
