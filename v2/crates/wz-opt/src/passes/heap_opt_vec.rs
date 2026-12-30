@@ -11,6 +11,8 @@
 
 use super::*;
 
+#[path = "heap_opt_vec_candidates.rs"]
+mod candidates;
 #[path = "heap_opt_prereserve.rs"]
 mod prereserve;
 #[path = "heap_opt_sbo.rs"]
@@ -186,7 +188,12 @@ pub(super) fn hoist_loop_vec_scratch(
     dom: &DomTree,
     loops: &LoopForest,
 ) -> bool {
+    let touches = candidates::SlotTouches::of(func);
     for lp in &loops.loops {
+        let slots = touches.vecs_stored_in(func, &lp.blocks);
+        if slots.is_empty() {
+            continue;
+        }
         let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
         let Some((preheader, exits)) =
             find_vec_loop_preheader_and_exits(func, cfg_info, lp, &loop_blocks)
@@ -194,11 +201,7 @@ pub(super) fn hoist_loop_vec_scratch(
             continue;
         };
 
-        for si in 0..func.slots.len() {
-            let slot = SlotId::from_usize(si);
-            if func.slots[si].scalable || func.slots[si].size != 24 || func.slots[si].align < 8 {
-                continue;
-            }
+        for slot in slots {
             if try_hoist_vec_slot_in_loop(
                 func,
                 module,
