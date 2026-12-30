@@ -698,11 +698,10 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             _ => unreachable!(),
         }
     };
-    let alu_size = if size == GprSize::B8 && op == AluOp::Imul {
-        GprSize::B32
-    } else {
-        size
-    };
+    let alu_size = if size == GprSize::B8 && op == AluOp::Imul { GprSize::B32 } else { size };
+    let (lhs_v, rhs_v) = if matches!(inst.op, Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor)
+        && ctx.const_imm32(rhs_v, ty).is_none() && ctx.const_imm32(lhs_v, ty).is_some()
+    { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
 
     let lhs = ctx.val_reg(lhs_v)?;
     if inst.op == Opcode::Add && size == GprSize::B64 {

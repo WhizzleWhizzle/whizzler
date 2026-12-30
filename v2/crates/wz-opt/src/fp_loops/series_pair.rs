@@ -151,9 +151,14 @@ pub(super) fn analyze_many(f: &Function, series: &[&Series]) -> Option<Vec<Lane>
     Some(lanes)
 }
 
-pub(super) fn emit_many(f: &mut Function, root: &Series, lanes: Vec<Lane>) {
+pub(super) fn emit_many(
+    f: &mut Function,
+    root: &Series,
+    lanes: Vec<Lane>,
+    arch: wz_target::Arch,
+) {
     use Opcode::*;
-    if expand_many(f, root, &lanes).is_some() {
+    if expand_many(f, root, &lanes, arch).is_some() {
         return;
     }
     let at = f.blocks[root.pre.index()].last_inst;
@@ -189,7 +194,12 @@ pub(super) fn emit_many(f: &mut Function, root: &Series, lanes: Vec<Lane>) {
     }
 }
 
-fn expand_many(f: &mut Function, root: &Series, lanes: &[Lane]) -> Option<()> {
+fn expand_many(
+    f: &mut Function,
+    root: &Series,
+    lanes: &[Lane],
+    arch: wz_target::Arch,
+) -> Option<()> {
     use Opcode::*;
     if root.end - root.begin > 12 || lanes.is_empty() {
         return None;
@@ -222,49 +232,93 @@ fn expand_many(f: &mut Function, root: &Series, lanes: &[Lane]) -> Option<()> {
         return None;
     }
     let at = f.blocks[root.pre.index()].last_inst;
-    let scalar_denoms: Vec<ValueId> = denoms
-        .iter()
-        .map(|&d| fraction::factor(f, end, d))
-        .collect();
-    let vec_denoms: Vec<ValueId> = if lanes.len() >= 2 {
-        scalar_denoms
-            .iter()
-            .map(|&c| before(f, end, VecSplat, V, &[c.raw()], 0))
-            .collect()
-    } else {
-        Vec::new()
-    };
     let mut outputs = FxHashMap::default();
-    for chunk in lanes.chunks(2) {
-        let (ty, init, scale, dens) = if let [a, b] = chunk {
-            (
-                V,
-                gather(f, at, a.init, b.init),
-                gather(f, at, a.scale, b.scale),
-                vec_denoms.as_slice(),
-            )
-        } else {
-            let a = &chunk[0];
-            (F, a.init, a.scale, scalar_denoms.as_slice())
-        };
-        let ratios: Vec<ValueId> = dens
-            .iter()
-            .map(|&den| before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0))
-            .collect();
-        let (mut term, mut sum) = (init, init);
-        for ratio in ratios {
-            term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
-            sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+    if arch == wz_target::Arch::X86_64 {
+        // On 16-XMM x86-64, emitting all 10+ VecSplat+FDiv upfront spikes live XMM pressure
+        // past 16 and triggers stack spills + callee-saved XMM saves. Pipeline FDiv with depth 3
+        // to saturate the hardware divider while keeping peak XMM usage at ~5 registers.
+        const PIPE: usize = 3;
+        for chunk in lanes.chunks(2) {
+            let (ty, init, scale) = if let [a, b] = chunk {
+                (V, gather(f, at, a.init, b.init), gather(f, at, a.scale, b.scale))
+            } else {
+                let a = &chunk[0];
+                (F, a.init, a.scale)
+            };
+            let emit_ratio = |f: &mut Function, d: f64| {
+                let c = fraction::factor(f, end, d);
+                let den = if ty == F { c } else { before(f, end, VecSplat, V, &[c.raw()], 0) };
+                before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0)
+            };
+            let mut ring: Vec<ValueId> = denoms
+                .iter()
+                .take(PIPE)
+                .map(|&d| emit_ratio(f, d))
+                .collect();
+            let (mut term, mut sum) = (init, init);
+            for i in 0..denoms.len() {
+                if i + PIPE < denoms.len() {
+                    ring.push(emit_ratio(f, denoms[i + PIPE]));
+                }
+                let ratio = ring[i];
+                term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
+                sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+            }
+            for (n, l) in chunk.iter().enumerate() {
+                outputs.insert(
+                    l.total,
+                    if ty == F {
+                        sum
+                    } else {
+                        before(f, end, VecExtractLane, F, &[sum.raw()], n as u16)
+                    },
+                );
+            }
         }
-        for (n, l) in chunk.iter().enumerate() {
-            outputs.insert(
-                l.total,
-                if ty == F {
-                    sum
-                } else {
-                    before(f, end, VecExtractLane, F, &[sum.raw()], n as u16)
-                },
-            );
+    } else {
+        let scalar_denoms: Vec<ValueId> = denoms
+            .iter()
+            .map(|&d| fraction::factor(f, end, d))
+            .collect();
+        let vec_denoms: Vec<ValueId> = if lanes.len() >= 2 {
+            scalar_denoms
+                .iter()
+                .map(|&c| before(f, end, VecSplat, V, &[c.raw()], 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for chunk in lanes.chunks(2) {
+            let (ty, init, scale, dens) = if let [a, b] = chunk {
+                (
+                    V,
+                    gather(f, at, a.init, b.init),
+                    gather(f, at, a.scale, b.scale),
+                    vec_denoms.as_slice(),
+                )
+            } else {
+                let a = &chunk[0];
+                (F, a.init, a.scale, scalar_denoms.as_slice())
+            };
+            let ratios: Vec<ValueId> = dens
+                .iter()
+                .map(|&den| before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0))
+                .collect();
+            let (mut term, mut sum) = (init, init);
+            for ratio in ratios {
+                term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
+                sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+            }
+            for (n, l) in chunk.iter().enumerate() {
+                outputs.insert(
+                    l.total,
+                    if ty == F {
+                        sum
+                    } else {
+                        before(f, end, VecExtractLane, F, &[sum.raw()], n as u16)
+                    },
+                );
+            }
         }
     }
     let (ops_start, ops_len) = f.push_operands(&[root.out.raw()]);
@@ -323,12 +377,17 @@ fn divisor(f: &Function, v: ValueId, iv: ValueId, index: u64) -> Option<f64> {
     Some(eval(f, ValueId::new(arg), iv, index, &mut 24)? as i64 as f64)
 }
 
-pub(super) fn single(f: &mut Function, root: &Series, counts: &mut Option<Vec<u32>>) -> Option<()> {
+pub(super) fn single(
+    f: &mut Function,
+    root: &Series,
+    counts: &mut Option<Vec<u32>>,
+    arch: wz_target::Arch,
+) -> Option<()> {
     if root.end - root.begin > 12 {
         return None;
     }
     let a = lane(f, root, counts.get_or_insert_with(|| value_use_counts(f)))?;
-    expand(f, root, &[&a], a.init, a.scale)
+    expand(f, root, &[&a], a.init, a.scale, arch)
 }
 
 // Keep all divisions independent. Only the products and sums are serial,
@@ -339,6 +398,7 @@ fn expand(
     lanes: &[&Lane],
     init: ValueId,
     scale: ValueId,
+    arch: wz_target::Arch,
 ) -> Option<()> {
     use Opcode::*;
     let ty = if lanes.len() == 1 { F } else { V };
@@ -372,20 +432,42 @@ fn expand(
     }) {
         return None;
     }
-    let mut ratios = Vec::new();
-    for d in denoms {
-        let c = fraction::factor(f, end, d);
-        let den = if ty == F {
-            c
-        } else {
-            before(f, end, VecSplat, V, &[c.raw()], 0)
-        };
-        ratios.push(before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0));
-    }
     let (mut term, mut sum) = (init, init);
-    for ratio in ratios {
-        term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
-        sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+    if arch == wz_target::Arch::X86_64 {
+        const PIPE: usize = 3;
+        let emit_ratio = |f: &mut Function, d: f64| {
+            let c = fraction::factor(f, end, d);
+            let den = if ty == F { c } else { before(f, end, VecSplat, V, &[c.raw()], 0) };
+            before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0)
+        };
+        let mut ring: Vec<ValueId> = denoms
+            .iter()
+            .take(PIPE)
+            .map(|&d| emit_ratio(f, d))
+            .collect();
+        for i in 0..denoms.len() {
+            if i + PIPE < denoms.len() {
+                ring.push(emit_ratio(f, denoms[i + PIPE]));
+            }
+            let ratio = ring[i];
+            term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
+            sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+        }
+    } else {
+        let mut ratios = Vec::new();
+        for d in denoms {
+            let c = fraction::factor(f, end, d);
+            let den = if ty == F {
+                c
+            } else {
+                before(f, end, VecSplat, V, &[c.raw()], 0)
+            };
+            ratios.push(before(f, end, FDiv, ty, &[scale.raw(), den.raw()], 0));
+        }
+        for ratio in ratios {
+            term = before(f, end, FMul, ty, &[term.raw(), ratio.raw()], 0);
+            sum = before(f, end, FAdd, ty, &[sum.raw(), term.raw()], 0);
+        }
     }
     let mut outputs = FxHashMap::default();
     for (n, l) in lanes.iter().enumerate() {
