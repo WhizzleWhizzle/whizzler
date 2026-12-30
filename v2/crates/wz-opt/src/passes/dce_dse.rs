@@ -35,6 +35,9 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+mod slot_uses;
+use slot_uses::inst_uses_slot_real;
+
 mod fresh_slots;
 
 use fresh_slots::FreshSlots;
@@ -1274,28 +1277,6 @@ fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> 
     }
     unlink_insts_batch(func, &addr_iids);
     true
-}
-
-/// Returns `true` if `inst` touches `slot` beyond pure pointer derivation or lifetime markers.
-#[inline]
-fn inst_uses_slot_real(func: &Function, inst: &wz_ir::Inst, origins: &EscapeAndOrigins, slot: SlotId) -> bool {
-    if matches!(
-        inst.op,
-        Opcode::AddrOfSlot
-            | Opcode::PtrOffset
-            | Opcode::Bitcast
-            | Opcode::LifetimeStart
-            | Opcode::LifetimeEnd
-    ) {
-        return false;
-    }
-    let mut hit = false;
-    for_each_inst_value_use(func, inst, |v| {
-        if !hit && v.is_valid() && origins.val_slots.contains(v.index(), slot) {
-            hit = true;
-        }
-    });
-    hit
 }
 
 /// Local slot-to-slot NRVO: eliminates large (`>= 32B`) full-slot `Memcpy`/`Memmove(dst_s, src_s, sz)`

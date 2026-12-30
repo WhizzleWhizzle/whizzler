@@ -630,29 +630,6 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         self.coerce_ir_value(raw, expected)
     }
 
-    /// Coerces an integer `ValueId` from `from` to `to` with explicit signedness.
-    pub fn coerce_int_width(
-        &mut self,
-        v: ValueId,
-        from: TypeId,
-        to: TypeId,
-        signed: bool,
-    ) -> ValueId {
-        if from == to {
-            return v;
-        }
-        if let (Some(sb), Some(db)) = (from.int_bits(), to.int_bits()) {
-            if db > sb {
-                let op = if signed { Opcode::SExt } else { Opcode::ZExt };
-                return self.emit_inst(op, to, &[v.raw()], 0, InstFlags::NONE);
-            }
-            if db < sb {
-                return self.emit_inst(Opcode::Trunc, to, &[v.raw()], 0, InstFlags::NONE);
-            }
-        }
-        self.coerce_ir_value(v, to)
-    }
-
     /// Hoists an integer constant of type `ty` into `bb0`.
     pub fn hoist_const_int(&mut self, ty: TypeId, bits: u64) -> ValueId {
         self.cx
@@ -1503,16 +1480,10 @@ impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
         }
 
         // `become` hands the caller's own return slot on, since nothing runs after it.
-        let mut tail_sret = None;
+        let tail_sret = synthetic_sret_info
+            .filter(|_| is_tail)
+            .and_then(|_| self.cx.state.borrow().func_build[&self.func].synthetic_sret_param);
         // 1. Prepare synthetic sret scratch buffer if callee returns >2 CastTarget units.
-        let caller_sret = if is_tail {
-            self.cx.state.borrow().func_build[&self.func].synthetic_sret_param
-        } else {
-            None
-        };
-        if let Some(caller_sret) = caller_sret.filter(|_| synthetic_sret_info.is_some()) {
-            tail_sret = Some(caller_sret);
-        }
         let synthetic_sret_buf = synthetic_sret_info.filter(|_| tail_sret.is_none()).map(|(size, align)| {
             let sz = Size::from_bytes(size);
             let al = Align::from_bytes(u64::from(align)).unwrap_or(Align::EIGHT);

@@ -26,6 +26,29 @@ impl GepBounds {
 }
 
 impl<'a, 'tcx> WzBuilder<'a, 'tcx> {
+    /// Coerces an integer `ValueId` from `from` to `to` with explicit signedness.
+    pub fn coerce_int_width(
+        &mut self,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+        signed: bool,
+    ) -> ValueId {
+        if from == to {
+            return v;
+        }
+        if let (Some(sb), Some(db)) = (from.int_bits(), to.int_bits()) {
+            if db > sb {
+                let op = if signed { Opcode::SExt } else { Opcode::ZExt };
+                return self.emit_inst(op, to, &[v.raw()], 0, InstFlags::NONE);
+            }
+            if db < sb {
+                return self.emit_inst(Opcode::Trunc, to, &[v.raw()], 0, InstFlags::NONE);
+            }
+        }
+        self.coerce_ir_value(v, to)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invoke_inner(
         &mut self,
