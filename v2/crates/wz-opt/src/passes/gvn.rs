@@ -10,6 +10,7 @@ use wz_ir::{
     InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, SlotId, TypeId, ValueFlags, ValueId,
 };
 
+use super::gvn_promises::{Weakened, without_wrap_promises};
 use crate::analysis::alias::{
     BaseObj, alias_decomposed_with_param_safe, alias_with_module_and_param_safe,
     compute_noalias_param_safe, ptr_base_safe_noalias_param,
@@ -550,6 +551,7 @@ impl FunctionPass for GvnPass {
             branches_to_fold,
             worklist,
         } = scratch;
+        let mut weakened = Weakened::default();
 
         let mut select_use_rewrites: Vec<(InstId, ValueId, ValueId)> = Vec::new();
         worklist.push(WalkEvent::Enter(BlockId::new(0), None));
@@ -1450,7 +1452,7 @@ impl FunctionPass for GvnPass {
                             }
                             if let Some(&leader) = expr_table.get(&key) {
                                 replacements[inst.result.index()] = Some(leader);
-                                keep_shared_promises(func, leader, &inst);
+                                weakened.merge(func, leader, &inst, replacements);
                                 dead_insts.push(inst_id);
                             } else {
                                 expr_table.insert(key.clone(), inst.result);
@@ -3202,33 +3204,6 @@ pub(super) fn value_strictly_dominates_block(
         return false;
     }
     dom.strictly_dominates(def_bb, target_bb)
-}
-
-/// The bits of the no-wrap and exactness flags that say what makes the result poison, not what it is.
-fn wrap_promises(op: Opcode) -> u16 {
-    match op {
-        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Shl => InstFlags::NSW.union(InstFlags::NUW).raw(),
-        Opcode::LShr | Opcode::AShr => InstFlags::EXACT.raw(),
-        _ => 0,
-    }
-}
-
-/// The flags of `inst` that tell its value apart from that of the same operation on the same operands.
-fn without_wrap_promises(inst: &Inst) -> InstFlags {
-    InstFlags(inst.flags.raw() & !wrap_promises(inst.op))
-}
-
-/// Takes from `leader` the promises that `twin`, whose uses it takes over, does not make too.
-fn keep_shared_promises(func: &mut Function, leader: ValueId, twin: &Inst) {
-    let promises = wrap_promises(twin.op);
-    let Some(meta) = func.value_meta(leader).copied() else { return };
-    if promises == 0 || meta.flags.contains(ValueFlags::IS_PARAM) {
-        return;
-    }
-    let def = &mut func.insts[meta.def as usize];
-    if def.op == twin.op {
-        def.flags = InstFlags(def.flags.raw() & (twin.flags.raw() | !promises));
-    }
 }
 
 fn build_expr_key(
