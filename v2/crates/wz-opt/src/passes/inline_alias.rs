@@ -114,10 +114,10 @@ pub(super) fn propagate_inlined_alias_scopes(
     }
 
     // 3. Propagate per-value bitmask of newly-scoped safe `NO_ALIAS` params in `callee`.
-    let val_masks: Vec<u64> = if all_new_mask != 0 {
+    let (val_masks, val_strays) = if all_new_mask != 0 {
         compute_scoped_param_flow(callee, &param_bit)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     // 4. Commit entries and tag each cloned memory instruction.
@@ -145,18 +145,19 @@ pub(super) fn propagate_inlined_alias_scopes(
                         let pv = ValueId::new(p);
                         if pv.is_valid() && pv.index() < val_masks.len() {
                             flow |= val_masks[pv.index()];
+                            reaches_one_scope = !val_strays[pv.index()];
                         }
                     }
                 }
                 Opcode::Memcpy | Opcode::Memmove => {
-                    let [dst, src] = [0, 1].map(|i| {
+                    let [(dst, dst_strays), (src, src_strays)] = [0, 1].map(|i| {
                         ops.get(i)
-                            .and_then(|&p| val_masks.get(ValueId::new(p).index()))
-                            .copied()
-                            .unwrap_or(0)
+                            .map(|&p| ValueId::new(p).index())
+                            .filter(|&v| v < val_masks.len())
+                            .map_or((0, true), |v| (val_masks[v], val_strays[v]))
                     });
                     flow = dst | src;
-                    reaches_one_scope = dst == src;
+                    reaches_one_scope = dst == src && !dst_strays && !src_strays;
                 }
                 _ => {}
             }
@@ -186,8 +187,12 @@ pub(super) fn propagate_inlined_alias_scopes(
 }
 
 /// Computes a compact `u64` bitmask per callee SSA value indicating which scoped `NO_ALIAS`
-/// parameters can flow into that value through `PtrOffset`/`Bitcast`/`Select`/`Phi`.
-fn compute_scoped_param_flow(callee: &Function, param_bit: &[Option<u8>]) -> Vec<u64> {
+/// parameters can flow into that value through `PtrOffset`/`Bitcast`/`Select`/`Phi`, and whether
+/// a `Select`/`Phi` on the way can also pick a pointer that comes from none of them.
+fn compute_scoped_param_flow(
+    callee: &Function,
+    param_bit: &[Option<u8>],
+) -> (Vec<u64>, Vec<bool>) {
     let num_vals = callee.values.len();
     let mut masks = vec![0u64; num_vals];
     for (p_idx, &bit_opt) in param_bit.iter().enumerate() {
@@ -259,7 +264,53 @@ fn compute_scoped_param_flow(callee: &Function, param_bit: &[Option<u8>]) -> Vec
             }
         }
     }
-    masks
+
+    let is_elsewhere = |v: ValueId| {
+        v.is_valid()
+            && v.index() < num_vals
+            && masks[v.index()] == 0
+            && !callee
+                .insts
+                .get(callee.values[v.index()].def as usize)
+                .is_some_and(|def| {
+                    def.result == v && matches!(def.op, Opcode::ConstZero | Opcode::ConstUndef)
+                })
+    };
+    let mut strays = vec![false; num_vals];
+    let mut changed = !prop_insts.is_empty();
+    while changed {
+        changed = false;
+        for &iid in &prop_insts {
+            let inst = callee.insts[iid.index()];
+            let dst = inst.result.index();
+            if strays[dst] || masks[dst] == 0 {
+                continue;
+            }
+            let ops = callee.inst_raw_operands(&inst);
+            let mut found = false;
+            match inst.op {
+                Opcode::PtrOffset | Opcode::Bitcast => {
+                    found = ops.first().is_some_and(|&src| {
+                        strays.get(ValueId::new(src).index()) == Some(&true)
+                    });
+                }
+                Opcode::Select if ops.len() >= 3 => {
+                    found = ops[1..3].iter().map(|&raw| ValueId::new(raw)).any(|v| {
+                        is_elsewhere(v) || strays.get(v.index()) == Some(&true)
+                    });
+                }
+                Opcode::Phi => callee.for_each_phi_incoming(&inst, |_, v| {
+                    found |= is_elsewhere(v) || strays.get(v.index()) == Some(&true);
+                }),
+                _ => {}
+            }
+            if found {
+                strays[dst] = true;
+                changed = true;
+            }
+        }
+    }
+    (masks, strays)
 }
 
 /// Tightly bounded `-O3` inline predicate for:
@@ -844,6 +895,47 @@ bb0:
 
         assert!(caller.has_alias_scopes(), "the call was not inlined");
         assert_eq!(loads, 3, "the copied value was taken for the zero before it");
+    }
+
+    /// The second access may go to the parameter or to a place that has nothing to do with it, so
+    /// a store to that place still counts.
+    #[test]
+    fn an_access_through_one_of_two_pointers_belongs_to_no_scope() {
+        let text = r#"target = "aarch64-apple-darwin"
+func @pick(%own: ptr [noalias nonnull], %places: ptr [nonnull], %which: i1) -> i64 [cc=rust linkage=internal] {
+bb0:
+  %other: ptr = load %places, align 8
+  %chosen: ptr = select %which, %own, %other
+  %one: i64 = const.i64 1
+  %two: i64 = const.i64 2
+  store %chosen, %one, align 8
+  store %other, %two, align 8
+  %seen: i64 = load %chosen, align 8
+  ret %seen
+}
+func @caller(%places: ptr [nonnull], %which: i1) -> i64 {
+bb0:
+  %eight: i64 = const.i64 8
+  %second: ptr = ptr_offset %places, %eight
+  %own: ptr = load %second, align 8
+  %seen: i64 = call @pick(%own, %places, %which)
+  ret %seen
+}
+"#;
+        let mut m = wz_ir::parse_module(text).unwrap_or_else(|err| panic!("{err:?}"));
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(InlinePass);
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut m, None).unwrap();
+        let caller = m.functions.iter().find(|f| f.name == "caller").unwrap();
+        let loads = (0..caller.blocks.len())
+            .flat_map(|block| caller.block_insts(wz_ir::BlockId::from_usize(block)))
+            .filter(|id| caller.insts[id.index()].op == Opcode::Load)
+            .count();
+
+        assert_eq!(loads, 3, "the store to the other place was ignored");
     }
 
     #[test]
