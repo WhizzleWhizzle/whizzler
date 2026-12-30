@@ -166,7 +166,9 @@ pub fn default_dev_lazy(
 
 /// The Cargo profile of a command.
 pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
-    if let Some(p) = option_values(words, "--profile", None).pop() {
+    // Nextest's own `--profile` picks a set of test settings.
+    let option = if subcommand == "nextest" { "--cargo-profile" } else { "--profile" };
+    if let Some(p) = option_values(words, option, None).pop() {
         return p;
     }
     if has_flag(words, &["--release", "-r"]) {
@@ -176,7 +178,7 @@ pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
         return "release".into();
     }
     match subcommand {
-        "test" | "t" => "test".into(),
+        "test" | "t" | "nextest" => "test".into(),
         "bench" => "bench".into(),
         _ => "dev".into(),
     }
@@ -343,16 +345,6 @@ pub fn lto_mapping(setting: LtoSetting, release: bool, on_demand: bool) -> Optio
         LtoSetting::Unset if release || on_demand => Some("auto"),
         LtoSetting::Unset => None,
     }
-}
-
-/// Evaluates whether an explicit user `WHIZZLER_LTO` value (including `"local"`,
-/// `"thin"`, `"fat"`, `"auto"`, `"1"`) actively requests Whizzler LTO and should
-/// override `lto = "off"` via [`silence_cargo_lto`].
-pub fn user_lto_is_active(value: Option<&str>) -> bool {
-    let Some(raw) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    !matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
 /// Probes whether the active C compiler driver (`$CC`, defaulting to `cc`) accepts
@@ -680,6 +672,8 @@ mod tests {
         assert_eq!(profile_of("install", &words("foo")), "release");
         assert_eq!(profile_of("install", &words("foo --debug")), "dev");
         assert_eq!(profile_of("run", &words("-- --release")), "dev");
+        assert_eq!(profile_of("nextest", &words("run --cargo-profile release --profile ci")), "release");
+        assert_eq!(profile_of("nextest", &words("run --profile ci")), "test");
         assert_eq!(profile_folder("test"), "debug");
         assert_eq!(profile_folder("fast"), "fast");
         assert_eq!(["dev", "release", "bench", ""].map(profile_folder), ["debug", "release", "release", ""]);
@@ -706,11 +700,6 @@ mod tests {
         assert_eq!(lto_mapping(LtoSetting::Unset, false, true), Some("auto"));
         assert_eq!(lto_mapping(LtoSetting::Unset, false, false), None);
         assert_eq!(lto_mapping(LtoSetting::Off, true, true), None);
-        assert!(user_lto_is_active(Some("local")));
-        assert!(user_lto_is_active(Some("thin")));
-        assert!(!user_lto_is_active(Some("off")));
-        assert!(!user_lto_is_active(Some("0")));
-        assert!(!user_lto_is_active(None));
     }
 
     #[test]
