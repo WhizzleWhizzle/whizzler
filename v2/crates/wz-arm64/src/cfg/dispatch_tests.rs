@@ -191,3 +191,10 @@ fn explicit_weights_win_over_the_guess_about_a_pointer() {
     assert_eq!(order(ICmpPred::Ne, (1, 3)), [0, 2, 1]);
     assert_eq!(order(ICmpPred::Eq, (3, 1)), [0, 1, 2]);
 }
+
+#[test]
+fn a_pointer_that_ends_the_dispatch_chain_is_expected_to_be_null() {
+    let order = |predicate, finish| order_after_null_test(predicate, None, finish);
+    assert_eq!(order(ICmpPred::Ne, [leave, dispatch]), [0, 2, 1]);
+    assert_eq!(order(ICmpPred::Eq, [dispatch, leave]), [0, 1, 2]);
+}

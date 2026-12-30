@@ -519,8 +519,8 @@ pub fn build_with_opt_and_scratch(
                     if let Some((tw, fw)) = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
                         match out.blocks[u as usize].loop_depth {
                             0 => dispatch_paths.as_ref().and_then(|paths| {
-                                pointer_branch_weight(f, ops[0])
-                                    .or_else(|| paths.branch_weights(&out.blocks, tm, em))
+                                let guess = pointer_branch_weight(f, ops[0]);
+                                paths.branch_weights(&out.blocks, tm, em, guess)
                             }),
                             1 => None,
                             _ => counter_edge_weights(f, bb, ops[0]),

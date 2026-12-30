@@ -227,11 +227,14 @@ impl DispatchPaths {
             .then_some((to, PREFERRED.0))
     }
 
+    /// Weighs the two arms, taking `guess` unless its likelier arm never dispatches and the
+    /// other one does.
     pub(super) fn branch_weights(
         &self,
         blocks: &[MBlockInfo],
         then: u32,
         other: u32,
+        guess: Option<(u32, u32)>,
     ) -> Option<(u32, u32)> {
         let flip =
             |first: bool, (hot, cold): (u32, u32)| if first { (hot, cold) } else { (cold, hot) };
@@ -239,11 +242,14 @@ impl DispatchPaths {
             self.to_dispatch[then as usize] != UNREACHED,
             self.to_dispatch[other as usize] != UNREACHED,
         ) {
-            (true, true) => self
-                .prefers_then(blocks, then, other)
-                .map(|first| flip(first, PREFERRED)),
-            (false, false) => None,
-            (then_goes_on, _) => Some(flip(then_goes_on, ONLY_WAY_ON)),
+            (true, true) => guess.or_else(|| {
+                self.prefers_then(blocks, then, other)
+                    .map(|first| flip(first, PREFERRED))
+            }),
+            (false, false) => guess,
+            (then_goes_on, _) => guess
+                .filter(|&(then_weight, other_weight)| (then_weight > other_weight) == then_goes_on)
+                .or_else(|| Some(flip(then_goes_on, ONLY_WAY_ON))),
         }
     }
 }
