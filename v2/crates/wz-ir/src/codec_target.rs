@@ -55,6 +55,7 @@ pub(super) fn encode_abi(abi: Abi) -> u8 {
         Abi::Musl => 2,
         Abi::Msvc => 3,
         Abi::WasiP1 => 4,
+        Abi::Android => 5,
     }
 }
 
@@ -65,6 +66,7 @@ pub(super) fn decode_abi(raw: u8) -> Result<Abi, CodecError> {
         2 => Ok(Abi::Musl),
         3 => Ok(Abi::Msvc),
         4 => Ok(Abi::WasiP1),
+        5 => Ok(Abi::Android),
         _ => Err(CodecError::InvalidTag {
             what: "Abi",
             raw: raw as u32,

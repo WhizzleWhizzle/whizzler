@@ -2,8 +2,8 @@
 //! `CallingConv::{AppleAapcs64, Aapcs64, EfiApi, C, Rust, Cold, Fast}`:
 //!
 //! - Integer/pointer parts in `x0..=x7`, `f32`/`f64` in `v0..=v7`, then stack.
-//! - `i128` occupies an even/odd register pair (NGRN rounded up to even) or a
-//!   16-byte-aligned stack slot; it is never split between registers and stack.
+//! - `i128` occupies two consecutive registers, starting at an even one except on
+//!   Darwin, or a 16-byte-aligned stack slot; it is never split between the two.
 //! - Darwin packs stack arguments to their natural size and alignment (an `i8`
 //!   takes one byte), unlike the 8-byte slots of generic AAPCS64.
 //! - Variadic (anonymous) arguments always go on the stack in 8-byte slots.
@@ -13,14 +13,16 @@
 //! - Narrow integers are extended to 32 bits by the caller (params) / callee
 //!   (returns) according to `zext`/`sext`.
 //! - Up to eight integer and eight FP return parts (`x0..`, `v0..`).
+//!
+//! `CallingConv::PreserveNone` differs in all of this; see [`plan_preserve_none`].
 
 use wz_ir::{ParamKind, Signature, TypeId, VecWidth};
-use wz_regalloc::PReg;
+use wz_regalloc::{PReg, PRegSet};
 use wz_target::{CallingConv, Os};
 
 use crate::CodegenError;
 use crate::enc::FpSize;
-use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG, arg_gprs_for_cc, pp, pz};
+use crate::regs::{ARG_FPRS, ARG_GPRS, SRET_REG, preserve_none_arg_gprs, pp, pz};
 
 /// Register class of one machine part of an IR value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,9 +147,12 @@ pub fn plan_args_for_os(
     check_cc(sig.calling_conv)?;
     // UEFI AArch64 (`EfiApi`) always uses standard AAPCS64 (never AppleAapcs64 even on macOS).
     let is_efiapi = sig.calling_conv == CallingConv::EfiApi;
+    if sig.calling_conv == CallingConv::PreserveNone {
+        return plan_preserve_none(os, sig, arg_tys);
+    }
     let darwin_abi =
         !is_efiapi && (os == Os::MacOs || sig.calling_conv == CallingConv::AppleAapcs64);
-    let arg_gprs = arg_gprs_for_cc(sig.calling_conv);
+    let arg_gprs = &ARG_GPRS;
     let mut ngrn = 0usize;
     let mut nsrn = 0usize;
     let mut nprn = 0usize;
@@ -188,17 +193,19 @@ pub fn plan_args_for_os(
                     args.push(vec![ArgLoc::Stack { off, size }]);
                     off += size;
                 } else {
-                    // Standard AAPCS64 (Linux / Windows): 8-byte stack slots.
+                    // Standard AAPCS64 (Linux / Windows): 8-byte stack slots, of which LLVM
+                    // writes and reads only the bytes of a named argument's own type.
                     off = off.next_multiple_of(8);
-                    args.push(vec![ArgLoc::Stack { off, size: 8 }]);
+                    let size = if i < fixed { stack_size_align(ty).0 } else { 8 };
+                    args.push(vec![ArgLoc::Stack { off, size }]);
                     off += 8;
                 }
             }
             [Part::Gpr, Part::Gpr] if ty == TypeId::I128 => {
-                let even = ngrn.next_multiple_of(2);
-                if even + 2 <= arg_gprs.len() {
-                    args.push(vec![ArgLoc::Reg(arg_gprs[even]), ArgLoc::Reg(arg_gprs[even + 1])]);
-                    ngrn = even + 2;
+                let first = if darwin_abi { ngrn } else { ngrn.next_multiple_of(2) };
+                if first + 2 <= arg_gprs.len() {
+                    args.push(vec![ArgLoc::Reg(arg_gprs[first]), ArgLoc::Reg(arg_gprs[first + 1])]);
+                    ngrn = first + 2;
                 } else {
                     ngrn = arg_gprs.len();
                     off = off.next_multiple_of(16);
@@ -306,6 +313,10 @@ pub fn plan_args_for_os(
             }
         }
     }
+    if sig.calling_conv == CallingConv::Tail && off > 0 {
+        // LLVM's `tailcc` callee pops its stack arguments; ours would not.
+        return Err(CodegenError::unsupported("`tail` stack arguments"));
+    }
     Ok(ArgPlan {
         args,
         stack_size: off.next_multiple_of(16),
@@ -313,6 +324,59 @@ pub fn plan_args_for_os(
         nsrn: nsrn.min(8) as u8,
         raw_stack_off: off,
     })
+}
+
+/// Assigns `CallingConv::PreserveNone` arguments. Integers of 32 bits and more take the first
+/// free register of [`preserve_none_arg_gprs`], narrower ones the first free of `x0..=x7`, as
+/// they fall through to LLVM's AAPCS64 rules. An `i128` is two integers, which may straddle
+/// registers and stack, `sret` is an ordinary argument, and stack slots are 8 bytes on every OS.
+fn plan_preserve_none(os: Os, sig: &Signature, arg_tys: &[TypeId]) -> Result<ArgPlan, CodegenError> {
+    if sig.variadic {
+        return Err(CodegenError::unsupported("variadic `preserve_none` function"));
+    }
+    let mut taken = PRegSet::empty();
+    let mut take = |from: &[PReg]| {
+        let free = from.iter().copied().find(|&r| !taken.contains(r));
+        free.inspect(|&r| taken.insert(r))
+    };
+    let mut off = 0u32;
+    let mut stack = |align: u32, size: u32| {
+        let at = off.next_multiple_of(align);
+        off = at + align.max(8);
+        ArgLoc::Stack { off: at, size }
+    };
+    let mut args = Vec::with_capacity(arg_tys.len());
+    for &ty in arg_tys {
+        args.push(match type_parts(ty)?.as_slice() {
+            [Part::Gpr] => {
+                let narrow = matches!(ty, TypeId::I1 | TypeId::I8 | TypeId::I16);
+                let from = if narrow { &ARG_GPRS[..] } else { preserve_none_arg_gprs(os) };
+                vec![take(from).map_or_else(|| stack(8, stack_size_align(ty).0), ArgLoc::Reg)]
+            }
+            [Part::Gpr, Part::Gpr] if ty == TypeId::I128 => {
+                let from = preserve_none_arg_gprs(os);
+                match (take(from), take(from)) {
+                    (Some(lo), Some(hi)) => vec![ArgLoc::Reg(lo), ArgLoc::Reg(hi)],
+                    (Some(lo), None) => vec![ArgLoc::Reg(lo), stack(8, 8)],
+                    _ => {
+                        let ArgLoc::Stack { off, .. } = stack(16, 16) else { unreachable!() };
+                        [off, off + 8].map(|off| ArgLoc::Stack { off, size: 8 }).to_vec()
+                    }
+                }
+            }
+            &[Part::Fp(size)] => {
+                let bytes = match size {
+                    FpSize::H => 2,
+                    FpSize::S => 4,
+                    FpSize::D => 8,
+                };
+                vec![take(&ARG_FPRS).map_or_else(|| stack(8, bytes), ArgLoc::Reg)]
+            }
+            [Part::Vec] => vec![take(&ARG_FPRS).map_or_else(|| stack(16, 16), ArgLoc::Reg)],
+            _ => return Err(CodegenError::unsupported(&format!("`preserve_none` argument of type {ty}"))),
+        });
+    }
+    Ok(ArgPlan { args, stack_size: off.next_multiple_of(16), ngrn: 0, nsrn: 0, raw_stack_off: off })
 }
 
 /// Return registers for each return value (per part).
@@ -384,8 +448,8 @@ mod tests {
         for os in [Os::MacOs, Os::Linux, Os::Windows] {
             let plan = plan_args_for_os(os, &sig, &params, params.len()).unwrap();
             // Standard AAPCS64: 9th and 10th integer args use 8-byte stack slots (not Darwin packed 1B/2B).
-            assert_eq!(plan.args[8], vec![ArgLoc::Stack { off: 0, size: 8 }]);
-            assert_eq!(plan.args[9], vec![ArgLoc::Stack { off: 8, size: 8 }]);
+            assert_eq!(plan.args[8], vec![ArgLoc::Stack { off: 0, size: 1 }]);
+            assert_eq!(plan.args[9], vec![ArgLoc::Stack { off: 8, size: 2 }]);
             assert_eq!(plan.stack_size, 16);
         }
 

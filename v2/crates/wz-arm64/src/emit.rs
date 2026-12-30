@@ -1146,7 +1146,7 @@ impl Emitter<'_> {
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
         if self.layout.needs_probe() {
-            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, chkstk, total);
+            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, self.layout.keep_x9, chkstk, total);
         } else if total > 0 {
             if total < 4096 {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, total as u16));

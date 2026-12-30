@@ -10,7 +10,6 @@
 
 use wz_ir::{AsmData, AsmOperandKind, GlobalRef, Inst, TypeId};
 use wz_regalloc::{Constraint, Operand, PReg, PRegSet, RegClass, VReg};
-use wz_target::Os;
 use crate::CodegenError;
 use crate::abi::{Part, type_parts};
 use crate::enc::{A64Inst, Gpr, Size, SysReg, VReg as PhysVReg, materialize_imm64, try_encode};
@@ -93,12 +92,12 @@ impl Lower<'_> {
             .get(inst.aux as usize)
             .cloned()
             .ok_or_else(|| CodegenError::new("wz-arm64: invalid InlineAsm index".into()))?;
-        let os = self.mi.m.target.os;
+        let x18_free = !self.mi.m.target.reserves_x18();
 
         let parsed_clobs = asm_late::parse_arm64_clobbers(
-            &asm.clobbers, os, self.call_clobber_set(), "inline asm",
+            &asm.clobbers, x18_free, self.call_clobber_set(), "inline asm",
         )?;
-        let (literal_gprs, literal_vecs) = asm_late::collect_template_literal_regs(&asm.template, os);
+        let (literal_gprs, literal_vecs) = asm_late::collect_template_literal_regs(&asm.template, x18_free);
         let mut explicit_fixed_gprs = PRegSet::empty();
         let mut explicit_fixed_vecs = PRegSet::empty();
         let mut fixed_vecs_used = PRegSet::empty();
@@ -112,7 +111,7 @@ impl Lower<'_> {
                 AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
             };
             if let Some(c) = cstr {
-                match parse_constraint(c, os) {
+                match parse_constraint(c, x18_free) {
                     Ok(ParsedConstraint::FixedGpr(p, _)) => { explicit_fixed_gprs.insert(p); }
                     Ok(ParsedConstraint::FixedVec(p, _)) => { explicit_fixed_vecs.insert(p); fixed_vecs_used.insert(p); }
                     _ => {}
@@ -145,7 +144,7 @@ impl Lower<'_> {
         for op in &asm.operands {
             match op {
                 AsmOperandKind::In { constraint, value } => {
-                    let parsed = parse_constraint(constraint, os)?;
+                    let parsed = parse_constraint(constraint, x18_free)?;
                     let expected_class = parsed.reg_class();
                     let in_v = self.asm_in_vreg(*value, expected_class, constraint)?;
                     let ty = self.ty(*value);
@@ -201,7 +200,7 @@ impl Lower<'_> {
                 AsmOperandKind::Out { constraint, ty }
                 | AsmOperandKind::LateOut { constraint, ty } => {
                     let is_late = matches!(op, AsmOperandKind::LateOut { .. });
-                    let parsed = parse_constraint(constraint, os)?;
+                    let parsed = parse_constraint(constraint, x18_free)?;
                     check_asm_out_type(*ty, parsed.reg_class(), constraint)?;
                     let (class, c, default_size, default_vm) = match parsed {
                         ParsedConstraint::AnyReg(cls) => (cls, Constraint::AnyReg, default_gpr_size(*ty), default_vec_mod(*ty)),
@@ -244,7 +243,7 @@ impl Lower<'_> {
                     out_ty,
                 } => {
                     let is_late = matches!(op, AsmOperandKind::InLateOut { .. });
-                    let parsed = parse_constraint(constraint, os)?;
+                    let parsed = parse_constraint(constraint, x18_free)?;
                     let expected_class = parsed.reg_class();
                     let in_v = self.asm_in_vreg(*in_value, expected_class, constraint)?;
                     check_asm_out_type(*out_ty, expected_class, constraint)?;
@@ -299,7 +298,7 @@ impl Lower<'_> {
         }
 
         asm_late::append_early_clobber_guards(
-            &mut self.vc, &mut o, os,
+            &mut self.vc, &mut o, x18_free,
             parsed_clobs.early_clobber_gprs, parsed_clobs.early_clobber_vecs,
             literal_gprs, literal_vecs, explicit_fixed_gprs, explicit_fixed_vecs,
         );
@@ -514,8 +513,8 @@ fn default_vec_mod(ty: TypeId) -> VecMod {
     }
 }
 
-fn is_allocatable_gpr(n: u8, _os: Os) -> bool {
-    matches!(n, 0..=15 | 19..=28)
+fn is_allocatable_gpr(n: u8, x18_free: bool) -> bool {
+    matches!(n, 0..=15 | 19..=28) || (n == 18 && x18_free)
 }
 
 fn parse_gpr_reg_name(s: &str) -> Option<(u8, Size)> {
@@ -547,7 +546,7 @@ fn parse_vec_reg_name(s: &str) -> Option<(u8, VecMod)> {
     (n <= 31).then_some((n, vm))
 }
 
-fn parse_constraint(raw: &str, os: Os) -> Result<ParsedConstraint, CodegenError> {
+fn parse_constraint(raw: &str, x18_free: bool) -> Result<ParsedConstraint, CodegenError> {
     let owned = raw.trim().to_ascii_lowercase();
     let norm = owned
         .strip_prefix("aarch64(")
@@ -564,7 +563,7 @@ fn parse_constraint(raw: &str, os: Os) -> Result<ParsedConstraint, CodegenError>
         if matches!(n, 16 | 17) {
             return Ok(ParsedConstraint::ScratchGpr(Gpr::new(n), sz));
         }
-        if !is_allocatable_gpr(n, os) {
+        if !is_allocatable_gpr(n, x18_free) {
             return Err(CodegenError::unsupported(&format!(
                 "inline asm reserved GPR constraint `{raw}`"
             )));
@@ -4481,17 +4480,17 @@ mod tests {
 
     #[test]
     fn aarch64_wrapped_constraints_and_block_comment_barriers() {
-        use super::{Os, ParsedConstraint, RegClass, parse_constraint, parse_template};
+        use super::{ParsedConstraint, RegClass, parse_constraint, parse_template};
         assert!(matches!(
-            parse_constraint("AArch64(reg)", Os::MacOs),
+            parse_constraint("AArch64(reg)", false),
             Ok(ParsedConstraint::AnyReg(RegClass::Gpr64))
         ));
         assert!(matches!(
-            parse_constraint("AArch64(vreg)", Os::MacOs),
+            parse_constraint("AArch64(vreg)", false),
             Ok(ParsedConstraint::AnyReg(RegClass::Vec128))
         ));
         assert!(matches!(
-            parse_constraint("AArch64(vreg_low16)", Os::MacOs),
+            parse_constraint("AArch64(vreg_low16)", false),
             Ok(ParsedConstraint::VRegLow16)
         ));
         assert!(parse_template("/*${0}*/", &[]).unwrap().0.is_empty());

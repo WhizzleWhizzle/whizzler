@@ -10,7 +10,8 @@
 //!   never holds a value across an instruction.
 //! - `x17`: emission scratch (large frame offsets, constants inside pseudo
 //!   instructions); never allocated and never used by allocator edits.
-//! - `x18`: platform register, never touched. `x29`/`x30`: frame pointer / link.
+//! - `x18`: platform register, or a temporary on Linux other than Android.
+//! - `x29`/`x30`: frame pointer / link.
 //! - `x19..=x28`: callee-saved.
 //! - `v0..=v7`, `v16..=v30`: caller-saved; `v31` is the allocator's FP scratch.
 //! - `v8..=v15`: callee-saved for their low 64 bits only. This backend only keeps
@@ -136,18 +137,19 @@ const ALL_CSR_VREGS: [u8; 32] = [
 ];
 
 /// GP argument registers of `CallingConv::PreserveNone`, in LLVM's order. Registers an ordinary
-/// call preserves come first, so arguments survive one without being saved. LLVM goes on to
-/// `x10..=x15`; here those stay free, because a stack probe in the prologue uses them.
-pub const PRESERVE_NONE_ARG_GPRS: [PReg; 17] = [
+/// call preserves come first, so arguments survive one without being saved.
+pub const PRESERVE_NONE_ARG_GPRS: [PReg; 24] = [
     px(20), px(21), px(22), px(23), px(24), px(25), px(26), px(27), px(28),
     px(0), px(1), px(2), px(3), px(4), px(5), px(6), px(7),
+    px(10), px(11), px(12), px(13), px(14), px(9), px(15),
 ];
 
-/// GP argument registers of `cc`, in the order arguments take them.
-pub const fn arg_gprs_for_cc(cc: CallingConv) -> &'static [PReg] {
-    match cc {
-        CallingConv::PreserveNone => &PRESERVE_NONE_ARG_GPRS,
-        _ => &ARG_GPRS,
+/// The registers of [`PRESERVE_NONE_ARG_GPRS`] that carry arguments on `os`.
+pub const fn preserve_none_arg_gprs(os: Os) -> &'static [PReg] {
+    match os {
+        // `__chkstk` takes the frame size in `x15`.
+        Os::Windows => PRESERVE_NONE_ARG_GPRS.split_at(23).0,
+        _ => &PRESERVE_NONE_ARG_GPRS,
     }
 }
 
@@ -186,7 +188,20 @@ pub fn callee_saved_reg_set_for_cc(cc: CallingConv) -> PRegSet {
     s
 }
 
-/// Builds the AArch64 allocation environment for `(os, cc)`.
+/// Builds the AArch64 allocation environment for a `cc` function on `os`. `x18_free` hands out
+/// `x18` as one more temporary; see [`wz_target::TargetSpec::reserves_x18`].
+pub fn env_for_function(os: Os, cc: CallingConv, x18_free: bool) -> MachineEnv {
+    let mut env = env_for_os_and_cc(os, cc);
+    if x18_free {
+        env.reserved.remove(px(18));
+        let gprs = &mut env.classes[RegClass::Gpr64.index()].preferred_caller_saved;
+        let before_x8 = gprs.iter().position(|&r| r == px(8)).unwrap_or(gprs.len());
+        gprs.insert(before_x8, px(18));
+    }
+    env
+}
+
+/// Builds the AArch64 allocation environment for `(os, cc)` with `x18` reserved.
 pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
     if cc == CallingConv::PreserveNone {
         let mut env = env_for_os(os);
@@ -305,10 +320,8 @@ pub fn apple_env() -> MachineEnv {
     env_for_os(Os::MacOs)
 }
 
-/// Builds the AArch64 allocation environment for `os`.
-///
-/// - On macOS (`AppleAapcs64`) and Windows ARM64, `x18` is platform-reserved and never allocated.
-/// - On Linux (`Aapcs64`) it is left alone too: Android keeps its shadow call stack there.
+/// Builds the AArch64 allocation environment for `os` with `x18` reserved, which is right
+/// everywhere; [`env_for_function`] frees it where the target allows.
 pub fn env_for_os(_os: Os) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
@@ -380,12 +393,13 @@ pub fn tlv_clobbers() -> PRegSet {
 /// - Bidirectional `pz(n) <-> pv(n)` aliases for `n = 0..=31` (`has_aliases = true`),
 ///   since architectural `vN` is the low 128 bits of `zN`.
 pub fn arm64_sve_env(os: Os) -> MachineEnv {
-    arm64_sve_env_for_cc(os, CallingConv::C)
+    arm64_sve_env_for_function(os, CallingConv::C, false)
 }
 
-/// Builds the AArch64 SVE allocation environment for `(os, cc)`.
-pub fn arm64_sve_env_for_cc(os: Os, cc: CallingConv) -> MachineEnv {
-    let mut env = env_for_os_and_cc(os, cc);
+/// Builds the AArch64 SVE allocation environment for `(os, cc)`; `x18_free` as in
+/// [`env_for_function`].
+pub fn arm64_sve_env_for_function(os: Os, cc: CallingConv, x18_free: bool) -> MachineEnv {
+    let mut env = env_for_function(os, cc, x18_free);
 
     // Scalable Z bank: prefer caller-saved `z24..=z30`, then argument regs `z7..=z0`.
     // `z8..=z23` are SVE PCS callee-saved; `z31` is scratch (aliases `pv(31)` scratch).

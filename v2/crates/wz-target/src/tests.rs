@@ -122,6 +122,18 @@ fn abi_object_format_and_unwind_derivation() {
 }
 
 #[test]
+fn android_triples_round_trip_and_reserve_x18() {
+    for triple in ["aarch64-linux-android", "x86_64-linux-android"] {
+        let target = TargetSpec::parse(triple).unwrap();
+        assert_eq!((target.os, target.abi), (Os::Linux, Abi::Android));
+        assert_eq!(target.to_string(), triple);
+        assert_eq!(target.object_format(), ObjectFormat::Elf);
+        assert!(target.reserves_x18() && !target.has_reliable_f128_math());
+    }
+    assert!(!TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap().reserves_x18());
+}
+
+#[test]
 fn opt_level_flags_and_parsing() {
     let levels = [
         (OptLevel::None, "-O0", "0", false, false, false),
