@@ -1013,26 +1013,33 @@ fn is_fn_scoped_use(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
     false
 }
 
+fn is_fn_body_internal_anon_const(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
+    let span = tcx.def_span(local_def_id).source_callsite();
+    let mut cur = local_def_id;
+    while let Some(parent) = tcx.opt_local_parent(cur) {
+        match tcx.def_kind(parent) {
+            DefKind::Closure | DefKind::SyntheticCoroutineBody => return true,
+            DefKind::Fn | DefKind::AssocFn => {
+                return tcx.hir_maybe_body_owned_by(parent).is_some_and(|b| {
+                    let bs = b.value.span;
+                    !bs.is_dummy() && !span.is_dummy() && span.lo() >= bs.lo() && span.hi() <= bs.hi()
+                });
+            }
+            DefKind::Mod => return false,
+            _ => cur = parent,
+        }
+    }
+    false
+}
+
 fn item_class_for_def(tcx: TyCtxt<'_>, local_def_id: LocalDefId, def_kind: DefKind) -> &'static str {
     match def_kind {
-        DefKind::Struct
-        | DefKind::Enum
-        | DefKind::Union
-        | DefKind::TyAlias
-        | DefKind::AssocTy
-        | DefKind::OpaqueTy
-        | DefKind::ForeignTy
-        | DefKind::Static { .. }
-        | DefKind::Const { .. }
-        | DefKind::AssocConst { .. }
-        | DefKind::AnonConst => ITEM_CLASS_LAYOUT,
+        DefKind::AnonConst if is_fn_body_internal_anon_const(tcx, local_def_id) => ITEM_CLASS_MONO,
+        DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias | DefKind::AssocTy
+        | DefKind::OpaqueTy | DefKind::ForeignTy | DefKind::Static { .. }
+        | DefKind::Const { .. } | DefKind::AssocConst { .. } | DefKind::AnonConst => ITEM_CLASS_LAYOUT,
         DefKind::Closure | DefKind::SyntheticCoroutineBody => ITEM_CLASS_MONO,
-        DefKind::Use
-            if !tcx.visibility(local_def_id).is_public()
-                && is_fn_scoped_use(tcx, local_def_id) =>
-        {
-            ITEM_CLASS_MONO
-        }
+        DefKind::Use if !tcx.visibility(local_def_id).is_public() && is_fn_scoped_use(tcx, local_def_id) => ITEM_CLASS_MONO,
         _ => ITEM_CLASS_SIG,
     }
 }
@@ -2063,6 +2070,7 @@ pub struct DeltaFastContext<'a> {
     pub preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
     pub pruned_files: Option<&'a HashSet<PathBuf>>,
     pub read_digests: Option<&'a HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
+    pub prefetched_artifact: Option<(&'a Path, u64, &'a str)>,
 }
 
 /// Memoizes `SourceFile::start_pos -> canonical PathBuf` so `fs::canonicalize` runs at
@@ -2394,11 +2402,9 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
         }
     }
 
+    // Under speculative body pruning, untouched bodies omit nested `ITEM_CLASS_MONO`
+    // items (closures, fn-scoped uses, body-internal `[x; N]` anon consts).
     if untouched_count + changed_in_baseline + dep_count != baseline.items.len() {
-        // Under speculative body pruning (`pruned_files.is_some()`), replacing function
-        // bodies in untouched files with `loop {}` omits nested `ITEM_CLASS_MONO` closures /
-        // coroutines inside those pruned bodies. Allow missing baseline keys ONLY when every
-        // absent key is `ITEM_CLASS_MONO`; any missing `sig:` or `layout:` item fails closed.
         let mut only_pruned_mono_missing = false;
         let mut missing_sample: Vec<String> = Vec::new();
         if pruned_files.is_some()
@@ -2427,10 +2433,7 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
             let detail = if missing_sample.is_empty() {
                 "one or more baseline items were removed since baseline".to_string()
             } else {
-                format!(
-                    "one or more baseline items were removed since baseline: {}",
-                    missing_sample.join(", ")
-                )
+                format!("one or more baseline items were removed since baseline: {}", missing_sample.join(", "))
             };
             return Err(DeltaFallbackReason::SignatureChanged(detail));
         }
@@ -3097,39 +3100,12 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         }
     };
 
-    // For `.rlib` crates, verify the exact BLAKE3 identity recorded at baseline. When Cargo
-    // itself invokes a warm rebuild, it removes the `.rlib` before spawning `rustc` (the
-    // driver restores it from `<leaf>.whizzler-base-rlib` after `delta_hit`); verify that
-    // backup copy against the recorded `(size, blake3)` when `delta_rlib` is absent.
-    // Executables are patched in place between consecutive edits while `hotedit` guards
-    // snapshot integrity (`image.snap` + inode stamp) and deletes `.whizzler-abi` before
-    // every full executable rebuild.
-    if delta_rlib.extension().is_some_and(|e| e == "rlib") {
-        let verified = if delta_rlib.exists() {
-            baseline.verify_artifacts()
-        } else {
-            let base_copy = driver_sidecar_path(delta_rlib, "whizzler-base-rlib");
-            match baseline.artifacts.as_slice() {
-                [recorded] => hash_file(&base_copy).and_then(|(sz, digest)| {
-                    if sz == recorded.size && digest == recorded.blake3 {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "baseline copy `{}` does not match recorded rlib digest",
-                            base_copy.display()
-                        ))
-                    }
-                }),
-                _ => Err("driver ABI baseline missing recorded rlib identity".to_string()),
-            }
-        };
-        verified.map_err(|e| {
-            DeltaFallbackReason::BaselineUnavailable(format!(
-                "driver ABI sidecar `{}` is stale ({e})",
-                abi_path.display()
-            ))
-        })?;
-    }
+    crate::fast_delta::verify_driver_rlib_artifact(
+        delta_rlib,
+        &abi_path,
+        baseline,
+        fast_ctx.prefetched_artifact,
+    )?;
 
     let changed = canonicalize_changed_set(changed_files);
     let crate_name = tcx.crate_name(LOCAL_CRATE).as_str().to_string();

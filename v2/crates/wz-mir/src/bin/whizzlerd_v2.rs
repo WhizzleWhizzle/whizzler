@@ -75,15 +75,14 @@ use rustc_middle::ty::TyCtxt;
 
 use rustc_codegen_whizzler_v2::delta_compile::{
     DELTA_OBJECT_FILENAME, DRIVER_ABI_SUFFIX, DRIVER_DELTA_OBJ_SUFFIX, DRIVER_DELTA_ROOTS_SUFFIX,
-    DRIVER_INPUTS_SUFFIX, DeltaAbiFingerprint, DeltaFallbackReason, DeltaFastContext,
-    PendingDriverBaseline, compile_driver_rlib_delta_with_context,
-    compile_hotpatch_direct_with_context, compute_crate_abi_fingerprint, delta_abi_sidecar_path,
-    driver_sidecar_path, invalidate_delta_abi_baseline, invalidate_delta_abi_sidecar,
-    resolve_hotpatch_sidecar_path, try_compile_delta_with_context,
+    DRIVER_INPUTS_SUFFIX, DeltaAbiFingerprint, DeltaFallbackReason, PendingDriverBaseline,
+    compute_crate_abi_fingerprint, delta_abi_sidecar_path, driver_sidecar_path,
+    invalidate_delta_abi_baseline, invalidate_delta_abi_sidecar, resolve_hotpatch_sidecar_path,
 };
-use rustc_codegen_whizzler_v2::pruning_loader::{
-    PrunedPathsSink, ReadDigestsSink, make_pruning_file_loader_with_digests,
-    make_speculative_pruning_file_loader_with_digests,
+use rustc_codegen_whizzler_v2::pruning_loader::{PrunedPathsSink, ReadDigestsSink};
+use rustc_codegen_whizzler_v2::fast_delta::{
+    ArtifactHashPrefetch, DaemonDeltaRequest, build_daemon_file_loader, dispatch_daemon_delta,
+    plan_speculative_delta, run_after_expansion_fast_delta,
 };
 use rustc_codegen_whizzler_v2::driver::{
     PostCodegenHookGuard, WzBackendEnv, clear_post_codegen_tcx_hook, publish_mono_cache_force,
@@ -1742,6 +1741,8 @@ struct DaemonCallbacks<'a> {
     prewarm: bool,
     prune_untouched: bool,
     speculative_pruning: bool,
+    after_expansion_fast_delta: bool,
+    cwd: Option<PathBuf>,
     preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
     skip_prune_files: &'a HashSet<PathBuf>,
     pruned_paths: Option<PrunedPathsSink>,
@@ -1752,16 +1753,13 @@ struct DaemonCallbacks<'a> {
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
     live_patch: bool,
+    live_base_prefetch: Option<&'a rustc_codegen_whizzler_v2::live_patch::BasePrefetch>,
+    rlib_prefetch: Option<&'a ArtifactHashPrefetch>,
     patch_trace: &'a rustc_codegen_whizzler_v2::live_patch::PatchTrace,
     delta_hit: bool,
-    /// Pending `(working_dir, finalized_dir)` Cargo incremental session to finalize once
-    /// `compiler_entrypoint` finishes `tcx.finish()` after a `delta_hit` stops before codegen.
     pending_incr_finalize: Option<(PathBuf, PathBuf)>,
-    /// Why the attempted delta fell back (reported as `delta_fallback`).
     delta_fallback: Option<DeltaFallbackReason>,
     delta_error: Option<String>,
-    /// Baselines captured inside `WzCodegenBackend::codegen_crate` after `.rmeta` emission
-    /// and CGU dispatch so baseline fingerprinting never blocks Cargo pipelining.
     captured_baselines: Arc<Mutex<CapturedBaselines>>,
 }
 
@@ -1894,79 +1892,24 @@ impl DaemonCallbacks<'_> {
         paths
     }
 
-    /// Attempts the delta path this request asks for. `Ok` is a verified hit;
-    /// `Err(None)` means the request asks for no delta (no changed files, or neither a
-    /// delta dir nor both hot-patch paths); `Err(Some(reason))` is a fail-closed miss.
     fn attempt_delta<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Result<(), Option<DeltaFallbackReason>> {
-        let pruned_snapshot = self
-            .pruned_paths
-            .as_ref()
-            .map(|sink| sink.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let read_digests_snapshot = self
-            .read_digests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let fast_ctx = DeltaFastContext {
-            preloaded_baseline: self.preloaded_baseline,
-            pruned_files: pruned_snapshot.as_ref(),
-            read_digests: (!read_digests_snapshot.is_empty()).then_some(&read_digests_snapshot),
-        };
-        // Direct hot-patch or Phase 1 live-patch mode when both base and out_obj are supplied.
-        if !self.changed_files.is_empty()
-            && let (Some(base), Some(out_obj)) = (&self.hotpatch_base, &self.hotpatch_out)
-        {
-            if self.live_patch {
-                return rustc_codegen_whizzler_v2::live_patch::compile_live_patch_traced(
-                    tcx, base, &self.changed_files, out_obj, fast_ctx, self.patch_trace,
-                ).map(drop).map_err(Some);
-            }
-            return compile_hotpatch_direct_with_context(
-                tcx,
-                base,
-                &self.changed_files,
-                out_obj,
-                fast_ctx,
-            )
-            .map(drop)
-            .map_err(Some);
-        }
-        // Resident delta object mode.
-        if !self.changed_files.is_empty()
-            && let Some(delta_dir) = &self.delta_dir
-        {
-            return try_compile_delta_with_context(
-                tcx,
-                delta_dir,
-                &self.changed_files,
-                self.hotpatch_base.as_deref(),
-                fast_ctx,
-            )
-            .map(drop)
-            .map_err(Some);
-        }
-        // Driver-orchestrated `delta_rlib` mode (`hotedit` with explicit `changed_files`,
-        // or warm Cargo incremental rlib rebuild with an existing `.whizzler-abi` sidecar).
-        if let Some(artifact) = &self.delta_rlib
-            && self.delta_dir.is_none()
-            && self.hotpatch_out.is_none()
-            && self.hotpatch_base.is_none()
-        {
-            let warm_rlib = self.changed_files.is_empty()
-                && artifact.extension().is_some_and(|e| e == "rlib")
-                && driver_sidecar_path(artifact, DRIVER_ABI_SUFFIX).is_file();
-            if !self.changed_files.is_empty() || warm_rlib {
-                return compile_driver_rlib_delta_with_context(
-                    tcx,
-                    artifact,
-                    &self.changed_files,
-                    fast_ctx,
-                )
-                .map(drop)
-                .map_err(Some);
-            }
-        }
-        Err(None)
+        dispatch_daemon_delta(
+            tcx,
+            &DaemonDeltaRequest {
+                preloaded_baseline: self.preloaded_baseline,
+                pruned_paths: self.pruned_paths.as_ref(),
+                read_digests: &self.read_digests,
+                changed_files: &self.changed_files,
+                delta_dir: self.delta_dir.as_deref(),
+                delta_rlib: self.delta_rlib.as_deref(),
+                hotpatch_base: self.hotpatch_base.as_deref(),
+                hotpatch_out: self.hotpatch_out.as_deref(),
+                live_patch: self.live_patch,
+                live_base_prefetch: self.live_base_prefetch,
+                rlib_prefetch: self.rlib_prefetch,
+                patch_trace: self.patch_trace,
+            },
+        )
     }
 
     /// The ONLY way `after_analysis` lets a full compile proceed. Invalidates each
@@ -2019,27 +1962,36 @@ impl Callbacks for DaemonCallbacks<'_> {
             config.opts.cg.codegen_units = Some(16);
         }
         if !self.prewarm {
-            if self.speculative_pruning
-                && let Some(sink) = &self.pruned_paths
-            {
-                config.file_loader = Some(make_speculative_pruning_file_loader_with_digests(
-                    &self.changed_files,
-                    self.skip_prune_files,
-                    Arc::clone(sink),
-                    Arc::clone(&self.read_digests),
-                ));
-            } else if self.prune_untouched || !self.changed_files.is_empty() {
-                // Attach `PruningFileLoader` lazily: only when `prune_untouched` or
-                // `changed_files` is requested (hot-edit / delta workloads or unpruned
-                // retries). Normal cold builds send neither, saving up to 32 MiB of
-                // `SourceVault` RAM and `canonicalize`/`to_owned` overhead per worker
-                // while keeping every artifact, metadata, and ABI baseline byte-identical.
-                config.file_loader = Some(make_pruning_file_loader_with_digests(
-                    &self.changed_files,
-                    Arc::clone(&self.read_digests),
-                ));
-            }
+            config.file_loader = build_daemon_file_loader(
+                self.after_expansion_fast_delta,
+                self.speculative_pruning,
+                self.prune_untouched,
+                &self.changed_files,
+                self.skip_prune_files,
+                self.pruned_paths.as_ref(),
+                &self.read_digests,
+            );
         }
+    }
+
+    fn after_expansion<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        if !self.after_expansion_fast_delta {
+            return Compilation::Continue;
+        }
+        let (mut hit, mut fallback) = (false, None);
+        let res = run_after_expansion_fast_delta(
+            tcx,
+            self.cwd.as_deref(),
+            &self.changed_files,
+            self.pruned_paths.as_ref(),
+            self.delta_rlib.as_deref().or(self.hotpatch_base.as_deref()),
+            &mut hit,
+            &mut fallback,
+            |t| self.attempt_delta(t),
+        );
+        self.delta_hit = hit;
+        self.delta_fallback = fallback;
+        res
     }
 
     fn after_analysis<'tcx>(
@@ -2834,22 +2786,23 @@ fn execute_compile_request(
         && crate_root_rs.is_some()
         && args_allow_speculative_pruning(&rustc_args)
         && !rustc_codegen_whizzler_v2::live_patch::needs_full_callers(req.live_patch, &req.env);
-    let mut skip_prune_files: HashSet<PathBuf> = if speculative_pruning
-        && let Some(ref base) = preloaded_baseline
-    {
-        base.inline_callee_files.iter().map(PathBuf::from).collect()
-    } else {
-        HashSet::new()
-    };
-    if speculative_pruning
-        && let Some(ref root_rs) = crate_root_rs
-    {
-        // Never inject file-wide `#![allow(...)]` into the crate root module.
-        if let Ok(canon) = fs::canonicalize(root_rs) {
-            skip_prune_files.insert(canon);
-        }
-        skip_prune_files.insert(root_rs.clone());
-    }
+    let spec_plan = plan_speculative_delta(
+        speculative_pruning,
+        &rustc_args,
+        preloaded_baseline.as_deref(),
+        crate_root_rs.as_deref(),
+    );
+    let after_expansion_fast_delta = spec_plan.after_expansion_fast_delta;
+    let skip_prune_files = spec_plan.skip_prune_files;
+    let live_base_prefetch = req
+        .live_patch
+        .then(|| req.hotpatch_base.as_deref())
+        .flatten()
+        .map(rustc_codegen_whizzler_v2::live_patch::BasePrefetch::spawn);
+    let rlib_prefetch = (!req.live_patch && !req.prewarm && preloaded_baseline.is_some())
+        .then(|| req.delta_rlib.as_deref())
+        .flatten()
+        .and_then(ArtifactHashPrefetch::spawn_for_delta_rlib);
 
     let preloaded_ref = preloaded_baseline.as_deref();
     let run_once = |speculative: bool, live_sink: Option<LiveFrameSink>| {
@@ -2859,6 +2812,8 @@ fn execute_compile_request(
             prewarm: req.prewarm,
             prune_untouched: req.prune_untouched,
             speculative_pruning: speculative,
+            after_expansion_fast_delta: speculative && after_expansion_fast_delta,
+            cwd: req.cwd.clone(),
             preloaded_baseline: preloaded_ref,
             skip_prune_files: &skip_prune_files,
             pruned_paths,
@@ -2869,6 +2824,8 @@ fn execute_compile_request(
             hotpatch_base: req.hotpatch_base.clone(),
             hotpatch_out: req.hotpatch_out.clone(),
             live_patch: req.live_patch,
+            live_base_prefetch: live_base_prefetch.as_ref(),
+            rlib_prefetch: rlib_prefetch.as_ref(),
             patch_trace: &patch_trace,
             delta_hit: false,
             pending_incr_finalize: None,

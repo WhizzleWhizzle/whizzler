@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
 use crate::rustcwrap::depinfo::WORKSPACE_ALIAS;
 use crate::splice::image::sidecar;
 use crate::toolfacts::cargo_layout::canonical_clean;
@@ -53,66 +51,425 @@ pub struct TestGraph {
     pub global_fallback_reason: Option<String>,
 }
 
-fn str_list(v: Option<&Value>, f: &str) -> Result<Vec<String>, GraphError> {
-    let a = v
-        .and_then(Value::as_array)
-        .ok_or_else(|| GraphError::Corrupt(format!("missing `{f}`")))?;
-    a.iter()
-        .map(|i| {
-            i.as_str()
-                .map(str::to_string)
-                .ok_or_else(|| GraphError::Corrupt(format!("bad `{f}`")))
-        })
-        .collect()
+struct JsonScanner<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    i: usize,
 }
 
-fn str_map(v: Option<&Value>, f: &str) -> Result<BTreeMap<String, Vec<String>>, GraphError> {
-    let o = v
-        .and_then(Value::as_object)
-        .ok_or_else(|| GraphError::Corrupt(format!("missing `{f}`")))?;
-    o.iter()
-        .map(|(k, val)| Ok((k.clone(), str_list(Some(val), f)?)))
-        .collect()
+impl<'a> JsonScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, b: src.as_bytes(), i: 0 }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while let Some(&c) = self.b.get(self.i) {
+            if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.i).copied()
+    }
+
+    #[inline]
+    fn expect(&mut self, expected: u8) -> Result<(), GraphError> {
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&expected) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(GraphError::Corrupt(format!("expected `{}`", expected as char)))
+        }
+    }
+
+    fn scan_str_raw(&mut self) -> Result<(usize, usize, bool), GraphError> {
+        self.skip_ws();
+        if self.b.get(self.i) != Some(&b'"') {
+            return Err(GraphError::Corrupt("expected string".into()));
+        }
+        let qs = self.i;
+        self.i += 1;
+        let mut escaped = false;
+        while let Some(&c) = self.b.get(self.i) {
+            if c == b'"' {
+                let qe = self.i;
+                self.i += 1;
+                return Ok((qs, qe, escaped));
+            }
+            if c == b'\\' {
+                escaped = true;
+                self.i += 2;
+                if self.i > self.b.len() {
+                    return Err(GraphError::Corrupt("truncated string escape".into()));
+                }
+                continue;
+            }
+            if c < 0x20 {
+                return Err(GraphError::Corrupt("unescaped control char".into()));
+            }
+            self.i += 1;
+        }
+        Err(GraphError::Corrupt("unterminated string".into()))
+    }
+
+    fn parse_string(&mut self) -> Result<String, GraphError> {
+        let (qs, qe, escaped) = self.scan_str_raw()?;
+        if !escaped {
+            Ok(self.src[qs + 1..qe].to_string())
+        } else {
+            serde_json::from_str::<String>(&self.src[qs..=qe])
+                .map_err(|e| GraphError::Corrupt(e.to_string()))
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, GraphError> {
+        self.skip_ws();
+        let start = self.i;
+        while let Some(&c) = self.b.get(self.i) {
+            if c.is_ascii_digit() {
+                self.i += 1;
+            } else {
+                break;
+            }
+        }
+        if self.i == start {
+            return Err(GraphError::Corrupt("missing version".into()));
+        }
+        self.src[start..self.i]
+            .parse::<u64>()
+            .map_err(|_| GraphError::Corrupt("missing version".into()))
+    }
+
+    fn parse_str_list(&mut self, f: &str) -> Result<Vec<String>, GraphError> {
+        self.expect(b'[')
+            .map_err(|_| GraphError::Corrupt(format!("missing `{f}`")))?;
+        let mut out = Vec::new();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            out.push(
+                self.parse_string()
+                    .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?,
+            );
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                _ => return Err(GraphError::Corrupt(format!("bad `{f}`"))),
+            }
+        }
+    }
+
+    fn skip_str_list(&mut self, f: &str) -> Result<(), GraphError> {
+        self.expect(b'[')
+            .map_err(|_| GraphError::Corrupt(format!("missing `{f}`")))?;
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(());
+        }
+        loop {
+            let (qs, qe, escaped) = self
+                .scan_str_raw()
+                .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?;
+            if escaped {
+                serde_json::from_str::<String>(&self.src[qs..=qe])
+                    .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?;
+            }
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                _ => return Err(GraphError::Corrupt(format!("bad `{f}`"))),
+            }
+        }
+    }
+
+    fn parse_str_map(
+        &mut self,
+        f: &str,
+        keep_keys: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Vec<String>>, GraphError> {
+        self.expect(b'{')
+            .map_err(|_| GraphError::Corrupt(format!("missing `{f}`")))?;
+        let mut out = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(out);
+        }
+        loop {
+            let (qs, qe, escaped) = self
+                .scan_str_raw()
+                .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?;
+            self.expect(b':')
+                .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?;
+            let key_opt = match keep_keys {
+                None => {
+                    let k = if !escaped {
+                        self.src[qs + 1..qe].to_string()
+                    } else {
+                        serde_json::from_str::<String>(&self.src[qs..=qe])
+                            .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?
+                    };
+                    Some(k)
+                }
+                Some(filter) => {
+                    if !escaped {
+                        let slice = &self.src[qs + 1..qe];
+                        filter.contains(slice).then(|| slice.to_string())
+                    } else {
+                        let k = serde_json::from_str::<String>(&self.src[qs..=qe])
+                            .map_err(|_| GraphError::Corrupt(format!("bad `{f}`")))?;
+                        filter.contains(&k).then_some(k)
+                    }
+                }
+            };
+            if let Some(k) = key_opt {
+                out.insert(k, self.parse_str_list(f)?);
+            } else {
+                self.skip_str_list(f)?;
+            }
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                _ => return Err(GraphError::Corrupt(format!("bad `{f}`"))),
+            }
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), GraphError> {
+        if depth > 64 {
+            return Err(GraphError::Corrupt("nesting too deep".into()));
+        }
+        match self.peek() {
+            Some(b'"') => {
+                let (qs, qe, escaped) = self.scan_str_raw()?;
+                if escaped {
+                    serde_json::from_str::<String>(&self.src[qs..=qe])
+                        .map_err(|e| GraphError::Corrupt(e.to_string()))?;
+                }
+                Ok(())
+            }
+            Some(b'{') => {
+                self.i += 1;
+                if self.peek() == Some(b'}') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect(b':')?;
+                    self.skip_value(depth + 1)?;
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(GraphError::Corrupt("bad object".into())),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.i += 1;
+                if self.peek() == Some(b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    match self.peek() {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(GraphError::Corrupt("bad array".into())),
+                    }
+                }
+            }
+            Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                self.i += 4;
+                Ok(())
+            }
+            Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                self.i += 5;
+                Ok(())
+            }
+            Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                self.i += 4;
+                Ok(())
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.i;
+                while let Some(&c) = self.b.get(self.i) {
+                    if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.' | b'e' | b'E') {
+                        self.i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                serde_json::from_str::<serde_json::Number>(&self.src[start..self.i])
+                    .map(|_| ())
+                    .map_err(|e| GraphError::Corrupt(e.to_string()))
+            }
+            _ => Err(GraphError::Corrupt("unexpected JSON token".into())),
+        }
+    }
+}
+
+fn candidate_def_keys(crate_name: &str, changed_symbols: &[String]) -> BTreeSet<String> {
+    let pfx = format!("{crate_name}::");
+    let mut keys = BTreeSet::new();
+    let mut add = |k: &str| {
+        keys.insert(k.to_string());
+        keys.insert(format!("{pfx}{k}"));
+        if let Some(bare) = k.strip_prefix(&pfx) {
+            keys.insert(bare.to_string());
+        }
+    };
+    for sym in changed_symbols {
+        if sym.contains("::") {
+            add(sym);
+        }
+        if let Some(d) = demangle_legacy_path(sym) {
+            add(&d);
+        }
+        if let Some(d) = demangle_v0_path(sym) {
+            add(&d);
+        }
+    }
+    keys
 }
 
 impl TestGraph {
     pub fn parse(text: &str) -> Result<Self, GraphError> {
-        let doc: Value = serde_json::from_str(text).map_err(|e| GraphError::Corrupt(e.to_string()))?;
-        let o = doc
-            .as_object()
-            .ok_or_else(|| GraphError::Corrupt("root not object".into()))?;
-        let version = o
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| GraphError::Corrupt("missing version".into()))?;
+        Self::parse_for_symbols(text, None)
+    }
+
+    fn parse_for_symbols(
+        text: &str,
+        changed_symbols: Option<&[String]>,
+    ) -> Result<Self, GraphError> {
+        let mut sc = JsonScanner::new(text);
+        if sc.peek() != Some(b'{') {
+            return Err(GraphError::Corrupt("root not object".into()));
+        }
+        sc.i += 1;
+        let mut version: Option<u64> = None;
+        let mut crate_name: Option<String> = None;
+        let mut global_fallback_reason: Option<String> = None;
+        let mut all_tests: Option<Vec<String>> = None;
+        let mut always_run: Option<Vec<String>> = None;
+        let mut file_to_tests: Option<BTreeMap<String, Vec<String>>> = None;
+        let mut def_to_tests: Option<BTreeMap<String, Vec<String>>> = None;
+
+        if sc.peek() != Some(b'}') {
+            loop {
+                let key = sc.parse_string()?;
+                sc.expect(b':')?;
+                match key.as_str() {
+                    "version" => version = Some(sc.parse_u64()?),
+                    "crate_name" => {
+                        let s = sc
+                            .parse_string()
+                            .map_err(|_| GraphError::Corrupt("missing crate_name".into()))?;
+                        if s.is_empty() {
+                            return Err(GraphError::Corrupt("missing crate_name".into()));
+                        }
+                        crate_name = Some(s);
+                    }
+                    "global_fallback_reason" => match sc.peek() {
+                        Some(b'n') if sc.b[sc.i..].starts_with(b"null") => {
+                            sc.i += 4;
+                            global_fallback_reason = None;
+                        }
+                        Some(b'"') => global_fallback_reason = Some(sc.parse_string()?),
+                        _ => return Err(GraphError::Corrupt("bad global_fallback_reason".into())),
+                    },
+                    "all_tests" => all_tests = Some(sc.parse_str_list("all_tests")?),
+                    "always_run" => always_run = Some(sc.parse_str_list("always_run")?),
+                    "file_to_tests" => file_to_tests = Some(sc.parse_str_map("file_to_tests", None)?),
+                    "def_to_tests" => {
+                        let filter = changed_symbols.and_then(|syms| {
+                            if syms.is_empty() {
+                                Some(BTreeSet::new())
+                            } else {
+                                crate_name.as_deref().map(|cn| candidate_def_keys(cn, syms))
+                            }
+                        });
+                        def_to_tests = Some(sc.parse_str_map("def_to_tests", filter.as_ref())?);
+                    }
+                    _ => sc.skip_value(0)?,
+                }
+                match sc.peek() {
+                    Some(b',') => sc.i += 1,
+                    Some(b'}') => {
+                        sc.i += 1;
+                        break;
+                    }
+                    _ => return Err(GraphError::Corrupt("expected `,` or `}`".into())),
+                }
+            }
+        } else {
+            sc.i += 1;
+        }
+        sc.skip_ws();
+        if sc.i != sc.b.len() {
+            return Err(GraphError::Corrupt("trailing characters".into()));
+        }
+        let version = version.ok_or_else(|| GraphError::Corrupt("missing version".into()))?;
         if version != TESTGRAPH_VERSION {
             return Err(GraphError::Corrupt(format!("version {version}")));
         }
-        let crate_name = o
-            .get("crate_name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| GraphError::Corrupt("missing crate_name".into()))?
-            .to_string();
-        let global_fallback_reason = match o.get("global_fallback_reason") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            _ => return Err(GraphError::Corrupt("bad global_fallback_reason".into())),
-        };
         Ok(Self {
             version,
-            crate_name,
+            crate_name: crate_name
+                .ok_or_else(|| GraphError::Corrupt("missing crate_name".into()))?,
             global_fallback_reason,
-            all_tests: str_list(o.get("all_tests"), "all_tests")?,
-            always_run: str_list(o.get("always_run"), "always_run")?,
-            file_to_tests: str_map(o.get("file_to_tests"), "file_to_tests")?,
-            def_to_tests: str_map(o.get("def_to_tests"), "def_to_tests")?,
+            all_tests: all_tests
+                .ok_or_else(|| GraphError::Corrupt("missing `all_tests`".into()))?,
+            always_run: always_run
+                .ok_or_else(|| GraphError::Corrupt("missing `always_run`".into()))?,
+            file_to_tests: file_to_tests
+                .ok_or_else(|| GraphError::Corrupt("missing `file_to_tests`".into()))?,
+            def_to_tests: def_to_tests
+                .ok_or_else(|| GraphError::Corrupt("missing `def_to_tests`".into()))?,
         })
     }
 
     pub fn load_for_binary(test_binary: &Path) -> Result<Self, GraphError> {
         match std::fs::read_to_string(testgraph_path(test_binary)) {
             Ok(t) => Self::parse(&t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GraphError::Missing),
+            Err(e) => Err(GraphError::Corrupt(e.to_string())),
+        }
+    }
+
+    /// Loads `<test_binary>.whizzler-testgraph`, skipping heap allocation for unrelated
+    /// `def_to_tests` entries while still strictly validating every JSON token.
+    pub fn load_for_selection(
+        test_binary: &Path,
+        changed_symbols: &[String],
+    ) -> Result<Self, GraphError> {
+        match std::fs::read_to_string(testgraph_path(test_binary)) {
+            Ok(t) => Self::parse_for_symbols(&t, Some(changed_symbols)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(GraphError::Missing),
             Err(e) => Err(GraphError::Corrupt(e.to_string())),
         }
@@ -487,5 +844,43 @@ pub fn select_tests(graph: Result<&TestGraph, &GraphError>, input: &SelectionInp
     TestSelection::Scoped {
         tests: selected.into_iter().collect(),
         total,
+    }
+}
+
+#[cfg(test)]
+mod streaming_parse_tests {
+    use super::*;
+
+    #[test]
+    fn filtered_streaming_load_matches_full_parse_for_symbols_files_and_corrupt_json() {
+        let json = r#"{
+            "version": 1,
+            "crate_name": "demo",
+            "all_tests": ["t_a", "t_b", "t_c"],
+            "always_run": [],
+            "file_to_tests": {"/ws/src/a.rs": ["t_a"], "/ws/src/b.rs": ["t_b"]},
+            "def_to_tests": {
+                "demo::fn_a": ["t_a"],
+                "demo::fn_b": ["t_b"],
+                "demo::escaped_\"k\"": ["t_c"]
+            },
+            "global_fallback_reason": null
+        }"#;
+        let full = TestGraph::parse(json).expect("full parse");
+        let syms = vec!["demo::fn_a".to_string()];
+        let filtered = TestGraph::parse_for_symbols(json, Some(&syms)).expect("filtered parse");
+        assert_eq!(filtered.def_to_tests.len(), 1);
+        assert_eq!(filtered.def_to_tests["demo::fn_a"], vec!["t_a"]);
+
+        let input = SelectionInput {
+            changed_files: vec![PathBuf::from("/ws/src/a.rs")],
+            changed_symbols: syms,
+            ..SelectionInput::default()
+        };
+        assert_eq!(select_tests(Ok(&filtered), &input), select_tests(Ok(&full), &input));
+
+        // Corrupt unselected entry in `def_to_tests` is still rejected fail-closed.
+        let bad = json.replace(r#""demo::fn_b": ["t_b"]"#, r#""demo::fn_b": [123]"#);
+        assert!(TestGraph::parse_for_symbols(&bad, Some(&["demo::fn_a".to_string()])).is_err());
     }
 }

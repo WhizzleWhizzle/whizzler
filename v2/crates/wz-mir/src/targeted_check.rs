@@ -30,7 +30,7 @@ use wz_runtime::driver_contract::pruned_incremental_dir;
 use crate::driver::WzCodegenBackend;
 use crate::pruning_loader::{PrunedPathsSink, make_pruning_file_loader};
 use crate::targeted_prune::{
-    crate_root_has_pruning_sensitive_deny, file_has_pruning_sensitive_lint_attr,
+    crate_root_has_pruning_sensitive_deny, file_has_cross_file_pruning_lint_attr,
     make_targeted_check_file_loader_with_sink,
 };
 
@@ -95,6 +95,11 @@ fn req_env_enables_bootstrap(env: &HashMap<String, String>) -> bool {
 
 fn is_pruning_sensitive_deny_lint(raw: &str) -> bool {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    if let Some((tool, _)) = norm.split_once("::")
+        && matches!(tool, "clippy" | "rustdoc")
+    {
+        return false;
+    }
     let bare = norm.rsplit("::").next().unwrap_or(norm.as_str());
     matches!(
         bare,
@@ -115,6 +120,33 @@ fn is_pruning_sensitive_deny_lint(raw: &str) -> bool {
             | "unused_qualifications"
             | "unfulfilled_lint_expectations"
     )
+}
+
+/// Returns the first crate-wide `-D`/`-F`/`--deny`/`--forbid` pruning-sensitive lint in `args`.
+pub fn args_deny_pruning_sensitive_lint(args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        let deny_lint = if matches!(arg, "-D" | "-F" | "--deny" | "--forbid") {
+            let v = args.get(i + 1).map(String::as_str);
+            i += 2;
+            v
+        } else {
+            i += 1;
+            arg.strip_prefix("-D")
+                .or_else(|| arg.strip_prefix("-F"))
+                .or_else(|| arg.strip_prefix("--deny="))
+                .or_else(|| arg.strip_prefix("--forbid="))
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(lint) = deny_lint && is_pruning_sensitive_deny_lint(lint) {
+            return Some(lint.to_string());
+        }
+    }
+    None
 }
 
 fn resolve_session_path(cwd: Option<&Path>, raw: &Path) -> PathBuf {
@@ -466,257 +498,290 @@ impl TargetedCheckCallbacks {
     }
 
     fn run_after_expansion<'tcx>(&mut self, tcx: TyCtxt<'tcx>) {
-        // Check pruning-sensitive lint attributes across ALL loaded LOCAL_CRATE files
-        // (both dirty and untouched, outer and inner `#[deny]`/`#[forbid]`/`#[expect]`)
-        // BEFORE inspecting `tcx.dcx().has_errors()`, so cross-file dead_code/unused/expect
-        // rules always fail closed to Cargo with zero false greens.
-        let changed_set: HashSet<PathBuf> = self.changed_files.iter().cloned().collect();
         let pruned_set = self.pruned_paths_snapshot();
-        let sm = tcx.sess.source_map();
-        for sf in sm.files().iter() {
-            if sf.cnum != LOCAL_CRATE {
-                continue;
+        match verify_dirty_files_after_expansion(
+            tcx,
+            self.cwd.as_deref(),
+            &self.changed_files,
+            &pruned_set,
+            &mut self.checking_dirty,
+            &mut self.early_errors,
+        ) {
+            Ok(had_errors) => {
+                self.had_errors = had_errors;
+                self.after_expansion_completed = true;
             }
-            let Some(src) = sf.src.as_deref() else { continue };
-            if let Some(lint) = file_has_pruning_sensitive_lint_attr(src) {
-                self.fallback_reason = Some(format!(
-                    "targeted_check: crate file has pruning-sensitive lint attr ({lint})"
-                ));
-                return;
-            }
-        }
-
-        if tcx.dcx().has_errors().is_some() {
-            self.early_errors = true;
-            return;
-        }
-        if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
-            self.fallback_reason = Some("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string());
-            return;
-        }
-
-        let interest_names: HashSet<&OsStr> = changed_set
-            .iter()
-            .chain(pruned_set.iter())
-            .filter_map(|p| p.file_name())
-            .collect();
-
-        let mut sf_is_dirty: FxHashMap<BytePos, bool> = FxHashMap::default();
-        let mut sf_is_pruned: FxHashMap<BytePos, bool> = FxHashMap::default();
-        let mut mapped_changed: HashSet<PathBuf> = HashSet::with_capacity(changed_set.len());
-        for sf in sm.files().iter() {
-            if sf.cnum != LOCAL_CRATE {
-                continue;
-            }
-            let FileName::Real(real) = &sf.name else { continue };
-            let Some(local_path) = real.local_path() else { continue };
-            if !local_path.file_name().is_some_and(|n| interest_names.contains(n)) {
-                continue;
-            }
-            let canon = resolve_session_path(self.cwd.as_deref(), local_path);
-            if changed_set.contains(&canon) {
-                sf_is_dirty.insert(sf.start_pos, true);
-                mapped_changed.insert(canon);
-            } else if pruned_set.contains(&canon) {
-                sf_is_pruned.insert(sf.start_pos, true);
+            Err(reason) => {
+                self.fallback_reason = Some(reason);
             }
         }
+    }
+}
 
-        for req_path in &self.changed_files {
-            if !mapped_changed.contains(req_path) {
-                self.fallback_reason = Some(format!(
-                    "targeted_check: changed file `{}` is not mapped in crate source_map",
-                    req_path.display()
-                ));
-                return;
-            }
+/// Runs targeted semantic + lint verification exclusively on local definitions, bodies,
+/// and modules overlapping `changed_files` inside `after_expansion` (skipping untouched
+/// crate analysis). Returns `Ok(had_errors)` on a sound check or `Err(reason)` to fail closed.
+pub fn verify_dirty_files_after_expansion<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cwd: Option<&Path>,
+    changed_files: &[PathBuf],
+    pruned_set: &HashSet<PathBuf>,
+    checking_dirty: &mut bool,
+    early_errors: &mut bool,
+) -> Result<bool, String> {
+    let changed_set: HashSet<PathBuf> = changed_files
+        .iter()
+        .map(|p| resolve_session_path(cwd, p))
+        .collect();
+    let sm = tcx.sess.source_map();
+
+    let interest_names: HashSet<&OsStr> = changed_set
+        .iter()
+        .chain(pruned_set.iter())
+        .filter_map(|p| p.file_name())
+        .collect();
+
+    let mut sf_is_dirty: FxHashMap<BytePos, bool> = FxHashMap::default();
+    let mut sf_is_pruned: FxHashMap<BytePos, bool> = FxHashMap::default();
+    let mut mapped_changed: HashSet<PathBuf> = HashSet::with_capacity(changed_set.len());
+    for sf in sm.files().iter() {
+        if sf.cnum != LOCAL_CRATE {
+            continue;
         }
-
-        let span_in_map = |span: Span, map: &FxHashMap<BytePos, bool>| -> bool {
-            if span.is_dummy() {
-                return false;
-            }
-            if map.get(&sm.lookup_source_file(span.lo()).start_pos).copied().unwrap_or(false) {
-                return true;
-            }
-            let cs = span.source_callsite();
-            cs != span
-                && !cs.is_dummy()
-                && map.get(&sm.lookup_source_file(cs.lo()).start_pos).copied().unwrap_or(false)
-        };
-
-        let mut dirty_bodies: Vec<LocalDefId> = Vec::new();
-        let mut dirty_typeck_roots: Vec<LocalDefId> = Vec::new();
-        let mut seen_roots: FxHashSet<LocalDefId> = FxHashSet::default();
-        let mut dirty_mods = Vec::new();
-        let mut seen_mods = FxHashSet::default();
-
-        for def_id in tcx.hir_body_owners() {
-            if !span_in_map(tcx.def_span(def_id), &sf_is_dirty) {
-                continue;
-            }
-            dirty_bodies.push(def_id);
-            let Some(root_id) = tcx.typeck_root_def_id(def_id.to_def_id()).as_local() else {
-                self.fallback_reason = Some("targeted_check: dirty body has non-local typeck root".to_string());
-                return;
-            };
-            if span_in_map(tcx.def_span(root_id), &sf_is_pruned) {
-                self.fallback_reason = Some("targeted_check: dirty body shares typeck root with pruned file".to_string());
-                return;
-            }
-            if seen_roots.insert(root_id) {
-                dirty_typeck_roots.push(root_id);
-            }
-            let mod_id = tcx.parent_module_from_def_id(def_id);
-            if seen_mods.insert(mod_id) {
-                dirty_mods.push(mod_id);
-            }
+        let FileName::Real(real) = &sf.name else { continue };
+        let Some(local_path) = real.local_path() else { continue };
+        if !local_path.file_name().is_some_and(|n| interest_names.contains(n)) {
+            continue;
         }
-
-        if dirty_bodies.is_empty() {
-            self.fallback_reason = Some("targeted_check: no local body owners in changed_files".to_string());
-            return;
+        let canon = resolve_session_path(cwd, local_path);
+        if changed_set.contains(&canon) {
+            sf_is_dirty.insert(sf.start_pos, true);
+            mapped_changed.insert(canon);
+        } else if pruned_set.contains(&canon) {
+            sf_is_pruned.insert(sf.start_pos, true);
         }
+    }
 
-        let mut crate_root_deny: Option<&'static str> = None;
-        tcx.hir_for_each_module(|mod_id| {
-            let mod_def_id = mod_id.to_local_def_id();
-            let body_span = module_body_span(tcx, mod_def_id);
-            if mod_def_id.is_top_level_module() && !body_span.is_dummy() {
-                let root_sf = sm.lookup_source_file(body_span.lo());
-                if let Some(src) = root_sf.src.as_deref() {
-                    crate_root_deny = crate_root_has_pruning_sensitive_deny(src);
-                }
-            }
-            if span_in_map(body_span, &sf_is_dirty) && seen_mods.insert(mod_id) {
-                dirty_mods.push(mod_id);
-            }
-        });
-        if let Some(lint) = crate_root_deny {
-            self.fallback_reason = Some(format!(
-                "targeted_check: crate-root deny/forbid({lint}) affected by pruning"
+    for req_path in &changed_set {
+        if !mapped_changed.contains(req_path) {
+            return Err(format!(
+                "targeted_check: changed file `{}` is not mapped in crate source_map",
+                req_path.display()
             ));
-            return;
         }
-        for &mod_id in &dirty_mods {
-            let body_span = module_body_span(tcx, mod_id.to_local_def_id());
-            if span_in_map(body_span, &sf_is_pruned) {
-                self.fallback_reason = Some("targeted_check: dirty module overlaps pruned untouched file".to_string());
-                return;
-            }
-        }
+    }
 
-        // 1. Item well-formedness on ALL local definitions inside dirty files (including
-        //    non-body-owner local `struct`/`enum`/`union`/`type` items inside edited bodies).
-        self.checking_dirty = true;
-        let mut seen_wf: FxHashSet<LocalDefId> = FxHashSet::default();
-        for def_id in tcx.hir_crate_items(()).definitions() {
-            if !span_in_map(tcx.def_span(def_id), &sf_is_dirty) || !seen_wf.insert(def_id) {
-                continue;
+    let span_in_map = |span: Span, map: &FxHashMap<BytePos, bool>| -> bool {
+        if span.is_dummy() {
+            return false;
+        }
+        if map.get(&sm.lookup_source_file(span.lo()).start_pos).copied().unwrap_or(false) {
+            return true;
+        }
+        let cs = span.source_callsite();
+        cs != span
+            && !cs.is_dummy()
+            && map.get(&sm.lookup_source_file(cs.lo()).start_pos).copied().unwrap_or(false)
+    };
+
+    let mut dirty_bodies: Vec<LocalDefId> = Vec::new();
+    let mut dirty_typeck_roots: Vec<LocalDefId> = Vec::new();
+    let mut seen_roots: FxHashSet<LocalDefId> = FxHashSet::default();
+    let mut dirty_mods = Vec::new();
+    let mut seen_mods = FxHashSet::default();
+    let mut dirty_or_ancestor_sf: FxHashSet<BytePos> = sf_is_dirty.keys().copied().collect();
+
+    let mut mark_ancestors = |mut cur: LocalDefId| {
+        while let Some(parent) = tcx.opt_local_parent(cur) {
+            let sp = module_body_span(tcx, parent);
+            if !sp.is_dummy() {
+                dirty_or_ancestor_sf.insert(sm.lookup_source_file(sp.lo()).start_pos);
             }
-            if matches!(
-                tcx.hir_node_by_def_id(def_id),
-                hir::Node::Item(_)
-                    | hir::Node::ImplItem(_)
-                    | hir::Node::TraitItem(_)
-                    | hir::Node::ForeignItem(_)
-            ) {
-                tcx.ensure_ok().check_well_formed(def_id);
+            let def_sp = tcx.def_span(parent);
+            if !def_sp.is_dummy() {
+                dirty_or_ancestor_sf.insert(sm.lookup_source_file(def_sp.lo()).start_pos);
+            }
+            cur = parent;
+        }
+    };
+
+    for def_id in tcx.hir_body_owners() {
+        if !span_in_map(tcx.def_span(def_id), &sf_is_dirty) {
+            continue;
+        }
+        dirty_bodies.push(def_id);
+        let Some(root_id) = tcx.typeck_root_def_id(def_id.to_def_id()).as_local() else {
+            return Err("targeted_check: dirty body has non-local typeck root".to_string());
+        };
+        if span_in_map(tcx.def_span(root_id), &sf_is_pruned) {
+            return Err("targeted_check: dirty body shares typeck root with pruned file".to_string());
+        }
+        if seen_roots.insert(root_id) {
+            dirty_typeck_roots.push(root_id);
+        }
+        let mod_id = tcx.parent_module_from_def_id(def_id);
+        if seen_mods.insert(mod_id) {
+            dirty_mods.push(mod_id);
+            mark_ancestors(mod_id.to_local_def_id());
+        }
+    }
+
+    // Check pruning-sensitive lint attributes across ALL loaded LOCAL_CRATE files
+    // BEFORE inspecting `tcx.dcx().has_errors()`, so cross-file dead_code/unused/expect
+    // rules fail closed with zero false greens (while ignoring tool lints like `clippy::*`
+    // and private top-level items in untouched non-ancestor files).
+    for sf in sm.files().iter() {
+        if sf.cnum != LOCAL_CRATE {
+            continue;
+        }
+        let Some(src) = sf.src.as_deref() else { continue };
+        let is_dirty_or_ancestor = dirty_or_ancestor_sf.contains(&sf.start_pos);
+        if let Some(lint) = file_has_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor) {
+            return Err(format!(
+                "targeted_check: crate file has pruning-sensitive lint attr ({lint})"
+            ));
+        }
+    }
+
+    if tcx.dcx().has_errors().is_some() {
+        *early_errors = true;
+        return Ok(true);
+    }
+    if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
+        return Err("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string());
+    }
+
+    if dirty_bodies.is_empty() {
+        return Err("targeted_check: no local body owners in changed_files".to_string());
+    }
+
+    let mut crate_root_deny: Option<&'static str> = None;
+    tcx.hir_for_each_module(|mod_id| {
+        let mod_def_id = mod_id.to_local_def_id();
+        let body_span = module_body_span(tcx, mod_def_id);
+        if mod_def_id.is_top_level_module() && !body_span.is_dummy() {
+            let root_sf = sm.lookup_source_file(body_span.lo());
+            if let Some(src) = root_sf.src.as_deref() {
+                crate_root_deny = crate_root_has_pruning_sensitive_deny(src);
             }
         }
-        // 2. Typeck + THIR unsafety checking (`check_unsafety`) on dirty typeck roots.
-        //    Skip direct `typeck` on non-inline type-system `DefKind::AnonConst` (matching
-        //    `rustc_hir_analysis::check_crate`: their `type_of` is fed by enclosing lowering).
-        for &root_id in &dirty_typeck_roots {
-            let skip_type_system_anon = tcx.def_kind(root_id) == DefKind::AnonConst
-                && tcx.anon_const_kind(root_id)
-                    != rustc_middle::ty::AnonConstKind::NonTypeSystemInline;
-            if !skip_type_system_anon {
-                tcx.ensure_ok().typeck(root_id);
-            }
-            tcx.ensure_ok().check_unsafety(root_id);
+        if span_in_map(body_span, &sf_is_dirty) && seen_mods.insert(mod_id) {
+            dirty_mods.push(mod_id);
         }
-        // 3. Borrowck + transmutes on non-trivial typeck roots, plus match/liveness/const-MIR
-        //    and coroutine `layout_of` cycle checks on dirty bodies.
-        for &root_id in &dirty_typeck_roots {
-            if !tcx.is_trivial_const(root_id) {
-                tcx.ensure_ok().mir_borrowck(root_id);
-                tcx.ensure_ok().check_transmutes(root_id);
+    });
+    if let Some(lint) = crate_root_deny {
+        return Err(format!(
+            "targeted_check: crate-root deny/forbid({lint}) affected by pruning"
+        ));
+    }
+    for &mod_id in &dirty_mods {
+        let body_span = module_body_span(tcx, mod_id.to_local_def_id());
+        if span_in_map(body_span, &sf_is_pruned) {
+            return Err("targeted_check: dirty module overlaps pruned untouched file".to_string());
+        }
+    }
+
+    // 1. Item well-formedness on ALL local definitions inside dirty files.
+    *checking_dirty = true;
+    let mut seen_wf: FxHashSet<LocalDefId> = FxHashSet::default();
+    for def_id in tcx.hir_crate_items(()).definitions() {
+        if !span_in_map(tcx.def_span(def_id), &sf_is_dirty) || !seen_wf.insert(def_id) {
+            continue;
+        }
+        if matches!(
+            tcx.hir_node_by_def_id(def_id),
+            hir::Node::Item(_)
+                | hir::Node::ImplItem(_)
+                | hir::Node::TraitItem(_)
+                | hir::Node::ForeignItem(_)
+        ) {
+            tcx.ensure_ok().check_well_formed(def_id);
+        }
+    }
+    // 2. Typeck + THIR unsafety checking (`check_unsafety`) on dirty typeck roots.
+    for &root_id in &dirty_typeck_roots {
+        let skip_type_system_anon = tcx.def_kind(root_id) == DefKind::AnonConst
+            && tcx.anon_const_kind(root_id)
+                != rustc_middle::ty::AnonConstKind::NonTypeSystemInline;
+        if !skip_type_system_anon {
+            tcx.ensure_ok().typeck(root_id);
+        }
+        tcx.ensure_ok().check_unsafety(root_id);
+    }
+    // 3. Borrowck + transmutes on non-trivial typeck roots, plus match/liveness/const-MIR
+    //    and coroutine `layout_of` cycle checks on dirty bodies.
+    for &root_id in &dirty_typeck_roots {
+        if !tcx.is_trivial_const(root_id) {
+            tcx.ensure_ok().mir_borrowck(root_id);
+            tcx.ensure_ok().check_transmutes(root_id);
+        }
+    }
+    for &def_id in &dirty_bodies {
+        if !tcx.is_trivial_const(def_id) {
+            tcx.ensure_ok().check_match(def_id);
+            tcx.ensure_ok().check_liveness(def_id);
+            if tcx.hir_body_const_context(def_id).is_some() {
+                tcx.ensure_ok().mir_drops_elaborated_and_const_checked(def_id);
+            }
+            if tcx.is_coroutine(def_id.to_def_id())
+                && !tcx.is_async_drop_in_place_coroutine(def_id.to_def_id())
+            {
+                tcx.ensure_ok().layout_of(
+                    rustc_middle::ty::TypingEnv::codegen(tcx, def_id.to_def_id())
+                        .as_query_input(
+                            tcx.type_of(def_id).instantiate_identity().skip_norm_wip(),
+                        ),
+                );
             }
         }
+    }
+    // 4. Local const-eval on changed-file consts, statics, and inline `const { ... }` blocks.
+    if tcx.dcx().has_errors().is_none() {
         for &def_id in &dirty_bodies {
-            if !tcx.is_trivial_const(def_id) {
-                tcx.ensure_ok().check_match(def_id);
-                tcx.ensure_ok().check_liveness(def_id);
-                if tcx.hir_body_const_context(def_id).is_some() {
-                    tcx.ensure_ok().mir_drops_elaborated_and_const_checked(def_id);
+            match tcx.def_kind(def_id) {
+                DefKind::Static { .. } => {
+                    let _ = tcx.eval_static_initializer(def_id.to_def_id());
                 }
-                if tcx.is_coroutine(def_id.to_def_id())
-                    && !tcx.is_async_drop_in_place_coroutine(def_id.to_def_id())
+                DefKind::Const | DefKind::AssocConst | DefKind::AnonConst => {
+                    if !tcx.generics_of(def_id).requires_monomorphization(tcx) {
+                        let _ = tcx.const_eval_poly(def_id.to_def_id());
+                    }
+                }
+                DefKind::Fn
+                | DefKind::AssocFn
+                | DefKind::Closure
+                | DefKind::SyntheticCoroutineBody
+                    if !tcx.is_trivial_const(def_id) =>
                 {
-                    tcx.ensure_ok().layout_of(
-                        rustc_middle::ty::TypingEnv::codegen(tcx, def_id.to_def_id())
-                            .as_query_input(
-                                tcx.type_of(def_id).instantiate_identity().skip_norm_wip(),
-                            ),
-                    );
-                }
-            }
-        }
-        // 4. Local const-eval on changed-file consts, statics, and inline `const { ... }` blocks
-        //    (only when earlier checks passed).
-        if tcx.dcx().has_errors().is_none() {
-            for &def_id in &dirty_bodies {
-                match tcx.def_kind(def_id) {
-                    DefKind::Static { .. } => {
-                        let _ = tcx.eval_static_initializer(def_id.to_def_id());
-                    }
-                    DefKind::Const
-                    | DefKind::AssocConst
-                    | DefKind::AnonConst => {
-                        if !tcx.generics_of(def_id).requires_monomorphization(tcx) {
-                            let _ = tcx.const_eval_poly(def_id.to_def_id());
+                    let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
+                    if !tcx.generics_of(def_id).requires_monomorphization(tcx) {
+                        let typing_env = rustc_middle::ty::TypingEnv::post_analysis(tcx, def_id);
+                        for req in body.required_consts() {
+                            let _ = req.const_.eval(tcx, typing_env, req.span);
                         }
                     }
-                    DefKind::Fn
-                    | DefKind::AssocFn
-                    | DefKind::Closure
-                    | DefKind::SyntheticCoroutineBody
-                        if !tcx.is_trivial_const(def_id) =>
-                    {
-                        let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
-                        if !tcx.generics_of(def_id).requires_monomorphization(tcx) {
-                            let typing_env =
-                                rustc_middle::ty::TypingEnv::post_analysis(tcx, def_id);
-                            for req in body.required_consts() {
-                                let _ = req.const_.eval(tcx, typing_env, req.span);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        // 5. Dirty-module attribute, unstable-API, privacy (`E0451`), and late lint queries
-        //    (loop break/continue checks like `E0571` already run during HIR lowering/typeck).
+    }
+    // 5. Dirty-module attribute, unstable-API, privacy (`E0451`), and late lint queries.
+    for &mod_id in &dirty_mods {
+        tcx.ensure_ok().check_mod_attrs(mod_id);
+        tcx.ensure_ok().check_mod_unstable_api_usage(mod_id);
+        tcx.ensure_ok().check_mod_privacy(mod_id);
+    }
+    if tcx.dcx().has_errors().is_none() {
         for &mod_id in &dirty_mods {
-            tcx.ensure_ok().check_mod_attrs(mod_id);
-            tcx.ensure_ok().check_mod_unstable_api_usage(mod_id);
-            tcx.ensure_ok().check_mod_privacy(mod_id);
+            tcx.ensure_ok().lint_mod(mod_id);
         }
-        if tcx.dcx().has_errors().is_none() {
-            for &mod_id in &dirty_mods {
-                tcx.ensure_ok().lint_mod(mod_id);
-            }
-        }
-        if tcx.dcx().has_errors().is_some() {
-            self.had_errors = true;
-        } else if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
-            self.fallback_reason = Some(
-                "targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string(),
-            );
-        }
-        self.after_expansion_completed = true;
+    }
+    if tcx.dcx().has_errors().is_some() {
+        Ok(true)
+    } else if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
+        Err("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string())
+    } else {
+        Ok(false)
     }
 }
 

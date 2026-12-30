@@ -889,8 +889,7 @@ pub(crate) fn find_matching_delim(src: &str, tokens: &[Tok], open_idx: usize, op
     None
 }
 
-/// Returns `true` if the tokens strictly inside `#[ ... ]` are safe for speculative
-/// body pruning (only benign built-in attributes or literal `#[inline(never)]`).
+/// Returns `true` if `#[ ... ]` is safe for speculative body pruning.
 fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
     let Some(first) = inner.first() else {
         return false;
@@ -899,9 +898,12 @@ fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
         return false;
     }
     let name = first.text(src);
+    if name == "test" {
+        return inner.len() == 1;
+    }
     if matches!(
         name,
-        "doc" | "allow" | "warn" | "expect" | "cold" | "must_use" | "cfg"
+        "doc" | "allow" | "warn" | "expect" | "cold" | "must_use" | "cfg" | "ignore" | "should_panic"
     ) {
         if inner.len() == 1 {
             return true;
@@ -916,18 +918,19 @@ fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
     false
 }
 
-/// Returns `true` if a `fn` body contains tokens that could define externally visible
-/// items, macros, includes, statics, nested types/impls, closures, `async`/`const`/`fn`
-/// items, or `[T; N]` array repeat expressions (which create nested `LocalDefId`s).
-fn body_contains_sensitive_token(src: &str, body_inner: &[Tok]) -> bool {
+/// Returns `true` if a `fn` body contains tokens that could define items, macros,
+/// includes, statics, nested types/impls, or `async`/`const`/`fn` items. When
+/// `allow_body_mono` is true (header-less `after_expansion` pruning), `|` and body-internal
+/// `[x; N]` array repeats (classified as `ITEM_CLASS_MONO`) are allowed.
+fn body_contains_sensitive_token(src: &str, body_inner: &[Tok], allow_body_mono: bool) -> bool {
     let mut bracket_depth = 0usize;
     for tok in body_inner {
         if tok.kind == TokKind::Punct {
             match tok.text(src) {
                 "[" => bracket_depth += 1,
                 "]" => bracket_depth = bracket_depth.saturating_sub(1),
-                ";" if bracket_depth > 0 => return true,
-                "|" => return true,
+                ";" if bracket_depth > 0 && !allow_body_mono => return true,
+                "|" if !allow_body_mono => return true,
                 _ => {}
             }
             continue;
@@ -1351,7 +1354,7 @@ pub(crate) fn prune_rust_bodies_core(src: &str, no_lint_header: bool) -> Option<
                 && !hdr.has_where
                 && !hdr.has_rpit
                 && !hdr.ambiguous
-                && !body_contains_sensitive_token(src, &tokens[body_open + 1..body_close])
+                && !body_contains_sensitive_token(src, &tokens[body_open + 1..body_close], no_lint_header)
             {
                 replacements.push((tokens[body_open].start, tokens[body_close].end));
             }
@@ -1642,13 +1645,12 @@ impl PruningFileLoader {
     }
 }
 
-/// Builds a boxed, thread-safe verbatim [`PruningFileLoader`] for rustc session config.
+/// Builds a boxed verbatim [`PruningFileLoader`] for rustc session config.
 pub fn make_pruning_file_loader(changed_files: &[PathBuf]) -> Box<dyn FileLoader + Send + Sync> {
     Box::new(PruningFileLoader::new(changed_files))
 }
 
-/// Builds a boxed, thread-safe verbatim [`PruningFileLoader`] that also records BLAKE3
-/// digests of untouched `.rs` files read during the active request.
+/// Builds a boxed verbatim [`PruningFileLoader`] that records untouched `.rs` BLAKE3 digests.
 pub fn make_pruning_file_loader_with_digests(
     changed_files: &[PathBuf],
     read_digests: ReadDigestsSink,
@@ -1656,32 +1658,23 @@ pub fn make_pruning_file_loader_with_digests(
     Box::new(PruningFileLoader::new(changed_files).with_read_digests(read_digests))
 }
 
-/// Builds a boxed, thread-safe speculative body-pruning [`PruningFileLoader`] for rustc
-/// session config during delta compilation.
+/// Builds a boxed speculative body-pruning [`PruningFileLoader`] for delta compilation.
 pub fn make_speculative_pruning_file_loader(
     changed_files: &[PathBuf],
     skip_prune_files: &HashSet<PathBuf>,
     pruned_paths: PrunedPathsSink,
 ) -> Box<dyn FileLoader + Send + Sync> {
-    Box::new(PruningFileLoader::new_speculative(
-        changed_files,
-        skip_prune_files,
-        pruned_paths,
-    ))
+    Box::new(PruningFileLoader::new_speculative(changed_files, skip_prune_files, pruned_paths))
 }
 
-/// Builds a boxed, thread-safe speculative body-pruning [`PruningFileLoader`] that also
-/// records BLAKE3 digests of untouched `.rs` files read during the active request.
+/// Builds a boxed speculative body-pruning [`PruningFileLoader`] with digest recording.
 pub fn make_speculative_pruning_file_loader_with_digests(
     changed_files: &[PathBuf],
     skip_prune_files: &HashSet<PathBuf>,
     pruned_paths: PrunedPathsSink,
     read_digests: ReadDigestsSink,
 ) -> Box<dyn FileLoader + Send + Sync> {
-    Box::new(
-        PruningFileLoader::new_speculative(changed_files, skip_prune_files, pruned_paths)
-            .with_read_digests(read_digests),
-    )
+    Box::new(PruningFileLoader::new_speculative(changed_files, skip_prune_files, pruned_paths).with_read_digests(read_digests))
 }
 
 impl FileLoader for PruningFileLoader {

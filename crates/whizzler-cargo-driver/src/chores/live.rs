@@ -22,8 +22,10 @@ use crate::voice::lines;
 
 /// The scan interval of the watcher.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
-/// `--debounce` default.
+/// `--debounce` default for restart mode.
 pub const LIVE_QUIET_SPELL: Duration = Duration::from_millis(150);
+/// `--debounce` default for `--patch` (in-process live patching).
+pub const LIVE_PATCH_DEBOUNCE: Duration = Duration::from_millis(15);
 /// Directories the watcher never enters.
 const SKIPPED_DIRS: [&str; 2] = ["target", ".git"];
 
@@ -159,6 +161,7 @@ pub fn run_live(ctx: &Ctx, m: &Matches) -> RunCode {
             None => return ctx.voice.usage(&lines::bad_value(knob, names::LIVE_DEBOUNCE, EXPECT_DURATION)),
         },
         (None, None) if hot || m.has("--whole-crate") => hot::DEBOUNCE,
+        (None, None) if m.has("--patch") => LIVE_PATCH_DEBOUNCE,
         (None, None) => LIVE_QUIET_SPELL,
     };
     if m.has("--native") {

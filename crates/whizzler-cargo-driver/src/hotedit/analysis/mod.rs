@@ -346,19 +346,19 @@ impl Analysis {
         if listed.len() != artifact_keys.len() {
             return None;
         }
-        let (state, units, pkg_dirs) =
+        let (state, mut units, pkg_dirs) =
             self.capture_check_state(ctx, plan, &listing, &listed, &artifact_keys, &build_script_envs)?;
         if units.is_empty() || state.sources.is_empty() || !state.open_packages.is_empty() {
             return None;
         }
-        let mut interfaces = BTreeMap::new();
-        for (idx, (path, _)) in state.sources.iter().enumerate() {
-            if path.extension().is_some_and(|e| e == "rs")
-                && let Some(iface) = FileInterface::from_path(path)
-            {
-                interfaces.insert(idx, iface);
+        let interfaces = capture_interfaces(&mut units, |idx| {
+            let path = &state.sources[idx].0;
+            if path.extension().is_none_or(|e| e != "rs") {
+                return Ok(None);
             }
-        }
+            let src = fs::read_to_string(path).map_err(|_| ())?;
+            FileInterface::analyze(&src).map(Some).ok_or(())
+        });
         let mut files = std::collections::BTreeMap::new();
         for file in [
             plan.rustc.clone(),
@@ -764,6 +764,42 @@ struct AnalysisUnit {
     extra_env: Vec<(String, String)>,
 }
 
+// A single unclassifiable Rust input already disqualifies the whole unit in
+// evaluate(). Stop parsing its remaining inputs, but still track every source
+// stamp and let other units sharing those files make their own decision.
+fn capture_interfaces(
+    units: &mut [AnalysisUnit],
+    mut classify: impl FnMut(usize) -> Result<Option<FileInterface>, ()>,
+) -> BTreeMap<usize, FileInterface> {
+    let mut interfaces = BTreeMap::new();
+    let mut blocked = BTreeSet::new();
+    for unit in units {
+        if unit.fixed || unit.rmeta.is_none() {
+            continue;
+        }
+        for &idx in &unit.inputs {
+            if blocked.contains(&idx) {
+                unit.fixed = true;
+                break;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = interfaces.entry(idx) {
+                match classify(idx) {
+                    Ok(None) => continue,
+                    Ok(Some(iface)) if !iface.has_include_code => {
+                        slot.insert(iface);
+                    }
+                    _ => {
+                        blocked.insert(idx);
+                        unit.fixed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    interfaces
+}
+
 struct AnalysisBaseline {
     state: HotState,
     units: Vec<AnalysisUnit>,
@@ -992,6 +1028,29 @@ mod tests {
     use crate::seams::{BuildPlan, Ctx};
     use crate::voice::Voice;
     use std::path::PathBuf;
+
+    #[test]
+    fn capture_interfaces_stops_parsing_blocked_unit_but_keeps_other_units() {
+        use super::{AnalysisUnit, FileInterface, capture_interfaces};
+        let tait = "type Alias = impl Copy;";
+        let unit = |inputs| AnalysisUnit {
+            unit_key: String::new(),
+            fixed: false,
+            rmeta: Some(PathBuf::from("unit.rmeta")),
+            inputs,
+            extra_env: vec![],
+        };
+        let mut units = [unit(vec![0, 1, 2]), unit(vec![1, 3]), unit(vec![0, 2])];
+        let mut visited = Vec::new();
+        let map = capture_interfaces(&mut units, |idx| {
+            visited.push(idx);
+            let text = if idx == 1 { tait } else { "pub fn f() {}" };
+            FileInterface::analyze(text).map(Some).ok_or(())
+        });
+        assert_eq!(visited, [0, 1, 2]);
+        assert!(units[0].fixed && units[1].fixed && !units[2].fixed);
+        assert_eq!(map.len(), 2);
+    }
 
     #[test]
     fn only_plain_library_analysis_has_replayable_output() {

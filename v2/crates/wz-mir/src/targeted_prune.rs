@@ -19,12 +19,12 @@ use std::{fs, io};
 use rustc_span::source_map::{FileLoader, RealFileLoader};
 
 use crate::pruning_loader::{
-    FileFingerprint, PrunedPathsSink, STAT_RAM_OPENS, Tok, TokKind, find_matching_delim,
-    lex_tokens, prune_rust_bodies_core, record_vault_publish,
+    FileFingerprint, PrunedPathsSink, ReadDigestsSink, STAT_RAM_OPENS, Tok, TokKind,
+    find_matching_delim, lex_tokens, prune_rust_bodies_core, record_vault_publish,
 };
 
-/// Upper bound on total UTF-8 byte weight held in the isolated targeted-check vault (16 MiB).
-pub const MAX_TARGETED_VAULT_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on total UTF-8 byte weight held in the isolated targeted-check vault (32 MiB).
+pub const MAX_TARGETED_VAULT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Options controlling [`prune_rust_bodies_with_options`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -103,35 +103,54 @@ fn match_cross_module_deny_lint(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn is_non_rustc_tool_prefix(raw: &str) -> bool {
+    matches!(raw, "clippy" | "rustdoc")
+}
+
 fn scan_lint_attr_tokens(src: &str, inner: &[Tok], catch_expect: bool) -> Option<&'static str> {
     let mut i = 0usize;
     while i + 2 < inner.len() {
-        if catch_expect && inner[i].is_kw(src, "expect") && inner[i + 1].is_punct(src, "(") {
-            return Some("expect");
-        }
-        if (inner[i].is_kw(src, "deny") || inner[i].is_kw(src, "forbid"))
+        let is_expect = catch_expect && inner[i].is_kw(src, "expect");
+        let is_deny_or_forbid = inner[i].is_kw(src, "deny") || inner[i].is_kw(src, "forbid");
+        if (is_expect || is_deny_or_forbid)
             && inner[i + 1].is_punct(src, "(")
             && let Some(close) = find_matching_delim(src, inner, i + 1, "(", ")")
         {
             let mut k = i + 2;
+            let mut first_ident: Option<&str> = None;
             let mut last_ident: Option<&str> = None;
+            let mut saw_path_sep = false;
             let mut skip_value = false;
             while k <= close {
                 let at_end = k == close || inner[k].is_punct(src, ",");
                 if at_end {
-                    if !skip_value
-                        && let Some(name) = last_ident
-                        && let Some(hit) = match_cross_module_deny_lint(name)
-                    {
-                        return Some(hit);
+                    if !skip_value && let Some(name) = last_ident {
+                        let is_tool_lint = saw_path_sep
+                            && first_ident.is_some_and(is_non_rustc_tool_prefix);
+                        if !is_tool_lint {
+                            if is_expect {
+                                return Some("expect");
+                            }
+                            if let Some(hit) = match_cross_module_deny_lint(name) {
+                                return Some(hit);
+                            }
+                        }
                     }
+                    first_ident = None;
                     last_ident = None;
+                    saw_path_sep = false;
                     skip_value = false;
                 } else if inner[k].is_punct(src, "=") {
                     skip_value = true;
+                } else if !skip_value && inner[k].is_punct(src, ":") {
+                    saw_path_sep = true;
                 } else if !skip_value && matches!(inner[k].kind, TokKind::Ident | TokKind::RawIdent)
                 {
-                    last_ident = Some(inner[k].text(src));
+                    let txt = inner[k].text(src);
+                    if first_ident.is_none() {
+                        first_ident = Some(txt);
+                    }
+                    last_ident = Some(txt);
                 }
                 k += 1;
             }
@@ -173,24 +192,99 @@ pub(crate) fn crate_root_has_pruning_sensitive_deny(src: &str) -> Option<&'stati
     None
 }
 
-/// Scans an entire file (inner or outer attributes at any depth) for `#[expect(...)]`,
-/// `#![expect(...)]`, or `deny`/`forbid` of pruning-sensitive lints (`dead_code`,
-/// `unfulfilled_lint_expectations`, `unused_imports`, `unused_macros`, `warnings`, `unused`).
-pub(crate) fn file_has_pruning_sensitive_lint_attr(src: &str) -> Option<&'static str> {
+/// Returns `true` if the outer attribute ending at `attr_close` attaches directly to a
+/// private, non-exported module-level item (`fn`/`struct`/`enum`/`union`/`const`/`static`/`type`)
+/// that cannot be referenced or affected by edits in another non-descendant file.
+fn outer_attr_on_private_local_item(src: &str, tokens: &[Tok], attr_close: usize) -> bool {
+    let mut j = attr_close + 1;
+    while j < tokens.len() && tokens[j].is_punct(src, "#") {
+        // Inner attribute following an outer attribute is malformed / not an item.
+        if tokens.get(j + 1).is_some_and(|t| t.is_punct(src, "!")) {
+            return false;
+        }
+        if !tokens.get(j + 1).is_some_and(|t| t.is_punct(src, "[")) {
+            return false;
+        }
+        let Some(close) = find_matching_delim(src, tokens, j + 1, "[", "]") else {
+            return false;
+        };
+        let inner = &tokens[j + 2..close];
+        if inner.iter().any(|t| {
+            t.kind == TokKind::Ident
+                && matches!(
+                    t.text(src),
+                    "macro_export" | "no_mangle" | "export_name" | "used" | "link_section"
+                )
+        }) {
+            return false;
+        }
+        j = close + 1;
+    }
+    let Some(first) = tokens.get(j) else {
+        return false;
+    };
+    // Skip item qualifiers that do not widen visibility (`unsafe`, `const`, `async`).
+    while j < tokens.len()
+        && (tokens[j].is_kw(src, "unsafe")
+            || tokens[j].is_kw(src, "const")
+            || tokens[j].is_kw(src, "async"))
+    {
+        if tokens[j].is_kw(src, "const")
+            && !tokens.get(j + 1).is_some_and(|t| t.is_kw(src, "fn") || t.is_kw(src, "unsafe"))
+        {
+            return true; // private `const NAME: T = ...;`
+        }
+        j += 1;
+    }
+    let _ = first;
+    tokens.get(j).is_some_and(|t| {
+        t.is_kw(src, "fn")
+            || t.is_kw(src, "struct")
+            || t.is_kw(src, "enum")
+            || t.is_kw(src, "union")
+            || t.is_kw(src, "static")
+            || t.is_kw(src, "type")
+    })
+}
+
+/// Scans an entire file for `#[expect(...)]`, `#![expect(...)]`, or `deny`/`forbid` of
+/// pruning-sensitive rustc lints (ignoring non-rustc tool lints like `clippy::*`).
+/// When `is_dirty_or_ancestor` is `false` (an untouched sibling/unrelated module), outer
+/// attributes on top-level private non-exported items are exempt because no body edit in
+/// another non-descendant file can reference them or alter their dead-code/lint status.
+pub(crate) fn file_has_cross_file_pruning_lint_attr(
+    src: &str,
+    is_dirty_or_ancestor: bool,
+) -> Option<&'static str> {
     let tokens = lex_tokens(src);
+    let mut brace_depth = 0usize;
     let mut i = 0usize;
-    while i + 1 < tokens.len() {
-        if tokens[i].is_punct(src, "#") {
-            let bracket = if tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "!")) {
-                i + 2
-            } else {
-                i + 1
-            };
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.is_punct(src, "{") {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if tok.is_punct(src, "}") {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if tok.is_punct(src, "#") {
+            let is_inner = tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "!"));
+            let bracket = if is_inner { i + 2 } else { i + 1 };
             if tokens.get(bracket).is_some_and(|t| t.is_punct(src, "["))
                 && let Some(close) = find_matching_delim(src, &tokens, bracket, "[", "]")
             {
                 if let Some(hit) = scan_lint_attr_tokens(src, &tokens[bracket + 1..close], true) {
-                    return Some(hit);
+                    if is_inner
+                        || is_dirty_or_ancestor
+                        || brace_depth > 0
+                        || !outer_attr_on_private_local_item(src, &tokens, close)
+                    {
+                        return Some(hit);
+                    }
                 }
                 i = close + 1;
                 continue;
@@ -201,49 +295,17 @@ pub(crate) fn file_has_pruning_sensitive_lint_attr(src: &str) -> Option<&'static
     None
 }
 
-fn has_out_of_line_mod(src: &str, tokens: &[Tok]) -> bool {
-    let mut i = 0usize;
-    while i + 2 < tokens.len() {
-        if tokens[i].is_kw(src, "mod")
-            && matches!(tokens[i + 1].kind, TokKind::Ident | TokKind::RawIdent)
-            && tokens[i + 2].is_punct(src, ";")
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn has_use_or_macro_rules(src: &str, tokens: &[Tok]) -> bool {
-    tokens.iter().any(|t| t.is_kw(src, "use") || (t.kind == TokKind::Ident && t.text(src) == "macro_rules"))
-}
-
-/// Safe targeted-check pruning for untouched files:
-/// - Skips any file with pruning-sensitive `deny`/`forbid`/`expect` attributes.
-/// - For untouched leaf modules (no out-of-line `mod child;`), inserts `#![allow(...)]`
-///   via `prune_rust_bodies_core(src, false)` so pruned bodies never trigger spurious
-///   `unused_imports` / `unused_macros` / `dead_code` warnings.
-/// - For untouched parent modules (`mod child;`), prunes header-less ONLY when the file has
-///   no `use` or `macro_rules!` (avoiding both spurious warnings and leaked `#![allow(...)]`).
+/// Header-less untouched-body pruning for `after_expansion` targeted check & fast delta:
+/// `lint_mod` only runs on dirty modules, so both leaf and parent modules (`mod child;`)
+/// are pruned header-less (`no_lint_header = true`) with zero `#![allow(...)]` injection.
 fn prune_untouched_safely(src: &str) -> Option<String> {
-    if file_has_pruning_sensitive_lint_attr(src).is_some() {
-        return None;
-    }
-    let tokens = lex_tokens(src);
-    if has_out_of_line_mod(src, &tokens) {
-        if has_use_or_macro_rules(src, &tokens) {
-            return None;
-        }
-        prune_rust_bodies_core(src, true)
-    } else {
-        prune_rust_bodies_core(src, false)
-    }
+    prune_rust_bodies_core(src, true)
 }
 
 struct TargetedVaultEntry {
     fingerprint: FileFingerprint,
     text: sync::Arc<str>,
+    raw_blake3: Option<[u8; 32]>,
     was_pruned: bool,
     weight: usize,
     ticket: AtomicU64,
@@ -288,19 +350,26 @@ impl TargetedPruneVault {
         }
     }
 
-    fn get(&self, path: &Path, expected: &FileFingerprint) -> Option<(sync::Arc<str>, bool)> {
+    fn get(&self, path: &Path, expected: &FileFingerprint) -> Option<(sync::Arc<str>, Option<[u8; 32]>, bool)> {
         let entry = self.by_path.get(path)?;
         if &entry.fingerprint != expected {
             return None;
         }
         let ticket = self.alloc_ticket();
         entry.ticket.fetch_max(ticket, Ordering::Relaxed);
-        Some((sync::Arc::clone(&entry.text), entry.was_pruned))
+        Some((sync::Arc::clone(&entry.text), entry.raw_blake3, entry.was_pruned))
     }
 
-    fn record(&mut self, path: PathBuf, fingerprint: FileFingerprint, text: sync::Arc<str>, was_pruned: bool) {
+    fn record(
+        &mut self,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+        text: sync::Arc<str>,
+        raw_blake3: Option<[u8; 32]>,
+        was_pruned: bool,
+    ) {
         self.evict_path(&path);
-        let weight = text.len().max(1);
+        let weight = text.len().saturating_add(if raw_blake3.is_some() { 32 } else { 0 }).max(1);
         if weight > self.cap_bytes {
             return;
         }
@@ -328,7 +397,15 @@ impl TargetedPruneVault {
         self.used_bytes = self.used_bytes.saturating_add(weight);
         self.by_path.insert(
             path,
-            TargetedVaultEntry { fingerprint, text, was_pruned, weight, ticket: AtomicU64::new(ticket), indexed_ticket: ticket },
+            TargetedVaultEntry {
+                fingerprint,
+                text,
+                raw_blake3,
+                was_pruned,
+                weight,
+                ticket: AtomicU64::new(ticket),
+                indexed_ticket: ticket,
+            },
         );
     }
 }
@@ -352,11 +429,13 @@ pub fn clear_targeted_prune_cache() {
     write_vault().clear();
 }
 
-/// Header-less body-pruning [`FileLoader`] backed by the isolated 16 MiB [`TargetedPruneVault`].
+/// Header-less body-pruning [`FileLoader`] backed by the isolated 32 MiB [`TargetedPruneVault`].
 #[derive(Debug, Clone)]
 pub struct TargetedPruneFileLoader {
     bypassed: HashSet<PathBuf>,
+    skip_prune: HashSet<PathBuf>,
     pruned_paths: Option<PrunedPathsSink>,
+    read_digests: Option<ReadDigestsSink>,
 }
 
 impl TargetedPruneFileLoader {
@@ -368,11 +447,26 @@ impl TargetedPruneFileLoader {
             }
             bypassed.insert(item.clone());
         }
-        Self { bypassed, pruned_paths: None }
+        Self { bypassed, skip_prune: HashSet::new(), pruned_paths: None, read_digests: None }
+    }
+
+    pub fn with_skip_prune(mut self, skip_prune_files: &HashSet<PathBuf>) -> Self {
+        for item in skip_prune_files {
+            if let Ok(canon) = fs::canonicalize(item) {
+                self.skip_prune.insert(canon);
+            }
+            self.skip_prune.insert(item.clone());
+        }
+        self
     }
 
     pub fn with_pruned_paths(mut self, pruned_paths: PrunedPathsSink) -> Self {
         self.pruned_paths = Some(pruned_paths);
+        self
+    }
+
+    pub fn with_read_digests(mut self, read_digests: ReadDigestsSink) -> Self {
+        self.read_digests = Some(read_digests);
         self
     }
 
@@ -382,9 +476,19 @@ impl TargetedPruneFileLoader {
             || self.bypassed.contains(canonical)
     }
 
+    fn should_prune(&self, raw: &Path, canonical: &Path) -> bool {
+        !self.skip_prune.contains(raw) && !self.skip_prune.contains(canonical)
+    }
+
     fn note_pruned(&self, canonical: &Path) {
         if let Some(sink) = &self.pruned_paths {
             sink.lock().unwrap_or_else(|e| e.into_inner()).insert(canonical.to_path_buf());
+        }
+    }
+
+    fn note_digest(&self, canonical: &Path, fp: FileFingerprint, digest: [u8; 32]) {
+        if let Some(sink) = &self.read_digests {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).insert(canonical.to_path_buf(), (fp, digest));
         }
     }
 
@@ -395,10 +499,16 @@ impl TargetedPruneFileLoader {
             write_vault().evict_path(&canonical);
             return Ok(contents);
         }
+        let want_prune = self.should_prune(path, &canonical);
         let pre_fp = FileFingerprint::capture(&canonical);
-        if let Some(fp) = pre_fp
-            && let Some((arc, was_pruned)) = read_vault().get(&canonical, &fp)
+        if want_prune
+            && let Some(fp) = pre_fp
+            && let Some((arc, raw_blake3, was_pruned)) = read_vault().get(&canonical, &fp)
+            && (self.read_digests.is_none() || raw_blake3.is_some())
         {
+            if let Some(digest) = raw_blake3 {
+                self.note_digest(&canonical, fp, digest);
+            }
             STAT_RAM_OPENS.fetch_add(1, Ordering::Relaxed);
             if was_pruned {
                 self.note_pruned(&canonical);
@@ -413,17 +523,30 @@ impl TargetedPruneFileLoader {
             }
         };
         let t0 = Instant::now();
-        let (out, was_pruned) = match prune_untouched_safely(&contents) {
-            Some(pruned) => (pruned, true),
-            None => (contents, false),
+        let raw_blake3 = self
+            .read_digests
+            .is_some()
+            .then(|| *blake3::hash(contents.as_bytes()).as_bytes());
+        let (out, was_pruned) = if want_prune {
+            match prune_untouched_safely(&contents) {
+                Some(pruned) => (pruned, true),
+                None => (contents, false),
+            }
+        } else {
+            (contents, false)
         };
         if was_pruned {
             self.note_pruned(&canonical);
         }
         let post_fp = FileFingerprint::capture(&canonical);
         if let (Some(before), Some(after)) = (pre_fp, post_fp) && before == after {
-            write_vault().record(canonical, after, sync::Arc::from(out.as_str()), was_pruned);
-            record_vault_publish(out.len() as u64, t0);
+            if let Some(digest) = raw_blake3 {
+                self.note_digest(&canonical, after, digest);
+            }
+            if want_prune {
+                write_vault().record(canonical, after, sync::Arc::from(out.as_str()), raw_blake3, was_pruned);
+                record_vault_publish(out.len() as u64, t0);
+            }
         } else {
             write_vault().evict_path(&canonical);
         }
@@ -431,7 +554,7 @@ impl TargetedPruneFileLoader {
     }
 }
 
-/// Builds a header-less targeted-check [`FileLoader`] backed by the isolated 16 MiB vault.
+/// Builds a header-less targeted-check [`FileLoader`] backed by the isolated 32 MiB vault.
 pub fn make_targeted_check_file_loader(changed_files: &[PathBuf]) -> Box<dyn FileLoader + Send + Sync> {
     Box::new(TargetedPruneFileLoader::new(changed_files))
 }
@@ -442,6 +565,22 @@ pub fn make_targeted_check_file_loader_with_sink(
     pruned_paths: PrunedPathsSink,
 ) -> Box<dyn FileLoader + Send + Sync> {
     Box::new(TargetedPruneFileLoader::new(changed_files).with_pruned_paths(pruned_paths))
+}
+
+/// Builds a header-less `after_expansion` delta/live-patch [`FileLoader`] backed by the
+/// isolated vault, recording pruned paths and raw-file BLAKE3 digests for untouched files.
+pub fn make_after_expansion_delta_file_loader(
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    pruned_paths: PrunedPathsSink,
+    read_digests: ReadDigestsSink,
+) -> Box<dyn FileLoader + Send + Sync> {
+    Box::new(
+        TargetedPruneFileLoader::new(changed_files)
+            .with_skip_prune(skip_prune_files)
+            .with_pruned_paths(pruned_paths)
+            .with_read_digests(read_digests),
+    )
 }
 
 impl FileLoader for TargetedPruneFileLoader {
@@ -529,5 +668,48 @@ mod tests {
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![forbid(unused_imports)]\n"), Some("unused_imports"));
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![cfg_attr(not(test), deny(warnings))]\n"), Some("warnings"));
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![forbid(unsafe_code)]\n// #![deny(dead_code)]\n"), None);
+        assert_eq!(crate_root_has_pruning_sensitive_deny("#![deny(clippy::dead_code)]\n"), None);
+    }
+
+    #[test]
+    fn cross_file_lint_scanner_exempts_clippy_and_untouched_private_expect() {
+        let priv_expect = "#[expect(dead_code)]\nfn helper() -> i32 { 1 }\n";
+        assert_eq!(file_has_cross_file_pruning_lint_attr(priv_expect, false), None);
+        assert_eq!(file_has_cross_file_pruning_lint_attr(priv_expect, true), Some("expect"));
+
+        let pub_expect = "#[expect(dead_code)]\npub fn helper() -> i32 { 1 }\n";
+        assert_eq!(file_has_cross_file_pruning_lint_attr(pub_expect, false), Some("expect"));
+
+        let inner_expect = "#![expect(dead_code)]\nfn helper() -> i32 { 1 }\n";
+        assert_eq!(file_has_cross_file_pruning_lint_attr(inner_expect, false), Some("expect"));
+
+        let clippy_expect = "#[expect(clippy::too_many_arguments)]\npub fn f(a: i32) -> i32 { a }\n";
+        assert_eq!(file_has_cross_file_pruning_lint_attr(clippy_expect, true), None);
+    }
+
+    #[test]
+    fn headerless_pruner_prunes_closures_array_repeats_and_tests_and_upgrades_digests() {
+        let _g = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_prune_cache();
+        let src = "pub fn f(xs: &[i32]) -> [i32; 4] { let g = |v: i32| v + 1; [g(xs[0]); 4] }\n#[test]\nfn t1() { assert_eq!(1, 1); }\n";
+        let pruned = prune_rust_bodies_without_header(src).expect("should prune");
+        assert!(pruned.contains("pub fn f(xs: &[i32]) -> [i32; 4] { loop {} }"), "{pruned}");
+        assert!(pruned.contains("fn t1() { loop {} }"), "{pruned}");
+
+        // Check-only load populates vault without digest; delta load upgrades with digest.
+        let dir = ScratchDir::new("digest_upgrade");
+        let file = dir.0.join("m.rs");
+        fs::write(&file, src).unwrap();
+        let check_loader = make_targeted_check_file_loader(&[]);
+        assert_eq!(check_loader.read_file(&file).unwrap(), pruned);
+
+        let digests: ReadDigestsSink = sync::Arc::new(Mutex::new(HashMap::new()));
+        let pruned_sink: PrunedPathsSink = sync::Arc::new(Mutex::new(HashSet::new()));
+        let delta_loader = make_after_expansion_delta_file_loader(&[], &HashSet::new(), pruned_sink, sync::Arc::clone(&digests));
+        assert_eq!(delta_loader.read_file(&file).unwrap(), pruned);
+        let canon = fs::canonicalize(&file).unwrap();
+        let expected_hash = *blake3::hash(src.as_bytes()).as_bytes();
+        assert_eq!(digests.lock().unwrap().get(&canon).map(|(_, h)| *h), Some(expected_hash));
+        clear_prune_cache();
     }
 }

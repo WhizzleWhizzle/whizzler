@@ -11,11 +11,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{
     self as hir,
     def::{DefKind, Res},
-    def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId},
+    def_id::{DefId, LOCAL_CRATE, LocalDefId},
     intravisit::{self, Visitor},
 };
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mir::interpret::{AllocId, ConstAllocation, GlobalAlloc};
 use rustc_middle::mono::{CollectionMode, MonoItem};
 use rustc_middle::ty::{
@@ -45,49 +44,11 @@ pub struct TestGraph {
 
 impl TestGraph {
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, String> {
-        let v = serde_json::json!({
-            "version": self.version,
-            "crate_name": self.crate_name,
-            "all_tests": self.all_tests,
-            "always_run": self.always_run,
-            "file_to_tests": self.file_to_tests,
-            "def_to_tests": self.def_to_tests,
-            "global_fallback_reason": self.global_fallback_reason,
-        });
-        serde_json::to_vec(&v).map_err(|e| format!("test graph JSON encode failed: {e}"))
+        Ok(crate::test_graph_crates::write_test_graph_json(self))
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let v: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|e| format!("invalid test graph JSON: {e}"))?;
-        let o = v.as_object().ok_or_else(|| "test graph root must be object".to_owned())?;
-        let version = o
-            .get("version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| "missing `version`".to_owned())?;
-        if version != TEST_GRAPH_VERSION {
-            return Err(format!("unsupported test graph version {version}"));
-        }
-        let crate_name = o
-            .get("crate_name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| "missing `crate_name`".to_owned())?
-            .to_owned();
-        let global_fallback_reason = match o.get("global_fallback_reason") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            Some(_) => return Err("invalid `global_fallback_reason`".to_owned()),
-        };
-        Ok(Self {
-            version,
-            crate_name,
-            all_tests: parse_str_list(o.get("all_tests"), "all_tests")?,
-            always_run: parse_str_list(o.get("always_run"), "always_run")?,
-            file_to_tests: parse_str_map(o.get("file_to_tests"), "file_to_tests")?,
-            def_to_tests: parse_str_map(o.get("def_to_tests"), "def_to_tests")?,
-            global_fallback_reason,
-        })
+        crate::test_graph_crates::parse_test_graph_json(bytes)
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
@@ -99,16 +60,6 @@ impl TestGraph {
         let bytes = fs::read(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
         Self::from_json_bytes(&bytes)
     }
-}
-
-fn parse_str_list(v: Option<&serde_json::Value>, f: &str) -> Result<Vec<String>, String> {
-    let a = v.and_then(serde_json::Value::as_array).ok_or_else(|| format!("bad `{f}`"))?;
-    a.iter().map(|x| x.as_str().map(str::to_owned).ok_or_else(|| format!("bad `{f}` item"))).collect()
-}
-
-fn parse_str_map(v: Option<&serde_json::Value>, f: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let m = v.and_then(serde_json::Value::as_object).ok_or_else(|| format!("bad `{f}`"))?;
-    m.iter().map(|(k, val)| Ok((k.clone(), parse_str_list(Some(val), f)?))).collect()
 }
 
 /// Appends `.whizzler-testgraph` verbatim to the test executable path (preserving `.exe`).
@@ -155,7 +106,9 @@ pub fn is_dev_test_graph_eligible(tcx: TyCtxt<'_>) -> bool {
 /// For ineligible `--test` builds (e.g. `[profile.test] opt-level = 1` or LTO), purges any
 /// stale `.whizzler-testgraph` left next to the output binary so scoped testing fails closed.
 fn purge_test_graph_files(bin: &Path) {
-    let _ = fs::remove_file(test_graph_path_for(bin));
+    let path = test_graph_path_for(bin);
+    crate::test_graph_crates::cache_evict(&path);
+    let _ = fs::remove_file(path);
     let _ = fs::remove_file(crate::delta_compile::driver_sidecar_path(
         bin,
         "whizzler-testgraph",
@@ -186,7 +139,10 @@ fn emit_test_graph_slow(tcx: TyCtxt<'_>) {
         &bin,
         "whizzler-testgraph",
     ));
-    if extract_test_graph(tcx).save_atomic(&path).is_err() {
+    let graph = extract_test_graph(tcx);
+    if graph.save_atomic(&path).is_ok() {
+        crate::test_graph_crates::cache_put(&path, graph);
+    } else {
         purge_test_graph_files(&bin);
     }
 }
@@ -221,7 +177,7 @@ fn update_test_graph_for_delta_slow(
         return;
     };
     let path = test_graph_path_for(&bin);
-    let Ok(mut graph) = TestGraph::load(&path) else {
+    let Ok(graph) = crate::test_graph_crates::cache_get_or_load(&path) else {
         return;
     };
     if graph.global_fallback_reason.is_some() {
@@ -303,13 +259,18 @@ fn update_test_graph_for_delta_slow(
         });
     }
 
-    if apply_delta_observations(&mut graph, &observations) {
-        let _ = fs::remove_file(crate::delta_compile::driver_sidecar_path(
-            &bin,
-            "whizzler-testgraph",
-        ));
-        if graph.save_atomic(&path).is_err() {
-            purge_test_graph_files(&bin);
+    if observations_need_update(&graph, &observations) {
+        let mut updated = (*graph).clone();
+        if apply_delta_observations(&mut updated, &observations) {
+            let _ = fs::remove_file(crate::delta_compile::driver_sidecar_path(
+                &bin,
+                "whizzler-testgraph",
+            ));
+            if updated.save_atomic(&path).is_ok() {
+                crate::test_graph_crates::cache_put(&path, updated);
+            } else {
+                purge_test_graph_files(&bin);
+            }
         }
     }
 }
@@ -344,8 +305,9 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
         return fallback_graph(crate_name, all_tests, reason);
     }
 
-    // Index every monomorphized function across all CGUs once.
+    // Index every monomorphized function and static across all CGUs once.
     let mut nodes: Vec<Instance<'_>> = Vec::new();
+    let mut statics: Vec<DefId> = Vec::new();
     let mut inst_to_id: FxHashMap<Instance<'_>, usize> = FxHashMap::default();
     let mut by_def: FxHashMap<DefId, Vec<usize>> = FxHashMap::default();
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
@@ -368,10 +330,13 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
                         idx
                     });
                 }
-                MonoItem::Static(_) => {}
+                MonoItem::Static(sdid) => statics.push(sdid),
             }
         }
     }
+
+    let immutable_crates = crate::test_graph_crates::compute_immutable_external_crates(tcx);
+    let rta = crate::test_graph_rta::RtaIndex::build(tcx, &nodes, &inst_to_id, &by_def, &statics);
 
     // Precompute outgoing edges once per mono node (O(N), avoiding O(T * N) tcx queries).
     let mut body_facts_cache: FxHashMap<LocalDefId, LocalBodyFacts> = FxHashMap::default();
@@ -379,10 +344,12 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
     for &inst in &nodes {
         let mut edge = MonoNodeEdges::default();
         let inst_did = inst.def_id();
-        if tcx.is_foreign_item(inst_did) && !is_stdlib_crate(tcx, inst_did.krate) {
+        let inst_is_stdlib = is_stdlib_crate(tcx, inst_did.krate);
+        edge.is_stdlib = inst_is_stdlib;
+        if tcx.is_foreign_item(inst_did) && !inst_is_stdlib {
             edge.opaque_hazard = true;
         }
-        if !edge.opaque_hazard && mir_has_dynamic_or_indirect_hazard(tcx, inst) {
+        if !edge.opaque_hazard && !rta.resolve_node_indirects(tcx, inst, &mut edge.fn_nodes) {
             edge.opaque_hazard = true;
         }
         if let InstanceKind::Item(did) = inst.def
@@ -405,10 +372,14 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
                             } else {
                                 let did = child.def_id();
                                 edge.ext_defs.push(did);
-                                // Fail closed across non-stdlib crate boundaries: a non-local
-                                // `.rlib` function whose body is not monomorphized in this crate
-                                // (or foreign item) can have transitive edges invisible here.
-                                if !is_stdlib_crate(tcx, did.krate) {
+                                if !is_stdlib_crate(tcx, did.krate)
+                                    && !crate::test_graph_crates::is_safe_immutable_ext_call(
+                                        tcx,
+                                        child,
+                                        &immutable_crates,
+                                        ty_contains_fnptr_or_dynamic,
+                                    )
+                                {
                                     edge.opaque_hazard = true;
                                 }
                             }
@@ -534,6 +505,9 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
                     }
                 }
                 for &v in &edges.fn_nodes {
+                    if !edges.is_stdlib && node_edges[v].stdlib_entry_hazard {
+                        test_always_run = true;
+                    }
                     if visit_stamp[v] != current_stamp {
                         visit_stamp[v] = current_stamp;
                         queue.push_back(v);
@@ -558,6 +532,9 @@ pub fn extract_test_graph(tcx: TyCtxt<'_>) -> TestGraph {
                     }
                 }
                 for &v in &se.fn_nodes {
+                    if node_edges[v].stdlib_entry_hazard {
+                        test_always_run = true;
+                    }
                     if visit_stamp[v] != current_stamp {
                         visit_stamp[v] = current_stamp;
                         queue.push_back(v);
@@ -938,7 +915,7 @@ fn is_test_desc_container_type(tcx: TyCtxt<'_>, did: DefId) -> bool {
 // Crate-wide hazards, static/const allocation traversal, & local body scans
 // ---------------------------------------------------------------------------
 
-fn ty_contains_fnptr_or_dynamic<'tcx>(ty: ty::Ty<'tcx>, depth: usize) -> bool {
+pub(crate) fn ty_contains_fnptr_or_dynamic<'tcx>(ty: ty::Ty<'tcx>, depth: usize) -> bool {
     if depth > 16 {
         return true;
     }
@@ -958,78 +935,6 @@ fn ty_contains_fnptr_or_dynamic<'tcx>(ty: ty::Ty<'tcx>, depth: usize) -> bool {
         ty::Adt(_, args) => args.types().any(|t| ty_contains_fnptr_or_dynamic(t, depth + 1)),
         _ => false,
     }
-}
-
-fn mir_has_dynamic_or_indirect_hazard<'tcx>(tcx: TyCtxt<'tcx>, inst: Instance<'tcx>) -> bool {
-    match inst.def {
-        InstanceKind::Virtual(..) => return true,
-        InstanceKind::Shim(ty::ShimKind::FnPtr(_, ty)) => {
-            return ty_contains_fnptr_or_dynamic(ty, 0);
-        }
-        InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(ty))) => {
-            return ty_contains_fnptr_or_dynamic(ty, 0);
-        }
-        InstanceKind::Shim(..) => {
-            if inst.args.types().any(|t| ty_contains_fnptr_or_dynamic(t, 0)) {
-                return true;
-            }
-            return false;
-        }
-        InstanceKind::Item(did) => {
-            if is_stdlib_crate(tcx, did.krate) {
-                // Stdlib generics instantiated with `fn(...)` or `dyn Trait` (e.g.
-                // `Option::map(f)`, `Iterator::map(&dyn Fn)`, `Argument::new_display::<&dyn Display>`)
-                // execute the indirect/virtual dispatch inside stdlib MIR -> fail closed!
-                return tcx.def_kind(did) != DefKind::Closure
-                    && inst.args.types().any(|t| ty_contains_fnptr_or_dynamic(t, 0));
-            }
-            if !tcx.is_mir_available(did) {
-                return false;
-            }
-        }
-        _ => return false,
-    }
-    let body = tcx.instance_mir(inst.def);
-    let env = TypingEnv::fully_monomorphized();
-    for bb in body.basic_blocks.iter() {
-        match &bb.terminator().kind {
-            TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } => {
-                let raw_ty = func.ty(&body.local_decls, tcx);
-                let Ok(call_ty) = inst.try_instantiate_mir_and_normalize_erasing_regions(
-                    tcx,
-                    env,
-                    ty::EarlyBinder::bind(tcx, raw_ty),
-                ) else {
-                    return true;
-                };
-                match *call_ty.kind() {
-                    ty::FnPtr(..) => return true,
-                    ty::FnDef(callee_did, callee_args) => {
-                        let args = tcx.instantiate_bound_regions_with_erased(callee_args);
-                        if let Ok(Some(resolved)) =
-                            Instance::try_resolve(tcx, env, callee_did, args)
-                        {
-                            if matches!(resolved.def, InstanceKind::Virtual(..))
-                                || matches!(
-                                    resolved.def,
-                                    InstanceKind::Shim(ty::ShimKind::FnPtr(_, ty))
-                                        if ty_contains_fnptr_or_dynamic(ty, 0)
-                                )
-                            {
-                                return true;
-                            }
-                        } else if !is_stdlib_crate(tcx, callee_did.krate) {
-                            return true;
-                        }
-                    }
-                    _ => return true,
-                }
-            }
-            TerminatorKind::InlineAsm { .. } => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 fn check_crate_wide_hazards(tcx: TyCtxt<'_>) -> Option<String> {
@@ -1102,6 +1007,8 @@ struct MonoNodeEdges {
     ext_defs: Vec<DefId>,
     statics: Vec<DefId>,
     opaque_hazard: bool,
+    stdlib_entry_hazard: bool,
+    is_stdlib: bool,
 }
 
 #[derive(Default)]
@@ -1225,7 +1132,22 @@ struct LocalBodyVisitor<'tcx> {
 impl<'tcx> Visitor<'tcx> for LocalBodyVisitor<'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         match &expr.kind {
-            hir::ExprKind::InlineAsm(..) => self.has_inline_asm = true,
+            hir::ExprKind::InlineAsm(asm) => {
+                let pure_nomem_nostack = asm.options.contains(
+                    rustc_ast::InlineAsmOptions::PURE
+                        | rustc_ast::InlineAsmOptions::NOMEM
+                        | rustc_ast::InlineAsmOptions::NOSTACK,
+                ) && asm.operands.iter().all(|(op, _)| {
+                    !matches!(
+                        op,
+                        hir::InlineAsmOperand::SymFn { .. }
+                            | hir::InlineAsmOperand::SymStatic { .. }
+                    )
+                });
+                if !pure_nomem_nostack {
+                    self.has_inline_asm = true;
+                }
+            }
             hir::ExprKind::Path(qpath) => {
                 if let Some(types) = self.types {
                     match types.qpath_res(qpath, expr.hir_id) {
@@ -1498,6 +1420,30 @@ impl<'tcx> Visitor<'tcx> for DeltaBodyScan<'tcx> {
     }
 }
 
+fn observations_need_update(graph: &TestGraph, observations: &[DeltaObservation]) -> bool {
+    for obs in observations {
+        if obs.force_always_run
+            && obs
+                .impacted_tests
+                .iter()
+                .any(|t| graph.always_run.binary_search(t).is_err())
+        {
+            return true;
+        }
+        for (callee_key, _) in &obs.callees {
+            let existing = graph.def_to_tests.get(callee_key);
+            if obs
+                .impacted_tests
+                .iter()
+                .any(|t| existing.is_none_or(|list| list.binary_search(t).is_err()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn apply_delta_observations(graph: &mut TestGraph, observations: &[DeltaObservation]) -> bool {
     let mut always_run: BTreeSet<String> = graph.always_run.iter().cloned().collect();
     let mut mutated = false;
@@ -1557,27 +1503,9 @@ fn insert_sorted_unique(vec: &mut Vec<String>, item: &str) {
 // Path, DefId, & stdlib classification helpers
 // ---------------------------------------------------------------------------
 
-fn is_stdlib_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
-    krate != rustc_hir::def_id::LOCAL_CRATE
-        && is_stdlib_crate_name(tcx.crate_name(krate).as_str())
-}
-
-fn is_stdlib_crate_name(name: &str) -> bool {
-    matches!(
-        name,
-        "core"
-            | "alloc"
-            | "std"
-            | "test"
-            | "proc_macro"
-            | "panic_unwind"
-            | "panic_abort"
-            | "unwind"
-            | "compiler_builtins"
-            | "std_detect"
-            | "rustc_demangle"
-    ) || name.starts_with("rustc_std_workspace_")
-}
+use crate::test_graph_crates::is_stdlib_crate;
+#[cfg(test)]
+use crate::test_graph_crates::is_stdlib_crate_name;
 
 fn qualified_def_path(tcx: TyCtxt<'_>, did: DefId) -> String {
     let path = rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(did));
@@ -1769,6 +1697,17 @@ mod tests {
         );
         assert!(TestGraph::from_json_bytes(b"{not json").is_err());
 
+        // Zero-DOM parser handles escapes, reordered/unknown keys, and RAM cache hits.
+        let escaped_json = br#"{"extra":[1,true,{"k":"v"}],"def_to_tests":{"demo::\"q\"":["a::t1"]},"file_to_tests":{"C:\\ws\\a.rs":["a::t1"]},"always_run":[],"all_tests":["a::t1"],"crate_name":"demo","version":1,"global_fallback_reason":"line1\nline2"}"#;
+        let parsed = TestGraph::from_json_bytes(escaped_json).unwrap();
+        assert_eq!(parsed.def_to_tests["demo::\"q\""], vec!["a::t1"]);
+        assert_eq!(parsed.file_to_tests["C:\\ws\\a.rs"], vec!["a::t1"]);
+        assert_eq!(parsed.global_fallback_reason.as_deref(), Some("line1\nline2"));
+        assert!(TestGraph::from_json_bytes(br#"{"version":1} trailing"#).is_err());
+        let cached = crate::test_graph_crates::cache_get_or_load(&path).unwrap();
+        assert_eq!(cached.crate_name, "demo");
+        crate::test_graph_crates::cache_evict(&path);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1895,13 +1834,21 @@ mod tests {
             (cb.eligible, cb.graph.expect("captured graph"))
         };
 
-        // 1. Direct calls (including assert_eq!) stay precisely scoped; dyn Trait & fn() fail closed to always_run.
+        // 1. Direct calls, closures, dyn Trait, and fn() pointers resolve precisely via closed-world RTA;
+        //    transmute-fabricated fn pointers still fail closed to always_run.
         let src = r#"
 pub fn helper_a(x: i32) -> i32 { x + 1 }
 pub fn helper_b(x: i32) -> i32 { x * 2 }
+pub fn helper_disp(x: i32) -> i32 { x + 100 }
 pub trait Op { fn apply(&self, x: i32) -> i32; }
 pub struct AddOne;
 impl Op for AddOne { fn apply(&self, x: i32) -> i32 { helper_a(x) } }
+pub struct CustomDisp(i32);
+impl std::fmt::Display for CustomDisp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", helper_disp(self.0))
+    }
+}
 #[inline(never)]
 fn invoke_dyn(op: &dyn Op, x: i32) -> i32 { op.apply(x) }
 #[inline(never)]
@@ -1920,7 +1867,7 @@ fn t_fnptr() { assert_eq!(invoke_fnptr(helper_b, 10), 20); }
 #[test]
 fn t_map_fnptr() { let f: fn(i32) -> i32 = helper_b; assert_eq!(Some(10).map(f), Some(20)); }
 #[test]
-fn t_dyn_display() { let d: &dyn std::fmt::Display = &10i32; assert_eq!(format!("{d}"), "10"); }
+fn t_dyn_display() { let c = CustomDisp(10); let d: &dyn std::fmt::Display = &c; assert_eq!(format!("{d}"), "110"); }
 "#;
         let (elig, g) = run_case("mixed", src, "-Copt-level=0");
         assert!(elig);
@@ -1928,17 +1875,31 @@ fn t_dyn_display() { let d: &dyn std::fmt::Display = &10i32; assert_eq!(format!(
         let ha = g.def_to_tests.get("tg_live::helper_a").expect("helper_a indexed");
         assert!(ha.contains(&"t_direct_a".to_string()), "helper_a missing t_direct_a: {ha:?}");
         assert!(ha.contains(&"t_map_closure".to_string()), "helper_a missing t_map_closure: {ha:?}");
+        assert!(ha.contains(&"t_dyn".to_string()), "helper_a missing t_dyn via RTA: {ha:?}");
         assert!(!ha.contains(&"t_direct_b".to_string()), "helper_a must not pull in unrelated t_direct_b: {ha:?}");
+        assert!(!ha.contains(&"t_dyn_display".to_string()), "helper_a must not pull in unrelated t_dyn_display: {ha:?}");
         let hb = g.def_to_tests.get("tg_live::helper_b").expect("helper_b indexed");
         assert!(hb.contains(&"t_direct_b".to_string()), "helper_b missing t_direct_b: {hb:?}");
+        assert!(hb.contains(&"t_fnptr".to_string()), "helper_b missing t_fnptr via RTA: {hb:?}");
+        assert!(hb.contains(&"t_map_fnptr".to_string()), "helper_b missing t_map_fnptr via RTA: {hb:?}");
         assert!(!hb.contains(&"t_direct_a".to_string()), "helper_b must not pull in unrelated t_direct_a: {hb:?}");
-        assert!(!g.always_run.contains(&"t_direct_a".to_string()), "direct assert_eq! test must NOT be always_run: {:?}", g.always_run);
-        assert!(!g.always_run.contains(&"t_direct_b".to_string()), "direct assert_eq! test must NOT be always_run: {:?}", g.always_run);
-        assert!(!g.always_run.contains(&"t_map_closure".to_string()), "Option::map with concrete closure must NOT be always_run: {:?}", g.always_run);
-        assert!(g.always_run.contains(&"t_dyn".to_string()), "dyn Trait test must be always_run: {:?}", g.always_run);
-        assert!(g.always_run.contains(&"t_fnptr".to_string()), "fn() pointer test must be always_run: {:?}", g.always_run);
-        assert!(g.always_run.contains(&"t_map_fnptr".to_string()), "Option::map(fn_ptr) via stdlib generic must be always_run: {:?}", g.always_run);
-        assert!(g.always_run.contains(&"t_dyn_display".to_string()), "format!(&dyn Display) via stdlib generic must be always_run: {:?}", g.always_run);
+        let hd = g.def_to_tests.get("tg_live::helper_disp").expect("helper_disp indexed");
+        assert!(hd.contains(&"t_dyn_display".to_string()), "helper_disp missing t_dyn_display via RTA: {hd:?}");
+        assert!(g.always_run.is_empty(), "RTA-resolved tests must not inflate always_run: {:?}", g.always_run);
+
+        // 1b. Transmute-fabricated fn pointer fails closed to always_run.
+        let transmute_src = r#"
+pub fn helper_x(x: i32) -> i32 { x + 1 }
+#[test]
+fn t_transmute() {
+    let addr = helper_x as usize;
+    let f: fn(i32) -> i32 = unsafe { std::mem::transmute(addr) };
+    assert_eq!(f(1), 2);
+}
+"#;
+        let (elig_tm, g_tm) = run_case("transmute", transmute_src, "-Copt-level=0");
+        assert!(elig_tm);
+        assert!(g_tm.always_run.contains(&"t_transmute".to_string()), "transmute fnptr must fail closed: {:?}", g_tm.always_run);
 
         // 2. Crate with #[used] static sets global_fallback_reason.
         let (elig_used, g_used) = run_case(
