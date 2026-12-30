@@ -1644,7 +1644,8 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
-        | MKind::RestoreCarry { .. } => true,
+        | MKind::RestoreCarry { .. }
+        | MKind::UnaryR { op: UnaryOp::Neg, .. } => true,
         MKind::AddCarry { carry_in, .. } => carry_in.is_none(),
         MKind::SubBorrow { borrow_in, .. } => borrow_in.is_none(),
         MKind::AluRR { op, .. } | MKind::AluRI { op, .. } => {

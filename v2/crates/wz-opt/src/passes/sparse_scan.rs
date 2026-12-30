@@ -206,7 +206,7 @@ pub(in crate::passes::range_inclusive) fn run(
         cache: FxHashMap::default(),
         complements: FxHashMap::default(),
     };
-    r.counters.insert(iv, (range, body, false));
+    r.counters.insert(iv, (range, body, false, false));
     let mut checks = vec![];
     let mut cost = 0u32;
     let mut stores = 0;

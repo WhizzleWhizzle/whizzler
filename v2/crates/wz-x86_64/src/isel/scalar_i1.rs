@@ -674,6 +674,53 @@ pub(super) fn try_lower_const_mul64(
         }
         return true;
     }
+    // Two-`lea` exact multipliers (2 cycles, off port-1 `imul`, no EFLAGS clobber):
+    // `odd = a * b` or `odd = 1 + a * s` for `a in {3, 5, 9}` and `s in {2, 4, 8}`.
+    if k == 0
+        && let Some((s1, second_base_lhs, s2)) = match odd {
+            11 => Some((Scale::S4, true, Scale::S2)),  // x + (5x)*2
+            13 => Some((Scale::S2, true, Scale::S4)),  // x + (3x)*4
+            15 => Some((Scale::S2, false, Scale::S4)), // (3x) + (3x)*4
+            19 => Some((Scale::S8, true, Scale::S2)),  // x + (9x)*2
+            21 => Some((Scale::S4, true, Scale::S4)),  // x + (5x)*4
+            25 => Some((Scale::S4, false, Scale::S4)), // (5x) + (5x)*4
+            27 => Some((Scale::S2, false, Scale::S8)), // (3x) + (3x)*8
+            37 => Some((Scale::S8, true, Scale::S4)),  // x + (9x)*4
+            41 => Some((Scale::S4, true, Scale::S8)),  // x + (5x)*8
+            45 => Some((Scale::S4, false, Scale::S8)), // (5x) + (5x)*8
+            73 => Some((Scale::S8, true, Scale::S8)),  // x + (9x)*8
+            81 => Some((Scale::S8, false, Scale::S8)), // (9x) + (9x)*8
+            _ => None,
+        }
+    {
+        let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(
+            MKind::LeaMem {
+                addr: VAddr::BaseIndexDisp {
+                    base_op: 0,
+                    index_op: 1,
+                    scale: s1,
+                    disp: 0,
+                    seg: None,
+                },
+            },
+            &[use_any(lhs), use_any(lhs), def_any(tmp)],
+        );
+        let base2 = if second_base_lhs { lhs } else { tmp };
+        ctx.vcode.push_inst(
+            MKind::LeaMem {
+                addr: VAddr::BaseIndexDisp {
+                    base_op: 0,
+                    index_op: 1,
+                    scale: s2,
+                    disp: 0,
+                    seg: None,
+                },
+            },
+            &[use_any(base2), use_any(tmp), def_any(dst)],
+        );
+        return true;
+    }
     // `x * (2^m + 1) == (x << m) + x`, `x * (2^m - 1) == (x << m) - x` (exact mod 2^64).
     if k == 0 && c64 >= 7 {
         let (op, pow) = if (c64 - 1).is_power_of_two() {
@@ -991,5 +1038,33 @@ mod tests {
                 .any(|i| matches!(i.kind, MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. })),
             "2^k ± 1 multiplies must avoid imul"
         );
+    }
+
+    #[test]
+    fn const_mul64_strength_reduces_two_lea_multipliers() {
+        for c in [11u128, 13, 15, 19, 21, 25, 27, 37, 41, 45, 73, 81] {
+            let vc = lower_single_func(
+                |fb, ps| {
+                    let k = fb.const_int(TypeId::I64, c);
+                    let r = fb.mul(ps[0], k);
+                    fb.ret(&[r]);
+                },
+                vec![TypeId::I64],
+                vec![TypeId::I64],
+            );
+            let lea_cnt = vc
+                .insts
+                .iter()
+                .filter(|i| matches!(i.kind, MKind::LeaMem { .. }))
+                .count();
+            assert_eq!(lea_cnt, 2, "x * {c} should lower to 2 LEAs");
+            assert!(
+                !vc.insts.iter().any(|i| matches!(
+                    i.kind,
+                    MKind::AluRI { op: AluOp::Imul, .. } | MKind::AluRR { op: AluOp::Imul, .. }
+                )),
+                "x * {c} must avoid imul"
+            );
+        }
     }
 }

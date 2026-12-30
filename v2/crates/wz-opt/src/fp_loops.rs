@@ -815,6 +815,7 @@ impl FpLoops {
             return Ok(preserved);
         }
         let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+        let mut windows_changed = false;
         for lp in loops.loops.iter().rev() {
             let tier = tiers.tier(lp.header);
             if !lp.children.is_empty()
@@ -872,10 +873,16 @@ impl FpLoops {
                 && cfg.target.target.max_simd_width().bytes() >= 16
                 && let Some(parent) = lp.parent
                 && allow_loop_expansion(cfg.level, tier, 64, 512)
-                && (windows::run(f, graph, lp, &loops.loops[parent.index()]).is_some()
-                    || nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()]))
             {
-                return Ok(PreservedAnalyses::NONE);
+                if windows::run(f, graph, lp, &loops.loops[parent.index()]).is_some() {
+                    // Fall through so sibling loops in the same function (e.g. setup `series`)
+                    // still receive their optimizations.
+                    windows_changed = true;
+                    break;
+                }
+                if nested::batch_nested(f, graph, dom, lp, &loops.loops[parent.index()]) {
+                    return Ok(PreservedAnalyses::NONE);
+                }
             }
             if lp.latches.len() == 2
                 && allow_loop_expansion(cfg.level, tier, 64, 96)
@@ -892,9 +899,19 @@ impl FpLoops {
                 return Ok(PreservedAnalyses::NONE);
             }
         }
-        if !products {
-            return Ok(preserved);
+        if windows_changed {
+            changed = true;
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
         }
+        if !products {
+            return Ok(if changed {
+                PreservedAnalyses::NONE
+            } else {
+                preserved
+            });
+        }
+        let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
         if cfg.target.target.max_simd_width().bytes() >= 16 {
             let mut uses = None;
             for lp in loops.loops.iter().rev() {

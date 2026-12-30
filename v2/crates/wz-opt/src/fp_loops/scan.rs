@@ -595,6 +595,20 @@ pub(super) fn proven_readable_bytes(f: &Function, module: Option<&Module>, g: &C
     if b == u64::MAX { 0 } else { b }
 }
 
+/// Lower bound on statically known dereferenceable bytes from `ptr` assuming `ptr != null`
+/// (i.e. ignoring `null` leaves in `Phi`/`Select` merge trees such as `HeapOpt` buffer reuse).
+/// Sound strictly when paired with a runtime `ptr != null` guard before speculative loads.
+pub(super) fn proven_readable_bytes_if_nonnull(
+    f: &Function,
+    module: Option<&Module>,
+    g: &CfgInfo,
+    ptr: ValueId,
+) -> u64 {
+    let mut visited = FxHashSet::default();
+    let b = proven_readable_bytes_rec(f, module, g, ptr, 10, true, &mut visited);
+    if b == u64::MAX { 0 } else { b }
+}
+
 /// Vectorizes a 2-block bounded `i64` early-exit scan (`while a[j] < target { j += 1; }`)
 /// on x86-64 using a 4-wide `V256_I64` (`vmovdqu` + `vpcmpgtq`/`vpcmpeqq` + `vmovmskpd`)
 /// fast-skip loop that drops straight into the original scalar loop `h` on any match or
@@ -753,16 +767,28 @@ pub(super) fn first_match(
     // Memory safety: prove at least `n * 8` readable bytes from `base` so loading 8 elements
     // at any `j < n - 8` (`j + 7 < n`) cannot fault even if an earlier lane matches.
     let needed_bytes = u64::try_from(n).ok()?.checked_mul(8)?;
-    if proven_readable_bytes(f, module, g, base) < needed_bytes {
+    let need_nonnull_guard = if proven_readable_bytes(f, module, g, base) >= needed_bytes {
+        false
+    } else if proven_readable_bytes_if_nonnull(f, module, g, base) >= needed_bytes {
+        true
+    } else {
         return None;
-    }
+    };
 
     let [vguard, vloop, vstep, vhit, vjoin] = std::array::from_fn(|_| f.create_block());
     replace_terminator_target(f, pre, h, vguard);
     let mut b = FunctionBuilder::new(f);
     b.switch_to_block(vguard);
     let limit = b.const_int(I, n - 8);
-    let can_vec = b.icmp(ICmpPred::Ult, init, limit);
+    let in_bounds = b.icmp(ICmpPred::Ult, init, limit);
+    let can_vec = if need_nonnull_guard {
+        let base_i = b.cast(PtrToInt, base, I);
+        let z0 = b.const_int(I, 0);
+        let nonnull = b.icmp(ICmpPred::Ne, base_i, z0);
+        b.binop(And, InstFlags::NONE, nonnull, in_bounds)
+    } else {
+        in_bounds
+    };
     let splat = b.vec_splat(target, TypeId::V256_I64);
     let three = b.const_int(I, 3);
     let thirty_two = b.const_int(I, 32);
@@ -1137,9 +1163,13 @@ pub(super) fn first_match_backward(
         return None;
     }
     let needed_bytes = u64::try_from(n).ok()?.checked_mul(8)?;
-    if proven_readable_bytes(f, module, g, base) < needed_bytes {
+    let need_nonnull_guard = if proven_readable_bytes(f, module, g, base) >= needed_bytes {
+        false
+    } else if proven_readable_bytes_if_nonnull(f, module, g, base) >= needed_bytes {
+        true
+    } else {
         return None;
-    }
+    };
     if f.blocks[exit_hit.index()].region.is_valid() || f.blocks[exit_neg.index()].region.is_valid() {
         return None;
     }
@@ -1241,7 +1271,15 @@ pub(super) fn first_match_backward(
         b.switch_to_block(vguard);
         let n_c = b.const_int(I, n);
         let in_bounds = b.icmp(ICmpPred::Ult, init, n_c);
-        b.branch(in_bounds, vcheck, h);
+        let guard_ok = if need_nonnull_guard {
+            let base_i = b.cast(PtrToInt, base, I);
+            let z0 = b.const_int(I, 0);
+            let nonnull = b.icmp(ICmpPred::Ne, base_i, z0);
+            b.binop(And, InstFlags::NONE, nonnull, in_bounds)
+        } else {
+            in_bounds
+        };
+        b.branch(guard_ok, vcheck, h);
         b.set_branch_weight(vguard, 64, 1);
 
         b.switch_to_block(vcheck);
@@ -1564,6 +1602,7 @@ mod tests {
         let bad_f = m.defined_func(f_bad).unwrap();
         let bad_cfg = CfgInfo::compute(bad_f);
         assert_eq!(proven_readable_bytes(bad_f, Some(&m), &bad_cfg, bad_base), 0);
+        assert_eq!(proven_readable_bytes_if_nonnull(bad_f, Some(&m), &bad_cfg, bad_base), 256);
     }
 
     #[test]

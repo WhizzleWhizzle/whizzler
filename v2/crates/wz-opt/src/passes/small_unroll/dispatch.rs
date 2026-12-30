@@ -92,9 +92,12 @@ pub(crate) fn late_unroll(
     false
 }
 
-/// Returns `true` when an innermost nested hot constant-trip loop (`9..=16`) contains an
-/// IV-indexed shift (`Shl`/`LShr`/`AShr` by `iv` or `iv ± const`, turning variable shifts
-/// into immediates and exposing invariant loads/divisions and SLP vectorization).
+/// Returns `true` when an innermost nested hot constant-trip loop (`9..=16`) benefits strongly
+/// from full unrolling:
+/// 1. IV-indexed shift (`Shl`/`LShr`/`AShr` by `iv` or `iv ± const`, turning variable shifts
+///    into immediates and exposing invariant loads/divisions and SLP vectorization).
+/// 2. `trip <= 12` compact read-only `Select` scan/argmin loop (`total_insts <= 18`), eliminating
+///    branch overhead and enabling fused `cmp + cmov` flag reuse across unrolled steps.
 pub(super) fn wants_extended_unroll(
     func: &Function,
     lp: &LoopInfo,
@@ -140,7 +143,7 @@ pub(super) fn wants_extended_unroll(
                     && ops[1] == iv.raw()
                     && const_int_of(func, ValueId::new(ops[0])).is_some()))
     };
-    lp.blocks.iter().any(|&bb| {
+    if lp.blocks.iter().any(|&bb| {
         func.block_insts(bb).any(|id| {
             let inst = &func.insts[id.index()];
             if matches!(inst.op, Opcode::Shl | Opcode::LShr | Opcode::AShr) {
@@ -149,5 +152,36 @@ pub(super) fn wants_extended_unroll(
             }
             false
         })
-    })
+    }) {
+        return true;
+    }
+    if trip <= 12 && lp.blocks.len() <= 3 && total_insts <= 18 && total_insts.saturating_mul(trip) <= 216 {
+        let mut has_store = false;
+        let mut has_load = false;
+        let mut has_icmp_select = false;
+        for &bb in &lp.blocks {
+            for id in func.block_insts(bb) {
+                let inst = &func.insts[id.index()];
+                match inst.op {
+                    Opcode::Store => has_store = true,
+                    Opcode::Load => has_load = true,
+                    Opcode::Select => {
+                        if let Some(&cond) = func.inst_raw_operands(inst).first()
+                            && let Some(cm) = func.value_meta(ValueId::new(cond))
+                            && !cm.flags.contains(ValueFlags::IS_PARAM)
+                            && lp.blocks.contains(&func.inst_links[cm.def as usize].block)
+                            && func.insts[cm.def as usize].op == Opcode::ICmp
+                        {
+                            has_icmp_select = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_store && has_load && has_icmp_select {
+            return true;
+        }
+    }
+    false
 }

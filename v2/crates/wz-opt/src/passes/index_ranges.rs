@@ -38,9 +38,10 @@ pub(super) fn counter(
     dom: &DomTree,
     lp: &crate::analysis::LoopInfo,
 ) -> Option<(ValueId, Interval)> {
-    counter_from(f, cfg, dom, lp, |v, _| {
+    let (iv, r, body_only) = counter_from(f, cfg, dom, lp, |v, _| {
         const_int_of(f, v).map(|(k, _)| (k, k))
-    })
+    })?;
+    (!body_only).then_some((iv, r))
 }
 
 fn counter_from(
@@ -49,7 +50,7 @@ fn counter_from(
     dom: &DomTree,
     lp: &crate::analysis::LoopInfo,
     mut bounds: impl FnMut(ValueId, BlockId) -> Option<(u128, u128)>,
-) -> Option<(ValueId, Interval)> {
+) -> Option<(ValueId, Interval, bool)> {
     let hdr = lp.header;
     let &[back] = lp.latches.as_slice() else {
         return None;
@@ -87,21 +88,26 @@ fn counter_from(
     if phi.op != Opcode::Phi || f.inst_raw_operands(&phi).len() != 4 {
         return None;
     }
-    let (mut lo, mut step) = (None, None);
+    let (mut lo, mut init_max, mut step) = (None, None, None);
     for (p, v) in f.phi_incomings(&phi) {
         if p == back {
             step = Some(v);
         } else {
             let (min, max) = bounds(v, p)?;
-            if max > hi {
+            if max >= sign_bit(width) {
                 return None;
             }
             lo = Some(min);
+            init_max = Some(max);
         }
     }
     let lo = lo?;
+    let init_max = init_max?;
     // The exit test itself can observe the inclusive endpoint. A strict
     // comparison dominates the only backedge, so +1 cannot overflow.
+    // When `init_max > hi` (e.g. `start + 1` with `start, end < N`), the
+    // header may observe `init_max` before exiting, but inside `body`
+    // (dominated by `iv < end`) `iv` is strictly in `[lo, hi - 1]`.
     if lo > hi || !is_step_plus_one(f, iv, step?) {
         return None;
     }
@@ -111,6 +117,7 @@ fn counter_from(
             lo: lo as i128,
             hi: hi as i128,
         },
+        init_max > hi,
     ))
 }
 
@@ -177,7 +184,7 @@ fn bisect(
         } else if v == hi {
             // An outer index gives a bound on the upper endpoint only
             // when its own strict test dominates the incoming edge.
-            let &(range, guard, false) = known.counters.get(&initial)? else {
+            let &(range, guard, false, false) = known.counters.get(&initial)? else {
                 return None;
             };
             if range.lo < 0 || range.hi <= range.lo || !dom.dominates(guard, pre) {
@@ -295,7 +302,7 @@ struct Ranges<'a> {
     f: &'a Function,
     dom: &'a DomTree,
     guarded: FxHashMap<ValueId, (BlockId, Interval)>,
-    counters: FxHashMap<ValueId, (Interval, BlockId, bool)>,
+    counters: FxHashMap<ValueId, (Interval, BlockId, bool, bool)>,
     cache: FxHashMap<ValueId, Option<Interval>>,
     // For a loop with i < n - d, i + d is strictly below n in the body.
     complements: FxHashMap<ValueId, (ValueId, i128)>,
@@ -305,8 +312,12 @@ impl Ranges<'_> {
     fn get(&mut self, v: ValueId, depth: u8, use_bb: BlockId) -> Option<Interval> {
         // At a use dominated by the strict test's taken edge the counter
         // excludes the terminating value. Never cache this as a global fact.
-        if let Some(&(mut r, body, down)) = self.counters.get(&v) {
-            if r.hi > r.lo && self.dom.dominates(body, use_bb) {
+        if let Some(&(mut r, body, down, body_only)) = self.counters.get(&v) {
+            let in_body = self.dom.dominates(body, use_bb);
+            if body_only && !in_body {
+                return None;
+            }
+            if r.hi > r.lo && in_body {
                 if down {
                     r.lo += 1;
                 } else {
@@ -315,20 +326,27 @@ impl Ranges<'_> {
             }
             return Some(r);
         }
-        if let Some(&(body, range)) = self.guarded.get(&v)
+        let base = if let Some(&cached) = self.cache.get(&v) {
+            cached
+        } else if depth == 0 {
+            None
+        } else {
+            let r = self.infer(v, depth - 1);
+            self.cache.insert(v, r);
+            r
+        };
+        if let Some(&(body, g)) = self.guarded.get(&v)
             && self.dom.dominates(body, use_bb)
         {
-            return Some(range);
+            return Some(match base {
+                Some(b) if b.lo.max(g.lo) <= b.hi.min(g.hi) => Interval {
+                    lo: b.lo.max(g.lo),
+                    hi: b.hi.min(g.hi),
+                },
+                _ => g,
+            });
         }
-        if let Some(&cached) = self.cache.get(&v) {
-            return cached;
-        }
-        if depth == 0 {
-            return None;
-        }
-        let r = self.infer(v, depth - 1);
-        self.cache.insert(v, r);
-        r
+        base
     }
 
     fn infer(&mut self, v: ValueId, depth: u8) -> Option<Interval> {
@@ -540,33 +558,86 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
         cache: FxHashMap::default(),
         complements: FxHashMap::default(),
     };
+    // Seed dominating unsigned bounds guards (`v <u K`, `v <=u K`, etc.) so counters
+    // bounded by previously bounds-checked endpoints inherit their `[0, K - 1]` intervals.
+    for &bb in cfg.rpo() {
+        let term = f.blocks[bb.index()].last_inst;
+        if !term.is_valid() {
+            continue;
+        }
+        let br = &f.insts[term.index()];
+        if br.op != Opcode::Branch {
+            continue;
+        }
+        let &[cond_raw, t_raw, e_raw] = f.inst_raw_operands(br) else {
+            continue;
+        };
+        let (t, e) = (BlockId::new(t_raw), BlockId::new(e_raw));
+        if t == e {
+            continue;
+        }
+        let cond = ValueId::new(cond_raw);
+        let Some((lhs, rhs)) = operands(f, cond, Opcode::ICmp) else {
+            continue;
+        };
+        let Some((limit, width)) = const_int_of(f, rhs) else {
+            continue;
+        };
+        if width > 64 || limit >= sign_bit(width) {
+            continue;
+        }
+        let Some(pred) = ICmpPred::from_u16(f.insts[f.value_meta(cond).unwrap().def as usize].aux)
+        else {
+            continue;
+        };
+        let ok = match pred {
+            ICmpPred::Ult if limit > 0 => Some((t, limit as i128 - 1)),
+            ICmpPred::Uge if limit > 0 => Some((e, limit as i128 - 1)),
+            ICmpPred::Ule => Some((t, limit as i128)),
+            ICmpPred::Ugt => Some((e, limit as i128)),
+            _ => None,
+        };
+        if let Some((ok_bb, hi)) = ok
+            && ok_bb != bb
+            && cfg.preds(ok_bb) == [bb]
+        {
+            ranges
+                .guarded
+                .entry(lhs)
+                .or_insert((ok_bb, Interval { lo: 0, hi }));
+        }
+    }
     for lp in &loops.loops {
         if let Some((iv, range)) = counter(f, cfg, dom, lp) {
             let br = &f.insts[f.blocks[lp.header.index()].last_inst.index()];
-            ranges
-                .counters
-                .insert(iv, (range, BlockId::new(f.inst_raw_operands(br)[1]), false));
+            ranges.counters.insert(
+                iv,
+                (range, BlockId::new(f.inst_raw_operands(br)[1]), false, false),
+            );
         } else if let Some((lo, hi, r, body)) = bisect(f, cfg, dom, lp, &ranges) {
-            ranges.counters.insert(lo, (r, body, false));
-            ranges.counters.insert(hi, (r, body, true));
+            ranges.counters.insert(lo, (r, body, false, false));
+            ranges.counters.insert(hi, (r, body, true, false));
         }
     }
     // LoopForest visits outer loops before their children.
-    for lp in loops.loops.iter().filter(|lp| lp.parent.is_some()) {
-        // Inner triangular loops often start at the previous row's
-        // counter plus one. Use bounds valid on the incoming edge only.
-        if let Some((iv, r)) = counter_from(f, cfg, dom, lp, |v, bb| {
+    for lp in &loops.loops {
+        // Inner triangular loops and loops bounded by previously bounds-checked
+        // endpoints inherit their incoming bounds on the entry edge only.
+        if let Some((iv, r, body_only)) = counter_from(f, cfg, dom, lp, |v, bb| {
             let r = ranges.get(v, 12, bb)?;
             Some((r.lo.try_into().ok()?, r.hi.try_into().ok()?))
-        }) {
+        }) && !ranges.counters.contains_key(&iv)
+        {
             let br = &f.insts[f.blocks[lp.header.index()].last_inst.index()];
-            ranges
-                .counters
-                .insert(iv, (r, BlockId::new(f.inst_raw_operands(br)[1]), false));
+            ranges.counters.insert(
+                iv,
+                (r, BlockId::new(f.inst_raw_operands(br)[1]), false, body_only),
+            );
             // Only record a relation if the subtraction is proven
             // nonnegative, representable, and uses exactly this delta.
             let cond = ValueId::new(f.inst_raw_operands(br)[0]);
-            if let Some((_, end)) = operands(f, cond, Opcode::ICmp)
+            if !body_only
+                && let Some((_, end)) = operands(f, cond, Opcode::ICmp)
                 && let Some((n, d)) = operands(f, end, Opcode::Sub)
                 && let Some((n, w)) = const_int_of(f, n)
                 && n < sign_bit(w)
@@ -585,7 +656,7 @@ pub(super) fn simplify(f: &mut Function, cfg: &CfgInfo, dom: &DomTree, loops: &L
         {
             ranges
                 .counters
-                .insert(iv, (Interval { lo: 0, hi: init.hi }, body, true));
+                .insert(iv, (Interval { lo: 0, hi: init.hi }, body, true, false));
         }
     }
     if candidates
@@ -841,6 +912,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn guarded_endpoints_eliminate_in_loop_bounds_check() {
+        use wz_ir::InterpValue;
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let i = TypeId::I64;
+        let mut mb = ModuleBuilder::new(target);
+        let id = mb.declare_function("span", vec![i, i], vec![i], CallingConv::Rust);
+        let in_loop_chk;
+        {
+            let mut b = mb.build_function(id);
+            let [entry, ok1, ok2, hdr, body, exit, panic] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let start = b.param(0);
+            let end = b.param(1);
+            let n = b.const_int(i, 8192);
+            let one = b.const_int(i, 1);
+            let zero = b.const_int(i, 0);
+            let c1 = b.icmp(ICmpPred::Ult, start, n);
+            b.branch(c1, ok1, panic);
+            b.switch_to_block(ok1);
+            let c2 = b.icmp(ICmpPred::Ult, end, n);
+            b.branch(c2, ok2, panic);
+            b.switch_to_block(ok2);
+            let init_j = b.add(start, one);
+            b.jump(hdr);
+            b.switch_to_block(hdr);
+            let (j_id, j) = b.phi(i, &[(ok2, init_j)]);
+            let (s_id, s) = b.phi(i, &[(ok2, zero)]);
+            let more = b.icmp(ICmpPred::Slt, j, end);
+            b.branch(more, body, exit);
+            b.switch_to_block(body);
+            in_loop_chk = b.icmp(ICmpPred::Ult, j, n);
+            let s2 = b.add(s, j);
+            let j2 = b.add(j, one);
+            b.add_phi_incoming(j_id, body, j2);
+            b.add_phi_incoming(s_id, body, s2);
+            b.branch(in_loop_chk, hdr, panic);
+            b.switch_to_block(exit);
+            b.ret(&[s]);
+            b.switch_to_block(panic);
+            b.ret(&[n]);
+            b.finish();
+        }
+        let m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        for args in [[0, 10], [8191, 8191], [5, 5], [100, 50], [9000, 10]] {
+            let after = diff_check_pass(
+                &m,
+                &RangeInclusiveOptPass,
+                id,
+                &args.map(InterpValue::i64),
+                cfg.clone(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(id).unwrap();
+            assert_eq!(
+                const_int_of(f, in_loop_chk),
+                Some((1, 1)),
+                "j in (start+1)..end with guarded start, end < 8192 must fold j <u 8192 to true"
+            );
+        }
+    }
+
+    #[test]
+    fn wider_dominating_guard_never_widens_tighter_inferred_stencil_range() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let i = TypeId::I64;
+        let mut mb = ModuleBuilder::new(target);
+        let id = mb.declare_function("stencil_bce", vec![], vec![i], CallingConv::Rust);
+        let chk_up;
+        let chk_dn;
+        {
+            let mut b = mb.build_function(id);
+            let [entry, y_hdr, x_pre, x_hdr, ok_i, ok_up, ok_dn, x_done, exit, panic] =
+                std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let c1 = b.const_int(i, 1);
+            let c63 = b.const_int(i, 63);
+            let c64 = b.const_int(i, 64);
+            let c4096 = b.const_int(i, 4096);
+            let zero = b.const_int(i, 0);
+            b.jump(y_hdr);
+            b.switch_to_block(y_hdr);
+            let (y_id, y) = b.phi(i, &[(entry, c1)]);
+            let (acc_y_id, acc_y) = b.phi(i, &[(entry, zero)]);
+            let y_ok = b.icmp(ICmpPred::Slt, y, c63);
+            b.branch(y_ok, x_pre, exit);
+            b.switch_to_block(x_pre);
+            b.jump(x_hdr);
+            b.switch_to_block(x_hdr);
+            let (x_id, x) = b.phi(i, &[(x_pre, c1)]);
+            let (acc_x_id, acc_x) = b.phi(i, &[(x_pre, acc_y)]);
+            let x_ok = b.icmp(ICmpPred::Slt, x, c63);
+            b.branch(x_ok, ok_i, x_done);
+            b.switch_to_block(ok_i);
+            let row = b.mul(y, c64);
+            let idx = b.add(row, x);
+            let chk_i = b.icmp(ICmpPred::Ult, idx, c4096);
+            b.branch(chk_i, ok_up, panic);
+            b.switch_to_block(ok_up);
+            let up = b.sub(idx, c64);
+            chk_up = b.icmp(ICmpPred::Ult, up, c4096);
+            b.branch(chk_up, ok_dn, panic);
+            b.switch_to_block(ok_dn);
+            let dn = b.add(idx, c64);
+            chk_dn = b.icmp(ICmpPred::Ult, dn, c4096);
+            let acc2 = b.add(acc_x, dn);
+            let x2 = b.add(x, c1);
+            b.add_phi_incoming(x_id, ok_dn, x2);
+            b.add_phi_incoming(acc_x_id, ok_dn, acc2);
+            b.branch(chk_dn, x_hdr, panic);
+            b.switch_to_block(x_done);
+            let y2 = b.add(y, c1);
+            b.add_phi_incoming(y_id, x_done, y2);
+            b.add_phi_incoming(acc_y_id, x_done, acc_x);
+            b.jump(y_hdr);
+            b.switch_to_block(exit);
+            b.ret(&[acc_y]);
+            b.switch_to_block(panic);
+            b.ret(&[c4096]);
+            b.finish();
+        }
+        let m = mb.finish();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let after = diff_check_pass(&m, &RangeInclusiveOptPass, id, &[], cfg, InterpConfig::default())
+            .unwrap();
+        let f = after.defined_func(id).unwrap();
+        assert_eq!(const_int_of(f, chk_up), Some((1, 1)));
+        assert_eq!(const_int_of(f, chk_dn), Some((1, 1)));
     }
 }
 
