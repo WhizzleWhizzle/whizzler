@@ -1,7 +1,7 @@
-//! Adjacent scalar load+store copy coalescing for [`NarrowCopiesPass`](super::narrow_copies::NarrowCopiesPass).
+//! Adjacent scalar/vector load+store copy coalescing for [`NarrowCopiesPass`](super::narrow_copies::NarrowCopiesPass).
 //!
-//! On little-endian targets (AArch64, x86-64), coalesces adjacent single-use byte
-//! (or halfword / word) copies of the form:
+//! On little-endian targets (AArch64, x86-64), coalesces adjacent single-use scalar
+//! copies (both interleaved and barrier-free load-all-then-store-all) of the form:
 //!
 //! ```text
 //! %b0 = load.i8  %src0
@@ -10,10 +10,13 @@
 //! store.i8       %dst1, %b1 ; where %dst1 == %dst0 + 1
 //! ```
 //!
-//! into a single wider unaligned `load.i16` + `store.i16` (and similarly `2×I16 -> I32`,
-//! `2×I32 -> I64`) whenever `dst0` provably does not alias `src1` (for example when
-//! `src0` originates from an immutable `.rodata` LUT like `itoa`'s `DECIMAL_PAIRS` or
-//! alias analysis proves `NoAlias`).
+//! into a single wider `load.i16` + `store.i16` (and similarly `2×I16 -> I32`,
+//! `2×I32 -> I64`, and on AArch64 `2×{I64, F64} -> V128_I64`) preserving
+//! `min(align0, align1)`:
+//! - Interleaved `(L0, S0, L1, S1)` pairs when `dst0` does not alias `src1` (e.g. `.rodata`).
+//! - Barrier-free load-all-then-store-all pairs `(L0, L1 ... S0, S1)` where both loads
+//!   precede both stores (overlap-safe even when `src` and `dst` may alias, provided no
+//!   store sits between `L0`/`L1` and no aliasing memory op sits between `S0`/`S1`).
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
@@ -30,8 +33,8 @@ use crate::analysis::{AliasResult, EscapeKind, compute_escape_map};
 use super::gvn::alias_cached;
 use super::util::{const_int_of, unlink_inst_clean, value_use_counts};
 
-/// Coalesces adjacent single-use `I8 -> I16`, `I16 -> I32`, and `I32 -> I64` copy pairs
-/// within basic blocks on little-endian targets.
+/// Coalesces adjacent single-use `I8 -> I16`, `I16 -> I32`, `I32 -> I64`, and (on AArch64)
+/// `{I64, F64} -> V128_I64` copy pairs within basic blocks on little-endian targets.
 pub(crate) fn widen_adjacent_scalar_copies(
     func: &mut Function,
     module: Option<&Module>,
@@ -40,53 +43,39 @@ pub(crate) fn widen_adjacent_scalar_copies(
     if !matches!(target.arch, Arch::AArch64 | Arch::X86_64) || func.blocks.is_empty() {
         return false;
     }
+    let allow_v128 = target.arch == Arch::AArch64 && target.max_simd_width().bytes() >= 16;
+    let ptr_bytes = target.pointer_bytes() as u32;
 
-    // Cheap O(I) pre-scan: require at least one block with an adjacent matching-type
-    // scalar Load->Store copy pair whose source and destination pointers advance by `bytes`
-    // with no intervening memory barrier before computing whole-function use/escape/alias maps.
+    // Cheap O(I) pre-scan: require at least one barrier-free segment containing two
+    // same-width single-block copy stores before computing use/escape/alias maps.
     let mut candidate_blocks: Vec<BlockId> = Vec::new();
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        let mut prev: Option<(TypeId, u64, ValueId, ValueId)> = None;
+        let mut seen_width_mask = 0u8;
         for iid in func.block_insts(bb) {
             let inst = &func.insts[iid.index()];
             if inst.op == Opcode::Store && !inst.flags.contains(InstFlags::VOLATILE) {
                 let ops = func.inst_raw_operands(inst);
-                if ops.len() >= 3 {
-                    let dst = ValueId::new(ops[0]);
-                    let val = ValueId::new(ops[1]);
-                    if let Some(meta) = func.value_meta(val)
-                        && !meta.flags.contains(ValueFlags::IS_PARAM)
-                        && let Some(bytes) = match meta.ty {
-                            TypeId::I8 => Some(1u64),
-                            TypeId::I16 => Some(2u64),
-                            TypeId::I32 => Some(4u64),
-                            _ => None,
-                        }
-                        && let Some(load_inst) = func.insts.get(meta.def as usize)
-                        && load_inst.op == Opcode::Load
-                        && !load_inst.flags.contains(InstFlags::VOLATILE)
-                        && func.inst_links[meta.def as usize].block == bb
-                        && let Some(&src_raw) = func.inst_raw_operands(load_inst).first()
-                    {
-                        let src = ValueId::new(src_raw);
-                        if let Some((p_ty, p_bytes, p_src, p_dst)) = prev
-                            && p_ty == meta.ty
-                            && ptr_is_plus_const(func, p_src, src, p_bytes)
-                            && ptr_is_plus_const(func, p_dst, dst, p_bytes)
-                        {
-                            candidate_blocks.push(bb);
-                            break;
-                        }
-                        prev = Some((meta.ty, bytes, src, dst));
-                        continue;
+                if ops.len() >= 3
+                    && let Some(meta) = func.value_meta(ValueId::new(ops[1]))
+                    && !meta.flags.contains(ValueFlags::IS_PARAM)
+                    && let Some(bytes) = widenable_copy_bytes(meta.ty, allow_v128)
+                    && let Some(load_inst) = func.insts.get(meta.def as usize)
+                    && load_inst.op == Opcode::Load
+                    && !load_inst.flags.contains(InstFlags::VOLATILE)
+                    && func.inst_links[meta.def as usize].block == bb
+                {
+                    let bit = bytes as u8;
+                    if seen_width_mask & bit != 0 {
+                        candidate_blocks.push(bb);
+                        break;
                     }
+                    seen_width_mask |= bit;
                 }
-                prev = None;
                 continue;
             }
-            if is_barrier_or_store_for_widen(inst.op, inst.flags) {
-                prev = None;
+            if is_segment_barrier_for_widen(inst.op, inst.flags) {
+                seen_width_mask = 0;
             }
         }
     }
@@ -100,13 +89,16 @@ pub(crate) fn widen_adjacent_scalar_copies(
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut changed = false;
 
+    let max_iters = if allow_v128 { 4 } else { 3 };
     for bb in candidate_blocks {
-        // A run of eight bytes needs three pairwise steps to reach I64.
-        for _ in 0..3 {
+        // A run of 8 (or 16 on AArch64) bytes needs up to 3 (or 4) pairwise steps.
+        for _ in 0..max_iters {
             if !widen_block_copies(
                 func,
                 module,
                 bb,
+                allow_v128,
+                ptr_bytes,
                 &mut use_counts,
                 &mut escapes,
                 &mut param_safe,
@@ -133,10 +125,260 @@ struct CopyPair {
     dst_align: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn widen_block_copies(
     func: &mut Function,
     module: Option<&Module>,
     bb: BlockId,
+    allow_v128: bool,
+    ptr_bytes: u32,
+    use_counts: &mut Vec<u32>,
+    escapes: &mut Option<Vec<EscapeKind>>,
+    param_safe: &mut Option<Vec<bool>>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+) -> bool {
+    let c1 = widen_load_all_store_all_in_block(
+        func, module, bb, allow_v128, ptr_bytes, use_counts, escapes, param_safe, decomp_cache,
+    );
+    let c2 = widen_interleaved_copies_in_block(
+        func, module, bb, allow_v128, use_counts, escapes, param_safe, decomp_cache,
+    );
+    c1 || c2
+}
+
+#[derive(Clone, Copy)]
+struct SegCopy {
+    load_iid: InstId,
+    store_iid: InstId,
+    load_pos: usize,
+    store_pos: usize,
+    src: ValueId,
+    dst: ValueId,
+    src_key: (ValueId, Option<ValueId>, i128),
+    dst_key: (ValueId, Option<ValueId>, i128),
+    wider_ty: TypeId,
+    bytes: u64,
+    src_align: u32,
+    dst_align: u32,
+}
+
+type CopyGroupKey = (TypeId, ValueId, Option<ValueId>, ValueId, Option<ValueId>);
+
+/// Coalesces barrier-free load-all-then-store-all copy pairs within `bb`, emitting each
+/// widened `Load` at `max(L0, L1)` and widened `Store` at `max(S0, S1)` (overlap-safe).
+#[allow(clippy::too_many_arguments)]
+fn widen_load_all_store_all_in_block(
+    func: &mut Function,
+    module: Option<&Module>,
+    bb: BlockId,
+    allow_v128: bool,
+    ptr_bytes: u32,
+    use_counts: &mut Vec<u32>,
+    escapes: &mut Option<Vec<EscapeKind>>,
+    param_safe: &mut Option<Vec<bool>>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+) -> bool {
+    let mut rewrites: Vec<(SegCopy, SegCopy, InstId, InstId)> = Vec::new();
+    let mut seg_insts: Vec<InstId> = Vec::new();
+    let mut seg_loads: FxHashMap<InstId, usize> = FxHashMap::default();
+    let mut seg_copies: Vec<SegCopy> = Vec::new();
+    let mut store_prefix: Vec<u32> = vec![0];
+    let mut mem_prefix: Vec<u32> = vec![0];
+    for iid in func.block_insts(bb) {
+        let inst = &func.insts[iid.index()];
+        if is_segment_barrier_for_widen(inst.op, inst.flags) {
+            if seg_copies.len() >= 2 {
+                collect_load_all_store_all_rewrites(
+                    func, module, ptr_bytes, &seg_insts, &seg_copies, &store_prefix,
+                    &mem_prefix, escapes, param_safe, decomp_cache, &mut rewrites,
+                );
+            }
+            seg_insts.clear();
+            seg_loads.clear();
+            seg_copies.clear();
+            store_prefix.truncate(1);
+            mem_prefix.truncate(1);
+            continue;
+        }
+        let pos = seg_insts.len();
+        seg_insts.push(iid);
+        let is_store = inst.op == Opcode::Store;
+        let is_mem = is_store || inst.op == Opcode::Load;
+        store_prefix.push(*store_prefix.last().unwrap() + u32::from(is_store));
+        mem_prefix.push(*mem_prefix.last().unwrap() + u32::from(is_mem));
+        if inst.op == Opcode::Load
+            && inst.result.is_valid()
+            && use_counts.get(inst.result.index()).copied().unwrap_or(2) == 1
+            && func.value_type(inst.result).and_then(|t| widenable_copy_bytes(t, allow_v128)).is_some()
+        {
+            seg_loads.insert(iid, pos);
+        } else if is_store {
+            let ops = func.inst_raw_operands(inst);
+            if ops.len() >= 3
+                && use_counts.get(ValueId::new(ops[1]).index()).copied().unwrap_or(2) == 1
+                && let Some(meta) = func.value_meta(ValueId::new(ops[1]))
+                && !meta.flags.contains(ValueFlags::IS_PARAM)
+                && let Some(&load_pos) = seg_loads.get(&InstId::new(meta.def))
+                && let Some(bytes) = widenable_copy_bytes(meta.ty, allow_v128)
+                && let Some(wider_ty) = wider_copy_ty(meta.ty, allow_v128)
+            {
+                let load_iid = InstId::new(meta.def);
+                let lops = func.inst_raw_operands(&func.insts[load_iid.index()]);
+                if lops.len() >= 2 {
+                    let (src, dst) = (ValueId::new(lops[0]), ValueId::new(ops[0]));
+                    seg_copies.push(SegCopy {
+                        load_iid, store_iid: iid, load_pos, store_pos: pos, src, dst,
+                        src_key: split_ptr_base_idx_const(func, src),
+                        dst_key: split_ptr_base_idx_const(func, dst),
+                        wider_ty, bytes, src_align: lops[1].max(1), dst_align: ops[2].max(1),
+                    });
+                }
+            }
+        }
+    }
+    if seg_copies.len() >= 2 {
+        collect_load_all_store_all_rewrites(
+            func, module, ptr_bytes, &seg_insts, &seg_copies, &store_prefix,
+            &mem_prefix, escapes, param_safe, decomp_cache, &mut rewrites,
+        );
+    }
+    if rewrites.is_empty() { return false; }
+    let mut dead: Vec<InstId> = Vec::with_capacity(rewrites.len() * 4);
+    for (a, b, load_anchor, store_anchor) in rewrites {
+        let next_id = func.insts.len() as u32;
+        let wide_val = func.alloc_value(next_id, a.wider_ty, ValueFlags::NONE);
+        debug_assert_eq!(wide_val.index(), use_counts.len());
+        use_counts.push(1);
+        let (l_start, l_len) = func.push_operands(&[a.src.raw(), a.src_align.min(b.src_align).max(1)]);
+        let load_id = func.insert_inst_before(load_anchor, Inst {
+            op: Opcode::Load, flags: InstFlags::NONE, result: wide_val,
+            ops_start: l_start, ops_len: l_len, aux: 0,
+        });
+        func.values[wide_val.index()].def = load_id.raw();
+        let (s_start, s_len) =
+            func.push_operands(&[a.dst.raw(), wide_val.raw(), a.dst_align.min(b.dst_align).max(1)]);
+        func.insert_inst_before(store_anchor, Inst {
+            op: Opcode::Store, flags: InstFlags::NONE, result: ValueId::INVALID,
+            ops_start: s_start, ops_len: s_len, aux: 0,
+        });
+        dead.extend_from_slice(&[a.store_iid, b.store_iid, a.load_iid, b.load_iid]);
+    }
+    for iid in dead { unlink_inst_clean(func, iid); }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_load_all_store_all_rewrites(
+    func: &Function,
+    module: Option<&Module>,
+    ptr_bytes: u32,
+    seg_insts: &[InstId],
+    seg_copies: &[SegCopy],
+    store_prefix: &[u32],
+    mem_prefix: &[u32],
+    escapes: &mut Option<Vec<EscapeKind>>,
+    param_safe: &mut Option<Vec<bool>>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    rewrites: &mut Vec<(SegCopy, SegCopy, InstId, InstId)>,
+) {
+    let mut by_key: FxHashMap<CopyGroupKey, Vec<SegCopy>> = FxHashMap::default();
+    let mut key_order: Vec<CopyGroupKey> = Vec::new();
+    for &cp in seg_copies {
+        let key = (cp.wider_ty, cp.src_key.0, cp.src_key.1, cp.dst_key.0, cp.dst_key.1);
+        by_key.entry(key).or_insert_with(|| { key_order.push(key); Vec::new() }).push(cp);
+    }
+    for key in key_order {
+        let mut group = by_key.remove(&key).unwrap();
+        if group.len() < 2 { continue; }
+        group.sort_unstable_by_key(|c| (c.src_key.2, c.dst_key.2, c.store_pos));
+        let mut used = vec![false; group.len()];
+        for i in 0..group.len() - 1 {
+            if used[i] { continue; }
+            let a = group[i];
+            let (Some(want_src), Some(want_dst)) = (
+                a.src_key.2.checked_add(i128::from(a.bytes)),
+                a.dst_key.2.checked_add(i128::from(a.bytes)),
+            ) else { continue };
+            let (mut j, mut scanned) = (i + 1, 0usize);
+            while j < group.len() && group[j].src_key.2 <= want_src && scanned < 8 {
+                if !used[j]
+                    && group[j].src_key.2 == want_src
+                    && group[j].dst_key.2 == want_dst
+                    && can_coalesce_load_all_store_all(
+                        func, module, ptr_bytes, seg_insts, store_prefix, mem_prefix,
+                        escapes, param_safe, decomp_cache, a, group[j],
+                    )
+                {
+                    let b = group[j];
+                    used[i] = true;
+                    used[j] = true;
+                    rewrites.push((
+                        a, b, seg_insts[a.load_pos.max(b.load_pos)], seg_insts[a.store_pos.max(b.store_pos)],
+                    ));
+                    break;
+                }
+                j += 1;
+                scanned += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_coalesce_load_all_store_all(
+    func: &Function,
+    module: Option<&Module>,
+    ptr_bytes: u32,
+    seg_insts: &[InstId],
+    store_prefix: &[u32],
+    mem_prefix: &[u32],
+    escapes: &mut Option<Vec<EscapeKind>>,
+    param_safe: &mut Option<Vec<bool>>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    a: SegCopy,
+    b: SegCopy,
+) -> bool {
+    let (l_first, l_last) = (a.load_pos.min(b.load_pos), a.load_pos.max(b.load_pos));
+    let (s_first, s_last) = (a.store_pos.min(b.store_pos), a.store_pos.max(b.store_pos));
+    if l_last >= s_first || store_prefix[l_last] != store_prefix[l_first + 1] {
+        return false;
+    }
+    if mem_prefix[s_last] == mem_prefix[s_first + 1] {
+        return true;
+    }
+    let first_store = if a.store_pos < b.store_pos { a } else { b };
+    for &mid_iid in &seg_insts[(s_first + 1)..s_last] {
+        let inst = &func.insts[mid_iid.index()];
+        if !matches!(inst.op, Opcode::Load | Opcode::Store) { continue; }
+        let ops = func.inst_raw_operands(inst);
+        let is_load = inst.op == Opcode::Load;
+        if ops.len() < if is_load { 2 } else { 3 } { return false; }
+        let val = if is_load { inst.result } else { ValueId::new(ops[1]) };
+        let Some(sz) = func.value_type(val)
+            .and_then(|t| t.byte_size(ptr_bytes)).map(u64::from).filter(|&s| s > 0)
+        else { return false };
+        let disjoint = if is_load {
+            ptrs_disjoint_for_widen(
+                func, module, escapes, param_safe, decomp_cache,
+                first_store.dst, first_store.bytes, ValueId::new(ops[0]), sz,
+            )
+        } else {
+            ptrs_no_alias_for_widen(
+                func, module, escapes, param_safe, decomp_cache,
+                first_store.dst, first_store.bytes, ValueId::new(ops[0]), sz,
+            )
+        };
+        if !disjoint { return false; }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn widen_interleaved_copies_in_block(
+    func: &mut Function,
+    module: Option<&Module>,
+    bb: BlockId,
+    allow_v128: bool,
     use_counts: &mut Vec<u32>,
     escapes: &mut Option<Vec<EscapeKind>>,
     param_safe: &mut Option<Vec<bool>>,
@@ -157,10 +399,12 @@ fn widen_block_copies(
                 let dst = ValueId::new(ops[0]);
                 let val = ValueId::new(ops[1]);
                 let dst_align = ops[2].max(1);
-                if let Some(cp) = match_single_use_copy_store(func, bb, iid, dst, val, dst_align, use_counts) {
+                if let Some(cp) = match_single_use_copy_store(
+                    func, bb, iid, dst, val, dst_align, allow_v128, use_counts,
+                ) {
                     if let Some(p0) = prev
-                        && p0.ty == cp.ty
-                        && let Some(wider_ty) = wider_scalar_ty(p0.ty)
+                        && let Some(wider_ty) = wider_copy_ty(p0.ty, allow_v128)
+                        && wider_copy_ty(cp.ty, allow_v128) == Some(wider_ty)
                         && ptr_is_plus_const(func, p0.src, cp.src, p0.bytes)
                         && ptr_is_plus_const(func, p0.dst, cp.dst, p0.bytes)
                         && no_intervening_mem_between(func, p0.load_iid, p0.store_iid, cp.load_iid, cp.store_iid)
@@ -183,8 +427,8 @@ fn widen_block_copies(
                         // Without this entry the next iteration rejects every pair.
                         debug_assert_eq!(wide_val.index(), use_counts.len());
                         use_counts.push(1);
-                        let (l_start, l_len) =
-                            func.push_operands(&[p0.src.raw(), p0.src_align.min(1)]);
+                        let src_align = p0.src_align.min(cp.src_align).max(1);
+                        let (l_start, l_len) = func.push_operands(&[p0.src.raw(), src_align]);
                         let load_id = func.insert_inst_before(
                             cp.store_iid,
                             Inst {
@@ -201,7 +445,7 @@ fn widen_block_copies(
                         let (s_start, s_len) = func.push_operands(&[
                             p0.dst.raw(),
                             wide_val.raw(),
-                            p0.dst_align.min(1),
+                            p0.dst_align.min(cp.dst_align).max(1),
                         ]);
                         func.insert_inst_before(
                             cp.store_iid,
@@ -242,15 +486,27 @@ fn widen_block_copies(
     changed
 }
 
-fn wider_scalar_ty(ty: TypeId) -> Option<TypeId> {
+fn widenable_copy_bytes(ty: TypeId, allow_v128: bool) -> Option<u64> {
     match ty {
-        TypeId::I8 => Some(TypeId::I16),
-        TypeId::I16 => Some(TypeId::I32),
-        TypeId::I32 => Some(TypeId::I64),
+        TypeId::I8 => Some(1),
+        TypeId::I16 => Some(2),
+        TypeId::I32 => Some(4),
+        TypeId::I64 | TypeId::F64 if allow_v128 => Some(8),
         _ => None,
     }
 }
 
+fn wider_copy_ty(ty: TypeId, allow_v128: bool) -> Option<TypeId> {
+    match ty {
+        TypeId::I8 => Some(TypeId::I16),
+        TypeId::I16 => Some(TypeId::I32),
+        TypeId::I32 => Some(TypeId::I64),
+        TypeId::I64 | TypeId::F64 if allow_v128 => Some(TypeId::V128_I64),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn match_single_use_copy_store(
     func: &Function,
     bb: BlockId,
@@ -258,6 +514,7 @@ fn match_single_use_copy_store(
     dst: ValueId,
     val: ValueId,
     dst_align: u32,
+    allow_v128: bool,
     use_counts: &[u32],
 ) -> Option<CopyPair> {
     if use_counts.get(val.index()).copied().unwrap_or(2) != 1 {
@@ -267,12 +524,7 @@ fn match_single_use_copy_store(
     if meta.flags.contains(ValueFlags::IS_PARAM) {
         return None;
     }
-    let bytes = match meta.ty {
-        TypeId::I8 => 1u64,
-        TypeId::I16 => 2u64,
-        TypeId::I32 => 4u64,
-        _ => return None,
-    };
+    let bytes = widenable_copy_bytes(meta.ty, allow_v128)?;
     let load_iid = InstId::new(meta.def);
     if func.inst_links[load_iid.index()].block != bb {
         return None;
@@ -297,32 +549,28 @@ fn match_single_use_copy_store(
     })
 }
 
+fn is_segment_barrier_for_widen(op: Opcode, flags: InstFlags) -> bool {
+    flags.contains(InstFlags::VOLATILE)
+        || matches!(
+            op,
+            Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
+                | Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke
+                | Opcode::InlineAsm | Opcode::InlineAsmBr
+                | Opcode::AtomicLoad | Opcode::AtomicStore | Opcode::AtomicRmw
+                | Opcode::AtomicCmpXchg | Opcode::AtomicWait | Opcode::AtomicNotify
+                | Opcode::Fence | Opcode::MemGrow | Opcode::VaStart | Opcode::SveOp
+                | Opcode::VecMaskedLoad | Opcode::VecMaskedStore
+                | Opcode::LifetimeStart | Opcode::LifetimeEnd
+                | Opcode::SDiv | Opcode::UDiv | Opcode::SRem | Opcode::URem
+                | Opcode::FPToSI | Opcode::FPToUI
+                | Opcode::Trap | Opcode::Unreachable | Opcode::Resume
+                | Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CleanupPad
+                | Opcode::CatchRet | Opcode::CleanupRet | Opcode::LandingPad
+        )
+}
+
 fn is_barrier_or_store_for_widen(op: Opcode, flags: InstFlags) -> bool {
-    if flags.contains(InstFlags::VOLATILE) {
-        return true;
-    }
-    matches!(
-        op,
-        Opcode::Store
-            | Opcode::Memcpy
-            | Opcode::Memmove
-            | Opcode::Memset
-            | Opcode::Call
-            | Opcode::IndirectCall
-            | Opcode::TailCall
-            | Opcode::Invoke
-            | Opcode::InlineAsm
-            | Opcode::InlineAsmBr
-            | Opcode::AtomicLoad
-            | Opcode::AtomicStore
-            | Opcode::AtomicRmw
-            | Opcode::AtomicCmpXchg
-            | Opcode::Fence
-            | Opcode::VecMaskedLoad
-            | Opcode::VecMaskedStore
-            | Opcode::LifetimeStart
-            | Opcode::LifetimeEnd
-    )
+    op == Opcode::Store || is_segment_barrier_for_widen(op, flags)
 }
 
 /// Verifies that no instruction strictly between `load0` and `store1` (except `store0`
@@ -382,25 +630,42 @@ fn ptrs_disjoint_for_widen(
     if ptr_traces_to_immutable_rodata(func, module, src1) {
         return true;
     }
+    ptrs_no_alias_for_widen(
+        func, module, escapes, param_safe, decomp_cache, dst0, bytes0, src1, bytes1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ptrs_no_alias_for_widen(
+    func: &Function,
+    module: Option<&Module>,
+    escapes: &mut Option<Vec<EscapeKind>>,
+    param_safe: &mut Option<Vec<bool>>,
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    p0: ValueId,
+    bytes0: u64,
+    p1: ValueId,
+    bytes1: u64,
+) -> bool {
+    let (b0, idx0, off0) = split_ptr_base_idx_const(func, p0);
+    let (b1, idx1, off1) = split_ptr_base_idx_const(func, p1);
+    if b0 == b1
+        && idx0 == idx1
+        && off0.abs_diff(off1) < (1u128 << 48)
+        && let (Some(e0), Some(e1)) = (
+            off0.checked_add(i128::from(bytes0)),
+            off1.checked_add(i128::from(bytes1)),
+        )
+        && (e0 <= off1 || e1 <= off0)
+    {
+        return true;
+    }
     let escapes = escapes.get_or_insert_with(|| compute_escape_map(func, None));
     let param_safe = param_safe.get_or_insert_with(|| compute_noalias_param_safe(func, None));
-    decomp_cache
-        .entry(dst0)
-        .or_insert_with(|| decompose_ptr(func, module, dst0));
-    decomp_cache
-        .entry(src1)
-        .or_insert_with(|| decompose_ptr(func, module, src1));
-    alias_cached(
-        func,
-        module,
-        escapes,
-        param_safe,
-        decomp_cache,
-        dst0,
-        bytes0,
-        src1,
-        bytes1,
-    ) == AliasResult::NoAlias
+    decomp_cache.entry(p0).or_insert_with(|| decompose_ptr(func, module, p0));
+    decomp_cache.entry(p1).or_insert_with(|| decompose_ptr(func, module, p1));
+    alias_cached(func, module, escapes, param_safe, decomp_cache, p0, bytes0, p1, bytes1)
+        == AliasResult::NoAlias
 }
 
 fn ptr_traces_to_immutable_rodata(
@@ -698,6 +963,7 @@ pub(crate) fn widen_repeated_const_pair_stores(func: &mut Function, target: Targ
             segments.push(cur_seg);
         }
 
+        #[allow(clippy::type_complexity)]
         let mut rewrites: Vec<(InstId, [u8; 16], Vec<(ValueId, u32)>, Vec<InstId>, Option<SlotId>)> =
             Vec::new();
         for seg in segments {
@@ -829,7 +1095,9 @@ fn is_barrier_or_load_for_const_widen(op: Opcode, flags: InstFlags) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wz_ir::{ModuleBuilder, verify_module};
+    use wz_ir::{
+        InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, Pointer, verify_module,
+    };
     use wz_target::CallingConv;
 
     #[test]
@@ -952,5 +1220,107 @@ mod tests {
         assert_eq!(stores.len(), 16);
         assert!(stores.iter().all(|&t| t == TypeId::vec(VecWidth::V128, LaneType::I64)));
         verify_module(&m).expect("widened V128 stores must verify");
+    }
+
+    #[test]
+    fn coalesces_64b_load_all_store_all_to_v128_on_aarch64_including_overlap() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("copy64_lasa", vec![TypeId::PTR, TypeId::PTR], vec![], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(fid);
+            let (src, dst) = (b.param(0), b.param(1));
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let mut vals = Vec::with_capacity(8);
+            for i in 0..8u128 {
+                let p = if i == 0 { src } else { let o = b.const_int(TypeId::I64, i * 8); b.ptr_offset(src, o) };
+                vals.push(b.load(p, TypeId::I64, 8));
+            }
+            for (i, v) in vals.into_iter().enumerate() {
+                let p = if i == 0 { dst } else { let o = b.const_int(TypeId::I64, (i as u128) * 8); b.ptr_offset(dst, o) };
+                b.store(p, v, 8);
+            }
+            b.ret(&[]);
+            b.finish();
+        }
+        let mut m = mb.finish();
+        let orig = m.clone();
+        let f = m.defined_func_mut(fid).unwrap();
+        assert!(widen_adjacent_scalar_copies(f, None, target));
+        let mut ops_seen = Vec::new();
+        for iid in f.block_insts(BlockId::new(0)) {
+            let inst = &f.insts[iid.index()];
+            if inst.op == Opcode::Load {
+                let ops = f.inst_raw_operands(inst);
+                ops_seen.push((true, f.value_type(inst.result).unwrap(), ops[1]));
+            } else if inst.op == Opcode::Store {
+                let ops = f.inst_raw_operands(inst);
+                ops_seen.push((false, f.value_type(ValueId::new(ops[1])).unwrap(), ops[2]));
+            }
+        }
+        let mut expected = vec![(true, TypeId::V128_I64, 8); 4];
+        expected.extend([(false, TypeId::V128_I64, 8); 4]);
+        assert_eq!(ops_seen, expected);
+        verify_module(&m).expect("widened V128 load-all/store-all must verify");
+        let init: Vec<u8> = (0..72u8).map(|i| i.wrapping_mul(13).wrapping_add(5)).collect();
+        for overlap in [false, true] {
+            let run_one = |module: &Module| -> Vec<u8> {
+                let mut vm = Interpreter::new(module, InterpConfig::default());
+                if overlap {
+                    let buf = vm.memory_mut().alloc_external(&init, 8, true);
+                    let dst_p = Pointer { alloc: buf.alloc, offset: 8 };
+                    let st = vm.run(fid, &[InterpValue::Ptr(buf), InterpValue::Ptr(dst_p)]).unwrap().status;
+                    assert!(matches!(st, InterpStatus::Returned(_)));
+                    vm.memory().read_alloc_bytes(buf.alloc.unwrap()).unwrap().to_vec()
+                } else {
+                    let src_p = vm.memory_mut().alloc_external(&init[..64], 8, true);
+                    let dst_p = vm.memory_mut().alloc_external(&[0xCCu8; 64], 8, true);
+                    let st = vm.run(fid, &[InterpValue::Ptr(src_p), InterpValue::Ptr(dst_p)]).unwrap().status;
+                    assert!(matches!(st, InterpStatus::Returned(_)));
+                    vm.memory().read_alloc_bytes(dst_p.alloc.unwrap()).unwrap().to_vec()
+                }
+            };
+            assert_eq!(run_one(&m), run_one(&orig), "overlap={overlap} must be bit-identical");
+        }
+    }
+
+    #[test]
+    fn rejects_load_all_store_all_with_intervening_store_or_extra_use() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for extra_use in [false, true] {
+            let mut mb = ModuleBuilder::new(target);
+            let params = if extra_use { vec![TypeId::PTR, TypeId::PTR] } else { vec![TypeId::PTR, TypeId::PTR, TypeId::PTR] };
+            let rets = if extra_use { vec![TypeId::I64] } else { vec![] };
+            let fid = mb.declare_function("neg_lasa", params, rets, CallingConv::Rust);
+            {
+                let mut b = mb.build_function(fid);
+                let (src, dst) = (b.param(0), b.param(1));
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let c8 = b.const_int(TypeId::I64, 8);
+                let (s1, d1) = (b.ptr_offset(src, c8), b.ptr_offset(dst, c8));
+                let v0 = b.load(src, TypeId::I64, 8);
+                if !extra_use {
+                    let (alias_p, c99) = (b.param(2), b.const_int(TypeId::I64, 99));
+                    b.store(alias_p, c99, 8);
+                }
+                let v1 = b.load(s1, TypeId::I64, 8);
+                b.store(dst, v0, 8);
+                b.store(d1, v1, 8);
+                if extra_use {
+                    let c1 = b.const_int(TypeId::I64, 1);
+                    let sum = b.add(v0, c1);
+                    b.ret(&[sum]);
+                } else {
+                    b.ret(&[]);
+                }
+                b.finish();
+            }
+            let mut m = mb.finish();
+            let f = m.defined_func_mut(fid).unwrap();
+            assert!(!widen_adjacent_scalar_copies(f, None, target), "extra_use={extra_use} must not coalesce");
+            verify_module(&m).unwrap();
+        }
     }
 }

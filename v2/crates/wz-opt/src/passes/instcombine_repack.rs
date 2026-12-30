@@ -484,7 +484,7 @@ pub(crate) fn fold_small_slot_memcpy_loads(func: &mut Function) -> bool {
             let new_align = if delta == 0 {
                 mc_align
             } else {
-                ((delta & delta.wrapping_neg()) as u32).min(mc_align).max(1)
+                (delta.isolate_lowest_one() as u32).min(mc_align).max(1)
             };
             rewrites.push((ld_iid, src, delta, new_align));
         }

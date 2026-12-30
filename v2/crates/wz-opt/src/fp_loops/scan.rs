@@ -6,6 +6,8 @@ use crate::passes::util::{rename_phi_pred, replace_terminator_target};
 use Opcode::*;
 use wz_ir::FunctionBuilder;
 const I: TypeId = TypeId::I64;
+#[path = "../passes/arm_scans.rs"]
+mod arm_scans;
 
 // A conditional update of two parallel arrays often immediately reloads
 // the first field. Both stores are 8-byte aligned, so they are identical
@@ -621,18 +623,39 @@ pub(super) fn first_match(
     arch: wz_target::Arch,
 ) -> Option<()> {
     use crate::passes::util::const_int_of;
-    if arch != wz_target::Arch::X86_64 || lp.blocks.len() != 2 || !lp.children.is_empty() {
+    if !matches!(arch, wz_target::Arch::X86_64 | wz_target::Arch::AArch64)
+        || lp.blocks.len() != 2
+        || !lp.children.is_empty()
+    {
         return None;
     }
     let h = lp.header;
-    let pre = lp.preheader?;
     let &[latch] = lp.latches.as_slice() else {
         return None;
     };
-    if latch == h
-        || g.preds(h).len() != 2
-        || g.preds(latch) != [h]
-        || f.insts[f.blocks[pre.index()].last_inst.index()].op != Jump
+    let &pre = g.preds(h).iter().find(|&&p| p != latch)?;
+    if latch == h || lp.blocks.contains(&pre) || g.preds(h).len() != 2 || g.preds(latch) != [h] {
+        return None;
+    }
+    let pre_term = f.insts[f.blocks[pre.index()].last_inst.index()];
+    let pre_ok = match pre_term.op {
+        Jump => true,
+        Branch => {
+            let ops = f.inst_raw_operands(&pre_term);
+            if ops.len() != 3 || (ops[1] == h.raw()) == (ops[2] == h.raw()) {
+                false
+            } else {
+                // Idempotency: do not re-vectorize if `pre` is already `vguard`.
+                let sib = BlockId::new(if ops[1] == h.raw() { ops[2] } else { ops[1] });
+                !f.block_insts(sib).take(16).any(|id| {
+                    let i = &f.insts[id.index()];
+                    i.op == VecSplat && f.value_type(i.result) == Some(TypeId::V256_I64)
+                })
+            }
+        }
+        _ => false,
+    };
+    if !pre_ok
         || [pre, h, latch]
             .iter()
             .any(|b| f.blocks[b.index()].region.is_valid())
@@ -654,8 +677,13 @@ pub(super) fn first_match(
     if !(16..=1 << 28).contains(&n) {
         return None;
     }
-    // Latch must have only `add`, `icmp`, `br`.
-    if f.block_insts(latch).count() != 3 {
+    // Latch must have only `add`, `icmp`, `br` (ignoring embedded constants).
+    let constant = |i: &wz_ir::Inst| matches!(i.op, ConstInt | ConstZero);
+    if f.block_insts(latch)
+        .filter(|id| !constant(&f.insts[id.index()]))
+        .count()
+        != 3
+    {
         return None;
     }
     // Header must have only: `iv = phi [pre: init], [latch: next]`, `shl`, `ptr_offset`, `load`, `icmp`, `br`.
@@ -668,7 +696,11 @@ pub(super) fn first_match(
         return None;
     }
     let init = incoming(f, iv_phi, pre)?;
-    let h_insts: Vec<_> = f.block_insts(h).map(|id| f.insts[id.index()]).collect();
+    let h_insts: Vec<_> = f
+        .block_insts(h)
+        .map(|id| f.insts[id.index()])
+        .filter(|i| !constant(i))
+        .collect();
     let [p_inst, s_inst, ptr_inst, ld_inst, cmp_inst, br_inst] = h_insts.as_slice() else {
         return None;
     };
@@ -868,7 +900,10 @@ pub(super) fn first_match_backward(
     arch: wz_target::Arch,
 ) -> Option<()> {
     use crate::passes::util::const_int_of;
-    if arch != wz_target::Arch::X86_64 || lp.blocks.len() != 3 || !lp.children.is_empty() {
+    if !matches!(arch, wz_target::Arch::X86_64 | wz_target::Arch::AArch64)
+        || lp.blocks.len() != 3
+        || !lp.children.is_empty()
+    {
         return None;
     }
     let h = lp.header;
@@ -1214,6 +1249,7 @@ pub(super) fn first_match_backward(
     let dom = crate::analysis::DomTree::compute(f, g);
     let hit_solo = g.preds(exit_hit) == [probe];
     let neg_solo = g.preds(exit_neg) == [latch];
+    let panic_solo = g.preds(panic_bb) == [h];
     let mut direct_hit: Vec<ValueId> = Vec::new();
     let mut direct_neg: Vec<ValueId> = Vec::new();
     let mut outside_hit_users: Vec<InstId> = Vec::new();
@@ -1225,6 +1261,7 @@ pub(super) fn first_match_backward(
         }
         let dom_hit = hit_solo && dom.dominates(exit_hit, bb);
         let dom_neg = neg_solo && dom.dominates(exit_neg, bb);
+        let dom_panic = panic_solo && dom.dominates(panic_bb, bb);
         for id in f.block_insts(bb) {
             if phi_set.contains(&id) {
                 continue;
@@ -1244,6 +1281,8 @@ pub(super) fn first_match_backward(
                             direct_neg.push(v);
                         }
                         uses_neg = true;
+                    } else if dom_panic && (v == iv || v == h_cmp.result) {
+                        // `h` still dominates `panic_bb`; the fast path never enters `panic_bb`.
                     } else {
                         escapes = true;
                     }

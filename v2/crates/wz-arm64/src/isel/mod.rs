@@ -309,6 +309,7 @@ pub(crate) struct Lower<'a> {
     pub is_o0: bool,
     /// Per-block cache of lazily materialized `FrameAddr`/`SymAddr` vregs at `-O0`.
     block_remat_cache: Vec<(ValueId, VReg)>,
+    last_magic: Option<(u64, VReg)>,
     /// Per-block CSE cache of `VConst` 16-byte vector constants (cleared on block switch, calls,
     /// and vec-clobbering inline asm).
     pub(super) block_vconst_cache: Vec<([u8; 16], VReg)>,
@@ -646,6 +647,7 @@ pub(crate) fn lower_function_core(
         vc,
         is_o0: fast_o0,
         block_remat_cache,
+        last_magic: None,
         block_vconst_cache,
         vals,
         uses,
@@ -924,10 +926,8 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
-                    Opcode::FMul => {
-                        if res.is_valid() && self.uses[res.index()] == 0 {
-                            continue;
-                        }
+                    Opcode::FMul if !res.is_valid() || self.uses[res.index()] != 0 => {
+                        self.fuse_scale_source(bb, inst);
                         if ops.len() >= 2 {
                             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                             if self.ty(a).is_vec()
@@ -962,11 +962,8 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
-                    Opcode::FDiv => {
-                        if res.is_valid() && self.uses[res.index()] == 0 {
-                            continue;
-                        }
-                        self.fuse_div_source(bb, inst);
+                    Opcode::FDiv if !res.is_valid() || self.uses[res.index()] != 0 => {
+                        self.fuse_scale_source(bb, inst);
                     }
                     Opcode::Neg => {
                         if res.is_valid() && self.uses[res.index()] == 0 {
@@ -1117,6 +1114,7 @@ impl<'a> Lower<'a> {
                             self.fused[b.index()] = true;
                         }
                     }
+                    Opcode::FAdd if res.is_valid() && self.has_v128 => self.fuse_dot_pair(bb, res),
                     Opcode::VecSelect if !res.is_valid() || self.uses[res.index()] != 0 => {
                         self.plan_vec_select(bb, inst);
                     }
@@ -1313,9 +1311,7 @@ impl<'a> Lower<'a> {
                                         (1u64 << bits_w) - 1
                                     };
                                     let cv = (c as u64) & mask;
-                                    cv == 0
-                                        || cv.is_power_of_two()
-                                        || matches!(cv >> cv.trailing_zeros(), 3 | 5 | 9)
+                                    cv == 0 || cv.is_power_of_two() || cv.count_ones() == 2
                                 });
                             note_if_reg_const(v, shift_add_fold, true);
                         }
@@ -2270,6 +2266,7 @@ impl<'a> Lower<'a> {
                 | MKind::InlineCopyDyn { .. }
         );
         if is_call {
+            self.last_magic = None;
             self.block_vconst_cache.clear();
             self.fconst_hoist.block_fconst_cache.clear();
         }
@@ -2702,6 +2699,7 @@ impl<'a> Lower<'a> {
         for mb in 0..nb {
             self.cur = mb as MBlock;
             self.block_remat_cache.clear();
+            self.last_magic = None;
             self.block_vconst_cache.clear();
             self.fconst_hoist.block_fconst_cache.clear();
             self.live_flags_state = None;

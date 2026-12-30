@@ -9,6 +9,8 @@ use crate::passes::util::{batch_unlink_insts_clean, const_int_of, value_use_coun
 pub(super) mod nearest;
 #[path = "distance/scan.rs"]
 pub(super) mod scan;
+#[path = "distance/scan_strided.rs"]
+pub(super) mod scan_strided;
 #[path = "distance/update.rs"]
 mod update;
 
@@ -188,6 +190,82 @@ pub(super) fn pack(
     }
     batch_unlink_insts_clean(f, &remove);
     true
+}
+
+// An interleaved record scan with a zero-based index used only for
+// 3*i and the unit step can count in fields instead of records.
+pub(super) fn stride_three(
+    f: &mut Function,
+    lp: &LoopInfo,
+    uses: &mut Option<Vec<u32>>,
+) -> Option<()> {
+    use crate::passes::util::{insert_const_int_before, replace_use_in_inst};
+    use Opcode::*;
+    let &[latch] = lp.latches.as_slice() else {
+        return None;
+    };
+    let br = f.insts[f.blocks[latch.index()].last_inst.index()];
+    let &[cond, yes, no] = f.inst_raw_operands(&br) else {
+        return None;
+    };
+    if br.op != Branch || yes != lp.header.raw() || lp.blocks.contains(&BlockId::new(no)) {
+        return None;
+    }
+    let test = ValueId::new(cond);
+    let cmp = def(f, test)?;
+    let (next, bound) = binary(f, cmp, ICmp)?;
+    let (n @ 64..=268_435_456, 64) = const_int_of(f, bound)? else {
+        return None;
+    };
+    let (iv, one) = binary_args(f, next, Add)?;
+    let phi = def(f, iv)?;
+    if cmp.aux != ICmpPred::Slt as u16
+        || phi.op != Phi
+        || phi.ops_len != 4
+        || f.inst_links[f.value_meta(iv)?.def as usize].block != lp.header
+        || incoming(f, phi, latch)? != next
+        || const_int_of(f, incoming(f, phi, lp.preheader?)?)? != (0, 64)
+        || const_int_of(f, one)? != (1, 64)
+    {
+        return None;
+    }
+    let (scaled, shift) = f.block_insts(lp.header).find_map(|id| {
+        let i = f.insts[id.index()];
+        if !matches!(i.op, Mul | Add) {
+            return None;
+        }
+        let (a, b) = binary(f, i, i.op)?;
+        let x = if a == iv {
+            b
+        } else if b == iv {
+            a
+        } else {
+            return None;
+        };
+        if i.op == Mul {
+            return (const_int_of(f, x)? == (3, 64)).then_some((i.result, None));
+        }
+        let (v, k) = binary_args(f, x, Shl)?;
+        (v == iv && const_int_of(f, k)? == (1, 64)).then_some((i.result, Some(x)))
+    })?;
+    let uses = uses.get_or_insert_with(|| value_use_counts(f));
+    if uses[iv.index()] != 2 + u32::from(shift.is_some())
+        || shift.is_some_and(|v| uses[v.index()] != 1)
+        || uses[next.index()] != 2
+        || uses[scaled.index()] < 2
+    {
+        return None;
+    }
+    let inc = InstId::new(f.value_meta(next)?.def);
+    let check = InstId::new(f.value_meta(test)?.def);
+    let three = insert_const_int_before(f, inc, TypeId::I64, 3);
+    let end = insert_const_int_before(f, check, TypeId::I64, 3 * n);
+    replace_use_in_inst(f, inc, one, three);
+    replace_use_in_inst(f, check, bound, end);
+    let mut map = FxHashMap::default();
+    map.insert(scaled, iv);
+    batch_replace_uses(f, &map);
+    Some(())
 }
 
 #[cfg(test)]

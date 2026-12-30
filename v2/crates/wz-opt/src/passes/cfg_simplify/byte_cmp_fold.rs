@@ -520,9 +520,10 @@ pub(super) fn fold_word_byte_cmps(
     }
     let mut cfg_dirty = false;
     let mut skip_blocks: FxHashSet<BlockId> = FxHashSet::default();
-    let cfg_snap = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func)).clone();
+    {
+        let cfg_snap = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
 
-    for bi in 0..func.blocks.len() {
+        for bi in 0..func.blocks.len() {
         let bb0 = BlockId::from_usize(bi);
         if skip_blocks.contains(&bb0) {
             continue;
@@ -633,6 +634,7 @@ pub(super) fn fold_word_byte_cmps(
         }
         changed = true;
         cfg_dirty = true;
+        }
     }
 
     if cfg_dirty {

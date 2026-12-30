@@ -130,14 +130,12 @@ impl FunctionPass for SmallConstLoopUnrollPass {
             // Drain any dead constant guard branches skipping a loop header (e.g. `5 < 5`
             // exposed after unrolling an outer `0..5` around `(i+1)..5`) without charging
             // them against the unroll budget.
-            let mut folded_any_skip = false;
             for _ in 0..16 {
                 if analyses.loop_forest(func).loops.is_empty() {
                     break;
                 }
                 if try_fold_const_preheader_skip(func, analyses) {
                     changed = true;
-                    folded_any_skip = true;
                     func.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);
                 } else {
@@ -147,7 +145,6 @@ impl FunctionPass for SmallConstLoopUnrollPass {
             if analyses.loop_forest(func).loops.is_empty() {
                 break;
             }
-            let _ = folded_any_skip;
 
             let plan = {
                 let (cfg, dom, loops, cold_tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
@@ -155,7 +152,7 @@ impl FunctionPass for SmallConstLoopUnrollPass {
                 // Outer-before-inner order so `0..5` unrolls first, turning `(i+1)..5` into
                 // constant-init inner loops on subsequent iterations.
                 for lp in &loops.loops {
-                    if let Some(p) = analyze_loop(
+                    if let Some(mut p) = analyze_loop(
                         func,
                         cfg,
                         dom,
@@ -165,6 +162,9 @@ impl FunctionPass for SmallConstLoopUnrollPass {
                         false,
                         MaskSearch::Normal(&mut mask_attempts),
                     ) {
+                        if cfg_opt.target.target.arch == wz_target::Arch::AArch64 && cold_tiers.tier(lp.header) == Tier::Hot && lp.blocks.len() <= 3 {
+                            p.hdr_phis.extend(crate::pipeline::fp_loops::arg_extrema::run(func, cfg, lp));
+                        }
                         found = Some(p);
                         break;
                     }
@@ -869,6 +869,7 @@ fn analyze_loop(
     if lp.blocks.len() > MAX_LOOP_BLOCKS
         && !shifted_dispatch
         && !has_switch
+        && !(recursive && trip <= 4 && lp.children.is_empty())
         && (trip > 4
             || !lp.children.is_empty()
             || !lp.blocks.iter().any(|&bb| {

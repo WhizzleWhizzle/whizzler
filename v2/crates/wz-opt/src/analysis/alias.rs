@@ -166,142 +166,18 @@ pub struct FnEffectSummary {
     pub cannot_panic: bool,
     /// Per-parameter `nocapture` flags (`nocapture_params[i]` is true if param `i` never escapes).
     pub nocapture_params: Vec<bool>,
-    /// Per-parameter upper bound on bytes written relative to parameter `i` (`Some(end)` means
-    /// parameter `i` is `nocapture` and the callee only writes within `[0, end)`; `Some(0)` means
-    /// the callee never writes through parameter `i`; `None` means unknown/unbounded).
+    /// Nocapture write bounds `[0, end)`, with `None` for unknown or unbounded writes.
     pub param_write_end: Vec<Option<u64>>,
     /// Optional recognized global allocator runtime role.
     pub alloc_kind: Option<AllocatorKind>,
     /// Bitmask (`bit i` for `i < 8`) of `nocapture` pointer params safe for 24B `Vec` scratch hoisting.
     pub vec_slot_safe_params: u8,
+    pub prefix_summary: Option<Box<super::alias_scope::alias_read_bounds::PrefixSummary>>,
 }
 
-/// Compact flat bitset table mapping each SSA value (`0..num_vals`) to a set of `SlotId`s
-/// (`0..num_slots`). Uses 1 inline `u64` word per value when `num_slots <= 64`, and a flat
-/// contiguous `Vec<u64>` (`words_per_val` words per value) when `num_slots > 64` — zero
-/// per-value heap allocations and zero clones on dataflow edges.
-pub(crate) struct SlotBitSets {
-    words_per_val: usize,
-    bits: Vec<u64>,
-}
-
-impl SlotBitSets {
-    pub(crate) fn new(num_vals: usize, num_slots: usize) -> Self {
-        let words_per_val = num_slots.div_ceil(64).max(1);
-        Self {
-            words_per_val,
-            bits: vec![0u64; num_vals.saturating_mul(words_per_val)],
-        }
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, val_idx: usize, slot: SlotId) -> bool {
-        let s = slot.index();
-        let word = s >> 6;
-        if word >= self.words_per_val {
-            return false;
-        }
-        let idx = val_idx * self.words_per_val + word;
-        if idx >= self.bits.len() {
-            return false;
-        }
-        let mask = 1u64 << (s & 63);
-        let old = self.bits[idx];
-        let new = old | mask;
-        self.bits[idx] = new;
-        new != old
-    }
-
-    #[inline]
-    pub(crate) fn contains(&self, val_idx: usize, slot: SlotId) -> bool {
-        let s = slot.index();
-        let word = s >> 6;
-        if word >= self.words_per_val {
-            return false;
-        }
-        let idx = val_idx * self.words_per_val + word;
-        self.bits
-            .get(idx)
-            .is_some_and(|&w| (w & (1u64 << (s & 63))) != 0)
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self, val_idx: usize) -> bool {
-        if self.words_per_val == 1 {
-            return self.bits.get(val_idx).copied().unwrap_or(0) == 0;
-        }
-        let base = val_idx * self.words_per_val;
-        if base + self.words_per_val > self.bits.len() {
-            return true;
-        }
-        self.bits[base..base + self.words_per_val]
-            .iter()
-            .all(|&w| w == 0)
-    }
-
-    #[inline]
-    pub(crate) fn union_into(&mut self, dst_idx: usize, src: ValueId) -> bool {
-        if src.is_invalid() {
-            return false;
-        }
-        let src_idx = src.index();
-        if src_idx == dst_idx {
-            return false;
-        }
-        if self.words_per_val == 1 {
-            if src_idx >= self.bits.len() || dst_idx >= self.bits.len() {
-                return false;
-            }
-            let old = self.bits[dst_idx];
-            let new = old | self.bits[src_idx];
-            self.bits[dst_idx] = new;
-            return new != old;
-        }
-        let src_base = src_idx * self.words_per_val;
-        let dst_base = dst_idx * self.words_per_val;
-        if src_base + self.words_per_val > self.bits.len()
-            || dst_base + self.words_per_val > self.bits.len()
-        {
-            return false;
-        }
-        let mut changed = false;
-        for w in 0..self.words_per_val {
-            let old = self.bits[dst_base + w];
-            let new = old | self.bits[src_base + w];
-            if new != old {
-                self.bits[dst_base + w] = new;
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    #[inline]
-    pub(crate) fn for_each_slot(&self, val_idx: usize, mut f: impl FnMut(SlotId)) {
-        if self.words_per_val == 1 {
-            let mut w = self.bits.get(val_idx).copied().unwrap_or(0);
-            while w != 0 {
-                let tz = w.trailing_zeros();
-                f(SlotId::new(tz));
-                w &= w - 1;
-            }
-            return;
-        }
-        let base = val_idx * self.words_per_val;
-        if base + self.words_per_val > self.bits.len() {
-            return;
-        }
-        for word_i in 0..self.words_per_val {
-            let mut w = self.bits[base + word_i];
-            let slot_base = (word_i as u32) << 6;
-            while w != 0 {
-                let tz = w.trailing_zeros();
-                f(SlotId::new(slot_base + tz));
-                w &= w - 1;
-            }
-        }
-    }
-}
+#[path = "slot_bitsets.rs"]
+mod slot_bitsets;
+pub(crate) use slot_bitsets::SlotBitSets;
 
 /// Combined result of [`compute_escape_map_and_origins`] for passes (such as DSE)
 /// that need both per-slot escape states and per-value slot origin bitsets in one pass.
@@ -2247,25 +2123,25 @@ pub fn compute_module_effects_with_extern_nounwind(
         let mut summary = match classify_callee_allocator(module, ext.id) {
             Some(AllocatorKind::NoAllocShimMarker) => FnEffectSummary {
                 readnone: true, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
-                nocapture_params: Vec::new(), param_write_end: Vec::new(), alloc_kind: Some(AllocatorKind::NoAllocShimMarker), vec_slot_safe_params: 0,
+                nocapture_params: Vec::new(), param_write_end: Vec::new(), alloc_kind: Some(AllocatorKind::NoAllocShimMarker), vec_slot_safe_params: 0, prefix_summary: None,
             },
             Some(kind @ (AllocatorKind::Alloc | AllocatorKind::AllocZeroed)) => FnEffectSummary {
                 readnone: false, readonly: false, nounwind: true, willreturn: false, cannot_panic: false,
-                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0,
+                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0, prefix_summary: None,
             },
             Some(kind @ (AllocatorKind::Dealloc | AllocatorKind::Realloc)) => {
                 let mut nocap = vec![false; ext.sig.params.len()];
                 if !nocap.is_empty() { nocap[0] = true; }
                 FnEffectSummary {
                     readnone: false, readonly: false, nounwind: true, willreturn: false, cannot_panic: false,
-                    nocapture_params: nocap, param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0,
+                    nocapture_params: nocap, param_write_end: vec![None; ext.sig.params.len()], alloc_kind: Some(kind), vec_slot_safe_params: 0, prefix_summary: None,
                 }
             }
             None => classify_readonly_c_libcall(ext.name.as_str(), &ext.sig)
                 .or_else(|| crate::analysis::alias_scope::classify_known_std_extern(ext.name.as_str(), &ext.sig))
                 .unwrap_or_else(|| FnEffectSummary {
                 readnone: false, readonly: false, nounwind: false, willreturn: false, cannot_panic: false,
-                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: None, vec_slot_safe_params: 0,
+                nocapture_params: vec![false; ext.sig.params.len()], param_write_end: vec![None; ext.sig.params.len()], alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
             }),
         };
         let non_interposable = !matches!(
@@ -2286,6 +2162,7 @@ pub fn compute_module_effects_with_extern_nounwind(
                     summary.willreturn |= eff.willreturn;
                     summary.cannot_panic |= eff.cannot_panic;
                     summary.vec_slot_safe_params |= eff.vec_slot_safe_params;
+                    summary.prefix_summary = eff.prefix_summary.as_ref().filter(|p| p.sig == ext.sig).cloned();
                     for (dst, &src) in summary.nocapture_params.iter_mut().zip(&eff.nocapture_params) {
                         *dst |= src;
                     }
@@ -2328,7 +2205,7 @@ pub fn compute_module_effects_with_extern_nounwind(
             if func.blocks.is_empty() {
                 summaries.insert(fid, FnEffectSummary {
                     readnone: false, readonly: false, nounwind: false, willreturn: false, cannot_panic: false,
-                    nocapture_params: vec![false; func.params.len()], param_write_end: vec![None; func.params.len()], alloc_kind: None, vec_slot_safe_params: 0,
+                    nocapture_params: vec![false; func.params.len()], param_write_end: vec![None; func.params.len()], alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
                 });
                 continue;
             }
@@ -2342,7 +2219,7 @@ pub fn compute_module_effects_with_extern_nounwind(
                 readnone: !interposable, readonly: !interposable, nounwind: true, willreturn: !interposable && !is_recursive && !has_cycle, cannot_panic: !interposable,
                 nocapture_params: vec![!interposable; func.params.len()],
                 param_write_end: if interposable { vec![None; func.params.len()] } else { vec![Some(0); func.params.len()] },
-                alloc_kind: None, vec_slot_safe_params: 0,
+                alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
             });
             scc_info.push((fid, reachable, param_flow));
         }
@@ -3003,7 +2880,7 @@ fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnE
         let n = sig.params.len();
         return Some(FnEffectSummary {
             readnone: true, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
-            nocapture_params: vec![true; n], param_write_end: vec![Some(0); n], alloc_kind: None, vec_slot_safe_params: 0,
+            nocapture_params: vec![true; n], param_write_end: vec![Some(0); n], alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
         });
     }
     let is_int = |ty: TypeId| ty.int_bits().is_some();
@@ -3087,7 +2964,7 @@ fn classify_readonly_c_libcall(name: &str, sig: &wz_ir::Signature) -> Option<FnE
     }
     Some(FnEffectSummary {
         readnone: false, readonly: true, nounwind: true, willreturn: true, cannot_panic: true,
-        nocapture_params, param_write_end, alloc_kind: None, vec_slot_safe_params: 0,
+        nocapture_params, param_write_end, alloc_kind: None, vec_slot_safe_params: 0, prefix_summary: None,
     })
 }
 

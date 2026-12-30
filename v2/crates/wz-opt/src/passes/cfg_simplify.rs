@@ -33,6 +33,8 @@ pub(super) type ValUses = Vec<Vec<(BlockId, InstId)>>;
 pub(super) struct LazyValUses {
     uses: ValUses,
     valid: bool,
+    ever_built: bool,
+    max_written: usize,
 }
 
 std::thread_local! {
@@ -42,51 +44,38 @@ std::thread_local! {
 impl LazyValUses {
     #[cfg(test)]
     pub(super) fn empty() -> Self {
-        Self { uses: Vec::new(), valid: false }
+        Self::default()
     }
 
     fn take_from_tls() -> Self {
         let uses = CFG_VAL_USES_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        Self { uses, valid: false }
+        Self { uses, valid: false, ever_built: false, max_written: 0 }
     }
 
-    fn return_to_tls(mut self) {
-        for v in &mut self.uses {
-            v.clear();
+    fn return_to_tls(mut self, val_len: usize) {
+        if self.ever_built {
+            let end = val_len.max(self.max_written).min(self.uses.len());
+            for v in &mut self.uses[..end] { v.clear(); }
         }
         if self.uses.len() > 4096 {
             self.uses.truncate(4096);
             self.uses.shrink_to_fit();
         }
-        CFG_VAL_USES_TLS.with(|cell| {
-            *cell.borrow_mut() = self.uses;
-        });
+        CFG_VAL_USES_TLS.with(|cell| { *cell.borrow_mut() = self.uses; });
     }
 
-    #[inline]
-    fn invalidate(&mut self) {
-        self.valid = false;
-    }
-
-    #[inline]
-    fn is_valid(&self) -> bool {
-        self.valid
-    }
-
-    #[inline]
-    fn as_mut_if_valid(&mut self) -> Option<&mut ValUses> {
-        self.valid.then_some(&mut self.uses)
-    }
+    #[inline] fn invalidate(&mut self) { self.valid = false; }
+    #[inline] fn is_valid(&self) -> bool { self.valid }
+    #[inline] fn as_mut_if_valid(&mut self) -> Option<&mut ValUses> { self.valid.then_some(&mut self.uses) }
 
     pub(super) fn get_or_build(&mut self, func: &Function) -> &mut ValUses {
         if !self.valid {
-            for v in &mut self.uses {
-                v.clear();
-            }
             let n = func.values.len();
-            if self.uses.len() < n {
-                self.uses.resize_with(n, Vec::new);
+            if self.ever_built {
+                let end = n.max(self.max_written).min(self.uses.len());
+                for v in &mut self.uses[..end] { v.clear(); }
             }
+            if self.uses.len() < n { self.uses.resize_with(n, Vec::new); }
             for bi in 0..func.blocks.len() {
                 let bb = BlockId::from_usize(bi);
                 for iid in func.block_insts(bb) {
@@ -94,14 +83,14 @@ impl LazyValUses {
                     for_each_inst_value_use(func, &inst, |v| {
                         if v.is_valid() && v.index() < n {
                             let list = &mut self.uses[v.index()];
-                            if list.last().copied() != Some((bb, iid)) {
-                                list.push((bb, iid));
-                            }
+                            if list.last().copied() != Some((bb, iid)) { list.push((bb, iid)); }
                         }
                     });
                 }
             }
             self.valid = true;
+            self.ever_built = true;
+            self.max_written = n;
         }
         &mut self.uses
     }
@@ -171,8 +160,8 @@ impl FunctionPass for CfgSimplifyPass {
         let mut cfg_shape_changed = false;
         let mut last_round_changed = false;
         let mut cfg_dirty = false;
+        let mut needs_prune = true;
         let mut pruned_any = false;
-        let mut pruned_initial = false;
         // Reuse cached CfgInfo and DomTree from FunctionAnalysisCache without cloning,
         // restoring them on return when CFG shape was preserved (or freshly computed at fixpoint).
         let (mut shared_cfg, mut shared_dom) = analyses.take_cfg_and_dom();
@@ -200,11 +189,8 @@ impl FunctionPass for CfgSimplifyPass {
                 && prune_const_switches_and_unreachable_arms(func, &mut dirty_bw)
             {
                 flush_dirty_branch_weights(func, &mut dirty_bw);
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses.invalidate();
-                cfg_dirty = true;
-                cfg_shape_changed = true;
+                shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                cfg_dirty = true; needs_prune = true; cfg_shape_changed = true;
                 round_changed = true;
                 flags = scan_cfg_flags(func);
                 flags_dirty = false;
@@ -219,13 +205,9 @@ impl FunctionPass for CfgSimplifyPass {
                 )
             {
                 flush_dirty_branch_weights(func, &mut dirty_bw);
-                shared_cfg = None;
-                shared_dom = None;
-                shared_val_uses.invalidate();
-                cfg_dirty = true;
-                cfg_shape_changed = true;
-                flags_dirty = true;
-                round_changed = true;
+                shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                cfg_dirty = true; needs_prune = true; cfg_shape_changed = true;
+                flags_dirty = true; round_changed = true;
             }
 
             if flags.has_switch
@@ -254,26 +236,17 @@ impl FunctionPass for CfgSimplifyPass {
                     || (cfg.level != OptLevel::None && assume::prune_null_deref_ub(func, &mut dirty_bw))
                 {
                     flush_dirty_branch_weights(func, &mut dirty_bw);
-                    shared_cfg = None;
-                    shared_dom = None;
-                    shared_val_uses.invalidate();
-                    cfg_dirty = true;
-                    cfg_shape_changed = true;
-                    flags_dirty = true;
-                    cheap_changed = true;
+                    shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                    cfg_dirty = true; needs_prune = true; cfg_shape_changed = true;
+                    flags_dirty = true; cheap_changed = true;
                 }
 
-                if (!pruned_initial || cfg_dirty) && func.blocks.len() > 1 {
-                    pruned_initial = true;
+                if needs_prune && func.blocks.len() > 1 {
+                    needs_prune = false;
                     if prune_unreachable_blocks_no_eh_scrub(func) {
-                        shared_cfg = None;
-                        shared_dom = None;
-                        shared_val_uses.invalidate();
-                        cfg_dirty = false;
-                        cfg_shape_changed = true;
-                        pruned_any = true;
-                        flags_dirty = true;
-                        cheap_changed = true;
+                        shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                        cfg_dirty = false; cfg_shape_changed = true;
+                        pruned_any = true; flags_dirty = true; cheap_changed = true;
                     }
                 }
 
@@ -288,27 +261,17 @@ impl FunctionPass for CfgSimplifyPass {
 
                     flush_dirty_branch_weights(func, &mut dirty_bw);
                     if collapse_single_pred_merges(func, &mut shared_cfg) {
-                        shared_cfg = None;
-                        shared_dom = None;
-                        shared_val_uses.invalidate();
-                        cfg_dirty = true;
-                        cfg_shape_changed = true;
-                        flags_dirty = true;
-                        round_changed = true;
-                        continue;
+                        shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                        cfg_dirty = true; needs_prune = true; cfg_shape_changed = true;
+                        flags_dirty = true; round_changed = true; continue;
                     }
-
                     if collapse_empty_self_loop_latches(func, &mut shared_cfg, &mut dirty_bw)
-                        || (flags.has_phi && flags.has_ult_branch && single_trip::fold(func, &mut shared_cfg, &mut dirty_bw))
+                        || (flags.has_phi && flags.has_ult_branch
+                            && single_trip::fold(func, &mut shared_cfg, &mut dirty_bw, cfg.level, &mut shared_val_uses))
                     {
-                        shared_cfg = None;
-                        shared_dom = None;
-                        shared_val_uses.invalidate();
-                        cfg_dirty = true;
-                        cfg_shape_changed = true;
-                        flags_dirty = true;
-                        round_changed = true;
-                        continue;
+                        shared_cfg = None; shared_dom = None; shared_val_uses.invalidate();
+                        cfg_dirty = true; needs_prune = true; cfg_shape_changed = true;
+                        flags_dirty = true; round_changed = true; continue;
                     }
                 }
 
@@ -348,7 +311,7 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_cfg = None;
                 shared_dom = None;
                 shared_val_uses.invalidate();
-                cfg_dirty = true;
+                cfg_dirty = true; needs_prune = true;
                 cfg_shape_changed = true;
                 flags_dirty = true;
                 round_changed = true;
@@ -369,7 +332,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -389,7 +352,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -411,7 +374,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -428,7 +391,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -449,7 +412,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -469,7 +432,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -489,7 +452,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -509,7 +472,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -529,7 +492,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -550,7 +513,7 @@ impl FunctionPass for CfgSimplifyPass {
                     shared_cfg = None;
                     shared_dom = None;
                     shared_val_uses.invalidate();
-                    cfg_dirty = true;
+                    cfg_dirty = true; needs_prune = true;
                     cfg_shape_changed = true;
                     flags_dirty = true;
                     round_changed = true;
@@ -579,7 +542,7 @@ impl FunctionPass for CfgSimplifyPass {
                         | assume::fold_dominated_const_range_icmps(func, &mut shared_cfg, &mut shared_dom))
                 {
                     shared_val_uses.invalidate();
-                    cfg_dirty |= shared_cfg.is_none();
+                    cfg_dirty |= shared_cfg.is_none(); needs_prune |= shared_cfg.is_none();
                     cfg_shape_changed |= shared_cfg.is_none();
                     (flags_dirty, round_changed) = (true, true);
                 }
@@ -594,7 +557,7 @@ impl FunctionPass for CfgSimplifyPass {
                 shared_cfg = None;
                 shared_dom = None;
                 shared_val_uses.invalidate();
-                cfg_dirty = true;
+                cfg_dirty = true; needs_prune = true;
                 cfg_shape_changed = true;
                 flags_dirty = true;
                 round_changed = true;
@@ -610,7 +573,7 @@ impl FunctionPass for CfgSimplifyPass {
             }
         }
 
-        shared_val_uses.return_to_tls();
+        shared_val_uses.return_to_tls(func.values.len());
         flush_dirty_branch_weights(func, &mut dirty_bw);
         flush_dirty_value_ranges(func, &mut dirty_vr);
 
@@ -6668,20 +6631,6 @@ fn fold_dominated_branch_conds(
         return edge_phi_changed;
     }
 
-    // Clone only the candidate use lists so we can insert constants and rewrite uses cleanly.
-    let fact_uses: Vec<Vec<(BlockId, InstId)>> = facts
-        .iter()
-        .map(|&(_, _, cond, _, _)| uses[cond.index()].clone())
-        .collect();
-    let eq_fact_uses: Vec<Vec<(BlockId, InstId)>> = eq_facts
-        .iter()
-        .map(|&(_, _, var_v, _, _)| uses[var_v.index()].clone())
-        .collect();
-    let dom_select_uses: Vec<Vec<(BlockId, InstId)>> = dom_select_facts
-        .iter()
-        .map(|&(_, sel_v, _, _)| uses[sel_v.index()].clone())
-        .collect();
-
     let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
     let mut target_const_cache: FxHashMap<(BlockId, bool), ValueId> = FxHashMap::default();
     let mut edge_const_cache: FxHashMap<(BlockId, bool), ValueId> = FxHashMap::default();
@@ -6690,10 +6639,8 @@ fn fold_dominated_branch_conds(
     let mut rewritten_selects: FxHashSet<InstId> = FxHashSet::default();
     let mut changed = edge_phi_changed;
 
-    for ((src_bb, sel_v, chosen_v, target_bb), use_list) in
-        dom_select_facts.into_iter().zip(dom_select_uses)
-    {
-        for (_, use_iid) in use_list {
+    for (src_bb, sel_v, chosen_v, target_bb) in dom_select_facts {
+        for &(_, use_iid) in &uses[sel_v.index()] {
             if use_iid.is_invalid() || use_iid.index() >= func.inst_links.len() {
                 continue;
             }
@@ -6733,10 +6680,8 @@ fn fold_dominated_branch_conds(
         }
     }
 
-    for ((src_bb, src_term, var_v, const_v, target_bb), use_list) in
-        eq_facts.into_iter().zip(eq_fact_uses)
-    {
-        for (_, use_iid) in use_list {
+    for (src_bb, src_term, var_v, const_v, target_bb) in eq_facts {
+        for &(_, use_iid) in &uses[var_v.index()] {
             if use_iid == src_term
                 || use_iid.is_invalid()
                 || use_iid.index() >= func.inst_links.len()
@@ -6797,10 +6742,8 @@ fn fold_dominated_branch_conds(
         }
     };
 
-    for ((src_bb, src_term, cond, target_bb, known_bool), use_list) in
-        facts.into_iter().zip(fact_uses)
-    {
-        for (_, use_iid) in use_list {
+    for (src_bb, src_term, cond, target_bb, known_bool) in facts {
+        for &(_, use_iid) in &uses[cond.index()] {
             if use_iid == src_term
                 || use_iid.is_invalid()
                 || use_iid.index() >= func.inst_links.len()

@@ -749,9 +749,9 @@ fn linux_arm64_stack_probe_loop_32768_and_remainder() {
 
 #[test]
 fn macos_and_windows_stack_probing_remain_unchanged() {
-    // macOS ARM64: calls `__chkstk_darwin` (with size in x9) + `sub sp, sp, #2, lsl #12`.
+    // macOS ARM64: frames > 12 KiB call `__chkstk_darwin` (with size in x9) + `sub sp, sp, #4, lsl #12`.
     {
-        let m = build_large_frame_leaf_module("aarch64-apple-darwin", 8192);
+        let m = build_large_frame_leaf_module("aarch64-apple-darwin", 16384);
         let (compiled, obj_bytes) =
             compile_and_emit_obj(&m, &[], true, OptLevel::Default, ElfTlsModel::Auto);
         assert!(
@@ -759,7 +759,7 @@ fn macos_and_windows_stack_probing_remain_unchanged() {
                 .helper_externs
                 .iter()
                 .any(|h| h.name == "__chkstk_darwin"),
-            "expected __chkstk_darwin on macOS, got {:?}",
+            "expected __chkstk_darwin on macOS (>12 KiB frame), got {:?}",
             compiled.helper_externs
         );
         let cf = &compiled.functions[0];
@@ -775,13 +775,13 @@ fn macos_and_windows_stack_probing_remain_unchanged() {
             size: Size::X,
             rd: Gpr::SP,
             rn: Gpr::SP,
-            imm12: 2,
+            imm12: 4,
             lsl12: true,
         });
         let insns = words(&cf.bytes);
         assert!(
             insns.contains(&expected_sub),
-            "expected Darwin `sub sp, sp, #8192` ({expected_sub:#010x}) in {insns:#x?}"
+            "expected Darwin `sub sp, sp, #16384` ({expected_sub:#010x}) in {insns:#x?}"
         );
         assert!(
             !insns.contains(&0xF900_03FF),

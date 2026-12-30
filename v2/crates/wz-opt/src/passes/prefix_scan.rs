@@ -4014,10 +4014,9 @@ fn emit_hillis_steele_8_v256(
     let add2 = em.binop(add_op, InstFlags::NONE, sh2, step2_vec);
     let m2 = em.icmp(cmp_pred, v, add2, TypeId::V256_I32);
     v = em.vec_select(m2, v, add2);
-    // Step d = 4 (cross-128-bit-lane merge): hoisted-index `vpermd` lane 3 -> add mid_ramp -> blend -> vpminsd.
-    let v3_all = em.vec_swizzle(v, idx3_vec);
-    let mid_add = em.binop(add_op, InstFlags::NONE, v3_all, mid_ramp_vec);
-    let mid_cand = em.vec_shuffle(pad_vec, mid_add, &[0, 1, 2, 3, 12, 13, 14, 15]);
+    // Preserve low lanes with zero ramp and propagate lane 3 into the high half.
+    let mid_src = em.vec_swizzle(v, idx3_vec);
+    let mid_cand = em.binop(add_op, InstFlags::NONE, mid_src, mid_ramp_vec);
     let m4 = em.icmp(cmp_pred, v, mid_cand, TypeId::V256_I32);
     em.vec_select(m4, v, mid_cand)
 }
@@ -4774,7 +4773,7 @@ fn emit_guarded_dp_prefix_scan(
             4,
             &[c_l, c_l * 2, c_l * 3, c_l * 4, c_l * 5, c_l * 6, c_l * 7, c_l * 8],
         );
-        let idx3_v256 = em.const_vec_splat_int(TypeId::V256_I32, 4, 3);
+        let idx3_v256 = em.const_vec_lanes(TypeId::V256_I32, 4, &[0, 1, 2, 3, 3, 3, 3, 3]);
         let idx7_v256 = em.const_vec_splat_int(TypeId::V256_I32, 4, 7);
         let carry_init_v256 = em.vec_splat(carry_init, TypeId::V256_I32);
 

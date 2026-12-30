@@ -235,18 +235,26 @@ impl ColdTierMap {
         }
 
         // Pass 2: blocks post-dominated by any reachable `Unreachable` block are hard-cold.
+        // Walk descendants directly in the post-dominator tree in O(B + U) instead of O(B * U).
         if !unreachable_blocks.is_empty() {
-            for (bb_idx, cold_flag) in hard_cold.iter_mut().enumerate() {
-                if *cold_flag {
-                    continue;
+            let mut pdom_vis = vec![false; n];
+            let mut stack: Vec<BlockId> = Vec::with_capacity(unreachable_blocks.len());
+            for &u in &unreachable_blocks {
+                if u.index() < n && !pdom_vis[u.index()] {
+                    pdom_vis[u.index()] = true;
+                    stack.push(u);
                 }
-                let bb = BlockId::from_usize(bb_idx);
-                if cfg.is_reachable(bb)
-                    && unreachable_blocks
-                        .iter()
-                        .any(|&u| post_dom.post_dominates(u, bb))
-                {
-                    *cold_flag = true;
+            }
+            while let Some(cur) = stack.pop() {
+                for &child in post_dom.children(cur) {
+                    let ci = child.index();
+                    if ci < n && !pdom_vis[ci] {
+                        pdom_vis[ci] = true;
+                        if cfg.is_reachable(child) {
+                            hard_cold[ci] = true;
+                        }
+                        stack.push(child);
+                    }
                 }
             }
         }
@@ -535,6 +543,12 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("grow_amortized")
         || name.contains("finish_grow")
         || name.contains("do_reserve_and_handle")
+        || name.contains("reserve_one_unchecked")
+        || (name.contains("try_grow") && (name.contains("smallvec") || name.contains("SmallVec")))
+        || name.contains("reserve_rehash")
+        || (name.contains("reserve_inner") && (name.contains("bytes_mut") || name.contains("BytesMut")))
+        || name.contains("get_or_init_slow")
+        || name.contains("is_zero_slow_path")
         || name.contains("duplicate_field")
         || name.contains("missing_field")
         || name.contains("invalid_type")
@@ -909,6 +923,44 @@ mod tests {
             let loops = LoopForest::compute(func, &cfg, &dom);
             let tiers = ColdTierMap::compute(func, Some(&module), &cfg, &pdom, &loops);
             assert_eq!(tiers.tier(header), expected);
+        }
+    }
+
+    #[test]
+    fn growth_and_slow_init_calls_are_cold() {
+        for (name, expected) in [
+            ("SmallVec::reserve_one_unchecked", Tier::Cold),
+            ("smallvec::SmallVec::try_grow", Tier::Cold),
+            ("hashbrown::raw::RawTable::reserve_rehash", Tier::Cold),
+            ("bytes::bytes_mut::BytesMut::reserve_inner", Tier::Cold),
+            ("std::sys::thread_local::Storage::get_or_init_slow", Tier::Cold),
+            ("std::panicking::panic_count::is_zero_slow_path", Tier::Cold),
+            ("is_zero_slow_path", Tier::Cold),
+            ("VecDeque::grow", Tier::Default),
+            ("_RNvMs4_NtNtCs_5alloc11collections9vec_dequeINtB5_8VecDequemE4growCs_test", Tier::Default),
+            ("_RNvMs4_NtNtCs_5alloc11collections9vec_dequeINtB5_8VecDequemE4push", Tier::Default),
+            ("other::try_grow", Tier::Default),
+            ("other::reserve_inner", Tier::Default),
+            ("other::grow", Tier::Default),
+        ] {
+            let mut mb = ModuleBuilder::new(test_target());
+            let helper = mb.declare_extern(name, Signature::new(vec![], vec![], CallingConv::Rust));
+            let caller = mb.declare_function("caller", vec![], vec![], CallingConv::Rust);
+            let mut fb = mb.build_function(caller);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.call(helper, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+            let module = mb.finish();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(caller).unwrap();
+            let cfg = CfgInfo::compute(f);
+            let dom = DomTree::compute(f, &cfg);
+            let pdom = PostDomTree::compute(f, &cfg);
+            let loops = LoopForest::compute(f, &cfg, &dom);
+            let tiers = ColdTierMap::compute(f, Some(&module), &cfg, &pdom, &loops);
+            assert_eq!(tiers.tier(bb), expected, "{name}");
         }
     }
 

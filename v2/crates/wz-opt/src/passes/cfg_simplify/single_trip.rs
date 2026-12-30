@@ -2,10 +2,14 @@
 use super::*;
 use crate::passes::util::replace_use_in_inst;
 
+mod edge;
+
 pub(super) fn fold(
     f: &mut Function,
     cached: &mut Option<CfgInfo>,
     dirty: &mut FxHashSet<BlockId>,
+    level: OptLevel,
+    users: &mut LazyValUses,
 ) -> bool {
     for bi in 1..f.blocks.len() {
         let first = f.blocks[bi].first_inst;
@@ -18,6 +22,11 @@ pub(super) fn fold(
         }
         let head = BlockId::from_usize(bi);
         let Some((entry, body, exit, inputs)) = analyze(f, head, cached) else {
+            if matches!(level, OptLevel::Default | OptLevel::Aggressive)
+                && edge::specialize(f, head, cached, users)
+            {
+                return true;
+            }
             continue;
         };
         // Entry now reaches the body with the initial values. Keep the header
@@ -181,7 +190,10 @@ fn fold_only_proven_one_trip() {
         let mut m = m.finish();
         verify_module(&m).unwrap();
         let f = m.defined_func_mut(id).unwrap();
-        let folded = fold(f, &mut None, &mut FxHashSet::default());
+        let folded = fold(
+            f, &mut None, &mut FxHashSet::default(),
+            OptLevel::Aggressive, &mut LazyValUses::default(),
+        );
         assert_eq!(folded, expected);
         f.recompute_cfg();
         verify_module(&m).unwrap();

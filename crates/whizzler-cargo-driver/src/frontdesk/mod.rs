@@ -912,7 +912,10 @@ impl BuildErrand<'_> {
                 &words,
                 &env,
                 cargo_home.as_deref(),
-                self.pick.name.as_deref(),
+                crate::toolfacts::cargo_layout::ProbeCargo {
+                    toolchain: self.pick.name.as_deref(),
+                    cargo_bin: Some(self.pick.cargo.as_path()),
+                },
                 LAYOUT_WAIT,
             );
         clock_frontend_phase("cargo-layout", layout_started_us);

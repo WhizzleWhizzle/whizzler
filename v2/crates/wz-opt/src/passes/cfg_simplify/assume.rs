@@ -334,10 +334,10 @@ fn collect_facts(
             out.cmps.push((pred, lhs, rhs));
 
             // Pointer non-null extraction (`p != null` or `PtrToInt(p) != 0`).
-            if pred == ICmpPred::Ne {
-                if let Some(p) = extract_null_compared_ptr(func, lhs, rhs) {
-                    out.nonnull_ptrs.push(p);
-                }
+            if pred == ICmpPred::Ne
+                && let Some(p) = extract_null_compared_ptr(func, lhs, rhs)
+            {
+                out.nonnull_ptrs.push(p);
             }
 
             // Integer range extraction.
@@ -345,10 +345,10 @@ fn collect_facts(
                 if let Some(vr) = range_from_icmp_const(pred, bits, u32::from(w)) {
                     out.ranges.push((lhs, vr));
                 }
-            } else if let Some((bits, w)) = const_int_of(func, lhs) {
-                if let Some(vr) = range_from_icmp_const(swap_pred(pred), bits, u32::from(w)) {
-                    out.ranges.push((rhs, vr));
-                }
+            } else if let Some((bits, w)) = const_int_of(func, lhs)
+                && let Some(vr) = range_from_icmp_const(swap_pred(pred), bits, u32::from(w))
+            {
+                out.ranges.push((rhs, vr));
             }
         }
         _ => {}
@@ -624,10 +624,10 @@ fn eval_implied_icmp(
             if let Some(res) = icmp_implies(ap, pred) {
                 return Some(res);
             }
-        } else if al == rhs && ar == lhs {
-            if let Some(res) = icmp_implies(swap_pred(ap), pred) {
-                return Some(res);
-            }
+        } else if al == rhs && ar == lhs
+            && let Some(res) = icmp_implies(swap_pred(ap), pred)
+        {
+            return Some(res);
         }
     }
     // 2. Non-null pointer check.
@@ -668,93 +668,68 @@ pub(super) fn prune_null_deref_ub(
 ) -> bool {
     let mut changed = false;
     let num_blocks = func.blocks.len();
+    let mut insts: Vec<InstId> = Vec::new();
 
     for bi in 0..num_blocks {
         let bb = BlockId::from_usize(bi);
-        let insts: Vec<InstId> = func.block_insts(bb).collect();
-        if insts.is_empty() {
+        if func.blocks[bi].first_inst.is_invalid() {
             continue;
         }
+        // Fast cursor walk with zero heap allocations on blocks with no null-deref hit.
         let mut saw_effect_before = false;
         let mut pure_region_start = 0usize;
-
-        for (idx, &iid) in insts.iter().enumerate() {
+        let mut idx = 0usize;
+        let mut cur = func.blocks[bi].first_inst;
+        let mut hit_direct_null = false;
+        let mut hit_select = false;
+        while cur.is_valid() {
+            let iid = cur;
+            cur = func.inst_links[iid.index()].next;
             let inst = func.insts[iid.index()];
             let is_nonvol_deref = matches!(inst.op, Opcode::Load | Opcode::Store)
                 && !inst.flags.contains(InstFlags::VOLATILE);
-            if is_nonvol_deref {
-                let ops = func.inst_raw_operands(&inst);
-                if let Some(&raw_ptr) = ops.first() {
-                    let ptr = ValueId::new(raw_ptr);
-                    // 1. Direct null deref: truncate block at `iid` to `Unreachable`.
-                    if is_const_zero_ptr_or_int(func, ptr) {
-                        truncate_block_to_unreachable(func, bb, &insts[idx..], dirty_bw);
-                        return true;
-                    }
-
-                    // 2. Select-guarded null deref: `Load/Store(Select(cond, null, p))`.
-                    if let Some((cond, keep_ptr, assumed_truth)) =
-                        match_null_select_ptr(func, ptr)
-                    {
-                        let op_pos = func.insts[iid.index()].ops_start as usize;
-                        func.operand_pool[op_pos] = keep_ptr.raw();
-                        changed = true;
-
-                        // Fold every `Select(cond, t, f)` (and `Select(Not(cond), t, f)`) in the
-                        // pure region `[pure_region_start .. end_of_bb]` (stopping after `iid`
-                        // only at nothing since control already passed `iid`!).
-                        // Because nothing in `[pure_region_start .. idx)` can exit, trap, or
-                        // write observable state, executing any instruction in that region
-                        // unconditionally reaches `iid`, so `cond == assumed_truth` holds on all
-                        // defined executions!
-                        fold_same_block_selects_and_cmps(
-                            func,
-                            bb,
-                            &insts,
-                            pure_region_start,
-                            idx,
-                            cond,
-                            assumed_truth,
-                        );
-                        // Also propagate `cond == assumed_truth` to strictly dominated blocks.
-                        propagate_fact_to_dominated_subtree(func, bb, cond, assumed_truth);
-                        continue;
-                    }
-
-                    // 3. Phi-guarded null deref: `Load/Store(Phi(..., pred: null, ...))` with no
-                    //    prior exiting/trapping/side-effecting instruction in `bb`.
-                    if !saw_effect_before
-                        && let Some(meta) = func.value_meta(ptr)
-                        && !meta.flags.contains(ValueFlags::IS_PARAM)
-                        && (meta.def as usize) < func.insts.len()
-                        && func.inst_links[meta.def as usize].block == bb
-                        && func.insts[meta.def as usize].op == Opcode::Phi
-                    {
-                        let phi_inst = func.insts[meta.def as usize];
-                        let mut null_preds: Vec<BlockId> = Vec::new();
-                        func.for_each_phi_incoming(&phi_inst, |pred, inc_v| {
-                            if pred != bb
-                                && is_const_zero_ptr_or_int(func, inc_v)
-                                && !null_preds.contains(&pred)
-                            {
-                                null_preds.push(pred);
+            if is_nonvol_deref
+                && let Some(&raw_ptr) = func.inst_raw_operands(&inst).first()
+            {
+                let ptr = ValueId::new(raw_ptr);
+                if is_const_zero_ptr_or_int(func, ptr) {
+                    hit_direct_null = true;
+                    break;
+                }
+                if match_null_select_ptr(func, ptr).is_some() {
+                    hit_select = true;
+                    break;
+                }
+                if !saw_effect_before
+                    && let Some(meta) = func.value_meta(ptr)
+                    && !meta.flags.contains(ValueFlags::IS_PARAM)
+                    && (meta.def as usize) < func.insts.len()
+                    && func.inst_links[meta.def as usize].block == bb
+                    && func.insts[meta.def as usize].op == Opcode::Phi
+                {
+                    let phi_inst = func.insts[meta.def as usize];
+                    let mut null_preds: Vec<BlockId> = Vec::new();
+                    func.for_each_phi_incoming(&phi_inst, |pred, inc_v| {
+                        if pred != bb
+                            && is_const_zero_ptr_or_int(func, inc_v)
+                            && !null_preds.contains(&pred)
+                        {
+                            null_preds.push(pred);
+                        }
+                    });
+                    if !null_preds.is_empty() {
+                        let mut pruned_any_edge = false;
+                        for pred in null_preds {
+                            if prune_null_phi_edge(func, pred, bb, dirty_bw) {
+                                pruned_any_edge = true;
                             }
-                        });
-                        if !null_preds.is_empty() {
-                            let mut pruned_any_edge = false;
-                            for pred in null_preds {
-                                if prune_null_phi_edge(func, pred, bb, dirty_bw) {
-                                    pruned_any_edge = true;
-                                }
-                            }
-                            if pruned_any_edge {
-                                return true;
-                            }
+                        }
+                        if pruned_any_edge {
+                            return true;
                         }
                     }
                 }
             }
-
             if op_may_exit_or_trap_in_block(inst.op)
                 || inst.flags.contains(InstFlags::VOLATILE)
                 || matches!(
@@ -764,6 +739,82 @@ pub(super) fn prune_null_deref_ub(
             {
                 saw_effect_before = true;
                 pure_region_start = idx + 1;
+            }
+            idx += 1;
+        }
+        if !hit_direct_null && !hit_select {
+            continue;
+        }
+        insts.clear();
+        insts.extend(func.block_insts(bb));
+        if hit_direct_null {
+            truncate_block_to_unreachable(func, bb, &insts[idx..], dirty_bw);
+            return true;
+        }
+        // Resume from `idx` with the full block snapshot so select-fold + any later hits
+        // in `bb` preserve exact original order and `pure_region_start`.
+        for k in idx..insts.len() {
+            let iid = insts[k];
+            let inst = func.insts[iid.index()];
+            let is_nonvol_deref = matches!(inst.op, Opcode::Load | Opcode::Store)
+                && !inst.flags.contains(InstFlags::VOLATILE);
+            if is_nonvol_deref
+                && let Some(&raw_ptr) = func.inst_raw_operands(&inst).first()
+            {
+                let ptr = ValueId::new(raw_ptr);
+                if is_const_zero_ptr_or_int(func, ptr) {
+                    truncate_block_to_unreachable(func, bb, &insts[k..], dirty_bw);
+                    return true;
+                }
+                if let Some((cond, keep_ptr, assumed_truth)) = match_null_select_ptr(func, ptr) {
+                    let op_pos = func.insts[iid.index()].ops_start as usize;
+                    func.operand_pool[op_pos] = keep_ptr.raw();
+                    changed = true;
+                    fold_same_block_selects_and_cmps(
+                        func, bb, &insts, pure_region_start, k, cond, assumed_truth,
+                    );
+                    propagate_fact_to_dominated_subtree(func, bb, cond, assumed_truth);
+                    continue;
+                }
+                if !saw_effect_before
+                    && let Some(meta) = func.value_meta(ptr)
+                    && !meta.flags.contains(ValueFlags::IS_PARAM)
+                    && (meta.def as usize) < func.insts.len()
+                    && func.inst_links[meta.def as usize].block == bb
+                    && func.insts[meta.def as usize].op == Opcode::Phi
+                {
+                    let phi_inst = func.insts[meta.def as usize];
+                    let mut null_preds: Vec<BlockId> = Vec::new();
+                    func.for_each_phi_incoming(&phi_inst, |pred, inc_v| {
+                        if pred != bb
+                            && is_const_zero_ptr_or_int(func, inc_v)
+                            && !null_preds.contains(&pred)
+                        {
+                            null_preds.push(pred);
+                        }
+                    });
+                    if !null_preds.is_empty() {
+                        let mut pruned_any_edge = false;
+                        for pred in null_preds {
+                            if prune_null_phi_edge(func, pred, bb, dirty_bw) {
+                                pruned_any_edge = true;
+                            }
+                        }
+                        if pruned_any_edge {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if op_may_exit_or_trap_in_block(inst.op)
+                || inst.flags.contains(InstFlags::VOLATILE)
+                || matches!(
+                    inst.op,
+                    Opcode::Store | Opcode::Memcpy | Opcode::Memmove | Opcode::Memset
+                )
+            {
+                saw_effect_before = true;
+                pure_region_start = k + 1;
             }
         }
     }

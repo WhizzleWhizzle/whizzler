@@ -99,8 +99,8 @@ fn classify_ascii_lut(bytes: &[u8]) -> Option<(LutMode, [u8; 16], [u8; 16])> {
     let mut any_nonzero = false;
     let mut lo_tbl = [0u8; 16];
     let mut hi_tbl = [0u8; 16];
-    for h in 0..8usize {
-        hi_tbl[h] = 1u8 << h;
+    for (h, slot) in hi_tbl.iter_mut().enumerate().take(8) {
+        *slot = 1u8 << h;
     }
     for (i, &out) in bytes[..128].iter().enumerate() {
         let b = i as u8;
@@ -206,7 +206,7 @@ fn ptrs_no_alias_for_lut(
         Some(module),
         &escapes,
         &param_safe,
-        &mut cache,
+        &cache,
         src_base,
         u64::MAX / 2,
         dst_base,

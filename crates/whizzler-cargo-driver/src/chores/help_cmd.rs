@@ -3,10 +3,11 @@
 use std::ffi::OsStr;
 use std::process::Command;
 
+use crate::envplan::user_child_env;
 use crate::seams::{Ctx, RunCode};
 use crate::surface::grammar::VerbSheet;
 use crate::surface::helptext::{TOP_HELP, build_flags_help, verb_card, knob_card};
-use crate::toolfacts::run::find_program;
+use crate::toolfacts::rustup::{RUSTUP_ASK_SPAN, resolve_cargo_executable};
 use crate::voice::lines;
 
 pub fn print_top_help() -> RunCode {
@@ -27,7 +28,12 @@ pub fn print_env_help() -> RunCode {
 /// The build-flag block, then `cargo help <command>` (exit code passed through).
 pub fn print_cargo_help(ctx: &Ctx, command: &OsStr) -> RunCode {
     crate::voice::put_out(&build_flags_help(&command.to_string_lossy()));
-    let cargo = ctx.knobs.pin_cargo.clone().or_else(|| find_program("cargo"));
+    let env = user_child_env();
+    let cargo = ctx
+        .knobs
+        .pin_cargo
+        .clone()
+        .or_else(|| resolve_cargo_executable(&ctx.cwd, ctx.toolchain_arg.as_deref(), &env, RUSTUP_ASK_SPAN));
     let Some(cargo) = cargo else {
         ctx.voice.error("cannot find `cargo` on PATH", Some("install Rust with rustup, or set WHIZZLER_PIN_CARGO"));
         return RunCode::TOOL_MISSING;

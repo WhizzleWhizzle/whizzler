@@ -1365,4 +1365,45 @@ mod tests {
         .unwrap();
         assert!(!bytes.is_empty());
     }
+
+    #[test]
+    fn pmull_and_pmull2_vreg_allocatable_encode_without_fmov() {
+        let opts = AsmOptions {
+            pure_asm: true,
+            nomem: true,
+            nostack: true,
+            preserves_flags: true,
+            ..AsmOptions::default()
+        };
+        for (tpl, want_base) in [
+            ("pmull ${0:v}.1q, ${1:v}.1d, ${2:v}.1d", 0x0ee0_e000u32),
+            ("pmull2 ${0:v}.1q, ${1:v}.2d, ${2:v}.2d", 0x4ee0_e000u32),
+        ] {
+            let bytes = compile_fn_asm(
+                vec![TypeId::V128_I64, TypeId::V128_I64],
+                Some(TypeId::V128_I64),
+                AsmData {
+                    template: tpl.into(),
+                    operands: vec![
+                        AsmOperandKind::LateOut { constraint: "vreg".into(), ty: TypeId::V128_I64 },
+                        AsmOperandKind::In { constraint: "vreg".into(), value: wz_ir::ValueId::new(0) },
+                        AsmOperandKind::In { constraint: "vreg".into(), value: wz_ir::ValueId::new(1) },
+                    ],
+                    clobbers: vec![],
+                    options: opts,
+                },
+                TypeId::V128_I64,
+            )
+            .expect(tpl);
+            let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+            assert!(
+                words.iter().any(|&w| (w & 0xffe0_fc00) == want_base),
+                "expected encoded opcode {want_base:#x} in {words:x?}"
+            );
+            assert!(
+                !words.iter().any(|&w| (w & 0x7fff_fc00) == 0x1e66_0000 || (w & 0x7fff_fc00) == 0x1e67_0000),
+                "unexpected GPR<->FP fmov in {words:x?}"
+            );
+        }
+    }
 }

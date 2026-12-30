@@ -1,5 +1,9 @@
 //! Loop-Invariant Code Motion (LICM) (`06-wz-opt.md` §3.4).
-
+#[path = "licm_outer.rs"]
+mod licm_outer;
+pub(super) use licm_outer::allow_large_loop_load;
+#[path = "loop_div_opt.rs"]
+mod loop_div_opt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, DataId, DataSection, EhAux, FuncId, Function, ICmpPred,
@@ -75,6 +79,7 @@ impl FunctionPass for LicmPass {
 
         for _split_round in 0..12 {
             let mut round_cfg_changed = false;
+            let mut offsets = licm_outer::OffsetUses::default();
             // `loops.loops` is ordered outer-before-inner by header RPO; iterate in reverse
             // so inner loops hoist into their preheaders before enclosing outer loops run.
             for lp in loops.loops.iter().rev() {
@@ -91,8 +96,6 @@ impl FunctionPass for LicmPass {
                     continue;
                 }
                 let mut active_ph = orig_ph;
-                let had_orig_ph = orig_ph.is_some();
-                let mut loop_split_ph = false;
 
                 let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
                 let (loop_has_call, loop_has_hot_call) = super::licm_store_sink::classify_loop_calls(func, &lp.blocks);
@@ -105,7 +108,7 @@ impl FunctionPass for LicmPass {
                         let insts: Vec<InstId> = func.block_insts(bb).collect();
                         for inst_id in insts {
                             let inst = func.insts[inst_id.index()];
-                            if !is_hoist_candidate(func, &inst) || (inst.op == Opcode::AddrOfGlobal && loop_has_call && super::licm_store_sink::has_non_load_use_in_loop(func, &lp.blocks, inst.result)) {
+                            if !is_hoist_candidate(func, &inst) || loop_div_opt::skip_call_loop_hoist(func, module, &lp.blocks, &inst, loop_has_call, loop_has_hot_call) {
                                 continue;
                             }
                             if !all_operands_loop_invariant(func, &inst, &loop_blocks) {
@@ -122,7 +125,11 @@ impl FunctionPass for LicmPass {
                                     inst_id,
                                     effects,
                                 );
-                            if !guaranteed && !super::licm_store_sink::allow_speculative_hoist(func, &dom, lp, bb, &inst, loop_has_hot_call, spec_hoisted) { continue; }
+                            if !guaranteed && !super::licm_store_sink::allow_speculative_hoist(
+                                func, &dom, lp, bb, &inst, loop_has_hot_call, spec_hoisted, ptr_bytes,
+                            ) {
+                                continue;
+                            }
 
                             let effect = classify_inst_effect(func, &inst, effects);
                             let can_hoist = match effect {
@@ -175,24 +182,9 @@ impl FunctionPass for LicmPass {
                                 continue;
                             }
 
-                            let (_, ph_term) = match active_ph {
-                                Some(pair) => pair,
-                                None => {
-                                    let (outside_pred, branch_iid) = split_branch.unwrap();
-                                    let new_ph = materialize_split_preheader(
-                                        func,
-                                        outside_pred,
-                                        branch_iid,
-                                        lp.header,
-                                    );
-                                    let pair = (new_ph, func.blocks[new_ph.index()].last_inst);
-                                    active_ph = Some(pair);
-                                    loop_split_ph = true;
-                                    round_cfg_changed = true;
-                                    cfg_changed = true;
-                                    pair
-                                }
-                            };
+                            let (_, ph_term) = licm_outer::ensure_preheader(
+                                func, lp.header, &mut active_ph, split_branch, &mut round_cfg_changed,
+                            );
 
                             // Drop poison-generating wrap/exact flags when hoisting speculatively.
                             if !guaranteed {
@@ -211,17 +203,9 @@ impl FunctionPass for LicmPass {
                     }
                 }
 
-                if !had_orig_ph {
-                    if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, active_ph, split_branch, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
-                    if loop_split_ph { break; }
-                    done_headers.insert(lp.header); continue;
-                }
-                let (ph, ph_term) = orig_ph.unwrap();
-
                 // Promote non-aliasing loop-invariant address load+store pairs (e.g. parser
                 // cursor fields `self.pos`, `&mut Vec` `len`/`cap`) into SSA loop-carried
                 // values with exit writebacks and cold-call flush/reload barriers.
-                let mut promoted_cfg_changed = false;
                 if try_promote_loop_fields(
                     func,
                     module,
@@ -229,44 +213,40 @@ impl FunctionPass for LicmPass {
                     &dom,
                     &loops,
                     lp,
-                    ph,
-                    ph_term,
+                    active_ph,
+                    split_branch,
+                    &mut offsets,
                     &loop_blocks,
                     effects,
                     &escapes,
                     &param_safe,
                     ptr_bytes,
                     cfg.allow_uninit_memcpy_scalarize,
-                    &mut promoted_cfg_changed,
+                    &mut round_cfg_changed,
                 ) {
                     changed = true;
-                    if promoted_cfg_changed {
-                        cfg_changed = true;
-                        round_cfg_changed = true;
-                        break;
-                    }
+                }
+                if round_cfg_changed {
+                    cfg_changed = true;
+                    break;
                 }
 
-                if super::licm_store_sink::try_constantize_loop_exit_conds(func, &cfg_info, &dom, lp, &loop_blocks) { changed = true; }
-                if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, Some((ph, ph_term)), None, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
-                // Delete provably-terminating empty pure counted loops.
-                if lp.children.is_empty()
-                    && try_delete_empty_counted_loop(
-                        func,
-                        &cfg_info,
-                        &dom,
-                        lp,
-                        ph,
-                        &loop_blocks,
-                        (ptr_bytes * 8) as u8,
-                    )
+                if orig_ph.is_some() && super::licm_store_sink::try_constantize_loop_exit_conds(func, &cfg_info, &dom, lp, &loop_blocks) { changed = true; }
+                if super::licm_store_sink::try_sink_loop_invariant_store(func, module, &cfg_info, lp, orig_ph, split_branch, &loop_blocks, effects, &escapes, &param_safe, ptr_bytes) { changed = true; cfg_changed = true; round_cfg_changed = true; break; }
+                if let Some((ph, _)) = orig_ph && lp.children.is_empty()
+                    && try_delete_empty_counted_loop(func, &cfg_info, &dom, lp, ph, &loop_blocks, (ptr_bytes * 8) as u8)
                 {
                     changed = true; cfg_changed = true; round_cfg_changed = true; break;
                 }
                 done_headers.insert(lp.header);
             }
 
-            if round_cfg_changed && _split_round + 1 < 12 {
+            if !round_cfg_changed {
+                let (div_ch, div_cfg) = loop_div_opt::run_loop_div_opt(func, &cfg_info, &dom, &loops, cfg);
+                if div_ch { changed = true; cfg_changed |= div_cfg; }
+                break;
+            }
+            if _split_round + 1 < 12 {
                 func.recompute_cfg();
                 cfg_info = CfgInfo::compute(func);
                 dom = DomTree::compute(func, &cfg_info);
@@ -686,8 +666,9 @@ fn try_promote_loop_fields(
     dom: &DomTree,
     loops: &LoopForest,
     lp: &LoopInfo,
-    ph: BlockId,
-    ph_term: InstId,
+    mut active_ph: Option<(BlockId, InstId)>,
+    split_branch: Option<(BlockId, InstId)>,
+    offsets: &mut licm_outer::OffsetUses,
     loop_blocks: &FxHashSet<BlockId>,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
     escapes: &[EscapeKind],
@@ -708,6 +689,8 @@ fn try_promote_loop_fields(
     let mut loop_blocks = loop_blocks.clone();
     let loop_blocks = &mut loop_blocks;
 
+    // Before refreshing the CFG, the branch predecessor still represents a split edge.
+    let mut ph = split_branch.or(active_ph).unwrap().0;
     // Require header's only non-loop predecessor to be `ph`, and reject loops where
     // any non-header loop block has an outside (e.g. unreachable) predecessor.
     if cfg_info
@@ -725,9 +708,8 @@ fn try_promote_loop_fields(
         return false;
     }
 
-    // Collect distinct candidate structural `(FieldAddrKey, ty)` groups that have both Load
-    // and Store in `lp.blocks` and at least one loop-invariant representative pointer `rep_ptr`
-    // (merging un-CSE'd `PtrOffset` instructions that share exact `(BaseObj, const_off)`).
+    // Prefer an existing invariant representative. A constant offset can also be
+    // moved to the preheader after the field passes all legality checks.
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut load_seen: FxHashMap<FieldAddrKey, TypeId> = FxHashMap::default();
     let mut store_seen: FxHashSet<FieldAddrKey> = FxHashSet::default();
@@ -801,7 +783,10 @@ fn try_promote_loop_fields(
     let mut candidates: Vec<(FieldAddrKey, ValueId, TypeId, u64)> = Vec::new();
     for key in store_order {
         if !bad_keys.contains(&key)
-            && let Some(&rep_ptr) = key_rep_ptr.get(&key)
+            && load_order_seen.contains(&key)
+            && let Some(rep_ptr) = key_rep_ptr.get(&key).copied().or_else(|| {
+                offsets.representative(func, loop_blocks, key_matching_ptrs.get(&key)?)
+            })
             && let Some(&ty) = load_seen.get(&key)
             && let Some(sz) = ty.byte_size(ptr_bytes)
         {
@@ -858,6 +843,7 @@ fn try_promote_loop_fields(
             param_safe,
             ptr,
             matching_ptrs,
+            offsets,
             &mut decomp_cache,
             &mut block_bounds_cache,
             ty,
@@ -867,6 +853,9 @@ fn try_promote_loop_fields(
         ) else {
             continue;
         };
+        if !offsets.preheader_safe(func, active_ph, matching_ptrs) {
+            continue;
+        }
         let FieldPromoteInfo {
             load_align,
             store_align,
@@ -969,21 +958,17 @@ fn try_promote_loop_fields(
         }
 
         // 1. Insert preheader `Load(ptr, ty, load_align)` (and optional `i1` dirty constants).
-        let init_iid = InstId::from_usize(func.insts.len());
-        let init_val = func.alloc_value(init_iid.raw(), ty, ValueFlags::NONE);
-        let (l_start, l_len) = func.push_operands(&[ptr.raw(), load_align]);
-        let actual_init_iid = func.insert_inst_before(
-            ph_term,
-            Inst {
-                op: Opcode::Load,
-                flags: InstFlags::NONE,
-                result: init_val,
-                ops_start: l_start,
-                ops_len: l_len,
-                aux: 0,
-            },
+        let (entry, ph_term) = licm_outer::ensure_preheader(
+            func, lp.header, &mut active_ph, split_branch, cfg_changed,
         );
-        func.values[init_val.index()].def = actual_init_iid.raw();
+        if entry != ph {
+            ph = entry;
+            cur_cfg = CfgInfo::compute(func);
+            cur_dom = Some(DomTree::compute(func, &cur_cfg));
+            block_bounds_cache.clear();
+        }
+        licm_outer::materialize_offset(func, loop_blocks, ptr, ph_term);
+        let init_val = insert_load_before(func, ph_term, ptr, ty, load_align);
 
         let (c_false, c_true) = if need_dirty {
             let cf = insert_const_int_before(func, ph_term, TypeId::I1, 0);
@@ -1358,6 +1343,7 @@ fn check_field_promotable(
     param_safe: &[bool],
     ptr: ValueId,
     matching_ptrs: &FxHashSet<ValueId>,
+    offsets: &mut licm_outer::OffsetUses,
     decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
     block_bounds_cache: &mut FxHashMap<BlockId, KnownUnsignedBounds>,
     ty: TypeId,
@@ -1678,6 +1664,7 @@ fn check_field_promotable(
                 | Opcode::CleanupRet
                 | Opcode::FPToSI
                 | Opcode::FPToUI => return None,
+                Opcode::PtrOffset if offsets.allowed(func, &inst, matching_ptrs) => {}
                 _ => {
                     if safe_inst_value_uses(func, &inst)
                         .iter()

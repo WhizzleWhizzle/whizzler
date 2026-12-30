@@ -3,6 +3,8 @@
 
 #[path = "shuffle.rs"]
 mod shuffle;
+#[path = "simd_const.rs"]
+mod simd_const;
 #[path = "simd_ext.rs"]
 mod simd_ext;
 
@@ -35,11 +37,8 @@ pub(super) fn emit_simd_inst(
 ) -> Result<bool, CodegenError> {
     let f = cfg.features;
     match kind {
-        MKind::VecConst { width, fp, bytes } => {
-            let (dst, _) = vec_op(alloc, inst_id, 0)?;
-            simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?;
-            Ok(true)
-        }
+        MKind::VecConst { width, fp, bytes } => { let (dst, _) = vec_op(alloc, inst_id, 0)?; simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?; Ok(true) }
+        MKind::VecArithConst { op, width, lane, bytes } => { simd_const::emit_vec_arith_const(asm, inst_id, alloc, *op, *width, *lane, bytes, f)?; Ok(true) }
         MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpImm { op, double, bits } => { simd_ext::emit_scalar_fp_imm(asm, inst_id, alloc, *op, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpMem { op, double, addr } => { simd_ext::emit_scalar_fp_mem(asm, inst_id, alloc, frame, *op, *double, *addr, f)?; Ok(true) }
@@ -91,32 +90,15 @@ pub(super) fn emit_simd_inst(
             emit_vec_movemask(asm, *width, *lane, dst, src, f)?;
             Ok(true)
         }
-        MKind::VecSelect {
-            width,
-            lane,
-            msb_select,
-        } => {
+        MKind::VecSelect { width, lane, msb_select } => {
             let (mask, _) = vec_op(alloc, inst_id, 0)?;
             let (tv, _) = vec_op(alloc, inst_id, 1)?;
             let (fv, _) = vec_op(alloc, inst_id, 2)?;
             let (dst, _) = vec_op(alloc, inst_id, 3)?;
-            let scratch = if *msb_select {
-                Some(vec_op(alloc, inst_id, 4)?.0)
-            } else {
-                None
-            };
-            emit_vec_select(
-                asm,
-                *width,
-                *lane,
-                *msb_select,
-                dst,
-                mask,
-                tv,
-                fv,
-                scratch,
-                f,
-            )?;
+            let use_vblendv = *msb_select && f.supports_avx() && matches!(*width, VecWidth::V128 | VecWidth::V256)
+                && matches!(*lane, LaneType::F64 | LaneType::I64 | LaneType::F32 | LaneType::I32);
+            let scratch = if *msb_select && !use_vblendv { Some(vec_op(alloc, inst_id, 4)?.0) } else { None };
+            emit_vec_select(asm, *width, *lane, *msb_select, dst, mask, tv, fv, scratch, f)?;
             Ok(true)
         }
         MKind::VecArith { op, width, lane } => {
@@ -130,30 +112,12 @@ pub(super) fn emit_simd_inst(
             emit_vec_cmp(asm, inst_id, alloc, *width, *lane, *pred, dst, lhs, rhs, f)?;
             Ok(true)
         }
-        MKind::VecPopcnt { width, lane } => {
-            simd_ext::emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?;
-            Ok(true)
-        }
-        MKind::VecSadZero { width, accumulate } => {
-            emit_vec_sad_zero(asm, inst_id, alloc, *width, *accumulate, f)?;
-            Ok(true)
-        }
-        MKind::VecSadAbsDiff { width, accumulate } => {
-            emit_vec_sad_abs_diff(asm, inst_id, alloc, *width, *accumulate, f)?;
-            Ok(true)
-        }
-        MKind::VecAvg { width, lane } => {
-            emit_vec_avg(asm, inst_id, alloc, *width, *lane, f)?;
-            Ok(true)
-        }
-        MKind::VecCvtI32ToF64 { width } => {
-            emit_vec_cvt_i32_to_f64(asm, inst_id, alloc, *width, f)?;
-            Ok(true)
-        }
-        MKind::VecGatherD32 { width, scale, disp } => {
-            emit_vec_gather_d32(asm, inst_id, alloc, *width, *scale, *disp, f)?;
-            Ok(true)
-        }
+        MKind::VecPopcnt { width, lane } => { simd_ext::emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
+        MKind::VecSadZero { width, accumulate } => { emit_vec_sad_zero(asm, inst_id, alloc, *width, *accumulate, f)?; Ok(true) }
+        MKind::VecSadAbsDiff { width, accumulate } => { emit_vec_sad_abs_diff(asm, inst_id, alloc, *width, *accumulate, f)?; Ok(true) }
+        MKind::VecAvg { width, lane } => { emit_vec_avg(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
+        MKind::VecCvtI32ToF64 { width } => { emit_vec_cvt_i32_to_f64(asm, inst_id, alloc, *width, f)?; Ok(true) }
+        MKind::VecGatherD32 { width, scale, disp } => { emit_vec_gather_d32(asm, inst_id, alloc, *width, *scale, *disp, f)?; Ok(true) }
         MKind::VecLzcnt { width, lane } => {
             simd_ext::emit_vec_lzcnt(asm, inst_id, alloc, *width, *lane, f)?;
             Ok(true)
@@ -762,14 +726,19 @@ fn emit_vec_select(
     msb_scratch: Option<VecReg>,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
+    if msb_select && f.supports_avx() && matches!(width, VecWidth::V128 | VecWidth::V256) {
+        match lane {
+            LaneType::F64 | LaneType::I64 => { asm.vblendvpd(width, dst, fv, VecRm::Reg(tv), mask)?; return Ok(()); }
+            LaneType::F32 | LaneType::I32 => { asm.vblendvps(width, dst, fv, VecRm::Reg(tv), mask)?; return Ok(()); }
+            _ => {}
+        }
+    }
     if msb_select && width == VecWidth::V256 && !f.supports_avx2() {
         return Err(CodegenError::unsupported("V256 VecSelect without AVX2"));
     }
     let eff_mask = if msb_select {
         let Some(mreg) = msb_scratch else {
-            return Err(CodegenError::new(
-                "wz-x86_64: VecSelect(MSB_SELECT) missing scratch operand".to_owned(),
-            ));
+            return Err(CodegenError::new("wz-x86_64: VecSelect(MSB_SELECT) missing scratch operand".to_owned()));
         };
         if width == VecWidth::V512 {
             simd_ext::emit_vec_select_v512_msb(asm, lane, mreg, mask, f)?;
@@ -779,27 +748,15 @@ fn emit_vec_select(
             match lane {
                 LaneType::I8 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtb(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtb(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtb(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I16 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtw(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtw(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtw(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I32 | LaneType::F32 => {
                     emit_vec_zero(asm, width, mreg, f)?;
-                    if use_vex {
-                        asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?;
-                    } else {
-                        asm.pcmpgtd(mreg, VecRm::Reg(mask))?;
-                    }
+                    if use_vex { asm.vpcmpgtd(width, mreg, mreg, VecRm::Reg(mask))?; } else { asm.pcmpgtd(mreg, VecRm::Reg(mask))?; }
                 }
                 LaneType::I64 | LaneType::F64 => {
                     if use_vex && width == VecWidth::V256 {
@@ -893,9 +850,9 @@ fn emit_vec_arith(
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
         }
-        VecArithOp::ConcatHalves => {
-            return simd_ext::emit_vec_concat_halves(asm, inst_id, alloc, width, f);
-        }
+        VecArithOp::ConcatHalves => return simd_ext::emit_vec_concat_halves(asm, inst_id, alloc, width, f),
+        VecArithOp::ExtractLo128 => return simd_const::emit_extract_half128(asm, inst_id, alloc, false, lane, f),
+        VecArithOp::ExtractHi128 => return simd_const::emit_extract_half128(asm, inst_id, alloc, true, lane, f),
         VecArithOp::Neg | VecArithOp::Not | VecArithOp::Abs | VecArithOp::Sqrt => {
             let (src, _) = vec_op(alloc, inst_id, 0)?;
             let (dst, _) = vec_op(alloc, inst_id, 1)?;

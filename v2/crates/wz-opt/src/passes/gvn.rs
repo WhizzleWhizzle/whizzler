@@ -913,14 +913,13 @@ impl FunctionPass for GvnPass {
                                         replacements[inst.result.index()] = Some(found.val);
                                         dead_insts.push(inst_id);
                                     } else if let Some(new_val) = try_forward_mem_const(
-                                        func,
-                                        decomp_cache,
-                                        inst_id,
-                                        ptr,
-                                        res_ty,
-                                        size_u64,
-                                        &mem_state,
-                                    ) {
+                                        func, decomp_cache, inst_id, ptr, res_ty, size_u64, &mem_state,
+                                    ).or_else(|| {
+                                        super::gvn_load_pre::try_forward_select_load(
+                                            func, module, &escapes, &param_safe, decomp_cache,
+                                            replacements, inst_id, ptr, res_ty, size_u64, &mem_state,
+                                        )
+                                    }) {
                                         if replacements.len() < func.values.len() {
                                             replacements.resize(func.values.len(), None);
                                         }
@@ -1238,42 +1237,37 @@ impl FunctionPass for GvnPass {
                                 if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
                                     mem_state.clear();
                                 } else {
-                                    let dst = resolve_val(replacements, ValueId::new(ops[0]));
-                                    let len_v = resolve_val(replacements, ValueId::new(ops[2]));
+                                    let (dst, op1, len_v, align) = (
+                                        resolve_val(replacements, ValueId::new(ops[0])),
+                                        resolve_val(replacements, ValueId::new(ops[1])),
+                                        resolve_val(replacements, ValueId::new(ops[2])),
+                                        ops.get(3).copied().unwrap_or(1),
+                                    );
                                     let len_const = const_int_of(func, len_v);
-                                    if len_const.is_some_and(|(c, _)| c == 0) {
-                                        continue;
-                                    }
-                                    let len_opt =
-                                        len_const.and_then(|(c, _)| u64::try_from(c).ok());
+                                    if len_const.is_some_and(|(c, _)| c == 0) { continue; }
+                                    let len_opt = len_const.and_then(|(c, _)| u64::try_from(c).ok());
                                     let len_alias = len_opt.unwrap_or(0);
+                                    let fwd = len_opt.filter(|_| matches!(inst.op, Opcode::Memcpy | Opcode::Memmove)).and_then(|len_u64| {
+                                        super::gvn_load_pre::try_forward_scalar_memcpy(
+                                            func, module, &escapes, &param_safe, decomp_cache, replacements,
+                                            inst_id, dst, op1, len_u64, align, &mem_state,
+                                        )
+                                    });
                                     ensure_decomp(decomp_cache, func, module, dst);
                                     mem_state.retain(|e| {
                                         crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                             || crate::analysis::scoped_noalias(func, inst_id, e.iid)
                                             || alias_cached(func, module, &escapes, &param_safe, decomp_cache, dst, len_alias, e.ptr, e.size) == AliasResult::NoAlias
                                     });
-                                    if inst.op == Opcode::Memset
-                                        && let Some(len_u64) = len_opt
-                                        && len_u64 > 0
-                                        && let Some((fill_bits, _)) = const_int_of(
-                                            func,
-                                            resolve_val(replacements, ValueId::new(ops[1])),
-                                        )
+                                    if let Some((val, ty, store_iid)) = fwd {
+                                        dead_insts.push(inst_id);
+                                        if mem_state.len() >= MAX_MEM_STATE { mem_state.drain(..MAX_MEM_STATE / 4); }
+                                        mem_state.push(MemEntry { ptr: dst, size: len_alias, ty, val, const_mem: mem_const_of(func, val, len_alias), iid: store_iid });
+                                    } else if inst.op == Opcode::Memset && let Some(len_u64) = len_opt && len_u64 > 0
+                                        && let Some((fill_bits, _)) = const_int_of(func, op1)
                                     {
-                                        if mem_state.len() >= MAX_MEM_STATE {
-                                            mem_state.drain(..MAX_MEM_STATE / 4);
-                                        }
-                                        mem_state.push(MemEntry {
-                                            ptr: dst,
-                                            size: len_u64,
-                                            ty: TypeId::VOID,
-                                            val: ValueId::INVALID,
-                                            const_mem: Some(MemConst::FillByte(
-                                                (fill_bits & 0xFF) as u8,
-                                            )),
-                                            iid: inst_id,
-                                        });
+                                        if mem_state.len() >= MAX_MEM_STATE { mem_state.drain(..MAX_MEM_STATE / 4); }
+                                        mem_state.push(MemEntry { ptr: dst, size: len_u64, ty: TypeId::VOID, val: ValueId::INVALID, const_mem: Some(MemConst::FillByte((fill_bits & 0xFF) as u8)), iid: inst_id });
                                     }
                                 }
                                 continue;

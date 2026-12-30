@@ -3950,7 +3950,7 @@ fn promote_cold_call_slots(
     for s_idx in 0..initial_slots {
         if call_sites[s_idx] == 0
             || hot_accesses[s_idx] < 4
-            || hot_accesses[s_idx] < 2 * call_sites[s_idx]
+            || (func.slots[s_idx].size != 32 && hot_accesses[s_idx] < 2 * call_sites[s_idx])
         {
             continue;
         }

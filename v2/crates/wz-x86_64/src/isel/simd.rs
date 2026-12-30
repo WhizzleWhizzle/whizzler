@@ -16,6 +16,9 @@ use crate::vcode::{
     use_any,
 };
 
+#[path = "simd_const.rs"]
+mod simd_const;
+
 use super::LowerCtx;
 
 /// Translates an IR [`IrVecWidth`] to a machine [`VecWidth`], enforcing compile-time
@@ -273,6 +276,9 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
         // Baseline SSE2 insert fallbacks use GPR shift/mask/rotate ops that clobber EFLAGS.
         ctx.flush_carry_before_clobber();
     }
+    if simd_const::try_lower_extract_v256_half(ctx, inst, width, lane)? {
+        return Ok(());
+    }
     if let Some((lo_v, hi_v)) = match_vec_concat_halves(ctx, inst, width, lane, lanes) {
         let lo = ctx.val_reg(lo_v)?;
         let hi = ctx.val_reg(hi_v)?;
@@ -289,6 +295,8 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
     }
     // `VecInsertLane(VecSplat(lo_f64), 1, hi_f64)` only needs `lo_f64`'s lane 0 for
     // `(v)punpcklqdq`, letting VCode DCE eliminate the redundant `pshufd` splat.
+    // Furthermore, if `lo_f64 == VecExtractLane(v, 0)` and `hi_f64 == VecExtractLane(v, 1)`
+    // from the same `V128_F64` vector `v`, the whole repack is an identity `Copy(v)`.
     if width == VecWidth::V128
         && lane == LaneType::F64
         && index == 1
@@ -298,7 +306,27 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
         && let Some(&lo_raw) = ctx.func.inst_raw_operands(&splat).first()
         && ctx.val_ty(ValueId::new(lo_raw)) == TypeId::F64
     {
-        vec_v = ValueId::new(lo_raw);
+        let lo_v = ValueId::new(lo_raw);
+        if let Some(ex0) = ctx.same_block_def(lo_v)
+            && ex0.op == Opcode::VecExtractLane
+            && ex0.aux == 0
+            && let Some(ex1) = ctx.same_block_def(scalar_v)
+            && ex1.op == Opcode::VecExtractLane
+            && ex1.aux == 1
+            && let (Some(&s0), Some(&s1)) = (
+                ctx.func.inst_raw_operands(&ex0).first(),
+                ctx.func.inst_raw_operands(&ex1).first(),
+            )
+            && s0 == s1
+            && ctx.val_ty(ValueId::new(s0)) == TypeId::V128_F64
+        {
+            let src = ctx.val_reg(ValueId::new(s0))?;
+            let dst = ctx.val_reg(inst.result)?;
+            ctx.vcode
+                .push_inst(MKind::Copy, &[use_any(src), def_any(dst)]);
+            return Ok(());
+        }
+        vec_v = lo_v;
     }
     let vec = ctx.val_reg(vec_v)?;
     let scalar = ctx.val_reg(scalar_v)?;
@@ -552,15 +580,22 @@ fn lower_vec_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
     }
     let ops = ctx.func.inst_raw_operands(&inst);
     let (width, lane, _) = vec_type_info(ctx.result_ty(inst), ctx.features, false)?;
-    let msb_select = inst.flags.contains(InstFlags::MSB_SELECT);
-    if msb_select && width == VecWidth::V256 && !ctx.features.supports_avx2() {
+    let mask_v = ValueId::new(ops[0]);
+    let mut msb_select = inst.flags.contains(InstFlags::MSB_SELECT);
+    let can_vblendv = ctx.features.supports_avx()
+        && matches!(width, VecWidth::V128 | VecWidth::V256)
+        && matches!(lane, LaneType::F64 | LaneType::I64 | LaneType::F32 | LaneType::I32);
+    if !msb_select && can_vblendv && super::scalar::fp_select::is_all_bits_lane_mask(ctx, mask_v, 3) {
+        msb_select = true;
+    }
+    if msb_select && width == VecWidth::V256 && !can_vblendv && !ctx.features.supports_avx2() {
         return Err(CodegenError::unsupported("V256 VecSelect without AVX2"));
     }
-    let mask = ctx.val_reg(ValueId::new(ops[0]))?;
+    let mask = ctx.val_reg(mask_v)?;
     let true_v = ctx.val_reg(ValueId::new(ops[1]))?;
     let false_v = ctx.val_reg(ValueId::new(ops[2]))?;
     let dst = ctx.val_reg(inst.result)?;
-    if msb_select {
+    if msb_select && !can_vblendv {
         let rc = match width {
             VecWidth::V128 => RegClass::Vec128,
             VecWidth::V256 => RegClass::Vec256,
@@ -568,11 +603,7 @@ fn lower_vec_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
         };
         let scratch = ctx.vcode.new_vreg(rc);
         ctx.vcode.push_inst(
-            MKind::VecSelect {
-                width,
-                lane,
-                msb_select: true,
-            },
+            MKind::VecSelect { width, lane, msb_select: true },
             &[
                 use_any(mask),
                 use_any(true_v),
@@ -583,11 +614,7 @@ fn lower_vec_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErr
         );
     } else {
         ctx.vcode.push_inst(
-            MKind::VecSelect {
-                width,
-                lane,
-                msb_select: false,
-            },
+            MKind::VecSelect { width, lane, msb_select },
             &[use_any(mask), use_any(true_v), use_any(false_v), def_any(dst)],
         );
     }
@@ -1133,6 +1160,9 @@ fn lower_vec_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
         Opcode::AShr => VecArithOp::AShr,
         _ => unreachable!(),
     };
+    if simd_const::try_lower_vec_arith_const(ctx, inst, op, width, lane)? {
+        return Ok(());
+    }
     let a = ctx.val_reg(ValueId::new(ops[0]))?;
     let b = ctx.val_reg(ValueId::new(ops[1]))?;
     let dst = ctx.val_reg(inst.result)?;
@@ -1615,12 +1645,14 @@ fn match_vec_concat_halves(
     lane: LaneType,
     lanes: u8,
 ) -> Option<(ValueId, ValueId)> {
-    if lane != LaneType::I64 || (inst.aux as u8) != lanes.saturating_sub(1) {
+    if !matches!(lane, LaneType::I64 | LaneType::F64) || (inst.aux as u8) != lanes.saturating_sub(1) {
         return None;
     }
-    let half_ty = match width {
-        VecWidth::V256 if ctx.features.supports_avx() => TypeId::V128_I64,
-        VecWidth::V512 if ctx.features.supports_avx512() => TypeId::V256_I64,
+    let half_ty = match (width, lane) {
+        (VecWidth::V256, LaneType::I64) if ctx.features.supports_avx() => TypeId::V128_I64,
+        (VecWidth::V256, LaneType::F64) if ctx.features.supports_avx() => TypeId::V128_F64,
+        (VecWidth::V512, LaneType::I64) if ctx.features.supports_avx512() => TypeId::V256_I64,
+        (VecWidth::V512, LaneType::F64) if ctx.features.supports_avx512() => TypeId::V256_F64,
         _ => return None,
     };
     let half_lanes = lanes / 2;

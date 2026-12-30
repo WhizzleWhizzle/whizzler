@@ -798,6 +798,9 @@ pub(crate) fn can_skip_pass(
             {
                 return true;
             }
+            if cfg.target.target.arch == Arch::AArch64 && !func.aux_asm.is_empty() {
+                return false;
+            }
             if cfg.level == OptLevel::Aggressive
                 && cfg.target.target.arch == Arch::AArch64
                 && has_module
@@ -816,7 +819,8 @@ pub(crate) fn can_skip_pass(
                 return true;
             }
             if !func.meta.cold
-                && feat.has_flag(F_BYTE_LOAD)
+                && (feat.has_flag(F_BYTE_LOAD)
+                    || (cfg.target.target.arch == Arch::AArch64 && feat.has(Opcode::Popcnt)))
                 && (cfg.target.target.arch == Arch::AArch64
                     || (feat.block_count >= 4
                         && feat.has(Opcode::LShr)

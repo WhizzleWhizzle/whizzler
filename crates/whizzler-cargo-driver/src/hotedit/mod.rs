@@ -2217,12 +2217,7 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
     }
     env.remove(names::DELTA);
     let mut args = r.argv.clone();
-    if !ctx.knobs.hotedit_prune_off && ctx.knobs.cpu_frontend.is_none() {
-        // Pruned deltas compile only the edited file(s) with untouched bodies stubbed;
-        // capping `-Zthreads=2` keeps them on warm `Lane::Many` workers while letting
-        // 4 concurrent worktrees (`4 * 2 = 8` threads) fit cleanly on performance cores.
-        refresh_zthreads_in_args(&mut args, 2);
-    } else if let Some(target_threads) = plan.env.text(names::CPU_ZTHREADS).and_then(|v| v.trim().parse::<u32>().ok()) {
+    if let Some(target_threads) = plan.env.text(names::CPU_ZTHREADS).and_then(|v| v.trim().parse::<u32>().ok()) {
         refresh_zthreads_in_args(&mut args, target_threads);
     }
     let claimed = plan.env.present_value(names::CACHE_ROOT).map(PathBuf::from);

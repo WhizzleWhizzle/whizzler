@@ -48,6 +48,7 @@ use ticket::{RestartTicket, finish_approval};
 pub(crate) use ticket::approve;
 
 const WATCH_POLL_MIN: Duration = Duration::from_millis(25);
+const WATCH_POLL_PATCH_MIN: Duration = Duration::from_millis(5);
 const WATCH_POLL_MAX: Duration = Duration::from_millis(150);
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -334,7 +335,8 @@ fn run_inner(ctx: &Ctx, m: &Matches, debounce: Duration) -> io::Result<RunCode> 
         let scan_start = Instant::now();
         let now = stamp_tree(&watched_dirs, &watched_files);
         let scan_elapsed = scan_start.elapsed();
-        let pause = (scan_elapsed * 6).clamp(WATCH_POLL_MIN, WATCH_POLL_MAX);
+        let poll_min = if patch_mode { WATCH_POLL_PATCH_MIN } else { WATCH_POLL_MIN };
+        let pause = (scan_elapsed * 6).clamp(poll_min, WATCH_POLL_MAX);
         let initial = (patch_mode && revision == 1 && (builder.is_busy() || running.is_some()))
             .then_some(&applied_stamp);
         if observe_scan(&mut seen, now, initial, &mut dirty_since) {
@@ -419,7 +421,7 @@ fn run_inner(ctx: &Ctx, m: &Matches, debounce: Duration) -> io::Result<RunCode> 
         }
 
         std::thread::sleep(if builder.is_busy() || dirty_since.is_some() {
-            WATCH_POLL_MIN
+            poll_min
         } else {
             pause
         });

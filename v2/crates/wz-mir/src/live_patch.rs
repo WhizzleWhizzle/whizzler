@@ -39,7 +39,7 @@ mod closed_group;
 pub(crate) use closed_group::record_indirect_clones;
 mod base_symbols;
 pub(crate) mod deps;
-mod library;
+pub(crate) mod library;
 mod revision;
 #[cfg(test)]
 mod deps_tests;
@@ -136,24 +136,77 @@ fn image_digest(bytes: &[u8]) -> blake3::Hash {
 
 // A staged executable can have a different path and inode from the linked
 // output. Validate the exact bytes used for dependency selection and verification.
-fn verify_base_bytes(
+fn verify_base_bytes_with_digest(
     artifacts: &[crate::delta_compile::BaselineArtifact],
     base_binary: &Path,
-    bytes: &[u8],
+    base_size: u64,
+    base_blake3: &str,
 ) -> Result<(), String> {
-    let base_size = bytes.len() as u64;
-    let base_blake3 = image_digest(bytes).to_hex();
     if artifacts
         .iter()
-        .any(|a| a.size == base_size && a.blake3 == base_blake3.as_str())
+        .any(|a| a.size == base_size && a.blake3 == base_blake3)
     {
         return Ok(());
     }
     Err(format!(
         "base binary `{}` (size={base_size}, blake3={}) does not match any artifact bound in baseline",
         base_binary.display(),
-        &base_blake3[..12]
+        &base_blake3[..base_blake3.len().min(12)]
     ))
+}
+
+fn verify_base_bytes(
+    artifacts: &[crate::delta_compile::BaselineArtifact],
+    base_binary: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let base_blake3 = image_digest(bytes).to_hex();
+    verify_base_bytes_with_digest(artifacts, base_binary, bytes.len() as u64, base_blake3.as_str())
+}
+
+/// Pre-read live base binary bytes + BLAKE3 hex digest prefetched concurrently with rustc.
+pub struct BasePrefetch {
+    handle: Mutex<Option<std::thread::JoinHandle<Result<(Vec<u8>, String), String>>>>,
+    ready: std::sync::OnceLock<Result<(Vec<u8>, String), String>>,
+}
+
+impl BasePrefetch {
+    pub fn spawn(base_binary: &Path) -> Self {
+        let path = base_binary.to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("wz-base-prefetch".into())
+            .spawn(move || {
+                let bytes = fs::read(&path).map_err(|e| {
+                    format!("failed to read live base binary `{}`: {e}", path.display())
+                })?;
+                let blake3_hex = image_digest(&bytes).to_hex().to_string();
+                Ok((bytes, blake3_hex))
+            })
+            .ok();
+        Self {
+            handle: Mutex::new(handle),
+            ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&Result<(Vec<u8>, String), String>> {
+        if let Some(res) = self.ready.get() {
+            return Some(res);
+        }
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let res = handle
+            .join()
+            .unwrap_or_else(|_| Err("live base prefetch worker panicked".to_string()));
+        Some(self.ready.get_or_init(|| res))
+    }
+}
+
+impl Drop for BasePrefetch {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 // The index borrows this exact allocation. On large executables the digest
@@ -642,6 +695,26 @@ pub fn compile_live_patch_traced<'tcx>(
     fast_ctx: DeltaFastContext<'_>,
     trace: &PatchTrace,
 ) -> Result<DeltaCompileReport, DeltaFallbackReason> {
+    compile_live_patch_traced_with_prefetch(
+        tcx,
+        base_binary,
+        changed_files,
+        out_obj_path,
+        fast_ctx,
+        trace,
+        None,
+    )
+}
+
+pub fn compile_live_patch_traced_with_prefetch<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    base_binary: &Path,
+    changed_files: &[PathBuf],
+    out_obj_path: &Path,
+    fast_ctx: DeltaFastContext<'_>,
+    trace: &PatchTrace,
+    prefetch: Option<&BasePrefetch>,
+) -> Result<DeltaCompileReport, DeltaFallbackReason> {
     clear_previous_delta_output(out_obj_path)?;
     let manifest_path = manifest_path_for(out_obj_path);
     clear_previous_delta_output(&manifest_path)?;
@@ -690,7 +763,19 @@ pub fn compile_live_patch_traced<'tcx>(
     // Keep exactly one request-local copy from index creation through
     // verification. A later save must independently validate its image.
     let bytes = std::sync::OnceLock::new();
-    let read_base = || {
+    let prefetched_digest = std::sync::OnceLock::new();
+    let read_base = || -> Result<&[u8], DeltaFallbackReason> {
+        if let Some(pf) = prefetch
+            && let Some(res) = pf.get()
+        {
+            return match res {
+                Ok((b, digest)) => {
+                    let _ = prefetched_digest.set(digest.as_str());
+                    Ok(b.as_slice())
+                }
+                Err(e) => Err(DeltaFallbackReason::BaseBinaryUnreadable(e.clone())),
+            };
+        }
         bytes.get_or_init(|| trace.timed("patch_base_read", || fs::read(base_binary)))
             .as_deref().map_err(|e| {
                 DeltaFallbackReason::BaseBinaryUnreadable(format!(
@@ -798,7 +883,11 @@ pub fn compile_live_patch_traced<'tcx>(
     let base_bytes = read_base()?;
     if base_symbols.is_none() {
         trace.timed("patch_base_digest", || {
-            verify_base_bytes(&image.artifacts, base_binary, base_bytes)
+            if let Some(&digest) = prefetched_digest.get() {
+                verify_base_bytes_with_digest(&image.artifacts, base_binary, base_bytes.len() as u64, digest)
+            } else {
+                verify_base_bytes(&image.artifacts, base_binary, base_bytes)
+            }
         }).map_err(mismatch)?;
     }
     drop(base_symbols);

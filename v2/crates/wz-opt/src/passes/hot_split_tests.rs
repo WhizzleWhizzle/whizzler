@@ -703,7 +703,7 @@ fn skips_non_o3_levels_eh_functions_and_hot_loop_guards() {
         assert_eq!(m.functions.len(), 1);
     }
 
-    // EH function must be skipped even at -O3.
+    // Itanium EH function splits its non-EH cold branch while keeping Invoke/LandingPad/Resume intact.
     let mut mb_eh = ModuleBuilder::new(target);
     let pers = mb_eh.declare_extern(
         "rust_eh_personality",
@@ -765,8 +765,12 @@ fn skips_non_o3_levels_eh_functions_and_hot_loop_guards() {
     let pres = HotFastPathSplitPass
         .run(&mut mod_eh, &cfg_o3, &mut cache_eh, None)
         .unwrap();
-    assert_eq!(pres, crate::pipeline::PreservedAnalyses::ALL);
-    assert_eq!(mod_eh.functions.len(), 1);
+    assert_eq!(pres, crate::pipeline::PreservedAnalyses::NONE);
+    assert_eq!(mod_eh.functions.len(), 2);
+    verify_module(&mod_eh).unwrap();
+    super::verify_cold_fragment_invariants(&mod_eh).unwrap();
+    let split_helper = mod_eh.functions.iter().find(|f| f.name.contains(".__wz_cold_")).unwrap();
+    assert!(split_helper.meta.personality.is_none());
 
     // Main loop after a trivial early-return guard (`if n == 0 { return 0; } for ...`) must NOT be outlined.
     let mut mb_loop = ModuleBuilder::new(target);
@@ -823,6 +827,77 @@ fn skips_non_o3_levels_eh_functions_and_hot_loop_guards() {
         "main hot loop after trivial early-return guard must NOT be outlined"
     );
     assert_eq!(mod_loop.functions.len(), 1);
+}
+
+#[test]
+fn static_cold_arm_in_outer_loop_only_splits_without_an_inner_loop() {
+    let target = test_target();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    for nested in [false, true] {
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "cold_arm",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(fid);
+        let dst = fb.param(0);
+        let n = fb.param(1);
+        let entry = fb.create_block();
+        let outer = fb.create_block();
+        let arm = fb.create_block();
+        let latch = fb.create_block();
+        let exit = fb.create_block();
+
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        fb.jump(outer);
+
+        fb.switch_to_block(outer);
+        let (ip, i) = fb.phi(TypeId::I64, &[(entry, zero)]);
+        let first = fb.icmp(ICmpPred::Eq, i, zero);
+        fb.set_branch_weight(outer, 1, 2000);
+        fb.branch(first, arm, latch);
+
+        fb.switch_to_block(arm);
+        let value = emit_arith_chain(&mut fb, n, one, 64);
+        if nested {
+            let inner = fb.create_block();
+            let body = fb.create_block();
+            fb.jump(inner);
+            fb.switch_to_block(inner);
+            let (jp, j) = fb.phi(TypeId::I64, &[(arm, zero)]);
+            let more = fb.icmp(ICmpPred::Ult, j, n);
+            fb.branch(more, body, latch);
+            fb.switch_to_block(body);
+            fb.store(dst, value, 8);
+            let next = fb.add(j, one);
+            fb.add_phi_incoming(jp, body, next);
+            fb.jump(inner);
+        } else {
+            fb.store(dst, value, 8);
+            fb.jump(latch);
+        }
+
+        fb.switch_to_block(latch);
+        let next = fb.add(i, one);
+        fb.add_phi_incoming(ip, latch, next);
+        let more = fb.icmp(ICmpPred::Ult, next, n);
+        fb.branch(more, outer, exit);
+        fb.switch_to_block(exit);
+        fb.ret(&[]);
+        fb.finish();
+
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        HotFastPathSplitPass
+            .run(&mut module, &cfg, &mut AnalysisCache::new(), None)
+            .unwrap();
+        verify_module(&module).unwrap();
+        assert_eq!(module.functions.len(), if nested { 1 } else { 2 });
+    }
 }
 
 #[test]

@@ -17,6 +17,8 @@ mod candidates;
 mod prereserve;
 #[path = "heap_opt_sbo.rs"]
 mod sbo;
+#[path = "heap_opt_vec_ext.rs"]
+mod ext;
 
 #[derive(Clone, Debug)]
 enum VecInitKind {
@@ -41,6 +43,7 @@ enum VecInitKind {
         init_ptr_iid: InstId,
         elem_align: u128,
         alloc_bytes: u128,
+        oom_unwind: Option<BlockId>,
     },
 }
 
@@ -425,7 +428,8 @@ fn match_fixed_alloc_init(
     loop_blocks: &FxHashSet<BlockId>,
     ok_bb: BlockId,
     ptr_val: ValueId,
-) -> Option<(BlockId, InstId, u128, u128)> {
+    exits: &VecLoopExits,
+) -> Option<(BlockId, InstId, u128, u128, Option<BlockId>)> {
     let meta = func.value_meta(ptr_val)?;
     if meta.flags.contains(ValueFlags::IS_PARAM) {
         return None;
@@ -486,22 +490,14 @@ fn match_fixed_alloc_init(
     } else {
         return None;
     };
-    let oom_last = func.blocks[oom_bb.index()].last_inst;
-    if !oom_last.is_valid()
-        || !matches!(
-            func.insts[oom_last.index()].op,
-            Opcode::Unreachable | Opcode::Trap
-        )
-    {
-        return None;
-    }
+    let oom_unw = ext::match_oom_diverging_block(func, cfg_info, loop_blocks, exits, oom_bb)?;
     // Ensure `ok_bb` has no Phis so splitting/inserting `buf_phi` is clean.
     let first_ok = func.blocks[ok_bb.index()].first_inst;
     if first_ok.is_valid() && func.insts[first_ok.index()].op == Opcode::Phi {
         return None;
     }
     // Ensure `alloc_ptr` is not used outside `ok_bb`'s dominated subtree (except the null check in `alloc_bb`).
-    Some((alloc_bb, alloc_iid, bytes, align))
+    Some((alloc_bb, alloc_iid, bytes, align, oom_unw))
 }
 
 fn can_reach_block(cfg_info: &CfgInfo, start: BlockId, target: BlockId) -> bool {
@@ -523,6 +519,7 @@ fn can_reach_block(cfg_info: &CfgInfo, start: BlockId, target: BlockId) -> bool 
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_outside_inlined_deallocs(
     func: &Function,
     module: &Module,
@@ -536,6 +533,8 @@ fn verify_outside_inlined_deallocs(
     elem_shift: u64,
     elem_align: u128,
     outside_drop_bbs: &mut FxHashSet<BlockId>,
+    exits: &VecLoopExits,
+    guard_info: &mut ext::OutsideDeallocGuardInfo,
 ) -> bool {
     if outside_cap_loads.is_empty() && outside_ptr_loads.is_empty() {
         return true;
@@ -547,32 +546,25 @@ fn verify_outside_inlined_deallocs(
             return false;
         }
         cap_set.insert(v);
-        outside_drop_bbs.insert(bb);
     }
     for &(bb, v) in outside_ptr_loads {
         if can_reach_block(cfg_info, bb, lp.header) {
             return false;
         }
         ptr_set.insert(v);
-        outside_drop_bbs.insert(bb);
     }
-    let mut byte_vals: FxHashSet<ValueId> = FxHashSet::default();
-    for &iid in live_insts {
-        let bb = func.inst_links[iid.index()].block;
-        let inst = func.insts[iid.index()];
-        let ops = func.inst_raw_operands(&inst);
-        if inst.op == Opcode::Shl
-            && ops.len() >= 2
-            && cap_set.contains(&ValueId::new(ops[0]))
-            && const_int_of(func, ValueId::new(ops[1])).map(|(v, _)| v)
-                == Some(u128::from(elem_shift))
-            && !loop_blocks.contains(&bb)
-            && !can_reach_block(cfg_info, bb, lp.header)
-            && inst.result.is_valid()
-        {
-            byte_vals.insert(inst.result);
-        }
-    }
+    let byte_vals = ext::collect_outside_derived_vals(
+        func,
+        cfg_info,
+        lp,
+        loop_blocks,
+        live_insts,
+        elem_shift,
+        &mut cap_set,
+        &mut ptr_set,
+    );
+    let mut zero_cmps: FxHashMap<ValueId, bool> = FxHashMap::default();
+    let mut dealloc_bbs: Vec<BlockId> = Vec::new();
     for &iid in live_insts {
         let bb = func.inst_links[iid.index()].block;
         let inst = func.insts[iid.index()];
@@ -587,17 +579,22 @@ fn verify_outside_inlined_deallocs(
         }
         match inst.op {
             Opcode::ICmp if !uses_ptr => {
-                let ops = func.inst_raw_operands(&inst);
-                let pred = ICmpPred::from_u16(inst.aux);
-                let is_zero_cmp = matches!(pred, Some(ICmpPred::Eq | ICmpPred::Ne))
-                    && ops.len() >= 2
-                    && (const_int_of(func, ValueId::new(ops[0])).map(|(v, _)| v) == Some(0)
-                        || const_int_of(func, ValueId::new(ops[1])).map(|(v, _)| v) == Some(0));
-                if !is_zero_cmp {
+                let Some(nz) = ext::classify_zero_cmp(func, &inst) else {
                     return false;
+                };
+                if inst.result.is_valid() {
+                    zero_cmps.insert(inst.result, nz);
                 }
             }
-            Opcode::Shl if uses_cap && !uses_ptr && !uses_bytes && byte_vals.contains(&inst.result) => {}
+            Opcode::Phi
+                if (uses_cap && !uses_ptr && !uses_bytes && cap_set.contains(&inst.result))
+                    || (uses_ptr && !uses_cap && !uses_bytes && ptr_set.contains(&inst.result))
+                    || (uses_bytes
+                        && !uses_cap
+                        && !uses_ptr
+                        && byte_vals.contains(&inst.result)) => {}
+            Opcode::Shl | Opcode::Mul
+                if uses_cap && !uses_ptr && !uses_bytes && byte_vals.contains(&inst.result) => {}
             Opcode::Call | Opcode::Invoke => {
                 let Some(cd) = func.aux_calls.get(inst.aux as usize) else {
                     return false;
@@ -622,12 +619,22 @@ fn verify_outside_inlined_deallocs(
                 if !p_ok || !b_ok || !a_ok {
                     return false;
                 }
-                outside_drop_bbs.insert(bb);
+                dealloc_bbs.push(bb);
             }
             _ => return false,
         }
     }
-    true
+    ext::finalize_outside_dealloc_guards(
+        func,
+        cfg_info,
+        live_insts,
+        loop_blocks,
+        exits,
+        &zero_cmps,
+        dealloc_bbs,
+        outside_drop_bbs,
+        guard_info,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,8 +922,8 @@ fn try_hoist_vec_slot_in_loop(
             init_memsets,
         }
     } else if init_memsets.is_empty() {
-        let Some((alloc_bb, alloc_iid, alloc_bytes, elem_align)) =
-            match_fixed_alloc_init(func, module, cfg_info, loop_blocks, cap_bb, init_ptr_val)
+        let Some((alloc_bb, alloc_iid, alloc_bytes, elem_align, oom_unwind)) =
+            match_fixed_alloc_init(func, module, cfg_info, loop_blocks, cap_bb, init_ptr_val, exits)
         else {
             return false;
         };
@@ -930,6 +937,7 @@ fn try_hoist_vec_slot_in_loop(
             init_ptr_iid,
             elem_align,
             alloc_bytes,
+            oom_unwind,
         }
     } else {
         return false;
@@ -978,10 +986,8 @@ fn try_hoist_vec_slot_in_loop(
                     return false;
                 }
             }
-            Opcode::Store if ops.len() >= 2 => {
-                if ptr_off.get(&ValueId::new(ops[0])) == Some(&16) {
-                    resets_len = true;
-                }
+            Opcode::Store if ops.len() >= 2 && ptr_off.get(&ValueId::new(ops[0])) == Some(&16) => {
+                resets_len = true;
             }
             _ => {}
         }
@@ -1146,6 +1152,7 @@ fn try_hoist_vec_slot_in_loop(
             return false;
         }
     }
+    let mut outside_guard = ext::OutsideDeallocGuardInfo::default();
     if !verify_outside_inlined_deallocs(
         func,
         module,
@@ -1159,6 +1166,8 @@ fn try_hoist_vec_slot_in_loop(
         elem_shift,
         elem_align,
         &mut outside_drop_bbs,
+        exits,
+        &mut outside_guard,
     ) {
         return false;
     }
@@ -1188,9 +1197,9 @@ fn try_hoist_vec_slot_in_loop(
     let mut pad_seen: FxHashSet<BlockId> = FxHashSet::default();
     let mut pre_call_drains: Vec<InstId> = Vec::new();
     let mut drain_seen: FxHashSet<InstId> = FxHashSet::default();
-    let fixed_alloc_iid = match &init_kind {
-        VecInitKind::FixedAlloc { alloc_iid, .. } => Some(*alloc_iid),
-        VecInitKind::Empty { .. } => None,
+    let (fixed_alloc_iid, fixed_oom_unwind) = match &init_kind {
+        VecInitKind::FixedAlloc { alloc_iid, oom_unwind, .. } => (Some(*alloc_iid), *oom_unwind),
+        VecInitKind::Empty { .. } => (None, None),
     };
 
     for &bb in loop_blocks {
@@ -1239,15 +1248,10 @@ fn try_hoist_vec_slot_in_loop(
                     }
                     if let Some(cd) = func.aux_calls.get(inst.aux as usize)
                         && let CallTarget::Direct(cid) = cd.target
-                        && matches!(
-                            classify_callee_allocator(module, cid),
-                            Some(
-                                AllocatorKind::Dealloc
-                                    | AllocatorKind::Alloc
-                                    | AllocatorKind::AllocZeroed
-                                    | AllocatorKind::Realloc
-                            )
-                        )
+                        && ext::is_proven_nounwind_direct_call(module, effects, cid)
+                        && !inst_uses_any(func, &inst, |u| {
+                            ptr_off.contains_key(&u) || dealloc_ptr_vals.contains(&u)
+                        })
                     {
                         continue;
                     }
@@ -1284,6 +1288,15 @@ fn try_hoist_vec_slot_in_loop(
                 _ => {}
             }
         }
+    }
+    if let Some(u_bb) = fixed_oom_unwind
+        && !unwind_chain_drops_slot(func, u_bb, &outside_drop_bbs)
+        && pad_seen.insert(u_bb)
+    {
+        extra_unwind_pads.push(u_bb);
+    }
+    if !ext::outside_deallocs_guarded_from(cfg_info, &outside_guard, &extra_unwind_pads) {
+        return false;
     }
 
     // 6. All soundness checks passed! Apply rewrite:

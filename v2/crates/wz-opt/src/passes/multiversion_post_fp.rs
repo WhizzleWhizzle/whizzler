@@ -148,9 +148,31 @@ impl ModulePass for MultiversionX86PostFpPass {
             || cfg.target.target.arch != Arch::X86_64
             || cfg.level != wz_target::OptLevel::Aggressive
             || crate::optimize_for_size(cfg.level)
-            || matches!(cfg.target.target.features, CpuFeatures::X86_64(f) if f.supports_avx2())
         {
             return Ok(PreservedAnalyses::ALL);
+        }
+        if matches!(cfg.target.target.features, CpuFeatures::X86_64(f) if f.supports_avx2()) {
+            let mut changed = false;
+            let count = module.functions.len();
+            for idx in 0..count {
+                let f = &module.functions[idx];
+                if f.meta.cold || f.blocks.len() < 3 {
+                    continue;
+                }
+                let fid = f.id;
+                let mut cloned = f.clone();
+                if crate::pipeline::fp_loops::run_v3_fma_opts(&mut cloned, Some(module), cfg) {
+                    cloned.recompute_cfg();
+                    module.functions[idx] = cloned;
+                    analyses.invalidate_function(fid, PreservedAnalyses::NONE);
+                    changed = true;
+                }
+            }
+            return Ok(if changed {
+                PreservedAnalyses::NONE
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         let existing_names: FxHashSet<String> =
@@ -198,9 +220,9 @@ impl ModulePass for MultiversionX86PostFpPass {
             v3_fn.meta.address_significant = false;
             v3_fn.meta.no_inline = true;
             v3_fn.meta.target_features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
-            // Run FMA3-dependent exact reciprocal/scale optimizations on the `v3` clone
-            // (baseline SSE2 fallback keeps hardware `FDiv` for bit-exact IEEE-754 parity).
-            if crate::pipeline::fp_loops::run_v3_fma_opts(&mut v3_fn, cfg) {
+            // Run x86-64-v3 post-SLP optimizations (FMA3 exact reciprocals + AVX2 strided
+            // distance probing) on the `v3` clone while baseline SSE2 stays untouched.
+            if crate::pipeline::fp_loops::run_v3_fma_opts(&mut v3_fn, Some(module), cfg) {
                 v3_fn.recompute_cfg();
             }
             // Keep direct self-recursion inside the `v3` clone without re-dispatching.

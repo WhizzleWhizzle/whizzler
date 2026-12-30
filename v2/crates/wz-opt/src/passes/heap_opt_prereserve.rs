@@ -324,7 +324,7 @@ fn extract_loop_trip_count(
         let mut back_opt: Option<ValueId> = None;
         let mut matched_latches = 0usize;
         let mut valid = true;
-        for chunk in ops.chunks_exact(2) {
+        for chunk in ops.as_chunks::<2>().0 {
             let pred = BlockId::new(chunk[0]);
             let val = ValueId::new(chunk[1]);
             if pred == pre_pred {

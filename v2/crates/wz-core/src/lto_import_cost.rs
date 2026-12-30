@@ -80,6 +80,73 @@ fn block_is_cold_for_import(
     false
 }
 
+fn slot_derived_values(func: &Function) -> Vec<bool> {
+    let mut derived = vec![false; func.values.len()];
+    let mut bases = vec![ValueId::INVALID; func.values.len()];
+    for bi in 0..func.blocks.len() {
+        for iid in func.block_insts(BlockId::from_usize(bi)) {
+            let inst = &func.insts[iid.index()];
+            if !inst.result.is_valid() {
+                continue;
+            }
+            match inst.op {
+                Opcode::AddrOfSlot => derived[inst.result.index()] = true,
+                Opcode::PtrOffset | Opcode::Bitcast => {
+                    if let Some(&raw) = func.inst_raw_operands(inst).first() {
+                        bases[inst.result.index()] = ValueId::new(raw);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Each result has at most one base. Consume each edge once and cache the
+    // root's provenance along the path, independent of block numbering.
+    let mut path = Vec::new();
+    for start in 0..bases.len() {
+        let mut v = start;
+        while bases[v].is_valid() {
+            path.push(v);
+            v = std::mem::replace(&mut bases[v], ValueId::INVALID).index();
+        }
+        while let Some(i) = path.pop() {
+            derived[i] = derived[v];
+        }
+    }
+    derived
+}
+
+fn cold_import_blocks(src_ir: &Module, func: &Function, cold_syms: &FxHashSet<&str>) -> Vec<bool> {
+    let mut cold: Vec<_> = (0..func.blocks.len())
+        .map(|bi| block_is_cold_for_import(src_ir, func, bi, cold_syms))
+        .collect();
+    if !cold.contains(&true) {
+        return cold;
+    }
+
+    // Propagate one edge per round. Entry keeps only its direct classification.
+    let mut pending = Vec::new();
+    for _ in 0..4 {
+        for (bi, blk) in func.blocks.iter().enumerate().skip(1) {
+            if cold[bi] || !blk.last_inst.is_valid() {
+                continue;
+            }
+            let succs = func.terminator_succs(&func.insts[blk.last_inst.index()]);
+            if !succs.is_empty() && succs.iter().all(|s| cold[s.index()]) {
+                pending.push(bi);
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        for bi in pending.drain(..) {
+            cold[bi] = true;
+        }
+    }
+    cold
+}
+
 /// Counts substantive IR instructions for ThinLTO import budgeting.
 ///
 /// Zero-cost ops (`Const*`, `Lifetime*`, `Jump`, `Return`, `ExtractResult`,
@@ -92,22 +159,18 @@ pub(crate) fn count_import_insts(
     func: &Function,
     cold_syms: &FxHashSet<&str>,
 ) -> usize {
-    let mut slot_derived = vec![false; func.values.len()];
+    let slot_derived = slot_derived_values(func);
+    let cold = cold_import_blocks(src_ir, func, cold_syms);
     let mut hot_non_slot = 0usize;
     let mut cold_non_slot = 0usize;
     let mut slot_ops = 0usize;
 
-    for bi in 0..func.blocks.len() {
-        let is_cold = block_is_cold_for_import(src_ir, func, bi, cold_syms);
+    for (bi, is_cold) in cold.into_iter().enumerate() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             let inst = func.insts[iid.index()];
             match inst.op {
-                Opcode::AddrOfSlot => {
-                    if inst.result.is_valid() {
-                        slot_derived[inst.result.index()] = true;
-                    }
-                }
-                Opcode::ConstInt
+                Opcode::AddrOfSlot
+                | Opcode::ConstInt
                 | Opcode::ConstFloat
                 | Opcode::ConstZero
                 | Opcode::ConstUndef
@@ -126,9 +189,6 @@ pub(crate) fn count_import_insts(
                         .map(|&raw| ValueId::new(raw))
                         .is_some_and(|v| v.is_valid() && slot_derived[v.index()]);
                     if base_is_slot {
-                        if inst.result.is_valid() {
-                            slot_derived[inst.result.index()] = true;
-                        }
                         slot_ops += 1;
                     } else if is_cold {
                         cold_non_slot += 1;
@@ -172,6 +232,75 @@ mod tests {
     use wz_target::TargetSpec;
 
     use super::count_import_insts;
+
+    #[test]
+    fn discounts_slot_uses_before_their_dominators_in_block_order() {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("reverse_slots", vec![], vec![], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        let slot = fb.create_slot(16, 8);
+        let entry = fb.create_block();
+        let uses = fb.create_block();
+        let offset = fb.create_block();
+        let def = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.jump(def);
+        fb.switch_to_block(def);
+        let base = fb.addr_of_slot(slot);
+        let eight = fb.const_int(TypeId::I64, 8);
+        fb.jump(offset);
+        fb.switch_to_block(offset);
+        let field = fb.ptr_offset(base, eight);
+        fb.jump(uses);
+        fb.switch_to_block(uses);
+        for _ in 0..4 {
+            fb.store(field, eight, 8);
+            let _ = fb.load(field, TypeId::I64, 8);
+        }
+        fb.ret(&[]);
+        fb.finish();
+
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+        // One offset and eight memory operations cost 9 / 8.
+        assert_eq!(count_import_insts(&m, f, &FxHashSet::default()), 1);
+    }
+
+    #[test]
+    fn discounts_only_branches_with_all_cold_successors() {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("errors", vec![TypeId::I64], vec![], CallingConv::Rust);
+        let mut fb = mb.build_function(fid);
+        let entry = fb.create_block();
+        let mixed = fb.create_block();
+        let setup = fb.create_block();
+        let hot = fb.create_block();
+        let err1 = fb.create_block();
+        let err2 = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.jump(mixed);
+        fb.switch_to_block(mixed);
+        let p = fb.param(0);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let ok = fb.icmp(ICmpPred::Eq, p, zero);
+        fb.branch(ok, hot, setup);
+        fb.switch_to_block(hot);
+        fb.ret(&[]);
+        fb.switch_to_block(setup);
+        let one = fb.const_int(TypeId::I64, 1);
+        let first = fb.icmp(ICmpPred::Eq, p, one);
+        fb.branch(first, err1, err2);
+        fb.switch_to_block(err1);
+        fb.trap(wz_ir::TrapCode::Abort);
+        fb.switch_to_block(err2);
+        fb.unreachable();
+        fb.finish();
+
+        let m = mb.finish();
+        let f = m.defined_func(fid).unwrap();
+        // Mixed compare and branch cost 2. Setup and both exits cost 4 / 4.
+        assert_eq!(count_import_insts(&m, f, &FxHashSet::default()), 3);
+    }
 
     #[test]
     fn discounts_slot_traffic_and_cross_partition_cold_callee_blocks() {

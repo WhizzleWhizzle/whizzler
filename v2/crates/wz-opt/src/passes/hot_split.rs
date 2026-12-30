@@ -269,30 +269,17 @@ fn func_passes_fast_gate(func: &Function) -> bool {
     {
         return false;
     }
-    if func
-        .regions
-        .iter()
-        .any(|r| matches!(r.kind, RegionKind::EhScope { .. }))
-    {
-        return false;
-    }
+    if func.regions.iter().any(|r| matches!(r.kind, RegionKind::EhScope { is_funclet: true, .. })) { return false; }
 
     let mut live_insts = 0usize;
     for bi in 0..func.blocks.len() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
             live_insts += 1;
             let inst = func.insts[iid.index()];
-            if is_eh_opcode(inst.op) {
-                return false;
-            }
-            if matches!(
-                inst.op,
-                Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke
-            ) && func
-                .aux_calls
-                .get(inst.aux as usize)
-                .is_some_and(|cd| cd.funclet.is_some())
-            {
+            let is_seh = matches!(inst.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CleanupPad | Opcode::CatchRet | Opcode::CleanupRet | Opcode::InlineAsmBr);
+            let has_funclet = matches!(inst.op, Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke)
+                && func.aux_calls.get(inst.aux as usize).is_some_and(|cd| cd.funclet.is_some());
+            if is_seh || has_funclet {
                 return false;
             }
         }
@@ -497,6 +484,7 @@ impl FnPrecomp {
         let mut block_insts = vec![0usize; n_blocks];
         let mut block_substantive = vec![0usize; n_blocks];
         let mut block_has_forbidden = vec![false; n_blocks];
+        let mut block_in_eh_pad = vec![false; n_blocks];
         let mut block_call_blocks = vec![0u32; n_blocks];
         let mut block_has_cold_call = vec![false; n_blocks];
         let mut block_ends_return = vec![false; n_blocks];
@@ -515,6 +503,14 @@ impl FnPrecomp {
         for bi in 0..n_blocks {
             let bb = BlockId::from_usize(bi);
             let is_reach = cfg.is_reachable(bb);
+            let mut reg = func.blocks[bi].region;
+            for _ in 0..64 {
+                if reg.is_invalid() { break; }
+                let Some(r) = func.regions.get(reg.index()) else { break; };
+                if matches!(r.kind, RegionKind::EhScope { .. }) { block_has_forbidden[bi] = true; block_in_eh_pad[bi] = true; break; }
+                if r.parent == reg { break; }
+                reg = r.parent;
+            }
             for iid in func.block_insts(bb) {
                 caller_live_insts += 1;
                 block_insts[bi] += 1;
@@ -538,6 +534,7 @@ impl FnPrecomp {
                 if is_eh_opcode(inst.op) || matches!(inst.op, Opcode::TailCall | Opcode::InlineAsm | Opcode::InlineAsmBr)
                 {
                     block_has_forbidden[bi] = true;
+                    if inst.op.is_eh_pad() { block_in_eh_pad[bi] = true; }
                 }
                 if matches!(inst.op, Opcode::Call | Opcode::IndirectCall | Opcode::Invoke) {
                     block_call_blocks[bi] = 1;
@@ -633,13 +630,12 @@ impl FnPrecomp {
             }
         }
 
-        let min_caller_insts = if func.pgo_entry_count.is_some() {
-            20
-        } else {
-            MIN_CALLER_LIVE_INSTS
-        };
-        if caller_live_insts < min_caller_insts {
-            return None;
+        if caller_live_insts < if func.pgo_entry_count.is_some() { 20 } else { MIN_CALLER_LIVE_INSTS } { return None; }
+        for &bb in cfg.rpo() {
+            if dom.idom(bb).is_some_and(|p| block_in_eh_pad[p.index()]) {
+                block_in_eh_pad[bb.index()] = true;
+                block_has_forbidden[bb.index()] = true;
+            }
         }
 
         // Bottom-up dominator-subtree aggregation in reverse RPO (O(B)).
@@ -1178,21 +1174,22 @@ fn classify_cold_or_heavy(
         }
     }
 
+    let region_has_inner_loop = pre.subtree_max_loop_depth[ei] > pred_max_loop_depth
+        || pre.loops.loops.iter().any(|lp| in_region[lp.header.index()]);
+    if region_has_inner_loop && outside_preds.len() == 1 { return None; }
     // Criterion (a): explicitly cold via `ColdTierMap`, `block.cold`, or `branch_weights < 1:10`.
     let all_preds_unlikely_weight = outside_preds.iter().all(|&p| {
         branch_weight_for_edge(func, p, entry_bb)
             .is_some_and(|(ew, ow)| ew.saturating_mul(10) < ow)
     });
-    if entry_is_tier_cold || all_preds_unlikely_weight {
+    if !region_has_inner_loop && (entry_is_tier_cold || all_preds_unlikely_weight) {
         return Some(ColdClassification {
             bonus: 1000,
             is_cold: true,
         });
     }
 
-    // Criterion (b1): every normal (non-trapping) path through loop-free `R` executes a cold/growth
-    // callee (`RawVec::grow*`, `handle_alloc_error`). Never mark a loop cold via a post-loop `#[cold]` exit.
-    let region_has_inner_loop = pre.subtree_max_loop_depth[ei] > pred_max_loop_depth;
+    // Criterion (b1): loop-free `R` always executes a cold/growth callee (`RawVec::grow*`, `handle_alloc_error`).
     if !region_has_inner_loop && region_always_hits_cold_call(func, pre, entry_bb, in_region) {
         return Some(ColdClassification {
             bonus: 800,
@@ -1285,7 +1282,7 @@ fn classify_cold_or_heavy(
     if leaf_tail && (is_switch_default_safe || is_multi_pred_fallback_safe) {
         return Some(ColdClassification { bonus: 700, is_cold: true });
     }
-    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, pre.subtree_call_blocks[ei] == pre.subtree_call_blocks[0], &pre.subtree_insts, &pre.subtree_max_loop_depth) {
+    if pred_max_loop_depth == 0 && !region_has_inner_loop && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, pre.subtree_call_blocks[ei] == pre.subtree_call_blocks[0], &pre.subtree_insts, &pre.subtree_max_loop_depth) {
         return Some(ColdClassification { bonus: 650, is_cold: !region_has_inner_loop });
     }
     // Criterion (b2): heavy loop/call fallback (`>= 24` insts) opposite lighter fast path(s).
@@ -1308,13 +1305,14 @@ fn classify_cold_or_heavy(
         if pred_max_loop_depth > 0 {
             // Inside a loop: NEVER allow 1-sided loop-bypass guards (`!sib_is_bypass` gates ALL
             // single-pred in-loop splits, especially when `R` contains an inner loop!).
-            let safe_in_loop = is_multi_pred_fallback_safe
-                || is_switch_default_safe
-                || (!sib_is_bypass
-                    && single_branch_sibling.is_some()
-                    && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
-                    && (!region_has_inner_loop || sib_has_inner_loop)
-                    && sib_insts.saturating_mul(2) <= region_insts);
+            let safe_in_loop = region_has_call_or_loop
+                && (is_multi_pred_fallback_safe
+                    || is_switch_default_safe
+                    || (!sib_is_bypass
+                        && single_branch_sibling.is_some()
+                        && sib_insts >= MIN_REGION_SUBSTANTIVE_INSTS
+                        && (!region_has_inner_loop || sib_has_inner_loop)
+                        && sib_insts.saturating_mul(2) <= region_insts));
             if safe_in_loop {
                 return Some(ColdClassification {
                     bonus: 200,

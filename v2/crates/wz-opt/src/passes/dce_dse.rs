@@ -30,8 +30,8 @@ use crate::analysis::{
     AliasResult, EffectKind, EscapeKind, FnEffectSummary, alias_with_module, classify_inst_effect,
 };
 use crate::passes::util::{
-    const_int_of, for_each_inst_value_use, forget_alias_scopes_through, insert_const_int_before,
-    replace_all_uses_with,
+    batch_unlink_insts_clean as unlink_insts_batch, const_int_of, for_each_inst_value_use,
+    forget_alias_scopes_through, insert_const_int_before, replace_all_uses_with,
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
@@ -41,6 +41,8 @@ use slot_uses::inst_uses_slot_real;
 mod fresh_slots;
 
 use fresh_slots::FreshSlots;
+#[path = "dce_dse/vec_fwd.rs"]
+mod vec_fwd;
 
 /// Maximum number of active killing stores tracked during intra-block backward DSE.
 const MAX_KILLING_STORES: usize = 64;
@@ -68,10 +70,9 @@ impl FunctionPass for DseAdcePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
         let skip_dse = cfg.enable_feature_fast_reject && analyses.dse_can_skip(func);
         let effects = analyses.module_effects();
-        let (dse_changed, live_insts, escapes_before) = if skip_dse { (false, Vec::new(), Vec::new()) } else { run_dse(func, module, effects, ptr_bytes) };
+        let (dse_changed, live_insts, escapes_before) = if skip_dse { (false, Vec::new(), Vec::new()) } else { run_dse(func, module, cfg, effects) };
         let mut changed = dse_changed;
         if run_adce(func, effects, &live_insts, dse_changed) {
             changed = true;
@@ -276,45 +277,13 @@ fn sink_single_block_iv_increments(func: &mut Function) -> bool {
 // Dead Store Elimination (DSE)
 // ---------------------------------------------------------------------------
 
-/// Unlinks all instructions in `dead` and scrubs `func.value_ranges` ONCE at the end
-/// (avoiding `O(N^2)` per-instruction `value_ranges.retain` inside loops).
-fn unlink_insts_batch(func: &mut Function, dead: &[InstId]) {
-    if dead.is_empty() {
-        return;
-    }
-    let has_ranges = !func.value_ranges.is_empty();
-    let mut removed_any_val = false;
-    for &iid in dead {
-        if func.insts[iid.index()].result.is_valid() {
-            removed_any_val = true;
-        }
-        func.unlink_inst(iid);
-    }
-    if has_ranges && removed_any_val {
-        let values = &func.values;
-        let inst_links = &func.inst_links;
-        func.value_ranges.retain(|&(v, _)| {
-            if v.is_invalid() {
-                return false;
-            }
-            let Some(meta) = values.get(v.index()) else {
-                return false;
-            };
-            if meta.flags.contains(ValueFlags::IS_PARAM) {
-                return true;
-            }
-            let def = meta.def as usize;
-            def < inst_links.len() && inst_links[def].block.is_valid()
-        });
-    }
-}
-
 fn run_dse(
     func: &mut Function,
     module: Option<&Module>,
+    cfg: &OptPipelineConfig,
     effects: Option<&FxHashMap<FuncId, FnEffectSummary>>,
-    ptr_bytes: u32,
 ) -> (bool, Vec<InstId>, Vec<EscapeKind>) {
+    let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
     let origins = compute_escape_map_and_origins(func, effects);
     let has_noescape = origins.escapes.contains(&EscapeKind::NoEscape);
     let (mut changed, _) = (false, origins.saw_memset);
@@ -329,6 +298,15 @@ fn run_dse(
             changed = true;
         }
         if fold_const_small_stack_byte_luts(func, &origins, &mut extra_live_insts) {
+            changed = true;
+        }
+        if matches!(cfg.level, crate::OptLevel::Default | crate::OptLevel::Aggressive)
+            && matches!(
+                cfg.target.target.arch,
+                wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+            )
+            && vec_fwd::run(func, module, effects, &origins, ptr_bytes, &mut extra_live_insts)
+        {
             changed = true;
         }
         if origins.has_noescape_candidate_write
@@ -1848,208 +1826,146 @@ fn eliminate_local_overwritten_stores(
     let escapes = &origins.escapes[..];
     let mut decomp_cache: FxHashMap<ValueId, PtrDecomp> = FxHashMap::default();
     let mut all_dead: Vec<InstId> = Vec::new();
-    let mut killing_stores: FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
+    let mut slot_kills: FxHashMap<SlotId, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
+    let mut other_kills: FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>> = FxHashMap::default();
     let mut insts: Vec<InstId> = Vec::new();
 
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
-        // Fast pre-check: local overwritten store elimination requires at least 2 memory writes
-        // in the block; skip allocating `insts` for the majority of blocks with 0 or 1 stores.
         let mut write_count = 0u32;
         let mut cur = func.blocks[bi].first_inst;
         while cur.is_valid() {
-            if matches!(
-                func.insts[cur.index()].op,
-                Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove
-            ) {
+            if matches!(func.insts[cur.index()].op, Opcode::Store | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove) {
                 write_count += 1;
-                if write_count >= 2 {
-                    break;
-                }
+                if write_count >= 2 { break; }
             }
             cur = func.inst_links[cur.index()].next;
         }
-        if write_count < 2 {
-            continue;
-        }
+        if write_count < 2 { continue; }
 
         insts.clear();
         insts.extend(func.block_insts(bb));
-        killing_stores.clear();
+        slot_kills.clear();
+        other_kills.clear();
         let fresh = FreshSlots::in_block(func, &insts, origins);
 
-        let invalidate_read = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
+        let retain_queue = |queue: &mut VecDeque<(ValueId, u64, InstId)>, cache: &FxHashMap<ValueId, PtrDecomp>, read_iid: InstId, read_ptr: ValueId, read_sz: u64| -> bool {
+            queue.retain(|&(kp, ksz, kiid)| {
+                crate::analysis::scoped_noalias(func, read_iid, kiid)
+                    || alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz) == AliasResult::NoAlias
+            });
+            !queue.is_empty()
+        };
+        let invalidate_read = |slots: &mut FxHashMap<SlotId, VecDeque<(ValueId, u64, InstId)>>,
+                               others: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
                                cache: &FxHashMap<ValueId, PtrDecomp>,
-                               read_iid: InstId,
-                               read_ptr: ValueId,
-                               read_base: Option<BaseObj>,
-                               read_sz: u64| {
-            buckets.retain(|&base, queue| {
-                if let Some(rb) = read_base
-                    && (bases_provably_disjoint(rb, base)
-                        || fresh.is_unreachable_from(func, read_iid, rb, base))
-                {
-                    return true;
+                               read_iid: InstId, read_ptr: ValueId, read_base: Option<BaseObj>, read_sz: u64| {
+            match read_base {
+                Some(BaseObj::Slot(rs)) => {
+                    if let Some(q) = slots.get_mut(&rs) && !retain_queue(q, cache, read_iid, read_ptr, read_sz) { slots.remove(&rs); }
                 }
-                queue.retain(|&(kp, ksz, kiid)| {
-                    crate::analysis::scoped_noalias(func, read_iid, kiid)
-                        || alias_cached(func, module, escapes, cache, read_ptr, read_sz, kp, ksz) == AliasResult::NoAlias
-                });
-                !queue.is_empty()
+                Some(BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_) | BaseObj::HeapAlloc(_)) => {}
+                _ => slots.retain(|&slot, q| {
+                    read_base.is_some_and(|rb| {
+                        fresh.is_unreachable_from(func, read_iid, rb, BaseObj::Slot(slot))
+                    }) || retain_queue(q, cache, read_iid, read_ptr, read_sz)
+                }),
+            }
+            others.retain(|&base, q| {
+                if let Some(rb) = read_base && bases_provably_disjoint(rb, base) { return true; }
+                retain_queue(q, cache, read_iid, read_ptr, read_sz)
             });
         };
-
-        let record_kill = |buckets: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
+        let record_kill = |slots: &mut FxHashMap<SlotId, VecDeque<(ValueId, u64, InstId)>>,
+                           others: &mut FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
                            base: BaseObj, ptr: ValueId, sz: u64, kiid: InstId| {
-            let queue = buckets.entry(base).or_default();
+            let queue = match base { BaseObj::Slot(s) => slots.entry(s).or_default(), other => others.entry(other).or_default() };
             if queue.len() >= MAX_KILLING_STORES { queue.pop_front(); }
             queue.push_back((ptr, sz, kiid));
+        };
+        let is_overwritten = |slots: &FxHashMap<SlotId, VecDeque<(ValueId, u64, InstId)>>,
+                              others: &FxHashMap<BaseObj, VecDeque<(ValueId, u64, InstId)>>,
+                              cache: &FxHashMap<ValueId, PtrDecomp>, base: Option<BaseObj>, ptr: ValueId, sz: u64| {
+            base.and_then(|b| match b { BaseObj::Slot(s) => slots.get(&s), other => others.get(&other) })
+                .is_some_and(|q| q.iter().any(|&(kp, ksz, _)| ksz >= sz && alias_cached(func, module, escapes, cache, ptr, sz, kp, sz) == AliasResult::MustAlias))
         };
 
         for &iid in insts.iter().rev() {
             let inst = func.insts[iid.index()];
             let ops = func.inst_raw_operands(&inst);
+            let kills_empty = slot_kills.is_empty() && other_kills.is_empty();
 
             match inst.op {
                 Opcode::Store => {
-                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
-                        killing_stores.clear();
-                        continue;
-                    }
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 { slot_kills.clear(); other_kills.clear(); continue; }
                     let ptr = ValueId::new(ops[0]);
                     let val = ValueId::new(ops[1]);
-                    let Some(sz) = func
-                        .value_type(val)
-                        .and_then(|t| t.byte_size(ptr_bytes))
-                        .map(u64::from)
-                    else {
-                        killing_stores.clear();
-                        continue;
+                    let Some(sz) = func.value_type(val).and_then(|t| t.byte_size(ptr_bytes)).map(u64::from) else {
+                        slot_kills.clear(); other_kills.clear(); continue;
                     };
-
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
-                    let overwritten = base.is_some_and(|b| {
-                        killing_stores.get(&b).is_some_and(|q| {
-                            q.iter().any(|&(kp, ksz, _)| {
-                                ksz >= sz && alias_cached(func, module, escapes, &decomp_cache, ptr, sz, kp, sz) == AliasResult::MustAlias
-                            })
-                        })
-                    });
-                    if overwritten {
+                    if is_overwritten(&slot_kills, &other_kills, &decomp_cache, base, ptr, sz) {
                         all_dead.push(iid);
                     } else if let Some(b) = base {
-                        record_kill(&mut killing_stores, b, ptr, sz, iid);
+                        record_kill(&mut slot_kills, &mut other_kills, b, ptr, sz, iid);
                     }
                 }
                 Opcode::Load => {
-                    if inst.flags.contains(InstFlags::VOLATILE) || ops.is_empty() {
-                        killing_stores.clear();
-                        continue;
-                    }
-                    if killing_stores.is_empty() {
-                        continue;
-                    }
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.is_empty() { slot_kills.clear(); other_kills.clear(); continue; }
+                    if kills_empty { continue; }
                     let ptr = ValueId::new(ops[0]);
-                    let sz = func
-                        .value_type(inst.result)
-                        .and_then(|t| t.byte_size(ptr_bytes))
-                        .map_or(0, u64::from);
+                    let sz = func.value_type(inst.result).and_then(|t| t.byte_size(ptr_bytes)).map_or(0, u64::from);
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
-                    invalidate_read(&mut killing_stores, &decomp_cache, iid, ptr, base, sz);
+                    invalidate_read(&mut slot_kills, &mut other_kills, &decomp_cache, iid, ptr, base, sz);
                 }
                 Opcode::VecMaskedLoad => {
-                    if ops.is_empty() {
-                        killing_stores.clear();
-                        continue;
-                    }
-                    if killing_stores.is_empty() {
-                        continue;
-                    }
+                    if ops.is_empty() { slot_kills.clear(); other_kills.clear(); continue; }
+                    if kills_empty { continue; }
                     let ptr = ValueId::new(ops[0]);
-                    let sz = func
-                        .value_type(inst.result)
-                        .and_then(|t| t.byte_size(ptr_bytes))
-                        .map_or(0, u64::from);
+                    let sz = func.value_type(inst.result).and_then(|t| t.byte_size(ptr_bytes)).map_or(0, u64::from);
                     let base = ensure_decomp(&mut decomp_cache, func, module, ptr);
-                    invalidate_read(&mut killing_stores, &decomp_cache, iid, ptr, base, sz);
+                    invalidate_read(&mut slot_kills, &mut other_kills, &decomp_cache, iid, ptr, base, sz);
                 }
                 Opcode::Memcpy | Opcode::Memmove => {
-                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
-                        killing_stores.clear();
-                        continue;
-                    }
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 { slot_kills.clear(); other_kills.clear(); continue; }
                     let dst = ValueId::new(ops[0]);
                     let src = ValueId::new(ops[1]);
-                    let const_len = const_int_of(func, ValueId::new(ops[2]))
-                        .and_then(|(c, _)| u64::try_from(c).ok());
+                    let const_len = const_int_of(func, ValueId::new(ops[2])).and_then(|(c, _)| u64::try_from(c).ok());
                     if let Some(len) = const_len {
-                        if len == 0 {
-                            continue;
-                        }
+                        if len == 0 { continue; }
                         let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
-                        let overwritten = dst_base.is_some_and(|b| {
-                            killing_stores.get(&b).is_some_and(|q| {
-                                q.iter().any(|&(kp, ksz, _)| {
-                                    ksz >= len && alias_cached(func, module, escapes, &decomp_cache, dst, len, kp, len) == AliasResult::MustAlias
-                                })
-                            })
-                        });
-                        if overwritten {
-                            all_dead.push(iid);
-                            continue;
+                        if is_overwritten(&slot_kills, &other_kills, &decomp_cache, dst_base, dst, len) {
+                            all_dead.push(iid); continue;
                         }
                         let src_base = ensure_decomp(&mut decomp_cache, func, module, src);
-                        // Reads happen before writes for overlapping memmove: invalidate
-                        // later kills that `src` may read before recording `dst`.
-                        if !killing_stores.is_empty() {
-                            invalidate_read(&mut killing_stores, &decomp_cache, iid, src, src_base, len);
+                        if !kills_empty {
+                            invalidate_read(&mut slot_kills, &mut other_kills, &decomp_cache, iid, src, src_base, len);
                         }
-                        // Only let `dst` kill earlier writes when provably disjoint from `src`
-                        // so overlapping `memmove(p, p + k, n)` never drops writes feeding `src`.
-                        if let Some(db) = dst_base
-                            && alias_cached(func, module, escapes, &decomp_cache, dst, len, src, len) == AliasResult::NoAlias
-                        {
-                            record_kill(&mut killing_stores, db, dst, len, iid);
+                        if let Some(db) = dst_base && alias_cached(func, module, escapes, &decomp_cache, dst, len, src, len) == AliasResult::NoAlias {
+                            record_kill(&mut slot_kills, &mut other_kills, db, dst, len, iid);
                         }
-                    } else if !killing_stores.is_empty() {
+                    } else if !kills_empty {
                         let src_base = ensure_decomp(&mut decomp_cache, func, module, src);
-                        invalidate_read(&mut killing_stores, &decomp_cache, iid, src, src_base, 0);
+                        invalidate_read(&mut slot_kills, &mut other_kills, &decomp_cache, iid, src, src_base, 0);
                     }
                 }
                 Opcode::Memset => {
-                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 4 {
-                        killing_stores.clear();
-                        continue;
-                    }
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 4 { slot_kills.clear(); other_kills.clear(); continue; }
                     let dst = ValueId::new(ops[0]);
-                    if let Some(len) = const_int_of(func, ValueId::new(ops[2]))
-                        .and_then(|(c, _)| u64::try_from(c).ok())
-                    {
-                        if len == 0 {
-                            all_dead.push(iid);
-                            continue;
-                        }
+                    if let Some(len) = const_int_of(func, ValueId::new(ops[2])).and_then(|(c, _)| u64::try_from(c).ok()) {
+                        if len == 0 { all_dead.push(iid); continue; }
                         let dst_base = ensure_decomp(&mut decomp_cache, func, module, dst);
-                        let overwritten = dst_base.is_some_and(|b| {
-                            killing_stores.get(&b).is_some_and(|q| {
-                                q.iter().any(|&(kp, ksz, _)| {
-                                    ksz >= len && alias_cached(func, module, escapes, &decomp_cache, dst, len, kp, len) == AliasResult::MustAlias
-                                })
-                            })
-                        });
-                        if overwritten {
+                        if is_overwritten(&slot_kills, &other_kills, &decomp_cache, dst_base, dst, len) {
                             all_dead.push(iid);
                         } else if let Some(db) = dst_base {
-                            record_kill(&mut killing_stores, db, dst, len, iid);
+                            record_kill(&mut slot_kills, &mut other_kills, db, dst, len, iid);
                         }
                     }
                 }
                 Opcode::VecMaskedStore | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
                 _ => {
-                    if !killing_stores.is_empty()
-                        && classify_inst_effect(func, &inst, effects) != EffectKind::Pure
-                    {
-                        killing_stores.clear();
+                    if !kills_empty && classify_inst_effect(func, &inst, effects) != EffectKind::Pure {
+                        slot_kills.clear(); other_kills.clear();
                     }
                 }
             }

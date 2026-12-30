@@ -1,7 +1,8 @@
-//! Folds `Box::new`-style zero-initialized stack-to-heap copies into `___rust_alloc_zeroed`.
+//! Folds `Box::new`/`Arc::new`-style zero-initialized stack-to-heap copies into `___rust_alloc_zeroed`.
 //!
-//! Recognizes `alloc_ptr = ___rust_alloc(const_N, al)` (`const_N >= 128`) followed by
-//! `Memcpy(alloc_ptr, slot_addr(%s), const_N)` where `%s` (and any local helper slots copied
+//! Recognizes `alloc_ptr = ___rust_alloc(alloc_sz, al)` followed by
+//! `Memcpy(alloc_ptr + dst_off, slot_addr(%s), copy_len)` (`copy_len >= 64`,
+//! `0 <= dst_off <= 64`, `dst_off + copy_len <= alloc_sz`) where `%s` (and any local helper slots copied
 //! into `%s`) starts freshly uninitialized in the local window, is dead immediately after the
 //! copy (via `LifetimeEnd(%s)` or whole-function deadness), receives zero `Memset`s / zero
 //! `Store`s / zero-covered intra- or sub-slot `Memcpy`s totaling `>= const_N / 2` bytes, and
@@ -13,19 +14,21 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallTarget, ConstData, FuncId, Function, Inst, InstFlags, InstId, Opcode, SlotId,
-    ValueFlags, ValueId,
+    BlockId, CallTarget, ConstData, FuncId, Function, ICmpPred, Inst, InstFlags, InstId, Opcode,
+    SlotId, TypeId, ValueFlags, ValueId,
 };
 
-use super::{path_is_clean_for_zeroed_fold, peel_ptr_identity};
+use super::path_is_clean_for_zeroed_fold;
 use crate::analysis::{CfgInfo, DomTree};
 use crate::passes::util::{
     batch_unlink_insts_clean, const_int_of, for_each_inst_value_use, insert_const_int_before,
     mask_bits, sign_extend_bits,
 };
 
-/// Minimum constant allocation size (in bytes) to fold a staging-slot copy into `alloc_zeroed`.
-const MIN_BOX_ZERO_BYTES: u64 = 128;
+/// Minimum constant payload copy size (in bytes) to fold a staging-slot copy into `alloc_zeroed`.
+const MIN_BOX_ZERO_BYTES: u64 = 64;
+/// Maximum constant destination byte offset from `alloc_ptr` (e.g. `ArcInner` 16B header).
+const MAX_DST_PAYLOAD_OFF: u64 = 64;
 /// Maximum number of surviving non-zero scalar/vector stores replayed directly into `alloc_ptr`.
 const MAX_NONZERO_STORES: usize = 32;
 
@@ -176,6 +179,7 @@ pub(super) struct BoxZeroFold {
     pub(super) alloc_fid: FuncId,
     alloc_ptr: ValueId,
     alloc_align: u32,
+    dst_off: u64,
     copy_iid: InstId,
     nonzero: Vec<NonZeroWrite>,
     dead_insts: Vec<InstId>,
@@ -385,7 +389,187 @@ fn oom_branch_is_clean(
     true
 }
 
-/// Scans `func` for `___rust_alloc(const_N, al)` + `Memcpy(alloc_ptr, &slot, const_N)`
+/// Peels `Bitcast` and constant-offset `PtrOffset` chains from `v`, returning
+/// `(base_ptr, non_negative_byte_offset)`.
+fn peel_ptr_const_offset(func: &Function, mut v: ValueId) -> Option<(ValueId, u64)> {
+    let mut off: i128 = 0;
+    for _ in 0..6 {
+        let Some(meta) = func.value_meta(v) else { break };
+        if meta.flags.contains(ValueFlags::IS_PARAM) { break; }
+        let Some(def) = func.insts.get(meta.def as usize) else { break };
+        let ops = func.inst_raw_operands(def);
+        match def.op {
+            Opcode::Bitcast
+                if !ops.is_empty() && func.value_type(ValueId::new(ops[0])) == Some(TypeId::PTR) =>
+            {
+                v = ValueId::new(ops[0]);
+            }
+            Opcode::PtrOffset if ops.len() >= 2 => {
+                let Some((bits, width)) = const_int_of(func, ValueId::new(ops[1])) else { break };
+                off = off.checked_add(sign_extend_bits(bits, width))?;
+                v = ValueId::new(ops[0]);
+            }
+            _ => break,
+        }
+    }
+    u64::try_from(off).ok().map(|u| (v, u))
+}
+
+fn is_null_or_zero(func: &Function, v: ValueId) -> bool {
+    if is_known_zero_value(func, v) { return true; }
+    let Some(meta) = func.value_meta(v) else { return false };
+    !meta.flags.contains(ValueFlags::IS_PARAM)
+        && func.insts.get(meta.def as usize).is_some_and(|inst| {
+            inst.op == Opcode::IntToPtr
+                && func.inst_raw_operands(inst).first()
+                    .is_some_and(|&raw| is_known_zero_value(func, ValueId::new(raw)))
+        })
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AllocPtrDerive { Exact(i64), NullCheckInt, Unknown }
+
+/// Strict soundness check for offset-payload (`Arc::new`) and partial-copy folds:
+/// allows only null-check `ICmp`s, pure address derivations, and non-volatile scalar/vector
+/// `Store`s to `alloc_ptr + off` strictly disjoint from `[dst_off, copy_end)`.
+#[allow(clippy::too_many_arguments)]
+fn path_is_clean_for_offset_box_fold(
+    func: &Function,
+    ptr_bytes: u32,
+    alloc_loc: (BlockId, InstId),
+    copy_loc: (BlockId, InstId),
+    alloc_ptr: ValueId,
+    alloc_sz: u64,
+    copy_range: (u64, u64),
+    between: &FxHashSet<BlockId>,
+    shim_markers: &FxHashSet<FuncId>,
+) -> bool {
+    let ((alloc_bb, alloc_iid), (copy_bb, copy_iid), (dst_off, copy_end)) =
+        (alloc_loc, copy_loc, copy_range);
+    let mut derived: FxHashMap<ValueId, AllocPtrDerive> = FxHashMap::default();
+    derived.insert(alloc_ptr, AllocPtrDerive::Exact(0));
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &bb in between {
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                if !inst.result.is_valid() || inst.op == Opcode::ICmp { continue; }
+                let mut uses_d = false;
+                for_each_inst_value_use(func, &inst, |v| uses_d |= derived.contains_key(&v));
+                if !uses_d { continue; }
+                let ops = func.inst_raw_operands(&inst);
+                let next = match inst.op {
+                    Opcode::Bitcast
+                        if !ops.is_empty()
+                            && func.value_type(inst.result) == Some(TypeId::PTR)
+                            && func.value_type(ValueId::new(ops[0])) == Some(TypeId::PTR) =>
+                    {
+                        match derived.get(&ValueId::new(ops[0])) {
+                            Some(&AllocPtrDerive::Exact(off)) => AllocPtrDerive::Exact(off),
+                            _ => AllocPtrDerive::Unknown,
+                        }
+                    }
+                    Opcode::PtrOffset if ops.len() >= 2 => {
+                        let (base, off_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                        if !derived.contains_key(&off_v)
+                            && let Some(&AllocPtrDerive::Exact(base_off)) = derived.get(&base)
+                            && let Some((bits, width)) = const_int_of(func, off_v)
+                        {
+                            let sum = i128::from(base_off) + sign_extend_bits(bits, width);
+                            i64::try_from(sum).map_or(AllocPtrDerive::Unknown, AllocPtrDerive::Exact)
+                        } else {
+                            AllocPtrDerive::Unknown
+                        }
+                    }
+                    Opcode::PtrToInt
+                        if !ops.is_empty()
+                            && derived.get(&ValueId::new(ops[0])) == Some(&AllocPtrDerive::Exact(0)) =>
+                    {
+                        AllocPtrDerive::NullCheckInt
+                    }
+                    _ => AllocPtrDerive::Unknown,
+                };
+                if derived.get(&inst.result) != Some(&next) {
+                    derived.insert(inst.result, next);
+                    changed = true;
+                }
+            }
+        }
+    }
+    for &bb in between {
+        let mut active = bb != alloc_bb;
+        for iid in func.block_insts(bb) {
+            if bb == alloc_bb && iid == alloc_iid { active = true; continue; }
+            if bb == copy_bb && iid == copy_iid { break; }
+            if !active { continue; }
+            let inst = func.insts[iid.index()];
+            let ops = func.inst_raw_operands(&inst);
+            let mut uses_d = false;
+            for_each_inst_value_use(func, &inst, |v| uses_d |= derived.contains_key(&v));
+            match inst.op {
+                Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall => {
+                    let is_shim = !uses_d
+                        && matches!(inst.op, Opcode::Call | Opcode::Invoke)
+                        && func.aux_calls.get(inst.aux as usize).is_some_and(|cd| {
+                            matches!(cd.target, CallTarget::Direct(cid) if shim_markers.contains(&cid))
+                        });
+                    if !is_shim { return false; }
+                }
+                Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::AtomicLoad
+                | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicCmpXchg
+                | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::Fence => return false,
+                _ if !uses_d => {}
+                Opcode::Bitcast if !ops.is_empty()
+                    && func.value_type(inst.result) == Some(TypeId::PTR)
+                    && func.value_type(ValueId::new(ops[0])) == Some(TypeId::PTR) => {}
+                Opcode::PtrOffset if ops.len() >= 2 && !derived.contains_key(&ValueId::new(ops[1])) => {}
+                Opcode::PtrToInt if !ops.is_empty()
+                    && derived.get(&ValueId::new(ops[0])) == Some(&AllocPtrDerive::Exact(0)) => {}
+                Opcode::ICmp => {
+                    if ops.len() < 2
+                        || !matches!(ICmpPred::from_u16(inst.aux), Some(ICmpPred::Eq | ICmpPred::Ne))
+                    { return false; }
+                    let (lhs, rhs) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    let ok = |a: ValueId, b: ValueId| {
+                        matches!(derived.get(&a), Some(AllocPtrDerive::Exact(0) | AllocPtrDerive::NullCheckInt))
+                            && !derived.contains_key(&b) && is_null_or_zero(func, b)
+                    };
+                    if !ok(lhs, rhs) && !ok(rhs, lhs) { return false; }
+                }
+                Opcode::Store => {
+                    if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 { return false; }
+                    let (dst_p, val) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    if derived.contains_key(&val) { return false; }
+                    let Some(&AllocPtrDerive::Exact(off)) = derived.get(&dst_p) else { return false };
+                    let Some(ty_sz) = func.value_type(val)
+                        .and_then(|t| t.byte_size(ptr_bytes)).map(u64::from).filter(|&s| s > 0)
+                    else { return false };
+                    let Ok(lo) = u64::try_from(off) else { return false };
+                    let Some(hi) = lo.checked_add(ty_sz) else { return false };
+                    if hi > alloc_sz || (lo < copy_end && dst_off < hi) { return false; }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+struct BoxCopyCand {
+    copy_bb: BlockId,
+    copy_iid: InstId,
+    alloc_iid: InstId,
+    alloc_fid: FuncId,
+    alloc_ptr: ValueId,
+    alloc_sz: u64,
+    alloc_align: u32,
+    dst_off: u64,
+    copy_len: u64,
+    copy_src: ValueId,
+}
+
+/// Scans `func` for `___rust_alloc(alloc_sz, al)` + `Memcpy(alloc_ptr + dst_off, &slot, copy_len)`
 /// folds where `slot` is zero-initialized on the stack with `<= MAX_NONZERO_STORES` non-zero writes.
 pub(super) fn find_box_zero_folds(
     func_idx: usize,
@@ -399,9 +583,8 @@ pub(super) fn find_box_zero_folds(
         return Vec::new();
     }
 
-    // Fast pre-scan: collect candidate `Memcpy(alloc_ptr, src, const_N)` instructions.
-    let mut candidates: Vec<(BlockId, InstId, InstId, FuncId, ValueId, u32, u64, ValueId)> =
-        Vec::new();
+    // Fast pre-scan: collect candidate `Memcpy(alloc_ptr + dst_off, src, const_N)` instructions.
+    let mut candidates: Vec<BoxCopyCand> = Vec::new();
     for bi in 0..func.blocks.len() {
         let bb = BlockId::from_usize(bi);
         for iid in func.block_insts(bb) {
@@ -421,7 +604,12 @@ pub(super) fn find_box_zero_folds(
             if len < MIN_BOX_ZERO_BYTES {
                 continue;
             }
-            let dst = peel_ptr_identity(func, ValueId::new(ops[0]));
+            let Some((dst, dst_off)) = peel_ptr_const_offset(func, ValueId::new(ops[0])) else {
+                continue;
+            };
+            if dst_off > MAX_DST_PAYLOAD_OFF {
+                continue;
+            }
             let Some(meta) = func.value_meta(dst) else {
                 continue;
             };
@@ -460,23 +648,25 @@ pub(super) fn find_box_zero_folds(
             else {
                 continue;
             };
-            if alloc_sz != len {
+            if dst_off.checked_add(len).is_none_or(|end| end > alloc_sz) {
                 continue;
             }
             let alloc_align = const_int_of(func, ValueId::new(args[1]))
                 .and_then(|(c, _)| u32::try_from(c).ok())
                 .filter(|&a| a.is_power_of_two())
                 .unwrap_or(1);
-            candidates.push((
-                bb,
-                iid,
+            candidates.push(BoxCopyCand {
+                copy_bb: bb,
+                copy_iid: iid,
                 alloc_iid,
                 alloc_fid,
-                dst,
+                alloc_ptr: dst,
+                alloc_sz,
                 alloc_align,
-                len,
-                ValueId::new(ops[1]),
-            ));
+                dst_off,
+                copy_len: len,
+                copy_src: ValueId::new(ops[1]),
+            });
         }
     }
     if candidates.is_empty() {
@@ -523,8 +713,18 @@ pub(super) fn find_box_zero_folds(
     let mut out = Vec::new();
     let mut used_copies: FxHashSet<InstId> = FxHashSet::default();
 
-    for (copy_bb, copy_iid, alloc_iid, alloc_fid, alloc_ptr, alloc_align, copy_len, copy_src) in
-        candidates
+    for BoxCopyCand {
+        copy_bb,
+        copy_iid,
+        alloc_iid,
+        alloc_fid,
+        alloc_ptr,
+        alloc_sz,
+        alloc_align,
+        dst_off,
+        copy_len,
+        copy_src,
+    } in candidates
     {
         if used_allocs.contains(&alloc_iid) || used_copies.contains(&copy_iid) {
             continue;
@@ -578,28 +778,49 @@ pub(super) fn find_box_zero_folds(
         let Some(between) = super::collect_between_blocks(func, &cfg, alloc_bb, copy_bb) else {
             continue;
         };
-        if !path_is_clean_for_zeroed_fold(
-            func,
-            alloc_bb,
-            alloc_iid,
-            copy_bb,
-            copy_iid,
-            alloc_ptr,
-            &between,
-            shim_markers,
-        ) {
+        let copy_end = dst_off + copy_len;
+        let path_clean = if dst_off == 0 && copy_len == alloc_sz {
+            path_is_clean_for_zeroed_fold(
+                func, alloc_bb, alloc_iid, copy_bb, copy_iid, alloc_ptr, &between, shim_markers,
+            )
+        } else {
+            path_is_clean_for_offset_box_fold(
+                func,
+                ptr_bytes,
+                (alloc_bb, alloc_iid),
+                (copy_bb, copy_iid),
+                alloc_ptr,
+                alloc_sz,
+                (dst_off, copy_end),
+                &between,
+                shim_markers,
+            )
+        };
+        if !path_clean {
             continue;
         }
 
-        // Build straight-line window ending at `copy_iid` in `copy_bb`.
-        // Include `alloc_bb` when `copy_bb` has single pred `alloc_bb` (captures pre-alloc
-        // stack initialization like `ParamsOxide::new`).
-        let include_alloc_bb = alloc_bb != copy_bb && cfg.preds(copy_bb) == [alloc_bb];
-        let window_blocks: Vec<BlockId> = if include_alloc_bb {
-            vec![alloc_bb, copy_bb]
-        } else {
-            vec![copy_bb]
-        };
+        // Build straight-line window ending at `copy_iid` in `copy_bb`, including `alloc_bb`
+        // (and any single-pred/single-succ bridge blocks) to capture pre-alloc slot init.
+        let mut window_blocks: Vec<BlockId> = vec![copy_bb];
+        let mut include_alloc_bb = false;
+        if alloc_bb != copy_bb {
+            let mut chain = vec![copy_bb];
+            let mut cur = copy_bb;
+            while chain.len() < 4 && cfg.preds(cur).len() == 1 {
+                let pred = cfg.preds(cur)[0];
+                if pred == alloc_bb {
+                    chain.push(alloc_bb);
+                    chain.reverse();
+                    window_blocks = chain;
+                    include_alloc_bb = true;
+                    break;
+                }
+                if cfg.succs(pred) != [cur] || chain.contains(&pred) { break; }
+                chain.push(pred);
+                cur = pred;
+            }
+        }
         let window_insts: Vec<Vec<InstId>> = window_blocks
             .iter()
             .map(|&bb| func.block_insts(bb).collect())
@@ -978,7 +1199,7 @@ pub(super) fn find_box_zero_folds(
             let oom_ok = cfg
                 .succs(alloc_bb)
                 .iter()
-                .filter(|&&succ| succ != copy_bb)
+                .filter(|&&succ| succ != window_blocks[1])
                 .all(|&succ| oom_branch_is_clean(func, &cfg, succ, &origins, &needs_oom_check));
             if !oom_ok {
                 continue;
@@ -1000,6 +1221,7 @@ pub(super) fn find_box_zero_folds(
             alloc_fid,
             alloc_ptr,
             alloc_align,
+            dst_off,
             copy_iid,
             nonzero,
             dead_insts,
@@ -1020,23 +1242,24 @@ pub(super) fn apply_box_zero_fold(func: &mut Function, fold: BoxZeroFold, zeroed
     cd.target = CallTarget::Direct(zeroed_fid);
 
     for nz in &fold.nonzero {
-        let off_align = if nz.off == 0 {
+        let total_off = fold.dst_off + nz.off;
+        let off_align = if total_off == 0 {
             fold.alloc_align
         } else {
-            let low_bit = nz.off & nz.off.wrapping_neg();
+            let low_bit = total_off.isolate_lowest_one();
             low_bit.min(u64::from(fold.alloc_align)) as u32
         };
         let safe_align = fold.alloc_align.min(off_align).min(nz.align).max(1);
-        let dst_ptr = if nz.off == 0 {
+        let dst_ptr = if total_off == 0 {
             fold.alloc_ptr
         } else {
             let off_val =
-                insert_const_int_before(func, fold.copy_iid, wz_ir::TypeId::I64, u128::from(nz.off));
+                insert_const_int_before(func, fold.copy_iid, TypeId::I64, u128::from(total_off));
             let next_id = func.insts.len() as u32;
-            let ptr_val = func.alloc_value(next_id, wz_ir::TypeId::PTR, ValueFlags::NONE);
+            let ptr_val = func.alloc_value(next_id, TypeId::PTR, ValueFlags::NONE);
             let (ops_start, ops_len) =
                 func.push_operands(&[fold.alloc_ptr.raw(), off_val.raw()]);
-            func.insert_inst_before(
+            let ptr_iid = func.insert_inst_before(
                 fold.copy_iid,
                 Inst {
                     op: Opcode::PtrOffset,
@@ -1047,6 +1270,7 @@ pub(super) fn apply_box_zero_fold(func: &mut Function, fold: BoxZeroFold, zeroed
                     aux: 0,
                 },
             );
+            func.values[ptr_val.index()].def = ptr_iid.raw();
             ptr_val
         };
         let (ops_start, ops_len) = func.push_operands(&[dst_ptr.raw(), nz.val.raw(), safe_align]);
@@ -1065,4 +1289,151 @@ pub(super) fn apply_box_zero_fold(func: &mut Function, fold: BoxZeroFold, zeroed
 
     batch_unlink_insts_clean(func, &fold.dead_insts);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::AllocZeroedFoldPass;
+    use super::*;
+    use crate::analysis::{AllocatorKind, classify_callee_allocator};
+    use crate::pipeline::{OptPipeline, OptPipelineConfig};
+    use wz_ir::{
+        CallingConv, ExternAction, InterpConfig, InterpError, InterpStatus, InterpValue,
+        Interpreter, Module, ModuleBuilder, ShadowMemory, Signature, verify_module,
+    };
+    use wz_target::{OptLevel, TargetSpec};
+
+    #[derive(Copy, Clone)]
+    enum ArcCase { Clean, OverlapStore, PreLoad }
+
+    fn mock_alloc_fill(mem: &mut ShadowMemory, args: &[InterpValue], fill: u8) -> Result<ExternAction, InterpError> {
+        let (sz, al) = (args[0].as_u64().unwrap() as usize, args[1].as_u64().unwrap() as u32);
+        Ok(ExternAction::Return(vec![InterpValue::Ptr(mem.alloc_external(&vec![fill; sz], al, true))]))
+    }
+    fn mock_alloc_uninit(m: &mut ShadowMemory, a: &[InterpValue]) -> Result<ExternAction, InterpError> { mock_alloc_fill(m, a, 0xA5) }
+    fn mock_alloc_zeroed(m: &mut ShadowMemory, a: &[InterpValue]) -> Result<ExternAction, InterpError> { mock_alloc_fill(m, a, 0x00) }
+
+    fn build_arc_module(case: ArcCase) -> (Module, FuncId, TargetSpec) {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let alloc_fid = mb.declare_extern(
+            "___rust_alloc",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![TypeId::PTR], CallingConv::C),
+        );
+        let oom_fid = mb.declare_extern(
+            "handle_alloc_error",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+        );
+        let fid = mb.declare_function("arc_new_shared", vec![], vec![TypeId::PTR], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(fid);
+            let s_data = b.create_slot(168, 8);
+            let (bb0, bb_oom, bb_ok) = (b.create_block(), b.create_block(), b.create_block());
+            b.switch_to_block(bb0);
+            let (sz, al) = (b.const_int(TypeId::I64, 184), b.const_int(TypeId::I64, 8));
+            let ptr = b.call(alloc_fid, &[sz, al], TypeId::PTR, None, None).unwrap();
+            let null = b.const_zero(TypeId::PTR);
+            let is_null = b.icmp(ICmpPred::Eq, ptr, null);
+            b.branch(is_null, bb_oom, bb_ok);
+            b.switch_to_block(bb_oom);
+            b.call(oom_fid, &[al, sz], TypeId::VOID, None, None);
+            b.unreachable();
+            b.switch_to_block(bb_ok);
+            let (c1, c8) = (b.const_int(TypeId::I64, 1), b.const_int(TypeId::I64, 8));
+            let (c16, c40) = (b.const_int(TypeId::I64, 16), b.const_int(TypeId::I64, 40));
+            let (c160, c168) = (b.const_int(TypeId::I64, 160), b.const_int(TypeId::I64, 168));
+            b.store(ptr, c1, 8);
+            let p_weak = b.ptr_offset(ptr, c8);
+            b.store(p_weak, c1, 8);
+            match case {
+                ArcCase::Clean => {}
+                ArcCase::OverlapStore => {
+                    let c20 = b.const_int(TypeId::I64, 20);
+                    let p20 = b.ptr_offset(ptr, c20);
+                    let v99 = b.const_int(TypeId::I32, 99);
+                    b.store(p20, v99, 4);
+                }
+                ArcCase::PreLoad => { let _ = b.load(ptr, TypeId::I64, 8); }
+            }
+            let (p_slot, z8) = (b.addr_of_slot(s_data), b.const_int(TypeId::I8, 0));
+            b.memset(p_slot, z8, c168, 8, false);
+            let v0 = b.const_int(TypeId::I64, 0x1122_3344_5566_7788);
+            let v1 = b.const_int(TypeId::I32, 0x5A5A_1234);
+            let v2 = b.const_int(TypeId::I64, 0xDEAD_BEEF_CAFE_BABE);
+            b.store(p_slot, v0, 8);
+            let ps40 = b.ptr_offset(p_slot, c40);
+            b.store(ps40, v1, 4);
+            let ps160 = b.ptr_offset(p_slot, c160);
+            b.store(ps160, v2, 8);
+            let p_data = b.ptr_offset(ptr, c16);
+            b.memcpy(p_data, p_slot, c168, 8, false);
+            b.ret(&[ptr]);
+            b.finish();
+        }
+        let m = mb.finish();
+        verify_module(&m).unwrap();
+        (m, fid, target)
+    }
+
+    fn run_fold(m: &mut Module, target: TargetSpec) {
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(AllocZeroedFoldPass);
+        pipe.run_module(m, None).unwrap();
+        verify_module(m).unwrap();
+    }
+
+    fn eval_arc_bytes(m: &Module, fid: FuncId) -> Vec<u8> {
+        let mut vm = Interpreter::new(m, InterpConfig::default());
+        vm.register_extern("___rust_alloc", mock_alloc_uninit);
+        vm.register_extern("___rust_alloc_zeroed", mock_alloc_zeroed);
+        let InterpStatus::Returned(vals) = vm.run(fid, &[]).unwrap().status else { panic!() };
+        let [InterpValue::Ptr(ptr)] = vals.as_slice() else { panic!() };
+        assert_eq!(ptr.offset, 0);
+        vm.memory().read_alloc_bytes(ptr.alloc.unwrap()).unwrap().to_vec()
+    }
+
+    fn calls_alloc_zeroed(m: &Module, fid: FuncId) -> bool {
+        m.defined_func(fid).unwrap().aux_calls.iter().any(|cd| {
+            matches!(cd.target, CallTarget::Direct(cid)
+                if classify_callee_allocator(m, cid) == Some(AllocatorKind::AllocZeroed))
+        })
+    }
+
+    #[test]
+    fn folds_arc_new_offset_payload_with_interpreter_parity() {
+        let (mut m, fid, target) = build_arc_module(ArcCase::Clean);
+        let orig = m.clone();
+        run_fold(&mut m, target);
+        let f = m.defined_func(fid).unwrap();
+        let has_bulk = (0..f.blocks.len()).any(|bi| {
+            f.block_insts(BlockId::from_usize(bi))
+                .any(|iid| matches!(f.insts[iid.index()].op, Opcode::Memcpy | Opcode::Memset))
+        });
+        assert!(!has_bulk, "Arc::new staging Memset/Memcpy must be eliminated");
+        assert!(calls_alloc_zeroed(&m, fid), "___rust_alloc must rewrite to ___rust_alloc_zeroed");
+        let before = eval_arc_bytes(&orig, fid);
+        let after = eval_arc_bytes(&m, fid);
+        assert_eq!(before.len(), 184);
+        assert_eq!(after, before, "184B ArcInner bytes must match bit-for-bit");
+        assert_eq!(u64::from_le_bytes(after[0..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(after[8..16].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(after[16..24].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(u32::from_le_bytes(after[56..60].try_into().unwrap()), 0x5A5A_1234);
+        assert_eq!(u64::from_le_bytes(after[176..184].try_into().unwrap()), 0xDEAD_BEEF_CAFE_BABE);
+    }
+
+    #[test]
+    fn rejects_offset_payload_on_overlapping_store_or_pre_memcpy_load() {
+        for case in [ArcCase::OverlapStore, ArcCase::PreLoad] {
+            let (mut m, fid, target) = build_arc_module(case);
+            run_fold(&mut m, target);
+            let f = m.defined_func(fid).unwrap();
+            let has_memcpy = (0..f.blocks.len()).any(|bi| {
+                f.block_insts(BlockId::from_usize(bi))
+                    .any(|iid| f.insts[iid.index()].op == Opcode::Memcpy)
+            });
+            assert!(has_memcpy, "unsafe Arc::new pattern must preserve Memcpy");
+            assert!(!calls_alloc_zeroed(&m, fid), "unsafe Arc::new pattern must not fold");
+        }
+    }
 }

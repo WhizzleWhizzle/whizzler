@@ -584,8 +584,8 @@ fn unsigned_value_bounds(
     let mut lo = 0u128;
     let mut hi = max_u;
     if let Some(&(_, vr)) = func.value_ranges.iter().find(|&&(v, _)| v == key) {
-        let rlo = mask_bits(u128::from(vr.lo), bits);
-        let rhi = mask_bits(u128::from(vr.hi), bits);
+        let rlo = mask_bits(vr.lo, bits);
+        let rhi = mask_bits(vr.hi, bits);
         if rlo <= rhi {
             lo = lo.max(rlo);
             hi = hi.min(rhi);

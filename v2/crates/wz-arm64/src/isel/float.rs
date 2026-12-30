@@ -276,13 +276,17 @@ impl Lower<'_> {
         d
     }
 
-    pub(super) fn fuse_div_source(&mut self, bb: BlockId, inst: &Inst) {
+    pub(super) fn fuse_scale_source(&mut self, bb: BlockId, inst: &Inst) {
         if let Some((sqrt_v, _, _)) = self.match_fast_fdiv_sqrt(bb, inst) {
             self.fused[sqrt_v.index()] = true;
         } else if let &[x, k] = self.f.inst_raw_operands(inst) {
             let (v, c) = (ValueId::new(x), ValueId::new(k));
-            if self.scaled_integer(bb, v, c).is_some() {
+            if self.scaled_integer(bb, v, c, inst.op).is_some() {
                 self.fused[v.index()] = true;
+            } else if inst.op == Opcode::FMul
+                && self.scaled_integer(bb, c, v, inst.op).is_some()
+            {
+                self.fused[c.index()] = true;
             }
         }
     }
@@ -290,7 +294,13 @@ impl Lower<'_> {
     // A positive binary scale commutes with rounding. For integer widths
     // up to 64, the converted nonzero values and their scaled results are
     // normal and finite in both f32 and f64, even with 64 fractional bits.
-    fn scaled_integer(&self, bb: BlockId, v: ValueId, k: ValueId) -> Option<(bool, ValueId, u8)> {
+    fn scaled_integer(
+        &self,
+        bb: BlockId,
+        v: ValueId,
+        k: ValueId,
+        op: Opcode,
+    ) -> Option<(bool, ValueId, u8)> {
         if self.uses[v.index()] != 1 || !self.in_block(v, bb) {
             return None;
         }
@@ -304,6 +314,11 @@ impl Lower<'_> {
             return None;
         }
         let (size, bits) = self.ir_const_float_bits(k)?;
+        let bits = if op == Opcode::FMul {
+            exact_reciprocal(size, bits)?
+        } else {
+            bits
+        };
         let (shift, bias) = match size {
             FpSize::D => (52, 1023),
             FpSize::S => (23, 127),
@@ -342,6 +357,35 @@ impl Lower<'_> {
             }
             return self.lower_vec_fbinop(op, a, b, res);
         }
+        if op == Opcode::FAdd && self.is_fused(a) && self.lower_dot_pair(res)? {
+            return Ok(());
+        }
+        // A rounded square is +0, positive, or already a quiet NaN.
+        if op == Opcode::FAdd
+            && self.ty(a) == TypeId::F64
+            && self.ir_const_float_bits(a) == Some((FpSize::D, 0))
+            && let Some(lane) = self.def_inst(b)
+            && lane.op == Opcode::VecExtractLane
+            && let &[vec] = self.f.inst_raw_operands(lane)
+            && let Some(sq) = self.def_inst(ValueId::new(vec))
+            && sq.op == Opcode::FMul
+            && let &[x, y] = self.f.inst_raw_operands(sq)
+            && x == y
+        {
+            let r = self.reg(b)?;
+            self.set1(res, r);
+            return Ok(());
+        }
+        if op == Opcode::FMul {
+            for (v, k) in [(a, b), (b, a)] {
+                if self.is_fused(v)
+                    && let Some((signed, src, frac)) =
+                        self.scaled_integer(self.cur_ir(), v, k, op)
+                {
+                    return self.emit_int_conversion(signed, src, res, frac);
+                }
+            }
+        }
         let orig_size = fp_size(self.ty(a))?;
         // IEEE-754 bit-exact strength reduction: `2.0 * x == x + x` (all values & rounding modes).
         if op == Opcode::FMul {
@@ -379,7 +423,9 @@ impl Lower<'_> {
             }
         }
         if op == Opcode::FDiv && matches!(orig_size, FpSize::S | FpSize::D) {
-            if self.is_fused(a) && let Some((signed, src, frac)) = self.scaled_integer(self.cur_ir(), a, b) {
+            if self.is_fused(a)
+                && let Some((signed, src, frac)) = self.scaled_integer(self.cur_ir(), a, b, op)
+            {
                 return self.emit_int_conversion(signed, src, res, frac);
             }
             // 1. Exact IEEE-754 power-of-2 division `a / (±2^k) -> a * (±2^-k)` (strict-safe).

@@ -14,9 +14,11 @@ use wz_ir::{
 #[path = "fp_loops/aligned_groups.rs"]
 mod aligned_groups;
 #[path = "fp_loops/arg_extrema.rs"]
-mod arg_extrema;
+pub(crate) mod arg_extrema;
 #[path = "fp_loops/argmin_unroll.rs"]
 mod argmin_unroll;
+#[path = "fp_loops/barycentric.rs"]
+mod barycentric;
 #[path = "fp_loops/best_key.rs"]
 mod best_key;
 #[path = "fp_loops/bit_iters.rs"]
@@ -31,6 +33,8 @@ mod carry_array;
 mod carry_slot;
 #[path = "fp_loops/compact.rs"]
 mod compact;
+#[path = "fp_loops/cond_skip.rs"]
+mod cond_skip;
 #[path = "fp_loops/conditions.rs"]
 mod conditions;
 #[path = "fp_loops/copy.rs"]
@@ -54,6 +58,10 @@ mod escape;
 mod excluded;
 #[path = "fp_loops/extrema_chain.rs"]
 mod extrema_chain;
+#[path = "fp_loops/f64_map_vec.rs"]
+mod f64_map_vec;
+#[path = "fp_loops/fdiv_v256.rs"]
+mod fdiv_v256;
 #[path = "fp_loops/fields.rs"]
 mod fields;
 #[path = "fp_loops/filtered.rs"]
@@ -62,14 +70,20 @@ mod filtered;
 mod fraction;
 #[path = "fp_loops/guards.rs"]
 mod guards;
+#[path = "fp_loops/insert_shift.rs"]
+mod insert_shift;
 #[path = "fp_loops/latch_iv.rs"]
 mod latch_iv;
+#[path = "fp_loops/lca_hoist.rs"]
+mod lca_hoist;
 #[path = "fp_loops/limit.rs"]
 mod limit;
 #[path = "fp_loops/masked_fold.rs"]
 mod masked_fold;
 #[path = "fp_loops/masked_sum.rs"]
 mod masked_sum;
+#[path = "fp_loops/mod_add_vec.rs"]
+mod mod_add_vec;
 #[path = "fp_loops/neighbors.rs"]
 mod neighbors;
 #[path = "fp_loops/nested.rs"]
@@ -90,8 +104,12 @@ mod probe;
 mod quotient;
 #[path = "fp_loops/rare_extremum.rs"]
 mod rare_extremum;
+#[path = "fp_loops/raster_vec.rs"]
+mod raster_vec;
 #[path = "fp_loops/recurrence.rs"]
 mod recurrence;
+#[path = "fp_loops/relax_ifconv.rs"]
+mod relax_ifconv;
 #[path = "fp_loops/remat.rs"]
 mod remat;
 #[path = "fp_loops/residue.rs"]
@@ -128,6 +146,8 @@ mod strict_vec;
 mod strided_extrema;
 #[path = "fp_loops/transitions.rs"]
 mod transitions;
+#[path = "fp_loops/wavefront.rs"]
+pub(crate) mod wavefront;
 #[path = "fp_loops/windows.rs"]
 mod windows;
 #[path = "fp_loops/wrapped_rows.rs"]
@@ -141,16 +161,29 @@ fn has_hw_fma(target: wz_target::TargetSpec) -> bool {
     }
 }
 
-/// Returns true if `f` contains a strict binary64 `FDiv` by `2^k ± 1` eligible for exact FMA
-/// rewriting when compiled for `x86-64-v3` (hardware FMA3).
+/// Returns true if `f` contains a candidate eligible for `x86-64-v3` post-SLP rewrites
+/// (FMA3 exact `FDiv`, AVX2 4-wide affine rasterization, or AVX2 4-wide band-skip probing).
 pub(crate) fn has_fma_fdiv_candidate(f: &Function) -> bool {
-    fraction::has_candidate(f)
+    fraction::has_candidate(f) || raster_vec::has_candidate(f) || cond_skip::has_candidate(f)
 }
 
-/// Runs FMA3-dependent exact reciprocal rewriting (`x / (2^k ± 1)`) on a cloned `.__wz_v3`
-/// function. Avoids CFG-splitting rewrites here because LICM/block-layout have already run.
-pub(crate) fn run_v3_fma_opts(f: &mut Function, _cfg: &OptPipelineConfig) -> bool {
-    fraction::run(f)
+/// Runs `x86-64-v3`-specific post-SLP rewrites on a cloned `.__wz_v3` (or static-AVX2)
+/// function: FMA3 exact reciprocals, `V256_F64` paired constant `FDiv`s, 4-wide Gauss-Seidel
+/// anti-diagonal wavefronts, 4-wide affine rasterization, 4-wide band-skip probing, and
+/// 8-wide strided 2D distance batch probing.
+pub(crate) fn run_v3_fma_opts(
+    f: &mut Function,
+    module: Option<&Module>,
+    cfg: &OptPipelineConfig,
+) -> bool {
+    let mut changed = fraction::run(f);
+    changed |= f64_map_vec::run(f);
+    changed |= fdiv_v256::run(f);
+    changed |= wavefront::run(f);
+    changed |= raster_vec::run(f);
+    changed |= cond_skip::run(f);
+    changed |= distance::scan_strided::run_on_function(f, module, cfg);
+    changed
 }
 
 pub(crate) struct FpLoops;
@@ -319,6 +352,11 @@ impl FunctionPass for FpLoops {
                 preserved = PreservedAnalyses::NONE;
             }
         }
+        if f.insts.iter().any(|i| i.op == Opcode::SRem) && srem_dispatch::fold_guards(f, analyses) {
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+            preserved = PreservedAnalyses::NONE;
+        }
         if cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.iter().any(|i| i.op == Opcode::FDiv)
         {
@@ -358,7 +396,12 @@ impl FunctionPass for FpLoops {
         if conditions::run(f, module, analyses.cfg(f).rpo(), allow_wrapping_incr) {
             preserved = PreservedAnalyses::NONE;
         }
-        let sunk = latch_iv::run(f, module, analyses);
+        let sunk = latch_iv::run(
+            f,
+            module,
+            analyses,
+            cfg.target.target.arch == wz_target::Arch::X86_64,
+        );
         if f.insts
             .iter()
             .any(|i| matches!(i.op, Opcode::Neg | Opcode::Sub))
@@ -389,7 +432,7 @@ impl FunctionPass for FpLoops {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             for lp in &loops.loops {
                 let tier = tiers.tier(lp.header);
-                if lp.blocks.len() == 2
+                if matches!(lp.blocks.len(), 1 | 2)
                     && tier == crate::Tier::Hot
                     && arg_extrema::run(f, graph, lp).is_some()
                 {
@@ -473,11 +516,27 @@ impl FunctionPass for FpLoops {
                     f.recompute_cfg();
                     return Ok(PreservedAnalyses::NONE);
                 }
+                if lp.blocks.len() <= 2
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && cfg.target.target.max_simd_width().bytes() >= 16
+                    && mod_add_vec::run(f, module, graph, lp, cfg.target.target.arch).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if lp.blocks.len() == 2
                     && lp.children.is_empty()
                     && tiers.tier(lp.header) == crate::Tier::Hot
                     && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
-                    && scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                    && (scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                        || insert_shift::run(f, module, graph, lp, cfg.target.target.arch)
+                            .is_some()
+                        || (cfg.target.target.max_simd_width().bytes() >= 16
+                            && barycentric::run(f, module, graph, lp, cfg.target.target.arch)
+                                .is_some()))
                 {
                     f.recompute_cfg();
                     analyses.invalidate(PreservedAnalyses::NONE);
@@ -501,6 +560,7 @@ impl FunctionPass for FpLoops {
                     continue;
                 }
                 if conditions::opposite_signs(f, graph, lp).is_some()
+                    || relax_ifconv::run(f, module, graph, lp).is_some()
                     || scan::forward(f, graph, lp).is_some()
                     || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                         && (arg_extrema::neighbors(f, graph, lp).is_some()
@@ -570,6 +630,9 @@ impl FunctionPass for FpLoops {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
+        }
+        if lca_hoist::run(f, analyses) {
+            preserved = PreservedAnalyses::NONE;
         }
         if crate::passes::instcombine_pred::instcombine_range::fold_dom_nonneg_srem_sdiv_to_unsigned(f) {
             preserved = PreservedAnalyses::NONE;
@@ -678,14 +741,29 @@ impl FpLoops {
             changed |= residue::run(f, graph, loops);
             changed |= offset_rem::run(f, analyses.cfg(f).rpo());
             let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if cfg.target.target.arch == wz_target::Arch::AArch64 {
+                let mut uses = None;
+                changed |= loops.loops.iter().any(|lp| {
+                    lp.children.is_empty()
+                        && lp.parent.is_some()
+                        && (3..=32).contains(&lp.blocks.len())
+                        && tiers.tier(lp.header) == crate::Tier::Hot
+                        && distance::stride_three(f, lp, &mut uses).is_some()
+                });
+            }
             for lp in &loops.loops {
                 if lp.children.is_empty() && tiers.tier(lp.header) == crate::Tier::Hot {
                     changed |= offset_rem::counted(f, lp).unwrap_or(false);
                 }
             }
+            changed |= offset_rem::pow2_phi_srem(f, loops);
             changed |= srem_dispatch::run(f, analyses);
             let (graph, _, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
-            changed |= guards::dispatch(f, graph, tiers);
+            if guards::dispatch(f, graph, tiers) {
+                changed = true;
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+            let graph = analyses.cfg(f);
             changed |= offset_rem::indices(f, graph);
         }
         if f.blocks.len() >= 7
@@ -1012,7 +1090,15 @@ impl FpLoops {
             }
             if lp.blocks.len() == 4
                 && allow_loop_expansion(cfg.level, crate::Tier::Hot, 64, 128)
-                && distance::scan::transform(f, graph, lp)
+                && (distance::scan::transform(f, graph, lp)
+                    || (cfg.target.target.max_simd_width().bytes() >= 16
+                        && distance::scan_strided::transform(
+                            f,
+                            module,
+                            graph,
+                            lp,
+                            cfg.target.target.arch,
+                        )))
             {
                 return Ok(PreservedAnalyses::NONE);
             }

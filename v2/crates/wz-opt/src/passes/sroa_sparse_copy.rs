@@ -270,7 +270,7 @@ pub(super) fn forward_same_block_small_memcpy_to_load(
             let new_align = if delta == 0 {
                 mc_align
             } else {
-                ((delta & delta.wrapping_neg()) as u32).min(mc_align).max(1)
+                (delta.isolate_lowest_one() as u32).min(mc_align).max(1)
             };
             rewrites.push((ld_iid, src, delta, new_align));
         }
@@ -501,11 +501,11 @@ pub(super) fn forward_same_block_memcpy_chain(
                             break;
                         }
                     }
-                    Opcode::LifetimeStart | Opcode::LifetimeEnd => {
-                        if ops.first().copied() == Some(s1_info.slot.raw()) {
-                            src_clean = false;
-                            break;
-                        }
+                    Opcode::LifetimeStart | Opcode::LifetimeEnd
+                        if ops.first().copied() == Some(s1_info.slot.raw()) =>
+                    {
+                        src_clean = false;
+                        break;
                     }
                     _ => {}
                 }
@@ -518,7 +518,7 @@ pub(super) fn forward_same_block_memcpy_chain(
             let delta_align = if delta == 0 {
                 align1
             } else {
-                ((delta & delta.wrapping_neg()) as u32).min(align1).max(1)
+                (delta.isolate_lowest_one() as u32).min(align1).max(1)
             };
             let new_align = delta_align.min(align2).max(1);
             seen_mc2.insert(mc2);
@@ -694,6 +694,7 @@ pub(super) fn narrow_lifetime_sparse_slot_memcpys(
 
     let cfg = CfgInfo::compute(func);
     let dom = analyses.dom_tree(func);
+    #[allow(clippy::type_complexity)]
     let mut rewrites: Vec<(InstId, ValueId, ValueId, u32, Vec<(u64, u64)>)> = Vec::new();
 
     for (mc_iid, mc_bb, src_slot, dst, src, copy_len, align) in cands {
@@ -820,7 +821,7 @@ pub(super) fn narrow_lifetime_sparse_slot_memcpys(
             let chunk_align = if lo == 0 {
                 align
             } else {
-                let lowbit = lo & lo.wrapping_neg();
+                let lowbit = lo.isolate_lowest_one();
                 (lowbit as u32).min(align).max(1)
             };
             let dp = if lo == 0 {
@@ -958,14 +959,11 @@ pub(super) fn forward_into_escaped_slot_subslice(
     if num_slots < 2 {
         return false;
     }
-
     let trace_slot_const_off = |mut p: ValueId| -> Option<(SlotId, i128)> {
         let mut off: i128 = 0;
         for _ in 0..8 {
             let meta = func.value_meta(p)?;
-            if meta.flags.contains(ValueFlags::IS_PARAM) {
-                return None;
-            }
+            if meta.flags.contains(ValueFlags::IS_PARAM) { return None; }
             let inst = func.insts.get(meta.def as usize)?;
             let ops = func.inst_raw_operands(inst);
             match inst.op {
@@ -973,18 +971,11 @@ pub(super) fn forward_into_escaped_slot_subslice(
                     let s = SlotId::new(ops[0]);
                     return (s.index() < num_slots).then_some((s, off));
                 }
-                Opcode::Bitcast if !ops.is_empty() => {
-                    p = ValueId::new(ops[0]);
-                }
+                Opcode::Bitcast if !ops.is_empty() => p = ValueId::new(ops[0]),
                 Opcode::PtrOffset if ops.len() >= 2 => {
                     let (c, w) = const_int_of(func, ValueId::new(ops[1]))?;
-                    let signed = if w == 0 || w >= 128 {
-                        c as i128
-                    } else {
-                        let sh = 128 - u32::from(w);
-                        ((c << sh) as i128) >> sh
-                    };
-                    off = off.checked_add(signed)?;
+                    let sh = if w == 0 || w >= 128 { 0 } else { 128 - u32::from(w) };
+                    off = off.checked_add(((c << sh) as i128) >> sh)?;
                     p = ValueId::new(ops[0]);
                 }
                 _ => return None,
@@ -1106,15 +1097,39 @@ pub(super) fn forward_into_escaped_slot_subslice(
             continue;
         }
 
+        // `dst_slot` cannot be read by an unknown `Load` in `[first_src_pos, mc_pos)` if its
+        // lifetime starts in `mc_bb` at `<= first_src_pos` and never escapes before `mc_pos`.
+        let mut saw_ls = false;
+        let mut dst_esc = false;
+        for (idx, id) in func.block_insts(mc_bb).enumerate().take(mc_pos) {
+            let mi = &func.insts[id.index()];
+            let mops = func.inst_raw_operands(mi);
+            if mi.op == Opcode::LifetimeStart && mops.first() == Some(&dst_slot.raw()) && idx <= first_src_pos {
+                saw_ls = true;
+                dst_esc = false;
+            } else if saw_ls {
+                let is_dst = |v: ValueId| matches!(trace_ptr_root(func, v), Some(PtrRoot::Slot(s)) if s == dst_slot);
+                let bad = match mi.op {
+                    Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::Bitcast | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd | Opcode::Load | Opcode::Memset | Opcode::Memcpy | Opcode::Memmove => false,
+                    Opcode::Store if mops.len() >= 2 => is_dst(ValueId::new(mops[1])),
+                    _ => { let mut u = false; for_each_inst_value_use(func, mi, |v| u |= is_dst(v)); u }
+                };
+                if bad { dst_esc = true; break; }
+            }
+        }
+        let dst_fresh_nonescaped_before_mc = saw_ls && !dst_esc;
+
         // Require zero calls/traps/atomics/inline-asm in `[first_src_pos, mc_pos)` and require
         // every memory operand in `[first_src_pos, mc_pos)` to trace directly to `Param`, `Global`,
-        // or a distinct local `Slot(s != dst_slot)`.
+        // or a distinct local `Slot(s != dst_slot)` (allowing unknown `Load`s when `dst_slot`
+        // has not escaped before `mc_pos`).
         let mut span_safe = true;
-        let ptr_disjoint_from_dst = |p: ValueId| -> bool {
+        let ptr_disjoint_from_dst = |p: ValueId, is_load: bool| -> bool {
             match trace_ptr_root(func, p) {
                 Some(PtrRoot::Param | PtrRoot::Global) => true,
                 Some(PtrRoot::Slot(s)) => s != dst_slot,
-                None => false,
+                None => is_load && dst_fresh_nonescaped_before_mc,
             }
         };
         for (idx, id) in func.block_insts(mc_bb).enumerate() {
@@ -1142,23 +1157,31 @@ pub(super) fn forward_into_escaped_slot_subslice(
                     span_safe = false;
                     break;
                 }
-                Opcode::Load | Opcode::Store | Opcode::Memset => {
+                Opcode::Load => {
                     if !mops
                         .first()
-                        .is_some_and(|&r| ptr_disjoint_from_dst(ValueId::new(r)))
+                        .is_some_and(|&r| ptr_disjoint_from_dst(ValueId::new(r), true))
                     {
                         span_safe = false;
                         break;
                     }
                 }
-                Opcode::Memcpy | Opcode::Memmove => {
-                    if mops.len() < 2
-                        || !ptr_disjoint_from_dst(ValueId::new(mops[0]))
-                        || !ptr_disjoint_from_dst(ValueId::new(mops[1]))
+                Opcode::Store | Opcode::Memset => {
+                    if !mops
+                        .first()
+                        .is_some_and(|&r| ptr_disjoint_from_dst(ValueId::new(r), false))
                     {
                         span_safe = false;
                         break;
                     }
+                }
+                Opcode::Memcpy | Opcode::Memmove
+                    if mops.len() < 2
+                        || !ptr_disjoint_from_dst(ValueId::new(mops[0]), false)
+                        || !ptr_disjoint_from_dst(ValueId::new(mops[1]), true) =>
+                {
+                    span_safe = false;
+                    break;
                 }
                 _ => {}
             }
@@ -1214,6 +1237,126 @@ pub(super) fn forward_into_escaped_slot_subslice(
     }
     batch_unlink_insts_clean(func, &dead_addrs);
     strip_slot_lifetimes(func, &[src_slot, dst_slot]);
+    true
+}
+
+pub(super) fn is_mem_barrier_op(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Call | Opcode::IndirectCall | Opcode::TailCall | Opcode::Invoke | Opcode::InlineAsm
+            | Opcode::InlineAsmBr | Opcode::SveOp | Opcode::WasmSimd | Opcode::MemGrow
+            | Opcode::AtomicLoad | Opcode::AtomicStore | Opcode::AtomicRmw | Opcode::AtomicCmpXchg
+            | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::Fence | Opcode::VecMaskedLoad
+            | Opcode::VecMaskedStore | Opcode::VaStart | Opcode::Trap | Opcode::Unreachable
+            | Opcode::Return | Opcode::Resume | Opcode::CatchRet | Opcode::CleanupRet
+    ) || op.is_eh_pad()
+}
+
+fn forwardable_store_bytes(ty: TypeId) -> Option<u64> {
+    if let Some((w, _, _)) = ty.vec_info() {
+        return (w.bytes() == 16).then_some(16);
+    }
+    match ty {
+        TypeId::I128 | TypeId::F128 => Some(16),
+        TypeId::I64 | TypeId::F64 => Some(8),
+        TypeId::I32 | TypeId::F32 => Some(4),
+        TypeId::I16 | TypeId::F16 => Some(2),
+        TypeId::I8 => Some(1),
+        _ => None,
+    }
+}
+
+/// Forwards same-block `Store(slot + off, val); ...; Memcpy(dst, slot + off, N, align A)`
+/// directly to `Store(dst, val, align A)` when `N` matches `val`'s exact byte width
+/// (`1/2/4/8/16`, including `V128_*` and `I128`) and `slot[off..off+N]` is unmodified in between.
+pub(super) fn forward_same_block_store_to_memcpy(
+    func: &mut Function,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+) -> bool {
+    #[allow(clippy::type_complexity)]
+    let mut mcs_by_bb: FxHashMap<BlockId, Vec<(InstId, ValueId, SlotPtrInfo, u64, u32)>> = FxHashMap::default();
+    let mut blocks_with_store: FxHashSet<BlockId> = FxHashSet::default();
+    for &iid in live_insts {
+        let bb = func.inst_links[iid.index()].block;
+        if !bb.is_valid() { continue; }
+        let inst = func.insts[iid.index()];
+        let ops = func.inst_raw_operands(&inst);
+        if inst.op == Opcode::Store && !inst.flags.contains(InstFlags::VOLATILE) && ops.len() >= 2 {
+            if let Some(&di) = ptr_map.get(&ValueId::new(ops[0]))
+                && di.offset >= 0 && escapes[di.slot.index()] == EscapeKind::NoEscape
+                && !base_dq[di.slot.index()] && !func.slots[di.slot.index()].scalable
+            {
+                blocks_with_store.insert(bb);
+            }
+        } else if inst.op == Opcode::Memcpy && !inst.flags.contains(InstFlags::VOLATILE) && ops.len() >= 4 {
+            let (dst, src) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            if let Some(&si) = ptr_map.get(&src)
+                && si.offset >= 0 && escapes[si.slot.index()] == EscapeKind::NoEscape
+                && !base_dq[si.slot.index()] && !func.slots[si.slot.index()].scalable
+                && ptr_map.get(&dst).is_none_or(|di| di.slot != si.slot)
+                && let Some((len, _)) = const_int_of(func, ValueId::new(ops[2]))
+                && matches!(len, 1 | 2 | 4 | 8 | 16)
+            {
+                mcs_by_bb.entry(bb).or_default().push((iid, dst, si, len as u64, ops[3].max(1)));
+            }
+        }
+    }
+    if blocks_with_store.is_empty() || mcs_by_bb.is_empty() { return false; }
+    let mut rewrites: Vec<(InstId, ValueId, ValueId, u32)> = Vec::new();
+    for (bb, mcs) in mcs_by_bb {
+        if !blocks_with_store.contains(&bb) { continue; }
+        let bb_insts: Vec<InstId> = func.block_insts(bb).collect();
+        let pos_of: FxHashMap<InstId, usize> = bb_insts.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        for (mc_iid, dst, si, len, mc_align) in mcs {
+            let Some(&mc_pos) = pos_of.get(&mc_iid) else { continue };
+            let (mc_lo, mc_hi) = (si.offset as u64, (si.offset as u64).saturating_add(len));
+            for idx in (0..mc_pos).rev() {
+                let inst = func.insts[bb_insts[idx].index()];
+                let ops = func.inst_raw_operands(&inst);
+                if is_mem_barrier_op(inst.op) { break; }
+                match inst.op {
+                    Opcode::Store if ops.len() >= 2 => {
+                        if let Some(&di) = ptr_map.get(&ValueId::new(ops[0])) && di.slot == si.slot {
+                            let val = ValueId::new(ops[1]);
+                            let ty = func.value_type(val);
+                            let wsz = ty.and_then(|t| t.byte_size(8)).map_or(0, u64::from);
+                            if di.offset < 0 || wsz == 0 { break; }
+                            let (lo, hi) = (di.offset as u64, (di.offset as u64).saturating_add(wsz));
+                            if !inst.flags.contains(InstFlags::VOLATILE) && lo == mc_lo && hi == mc_hi
+                                && ty.and_then(forwardable_store_bytes) == Some(len)
+                            {
+                                rewrites.push((mc_iid, dst, val, mc_align));
+                                break;
+                            }
+                            if lo < mc_hi && mc_lo < hi { break; }
+                        }
+                    }
+                    Opcode::Memcpy | Opcode::Memmove | Opcode::Memset if !ops.is_empty() => {
+                        if ptr_map.get(&ValueId::new(ops[0])).is_some_and(|di| di.slot == si.slot) { break; }
+                    }
+                    Opcode::LifetimeStart | Opcode::LifetimeEnd
+                        if ops.first().copied() == Some(si.slot.raw()) =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if rewrites.is_empty() { return false; }
+    let mut dead_mcs = Vec::with_capacity(rewrites.len());
+    for (mc_iid, dst, val, mc_align) in rewrites {
+        let (ss, sl) = func.push_operands(&[dst.raw(), val.raw(), mc_align]);
+        func.insert_inst_before(mc_iid, Inst {
+            op: Opcode::Store, flags: InstFlags::NONE, aux: 0, ops_start: ss, ops_len: sl, result: ValueId::INVALID,
+        });
+        dead_mcs.push(mc_iid);
+    }
+    batch_unlink_insts_clean(func, &dead_mcs);
     true
 }
 
@@ -1669,5 +1812,175 @@ mod tests {
             let result = b.select(is_same, zero, b.param(0));
             b.ret(&[result]);
         });
+    }
+
+    #[test]
+    fn elides_cross_block_moved_arg_memcpy_and_rejects_intervening_aliasing_store() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let build = |with_alias_store: bool| {
+            let mut mb = ModuleBuilder::new(target);
+            let consume = mb.declare_function(
+                "consume_256",
+                vec![TypeId::PTR],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut b = mb.build_function(consume);
+                let p = b.param(0);
+                let bb = b.create_block();
+                b.switch_to_block(bb);
+                let c8 = b.const_int(TypeId::I64, 8);
+                let v0 = b.load(p, TypeId::I64, 8);
+                let p8 = b.ptr_offset(p, c8);
+                let v1 = b.load(p8, TypeId::I64, 8);
+                let s = b.add(v0, v1);
+                b.ret(&[s]);
+                b.finish();
+            }
+            let fid = mb.declare_function(
+                "cross_block_move",
+                vec![TypeId::PTR, TypeId::I1, TypeId::PTR, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut b = mb.build_function(fid);
+                let (init_p, flag, ext_p, x) = (b.param(0), b.param(1), b.param(2), b.param(3));
+                let src = b.create_slot(256, 8);
+                let arg = b.create_slot(256, 8);
+                let bb0 = b.create_block();
+                let bb1 = b.create_block();
+                let bb2 = b.create_block();
+                b.switch_to_block(bb0);
+                let sp = b.addr_of_slot(src);
+                let ap = b.addr_of_slot(arg);
+                let c256 = b.const_int(TypeId::I64, 256);
+                b.memcpy(sp, init_p, c256, 8, false);
+                b.jump(bb1);
+                b.switch_to_block(bb1);
+                b.memcpy(ap, sp, c256, 8, false);
+                if with_alias_store {
+                    b.store(ext_p, x, 8);
+                }
+                b.branch(flag, bb2, bb2);
+                b.switch_to_block(bb2);
+                let r = b.call(consume, &[ap], TypeId::I64, None, None).unwrap();
+                b.ret(&[r]);
+                b.finish();
+            }
+            (mb.finish(), fid)
+        };
+
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        // Positive: cross-block moved-arg Memcpy is eliminated (only init_p -> src remains).
+        let (orig_ok, fid_ok) = build(false);
+        verify_module(&orig_ok).unwrap();
+        let mut opt_ok = orig_ok.clone();
+        let mut pipe = OptPipeline::empty(cfg.clone());
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt_ok, None).unwrap();
+        verify_module(&opt_ok).unwrap();
+        let f_ok = opt_ok.defined_func(fid_ok).unwrap();
+        let mc_ok = (0..f_ok.blocks.len())
+            .flat_map(|bi| f_ok.block_insts(BlockId::from_usize(bi)))
+            .filter(|&i| f_ok.insts[i.index()].op == Opcode::Memcpy)
+            .count();
+        assert_eq!(mc_ok, 1, "cross-block moved-arg 256B Memcpy must be elided (leaving only init copy)");
+        let init_buf: Vec<u8> = (0..=255u8).collect();
+        let run = |m: &wz_ir::Module, fid: wz_ir::FuncId| {
+            let mut interp = wz_ir::Interpreter::new(m, InterpConfig::default());
+            let ip = interp.memory_mut().alloc_external(&init_buf, 8, false);
+            let ep = interp.memory_mut().alloc_external(&[0u8; 8], 8, true);
+            let res = interp.run(fid, &[
+                InterpValue::Ptr(ip), InterpValue::bool_val(true),
+                InterpValue::Ptr(ep), InterpValue::i64(77),
+            ]).unwrap();
+            (res.status, res.memory_digest)
+        };
+        assert_eq!(run(&opt_ok, fid_ok), run(&orig_ok, fid_ok));
+
+        // Negative: intervening unknown Store blocks cross-block move elision (both copies stay).
+        let (orig_bad, fid_bad) = build(true);
+        verify_module(&orig_bad).unwrap();
+        let mut opt_bad = orig_bad.clone();
+        let mut pipe2 = OptPipeline::empty(cfg);
+        pipe2.add_function_pass(SroaMem2RegPass);
+        pipe2.run_module(&mut opt_bad, None).unwrap();
+        verify_module(&opt_bad).unwrap();
+        let f_bad = opt_bad.defined_func(fid_bad).unwrap();
+        let mc_bad = (0..f_bad.blocks.len())
+            .flat_map(|bi| f_bad.block_insts(BlockId::from_usize(bi)))
+            .filter(|&i| f_bad.insts[i.index()].op == Opcode::Memcpy)
+            .count();
+        assert_eq!(mc_bad, 2, "intervening unknown store must block cross-block move elision");
+        assert_eq!(run(&opt_bad, fid_bad), run(&orig_bad, fid_bad));
+    }
+
+    #[test]
+    fn forwards_v128_store_to_16b_memcpy_directly() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "uuid_v128_store_mc",
+            vec![TypeId::PTR, TypeId::I1, TypeId::I64],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let (dst, fast, fallback) = (b.param(0), b.param(1), b.param(2));
+            let slot = b.create_slot(16, 16);
+            let [bb0, bb_fast, bb_slow] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(bb0);
+            b.branch(fast, bb_fast, bb_slow);
+            b.switch_to_block(bb_fast);
+            let sp = b.addr_of_slot(slot);
+            let v = b.const_vec(TypeId::V128_I8, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+            let c16 = b.const_int(TypeId::I64, 16);
+            b.store(sp, v, 16);
+            b.memcpy(dst, sp, c16, 1, false);
+            b.ret(&[]);
+            b.switch_to_block(bb_slow);
+            let sp2 = b.addr_of_slot(slot);
+            let c8 = b.const_int(TypeId::I64, 8);
+            b.store(sp2, fallback, 8);
+            let sp2_8 = b.ptr_offset(sp2, c8);
+            b.store(sp2_8, fallback, 8);
+            b.ret(&[]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_function_pass(SroaMem2RegPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+        let f = opt.defined_func(fid).unwrap();
+        let has_mc = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .any(|i| f.insts[i.index()].op == Opcode::Memcpy);
+        assert!(!has_mc, "V128 Store + 16B Memcpy must forward directly to V128 Store");
+        let has_v128_dst_store = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .any(|i| {
+                let inst = f.insts[i.index()];
+                let ops = f.inst_raw_operands(&inst);
+                inst.op == Opcode::Store && ops.first().copied() == Some(f.params[0].raw())
+                    && f.value_type(wz_ir::ValueId::new(ops[1])) == Some(TypeId::V128_I8)
+            });
+        assert!(has_v128_dst_store, "dst must receive direct V128_I8 Store");
+        let run = |m: &wz_ir::Module, fast: bool| {
+            let mut interp = wz_ir::Interpreter::new(m, InterpConfig::default());
+            let dp = interp.memory_mut().alloc_external(&[0u8; 16], 1, true);
+            let r = interp.run(fid, &[InterpValue::Ptr(dp), InterpValue::bool_val(fast), InterpValue::i64(42)]).unwrap();
+            (r.status, r.memory_digest)
+        };
+        assert_eq!(run(&opt, true), run(&orig, true));
+        assert_eq!(run(&opt, false), run(&orig, false));
     }
 }

@@ -440,6 +440,30 @@ fn try_parse_int_neon(
                 }
                 return Some(raw_step(enc_rd_rn_rm(0x0e20_e000, rd, rn, rm)));
             }
+            "pmull2" => {
+                if let Some((reg, arr)) = ops[0].trim().split_once('.')
+                    && arr.eq_ignore_ascii_case("1q")
+                {
+                    let rd: u8 = reg.strip_prefix(['v', 'V'])?.parse().ok()?;
+                    let (rn, sa1) = parse_vreg_arr(ops[1])?;
+                    let (rm, sa2) = parse_vreg_arr(ops[2])?;
+                    if rd > 31 || sa1 != ExtVArr::D2 || sa2 != ExtVArr::D2 {
+                        return Some(Err(CodegenError::unsupported(
+                            "inline asm `pmull2` requires (1q, 2d, 2d)",
+                        )));
+                    }
+                    return Some(raw_step(enc_rd_rn_rm(0x4ee0_e000, rd, rn, rm)));
+                }
+                let (rd, da) = parse_vreg_arr(ops[0])?;
+                let (rn, sa1) = parse_vreg_arr(ops[1])?;
+                let (rm, sa2) = parse_vreg_arr(ops[2])?;
+                if da != ExtVArr::H8 || sa1 != ExtVArr::B16 || sa2 != ExtVArr::B16 {
+                    return Some(Err(CodegenError::unsupported(
+                        "inline asm `pmull2` requires (8h, 16b, 16b)",
+                    )));
+                }
+                return Some(raw_step(enc_rd_rn_rm(0x4e20_e000, rd, rn, rm)));
+            }
             _ => {}
         }
     }

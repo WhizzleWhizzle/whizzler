@@ -1,11 +1,12 @@
 //! Promote a single-owner RawVec header only after checking its entire use graph.
 use super::*;
+use std::cell::RefCell;
 use wz_ir::{FunctionBuilder, RegionKind};
 
 #[path = "heap_opt_sbo_rewrite.rs"]
 mod rewrite;
 
-const MAX_SBO_SLOTS_PER_FUNC: usize = 4;
+const MAX_SBO_SLOTS_PER_FUNC: usize = 8;
 const MAX_TOTAL_SBO_BYTES: u32 = 1024;
 const MARKER: &str = "wz.sbo.buffer";
 const I: TypeId = TypeId::I64;
@@ -41,12 +42,25 @@ enum Action {
 
 struct Plan {
     slot: SlotId,
-    cap_store: InstId,
+    cap_store: Option<InstId>,
     ptr_store: InstId,
-    alloc: Option<InstId>,
+    alloc: Option<(InstId, u32, bool)>,
     layout: Layout,
+    has_growth: bool,
     direct: Option<Direct>,
     sites: Vec<(InstId, Action)>,
+}
+
+impl Plan {
+    fn buffer_bytes(&self) -> u32 {
+        if !self.has_growth
+            && let Some((_, b, _)) = self.alloc
+        {
+            b
+        } else {
+            (self.layout.capacity() * self.layout.size) as u32
+        }
+    }
 }
 
 fn signature(m: &Module, id: FuncId, params: &[TypeId], returns: &[TypeId]) -> bool {
@@ -56,35 +70,110 @@ fn signature(m: &Module, id: FuncId, params: &[TypeId], returns: &[TypeId]) -> b
     })
 }
 
+fn strip_wzm_suffix(name: &str) -> &str {
+    let Some((prefix, rest)) = name.rsplit_once("__wzm") else {
+        return name;
+    };
+    let Some((m_digits, tail)) = rest.split_once('_') else {
+        return name;
+    };
+    if m_digits.is_empty() || !m_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return name;
+    }
+    let Some(after_tag) = tail.strip_prefix('f') else {
+        return name;
+    };
+    let ok = match after_tag.split_once('_') {
+        Some((a, b)) => {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        }
+        None => !after_tag.is_empty() && after_tag.bytes().all(|c| c.is_ascii_digit()),
+    };
+    if ok { prefix } else { name }
+}
+
+fn is_rust_alloc_name(name: &str) -> bool {
+    let clean = strip_wzm_suffix(name);
+    matches!(clean, "__rust_alloc" | "___rust_alloc")
+        || (clean.trim_start_matches('_').starts_with('R')
+            && clean.ends_with("7___rustc12___rust_alloc"))
+}
+
 fn allocator(m: &Module, id: FuncId) -> bool {
-    classify_callee_allocator(m, id) == Some(AllocatorKind::Alloc)
-        && m.func_name(id).is_some_and(|s| s.ends_with("rust_alloc"))
+    (classify_callee_allocator(m, id) == Some(AllocatorKind::Alloc)
+        || (m.extern_func(id).is_some() && m.func_name(id).is_some_and(is_rust_alloc_name)))
+        && m.func_name(id).is_some_and(|s| strip_wzm_suffix(s).ends_with("rust_alloc"))
         && signature(m, id, &[I, I], &[P])
 }
 
+fn fixed_allocator(m: &Module, id: FuncId) -> Option<bool> {
+    if allocator(m, id) {
+        return Some(false);
+    }
+    let z = classify_callee_allocator(m, id) == Some(AllocatorKind::AllocZeroed)
+        || (m.extern_func(id).is_some()
+            && m.func_name(id).is_some_and(|s| {
+                crate::analysis::classify_allocator_symbol(strip_wzm_suffix(s))
+                    == Some(AllocatorKind::AllocZeroed)
+            }));
+    (z && signature(m, id, &[I, I], &[P])).then_some(true)
+}
+
+fn oom_handler(m: &Module, id: FuncId) -> Option<(u8, bool)> {
+    if !signature(m, id, &[I, I], &[]) {
+        return None;
+    }
+    let name = strip_wzm_suffix(m.func_name(id)?);
+    let mangled = name.trim_start_matches('_');
+    if matches!(name, "__rust_alloc_error_handler" | "___rust_alloc_error_handler")
+        || (mangled.starts_with('R') && name.ends_with("7___rustc26___rust_alloc_error_handler"))
+    {
+        return Some((0, true));
+    }
+    if matches!(name, "handle_alloc_error" | "alloc::alloc::handle_alloc_error")
+        || (mangled.starts_with('R') && name.ends_with("5alloc5alloc18handle_alloc_error"))
+        || (mangled.starts_with("ZN") && name.contains("5alloc5alloc18handle_alloc_error"))
+    {
+        return Some((1, false));
+    }
+    if name == "alloc::raw_vec::handle_error"
+        || (mangled.starts_with('R') && name.ends_with("5alloc7raw_vec12handle_error"))
+        || (mangled.starts_with("ZN") && name.contains("5alloc7raw_vec12handle_error"))
+    {
+        return Some((2, false));
+    }
+    None
+}
+
 fn find_direct(m: &Module, summary: Option<&HeapOptSummary>) -> Option<Direct> {
+    if let Some(s) = summary {
+        let alloc = s.format.sbo_alloc?;
+        let (oom, size_first) = s.format.oom?;
+        return Some(Direct { alloc, oom, size_first });
+    }
     let ids = || m.extern_funcs.iter().map(|e| e.id).chain(m.functions.iter().map(|f| f.id));
-    let alloc = if let Some(s) = summary {
-        s.alloc_callees.iter().copied().filter(|&id| allocator(m, id)).min_by_key(|id| id.raw())?
-    } else {
-        ids().find(|&id| allocator(m, id))?
-    };
-    ids().find_map(|oom| {
-        let name = m.func_name(oom)?;
-        let size_first = matches!(name, "__rust_alloc_error_handler" | "___rust_alloc_error_handler")
-            || name.ends_with("7___rustc26___rust_alloc_error_handler");
-        if !size_first && !matches!(name, "handle_alloc_error" | "alloc::alloc::handle_alloc_error")
-            && !name.ends_with("5alloc5alloc18handle_alloc_error")
-        {
-            return None;
-        }
-        signature(m, oom, &[I, I], &[]).then_some(Direct { alloc, oom, size_first })
-    })
+    let alloc = ids().find(|&id| allocator(m, id))?;
+    let (_, _, oom, size_first) = ids()
+        .filter_map(|oom| {
+            let (tier, size_first) = oom_handler(m, oom)?;
+            Some((tier, oom.raw(), oom, size_first))
+        })
+        .min_by_key(|&(tier, raw, _, _)| (tier, raw))?;
+    Some(Direct { alloc, oom, size_first })
 }
 
 fn callee(f: &Function, i: Inst) -> Option<FuncId> {
     if !matches!(i.op, Opcode::Call | Opcode::Invoke) {
         return None;
+    }
+    if i.op == Opcode::Invoke {
+        let ops = f.inst_raw_operands(&i);
+        if ops.len() < 2 || ops[0] == ops[1] {
+            return None;
+        }
     }
     let cd = f.aux_calls.get(i.aux as usize)?;
     match cd.target {
@@ -93,24 +182,64 @@ fn callee(f: &Function, i: Inst) -> Option<FuncId> {
     }
 }
 
-fn growth(m: &Module, id: FuncId, argc: usize) -> Option<Action> {
-    let name = m.func_name(id)?;
+fn growth(m: &Module, summary: Option<&HeapOptSummary>, id: FuncId, argc: usize) -> Option<Action> {
+    if argc == 1 && check_raw_vec_grow_one(m, summary, id) && signature(m, id, &[P], &[]) {
+        return Some(Action::Grow);
+    }
+    let name = strip_wzm_suffix(m.func_name(id)?);
     let mangled = name.trim_start_matches('_');
-    let raw = (mangled.starts_with('R') || mangled.starts_with("ZN"))
-        && name.contains("5alloc7raw_vec");
-    let method = |owner: &str, method: &str| {
-        name == format!("alloc::raw_vec::{owner}::{method}")
-            || (raw && name.contains(format!("{}{owner}", owner.len()).as_str())
-                && name.split_once(format!("{}{method}", method.len()).as_str()).is_some_and(|(_, tail)| {
-                    tail.is_empty() || tail.starts_with("17h") || tail.starts_with('C')
-                }))
+    let is_v0 = mangled.starts_with("RNv") || mangled.starts_with("RINv");
+    let is_legacy = mangled.starts_with("ZN");
+    let after_raw_vec = (is_v0 || is_legacy)
+        .then(|| name.split_once("5alloc7raw_vec").map(|(_, rest)| rest))
+        .flatten();
+    let method = |owner: &str, meth: &str| {
+        if name == format!("alloc::raw_vec::{owner}::{meth}")
+            || (owner == "RawVecInner"
+                && meth == "do_reserve_and_handle"
+                && name == "alloc::raw_vec::RawVecInner::reserve::do_reserve_and_handle")
+        {
+            return true;
+        }
+        let Some(after_mod) = after_raw_vec else {
+            return false;
+        };
+        let owner_pat = format!("{}{owner}", owner.len());
+        let after_owner = after_mod
+            .split_once(owner_pat.as_str())
+            .or_else(|| is_legacy.then(|| after_mod.split_once(owner)).flatten())
+            .map(|(_, rest)| rest);
+        let Some(after_owner) = after_owner else {
+            return false;
+        };
+        let meth_pat = format!("{}{meth}", meth.len());
+        let Some((_, tail)) = after_owner.rsplit_once(meth_pat.as_str()) else {
+            return false;
+        };
+        if is_legacy {
+            tail.is_empty() || tail == "E" || tail.starts_with("17h")
+        } else {
+            tail.is_empty()
+                || tail.starts_with(['B', 'C', 'E'])
+                || (mangled.starts_with("RI") && !tail.as_bytes()[0].is_ascii_digit())
+        }
     };
     match argc {
         1 if method("RawVec", "grow_one") && signature(m, id, &[P], &[]) => Some(Action::Grow),
-        3 if (method("RawVec", "reserve") || method("RawVec", "reserve_exact"))
-            && signature(m, id, &[P, I, I], &[]) => Some(Action::Reserve),
-        5 if method("RawVecInner", "do_reserve_and_handle")
-            && signature(m, id, &[P, I, I, I, I], &[]) => Some(Action::Reserve),
+        3 if (method("RawVec", "reserve")
+            || method("RawVec", "reserve_exact")
+            || method("RawVec", "reserve_for_push"))
+            && signature(m, id, &[P, I, I], &[]) =>
+        {
+            Some(Action::Reserve)
+        }
+        5 if (method("RawVecInner", "do_reserve_and_handle")
+            || method("RawVecInner", "reserve")
+            || method("RawVecInner", "reserve_exact"))
+            && signature(m, id, &[P, I, I, I, I], &[]) =>
+        {
+            Some(Action::Reserve)
+        }
         _ => None,
     }
 }
@@ -139,21 +268,64 @@ fn only(uses: &Uses, v: ValueId) -> Option<InstId> {
     Some(*id)
 }
 
+fn oom_diverges(f: &Function, m: &Module, fail: BlockId, ok: BlockId) -> bool {
+    let last = f.blocks[fail.index()].last_inst;
+    if !last.is_valid() {
+        return false;
+    }
+    let inst = f.insts[last.index()];
+    if matches!(inst.op, Opcode::Unreachable | Opcode::Trap) {
+        return true;
+    }
+    if inst.op != Opcode::Invoke {
+        return false;
+    }
+    let ops = f.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return false;
+    }
+    let (norm, unw) = (BlockId::new(ops[0]), BlockId::new(ops[1]));
+    if norm == fail
+        || norm == ok
+        || unw == fail
+        || unw == ok
+        || norm == unw
+        || !callee(f, inst).is_some_and(|cid| oom_handler(m, cid).is_some())
+    {
+        return false;
+    }
+    let nl = f.blocks[norm.index()].last_inst;
+    nl.is_valid()
+        && matches!(f.insts[nl.index()].op, Opcode::Unreachable | Opcode::Trap)
+        && f.block_insts(norm).all(|id| {
+            id == nl || matches!(f.insts[id.index()].op, Opcode::LifetimeStart | Opcode::LifetimeEnd)
+        })
+}
+
 fn fixed(
-    f: &Function, m: &Module, cfg: &CfgInfo, uses: &Uses, store: InstId, k: u128,
-) -> Option<(InstId, Layout)> {
+    f: &Function,
+    m: &Module,
+    cfg: &CfgInfo,
+    uses: &Uses,
+    store: InstId,
+    k: u128,
+) -> Option<((InstId, u32, bool), Layout)> {
     let p = stored(f, store);
     let id = def(f, p)?;
     let alloc = f.insts[id.index()];
     let bb = block(f, id);
     let ok = block(f, store);
-    if alloc.op != Opcode::Call || !allocator(m, callee(f, alloc)?) || cfg.preds(ok) != [bb] {
+    let is_zeroed = fixed_allocator(m, callee(f, alloc)?)?;
+    if alloc.op != Opcode::Call
+        || cfg.preds(ok) != [bb]
+        || cfg.succs(bb).iter().any(|&s| can_reach_block(cfg, s, bb))
+    {
         return None;
     }
     let [sz, al] = call_arg_slice(f, &alloc) else { return None };
     let bytes = number(f, ValueId::new(*sz))?;
     let align = number(f, ValueId::new(*al))?;
-    if bytes > 256 || !bytes.is_multiple_of(k) || uses.get(&p)?.len() != 2 {
+    if bytes == 0 || bytes > 256 || !bytes.is_multiple_of(k) || uses.get(&p)?.len() != 2 {
         return None;
     }
     let term = f.blocks[bb.index()].last_inst;
@@ -163,14 +335,26 @@ fn fixed(
     }
     let ops = f.inst_raw_operands(&br);
     let cond = ValueId::new(ops[0]);
-    let cmp = f.insts[def(f, cond)?.index()];
+    let cmp_id = def(f, cond)?;
+    let cmp = f.insts[cmp_id.index()];
     if cmp.op != Opcode::ICmp || only(uses, cond)? != term {
         return None;
     }
     let pair = f.inst_raw_operands(&cmp);
-    if !(pair[0] == p.raw() && is_const_null_ptr(f, ValueId::new(pair[1]))
-        || pair[1] == p.raw() && is_const_null_ptr(f, ValueId::new(pair[0])))
-    {
+    let (lhs, rhs) = (ValueId::new(pair[0]), ValueId::new(pair[1]));
+    let pti_of_p = |v: ValueId| {
+        def(f, v).is_some_and(|d| {
+            let i = f.insts[d.index()];
+            i.op == Opcode::PtrToInt
+                && f.inst_raw_operands(&i).first() == Some(&p.raw())
+                && only(uses, v) == Some(cmp_id)
+        })
+    };
+    let null_cmp = lhs == p && is_const_null_ptr(f, rhs)
+        || rhs == p && is_const_null_ptr(f, lhs)
+        || (pti_of_p(lhs) && number(f, rhs) == Some(0))
+        || (pti_of_p(rhs) && number(f, lhs) == Some(0));
+    if !null_cmp {
         return None;
     }
     let (success, fail) = match ICmpPred::from_u16(cmp.aux)? {
@@ -178,13 +362,10 @@ fn fixed(
         ICmpPred::Ne => (ops[1], ops[2]),
         _ => return None,
     };
-    let last = f.blocks[BlockId::new(fail).index()].last_inst;
-    if success != ok.raw() || success == fail
-        || !matches!(f.insts[last.index()].op, Opcode::Unreachable | Opcode::Trap)
-    {
+    if success != ok.raw() || success == fail || !oom_diverges(f, m, BlockId::new(fail), ok) {
         return None;
     }
-    Some((id, Layout { size: bytes / k, align }))
+    Some(((id, bytes as u32, is_zeroed), Layout { size: bytes / k, align }))
 }
 
 // Deallocation is the independent witness for the element stride. Never infer size
@@ -209,14 +390,15 @@ fn stride(f: &Function, bytes: ValueId, caps: &FxHashSet<ValueId>) -> Option<(Va
 
 fn dealloc(m: &Module, id: FuncId) -> bool {
     classify_callee_allocator(m, id) == Some(AllocatorKind::Dealloc)
-        && m.func_name(id).is_some_and(|s| s.ends_with("rust_dealloc"))
+        && m.func_name(id).is_some_and(|s| strip_wzm_suffix(s).ends_with("rust_dealloc"))
         && signature(m, id, &[P, I, I], &[])
 }
 
-fn glue_layout(m: &Module, id: FuncId) -> Option<Layout> {
+fn glue_layout(m: &Module, summary: Option<&HeapOptSummary>, id: FuncId, depth: u8) -> Option<Layout> {
     let f = m.defined_func(id)?;
     let mut caps = FxHashSet::default();
     let mut free = None;
+    let mut nested = None;
     for iid in collect_live_insts(f) {
         let i = f.insts[iid.index()];
         if i.op == Opcode::Load && f.inst_raw_operands(&i)[0] == f.params[0].raw()
@@ -224,11 +406,26 @@ fn glue_layout(m: &Module, id: FuncId) -> Option<Layout> {
         {
             caps.insert(i.result);
         }
-        if matches!(i.op, Opcode::Call | Opcode::Invoke)
-            && (!dealloc(m, callee(f, i)?) || free.replace(i).is_some())
-        {
-            return None;
+        if matches!(i.op, Opcode::Call | Opcode::Invoke) {
+            let sub = callee(f, i)?;
+            if dealloc(m, sub) {
+                if free.replace(i).is_some() || nested.is_some() {
+                    return None;
+                }
+            } else if depth > 0
+                && call_arg_slice(f, &i) == [f.params[0].raw()]
+                && check_buffer_only_drop_glue(m, summary, sub)
+            {
+                if nested.replace(sub).is_some() || free.is_some() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
         }
+    }
+    if let Some(sub) = nested {
+        return glue_layout(m, summary, sub, depth - 1);
     }
     let call = free?;
     let [_, bytes, al] = call_arg_slice(f, &call) else { return None };
@@ -238,37 +435,189 @@ fn glue_layout(m: &Module, id: FuncId) -> Option<Layout> {
     })
 }
 
-// Restrict buffer borrows to a single block and one ownership epoch. A phi,
-// select, ptr-to-int, stored pointer or an unclassified argument ends the proof.
-fn fresh(f: &Function, v: ValueId, at: InstId, barriers: &FxHashSet<InstId>) -> bool {
-    let Some(start) = def(f, v) else { return false };
-    let mut cur = f.inst_links[at.index()].prev;
-    while cur.is_valid() {
-        if cur == start {
-            return true;
+fn same_value(f: &Function, a: ValueId, b: ValueId) -> bool {
+    a == b
+        || (f.value_type(a) == f.value_type(b)
+            && ((number(f, a).is_some() && number(f, a) == number(f, b))
+                || (is_const_null_ptr(f, a) && is_const_null_ptr(f, b))))
+}
+
+fn is_safe_c_buffer_extern(name: &str, arg_idx: usize, i: Inst, uses: &Uses) -> bool {
+    let canon = name.strip_prefix('_').unwrap_or(name);
+    match canon {
+        "memcmp" | "bcmp" | "strcmp" | "strncmp" => arg_idx <= 1,
+        "strlen" | "strnlen" => arg_idx == 0,
+        "memcpy" | "memmove" => {
+            arg_idx == 1
+                || (arg_idx == 0
+                    && (!i.result.is_valid() || uses.get(&i.result).is_none_or(Vec::is_empty)))
         }
-        if barriers.contains(&cur) {
+        "memset" => {
+            arg_idx == 0
+                && (!i.result.is_valid() || uses.get(&i.result).is_none_or(Vec::is_empty))
+        }
+        _ => false,
+    }
+}
+
+fn defined_calls_memchr(m: &Module, cid: FuncId) -> bool {
+    let Some(callee) = m.defined_func(cid) else {
+        return false;
+    };
+    callee.aux_calls.iter().any(|cd| {
+        matches!(cd.target, CallTarget::Direct(sub)
+            if m.extern_func(sub).is_some_and(|e| {
+                let canon = e.name.as_str().strip_prefix('_').unwrap_or(e.name.as_str());
+                matches!(canon, "memchr" | "memrchr")
+            }))
+    })
+}
+
+fn safe_buffer_param(scan: &Scan<'_>, cid: FuncId, arg_idx: usize, i: Inst) -> bool {
+    let m = scan.m;
+    if let Some(ext) = m.extern_func(cid) {
+        if ext.sig.variadic {
             return false;
         }
-        cur = f.inst_links[cur.index()].prev;
+        if is_safe_c_buffer_extern(ext.name.as_str(), arg_idx, i, &scan.uses) {
+            return true;
+        }
+        return crate::analysis::alias_scope::with_scoped_extern_effects(|opt| {
+            opt.and_then(|map| map.get(&ext.name)).is_some_and(|eff| {
+                eff.nocapture_params.get(arg_idx).copied().unwrap_or(false)
+                    && (eff.readonly
+                        || eff.readnone
+                        || eff.param_write_end.get(arg_idx).copied().flatten() == Some(0))
+            })
+        });
     }
-    false
+    if m.defined_func(cid).is_none() {
+        return false;
+    }
+    if i.result.is_valid()
+        && scan.f.value_type(i.result) == Some(P)
+        && defined_calls_memchr(m, cid)
+    {
+        return false;
+    }
+    if check_callee_does_not_capture_param(m, scan.summary, cid, arg_idx) {
+        return true;
+    }
+    if scan.summary.is_none() {
+        return false;
+    }
+    if let Some(&cached) = scan.nocap_cache.borrow().get(&(cid, arg_idx)) {
+        return cached;
+    }
+    let ok = check_callee_does_not_capture_param(m, None, cid, arg_idx);
+    scan.nocap_cache.borrow_mut().insert((cid, arg_idx), ok);
+    ok
+}
+
+fn safe_buffer_call(scan: &Scan<'_>, cid: FuncId, args: &[u32], v: ValueId, i: Inst) -> bool {
+    let mut matched = false;
+    for (arg_idx, &raw) in args.iter().enumerate() {
+        if raw == v.raw() {
+            matched = true;
+            if !safe_buffer_param(scan, cid, arg_idx, i) {
+                return false;
+            }
+        }
+    }
+    matched
+}
+
+#[derive(Clone, Copy)]
+enum GuardKind {
+    Drop,
+    GrowOrPush1,
+    ReserveNeed(ValueId),
+    ReserveConst(u128),
 }
 
 #[derive(Default)]
 struct Facts {
     stores: Vec<(InstId, u64)>,
+    memsets: Vec<InstId>,
     accesses: FxHashSet<InstId>,
     caps: FxHashSet<ValueId>,
     lens: FxHashSet<ValueId>,
     pointers: Vec<ValueId>,
     sites: FxHashMap<InstId, Action>,
     barriers: FxHashSet<InstId>,
+    barrier_blocks: FxHashSet<BlockId>,
     layout: Option<Layout>,
     byte_uses: FxHashSet<(ValueId, InstId)>,
+    const_frees: Vec<(u128, u128)>,
 }
 
 impl Facts {
+    fn mark_barrier(&mut self, f: &Function, id: InstId) {
+        self.barriers.insert(id);
+        self.barrier_blocks.insert(block(f, id));
+    }
+
+    // Check that `v` (loaded at `start` in `def_bb`) is uninvalidated at `at` (in `use_bb`):
+    // no header/buffer barrier may lie on any CFG path from `start` to `at` (including a
+    // loop backedge to `use_bb` that does not re-execute `start`).
+    fn fresh(&self, scan: &Scan<'_>, v: ValueId, at: InstId) -> bool {
+        let f = scan.f;
+        let Some(start) = def(f, v) else { return false };
+        let def_bb = block(f, start);
+        let use_bb = block(f, at);
+        if def_bb == use_bb {
+            let mut cur = f.inst_links[at.index()].prev;
+            while cur.is_valid() {
+                if cur == start {
+                    return true;
+                }
+                if self.barriers.contains(&cur) {
+                    return false;
+                }
+                cur = f.inst_links[cur.index()].prev;
+            }
+            return false;
+        }
+        if !scan.dom.dominates(def_bb, use_bb) {
+            return false;
+        }
+        if self.barrier_blocks.contains(&use_bb) {
+            let mut cur = f.inst_links[at.index()].prev;
+            while cur.is_valid() {
+                if self.barriers.contains(&cur) {
+                    return false;
+                }
+                cur = f.inst_links[cur.index()].prev;
+            }
+        }
+        if self.barrier_blocks.contains(&def_bb) {
+            let mut cur = f.inst_links[start.index()].next;
+            while cur.is_valid() {
+                if self.barriers.contains(&cur) {
+                    return false;
+                }
+                cur = f.inst_links[cur.index()].next;
+            }
+        }
+        let mut visited = FxHashSet::default();
+        let mut work = Vec::new();
+        for &p in scan.cfg.preds(use_bb) {
+            if p != def_bb && visited.insert(p) {
+                work.push(p);
+            }
+        }
+        while let Some(b) = work.pop() {
+            if self.barrier_blocks.contains(&b) {
+                return false;
+            }
+            for &p in scan.cfg.preds(b) {
+                if p != def_bb && visited.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        true
+    }
     fn witness(&mut self, l: Layout) -> Option<()> {
         if !(1..=256).contains(&l.size) || !l.align.is_power_of_two() || l.align > 16
             || !l.size.is_multiple_of(l.align)
@@ -282,7 +631,7 @@ impl Facts {
 
     fn header(&mut self, scan: &Scan<'_>, slot: SlotId) -> Option<()> {
         let Scan { f, m, summary, .. } = *scan;
-        for &id in &scan.live {
+        for &id in &scan.slot_insts[slot.index()] {
             let i = f.insts[id.index()];
             let mut field = None;
             let mut count = 0;
@@ -319,20 +668,30 @@ impl Facts {
                 }
                 Opcode::Store if i.flags == InstFlags::NONE && f.value_type(stored(f, id)) == Some(ty) => {
                     self.stores.push((id, off));
-                    self.barriers.insert(id);
+                    self.mark_barrier(f, id);
+                }
+                Opcode::Memset
+                    if off == 0
+                        && i.flags == InstFlags::NONE
+                        && args.len() >= 3
+                        && number(f, ValueId::new(args[1])) == Some(0)
+                        && number(f, ValueId::new(args[2])) == Some(24) =>
+                {
+                    self.memsets.push(id);
+                    self.mark_barrier(f, id);
                 }
                 Opcode::Call | Opcode::Invoke if off == 0 && !i.result.is_valid() => {
                     let cid = callee(f, i)?;
-                    let action = if let Some(a) = growth(m, cid, args.len()) {
+                    let action = if let Some(a) = growth(m, summary, cid, args.len()) {
                         a
                     } else if args.len() == 1 && check_buffer_only_drop_glue(m, summary, cid) {
-                        self.witness(glue_layout(m, cid)?)?;
+                        self.witness(glue_layout(m, summary, cid, 1)?)?;
                         Action::Drop
                     } else {
                         return None;
                     };
                     self.sites.insert(id, action);
-                    self.barriers.insert(id);
+                    self.mark_barrier(f, id);
                 }
                 _ => return None,
             }
@@ -345,6 +704,7 @@ impl Facts {
         let Scan { f, m, ref uses, .. } = *scan;
         let mut work: Vec<_> = self.pointers.iter().map(|&v| (v, v)).collect();
         let mut borrows = Vec::new();
+        let mut free_caps = Vec::new();
         while let Some((root, v)) = work.pop() {
             let Some(users) = uses.get(&v) else { continue };
             for &id in users {
@@ -363,10 +723,12 @@ impl Facts {
                     Opcode::Memset if first && i.flags == InstFlags::NONE => {}
                     Opcode::Call | Opcode::Invoke => {
                         let cid = callee(f, i)?;
-                        if let Some(e) = m.extern_func(cid)
-                            && matches!(e.name.as_str(), "memcmp" | "_memcmp" | "bcmp" | "_bcmp")
-                            && signature(m, cid, &[P, P, I], &[TypeId::I32])
-                            && (first || args[1] == v.raw())
+                        if !dealloc(m, cid)
+                            && classify_callee_allocator(m, cid).is_none()
+                            && growth(m, scan.summary, cid, args.len()).is_none()
+                            && !heap_opt_ext::is_known_cold_raw_vec_grow_extern(m, cid)
+                            && !check_buffer_only_drop_glue(m, scan.summary, cid)
+                            && safe_buffer_call(scan, cid, args, v, i)
                         {
                             continue;
                         }
@@ -374,19 +736,23 @@ impl Facts {
                             return None;
                         }
                         let bytes = ValueId::new(args[1]);
-                        let (cap, size) = stride(f, bytes, &self.caps)?;
-                        if !fresh(f, cap, id, &self.barriers) {
-                            // A zero-capacity guard commonly loads cap in the parent.
-                            self.sites.insert(id, Action::Free(v));
-                            let [parent] = scan.cfg.preds(block(f, id)) else { return None };
-                            let term = f.blocks[parent.index()].last_inst;
-                            if !fresh(f, cap, term, &self.barriers)
-                                || !uses.get(&cap)?.iter().any(|&u| self.guard(scan, cap, u) == Some(id))
+                        let align = number(f, ValueId::new(args[2]))?;
+                        let Some((cap, size)) = stride(f, bytes, &self.caps) else {
+                            let fb = number(f, bytes)?;
+                            if !(1..=256).contains(&fb)
+                                || !align.is_power_of_two()
+                                || align > 16
+                                || !fb.is_multiple_of(align)
                             {
                                 return None;
                             }
-                        }
-                        let align = number(f, ValueId::new(args[2]))?;
+                            self.const_frees.push((fb, align));
+                            self.sites.insert(id, Action::Free(v));
+                            self.mark_barrier(f, id);
+                            self.accesses.insert(id);
+                            continue;
+                        };
+                        free_caps.push((cap, id));
                         self.witness(Layout { size, align })?;
                         if bytes == cap {
                             self.byte_uses.insert((cap, id));
@@ -397,15 +763,20 @@ impl Facts {
                             self.byte_uses.insert((cap, def(f, bytes)?));
                         }
                         self.sites.insert(id, Action::Free(v));
-                        self.barriers.insert(id);
+                        self.mark_barrier(f, id);
                         self.accesses.insert(id);
                     }
                     _ => return None,
                 }
             }
         }
+        for (cap, id) in free_caps {
+            if !self.fresh(scan, cap, id) {
+                return None;
+            }
+        }
         for (root, id) in borrows {
-            if !fresh(f, root, id, &self.barriers) {
+            if !self.fresh(scan, root, id) {
                 return None;
             }
         }
@@ -413,35 +784,94 @@ impl Facts {
     }
 
     // Only a canonical diamond with no observable choice at the join may use
-    // capacity as a predicate. In particular, reject phis even on the bypass.
+    // capacity as a predicate. Join phis are allowed only when the bypass and
+    // cold edges supply the same non-capacity value.
     fn guard(&self, scan: &Scan<'_>, cap: ValueId, id: InstId) -> Option<InstId> {
         let f = scan.f;
-        let cmp = f.insts[id.index()];
-        if cmp.op != Opcode::ICmp {
-            return None;
-        }
-        let ops = f.inst_raw_operands(&cmp);
-        let other = ValueId::new(ops[usize::from(ops[0] == cap.raw())]);
-        let drop = number(f, other) == Some(0);
+        let inst = f.insts[id.index()];
+        let (kind, cmp_id, side, len_val) = match inst.op {
+            Opcode::ICmp => {
+                let ops = f.inst_raw_operands(&inst);
+                let other = ValueId::new(ops[usize::from(ops[0] == cap.raw())]);
+                if other == cap {
+                    return None;
+                }
+                let eq = match ICmpPred::from_u16(inst.aux)? {
+                    ICmpPred::Eq => 1usize,
+                    ICmpPred::Ne => 2usize,
+                    _ => return None,
+                };
+                if number(f, other) == Some(0) {
+                    (GuardKind::Drop, id, 3 - eq, None)
+                } else {
+                    if !self.lens.contains(&other) {
+                        return None;
+                    }
+                    (GuardKind::GrowOrPush1, id, eq, Some(other))
+                }
+            }
+            Opcode::Sub => {
+                let ops = f.inst_raw_operands(&inst);
+                if ops.len() < 2 || ops[0] != cap.raw() {
+                    return None;
+                }
+                let len = ValueId::new(ops[1]);
+                if !self.lens.contains(&len) {
+                    return None;
+                }
+                let spare = inst.result;
+                let cmp_id = only(&scan.uses, spare)?;
+                let cmp = f.insts[cmp_id.index()];
+                if cmp.op != Opcode::ICmp {
+                    return None;
+                }
+                let cops = f.inst_raw_operands(&cmp);
+                let (lhs, rhs) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                if lhs == rhs {
+                    return None;
+                }
+                let pred = ICmpPred::from_u16(cmp.aux)?;
+                let (kind, side) = if lhs == spare {
+                    match pred {
+                        ICmpPred::Ult => (GuardKind::ReserveNeed(rhs), 1),
+                        ICmpPred::Uge => (GuardKind::ReserveNeed(rhs), 2),
+                        ICmpPred::Ule => (GuardKind::ReserveConst(number(f, rhs)?.checked_add(1)?), 1),
+                        ICmpPred::Ugt => (GuardKind::ReserveConst(number(f, rhs)?.checked_add(1)?), 2),
+                        ICmpPred::Eq if number(f, rhs) == Some(0) => (GuardKind::ReserveConst(1), 1),
+                        ICmpPred::Ne if number(f, rhs) == Some(0) => (GuardKind::ReserveConst(1), 2),
+                        _ => return None,
+                    }
+                } else if rhs == spare {
+                    match pred {
+                        ICmpPred::Ugt => (GuardKind::ReserveNeed(lhs), 1),
+                        ICmpPred::Ule => (GuardKind::ReserveNeed(lhs), 2),
+                        ICmpPred::Uge => (GuardKind::ReserveConst(number(f, lhs)?.checked_add(1)?), 1),
+                        ICmpPred::Ult => (GuardKind::ReserveConst(number(f, lhs)?.checked_add(1)?), 2),
+                        ICmpPred::Eq if number(f, lhs) == Some(0) => (GuardKind::ReserveConst(1), 1),
+                        ICmpPred::Ne if number(f, lhs) == Some(0) => (GuardKind::ReserveConst(1), 2),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                (kind, cmp_id, side, Some(len))
+            }
+            _ => return None,
+        };
+        let cmp = f.insts[cmp_id.index()];
         let branch = only(&scan.uses, cmp.result)?;
         let term = f.insts[branch.index()];
-        if term.op != Opcode::Branch || !fresh(f, cap, branch, &self.barriers)
-            || !drop && (!self.lens.contains(&other) || !fresh(f, other, branch, &self.barriers))
+        if term.op != Opcode::Branch
+            || !self.fresh(scan, cap, branch)
+            || len_val.is_some_and(|l| !self.fresh(scan, l, branch))
         {
             return None;
         }
         let arms = f.inst_raw_operands(&term);
-        let eq = match ICmpPred::from_u16(cmp.aux)? {
-            ICmpPred::Eq => 1,
-            ICmpPred::Ne => 2,
-            _ => return None,
-        };
-        let side = if drop { 3 - eq } else { eq };
         let cold = BlockId::new(arms[side]);
         let join = BlockId::new(arms[3 - side]);
-        if cold == join || scan.cfg.preds(cold) != [block(f, branch)]
-            || f.block_insts(join).any(|i| f.insts[i.index()].op == Opcode::Phi)
-        {
+        let branch_bb = block(f, branch);
+        if cold == join || scan.cfg.preds(cold) != [branch_bb] {
             return None;
         }
         let mut found = None;
@@ -449,25 +879,100 @@ impl Facts {
             let i = f.insts[iid.index()];
             match i.op {
                 Opcode::Call | Opcode::Invoke => {
-                    match (drop, self.sites.get(&iid)?) {
-                        (true, Action::Free(_) | Action::Drop) | (false, Action::Grow) => {}
-                        _ => return None,
-                    }
-                    if found.replace(iid).is_some() {
+                    let action = *self.sites.get(&iid)?;
+                    let ok = match (kind, action) {
+                        (GuardKind::Drop, Action::Free(_) | Action::Drop)
+                        | (GuardKind::GrowOrPush1, Action::Grow) => true,
+                        (GuardKind::GrowOrPush1, Action::Reserve) => {
+                            let args = call_arg_slice(f, &i);
+                            args.len() >= 3 && number(f, ValueId::new(args[2])) == Some(1)
+                        }
+                        (GuardKind::ReserveNeed(need), Action::Reserve) => {
+                            let args = call_arg_slice(f, &i);
+                            args.len() >= 3 && same_value(f, need, ValueId::new(args[2]))
+                        }
+                        (GuardKind::ReserveConst(c), Action::Reserve) => {
+                            let args = call_arg_slice(f, &i);
+                            args.len() >= 3 && number(f, ValueId::new(args[2])) == Some(c)
+                        }
+                        _ => false,
+                    };
+                    if !ok || found.replace(iid).is_some() {
                         return None;
                     }
                 }
-                Opcode::Jump | Opcode::ConstInt | Opcode::AddrOfSlot | Opcode::PtrOffset
-                    | Opcode::Mul | Opcode::Shl => {}
+                Opcode::Jump | Opcode::ConstInt | Opcode::ConstZero | Opcode::AddrOfSlot
+                    | Opcode::PtrOffset | Opcode::Bitcast | Opcode::Mul | Opcode::Shl => {}
                 Opcode::Load if self.accesses.contains(&iid) => {}
                 _ => return None,
             }
         }
-        let end = f.insts[f.blocks[cold.index()].last_inst.index()];
-        (f.inst_raw_operands(&end)[0] == join.raw()).then_some(found?)
+        let last = f.blocks[cold.index()].last_inst;
+        if !last.is_valid() {
+            return None;
+        }
+        let end = f.insts[last.index()];
+        let end_ops = f.inst_raw_operands(&end);
+        let join_pred = match end.op {
+            Opcode::Jump if end_ops.first().copied() == Some(join.raw()) => cold,
+            Opcode::Invoke if end_ops.len() >= 2 => {
+                let normal = BlockId::new(end_ops[0]);
+                let unwind = BlockId::new(end_ops[1]);
+                if unwind == join || unwind == cold || unwind == normal {
+                    return None;
+                }
+                if normal == join {
+                    cold
+                } else if normal != cold
+                    && scan.cfg.preds(normal) == [cold]
+                    && f.blocks[normal.index()].first_inst == f.blocks[normal.index()].last_inst
+                    && f.blocks[normal.index()].first_inst.is_valid()
+                    && {
+                        let j = f.insts[f.blocks[normal.index()].first_inst.index()];
+                        j.op == Opcode::Jump
+                            && f.inst_raw_operands(&j).first().copied() == Some(join.raw())
+                    }
+                {
+                    normal
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        for iid in f.block_insts(join) {
+            let i = f.insts[iid.index()];
+            if i.op != Opcode::Phi {
+                break;
+            }
+            let mut from_branch = None;
+            let mut from_cold = None;
+            let mut conflict = false;
+            f.for_each_phi_incoming(&i, |pred, val| {
+                if pred == branch_bb {
+                    if from_branch.is_some_and(|prev| prev != val) {
+                        conflict = true;
+                    }
+                    from_branch = Some(val);
+                } else if pred == join_pred {
+                    if from_cold.is_some_and(|prev| prev != val) {
+                        conflict = true;
+                    }
+                    from_cold = Some(val);
+                }
+            });
+            if conflict {
+                return None;
+            }
+            let (vb, vc) = (from_branch?, from_cold?);
+            if self.caps.contains(&vb) || self.caps.contains(&vc) || !same_value(f, vb, vc) {
+                return None;
+            }
+        }
+        found
     }
 
-    fn check_sites(&self, scan: &Scan<'_>, layout: Layout) -> Option<bool> {
+    fn check_sites(&self, scan: &Scan<'_>, layout: Layout, has_fixed_alloc: bool) -> Option<(bool, bool)> {
         let f = scan.f;
         let mut guarded = FxHashSet::default();
         for &cap in &self.caps {
@@ -494,7 +999,7 @@ impl Facts {
                 Action::Reserve => {
                     let args = call_arg_slice(f, &f.insts[id.index()]);
                     let len = ValueId::new(args[1]);
-                    if !self.lens.contains(&len) || !fresh(f, len, id, &self.barriers) {
+                    if !self.lens.contains(&len) || !self.fresh(scan, len, id) {
                         return None;
                     }
                     if args.len() == 5 {
@@ -525,7 +1030,11 @@ impl Facts {
                 work.extend_from_slice(scan.cfg.succs(bb));
             }
         }
-        (grow || reserve).then_some(grow)
+        if grow || reserve {
+            self.const_frees.is_empty().then_some((true, grow))
+        } else {
+            (has_fixed_alloc && !self.sites.is_empty()).then_some((false, false))
+        }
     }
 }
 
@@ -536,7 +1045,9 @@ struct Scan<'a> {
     cfg: &'a CfgInfo,
     dom: &'a DomTree,
     live: Vec<InstId>,
+    slot_insts: Vec<Vec<InstId>>,
     uses: Uses,
+    nocap_cache: RefCell<FxHashMap<(FuncId, usize), bool>>,
 }
 
 impl Scan<'_> {
@@ -549,51 +1060,109 @@ impl Scan<'_> {
             let id = ids.next()?.0;
             ids.next().is_none().then_some(id)
         };
-        let cap_store = unique(0)?;
         let ptr_store = unique(8)?;
-        let bb = block(f, cap_store);
-        if self.cfg.succs(bb).iter().any(|&s| can_reach_block(self.cfg, s, bb)) {
-            return None;
-        }
-        let mut init = f.block_insts(bb).filter(|id| facts.accesses.contains(id)).take(3);
-        let mut pair = [init.next()?, init.next()?];
-        if pair[0] == ptr_store {
-            pair.swap(0, 1);
-        }
-        let len = init.next()?;
-        if pair != [cap_store, ptr_store] || !facts.stores.contains(&(len, 16))
-            || number(f, stored(f, len))? != 0
+        let len_const =
+            |id| facts.stores.contains(&(id, 16)).then(|| number(f, stored(f, id))).flatten();
+        let (bb, cap_store, k, init_len) = match facts.memsets.as_slice() {
+            [] => {
+                let cap_store = unique(0)?;
+                let bb = block(f, cap_store);
+                if block(f, ptr_store) != bb {
+                    return None;
+                }
+                let mut init = f.block_insts(bb).filter(|id| facts.accesses.contains(id));
+                let first3 = [init.next()?, init.next()?, init.next()?];
+                if !first3.contains(&cap_store) || !first3.contains(&ptr_store) {
+                    return None;
+                }
+                let len_store = first3.into_iter().find(|&id| id != cap_store && id != ptr_store)?;
+                let init_len = len_const(len_store)?;
+                (bb, Some(cap_store), number(f, stored(f, cap_store))?, init_len)
+            }
+            &[memset_id] => {
+                let bb = block(f, memset_id);
+                if block(f, ptr_store) != bb {
+                    return None;
+                }
+                let cap_stores: Vec<_> = facts.stores.iter().filter(|x| x.1 == 0).map(|x| x.0).collect();
+                let mut init = f.block_insts(bb).filter(|id| facts.accesses.contains(id));
+                if init.next()? != memset_id {
+                    return None;
+                }
+                match cap_stores.as_slice() {
+                    [] => {
+                        let second = init.next()?;
+                        if second != ptr_store
+                            && !(len_const(second) == Some(0) && init.next()? == ptr_store)
+                        {
+                            return None;
+                        }
+                        (bb, None, 0, 0)
+                    }
+                    &[cap_store] => {
+                        let pair = [init.next()?, init.next()?];
+                        let init_len =
+                            if pair == [cap_store, ptr_store] || pair == [ptr_store, cap_store] {
+                                0
+                            } else {
+                                let trio = [pair[0], pair[1], init.next()?];
+                                if !trio.contains(&cap_store) || !trio.contains(&ptr_store) {
+                                    return None;
+                                }
+                                len_const(
+                                    trio.into_iter()
+                                        .find(|&id| id != cap_store && id != ptr_store)?,
+                                )?
+                            };
+                        (bb, Some(cap_store), number(f, stored(f, cap_store))?, init_len)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if self.cfg.succs(bb).iter().any(|&s| can_reach_block(self.cfg, s, bb))
             || facts.accesses.iter().any(|&id| !self.dom.dominates(bb, block(f, id)))
         {
             return None;
         }
         facts.buffers(self)?;
-        let layout = facts.layout?;
-        let k = number(f, stored(f, cap_store))?;
         let alloc = if k == 0 {
+            if init_len != 0 || !facts.const_frees.is_empty() {
+                return None;
+            }
+            let layout = facts.layout?;
             if const_dangling_ptr_align(f, stored(f, ptr_store))? != layout.align {
                 return None;
             }
             None
         } else {
-            let (id, l) = fixed(f, self.m, self.cfg, &self.uses, ptr_store, k)?;
+            let (a, l) = fixed(f, self.m, self.cfg, &self.uses, ptr_store, k)?;
             facts.witness(l)?;
-            Some(id)
+            if facts.const_frees.iter().any(|&(fb, fa)| fb != u128::from(a.1) || fa != l.align)
+                || (init_len > 0 && (!a.2 || init_len > k))
+            {
+                return None;
+            }
+            Some(a)
         };
-        let direct = if facts.check_sites(self, layout)? {
+        let layout = facts.layout?;
+        let (has_growth, needs_direct) = facts.check_sites(self, layout, alloc.is_some())?;
+        let direct = if needs_direct {
             Some(find_direct(self.m, self.summary)?)
         } else {
             None
         };
         let sites = self.live.iter().filter_map(|&id| Some((id, *facts.sites.get(&id)?))).collect();
-        Some(Plan { slot, cap_store, ptr_store, alloc, layout, direct, sites })
+        Some(Plan { slot, cap_store, ptr_store, alloc, layout, has_growth, direct, sites })
     }
 }
 
 pub(super) fn promote_local_vec_sbo(
     f: &mut Function, m: &Module, summary: Option<&HeapOptSummary>, cfg: &CfgInfo, dom: &DomTree,
 ) -> bool {
-    if f.aux_calls.iter().any(|cd| cd.funclet.is_some())
+    if f.aux_calls.is_empty()
+        || f.aux_calls.iter().any(|cd| cd.funclet.is_some())
         || f.regions.iter().any(|r| matches!(r.kind, RegionKind::EhScope { is_funclet: true, .. }))
     {
         return false;
@@ -601,12 +1170,14 @@ pub(super) fn promote_local_vec_sbo(
     let mut count = 0;
     let mut total = 0u32;
     let mut slots = Vec::new();
+    let mut is_cand_slot = vec![false; f.slots.len()];
     for (idx, slot) in f.slots.iter().enumerate() {
         if slot.name.as_deref() == Some(MARKER) {
             count += 1;
             total = total.saturating_add(slot.size);
         } else if slot.size == 24 && slot.align >= 8 && !slot.scalable {
             slots.push(SlotId::from_usize(idx));
+            is_cand_slot[idx] = true;
         }
     }
     if count >= MAX_SBO_SLOTS_PER_FUNC || slots.is_empty() {
@@ -614,6 +1185,7 @@ pub(super) fn promote_local_vec_sbo(
     }
     let live = collect_live_insts(f);
     let mut uses = Uses::default();
+    let mut slot_insts: Vec<Vec<InstId>> = vec![Vec::new(); f.slots.len()];
     for &id in &live {
         let i = f.insts[id.index()];
         if matches!(i.op, Opcode::CatchSwitch | Opcode::CatchPad | Opcode::CleanupPad
@@ -621,20 +1193,32 @@ pub(super) fn promote_local_vec_sbo(
         {
             return false;
         }
-        for_each_inst_value_use(f, &i, |v| uses.entry(v).or_default().push(id));
+        for_each_inst_value_use(f, &i, |v| {
+            uses.entry(v).or_default().push(id);
+            if f.value_type(v) == Some(P)
+                && let Some((s, _)) = slot_and_const_offset(f, v)
+                && is_cand_slot[s.index()]
+            {
+                let list = &mut slot_insts[s.index()];
+                if list.last().copied() != Some(id) {
+                    list.push(id);
+                }
+            }
+        });
     }
     // Plan against one immutable CFG. All references used during commit are
     // instruction IDs, so splitting a block for another slot is harmless.
-    let scan = Scan { f, m, summary, cfg, dom, live, uses };
+    let scan = Scan { f, m, summary, cfg, dom, live, slot_insts, uses, nocap_cache: RefCell::new(FxHashMap::default()) };
     let mut plans = Vec::new();
     let mut calls = f.aux_calls.len();
     for slot in slots.into_iter().take(32) {
         let Some(plan) = scan.plan(slot) else { continue };
-        let bytes = (plan.layout.capacity() * plan.layout.size) as u32;
-        calls += 2 * plan.sites.len();
-        if calls > u16::MAX as usize || total.saturating_add(bytes) > MAX_TOTAL_SBO_BYTES {
-            break;
+        let bytes = plan.buffer_bytes();
+        let added = if plan.has_growth { 2 * plan.sites.len() } else { 0 };
+        if calls + added > u16::MAX as usize || total.saturating_add(bytes) > MAX_TOTAL_SBO_BYTES {
+            continue;
         }
+        calls += added;
         total += bytes;
         plans.push(plan);
         if count + plans.len() == MAX_SBO_SLOTS_PER_FUNC {
@@ -647,35 +1231,36 @@ pub(super) fn promote_local_vec_sbo(
     for plan in plans {
         rewrite::apply(f, plan);
     }
-    f.recompute_cfg();
+    if crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads(f).is_none() {
+        f.recompute_cfg();
+    }
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use wz_ir::{
         CallingConv, ExternAction, InterpConfig, InterpError, InterpStatus, InterpValue as Val,
         Interpreter, ModuleBuilder, Pointer, ShadowMemory, Signature, TargetSpec, verify_module,
     };
 
     #[derive(Default)]
-    struct Heap {
-        live: FxHashMap<Pointer, usize>,
-        allocs: usize,
-        frees: usize,
-        reallocs: usize,
-        fail: bool,
+    pub(super) struct Heap {
+        pub(super) live: FxHashMap<Pointer, usize>,
+        pub(super) allocs: usize,
+        pub(super) frees: usize,
+        pub(super) reallocs: usize,
+        pub(super) fail: bool,
     }
 
     thread_local! {
-        static HEAP: RefCell<Heap> = RefCell::default();
+        pub(super) static HEAP: RefCell<Heap> = RefCell::default();
     }
 
     type Reply = Result<ExternAction, InterpError>;
 
-    fn allocate(mem: &mut ShadowMemory, args: &[Val]) -> Reply {
+    pub(super) fn allocate(mem: &mut ShadowMemory, args: &[Val]) -> Reply {
         let size = args[0].as_u64().unwrap() as usize;
         assert_eq!(args[1], Val::i64(8));
         let p = HEAP.with_borrow_mut(|h| {
@@ -698,7 +1283,7 @@ mod tests {
         p
     }
 
-    fn release(_: &mut ShadowMemory, args: &[Val]) -> Reply {
+    pub(super) fn release(_: &mut ShadowMemory, args: &[Val]) -> Reply {
         HEAP.with_borrow_mut(|h| {
             take(h, args);
             h.frees += 1;
@@ -719,11 +1304,11 @@ mod tests {
         Ok(ExternAction::Return(vec![Val::Ptr(p)]))
     }
 
-    fn raise(_: &mut ShadowMemory, _: &[Val]) -> Reply {
+    pub(super) fn raise(_: &mut ShadowMemory, _: &[Val]) -> Reply {
         Ok(ExternAction::Unwind { exn_ptr: Pointer::NULL, selector: 1 })
     }
 
-    fn maybe_raise(mem: &mut ShadowMemory, args: &[Val]) -> Reply {
+    pub(super) fn maybe_raise(mem: &mut ShadowMemory, args: &[Val]) -> Reply {
         if args[0] == Val::i64(0) {
             Ok(ExternAction::Return(vec![]))
         } else {
@@ -731,11 +1316,11 @@ mod tests {
         }
     }
 
-    fn ext(m: &mut ModuleBuilder, name: &str, params: &[TypeId], ret: &[TypeId]) -> FuncId {
+    pub(super) fn ext(m: &mut ModuleBuilder, name: &str, params: &[TypeId], ret: &[TypeId]) -> FuncId {
         m.declare_extern(name, Signature::new(params.to_vec(), ret.to_vec(), CallingConv::C))
     }
 
-    fn field(b: &mut FunctionBuilder<'_>, base: ValueId, n: u128) -> ValueId {
+    pub(super) fn field(b: &mut FunctionBuilder<'_>, base: ValueId, n: u128) -> ValueId {
         let c = b.const_int(I, n);
         b.ptr_offset(base, c)
     }
@@ -948,14 +1533,19 @@ mod tests {
         (module, id)
     }
 
-    fn promote(m: &mut Module, id: FuncId) -> bool {
+    fn promote_with_summary(m: &mut Module, id: FuncId, with_summary: bool) -> bool {
         let snapshot = m.clone();
+        let summary = with_summary.then(|| HeapOptSummary::compute(&snapshot));
         let f = m.defined_func_mut(id).unwrap();
         let cfg = CfgInfo::compute(f);
         let dom = DomTree::compute(f, &cfg);
-        let changed = promote_local_vec_sbo(f, &snapshot, None, &cfg, &dom);
+        let changed = promote_local_vec_sbo(f, &snapshot, summary.as_ref(), &cfg, &dom);
         verify_module(m).unwrap();
         changed
+    }
+
+    pub(super) fn promote(m: &mut Module, id: FuncId) -> bool {
+        promote_with_summary(m, id, false)
     }
 
     fn run(m: &Module, id: FuncId, n: i64, unwind: bool, fail: bool) -> (usize, usize, usize) {
@@ -1011,6 +1601,305 @@ mod tests {
         for bad in ["escape", "cap", "unknown"] {
             let (mut m, id) = fixture(false, false, bad);
             assert!(!promote(&mut m, id), "{bad}");
+        }
+    }
+
+    const V0_HANDLE_ERROR: &str = "_RNvNtCs2W0zrHI5lMA_5alloc7raw_vec12handle_error__wzm4_f9";
+
+    fn raise_align_first(_: &mut ShadowMemory, args: &[Val]) -> Reply {
+        assert_eq!(args[0], Val::i64(8));
+        assert_eq!(args[1], Val::i64(512));
+        Ok(ExternAction::Unwind { exn_ptr: Pointer::NULL, selector: 1 })
+    }
+
+    fn run_real(m: &Module, id: FuncId, n: i64, unwind: bool, fail: bool) -> (usize, usize, usize) {
+        HEAP.set(Heap { fail, ..Heap::default() });
+        let mut vm = Interpreter::new(m, InterpConfig::default());
+        vm.register_extern("___rust_alloc", allocate);
+        vm.register_extern("___rust_dealloc", release);
+        vm.register_extern("___rust_realloc", reallocate);
+        vm.register_extern(V0_HANDLE_ERROR, raise_align_first);
+        vm.register_extern("hook", maybe_raise);
+        let out = vm.run(id, &[Val::i64(n), Val::i64(i64::from(unwind))]).unwrap();
+        if unwind || fail {
+            assert!(matches!(out.status, InterpStatus::Unwound { .. }));
+        } else {
+            let hash = (1..=n).fold(0i64, |h, x| h.wrapping_mul(257).wrapping_add(x));
+            assert_eq!(out.status, InterpStatus::Returned(vec![Val::i64(hash)]));
+        }
+        HEAP.with_borrow(|h| {
+            assert!(h.live.is_empty());
+            (h.allocs, h.frees, h.reallocs)
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    enum InitMode { LenFirst, Memset, MemsetInterveningLoad }
+
+    #[derive(Clone, Copy)]
+    enum GrowthMode { V0GrowOne, V0DoReserveAndHandle }
+
+    #[derive(Clone, Copy)]
+    enum ReadMode { MultiBlockAndNoCapture, StaleMultiBlock, CapturingCallee }
+
+    fn real_ir_fixture(
+        init: InitMode, growth: GrowthMode, read: ReadMode, join_phi: bool, observe_phi: bool,
+    ) -> (Module, FuncId) {
+        let mut m = ModuleBuilder::new(TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap());
+        let alloc = ext(&mut m, "___rust_alloc", &[I, I], &[P]);
+        let free = ext(&mut m, "___rust_dealloc", &[P, I, I], &[]);
+        let realloc = ext(&mut m, "___rust_realloc", &[P, I, I, I], &[P]);
+        let oom = ext(&mut m, V0_HANDLE_ERROR, &[I, I], &[]);
+        let hook = ext(&mut m, "hook", &[I], &[]);
+        let pers = ext(&mut m, "personality", &[], &[]);
+        let (grow_name, grow_params) = match growth {
+            GrowthMode::V0GrowOne => (
+                "_RNvMs7_NtCs2W0zrHI5lMA_5alloc7raw_vecINtB5_6RawVechE8grow_oneB7___wzm12_f34",
+                vec![P],
+            ),
+            GrowthMode::V0DoReserveAndHandle => (
+                "_RINvNvMs5_NtCs2W0zrHI5lMA_5alloc7raw_vecINtB8_11RawVecInnerpE7reserve21do_reserve_and_handleNtNtBa_5alloc6GlobalECskDAl_10systems100__wzm7_f11",
+                vec![P, I, I, I, I],
+            ),
+        };
+        let grow = m.declare_function(grow_name, grow_params, vec![], CallingConv::Rust);
+        {
+            let mut b = m.build_function(grow);
+            let [entry, new_b, old_b, check, die, done] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let h = b.param(0);
+            let zero = b.const_int(I, 0);
+            let eight = b.const_int(I, 8);
+            let ptr = b.ptr_offset(h, eight);
+            let cap = b.load(h, I, 8);
+            let p = b.load(ptr, P, 8);
+            let target = match growth {
+                GrowthMode::V0GrowOne => {
+                    let doubled = b.add(cap, cap);
+                    let empty = b.icmp(ICmpPred::Eq, cap, zero);
+                    let four = b.const_int(I, 4);
+                    b.select(empty, four, doubled)
+                }
+                GrowthMode::V0DoReserveAndHandle => {
+                    let need = b.add(b.param(1), b.param(2));
+                    let doubled = b.add(cap, cap);
+                    let big = b.icmp(ICmpPred::Ugt, need, doubled);
+                    b.select(big, need, doubled)
+                }
+            };
+            let new_bytes = b.mul(target, eight);
+            let old_bytes = b.mul(cap, eight);
+            let fresh = b.icmp(ICmpPred::Eq, cap, zero);
+            b.branch(fresh, new_b, old_b);
+            b.switch_to_block(new_b);
+            let a = b.call(alloc, &[new_bytes, eight], P, None, None).unwrap();
+            b.jump(check);
+            b.switch_to_block(old_b);
+            let r = b.call(realloc, &[p, old_bytes, eight, new_bytes], P, None, None).unwrap();
+            b.jump(check);
+            b.switch_to_block(check);
+            let (_, next) = b.phi(P, &[(new_b, a), (old_b, r)]);
+            let null = b.const_zero(P);
+            let failed = b.icmp(ICmpPred::Eq, next, null);
+            b.branch(failed, die, done);
+            b.switch_to_block(die);
+            b.call(oom, &[eight, new_bytes], V, None, None);
+            b.unreachable();
+            b.switch_to_block(done);
+            b.store(h, target, 8);
+            b.store(ptr, next, 8);
+            b.ret(&[]);
+            b.finish();
+        }
+        let drop_id = m.declare_function("drop_glue_v0", vec![P], vec![], CallingConv::Rust);
+        {
+            let mut b = m.build_function(drop_id);
+            let [entry, rel, done] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let h = b.param(0);
+            let zero = b.const_int(I, 0);
+            let eight = b.const_int(I, 8);
+            let cap = b.load(h, I, 8);
+            let empty = b.icmp(ICmpPred::Eq, cap, zero);
+            b.branch(empty, done, rel);
+            b.switch_to_block(rel);
+            let ptr = b.ptr_offset(h, eight);
+            let p = b.load(ptr, P, 8);
+            let bytes = b.mul(cap, eight);
+            b.call(free, &[p, bytes, eight], V, None, None);
+            b.jump(done);
+            b.switch_to_block(done);
+            b.ret(&[]);
+            b.finish();
+        }
+        let hash_fn = m.declare_function("hash_buf", vec![P, I], vec![I], CallingConv::Rust);
+        {
+            let mut b = m.build_function(hash_fn);
+            let [entry, lp, body, done] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (buf, len) = (b.param(0), b.param(1));
+            let (z, one, eight, mult) = (b.const_int(I, 0), b.const_int(I, 1), b.const_int(I, 8), b.const_int(I, 257));
+            if matches!(read, ReadMode::CapturingCallee) {
+                let leak = b.create_slot(8, 8);
+                let lp_slot = b.addr_of_slot(leak);
+                b.store(lp_slot, buf, 8);
+                let _ = b.cast(Opcode::PtrToInt, buf, I);
+            }
+            b.jump(lp);
+            b.switch_to_block(lp);
+            let (ip, i) = b.phi(I, &[(entry, z)]);
+            let (hp, h) = b.phi(I, &[(entry, z)]);
+            let more = b.icmp(ICmpPred::Slt, i, len);
+            b.branch(more, body, done);
+            b.switch_to_block(body);
+            let off = b.mul(i, eight);
+            let ep = b.ptr_offset(buf, off);
+            let x = b.load(ep, I, 8);
+            let h1 = b.mul(h, mult);
+            let h2 = b.add(h1, x);
+            let ni = b.add(i, one);
+            b.add_phi_incoming(ip, body, ni);
+            b.add_phi_incoming(hp, body, h2);
+            b.jump(lp);
+            b.switch_to_block(done);
+            b.ret(&[h]);
+            b.finish();
+        }
+        let id = m.declare_function("real_vec_driver", vec![I, I], vec![I], CallingConv::Rust);
+        {
+            let mut b = m.build_function(id);
+            let [entry, lp, push_blk, cold, cont, write, after, mid, finish, pad] =
+                std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let (n, unwind) = (b.param(0), b.param(1));
+            let (zero, one, eight, sixteen) =
+                (b.const_int(I, 0), b.const_int(I, 1), b.const_int(I, 8), b.const_int(I, 16));
+            let slot = b.create_slot(24, 8);
+            let base = b.addr_of_slot(slot);
+            let ptr = b.ptr_offset(base, eight);
+            let len_f = b.ptr_offset(base, sixteen);
+            let dangling = b.cast(Opcode::IntToPtr, eight, P);
+            match init {
+                InitMode::LenFirst => {
+                    b.store(len_f, zero, 8);
+                    b.store(base, zero, 8);
+                    b.store(ptr, dangling, 8);
+                }
+                InitMode::Memset => {
+                    let z8 = b.const_int(TypeId::I8, 0);
+                    let c24 = b.const_int(I, 24);
+                    b.memset(base, z8, c24, 8, false);
+                    b.store(ptr, dangling, 8);
+                }
+                InitMode::MemsetInterveningLoad => {
+                    let z8 = b.const_int(TypeId::I8, 0);
+                    let c24 = b.const_int(I, 24);
+                    b.memset(base, z8, c24, 8, false);
+                    let _ = b.load(len_f, I, 8);
+                    b.store(ptr, dangling, 8);
+                }
+            }
+            b.jump(lp);
+            b.switch_to_block(lp);
+            let (ip, i) = b.phi(I, &[(entry, zero)]);
+            let more = b.icmp(ICmpPred::Slt, i, n);
+            b.branch(more, push_blk, after);
+            b.switch_to_block(push_blk);
+            let cur_cap = b.load(base, I, 8);
+            let cur_len = b.load(len_f, I, 8);
+            match growth {
+                GrowthMode::V0GrowOne => {
+                    let full = b.icmp(ICmpPred::Eq, cur_cap, cur_len);
+                    b.branch(full, cold, write);
+                }
+                GrowthMode::V0DoReserveAndHandle => {
+                    let spare = b.sub(cur_cap, cur_len);
+                    let need = b.icmp(ICmpPred::Ult, spare, one);
+                    b.branch(need, cold, write);
+                }
+            }
+            b.switch_to_block(cold);
+            match growth {
+                GrowthMode::V0GrowOne => { b.invoke(grow, &[base], V, cont, pad, None, None); }
+                GrowthMode::V0DoReserveAndHandle => {
+                    b.invoke(grow, &[base, cur_len, one, eight, eight], V, cont, pad, None, None);
+                }
+            }
+            b.switch_to_block(cont);
+            b.jump(write);
+            b.switch_to_block(write);
+            if join_phi {
+                let c_obs = if observe_phi { one } else { cur_len };
+                let _ = b.phi(I, &[(push_blk, cur_len), (cont, c_obs)]);
+            }
+            let p = b.load(ptr, P, 8);
+            let off = b.mul(cur_len, eight);
+            let dst = b.ptr_offset(p, off);
+            let val = b.add(i, one);
+            b.store(dst, val, 8);
+            let next_len = b.add(cur_len, one);
+            b.store(len_f, next_len, 8);
+            let ni = b.add(i, one);
+            b.add_phi_incoming(ip, write, ni);
+            b.jump(lp);
+            b.switch_to_block(after);
+            let hook_ok = b.create_block();
+            b.invoke(hook, &[unwind], V, hook_ok, pad, None, None);
+            b.switch_to_block(hook_ok);
+            let p_after = b.load(ptr, P, 8);
+            let l_after = b.load(len_f, I, 8);
+            b.jump(mid);
+            b.switch_to_block(mid);
+            if matches!(read, ReadMode::StaleMultiBlock) {
+                b.store(len_f, l_after, 8);
+            }
+            let h = b.call(hash_fn, &[p_after, l_after], I, None, None).unwrap();
+            b.jump(finish);
+            b.switch_to_block(finish);
+            b.call(drop_id, &[base], V, None, None);
+            b.ret(&[h]);
+            b.switch_to_block(pad);
+            let (_, exn) = b.landingpad(P, pers, true, vec![]);
+            b.call(drop_id, &[base], V, None, None);
+            b.resume(exn);
+            b.finish();
+        }
+        let mut module = m.finish();
+        module.defined_func_mut(drop_id).unwrap().meta.linkage = Linkage::Internal;
+        module.defined_func_mut(hash_fn).unwrap().meta.linkage = Linkage::Internal;
+        verify_module(&module).unwrap();
+        (module, id)
+    }
+
+    #[test]
+    fn real_rust_v0_shapes_promote_and_preserve_semantics() {
+        for (init, growth, with_summary) in [
+            (InitMode::LenFirst, GrowthMode::V0GrowOne, true),
+            (InitMode::Memset, GrowthMode::V0DoReserveAndHandle, false),
+        ] {
+            let (mut m, id) = real_ir_fixture(init, growth, ReadMode::MultiBlockAndNoCapture, true, false);
+            run_real(&m, id, 40, false, false);
+            assert!(promote_with_summary(&mut m, id, with_summary));
+            for n in [0, 1, 32] {
+                assert_eq!(run_real(&m, id, n, false, false), (0, 0, 0));
+            }
+            assert_eq!(run_real(&m, id, 33, false, false), (1, 1, 0));
+            assert_eq!(run_real(&m, id, 32, true, false), (0, 0, 0));
+            assert_eq!(run_real(&m, id, 33, false, true), (0, 0, 0));
+            assert_eq!(run_real(&m, id, 33, true, false), (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn real_rust_v0_shapes_reject_stale_capture_and_observable_phi() {
+        for (init, read, obs) in [
+            (InitMode::MemsetInterveningLoad, ReadMode::MultiBlockAndNoCapture, false),
+            (InitMode::LenFirst, ReadMode::StaleMultiBlock, false),
+            (InitMode::LenFirst, ReadMode::CapturingCallee, false),
+            (InitMode::LenFirst, ReadMode::MultiBlockAndNoCapture, true),
+        ] {
+            let (mut m, id) = real_ir_fixture(init, GrowthMode::V0GrowOne, read, true, obs);
+            assert!(!promote_with_summary(&mut m, id, true));
         }
     }
 }

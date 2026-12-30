@@ -56,7 +56,7 @@ pub(super) fn sink(
             let inst = &f.insts[iid.index()];
             if inst.op == Opcode::Phi {
                 let ops = f.inst_raw_operands(inst);
-                for pair in ops.chunks_exact(2) {
+                for pair in ops.as_chunks::<2>().0 {
                     let pred = BlockId::new(pair[0]);
                     let v = ValueId::new(pair[1]);
                     if f.blocks[pred.index()].cold
@@ -118,7 +118,7 @@ pub(super) fn sink(
             });
             let phi_inst = f.insts[phi_iid.index()];
             let mut new_ops = f.inst_raw_operands(&phi_inst).to_vec();
-            for pair in new_ops.chunks_exact_mut(2) {
+            for pair in new_ops.as_chunks_mut::<2>().0 {
                 if pair[0] == pred.raw() && pair[1] == v.raw() {
                     pair[1] = dup.raw();
                 }

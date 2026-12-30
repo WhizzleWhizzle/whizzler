@@ -32,6 +32,8 @@ const MAX_TREE_DEPTH: u8 = 8;
 mod slp_fdiv;
 #[path = "slp_fp_pair.rs"]
 mod slp_fp_pair;
+#[path = "slp_pack.rs"]
+mod slp_pack;
 use slp_fp_pair::{BaseKey, bases_disjoint, decompose_ptr};
 
 /// Cross-arch bottom-up SLP vectorizer pass.
@@ -75,6 +77,7 @@ impl FunctionPass for SlpVectorizePass {
                 super::widen_copies::widen_repeated_const_pair_stores(func, cfg.target.target);
             changed |= slp_fdiv::pack_block_fdivs(func, cfg.target.target);
             changed |= slp_fp_pair::vectorize_fp_pair_reductions(func, analyses, cfg.target.target);
+            changed |= slp_pack::pack_fp_dags(func, module, analyses, cfg.target.target);
         }
         if cand_blocks.is_empty() {
             return Ok(if changed {

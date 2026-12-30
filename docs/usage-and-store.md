@@ -52,7 +52,7 @@ whizzler removes these before `cargo` runs. They are recognized anywhere before 
 | `--landing-pads` | Explicitly enables unwinding landing pads (handled natively by Whizzler v2 across all supported targets including `x86_64-pc-windows-msvc`; retained as a compatible flag). |
 | `--uncached` | Bypass the depot (shared build store) entirely: no reuse, no whole-build replay, no fast edit and no C/C++ cache. |
 | `--on-demand` | Demand-driven dev codegen (same as `WHIZZLER_DEV_LAZY=1`). |
-| `--cpu adaptive\|quiet\|full\|N` | CPU budget. `adaptive` (the default) leaves cores free for interactive use, drops to `quiet` on battery, and uses every core when unattended (`CI` set or no display; SSH counts as attended); `quiet` uses a quarter of the cores at background priority; `full` uses every core; `N` uses N cores. Overrides `WHIZZLER_CPU_BUDGET`. |
+| `--cpu adaptive\|quiet\|full\|N` | CPU budget. `adaptive` (the default) leaves cores free for interactive use, uses half the cores at normal priority on battery (honoring `-j N`), and uses every core when unattended (`CI` set or no display; SSH counts as attended); `quiet` uses a quarter of the cores at background priority; `full` uses every core; `N` uses N cores. Overrides `WHIZZLER_CPU_BUDGET`. |
 | `--jobs-frontend N` | Override parallel `rustc` frontend threads (`-Zthreads`). |
 | `--linker auto\|ld64\|wild\|mold\|lld\|system` | Fast linker selection (`auto` preserves splice patching on dev builds and uses detected fast linkers for cold/release links). |
 | `--no-dev-dylib` | Disable automatic dev-dylib linking for third-party `-O0` crates. |

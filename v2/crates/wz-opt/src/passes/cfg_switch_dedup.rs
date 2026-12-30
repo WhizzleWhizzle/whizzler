@@ -341,6 +341,7 @@ pub(super) fn dedup_identical_switch_arms(
     shared_val_uses: &mut LazyValUses,
 ) -> bool {
     let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    #[allow(clippy::type_complexity)]
     let mut edits: Vec<(BlockId, InstId, FxHashMap<BlockId, BlockId>, Vec<(BlockId, BlockId)>)> =
         Vec::new();
 

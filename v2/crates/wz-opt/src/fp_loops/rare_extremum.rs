@@ -1,4 +1,4 @@
-//! De-if-convert compound-guarded multi-`Phi` integer extremum loops on x86-64.
+//! De-if-convert compound-guarded multi-`Phi` integer extremum loops.
 //!
 //! A counted single-block self-loop updating `>= 2` loop-carried `Phi`s with
 //! `Select(And(guard, cmp(key, best_phi)), new_val, phi)` (e.g.
@@ -232,7 +232,22 @@ fn move_inst_to_block_end(f: &mut Function, bb: BlockId, iid: InstId) {
     f.blocks[bb.index()].last_inst = iid;
 }
 
-fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
+fn counted(f: &Function, lp: &LoopInfo) -> Option<()> {
+    use crate::passes::util::const_int_of;
+    let h = lp.header;
+    let (next, len, again, _) = sparse_store::branch(f, h, ICmpPred::Slt)?;
+    let (iv, one) = binary_args(f, next, Opcode::Add)?;
+    let phi = def(f, iv)?;
+    let (n, 64) = const_int_of(f, len)? else { return None };
+    (again == h && (16..=i64::MAX as u128).contains(&n)
+        && phi.op == Opcode::Phi && phi.ops_len == 4
+        && f.inst_links[f.value_meta(iv)?.def as usize].block == h
+        && incoming(f, phi, h)? == next
+        && const_int_of(f, incoming(f, phi, lp.preheader?)?)? == (0, 64)
+        && const_int_of(f, one)? == (1, 64)).then_some(())
+}
+
+fn transform_loop(f: &mut Function, bb: BlockId, require_exit: bool) -> bool {
     let term_id = f.blocks[bb.index()].last_inst;
     if !term_id.is_valid() {
         return false;
@@ -322,6 +337,9 @@ fn transform_loop(f: &mut Function, bb: BlockId) -> bool {
         }
     }
     let early_exit = early_cand.filter(|_| loop_pure_for_early_exit(f, bb, &sel_set));
+    if require_exit && early_exit.is_none() {
+        return false;
+    }
 
     // Identify optional clean latch IV step (`next_iv = add/sub iv, inv`) and loop condition
     // (`icmp next_iv, limit`) to move into `bb_latch` for in-place counter update.
@@ -460,7 +478,8 @@ pub(super) fn run(
     tiers: &ColdTierMap,
     opt_cfg: &OptPipelineConfig,
 ) -> bool {
-    if opt_cfg.target.target.arch != wz_target::Arch::X86_64 {
+    let arm = opt_cfg.target.target.arch == wz_target::Arch::AArch64;
+    if !arm && opt_cfg.target.target.arch != wz_target::Arch::X86_64 {
         return false;
     }
     let mut changed = false;
@@ -470,7 +489,8 @@ pub(super) fn run(
             && !f.blocks[lp.header.index()].cold
             && !f.blocks[lp.header.index()].region.is_valid()
             && tiers.tier(lp.header) == crate::Tier::Hot
-            && transform_loop(f, lp.header)
+            && (!arm || counted(f, lp).is_some())
+            && transform_loop(f, lp.header, arm)
         {
             changed = true;
         }
@@ -487,7 +507,12 @@ mod tests {
 
     #[test]
     fn splits_compound_guarded_extremum_loop_bit_exact() {
-        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        check("x86_64-pc-windows-msvc");
+        check("aarch64-apple-darwin");
+    }
+
+    fn check(triple: &str) {
+        let target = TargetSpec::parse(triple).unwrap();
         let mut mb = ModuleBuilder::new(target);
         let fid = mb.declare_function(
             "wfc_argmin",

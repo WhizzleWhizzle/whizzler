@@ -100,14 +100,27 @@ impl FunctionPass for FillMemsetPass {
             } else if pair16_ok
                 && let Some(plan) = wide::plan_const_pair16_loop(func, cfg_info, dom, lp)
             {
-                pair16s.push(plan);
+                let dead = module.is_some_and(|m| {
+                    wide::is_dead_prefix_init(func, m, cfg_info, dom, &plan)
+                });
+                pair16s.push((plan, dead));
             }
         }
 
         // Match on the original graph. Each candidate owns an unconditional
         // preheader and a disjoint innermost loop. Exit phis are extended in
         // place, so sequential fills need only one CFG rebuild.
+        let mut changed = false;
+        if let Some(m) = module
+            && wide::eliminate_dead_vec_prefix_inits(func, m, cfg_info, dom, loops)
+        {
+            changed = true;
+        }
         if fills.is_empty() && pair16s.is_empty() {
+            if changed {
+                func.recompute_cfg();
+                return Ok(PreservedAnalyses::NONE);
+            }
             return Ok(unchanged);
         }
         let mut safe_flags = Vec::with_capacity(fills.len());
@@ -129,8 +142,8 @@ impl FunctionPass for FillMemsetPass {
         for (fill, provably_safe) in fills.into_iter().zip(safe_flags) {
             lower_fill_loop(func, fill, provably_safe);
         }
-        for pair16 in pair16s {
-            wide::lower_const_pair16_loop(func, pair16);
+        for (pair16, dead) in pair16s {
+            wide::lower_const_pair16_loop(func, pair16, dead);
         }
         func.recompute_cfg();
         Ok(PreservedAnalyses::NONE)

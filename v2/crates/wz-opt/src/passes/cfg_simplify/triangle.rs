@@ -759,6 +759,7 @@ fn fold_short_circuit_branches(
             continue;
         }
 
+        #[allow(clippy::type_complexity)]
         let try_t = |cand_t: BlockId, shared_s: BlockId, t_on_true: bool| -> Option<(BlockId, BlockId, BlockId, bool, bool, ValueId, Vec<InstId>, InstId)> {
             if cand_t == BlockId::new(0)
                 || touched[cand_t.index()]

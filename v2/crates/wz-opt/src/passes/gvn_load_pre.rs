@@ -18,9 +18,12 @@ use wz_ir::{
     ValueFlags, ValueId,
 };
 
-use crate::analysis::alias::{BaseObj, PtrDecomp, decompose_ptr};
+use crate::analysis::alias::{AliasResult, BaseObj, EscapeKind, PtrDecomp, decompose_ptr};
 use crate::analysis::{CfgInfo, DomTree};
-use crate::passes::gvn::{MemConst, MemEntry, val_dominates_block, value_strictly_dominates_block};
+use crate::passes::gvn::{
+    MemConst, MemEntry, alias_cached, ensure_decomp, val_dominates_block,
+    value_strictly_dominates_block,
+};
 use crate::passes::util::const_int_of;
 
 const MAX_PRE_PREDS: usize = 12;
@@ -887,6 +890,198 @@ pub(crate) fn try_merge_load_pre(
     seeded
 }
 
+/// If `load_ptr` is defined by `Opcode::Select(cond, p1, p2)` and BOTH `p1` and `p2`
+/// have live, matching `(ty == res_ty, size == load_size)` entries in `mem_state`
+/// (with no intervening clobber), emits `Select(cond, v1, v2)` right before `load_iid`
+/// (or returns `v1` directly if `v1 == v2`) so branchless swaps like
+/// `core::slice::sort::shared::smallsort::swap_if_less` avoid redundant dependent reloads
+/// and keep sorting networks in registers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_forward_select_load(
+    func: &mut Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    replacements: &[Option<ValueId>],
+    load_iid: InstId,
+    load_ptr: ValueId,
+    res_ty: TypeId,
+    load_size: u64,
+    mem_state: &[MemEntry],
+) -> Option<ValueId> {
+    if mem_state.is_empty() || !load_ptr.is_valid() || res_ty.is_void() {
+        return None;
+    }
+    let meta = func.value_meta(load_ptr)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let def_idx = meta.def as usize;
+    if !func.inst_links.get(def_idx)?.block.is_valid() {
+        return None;
+    }
+    let def_inst = func.insts[def_idx];
+    if def_inst.op != Opcode::Select {
+        return None;
+    }
+    let ops = func.inst_raw_operands(&def_inst);
+    if ops.len() < 3 {
+        return None;
+    }
+    let cond = resolve_val(replacements, ValueId::new(ops[0]));
+    if func.value_type(cond) != Some(TypeId::I1) {
+        return None;
+    }
+    let p1 = resolve_val(replacements, ValueId::new(ops[1]));
+    let p2 = resolve_val(replacements, ValueId::new(ops[2]));
+    ensure_decomp(decomp_cache, func, module, p1);
+    ensure_decomp(decomp_cache, func, module, p2);
+    let lookup = |p: ValueId, decomp: &FxHashMap<ValueId, PtrDecomp>| -> Option<ValueId> {
+        let e = mem_state.iter().rev().find(|e| {
+            e.val.is_valid()
+                && e.ty == res_ty
+                && ((e.ptr == p && e.size == load_size)
+                    || alias_cached(func, module, escapes, param_safe, decomp, p, load_size, e.ptr, e.size)
+                        == AliasResult::MustAlias)
+        })?;
+        let v = resolve_val(replacements, e.val);
+        (v.is_valid() && func.value_type(v) == Some(res_ty)).then_some(v)
+    };
+    let v1 = lookup(p1, decomp_cache)?;
+    let v2 = lookup(p2, decomp_cache)?;
+    if v1 == v2 {
+        return Some(v1);
+    }
+    let next_id = func.insts.len() as u32;
+    let sel_v = func.alloc_value(next_id, res_ty, ValueFlags::NONE);
+    let (ops_start, ops_len) = func.push_operands(&[cond.raw(), v1.raw(), v2.raw()]);
+    func.insert_inst_before(
+        load_iid,
+        Inst {
+            op: Opcode::Select,
+            flags: InstFlags::NONE,
+            result: sel_v,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+    Some(sel_v)
+}
+
+/// If a non-volatile scalar `Memcpy`/`Memmove` of size `1 | 2 | 4 | 8` reads from either
+/// a direct pointer or `Select(cond, p1, p2)` whose source location(s) have live matching
+/// scalar `MustAlias` entries in `mem_state`, replaces the copy with an explicit `Select`
+/// (when needed) + `Store(dst, val, align)` emitted right before `copy_iid` and returns
+/// `(val, ty, store_iid)` so GVN can mark the copy dead and keep `dst` live in `mem_state`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_forward_scalar_memcpy(
+    func: &mut Function,
+    module: Option<&Module>,
+    escapes: &[EscapeKind],
+    param_safe: &[bool],
+    decomp_cache: &mut FxHashMap<ValueId, PtrDecomp>,
+    replacements: &mut Vec<Option<ValueId>>,
+    copy_iid: InstId,
+    dst: ValueId,
+    src: ValueId,
+    len_u64: u64,
+    align: u32,
+    mem_state: &[MemEntry],
+) -> Option<(ValueId, TypeId, InstId)> {
+    if mem_state.is_empty()
+        || !src.is_valid()
+        || !dst.is_valid()
+        || !matches!(len_u64, 1 | 2 | 4 | 8)
+    {
+        return None;
+    }
+    let ptr_bytes = module.map_or(8, |m| m.target.pointer_bytes()) as u32;
+    let lookup_scalar = |p: ValueId, decomp: &FxHashMap<ValueId, PtrDecomp>| -> Option<(ValueId, TypeId)> {
+        let e = mem_state.iter().rev().find(|e| {
+            e.val.is_valid()
+                && !e.ty.is_void()
+                && !e.ty.is_vec()
+                && e.ty.pair_elements().is_none()
+                && e.ty.byte_size(ptr_bytes) == Some(len_u64 as u32)
+                && ((e.ptr == p && e.size == len_u64)
+                    || alias_cached(func, module, escapes, param_safe, decomp, p, len_u64, e.ptr, e.size)
+                        == AliasResult::MustAlias)
+        })?;
+        let v = resolve_val(replacements, e.val);
+        (v.is_valid() && func.value_type(v) == Some(e.ty)).then_some((v, e.ty))
+    };
+
+    let (val, val_ty) = if let Some(meta) = func.value_meta(src)
+        && !meta.flags.contains(ValueFlags::IS_PARAM)
+        && func
+            .inst_links
+            .get(meta.def as usize)
+            .is_some_and(|l| l.block.is_valid())
+        && func.insts[meta.def as usize].op == Opcode::Select
+    {
+        let def_inst = func.insts[meta.def as usize];
+        let ops = func.inst_raw_operands(&def_inst);
+        if ops.len() < 3 {
+            return None;
+        }
+        let cond = resolve_val(replacements, ValueId::new(ops[0]));
+        if func.value_type(cond) != Some(TypeId::I1) {
+            return None;
+        }
+        let p1 = resolve_val(replacements, ValueId::new(ops[1]));
+        let p2 = resolve_val(replacements, ValueId::new(ops[2]));
+        ensure_decomp(decomp_cache, func, module, p1);
+        ensure_decomp(decomp_cache, func, module, p2);
+        let (v1, ty1) = lookup_scalar(p1, decomp_cache)?;
+        let (v2, ty2) = lookup_scalar(p2, decomp_cache)?;
+        if ty1 != ty2 {
+            return None;
+        }
+        if v1 == v2 {
+            (v1, ty1)
+        } else {
+            let next_id = func.insts.len() as u32;
+            let sel_v = func.alloc_value(next_id, ty1, ValueFlags::NONE);
+            let (ops_start, ops_len) = func.push_operands(&[cond.raw(), v1.raw(), v2.raw()]);
+            let sel_iid = func.insert_inst_before(
+                copy_iid,
+                Inst {
+                    op: Opcode::Select,
+                    flags: InstFlags::NONE,
+                    result: sel_v,
+                    ops_start,
+                    ops_len,
+                    aux: 0,
+                },
+            );
+            func.values[sel_v.index()].def = sel_iid.raw();
+            if replacements.len() < func.values.len() {
+                replacements.resize(func.values.len(), None);
+            }
+            (sel_v, ty1)
+        }
+    } else {
+        ensure_decomp(decomp_cache, func, module, src);
+        lookup_scalar(src, decomp_cache)?
+    };
+
+    let (ops_start, ops_len) = func.push_operands(&[dst.raw(), val.raw(), align.max(1)]);
+    let store_iid = func.insert_inst_before(
+        copy_iid,
+        Inst {
+            op: Opcode::Store,
+            flags: InstFlags::NONE,
+            result: ValueId::INVALID,
+            ops_start,
+            ops_len,
+            aux: 0,
+        },
+    );
+    Some((val, val_ty, store_iid))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::passes::{CfgSimplifyPass, DseAdcePass, GvnPass};
@@ -1360,6 +1555,178 @@ mod tests {
                 run_one(&opt),
                 "mismatch for take_fast={take_fast} init_idx={init_idx}"
             );
+        }
+    }
+
+    #[test]
+    fn gvn_forwards_load_of_select_ptr_in_branchless_swap() {
+        use crate::passes::{DseAdcePass, GvnPass};
+        use crate::pipeline::{OptPipeline, OptPipelineConfig};
+        use wz_ir::{
+            BlockId, CallingConv, ICmpPred, InterpConfig, InterpStatus, InterpValue, Interpreter,
+            Module, ModuleBuilder, Opcode, TypeId, verify_module,
+        };
+        use wz_target::{OptLevel, TargetSpec};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "swap_if_less",
+            vec![TypeId::PTR],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let bb0 = b.create_block();
+            b.switch_to_block(bb0);
+            let base = b.param(0);
+            let c4 = b.const_int(TypeId::I64, 4);
+            let p0 = base;
+            let p1 = b.ptr_offset(base, c4);
+            let v0 = b.load(p0, TypeId::I32, 4);
+            let v1 = b.load(p1, TypeId::I32, 4);
+            let is_less = b.icmp(ICmpPred::Ult, v1, v0);
+            let q_lo = b.select(is_less, p1, p0);
+            let q_hi = b.select(is_less, p0, p1);
+            let lo = b.load(q_lo, TypeId::I32, 4);
+            let hi = b.load(q_hi, TypeId::I32, 4);
+            b.store(p0, lo, 4);
+            b.store(p1, hi, 4);
+            let r0 = b.load(p0, TypeId::I32, 4);
+            b.ret(&[r0]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_function_pass(GvnPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = &opt.functions[fid.index()];
+        let nloads = f
+            .block_insts(BlockId::from_usize(0))
+            .filter(|iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(nloads, 2, "expected only the 2 initial loads, got {nloads}");
+
+        for (a, b_val) in [(10u32, 3u32), (3, 10), (7, 7)] {
+            let run_one = |m: &Module| -> (u32, u32, u32) {
+                let mut interp = Interpreter::new(m, InterpConfig::default());
+                let mut buf = [0u8; 8];
+                buf[0..4].copy_from_slice(&a.to_le_bytes());
+                buf[4..8].copy_from_slice(&b_val.to_le_bytes());
+                let p = interp.memory_mut().alloc_external(&buf, 4, true);
+                let out = interp.run(fid, &[InterpValue::Ptr(p)]).unwrap();
+                let ret = match out.status {
+                    InterpStatus::Returned(vs) => vs[0].as_u64().unwrap() as u32,
+                    other => panic!("unexpected: {other:?}"),
+                };
+                let bytes = interp.memory().read_alloc_bytes(p.alloc.unwrap()).unwrap();
+                let o0 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                let o1 = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                (ret, o0, o1)
+            };
+            assert_eq!(run_one(&orig), run_one(&opt));
+            assert_eq!(run_one(&opt), (a.min(b_val), a.min(b_val), a.max(b_val)));
+        }
+    }
+
+    #[test]
+    fn gvn_forwards_scalar_memcpy_of_select_ptr_in_small_sort_network() {
+        use crate::passes::{DseAdcePass, GvnPass};
+        use crate::pipeline::{OptPipeline, OptPipelineConfig};
+        use wz_ir::{
+            BlockId, CallingConv, ICmpPred, InterpConfig, InterpStatus, InterpValue, Interpreter,
+            Module, ModuleBuilder, Opcode, TypeId, verify_module,
+        };
+        use wz_target::{OptLevel, TargetSpec};
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "sort3_memcpy",
+            vec![TypeId::PTR],
+            vec![TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut b = mb.build_function(fid);
+            let bb0 = b.create_block();
+            b.switch_to_block(bb0);
+            let base = b.param(0);
+            let tmp_slot = b.create_slot(4, 4);
+            let tmp_ptr = b.addr_of_slot(tmp_slot);
+            let c4 = b.const_int(TypeId::I64, 4);
+            let c8 = b.const_int(TypeId::I64, 8);
+            let p0 = base;
+            let p1 = b.ptr_offset(base, c4);
+            let p2 = b.ptr_offset(base, c8);
+            for (pa, pb) in [(p0, p1), (p1, p2), (p0, p1)] {
+                let va = b.load(pa, TypeId::I32, 4);
+                let vb = b.load(pb, TypeId::I32, 4);
+                b.store(tmp_ptr, va, 4);
+                let lt = b.icmp(ICmpPred::Ult, vb, va);
+                let q_lo = b.select(lt, pb, pa);
+                let q_hi = b.select(lt, tmp_ptr, pb);
+                b.memmove(pa, q_lo, c4, 4, false);
+                b.memmove(pb, q_hi, c4, 4, false);
+            }
+            let mid = b.load(p1, TypeId::I32, 4);
+            b.ret(&[mid]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        let mut pipe = OptPipeline::empty(cfg);
+        pipe.add_function_pass(GvnPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut opt, None).unwrap();
+        verify_module(&opt).unwrap();
+
+        let f = &opt.functions[fid.index()];
+        let n_memmove = f
+            .block_insts(BlockId::from_usize(0))
+            .filter(|iid| matches!(f.insts[iid.index()].op, Opcode::Memcpy | Opcode::Memmove))
+            .count();
+        let n_loads = f
+            .block_insts(BlockId::from_usize(0))
+            .filter(|iid| f.insts[iid.index()].op == Opcode::Load)
+            .count();
+        assert_eq!(n_memmove, 0, "expected all scalar select Memcpys/Memmoves forwarded");
+        assert_eq!(n_loads, 3, "expected only the 3 initial array loads, got {n_loads}");
+
+        for vals in [[9u32, 3, 6], [1, 2, 3], [5, 5, 2], [8, 4, 1], [2, 9, 4]] {
+            let run_one = |m: &Module| -> (u32, [u32; 3]) {
+                let mut interp = Interpreter::new(m, InterpConfig::default());
+                let mut buf = [0u8; 12];
+                for (i, v) in vals.iter().enumerate() {
+                    buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                let p = interp.memory_mut().alloc_external(&buf, 4, true);
+                let out = interp.run(fid, &[InterpValue::Ptr(p)]).unwrap();
+                let ret = match out.status {
+                    InterpStatus::Returned(vs) => vs[0].as_u64().unwrap() as u32,
+                    other => panic!("unexpected: {other:?}"),
+                };
+                let bytes = interp.memory().read_alloc_bytes(p.alloc.unwrap()).unwrap();
+                let arr = [
+                    u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                    u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+                ];
+                (ret, arr)
+            };
+            let mut want = vals;
+            want.sort_unstable();
+            assert_eq!(run_one(&orig), run_one(&opt));
+            assert_eq!(run_one(&opt), (want[1], want));
         }
     }
 }

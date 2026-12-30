@@ -439,14 +439,8 @@ impl Lower<'_> {
                 {
                     let cv = c as u64;
                     let tz = cv.trailing_zeros() as u8;
-                    let odd = cv >> tz;
-                    let shift_add = match odd {
-                        3 => Some(1u8),
-                        5 => Some(2u8),
-                        9 => Some(3u8),
-                        _ => None,
-                    };
-                    if let Some(sa) = shift_add {
+                    if cv.count_ones() == 2 && cv <= mask64(bits) {
+                        let sa = ((cv >> tz) - 1).trailing_zeros() as u8;
                         let t1 = self.new_g();
                         self.real(|o| A64Inst::AddSubShifted {
                             op: AddSubOp::Add,
@@ -831,7 +825,7 @@ impl Lower<'_> {
             }
             let (m, s, adj) = magic_i32(d);
             // `smull xD, wN, wM` sign-extends both 32-bit operands in hardware.
-            let km = self.iconst(i64::from(m) as u64);
+            let km = self.signed_magic(i64::from(m) as u64);
             let prod = self.rrr(|dst, x, y| A64Inst::mull(true, dst, x, y), ra, km);
             if adj == 0 && s < 32 {
                 // Fuse `asr x, #32` + `asr w, #s` into a single `asr x, #(32 + s)`.
@@ -850,7 +844,7 @@ impl Lower<'_> {
                 return None;
             }
             let (m, s, adj) = magic_i64(d);
-            let km = self.iconst(m as u64);
+            let km = self.signed_magic(m as u64);
             let hi = self.rrr(|dst, x, y| A64Inst::mulh(true, dst, x, y), ra, km);
             (hi, s, adj, d as u64)
         };
@@ -1656,28 +1650,19 @@ impl Lower<'_> {
             if size == Size::W && !allow_cmn { v & 0xffff_ffff } else { v }
         });
         let mut done = false;
-        if let Some(c) = rhs_const {
-            if (0..4096).contains(&c) {
-                if !self.is_o0
-                    && !widen
-                    && matches!(bits, 32 | 64)
-                    && self.try_upgrade_recent_sub_imm_to_subs(size, ra, c as u16, false)
-                {
-                    return Ok(pred_cond(pred));
-                }
-                self.real(|o| A64Inst::cmp_imm(size, o.ug(ra), c as u16));
-                done = true;
-            } else if (-4095..0).contains(&c) {
-                if !self.is_o0
-                    && !widen
-                    && matches!(bits, 32 | 64)
-                    && self.try_upgrade_recent_sub_imm_to_subs(size, ra, (-c) as u16, true)
-                {
-                    return Ok(pred_cond(pred));
-                }
-                self.real(|o| A64Inst::cmn_imm(size, o.ug(ra), (-c) as u16));
-                done = true;
+        if let Some(c) = rhs_const
+            && let Some((imm12, lsl12)) = addsub_imm(c.unsigned_abs() as u64)
+        {
+            if !self.is_o0 && !widen && !lsl12 && matches!(bits, 32 | 64)
+                && self.try_upgrade_recent_sub_imm_to_subs(size, ra, imm12, c < 0)
+            {
+                return Ok(pred_cond(pred));
             }
+            self.real(|o| A64Inst::AddSubImm {
+                op: if c < 0 { AddSubOp::Adds } else { AddSubOp::Subs },
+                size, rd: Gpr::ZR, rn: o.ug(ra), imm12, lsl12,
+            });
+            done = true;
         }
         if !done && !widen && matches!(bits, 32 | 64) && let Some(c) = rhs_const {
             let cu = c as u64;
@@ -2298,9 +2283,8 @@ impl Lower<'_> {
         // Materialize `t` and `f` BEFORE emitting flags so nothing can clobber NZCV.
         let rt = self.regs(t)?;
         let rf = self.regs(f)?;
-        let cond = self.select_cond_flags(c)?;
+        let (cond, word) = (self.select_cond_flags(c)?, sz(int_bits(self.ty(t)).unwrap_or(64)));
         let mut out = Vec::with_capacity(rt.len());
-        let word = sz(int_bits(self.ty(t)).unwrap_or(64));
         for (&x, &y) in rt.iter().zip(&rf) {
             if self.vc.classes[x.index()] == RegClass::Gpr64 {
                 let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, word, d, p, q, cond), x, y);

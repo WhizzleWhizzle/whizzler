@@ -511,7 +511,7 @@ pub fn finish_hot_hit_scoped(
                 total: None,
             }
         } else {
-            let g = TestGraph::load_for_binary(&harness.exe);
+            let g = TestGraph::load_for_selection(&harness.exe, &changed_symbols);
             select_tests(
                 g.as_ref(),
                 &SelectionInput {

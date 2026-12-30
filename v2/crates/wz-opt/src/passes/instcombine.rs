@@ -913,26 +913,22 @@ struct LazyUsers {
 impl LazyUsers {
     #[inline]
     fn reset(&mut self) {
-        self.built = false;
+        if self.built { for v in &mut self.lists { v.clear(); } self.built = false; }
     }
-
+    #[inline]
+    fn clear_used(&mut self, val_len: usize) {
+        if self.built { let end = val_len.min(self.lists.len()); for v in &mut self.lists[..end] { v.clear(); } self.built = false; }
+    }
     fn get_or_build(&mut self, func: &Function) -> &mut Vec<Vec<InstId>> {
         if !self.built {
-            for v in &mut self.lists {
-                v.clear();
-            }
             let n = func.values.len();
-            if self.lists.len() < n {
-                self.lists.resize_with(n, Vec::new);
-            }
+            if self.lists.len() < n { self.lists.resize_with(n, Vec::new); }
             for bi in 0..func.blocks.len() {
                 let mut iid = func.blocks[bi].first_inst;
                 while iid.is_valid() {
                     let next = func.inst_links[iid.index()].next;
                     let inst = func.insts[iid.index()];
-                    for_each_inst_value_use(func, &inst, |v| {
-                        record_user(&mut self.lists, v, iid);
-                    });
+                    for_each_inst_value_use(func, &inst, |v| { record_user(&mut self.lists, v, iid); });
                     iid = next;
                 }
             }
@@ -940,16 +936,9 @@ impl LazyUsers {
         }
         &mut self.lists
     }
-
     fn trim(&mut self) {
-        for v in &mut self.lists {
-            v.clear();
-        }
-        self.built = false;
-        if self.lists.len() > 4096 {
-            self.lists.truncate(4096);
-            self.lists.shrink_to_fit();
-        }
+        if self.built { for v in &mut self.lists { v.clear(); } self.built = false; }
+        if self.lists.len() > 4096 { self.lists.truncate(4096); self.lists.shrink_to_fit(); }
     }
 }
 
@@ -2452,14 +2441,20 @@ impl FunctionPass for InstCombinePass {
             std::mem::swap(cur_dirty, next_dirty);
         }
 
+        users.clear_used(func.values.len());
         if any_removed_vr {
             func.value_ranges.retain(|&(v, _)| {
                 v.is_invalid() || v.index() >= removed_vr.len() || !removed_vr[v.index()]
             });
         }
 
-        if super::instcombine_pred::run(func) { any_changed = true; }
-        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func)) | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func)) | pack_fold::fold_small_slot_memcpy_loads(func) | pack_fold::fold_sub_lowbit_to_blsr(func) { any_changed = true; }
+        let (pred_ch, pm) = super::instcombine_pred::run(func, analyses);
+        if pred_ch { any_changed = true; }
+        if ((has_i8_icmp || any_changed) && pack_fold::widen_subword_range_checks(func))
+            | (((has_fp_load && has_int_bc) || any_changed) && pack_fold::fold_float_load_int_bitcasts(func))
+            | (!func.slots.is_empty() && (pm & super::instcombine_pred::PM_MEMCPY != 0) && pack_fold::fold_small_slot_memcpy_loads(func))
+            | ((pm & super::instcombine_pred::PM_SUB_AND == super::instcombine_pred::PM_SUB_AND) && pack_fold::fold_sub_lowbit_to_blsr(func))
+        { any_changed = true; }
         if any_changed {
             Ok(PreservedAnalyses::CFG_ONLY.union(PreservedAnalyses::CALL_GRAPH).union(PreservedAnalyses::EFFECTS))
         } else {
@@ -3229,7 +3224,7 @@ fn try_combine_inst(
             }
             if cb < u128::from(bits)
                 && let Some(act) =
-                    pack_fold::try_fold_shift_pack(func, kb, inst.op, res_ty, bits, a, cb as u32)
+                    pack_fold::try_fold_shift_pack(func, kb, inst, res_ty, bits, a, cb as u32)
             {
                 return Some(act);
             }
@@ -3502,12 +3497,10 @@ fn try_combine_inst(
                 ));
             }
             if let Some(src_inst) = defining_inst(func, src) {
-                if src_inst.op == Opcode::ZExt {
-                    let inner_raw = *func.inst_raw_operands(&src_inst).first()?;
-                    return Some(Action::RewriteUnary {
-                        op: Opcode::ZExt,
-                        src: ValueId::new(inner_raw),
-                    });
+                if (src_inst.op == Opcode::ZExt || inst.flags == InstFlags::NONE)
+                    && let Some(act) = pack_fold::fold_zext_source(func, res_ty, &src_inst)
+                {
+                    return Some(act);
                 }
                 // General `ZExt(Trunc(x, w), t) -> And(x, (1 << w) - 1)` (or `x` when
                 // upper bits of `x` are already known zero!).

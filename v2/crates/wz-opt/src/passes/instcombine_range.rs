@@ -14,12 +14,13 @@ use wz_ir::{
 };
 
 use crate::analysis::{CfgInfo, DomTree, EffectKind, LoopForest, classify_inst_effect};
+use crate::pipeline::FunctionAnalysisCache;
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
     insert_const_int_before, mask_bits, value_use_counts,
 };
 
-use super::{def_inst_id, replace_uses_dominated_by, sign_extend_u128};
+use super::{PM_BITCAST, PM_BRANCH, PM_ICMP, PM_PHI, PM_SELECT, PM_SREM_SDIV, def_inst_id, replace_uses_dominated_by, sign_extend_u128};
 
 #[path = "instcombine_range/int_minmax.rs"]
 mod int_minmax;
@@ -28,38 +29,35 @@ use int_minmax::{match_int_minmax, depends_on_val_in_block};
 #[path = "instcombine_range/sign_round_trip.rs"]
 mod sign_round_trip;
 
-pub(super) fn run(func: &mut Function) -> bool {
+pub(super) fn run(func: &mut Function, analyses: &mut FunctionAnalysisCache, mut mask: u16) -> bool {
     let mut changed = false;
-    changed |= sign_round_trip::fold(func);
-    changed |= fold_const_fp_bitcasts(func);
-    changed |= fold_dom_srem_sdiv_pow2(func);
-    changed |= fold_select_neg_sge_zero_dom(func);
-    changed |= fold_dom_icmp_branch_const(func);
-    changed |= fold_nested_same_fallback_select(func);
-    changed |= factor_common_binop_across_select(func);
-    changed |= reassociate_loop_minmax_and_sink_phi_load(func);
+    if sign_round_trip::fold(func) { changed = true; mask = u16::MAX; }
+    if (mask & PM_BITCAST) != 0 && fold_const_fp_bitcasts(func) { changed = true; mask = u16::MAX; }
+    if (mask & PM_SREM_SDIV) != 0 && fold_dom_srem_sdiv_pow2(func, analyses) { changed = true; mask = u16::MAX; }
+    if (mask & (PM_ICMP | PM_SELECT)) == (PM_ICMP | PM_SELECT) && fold_select_neg_sge_zero_dom(func) { changed = true; mask = u16::MAX; }
+    if (mask & (PM_BRANCH | PM_ICMP)) == (PM_BRANCH | PM_ICMP) && fold_dom_icmp_branch_const(func, analyses) { changed = true; mask = u16::MAX; }
+    if (mask & PM_SELECT) != 0 && fold_nested_same_fallback_select(func) { changed = true; mask = u16::MAX; }
+    if (mask & PM_SELECT) != 0 && factor_common_binop_across_select(func) { changed = true; mask = u16::MAX; }
+    if (mask & (PM_BRANCH | PM_PHI)) == (PM_BRANCH | PM_PHI) && reassociate_loop_minmax_and_sink_phi_load(func) { changed = true; }
     changed
 }
 
 fn fold_const_fp_bitcasts(func: &mut Function) -> bool {
     let (mut repl, mut dead) = (FxHashMap::default(), Vec::new());
     for bi in 0..func.blocks.len() {
-        for iid in func.block_insts(BlockId::from_usize(bi)).collect::<Vec<_>>() {
+        let mut cur = func.blocks[bi].first_inst;
+        while cur.is_valid() {
+            let iid = cur; cur = func.inst_links[iid.index()].next;
             let inst = func.insts[iid.index()];
             if inst.op != Opcode::Bitcast || !inst.result.is_valid() { continue; }
             let Some(dst_ty) = func.value_type(inst.result) else { continue };
             let Some(&sraw) = func.inst_raw_operands(&inst).first() else { continue };
             let src = ValueId::new(sraw);
             let Some((st, (_, si))) = func.value_type(src).zip(def_inst_id(func, src)) else { continue };
-            if !matches!((st, dst_ty), (TypeId::F16, TypeId::I16) | (TypeId::F32, TypeId::I32) | (TypeId::F64, TypeId::I64)) {
-                continue;
-            }
+            if !matches!((st, dst_ty), (TypeId::F16, TypeId::I16) | (TypeId::F32, TypeId::I32) | (TypeId::F64, TypeId::I64)) { continue; }
             let bits = match si.op {
                 Opcode::ConstZero => 0u128,
-                Opcode::ConstFloat => match func.aux_consts.get(si.ops_start as usize) {
-                    Some(wz_ir::ConstData::Float(b)) => *b,
-                    _ => continue,
-                },
+                Opcode::ConstFloat => match func.aux_consts.get(si.ops_start as usize) { Some(wz_ir::ConstData::Float(b)) => *b, _ => continue },
                 _ => continue,
             };
             repl.insert(inst.result, insert_const_int_before(func, iid, dst_ty, bits));
@@ -889,7 +887,7 @@ fn eval_signed_interval(
 
 /// Folds `SRem(x, 2^s)` -> `And(x, 2^s - 1)` and `SDiv(x, 2^s)` -> `LShr(x, s)`
 /// whenever dominating branch guards (e.g. slice bounds checks `Ult(x, len)`) prove `x >=s 0`.
-fn fold_dom_srem_sdiv_pow2(func: &mut Function) -> bool {
+fn fold_dom_srem_sdiv_pow2(func: &mut Function, analyses: &mut FunctionAnalysisCache) -> bool {
     struct Cand {
         bb: BlockId,
         iid: InstId,
@@ -943,12 +941,11 @@ fn fold_dom_srem_sdiv_pow2(func: &mut Function) -> bool {
         return false;
     }
 
-    let cfg = CfgInfo::compute(func);
-    let dom = DomTree::compute(func, &cfg);
+    let (cfg, dom) = analyses.cfg_and_dom(func);
     let mut changed = false;
     for c in cands {
         let mut bounds = FxHashMap::default();
-        collect_dominating_signed_bounds(func, &cfg, &dom, c.bb, c.w, &mut bounds);
+        collect_dominating_signed_bounds(func, cfg, dom, c.bb, c.w, &mut bounds);
         let Some((lo, _)) = eval_signed_interval(func, c.lhs, c.w, &bounds, 3) else {
             continue;
         };
@@ -1355,7 +1352,7 @@ fn fold_select_neg_sge_zero_dom(func: &mut Function) -> bool {
 /// Folds `Branch(ICmp(pred, x, const))` conditions whose outcome is statically proven true or
 /// false by dominating branch guards and signed interval arithmetic (e.g., slice bounds checks
 /// `Ult(i + 1, 1024)` guarded by `Ult(i, 1024)` + `And(i, 31) < 31`).
-fn fold_dom_icmp_branch_const(func: &mut Function) -> bool {
+fn fold_dom_icmp_branch_const(func: &mut Function, analyses: &mut FunctionAnalysisCache) -> bool {
     struct Cand {
         bb: BlockId,
         cmp_iid: InstId,
@@ -1429,8 +1426,7 @@ fn fold_dom_icmp_branch_const(func: &mut Function) -> bool {
         return false;
     }
 
-    let cfg = CfgInfo::compute(func);
-    let dom = DomTree::compute(func, &cfg);
+    let (cfg, dom) = analyses.cfg_and_dom(func);
     let mut repl_map: FxHashMap<ValueId, ValueId> = FxHashMap::default();
     let mut dead_insts: Vec<InstId> = Vec::new();
     for c in cands {
@@ -1438,7 +1434,7 @@ fn fold_dom_icmp_branch_const(func: &mut Function) -> bool {
             continue;
         }
         let mut bounds = FxHashMap::default();
-        collect_dominating_signed_bounds(func, &cfg, &dom, c.bb, c.w, &mut bounds);
+        collect_dominating_signed_bounds(func, cfg, dom, c.bb, c.w, &mut bounds);
         if bounds.values().any(|&(lo, hi)| lo > hi) {
             continue;
         }
@@ -1624,8 +1620,8 @@ fn reassociate_loop_minmax_and_sink_phi_load(func: &mut Function) -> bool {
         }
 
         // 1. Associative loop-carried MinMax reassociation.
-        let mut reassoc: Vec<(InstId, InstId, InstId, InstId, MinMaxOp, ValueId, ValueId, ValueId)> =
-            Vec::new();
+        #[allow(clippy::type_complexity)]
+        let mut reassoc: Vec<(InstId, InstId, InstId, InstId, MinMaxOp, ValueId, ValueId, ValueId)> = Vec::new();
         let mut used_outer: FxHashSet<InstId> = FxHashSet::default();
         for &(phi_v, back_v) in &self_phis {
             let Some((outer_iid, _)) = def_inst_id(func, back_v) else {

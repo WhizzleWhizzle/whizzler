@@ -12,6 +12,10 @@ use crate::enc::{
 /// to a compact 4-instruction backward-branch probe loop.
 const LINUX_INLINE_UNROLL_MAX_PAGES: u64 = 4;
 
+/// Maximum Darwin stack frame size (bytes) that uses inline 4 KiB unrolled read probes
+/// before calling `___chkstk_darwin` (covers 4..=12 KiB frames like `hyper` HTTP parsers).
+const DARWIN_INLINE_UNROLL_MAX_BYTES: u64 = 3 * PROBE_PAGE_SIZE;
+
 /// AArch64 stack guard page size in bytes (`4096 = 1 << 12`).
 const PROBE_PAGE_SIZE: u64 = 4096;
 
@@ -49,6 +53,13 @@ pub(crate) fn emit_stack_probe(
         }
         _ if os == Os::Linux || keep_x9 => {
             emit_linux_stack_probe(a, total);
+            0
+        }
+        Os::MacOs if total <= DARWIN_INLINE_UNROLL_MAX_BYTES => {
+            // Inline unrolled 4 KiB read probes (`sub sp, #0x1000; ldr xzr, [sp]`) for
+            // frames up to 12 KiB, matching Apple LLVM and avoiding an external dyld stub
+            // call to `___chkstk_darwin` on hot 4..=12 KiB parser frames (e.g. hyper h1).
+            emit_darwin_inline_probe(a, total);
             0
         }
         _ => {
@@ -161,5 +172,59 @@ pub(crate) fn emit_linux_stack_probe(a: &mut Assembler, stack_alloc: u64) {
             rem as u16,
         ));
         a.emit_pinned(touch_sp);
+    }
+}
+
+/// Emits an inline unrolled 4 KiB read probe (`sub sp, sp, #0x1000; ldr xzr, [sp]`)
+/// for Darwin frames `4096 <= stack_alloc <= 16384`.
+fn emit_darwin_inline_probe(a: &mut Assembler, stack_alloc: u64) {
+    debug_assert!((PROBE_PAGE_SIZE..=LINUX_INLINE_UNROLL_MAX_PAGES * PROBE_PAGE_SIZE).contains(&stack_alloc));
+    let full_pages = stack_alloc / PROBE_PAGE_SIZE;
+    let rem = stack_alloc % PROBE_PAGE_SIZE;
+    let sub_page = A64Inst::AddSubImm {
+        op: AddSubOp::Sub,
+        size: Size::X,
+        rd: Gpr::SP,
+        rn: Gpr::SP,
+        imm12: 1,
+        lsl12: true,
+    };
+    let touch_sp = A64Inst::LoadStore {
+        op: LdStOp::LdrX,
+        rt: Gpr::ZR,
+        rn: Gpr::SP,
+        mode: AddrMode::Scaled(0),
+    };
+    for _ in 0..full_pages {
+        a.emit_pinned(sub_page);
+        a.emit_pinned(touch_sp);
+    }
+    if rem > 0 {
+        a.emit_pinned(A64Inst::add_imm(
+            AddSubOp::Sub,
+            Size::X,
+            Gpr::SP,
+            Gpr::SP,
+            rem as u16,
+        ));
+        a.emit_pinned(touch_sp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn darwin_inline_probe_handles_up_to_16k_without_chkstk_call() {
+        let mut a = Assembler::new();
+        let nops = emit_stack_probe(&mut a, Os::MacOs, false, SymRef(7), 0x1ed0);
+        assert_eq!(nops, 0);
+        let out = a.finish().expect("inline darwin probe");
+        assert!(out.relocs.is_empty(), "expected no ___chkstk_darwin call for 7888B frame");
+        assert_eq!(out.code.len(), 16, "expected 4 instructions for 4096 + 3792B frame");
+        let words: Vec<u32> = out.code.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        assert_eq!(words[1], 0xf940_03ff, "expected ldr xzr, [sp] read probe");
+        assert_eq!(words[3], 0xf940_03ff, "expected trailing ldr xzr, [sp] read probe");
     }
 }

@@ -649,6 +649,136 @@ fn prev_non_lifetime(func: &Function, mut iid: InstId) -> InstId {
     }
 }
 
+/// Recognizes `bb: call(self); jmp m1` where `m1` is a Phi/LifetimeEnd-only jump to `m2`,
+/// `m2` is a Phi/LifetimeEnd-only `Return`, `call_res` flows uniquely `bb -> p1(m1) -> ret(m2)`,
+/// and `m1` retains at least one non-self-call predecessor so disconnecting `bb -> m1` never
+/// empties `m1`'s Phi.
+fn match_2hop_phi_tail_return(
+    func: &Function,
+    cfg: &CfgInfo,
+    bb: BlockId,
+    term: Inst,
+    use_counts: &[u32],
+) -> Option<BlockId> {
+    if func.sig.returns.len() != 1 {
+        return None;
+    }
+    let last = func.blocks[bb.index()].last_inst;
+    let prev1 = prev_non_lifetime(func, last);
+    if prev1.is_invalid() {
+        return None;
+    }
+    let call_inst = func.insts[prev1.index()];
+    if call_inst.op != Opcode::Call
+        || !is_direct_self_call(func, &call_inst)
+        || func.inst_raw_operands(&call_inst).len() != func.params.len()
+        || !call_inst.result.is_valid()
+        || use_counts[call_inst.result.index()] != 1
+    {
+        return None;
+    }
+    let val = call_inst.result;
+    let m1 = BlockId::new(*func.inst_raw_operands(&term).first()?);
+    if m1.is_invalid()
+        || m1 == bb
+        || m1.index() == 0
+        || m1.index() >= func.blocks.len()
+        || is_in_eh_region(func, func.blocks[m1.index()].region)
+        || cfg.preds(m1).len() < 2
+    {
+        return None;
+    }
+    // Require at least one other predecessor of `m1` that is not a self-call site so `m1`
+    // cannot lose all incoming edges during loop conversion.
+    let has_safe_pred = cfg.preds(m1).iter().any(|&p| {
+        if p == bb {
+            return false;
+        }
+        let pl = func.blocks[p.index()].last_inst;
+        if pl.is_invalid() {
+            return false;
+        }
+        let pp = prev_non_lifetime(func, pl);
+        pp.is_invalid()
+            || func.insts[pp.index()].op != Opcode::Call
+            || !is_direct_self_call(func, &func.insts[pp.index()])
+    });
+    if !has_safe_pred {
+        return None;
+    }
+
+    // Verify `m1` consists solely of leading `Phi`s, optional `LifetimeEnd`s, and `Jump(m2)`.
+    let mut seen_non_phi = false;
+    let mut m1_term: Option<Inst> = None;
+    let mut p1_val = ValueId::INVALID;
+    let mut val_phi_uses = 0usize;
+    for iid in func.block_insts(m1) {
+        if m1_term.is_some() {
+            return None;
+        }
+        let ins = func.insts[iid.index()];
+        match ins.op {
+            Opcode::Phi => {
+                if seen_non_phi {
+                    return None;
+                }
+                func.for_each_phi_incoming(&ins, |pred, v| {
+                    if v == val {
+                        val_phi_uses += 1;
+                        if pred == bb {
+                            p1_val = ins.result;
+                        }
+                    }
+                });
+            }
+            Opcode::LifetimeEnd => seen_non_phi = true,
+            Opcode::Jump => {
+                seen_non_phi = true;
+                m1_term = Some(ins);
+            }
+            _ => return None,
+        }
+    }
+    if val_phi_uses != 1 || !p1_val.is_valid() || use_counts[p1_val.index()] != 1 {
+        return None;
+    }
+    let m2 = BlockId::new(*func.inst_raw_operands(&m1_term?).first()?);
+    if m2.is_invalid()
+        || m2 == bb
+        || m2 == m1
+        || m2.index() == 0
+        || m2.index() >= func.blocks.len()
+        || is_in_eh_region(func, func.blocks[m2.index()].region)
+    {
+        return None;
+    }
+    // Verify `m2` is a `Phi*/LifetimeEnd*/Return([ret_val])` block returning `p1_val` along `m1 -> m2`.
+    let mut seen_non_phi2 = false;
+    let mut m2_ret: Option<Inst> = None;
+    for iid in func.block_insts(m2) {
+        if m2_ret.is_some() {
+            return None;
+        }
+        let ins = func.insts[iid.index()];
+        match ins.op {
+            Opcode::Phi if !seen_non_phi2 => {}
+            Opcode::LifetimeEnd => seen_non_phi2 = true,
+            Opcode::Return => {
+                seen_non_phi2 = true;
+                m2_ret = Some(ins);
+            }
+            _ => return None,
+        }
+    }
+    let ret_inst = m2_ret?;
+    let ret_ops = func.inst_raw_operands(&ret_inst);
+    if val_is_bb_return(func, cfg, m1, Some(m2), ret_ops, p1_val, use_counts) {
+        Some(m1)
+    } else {
+        None
+    }
+}
+
 /// Checks whether `val` (with `use_counts[val] == 1`) is the sole return value delivered by `bb`
 /// to `ret_inst` (directly, or through `merge_bb`'s returned `Phi`).
 fn val_is_bb_return(
@@ -711,6 +841,20 @@ fn detect_self_rec_site(
             call_id: last,
             merge_bb: None,
             kind: RecSiteKind::DirectTail { ret_id: None },
+        });
+    }
+
+    // Case A2: Direct self-tail-call through a 2-hop Phi-only return chain
+    // (`bb: call(self); jmp m1 -> m1: phi; jmp m2 -> m2: phi; ret`), where `m1` keeps at least
+    // one non-call predecessor so disconnecting `bb -> m1` leaves `m1 -> m2` well-formed.
+    if last_inst.op == Opcode::Jump
+        && let Some(m1) =
+            match_2hop_phi_tail_return(func, cfg, bb, last_inst, use_counts)
+    {
+        return Some(RecSite {
+            call_id: prev_non_lifetime(func, last),
+            merge_bb: Some(m1),
+            kind: RecSiteKind::DirectTail { ret_id: Some(last) },
         });
     }
 

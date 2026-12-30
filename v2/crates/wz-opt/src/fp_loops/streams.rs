@@ -44,6 +44,38 @@ struct StreamPlan {
     dst: ValueId,
     result: ValueId,
     second: Option<(ValueId, ValueId)>,
+    // Periodic lag-1 read addresses `base[((iv + N - 1) & (N - 1)) << 3]` mapped to `base`:
+    // peeled scalar iter `iv = 0` reads `base[N - 1]`; vector iters `iv = 1..=n` read `base[0..n]`.
+    wrapped_prev: FxHashMap<u32, ValueId>,
+}
+
+fn wrapped_prev_mask(f: &Function, idx: ValueId, iv: ValueId) -> Option<u128> {
+    let (a, b) = binary(f, idx, Opcode::And)?;
+    let (expr, mask) = if let Some((m, 64)) = const_int_of(f, b) {
+        (a, m)
+    } else if let Some((m, 64)) = const_int_of(f, a) {
+        (b, m)
+    } else {
+        return None;
+    };
+    let n = mask.checked_add(1)?;
+    if !(32..=1_048_576).contains(&n) || !n.is_power_of_two() {
+        return None;
+    }
+    let ok = if let Some((x, y)) = binary(f, expr, Opcode::Sub) {
+        const_int_of(f, y) == Some((1, 64))
+            && (x == iv
+                || binary(f, x, Opcode::Add).is_some_and(|(p, q)| {
+                    (p == iv && const_int_of(f, q) == Some((n, 64)))
+                        || (q == iv && const_int_of(f, p) == Some((n, 64)))
+                }))
+    } else if let Some((x, y)) = binary(f, expr, Opcode::Add) {
+        (x == iv && const_int_of(f, y) == Some((mask, 64)))
+            || (y == iv && const_int_of(f, x) == Some((mask, 64)))
+    } else {
+        false
+    };
+    ok.then_some(mask)
 }
 
 fn binary(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
@@ -58,8 +90,8 @@ fn binary(f: &Function, v: ValueId, op: Opcode) -> Option<(ValueId, ValueId)> {
 }
 
 fn analyze(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
-    // Fusion and sweeps have a single loop-carried index.
-    analyze_stream(f, graph, lp).filter(|p| p.fold.is_none())
+    // Fusion and sweeps have a single loop-carried index and affine reads.
+    analyze_stream(f, graph, lp).filter(|p| p.fold.is_none() && p.wrapped_prev.is_empty())
 }
 
 fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<StreamPlan> {
@@ -113,6 +145,8 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
     let mut ops = vec![];
     let mut fold = None;
     let mut dst = None;
+    let mut wrapped_prev: FxHashMap<u32, ValueId> = FxHashMap::default();
+    let mut wrapped_masks: Vec<u128> = Vec::new();
     let mut bb = header;
     let mut visited = 0;
     let mut sources = FxHashSet::default();
@@ -156,7 +190,7 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
                     // No other local expression may depend on this sum.
                     // Leave it out of the vector sources and fold lanes in order.
                 }
-                Opcode::Add | Opcode::Sub | Opcode::Shl | Opcode::PtrOffset | Opcode::ICmp => {}
+                Opcode::Add | Opcode::Sub | Opcode::And | Opcode::Shl | Opcode::PtrOffset | Opcode::ICmp => {}
                 Opcode::Load | Opcode::Store => {
                     // Both stores must follow every check. A later read
                     // cannot bypass a write to the exact same address.
@@ -182,17 +216,27 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
                     let (idx, scale) = binary(f, off, Opcode::Shl)?;
                     if !(outside(base) || stable.contains(&base))
                         || const_int_of(f, scale)?.0 != 3
-                        || !affine(idx)
                     {
                         return None;
                     }
-                    if !checks.iter().any(|&(a, _)| a == idx) {
-                        // After range analysis an affine access may have
-                        // no surviving comparison. Still guard offset wrap.
-                        if header != latch {
-                            return None;
+                    if affine(idx) {
+                        if !checks.iter().any(|&(a, _)| a == idx) {
+                            // After range analysis an affine access may have
+                            // no surviving comparison. Still guard offset wrap.
+                            if header != latch {
+                                return None;
+                            }
+                            unchecked.push(idx);
                         }
-                        unchecked.push(idx);
+                    } else if inst.op == Opcode::Load
+                        && header == latch
+                        && const_int_of(f, first) == Some((0, 64))
+                        && let Some(mask) = wrapped_prev_mask(f, idx, iv)
+                    {
+                        wrapped_prev.insert(addr.raw(), base);
+                        wrapped_masks.push(mask);
+                    } else {
+                        return None;
                     }
                     if inst.op == Opcode::Store {
                         let result = ValueId::new(words[1]);
@@ -208,7 +252,10 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
                         if f.value_type(inst.result) != Some(F) {
                             return None;
                         }
-                        reads.push((addr, true));
+                        // For periodic lag-1 reads, record `base` (the iter-1 start address `base[0]`)
+                        // in `reads` so alias checking tests `[base, base + span)` against `dst`.
+                        let alias_ptr = wrapped_prev.get(&addr.raw()).copied().unwrap_or(addr);
+                        reads.push((alias_ptr, true));
                         ops.push(inst);
                         sources.insert(inst.result);
                     }
@@ -263,6 +310,14 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
         }
         bb = t;
     };
+    if !wrapped_masks.is_empty() {
+        let Some((end_n, 64)) = const_int_of(f, end) else {
+            return None;
+        };
+        if !end_n.is_power_of_two() || wrapped_masks.iter().any(|&m| m + 1 != end_n) {
+            return None;
+        }
+    }
     let (dst, result) = dst?;
     if reads.len() > 16
         || ops.len() > 40
@@ -298,6 +353,7 @@ fn analyze_stream(f: &Function, graph: &CfgInfo, lp: &LoopInfo) -> Option<Stream
         dst,
         result,
         second,
+        wrapped_prev,
     })
 }
 
@@ -572,14 +628,28 @@ fn grouped(
         addresses
             .entry(k)
             .or_insert_with(|| {
-                let base = before(
-                    f,
-                    again,
-                    Opcode::PtrOffset,
-                    TypeId::PTR,
-                    &[k, initial.raw()],
-                    0,
-                );
+                let base = if let Some(&raw_base) = p.wrapped_prev.get(&k) {
+                    let eight = insert_const_int_before(f, guard, I, 8);
+                    let prev_off =
+                        before(f, again, Opcode::Sub, I, &[initial.raw(), eight.raw()], 0);
+                    before(
+                        f,
+                        again,
+                        Opcode::PtrOffset,
+                        TypeId::PTR,
+                        &[raw_base.raw(), prev_off.raw()],
+                        0,
+                    )
+                } else {
+                    before(
+                        f,
+                        again,
+                        Opcode::PtrOffset,
+                        TypeId::PTR,
+                        &[k, initial.raw()],
+                        0,
+                    )
+                };
                 (0..count)
                     .map(|j| {
                         if j == 0 {
@@ -725,6 +795,32 @@ fn body(
         let mut pointers = FxHashMap::default();
         let mut pointer = |f: &mut Function, addr| {
             *pointers.entry(addr).or_insert_with(|| {
+                if let Some(&raw_base) = p.wrapped_prev.get(&addr) {
+                    if chunks > 4 {
+                        if chunk == 0 {
+                            return raw_base;
+                        }
+                        return before(
+                            f,
+                            again,
+                            Opcode::PtrOffset,
+                            TypeId::PTR,
+                            &[raw_base.raw(), offset.raw()],
+                            0,
+                        );
+                    }
+                    let eight = insert_const_int_before(f, guard, I, 8);
+                    let prev_off =
+                        before(f, again, Opcode::Sub, I, &[offset.raw(), eight.raw()], 0);
+                    return before(
+                        f,
+                        again,
+                        Opcode::PtrOffset,
+                        TypeId::PTR,
+                        &[raw_base.raw(), prev_off.raw()],
+                        0,
+                    );
+                }
                 if chunks > 4 {
                     let base = *bases.entry(addr).or_insert_with(|| {
                         before(
@@ -838,7 +934,7 @@ pub(super) fn transform(
     let Some(plan) = analyze_stream(f, g, lp) else {
         return false;
     };
-    if plan.fold.is_none() && carry::forward(f, lp, &plan).is_some() {
+    if plan.fold.is_none() && plan.wrapped_prev.is_empty() && carry::forward(f, lp, &plan).is_some() {
         return true;
     }
     emit(f, plan, arch);

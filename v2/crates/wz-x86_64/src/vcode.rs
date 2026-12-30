@@ -212,6 +212,8 @@ pub enum VecArithOp {
     Trunc,
     Round,
     ConcatHalves,
+    ExtractLo128,
+    ExtractHi128,
 }
 
 /// Vector lane comparison predicate (integer or IEEE-754 floating-point).
@@ -968,10 +970,9 @@ pub enum MKind {
     /// Fault-suppressing AVX-512 masked vector store (`[ptr, mask, val]`).
     VecMaskedStore { width: VecWidth, lane: LaneType },
     /// Materialize 128/256/512-bit vector constant from `.rodata` pool (or `vpxor`/`vxorps` if zero).
-    VecConst {
-        width: VecWidth, fp: bool,
-        bytes: Box<[u8; 64]>,
-    },
+    VecConst { width: VecWidth, fp: bool, bytes: Box<[u8; 64]> },
+    /// Binary vector op with RIP-relative aligned constant RHS (`(v)add/sub/mul/div/and/or/xor .LCPI(%rip)`).
+    VecArithConst { op: VecArithOp, width: VecWidth, lane: LaneType, bytes: Box<[u8; 64]> },
     /// Materialize scalar `f32`/`f64` constant directly into an XMM register (`xorps` or RIP-relative `movss`/`movsd`).
     ScalarFpConst { double: bool, bits: u64 },
     /// Scalar FP binary op with RIP-relative constant RHS (`(v)add/sub/mul/div/min/max{ss,sd} .LCPI(%rip), %xmm`).
@@ -1611,7 +1612,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
             }
             | MKind::ScalarFpCmpMask { .. }
             | MKind::ScalarFpBlend { .. }
-            | MKind::VecConst { .. } | MKind::VecSplat { .. }
+            | MKind::VecConst { .. } | MKind::VecArithConst { .. } | MKind::VecSplat { .. }
             | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. }
             | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }

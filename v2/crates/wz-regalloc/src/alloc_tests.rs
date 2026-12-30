@@ -368,6 +368,107 @@ fn lazy_cold_spill_keeps_hot_loop_free_of_spills_and_verifies() {
 }
 
 #[test]
+fn sunk_cold_calls_leave_straight_line_values_in_caller_saved_registers() {
+    use crate::{Edit, MachineFunc};
+
+    let env = test_env();
+    let callers = crate::testing::caller_saved_set(&env);
+    let mut t = TFunc::new();
+    let entry = t.block(0);
+    let fast = t.block(0);
+    let slow = t.block_cold(0);
+    let vals: [VReg; 6] = std::array::from_fn(|_| t.vreg(Gpr64));
+    t.inst(entry, vals.iter().map(|&v| Def(v, AnyReg)).collect());
+    t.inst(entry, vec![]);
+    t.inst(fast, vals.iter().map(|&v| Use(v, AnyReg)).collect());
+    for _ in 0..35 {
+        t.call(slow, vec![crate::Operand::CallClobberSet(callers)]);
+    }
+    t.inst(slow, vals.iter().map(|&v| Use(v, AnyReg)).collect());
+    t.edge(entry, fast);
+    t.edge(entry, slow);
+
+    let f = t.finish();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    // Free CSRs may hold the first values cleanly; the remaining values under CSR
+    // pressure split at the sunk cold calls and stay in caller-saved regs on the fast path.
+    let regs = out.inst_allocs(f.block_insts(fast).start);
+    assert_eq!(regs, out.inst_allocs(Inst(0)));
+    let caller_count = regs.iter().filter(|&&p| callers.contains(p)).count();
+    assert!(caller_count >= 4, "expected split values in caller-saved regs: {regs:?}");
+    assert!(out.stats.splits >= 4);
+    let start = f.block_insts(slow).start.0 * 2;
+    assert!(out.edits.iter().any(|e| matches!(e.edit, Edit::Spill { .. })));
+    assert!(out.edits.iter().any(|e| matches!(e.edit, Edit::Reload { .. })));
+    for e in &out.edits {
+        if matches!(e.edit, Edit::Spill { .. } | Edit::Reload { .. }) {
+            assert!(e.point.0 >= start, "unexpected hot edit: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn cold_only_value_spills_across_busy_straight_line_block() {
+    use crate::{Edit, Loc, MachineFunc};
+
+    let mut t = TFunc::new();
+    let init = t.block_cold(0);
+    let busy = t.block(0);
+    let exit = t.block(0);
+    let slow = t.block_cold(0);
+    let cold = t.vreg(Gpr64);
+    let hot: [VReg; 8] = std::array::from_fn(|_| t.vreg(Gpr64));
+    t.inst(init, vec![Def(cold, AnyReg)]);
+    t.inst(init, vec![]);
+    t.inst(busy, hot.iter().map(|&v| Def(v, AnyReg)).collect());
+    t.inst(busy, vec![]);
+    t.inst(busy, hot.iter().map(|&v| Use(v, AnyReg)).collect());
+    t.inst(busy, vec![]);
+    t.inst(exit, vec![]);
+    // Enough cold occurrences to outweigh a hot value without the discount.
+    for _ in 0..16 {
+        t.inst(slow, vec![Use(cold, AnyReg)]);
+    }
+    t.edge(init, busy);
+    t.edge(busy, exit);
+    t.edge(busy, slow);
+
+    let env = test_env();
+    let f = t.finish();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    assert!(matches!(out.entry_locs(busy), [(v, Loc::Stack(_))] if *v == cold));
+    assert_eq!(out.stats.splits, 0, "cold-only range should spill directly");
+    let r = f.block_insts(busy);
+    assert_eq!(out.inst_allocs(r.start), out.inst_allocs(Inst(r.start.0 + 2)));
+    for e in &out.edits {
+        if matches!(e.edit, Edit::Spill { .. } | Edit::Reload { .. }) {
+            assert!(!(r.start.0..r.end.0).contains(&(e.point.0 / 2)), "{e:?}");
+        }
+    }
+}
+
+#[test]
+fn straight_line_copy_prefers_warm_fixed_hint_over_cold_hint() {
+    let mut t = TFunc::new();
+    let cold = t.block_cold(1);
+    let warm = t.block(0);
+    let x = t.vreg(Gpr64);
+    let y = t.vreg(Gpr64);
+    t.inst(cold, vec![Def(x, Fixed(PReg(2)))]);
+    t.inst(cold, vec![]);
+    t.edge(cold, warm);
+    t.mov(warm, y, x);
+    t.inst(warm, vec![Use(y, Fixed(PReg(1)))]);
+    let env = test_env();
+    let f = t.finish();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify(&f, &env, &out).unwrap();
+    assert_eq!(out.inst_allocs(Inst(2)), &[PReg(1), PReg(1)]);
+}
+
+#[test]
 fn global_addr_loop_weight_keeps_table_ptr_in_register_across_loop() {
     let mut t = TFunc::new();
     let b_entry = t.block(0);

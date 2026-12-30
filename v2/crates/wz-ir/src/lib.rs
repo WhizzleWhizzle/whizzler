@@ -42,8 +42,8 @@ pub use inst::{
     ValueMeta,
 };
 pub use interp::{
-    AllocId, ExternAction, ExternHandler, InterpConfig, InterpError, InterpOutcome, InterpStatus,
-    InterpValue, Interpreter, Pointer, ShadowMemory,
+    AllocId, AllocOrigin, ExternAction, ExternHandler, InterpConfig, InterpError, InterpOutcome,
+    InterpStatus, InterpValue, Interpreter, Pointer, ShadowMemory,
 };
 pub use module::{
     DataObject, DataReloc, DataRelocKind, DataSection, ExternFunc, FuncAlias, FuncEntry, Module,

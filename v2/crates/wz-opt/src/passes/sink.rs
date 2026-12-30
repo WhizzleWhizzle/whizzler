@@ -167,7 +167,7 @@ impl FunctionPass for SinkColdDefsPass {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
                 // Sink constant offsets before their slot or global bases.
                 for _ in 0..4 {
-                    if !sink_one_round(func, cfg, dom, loops) {
+                    if !sink_one_round(func, module, cfg, dom, loops) {
                         break;
                     }
                     any_changed = true;
@@ -248,12 +248,7 @@ mod sink_pressure;
 use sink_pressure::*;
 
 
-fn sink_one_round(
-    func: &mut Function,
-    cfg: &CfgInfo,
-    dom: &DomTree,
-    loops: &LoopForest,
-) -> bool {
+fn sink_one_round(func: &mut Function, module: Option<&Module>, cfg: &CfgInfo, dom: &DomTree, loops: &LoopForest) -> bool {
     // 1. Collect candidate definitions first (reverse RPO + reverse block order via `prev`
     //    links) so we only track use blocks for candidate values (zero `n_vals`-sized vecs).
     let mut candidates: Vec<InstId> = Vec::new();
@@ -351,12 +346,13 @@ fn sink_one_round(
             continue;
         }
 
-        // Never sink into the unconditional spine of a deeper loop; allow sinking when
-        // loop depth does not increase OR when `lca` sits on a conditional/cold branch
-        // inside the loop (does not dominate every latch of an enclosing deeper loop).
+        // Never sink into a deeper loop's spine, and never sink Darwin/ELF TLS into any deeper loop.
         let def_depth = loops.loop_depth(def_bb);
         let lca_depth = loops.loop_depth(lca);
-        if lca_depth > def_depth && !is_cold_branch_in_loop(lca, def_depth, dom, loops) {
+        if lca_depth > def_depth
+            && (sink_remat::is_tls_global(module, func, &inst)
+                || !is_cold_branch_in_loop(lca, def_depth, dom, loops))
+        {
             continue;
         }
 
