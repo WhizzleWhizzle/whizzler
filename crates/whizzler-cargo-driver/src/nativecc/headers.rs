@@ -677,6 +677,7 @@ pub fn on_disk(cwd: &Path, path: &str) -> PathBuf {
     cwd.join(path)
 }
 
+#[cfg(unix)]
 pub(crate) fn first_unplaced_header<'a>(
     headers: &'a [HeaderSeen],
     ladder: &SearchLadder,

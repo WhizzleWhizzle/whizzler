@@ -295,17 +295,22 @@ fn elf64_and_macho64_rules() {
     let exports = idx(&dyn_only);
     assert!(exports.contains_symbol("_Z1"));
     assert!(!exports.contains_symbol("l"));
+    #[cfg(unix)]
     use wz_patcher::live_loader::symbols::{BaseSymbolResolver, SymbolLookup};
+    #[cfg(unix)]
     let resolve = |bytes: &[u8], name| {
         BaseSymbolResolver::from_binary_bytes_with_slide(bytes, 0x1000)
             .unwrap()
             .resolve(name, BF::Elf)
     };
     assert!(exports.contains_unique("_Z1"));
-    assert_eq!(resolve(&dyn_only, "_Z1"), SymbolLookup::Found(0x1010));
-    assert_eq!(resolve(&exe, "dl"), SymbolLookup::Ambiguous("dl".into()));
-    assert_eq!(resolve(&exe, "dg"), SymbolLookup::Ambiguous("dg".into()));
-    assert_eq!(resolve(&exe, "ov"), SymbolLookup::Found(0x1048));
+    #[cfg(unix)]
+    {
+        assert_eq!(resolve(&dyn_only, "_Z1"), SymbolLookup::Found(0x1010));
+        assert_eq!(resolve(&exe, "dl"), SymbolLookup::Ambiguous("dl".into()));
+        assert_eq!(resolve(&exe, "dg"), SymbolLookup::Ambiguous("dg".into()));
+        assert_eq!(resolve(&exe, "ov"), SymbolLookup::Found(0x1048));
+    }
 
     let data = file.section_by_name(".data").unwrap();
     let header = shoff + 64 * data.index().0;
@@ -321,15 +326,18 @@ fn elf64_and_macho64_rules() {
     let mixed = idx(&both);
     assert!(mixed.contains_symbol("_Z1"));
     assert!(!mixed.contains_symbol("l"));
+    #[cfg(unix)]
     assert_eq!(resolve(&both, "l"), SymbolLookup::Ambiguous("l".into()));
 
     let global = file.symbols().find(|s| s.name().ok() == Some("_Z1")).unwrap();
     let start = 24 * global.index().0;
     both[offset + 24..offset + 48].copy_from_slice(&table[start..start + 24]);
     assert!(idx(&both).contains_unique("_Z1"));
+    #[cfg(unix)]
     assert_eq!(resolve(&both, "_Z1"), SymbolLookup::Found(0x1010));
     both[offset + 32..offset + 40].copy_from_slice(&32u64.to_le_bytes());
     assert!(!idx(&both).contains_symbol("_Z1"));
+    #[cfg(unix)]
     assert_eq!(resolve(&both, "_Z1"), SymbolLookup::Ambiguous("_Z1".into()));
     s.pop();
     let m0 = img(BF::MachO, A::Aarch64, &s);
