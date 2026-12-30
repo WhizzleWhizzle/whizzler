@@ -39,7 +39,7 @@ mod closed_group;
 pub(crate) use closed_group::record_indirect_clones;
 mod base_symbols;
 pub(crate) mod deps;
-mod library;
+pub(crate) mod library;
 mod revision;
 #[cfg(test)]
 mod deps_tests;

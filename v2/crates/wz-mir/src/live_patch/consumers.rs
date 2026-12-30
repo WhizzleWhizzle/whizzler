@@ -9,7 +9,7 @@ use rustc_hir::{
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mono::MonoItem;
-use rustc_middle::ty::{self, Instance, InstanceKind, TyCtxt};
+use rustc_middle::ty::{Instance, InstanceKind, TyCtxt};
 use rustc_session::config::{Lto, OptLevel};
 use std::path::PathBuf;
 
@@ -46,8 +46,10 @@ fn symbol(tcx: TyCtxt<'_>, id: DefId) -> Option<String> {
     if !matches!(a.inline, InlineAttr::None | InlineAttr::Never)
         || a.symbol_name.is_some() || a.linkage.is_some() || a.link_section.is_some()
         || a.flags.contains(CodegenFnAttrFlags::NAKED) || sig.safety() == hir::Safety::Unsafe
-        || !sig.inputs_and_output.iter().all(|t| t.is_unit() || matches!(
-            t.kind(), ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(_)))
+        || !sig
+            .inputs_and_output
+            .iter()
+            .all(|t| crate::live_patch::library::is_live_direct_ty(tcx, t))
     {
         return None;
     }

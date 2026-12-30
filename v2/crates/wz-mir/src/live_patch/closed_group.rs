@@ -732,6 +732,34 @@ fn reachable(uses: &[Vec<usize>], group: &HashSet<usize>, slots: &[usize]) -> bo
     visited == *group
 }
 
+fn is_safe_direct_stdlib_dep<'tcx>(tcx: TyCtxt<'tcx>, dep: Instance<'tcx>) -> bool {
+    let did = dep.def_id();
+    if did.is_local()
+        || tcx.is_foreign_item(did)
+        || !crate::test_graph_crates::is_stdlib_crate(tcx, did.krate)
+    {
+        return false;
+    }
+    if dep
+        .args
+        .types()
+        .any(|t| crate::test_graph::ty_contains_fnptr_or_dynamic(t, 0))
+    {
+        return false;
+    }
+    if matches!(tcx.def_kind(did), DefKind::Fn | DefKind::AssocFn) {
+        let sig = tcx.fn_sig(did).instantiate(tcx, dep.args).skip_binder();
+        if sig
+            .inputs_and_output
+            .iter()
+            .any(|t| crate::test_graph::ty_contains_fnptr_or_dynamic(t, 0))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // A call between exports of one patch can bypass the callee's dispatch
 // slot permanently. Keep independent direct edits cheap. If the call can
 // go through a bundled helper or shim, require the full graph below.
@@ -743,25 +771,39 @@ pub(super) fn check_direct_roots<'tcx>(
     if roots.len() < 2 {
         return Ok(());
     }
-    for &root in roots {
-        let (used, _) = tcx.items_of_instance((root, CollectionMode::UsedItems))
+    let mut visited: HashSet<Instance<'tcx>> = roots.iter().copied().collect();
+    let mut queue: Vec<Instance<'tcx>> = roots.to_vec();
+    while let Some(cur) = queue.pop() {
+        let (used, _) = tcx
+            .items_of_instance((cur, CollectionMode::UsedItems))
             .map_err(|_| reject("could not resolve root dependencies"))?;
         for item in used {
             let MonoItem::Fn(dep) = item.node else { continue };
-            if dep == root {
+            if dep == cur {
                 continue;
             }
             if roots.contains(&dep) {
                 return Err(reject("call between patch boundaries"));
             }
-            if let InstanceKind::Item(id) = dep.def
-                && let Some(local) = id.as_local()
-                && !defs.contains(&local) && !closure(tcx, id)
-                && dep.args.non_erasable_generics().next().is_none()
-            {
+            if is_safe_direct_stdlib_dep(tcx, dep) {
                 continue;
             }
-            return Err(DeltaFallbackReason::NewMonoItem("check patch boundary calls".into()));
+            if let InstanceKind::Item(id) = dep.def
+                && let Some(local) = id.as_local()
+                && !closure(tcx, id)
+                && dep.args.non_erasable_generics().next().is_none()
+            {
+                if defs.contains(&local) {
+                    if visited.insert(dep) {
+                        queue.push(dep);
+                    }
+                    continue;
+                }
+                continue;
+            }
+            return Err(DeltaFallbackReason::NewMonoItem(
+                "check patch boundary calls".into(),
+            ));
         }
     }
     Ok(())

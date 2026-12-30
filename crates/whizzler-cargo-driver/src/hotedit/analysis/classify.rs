@@ -37,12 +37,12 @@ impl FileInterface {
             return None;
         }
 
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        collect_maskable_bodies(text, &file.items, &mut ranges)?;
-        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut ranges: Vec<(Range<usize>, bool)> = Vec::new();
+        collect_maskable_bodies(text, &file.items, true, &mut ranges)?;
+        ranges.sort_by_key(|(r, _)| (r.start, r.end));
 
         let mut prev_end = 0usize;
-        for r in &ranges {
+        for (r, _) in &ranges {
             if r.start < prev_end || r.start > r.end || r.end > text.len() {
                 return None;
             }
@@ -54,9 +54,11 @@ impl FileInterface {
         hasher.update(&[u8::from(has_bom)]);
 
         let mut cursor = 0usize;
-        for r in &ranges {
+        for (r, emit_slot) in &ranges {
             hash_interface_tokens(&mut hasher, &text[cursor..r.start]);
-            hasher.update(b"\x00BODY_SLOT\x00");
+            if *emit_slot {
+                hasher.update(b"\x00BODY_SLOT\x00");
+            }
             cursor = r.end;
         }
         hash_interface_tokens(&mut hasher, &text[cursor..]);
@@ -540,19 +542,77 @@ fn try_mask_fn(text: &str, attrs: &[Attribute], sig: &Signature, block: &Block) 
     Some(open.end..close.start)
 }
 
-fn collect_maskable_bodies(text: &str, items: &[Item], out: &mut Vec<Range<usize>>) -> Option<()> {
+fn attrs_allow_private_fn_masking(attrs: &[Attribute]) -> bool {
+    attrs.iter().all(|attr| {
+        if matches!(attr.style, syn::AttrStyle::Inner(_)) {
+            return false;
+        }
+        let Some(ident) = attr.path().get_ident() else {
+            return false;
+        };
+        let name = ident.to_string();
+        if matches!(name.as_str(), "allow" | "cold" | "must_use") {
+            return true;
+        }
+        if name == "inline"
+            && let Meta::List(list) = &attr.meta
+        {
+            return list.tokens.to_string().trim() == "never";
+        }
+        false
+    })
+}
+
+fn try_mask_private_leaf_fn(text: &str, f: &syn::ItemFn) -> Option<Range<usize>> {
+    if !matches!(f.vis, Visibility::Inherited)
+        || !matches!(f.sig.safety, syn::Safety::Default)
+        || f.sig.ident == "main"
+        || !attrs_allow_private_fn_masking(&f.attrs)
+        || !sig_is_concrete(&f.sig)
+        || !block_is_self_contained(&f.block)
+    {
+        return None;
+    }
+    let start = match f.attrs.first() {
+        Some(attr) => attr.pound_token.span.byte_range().start,
+        None => f.sig.fn_token.span.byte_range().start,
+    };
+    let close = f.block.brace_token.span.close().byte_range();
+    if start >= close.end || text.get(close.clone()) != Some("}") {
+        return None;
+    }
+    if f.attrs.is_empty() && text.get(start..start + 2) != Some("fn") {
+        return None;
+    }
+    Some(start..close.end)
+}
+
+fn collect_maskable_bodies(
+    text: &str,
+    items: &[Item],
+    is_root: bool,
+    out: &mut Vec<(Range<usize>, bool)>,
+) -> Option<()> {
+    let allow_private_leaf_fns = is_root
+        && !items
+            .iter()
+            .any(|it| matches!(it, Item::Mod(_) | Item::Macro(_) | Item::ExternCrate(_)));
     for item in items {
         match item {
             Item::Fn(f) => {
-                if let Some(range) = try_mask_fn(text, &f.attrs, &f.sig, &f.block) {
-                    out.push(range);
+                if allow_private_leaf_fns
+                    && let Some(range) = try_mask_private_leaf_fn(text, f)
+                {
+                    out.push((range, false));
+                } else if let Some(range) = try_mask_fn(text, &f.attrs, &f.sig, &f.block) {
+                    out.push((range, true));
                 }
             }
             Item::Mod(m) => {
                 if attrs_allow_body_masking(&m.attrs)
                     && let Some((_, inner)) = &m.content
                 {
-                    collect_maskable_bodies(text, inner, out)?;
+                    collect_maskable_bodies(text, inner, false, out)?;
                 }
             }
             Item::Impl(imp) => {
@@ -568,7 +628,7 @@ fn collect_maskable_bodies(text: &str, items: &[Item], out: &mut Vec<Range<usize
                         if let ImplItem::Fn(m) = member
                             && let Some(range) = try_mask_fn(text, &m.attrs, &m.sig, &m.block)
                         {
-                            out.push(range);
+                            out.push((range, true));
                         }
                     }
                 }
@@ -859,5 +919,19 @@ mod tests {
 
         // TAIT fails closed entirely.
         assert!(FileInterface::analyze("type Hidden = impl Copy;\nfn f() -> Hidden { 1 }\n").is_none());
+
+        // Adding strictly file-private concrete helper fns in a leaf file stays body-only;
+        // pub/pub(crate), main, #[test], or files with child modules still fail closed.
+        let leaf = "pub fn api() -> u32 { 6 }\n";
+        let with_helper = "fn helper(x: u32) -> u32 { x + 8 }\npub fn api() -> u32 { helper(6) }\n";
+        assert!(same_iface(leaf, with_helper));
+        assert!(!same_iface(leaf, "pub fn helper() -> u32 { 1 }\npub fn api() -> u32 { 6 }\n"));
+        assert!(!same_iface(leaf, "pub(crate) fn helper() -> u32 { 1 }\npub fn api() -> u32 { 6 }\n"));
+        assert!(!same_iface(leaf, "fn main() {}\npub fn api() -> u32 { 6 }\n"));
+        assert!(!same_iface(leaf, "#[test]\nfn t() {}\npub fn api() -> u32 { 6 }\n"));
+        assert!(!same_iface(
+            "mod child;\npub fn api() -> u32 { 6 }\n",
+            "mod child;\nfn helper() -> u32 { 1 }\npub fn api() -> u32 { helper() }\n",
+        ));
     }
 }
