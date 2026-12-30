@@ -25,6 +25,10 @@ pub(super) use last_escape::frees_local_slot;
 #[path = "inline/scoped_atomic_tests.rs"]
 mod scoped_atomic_tests;
 
+#[cfg(test)]
+#[path = "inline/scoped_escape_tests.rs"]
+mod scoped_escape_tests;
+
 const MAX_ALIAS_SCOPE_BITS: usize = 64;
 
 #[inline]
