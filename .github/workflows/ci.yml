@@ -293,6 +293,26 @@ jobs:
           $env:WHIZZLER_POOL_EXE = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
           cargo +1.101.0 test -p whizzler-conductor --test fast_edit_gate --locked
 
+      - name: Run dev early-cutoff gate (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHIZZLER_BACKEND_PLUGIN="$PWD/v2/crates/wz-mir/target/release/${{ matrix.dylib }}" \
+          WHIZZLER_CORE_LIB="$PWD/target/release/${{ matrix.core_lib }}" \
+          WHIZZLER_POOL_EXE="$PWD/v2/crates/wz-mir/target/release/${{ matrix.daemon }}" \
+            cargo +1.101.0 test -p whizzler-conductor --test dev_cutoff_gate --locked
+
+      - name: Run dev early-cutoff gate (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WHIZZLER_BACKEND_PLUGIN = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.dylib }}"
+          $env:WHIZZLER_CORE_LIB = "$PWD\target\release\${{ matrix.core_lib }}"
+          $env:WHIZZLER_POOL_EXE = "$PWD\v2\crates\wz-mir\target\release\${{ matrix.daemon }}"
+          cargo +1.101.0 test -p whizzler-conductor --test dev_cutoff_gate --locked
+
       - name: Run live plugin, pool & fast-edit surface gate (Unix)
         if: runner.os != 'Windows'
         shell: bash

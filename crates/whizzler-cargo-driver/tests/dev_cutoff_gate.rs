@@ -320,9 +320,14 @@ fn warm_three_crate_dev_early_cutoff_and_cli_knob_gate() {
     let ver = run_whizzler(&ws, &tmp.home, &store, &[(names::DEV_EARLY_CUTOFF, OsStr::new("0"))], ["--version"]);
     assert!(ver.status.success(), "stderr: {}", String::from_utf8_lossy(&ver.stderr));
 
-    let Some(plugin) = std::env::var_os("WHIZZLER_BACKEND_PLUGIN").filter(|p| Path::new(p).is_file()) else {
+    let Some(plugin) = std::env::var_os("WHIZZLER_BACKEND_PLUGIN").filter(|p| !p.is_empty()) else {
         return;
     };
+    assert!(
+        Path::new(&plugin).is_file(),
+        "WHIZZLER_BACKEND_PLUGIN is set but does not exist: {}",
+        Path::new(&plugin).display()
+    );
     if let Some(pdir) = Path::new(&plugin).parent()
         && pdir.join("core.manifest.json").is_file()
     {
