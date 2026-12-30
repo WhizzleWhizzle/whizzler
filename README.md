@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="docs/assets/whizzler-foundry.png" width="100%" alt="Whizzler — Native Rust Compiler" />
+  <img src="docs/assets/whizzler-alpine.png" width="100%" alt="Whizzler — Native Rust Compiler" />
 </h1>
 
 <p align="center">
