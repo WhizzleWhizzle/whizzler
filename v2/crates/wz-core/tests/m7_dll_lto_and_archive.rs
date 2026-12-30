@@ -1165,6 +1165,7 @@ fn h11_rmeta_slice_extracts_sections_from_real_coff_bigobj() {
         debug_format: DebugFormat::None,
         macho_min_os: None,
         macho_sdk: None,
+        macho_platform: None,
     };
 
     // 65,300 Weak functions -> 65,300 mandatory COMDAT sections (> 65,279 limit),
