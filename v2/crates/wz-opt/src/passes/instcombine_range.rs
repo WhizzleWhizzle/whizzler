@@ -4,7 +4,8 @@
 //! 2. Dominating-range & signed-lower-bound sentinel `Select(cond, expr, neg) >=s 0` folding
 //!    (covering `Sub(x, c)` under `x >=s c` and `SRem(x, k) >s 0 => x >=s 1`) plus same-depth
 //!    single-use `ICmp` sinking before `Branch`.
-//! 3. Bit-exact associative loop-carried `SMax`/`SMin`/`UMax`/`UMin` reassociation and
+//! 3. Sign-extending round trips `AShr(Shl(x, n), n)` of a value that already fits -> `x`.
+//! 4. Bit-exact associative loop-carried `SMax`/`SMin`/`UMax`/`UMin` reassociation and
 //!    pure loop-backedge `Load` sinking past its paired `Phi`'s last use.
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -20,8 +21,12 @@ use crate::passes::util::{
 
 use super::{def_inst_id, replace_uses_dominated_by, sign_extend_u128};
 
+#[path = "instcombine_range/sign_round_trip.rs"]
+mod sign_round_trip;
+
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;
+    changed |= sign_round_trip::fold(func);
     changed |= fold_const_fp_bitcasts(func);
     changed |= fold_dom_srem_sdiv_pow2(func);
     changed |= fold_select_neg_sge_zero_dom(func);
@@ -824,6 +829,41 @@ fn eval_signed_interval(
                 } else {
                     None
                 }
+            }
+            Opcode::AShr if ops.len() >= 2 => const_int_of(func, ValueId::new(ops[1]))
+                .filter(|&(sh, _)| sh < u128::from(w))
+                .map(|(sh, _)| {
+                    let x = ValueId::new(ops[0]);
+                    let (lo, hi) = eval_signed_interval(func, x, w, bounds, depth - 1)
+                        .unwrap_or((s_min, s_max));
+                    (lo >> sh, hi >> sh)
+                }),
+            Opcode::SRem if ops.len() >= 2 => {
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let whole = (s_min, s_max);
+                let (alo, ahi) =
+                    eval_signed_interval(func, a, w, bounds, depth - 1).unwrap_or(whole);
+                let (blo, bhi) =
+                    eval_signed_interval(func, b, w, bounds, depth - 1).unwrap_or(whole);
+                let largest = (blo.abs().max(bhi.abs()) - 1).max(0);
+                Some((alo.clamp(-largest, 0), ahi.clamp(0, largest)))
+            }
+            Opcode::Select if ops.len() >= 3 => {
+                let arm = |value: u32, taken: bool| {
+                    let mut bounds = bounds.clone();
+                    collect_signed_bounds_from_cond(
+                        func,
+                        ValueId::new(ops[0]),
+                        taken,
+                        w,
+                        2,
+                        &mut bounds,
+                    );
+                    eval_signed_interval(func, ValueId::new(value), w, &bounds, depth - 1)
+                };
+                arm(ops[1], true)
+                    .zip(arm(ops[2], false))
+                    .map(|((lo1, hi1), (lo2, hi2))| (lo1.min(lo2), hi1.max(hi2)))
             }
             Opcode::ZExt if !ops.is_empty() => func
                 .value_type(ValueId::new(ops[0]))

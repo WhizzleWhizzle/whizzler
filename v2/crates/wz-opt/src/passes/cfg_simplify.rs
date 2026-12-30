@@ -40,6 +40,11 @@ std::thread_local! {
 }
 
 impl LazyValUses {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self { uses: Vec::new(), valid: false }
+    }
+
     fn take_from_tls() -> Self {
         let uses = CFG_VAL_USES_TLS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         Self { uses, valid: false }
@@ -351,7 +356,48 @@ impl FunctionPass for CfgSimplifyPass {
             }
 
             if !heavy_cfg_mutated && func.blocks.len() > 2 {
-                if flags.has_switch
+                if flags.has_phi
+                    && flags.has_non_const_branch
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::cfg_empty_thread::fold_forwarding_phi_blocks(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_phi
+                    && matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
+                    && super::tag_phis::simplify_tag_phis(
+                        func,
+                        &mut shared_cfg,
+                        &mut shared_dom,
+                        &mut shared_val_uses,
+                    )
+                {
+                    shared_cfg = None;
+                    shared_dom = None;
+                    shared_val_uses.invalidate();
+                    cfg_dirty = true;
+                    cfg_shape_changed = true;
+                    flags_dirty = true;
+                    round_changed = true;
+                    heavy_cfg_mutated = true;
+                }
+
+                if !heavy_cfg_mutated
+                    && flags.has_switch
                     && cfg.level != OptLevel::MinSize
                     && flags.has_phi
                     && thread_phi_switch_blocks(
@@ -4267,9 +4313,16 @@ fn thread_correlated_branches(
             let mut hoist_phis: Vec<ValueId> = Vec::new();
             let mut hoist_phi_set: FxHashSet<ValueId> = FxHashSet::default();
             let mut ext_dom_ok = true;
+            let mut escaping_consts: Vec<InstId> = Vec::new();
             if !m_defs.is_empty() {
                 let val_uses = shared_val_uses.get_or_build(func);
                 'ext_check: for &def_v in &m_def_list {
+                    if let Some(iid) = const_int_def(func, def_v) {
+                        if val_uses.get(def_v.index()).is_some_and(|uses| uses.iter().any(|&(bb, _)| bb != m)) {
+                            escaping_consts.push(iid);
+                        }
+                        continue;
+                    }
                     let Some(uses) = val_uses.get(def_v.index()) else {
                         continue;
                     };
@@ -4422,6 +4475,10 @@ fn thread_correlated_branches(
             }
 
             // Perform the thread: redirect `pred -> m` to `pred -> target`.
+            let entry_last = func.blocks[0].last_inst;
+            for iid in escaping_consts {
+                hoist_inst_before(func, iid, entry_last, &mut FxHashSet::default());
+            }
             let start = p_term.ops_start as usize;
             match pred_arm {
                 PredArm::Jump => func.operand_pool[start] = target.raw(),
@@ -4528,6 +4585,13 @@ fn thread_correlated_branches(
     threaded_any
 }
 
+/// The instruction that makes `v` an integer constant, which every block may use once it stands in
+/// the entry block.
+fn const_int_def(func: &Function, v: ValueId) -> Option<InstId> {
+    let meta = func.value_meta(v).filter(|meta| !meta.flags.contains(ValueFlags::IS_PARAM))?;
+    (func.insts[meta.def as usize].op == Opcode::ConstInt).then(|| InstId::new(meta.def))
+}
+
 /// Threads a correlated `Option<&T>` null-check diamond (`src -> {p_null, p_nonnull} -> m -> {exit_null, exit_nonnull}`),
 /// commonly emitted by Rust `slice.iter().enumerate()` loops:
 /// - `src` tests `ptrtoint(ptr_val) == 0` -> `p_null` vs `p_nonnull`
@@ -4572,7 +4636,7 @@ fn invert_icmp_pred(pred: ICmpPred) -> ICmpPred {
     }
 }
 
-fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
+pub(super) fn swap_icmp_pred(pred: ICmpPred) -> ICmpPred {
     match pred {
         ICmpPred::Eq => ICmpPred::Eq,
         ICmpPred::Ne => ICmpPred::Ne,
@@ -10925,6 +10989,60 @@ mod tests {
                 "correlated phi branch block should be threaded away, got {} blocks",
                 f.blocks.len()
             );
+        }
+    }
+
+    #[test]
+    fn a_constant_shared_with_later_blocks_does_not_stop_a_known_branch_from_being_skipped() {
+        for escaping_sum in [false, true] {
+            let mut mb = ModuleBuilder::new(TargetSpec::host());
+            let fid = mb.declare_function(
+                "ask_again",
+                vec![TypeId::I1, TypeId::I64],
+                vec![TypeId::I64],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(fid);
+                let [entry, first, merge, yes, no] = std::array::from_fn(|_| fb.create_block());
+                let (cond, x) = (fb.param(0), fb.param(1));
+                fb.switch_to_block(entry);
+                fb.branch(cond, first, merge);
+                fb.switch_to_block(first);
+                let slot = fb.create_slot(8, 8);
+                let local = fb.addr_of_slot(slot);
+                fb.store(local, x, 8);
+                fb.jump(merge);
+                fb.switch_to_block(merge);
+                let mask = fb.const_int(TypeId::I64, 0xffff);
+                let sum = fb.add(x, mask);
+                fb.branch(cond, yes, no);
+                fb.switch_to_block(yes);
+                let r = fb.sub(x, mask);
+                fb.ret(&[r]);
+                fb.switch_to_block(no);
+                let r = fb.mul(if escaping_sum { sum } else { x }, mask);
+                fb.ret(&[r]);
+                fb.finish();
+            }
+            let module = mb.finish();
+            for cond_bit in [0u128, 1] {
+                let after = diff_check_pass(
+                    &module,
+                    &CfgSimplifyPass,
+                    fid,
+                    &[InterpValue::int(cond_bit, 1), InterpValue::int(50, 64)],
+                    OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host()),
+                    InterpConfig::default(),
+                )
+                .expect("diff_check_pass must pass");
+                let f = after.defined_func(fid).unwrap();
+                let branches = (0..f.blocks.len())
+                    .flat_map(|bb| f.block_insts(BlockId::from_usize(bb)))
+                    .filter(|iid| f.insts[iid.index()].op == Opcode::Branch)
+                    .count();
+                assert!(escaping_sum || branches == 1, "the second test repeats the first");
+            }
         }
     }
 

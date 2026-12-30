@@ -10,7 +10,7 @@
 //! loop-header memory value for that address.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use wz_ir::{BlockId, CallTarget, FuncId, Function, Inst, InstFlags, Module, Opcode, TypeId, ValueId};
+use wz_ir::{BlockId, CallTarget, FuncId, Function, Inst, InstFlags, Module, Opcode, SlotId, TypeId, ValueId};
 
 use crate::analysis::alias::PtrDecomp;
 use crate::analysis::{AliasResult, CfgInfo, DomTree, EscapeKind, FnEffectSummary};
@@ -338,6 +338,13 @@ pub(super) fn dedup_identical_phi(
     }
     seen_phis.push((ty, incomings, inst.result));
     None
+}
+
+/// Returns `true` when the pointer `v` cannot address `slot`, so the lifetime markers of `slot`
+/// leave memory behind `v` as it was.
+pub(super) fn value_misses_slot(func: &Function, escapes: &[EscapeKind], slot: SlotId, v: ValueId) -> bool {
+    escapes.get(slot.index()).is_some_and(|&e| e != EscapeKind::GlobalEscape)
+        && crate::analysis::alias_scope::is_non_local_ptr_for_slot(func, slot, v)
 }
 
 #[cfg(test)]

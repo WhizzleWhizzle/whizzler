@@ -7,7 +7,8 @@ use super::{ByteEncoder, ByteReader, CachedUnwind, ext};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CachedShrinkWrapOffsets {
     pub slow_prolog_offset: u32,
-    pub ret_bb_range: (u32, u32),
+    /// `(start, restored, end)` of every `UnframedRange`.
+    pub unframed_ranges: Vec<(u32, u32, u32)>,
     pub slow_epilog_ranges: Vec<(u32, u32)>,
 }
 
@@ -62,10 +63,16 @@ pub(super) fn encode_opt_outline_meta(
         Some(sw) => {
             let ep_len = u32::try_from(sw.slow_epilog_ranges.len())
                 .map_err(|_| "CachedShrinkWrapOffsets slow_epilog_ranges exceeds u32::MAX".to_owned())?;
+            let uf_len = u32::try_from(sw.unframed_ranges.len())
+                .map_err(|_| "CachedShrinkWrapOffsets unframed_ranges exceeds u32::MAX".to_owned())?;
             enc.u8(1);
             enc.u32(sw.slow_prolog_offset);
-            enc.u32(sw.ret_bb_range.0);
-            enc.u32(sw.ret_bb_range.1);
+            enc.u32(uf_len);
+            for &(start, restored, end) in &sw.unframed_ranges {
+                enc.u32(start);
+                enc.u32(restored);
+                enc.u32(end);
+            }
             enc.u32(ep_len);
             for &(s, e) in &sw.slow_epilog_ranges {
                 enc.u32(s);
@@ -121,10 +128,22 @@ pub(super) fn decode_opt_outline_meta(
                 0 => None,
                 1 => {
                     let slow_prolog_offset = rd.read_u32()?;
-                    let ret_s = rd.read_u32()?;
-                    let ret_e = rd.read_u32()?;
-                    if slow_prolog_offset > code_end || ret_s > ret_e || ret_e > code_end {
+                    if slow_prolog_offset > code_end {
                         return None;
+                    }
+                    let uf_len = rd.read_u32()? as usize;
+                    if uf_len.checked_mul(12)? > rd.remaining() {
+                        return None;
+                    }
+                    let mut unframed_ranges = Vec::with_capacity(uf_len);
+                    for _ in 0..uf_len {
+                        let start = rd.read_u32()?;
+                        let restored = rd.read_u32()?;
+                        let end = rd.read_u32()?;
+                        if start > restored || restored > end || end > code_end {
+                            return None;
+                        }
+                        unframed_ranges.push((start, restored, end));
                     }
                     let ep_len = rd.read_u32()? as usize;
                     if ep_len.checked_mul(8)? > rd.remaining() {
@@ -141,7 +160,7 @@ pub(super) fn decode_opt_outline_meta(
                     }
                     Some(CachedShrinkWrapOffsets {
                         slow_prolog_offset,
-                        ret_bb_range: (ret_s, ret_e),
+                        unframed_ranges,
                         slow_epilog_ranges,
                     })
                 }
@@ -230,7 +249,7 @@ mod tests {
             pc_rel_targets: vec![16, 32],
             shrink_wrap: Some(CachedShrinkWrapOffsets {
                 slow_prolog_offset: 12,
-                ret_bb_range: (4, 12),
+                unframed_ranges: vec![(4, 4, 12), (20, 28, 32)],
                 slow_epilog_ranges: vec![(32, 40)],
             }),
         };
@@ -256,6 +275,22 @@ mod tests {
             Some(&CachedOutlineMeta {
                 code_end: 100,
                 prolog_end: 0,
+                ..CachedOutlineMeta::default()
+            }),
+        )
+        .unwrap();
+        let mut rd = ByteReader::new(&enc.buf);
+        assert!(decode_opt_outline_meta(&mut rd, 56).is_none());
+
+        let mut enc = ByteEncoder::new();
+        encode_opt_outline_meta(
+            &mut enc,
+            Some(&CachedOutlineMeta {
+                code_end: 40,
+                shrink_wrap: Some(CachedShrinkWrapOffsets {
+                    unframed_ranges: vec![(20, 32, 28)],
+                    ..CachedShrinkWrapOffsets::default()
+                }),
                 ..CachedOutlineMeta::default()
             }),
         )

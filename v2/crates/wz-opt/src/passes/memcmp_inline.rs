@@ -52,7 +52,7 @@ impl FunctionPass for MemcmpInlinePass {
         if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
             || crate::optimize_for_size(cfg.level)
             || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
-            || func.meta.cold
+            || crate::analysis::callgraph::has_cold_body(func)
             || func.aux_calls.is_empty()
             || func.blocks.is_empty()
         {

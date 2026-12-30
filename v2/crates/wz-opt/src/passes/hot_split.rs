@@ -8,7 +8,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    BlockId, CallData, CallTarget, FuncId, Function, FunctionMeta, Inst, InstFlags, InstId,
+    BlockId, CallData, CallTarget, FuncId, Function, FunctionMeta, ICmpPred, Inst, InstFlags, InstId,
     Linkage, Module, Opcode, RegionKind, Signature, SlotId, SwitchData, TypeId, ValueFlags,
     ValueId, Visibility, verify_function,
 };
@@ -21,7 +21,7 @@ use crate::analysis::{
 };
 use crate::passes::cfg_simplify::prune_dead_blocks_and_eh_pads;
 use crate::passes::util::{
-    for_each_inst_value_use, operand_pool_span, replace_terminator_target,
+    const_int_of, for_each_inst_value_use, operand_pool_span, replace_terminator_target,
 };
 use crate::pipeline::{AnalysisCache, ModulePass, OptPipelineConfig, PreservedAnalyses};
 
@@ -793,6 +793,39 @@ fn branch_weight_for_edge(func: &Function, pred: BlockId, target: BlockId) -> Op
     }
 }
 
+/// Returns `true` when `pred` enters `target` because a value is not all ones.
+///
+/// All ones is a marker that ordinary values never hold (a dangling `rc::Weak`, "not found"),
+/// so the arm for every other value is the usual path.
+fn is_not_all_ones_edge(func: &Function, pred: BlockId, target: BlockId) -> bool {
+    let term = func.insts[func.blocks[pred.index()].last_inst.index()];
+    if term.op != Opcode::Branch {
+        return false;
+    }
+    let ops = func.inst_raw_operands(&term);
+    let (then_bb, else_bb) = (BlockId::new(ops[1]), BlockId::new(ops[2]));
+    if then_bb == else_bb {
+        return false;
+    }
+    let Some(cmp) = func
+        .value_meta(ValueId::new(ops[0]))
+        .filter(|meta| !meta.flags.contains(ValueFlags::IS_PARAM))
+        .and_then(|meta| func.insts.get(meta.def as usize))
+    else {
+        return false;
+    };
+    let usual = match (cmp.op, ICmpPred::from_u16(cmp.aux)) {
+        (Opcode::ICmp, Some(ICmpPred::Ne)) => then_bb,
+        (Opcode::ICmp, Some(ICmpPred::Eq)) => else_bb,
+        _ => return false,
+    };
+    usual == target
+        && func.inst_raw_operands(cmp).iter().take(2).any(|&operand| {
+            const_int_of(func, ValueId::new(operand))
+                .is_some_and(|(value, bits)| bits == 64 && value as u64 == u64::MAX)
+        })
+}
+
 /// Evaluates whether the dominated single-entry region `R = D(entry_bb)` is profitable
 /// and 100% safe to outline.
 fn evaluate_candidate(func: &Function, pre: &FnPrecomp, entry_bb: BlockId) -> Option<SplitPlan> {
@@ -1115,6 +1148,13 @@ fn classify_cold_or_heavy(
         }
     }
 
+    if outside_preds
+        .iter()
+        .any(|&p| is_not_all_ones_edge(func, p, entry_bb))
+    {
+        return None;
+    }
+
     // Ironclad guard 2: never outline a natural loop's own body edge from its loop header
     // (where `pred == L.header`, `entry_bb ∈ L`, and the sibling is outside `L`).
     if outside_preds.len() == 1 {
@@ -1305,7 +1345,7 @@ fn classify_cold_or_heavy(
     if leaf_tail && (is_switch_default_safe || is_multi_pred_fallback_safe) {
         return Some(ColdClassification { bonus: 700, is_cold: true });
     }
-    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, &pre.subtree_insts, &pre.subtree_max_loop_depth) {
+    if pred_max_loop_depth == 0 && super::hot_split_sig::is_post_loop_heavy_tail_fallback(func, &pre.cfg, &pre.dom, &pre.loops, outside_preds, entry_bb, merge_bb, has_return, region_insts, region_has_inner_loop, pre.subtree_call_blocks[ei] > 0, pre.subtree_call_blocks[ei] == pre.subtree_call_blocks[0], &pre.subtree_insts, &pre.subtree_max_loop_depth) {
         return Some(ColdClassification { bonus: 650, is_cold: !region_has_inner_loop });
     }
     // Criterion (b2): heavy loop/call fallback (`>= 24` insts) opposite lighter fast path(s).

@@ -14,10 +14,16 @@ use crate::passes::util::{
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
+#[path = "sink_addresses.rs"]
+mod addresses;
 #[path = "sink_cold_args.rs"]
 mod cold_args;
+#[path = "sink_loads.rs"]
+mod sink_loads;
 #[path = "sink_remat.rs"]
 mod sink_remat;
+#[path = "sink_split.rs"]
+mod sink_split;
 
 /// Sink slot, global and constant-offset addresses out of hot paths.
 #[derive(Copy, Clone, Debug, Default)]
@@ -166,8 +172,14 @@ impl FunctionPass for SinkColdDefsPass {
                     }
                     any_changed = true;
                 }
+                if opt_cfg.level == OptLevel::Aggressive {
+                    any_changed |= sink_split::split_global_addresses(func, cfg, dom, loops);
+                }
                 if has_cold_block {
                     any_changed |= cold_args::sink(func, module, opt_cfg, loops);
+                }
+                if want_post_inc {
+                    any_changed |= addresses::sink(func, cfg, dom, loops);
                 }
             }
 
@@ -196,6 +208,9 @@ impl FunctionPass for SinkColdDefsPass {
 
             if want_cond_pure {
                 let (cfg, dom, loops) = analyses.cfg_dom_loops(func);
+                if opt_cfg.level == OptLevel::Aggressive {
+                    any_changed |= sink_loads::sink_conditional_loads(func, cfg, dom, loops);
+                }
                 for _ in 0..2 {
                     if !sink_conditional_pure_defs(func, cfg, dom, loops) {
                         break;

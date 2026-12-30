@@ -6,7 +6,7 @@ mod gvn_bool;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
-    AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
+    AsmOperandKind, AtomicOrder, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
     InstFlags, InstId, Linkage, Module, Opcode, ShuffleMask, SlotId, TypeId, ValueFlags, ValueId,
 };
 
@@ -95,6 +95,12 @@ pub(crate) enum MemConst {
     FillByte(u8),
     /// Exact little-endian bytes of a byte-aligned `ConstInt` store (`size` in `1..=16`).
     Int { bits: u128, size: u8 },
+}
+
+/// Whether an atomic load or store orders no other access, so that what is known about other memory
+/// still holds after it.
+fn is_relaxed(inst: &Inst) -> bool {
+    inst.aux == AtomicOrder::Relaxed as u16 && !inst.flags.contains(InstFlags::VOLATILE)
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -487,6 +493,9 @@ impl FunctionPass for GvnPass {
         };
 
         let (cfg_info, dom, effects) = analyses.cfg_dom_effects(func);
+        let hoisted_shared = super::gvn_side_block::hoist_shared(func, cfg_info);
+        let hoisted_div = hoisted_div
+            | (has_div_rem && super::gvn_div_rem::hoist_to_remainders(func, cfg_info, dom));
         let skip_mem_analyses = !has_mem_op;
         let escapes = if skip_mem_analyses {
             Vec::new()
@@ -1283,12 +1292,25 @@ impl FunctionPass for GvnPass {
                                             | BaseObj::GlobalFunc(_)
                                             | BaseObj::Param(_)
                                             | BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _) => true,
-                                            BaseObj::Value(_) => false,
+                                            BaseObj::Value(v) => super::gvn_loop_mem::value_misses_slot(func, &escapes, s, v),
                                         }
                                     });
                                 } else {
                                     mem_state.clear();
                                 }
+                                continue;
+                            }
+                            Opcode::AtomicLoad if is_relaxed(&inst) => continue,
+                            Opcode::AtomicStore if is_relaxed(&inst) => {
+                                let ops = func.inst_raw_operands(&inst);
+                                let size = func.value_type(ValueId::new(ops[1])).and_then(|ty| ty.byte_size(ptr_bytes));
+                                let dst = resolve_val(replacements, ValueId::new(ops[0]));
+                                ensure_decomp(decomp_cache, func, module, dst);
+                                mem_state.retain(|e| {
+                                    crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
+                                        || crate::analysis::scoped_noalias(func, inst_id, e.iid)
+                                        || alias_cached(func, module, &escapes, &param_safe, decomp_cache, dst, size.map_or(0, u64::from), e.ptr, e.size) == AliasResult::NoAlias
+                                });
                                 continue;
                             }
                             Opcode::AtomicLoad
@@ -1428,6 +1450,7 @@ impl FunctionPass for GvnPass {
                             }
                             if let Some(&leader) = expr_table.get(&key) {
                                 replacements[inst.result.index()] = Some(leader);
+                                keep_shared_promises(func, leader, &inst);
                                 dead_insts.push(inst_id);
                             } else {
                                 expr_table.insert(key.clone(), inst.result);
@@ -1508,6 +1531,7 @@ impl FunctionPass for GvnPass {
         if dead_insts.is_empty() && branches_to_fold.is_empty() && !pre_cfg_changed && rems_to_rewrite.is_empty()
             && !ovf.has_rewrites()
             && !hoisted_div
+            && !hoisted_shared
             && eq_const_rewrites.is_empty()
             && phi_const_rewrites.is_empty()
             && select_use_rewrites.is_empty()
@@ -3180,6 +3204,33 @@ pub(super) fn value_strictly_dominates_block(
     dom.strictly_dominates(def_bb, target_bb)
 }
 
+/// The bits of the no-wrap and exactness flags that say what makes the result poison, not what it is.
+fn wrap_promises(op: Opcode) -> u16 {
+    match op {
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Shl => InstFlags::NSW.union(InstFlags::NUW).raw(),
+        Opcode::LShr | Opcode::AShr => InstFlags::EXACT.raw(),
+        _ => 0,
+    }
+}
+
+/// The flags of `inst` that tell its value apart from that of the same operation on the same operands.
+fn without_wrap_promises(inst: &Inst) -> InstFlags {
+    InstFlags(inst.flags.raw() & !wrap_promises(inst.op))
+}
+
+/// Takes from `leader` the promises that `twin`, whose uses it takes over, does not make too.
+fn keep_shared_promises(func: &mut Function, leader: ValueId, twin: &Inst) {
+    let promises = wrap_promises(twin.op);
+    let Some(meta) = func.value_meta(leader).copied() else { return };
+    if promises == 0 || meta.flags.contains(ValueFlags::IS_PARAM) {
+        return;
+    }
+    let def = &mut func.insts[meta.def as usize];
+    if def.op == twin.op {
+        def.flags = InstFlags(def.flags.raw() & (twin.flags.raw() | !promises));
+    }
+}
+
 fn build_expr_key(
     func: &Function,
     inst: &Inst,
@@ -3321,7 +3372,7 @@ fn build_expr_key(
             Some(ExprKey::PureOp {
                 op: inst.op,
                 ty: res_ty,
-                flags: inst.flags,
+                flags: without_wrap_promises(inst),
                 aux,
                 ops,
                 shuffle,
@@ -5514,6 +5565,81 @@ mod tests {
                 .filter(|&iid| f.insts[iid.index()].op == Opcode::Load)
                 .count();
             assert_eq!(loads, 1, "load before stored offset must NOT wrap-forward");
+        }
+    }
+
+    fn text_after_gvn(source: &str, args: &[InterpValue]) -> String {
+        let orig = wz_ir::parse_module(&format!("target = \"aarch64-apple-darwin\"\n{source}")).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Default, orig.target);
+        let id = FuncId::new(0);
+        let opt = diff_check_pass(&orig, &GvnPass, id, args, cfg, InterpConfig::default()).unwrap();
+        wz_ir::print::print_function(&opt, opt.defined_func(id).unwrap())
+    }
+
+    #[test]
+    fn gvn_merges_operations_that_differ_in_wrap_promises_and_keeps_the_shared_ones() {
+        for (op, first, second, merged) in [
+            ("shl", ".nuw", ".wrap", ".wrap"),
+            ("shl", ".wrap", ".nuw", ".wrap"),
+            ("mul", ".nsw.nuw", ".nuw", ".nuw"),
+            ("add", ".nsw", ".nuw", ".wrap"),
+            ("sub", ".nsw", ".nsw", ".nsw"),
+            ("lshr", ".exact", "", ""),
+            ("lshr", ".exact", ".exact", ".exact"),
+        ] {
+            let text = text_after_gvn(
+                &format!(
+                    "func @twins(%x: i64) -> [i64, i64] {{
+bb0:
+  %c: i64 = const.i64 3
+  %a: i64 = {op}{first} %x, %c
+  %b: i64 = {op}{second} %x, %c
+  ret %a, %b
+}}"
+                ),
+                &[InterpValue::int(8, 64)],
+            );
+            assert_eq!(text.matches(&format!(" = {op}")).count(), 1, "{text}");
+            assert!(text.contains(&format!(" = {op}{merged} ")), "{first} {second}\n{text}");
+        }
+    }
+
+    #[test]
+    fn gvn_forwards_a_load_across_relaxed_atomics_that_cannot_write_it() {
+        for (between, loads) in [
+            ("%t: i64 = atomic_load.relaxed %q, align 8", 1),
+            ("atomic_store.relaxed %q, %x, align 8", 1),
+            ("atomic_store.relaxed %p, %x, align 8", 2),
+            ("atomic_store.relaxed %u, %x, align 8", 2),
+            ("%t: i64 = atomic_load.acquire %q, align 8", 2),
+            ("%t: i64 = atomic_load.seq_cst %q, align 8", 2),
+            ("atomic_store.release %q, %x, align 8", 2),
+            ("fence.acquire", 2),
+        ] {
+            let source = format!(
+                "func @around(%u: ptr, %v: ptr, %x: i64) -> [i64, i64] {{
+bb0:
+  %o: i64 = const.i64 64
+  %p: ptr = ptr_offset %v, %o
+  %n: i64 = const.i64 72
+  %q: ptr = ptr_offset %v, %n
+  %a: i64 = load %p, align 8
+  {between}
+  %b: i64 = load %p, align 8
+  ret %a, %b
+}}"
+            );
+            let module =
+                wz_ir::parse_module(&format!("target = \"aarch64-apple-darwin\"\n{source}")).unwrap();
+            let cfg = OptPipelineConfig::for_level(OptLevel::Default, module.target);
+            let id = FuncId::new(0);
+            let mut func = module.defined_func(id).unwrap().clone();
+            GvnPass.run(&mut func, None, &cfg, &mut FunctionAnalysisCache::new()).unwrap();
+            let kept = (0..func.blocks.len())
+                .flat_map(|b| func.block_insts(BlockId::from_usize(b)))
+                .filter(|i| func.insts[i.index()].op == Opcode::Load)
+                .count();
+            assert_eq!(kept, loads, "{between}");
         }
     }
 }

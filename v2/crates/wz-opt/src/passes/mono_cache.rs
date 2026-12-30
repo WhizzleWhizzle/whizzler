@@ -55,7 +55,7 @@ const DATA_ABI_DOMAIN: &[u8] = b"WZ_DATA_ABI_V2";
 const RODATA_CONTENT_DOMAIN: &[u8] = b"WZ_RODATA_V1";
 
 const MONO_BODY_MAGIC: [u8; 4] = *b"WZMB";
-const MONO_BODY_VERSION: u32 = 3;
+const MONO_BODY_VERSION: u32 = 4;
 const MAX_RODATA_RELOC_DEPTH: usize = 8;
 
 /// Debug-info fidelity mode governing cache eligibility and keying (`06-wz-opt.md` §5.8).
@@ -2190,6 +2190,7 @@ impl ByteEncoder {
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
             CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14,
+            CallingConv::PreserveNone => 15,
         };
         self.u8(tag);
     }
