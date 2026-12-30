@@ -30,7 +30,8 @@ use crate::analysis::{
     AliasResult, EffectKind, EscapeKind, FnEffectSummary, alias_with_module, classify_inst_effect,
 };
 use crate::passes::util::{
-    const_int_of, for_each_inst_value_use, insert_const_int_before, replace_all_uses_with,
+    const_int_of, for_each_inst_value_use, forget_alias_scopes_through, insert_const_int_before,
+    replace_all_uses_with,
 };
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
@@ -1039,6 +1040,7 @@ fn forward_noescape_slot_copies(
                                         let base_idx = inst.ops_start as usize;
                                         func.operand_pool[base_idx + 1] = orig_src.raw();
                                         func.operand_pool[base_idx + 3] = new_align;
+                                        func.clear_inst_alias_scope(iid);
                                         changed = true;
                                         forwarded = Some(SlotContent::Copy {
                                             src: orig_src,
@@ -1264,6 +1266,7 @@ fn eliminate_sret_slot_copy(func: &mut Function, origins: &EscapeAndOrigins) -> 
     }
 
     unlink_insts_batch(func, &dead_insts);
+    forget_alias_scopes_through(func, slot_addrs.iter().map(|&(_, addr)| addr));
     let mut addr_iids: Vec<InstId> = Vec::with_capacity(slot_addrs.len());
     for (aid, aval) in slot_addrs {
         replace_all_uses_with(func, aval, sret_val);
@@ -1504,6 +1507,7 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
         // lifetime markers for both slots (widening `dst_s`'s lifetime cleanly).
         let mut dead_insts: Vec<InstId> = vec![copy_iid];
         let mut addr_pool_indices: Vec<usize> = Vec::new();
+        let mut src_addrs: Vec<ValueId> = Vec::new();
         for bi in 0..func.blocks.len() {
             for iid in func.block_insts(BlockId::from_usize(bi)) {
                 let inst = func.insts[iid.index()];
@@ -1511,6 +1515,7 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
                     Opcode::AddrOfSlot => {
                         if func.inst_raw_operands(&inst).first().copied() == Some(src_s.raw()) {
                             addr_pool_indices.push(inst.ops_start as usize);
+                            src_addrs.push(inst.result);
                         }
                     }
                     Opcode::LifetimeStart | Opcode::LifetimeEnd => {
@@ -1524,6 +1529,7 @@ fn eliminate_slot_to_slot_nrvo(func: &mut Function, origins: &EscapeAndOrigins) 
                 }
             }
         }
+        forget_alias_scopes_through(func, src_addrs);
         for idx in addr_pool_indices {
             func.operand_pool[idx] = dst_s.raw();
         }

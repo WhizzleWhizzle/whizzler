@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::analysis::CfgInfo;
+use crate::passes::util::forget_alias_scopes_through;
 
 /// Forwards same-block `Memcpy(slot + o1, src, N, align A); ...; Load(scalar_ty, slot + o2)`
 /// directly to `Load(scalar_ty, src + (o2 - o1), align A')` when `slot` is `NoEscape`, `!base_dq`,
@@ -277,6 +278,7 @@ pub(super) fn forward_same_block_small_memcpy_to_load(
         let base_idx = func.insts[ld_iid.index()].ops_start as usize;
         func.operand_pool[base_idx] = new_ptr.raw();
         func.operand_pool[base_idx + 1] = new_align;
+        func.clear_inst_alias_scope(ld_iid);
     }
     true
 }
@@ -526,6 +528,7 @@ pub(super) fn forward_same_block_memcpy_chain(
         let base_idx = func.insts[mc2.index()].ops_start as usize;
         func.operand_pool[base_idx + 1] = new_src.raw();
         func.operand_pool[base_idx + 3] = new_align;
+        func.clear_inst_alias_scope(mc2);
     }
     true
 }
@@ -1192,6 +1195,7 @@ pub(super) fn forward_into_escaped_slot_subslice(
     }
     batch_unlink_insts_clean(func, &[mc_iid]);
     if !replacements.is_empty() {
+        forget_alias_scopes_through(func, replacements.keys().copied());
         batch_replace_uses(func, &replacements);
     }
     batch_unlink_insts_clean(func, &dead_addrs);

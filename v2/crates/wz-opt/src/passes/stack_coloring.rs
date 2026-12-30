@@ -35,7 +35,9 @@ use wz_ir::{
 };
 
 use crate::analysis::{CfgInfo, EscapeKind, FnEffectSummary, compute_escape_map};
-use crate::passes::util::{for_each_inst_value_use, operand_pool_span};
+use crate::passes::util::{
+    for_each_inst_value_use, forget_alias_scopes_through, operand_pool_span,
+};
 use crate::pipeline::{FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses};
 
 /// Exact triangular bit-matrix capacity (`8192` slots -> `~4.03 MiB`).
@@ -1111,6 +1113,22 @@ fn color_stack_slots(
     for (si, &canon) in slot_to_canon.iter().enumerate() {
         old_to_new[si] = old_to_new[canon.index()];
     }
+
+    let mut sharers = vec![0u32; new_slots.len()];
+    for new in &old_to_new {
+        sharers[new.index()] += 1;
+    }
+    let shared_addrs: Vec<ValueId> = func
+        .insts
+        .iter()
+        .filter(|inst| inst.op == Opcode::AddrOfSlot && inst.result.is_valid())
+        .filter(|inst| {
+            let slot = func.inst_raw_operands(inst).first().map(|&raw| SlotId::new(raw).index());
+            slot.and_then(|slot| old_to_new.get(slot)).is_some_and(|new| sharers[new.index()] > 1)
+        })
+        .map(|inst| inst.result)
+        .collect();
+    forget_alias_scopes_through(func, shared_addrs);
 
     // WZIR validates the whole instruction arena, including records unlinked by earlier
     // passes. Retire their slot operands just like Function::compact_aux_tables does.
