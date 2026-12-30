@@ -71,8 +71,10 @@ pub fn scoped_noalias(func: &Function, iid1: InstId, iid2: InstId) -> bool {
     ((s1 & n2) | (s2 & n1)) != 0
 }
 
-/// Computes the bitmask of `Function::alias_scopes` bits whose scope entry block dominates
-/// `loop_header`, making them sound across all iterations of that loop.
+/// Computes the bitmask of `Function::alias_scopes` bits whose scope entry block strictly
+/// dominates `loop_header`, making them sound across all iterations of that loop. A scope that
+/// starts in the header itself, as after rotating the loop around an inlined call, starts anew
+/// in every iteration.
 #[inline]
 pub fn alias_scope_valid_mask_for_loop(
     func: &Function,
@@ -89,7 +91,7 @@ pub fn alias_scope_valid_mask_for_loop(
     for (bit, &entry_bb) in tbl.entries.iter().enumerate().take(64) {
         if entry_bb.is_valid()
             && entry_bb.index() < func.blocks.len()
-            && dom.dominates(entry_bb, loop_header)
+            && dom.strictly_dominates(entry_bb, loop_header)
         {
             mask |= 1u64 << bit;
         }
@@ -675,3 +677,7 @@ pub(crate) fn unique_heap_cache_alloc(
     }
     unique_alloc
 }
+
+#[cfg(test)]
+#[path = "alias_scope_tests.rs"]
+mod tests;

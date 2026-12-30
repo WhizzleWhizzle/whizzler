@@ -671,6 +671,45 @@ pub fn batch_replace_uses(
     replaced
 }
 
+/// Drops the alias scopes of every access through an address computed from one of `bases`, whose
+/// memory a rewrite moves into another object: what the scopes promise was said of the old one.
+pub(super) fn forget_alias_scopes_through(
+    func: &mut Function,
+    bases: impl IntoIterator<Item = ValueId>,
+) {
+    if !func.has_alias_scopes() {
+        return;
+    }
+    let mut derived: rustc_hash::FxHashSet<ValueId> = bases.into_iter().collect();
+    let mut accesses = Vec::new();
+    loop {
+        let before = derived.len();
+        accesses.clear();
+        for bi in 0..func.blocks.len() {
+            for iid in func.block_insts(BlockId::from_usize(bi)) {
+                let inst = func.insts[iid.index()];
+                let mut uses_derived = false;
+                for_each_inst_value_use(func, &inst, |v| uses_derived |= derived.contains(&v));
+                if !uses_derived {
+                    continue;
+                }
+                match inst.op {
+                    Opcode::PtrOffset | Opcode::Bitcast | Opcode::Select | Opcode::Phi => {
+                        derived.insert(inst.result);
+                    }
+                    _ => accesses.push(iid),
+                }
+            }
+        }
+        if derived.len() == before {
+            break;
+        }
+    }
+    for iid in accesses {
+        func.clear_inst_alias_scope(iid);
+    }
+}
+
 /// Unlinks `inst_id` from its basic block and removes any `value_ranges` entry for its result
 /// (preserving the `wz-ir` verifier's `val_claimed` invariant on `value_ranges`).
 pub fn unlink_inst_clean(func: &mut Function, inst_id: InstId) {

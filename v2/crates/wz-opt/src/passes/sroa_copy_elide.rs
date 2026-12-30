@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::analysis::CfgInfo;
+use crate::passes::util::forget_alias_scopes_through;
 
 /// Returns `true` if `start` can reach `target` along at least one CFG edge.
 fn cfg_can_reach(func: &Function, cfg: &CfgInfo, start: BlockId, target: BlockId) -> bool {
@@ -888,6 +889,7 @@ pub(super) fn forward_cross_block_sret_slots(
         dead_addrs.push(addr_iid);
     }
     if !replacements.is_empty() {
+        forget_alias_scopes_through(func, replacements.keys().copied());
         batch_replace_uses(func, &replacements);
     }
     batch_unlink_insts_clean(func, &dead_addrs);
@@ -1177,6 +1179,7 @@ pub(super) fn forward_cross_block_staging_memcpys(
         dead_addrs.push(addr_iid);
     }
     if !replacements.is_empty() {
+        forget_alias_scopes_through(func, replacements.keys().copied());
         batch_replace_uses(func, &replacements);
     }
     batch_unlink_insts_clean(func, &dead_addrs);
@@ -1509,6 +1512,7 @@ fn forward_into_staging_subslice(
     }
     batch_unlink_insts_clean(func, &[mc_iid]);
     if !replacements.is_empty() {
+        forget_alias_scopes_through(func, replacements.keys().copied());
         batch_replace_uses(func, &replacements);
     }
     batch_unlink_insts_clean(func, &dead_addrs);

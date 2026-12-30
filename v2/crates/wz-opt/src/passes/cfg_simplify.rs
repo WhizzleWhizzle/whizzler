@@ -1866,6 +1866,7 @@ fn compact_blocks(func: &mut Function, keep: &[bool]) -> Vec<BlockId> {
     }
     func.branch_weights = new_bw;
     crate::passes::pgo_util::remap_pgo_on_compact_blocks(func, keep, &remap);
+    func.remap_alias_scope_entries(&remap);
 
     // 5. Remap and clean `func.regions` and per-block `region` handles.
     if !func.regions.is_empty() {

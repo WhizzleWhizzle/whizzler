@@ -696,7 +696,14 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
         u32::MAX
     };
 
-    // 3. Emit exact slot count, blocks, flags, and instruction sequences.
+    // 3. Emit alias scope entries, exact slot count, blocks, flags, and instruction sequences.
+    enc.bool(func.has_alias_scopes());
+    if let Some(scopes) = func.alias_scopes.as_deref().filter(|_| func.has_alias_scopes()) {
+        enc.u32(scopes.entries.len() as u32);
+        for entry in &scopes.entries {
+            enc.u32(map_bb(entry.raw()).unwrap_or(u32::MAX));
+        }
+    }
     enc.u32(func.slots.len() as u32);
     enc.u32(order.len() as u32);
     for &bb in &order {
@@ -710,6 +717,13 @@ pub(super) fn canonicalize_func_for_dedup<'a, 's>(
             let ops = func.inst_raw_operands(&inst);
             enc.u16(inst.op as u16);
             enc.u16(inst.flags.raw());
+            if func.has_alias_scopes() {
+                let (scope, noalias) = func.inst_alias_scope(iid);
+                enc.u32(scope as u32);
+                enc.u32((scope >> 32) as u32);
+                enc.u32(noalias as u32);
+                enc.u32((noalias >> 32) as u32);
+            }
 
             let res_ty = if inst.result.is_valid() {
                 let ty = func.value_type(inst.result)?;

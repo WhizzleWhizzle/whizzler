@@ -1114,6 +1114,17 @@ impl Function {
         }
     }
 
+    /// Renames the entry block of every alias scope after blocks were renumbered. The scope of
+    /// a removed block (`INVALID` in `remap`) no longer encloses any loop.
+    pub fn remap_alias_scope_entries(&mut self, remap: &[BlockId]) {
+        let Some(tbl) = self.alias_scopes.as_deref_mut() else {
+            return;
+        };
+        for entry in &mut tbl.entries {
+            *entry = remap.get(entry.index()).copied().unwrap_or(BlockId::INVALID);
+        }
+    }
+
     /// Returns `true` if any PGO profile metadata is attached to this function.
     #[inline]
     pub fn has_pgo_profile(&self) -> bool {
