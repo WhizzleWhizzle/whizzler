@@ -559,6 +559,14 @@ impl<'a> LinkerNameKey<'a> {
     }
 }
 
+/// Whether a foreign symbol with this linkage may be missing.
+fn is_weak_linkage(linkage: IrLinkage) -> bool {
+    matches!(
+        linkage,
+        IrLinkage::WeakAny | IrLinkage::WeakOdr | IrLinkage::LinkOnceAny | IrLinkage::LinkOnceOdr
+    )
+}
+
 pub(crate) fn make_unique_linker_name<'a>(
     raw: &'a str,
     seen: &mut FxHashSet<LinkerNameKey<'a>>,
@@ -680,7 +688,8 @@ pub(crate) fn build_object_module_with_meta(
         })
         .unwrap_or_default();
 
-    // 2a. A foreign static may name a function of the module, which then shares its symbol.
+    // 2a. A foreign static may name a function of the module, which then shares its symbol. A weak
+    //     static makes the symbol of a foreign function weak too.
     let own_data_syms = data_sym_ids.first().copied().zip(data_sym_ids.last().copied());
     let mut names_function = vec![false; module.data_objects.len()];
     let mut foreign_statics: FxHashMap<LinkerNameKey<'_>, Vec<usize>> = FxHashMap::default();
@@ -705,6 +714,12 @@ pub(crate) fn build_object_module_with_meta(
             for idx in statics {
                 names_function[idx] = true;
                 data_sym_ids[idx] = id;
+                if is_weak_linkage(module.data_objects[idx].linkage)
+                    && let Some(function) = obj.extern_symbols.iter_mut().find(|symbol| symbol.id == id)
+                {
+                    function.linkage = ObjLinkage::ExternalWeak;
+                    function.weak_import = true;
+                }
             }
         }
     }
@@ -1904,5 +1919,14 @@ mod tests {
     #[test]
     fn a_foreign_static_shares_the_symbol_of_a_defined_function() {
         assert_shares_a_symbol(Function::Defined);
+    }
+
+    #[test]
+    fn a_weak_static_makes_the_foreign_function_with_its_name_weak() {
+        for (linkage, is_weak) in [(IrLinkage::External, false), (IrLinkage::WeakAny, true)] {
+            let (obj, _) = static_that_names(Function::Foreign, linkage);
+            let symbol = &obj.extern_symbols[0];
+            assert_eq!((symbol.linkage == ObjLinkage::ExternalWeak, symbol.weak_import), (is_weak, is_weak));
+        }
     }
 }
