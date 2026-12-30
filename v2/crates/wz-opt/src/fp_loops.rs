@@ -33,6 +33,8 @@ mod carry_array;
 mod carry_slot;
 #[path = "fp_loops/compact.rs"]
 mod compact;
+#[path = "fp_loops/cond_skip.rs"]
+mod cond_skip;
 #[path = "fp_loops/conditions.rs"]
 mod conditions;
 #[path = "fp_loops/copy.rs"]
@@ -56,6 +58,10 @@ mod escape;
 mod excluded;
 #[path = "fp_loops/extrema_chain.rs"]
 mod extrema_chain;
+#[path = "fp_loops/f64_map_vec.rs"]
+mod f64_map_vec;
+#[path = "fp_loops/fdiv_v256.rs"]
+mod fdiv_v256;
 #[path = "fp_loops/fields.rs"]
 mod fields;
 #[path = "fp_loops/filtered.rs"]
@@ -68,6 +74,8 @@ mod guards;
 mod insert_shift;
 #[path = "fp_loops/latch_iv.rs"]
 mod latch_iv;
+#[path = "fp_loops/lca_hoist.rs"]
+mod lca_hoist;
 #[path = "fp_loops/limit.rs"]
 mod limit;
 #[path = "fp_loops/masked_fold.rs"]
@@ -96,8 +104,12 @@ mod probe;
 mod quotient;
 #[path = "fp_loops/rare_extremum.rs"]
 mod rare_extremum;
+#[path = "fp_loops/raster_vec.rs"]
+mod raster_vec;
 #[path = "fp_loops/recurrence.rs"]
 mod recurrence;
+#[path = "fp_loops/relax_ifconv.rs"]
+mod relax_ifconv;
 #[path = "fp_loops/remat.rs"]
 mod remat;
 #[path = "fp_loops/residue.rs"]
@@ -134,6 +146,8 @@ mod strict_vec;
 mod strided_extrema;
 #[path = "fp_loops/transitions.rs"]
 mod transitions;
+#[path = "fp_loops/wavefront.rs"]
+mod wavefront;
 #[path = "fp_loops/windows.rs"]
 mod windows;
 #[path = "fp_loops/wrapped_rows.rs"]
@@ -147,21 +161,27 @@ fn has_hw_fma(target: wz_target::TargetSpec) -> bool {
     }
 }
 
-/// Returns true if `f` contains a strict binary64 `FDiv` by `2^k ± 1` eligible for exact FMA
-/// rewriting when compiled for `x86-64-v3` (hardware FMA3).
+/// Returns true if `f` contains a candidate eligible for `x86-64-v3` post-SLP rewrites
+/// (FMA3 exact `FDiv`, AVX2 4-wide affine rasterization, or AVX2 4-wide band-skip probing).
 pub(crate) fn has_fma_fdiv_candidate(f: &Function) -> bool {
-    fraction::has_candidate(f)
+    fraction::has_candidate(f) || raster_vec::has_candidate(f) || cond_skip::has_candidate(f)
 }
 
 /// Runs `x86-64-v3`-specific post-SLP rewrites on a cloned `.__wz_v3` (or static-AVX2)
-/// function: FMA3 exact reciprocal rewriting (`x / (2^k ± 1)`) and 4-wide AVX2 strided
-/// 2D distance batch probing (`scan_strided`).
+/// function: FMA3 exact reciprocals, `V256_F64` paired constant `FDiv`s, 4-wide Gauss-Seidel
+/// anti-diagonal wavefronts, 4-wide affine rasterization, 4-wide band-skip probing, and
+/// 8-wide strided 2D distance batch probing.
 pub(crate) fn run_v3_fma_opts(
     f: &mut Function,
     module: Option<&Module>,
     cfg: &OptPipelineConfig,
 ) -> bool {
     let mut changed = fraction::run(f);
+    changed |= f64_map_vec::run(f);
+    changed |= fdiv_v256::run(f);
+    changed |= wavefront::run(f);
+    changed |= raster_vec::run(f);
+    changed |= cond_skip::run(f);
     changed |= distance::scan_strided::run_on_function(f, module, cfg);
     changed
 }
@@ -535,6 +555,7 @@ impl FunctionPass for FpLoops {
                     continue;
                 }
                 if conditions::opposite_signs(f, graph, lp).is_some()
+                    || relax_ifconv::run(f, module, graph, lp).is_some()
                     || scan::forward(f, graph, lp).is_some()
                     || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                         && (arg_extrema::neighbors(f, graph, lp).is_some()
@@ -604,6 +625,9 @@ impl FunctionPass for FpLoops {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
+        }
+        if lca_hoist::run(f, analyses) {
+            preserved = PreservedAnalyses::NONE;
         }
         if crate::passes::instcombine_pred::instcombine_range::fold_dom_nonneg_srem_sdiv_to_unsigned(f) {
             preserved = PreservedAnalyses::NONE;

@@ -3,6 +3,8 @@
 
 #[path = "shuffle.rs"]
 mod shuffle;
+#[path = "simd_const.rs"]
+mod simd_const;
 #[path = "simd_ext.rs"]
 mod simd_ext;
 
@@ -35,11 +37,8 @@ pub(super) fn emit_simd_inst(
 ) -> Result<bool, CodegenError> {
     let f = cfg.features;
     match kind {
-        MKind::VecConst { width, fp, bytes } => {
-            let (dst, _) = vec_op(alloc, inst_id, 0)?;
-            simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?;
-            Ok(true)
-        }
+        MKind::VecConst { width, fp, bytes } => { let (dst, _) = vec_op(alloc, inst_id, 0)?; simd_ext::emit_vec_const(asm, *width, *fp, dst, bytes, f)?; Ok(true) }
+        MKind::VecArithConst { op, width, lane, bytes } => { simd_const::emit_vec_arith_const(asm, inst_id, alloc, *op, *width, *lane, bytes, f)?; Ok(true) }
         MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpImm { op, double, bits } => { simd_ext::emit_scalar_fp_imm(asm, inst_id, alloc, *op, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpMem { op, double, addr } => { simd_ext::emit_scalar_fp_mem(asm, inst_id, alloc, frame, *op, *double, *addr, f)?; Ok(true) }
@@ -113,30 +112,12 @@ pub(super) fn emit_simd_inst(
             emit_vec_cmp(asm, inst_id, alloc, *width, *lane, *pred, dst, lhs, rhs, f)?;
             Ok(true)
         }
-        MKind::VecPopcnt { width, lane } => {
-            simd_ext::emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?;
-            Ok(true)
-        }
-        MKind::VecSadZero { width, accumulate } => {
-            emit_vec_sad_zero(asm, inst_id, alloc, *width, *accumulate, f)?;
-            Ok(true)
-        }
-        MKind::VecSadAbsDiff { width, accumulate } => {
-            emit_vec_sad_abs_diff(asm, inst_id, alloc, *width, *accumulate, f)?;
-            Ok(true)
-        }
-        MKind::VecAvg { width, lane } => {
-            emit_vec_avg(asm, inst_id, alloc, *width, *lane, f)?;
-            Ok(true)
-        }
-        MKind::VecCvtI32ToF64 { width } => {
-            emit_vec_cvt_i32_to_f64(asm, inst_id, alloc, *width, f)?;
-            Ok(true)
-        }
-        MKind::VecGatherD32 { width, scale, disp } => {
-            emit_vec_gather_d32(asm, inst_id, alloc, *width, *scale, *disp, f)?;
-            Ok(true)
-        }
+        MKind::VecPopcnt { width, lane } => { simd_ext::emit_vec_popcnt(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
+        MKind::VecSadZero { width, accumulate } => { emit_vec_sad_zero(asm, inst_id, alloc, *width, *accumulate, f)?; Ok(true) }
+        MKind::VecSadAbsDiff { width, accumulate } => { emit_vec_sad_abs_diff(asm, inst_id, alloc, *width, *accumulate, f)?; Ok(true) }
+        MKind::VecAvg { width, lane } => { emit_vec_avg(asm, inst_id, alloc, *width, *lane, f)?; Ok(true) }
+        MKind::VecCvtI32ToF64 { width } => { emit_vec_cvt_i32_to_f64(asm, inst_id, alloc, *width, f)?; Ok(true) }
+        MKind::VecGatherD32 { width, scale, disp } => { emit_vec_gather_d32(asm, inst_id, alloc, *width, *scale, *disp, f)?; Ok(true) }
         MKind::VecLzcnt { width, lane } => {
             simd_ext::emit_vec_lzcnt(asm, inst_id, alloc, *width, *lane, f)?;
             Ok(true)
@@ -869,9 +850,9 @@ fn emit_vec_arith(
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
         }
-        VecArithOp::ConcatHalves => {
-            return simd_ext::emit_vec_concat_halves(asm, inst_id, alloc, width, f);
-        }
+        VecArithOp::ConcatHalves => return simd_ext::emit_vec_concat_halves(asm, inst_id, alloc, width, f),
+        VecArithOp::ExtractLo128 => return simd_const::emit_extract_half128(asm, inst_id, alloc, false, lane, f),
+        VecArithOp::ExtractHi128 => return simd_const::emit_extract_half128(asm, inst_id, alloc, true, lane, f),
         VecArithOp::Neg | VecArithOp::Not | VecArithOp::Abs | VecArithOp::Sqrt => {
             let (src, _) = vec_op(alloc, inst_id, 0)?;
             let (dst, _) = vec_op(alloc, inst_id, 1)?;

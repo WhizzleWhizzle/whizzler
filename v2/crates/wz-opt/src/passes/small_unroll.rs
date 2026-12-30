@@ -869,6 +869,7 @@ fn analyze_loop(
     if lp.blocks.len() > MAX_LOOP_BLOCKS
         && !shifted_dispatch
         && !has_switch
+        && !(recursive && trip <= 4 && lp.children.is_empty())
         && (trip > 4
             || !lp.children.is_empty()
             || !lp.blocks.iter().any(|&bb| {

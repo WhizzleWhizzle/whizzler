@@ -12,7 +12,7 @@ pub(crate) fn late_unroll(
     for lp in &loops.loops {
         if lp.parent.is_none()
             && lp.children.is_empty()
-            && lp.blocks.len() <= MAX_LOOP_BLOCKS
+            && lp.blocks.len() <= MAX_DISPATCH_BLOCKS
             && tiers.tier(lp.header) == Tier::Hot
             && lp.blocks.iter().any(|&bb| {
                 f.block_insts(bb)

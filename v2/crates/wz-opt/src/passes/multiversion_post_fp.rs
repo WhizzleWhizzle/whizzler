@@ -156,10 +156,7 @@ impl ModulePass for MultiversionX86PostFpPass {
             let count = module.functions.len();
             for idx in 0..count {
                 let f = &module.functions[idx];
-                if f.meta.cold
-                    || f.blocks.len() < 5
-                    || !f.insts.iter().any(|i| i.op == Opcode::FCmp)
-                {
+                if f.meta.cold || f.blocks.len() < 3 {
                     continue;
                 }
                 let fid = f.id;
