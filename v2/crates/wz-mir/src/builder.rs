@@ -182,7 +182,7 @@ impl<'a, 'tcx> FnAbiOfHelpers<'tcx> for WzBuilder<'a, 'tcx> {
 
 impl<'a, 'tcx> StaticBuilderMethods for WzBuilder<'a, 'tcx> {
     fn get_static(&mut self, def_id: DefId) -> Self::Value {
-        let did = self.cx.get_or_declare_static(def_id);
+        let did = self.cx.static_data(def_id);
         self.cx
             .state
             .borrow_mut()

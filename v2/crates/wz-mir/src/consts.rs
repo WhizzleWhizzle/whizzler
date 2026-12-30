@@ -27,7 +27,7 @@ impl<'tcx> WzCodegenCx<'tcx> {
         }
         let gref = match self.tcx.global_alloc(alloc_id) {
             GlobalAlloc::Function { instance } => GlobalRef::Func(self.get_fn(instance)),
-            GlobalAlloc::Static(def_id) => GlobalRef::Data(self.get_or_declare_static(def_id)),
+            GlobalAlloc::Static(def_id) => GlobalRef::Data(self.static_data(def_id)),
             GlobalAlloc::Memory(alloc) => {
                 GlobalRef::Data(self.intern_const_allocation(alloc, None))
             }
@@ -658,7 +658,7 @@ impl<'tcx> StaticCodegenMethods for WzCodegenCx<'tcx> {
             return;
         };
         let (bytes, relocs, align) = self.lower_const_allocation(alloc);
-        let did = self.get_or_declare_static(def_id);
+        let did = self.static_data(def_id);
         let is_nested = matches!(
             self.tcx.def_kind(def_id),
             rustc_hir::def::DefKind::Static { nested: true, .. }

@@ -626,6 +626,7 @@ pub(crate) fn build_object_module_with_meta(
     );
     let mut func_sym_ids: Vec<ObjSymbolId> = vec![ObjSymbolId(0); module.func_index.len()];
     let mut data_sym_ids: Vec<ObjSymbolId> = vec![ObjSymbolId(0); module.data_objects.len()];
+    let mut extern_func_ids: FxHashMap<&str, ObjSymbolId> = FxHashMap::default();
 
     let make_unique_name = make_unique_linker_name;
 
@@ -635,6 +636,7 @@ pub(crate) fn build_object_module_with_meta(
         func_sym_ids[idx] = id;
         if let FuncEntry::Extern(ei) = *entry {
             let ext = &module.extern_funcs[ei as usize];
+            extern_func_ids.entry(&ext.name).or_insert(id);
             let name = make_unique_name(
                 &ext.name,
                 &mut seen_linker_names,
@@ -1067,6 +1069,11 @@ pub(crate) fn build_object_module_with_meta(
             continue;
         }
         if is_extern_data(idx) {
+            // A foreign static may name a function that the module also calls.
+            if let Some(&function) = extern_func_ids.get(d.name.as_str()) {
+                data_sym_ids[idx] = function;
+                continue;
+            }
             let name = make_unique_name(
                 &d.name,
                 &mut seen_linker_names,
