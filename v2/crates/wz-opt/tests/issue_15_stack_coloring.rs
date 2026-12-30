@@ -57,8 +57,8 @@ fn check_round_trip(add_dead: impl FnOnce(&mut FunctionBuilder<'_>, SlotId) -> V
             .collect::<Vec<_>>()
     };
     assert_eq!(slots(Opcode::AddrOfSlot), [1, 0, 0, 0]);
-    assert_eq!(slots(Opcode::LifetimeStart), [1, 0, 0, 0]);
-    assert_eq!(slots(Opcode::LifetimeEnd), [0, 0, 0, 1]);
+    assert_eq!(slots(Opcode::LifetimeStart), [1]);
+    assert_eq!(slots(Opcode::LifetimeEnd), [1]);
     for id in dead {
         assert!(f.inst_links[id.index()].block.is_invalid());
         assert!(f.inst_raw_operands(&f.insts[id.index()]).is_empty());
