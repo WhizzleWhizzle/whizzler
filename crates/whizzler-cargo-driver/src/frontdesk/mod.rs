@@ -42,7 +42,7 @@ use crate::frontdesk::plan::{
     dev_dylib_eligible_for_build, hand_depot, hands_out_rlib, has_flag, host_macros_by_default, is_no_run_test_build,
     jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
     profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
-    silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
+    silence_cargo_lto, sync_shelf_config_id, targets_of, wholelib_note_text, with_jobs,
     DevDylibBuildInputs,
 };
 use crate::frontdesk::retry::{failed_crates, next_retry, note_retry, RetryCause, RetryLedger, RETRY_LIMIT_COUNT};
@@ -1106,9 +1106,7 @@ impl BuildErrand<'_> {
         put_switch(&mut env, names::DEV_DYLIB_ACTIVE, dev_dylib_ok);
 
         if plugin.is_some() {
-            let user_lto_text = env.text(names::LTO).map(str::to_string);
-            let user_lto = user_lto_text.as_deref().is_some_and(|v| !v.trim().is_empty());
-            let user_lto_active = user_lto_is_active(user_lto_text.as_deref());
+            let user_lto = env.text(names::LTO).is_some_and(|v| !v.trim().is_empty());
             let lto_setting = if env.text(&format!("{}LTO", profile_env_prefix(&profile))).is_some() {
                 profile_lto_in(&env, None, &profile)
             } else {
@@ -1122,9 +1120,9 @@ impl BuildErrand<'_> {
             if !user_lto && let Some(value) = mapped {
                 env.set(names::LTO, value);
             }
-            // Explicit `WHIZZLER_LTO=local|thin|fat|auto|1` overrides Cargo's `lto = "off"`
-            // via `silence_cargo_lto()`; mapped LTO also silences Cargo's own LTO.
-            if user_lto_active || (!user_lto && mapped.is_some()) {
+            // Whizzler links across crates itself or, with `WHIZZLER_LTO=off`, not at all. Cargo's
+            // own LTO would drop the native code of the dependencies either way.
+            if user_lto || mapped.is_some() {
                 silence_cargo_lto(&mut env, &profile);
             }
         }
