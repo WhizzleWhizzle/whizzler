@@ -2277,11 +2277,11 @@ impl Lower<'_> {
         // Materialize `t` and `f` BEFORE emitting flags so nothing can clobber NZCV.
         let rt = self.regs(t)?;
         let rf = self.regs(f)?;
-        let cond = self.select_cond_flags(c)?;
+        let (cond, word) = (self.select_cond_flags(c)?, sz(int_bits(self.ty(t)).unwrap_or(64)));
         let mut out = Vec::with_capacity(rt.len());
         for (&x, &y) in rt.iter().zip(&rf) {
             if self.vc.classes[x.index()] == RegClass::Gpr64 {
-                let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, Size::X, d, p, q, cond), x, y);
+                let d = self.rrr(|d, p, q| A64Inst::csel(crate::enc::CondSelOp::Csel, word, d, p, q, cond), x, y);
                 out.push(d);
             } else {
                 let d = self.new_f();
