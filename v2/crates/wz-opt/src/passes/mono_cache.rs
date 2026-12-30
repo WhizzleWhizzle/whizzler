@@ -341,8 +341,7 @@ pub enum CachedCfiOp {
     SameValue(u16),
     Undefined(u16),
     Register { reg: u16, target_reg: u16 },
-    NegateRaState,
-    SignalFrame,
+    NegateRaState, SignalFrame,
     DefCfaExpression(Vec<u8>),
     Expression { reg: u16, expr: Vec<u8> },
     ValExpression { reg: u16, expr: Vec<u8> },
@@ -1532,8 +1531,7 @@ fn encode_cfi_ops(enc: &mut ByteEncoder, ops: &[CachedCfiOp]) -> Result<(), Stri
             CachedCfiOp::SameValue(reg) => { enc.u8(8); enc.u16(*reg); }
             CachedCfiOp::Undefined(reg) => { enc.u8(9); enc.u16(*reg); }
             CachedCfiOp::Register { reg, target_reg } => { enc.u8(10); enc.u16(*reg); enc.u16(*target_reg); }
-            CachedCfiOp::NegateRaState => enc.u8(11),
-            CachedCfiOp::SignalFrame => enc.u8(16),
+            CachedCfiOp::NegateRaState => enc.u8(11), CachedCfiOp::SignalFrame => enc.u8(16),
             CachedCfiOp::DefCfaExpression(expr) => { enc.u8(12); enc.bytes(expr); }
             CachedCfiOp::Expression { reg, expr } => { enc.u8(13); enc.u16(*reg); enc.bytes(expr); }
             CachedCfiOp::ValExpression { reg, expr } => { enc.u8(14); enc.u16(*reg); enc.bytes(expr); }
@@ -1562,8 +1560,7 @@ fn decode_cfi_ops(rd: &mut ByteReader<'_>) -> Option<Vec<CachedCfiOp>> {
             8 => CachedCfiOp::SameValue(rd.read_u16()?),
             9 => CachedCfiOp::Undefined(rd.read_u16()?),
             10 => CachedCfiOp::Register { reg: rd.read_u16()?, target_reg: rd.read_u16()? },
-            11 => CachedCfiOp::NegateRaState,
-            16 => CachedCfiOp::SignalFrame,
+            11 => CachedCfiOp::NegateRaState, 16 => CachedCfiOp::SignalFrame,
             12 => { let n = rd.read_u32()? as usize; CachedCfiOp::DefCfaExpression(rd.read_slice(n)?.to_vec()) }
             13 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::Expression { reg, expr: rd.read_slice(n)?.to_vec() } }
             14 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::ValExpression { reg, expr: rd.read_slice(n)?.to_vec() } }

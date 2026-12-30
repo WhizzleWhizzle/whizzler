@@ -1946,9 +1946,8 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                 && ext.id == fid
             {
                 crate::abi::apply_wasm_import_module(self.tcx, instance.def_id(), ext);
-                if let Some(binding) = crate::rustc_compat::wasm_import_binding(self.tcx, instance) {
-                    ext.import_module = Some(binding);
-                }
+                let binding = crate::rustc_compat::wasm_import_binding(self.tcx, instance);
+                ext.import_module = binding.or(ext.import_module.take());
             }
         }
         crate::win_dll::record_extern_fn_dllimport(self, instance.def_id(), fid);
