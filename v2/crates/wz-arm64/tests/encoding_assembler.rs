@@ -303,16 +303,12 @@ fn jump_table_entries_are_relative_to_table() {
     let c = &out.code;
     let table = target(c, 0) as u32; // adr x16, table
     assert_eq!(table, 16);
-    assert_eq!(word(c, 4), encode(&A64Inst::LoadStore {
-        op: LdStOp::Ldrsw,
-        rt: Gpr::IP1,
-        rn: Gpr::IP0,
-        mode: AddrMode::Reg { rm: x(0), extend: RegExtend::Lsl, shifted: true },
-    }));
+    assert_eq!(word(c, 4), 0x3860_6A11, "ldrb w17, [x16, x0]");
+    assert_eq!(word(c, 8), 0x8B11_0A10, "add x16, x16, x17, lsl #2");
     assert_eq!(word(c, 12), encode(&A64Inst::Br { rn: Gpr::IP0 }));
     for (i, &l) in cases.iter().enumerate() {
-        let e = word(c, table + 4 * i as u32) as i32;
-        assert_eq!(i64::from(table) + i64::from(e), i64::from(out.label_offset(l).unwrap()));
+        let insts = u32::from(c[table as usize + i]);
+        assert_eq!(table + 4 * insts, out.label_offset(l).unwrap());
     }
     assert!(out.relocs.is_empty(), "jump tables need no relocations");
 }

@@ -208,7 +208,7 @@ pub(super) enum Item {
     Abs64 { sym: SymRef, addend: i64 },
     Bytes(Vec<u8>),
     Align { align: u32 },
-    JumpTable { base: Label, targets: Vec<Label> },
+    JumpTable { base: Label, targets: Vec<Label>, width: TableWidth },
     Pool { entries: Vec<u32>, align: u32 },
 }
 
@@ -309,6 +309,8 @@ impl AsmScratch {
 
 mod rotate;
 mod repeat_test;
+mod table_width;
+use table_width::TableWidth;
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
@@ -755,10 +757,7 @@ impl Assembler {
         self.push(Item::Word(encode(&A64Inst::Br { rn: t1 })), 4);
         self.bind(table);
         self.push(
-            Item::JumpTable {
-                base: table,
-                targets: targets.to_vec(),
-            },
+            Item::JumpTable { base: table, targets: targets.to_vec(), width: TableWidth::Word },
             4 * targets.len() as u32,
         );
         self.after_terminator();
@@ -790,7 +789,7 @@ impl Assembler {
                 Item::Abs64 { .. } => 8,
                 Item::Bytes(b) => b.len() as u32,
                 Item::Align { align } => (align - off % align) % align,
-                Item::JumpTable { targets, .. } => 4 * targets.len() as u32,
+                Item::JumpTable { targets, width, .. } => width.table_len(targets.len()) as u32,
                 Item::Pool { entries, align } => {
                     let pad = (align - off % align) % align;
                     let mut p = off + pad;
@@ -815,6 +814,7 @@ impl Assembler {
     pub fn finish_with_scratch(&mut self, scratch: &mut AsmScratch) -> Result<AsmOutput, AsmError> {
         // Remaining literals go at the end.
         self.emit_literal_pool();
+        self.narrow_tables();
 
         let n = self.items.len();
         scratch.relaxed.clear();
@@ -834,7 +834,7 @@ impl Assembler {
             };
             match item {
                 Item::Branch { target, .. } | Item::PcRel { target, .. } => check(target)?,
-                Item::JumpTable { base, targets } => {
+                Item::JumpTable { base, targets, .. } => {
                     check(base)?;
                     for t in targets {
                         check(t)?;
@@ -855,13 +855,14 @@ impl Assembler {
                 &mut scratch.entry_offs,
                 &mut scratch.item_offs,
             );
-            if total < 32 * 1024 {
+            let widened = self.widen_tables(&scratch.label_offs);
+            if total < 32 * 1024 && !widened {
                 break;
             }
             if scratch.relaxed.is_empty() {
                 scratch.relaxed.resize(n, false);
             }
-            let mut changed = false;
+            let mut changed = widened;
             for (i, item) in self.items.iter().enumerate() {
                 if let Item::Branch { kind, target } = item
                     && !scratch.relaxed[i]
@@ -983,17 +984,15 @@ impl Assembler {
                     }
                     code.resize(code.len() + (pad - p) as usize, 0);
                 }
-                Item::JumpTable { base, targets } => {
-                    let b = i64::from(label_offs[base.0 as usize].unwrap());
+                Item::JumpTable { base, targets, width } => {
+                    let offset = |label: &Label| label_offs[label.0 as usize].unwrap();
                     if !targets.is_empty() {
-                        non_code_ranges.push((off, off + 4 * targets.len() as u32));
+                        non_code_ranges.push((off, off + width.table_len(targets.len()) as u32));
                     }
-                    for t in targets {
-                        let t_off = label_offs[t.0 as usize].unwrap();
-                        pc_rel_targets.push(t_off);
-                        let d = i64::from(t_off) - b;
-                        put(&mut code, d as i32 as u32);
-                    }
+                    pc_rel_targets.extend(targets.iter().map(offset));
+                    width.patch_dispatch(&mut code);
+                    let start = i64::from(offset(base));
+                    width.write(&mut code, targets.iter().map(|target| i64::from(offset(target)) - start));
                 }
                 Item::Pool { entries, align } => {
                     let pad = (align - off % align) % align;
@@ -3221,7 +3220,7 @@ impl Assembler {
         for it in &self.items {
             match it {
                 Item::Branch { target, .. } | Item::PcRel { target, .. } => if let Some(s) = targeted.get_mut(target.0 as usize) { *s = true; },
-                Item::JumpTable { base, targets } => {
+                Item::JumpTable { base, targets, .. } => {
                     if let Some(s) = targeted.get_mut(base.0 as usize) { *s = true; }
                     for t in targets { if let Some(s) = targeted.get_mut(t.0 as usize) { *s = true; } }
                 }
@@ -4971,7 +4970,7 @@ fn build_label_ref_counts(items: &[Item], num_labels: usize) -> Vec<u32> {
                     *slot = slot.saturating_add(1);
                 }
             }
-            Item::JumpTable { base, targets } => {
+            Item::JumpTable { base, targets, .. } => {
                 if let Some(slot) = refs.get_mut(base.0 as usize) {
                     *slot = slot.saturating_add(1);
                 }
@@ -5438,7 +5437,7 @@ fn item_byte_len(off: usize, item: &Item, entries: &[PoolEntry]) -> usize {
             let a = *align as usize;
             if a == 0 { 0 } else { (a - off % a) % a }
         }
-        Item::JumpTable { targets, .. } => 4 * targets.len(),
+        Item::JumpTable { targets, width, .. } => width.table_len(targets.len()),
         Item::Pool { entries: pe, align } => {
             let a = *align as usize;
             let pad = if a == 0 { 0 } else { (a - off % a) % a };
