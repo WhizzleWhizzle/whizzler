@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn darwin_inline_probe_handles_up_to_16k_without_chkstk_call() {
         let mut a = Assembler::new();
-        let nops = emit_stack_probe(&mut a, Os::MacOs, SymRef(7), 0x1ed0);
+        let nops = emit_stack_probe(&mut a, Os::MacOs, false, SymRef(7), 0x1ed0);
         assert_eq!(nops, 0);
         let out = a.finish().expect("inline darwin probe");
         assert!(out.relocs.is_empty(), "expected no ___chkstk_darwin call for 7888B frame");
