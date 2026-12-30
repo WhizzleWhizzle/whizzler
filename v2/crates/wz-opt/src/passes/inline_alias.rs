@@ -130,6 +130,7 @@ pub(super) fn propagate_inlined_alias_scopes(
             let cinst = callee.insts[ciid.index()];
             let ops = callee.inst_raw_operands(&cinst);
             let mut flow = 0u64;
+            let mut reaches_one_scope = true;
             match cinst.op {
                 Opcode::Load
                 | Opcode::Store
@@ -144,16 +145,22 @@ pub(super) fn propagate_inlined_alias_scopes(
                     }
                 }
                 Opcode::Memcpy | Opcode::Memmove => {
-                    for &p in ops.iter().take(2) {
-                        let pv = ValueId::new(p);
-                        if pv.is_valid() && pv.index() < val_masks.len() {
-                            flow |= val_masks[pv.index()];
-                        }
-                    }
+                    let [dst, src] = [0, 1].map(|i| {
+                        ops.get(i)
+                            .and_then(|&p| val_masks.get(ValueId::new(p).index()))
+                            .copied()
+                            .unwrap_or(0)
+                    });
+                    flow = dst | src;
+                    reaches_one_scope = dst == src;
                 }
                 _ => {}
             }
-            scope_mask |= flow;
+            // A scope promises that the whole access stays in it, which a copy between two pointers
+            // or an access through one of several pointers does not.
+            if reaches_one_scope && flow.is_power_of_two() {
+                scope_mask |= flow;
+            }
             noalias_mask |= all_new_mask & !flow;
         }
 
@@ -816,6 +823,47 @@ mod tests {
     /// Inlining `helper(src: noalias ptr, dst: noalias ptr)` called with pointers loaded from
     /// opaque memory (`BaseObj::Value`) must preserve disjointness so GVN forwards `*src` across
     /// `*dst = ...` and DSE removes redundant dead stores to `*dst` across loads from `*src`.
+    /// The copy writes what was zeroed before, although it also reads through the other pointer,
+    /// which the zeroing stays away from.
+    #[test]
+    fn a_copy_between_two_scopes_overwrites_both_kinds_of_facts() {
+        let text = r#"target = "aarch64-apple-darwin"
+func @fill(%dst: ptr [noalias nonnull], %src: ptr [noalias readonly nonnull]) [cc=rust linkage=internal] {
+bb0:
+  %zero: i64 = const.i64 0
+  %eight: i64 = const.i64 8
+  store %dst, %zero, align 8
+  memcpy %dst, %src, %eight, align 8
+  ret
+}
+func @caller(%places: ptr [nonnull]) -> i64 {
+bb0:
+  %eight: i64 = const.i64 8
+  %dst: ptr = load %places, align 8
+  %second: ptr = ptr_offset %places, %eight
+  %src: ptr = load %second, align 8
+  call @fill(%dst, %src)
+  %copied: i64 = load %dst, align 8
+  ret %copied
+}
+"#;
+        let mut m = wz_ir::parse_module(text).unwrap_or_else(|err| panic!("{err:?}"));
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe =
+            OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(InlinePass);
+        pipe.add_function_pass(GvnPass);
+        pipe.run_module(&mut m, None).unwrap();
+        let caller = m.functions.iter().find(|f| f.name == "caller").unwrap();
+        let loads = (0..caller.blocks.len())
+            .flat_map(|block| caller.block_insts(wz_ir::BlockId::from_usize(block)))
+            .filter(|id| caller.insts[id.index()].op == Opcode::Load)
+            .count();
+
+        assert!(caller.has_alias_scopes(), "the call was not inlined");
+        assert_eq!(loads, 3, "the copied value was taken for the zero before it");
+    }
+
     #[test]
     fn scoped_noalias_survives_inlining_for_gvn_and_dse() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
