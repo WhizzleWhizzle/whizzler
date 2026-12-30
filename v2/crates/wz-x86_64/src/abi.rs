@@ -25,7 +25,7 @@ use wz_target::{Arch, CallingConv, TargetSpec, X86_64Features};
 
 use crate::enc::regs::{Gpr, VecWidth};
 use crate::regs::{
-    SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, SYSV64_TAIL_ARG_GPRS, VECTORCALL_ARG_XMM_IDXS, WIN64_ARG_GPRS,
+    PRESERVE_NONE_ARG_GPRS, SYSV64_ARG_GPRS, SYSV64_ARG_XMM_IDXS, VECTORCALL_ARG_XMM_IDXS, WIN64_ARG_GPRS,
     WIN64_ARG_XMM_IDXS, call_clobbers_for_target, preg_gpr, preg_vec, preg_xmm, vec_reg_of,
 };
 
@@ -180,6 +180,8 @@ pub struct CallAbiLayout {
     pub ret: RetLoc,
     /// Total outgoing stack argument area in bytes (16-byte aligned; `>= 32` on Win64).
     pub outgoing_arg_bytes: u32,
+    /// Bytes of that area the callee releases as it returns (`CallingConv::Tail`).
+    pub callee_pop_bytes: u32,
     /// Shadow home space included at `[rsp..rsp+shadow_space_bytes)`.
     pub shadow_space_bytes: u32,
     /// For SysV64 variadic calls, the number of `xmm` argument registers (`0..=8`) to load into `al`.
@@ -197,6 +199,8 @@ pub struct FuncAbiLayout {
     pub ret: RetLoc,
     /// Incoming stack argument area consumed above the return address (and Win64 shadow space).
     pub incoming_stack_bytes: u32,
+    /// Bytes of that area this function releases as it returns (`CallingConv::Tail`).
+    pub callee_pop_bytes: u32,
     /// Shadow home space provided by the caller (`32` on Win64, `0` on SysV64).
     pub shadow_space_bytes: u32,
     /// Maximum red zone available (`128` on SysV64, `0` on Win64; gated per function by [`sysv64_red_zone_eligible`]).
@@ -864,16 +868,58 @@ fn plan_vectorcall_args(
     Ok((args, outgoing, slot.min(4) as u8, stack_off as u32, sret_info))
 }
 
+/// The integer argument registers of a System V call that are still free.
+struct GprPool {
+    preserve_none: bool,
+    taken: PRegSet,
+}
+
+impl GprPool {
+    fn new(cc: CallingConv) -> Self {
+        Self { preserve_none: cc == CallingConv::PreserveNone, taken: PRegSet::empty() }
+    }
+
+    fn count(&self) -> usize {
+        self.taken.iter().count()
+    }
+
+    fn first_free(&self, from: &[Gpr]) -> Option<PReg> {
+        from.iter().map(|&g| preg_gpr(g)).find(|&r| !self.taken.contains(r))
+    }
+
+    /// The register for an integer of type `ty`; `None` puts it on the stack. Under
+    /// `PreserveNone` integers below 32 bits fall through to LLVM's System V rules.
+    fn take(&mut self, ty: TypeId) -> Result<Option<PReg>, AbiError> {
+        let wide = self.preserve_none && !matches!(ty, TypeId::I1 | TypeId::I8 | TypeId::I16);
+        let reg = if wide {
+            let free = self.first_free(&PRESERVE_NONE_ARG_GPRS);
+            Some(free.ok_or_else(|| {
+                AbiError::new("wz-x86_64: unsupported preserve_none argument in r11 or rax")
+            })?)
+        } else {
+            self.first_free(&SYSV64_ARG_GPRS)
+        };
+        if let Some(r) = reg {
+            self.taken.insert(r);
+        }
+        Ok(reg)
+    }
+
+    /// Two registers for an `i128`, which `PreserveNone` alone may take apart.
+    fn take_pair(&mut self) -> Result<Option<[PReg; 2]>, AbiError> {
+        if !self.preserve_none && self.count() + 2 > SYSV64_ARG_GPRS.len() {
+            return Ok(None);
+        }
+        Ok(self.take(TypeId::I64)?.zip(self.take(TypeId::I64)?).map(|(lo, hi)| [lo, hi]))
+    }
+}
+
 /// Plans System V AMD64 arguments (independent `rdi..r9` and `xmm0..xmm7` pools, stack starting at `0`).
 fn plan_sysv64_args(
     sig: &Signature,
     arg_tys: &[TypeId],
 ) -> Result<SysV64ArgsPlan, AbiError> {
-    let arg_gprs: &[Gpr] = match sig.calling_conv {
-        CallingConv::Tail | CallingConv::PreserveNone => &SYSV64_TAIL_ARG_GPRS,
-        _ => &SYSV64_ARG_GPRS,
-    };
-    let mut ngpr: usize = 0;
+    let mut gprs = GprPool::new(sig.calling_conv);
     let mut nxmm: usize = 0;
     let mut stack_off: i32 = 0;
     let mut args = Vec::with_capacity(arg_tys.len());
@@ -887,9 +933,7 @@ fn plan_sysv64_args(
         };
 
         if attr.kind == ParamKind::SRet {
-            let loc = if ngpr < arg_gprs.len() {
-                let r = preg_gpr(arg_gprs[ngpr]);
-                ngpr += 1;
+            let loc = if let Some(r) = gprs.take(TypeId::PTR)? {
                 sret_info = Some((i, r));
                 ArgLoc::Indirect(r)
             } else {
@@ -935,9 +979,7 @@ fn plan_sysv64_args(
                 });
             }
             [AbiPart::Gpr] => {
-                let loc = if ngpr < arg_gprs.len() {
-                    let r = preg_gpr(arg_gprs[ngpr]);
-                    ngpr += 1;
+                let loc = if let Some(r) = gprs.take(ty)? {
                     ArgLoc::Reg(r)
                 } else {
                     let off = align_up_i32(stack_off, 8);
@@ -994,10 +1036,7 @@ fn plan_sysv64_args(
             [AbiPart::Gpr, AbiPart::Gpr] => {
                 // SysV64 passes i128 in two consecutive integer registers if >= 2 remain;
                 // otherwise the entire 16-byte value goes on the stack 16-byte aligned.
-                let locs = if ngpr + 2 <= arg_gprs.len() {
-                    let r0 = preg_gpr(arg_gprs[ngpr]);
-                    let r1 = preg_gpr(arg_gprs[ngpr + 1]);
-                    ngpr += 2;
+                let locs = if let Some([r0, r1]) = gprs.take_pair()? {
                     vec![ArgLoc::Reg(r0), ArgLoc::Reg(r1)]
                 } else {
                     let off = align_up_i32(stack_off, 16);
@@ -1013,19 +1052,21 @@ fn plan_sysv64_args(
                     align,
                 });
             }
+            _ if sig.calling_conv == CallingConv::PreserveNone => {
+                return Err(AbiError::new("wz-x86_64: unsupported preserve_none aggregate argument"));
+            }
             multi => {
                 // Check whole-argument register availability before consuming pools (SysV64 rule).
                 let need_gpr = multi.iter().filter(|p| matches!(p, AbiPart::Gpr)).count();
                 let need_xmm = multi.len() - need_gpr;
                 let mut locs = Vec::with_capacity(multi.len());
-                if ngpr + need_gpr <= arg_gprs.len()
+                if gprs.count() + need_gpr <= SYSV64_ARG_GPRS.len()
                     && nxmm + need_xmm <= SYSV64_ARG_XMM_IDXS.len()
                 {
                     for part in multi {
                         match *part {
                             AbiPart::Gpr => {
-                                locs.push(ArgLoc::Reg(preg_gpr(arg_gprs[ngpr])));
-                                ngpr += 1;
+                                locs.extend(gprs.take(TypeId::I64)?.map(ArgLoc::Reg));
                             }
                             AbiPart::Fp(_) => {
                                 locs.push(ArgLoc::Reg(preg_xmm(SYSV64_ARG_XMM_IDXS[nxmm])));
@@ -1063,7 +1104,7 @@ fn plan_sysv64_args(
 
     let raw_stack_off = stack_off as u32;
     let outgoing = raw_stack_off.next_multiple_of(STACK_ALIGN);
-    Ok((args, outgoing, ngpr.min(6) as u8, nxmm.min(8) as u8, raw_stack_off, sret_info))
+    Ok((args, outgoing, gprs.count().min(6) as u8, nxmm.min(8) as u8, raw_stack_off, sret_info))
 }
 
 /// Plans return value register(s) for `sig` under `abi`.
@@ -1146,6 +1187,46 @@ fn plan_ret(
     Ok(RetLoc::Regs(regs))
 }
 
+/// Refuses signatures of LLVM's `tailcc` and `preserve_nonecc` that would be laid out in a way
+/// LLVM code does not expect.
+fn check_llvm_match(abi: AbiKind, sig: &Signature) -> Result<(), AbiError> {
+    let cc = sig.calling_conv;
+    if !matches!(cc, CallingConv::Tail | CallingConv::PreserveNone) {
+        return Ok(());
+    }
+    let refuse = |what: &str| Err(AbiError::new(format!("wz-x86_64: unsupported {cc} {what}")));
+    if abi == AbiKind::Win64 {
+        return refuse("function on Windows");
+    }
+    if sig.variadic {
+        return refuse("variadic arguments");
+    }
+    Ok(())
+}
+
+/// Stack bytes a `CallingConv::Tail` callee pops on return, as LLVM does: its arguments, plus
+/// what keeps the stack 16-byte aligned with the return address below them.
+fn callee_pop_bytes(sig: &Signature, args: &[ArgSlot], arg_bytes: u32) -> Result<u32, AbiError> {
+    if sig.calling_conv != CallingConv::Tail {
+        return Ok(0);
+    }
+    let align = args
+        .iter()
+        .filter(|a| a.locs.iter().any(|l| matches!(l, ArgLoc::Stack(_))))
+        .map(|a| a.align)
+        .max()
+        .unwrap_or(1);
+    if !arg_bytes.is_multiple_of(align.max(1)) {
+        // LLVM's caller rounds the area up to the alignment and its callee does not.
+        return Err(AbiError::new("wz-x86_64: unsupported tail argument area with over-aligned tail padding"));
+    }
+    let pop = (arg_bytes + 8).next_multiple_of(16) - 8;
+    if pop > u32::from(u16::MAX) {
+        return Err(AbiError::new("wz-x86_64: unsupported tail argument area over 64 KiB"));
+    }
+    Ok(pop)
+}
+
 /// Computes the complete call-site ABI layout for `sig` and concrete argument types `arg_tys`.
 ///
 /// For variadic calls, `fixed_arg_count` marks the number of fixed parameters (defaults
@@ -1158,6 +1239,7 @@ pub fn plan_call_abi(
     features: X86_64Features,
 ) -> Result<CallAbiLayout, AbiError> {
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
+    check_llvm_match(abi, sig)?;
     let fixed = fixed_arg_count.unwrap_or(sig.params.len());
     let clobber_cc = if sig.calling_conv == CallingConv::Naked {
         target.default_c_call_conv()
@@ -1192,14 +1274,16 @@ pub fn plan_call_abi(
                 args,
                 ret,
                 outgoing_arg_bytes,
+                callee_pop_bytes: 0,
                 shadow_space_bytes: WIN64_SHADOW_SPACE,
                 al_xmm_count: None,
                 clobbers,
             })
         }
         AbiKind::SysV64 => {
-            let (args, outgoing_arg_bytes, _, nxmm, _, sret_info) =
+            let (args, outgoing_arg_bytes, _, nxmm, raw_stack_off, sret_info) =
                 plan_sysv64_args(sig, arg_tys)?;
+            let callee_pop_bytes = callee_pop_bytes(sig, &args, raw_stack_off)?;
             let ret = plan_ret(abi, sig, sret_info)?;
             add_ret_clobbers(&mut clobbers, &ret);
             let al_xmm_count = if sig.variadic { Some(nxmm) } else { None };
@@ -1208,7 +1292,8 @@ pub fn plan_call_abi(
                 calling_conv: sig.calling_conv,
                 args,
                 ret,
-                outgoing_arg_bytes,
+                outgoing_arg_bytes: outgoing_arg_bytes.max(callee_pop_bytes.next_multiple_of(16)),
+                callee_pop_bytes,
                 shadow_space_bytes: 0,
                 al_xmm_count,
                 clobbers,
@@ -1220,6 +1305,7 @@ pub fn plan_call_abi(
 /// Computes the function-definition ABI layout for `sig`.
 pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayout, AbiError> {
     let abi = AbiKind::from_target_and_cc(target, sig.calling_conv)?;
+    check_llvm_match(abi, sig)?;
     let is_naked = sig.calling_conv == CallingConv::Naked;
     match abi {
         AbiKind::Win64 => {
@@ -1236,6 +1322,7 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
                 params,
                 ret,
                 incoming_stack_bytes: outgoing.saturating_sub(WIN64_SHADOW_SPACE),
+                callee_pop_bytes: 0,
                 shadow_space_bytes: WIN64_SHADOW_SPACE,
                 max_red_zone_bytes: 0,
                 chkstk_threshold: if is_naked {
@@ -1252,13 +1339,15 @@ pub fn plan_func_abi(target: &TargetSpec, sig: &Signature) -> Result<FuncAbiLayo
         AbiKind::SysV64 => {
             let (params, incoming_stack_bytes, ngpr, nxmm, raw_stack_off, sret_info) =
                 plan_sysv64_args(sig, &sig.params)?;
+            let callee_pop_bytes = callee_pop_bytes(sig, &params, raw_stack_off)?;
             let ret = plan_ret(abi, sig, sret_info)?;
             Ok(FuncAbiLayout {
                 abi,
                 calling_conv: sig.calling_conv,
                 params,
                 ret,
-                incoming_stack_bytes,
+                incoming_stack_bytes: incoming_stack_bytes.max(callee_pop_bytes.next_multiple_of(16)),
+                callee_pop_bytes,
                 shadow_space_bytes: 0,
                 max_red_zone_bytes: if is_naked { 0 } else { SYSV64_RED_ZONE_SIZE },
                 chkstk_threshold: None,

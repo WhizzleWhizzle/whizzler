@@ -338,7 +338,12 @@ pub(super) fn can_direct_tail_call(
         return false;
     }
 
-    // 5. No callee stack arguments, `byval` arguments, SysV64 variadic `al` count, or
+    // 5. The caller's `ret` and the callee's must release the same argument bytes.
+    if ctx.func_abi.callee_pop_bytes != layout.callee_pop_bytes {
+        return false;
+    }
+
+    // 6. No callee stack arguments, `byval` arguments, SysV64 variadic `al` count, or
     //    outgoing shadow space exceeding the caller's incoming argument/home area.
     let has_stack_or_byval_args = layout.args.iter().any(|a| {
         a.locs
@@ -376,7 +381,10 @@ impl LowerCtx<'_> {
             self.features,
         )?;
 
-        if can_direct_tail_call(self, &sig, &layout) {
+        // The jump target sits in `rax`, which a teardown that restores `rax` would overwrite.
+        let target_survives = callee_vreg.is_none()
+            || !callee_saved_reg_set(self.abi, self.func_abi.calling_conv).contains(preg_gpr(Gpr::Rax));
+        if target_survives && can_direct_tail_call(self, &sig, &layout) {
             let mut fixed_uses = Vec::new();
             if let Some(r) = callee_vreg {
                 fixed_uses.push(use_fixed(r, preg_gpr(Gpr::Rax)));
@@ -490,11 +498,12 @@ impl LowerCtx<'_> {
             self.vcode.push_inst(MKind::Vzeroupper, &[]);
         }
         let cc = sig.calling_conv;
+        let pop = layout.callee_pop_bytes;
         if let Some(sym) = direct_sym {
             self.vcode
-                .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
+                .push_inst(MKind::CallDirect { sym, cc, pop }, &call_ops);
         } else {
-            self.vcode.push_inst(MKind::CallIndirect { cc }, &call_ops);
+            self.vcode.push_inst(MKind::CallIndirect { cc, pop }, &call_ops);
         }
 
         if let Some(off) = implicit_f128_sret_off {

@@ -114,6 +114,8 @@ pub struct FrameLayout {
     pub shrink_wrap: Option<ShrinkWrapPlan>,
     /// Pre-frame Windows ARM64 variadic home area size (`64` when variadic on Windows, else `0`).
     pub win_varargs_home_size: u32,
+    /// Whether `x9` is live into the prologue (`CallingConv::PreserveNone` arguments).
+    pub keep_x9: bool,
     /// Scalable SVE stack-frame layout (empty/zero-cost for all non-SVE functions).
     pub sve: crate::emit_sve::SveFrameLayout,
 }
@@ -137,6 +139,7 @@ impl Default for FrameLayout {
             has_inline_asm: false,
             shrink_wrap: None,
             win_varargs_home_size: 0,
+            keep_x9: false,
             sve: crate::emit_sve::SveFrameLayout::default(),
         }
     }
@@ -249,6 +252,7 @@ impl FrameLayout {
                 has_inline_asm: l.has_inline_asm,
                 shrink_wrap: None,
                 win_varargs_home_size: 0,
+                keep_x9: false,
                 sve: crate::emit_sve::SveFrameLayout::default(),
             };
         }
@@ -483,6 +487,7 @@ impl FrameLayout {
             has_inline_asm: l.has_inline_asm,
             shrink_wrap: None,
             win_varargs_home_size,
+            keep_x9: cc == CallingConv::PreserveNone,
             sve,
         };
 

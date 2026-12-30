@@ -115,7 +115,7 @@ fn dynamic_32b_and_64b_stack_realignment_emits_aligned_spills_and_fp_unwind() {
                 AbiKind::Win64 => CallingConv::Win64,
             };
             vc.push_inst(
-                MKind::CallDirect { sym: SymRef(99), cc },
+                MKind::CallDirect { sym: SymRef(99), cc, pop: 0 },
                 &[wz_regalloc::Operand::CallClobberSet(crate::regs::call_clobbers(
                     cc, features,
                 ))],

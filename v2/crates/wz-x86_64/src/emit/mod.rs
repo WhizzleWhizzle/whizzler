@@ -1604,8 +1604,21 @@ pub(super) fn emit_epilogue(
         return Ok(());
     }
     emit_epilogue_teardown(asm, vcode, frame, cfg, false)?;
-    asm.ret();
+    emit_ret(asm, vcode);
     Ok(())
+}
+
+/// Emits the return instruction of `vcode`, which releases `ret_pop` argument bytes.
+pub(super) fn emit_ret(asm: &mut Assembler, vcode: &VCode) {
+    match vcode.ret_pop {
+        0 => asm.ret(),
+        pop => asm.ret_imm16(pop),
+    }
+}
+
+/// Takes back the argument bytes a callee popped, so `rsp` is where the frame expects it.
+pub(super) fn reclaim_popped_args(asm: &mut Assembler, pop: u32) -> Result<(), CodegenError> {
+    if pop == 0 { Ok(()) } else { emit_rsp_adjust(asm, EncAluOp::Sub, pop) }
 }
 
 /// Adjusts `rsp` by `amount` bytes using `add` or `sub` (`EncAluOp::Add` / `EncAluOp::Sub`).

@@ -49,10 +49,21 @@ pub const VECTORCALL_ARG_XMM_IDXS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 /// System V AMD64 integer argument registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
 pub const SYSV64_ARG_GPRS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
-/// `CallingConv::Tail` on System V: one register more, so a seventh argument doesn't need the
-/// stack and the call can stay a jump. Frames never touch `r10`.
-pub const SYSV64_TAIL_ARG_GPRS: [Gpr; 7] =
-    [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9, Gpr::R10];
+/// `CallingConv::PreserveNone` argument registers for integers of 32 bits and more, in LLVM's
+/// order. LLVM goes on to `r11` and `rax`; those are scratch here, so signatures that need them
+/// are refused.
+pub const PRESERVE_NONE_ARG_GPRS: [Gpr; 10] = [
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::Rdx,
+    Gpr::Rcx,
+    Gpr::R8,
+    Gpr::R9,
+];
 /// System V AMD64 FP/vector argument register indices (`xmm0..xmm7`).
 pub const SYSV64_ARG_XMM_IDXS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -96,9 +107,27 @@ pub const COLD_CALLEE_SAVED_GPRS: [Gpr; 12] = [
     Gpr::R15,
 ];
 
-/// `CallingConv::PreserveMost` / `CallingConv::PreserveAll` non-volatile GPRs
-/// (all GPRs except `rax`, `rsp`, `r11`).
-pub const PRESERVE_MOST_CALLEE_SAVED_GPRS: [Gpr; 13] = [
+/// `CallingConv::PreserveAll` non-volatile GPRs (all GPRs except `rax`, `rsp`, `r11`).
+pub const PRESERVE_ALL_CALLEE_SAVED_GPRS: [Gpr; 13] = [
+    Gpr::Rbx,
+    Gpr::Rbp,
+    Gpr::Rcx,
+    Gpr::Rdx,
+    Gpr::Rsi,
+    Gpr::Rdi,
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R10,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+];
+
+/// `CallingConv::PreserveMost` non-volatile GPRs. LLVM's callers count on `rax` too when it
+/// returns nothing; ours do not.
+pub const PRESERVE_MOST_CALLEE_SAVED_GPRS: [Gpr; 14] = [
+    Gpr::Rax,
     Gpr::Rbx,
     Gpr::Rbp,
     Gpr::Rcx,
@@ -121,16 +150,19 @@ pub const ALL_CALLEE_SAVED_XMM_IDXS: [u8; 16] =
 
 /// Returns the non-volatile GPRs (including `rbp`) for a function compiled with `(abi, cc)`.
 ///
-/// Exact complement of [`call_clobbers`] on GPRs (excluding `rsp`).
+/// Exact complement of [`call_clobbers`] on GPRs (excluding `rsp`), except that a
+/// `CallingConv::PreserveMost` callee saves more than its callers here rely on.
 #[inline]
 pub const fn callee_saved_gprs(abi: AbiKind, cc: CallingConv) -> &'static [Gpr] {
     match cc {
         CallingConv::Cold => &COLD_CALLEE_SAVED_GPRS,
-        CallingConv::PreserveMost | CallingConv::PreserveAll => &PRESERVE_MOST_CALLEE_SAVED_GPRS,
+        CallingConv::PreserveMost => &PRESERVE_MOST_CALLEE_SAVED_GPRS,
+        CallingConv::PreserveAll => &PRESERVE_ALL_CALLEE_SAVED_GPRS,
         CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
             &WIN64_CALLEE_SAVED_GPRS
         }
         CallingConv::SysV64 => &SYSV64_CALLEE_SAVED_GPRS,
+        CallingConv::PreserveNone => &[Gpr::Rbp],
         _ => match abi {
             AbiKind::Win64 => &WIN64_CALLEE_SAVED_GPRS,
             AbiKind::SysV64 => &SYSV64_CALLEE_SAVED_GPRS,
@@ -140,12 +172,12 @@ pub const fn callee_saved_gprs(abi: AbiKind, cc: CallingConv) -> &'static [Gpr] 
 
 /// Returns the non-volatile low-128-bit XMM register indices for a function compiled with `(abi, cc)`.
 ///
-/// Exact complement of [`call_clobbers`] on `xmm0..=xmm15`.
+/// Exact complement of [`call_clobbers`] on `xmm0..=xmm15`, with the same exception.
 #[inline]
 pub const fn callee_saved_xmm_idxs(abi: AbiKind, cc: CallingConv) -> &'static [u8] {
     match cc {
         CallingConv::Cold | CallingConv::PreserveAll => &ALL_CALLEE_SAVED_XMM_IDXS,
-        CallingConv::PreserveMost => &[],
+        CallingConv::PreserveNone => &[],
         CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
             &WIN64_CALLEE_SAVED_XMM_IDXS
         }
@@ -497,7 +529,10 @@ pub fn env_for_func(
     reserve_fp: bool,
 ) -> MachineEnv {
     match cc {
-        CallingConv::Cold | CallingConv::PreserveMost | CallingConv::PreserveAll => {}
+        CallingConv::Cold
+        | CallingConv::PreserveMost
+        | CallingConv::PreserveAll
+        | CallingConv::PreserveNone => {}
         CallingConv::Win64 | CallingConv::Vectorcall | CallingConv::EfiApi => {
             return win64_env(features, reserve_fp);
         }
@@ -513,7 +548,7 @@ pub fn env_for_func(
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
 
-    let (gpr_caller, mut gpr_callee) = match cc {
+    let (mut gpr_caller, mut gpr_callee) = match cc {
         CallingConv::Cold => (
             vec![preg_gpr(Gpr::R10), preg_gpr(Gpr::Rax)],
             vec![
@@ -547,8 +582,20 @@ pub fn env_for_func(
                 preg_gpr(Gpr::Rdi),
             ],
         ),
+        CallingConv::PreserveNone => (
+            [Gpr::R10, Gpr::Rbx]
+                .into_iter()
+                .chain(PRESERVE_NONE_ARG_GPRS.into_iter().rev())
+                .chain([Gpr::Rax])
+                .map(preg_gpr)
+                .collect(),
+            Vec::new(),
+        ),
         _ => unreachable!(),
     };
+    if cc == CallingConv::PreserveMost {
+        gpr_callee.append(&mut gpr_caller);
+    }
     if !reserve_fp {
         gpr_callee.push(preg_gpr(Gpr::Rbp));
     }
@@ -592,34 +639,14 @@ pub fn env_for_func(
             };
         }
     } else {
-        // `PreserveMost` preserves GPRs only; all XMM/YMM/ZMM registers are caller-saved.
-        let mut xmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_xmm).collect();
-        xmm_caller.extend((0..=7u8).rev().map(preg_xmm));
-        env.classes[RegClass::Vec128.index()] = ClassRegs {
-            preferred_caller_saved: xmm_caller,
-            non_preferred_callee_saved: Vec::new(),
-            scratch: vec![preg_xmm(SCRATCH_VEC_IDX)],
+        // Vectors as the platform's own convention has them, except that nothing survives
+        // `PreserveNone`.
+        let platform = match (abi, cc) {
+            (AbiKind::Win64, CallingConv::PreserveMost) => win64_env(features, reserve_fp),
+            _ => sysv64_env(features, reserve_fp),
         };
-
-        if has_avx {
-            let mut ymm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_ymm).collect();
-            ymm_caller.extend((0..=7u8).rev().map(preg_ymm));
-            env.classes[RegClass::Vec256.index()] = ClassRegs {
-                preferred_caller_saved: ymm_caller,
-                non_preferred_callee_saved: Vec::new(),
-                scratch: vec![preg_ymm(SCRATCH_VEC_IDX)],
-            };
-        }
-
-        if has_avx512 {
-            let mut zmm_caller: Vec<PReg> = (8..=14u8).rev().map(preg_zmm).collect();
-            zmm_caller.extend((16..32u8).map(preg_zmm));
-            zmm_caller.extend((0..=7u8).rev().map(preg_zmm));
-            env.classes[RegClass::Vec512.index()] = ClassRegs {
-                preferred_caller_saved: zmm_caller,
-                non_preferred_callee_saved: Vec::new(),
-                scratch: vec![preg_zmm(SCRATCH_VEC_IDX)],
-            };
+        for class in [RegClass::Vec128, RegClass::Vec256, RegClass::Vec512] {
+            env.classes[class.index()] = platform.classes[class.index()].clone();
         }
     }
 
@@ -751,7 +778,6 @@ pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
         | CallingConv::Rust
         | CallingConv::Fast
         | CallingConv::Tail
-        | CallingConv::PreserveNone
         | CallingConv::Naked
         | CallingConv::Aapcs64
         | CallingConv::AppleAapcs64
@@ -803,6 +829,14 @@ pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
                 }
             }
         }
+        CallingConv::PreserveNone => {
+            for g in Gpr::ALL {
+                if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                    set.insert(preg_gpr(g));
+                }
+            }
+            insert_all_vec_clobbers(&mut set, features);
+        }
         CallingConv::PreserveMost => {
             // Preserves all GPRs except rax/r11; all vector and opmask registers are caller-saved.
             set.insert(preg_gpr(Gpr::Rax));
@@ -851,7 +885,7 @@ pub fn call_clobbers_for_target(
     features: X86_64Features,
 ) -> PRegSet {
     let resolved = match cc {
-        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail | CallingConv::PreserveNone => {
+        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail => {
             target.default_c_call_conv()
         }
         other => other,
@@ -1046,6 +1080,7 @@ mod tests {
             CallingConv::Cold,
             CallingConv::PreserveMost,
             CallingConv::PreserveAll,
+            CallingConv::PreserveNone,
         ];
 
         for (default_abi, target) in targets {
@@ -1061,6 +1096,10 @@ mod tests {
                         continue;
                     }
                     let p = preg_gpr(g);
+                    if cc == CallingConv::PreserveMost && g == Gpr::Rax {
+                        assert!(cs.contains(p) && clob.contains(p));
+                        continue;
+                    }
                     assert_eq!(
                         cs.contains(p),
                         !clob.contains(p),
@@ -1070,6 +1109,11 @@ mod tests {
                 // Every low-16 XMM register is either call-clobbered or callee-saved.
                 for n in 0..16u8 {
                     let p = preg_xmm(n);
+                    if cc == CallingConv::PreserveMost {
+                        assert!(clob.contains(p));
+                        assert_eq!(cs.contains(p), abi == AbiKind::Win64 && n >= 6);
+                        continue;
+                    }
                     assert_eq!(
                         cs.contains(p),
                         !clob.contains(p),

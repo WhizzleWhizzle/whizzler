@@ -271,10 +271,11 @@ impl Lower<'_> {
                 CallTarget::Direct(fid) => (direct_call_tgt(fid), self.dedup_fixed(reg_uses)),
                 CallTarget::Indirect(_) => {
                     let callee = self.reg(ValueId::new(ops[0]))?;
-                    // Pin indirect callee to caller-saved `x9` (not an arg reg `x0..x8`
-                    // and untouched by epilogue teardown).
+                    // Pin indirect callee to a register that carries no argument and that
+                    // epilogue teardown leaves alone.
+                    let pin = if sig.calling_conv == wz_target::CallingConv::PreserveNone { 8 } else { 9 };
                     let mut combined = Vec::with_capacity(reg_uses.len() + 1);
-                    combined.push((callee, px(9)));
+                    combined.push((callee, px(pin)));
                     combined.extend(reg_uses);
                     (CallTgt::Reg, self.dedup_fixed(combined))
                 }

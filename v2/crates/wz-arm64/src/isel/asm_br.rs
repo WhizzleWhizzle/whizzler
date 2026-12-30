@@ -115,7 +115,7 @@ pub fn prepare_inline_asm_br(
         .get(inst.aux as usize)
         .cloned()
         .ok_or_else(|| CodegenError::new("wz-arm64: invalid InlineAsmBr index".into()))?;
-    let os = lower.mi.m.target.os;
+    let x18_free = !lower.mi.m.target.reserves_x18();
 
     let raw_ops = lower.f.inst_raw_operands(inst);
     let Some((&ft_raw, raw_labels)) = raw_ops.split_first() else {
@@ -129,12 +129,12 @@ pub fn prepare_inline_asm_br(
 
     let parsed_clobs = super::asm_late::parse_arm64_clobbers(
         &asm.clobbers,
-        os,
+        x18_free,
         lower.call_clobber_set(),
         "inline asm_br",
     )?;
     let (literal_gprs, literal_vecs) =
-        super::asm_late::collect_template_literal_regs(&asm.template, os);
+        super::asm_late::collect_template_literal_regs(&asm.template, x18_free);
     let mut explicit_fixed_gprs = PRegSet::empty();
     let mut explicit_fixed_vecs = PRegSet::empty();
     let mut fixed_vecs_used = PRegSet::empty();
@@ -148,7 +148,7 @@ pub fn prepare_inline_asm_br(
             AsmOperandKind::Const(_) | AsmOperandKind::Sym(_) | AsmOperandKind::Label(_) => None,
         };
         if let Some(c) = cstr {
-            match parse_constraint(c, os) {
+            match parse_constraint(c, x18_free) {
                 Ok(ParsedConstraint::FixedGpr(p, _)) => { explicit_fixed_gprs.insert(p); }
                 Ok(ParsedConstraint::FixedVec(p, _)) => {
                     explicit_fixed_vecs.insert(p);
@@ -183,7 +183,7 @@ pub fn prepare_inline_asm_br(
     for (op_pos, op) in asm.operands.iter().enumerate() {
         match op {
             AsmOperandKind::In { constraint, value } => {
-                let parsed = parse_constraint(constraint, os)?;
+                let parsed = parse_constraint(constraint, x18_free)?;
                 let expected_class = parsed.reg_class();
                 let in_v = lower.asm_in_vreg(*value, expected_class, constraint)?;
                 let ty = lower.ty(*value);
@@ -234,7 +234,7 @@ pub fn prepare_inline_asm_br(
             }
             AsmOperandKind::Out { constraint, ty } | AsmOperandKind::LateOut { constraint, ty } => {
                 let is_late = matches!(op, AsmOperandKind::LateOut { .. });
-                let parsed = parse_constraint(constraint, os)?;
+                let parsed = parse_constraint(constraint, x18_free)?;
                 check_asm_out_type(*ty, parsed.reg_class(), constraint)?;
                 let (class, c, default_size, default_vm) = match parsed {
                     ParsedConstraint::AnyReg(cls) => {
@@ -289,7 +289,7 @@ pub fn prepare_inline_asm_br(
                 out_ty,
             } => {
                 let is_late = matches!(op, AsmOperandKind::InLateOut { .. });
-                let parsed = parse_constraint(constraint, os)?;
+                let parsed = parse_constraint(constraint, x18_free)?;
                 let expected_class = parsed.reg_class();
                 let in_v = lower.asm_in_vreg(*in_value, expected_class, constraint)?;
                 check_asm_out_type(*out_ty, expected_class, constraint)?;
@@ -383,7 +383,7 @@ pub fn prepare_inline_asm_br(
     }
 
     super::asm_late::append_early_clobber_guards(
-        &mut lower.vc, &mut o, os,
+        &mut lower.vc, &mut o, x18_free,
         parsed_clobs.early_clobber_gprs, parsed_clobs.early_clobber_vecs,
         literal_gprs, literal_vecs, explicit_fixed_gprs, explicit_fixed_vecs,
     );
