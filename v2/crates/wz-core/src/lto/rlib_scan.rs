@@ -1088,6 +1088,9 @@ pub fn write_native_only_rlib_archive(
     if native_members.is_empty() {
         return Ok(None);
     }
+    let gnu_ld_wants_no_members = target.object_format() == ObjectFormat::Elf
+        && native_members.iter().all(|(name, _)| name.ends_with(".rmeta-link"));
+    let native_members = if gnu_ld_wants_no_members { &[] } else { native_members };
     let out_path = format_temp_artifact_path(rlib_path_template, &format!("{crate_name}.wz_native"));
     let use_bsd = target.object_format() == ObjectFormat::MachO;
 
