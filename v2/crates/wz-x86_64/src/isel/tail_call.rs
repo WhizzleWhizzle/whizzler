@@ -457,6 +457,12 @@ impl LowerCtx<'_> {
             return Ok(());
         }
 
+        if inst.flags.contains(wz_ir::InstFlags::MUST_TAIL) {
+            return Err(CodegenError::new(
+                "wz-x86_64: unsupported `become` that can't be a jump".to_owned(),
+            ));
+        }
+
         // Safe fallback: emit normal `Call` (handling stack args, `ByVal`, cross-ABI, `sret`,
         // incompatible CCs, etc.) followed by `Ret`.
         self.has_calls = true;

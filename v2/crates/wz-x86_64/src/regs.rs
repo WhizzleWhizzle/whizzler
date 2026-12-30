@@ -49,6 +49,10 @@ pub const VECTORCALL_ARG_XMM_IDXS: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 /// System V AMD64 integer argument registers (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`).
 pub const SYSV64_ARG_GPRS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
+/// `CallingConv::Tail` on System V: one register more, so a seventh argument doesn't need the
+/// stack and the call can stay a jump. Frames never touch `r10`.
+pub const SYSV64_TAIL_ARG_GPRS: [Gpr; 7] =
+    [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9, Gpr::R10];
 /// System V AMD64 FP/vector argument register indices (`xmm0..xmm7`).
 pub const SYSV64_ARG_XMM_IDXS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -747,6 +751,7 @@ pub fn call_clobbers(cc: CallingConv, features: X86_64Features) -> PRegSet {
         | CallingConv::Rust
         | CallingConv::Fast
         | CallingConv::Tail
+        | CallingConv::PreserveNone
         | CallingConv::Naked
         | CallingConv::Aapcs64
         | CallingConv::AppleAapcs64
@@ -846,7 +851,7 @@ pub fn call_clobbers_for_target(
     features: X86_64Features,
 ) -> PRegSet {
     let resolved = match cc {
-        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail => {
+        CallingConv::C | CallingConv::Rust | CallingConv::Fast | CallingConv::Tail | CallingConv::PreserveNone => {
             target.default_c_call_conv()
         }
         other => other,

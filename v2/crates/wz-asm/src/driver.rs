@@ -228,6 +228,33 @@ impl SymbolResolver for DriverResolver<'_> {
     }
 }
 
+/// Ends a function where another entry point follows, and returns what the next one starts with.
+/// Both become symbols of their own, so the first must not run on into the second.
+fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmError> {
+    let leaves = events.iter().rev().find_map(|event| match event {
+        FnEvent::NumericLabel(..) | FnEvent::LocalLabel(..) => Some(false),
+        FnEvent::Instruction { mnemonic, .. } => Some(matches!(
+            mnemonic.to_ascii_lowercase().as_str(),
+            "b" | "br" | "ret" | "brk" | "jmp" | "ud2"
+        )),
+        FnEvent::RawBytes(_) => Some(false),
+        _ => None,
+    });
+    if leaves == Some(false) {
+        return Err(AsmError::unsupported("`.alt_entry` that the code before it runs into"));
+    }
+    let open = events.iter().rev().find_map(|event| match event {
+        FnEvent::Cfi(CfiDirective::StartProc { .. }) => Some(true),
+        FnEvent::Cfi(CfiDirective::EndProc) => Some(false),
+        _ => None,
+    });
+    if open != Some(true) {
+        return Ok(Vec::new());
+    }
+    events.push(FnEvent::Cfi(CfiDirective::EndProc));
+    Ok(vec![FnEvent::Cfi(CfiDirective::StartProc { simple: false })])
+}
+
 fn is_local_label_name(name: &str, obj_fmt: ObjectFormat) -> bool {
     name.starts_with(".L")
         || (obj_fmt == ObjectFormat::MachO && (name.starts_with("LBB") || name.starts_with("Ltmp")))
@@ -689,6 +716,11 @@ pub fn assemble_global_asm(
                 ".no_dead_strip" => {
                     for sym in parse_symbol_list(&dir, arg)? {
                         retained_syms.insert(sym);
+                    }
+                }
+                ".alt_entry" => {
+                    if let Some(cur) = current_func.as_mut() {
+                        pending_fn_events = split_at_alt_entry(&mut cur.events)?;
                     }
                 }
                 ".comm" | ".lcomm" => {
