@@ -17,6 +17,7 @@
 use std::collections::VecDeque;
 
 use super::super::*;
+use super::candidates::SlotTouches;
 use super::{VecPreheader, extract_drop_glue_dealloc_spec};
 
 const MAX_PRERESERVE_BYTES: u128 = 64 * 1024;
@@ -547,6 +548,7 @@ pub(super) fn prereserve_counted_loop_vecs(
         return false;
     }
     let live_insts = collect_live_insts(func);
+    let touches = SlotTouches::of(func);
 
     for lp in &loops.loops {
         if lp.blocks.len() > 64
@@ -555,6 +557,10 @@ pub(super) fn prereserve_counted_loop_vecs(
                 .iter()
                 .any(|&b| func.blocks[b.index()].region.is_valid())
         {
+            continue;
+        }
+        let slots = touches.vecs_passed_in(func, &lp.blocks);
+        if slots.is_empty() {
             continue;
         }
         let loop_blocks: FxHashSet<BlockId> = lp.blocks.iter().copied().collect();
@@ -567,11 +573,7 @@ pub(super) fn prereserve_counted_loop_vecs(
             continue;
         };
 
-        for si in 0..func.slots.len() {
-            let slot = SlotId::from_usize(si);
-            if func.slots[si].scalable || func.slots[si].size != 24 || func.slots[si].align < 8 {
-                continue;
-            }
+        for slot in slots {
             if try_prereserve_slot(
                 func,
                 module,
