@@ -11,7 +11,6 @@
 //! - Dispatching SIMD instructions to [`simd`] and scalar/control-flow
 //!   instructions to [`scalar`]
 
-pub(crate) mod call_args;
 mod probe;
 mod remat;
 mod scalar;
@@ -128,9 +127,6 @@ pub(crate) fn emit_function_detailed(
     frame: &FrameLayout,
     cfg: &EmitConfig,
 ) -> Result<EmittedFunctionDetails, CodegenError> {
-    if vcode.out_arg_align > frame.stack_realign.clamp(16, 4096) {
-        return Err(CodegenError::unsupported("stack argument alignment in this frame"));
-    }
     let est_cap = vcode.insts.len().saturating_mul(6).max(32);
     let mut asm = Assembler::with_capacity(est_cap);
 
@@ -176,7 +172,6 @@ pub(crate) fn emit_function_detailed(
 
     // 1. Emit function prologue and record exact end-of-instruction offsets for unwind tables.
     //    When SysV64 shrink-wrapping is active or the function is naked, entry block 0 omits the prologue.
-    call_args::emit_save_late_params(&mut asm, vcode.late_params)?;
     let prolog_events = if shrink_wrap.is_some() || frame.is_naked {
         Vec::new()
     } else {
@@ -1398,10 +1393,6 @@ fn emit_prologue(
                     GprRm::Reg(Gpr::Rsp),
                     -(frame.stack_realign as i32),
                 )?;
-                if frame.stack_realign > 64 {
-                    // The gap this leaves could otherwise add up to more than a page with the rest.
-                    asm.mov_rm(GprSize::B64, Gpr::R11, Mem::base(Gpr::Rsp, 0))?;
-                }
                 if cfg.format == ObjectFormat::Coff && frame.needs_chkstk {
                     let chkstk = cfg.chkstk_sym.ok_or_else(|| {
                         CodegenError::new(
@@ -1613,21 +1604,8 @@ pub(super) fn emit_epilogue(
         return Ok(());
     }
     emit_epilogue_teardown(asm, vcode, frame, cfg, false)?;
-    emit_ret(asm, vcode);
+    asm.ret();
     Ok(())
-}
-
-/// Emits the return instruction of `vcode`, which releases `ret_pop` argument bytes.
-pub(super) fn emit_ret(asm: &mut Assembler, vcode: &VCode) {
-    match vcode.ret_pop {
-        0 => asm.ret(),
-        pop => asm.ret_imm16(pop),
-    }
-}
-
-/// Takes back the argument bytes a callee popped, so `rsp` is where the frame expects it.
-pub(super) fn reclaim_popped_args(asm: &mut Assembler, pop: u32) -> Result<(), CodegenError> {
-    if pop == 0 { Ok(()) } else { emit_rsp_adjust(asm, EncAluOp::Sub, pop) }
 }
 
 /// Adjusts `rsp` by `amount` bytes using `add` or `sub` (`EncAluOp::Add` / `EncAluOp::Sub`).

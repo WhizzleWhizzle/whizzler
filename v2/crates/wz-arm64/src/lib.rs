@@ -169,7 +169,7 @@ use wz_patcher::jit_patch_bundle::{
     JitData, JitDataRelocation, JitFunction, JitFunctionRelocation, JitRelocationKind,
     JitRelocationTarget, build_jit_patch_bundle,
 };
-use wz_target::{Arch, ObjectFormat, OptLevel, Os, TargetSpec};
+use wz_target::{Arch, ObjectFormat, OptLevel, Os};
 
 use crate::enc::SymRef;
 
@@ -624,7 +624,7 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
         None
     };
     let noreturn_ref = noreturn_panic_syms.as_ref();
-    let prepared_env = cached_prepared_env(&module.target)?;
+    let prepared_env = cached_prepared_env(module.target.os)?;
     // Keep mono_cache active across `-O2`/`-O3`/`-Os`/`-Oz`: hooks implementing
     // `lookup_with_meta`/`store_with_meta` persist `OutlineFuncMeta` across hits
     // (while legacy hooks fall back to `code_end = 0`, which outlining safely skips).
@@ -1187,25 +1187,24 @@ pub fn compile_module_to_jit_bundle(
     Ok(build_jit_patch_bundle(&jit_funcs, &jit_datas))
 }
 
-fn cached_prepared_env(target: &TargetSpec) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    cached_prepared_env_for_cc(target, wz_target::CallingConv::C)
+fn cached_prepared_env(os: Os) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
+    cached_prepared_env_for_cc(os, wz_target::CallingConv::C)
 }
 
-/// Lazily built environments, by register rules of the platform and then of the convention.
-type EnvCache = [[OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 4]; 4];
-
-fn cached_env_in(
-    cache: &'static EnvCache,
-    target: &TargetSpec,
+fn cached_prepared_env_for_cc(
+    os: Os,
     cc: wz_target::CallingConv,
-    build: fn(Os, wz_target::CallingConv, bool) -> wz_regalloc::MachineEnv,
 ) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    let x18_free = !target.reserves_x18();
-    let platform = match target.os {
-        Os::MacOs => 0,
-        Os::Linux if x18_free => 1,
-        Os::Linux => 2,
-        Os::Windows => 3,
+    static MACOS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    let os_slots = match os {
+        Os::MacOs => &MACOS,
+        Os::Linux => &LINUX,
+        Os::Windows => &WINDOWS,
         Os::Wasi | Os::Unknown => {
             return Err(CodegenError::unsupported("Wasm OS in wz-arm64"));
         }
@@ -1215,33 +1214,51 @@ fn cached_env_in(
             (1, wz_target::CallingConv::PreserveMost)
         }
         wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
-        wz_target::CallingConv::PreserveNone => (3, wz_target::CallingConv::PreserveNone),
         _ => (0, wz_target::CallingConv::C),
     };
-    cache[platform][cc_idx]
-        .get_or_init(|| {
-            wz_regalloc::PreparedEnv::new(build(target.os, canon_cc, x18_free))
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|msg| CodegenError::new(format!("wz-arm64: invalid regalloc env: {msg}")))
-}
-
-fn cached_prepared_env_for_cc(
-    target: &TargetSpec,
-    cc: wz_target::CallingConv,
-) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static ENVS: EnvCache = [const { [const { OnceLock::new() }; 4] }; 4];
-    cached_env_in(&ENVS, target, cc, regs::env_for_function)
+    match os_slots[cc_idx].get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::env_for_os_and_cc(os, canon_cc))
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(CodegenError::new(format!(
+            "wz-arm64: invalid regalloc env: {msg}"
+        ))),
+    }
 }
 
 fn cached_prepared_sve_env_for_cc(
-    target: &TargetSpec,
+    os: Os,
     cc: wz_target::CallingConv,
 ) -> Result<&'static wz_regalloc::PreparedEnv, CodegenError> {
-    static ENVS: EnvCache = [const { [const { OnceLock::new() }; 4] }; 4];
-    emit_sve::ensure_sve_target_allowed(target.os)?;
-    cached_env_in(&ENVS, target, cc, regs::arm64_sve_env_for_function)
+    static LINUX: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    static WINDOWS: [OnceLock<Result<wz_regalloc::PreparedEnv, String>>; 3] =
+        [const { OnceLock::new() }; 3];
+    emit_sve::ensure_sve_target_allowed(os)?;
+    let os_slots = match os {
+        Os::Linux => &LINUX,
+        Os::Windows => &WINDOWS,
+        Os::MacOs | Os::Wasi | Os::Unknown => {
+            return Err(CodegenError::unsupported("non-streaming SVE on this OS"));
+        }
+    };
+    let (cc_idx, canon_cc) = match cc {
+        wz_target::CallingConv::PreserveMost | wz_target::CallingConv::Cold => {
+            (1, wz_target::CallingConv::PreserveMost)
+        }
+        wz_target::CallingConv::PreserveAll => (2, wz_target::CallingConv::PreserveAll),
+        _ => (0, wz_target::CallingConv::C),
+    };
+    match os_slots[cc_idx].get_or_init(|| {
+        wz_regalloc::PreparedEnv::new(regs::arm64_sve_env_for_cc(os, canon_cc))
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(env) => Ok(env),
+        Err(msg) => Err(CodegenError::new(format!(
+            "wz-arm64: invalid SVE regalloc env: {msg}"
+        ))),
+    }
 }
 
 #[inline]
@@ -1602,13 +1619,12 @@ fn compile_one(
         wz_target::CallingConv::PreserveMost
             | wz_target::CallingConv::Cold
             | wz_target::CallingConv::PreserveAll
-            | wz_target::CallingConv::PreserveNone
     );
     let func_env = if uses_sve {
         emit_sve::ensure_sve_target_allowed(os)?;
-        cached_prepared_sve_env_for_cc(&mi.m.target, f.sig.calling_conv)?
+        cached_prepared_sve_env_for_cc(os, f.sig.calling_conv)?
     } else if has_custom_cc {
-        cached_prepared_env_for_cc(&mi.m.target, f.sig.calling_conv)?
+        cached_prepared_env_for_cc(os, f.sig.calling_conv)?
     } else {
         env
     };

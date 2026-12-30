@@ -31,10 +31,9 @@ use crate::vcode::{
     Switch128Data, SwitchJumpTableData, UnaryOp, VAddr, VCode,
 };
 
-use super::call_args::{emit_before_call, emit_place_late_args};
 use super::{
     EmitConfig, EmitCtx, PendingSwCfiEvent, emit_epilogue, emit_epilogue_teardown, emit_lea_sym,
-    emit_mov_imm_gpr, emit_reg_move, reclaim_popped_args, emit_slot_addr_into, emit_vec_load_unaligned, emit_vec_move,
+    emit_mov_imm_gpr, emit_reg_move, emit_slot_addr_into, emit_vec_load_unaligned, emit_vec_move,
     emit_vec_zero,
     emit_vec_store_unaligned, gpr_op, reg_of, resolve_vaddr, vec_op,
 };
@@ -58,7 +57,6 @@ pub(super) fn emit_scalar_inst(
     match kind {
         // --- Zero-code pseudos & register moves ---
         MKind::Nop | MKind::FixedDefs | MKind::FixedUses => Ok(()),
-        MKind::PlaceLateArgs { count, callee } => emit_place_late_args(asm, *count, *callee).map(drop),
         MKind::Copy => emit_copy(asm, ctx, inst),
 
         // --- Scalar ALU, Immediates, Extensions, BMI1/BMI2 & Carry Chains ---
@@ -256,8 +254,8 @@ pub(super) fn emit_scalar_inst(
         MKind::VaStart => super::variadic::emit_va_start(asm, ctx, inst),
 
         // --- Calls & Control-Flow Terminators ---
-        MKind::CallDirect { sym, cc, pop } => {
-            emit_before_call(asm, ctx, inst, *cc, None)?;
+        MKind::CallDirect { sym, cc: _ } => {
+            emit_call_vzeroupper_if_needed(asm, ctx, inst);
             if let Some(eh_state) = invoke_state {
                 let start_lbl = asm.create_label();
                 asm.bind_label(start_lbl);
@@ -271,31 +269,31 @@ pub(super) fn emit_scalar_inst(
             } else {
                 asm.call_sym(*sym);
             }
-            reclaim_popped_args(asm, *pop)
+            Ok(())
         }
-        MKind::CallIndirect { cc, pop } => {
-            let callee = Some(use_gpr(ctx, inst, 0)?);
-            let callee = emit_before_call(asm, ctx, inst, *cc, callee)?;
+        MKind::CallIndirect { cc: _ } => {
+            let callee = use_gpr(ctx, inst, 0)?;
+            emit_call_vzeroupper_if_needed(asm, ctx, inst);
             if let Some(eh_state) = invoke_state {
                 let start_lbl = asm.create_label();
                 asm.bind_label(start_lbl);
-                callee.into_iter().for_each(|r| asm.call_reg(r));
+                asm.call_reg(callee);
                 asm.nop_len(1);
                 let end_lbl = asm.create_label();
                 asm.bind_label(end_lbl);
                 invoke_spans.push((start_lbl, end_lbl, eh_state));
             } else {
-                callee.into_iter().for_each(|r| asm.call_reg(r));
+                asm.call_reg(callee);
             }
-            reclaim_popped_args(asm, *pop)
+            Ok(())
         }
         MKind::InvokeDirect {
             sym,
-            cc, pop,
+            cc: _,
             normal,
             unwind: _,
         } => {
-            emit_before_call(asm, ctx, inst, *cc, None)?;
+            emit_call_vzeroupper_if_needed(asm, ctx, inst);
             let start_lbl = asm.create_marker_label();
             asm.bind_label(start_lbl);
             asm.call_sym(*sym);
@@ -310,22 +308,22 @@ pub(super) fn emit_scalar_inst(
             if let Some((uw_ir, uw_m)) = itanium_invoke {
                 itanium_sites.push((start_lbl, end_lbl, uw_ir, uw_m));
             }
-            reclaim_popped_args(asm, *pop)?;
             if Some(*normal) != next_block {
-                asm.jmp_label(block_label(ctx.block_labels, *normal)?);
+                let lbl = block_label(ctx.block_labels, *normal)?;
+                asm.jmp_label(lbl);
             }
             Ok(())
         }
         MKind::InvokeIndirect {
-            cc, pop,
+            cc: _,
             normal,
             unwind: _,
         } => {
-            let callee = Some(use_gpr(ctx, inst, 0)?);
-            let callee = emit_before_call(asm, ctx, inst, *cc, callee)?;
+            let callee = use_gpr(ctx, inst, 0)?;
+            emit_call_vzeroupper_if_needed(asm, ctx, inst);
             let start_lbl = asm.create_marker_label();
             asm.bind_label(start_lbl);
-            callee.into_iter().for_each(|r| asm.call_reg(r));
+            asm.call_reg(callee);
             if invoke_state.is_some() {
                 asm.nop_len(1);
             }
@@ -337,9 +335,9 @@ pub(super) fn emit_scalar_inst(
             if let Some((uw_ir, uw_m)) = itanium_invoke {
                 itanium_sites.push((start_lbl, end_lbl, uw_ir, uw_m));
             }
-            reclaim_popped_args(asm, *pop)?;
             if Some(*normal) != next_block {
-                asm.jmp_label(block_label(ctx.block_labels, *normal)?);
+                let lbl = block_label(ctx.block_labels, *normal)?;
+                asm.jmp_label(lbl);
             }
             Ok(())
         }
@@ -413,14 +411,14 @@ pub(super) fn emit_scalar_inst(
                 {
                     asm.vzeroupper();
                 }
-                super::emit_ret(asm, ctx.vcode);
+                asm.ret();
                 Ok(())
             } else if emit_sw_epilogue_cfi {
                 emit_epilogue_teardown(asm, ctx.vcode, ctx.frame, ctx.cfg, false)?;
                 let enter_lbl = asm.create_marker_label();
                 asm.bind_label(enter_lbl);
                 pending_sw_cfi.push(PendingSwCfiEvent::EnterEntryState { label: enter_lbl });
-                super::emit_ret(asm, ctx.vcode);
+                asm.ret();
                 let leave_lbl = asm.create_marker_label();
                 asm.bind_label(leave_lbl);
                 pending_sw_cfi.push(PendingSwCfiEvent::LeaveEntryState { label: leave_lbl });
@@ -3258,6 +3256,29 @@ fn emit_inline_copy_dyn(
 // =============================================================================
 // Calls, Peeled-Outlier PIC Jump Tables & CPUID/XGETBV Probe
 // =============================================================================
+
+fn emit_call_vzeroupper_if_needed(asm: &mut Assembler, ctx: &EmitCtx<'_>, inst: Inst) {
+    if !ctx.vcode.uses_wide_avx || !ctx.cfg.features.supports_avx() {
+        return;
+    }
+    // Skip `vzeroupper` if this call passes a 256/512-bit vector argument in `ymm`/`zmm`.
+    let allocs = ctx.alloc.inst_allocs(inst);
+    let passes_wide_vec = ctx
+        .vcode
+        .inst_ops(inst)
+        .iter()
+        .enumerate()
+        .any(|(idx, op)| {
+            op.is_use()
+                && allocs
+                    .get(idx)
+                    .and_then(|&p| vec_reg_of(p))
+                    .is_some_and(|(_, w)| matches!(w, VecWidth::V256 | VecWidth::V512))
+        });
+    if !passes_wide_vec {
+        asm.vzeroupper();
+    }
+}
 
 fn emit_switch_jump_table(
     asm: &mut Assembler,

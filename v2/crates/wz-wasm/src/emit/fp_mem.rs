@@ -406,42 +406,6 @@ impl<'a> FuncEmitter<'a> {
         Ok(())
     }
 
-    fn emit_i128_to_fp(&mut self, src: ValueId, dst: TypeId, signed: bool) -> Result<(), WasmError> {
-        use WasmOp::*;
-
-        let (low, high) = self.emit_val_lo_hi(src)?;
-        let lo = self.alloc_local(ValType::I64);
-        let hi = self.alloc_local(ValType::I64);
-        let scale = self.alloc_local(ValType::F64);
-        self.ops.extend([
-            LocalGet(low), LocalSet(lo),
-            LocalGet(high), LocalSet(hi),
-            F64Const(1.0f64.to_bits()), LocalSet(scale),
-        ]);
-        if signed {
-            self.ops.extend([LocalGet(hi), I64Const(0), I64LtS, IfEmpty]);
-            self.emit_neg_i128_in_place(lo, hi);
-            self.ops.extend([F64Const((-1.0f64).to_bits()), LocalSet(scale), End]);
-        }
-        self.ops.extend([
-            BlockEmpty, LoopEmpty,
-            LocalGet(hi), I64Eqz, BrIf(1),
-            LocalGet(lo), I64Const(1), I64ShrU,
-            LocalGet(lo), I64Const(1), I64And, I64Or,
-            LocalGet(hi), I64Const(63), I64Shl, I64Or, LocalSet(lo),
-            LocalGet(hi), I64Const(1), I64ShrU, LocalSet(hi),
-            LocalGet(scale), F64Const(2.0f64.to_bits()), F64Mul, LocalSet(scale),
-            Br(0), End, End,
-            LocalGet(lo),
-        ]);
-        if dst == TypeId::F32 {
-            self.ops.extend([F32ConvertI64U, F64PromoteF32, LocalGet(scale), F64Mul, F32DemoteF64]);
-        } else {
-            self.ops.extend([F64ConvertI64U, LocalGet(scale), F64Mul]);
-        }
-        Ok(())
-    }
-
     pub(super) fn emit_int_to_fp(
         &mut self,
         src: ValueId,
@@ -475,7 +439,6 @@ impl<'a> FuncEmitter<'a> {
                     self.ops.push(WasmOp::F64ConvertI32U);
                 }
             }
-            (TypeId::I128, TypeId::F32 | TypeId::F64) => self.emit_i128_to_fp(src, dst_ty, signed)?,
             (TypeId::I64, TypeId::F32) => {
                 self.emit_val(src, depth)?;
                 self.ops.push(if signed {

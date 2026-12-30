@@ -200,25 +200,17 @@ pub(crate) fn build_eh_frame(
     let mut relocs = Vec::new();
     let mut fde_offsets = Vec::with_capacity(fdes.len());
 
-    // Group CIEs deterministically by (personality, is_signal_frame).
-    // None => "zR" CIE, Some(p) => "zPLR" CIE for `p`; a signal frame adds "S".
-    let mut cie_offsets: BTreeMap<(Option<ObjSymbolId>, bool), u32> = BTreeMap::new();
+    // Group CIEs deterministically by (personality, has_lsda_slot).
+    // Key: Option<ObjSymbolId> where None => "zR" CIE, Some(p) => "zPLR" CIE for `p`.
+    let mut cie_offsets: BTreeMap<Option<ObjSymbolId>, u32> = BTreeMap::new();
 
     for fde in fdes {
-        let is_signal_frame = fde.cfi_ops.contains(&CfiOp::SignalFrame);
-        let cie_key = (fde.personality, is_signal_frame);
+        let cie_key = fde.personality;
         let cie_start = if let Some(&existing) = cie_offsets.get(&cie_key) {
             existing
         } else {
             let start = bytes.len() as u32;
-            emit_cie(
-                arch,
-                format,
-                fde.personality,
-                is_signal_frame,
-                &mut bytes,
-                &mut relocs,
-            );
+            emit_cie(arch, format, cie_key, &mut bytes, &mut relocs);
             cie_offsets.insert(cie_key, start);
             start
         };
@@ -228,7 +220,7 @@ pub(crate) fn build_eh_frame(
         emit_fde(
             format,
             cie_start,
-            fde.personality.is_some(),
+            cie_key.is_some(),
             fde,
             &mut bytes,
             &mut relocs,
@@ -252,7 +244,6 @@ fn emit_cie(
     arch: Arch,
     format: ObjectFormat,
     personality: Option<ObjSymbolId>,
-    is_signal_frame: bool,
     bytes: &mut Vec<u8>,
     relocs: &mut Vec<EhReloc>,
 ) {
@@ -267,14 +258,10 @@ fn emit_cie(
 
     // Augmentation string.
     if personality.is_some() {
-        bytes.extend_from_slice(b"zPLR");
+        bytes.extend_from_slice(b"zPLR\0");
     } else {
-        bytes.extend_from_slice(b"zR");
+        bytes.extend_from_slice(b"zR\0");
     }
-    if is_signal_frame {
-        bytes.push(b'S');
-    }
-    bytes.push(0);
 
     // Code alignment factor = 1 (allows exact byte offsets across both x86-64 and AArch64).
     write_uleb128(bytes, 1);
@@ -510,7 +497,6 @@ fn encode_cfi_op(out: &mut Vec<u8>, op: &CfiOp) {
             write_uleb128(out, u64::from(*target_reg));
         }
         CfiOp::NegateRaState => out.push(DW_CFA_AARCH64_NEGATE_RA_STATE),
-        CfiOp::SignalFrame => {}
         CfiOp::DefCfaExpression(expr) => {
             out.push(DW_CFA_DEF_CFA_EXPRESSION);
             write_uleb128(out, expr.len() as u64);
@@ -700,35 +686,5 @@ mod tests {
         out.clear();
         encode_cfi_op(&mut out, &CfiOp::Escape(vec![0xaa, 0xbb]));
         assert_eq!(out, vec![0xaa, 0xbb]);
-    }
-}
-
-#[cfg(test)]
-mod signal_frame_tests {
-    use super::*;
-
-    #[test]
-    fn signal_frames_get_their_own_cie() {
-        let plain = [CfiOp::DefCfaOffset(16)];
-        let signal = [CfiOp::SignalFrame, CfiOp::DefCfaOffset(16)];
-        let fde = |symbol, cfi_ops| FdeInput {
-            func_symbol: ObjSymbolId(symbol),
-            func_len: 16,
-            cfi_ops,
-            personality: None,
-            lsda_index: None,
-        };
-        let built = build_eh_frame(
-            Arch::X86_64,
-            ObjectFormat::Elf,
-            &[fde(1, &plain), fde(2, &signal), fde(3, &signal)],
-        );
-        let count = |augmentation: &[u8]| {
-            built.bytes.windows(augmentation.len()).filter(|found| *found == augmentation).count()
-        };
-
-        assert_eq!(count(b"zR\0"), 1);
-        assert_eq!(count(b"zRS\0"), 1);
-        assert_eq!(built.fde_offsets.len(), 3);
     }
 }

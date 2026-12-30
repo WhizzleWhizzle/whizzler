@@ -244,8 +244,6 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
         },
         Os::Wasi => Abi::WasiP1,
         Os::Linux => match target.env {
-            _ if matches!(target.os, RustcOs::Android | RustcOs::Fuchsia) => Abi::Android,
-            RustcEnv::Ohos => Abi::Android,
             RustcEnv::Musl => Abi::Musl,
             _ => Abi::Gnu,
         },
@@ -254,19 +252,9 @@ pub fn target_spec_from_rustc(target: &Target) -> TargetSpec {
         .unwrap_or_else(|_| TargetSpec::from_parts(Arch::AArch64, Os::MacOs, Abi::Default).unwrap())
 }
 
-/// Reserves `x18` on a Linux target when the session asks for it (`-Zfixed-x18`).
-pub fn honor_fixed_x18(mut spec: TargetSpec, sess: &Session) -> TargetSpec {
-    let asked = sess.opts.unstable_opts.fixed_x18
-        || sess.internal_target_features.iter().any(|f| f.as_str() == "reserve-x18");
-    if asked && spec.arch == Arch::AArch64 && spec.os == Os::Linux {
-        spec.abi = Abi::Android;
-    }
-    spec
-}
-
 /// Convenience helper extracting [`TargetSpec`] from a `rustc` [`Session`].
 pub fn target_spec_from_sess(sess: &Session) -> TargetSpec {
-    let mut spec = honor_fixed_x18(target_spec_from_rustc(&sess.target), sess);
+    let mut spec = target_spec_from_rustc(&sess.target);
     if !sess.internal_target_features.is_empty() {
         spec.features = cpu_features_from_symbols(
             spec.arch,
@@ -311,8 +299,6 @@ pub fn target_spec_from_cgcx(
         } else {
             (Os::Windows, Abi::Msvc)
         }
-    } else if has_env(|p| ["android", "fuchsia", "ohos"].iter().any(|e| p.eq_ignore_ascii_case(e))) {
-        (Os::Linux, Abi::Android)
     } else if has_env(|p| {
         p.as_bytes()
             .get(..4)
@@ -372,11 +358,9 @@ pub fn calling_conv_from_canon_abi(conv: CanonAbi, target: &TargetSpec) -> Calli
     match conv {
         CanonAbi::C => target.default_c_call_conv(),
         CanonAbi::Rust => CallingConv::Rust,
-        CanonAbi::RustCold if target.arch == Arch::Wasm32 => CallingConv::Cold,
-        CanonAbi::RustCold => CallingConv::PreserveMost,
+        CanonAbi::RustCold => CallingConv::Cold,
         CanonAbi::RustTail => CallingConv::Tail,
-        CanonAbi::RustPreserveNone if target.arch == Arch::Wasm32 => target.default_c_call_conv(),
-        CanonAbi::RustPreserveNone => CallingConv::PreserveNone,
+        CanonAbi::RustPreserveNone => CallingConv::PreserveMost,
         CanonAbi::Custom => CallingConv::Naked,
         CanonAbi::X86(X86Call::SysV64) => CallingConv::SysV64,
         CanonAbi::X86(X86Call::Win64) => CallingConv::Win64,
@@ -1027,16 +1011,6 @@ pub fn run_rustc_driver_with_callbacks(
     rustc_driver::run_compiler(args, callbacks);
 }
 
-pub fn wasm_import_binding<'tcx>(tcx: TyCtxt<'tcx>, instance: ty::Instance<'tcx>) -> Option<String> {
-    let id = instance.def_id();
-    if !tcx.sess.target.is_like_wasm || !tcx.is_foreign_item(id) {
-        return None;
-    }
-    let namespace = tcx.wasm_import_module_map(id.krate).get(&id)?;
-    let field = tcx.codegen_fn_attrs(id).symbol_name.unwrap_or_else(|| tcx.item_name(id));
-    Some(format!("{namespace}\0{field}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,8 +1248,6 @@ mod tests {
             ("x86_64", false, true, None, Arch::X86_64, Os::Windows, Abi::Msvc),
             ("x86_64", false, false, Some("x86_64-unknown-linux-musl"), Arch::X86_64, Os::Linux, Abi::Musl),
             ("aarch64", false, false, Some("aarch64-unknown-linux-musl"), Arch::AArch64, Os::Linux, Abi::Musl),
-            ("aarch64", false, false, Some("aarch64-linux-android"), Arch::AArch64, Os::Linux, Abi::Android),
-            ("aarch64", false, false, Some("aarch64-unknown-linux-ohos"), Arch::AArch64, Os::Linux, Abi::Android),
             ("x86_64", false, false, Some("x86_64-unknown-linux-gnu"), Arch::X86_64, Os::Linux, Abi::Gnu),
             ("aarch64", true, false, Some("aarch64-apple-darwin"), Arch::AArch64, Os::MacOs, Abi::Default),
             ("wasm32", false, false, Some("wasm32-wasip1"), Arch::Wasm32, Os::Wasi, Abi::WasiP1),
@@ -1287,36 +1259,6 @@ mod tests {
                 (exp_arch, exp_os, exp_abi),
                 "target_spec_from_cgcx mismatch for {triple:?}"
             );
-        }
-    }
-
-    #[test]
-    fn only_platforms_that_own_x18_reserve_it() {
-        use rustc_target::spec::TargetTuple;
-        for (triple, reserved) in [
-            ("aarch64-unknown-linux-gnu", false),
-            ("aarch64-unknown-linux-musl", false),
-            ("aarch64-linux-android", true),
-            ("aarch64-unknown-linux-ohos", true),
-            ("aarch64-unknown-fuchsia", true),
-            ("aarch64-apple-darwin", true),
-            ("aarch64-apple-ios", true),
-            ("aarch64-pc-windows-msvc", true),
-        ] {
-            let target = Target::expect_builtin(&TargetTuple::from_tuple(triple));
-            assert_eq!(target_spec_from_rustc(&target).reserves_x18(), reserved, "{triple}");
-        }
-    }
-
-    #[test]
-    fn rust_only_abis_map_to_the_conventions_llvm_uses() {
-        for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"] {
-            let target = TargetSpec::parse(triple).unwrap();
-            let none = calling_conv_from_canon_abi(CanonAbi::RustPreserveNone, &target);
-            let tail = calling_conv_from_canon_abi(CanonAbi::RustTail, &target);
-            let cold = calling_conv_from_canon_abi(CanonAbi::RustCold, &target);
-            assert_eq!((none, tail), (CallingConv::PreserveNone, CallingConv::Tail), "{triple}");
-            assert_eq!(cold, CallingConv::PreserveMost, "{triple}");
         }
     }
 

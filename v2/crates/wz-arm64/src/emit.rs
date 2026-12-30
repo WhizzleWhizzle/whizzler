@@ -7,8 +7,6 @@
 
 #[path = "emit_edges.rs"]
 mod emit_edges;
-#[path = "emit_shrink_wrap.rs"]
-mod emit_shrink_wrap;
 #[path = "emit_variadic.rs"]
 mod emit_variadic;
 
@@ -93,9 +91,7 @@ struct Emitter<'a> {
     invoke_sites: Vec<(Label, Label, BlockId, MBlock)>,
     non_invoke_call_labels: Vec<Label>,
     epilog_labels: Vec<Label>,
-    slow_epilog_spans: Vec<emit_shrink_wrap::Span>,
-    /// Block and instructions of every frame teardown that does not end the function.
-    region_exits: Vec<(usize, emit_shrink_wrap::Span)>,
+    slow_epilog_spans: Vec<(Label, Label)>,
     post_index: Vec<Option<i16>>,
     pair_inst: Vec<Option<A64Inst>>,
     copy_dyn_32_sym: Option<SymRef>,
@@ -254,7 +250,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             {
                 continue;
             }
-            if layout.changes_frame_in(b) {
+            if let Some(sw) = layout.shrink_wrap
+                && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
+            {
                 continue;
             }
             let blk = &l.vcode.blocks[b];
@@ -361,7 +359,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             if b == 0 || skip_block[b] {
                 continue;
             }
-            if layout.changes_frame_in(b) {
+            if let Some(sw) = layout.shrink_wrap
+                && (b == sw.slow_bb as usize || b == sw.ret_bb as usize)
+            {
                 continue;
             }
             let blk = &l.vcode.blocks[b];
@@ -555,7 +555,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
         non_invoke_call_labels: Vec::new(),
         epilog_labels: Vec::new(),
         slow_epilog_spans: Vec::new(),
-        region_exits: Vec::new(),
         post_index: pi_plan.post_index,
         pair_inst,
         copy_dyn_32_sym: mi.copy_dyn_32_sym,
@@ -590,7 +589,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
             let blk = &l.vcode.blocks[b];
             let is_special = l.landing_pads.iter().any(|&(m, _)| m as usize == b)
                 || l.vcode.pinned_mblocks.contains(&(b as u32))
-                || layout.changes_frame_in(b);
+                || layout
+                    .shrink_wrap
+                    .is_some_and(|sw| b == sw.slow_bb as usize || b == sw.ret_bb as usize);
             let single_trap = if !is_special && blk.end > blk.start {
                 let last_i = blk.end - 1;
                 let prefix_empty = (blk.start..last_i).all(|pi| {
@@ -623,7 +624,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
             if let Some(imm) = single_trap
                 && let Some((target_b, prev_imm)) = prev_trap
                 && prev_imm == imm
-                && layout.is_framed(b) == layout.is_framed(target_b)
             {
                 let t_lbl = *trap_tail_labels[target_b].get_or_insert_with(|| e.a.new_label());
                 raw_labels[b] = t_lbl;
@@ -774,12 +774,12 @@ pub fn emit_function_with_opt_syms_and_scratch(
             pred_blocked[m_blk as usize] = true;
             pred_blocked[resolved_target[m_blk as usize]] = true;
         }
+        if let Some(sw) = layout.shrink_wrap {
+            pred_blocked[sw.slow_bb as usize] = true;
+            pred_blocked[sw.ret_bb as usize] = true;
+        }
         for b in 1..nb {
-            if !skip_block[b]
-                && !pred_blocked[b]
-                && pred_count[b] == 1
-                && !layout.changes_frame_in(b)
-            {
+            if !skip_block[b] && !pred_blocked[b] && pred_count[b] == 1 {
                 edges.connect(b, &e);
             }
         }
@@ -789,6 +789,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
     let mut prolog_setup_nops = 0usize;
     let mut prolog_end_lbl: Option<Label> = None;
     let mut slow_prolog_lbl: Option<Label> = None;
+    let mut ret_bb_end_lbl: Option<Label> = None;
 
     if layout.shrink_wrap.is_none() {
         prolog_setup_nops = e.prologue(chkstk);
@@ -808,15 +809,13 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.last_trap_imm = None;
         e.last_was_call = false;
         edges.enter(b, &mut e);
-        if let Some(sw) = &layout.shrink_wrap {
-            if b == sw.slow_bb as usize {
-                let lbl = e.a.new_label();
-                e.a.bind(lbl);
-                slow_prolog_lbl = Some(lbl);
-                prolog_setup_nops = e.prologue(chkstk);
-            } else if sw.head_teardowns.contains(&(b as u32)) {
-                e.leave_frame_region(b);
-            }
+        if let Some(sw) = layout.shrink_wrap
+            && b == sw.slow_bb as usize
+        {
+            let lbl = e.a.new_label();
+            e.a.bind(lbl);
+            slow_prolog_lbl = Some(lbl);
+            prolog_setup_nops = e.prologue(chkstk);
         }
         let blk = &l.vcode.blocks[b];
         for i in blk.start..blk.end {
@@ -833,12 +832,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
                 e.last_was_call = false;
                 e.gpr_imm_cache = [None; 31];
                 e.sp_reload_cache = [None; 8];
-            }
-            if i + 1 == blk.end
-                && let Some(sw) = &layout.shrink_wrap
-                && sw.tail_teardowns.contains(&(b as u32))
-            {
-                e.leave_frame_region(b);
             }
             let vi = &l.vcode.insts[i as usize];
             if emit_debug
@@ -887,6 +880,13 @@ pub fn emit_function_with_opt_syms_and_scratch(
             }
             if let MKind::InlineAsmBr(data) = &vi.kind && let Some(ft) = data.fallthrough { e.jump(b, ft); }
         }
+        if let Some(sw) = layout.shrink_wrap
+            && b == sw.ret_bb as usize
+        {
+            let lbl = e.a.new_label();
+            e.a.bind(lbl);
+            ret_bb_end_lbl = Some(lbl);
+        }
     }
     if let Some(err) = emit_loop_err {
         asm_scratch.asm = e.a;
@@ -932,9 +932,9 @@ pub fn emit_function_with_opt_syms_and_scratch(
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
         if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
             let max_lbl = (0..nb).filter(|&b| !skip_block[b]).map(|b| e.labels[b].index() as usize + 1).max().unwrap_or(0);
-            let mut allow = vec![false; max_lbl]; for b in 0..nb { if !skip_block[b] { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } }
-            e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow), format != ObjectFormat::MachO);
-            if format != ObjectFormat::Coff { e.a.repeat_short_tests((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold))); }
+            let mut allow = vec![false; max_lbl];
+            for b in 0..nb { if !skip_block[b] { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } }
+            e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow));
         }
     }
 
@@ -947,7 +947,6 @@ pub fn emit_function_with_opt_syms_and_scratch(
     let non_invoke_call_labels = e.non_invoke_call_labels;
     let epilog_labels = e.epilog_labels;
     let slow_epilog_spans = e.slow_epilog_spans;
-    let region_exits = e.region_exits;
     let has_jump_table = e.has_jump_table;
     let asm_res = e.a.finish_with_scratch(asm_scratch);
     asm_scratch.asm = e.a;
@@ -988,19 +987,21 @@ pub fn emit_function_with_opt_syms_and_scratch(
 
     let inst_offsets = std::mem::take(&mut asm.debug_offsets);
 
-    let shrink_wrap_offsets = layout.shrink_wrap.as_ref().map(|sw| {
+    let shrink_wrap_offsets = layout.shrink_wrap.map(|sw| {
         let slow_prolog_offset = slow_prolog_lbl
             .and_then(|l| asm.label_offset(l))
             .unwrap_or(0);
+        let ret_start = asm.label_offset(labels[sw.ret_bb as usize]).unwrap_or(0);
+        let ret_end = ret_bb_end_lbl
+            .and_then(|l| asm.label_offset(l))
+            .unwrap_or(ret_start);
         let slow_epilog_ranges = slow_epilog_spans
             .into_iter()
-            .filter_map(|span| span.resolve(&asm))
+            .filter_map(|(s, e_lbl)| Some((asm.label_offset(s)?, asm.label_offset(e_lbl)?)))
             .collect();
         ShrinkWrapOffsets {
             slow_prolog_offset,
-            unframed_ranges: emit_shrink_wrap::unframed_ranges(
-                sw, &skip_block, &labels, &region_exits, &asm, code_end,
-            ),
+            ret_bb_range: (ret_start, ret_end),
             slow_epilog_ranges,
         }
     });
@@ -1146,7 +1147,7 @@ impl Emitter<'_> {
         let total = self.layout.locals_size.saturating_add(u64::from(self.layout.realign));
         let mut setup_nops = 0usize;
         if self.layout.needs_probe() {
-            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, self.layout.keep_x9, chkstk, total);
+            setup_nops = crate::emit_probe::emit_stack_probe(a, self.layout.os, chkstk, total);
         } else if total > 0 {
             if total < 4096 {
                 a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, Gpr::SP, Gpr::SP, total as u16));
@@ -1191,10 +1192,11 @@ impl Emitter<'_> {
         self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
-        self.layout.is_framed(b).then(|| self.tear_down_frame())?
-    }
-
-    fn tear_down_frame(&mut self) -> Option<Label> {
+        if let Some(sw) = self.layout.shrink_wrap
+            && b == sw.ret_bb as usize
+        {
+            return None;
+        }
         let ep_lbl = self.a.new_label();
         self.a.bind(ep_lbl);
         self.epilog_labels.push(ep_lbl);
@@ -1329,13 +1331,16 @@ impl Emitter<'_> {
     }
 
     fn epilogue(&mut self, b: usize) {
-        let nominal = self.a.nominal_offset();
         let sw_ep_lbl = self.epilogue_teardown(b);
         self.a.emit(A64Inst::ret());
         self.x17_base = None;
         self.gpr_imm_cache = [None; 31];
         self.sp_reload_cache = [None; 8];
-        self.end_slow_epilogue(sw_ep_lbl, nominal);
+        if let Some(ep_lbl) = sw_ep_lbl {
+            let ep_end = self.a.new_label();
+            self.a.bind(ep_end);
+            self.slow_epilog_spans.push((ep_lbl, ep_end));
+        }
     }
 
     // ------------------------------------------------------------- helpers
@@ -2689,11 +2694,14 @@ impl Emitter<'_> {
             }
             MKind::TailCall { tgt } => {
                 self.x17_base = None;
-                let nominal = self.a.nominal_offset();
                 let sw_ep_lbl = self.epilogue_teardown(b);
                 let reg_tgt = matches!(tgt, CallTgt::Reg).then(|| gpr(self.op_reg(i, 0)));
                 crate::emit_win::emit_tail_call_target(&mut self.a, *tgt, reg_tgt);
-                self.end_slow_epilogue(sw_ep_lbl, nominal);
+                if let Some(ep_lbl) = sw_ep_lbl {
+                    let ep_end = self.a.new_label();
+                    self.a.bind(ep_end);
+                    self.slow_epilog_spans.push((ep_lbl, ep_end));
+                }
             }
             MKind::Invoke { tgt, normal, unwind, unwind_ir } => {
                 self.x17_base = None;
@@ -6330,7 +6338,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
@@ -6443,7 +6450,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: pi_plan.post_index.clone(),
             pair_inst: pair_inst.clone(),
             copy_dyn_32_sym: None,
@@ -6694,7 +6700,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
@@ -6871,7 +6876,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
@@ -7083,7 +7087,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,
@@ -7129,7 +7132,6 @@ mod tests {
             non_invoke_call_labels: Vec::new(),
             epilog_labels: Vec::new(),
             slow_epilog_spans: Vec::new(),
-            region_exits: Vec::new(),
             post_index: Vec::new(),
             pair_inst: Vec::new(),
             copy_dyn_32_sym: None,

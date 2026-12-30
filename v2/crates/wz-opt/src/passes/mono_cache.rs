@@ -55,7 +55,7 @@ const DATA_ABI_DOMAIN: &[u8] = b"WZ_DATA_ABI_V2";
 const RODATA_CONTENT_DOMAIN: &[u8] = b"WZ_RODATA_V1";
 
 const MONO_BODY_MAGIC: [u8; 4] = *b"WZMB";
-const MONO_BODY_VERSION: u32 = 4;
+const MONO_BODY_VERSION: u32 = 3;
 const MAX_RODATA_RELOC_DEPTH: usize = 8;
 
 /// Debug-info fidelity mode governing cache eligibility and keying (`06-wz-opt.md` §5.8).
@@ -341,7 +341,7 @@ pub enum CachedCfiOp {
     SameValue(u16),
     Undefined(u16),
     Register { reg: u16, target_reg: u16 },
-    NegateRaState, SignalFrame,
+    NegateRaState,
     DefCfaExpression(Vec<u8>),
     Expression { reg: u16, expr: Vec<u8> },
     ValExpression { reg: u16, expr: Vec<u8> },
@@ -1531,7 +1531,7 @@ fn encode_cfi_ops(enc: &mut ByteEncoder, ops: &[CachedCfiOp]) -> Result<(), Stri
             CachedCfiOp::SameValue(reg) => { enc.u8(8); enc.u16(*reg); }
             CachedCfiOp::Undefined(reg) => { enc.u8(9); enc.u16(*reg); }
             CachedCfiOp::Register { reg, target_reg } => { enc.u8(10); enc.u16(*reg); enc.u16(*target_reg); }
-            CachedCfiOp::NegateRaState => enc.u8(11), CachedCfiOp::SignalFrame => enc.u8(16),
+            CachedCfiOp::NegateRaState => enc.u8(11),
             CachedCfiOp::DefCfaExpression(expr) => { enc.u8(12); enc.bytes(expr); }
             CachedCfiOp::Expression { reg, expr } => { enc.u8(13); enc.u16(*reg); enc.bytes(expr); }
             CachedCfiOp::ValExpression { reg, expr } => { enc.u8(14); enc.u16(*reg); enc.bytes(expr); }
@@ -1560,7 +1560,7 @@ fn decode_cfi_ops(rd: &mut ByteReader<'_>) -> Option<Vec<CachedCfiOp>> {
             8 => CachedCfiOp::SameValue(rd.read_u16()?),
             9 => CachedCfiOp::Undefined(rd.read_u16()?),
             10 => CachedCfiOp::Register { reg: rd.read_u16()?, target_reg: rd.read_u16()? },
-            11 => CachedCfiOp::NegateRaState, 16 => CachedCfiOp::SignalFrame,
+            11 => CachedCfiOp::NegateRaState,
             12 => { let n = rd.read_u32()? as usize; CachedCfiOp::DefCfaExpression(rd.read_slice(n)?.to_vec()) }
             13 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::Expression { reg, expr: rd.read_slice(n)?.to_vec() } }
             14 => { let reg = rd.read_u16()?; let n = rd.read_u32()? as usize; CachedCfiOp::ValExpression { reg, expr: rd.read_slice(n)?.to_vec() } }
@@ -2189,7 +2189,7 @@ impl ByteEncoder {
             CallingConv::PreserveMost => 9,
             CallingConv::PreserveAll => 10,
             CallingConv::Naked => 11,
-            CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14, CallingConv::PreserveNone => 15,
+            CallingConv::Wasm => 12, CallingConv::Vectorcall => 13, CallingConv::EfiApi => 14,
         };
         self.u8(tag);
     }
@@ -2255,13 +2255,13 @@ impl ByteEncoder {
         for pa in &sig.param_attrs {
             self.abi_ext(pa.ext);
             match pa.kind {
-                ParamKind::Plain | ParamKind::SRet => self.u8(u8::from(pa.kind == ParamKind::SRet)),
+                ParamKind::Plain => self.u8(0),
+                ParamKind::SRet => self.u8(1),
                 ParamKind::ByVal { size, align } => {
                     self.u8(2);
                     self.u32(size);
                     self.u32(align);
                 }
-                ParamKind::Block { last } => self.u8(3 + u8::from(last)),
             }
         }
         self.u32(sig.ret_attrs.len() as u32);

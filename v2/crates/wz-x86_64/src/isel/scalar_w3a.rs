@@ -71,7 +71,7 @@ fn emit_atomic128_libcall(
     call_ops.push(Operand::CallClobberSet(layout.clobbers));
     let sym = ctx.mi.helper_sym(helper_name);
     ctx.vcode
-        .push_inst(MKind::CallDirect { sym, cc, pop: 0 }, &call_ops);
+        .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
     Ok(())
 }
 

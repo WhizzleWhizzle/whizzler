@@ -56,7 +56,7 @@ fn build_macho_writer<'a>(
         + module.data.len()
         + module.data_aliases.len()
         + module.extern_symbols.len();
-    let mut writer = MachoWriter::new(arch, options.macho_platform, minos, sdk, sym_hint);
+    let mut writer = MachoWriter::new(arch, minos, sdk, sym_hint);
 
     let mut sym_map: FxHashMap<ObjSymbolId, MachoSymbolId> =
         FxHashMap::with_capacity_and_hasher(sym_hint, Default::default());

@@ -1770,7 +1770,9 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                         crate::repr::ParamAbi::SRet { .. } => {
                             if let Some(&vid) = f.params.get(ir_idx) {
                                 let flags = &mut f.values[vid.index()].flags;
-                                *flags = flags.union(ValueFlags::NO_ALIAS).union(ValueFlags::NON_NULL);
+                                *flags = flags
+                                    .union(ValueFlags::NO_ALIAS)
+                                    .union(ValueFlags::NON_NULL);
                             }
                             ir_idx += 1;
                         }
@@ -1802,7 +1804,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                         crate::repr::ParamAbi::ByVal { .. } => {
                             if let Some(&vid) = f.params.get(ir_idx) {
                                 let flags = &mut f.values[vid.index()].flags;
-                                *flags = flags.union(ValueFlags::NO_ALIAS).union(ValueFlags::NON_NULL);
+                                *flags = flags.union(ValueFlags::NON_NULL);
                             }
                             ir_idx += 1;
                         }
@@ -1946,8 +1948,6 @@ impl<'tcx> MiscCodegenMethods<'tcx> for WzCodegenCx<'tcx> {
                 && ext.id == fid
             {
                 crate::abi::apply_wasm_import_module(self.tcx, instance.def_id(), ext);
-                let binding = crate::rustc_compat::wasm_import_binding(self.tcx, instance);
-                ext.import_module = binding.or(ext.import_module.take());
             }
         }
         crate::win_dll::record_extern_fn_dllimport(self, instance.def_id(), fid);

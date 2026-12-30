@@ -54,8 +54,6 @@ pub struct CoreTargetMachine {
     pub pic: bool,
     pub emit_debug: bool,
     pub strip_local_symbols: bool,
-    pub macho_platform: Option<u32>,
-    pub macho_min_os: Option<(u16, u8, u8)>,
     pub is_lto: bool,
     pub codegen_units: usize,
     pub embed_wzir: bool,
@@ -82,8 +80,6 @@ impl CoreTargetMachine {
                 cold_section_split: fold_at_level,
                 emit_per_symbol_comdats: true,
                 strip_local_symbols: self.strip_local_symbols,
-                macho_platform: self.macho_platform,
-                macho_min_os: self.macho_min_os,
                 debug_format: if self.emit_debug {
                     DebugFormat::Auto
                 } else {

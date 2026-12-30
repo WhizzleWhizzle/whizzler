@@ -130,7 +130,6 @@ impl DedupEncoder {
             CallingConv::Wasm => 12,
             CallingConv::Vectorcall => 13,
             CallingConv::EfiApi => 14,
-            CallingConv::PreserveNone => 15,
         };
         self.u8(tag);
     }
@@ -303,7 +302,6 @@ impl DedupEncoder {
                     self.u32(size);
                     self.u32(align);
                 }
-                ParamKind::Block { last } => self.u8(3 + u8::from(last)),
             }
         }
         self.u32(sig.ret_attrs.len() as u32);

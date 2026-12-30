@@ -1034,8 +1034,6 @@ mod tests {
             pic: true,
             emit_debug: false,
             strip_local_symbols: false,
-            macho_platform: None,
-            macho_min_os: None,
             is_lto: false,
             codegen_units: 4,
             remaining_cgus: remaining,

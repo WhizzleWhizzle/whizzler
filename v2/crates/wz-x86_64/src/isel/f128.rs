@@ -217,7 +217,7 @@ fn emit_tf_call(
         }
         call_ops.push(Operand::CallClobberSet(clobbers));
         ctx.vcode
-            .push_inst(MKind::CallDirect { sym, cc, pop: 0 }, &call_ops);
+            .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
         return Ok(());
     }
 
@@ -320,7 +320,7 @@ fn emit_tf_call(
     }
     call_ops.push(Operand::CallClobberSet(clobbers));
     ctx.vcode
-        .push_inst(MKind::CallDirect { sym, cc, pop: 0 }, &call_ops);
+        .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
 
     if let (HelperRet::F128(dst), Some(off)) = (ret, sret_slot_off) {
         ctx.emit_load_typed(dst, TypeId::F128, VAddr::OutArg { disp: off }, &[])?;

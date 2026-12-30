@@ -350,22 +350,3 @@ mod tests {
         );
     }
 }
-
-/// Numbers past any label a template writes itself.
-const LOCATION_LABELS: u32 = 1 << 31;
-
-/// Gives every branch to its own address, such as `cbz w0, .`, a label to branch to.
-pub(super) fn label_location_counters(template: &str) -> String {
-    let mut labels = LOCATION_LABELS..;
-    let statements = template.split(['\n', ';']).map(|statement| {
-        let operands = statement.trim_end().strip_suffix('.');
-        match operands.filter(|operands| operands.ends_with([' ', '\t', ','])) {
-            Some(operands) => {
-                let label = labels.next().unwrap_or(LOCATION_LABELS);
-                format!("{label}: {operands}{label}b")
-            }
-            None => statement.to_owned(),
-        }
-    });
-    statements.collect::<Vec<_>>().join("\n")
-}

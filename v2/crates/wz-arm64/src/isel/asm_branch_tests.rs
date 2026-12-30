@@ -78,12 +78,3 @@ fn symbolic_branch_requires_an_unmodified_function_operand() {
         assert!(parse_template(template, &slots).is_err(), "{template}");
     }
 }
-
-#[test]
-fn a_dot_branches_to_its_own_instruction() {
-    for line in ["b.ne ", "cbz w0, ", "b "] {
-        let own = parse_template(&format!("nop; {line}.; nop"), &[]).unwrap();
-        let labelled = parse_template(&format!("nop; 1: {line}1b; nop"), &[]).unwrap();
-        assert_eq!(format!("{own:?}"), format!("{labelled:?}"), "{line}");
-    }
-}

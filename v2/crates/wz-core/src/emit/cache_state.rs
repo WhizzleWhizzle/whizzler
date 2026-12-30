@@ -895,7 +895,6 @@ pub(crate) fn hash_emit_options(h: &mut blake3::Hasher, opts: &EmitOptions) {
         u8::from(opts.object_options.strip_local_symbols),
         dbg_fmt_byte,
     ]);
-    h.update(&opts.object_options.macho_platform.unwrap_or_default().to_le_bytes());
     hash_opt_os_version(h, opts.object_options.macho_min_os);
     hash_opt_os_version(h, opts.object_options.macho_sdk);
 }

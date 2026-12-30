@@ -18,7 +18,7 @@ use rustc_middle::ty::layout::{HasTypingEnv, LayoutOf};
 #[cfg(wz_has_indirect_mode)]
 use rustc_target::callconv::IndirectMode;
 use rustc_target::callconv::{
-    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, PassMode,
+    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, FnAbi, PassMode,
 };
 use wz_ir::{AbiExt, ParamAttrs, RetAttrs, Signature, TypeId};
 
@@ -47,21 +47,6 @@ fn abi_ext_for(ir_ty: TypeId, ext: ArgExtension) -> AbiExt {
 /// `wz_ir` parameter attributes for a directly passed IR scalar.
 fn direct_param_attrs(ir_ty: TypeId, attrs: &ArgAttributes) -> ParamAttrs {
     ParamAttrs::ext(abi_ext_for(ir_ty, attrs.arg_ext))
-}
-
-/// `wz_ir` parameter attributes for unit `k` of an aggregate passed as `units`. LLVM keeps a
-/// parameter of array type, such as `[2 x i64]`, together on AArch64 only. The last unit may
-/// be narrower than the array's element.
-fn cast_unit_attrs(cx: &WzCodegenCx<'_>, cast: &CastTarget, units: &[TypeId], k: usize) -> ParamAttrs {
-    if units.len() == 1 {
-        return ParamAttrs::ext(abi_ext_for(units[k], cast.attrs.arg_ext));
-    }
-    let is_array = cast.prefix.is_empty() && cast.rest_offset.is_none();
-    if is_array && cx.target.arch == wz_target::Arch::AArch64 {
-        ParamAttrs::block(k, units.len())
-    } else {
-        ParamAttrs::PLAIN
-    }
 }
 
 /// `wz_ir` return attributes for a directly returned IR scalar.
@@ -231,30 +216,11 @@ pub fn lower_fn_abi<'tcx>(cx: &WzCodegenCx<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>
             };
             let ta = scalar_to_ir(a, true);
             let tb = scalar_to_ir(b, true);
+            ir_returns.push(ta);
+            ir_returns.push(tb);
+            ir_ret_attrs.extend([RetAttrs::PLAIN, RetAttrs::PLAIN]);
             let pair_ty = WzType::Ir(TypeId::pair(ta, tb).expect("valid scalar pair return"));
-            if cx.target.arch == wz_target::Arch::Wasm32 {
-                let layout = fn_abi.ret.layout;
-                let align = layout.align.bytes() as u32;
-                synthetic_sret = true;
-                ir_params.push(TypeId::PTR);
-                ir_param_attrs.push(ParamAttrs::SRET);
-                param_abis.push(ParamAbi::SRet { align });
-                (
-                    RetAbi::MultiCastSret {
-                        cast_ty: pair_ty,
-                        units: vec![ta, tb],
-                        offsets: vec![0, a.size(&cx.tcx).align_to(b.primitive().default_align(&cx.tcx)).bytes()],
-                        size: layout.size.bytes(),
-                        align,
-                    },
-                    pair_ty,
-                )
-            } else {
-                ir_returns.push(ta);
-                ir_returns.push(tb);
-                ir_ret_attrs.extend([RetAttrs::PLAIN, RetAttrs::PLAIN]);
-                (RetAbi::Pair(ta, tb), pair_ty)
-            }
+            (RetAbi::Pair(ta, tb), pair_ty)
         }
         PassMode::Cast { cast, .. } => {
             let cast_ty = cx.cast_backend_type(cast);
@@ -512,9 +478,13 @@ fn finish_abi_with_params<'tcx>(
                 let (units, offsets, _, _) = decompose_cast_target(cast, ptr_bytes);
                 let start = ir_params.len();
                 let count = units.len();
-                for (k, &u) in units.iter().enumerate() {
+                for &u in &units {
                     ir_params.push(u);
-                    ir_param_attrs.push(cast_unit_attrs(cx, cast, &units, k));
+                    ir_param_attrs.push(if units.len() == 1 {
+                        ParamAttrs::ext(abi_ext_for(u, cast.attrs.arg_ext))
+                    } else {
+                        ParamAttrs::PLAIN
+                    });
                 }
                 logical_params.push((start, count, cast_ty));
                 param_abis.push(ParamAbi::Cast {
@@ -544,9 +514,13 @@ fn finish_abi_with_params<'tcx>(
                 let (units, offsets, _, _) = decompose_cast_target(cast, ptr_bytes);
                 let start = ir_params.len();
                 let count = units.len();
-                for (k, &u) in units.iter().enumerate() {
+                for &u in &units {
                     ir_params.push(u);
-                    ir_param_attrs.push(cast_unit_attrs(cx, cast, &units, k));
+                    ir_param_attrs.push(if units.len() == 1 {
+                        ParamAttrs::ext(abi_ext_for(u, cast.attrs.arg_ext))
+                    } else {
+                        ParamAttrs::PLAIN
+                    });
                 }
                 logical_params.push((start, count, cast_ty));
                 param_abis.push(ParamAbi::Cast {
@@ -773,11 +747,11 @@ pub fn compute_param_deref<'tcx>(
     sig_def: &WzFnSigDef,
 ) -> Vec<(u32, u32, u32)> {
     let mut ir_idx: usize = match &fn_abi.ret.mode {
-        PassMode::Ignore => 0,
+        PassMode::Ignore | PassMode::Pair(_, _) => 0,
         #[cfg(wz_rustc_1_101_plus)]
         PassMode::IndirectUnsized { .. } => 0,
         PassMode::Indirect { .. } => 1,
-        PassMode::Direct(_) | PassMode::Cast { .. } | PassMode::Pair(..) => usize::from(sig_def.synthetic_sret),
+        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
     };
     let mut out = Vec::new();
     let ptr_bytes = cx.target.pointer_bytes() as u32;
@@ -988,11 +962,11 @@ pub fn compute_noalias_blocked_params<'tcx>(
 ) -> Vec<bool> {
     let mut blocked = vec![false; sig_def.ir_sig.params.len()];
     let mut ir_idx: usize = match &fn_abi.ret.mode {
-        PassMode::Ignore => 0,
+        PassMode::Ignore | PassMode::Pair(_, _) => 0,
         #[cfg(wz_rustc_1_101_plus)]
         PassMode::IndirectUnsized { .. } => 0,
         PassMode::Indirect { .. } => 1,
-        PassMode::Direct(_) | PassMode::Cast { .. } | PassMode::Pair(..) => usize::from(sig_def.synthetic_sret),
+        PassMode::Direct(_) | PassMode::Cast { .. } => usize::from(sig_def.synthetic_sret),
     };
     let ptr_bytes = cx.target.pointer_bytes() as u32;
     let mark = |blocked: &mut [bool], idx: usize, flag: bool| {

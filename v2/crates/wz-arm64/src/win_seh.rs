@@ -180,9 +180,6 @@ pub(crate) fn compile_seh_function(
     o0_scratch: &mut O0Scratch,
     asm_scratch: &mut AsmScratch,
 ) -> Result<(CompiledFunction, OutlineFuncMeta, Vec<OutlinedFunction>), CodegenError> {
-    if orig_func.sig.calling_conv == wz_target::CallingConv::PreserveNone {
-        return Err(CodegenError::unsupported("`preserve_none` function with SEH funclets"));
-    }
     let mut func = orig_func.clone();
     let os = mi.m.target.os;
     let is_o0 =
@@ -246,7 +243,7 @@ pub(crate) fn compile_seh_function(
             | wz_target::CallingConv::Cold
             | wz_target::CallingConv::PreserveAll
     ) {
-        crate::cached_prepared_env_for_cc(&mi.m.target, func.sig.calling_conv)?
+        crate::cached_prepared_env_for_cc(os, func.sig.calling_conv)?
     } else {
         env
     };

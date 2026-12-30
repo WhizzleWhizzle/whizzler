@@ -228,74 +228,6 @@ impl SymbolResolver for DriverResolver<'_> {
     }
 }
 
-/// Whether an instruction names a label with no code after it. Taking its address is allowed.
-fn jumps_to_the_end(events: &[FnEvent]) -> bool {
-    let code_end = events
-        .iter()
-        .rposition(|event| matches!(event, FnEvent::Instruction { .. } | FnEvent::RawBytes(_)))
-        .map_or(0, |last| last + 1);
-    let trailing: Vec<(String, usize)> = events[code_end..]
-        .iter()
-        .filter_map(|event| match event {
-            FnEvent::NumericLabel(number) => {
-                let since = events[..code_end]
-                    .iter()
-                    .rposition(|event| matches!(event, FnEvent::NumericLabel(other) if other == number));
-                Some((format!("{number}f"), since.map_or(0, |index| index + 1)))
-            }
-            FnEvent::LocalLabel(name) => Some((name.clone(), 0)),
-            _ => None,
-        })
-        .collect();
-    trailing.iter().any(|(label, since)| {
-        events[*since..code_end].iter().any(|event| match event {
-            FnEvent::Instruction { mnemonic, operands, .. } => {
-                !matches!(mnemonic.to_ascii_lowercase().as_str(), "adr" | "lea" | "leaq")
-                    && operands
-                        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')))
-                        .any(|word| word == label)
-            }
-            _ => false,
-        })
-    })
-}
-
-fn has_open_cfi_proc(events: &[FnEvent]) -> bool {
-    events
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            FnEvent::Cfi(CfiDirective::StartProc { .. }) => Some(true),
-            FnEvent::Cfi(CfiDirective::EndProc) => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
-}
-
-/// Ends a function where another entry point follows, and returns what the next one starts with.
-/// Both become symbols of their own, so the first must not run on into the second.
-fn split_at_alt_entry(events: &mut Vec<FnEvent>) -> Result<Vec<FnEvent>, AsmError> {
-    let leaves = events.iter().rev().find_map(|event| match event {
-        FnEvent::Instruction { mnemonic, .. } => Some(matches!(
-            mnemonic.to_ascii_lowercase().as_str(),
-            "b" | "br" | "ret" | "brk" | "jmp" | "ud2"
-        )),
-        FnEvent::RawBytes(_) => Some(false),
-        _ => None,
-    });
-    if leaves == Some(false) {
-        return Err(AsmError::unsupported("`.alt_entry` that the code before it runs into"));
-    }
-    if jumps_to_the_end(events) {
-        return Err(AsmError::unsupported("`.alt_entry` that the code before it jumps to"));
-    }
-    if !has_open_cfi_proc(events) {
-        return Ok(Vec::new());
-    }
-    events.push(FnEvent::Cfi(CfiDirective::EndProc));
-    Ok(vec![FnEvent::Cfi(CfiDirective::StartProc { simple: false })])
-}
-
 fn is_local_label_name(name: &str, obj_fmt: ObjectFormat) -> bool {
     name.starts_with(".L")
         || (obj_fmt == ObjectFormat::MachO && (name.starts_with("LBB") || name.starts_with("Ltmp")))
@@ -491,11 +423,6 @@ pub fn assemble_global_asm(
                     {
                         cur.events.push(FnEvent::LocalLabel(head.to_owned()));
                     } else {
-                        if let Some(cur) = current_func.as_mut()
-                            && has_open_cfi_proc(&cur.events)
-                        {
-                            pending_fn_events.append(&mut split_at_alt_entry(&mut cur.events)?);
-                        }
                         finish_items(
                             &mut current_func,
                             &mut current_data,
@@ -762,11 +689,6 @@ pub fn assemble_global_asm(
                 ".no_dead_strip" => {
                     for sym in parse_symbol_list(&dir, arg)? {
                         retained_syms.insert(sym);
-                    }
-                }
-                ".alt_entry" => {
-                    if let Some(cur) = current_func.as_mut() {
-                        pending_fn_events = split_at_alt_entry(&mut cur.events)?;
                     }
                 }
                 ".comm" | ".lcomm" => {

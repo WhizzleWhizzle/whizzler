@@ -29,7 +29,7 @@ pub(super) struct ParsedArm64Clobbers {
 
 pub(super) fn parse_arm64_clobbers(
     clobbers: &[String],
-    x18_free: bool,
+    os: Os,
     call_clobbers: PRegSet,
     err_ctx: &str,
 ) -> Result<ParsedArm64Clobbers, CodegenError> {
@@ -57,7 +57,7 @@ pub(super) fn parse_arm64_clobbers(
             }
             other => {
                 if let Some((n, _)) = parse_gpr_reg_name(other) {
-                    if is_allocatable_gpr(n, x18_free) {
+                    if is_allocatable_gpr(n, os) {
                         let p = px(n);
                         clobber_set.insert(p);
                         if is_early {
@@ -121,7 +121,7 @@ pub(super) fn parse_arm64_clobbers(
 /// register references (outside `${...}` placeholders, comments, and directives)
 /// so `wz-regalloc` reserves them via `EarlyClobber` guards when they are not
 /// already bound as explicit fixed operands.
-pub(super) fn collect_template_literal_regs(template: &str, x18_free: bool) -> (PRegSet, PRegSet) {
+pub(super) fn collect_template_literal_regs(template: &str, os: Os) -> (PRegSet, PRegSet) {
     let mut gprs = PRegSet::empty();
     let mut vecs = PRegSet::empty();
     let Ok(cleaned) = super::strip_asm_comments(template) else {
@@ -140,13 +140,13 @@ pub(super) fn collect_template_literal_regs(template: &str, x18_free: bool) -> (
         let Some((_, rest)) = stmt.split_once(|c: char| c.is_ascii_whitespace()) else {
             continue;
         };
-        scan_operand_tokens_for_regs(rest, x18_free, &mut gprs, &mut vecs);
+        scan_operand_tokens_for_regs(rest, os, &mut gprs, &mut vecs);
     }
 
     (gprs, vecs)
 }
 
-fn scan_operand_tokens_for_regs(s: &str, x18_free: bool, gprs: &mut PRegSet, vecs: &mut PRegSet) {
+fn scan_operand_tokens_for_regs(s: &str, os: Os, gprs: &mut PRegSet, vecs: &mut PRegSet) {
     // Strip `${...}` placeholders before scanning tokens.
     let bytes = s.as_bytes();
     let mut stripped = String::with_capacity(s.len());
@@ -189,7 +189,7 @@ fn scan_operand_tokens_for_regs(s: &str, x18_free: bool, gprs: &mut PRegSet, vec
         }
         let head = t.split_once('.').map_or(t, |(h, _)| h).to_ascii_lowercase();
         if let Some((n, _)) = parse_gpr_reg_name(&head) {
-            if is_allocatable_gpr(n, x18_free) {
+            if is_allocatable_gpr(n, os) {
                 gprs.insert(px(n));
             }
         } else if let Some((n, _)) = parse_vec_reg_name(&head) {
@@ -218,7 +218,7 @@ fn vec_reg_index(tok: &str) -> Option<u8> {
 pub(super) fn append_early_clobber_guards(
     vc: &mut crate::vcode::VCode,
     o: &mut OpList,
-    x18_free: bool,
+    os: Os,
     early_gprs: PRegSet,
     early_vecs: PRegSet,
     literal_gprs: PRegSet,
@@ -228,7 +228,7 @@ pub(super) fn append_early_clobber_guards(
 ) {
     let guard_gprs = early_gprs.union(literal_gprs);
     for n in 0..=28u8 {
-        if !is_allocatable_gpr(n, x18_free) {
+        if !is_allocatable_gpr(n, os) {
             continue;
         }
         let p = px(n);

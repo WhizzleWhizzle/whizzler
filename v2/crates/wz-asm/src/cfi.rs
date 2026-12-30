@@ -28,7 +28,6 @@ pub enum CfiDirective {
     Register { reg: u16, target_reg: u16 },
     Escape(Vec<u8>),
     NegateRaState,
-    SignalFrame,
     Personality { encoding: u8, sym: String },
     Lsda { encoding: u8, sym: String },
     Sections(String),
@@ -136,7 +135,6 @@ pub fn parse_cfi_directive(
             Ok(CfiDirective::Escape(bytes))
         }
         ".cfi_negate_ra_state" => Ok(CfiDirective::NegateRaState),
-        ".cfi_signal_frame" => Ok(CfiDirective::SignalFrame),
         ".cfi_personality" => {
             if parts.len() != 2 {
                 return Err(AsmError::new("`.cfi_personality` expects `encoding, sym`"));
@@ -293,7 +291,6 @@ impl CfiBuilder {
                     }
                     CfiDirective::Escape(bytes) => self.ops.push(CfiOp::Escape(bytes.clone())),
                     CfiDirective::NegateRaState => self.ops.push(CfiOp::NegateRaState),
-                    CfiDirective::SignalFrame => self.ops.push(CfiOp::SignalFrame),
                     CfiDirective::Personality { sym, .. } => {
                         self.personality = Some(sym.clone());
                     }

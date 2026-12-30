@@ -412,9 +412,6 @@ impl Lower<'_> {
         let size = sz(bits);
         let ra = self.reg(a)?;
         let r = match op {
-            Opcode::Add if self.is_carry_free_logic_imm(a, b, size) => {
-                self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?
-            }
             Opcode::Add => {
                 let t = self.addsub(AddSubOp::Add, size, ra, b)?;
                 if self.is_low_bits_only(res) {
@@ -1635,9 +1632,6 @@ impl Lower<'_> {
             && self.try_upgrade_last_addsub_to_flag_setting(bb, a, bits)
         {
             return Ok(pred_cond(pred));
-        }
-        if let Some(cond) = self.offset_range_flags(bb, pred, a, b, bits)? {
-            return Ok(cond);
         }
         let signed = matches!(pred, ICmpPred::Slt | ICmpPred::Sle | ICmpPred::Sgt | ICmpPred::Sge);
         let allow_cmn = signed || (matches!(pred, ICmpPred::Eq | ICmpPred::Ne) && matches!(bits, 32 | 64));
@@ -3876,9 +3870,25 @@ impl Lower<'_> {
         try_match(a, b).or_else(|| try_match(b, a))
     }
 
+    /// Returns `(min_k, span, mask)` for a non-contiguous constant [`OrBitmaskMatch`],
+    /// shifting `mask << min_k` so `min_k == 0` whenever the shifted span stays within
+    /// `0..=63` without overflowing `u64` (eliminating `sub diff, x, #min_k`).
+    pub(crate) fn normalize_or_bitmask(bm: &OrBitmaskMatch) -> (u64, u64, u64) {
+        if bm.mask_reg.is_none()
+            && bm.min_k > 0
+            && bm.min_k < 64
+            && bm.span < 64
+            && let Some(shifted_span) = bm.min_k.checked_add(bm.span)
+            && shifted_span <= 63
+            && (bm.mask >> (64 - bm.min_k)) == 0
+        {
+            (0, shifted_span, bm.mask << bm.min_k)
+        } else {
+            (bm.min_k, bm.span, bm.mask)
+        }
+    }
+
     /// Emits branchless range-checked 64-bit bitmask flags for [`OrBitmaskMatch`].
-    ///
-    /// - A constant range and one value up to 31 beside it: see [`Self::emit_range_and_single`].
     ///
     /// - Contiguous constant range (`mask == full_span_mask`):
     ///   `diff = x - min_k; cmp diff, #span` -> `Cond::Lo` (`exclusive_span`) / `Cond::Ls`.
@@ -3891,10 +3901,14 @@ impl Lower<'_> {
         let rx = self.reg(bm.x)?;
         let size = sz(bm.bits);
         let cmp_cond = if bm.exclusive_span { Cond::Lo } else { Cond::Ls };
-        if let Some(set) = bm.range_and_single() {
-            return Ok(self.emit_range_and_single(rx, size, set));
-        }
-        let is_full_span = bm.is_full_span();
+        let is_full_span = bm.mask_reg.is_none() && {
+            let full_span_mask = if bm.exclusive_span {
+                u64::MAX >> (64 - bm.span)
+            } else {
+                u64::MAX >> (63 - bm.span)
+            };
+            bm.mask == full_span_mask
+        };
         let (eff_min_k, eff_span, eff_mask) = if is_full_span {
             (bm.min_k, bm.span, bm.mask)
         } else {
