@@ -8,6 +8,8 @@ use wz_target::OptLevel;
 
 use crate::{CodegenError, FxHashMap};
 
+mod dispatch;
+
 // In a nested traversal, prefer the off-diagonal path when the inner
 // induction variable is compared to an outer phi. Require one outer
 // element per step, including strides folded into the IV by strength reduction.
@@ -614,6 +616,14 @@ pub fn build_with_opt_and_scratch(
 
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
     scratch.edge_weights.clear();
+    let dispatch_paths = dispatch::DispatchPaths::find(f, &out.blocks);
+    if let Some(paths) = &dispatch_paths {
+        for from in 0..mcount {
+            if let Some((to, weight)) = paths.jump_weight(&out.blocks, from) {
+                scratch.edge_weights.insert((from as u32, to), weight);
+            }
+        }
+    }
     for b in 0..n {
         if !scratch.reach[b] {
             continue;
@@ -632,10 +642,12 @@ pub fn build_with_opt_and_scratch(
                 let em = scratch.order[scratch.edge_node[&(b as u32, ops[2])]];
                 if tm != em {
                     if let Some((tw, fw)) = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
-                        if out.blocks[u as usize].loop_depth >= 2 {
-                            counter_edge_weights(f, bb, ops[0])
-                        } else {
-                            None
+                        match out.blocks[u as usize].loop_depth {
+                            0 => dispatch_paths
+                                .as_ref()
+                                .and_then(|paths| paths.branch_weights(&out.blocks, tm, em)),
+                            1 => None,
+                            _ => counter_edge_weights(f, bb, ops[0]),
                         }
                     }) {
                         scratch.edge_weights.insert((u, tm), tw);
