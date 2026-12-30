@@ -743,6 +743,11 @@ mod tests {
         assert_eq!(lto_mapping(LtoSetting::Unset, false, true), Some("auto"));
         assert_eq!(lto_mapping(LtoSetting::Unset, false, false), None);
         assert_eq!(lto_mapping(LtoSetting::Off, true, true), None);
+        assert!(user_lto_is_active(Some("local")));
+        assert!(user_lto_is_active(Some("thin")));
+        assert!(!user_lto_is_active(Some("off")));
+        assert!(!user_lto_is_active(Some("0")));
+        assert!(!user_lto_is_active(None));
     }
 
     #[test]
