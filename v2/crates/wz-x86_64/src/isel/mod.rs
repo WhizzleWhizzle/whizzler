@@ -411,6 +411,7 @@ pub(crate) fn lower_function_with_cfg(
     };
 
     let mut vcode = VCode::new();
+    vcode.ret_pop = func_abi.callee_pop_bytes as u16;
     let total_uses = count_value_uses(func, &cfg);
     let mem_only_ptr_offsets = compute_mem_only_ptr_offsets(func, &cfg);
     let val_reps = allocate_value_reps(func, &cfg, features, &mut vcode, !is_seh_funclet, &total_uses)
@@ -2554,7 +2555,7 @@ impl<'a> LowerCtx<'a> {
         call_ops.push(Operand::CallClobberSet(layout.clobbers));
         let sym = self.mi.helper_sym(helper_name);
         self.vcode
-            .push_inst(MKind::CallDirect { sym, cc }, &call_ops);
+            .push_inst(MKind::CallDirect { sym, cc, pop: 0 }, &call_ops);
         Ok(())
     }
 
@@ -2637,23 +2638,21 @@ impl<'a> LowerCtx<'a> {
         let _ = (is_extern, touches_wide_avx);
 
         let cc = sig.calling_conv;
+        let pop = layout.callee_pop_bytes;
         let inst_id = match (direct_sym, invoke_targets) {
             (Some(sym), Some((normal, unwind))) => self.vcode.push_inst(
                 MKind::InvokeDirect {
-                    sym,
-                    cc,
-                    normal,
-                    unwind,
+                    sym, cc, pop, normal, unwind,
                 },
                 &call_ops,
             ),
             (None, Some((normal, unwind))) => self
                 .vcode
-                .push_inst(MKind::InvokeIndirect { cc, normal, unwind }, &call_ops),
+                .push_inst(MKind::InvokeIndirect { cc, pop, normal, unwind }, &call_ops),
             (Some(sym), None) => self
                 .vcode
-                .push_inst(MKind::CallDirect { sym, cc }, &call_ops),
-            (None, None) => self.vcode.push_inst(MKind::CallIndirect { cc }, &call_ops),
+                .push_inst(MKind::CallDirect { sym, cc, pop }, &call_ops),
+            (None, None) => self.vcode.push_inst(MKind::CallIndirect { cc, pop }, &call_ops),
         };
         if let Some(off) = implicit_f128_sret_off
             && result.is_valid()

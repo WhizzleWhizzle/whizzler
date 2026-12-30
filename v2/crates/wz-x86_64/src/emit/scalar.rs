@@ -33,7 +33,7 @@ use crate::vcode::{
 
 use super::{
     EmitConfig, EmitCtx, PendingSwCfiEvent, emit_epilogue, emit_epilogue_teardown, emit_lea_sym,
-    emit_mov_imm_gpr, emit_reg_move, emit_slot_addr_into, emit_vec_load_unaligned, emit_vec_move,
+    emit_mov_imm_gpr, emit_reg_move, reclaim_popped_args, emit_slot_addr_into, emit_vec_load_unaligned, emit_vec_move,
     emit_vec_zero,
     emit_vec_store_unaligned, gpr_op, reg_of, resolve_vaddr, vec_op,
 };
@@ -257,7 +257,7 @@ pub(super) fn emit_scalar_inst(
         MKind::VaStart => super::variadic::emit_va_start(asm, ctx, inst),
 
         // --- Calls & Control-Flow Terminators ---
-        MKind::CallDirect { sym, cc: _ } => {
+        MKind::CallDirect { sym, cc: _, pop } => {
             emit_call_vzeroupper_if_needed(asm, ctx, inst);
             if let Some(eh_state) = invoke_state {
                 let start_lbl = asm.create_label();
@@ -272,9 +272,9 @@ pub(super) fn emit_scalar_inst(
             } else {
                 asm.call_sym(*sym);
             }
-            Ok(())
+            reclaim_popped_args(asm, *pop)
         }
-        MKind::CallIndirect { cc: _ } => {
+        MKind::CallIndirect { cc: _, pop } => {
             let callee = use_gpr(ctx, inst, 0)?;
             emit_call_vzeroupper_if_needed(asm, ctx, inst);
             if let Some(eh_state) = invoke_state {
@@ -288,11 +288,11 @@ pub(super) fn emit_scalar_inst(
             } else {
                 asm.call_reg(callee);
             }
-            Ok(())
+            reclaim_popped_args(asm, *pop)
         }
         MKind::InvokeDirect {
             sym,
-            cc: _,
+            cc: _, pop,
             normal,
             unwind: _,
         } => {
@@ -311,14 +311,14 @@ pub(super) fn emit_scalar_inst(
             if let Some((uw_ir, uw_m)) = itanium_invoke {
                 itanium_sites.push((start_lbl, end_lbl, uw_ir, uw_m));
             }
+            reclaim_popped_args(asm, *pop)?;
             if Some(*normal) != next_block {
-                let lbl = block_label(ctx.block_labels, *normal)?;
-                asm.jmp_label(lbl);
+                asm.jmp_label(block_label(ctx.block_labels, *normal)?);
             }
             Ok(())
         }
         MKind::InvokeIndirect {
-            cc: _,
+            cc: _, pop,
             normal,
             unwind: _,
         } => {
@@ -338,9 +338,9 @@ pub(super) fn emit_scalar_inst(
             if let Some((uw_ir, uw_m)) = itanium_invoke {
                 itanium_sites.push((start_lbl, end_lbl, uw_ir, uw_m));
             }
+            reclaim_popped_args(asm, *pop)?;
             if Some(*normal) != next_block {
-                let lbl = block_label(ctx.block_labels, *normal)?;
-                asm.jmp_label(lbl);
+                asm.jmp_label(block_label(ctx.block_labels, *normal)?);
             }
             Ok(())
         }
@@ -414,14 +414,14 @@ pub(super) fn emit_scalar_inst(
                 {
                     asm.vzeroupper();
                 }
-                asm.ret();
+                super::emit_ret(asm, ctx.vcode);
                 Ok(())
             } else if emit_sw_epilogue_cfi {
                 emit_epilogue_teardown(asm, ctx.vcode, ctx.frame, ctx.cfg, false)?;
                 let enter_lbl = asm.create_marker_label();
                 asm.bind_label(enter_lbl);
                 pending_sw_cfi.push(PendingSwCfiEvent::EnterEntryState { label: enter_lbl });
-                asm.ret();
+                super::emit_ret(asm, ctx.vcode);
                 let leave_lbl = asm.create_marker_label();
                 asm.bind_label(leave_lbl);
                 pending_sw_cfi.push(PendingSwCfiEvent::LeaveEntryState { label: leave_lbl });

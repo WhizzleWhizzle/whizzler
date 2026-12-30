@@ -799,20 +799,22 @@ pub enum MKind {
     VaStart,
 
     // --- Calls & Control-Flow Terminators ---
-    /// Direct function call (`call sym`); operands carry fixed arg uses, fixed result defs, and `CallClobberSet`.
-    CallDirect { sym: SymRef, cc: CallingConv },
+    /// Direct function call (`call sym`, whose callee releases `pop` argument bytes); operands carry fixed arg uses, fixed result defs, and `CallClobberSet`.
+    CallDirect { sym: SymRef, cc: CallingConv, pop: u32 },
     /// Indirect function call (`call r`); operands carry callee use, fixed arg uses, fixed result defs, and `CallClobberSet`.
-    CallIndirect { cc: CallingConv },
+    CallIndirect { cc: CallingConv, pop: u32 },
     /// Unwinding direct call terminator (no Defs; results defined by `FixedDefs` at head of `normal`).
     InvokeDirect {
         sym: SymRef,
         cc: CallingConv,
+        pop: u32,
         normal: MBlock,
         unwind: MBlock,
     },
     /// Unwinding indirect call terminator (no Defs; results defined by `FixedDefs` at head of `normal`).
     InvokeIndirect {
         cc: CallingConv,
+        pop: u32,
         normal: MBlock,
         unwind: MBlock,
     },
@@ -1216,6 +1218,8 @@ pub struct VCode {
     /// Whether any instruction in this function touches 256-bit `ymm` or 512-bit `zmm` state
     /// (controls `vzeroupper` transition hygiene).
     pub uses_wide_avx: bool,
+    /// Argument bytes every `Ret` releases (`CallingConv::Tail`).
+    pub ret_pop: u16,
     /// For Win64 MSVC SEH parent functions: maps each lowered IR `Invoke` call instruction
     /// (`CallDirect`/`CallIndirect`/`InvokeDirect`/`InvokeIndirect`) to its MSVC EH state.
     pub seh_invoke_states: Vec<(Inst, i32)>,
@@ -1822,6 +1826,7 @@ mod tests {
             MKind::CallDirect {
                 sym: SymRef(0),
                 cc,
+                pop: 0,
             },
             &[
                 use_fixed(v_a, arg0),
