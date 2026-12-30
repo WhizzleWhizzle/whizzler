@@ -6,7 +6,7 @@
 use wz_ir::{BlockId, ConstData, Function, ICmpPred, Opcode, ValueFlags, ValueId};
 use wz_target::OptLevel;
 
-use crate::{CodegenError, FxHashMap};
+use crate::{CodegenError, FxHashMap, detours};
 
 mod cold_layout;
 mod dispatch;
@@ -615,6 +615,12 @@ pub fn build_with_opt_and_scratch(
         }
     }
 
+    let detours = detours::find(f, &out.blocks, |block| {
+        block
+            .ir
+            .is_some_and(|ir| !scratch.bw_by_ir.contains_key(&ir.raw()))
+    });
+
     // Collect explicit directed edge weights from IR `branch_weights` and `invoke` edges.
     scratch.edge_weights.clear();
     let dispatch_paths = dispatch::DispatchPaths::find(f, &out.blocks);
@@ -654,6 +660,7 @@ pub fn build_with_opt_and_scratch(
                         scratch.edge_weights.insert((u, tm), tw);
                         scratch.edge_weights.insert((u, em), fw);
                     } else if out.blocks[u as usize].loop_depth == 0
+                        && !detours.decides(u)
                         && !out.blocks[tm as usize].succs.contains(&em)
                         && !out.blocks[em as usize].succs.contains(&tm)
                         && let Some((tw, fw)) = static_icmp_branch_weight(f, ops[0])
@@ -907,7 +914,11 @@ pub fn build_with_opt_and_scratch(
         let mut has_unplaced = false;
         for &p in &blocks_ref[s].preds {
             let pi = p as usize;
-            if pi == s || !keep_early[pi] || blocks_ref[pi].cold || blocks_ref[pi].loop_depth != d
+            if pi == s
+                || !keep_early[pi]
+                || blocks_ref[pi].cold
+                || (detours.blocks[pi] && !detours.blocks[s])
+                || blocks_ref[pi].loop_depth != d
             {
                 continue;
             }
@@ -941,8 +952,12 @@ pub fn build_with_opt_and_scratch(
         let has_ready_in_cur_loop = cur_depth > 0
             && (1..mcount)
                 .any(|b| blocks_ref[b].loop_depth >= cur_depth && is_ready(b, &scratch.placed));
-        let has_ready_warm_non_exit = (1..mcount)
-            .any(|b| is_ready(b, &scratch.placed) && !blocks_ref[b].cold && !is_ret_exit(b));
+        let has_ready_warm_non_exit = (1..mcount).any(|b| {
+            is_ready(b, &scratch.placed)
+                && !blocks_ref[b].cold
+                && !detours.blocks[b]
+                && !is_ret_exit(b)
+        });
 
         // 1. Try to extend the current hot trace through a ready successor of `cur`,
         //    deferring non-loop `ret` exit blocks while warm non-exit work remains and
@@ -967,6 +982,13 @@ pub fn build_with_opt_and_scratch(
                     && blocks_ref[s].succs.len() == 1
                     && blocks_ref[s].succs[0] != cur as u32
                     && blocks_ref[cur].succs.contains(&blocks_ref[s].succs[0]);
+                let waits_for_merge = w == 0
+                    && cur_depth == 0
+                    && blocks_ref[s].ir.is_none()
+                    && blocks_ref[s].succs.iter().any(|&t| {
+                        scratch.placed[t as usize]
+                            || is_deferred_merge(t as usize, s, &scratch.placed)
+                    });
                 // For unweighted in-loop branches, keep the direct latch inline ahead of
                 // nested-loop, call, or loop-exit detours so the hot path stays 1 taken branch.
                 let in_loop_unweighted = w == 0 && in_loop;
@@ -990,8 +1012,12 @@ pub fn build_with_opt_and_scratch(
                     !loop_detour,
                     blocks_ref[s].loop_depth,
                     loop_latch,
-                    is_triangle_arm,
-                    std::cmp::Reverse(s),
+                    (
+                        !detours.avoids(cur as u32, s as u32),
+                        !waits_for_merge,
+                        is_triangle_arm,
+                        std::cmp::Reverse(s),
+                    ),
                 )
             })
             .filter(|&s| {
@@ -1057,6 +1083,7 @@ pub fn build_with_opt_and_scratch(
                         !defer_merge,
                         !is_leaf_exit(b),
                         blocks_ref[b].loop_depth,
+                        !detours.blocks[b],
                         std::cmp::Reverse(b),
                     )
                 })
