@@ -125,3 +125,31 @@ fn a_long_optional_arm_moves_out_of_line() {
     let [entry, arm, join] = optional_arm(|fb, _| work(fb, 12));
     assert!(entry < join && join < arm);
 }
+
+#[test]
+fn tests_that_give_up_leave_the_path_that_finishes_in_line() {
+    let [entry, first_fails, second, second_fails, done, fallback] = layout(
+        |fb, [entry, first_fails, second, second_fails, done, fallback], _| {
+            fb.switch_to_block(entry);
+            branch_when_below(fb, 40, second, first_fails);
+            fb.switch_to_block(first_fails);
+            work(fb, 1);
+            fb.jump(fallback);
+            fb.switch_to_block(second);
+            work(fb, 1);
+            branch_when_below(fb, 20, second_fails, done);
+            fb.switch_to_block(second_fails);
+            fb.jump(fallback);
+            fb.switch_to_block(done);
+            work(fb, 12);
+            dispatch(fb);
+            fb.switch_to_block(fallback);
+            work(fb, 1);
+            dispatch(fb);
+        },
+    );
+    assert!(entry < second && second < done, "{entry} {second} {done}");
+    for later in [first_fails, second_fails, fallback] {
+        assert!(done < later, "{done} {later}");
+    }
+}

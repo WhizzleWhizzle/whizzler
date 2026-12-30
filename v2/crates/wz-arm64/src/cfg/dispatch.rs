@@ -16,6 +16,7 @@ pub(super) struct DispatchPaths {
     to_dispatch: Vec<u32>,
     returns: Vec<bool>,
     calls: Vec<bool>,
+    dispatches: Vec<bool>,
 }
 
 fn dispatches(f: &Function, bb: BlockId) -> bool {
@@ -81,6 +82,10 @@ impl DispatchPaths {
         let mut paths = Self {
             cost,
             to_dispatch: Vec::new(),
+            dispatches: blocks
+                .iter()
+                .map(|b| b.ir.is_some_and(|ir| dispatches(f, ir)))
+                .collect(),
             returns: blocks
                 .iter()
                 .map(|b| b.ir.is_some_and(|ir| returns(f, ir)))
@@ -95,8 +100,7 @@ impl DispatchPaths {
                 })
                 .collect(),
         };
-        paths.to_dispatch =
-            paths.costs_to(blocks, |b| blocks[b].ir.is_some_and(|ir| dispatches(f, ir)));
+        paths.to_dispatch = paths.costs_to(blocks, |b| paths.dispatches[b]);
         Some(paths)
     }
 
@@ -137,11 +141,50 @@ impl DispatchPaths {
         false
     }
 
+    /// Whether `arm` only leads to a place that other tests give up to as well, although `other`
+    /// can dispatch without it.
+    fn gives_up(&self, blocks: &[MBlockInfo], arm: u32, other: u32) -> bool {
+        let mut fallback = arm;
+        while blocks[fallback as usize].preds.len() == 1 {
+            let &[next] = blocks[fallback as usize].succs.as_slice() else {
+                return false;
+            };
+            fallback = next;
+        }
+        if fallback == other || self.to_dispatch[fallback as usize] == UNREACHED {
+            return false;
+        }
+        let mut seen = vec![false; blocks.len()];
+        seen[fallback as usize] = true;
+        seen[other as usize] = true;
+        let mut work = vec![other as usize];
+        while let Some(b) = work.pop() {
+            if self.dispatches[b] {
+                return true;
+            }
+            for &s in &blocks[b].succs {
+                let s = s as usize;
+                if !blocks[s].cold && !std::mem::replace(&mut seen[s], true) {
+                    work.push(s);
+                }
+            }
+        }
+        false
+    }
+
     fn prefers_then(&self, blocks: &[MBlockInfo], then: u32, other: u32) -> Option<bool> {
         let then = landing(blocks, &self.cost, then);
         let other = landing(blocks, &self.cost, other);
         if then == other {
             return None;
+        }
+        match (
+            self.gives_up(blocks, then, other),
+            self.gives_up(blocks, other, then),
+        ) {
+            (true, false) => return Some(false),
+            (false, true) => return Some(true),
+            _ => {}
         }
         let to_then = self.costs_to(blocks, |b| b == then as usize);
         let to_other = self.costs_to(blocks, |b| b == other as usize);

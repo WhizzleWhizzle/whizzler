@@ -3,7 +3,7 @@
 //! irreducible control flow (retreating edges whose target does not dominate the
 //! source simply do not form a loop).
 
-use wz_ir::{BlockId, ConstData, Function, ICmpPred, Opcode, ValueFlags, ValueId};
+use wz_ir::{BlockId, ConstData, Function, ICmpPred, Opcode, TypeId, ValueFlags, ValueId};
 use wz_target::OptLevel;
 
 use crate::{CodegenError, FxHashMap, detours};
@@ -143,6 +143,31 @@ fn static_icmp_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32, u32)> 
         (ICmpPred::Ne, 0, 64) => Some((63, 37)),
         (ICmpPred::Ult, 0x7ff..=u64::MAX, 32 | 64) => Some((63, 37)),
         (ICmpPred::Uge, 0x7ff..=u64::MAX, 32 | 64) => Some((37, 63)),
+        _ => None,
+    }
+}
+
+/// A pointer that is compared with null usually points somewhere.
+fn pointer_branch_weight(f: &Function, cond_raw: u32) -> Option<(u32, u32)> {
+    let definition = |v: ValueId| {
+        let meta = f.value_meta(v)?;
+        (!meta.flags.contains(ValueFlags::IS_PARAM)).then(|| f.insts[meta.def as usize])
+    };
+    let test = definition(ValueId::new(cond_raw))?;
+    if test.op != Opcode::ICmp {
+        return None;
+    }
+    let &[pointer, null] = f.inst_raw_operands(&test) else {
+        return None;
+    };
+    if f.value_type(ValueId::new(pointer)) != Some(TypeId::PTR)
+        || definition(ValueId::new(null))?.op != Opcode::ConstZero
+    {
+        return None;
+    }
+    match ICmpPred::from_u16(test.aux)? {
+        ICmpPred::Eq => Some((24, 40)),
+        ICmpPred::Ne => Some((40, 24)),
         _ => None,
     }
 }
@@ -650,9 +675,10 @@ pub fn build_with_opt_and_scratch(
                 if tm != em {
                     if let Some((tw, fw)) = scratch.bw_by_ir.get(&bb.raw()).copied().or_else(|| {
                         match out.blocks[u as usize].loop_depth {
-                            0 => dispatch_paths
-                                .as_ref()
-                                .and_then(|paths| paths.branch_weights(&out.blocks, tm, em)),
+                            0 => dispatch_paths.as_ref().and_then(|paths| {
+                                pointer_branch_weight(f, ops[0])
+                                    .or_else(|| paths.branch_weights(&out.blocks, tm, em))
+                            }),
                             1 => None,
                             _ => counter_edge_weights(f, bb, ops[0]),
                         }
