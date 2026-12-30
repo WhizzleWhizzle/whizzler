@@ -7,6 +7,8 @@
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 mod apple_shim;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal_tscc;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -657,6 +659,7 @@ mod unix {
     };
 
     const ENV_CC_CCACHE: &str = "__WHIZZLER_CC_CCACHE";
+    const ENV_CC_OBJDIR: &str = "__WHIZZLER_CC_OBJDIR";
     const ENV_SDKROOT: &str = "SDKROOT";
 
     pub fn run(argv0: OsString, args: Vec<OsString>) -> ! {
@@ -668,9 +671,18 @@ mod unix {
         }
 
         let ccache_env = std::env::var_os(ENV_CC_CCACHE).filter(|v| !v.is_empty());
+        let has_objdir = std::env::var_os(ENV_CC_OBJDIR).is_some_and(|v| !v.is_empty());
 
-        // Fast bypass path (probes, links, non-`-c`, uncacheable flags).
-        if should_bypass_cache_for_driver(&driver, &args, ccache_env.is_some()) {
+        // Direct Apple Silicon Metal tree-sitter fast path when running uncached (`--uncached`).
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if !has_objdir && ccache_env.is_none() && crate::metal_tscc::try_direct_metal_tscc(&driver, &args) {
+            std::process::exit(0);
+        }
+
+        // Fast bypass path (probes, links, non-`-c`, uncacheable flags, or uncached miss).
+        if (!has_objdir && ccache_env.is_none())
+            || should_bypass_cache_for_driver(&driver, &args, ccache_env.is_some())
+        {
             let (real, path_override) = resolve_real_and_path(&driver, &me);
             #[cfg(target_os = "macos")]
             let (real, sdkroot_override, exec_args) = if is_apple_cc_shim(&driver, &real) {
@@ -696,6 +708,17 @@ mod unix {
             };
             #[cfg(not(target_os = "macos"))]
             let (sdkroot_override, exec_args): (Option<OsString>, Vec<OsString>) = (None, args);
+
+            // Helix-style `-shared ... parser.c -o grammar.so` Metal GPU fast path.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(code) = crate::metal_tscc::try_shared_metal_tscc(
+                &real,
+                &exec_args,
+                path_override.as_deref(),
+                sdkroot_override.as_deref(),
+            ) {
+                std::process::exit(code);
+            }
 
             exec_program(&real, &[], &exec_args, path_override.as_deref(), sdkroot_override.as_deref());
         }

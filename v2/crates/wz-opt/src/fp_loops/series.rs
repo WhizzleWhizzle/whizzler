@@ -227,7 +227,7 @@ fn companion(
     Some(setup)
 }
 
-fn combine(f: &mut Function, root: Series, others: Vec<(Series, Vec<InstId>)>) {
+fn combine(f: &mut Function, root: Series, others: Vec<(Series, Vec<InstId>)>, arch: wz_target::Arch) {
     // Leave the old exit edges in place for live-outs and PHIs. Reusing
     // the first IV lets ordinary CSE share divisor computations without
     // changing rounding or reassociating any of the floating-point sums.
@@ -279,7 +279,7 @@ fn combine(f: &mut Function, root: Series, others: Vec<(Series, Vec<InstId>)>) {
     batch_replace_uses(f, &replace);
     batch_unlink_insts_clean(f, &dead);
     if let Some(lanes) = packed {
-        pair::emit_many(f, &root, lanes);
+        pair::emit_many(f, &root, lanes, arch);
     }
 }
 
@@ -335,10 +335,10 @@ pub(super) fn run(
             others.push((other, setup));
         }
         if !others.is_empty() {
-            combine(f, root, others);
+            combine(f, root, others, cfg.target.target.arch);
             return true;
         }
-        if pair::single(f, &root, &mut counts).is_some() {
+        if pair::single(f, &root, &mut counts, cfg.target.target.arch).is_some() {
             return true;
         }
     }

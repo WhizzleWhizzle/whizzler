@@ -30,7 +30,82 @@ pub(super) fn run(func: &mut Function) -> bool {
     changed |= fold_dom_srem_sdiv_pow2(func);
     changed |= fold_select_neg_sge_zero_dom(func);
     changed |= fold_dom_icmp_branch_const(func);
+    changed |= fold_nested_same_fallback_select(func);
     changed |= reassociate_loop_minmax_and_sink_phi_load(func);
+    changed
+}
+
+/// Flattens `Select(c1, Select(c2, new_val, fb), fb)` into `Select(And(c1, c2), new_val, fb)`
+/// when the inner `Select` is single-use in the same block, sharing `And(c1, c2)` across
+/// sibling selects (cutting nested `cmov` dependency chains in half and exposing the combined
+/// compound predicate `c1 & c2`).
+fn fold_nested_same_fallback_select(func: &mut Function) -> bool {
+    let mut uses: Option<Vec<u32>> = None;
+    let mut dead: Vec<InstId> = Vec::new();
+    let mut changed = false;
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let insts: Vec<InstId> = func.block_insts(bb).collect();
+        let mut and_cache: FxHashMap<(ValueId, ValueId), ValueId> = FxHashMap::default();
+        for &iid in &insts {
+            let inst = func.insts[iid.index()];
+            if inst.op != Opcode::Select || !inst.result.is_valid() {
+                continue;
+            }
+            let ops = func.inst_raw_operands(&inst);
+            if ops.len() < 3 {
+                continue;
+            }
+            let (c1, tv, fb) = (ValueId::new(ops[0]), ValueId::new(ops[1]), ValueId::new(ops[2]));
+            let Some((inner_iid, inner)) = def_inst_id(func, tv) else {
+                continue;
+            };
+            if inner.op != Opcode::Select || func.inst_links[inner_iid.index()].block != bb {
+                continue;
+            }
+            let iops = func.inst_raw_operands(&inner);
+            if iops.len() < 3 {
+                continue;
+            }
+            let (c2, inner_t, inner_f) = (
+                ValueId::new(iops[0]),
+                ValueId::new(iops[1]),
+                ValueId::new(iops[2]),
+            );
+            if inner_f != fb {
+                continue;
+            }
+            let uc = uses.get_or_insert_with(|| value_use_counts(func));
+            if uc.get(tv.index()).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let comb = *and_cache.entry((c1, c2)).or_insert_with(|| {
+                let next_id = func.insts.len() as u32;
+                let res = func.alloc_value(next_id, TypeId::I1, wz_ir::ValueFlags::NONE);
+                let (os, ol) = func.push_operands(&[c1.raw(), c2.raw()]);
+                func.insert_inst_before(
+                    iid,
+                    wz_ir::Inst {
+                        op: Opcode::And,
+                        flags: InstFlags::NONE,
+                        result: res,
+                        ops_start: os,
+                        ops_len: ol,
+                        aux: 0,
+                    },
+                );
+                res
+            });
+            let (os, ol) = func.push_operands(&[comb.raw(), inner_t.raw(), fb.raw()]);
+            func.insts[iid.index()].ops_start = os;
+            func.insts[iid.index()].ops_len = ol;
+            dead.push(inner_iid);
+            changed = true;
+        }
+    }
+    if !dead.is_empty() {
+        batch_unlink_insts_clean(func, &dead);
+    }
     changed
 }
 

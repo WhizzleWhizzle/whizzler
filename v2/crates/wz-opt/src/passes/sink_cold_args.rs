@@ -22,73 +22,121 @@ pub(super) fn sink(
     }
 
     let mut uses_by_val: FxHashMap<ValueId, Vec<InstId>> = FxHashMap::default();
+    let mut phi_uses_by_val: FxHashMap<ValueId, Vec<(InstId, BlockId)>> = FxHashMap::default();
     let mut cold_hits: FxHashMap<ValueId, u32> = FxHashMap::default();
     let mut counts = None;
+    let is_hot_rodata_addr = |f: &Function, m: &Module, v: ValueId| -> bool {
+        let Some(meta) = f.value_meta(v) else { return false };
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return false;
+        }
+        let id = InstId::new(meta.def);
+        let def = f.insts[id.index()];
+        if def.op != Opcode::AddrOfGlobal || def.flags != InstFlags::NONE {
+            return false;
+        }
+        let from = f.inst_links[id.index()].block;
+        if from.is_invalid() || f.blocks[from.index()].cold {
+            return false;
+        }
+        // TLS address calculation may itself call into the runtime.
+        let &[data] = f.inst_raw_operands(&def) else {
+            return false;
+        };
+        m.data_objects
+            .get(data as usize)
+            .is_some_and(|d| d.section == DataSection::Rodata)
+    };
     for (index, block) in f.blocks.iter().enumerate() {
         let bb = BlockId::from_usize(index);
         if !block.cold || block.region.is_valid() || !is_non_eh_block(f, bb) {
             continue;
         }
-        for call in f.block_insts(bb) {
-            let inst = &f.insts[call.index()];
+        for iid in f.block_insts(bb) {
+            let inst = &f.insts[iid.index()];
+            if inst.op == Opcode::Phi {
+                let ops = f.inst_raw_operands(inst);
+                for pair in ops.chunks_exact(2) {
+                    let pred = BlockId::new(pair[0]);
+                    let v = ValueId::new(pair[1]);
+                    if f.blocks[pred.index()].cold
+                        && !f.blocks[pred.index()].region.is_valid()
+                        && is_non_eh_block(f, pred)
+                        && f.blocks[pred.index()].last_inst.is_valid()
+                        && is_hot_rodata_addr(f, m, v)
+                    {
+                        let _ = counts.get_or_insert_with(|| value_use_counts(f));
+                        *cold_hits.entry(v).or_insert(0) += 1;
+                        phi_uses_by_val.entry(v).or_default().push((iid, pred));
+                    }
+                }
+                continue;
+            }
             if !matches!(inst.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall) {
                 continue;
             }
             for_each_inst_value_use(f, inst, |v| {
-                let Some(meta) = f.value_meta(v) else { return };
-                if meta.flags.contains(ValueFlags::IS_PARAM) {
-                    return;
-                }
-                let id = InstId::new(meta.def);
-                let def = f.insts[id.index()];
-                if def.op != Opcode::AddrOfGlobal || def.flags != InstFlags::NONE {
-                    return;
-                }
-                let from = f.inst_links[id.index()].block;
-                if from.is_invalid() || f.blocks[from.index()].cold {
-                    return;
-                }
-                // TLS address calculation may itself call into the runtime.
-                let &[data] = f.inst_raw_operands(&def) else {
-                    return;
-                };
-                if m.data_objects
-                    .get(data as usize)
-                    .is_none_or(|d| d.section != DataSection::Rodata)
-                {
+                if !is_hot_rodata_addr(f, m, v) {
                     return;
                 }
                 let _ = counts.get_or_insert_with(|| value_use_counts(f));
                 *cold_hits.entry(v).or_insert(0) += 1;
                 let list = uses_by_val.entry(v).or_default();
-                if !list.contains(&call) {
-                    list.push(call);
+                if !list.contains(&iid) {
+                    list.push(iid);
                 }
             });
         }
     }
     let Some(counts) = counts else { return changed };
-    let mut candidates: Vec<(ValueId, Vec<InstId>)> = Vec::new();
-    for (v, calls) in uses_by_val {
+    let mut cand_vals: Vec<ValueId> = cold_hits.keys().copied().collect();
+    cand_vals.sort_by_key(|v| v.raw());
+    for v in cand_vals {
         let ch = cold_hits.get(&v).copied().unwrap_or(0);
         let total = counts[v.index()];
-        if ch == total && (2..=32).contains(&total) && calls.len() >= 2 {
+        if ch != total || !(1..=32).contains(&total) {
+            continue;
+        }
+        let calls = uses_by_val.remove(&v).unwrap_or_default();
+        let phis = phi_uses_by_val.remove(&v).unwrap_or_default();
+        if phis.is_empty() {
+            if calls.len() < 2 {
+                continue;
+            }
             let first_bb = f.inst_links[calls[0].index()].block;
-            if calls.iter().any(|&c| f.inst_links[c.index()].block != first_bb) {
-                candidates.push((v, calls));
+            if !calls.iter().any(|&c| f.inst_links[c.index()].block != first_bb) {
+                continue;
             }
         }
-    }
-    candidates.sort_by_key(|(v, _)| v.raw());
-    for (v, calls) in candidates {
         let def_id = InstId::new(f.values[v.index()].def);
         let def_inst = f.insts[def_id.index()];
-        for &call in &calls[1..] {
-            let duplicate = clone_pure_inst_before(f, def_inst, call);
-            let replaced = replace_use_in_inst(f, call, v, duplicate);
-            debug_assert!(replaced);
+        let mut pred_clones: FxHashMap<BlockId, ValueId> = FxHashMap::default();
+        for (phi_iid, pred) in phis {
+            let dup = *pred_clones.entry(pred).or_insert_with(|| {
+                let term = f.blocks[pred.index()].last_inst;
+                clone_pure_inst_before(f, def_inst, term)
+            });
+            let phi_inst = f.insts[phi_iid.index()];
+            let mut new_ops = f.inst_raw_operands(&phi_inst).to_vec();
+            for pair in new_ops.chunks_exact_mut(2) {
+                if pair[0] == pred.raw() && pair[1] == v.raw() {
+                    pair[1] = dup.raw();
+                }
+            }
+            let (os, ol) = f.push_operands(&new_ops);
+            f.insts[phi_iid.index()].ops_start = os;
+            f.insts[phi_iid.index()].ops_len = ol;
         }
-        move_inst_before(f, def_id, calls[0]);
+        if calls.is_empty() {
+            crate::passes::util::unlink_inst_clean(f, def_id);
+        } else {
+            for &call in &calls[1..] {
+                let duplicate = clone_pure_inst_before(f, def_inst, call);
+                let replaced = replace_use_in_inst(f, call, v, duplicate);
+                debug_assert!(replaced);
+            }
+            move_inst_before(f, def_id, calls[0]);
+        }
         changed = true;
     }
     changed

@@ -366,6 +366,26 @@ fn resolve_daemon_source(
     here.join(leaf)
 }
 
+fn resolve_metal_tscc_source(here: &Path) -> Option<PathBuf> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return None;
+    }
+    let beside = here.join("metal-tscc");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    // Source checkout layout: `<repo>/target/<profile>/whizzler` -> `<repo>/tools/metal-tscc/build/metal-tscc`.
+    if here.parent().and_then(Path::file_name).and_then(|n| n.to_str()) == Some("target")
+        && let Some(repo_root) = here.ancestors().nth(2)
+    {
+        let built = repo_root.join("tools/metal-tscc/build/metal-tscc");
+        if built.is_file() {
+            return Some(built);
+        }
+    }
+    None
+}
+
 pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     let here = ctx.self_exe.parent().map(Path::to_path_buf).unwrap_or_else(|| ctx.cwd.clone());
     let absolute = |p: &std::ffi::OsStr| whizzler_depot::absolutise_cli_path(p, &ctx.cwd);
@@ -454,10 +474,23 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     // Pre-flight every destination: nothing is written unless all of them pass.
     let bin_dir = kit_bin_dir(&ctx.home);
     let whizzler_dest = bin_dir.join(exe_leaf("whizzler"));
+    let whizzler_cc_source = {
+        let cand = here.join(exe_leaf("whizzler-cc"));
+        cand.is_file().then_some(cand)
+    };
+    let whizzler_cc_dest = bin_dir.join(exe_leaf("whizzler-cc"));
+    let metal_tscc_source = resolve_metal_tscc_source(&here);
+    let metal_tscc_dest = bin_dir.join("metal-tscc");
     let daemon_dest = installed_whizzlerd(&ctx.home);
     let core_dest = core_lib_path(&ctx.home);
     let core_manifest_dest = core_manifest_path(&ctx.home);
     let mut dests = vec![ctx.home.join(KIT_LOCK_LEAF), whizzler_dest.clone()];
+    if whizzler_cc_source.is_some() {
+        dests.push(whizzler_cc_dest.clone());
+    }
+    if metal_tscc_source.is_some() {
+        dests.push(metal_tscc_dest.clone());
+    }
     if daemon_skip.is_none() {
         dests.push(daemon_dest.clone());
     }
@@ -497,7 +530,25 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
     // them all into place; a staging failure leaves the installed files untouched.
     let mut staged = Staged::default();
     let staging = (|| -> io::Result<()> {
+        let before_whizzler = staged.items.len();
         staged.copy(&ctx.home, &ctx.self_exe, &whizzler_dest, true)?;
+        if let Some((twin, _)) = staged.items.get(before_whizzler) {
+            adhoc_resign(twin);
+        }
+        if let Some(cc_src) = &whizzler_cc_source {
+            let before_cc = staged.items.len();
+            staged.copy(&ctx.home, cc_src, &whizzler_cc_dest, true)?;
+            if let Some((twin, _)) = staged.items.get(before_cc) {
+                adhoc_resign(twin);
+            }
+        }
+        if let Some(mts_src) = &metal_tscc_source {
+            let before_mts = staged.items.len();
+            staged.copy(&ctx.home, mts_src, &metal_tscc_dest, true)?;
+            if let Some((twin, _)) = staged.items.get(before_mts) {
+                adhoc_resign(twin);
+            }
+        }
         if let Some(core_src) = &core_source {
             let before = staged.items.len();
             staged.copy(&ctx.home, core_src, &core_dest, false)?;
@@ -562,7 +613,7 @@ pub fn deploy_kit(ctx: &Ctx, m: &Matches) -> RunCode {
         ctx.voice.status_pair(lines::status_installed_plugin(&plan.toolchain));
     }
 
-    let halted = dismiss_crew(&ctx.home, HAIL_TIMEOUT);
+    let halted = dismiss_crew(&ctx.home, HAIL_TIMEOUT) + crate::nativecc::metal_tscc::shutdown_daemons(&ctx.home);
     if halted > 0 {
         ctx.voice.status_pair(lines::status_halted(halted));
     }

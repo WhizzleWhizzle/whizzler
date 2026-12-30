@@ -216,7 +216,17 @@ jobs:
           --test windows_and_seh_seams
 
       - name: Build whizzler conductor
-        run: cargo +1.101.0 build --release -p whizzler-conductor --locked
+        run: cargo +1.101.0 build --release -p whizzler-conductor -p whizzler-cc --locked
+
+      - name: Build and verify Apple Silicon metal-tscc daemon and integration (macOS ARM64)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C tools/metal-tscc -j all
+          codesign --force --sign - tools/metal-tscc/build/metal-tscc
+          make -C tools/metal-tscc test-daemon
+          cargo +1.101.0 test -p whizzler-conductor --test metal_tscc_integration --locked
 
       - name: Smoke-test kit deploy and daemon trial launch (Unix)
         if: runner.os != 'Windows'

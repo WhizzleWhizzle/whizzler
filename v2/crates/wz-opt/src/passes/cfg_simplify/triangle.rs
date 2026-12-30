@@ -502,17 +502,23 @@ pub(super) fn convert_tiny_triangles_to_select(
             continue;
         };
 
-        // Respect skewed branch probabilities when speculating non-trivial work or loads.
+        // Respect skewed branch probabilities when speculating non-trivial work or loads,
+        // and preserve explicit ultra-rare (<= 1%) multi-Phi update triangles (such as
+        // compound-guarded loop extrema where cmov serializes the recurrence).
+        let is_skewed = |ratio: u64| -> bool {
+            func.branch_weights.iter().any(|&(bb, tw, fw)| {
+                if bb != a {
+                    return false;
+                }
+                let tot = u64::from(tw) + u64::from(fw);
+                let t_w = u64::from(if t_on_true { tw } else { fw });
+                tot > 0 && t_w.saturating_mul(ratio) < tot
+            })
+        };
         if arm.body.len() > 2 || arm.has_load {
-            let lopsided = crate::passes::pgo_util::is_pgo_skewed_branch(func, a, then_bb, else_bb)
-                || func.branch_weights.iter().any(|&(bb, tw, fw)| {
-                    if bb != a {
-                        return false;
-                    }
-                    let tot = u64::from(tw) + u64::from(fw);
-                    let t_w = u64::from(if t_on_true { tw } else { fw });
-                    tot > 0 && t_w.saturating_mul(10) < tot
-                });
+            let lopsided =
+                crate::passes::pgo_util::is_pgo_skewed_branch(func, a, then_bb, else_bb)
+                    || is_skewed(10);
             if lopsided {
                 continue;
             }
@@ -531,6 +537,9 @@ pub(super) fn convert_tiny_triangles_to_select(
             .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
             .collect();
         if m_phis.is_empty() || m_phis.len() > 2 {
+            continue;
+        }
+        if m_phis.len() >= 2 && is_skewed(100) {
             continue;
         }
         let mut phi_pairs: Vec<(InstId, TypeId, ValueId, ValueId)> =

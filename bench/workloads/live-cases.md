@@ -56,6 +56,27 @@ python3 bench/test_live_http.py
 python3 bench/test_live_egui.py
 ```
 
+On POSIX, `test_live_recovery.py` checks that a successor sending EOF
+after `HELLO` but before `READY` leaves the active CLI's PID and sequence
+intact through the next edit and undo.
+
+For an optional cooperative restart diagnostic, first cache the dependencies
+of `live-egui` and `whizzler-live` for offline use. Run
+`WZ_LIVE_EGUI_HANDOFF=1 python3 bench/test_live_egui.py LiveEguiTests.test_cooperative_restart`.
+Only the disposable copy adds `whizzler-live` and signals `READY` after a
+successful click. Set `WZ_LIVE_EGUI_HANDOFF_SAVES=100` (and optionally
+`WZ_LIVE_EGUI_HANDOFF_OUT=<path>`) to time 100 warm alternating restarts after
+two warm-ups with verified `handoff READY`, old-PID retirement, and a real
+post-cutover stdin `click` inside a single shared save deadline. The diagnostic
+unsets `DISPLAY`/`WAYLAND_DISPLAY`, runs strictly `-- --headless`, records
+case `restart-cooperative` (rejected by `bench/live_report.py`), and never
+modifies the frozen noncooperative acceptance workload.
+
+The headless restart probe waits for the old PID to exit before sending
+exactly one `click` because both processes share stdin. The wait and response
+count toward `ms` within the original save deadline. An unverified switch
+remains a readiness miss even when the click succeeds.
+
 The default cases are CLI, library, HTTP, headless egui and egui restart.
 The optional macOS Pulse root contains sibling `nsh-pulse/` and `nsh/` trees
 at the versions above. Pulse runs with a temporary HOME, opens its own window
@@ -100,8 +121,18 @@ or missing evidence, and 2 means invalid input such as duplicate cases.
 Host labels come from the OS. Confirm native execution and matching builds
 separately. Keep the burst, failure and overlapping-request tests separate.
 
-The five- and ten-second counts show how many of the 100 planned saves
-produced the expected response through the expected route. A Pulse restart
-needs a confirmed Pause action. A tick alone earns no credit. The counts
-include actions observed after an unverified desktop switch. These observations
-do not change the stricter one- and three-second checks or the exit status.
+The report shows how many of the 100 planned saves produced the expected
+response through the expected route within five and ten seconds. A Pulse
+restart needs a confirmed Pause action after both the switch and the startup
+tick. A tick alone earns no credit.
+
+Observed p50 and p95 use the 50th and 95th fastest correct responses out of
+100 planned saves, including responses after an unverified switch. A dash
+means too few responses reached that rank. For an interrupted run, compare
+coverage with the recorded count. For example, 98 confirmed actions and
+one failed save give 98/100 coverage and 99/100 recorded. The individual
+clock summaries describe only the available samples for each clock.
+
+The strict comparison still requires a complete run and a p95 below one
+second for patches or three seconds for verified restarts. An unverified
+switch counts as a miss here even if the replacement responds to a click.

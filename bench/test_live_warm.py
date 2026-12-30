@@ -31,6 +31,105 @@ class WarmTests(unittest.TestCase):
         self.assertIsNone(result["p95_ms"])
         self.assertFalse(result["passed"])
 
+    def _measure_switch(self, *, case="restart", stuck=False, missing=None,
+                        readiness="readiness verified by handoff READY", patched=False):
+        driver, probe = Mock(spec=warm.Driver), Mock(pid=21)
+        now = 0
+        retired = False
+        clicks = []
+
+        def wait(prefix):
+            nonlocal now
+            if prefix == ("Switched ", "Patched "):
+                now = driver.received = 750_000_000
+                if patched:
+                    return "Patched app (PID 21 kept)"
+                return f"Switched app to revision 2 (draining revision 1) — {readiness}"
+            if missing == ("click" if clicks else "frame 0"):
+                raise TimeoutError("waiting for frame ")
+            driver.received = now
+            return f"frame {probe.pid} {len(clicks)}"
+
+        def start(wait, alternate):
+            probe.pid = 22
+            wait("frame ")
+
+        def invoke(send, wait, alternate):
+            send("click")
+            return wait("frame ")
+
+        def check_pid(pid, sig):
+            nonlocal retired
+            self.assertEqual((pid, sig), (21, 0))
+            if not stuck and now >= 875_000_000:
+                retired = True
+                raise ProcessLookupError
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, driver.deadline - now / 1e9)
+            now += 125_000_000  # Simulate scheduling delay without real sleeps.
+
+        driver.wait.side_effect = wait
+        driver.send.side_effect = lambda text: clicks.append((text, retired))
+        probe.start.side_effect = start
+        probe.invoke.side_effect = invoke
+        with patch.object(warm, "save", return_value=0), patch.object(warm, "time") as clock, \
+                patch.object(warm, "os") as process:
+            process.name = "posix"
+            process.kill.side_effect = check_pid
+            clock.monotonic.side_effect = lambda: now / 1e9
+            clock.monotonic_ns.side_effect = lambda: now
+            clock.sleep.side_effect = sleep
+            row = warm.measure(driver, probe, case, 2, None, 1)
+        self.assertEqual(driver.deadline, 1)
+        if patched or case not in ("egui", "restart"):
+            process.kill.assert_not_called()
+        return row, clicks, now
+
+    def test_restart_click_waits_for_retirement_inside_save_time(self):
+        for case, readiness, eligible in (
+            ("restart", "readiness verified by handoff READY", True),
+            ("restart", "readiness unverified (process survived startup)", False),
+            ("egui", "readiness verified by handoff READY", False),
+        ):
+            with self.subTest(case=case, readiness=readiness):
+                row, clicks, _ = self._measure_switch(case=case, readiness=readiness)
+                self.assertEqual(clicks, [("click", True)])
+                self.assertTrue(row["correct"], row)
+                self.assertEqual(row["route_ok"], case == "restart")
+                self.assertEqual(row["eligible"], eligible)
+                self.assertEqual((row["status_ms"], row["ms"]), (750, 875))
+
+    def test_stuck_predecessor_exhausts_original_deadline_without_click(self):
+        row, clicks, now = self._measure_switch(stuck=True)
+        self.assertEqual(clicks, [])
+        self.assertEqual(now, 1_000_000_000)
+        self.assertRegex(row["error"], r"TimeoutError .*retir")
+        self.assertFalse(row["correct"])
+        self.assertFalse(row["eligible"])
+        self.assertIsNone(row["ms"])
+
+    def test_restart_frame_timeouts_identify_the_missing_frame(self):
+        for missing, expected in (("frame 0", []), ("click", [("click", True)])):
+            with self.subTest(missing=missing):
+                row, clicks, _ = self._measure_switch(missing=missing)
+                self.assertEqual(clicks, expected)
+                self.assertIn("TimeoutError", row["error"])
+                self.assertIn(missing, row["error"].lower())
+                self.assertFalse(row["correct"])
+                self.assertFalse(row["eligible"])
+                self.assertIsNone(row["ms"])
+
+    def test_no_retirement_wait_for_egui_patch_or_cli_switch(self):
+        for case, patched in (("egui", True), ("cli", False)):
+            with self.subTest(case=case):
+                row, _, now = self._measure_switch(case=case, patched=patched)
+                self.assertTrue(row["correct"], row)
+                self.assertEqual(row["eligible"], patched)
+                self.assertEqual(now, 750_000_000)
+
     def test_pulse_restart_requires_action_and_verified_cutover(self):
         switched = "Switched Pulse to revision 2 (draining revision 1)"
         ready = switched + " — readiness verified by handoff READY"

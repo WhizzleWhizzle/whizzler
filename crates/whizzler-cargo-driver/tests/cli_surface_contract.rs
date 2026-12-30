@@ -215,6 +215,8 @@ fn help_env_and_environment_registry_are_complete() {
         "WHIZZLER_TIMINGS_LOG",
         "WHIZZLER_CC_OFF",
         "WHIZZLER_CC_BUILTIN",
+        "WHIZZLER_CC_METAL",
+        "WHIZZLER_CC_METAL_BIN",
         "WHIZZLER_CPU_FRONTEND",
         "WHIZZLER_CPU_BUDGET",
         "WHIZZLER_CPU_CONCURRENCY",

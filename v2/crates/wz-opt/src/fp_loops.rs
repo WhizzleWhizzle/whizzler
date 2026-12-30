@@ -86,6 +86,8 @@ mod predicate;
 mod probe;
 #[path = "fp_loops/quotient.rs"]
 mod quotient;
+#[path = "fp_loops/rare_extremum.rs"]
+mod rare_extremum;
 #[path = "fp_loops/recurrence.rs"]
 mod recurrence;
 #[path = "fp_loops/remat.rs"]
@@ -707,6 +709,11 @@ impl FpLoops {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
+            if rare_extremum::run(f, graph, loops, tiers, cfg) {
+                f.recompute_cfg();
+                analyses.invalidate(PreservedAnalyses::NONE);
+                changed = true;
+            }
         }
         if !(changed || products || keys || copies || grids) {
             return Ok(PreservedAnalyses::ALL);
@@ -774,9 +781,9 @@ impl FpLoops {
                 continue;
             }
             // Three guarded updates require at least a header plus
-            // three sets of five arms and a join.
+            // three sets of three-to-five arms and a join.
             if keys
-                && (19..=80).contains(&lp.blocks.len())
+                && (13..=80).contains(&lp.blocks.len())
                 && allow_loop_expansion(cfg.level, tier, 64, 96)
                 && best_key::transform(f, graph, dom, lp)
             {

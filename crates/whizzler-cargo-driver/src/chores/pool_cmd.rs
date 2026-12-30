@@ -75,6 +75,8 @@ pub fn list_pool(ctx: &Ctx, m: &Matches) -> RunCode {
 }
 
 pub fn shutdown_pool(ctx: &Ctx) -> RunCode {
+    #[cfg(unix)]
+    let _ = crate::nativecc::metal_tscc::shutdown_daemons(&ctx.home);
     crate::voice::put_line(&lines::pool_halted(dismiss_crew(&ctx.home, HAIL_TIMEOUT)));
     RunCode::OK
 }
