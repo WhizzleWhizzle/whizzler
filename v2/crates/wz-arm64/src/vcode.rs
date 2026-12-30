@@ -946,7 +946,7 @@ impl VCode {
     }
 }
 
-fn is_dce_safe_kind(kind: &MKind) -> bool {
+pub(crate) fn is_dce_safe_kind(kind: &MKind) -> bool {
     match kind {
         MKind::Const { .. }
         | MKind::FConst { .. }

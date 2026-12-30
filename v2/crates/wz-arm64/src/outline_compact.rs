@@ -123,7 +123,7 @@ fn reencode_trailing_pc_rel(
 pub(super) struct ShrinkWrapActiveInfo {
     /// Byte offset where `slow_bb`'s prologue CFI completes and the frame is active.
     pub prolog_cfi_end: u32,
-    /// Inactive-frame byte ranges `[start, end)` (`ret_bb`, `slow_epilog_ranges`,
+    /// Inactive-frame byte ranges `[start, end)` (`unframed_ranges`, `slow_epilog_ranges`,
     /// and every CFI `RememberState .. RestoreState` window).
     excluded_ranges: Vec<(u32, u32)>,
 }
@@ -140,7 +140,7 @@ impl ShrinkWrapActiveInfo {
 }
 
 /// Validates a shrink-wrapped function's DWARF CFI program and extracts its active
-/// `slow_bb` region (`>= prolog_cfi_end`, outside `ret_bb` and `slow_epilog_ranges`).
+/// `slow_bb` region (`>= prolog_cfi_end`, outside `unframed_ranges` and `slow_epilog_ranges`).
 /// Fails closed (`None`) on any malformed, nested, or unexpected CFI sequence.
 pub(super) fn analyze_shrink_wrap_cfi(
     unwind: &UnwindRecord,
@@ -220,8 +220,10 @@ pub(super) fn analyze_shrink_wrap_cfi(
         if prolog_cfi_end < sw.slow_prolog_offset {
             return None;
         }
-        if sw.ret_bb_range.1 > sw.ret_bb_range.0 {
-            excluded_ranges.push(sw.ret_bb_range);
+        for r in &sw.unframed_ranges {
+            if r.end > r.start {
+                excluded_ranges.push((r.start, r.end));
+            }
         }
         for &(es, ee) in &sw.slow_epilog_ranges {
             if ee > es {
@@ -525,6 +527,7 @@ pub(super) fn compact_function(
 mod tests {
     use super::*;
     use crate::enc::{A64Inst, Gpr, PairMode, PairOp, Size, encode};
+    use crate::unwind::UnframedRange;
     use crate::outline::{OutlineFuncMeta, outline_module_cold_tails, outline_module_tails};
     use wz_ir::FuncId;
     use wz_obj::{UNWIND_ARM64_MODE_DWARF, UNWIND_ARM64_MODE_FRAMELESS};
@@ -864,7 +867,7 @@ mod tests {
                     has_shrink_wrap: true,
                     shrink_wrap: Some(ShrinkWrapOffsets {
                         slow_prolog_offset: 8,
-                        ret_bb_range: (48, 56),
+                        unframed_ranges: vec![UnframedRange::frameless(48, 56)],
                         slow_epilog_ranges: vec![(36, 48)],
                     }),
                     ..OutlineFuncMeta::default()

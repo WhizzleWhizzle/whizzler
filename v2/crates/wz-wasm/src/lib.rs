@@ -48,7 +48,7 @@ pub fn compile_module(
     pic: bool,
     opt_level: OptLevel,
 ) -> Result<Vec<u8>, WasmError> {
-    emit::compile_module_impl(module, &FxHashSet::default(), pic, opt_level)
+    emit::compile_module_impl(module, &FxHashSet::default(), pic, opt_level, Default::default())
 }
 
 /// Compiles a verified `wz-ir` [`IrModule`] targeting `Arch::Wasm32`, treating every
@@ -60,7 +60,7 @@ pub fn compile_module_with_extern_data(
     pic: bool,
     opt_level: OptLevel,
 ) -> Result<Vec<u8>, WasmError> {
-    emit::compile_module_impl(module, extern_data, pic, opt_level)
+    emit::compile_module_impl(module, extern_data, pic, opt_level, Default::default())
 }
 
 /// Emits a minimal valid relocatable WebAssembly `.o` stub containing a sentinel

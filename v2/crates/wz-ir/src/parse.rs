@@ -728,39 +728,6 @@ impl Parser {
         Ok(ext)
     }
 
-    /// Parses optional parameter ABI attributes following a parameter type:
-    /// `sret` | `byval(size, align)` then optional `zext` | `sext`.
-    fn parse_param_attrs(&mut self) -> Result<ParamAttrs, ParseError> {
-        let mut attrs = ParamAttrs::PLAIN;
-        let mut kind_set = false;
-        while let TokKind::Ident(kw) = self.peek_kind() {
-            let kind = match kw.as_str() {
-                "sret" => {
-                    self.bump();
-                    ParamKind::SRet
-                }
-                "byval" => {
-                    self.bump();
-                    self.expect(&TokKind::LParen)?;
-                    let size = self.expect_u32()?;
-                    self.expect(&TokKind::Comma)?;
-                    let align = self.expect_u32()?;
-                    self.expect(&TokKind::RParen)?;
-                    ParamKind::ByVal { size, align }
-                }
-                _ => break,
-            };
-            if kind_set {
-                let t = self.cur().clone();
-                return Err(self.err_at(t.line, t.col, "conflicting parameter kind attributes"));
-            }
-            kind_set = true;
-            attrs.kind = kind;
-        }
-        attrs.ext = self.parse_abi_ext()?;
-        Ok(attrs)
-    }
-
     fn parse_features(&mut self, arch: Arch) -> Result<CpuFeatures, ParseError> {
         self.parse_features_ext(arch)
     }
@@ -2800,11 +2767,11 @@ fn parse_cc(s: &str) -> Option<CallingConv> {
         "win64" => Some(CallingConv::Win64),
         "aapcs64" => Some(CallingConv::Aapcs64),
         "apple_aapcs64" | "apple-aapcs64" => Some(CallingConv::AppleAapcs64),
-        "fast" => Some(CallingConv::Fast),
-        "tail" => Some(CallingConv::Tail),
+        "fast" => Some(CallingConv::Fast), "tail" => Some(CallingConv::Tail),
         "cold" => Some(CallingConv::Cold),
         "preserve_most" | "preserve-most" => Some(CallingConv::PreserveMost),
         "preserve_all" | "preserve-all" => Some(CallingConv::PreserveAll),
+        "preserve_none" | "preserve-none" => Some(CallingConv::PreserveNone),
         "naked" => Some(CallingConv::Naked),
         "wasm" => Some(CallingConv::Wasm), "vectorcall" => Some(CallingConv::Vectorcall), "efiapi" => Some(CallingConv::EfiApi),
         _ => None,

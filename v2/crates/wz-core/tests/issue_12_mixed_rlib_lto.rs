@@ -83,6 +83,8 @@ fn preserve_rlib_isolation_materializes_lazy_upstream_without_merging_into_local
         },
         optimizer: Arc::new(WzOptOptimizer::default()),
         emitter: Arc::new(X86_64Emitter),
+        macho_min_os: None,
+        macho_platform: None,
     };
 
     // 1. Build a lazy upstream `state.rlib` containing a shared static + getter in `.wzir`.
@@ -219,6 +221,8 @@ fn issue_17_mixed_rlib_cdylib_prevents_duplicate_symbols_in_downstream_fat_lto()
         },
         optimizer: Arc::new(WzOptOptimizer::default()),
         emitter: Arc::new(X86_64Emitter),
+        macho_min_os: None,
+        macho_platform: None,
     };
 
     // 1. Build upstream `dashmap_like.rlib` with a lazy `.wzir` body defining

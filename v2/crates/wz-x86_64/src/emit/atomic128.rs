@@ -247,7 +247,7 @@ pub(super) fn emit_atomic128_minmax_libcall(
     load_sym: SymRef,
     cas_sym: SymRef,
 ) -> Result<(), CodegenError> {
-    emit_call_vzeroupper_if_needed(asm, ctx, inst);
+    super::super::call_args::emit_call_vzeroupper_if_needed(asm, ctx, inst);
     let cc = match op {
         AtomicRmwOp::Max => Cc::L,
         AtomicRmwOp::Min => Cc::Ge,

@@ -10,7 +10,8 @@
 //!   never holds a value across an instruction.
 //! - `x17`: emission scratch (large frame offsets, constants inside pseudo
 //!   instructions); never allocated and never used by allocator edits.
-//! - `x18`: platform register, never touched. `x29`/`x30`: frame pointer / link.
+//! - `x18`: platform register, or a temporary on Linux other than Android.
+//! - `x29`/`x30`: frame pointer / link.
 //! - `x19..=x28`: callee-saved.
 //! - `v0..=v7`, `v16..=v30`: caller-saved; `v31` is the allocator's FP scratch.
 //! - `v8..=v15`: callee-saved for their low 64 bits only. This backend only keeps
@@ -135,10 +136,28 @@ const ALL_CSR_VREGS: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7,
 ];
 
+/// GP argument registers of `CallingConv::PreserveNone`, in LLVM's order. Registers an ordinary
+/// call preserves come first, so arguments survive one without being saved.
+pub const PRESERVE_NONE_ARG_GPRS: [PReg; 24] = [
+    px(20), px(21), px(22), px(23), px(24), px(25), px(26), px(27), px(28),
+    px(0), px(1), px(2), px(3), px(4), px(5), px(6), px(7),
+    px(10), px(11), px(12), px(13), px(14), px(9), px(15),
+];
+
+/// The registers of [`PRESERVE_NONE_ARG_GPRS`] that carry arguments on `os`.
+pub const fn preserve_none_arg_gprs(os: Os) -> &'static [PReg] {
+    match os {
+        // `__chkstk` takes the frame size in `x15`.
+        Os::Windows => PRESERVE_NONE_ARG_GPRS.split_at(23).0,
+        _ => &PRESERVE_NONE_ARG_GPRS,
+    }
+}
+
 /// Callee-saved GPR numbers for `cc` (excluding `x29`/`x30`, which are managed by the frame record).
 pub const fn callee_saved_gprs_for_cc(cc: CallingConv) -> &'static [u8] {
     match cc {
         CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll => &EXT_CSR_GPRS,
+        CallingConv::PreserveNone => &[],
         _ => &STD_CSR_GPRS,
     }
 }
@@ -147,6 +166,7 @@ pub const fn callee_saved_gprs_for_cc(cc: CallingConv) -> &'static [u8] {
 pub const fn callee_saved_vregs_for_cc(cc: CallingConv) -> &'static [u8] {
     match cc {
         CallingConv::PreserveAll => &ALL_CSR_VREGS,
+        CallingConv::PreserveNone => &[],
         _ => &STD_CSR_VREGS,
     }
 }
@@ -168,8 +188,30 @@ pub fn callee_saved_reg_set_for_cc(cc: CallingConv) -> PRegSet {
     s
 }
 
-/// Builds the AArch64 allocation environment for `(os, cc)`.
+/// Builds the AArch64 allocation environment for a `cc` function on `os`. `x18_free` hands out
+/// `x18` as one more temporary; see [`wz_target::TargetSpec::reserves_x18`].
+pub fn env_for_function(os: Os, cc: CallingConv, x18_free: bool) -> MachineEnv {
+    let mut env = env_for_os_and_cc(os, cc);
+    if x18_free {
+        env.reserved.remove(px(18));
+        let gprs = &mut env.classes[RegClass::Gpr64.index()].preferred_caller_saved;
+        let before_x8 = gprs.iter().position(|&r| r == px(8)).unwrap_or(gprs.len());
+        gprs.insert(before_x8, px(18));
+    }
+    env
+}
+
+/// Builds the AArch64 allocation environment for `(os, cc)` with `x18` reserved.
 pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
+    if cc == CallingConv::PreserveNone {
+        let mut env = env_for_os(os);
+        for class in [RegClass::Gpr64, RegClass::Vec128] {
+            let regs = &mut env.classes[class.index()];
+            let unsaved = std::mem::take(&mut regs.non_preferred_callee_saved);
+            regs.preferred_caller_saved.extend(unsaved);
+        }
+        return env;
+    }
     if !matches!(
         cc,
         CallingConv::PreserveMost | CallingConv::Cold | CallingConv::PreserveAll
@@ -179,9 +221,6 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     let mut gpr_caller = Vec::new();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     let mut gpr_callee: Vec<PReg> = (19..=28).map(px).collect();
@@ -210,10 +249,7 @@ pub fn env_for_os_and_cc(os: Os, cc: CallingConv) -> MachineEnv {
             scratch: vec![pv(31)],
         };
     }
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 
@@ -254,6 +290,9 @@ pub fn caller_clobbers_for_os_and_cc(os: Os, cc: CallingConv) -> PRegSet {
             }
             s
         }
+        CallingConv::PreserveNone => {
+            call_clobbers_for_os(os).union(callee_saved_reg_set_for_cc(CallingConv::C))
+        }
         _ => call_clobbers_for_os(os),
     }
 }
@@ -281,18 +320,13 @@ pub fn apple_env() -> MachineEnv {
     env_for_os(Os::MacOs)
 }
 
-/// Builds the AArch64 allocation environment for `os`.
-///
-/// - On macOS (`AppleAapcs64`) and Windows ARM64, `x18` is platform-reserved and never allocated.
-/// - On Linux (`Aapcs64`), `x18` is an allocatable caller-saved register (spec 05 §5).
-pub fn env_for_os(os: Os) -> MachineEnv {
+/// Builds the AArch64 allocation environment for `os` with `x18` reserved, which is right
+/// everywhere; [`env_for_function`] frees it where the target allows.
+pub fn env_for_os(_os: Os) -> MachineEnv {
     let mut env = MachineEnv::empty();
     env.stack_align = 16;
     // Temporaries first, argument registers last (they are mostly pinned by calls).
     let mut gpr_caller: Vec<PReg> = (9..=15).map(px).collect();
-    if os == Os::Linux {
-        gpr_caller.push(px(18));
-    }
     gpr_caller.push(px(8));
     gpr_caller.extend((0..=7).rev().map(px));
     env.classes[RegClass::Gpr64.index()] = ClassRegs {
@@ -311,10 +345,7 @@ pub fn env_for_os(os: Os) -> MachineEnv {
         non_preferred_callee_saved: (8..=15).map(pv).collect(),
         scratch: vec![pv(31)],
     };
-    env.reserved = match os {
-        Os::Linux | Os::Wasi | Os::Unknown => PRegSet::from_slice(&[px(17), px(29), px(30)]),
-        Os::MacOs | Os::Windows => PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]),
-    };
+    env.reserved = PRegSet::from_slice(&[px(17), px(18), px(29), px(30)]);
     env
 }
 
@@ -362,12 +393,13 @@ pub fn tlv_clobbers() -> PRegSet {
 /// - Bidirectional `pz(n) <-> pv(n)` aliases for `n = 0..=31` (`has_aliases = true`),
 ///   since architectural `vN` is the low 128 bits of `zN`.
 pub fn arm64_sve_env(os: Os) -> MachineEnv {
-    arm64_sve_env_for_cc(os, CallingConv::C)
+    arm64_sve_env_for_function(os, CallingConv::C, false)
 }
 
-/// Builds the AArch64 SVE allocation environment for `(os, cc)`.
-pub fn arm64_sve_env_for_cc(os: Os, cc: CallingConv) -> MachineEnv {
-    let mut env = env_for_os_and_cc(os, cc);
+/// Builds the AArch64 SVE allocation environment for `(os, cc)`; `x18_free` as in
+/// [`env_for_function`].
+pub fn arm64_sve_env_for_function(os: Os, cc: CallingConv, x18_free: bool) -> MachineEnv {
+    let mut env = env_for_function(os, cc, x18_free);
 
     // Scalable Z bank: prefer caller-saved `z24..=z30`, then argument regs `z7..=z0`.
     // `z8..=z23` are SVE PCS callee-saved; `z31` is scratch (aliases `pv(31)` scratch).

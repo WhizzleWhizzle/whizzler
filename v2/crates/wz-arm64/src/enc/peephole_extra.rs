@@ -945,7 +945,7 @@ impl Assembler {
     /// backward-branch loop headers after all peepholes, preserving monotonic
     /// `debug_anchors` and raising function alignment.
     pub fn align_hot_loop_headers(&mut self) {
-        self.align_hot_loop_headers_with_allow(std::iter::empty(), None);
+        self.align_hot_loop_headers_with_allow(std::iter::empty(), None, true);
     }
 
     /// Cold-aware, innermost-only loop header alignment: inserts `Item::Align { align: 16 }`
@@ -955,18 +955,25 @@ impl Assembler {
         &mut self,
         block_labels: impl IntoIterator<Item = (Label, bool)>,
     ) {
-        self.align_hot_loop_headers_with_allow(block_labels, None);
+        self.align_hot_loop_headers_with_allow(block_labels, None, true);
     }
 
     /// Cold-aware, innermost-only loop header alignment that also skips labels where
     /// `allow_label.get(label.index()) == Some(&false)` (avoiding bogus NOP padding
     /// before non-loop merge/epilogue blocks targeted by backward jumps).
+    ///
+    /// Without `pad_fallthrough` a header is aligned only when the padding is never executed,
+    /// behind an instruction that never falls through, or when the whole loop then fits one
+    /// 16-byte fetch group. Cores that fetch well from any address, such as Apple's, gain
+    /// nothing from longer loops that would pay for running the padding.
     pub fn align_hot_loop_headers_with_allow(
         &mut self,
         block_labels: impl IntoIterator<Item = (Label, bool)>,
         allow_label: Option<&[bool]>,
+        pad_fallthrough: bool,
     ) {
         const MAX_ALIGN_LOOP_ITEMS: usize = 24;
+        const FETCH_GROUP_ITEMS: usize = 4;
         let n = self.items.len();
         if n < 4 {
             return;
@@ -1056,6 +1063,9 @@ impl Assembler {
                                 && j - pos <= MAX_ALIGN_LOOP_ITEMS
                                 && start > 0
                                 && !matches!(self.items[start - 1], Item::Align { .. })
+                                && (pad_fallthrough
+                                    || j - pos <= FETCH_GROUP_ITEMS
+                                    || never_falls_through(&self.items[start - 1]))
                             {
                                 align_before[start] = true;
                                 any = true;
@@ -1098,6 +1108,19 @@ impl Assembler {
             self.items.len() as u32,
         );
         self.debug_anchors.truncate(da_write);
+    }
+}
+
+/// Whether control never reaches the item behind `item` by falling through.
+fn never_falls_through(item: &Item) -> bool {
+    match item {
+        Item::Branch { kind, .. } => matches!(kind, BranchKind::B),
+        Item::Word(w) | Item::PinnedWord(w) => {
+            let is_ret = w & 0xFFFF_FC1F == 0xD65F_0000;
+            let is_br = w & 0xFFFF_FC1F == 0xD61F_0000;
+            is_ret || is_br || super::asm::is_brk_word(*w) || super::asm::is_udf_word(*w)
+        }
+        _ => false,
     }
 }
 
@@ -1477,6 +1500,36 @@ mod tests {
             out.debug_offsets.windows(2).all(|w| w[0].1 < w[1].1),
             "debug anchors must stay strictly increasing"
         );
+    }
+
+    #[test]
+    fn executed_padding_is_only_for_loops_that_fit_one_fetch_group() {
+        let x1 = Gpr::new(1);
+        let build = |entered_by_jump: bool, pad_fallthrough: bool, body: usize| {
+            let mut a = Assembler::new();
+            let hdr = a.new_label();
+            let other = a.new_label();
+            if entered_by_jump {
+                a.cbz(Size::X, x1, hdr);
+                a.b(other);
+            } else {
+                a.cbz(Size::X, x1, other);
+            }
+            a.bind(hdr);
+            for _ in 0..body {
+                a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x1, x1, 1));
+            }
+            a.cbnz(Size::X, x1, hdr);
+            a.bind(other);
+            a.emit(A64Inst::ret());
+            a.align_hot_loop_headers_with_allow(std::iter::empty(), None, pad_fallthrough);
+            a.items.iter().any(|it| matches!(it, Item::Align { .. }))
+        };
+        assert!(build(false, true, 8));
+        assert!(!build(false, false, 8));
+        assert!(build(true, false, 8));
+        assert!(build(false, false, 3), "the loop fits one fetch group");
+        assert!(!build(false, false, 4));
     }
 
     #[test]

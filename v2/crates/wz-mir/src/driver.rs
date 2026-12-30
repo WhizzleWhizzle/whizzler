@@ -68,7 +68,7 @@ use crate::pruning_loader::clear_prune_cache;
 use crate::rmeta_loader::{CachingMetadataLoader, clear_global_rmeta_cache};
 use crate::rustc_compat::{
     BackendInitSession, CrateType, make_compiled_module, non_rlib_crate_types,
-    opt_level_from_rustc, target_spec_from_cgcx, target_spec_from_rustc, target_spec_from_sess,
+    honor_fixed_x18, opt_level_from_rustc, target_spec_from_cgcx, target_spec_from_rustc, target_spec_from_sess,
 };
 #[cfg(wz_rustc_1_101_plus)]
 use crate::rustc_compat::ThinLtoIncrCompSession;
@@ -128,6 +128,7 @@ pub struct ObjectOptions {
     pub debug_format: DebugFormat,
     pub macho_min_os: Option<(u16, u8, u8)>,
     pub macho_sdk: Option<(u16, u8, u8)>,
+    pub macho_platform: Option<u32>,
 }
 
 impl Default for ObjectOptions {
@@ -144,6 +145,7 @@ impl Default for ObjectOptions {
             debug_format: DebugFormat::Auto,
             macho_min_os: None,
             macho_sdk: None,
+            macho_platform: None,
         }
     }
 }
@@ -186,6 +188,7 @@ impl EmitOptions {
                 "strip_local_symbols": oo.strip_local_symbols,
                 "debug_format": oo.debug_format.as_str(),
                 "macho_min_os": oo.macho_min_os.map(|(a, b, c)| vec![a as u64, b as u64, c as u64]),
+                "macho_platform": oo.macho_platform,
                 "macho_sdk": oo.macho_sdk.map(|(a, b, c)| vec![a as u64, b as u64, c as u64]),
             }
         })
@@ -1201,6 +1204,8 @@ pub struct WzTargetMachine {
     pub pic: bool,
     pub emit_debug: bool,
     pub strip_local_symbols: bool,
+    pub macho_platform: Option<u32>,
+    pub macho_min_os: Option<(u16, u8, u8)>,
     pub is_lto: bool,
     pub codegen_units: usize,
     pub remaining_cgus: Arc<AtomicUsize>,
@@ -1259,6 +1264,8 @@ impl fmt::Debug for WzTargetMachine {
     }
 }
 
+mod emit_options;
+
 impl WzTargetMachine {
     pub fn from_session(
         sess: &Session,
@@ -1266,10 +1273,22 @@ impl WzTargetMachine {
         emitter: Arc<dyn CodegenEmitter>,
     ) -> Self {
         let target = target_spec_from_sess(sess);
+        let macho_platform = match (&sess.target.os, &sess.target.env) {
+            (rustc_target::spec::Os::IOs, rustc_target::spec::Env::Sim) => Some(7),
+            (rustc_target::spec::Os::IOs, rustc_target::spec::Env::MacAbi) => Some(6),
+            (rustc_target::spec::Os::IOs, _) => Some(2),
+            _ => None,
+        };
+        let macho_min_os = macho_platform.map(|_| {
+            let version = sess.apple_deployment_target();
+            (version.major, version.minor, version.patch)
+        });
         let emitter = default_emitter_for(&target, emitter);
         let codegen_units = sess.opts.cg.codegen_units.unwrap_or(16).max(1);
         Self {
             target,
+            macho_platform,
+            macho_min_os,
             opt_level: opt_level_from_sess(sess),
             pic: sess.relocation_model() != RelocModel::Static,
             emit_debug: sess.opts.debuginfo != DebugInfo::None,
@@ -1340,30 +1359,6 @@ impl WzTargetMachine {
         self
     }
 
-    pub fn emit_options(&self, opt_level: OptLevel) -> EmitOptions {
-        let fold_at_level = opt_level.is_optimized();
-        let object_options = ObjectOptions {
-            fold_identical: fold_at_level,
-            fold_rodata: fold_at_level,
-            fold_relro: fold_at_level,
-            cold_section_split: fold_at_level,
-            emit_per_symbol_comdats: true,
-            strip_local_symbols: self.strip_local_symbols,
-            debug_format: if self.emit_debug {
-                DebugFormat::Auto
-            } else {
-                DebugFormat::None
-            },
-            ..ObjectOptions::default()
-        };
-        EmitOptions {
-            opt_level,
-            pic: self.pic,
-            emit_debug: self.emit_debug,
-            object_options,
-        }
-    }
-
     fn to_core_json(&self) -> serde_json::Value {
         let (pgo_mode, pgo_path) = self.optimizer.pgo_info();
         serde_json::json!({
@@ -1372,6 +1367,8 @@ impl WzTargetMachine {
             "pic": self.pic,
             "emit_debug": self.emit_debug,
             "strip_local_symbols": self.strip_local_symbols,
+            "macho_platform": self.macho_platform,
+            "macho_min_os": self.macho_min_os,
             "is_lto": self.is_lto,
             "codegen_units": self.codegen_units,
             "embed_wzir": self.embed_wzir,
@@ -2541,10 +2538,9 @@ impl WriteBackendMethods for WzCodegenBackend {
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
         let tm = tm_factory(sess.dcx(), TargetMachineFactoryConfig::new(cgcx, "fat-lto"));
-        let target = target_spec_from_cgcx(
-            &cgcx.target_arch, cgcx.target_is_like_darwin, cgcx.is_pe_coff,
-            Some(sess.target.llvm_target.as_ref()),
-        );
+        let target = honor_fixed_x18(target_spec_from_cgcx(
+            &cgcx.target_arch, cgcx.target_is_like_darwin, cgcx.is_pe_coff, Some(sess.target.llvm_target.as_ref()),
+        ), sess);
         let mut blob = Vec::new();
         blob.extend_from_slice(&(modules.len() as u32).to_le_bytes());
         for input in modules {

@@ -655,3 +655,29 @@ fn shift128_one_shl_semantics_and_compact_lowering() {
     });
     assert!(!has_mvn, "1u128 << n must not emit generic mvn/lsr cross-lane shift");
 }
+
+fn adds_masked_constant(ty: TypeId, mask: u64, addend: u64) -> bool {
+    let lowered = lower_fn("masked_add", vec![ty], ty, |fb, ps| {
+        let mask = fb.const_int(ty, u128::from(mask));
+        let addend = fb.const_int(ty, u128::from(addend));
+        let kept = fb.binop(Opcode::And, InstFlags::NONE, ps[0], mask);
+        let sum = fb.binop(Opcode::Add, InstFlags::NONE, kept, addend);
+        fb.ret(&[sum]);
+    });
+    !lowered.vcode.insts.iter().any(|vi| {
+        matches!(vi.kind, MKind::Real(A64Inst::LogicalImm { op: crate::enc::LogicImmOp::Orr, .. }))
+    })
+}
+
+#[test]
+fn adding_a_constant_the_mask_leaves_clear_is_an_or() {
+    assert!(!adds_masked_constant(TypeId::I64, 1 << 63, 0x7ff8 << 48));
+    assert!(!adds_masked_constant(TypeId::I32, 0xff, 0x00ff_ff00));
+}
+
+#[test]
+fn adding_a_constant_that_can_carry_stays_an_add() {
+    assert!(adds_masked_constant(TypeId::I64, 1 << 62, 0x7ff8 << 48));
+    assert!(adds_masked_constant(TypeId::I64, 1 << 63, 0x7ff8_0001 << 32));
+    assert!(adds_masked_constant(TypeId::I64, 0xff0, 1));
+}

@@ -20,9 +20,16 @@ const DARWIN_INLINE_UNROLL_MAX_BYTES: u64 = 3 * PROBE_PAGE_SIZE;
 const PROBE_PAGE_SIZE: u64 = 4096;
 
 /// Emits the OS-specific stack probe and `sp` adjustment for `total` bytes (`>= 4096`).
+/// `keep_x9` picks the inline probe on Darwin, for functions that take an argument in `x9`.
 /// Returns the number of prologue setup instructions before the Windows `.xdata`
 /// stack-allocation opcode (`0` on Darwin and Linux).
-pub(crate) fn emit_stack_probe(a: &mut Assembler, os: Os, chkstk: SymRef, total: u64) -> usize {
+pub(crate) fn emit_stack_probe(
+    a: &mut Assembler,
+    os: Os,
+    keep_x9: bool,
+    chkstk: SymRef,
+    total: u64,
+) -> usize {
     match os {
         Os::Windows => {
             // Windows ARM64 probe protocol (spec 05 §7.1):
@@ -44,7 +51,7 @@ pub(crate) fn emit_stack_probe(a: &mut Assembler, os: Os, chkstk: SymRef, total:
             });
             seq.len() + 1
         }
-        Os::Linux => {
+        _ if os == Os::Linux || keep_x9 => {
             emit_linux_stack_probe(a, total);
             0
         }
@@ -92,9 +99,9 @@ pub(crate) fn emit_stack_probe(a: &mut Assembler, os: Os, chkstk: SymRef, total:
     }
 }
 
-/// Emits an inline 4 KiB page-touch stack probe on Linux AArch64 (`stack_alloc >= 4096`).
+/// Emits the inline 4 KiB page-touch stack probe (`stack_alloc >= 4096`).
 ///
-/// Requires no external `__chkstk` helper, preserves all argument registers (`x0..=x8`,
+/// Requires no external `__chkstk` helper, preserves all argument registers (`x0..=x15`,
 /// `v0..=v7`) and `x30` (`lr`), and uses only `x16` (`IP0`) plus `NZCV` flags.
 /// All probe instructions are emitted as pinned words so assembler peepholes never
 /// fold, reorder, or eliminate guard-page touches.
@@ -211,7 +218,7 @@ mod tests {
     #[test]
     fn darwin_inline_probe_handles_up_to_16k_without_chkstk_call() {
         let mut a = Assembler::new();
-        let nops = emit_stack_probe(&mut a, Os::MacOs, SymRef(7), 0x1ed0);
+        let nops = emit_stack_probe(&mut a, Os::MacOs, false, SymRef(7), 0x1ed0);
         assert_eq!(nops, 0);
         let out = a.finish().expect("inline darwin probe");
         assert!(out.relocs.is_empty(), "expected no ___chkstk_darwin call for 7888B frame");

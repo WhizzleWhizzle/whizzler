@@ -62,6 +62,12 @@ pub(crate) fn mem_size(bits: u8) -> MemSize {
     }
 }
 
+/// Whether every access width reaches displacement `off` without a separate address computation:
+/// scaled unsigned offsets go up, `ldur`/`stur` offsets go down.
+fn fits_one_access(off: i64) -> bool {
+    (-256..4096).contains(&off)
+}
+
 impl Lower<'_> {
     /// Folds `AddrOfSlot` / constant `PtrOffset` chains into an address.
     pub(crate) fn addr_of(&mut self, p: ValueId) -> Result<Addr, CodegenError> {
@@ -96,7 +102,7 @@ impl Lower<'_> {
                     let parent = ValueId::new(ops[0]);
                     if (cur != p || self.use_count(cur) > 1)
                         && (0..4096).contains(&off)
-                        && !(0..4096).contains(&n)
+                        && !fits_one_access(n)
                         && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
                     {
                         break;
@@ -138,7 +144,7 @@ impl Lower<'_> {
                     let parent = ValueId::new(ops[0]);
                     if (cur != p || self.use_count(cur) > 1)
                         && (0..4096).contains(&off)
-                        && !(0..4096).contains(&n)
+                        && !fits_one_access(n)
                         && self.def_inst(parent).is_none_or(|d| d.op != Opcode::AddrOfSlot)
                     {
                         break;
@@ -1144,7 +1150,7 @@ impl Lower<'_> {
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let copy_max = if opt_speed {
             if !is_cold && const_byte == Some(0) {
-                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_MEMSET_MAX_OPT }
+                INLINE_MEMSET_ZERO_MAX_OPT
             } else if in_loop {
                 INLINE_MEMSET_MAX_OPT
             } else {

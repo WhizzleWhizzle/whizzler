@@ -849,7 +849,15 @@ fn cached_to_arm64_outline_meta(
         pc_rel_targets: m.pc_rel_targets,
         shrink_wrap: m.shrink_wrap.map(|sw| wz_arm64::unwind::ShrinkWrapOffsets {
             slow_prolog_offset: sw.slow_prolog_offset,
-            ret_bb_range: sw.ret_bb_range,
+            unframed_ranges: sw
+                .unframed_ranges
+                .into_iter()
+                .map(|(start, restored, end)| wz_arm64::unwind::UnframedRange {
+                    start,
+                    restored,
+                    end,
+                })
+                .collect(),
             slow_epilog_ranges: sw.slow_epilog_ranges,
         }),
     }
@@ -868,7 +876,11 @@ fn arm64_to_cached_outline_meta(meta: &wz_arm64::outline::OutlineFuncMeta) -> Ca
         pc_rel_targets: meta.pc_rel_targets.clone(),
         shrink_wrap: meta.shrink_wrap.as_ref().map(|sw| CachedShrinkWrapOffsets {
             slow_prolog_offset: sw.slow_prolog_offset,
-            ret_bb_range: sw.ret_bb_range,
+            unframed_ranges: sw
+                .unframed_ranges
+                .iter()
+                .map(|r| (r.start, r.restored, r.end))
+                .collect(),
             slow_epilog_ranges: sw.slow_epilog_ranges.clone(),
         }),
     }

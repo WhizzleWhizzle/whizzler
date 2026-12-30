@@ -414,7 +414,7 @@ pub struct OutlineFuncMeta {
     /// Resolved byte offsets of intra-function PC-relative label anchors (jump-table targets
     /// and `adr` targets). Candidate cuts strictly before any target are rejected.
     pub pc_rel_targets: Vec<u32>,
-    /// Shrink-wrap PC ranges (`slow_prolog_offset`, `ret_bb_range`, `slow_epilog_ranges`)
+    /// Shrink-wrap PC ranges (`slow_prolog_offset`, `unframed_ranges`, `slow_epilog_ranges`)
     /// when `has_shrink_wrap` is true.
     pub shrink_wrap: Option<crate::unwind::ShrinkWrapOffsets>,
 }

@@ -119,6 +119,9 @@ pub enum Abi {
     Gnu,
     /// musl libc ABI (`musl`).
     Musl,
+    /// Android's bionic (`android`). Also stands for the other Linux-like targets that keep
+    /// `x18` for the platform on AArch64.
+    Android,
     /// Microsoft Visual C++ ABI (`msvc`).
     Msvc,
     /// WASI Preview 1 ABI (`wasip1`).
@@ -132,6 +135,7 @@ impl Abi {
             Self::Default => "",
             Self::Gnu => "gnu",
             Self::Musl => "musl",
+            Self::Android => "android",
             Self::Msvc => "msvc",
             Self::WasiP1 => "wasip1",
         }
@@ -200,6 +204,9 @@ pub enum CallingConv {
     PreserveMost,
     /// Callee preserves nearly all general-purpose and vector registers across calls.
     PreserveAll,
+    /// Callee preserves only the frame record, and arguments start in the registers other
+    /// calls preserve, so a chain of tail calls never saves or restores anything.
+    PreserveNone,
     /// Naked function with no compiler-generated prologue or epilogue.
     Naked,
     /// WebAssembly C/basic ABI calling convention.
@@ -225,6 +232,7 @@ impl CallingConv {
             Self::Cold => "cold",
             Self::PreserveMost => "preserve-most",
             Self::PreserveAll => "preserve-all",
+            Self::PreserveNone => "preserve-none",
             Self::Naked => "naked",
             Self::Wasm => "wasm",
             Self::Vectorcall => "vectorcall",
@@ -1375,7 +1383,7 @@ impl TargetSpec {
         let valid_combo = matches!(
             (arch, os, abi),
             (Arch::AArch64 | Arch::X86_64, Os::MacOs, Abi::Default)
-                | (Arch::AArch64 | Arch::X86_64, Os::Linux, Abi::Gnu | Abi::Musl)
+                | (Arch::AArch64 | Arch::X86_64, Os::Linux, Abi::Gnu | Abi::Musl | Abi::Android)
                 | (Arch::AArch64 | Arch::X86_64, Os::Windows, Abi::Msvc | Abi::Gnu)
                 | (Arch::Wasm32, Os::Wasi, Abi::WasiP1)
                 | (Arch::Wasm32, Os::Unknown, Abi::Default)
@@ -1432,6 +1440,11 @@ impl TargetSpec {
         let arch = Arch::parse(parts[0])?;
         let vendor = parts[1];
 
+        // Android triples carry no vendor: `aarch64-linux-android`.
+        if parts[1..] == ["linux", "android"] {
+            return Self::from_parts(arch, Os::Linux, Abi::Android);
+        }
+
         // 3-part Wasm triples: `wasm32-unknown-unknown` and `wasm32-unknown-wasip1`
         if arch == Arch::Wasm32 && parts.len() == 3 {
             if vendor != "unknown" {
@@ -1478,6 +1491,7 @@ impl TargetSpec {
             }
             (Os::Linux, Some("gnu")) => Abi::Gnu,
             (Os::Linux, Some("musl")) => Abi::Musl,
+            (Os::Linux, Some("android")) => Abi::Android,
             (Os::Linux, Some(other)) => {
                 return Err(TargetParseError::InvalidAbi {
                     abi: other.to_owned(),
@@ -1605,6 +1619,12 @@ impl TargetSpec {
         }
     }
 
+    /// Whether AArch64 code must leave `x18` alone: Apple and Windows keep thread state in it,
+    /// Android its shadow call stack. Elsewhere it is an ordinary temporary.
+    pub const fn reserves_x18(&self) -> bool {
+        !matches!((self.os, self.abi), (Os::Linux, Abi::Gnu | Abi::Musl))
+    }
+
     /// Returns `true` if the target uses Windows SEH (`.pdata` / `.xdata`) unwind tables.
     pub const fn uses_seh(&self) -> bool {
         matches!(self.os, Os::Windows)
@@ -1662,6 +1682,7 @@ impl fmt::Display for TargetSpec {
         let vendor = self.os.canonical_vendor();
         match self.abi {
             Abi::Default => write!(f, "{}-{}-{}", self.arch, vendor, self.os),
+            Abi::Android => write!(f, "{}-{}-{}", self.arch, self.os, self.abi),
             abi => write!(f, "{}-{}-{}-{}", self.arch, vendor, self.os, abi),
         }
     }
