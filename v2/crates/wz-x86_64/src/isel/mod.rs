@@ -1530,6 +1530,10 @@ impl<'a> LowerCtx<'a> {
             )
         };
 
+        let many_gpr_loads = inst_ids[first_non_phi..term_idx].iter().filter(|id| {
+            let x = self.func.insts[id.index()];
+            x.op == Opcode::Load && x.result.is_valid() && self.result_ty(x).int_bits().is_some()
+        }).count() >= 12;
         let mut i = first_non_phi + 1;
         while i < term_idx {
             let load_inst = self.func.insts[inst_ids[i].index()];
@@ -1596,36 +1600,32 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            // Only curb load piling in blocks with >=12 integer loads (prevents GPR spills).
+            let skip_pile = many_gpr_loads
+                && (i.saturating_sub(barrier) > 10
+                    || (barrier > first_non_phi
+                        && self.func.insts[inst_ids[barrier - 1].index()].op == Opcode::Load));
             let mut shares_operand_with_passed = false;
-            for pos in barrier..i {
-                if hoist_mask[pos] {
-                    continue;
-                }
-                let p_inst = self.func.insts[inst_ids[pos].index()];
-                if has_value_operands(p_inst.op)
-                    && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
+            if !skip_pile {
+                for pos in barrier..i {
+                    if hoist_mask[pos] { continue; }
+                    let p_inst = self.func.insts[inst_ids[pos].index()];
+                    if has_value_operands(p_inst.op) && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
                         let v = ValueId::new(w);
                         needed_vals.contains(&v) && !hoisted_defs.contains(&v)
-                    })
-                {
-                    shares_operand_with_passed = true;
-                    break;
+                    }) {
+                        shares_operand_with_passed = true;
+                        break;
+                    }
                 }
             }
-
             if shares_operand_with_passed {
                 let mut hoisted = Vec::new();
                 let mut rest = Vec::new();
                 for pos in barrier..=i {
-                    if hoist_mask[pos] {
-                        hoisted.push(inst_ids[pos]);
-                    } else {
-                        rest.push(inst_ids[pos]);
-                    }
+                    if hoist_mask[pos] { hoisted.push(inst_ids[pos]); } else { rest.push(inst_ids[pos]); }
                 }
-                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) {
-                    inst_ids[dst] = id;
-                }
+                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) { inst_ids[dst] = id; }
             }
             i += 1;
         }

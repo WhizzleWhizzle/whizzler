@@ -30,7 +30,12 @@ fn test(f: &Function, bb: BlockId) -> Option<(ValueId, BlockId, BlockId)> {
     ))
 }
 
-pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
+pub(super) fn run(
+    f: &mut Function,
+    g: &CfgInfo,
+    lp: &LoopInfo,
+    arch: wz_target::Arch,
+) -> Option<()> {
     use Opcode::*;
     if lp.blocks.len() != 7 {
         return None;
@@ -195,28 +200,63 @@ pub(super) fn run(f: &mut Function, g: &CfgInfo, lp: &LoopInfo) -> Option<()> {
     let (carry, offset) = b.phi(I, &[(setup, zero)]);
     let ix = b.binop(Shl, InstFlags::NONE, pos, four);
     let row = b.ptr_offset(src, ix);
-    let mut bits: [_; WIDTH] = std::array::from_fn(|lane| {
-        let [dx, dy] = [(0, x0), (1, y0)].map(|(j, q)| {
-            let off = b.const_int(I, (16 * lane + 8 * j) as u128);
-            let p = b.ptr_offset(row, off);
-            let sample = b.load(p, I, 8);
-            let d = b.sub(q, sample);
-            b.mul(d, d)
-        });
-        let sum = b.add(dx, dy);
-        let passes = b.icmp(pred, sum, cutoff);
-        let bit = b.const_int(I, 1 << lane);
-        b.select(passes, bit, zero)
-    });
-    for half in [4, 2, 1] {
-        for lane in 0..half {
-            bits[lane] = b.binop(Or, InstFlags::NONE, bits[lane], bits[lane + half]);
+    let mask_val = if arch == wz_target::Arch::X86_64 {
+        // On x86-64 (14 allocatable GPRs), accumulate into 2 running masks using
+        // `Select(passes, acc + (1 << lane), acc)` (`lea + cmov` = 2 insns instead of
+        // `mov + mov + cmov + or` = 4 insns) since bit `lane` is guaranteed clear in `acc`.
+        let mut even = zero;
+        let mut odd = zero;
+        for lane in 0..WIDTH {
+            let [dx, dy] = [(0, x0), (1, y0)].map(|(j, q)| {
+                let off = b.const_int(I, (16 * lane + 8 * j) as u128);
+                let p = b.ptr_offset(row, off);
+                let sample = b.load(p, I, 8);
+                let d = b.sub(q, sample);
+                b.mul(d, d)
+            });
+            let sum = b.add(dx, dy);
+            let passes = b.icmp(pred, sum, cutoff);
+            if lane == 0 {
+                even = b.cast(ZExt, passes, I);
+            } else if lane == 1 {
+                let bit = b.const_int(I, 2);
+                odd = b.select(passes, bit, zero);
+            } else if lane & 1 == 0 {
+                let bit = b.const_int(I, 1 << lane);
+                let with_bit = b.add(even, bit);
+                even = b.select(passes, with_bit, even);
+            } else {
+                let bit = b.const_int(I, 1 << lane);
+                let with_bit = b.add(odd, bit);
+                odd = b.select(passes, with_bit, odd);
+            }
         }
-    }
-    let active = b.icmp(ICmpPred::Ne, bits[0], zero);
+        b.binop(Or, InstFlags::NONE, even, odd)
+    } else {
+        let mut bits: [_; WIDTH] = std::array::from_fn(|lane| {
+            let [dx, dy] = [(0, x0), (1, y0)].map(|(j, q)| {
+                let off = b.const_int(I, (16 * lane + 8 * j) as u128);
+                let p = b.ptr_offset(row, off);
+                let sample = b.load(p, I, 8);
+                let d = b.sub(q, sample);
+                b.mul(d, d)
+            });
+            let sum = b.add(dx, dy);
+            let passes = b.icmp(pred, sum, cutoff);
+            let bit = b.const_int(I, 1 << lane);
+            b.select(passes, bit, zero)
+        });
+        for half in [4, 2, 1] {
+            for lane in 0..half {
+                bits[lane] = b.binop(Or, InstFlags::NONE, bits[lane], bits[lane + half]);
+            }
+        }
+        bits[0]
+    };
+    let active = b.icmp(ICmpPred::Ne, mask_val, zero);
     b.branch(active, emit, advance);
     b.switch_to_block(emit);
-    let (pending, word) = b.phi(I, &[(scan, bits[0])]);
+    let (pending, word) = b.phi(I, &[(scan, mask_val)]);
     let (slot, num) = b.phi(I, &[(scan, offset)]);
     let bit = b.unop(Ctz, InstFlags::NONE, word);
     let index = b.add(pos, bit);

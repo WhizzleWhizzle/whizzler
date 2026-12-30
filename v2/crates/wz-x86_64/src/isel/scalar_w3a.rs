@@ -887,8 +887,11 @@ pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids
             continue;
         }
         // Pure-XMM `f32`/`f64` selects fed by a single-`cmpss`/`cmpsd` `FCmp` (including `Oeq`/`Une`)
-        // never read EFLAGS and cache the XMM mask across intervening ops in the block.
-        if all_pure_fp && is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only) {
+        // or a `(x & 1) == 1` / `!= 0` bit test never read EFLAGS and cache the XMM mask across ops.
+        if all_pure_fp
+            && (is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only)
+                || fp_select::match_fp_mask_zero_one_bit_icmp(ctx, cond_v).is_some())
+        {
             ctx.fused_select_conds.insert(cond_v);
             continue;
         }

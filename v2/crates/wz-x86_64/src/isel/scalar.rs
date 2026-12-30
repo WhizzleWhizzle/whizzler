@@ -4509,45 +4509,28 @@ fn lower_fp_to_int_sat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
 
     let raw = ctx.vcode.new_vreg(RegClass::Gpr64);
     emit_fp_to_int_core(ctx, src, double, dst_ty, signed, raw)?;
-
+    let c_max = ctx.materialize_const(GprSize::B64, max_i);
+    let c_zero = ctx.materialize_const(GprSize::B64, 0);
+    if signed && dst_ty == TypeId::I64 {
+        // `cvtt{ss,sd}2si r64` already returns `i64::MIN` for `src <= -2^63` and `-Inf`.
+        // One `ucomi src, 2^63` sets `CF=0,PF=0` for `src >= 2^63` and `CF=1,PF=1` for `NaN`.
+        let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(MKind::UcomiImm { double, bits: max_f_bits }, &[use_any(src)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_max), def_tied(s1, 0)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s1), use_any(c_zero), def_tied(dst, 0)]);
+        return Ok(());
+    }
     let min_f = materialize_fp_const(ctx, double, min_f_bits);
     let max_f = materialize_fp_const(ctx, double, max_f_bits);
     let c_min = ctx.materialize_const(GprSize::B64, min_i);
-    let c_max = ctx.materialize_const(GprSize::B64, max_i);
-    let c_zero = ctx.materialize_const(GprSize::B64, 0);
-
-    // Clamp <= min -> min_i (swap: ucomi min_f, src; ae -> min_f >= src && ordered).
     let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(raw), use_any(c_min), def_tied(s1, 0)],
-    );
-    // Clamp >= max -> max_i (`ucomi src, max_f; ae -> src >= max_f && ordered`).
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_min), def_tied(s1, 0)]);
     let s2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(s1), use_any(c_max), def_tied(s2, 0)],
-    );
-    // Clamp NaN -> 0 (`ucomi src, src; p -> unordered`).
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::P,
-            size: GprSize::B64,
-        },
-        &[use_any(s2), use_any(c_zero), def_tied(dst, 0)],
-    );
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(s1), use_any(c_max), def_tied(s2, 0)]);
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s2), use_any(c_zero), def_tied(dst, 0)]);
     Ok(())
 }
 

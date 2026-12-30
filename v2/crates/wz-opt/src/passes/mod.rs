@@ -34,7 +34,7 @@ pub mod inline;
 mod inline_live;
 pub mod instcombine;
 mod instcombine_nonnull;
-mod instcombine_pred;
+pub(crate) mod instcombine_pred;
 pub mod invoke_to_call;
 pub mod licm;
 mod licm_store_sink;

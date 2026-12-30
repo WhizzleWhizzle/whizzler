@@ -61,6 +61,7 @@ fn func_benefits_from_late_v3(func: &Function) -> bool {
                     return true;
                 }
                 match inst.op {
+                    Opcode::Ctz | Opcode::Clz | Opcode::Popcnt => return true,
                     Opcode::Select
                         if matches!(res_ty, Some(TypeId::F32 | TypeId::F64)) =>
                     {

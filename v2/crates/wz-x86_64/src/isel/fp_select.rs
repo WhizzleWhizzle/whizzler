@@ -446,23 +446,7 @@ fn get_or_emit_fp_mask(
                     Opcode::ICmp | Opcode::FCmp | Opcode::Trunc | Opcode::Not
                 )
         });
-    let bit = if let Some(def) = ctx.same_block_def(cond_v)
-        && def.op == Opcode::ICmp
-        && let Some(pred) = ICmpPred::from_u16(def.aux)
-        && matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
-        && let dops = ctx.func.inst_raw_operands(&def)
-        && dops.len() >= 2
-        && let a_v = ValueId::new(dops[0])
-        && let b_v = ValueId::new(dops[1])
-        && ctx.val_ty(a_v) == TypeId::I64
-        && let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 }
-        && ctx.const_int_val(b_v) == Some(want_rhs)
-        && let Some(and_def) = ctx.same_block_def(a_v)
-        && and_def.op == Opcode::And
-        && let aops = ctx.func.inst_raw_operands(&and_def)
-        && aops.len() >= 2
-        && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)
-    {
+    let bit = if let Some(a_v) = match_fp_mask_zero_one_bit_icmp(ctx, cond_v) {
         ctx.val_reg(a_v)?
     } else if already_01_icmp {
         // Materialized `ICmp`/`FCmp` already zero-extends `0`/`1` into a full 64-bit GPR via `SetCc`.
@@ -494,6 +478,41 @@ fn get_or_emit_fp_mask(
     );
     ctx.fp_cmp_mask_cache.insert((cond_v, true), mask);
     Ok(mask)
+}
+
+/// Returns `Some(a_v)` when `cond_v` is a same-block `ICmp` testing `(a_v) == 1` or `(a_v) != 0`
+/// where `a_v` is a same-block `i64` `And(_, 1)` (already `0` or `1`, so `get_or_emit_fp_mask`
+/// negates `a_v` directly without evaluating the `ICmp`).
+pub(super) fn match_fp_mask_zero_one_bit_icmp(
+    ctx: &LowerCtx<'_>,
+    cond_v: ValueId,
+) -> Option<ValueId> {
+    let def = ctx.same_block_def(cond_v)?;
+    if def.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(def.aux)?;
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return None;
+    }
+    let (a_v, b_v) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
+    if ctx.val_ty(a_v) != TypeId::I64 {
+        return None;
+    }
+    let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 };
+    if ctx.const_int_val(b_v) != Some(want_rhs) {
+        return None;
+    }
+    let and_def = ctx.same_block_def(a_v)?;
+    if and_def.op != Opcode::And {
+        return None;
+    }
+    let aops = ctx.func.inst_raw_operands(&and_def);
+    (aops.len() >= 2 && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)).then_some(a_v)
 }
 
 /// Lowers a scalar `f32`/`f64` `Select` entirely in XMM registers:

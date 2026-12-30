@@ -21,7 +21,7 @@ use crate::passes::util::{
 };
 
 #[path = "instcombine_range.rs"]
-mod instcombine_range;
+pub(crate) mod instcombine_range;
 
 pub(super) fn run(func: &mut Function) -> bool {
     let mut changed = false;

@@ -459,6 +459,16 @@ impl FunctionPass for FpLoops {
                     f.recompute_cfg();
                     return Ok(PreservedAnalyses::NONE);
                 }
+                if lp.blocks.len() == 2
+                    && lp.children.is_empty()
+                    && tiers.tier(lp.header) == crate::Tier::Hot
+                    && allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
+                    && scan::first_match(f, module, graph, lp, cfg.target.target.arch).is_some()
+                {
+                    f.recompute_cfg();
+                    analyses.invalidate(PreservedAnalyses::NONE);
+                    return Ok(PreservedAnalyses::NONE);
+                }
                 if !lp.children.is_empty()
                     || !(3..=24).contains(&lp.blocks.len())
                     || tiers.tier(lp.header) != crate::Tier::Hot
@@ -470,7 +480,7 @@ impl FunctionPass for FpLoops {
                     || (allow_loop_expansion(cfg.level, crate::Tier::Hot, 48, 128)
                         && (arg_extrema::neighbors(f, graph, lp).is_some()
                             || bit_iters::run(f, graph, lp).is_some()
-                            || compact::run(f, graph, lp).is_some()
+                            || compact::run(f, graph, lp, cfg.target.target.arch).is_some()
                             || scan::reuse_hit(f, graph, lp).is_some()
                             || probe::run(f, graph, lp).is_some()
                             || probe::filter::run(f, graph, lp).is_some()
@@ -535,6 +545,9 @@ impl FunctionPass for FpLoops {
                     return Ok(PreservedAnalyses::NONE);
                 }
             }
+        }
+        if crate::passes::instcombine_pred::instcombine_range::fold_dom_nonneg_srem_sdiv_to_unsigned(f) {
+            preserved = PreservedAnalyses::NONE;
         }
         if crate::passes::small_unroll::late_unroll(f, module, analyses) {
             return Ok(PreservedAnalyses::NONE);

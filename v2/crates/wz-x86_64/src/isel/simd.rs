@@ -178,9 +178,46 @@ fn lower_const_vec(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
 
 fn lower_vec_splat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ty = ctx.result_ty(inst);
-    let (width, lane, _) = vec_type_info(ty, ctx.features, true)?;
-    let scalar = ctx.val_reg(ValueId::new(ctx.func.inst_raw_operands(&inst)[0]))?;
+    let (width, lane, lanes) = vec_type_info(ty, ctx.features, true)?;
+    let scalar_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let dst = ctx.val_reg(inst.result)?;
+    // Fold `VecSplat(ConstFloat / ConstInt / ConstZero)` directly into a rematerializable
+    // `MKind::VecConst` so constant broadcasts load directly from an aligned vector pool entry
+    // (or zero via `vxorps`) instead of emitting scalar load + `vmovddup`/`vbroadcast*`.
+    if let Some(m) = ctx.func.value_meta(scalar_v)
+        && !m.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+    {
+        let def = ctx.func.insts[m.def as usize];
+        let lane_bytes: Option<[u8; 8]> = match def.op {
+            Opcode::ConstZero => Some([0u8; 8]),
+            Opcode::ConstInt => ctx
+                .const_int_val(scalar_v)
+                .map(|v| (v as u64).to_le_bytes()),
+            Opcode::ConstFloat => ctx.func.aux_consts.get(def.ops_start as usize).and_then(|c| {
+                match *c {
+                    ConstData::Float(bits) => Some((bits as u64).to_le_bytes()),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
+        if let Some(lb) = lane_bytes {
+            let lsz = lane.bytes() as usize;
+            let mut bytes = [0u8; 64];
+            for k in 0..(lanes as usize) {
+                bytes[k * lsz..(k + 1) * lsz].copy_from_slice(&lb[..lsz]);
+            }
+            ctx.vcode.push_inst(
+                MKind::VecConst {
+                    width,
+                    bytes: Box::new(bytes),
+                },
+                &[def_any(dst)],
+            );
+            return Ok(());
+        }
+    }
+    let scalar = ctx.val_reg(scalar_v)?;
     ctx.vcode.push_inst(
         MKind::VecSplat { width, lane },
         &[use_any(scalar), def_any(dst)],
