@@ -1057,3 +1057,46 @@ fn icf_scrubs_unlinked_addr_of_global_after_func_id_compaction() {
     assert!(cf.inst_links[dead_iid.index()].block.is_invalid());
     assert_eq!(cf.insts[dead_iid.index()].op, Opcode::ConstUndef);
 }
+
+/// Both loads are the same code, but only the first was told that its result is not null, that its
+/// argument may be read ahead of time, and that a store stays away from it.
+#[test]
+fn a_shared_body_keeps_only_what_every_copy_was_promised() {
+    let mut mb = ModuleBuilder::new(test_target());
+    for name in ["first", "second"] {
+        let mut meta = FunctionMeta::new(test_target().features);
+        meta.address_significant = false;
+        meta.linkage = Linkage::External;
+        let fid = mb.declare_function_with_meta(
+            name,
+            Signature::new(vec![TypeId::PTR, TypeId::PTR], vec![TypeId::PTR], CallingConv::Rust),
+            meta,
+        );
+        let mut fb = mb.build_function(fid);
+        let (from, to) = (fb.param(0), fb.param(1));
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let value = fb.load(from, TypeId::PTR, 8);
+        fb.store(to, value, 8);
+        fb.ret(&[value]);
+        fb.finish();
+    }
+    let mut module = mb.finish();
+    let first = &mut module.functions[0];
+    let entry = wz_ir::BlockId::new(0);
+    let access = first.block_insts(entry).next().unwrap();
+    let value = first.insts[access.index()].result;
+    first.values[value.index()].flags = ValueFlags::NON_NULL;
+    first.set_param_deref(0, 8, 8);
+    first.set_inst_alias_scope(access, 1, 0);
+
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Default, test_target()));
+    pipe.add_module_pass(BisimulationIcfPass);
+    pipe.run_module(&mut module, None).unwrap();
+
+    assert_eq!(module.functions.len(), 1, "the copies were not merged");
+    let shared = &module.functions[0];
+    assert!(!shared.values[value.index()].flags.contains(ValueFlags::NON_NULL));
+    assert!(shared.param_deref.is_empty());
+    assert!(!shared.has_alias_scopes());
+}
