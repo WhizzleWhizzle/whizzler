@@ -70,9 +70,6 @@ fn a_handler_falls_through_on_its_shortest_way_to_the_next_handler() {
 
 #[test]
 fn a_function_without_a_dispatch_ignores_the_length_of_its_arms() {
-    let leave = |fb: &mut FunctionBuilder<'_>| {
-        fb.ret(&[]);
-    };
     assert_eq!(order_of_arms([1, 6], leave), order_of_arms([6, 1], leave));
 }
 
@@ -152,4 +149,45 @@ fn tests_that_give_up_leave_the_path_that_finishes_in_line() {
     for later in [first_fails, second_fails, fallback] {
         assert!(done < later, "{done} {later}");
     }
+}
+
+fn order_after_null_test(
+    predicate: ICmpPred,
+    weights: Option<(u32, u32)>,
+    finish: [fn(&mut FunctionBuilder<'_>); 2],
+) -> [usize; 3] {
+    layout(|fb, [entry, then, other], _| {
+        fb.switch_to_block(entry);
+        let state = fb.param(0);
+        let pointer = fb.load(state, TypeId::PTR, 8);
+        let null = fb.const_zero(TypeId::PTR);
+        let test = fb.icmp(predicate, pointer, null);
+        fb.branch(test, then, other);
+        if let Some((then, other)) = weights {
+            fb.set_branch_weight(entry, then, other);
+        }
+        for (arm, finish) in [then, other].into_iter().zip(finish) {
+            fb.switch_to_block(arm);
+            finish(fb);
+        }
+    })
+}
+
+fn leave(fb: &mut FunctionBuilder<'_>) {
+    fb.ret(&[]);
+}
+
+#[test]
+fn a_pointer_is_expected_not_to_be_null() {
+    let order = |predicate| order_after_null_test(predicate, None, [dispatch, dispatch]);
+    assert_eq!(order(ICmpPred::Ne), [0, 1, 2]);
+    assert_eq!(order(ICmpPred::Eq), [0, 2, 1]);
+}
+
+#[test]
+fn explicit_weights_win_over_the_guess_about_a_pointer() {
+    let order =
+        |predicate, weights| order_after_null_test(predicate, Some(weights), [dispatch, dispatch]);
+    assert_eq!(order(ICmpPred::Ne, (1, 3)), [0, 2, 1]);
+    assert_eq!(order(ICmpPred::Eq, (3, 1)), [0, 1, 2]);
 }
