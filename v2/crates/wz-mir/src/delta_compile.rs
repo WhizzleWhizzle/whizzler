@@ -3538,9 +3538,7 @@ fn promote_or_predefine_internal_fn<'tcx>(
             ParamAbi::ByVal { .. } => {
                 if let Some(&vid) = f.params.get(ir_idx) {
                     let flags = &mut f.values[vid.index()].flags;
-                    *flags = flags
-                        .union(ValueFlags::NO_ALIAS)
-                        .union(ValueFlags::NON_NULL);
+                    *flags = flags.union(ValueFlags::NO_ALIAS).union(ValueFlags::NON_NULL);
                 }
                 ir_idx += 1;
             }
