@@ -1478,7 +1478,7 @@ impl OptPipeline {
             ],
         );
         pipe.add_module_then_cleanup(
-            ArgPromotionPass,
+            ArgPromotionPass::BeforeHeapOpt,
             vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass)],
         );
         pipe.add_module_pass(InvokeToCallPass);
@@ -1761,7 +1761,7 @@ impl OptPipeline {
         }
         if level == OptLevel::Aggressive {
             pipe.add_module_then_cleanup(
-                crate::passes::ArgPromotionPass,
+                crate::passes::ArgPromotionPass::AfterHeapOpt,
                 vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(

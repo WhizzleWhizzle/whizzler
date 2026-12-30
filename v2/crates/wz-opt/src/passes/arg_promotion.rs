@@ -18,6 +18,7 @@ use wz_target::{Arch, CallingConv, OptLevel, Os, TargetSpec};
 
 use crate::analysis::alias::{EffectKind, FnEffectSummary, classify_inst_effect, ptr_base_slot};
 use crate::passes::const_specialize::{call_arg_slice, collect_ipcp_addr_taken};
+use crate::passes::heap_opt::check_buffer_only_drop_glue;
 use crate::passes::util::{
     batch_replace_uses, batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
     insert_const_int_before, sign_extend_bits,
@@ -32,7 +33,16 @@ const MAX_BYTES: u32 = 16;
 type Effects = FxHashMap<FuncId, FnEffectSummary>;
 
 /// `-O2`/`-O3` module pass replacing read-only pointer parameters by the scalars behind them.
-pub struct ArgPromotionPass;
+///
+/// `BeforeHeapOpt` leaves drop glue that only frees one buffer alone: [`HeapOptPass`] tells by
+/// its signature that calling it neither keeps nor writes the container.
+///
+/// [`HeapOptPass`]: super::HeapOptPass
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgPromotionPass {
+    BeforeHeapOpt,
+    AfterHeapOpt,
+}
 
 /// One value loaded through a promoted parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +133,8 @@ impl ModulePass for ArgPromotionPass {
             if addr_taken.contains(&callee_id)
                 || cfg.for_function(callee.meta.opt_level).is_none()
                 || !may_have_promotable_param(callee, &module.target)
+                || (*self == Self::BeforeHeapOpt
+                    && check_buffer_only_drop_glue(module, None, callee_id))
                 || !callee_sites
                     .iter()
                     .all(|&(caller, inst)| site_can_change(module, caller, inst, callee))

@@ -68,9 +68,13 @@ fn define_main(mb: &mut ModuleBuilder, callee: FuncId, rest: usize) -> FuncId {
 
 /// Runs the pass, checks the module still verifies and returns whether it changed.
 fn promote(module: &mut Module) -> bool {
+    promote_with(ArgPromotionPass::AfterHeapOpt, module)
+}
+
+fn promote_with(pass: ArgPromotionPass, module: &mut Module) -> bool {
     verify_module(module).unwrap();
     let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, module.target);
-    let preserved = ArgPromotionPass
+    let preserved = pass
         .run(module, &cfg, &mut AnalysisCache::new(), None)
         .unwrap();
     verify_module(module).unwrap();
@@ -1032,4 +1036,30 @@ fn a_pointer_captured_by_a_closure_is_promoted_once_the_environment_is_gone() {
         }
     }
     assert_same_result(&before, &module, main, [5, 6]);
+}
+
+#[test]
+fn drop_glue_of_a_buffer_keeps_its_pointer_until_heap_opt_ran() {
+    let mut mb = ModuleBuilder::new(target());
+    let dealloc = mb.declare_extern(
+        "___rust_dealloc",
+        sig(&[TypeId::PTR, TypeId::I64, TypeId::I64], &[]),
+    );
+    let glue = define(&mut mb, "drop_glue", sig(&[TypeId::PTR], &[]), Linkage::Internal, |fb| {
+        let capacity = load_at(fb, fb.param(0), 0, TypeId::I64);
+        let buffer = load_at(fb, fb.param(0), 8, TypeId::PTR);
+        let align = fb.const_int(TypeId::I64, 1);
+        fb.call(dealloc, &[buffer, capacity, align], TypeId::VOID, None, None);
+        fb.ret(&[]);
+    });
+    define(&mut mb, "main", sig(&[TypeId::PTR], &[]), Linkage::External, |fb| {
+        let container = fb.param(0);
+        fb.call(glue, &[container], TypeId::VOID, None, None);
+        fb.ret(&[]);
+    });
+    let mut module = mb.finish();
+    promote_with(ArgPromotionPass::BeforeHeapOpt, &mut module);
+    assert_eq!(params(&module, glue), [TypeId::PTR]);
+    promote_with(ArgPromotionPass::AfterHeapOpt, &mut module);
+    assert_eq!(params(&module, glue), [TypeId::I64, TypeId::PTR]);
 }
