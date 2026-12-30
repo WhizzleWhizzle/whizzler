@@ -2971,18 +2971,16 @@ fn next_slice_boundary_dist(hint: CopySliceHint<'_>, rel_off: u32) -> u32 {
 }
 
 fn can_same_size_cast(from: TypeId, to: TypeId) -> bool {
-    if from == to {
-        return true;
-    }
-    matches!(
-        (from, to),
-        (TypeId::I64, TypeId::PTR)
-            | (TypeId::PTR, TypeId::I64)
-            | (TypeId::I32, TypeId::F32)
-            | (TypeId::F32, TypeId::I32)
-            | (TypeId::I64, TypeId::F64)
-            | (TypeId::F64, TypeId::I64)
-    ) || (from.is_vec() && to.is_vec() && from.byte_size(8) == to.byte_size(8))
+    from == to
+        || matches!(
+            (from, to),
+            (TypeId::I64, TypeId::PTR) | (TypeId::PTR, TypeId::I64)
+                | (TypeId::I32, TypeId::F32) | (TypeId::F32, TypeId::I32)
+                | (TypeId::I64, TypeId::F64) | (TypeId::F64, TypeId::I64)
+        )
+        || ((from.is_vec() || from == TypeId::I128)
+            && (to.is_vec() || to == TypeId::I128)
+            && matches!(from.byte_size(8), Some(sz) if Some(sz) == to.byte_size(8)))
 }
 
 fn plan_memcpy_chunks(
@@ -6016,25 +6014,23 @@ fn run_sroa(
     let mut changed = false;
     let mut dead_insts: Vec<InstId> = Vec::new();
     let mut load_replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
+    let mut cached_cfg_dom: Option<(crate::CfgInfo, crate::DomTree)> = None;
 
     for (di, &s_idx) in scratch.active_slots.iter().enumerate() {
         if disqualified[di] || slot_accesses[di].is_empty() {
             continue;
         }
 
-        // Partition accesses by unique `(offset, size)`.
-        let mut slices: Vec<(u32, u32, u32)> = Vec::new(); // (offset, size, max_align)
-        for acc in &slot_accesses[di] {
-            if let Some(entry) = slices
-                .iter_mut()
-                .find(|(o, sz, _)| *o == acc.offset && *sz == acc.size)
-            {
-                entry.2 = entry.2.max(acc.align);
-            } else {
-                slices.push((acc.offset, acc.size, acc.align));
-            }
+        // Partition accesses by unique `(offset, size)` in O(N log N).
+        let mut slices: Vec<(u32, u32, u32)> = slot_accesses[di].iter().map(|a| (a.offset, a.size, a.align)).collect();
+        slices.sort_unstable_by_key(|&(off, sz, _)| (off, sz));
+        let mut w = 0usize;
+        for r in 0..slices.len() {
+            if w > 0 && slices[w - 1].0 == slices[r].0 && slices[w - 1].1 == slices[r].1 {
+                slices[w - 1].2 = slices[w - 1].2.max(slices[r].2);
+            } else { slices[w] = slices[r]; w += 1; }
         }
-        slices.sort_by_key(|&(off, sz, _)| (off, sz));
+        slices.truncate(w);
 
         let orig_slot = func.slots[s_idx].clone();
 
@@ -6120,23 +6116,14 @@ fn run_sroa(
         // For overlapping word partitions, zero-initialize each child slot at the LCA
         // dominator of its accesses (skipping when unconditionally full-written first).
         staging::init_overlapping_word_partitions(
-            func,
-            &partitions,
-            &new_slot_ids,
-            &slot_accesses[di],
-            &slot_zero_memsets[di],
-            &slot_lifetime_insts[di],
+            func, &partitions, &new_slot_ids, &slot_accesses[di],
+            &slot_zero_memsets[di], &slot_lifetime_insts[di], &mut cached_cfg_dom,
         );
 
         // Rewrite every Load/Store on this slot onto its owning partition slot.
         for acc in &slot_accesses[di] {
-            let p_idx = partitions
-                .iter()
-                .position(|p| {
-                    acc.offset >= p.off
-                        && acc.offset.saturating_add(acc.size) <= p.off.saturating_add(p.size)
-                })
-                .expect("partition covers every access");
+            let p_idx = partitions.partition_point(|p| p.off.saturating_add(p.size) <= acc.offset);
+            debug_assert!(p_idx < partitions.len() && acc.offset >= partitions[p_idx].off && acc.offset.saturating_add(acc.size) <= partitions[p_idx].off.saturating_add(partitions[p_idx].size));
             let p = partitions[p_idx];
             let new_slot = new_slot_ids[p_idx];
             if !p.has_overlap {
@@ -6450,7 +6437,7 @@ fn run_mem2reg(
                         None => slot_ty[di] = Some(ty),
                         Some(prev) if prev == ty => {}
                         Some(prev) if can_same_size_cast(prev, ty) => {
-                            if ty.is_int() && !prev.is_int() {
+                            if (ty.is_int() && ty != TypeId::I128 && !prev.is_int()) || (ty.is_vec() && prev == TypeId::I128) {
                                 slot_ty[di] = Some(ty);
                             }
                         }
@@ -6502,7 +6489,7 @@ fn run_mem2reg(
                         None => slot_ty[di] = Some(ty),
                         Some(prev) if prev == ty => {}
                         Some(prev) if can_same_size_cast(prev, ty) => {
-                            if ty.is_int() && !prev.is_int() {
+                            if (ty.is_int() && ty != TypeId::I128 && !prev.is_int()) || (ty.is_vec() && prev == TypeId::I128) {
                                 slot_ty[di] = Some(ty);
                             }
                         }

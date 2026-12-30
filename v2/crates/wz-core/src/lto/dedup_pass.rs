@@ -71,8 +71,9 @@ pub(super) fn collect_pinned_func_names<'a>(
         .iter()
         .flat_map(|(ir, _)| ir.global_asm.iter().map(String::as_str))
         .collect();
+    let all_asm_ref = &all_global_asm;
 
-    for &(ir, meta) in &mods {
+    let scan_mod = |ir: &Module, meta: &WzModuleMeta, pinned: &mut FxHashSet<String>| {
         for u in &meta.used_symbols {
             pinned.insert(u.clone());
             for var in root_name_variants(u) {
@@ -80,10 +81,10 @@ pub(super) fn collect_pinned_func_names<'a>(
             }
         }
         for &fid in meta.fn_link_sections.keys() {
-            pin_fid(ir, fid, &mut pinned);
+            pin_fid(ir, fid, pinned);
         }
         for &fid in &meta.dllexport_funcs {
-            pin_fid(ir, fid, &mut pinned);
+            pin_fid(ir, fid, pinned);
         }
         for name in &meta.dllexport_func_aliases {
             pinned.insert(name.clone());
@@ -98,23 +99,23 @@ pub(super) fn collect_pinned_func_names<'a>(
             }
             for r in &d.relocs {
                 if let GlobalRef::Func(fid) = r.target {
-                    pin_fid(ir, fid, &mut pinned);
+                    pin_fid(ir, fid, pinned);
                 }
             }
         }
         for a in &ir.aliases {
             pinned.insert(a.name.clone());
-            pin_fid(ir, a.target, &mut pinned);
+            pin_fid(ir, a.target, pinned);
         }
         for f in &ir.functions {
             if f.meta.pin_identity || !is_rust_or_promoted_mangled(&f.name) {
                 pinned.insert(f.name.clone());
             }
             if let Some(pers) = f.meta.personality {
-                pin_fid(ir, pers, &mut pinned);
+                pin_fid(ir, pers, pinned);
             }
-            if !all_global_asm.is_empty()
-                && all_global_asm.iter().any(|asm| asm.contains(f.name.as_str()))
+            if !all_asm_ref.is_empty()
+                && all_asm_ref.iter().any(|asm| asm.contains(f.name.as_str()))
             {
                 pinned.insert(f.name.clone());
             }
@@ -127,7 +128,7 @@ pub(super) fn collect_pinned_func_names<'a>(
                                 && inst.flags.contains(InstFlags::GLOBAL_IS_FUNC) =>
                         {
                             let raw = f.operand_pool[inst.ops_start as usize];
-                            pin_fid(ir, FuncId::new(raw), &mut pinned);
+                            pin_fid(ir, FuncId::new(raw), pinned);
                         }
                         Opcode::LandingPad | Opcode::CatchSwitch => {
                             if let Some(EhAux::LandingPad {
@@ -136,16 +137,16 @@ pub(super) fn collect_pinned_func_names<'a>(
                                 ..
                             }) = f.aux_eh.get(inst.aux as usize)
                             {
-                                pin_fid(ir, *personality, &mut pinned);
+                                pin_fid(ir, *personality, pinned);
                                 for clause in clauses {
                                     match *clause {
                                         EhClause::Catch(GlobalRef::Func(fid)) => {
-                                            pin_fid(ir, fid, &mut pinned);
+                                            pin_fid(ir, fid, pinned);
                                         }
                                         EhClause::Filter(ref gs) => {
                                             for &g in gs {
                                                 if let GlobalRef::Func(fid) = g {
-                                                    pin_fid(ir, fid, &mut pinned);
+                                                    pin_fid(ir, fid, pinned);
                                                 }
                                             }
                                         }
@@ -158,7 +159,7 @@ pub(super) fn collect_pinned_func_names<'a>(
                             if let Some(asm) = f.aux_asm.get(inst.aux as usize) {
                                 for op in &asm.operands {
                                     if let AsmOperandKind::Sym(GlobalRef::Func(fid)) = *op {
-                                        pin_fid(ir, fid, &mut pinned);
+                                        pin_fid(ir, fid, pinned);
                                     }
                                 }
                             }
@@ -167,6 +168,41 @@ pub(super) fn collect_pinned_func_names<'a>(
                     }
                 }
             }
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(mods.len())
+        .max(1);
+    if workers > 1 && mods.len() >= 2 {
+        let chunk_size = mods.len().div_ceil(workers);
+        let locals: Vec<FxHashSet<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = mods
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local = FxHashSet::default();
+                        for &(ir, meta) in chunk {
+                            scan_mod(ir, meta, &mut local);
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("collect_pinned_func_names worker panicked"))
+                .collect()
+        });
+        for local in locals {
+            pinned.extend(local);
+        }
+    } else {
+        for &(ir, meta) in &mods {
+            scan_mod(ir, meta, &mut pinned);
         }
     }
     pinned

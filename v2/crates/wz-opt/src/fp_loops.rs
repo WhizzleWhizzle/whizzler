@@ -14,7 +14,7 @@ use wz_ir::{
 #[path = "fp_loops/aligned_groups.rs"]
 mod aligned_groups;
 #[path = "fp_loops/arg_extrema.rs"]
-mod arg_extrema;
+pub(crate) mod arg_extrema;
 #[path = "fp_loops/argmin_unroll.rs"]
 mod argmin_unroll;
 #[path = "fp_loops/barycentric.rs"]
@@ -147,7 +147,7 @@ mod strided_extrema;
 #[path = "fp_loops/transitions.rs"]
 mod transitions;
 #[path = "fp_loops/wavefront.rs"]
-mod wavefront;
+pub(crate) mod wavefront;
 #[path = "fp_loops/windows.rs"]
 mod windows;
 #[path = "fp_loops/wrapped_rows.rs"]
@@ -352,6 +352,11 @@ impl FunctionPass for FpLoops {
                 preserved = PreservedAnalyses::NONE;
             }
         }
+        if f.insts.iter().any(|i| i.op == Opcode::SRem) && srem_dispatch::fold_guards(f, analyses) {
+            f.recompute_cfg();
+            analyses.invalidate(PreservedAnalyses::NONE);
+            preserved = PreservedAnalyses::NONE;
+        }
         if cfg.target.target.max_simd_width().bytes() >= 16
             && f.insts.iter().any(|i| i.op == Opcode::FDiv)
         {
@@ -427,7 +432,7 @@ impl FunctionPass for FpLoops {
             let (graph, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
             for lp in &loops.loops {
                 let tier = tiers.tier(lp.header);
-                if lp.blocks.len() == 2
+                if matches!(lp.blocks.len(), 1 | 2)
                     && tier == crate::Tier::Hot
                     && arg_extrema::run(f, graph, lp).is_some()
                 {
@@ -736,6 +741,16 @@ impl FpLoops {
             changed |= residue::run(f, graph, loops);
             changed |= offset_rem::run(f, analyses.cfg(f).rpo());
             let (_, _, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
+            if cfg.target.target.arch == wz_target::Arch::AArch64 {
+                let mut uses = None;
+                changed |= loops.loops.iter().any(|lp| {
+                    lp.children.is_empty()
+                        && lp.parent.is_some()
+                        && (3..=32).contains(&lp.blocks.len())
+                        && tiers.tier(lp.header) == crate::Tier::Hot
+                        && distance::stride_three(f, lp, &mut uses).is_some()
+                });
+            }
             for lp in &loops.loops {
                 if lp.children.is_empty() && tiers.tier(lp.header) == crate::Tier::Hot {
                     changed |= offset_rem::counted(f, lp).unwrap_or(false);
@@ -744,7 +759,11 @@ impl FpLoops {
             changed |= offset_rem::pow2_phi_srem(f, loops);
             changed |= srem_dispatch::run(f, analyses);
             let (graph, _, _, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
-            changed |= guards::dispatch(f, graph, tiers);
+            if guards::dispatch(f, graph, tiers) {
+                changed = true;
+                analyses.invalidate(PreservedAnalyses::NONE);
+            }
+            let graph = analyses.cfg(f);
             changed |= offset_rem::indices(f, graph);
         }
         if f.blocks.len() >= 7

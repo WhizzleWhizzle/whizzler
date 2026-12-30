@@ -11,6 +11,18 @@ use crate::vcode::MBlock;
 pub(super) type HoistedImms = FxHashMap<u64, Vec<(MBlock, VReg)>>;
 
 impl Lower<'_> {
+    pub(super) fn signed_magic(&mut self, bits: u64) -> VReg {
+        if !self.is_o0
+            && let Some((k, r)) = self.last_magic
+            && k == bits
+        {
+            return r;
+        }
+        let r = self.iconst(bits);
+        self.last_magic = Some((bits, r));
+        r
+    }
+
     /// Looks up the most specific dominating preheader-hoisted GPR constant for `bits`.
     pub(super) fn lookup_hoisted_imm(&self, bits: u64) -> Option<VReg> {
         let entries = self.hoisted_imms.get(&bits)?;

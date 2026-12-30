@@ -36,6 +36,10 @@ mod monotone_tail;
 mod ordered_products;
 #[path = "quotient_loops.rs"]
 mod quotient_loops;
+#[path = "u8_bound_version.rs"]
+mod u8_bound_version;
+#[path = "row_checks.rs"]
+mod row_checks;
 
 const MAX_LOOP_BLOCKS: usize = 24;
 const MAX_LOOP_INSTS: u32 = 140;
@@ -56,6 +60,7 @@ enum BoundCheckKind {
     },
     /// `(k - iv_ext) <u len` (with loop-invariant `k`)
     Reverse { k: ValueId, len: ValueId },
+    Row(row_checks::Row),
 }
 
 #[derive(Clone, Debug)]
@@ -134,15 +139,7 @@ impl FunctionPass for LoopBceVersionPass {
                     || two_stream_merge::run(func, graph, dom, lp, tier).is_some()
                     || ordered_products::run(func, graph, lp, tier).is_some()
                     || quotient_loops::run(func, graph, dom, lp, tier).is_some()
-                    || super::index_ranges::sparse_scan::run(
-                        func,
-                        graph,
-                        dom,
-                        lp,
-                        tier,
-                        cfg,
-                    )
-                    .is_some()
+                    || super::index_ranges::sparse_scan::run(func, graph, dom, lp, tier, cfg).is_some()
                 {
                     changed = true;
                     break;
@@ -154,9 +151,11 @@ impl FunctionPass for LoopBceVersionPass {
             }
             let (graph, dom, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(func, module);
             for lp in loops.loops.iter().rev() {
-                if lp.blocks.len() == 3
-                    && !func.blocks[lp.header.index()].cold
-                    && checked_fill::run(func, graph, dom, lp, tiers.tier(lp.header)).is_some()
+                let tier = tiers.tier(lp.header);
+                if !func.blocks[lp.header.index()].cold
+                    && ((lp.blocks.len() == 3 && checked_fill::run(func, graph, dom, lp, tier).is_some())
+                        || (cfg.target.target.arch == wz_target::Arch::AArch64
+                            && Self::arm_scans(func, module, graph, lp, tier).is_some()))
                 {
                     changed = true;
                     func.recompute_cfg();
@@ -203,6 +202,9 @@ impl FunctionPass for LoopBceVersionPass {
             analyses.invalidate(PreservedAnalyses::NONE);
             changed = true;
         }
+        changed |= u8_bound_version::try_version_u8_bounds(
+            func, module, cfg, analyses, orig_blocks, &mut claimed,
+        );
 
         if changed {
             Ok(PreservedAnalyses::NONE)
@@ -721,19 +723,17 @@ fn analyze_loop_bce_version(
 
     // Every cold exit branch in the loop must match a hoistable monotonic bounds check,
     // and all matched checks must agree on integer width (`I64` or `I32`, >= `iv_ty`).
-    let mut cursor_match = None;
-    if signed_cursor {
-        if cold_exit_branches.len() != 2
-            || cfg_info.preds(exit_bb) != [hdr]
-            || func.insts[ph_term.index()].op != Opcode::Jump
-            || !cursor_bounds::can_rotate(func, lp, iv_next)
-        {
-            return None;
-        }
-        cursor_match = Some(cursor_bounds::find(
-            func, cfg_info, lp, ph, iv_start, iv_end, iv_phi,
-        )?);
-    }
+    let cursor_match = if signed_cursor && cold_exit_branches.len() == 2
+        && cfg_info.preds(exit_bb) == [hdr] && func.insts[ph_term.index()].op == Opcode::Jump
+        && cursor_bounds::can_rotate(func, lp, iv_next)
+    {
+        cursor_bounds::find(func, cfg_info, lp, ph, iv_start, iv_end, iv_phi)
+    } else { None };
+    let row = signed_cursor && cursor_match.is_none();
+    if row && (cfg.target.target.arch != wz_target::Arch::AArch64 || tier != crate::Tier::Hot
+        || cfg.level != OptLevel::Aggressive || iv_ty != TypeId::I64 || cold_exit_branches.len() > 2
+        || row_checks::has_fp(func, &lp.blocks))
+    { return None; }
     let mut primary = false;
     let mut secondary = false;
     let mut checks = Vec::with_capacity(cold_exit_branches.len());
@@ -781,6 +781,8 @@ fn analyze_loop_bce_version(
                 const_off: 0,
                 len,
             }
+        } else if row {
+            row_checks::analyze(func, &loop_defs, iv_phi, idx_v, len_v)?
         } else {
             match_bound_index(func, idx_v, iv_phi, len_v, &loop_defs)?
         };
@@ -791,7 +793,7 @@ fn analyze_loop_bce_version(
         });
     }
     let check_ty = check_ty?;
-    if signed_cursor && !(primary && secondary) {
+    if cursor_match.is_some() && !(primary && secondary) {
         return None;
     }
 
@@ -814,7 +816,7 @@ fn analyze_loop_bce_version(
     let profitable = signed_stride.is_some()
         || checks.len() >= 2
         || checks.iter().any(|c| match c.kind {
-            BoundCheckKind::Reverse { .. } => true,
+            BoundCheckKind::Reverse { .. } | BoundCheckKind::Row(_) => true,
             BoundCheckKind::ScaledAffine { shift, .. } => shift > 0,
         });
     if !profitable {
@@ -1305,6 +1307,7 @@ fn apply_loop_bce_version(func: &mut Function, p: &VersionPlan) {
                     affine_groups.push((shift, len, const_off));
                 }
             }
+            BoundCheckKind::Row(r) => ok = row_checks::guard(func, guard_bb, p, r, ok),
             BoundCheckKind::Reverse { k, len } => {
                 if !reverse_checks.contains(&(k, len)) {
                     reverse_checks.push((k, len));

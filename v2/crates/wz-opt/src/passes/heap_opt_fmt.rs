@@ -4,6 +4,11 @@ use super::*;
 use crate::passes::util::{resolve_immutable_rodata_slice, resolve_rodata_ptr, split_block_before};
 use wz_ir::{Arch, CallingConv, FunctionBuilder, Signature};
 
+#[path = "fmt_pad_direct.rs"]
+mod pad_direct;
+#[path = "fmt_to_string_buf.rs"]
+mod to_string_buf;
+
 const LIMIT: usize = 128;
 const PTR: TypeId = TypeId::PTR;
 const WORD: TypeId = TypeId::I64;
@@ -20,7 +25,12 @@ pub(super) struct Facts {
     inner: FxHashSet<FuncId>,
     kinds: FxHashMap<FuncId, Kind>,
     drops: FxHashSet<FuncId>,
+    trusted_readers: FxHashMap<FuncId, usize>,
     readers: FxHashSet<(FuncId, usize)>,
+    pub(super) oom: Option<(FuncId, bool)>,
+    pub(super) sbo_alloc: Option<FuncId>,
+    pub(super) pad_callees: FxHashSet<FuncId>,
+    pub(super) fmt_write_callees: FxHashSet<FuncId>,
 }
 
 // Match complete v0 paths, including the primitive self type and trait.
@@ -56,7 +66,8 @@ fn strip_wzm_suffix(name: &str) -> &str {
 }
 
 fn rust_name(name: &str) -> Option<&str> {
-    let clean = strip_wzm_suffix(name);
+    let base = name.split_once(".__wz").map_or(name, |(p, _)| p);
+    let clean = strip_wzm_suffix(base);
     clean.strip_prefix("_R").or_else(|| clean.strip_prefix("__R"))
 }
 
@@ -191,11 +202,13 @@ fn drop_body(f: &Function, s: &HeapOptSummary, known: &FxHashSet<FuncId>) -> Opt
                 }
                 Opcode::Call | Opcode::TailCall if !called => {
                     let cid = direct(f, i)?;
-                    if f.blocks.len() == 1 && known.contains(&cid) && ops == [p.raw()] {
-                        called = true;
-                    } else if guard == Some(bb) && s.dealloc_callees.contains(&cid)
-                        && ops.len() == 3 && ops[0] == ptr?.raw() && ops[1] == cap?.raw()
-                        && int(f, ops[2]) == Some(1)
+                    if (f.blocks.len() == 1 && known.contains(&cid) && ops == [p.raw()])
+                        || (guard == Some(bb)
+                            && s.dealloc_callees.contains(&cid)
+                            && ops.len() == 3
+                            && ops[0] == ptr?.raw()
+                            && ops[1] == cap?.raw()
+                            && int(f, ops[2]) == Some(1))
                     {
                         called = true;
                     } else {
@@ -263,36 +276,34 @@ fn is_assert_failed_name(name: &str) -> bool {
     rest.is_some_and(|s| s.starts_with("4core9panicking13assert_failed"))
 }
 
-fn trusted_extern_str_reader(name: &str, sig: &Signature, k: usize) -> bool {
+fn trusted_str_reader(name: &str, sig: &Signature) -> Option<usize> {
     if sig.calling_conv != CallingConv::Rust || sig.variadic {
-        return false;
+        return None;
     }
-    let Some(r) = rust_name(name) else { return false };
+    let r = rust_name(name)?;
     // `serde_json::value::Value::pointer(&self, pointer: &str) -> Option<&Value>`
-    if k == 1
-        && sig.params == [PTR, PTR, WORD]
+    if sig.params == [PTR, PTR, WORD]
         && sig.returns == [PTR]
         && let Some(s) = r.strip_prefix("NvMs").and_then(disamb)
         && let Some(s) = s.strip_prefix("NtCs").and_then(disamb)
         && s == "10serde_json5valueNtB5_5Value7pointer"
     {
-        return true;
+        return Some(1);
     }
     // `url::ParseOptions::parse(sret, &self, input: &str)`
-    if k == 2
-        && sig.params == [PTR, PTR, PTR, WORD]
+    if sig.params == [PTR, PTR, PTR, WORD]
         && sig.returns.is_empty()
         && let Some(s) = r.strip_prefix("NvMCs").and_then(disamb)
         && s == "3urlNtB2_12ParseOptions5parse"
     {
-        return true;
+        return Some(2);
     }
-    false
+    None
 }
 
 fn libc_read(m: &Module, cid: FuncId, k: usize) -> bool {
     if let (Some(name), Some(sig)) = (m.func_name(cid), m.func_signature(cid))
-        && trusted_extern_str_reader(name, sig, k)
+        && trusted_str_reader(name, sig) == Some(k)
     {
         return true;
     }
@@ -338,9 +349,78 @@ fn only_reads(m: &Module, f: &Function, map: &Uses, root: ValueId) -> bool {
     true
 }
 
+fn precompute_oom_and_alloc(m: &Module, s: &HeapOptSummary, facts: &mut Facts) {
+    let mut best_oom: Option<(u8, u32, FuncId, bool)> = None;
+    let mut check_id = |id: FuncId| {
+        if pad_direct::is_formatter_pad(m, id) {
+            facts.pad_callees.insert(id);
+        }
+        if crate::passes::const_specialize::fmt_write_direct::is_plain_fmt_write_callee(m, id) {
+            facts.fmt_write_callees.insert(id);
+        }
+        let Some(sig) = m.func_signature(id) else { return };
+        if !sig.variadic
+            && sig.params == [WORD, WORD]
+            && sig.returns.is_empty()
+            && sig.param_attrs.iter().all(|a| *a == wz_ir::ParamAttrs::PLAIN)
+            && let Some(raw_name) = m.func_name(id)
+        {
+            let name = strip_wzm_suffix(raw_name);
+            let mangled = name.trim_start_matches('_');
+            let hit = if matches!(name, "__rust_alloc_error_handler" | "___rust_alloc_error_handler")
+                || (mangled.starts_with('R') && name.ends_with("7___rustc26___rust_alloc_error_handler"))
+            {
+                Some((0u8, true))
+            } else if matches!(name, "handle_alloc_error" | "alloc::alloc::handle_alloc_error")
+                || (mangled.starts_with('R') && name.ends_with("5alloc5alloc18handle_alloc_error"))
+                || (mangled.starts_with("ZN") && name.contains("5alloc5alloc18handle_alloc_error"))
+            {
+                Some((1u8, false))
+            } else if name == "alloc::raw_vec::handle_error"
+                || (mangled.starts_with('R') && name.ends_with("5alloc7raw_vec12handle_error"))
+                || (mangled.starts_with("ZN") && name.contains("5alloc7raw_vec12handle_error"))
+            {
+                Some((2u8, false))
+            } else {
+                None
+            };
+            if let Some((tier, sf)) = hit {
+                let cand = (tier, id.raw(), id, sf);
+                if best_oom.is_none_or(|prev| (cand.0, cand.1) < (prev.0, prev.1)) {
+                    best_oom = Some(cand);
+                }
+            }
+        }
+    };
+    for e in &m.extern_funcs {
+        check_id(e.id);
+    }
+    for f in &m.functions {
+        check_id(f.id);
+    }
+    facts.oom = best_oom.map(|(_, _, id, sf)| (id, sf));
+    facts.sbo_alloc = s
+        .alloc_callees
+        .iter()
+        .copied()
+        .filter(|&id| {
+            let sig_ok = m.func_signature(id).is_some_and(|sig| {
+                !sig.variadic
+                    && sig.params == [WORD, WORD]
+                    && sig.returns == [PTR]
+                    && sig.param_attrs.iter().all(|a| *a == wz_ir::ParamAttrs::PLAIN)
+            });
+            sig_ok && m.func_name(id).is_some_and(|n| strip_wzm_suffix(n).ends_with("rust_alloc"))
+        })
+        .min_by_key(|id| id.raw());
+}
+
 impl Facts {
     pub(super) fn compute(m: &Module, s: &HeapOptSummary) -> Self {
         let mut facts = Self::default();
+        if matches!(m.target.arch, Arch::AArch64 | Arch::X86_64) {
+            precompute_oom_and_alloc(m, s, &mut facts);
+        }
         if m.target.arch != Arch::AArch64 {
             return facts;
         }
@@ -380,6 +460,11 @@ impl Facts {
                 let CallTarget::Direct(cid) = cd.target else { continue };
                 if !seen.insert(cid) { continue; }
                 let Some(g) = m.defined_func(cid) else { continue };
+                // Parallel workers receive a module without its defined functions.
+                // Record the exact argument while the LTO name and ABI are available.
+                if let Some(k) = trusted_str_reader(&g.name, &g.sig) {
+                    facts.trusted_readers.insert(cid, k);
+                }
                 if !matches!(
                     g.meta.linkage,
                     Linkage::Internal | Linkage::Private | Linkage::AvailableExternally
@@ -578,7 +663,7 @@ impl Proof<'_> {
         if len > 256 { return None; }
         let bytes = resolve_immutable_rodata_slice(f, self.m, template, 0, len)?;
         let words = self.arguments(args)?;
-        let mut pairs = words.chunks_exact(2);
+        let mut pairs = words.as_chunks::<2>().0.iter();
         let mut plan = Plan {
             id: self.site, out, template, pieces: Vec::new(), dynamic: false,
             frees: FxHashSet::default(), caps: Vec::new(),
@@ -731,7 +816,9 @@ impl Proof<'_> {
 
     // The nonzero edge may do exactly one free and rejoin the zero edge.
     // Do not change a branch that selects a different phi value or side effect.
-    fn guard(&self, cmp: &Inst, cap: ValueId, roots: &FxHashSet<ValueId>) -> Option<InstId> {
+    fn guard(
+        &self, cmp: &Inst, cap: ValueId, slot: SlotId, roots: &FxHashSet<ValueId>,
+    ) -> Option<InstId> {
         let f = self.f;
         let eq = zero_test(f, cmp, cap)?;
         let &[branch] = users(&self.uses, cmp.result) else { return None };
@@ -752,15 +839,25 @@ impl Proof<'_> {
             if incoming(origin)? != incoming(free)? { return None; }
         }
         let mut call = None;
+        let mut reload = None;
         for id in f.block_insts(free) {
             let i = &f.insts[id.index()];
             let ops = f.inst_raw_operands(i);
             match i.op {
                 Opcode::ConstZero | Opcode::ConstInt | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+                // Inlined drops can defer loading the pointer until cap != 0,
+                // especially on unwind. Only accept the descriptor's own address
+                // calculation and a nonvolatile +8 load already proven by output().
+                Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::Bitcast
+                    if matches!(slot_and_const_offset(f, i.result), Some((s, 0 | 8)) if s == slot) => {}
+                Opcode::Load if call.is_none() && reload.is_none() && roots.contains(&i.result) => {
+                    reload = Some(i.result);
+                }
                 Opcode::Jump if ops == [join.raw()] => {}
                 Opcode::Call if call.is_none() && i.result.is_invalid()
                     && self.s.dealloc_callees.contains(&direct(f, i)?)
                     && ops.len() == 3 && roots.contains(&ValueId::new(ops[0]))
+                    && reload.is_none_or(|v| v.raw() == ops[0] && users(&self.uses, v) == [id])
                     && ops[1] == cap.raw() && int(f, ops[2]) == Some(1) =>
                 {
                     call = Some(id);
@@ -775,8 +872,14 @@ impl Proof<'_> {
         if i.op == Opcode::TailCall { return false; }
         if read_use(self.m, self.f, i, p) { return true; }
         let Some(cid) = direct(self.f, i) else { return false };
-        let Some(e) = self.effects.and_then(|all| all.get(&cid)) else { return false };
         let args = call_arg_slice(self.f, i);
+        if let Some(&k) = self.s.format.trusted_readers.get(&cid)
+            && args.get(k) == Some(&p.raw())
+            && args.iter().enumerate().all(|(j, &a)| j == k || a != p.raw())
+        {
+            return true;
+        }
+        let Some(e) = self.effects.and_then(|all| all.get(&cid)) else { return false };
         args.contains(&p.raw()) && args.iter().enumerate().all(|(k, &a)| {
             a != p.raw() || (self.s.format.readers.contains(&(cid, k))
                 && e.nocapture_params.get(k) == Some(&true)
@@ -821,7 +924,7 @@ impl Proof<'_> {
                     }
                     cleanups.insert(dst_slot);
                 } else if caps.contains(&v) && i.op == Opcode::ICmp {
-                    plan.frees.insert(self.guard(i, v, roots)?);
+                    plan.frees.insert(self.guard(i, v, slot, roots)?);
                 } else if direct(f, i).is_some_and(|cid| self.s.dealloc_callees.contains(&cid)) {
                     required.insert(id);
                 } else if caps.contains(&v) {
@@ -910,15 +1013,18 @@ impl FunctionPass for FormatOptPass {
         };
         let summary = analyses.heap_opt_summary_arc();
         let summary_ref = summary.as_deref();
-        if let Some(s) = summary_ref
-            && !s.format.candidate(func)
-        {
-            return Ok(PreservedAnalyses::ALL);
-        }
         if !func.slots.iter().any(|s| !s.scalable && s.size == 24) {
             return Ok(PreservedAnalyses::ALL);
         }
-        if run(func, module, summary_ref, analyses.module_effects_arc().as_deref()) {
+        let effects_arc = analyses.module_effects_arc();
+        let effects_ref = effects_arc.as_deref();
+        let mut changed = false;
+        if summary_ref.is_none_or(|s| s.format.candidate(func)) {
+            changed |= run(func, module, summary_ref, effects_ref);
+        }
+        changed |= pad_direct::run(func, module, summary_ref);
+        changed |= to_string_buf::run(func, module, summary_ref, effects_ref);
+        if changed {
             Ok(PreservedAnalyses::NONE)
         } else {
             Ok(PreservedAnalyses::ALL)
@@ -1124,7 +1230,7 @@ mod tests {
     const PATH: &[u8] = b"\x01/\xc0\x05/path\0";
 
     #[derive(Clone, Copy)]
-    enum Use { Copy, Escape, Observe, Write, Mutate, Overlap, Cleanup }
+    enum Use { Copy, Escape, Observe, Write, Mutate, Overlap, Cleanup, Reader, ExtraLoad, Alias }
 
     fn fixture(bytes: &[u8], name: &str, text: bool, invoke: bool, usage: Use) -> (Module, FuncId) {
         let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
@@ -1166,6 +1272,23 @@ mod tests {
         let pers = mb.declare_extern(
             "rust_eh_personality", Signature::new(vec![], vec![TypeId::I32], CallingConv::C),
         );
+        let reader = if matches!(usage, Use::Reader | Use::ExtraLoad | Use::Alias) {
+            let sig = Signature::new(vec![PTR, PTR, WORD], vec![PTR], CallingConv::Rust);
+            let observe = mb.declare_extern("observe_path", sig.clone());
+            let id = mb.declare_function_sig(
+                "__RNvMs0_NtCsaUB7MeEZP4D_10serde_json5valueNtB5_5Value7pointer", sig,
+            );
+            let mut g = mb.build_function(id);
+            let start = g.create_block();
+            g.switch_to_block(start);
+            let args = [g.param(0), g.param(1), g.param(2)];
+            let val = g.call(observe, &args, PTR, None, None).unwrap();
+            g.ret(&[val]);
+            g.finish();
+            Some(id)
+        } else {
+            None
+        };
         let entry = mb.declare_function(
             "test", vec![WORD, PTR, WORD, PTR], vec![WORD], CallingConv::Rust,
         );
@@ -1217,13 +1340,45 @@ mod tests {
         }
         let data = offset(&mut b, output, 8);
         let size = offset(&mut b, output, 16);
-        let cap = b.load(output, WORD, 8);
         let ptr = b.load(data, PTR, 8);
         let len = b.load(size, WORD, 8);
+        if let Some(reader) = reader {
+            let normal = b.create_block();
+            let cleanup = b.create_block();
+            let release = b.create_block();
+            let resume = b.create_block();
+            b.func_mut().blocks[cleanup.index()].cold = true;
+            let doc = if matches!(usage, Use::Alias) { ptr } else { src };
+            b.invoke(reader, &[doc, ptr, len], PTR, normal, cleanup, None, None);
+
+            b.switch_to_block(cleanup);
+            let (_, exn) = b.landingpad(PTR, pers, true, vec![]);
+            let cap = b.load(output, WORD, 8);
+            let zero = word(&mut b, 0);
+            let nonempty = b.icmp(ICmpPred::Ne, cap, zero);
+            b.branch(nonempty, release, resume);
+
+            b.switch_to_block(release);
+            if matches!(usage, Use::ExtraLoad) {
+                b.load(src, WORD, 1);
+            }
+            let descriptor = b.addr_of_slot(result);
+            let addr = offset(&mut b, descriptor, 8);
+            let reloaded = b.load(addr, PTR, 8);
+            let one = word(&mut b, 1);
+            b.call(free, &[reloaded, cap, one], TypeId::VOID, None, None);
+            b.jump(resume);
+
+            b.switch_to_block(resume);
+            b.resume(exn);
+            b.switch_to_block(normal);
+        }
+        let cap = b.load(output, WORD, 8);
         match usage {
             Use::Escape => { b.store(dst, ptr, 1); }
             Use::Write => { b.store(size, x, 8); }
             Use::Mutate => { b.store(ptr, x, 1); }
+            Use::Reader | Use::ExtraLoad | Use::Alias => {}
             _ => { b.memcpy(dst, ptr, len, 1, false); }
         }
         if matches!(usage, Use::Cleanup) {
@@ -1357,6 +1512,97 @@ mod tests {
             let (mut m, fid) = fixture(PATH, DEC, false, false, bad);
             assert!(!run_opt(&mut m));
             assert!(has_format_inner(&m, fid));
+        }
+    }
+
+    #[test]
+    fn specializes_invoke_with_guarded_unwind_reload_and_detached_reader() {
+        use wz_ir::{ExternAction, ShadowMemory};
+
+        // Mirror the parallel pipeline, where only the summary retains defined callees.
+        fn optimize(m: &mut Module, fid: FuncId) -> bool {
+            let summary = HeapOptSummary::compute(m);
+            let mut functions = std::mem::take(&mut m.functions);
+            let f = functions.iter_mut().find(|f| f.id == fid).unwrap();
+            let changed = run(f, m, Some(&summary), None);
+            m.functions = functions;
+            verify_module(m).unwrap();
+            changed
+        }
+
+        // Model the original external formatter using Rust's Display implementation.
+        fn format_path(mem: &mut ShadowMemory, args: &[InterpValue]) -> Result<ExternAction, InterpError> {
+            let [InterpValue::Ptr(out), _, InterpValue::Ptr(argv)] = args else { panic!() };
+            let refs = mem.read_alloc_provenance(argv.alloc.unwrap()).unwrap();
+            let &(0, num) = refs.first().unwrap() else { panic!() };
+            let x = u64::from_le_bytes(mem.read_alloc_bytes(num).unwrap().try_into().unwrap());
+            let text = format!("/{x}/path");
+            let data = mem.alloc_external(text.as_bytes(), 1, true);
+            let n = (text.len() as u64).to_le_bytes();
+            let mut desc = [0u8; 24];
+            desc[..8].copy_from_slice(&n);
+            desc[16..].copy_from_slice(&n);
+            let tmp = mem.alloc_external_with_relocs(&desc, 8, false, &[(8, data)])?;
+            mem.copy_alloc_with_provenance(out.alloc.unwrap(), tmp.alloc.unwrap(), 24)?;
+            Ok(ExternAction::Return(vec![]))
+        }
+
+        fn observe(mem: &mut ShadowMemory, args: &[InterpValue]) -> Result<ExternAction, InterpError> {
+            let [InterpValue::Ptr(doc), InterpValue::Ptr(p), len] = args else { panic!() };
+            let expected = mem.read_alloc_bytes(doc.alloc.unwrap()).unwrap();
+            let bytes = mem.read_alloc_bytes(p.alloc.unwrap()).unwrap();
+            let n = len.as_u64().unwrap() as usize;
+            assert_eq!(&bytes[p.offset as usize..][..n], &expected[1..]);
+            if expected[0] != 0 {
+                Ok(ExternAction::Unwind { exn_ptr: *doc, selector: 0 })
+            } else {
+                Ok(ExternAction::Return(vec![InterpValue::Ptr(*doc)]))
+            }
+        }
+
+        let (mut m, fid) = fixture(PATH, DEC, false, true, Use::Reader);
+        verify_module(&m).unwrap();
+        let original = m.clone();
+        assert!(has_format_inner(&original, fid));
+        assert!(optimize(&mut m, fid));
+        assert!(!has_format_inner(&m, fid));
+        let f = m.defined_func(fid).unwrap();
+        assert!(!collect_live_insts(f).into_iter().any(|id| {
+            direct(f, &f.insts[id.index()]).and_then(|cid| m.func_name(cid)) == Some("__rust_dealloc")
+        }));
+
+        for x in [0u64, 9, 10, 99, 100, u64::MAX] {
+            for unwind in [false, true] {
+                let mut expected = vec![u8::from(unwind)];
+                expected.extend_from_slice(format!("/{x}/path").as_bytes());
+                for module in [&original, &m] {
+                    let mut vm = Interpreter::new(module, InterpConfig::default());
+                    vm.register_extern("observe_path", observe);
+                    vm.register_extern(INNER, format_path);
+                    vm.register_extern("__rust_dealloc", |mem, args| {
+                        let InterpValue::Ptr(p) = args[0] else { panic!() };
+                        mem.mark_alloc_dead(p.alloc.unwrap());
+                        Ok(ExternAction::Return(vec![]))
+                    });
+                    let doc = vm.memory_mut().alloc_external(&expected, 8, false);
+                    let args = [
+                        InterpValue::i64(x as i64), InterpValue::Ptr(doc),
+                        InterpValue::i64(0), InterpValue::Ptr(doc),
+                    ];
+                    let status = vm.run(fid, &args).unwrap().status;
+                    if unwind {
+                        assert_eq!(status, InterpStatus::Unwound { exn_ptr: doc, selector: 0 });
+                    } else {
+                        let len = InterpValue::i64((expected.len() - 1) as i64);
+                        assert_eq!(status, InterpStatus::Returned(vec![len]));
+                    }
+                }
+            }
+        }
+        for usage in [Use::ExtraLoad, Use::Alias] {
+            let (mut bad, fid) = fixture(PATH, DEC, false, true, usage);
+            assert!(!optimize(&mut bad, fid));
+            assert!(has_format_inner(&bad, fid));
         }
     }
 

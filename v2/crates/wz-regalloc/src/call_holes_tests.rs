@@ -45,7 +45,7 @@ fn two_guarded_calls(cold: bool) -> (TestFunc, [Block; 2]) {
     let clobbers = caller_saved_set(&env_without_callee_saved());
     let mut t = TFunc::new();
     let value = t.vreg(Gpr64);
-    let guarded = |t: &mut TFunc| if cold { t.cold_block() } else { t.block(0) };
+    let guarded = |t: &mut TFunc| if cold { t.block_cold(0) } else { t.block(0) };
     let entry = t.block(0);
     let first = guarded(&mut t);
     let middle_edge = t.block(0);
@@ -116,8 +116,8 @@ fn a_chain_of_cold_calls_stores_and_reloads_once() {
     let value: VReg = t.vreg(Gpr64);
     let entry = t.block(0);
     let hot = t.block(0);
-    let first = t.cold_block();
-    let second = t.cold_block();
+    let first = t.block_cold(0);
+    let second = t.block_cold(0);
     let last = t.block(0);
     t.inst(entry, vec![Def(value, AnyReg)]);
     t.inst(entry, vec![Use(value, AnyReg)]);
@@ -148,7 +148,7 @@ fn call_between_uses(cold: bool) -> (TestFunc, MachineEnv) {
     let busy = t.vreg(Gpr64);
     let entry = t.block(0);
     let hot = t.block(0);
-    let call = if cold { t.cold_block() } else { t.block(0) };
+    let call = if cold { t.block_cold(0) } else { t.block(0) };
     let last = t.block(0);
     t.inst(entry, vec![Def(arriving, Fixed(PReg(6)))]);
     t.inst(entry, vec![Def(busy, AnyReg)]);

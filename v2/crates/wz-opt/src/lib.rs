@@ -29,3 +29,8 @@ pub use pipeline::{
     AnalysisCache, FunctionPass, ModulePass, OptError, OptPipeline, OptPipelineConfig,
     PassStats, PgoMode, PreservedAnalyses, TargetCostModel, allow_loop_expansion,
 };
+pub use passes::const_specialize::const_ctor_fold::{
+    ConstCtorOracleGuard, PTR_TO_U64_HELPER_NAME, push_scoped_const_ctor_oracle,
+};
+pub use passes::const_specialize::fmt_write_direct::devirt_plain_fmt_write_in_module;
+pub use passes::const_specialize::rodata_devirt::devirtualize_module;

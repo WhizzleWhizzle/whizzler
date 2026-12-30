@@ -76,9 +76,9 @@ pub(crate) struct VInfo {
     pub req: Vec<Range>,
     /// `(point, weight)` operand occurrences, sorted by point.
     pub occ: Vec<(u32, u64)>,
-    /// Highest-loop-depth fixed register among this vreg's operands.
+    /// Fixed register from the highest-priority block among this vreg's operands.
     pub hint: Option<PReg>,
-    /// Loop-depth weight of `hint` (0 if `hint.is_none()`).
+    /// Block priority of `hint` (0 for a cold hint or no hint).
     pub hint_weight: u64,
     pub remat: Option<RematKind>,
     pub cheap_recompute: bool,
@@ -136,9 +136,9 @@ impl Analysis {
     }
 }
 
-/// Spill-weight multiplier `10^min(d, 6)`.
-pub(crate) fn depth_weight(d: u32) -> u64 {
-    10u64.pow(d.min(6))
+/// Priority for hints and coalescing. Cold occurrences still cost one unit.
+pub(crate) fn block_weight(depth: u32, cold: bool) -> u64 {
+    if cold { 0 } else { 10u64.pow(depth.min(6)) }
 }
 
 pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis, RegallocError> {
@@ -158,13 +158,17 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     let mut block_insts = Vec::with_capacity(nb);
     let mut block_of_inst = vec![0u32; ni];
     let mut depth = Vec::with_capacity(nb);
+    let mut cold = Vec::with_capacity(nb);
     for bi in 0..nb {
-        let r = f.block_insts(Block(bi as u32));
+        let b = Block(bi as u32);
+        let r = f.block_insts(b);
         block_insts.push((r.start.0, r.end.0));
         for i in r.start.0..r.end.0 {
             block_of_inst[i as usize] = bi as u32;
         }
-        depth.push(f.loop_depth(Block(bi as u32)));
+        let is_cold = f.is_cold(b);
+        cold.push(is_cold);
+        depth.push(if is_cold { 0 } else { f.loop_depth(b) });
     }
 
     let mut op_start = Vec::with_capacity(ni + 1);
@@ -285,7 +289,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     let mut call_clobbers = Vec::new();
     for i in 0..ni as u32 {
         let bi = block_of_inst[i as usize] as usize;
-        let w = depth_weight(depth[bi]);
+        let w = block_weight(depth[bi], cold[bi]);
         let base = op_start[i as usize] as usize;
         let ops = f.operands(Inst(i));
         let mut fixed_def_regs = crate::types::PRegSet::empty();
@@ -307,7 +311,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
             };
             let vi = &mut vregs[v.index()];
             if !vi.ranges.is_empty() {
-                vi.occ.push((point, w * units));
+                vi.occ.push((point, (w * units).max(1)));
             }
             if let Some(r) = req
                 && vi.req.last() != Some(&r)
@@ -356,18 +360,18 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     for bi in 0..nb {
         let b = Block(bi as u32);
         for (k, &p) in f.preds(b).iter().enumerate() {
-            let pw = depth_weight(depth[p.index()]);
+            let pw = (block_weight(depth[p.index()], cold[p.index()]) * 2).max(1);
             let pt = block_insts[p.index()].1 * 2 - 1;
             for (&d, &u) in f.phis(b).iter().zip(f.phi_inputs(b, k)) {
                 if !vregs[d.index()].ranges.is_empty() {
-                    vregs[u.index()].occ.push((pt, pw * 2));
+                    vregs[u.index()].occ.push((pt, pw));
                 }
             }
         }
-        let sw = depth_weight(depth[bi]);
+        let sw = (block_weight(depth[bi], cold[bi]) * 2).max(1);
         for &d in f.phis(b) {
             if !vregs[d.index()].ranges.is_empty() {
-                vregs[d.index()].occ.push((block_insts[bi].0 * 2, sw * 2));
+                vregs[d.index()].occ.push((block_insts[bi].0 * 2, sw));
             }
         }
     }
@@ -453,7 +457,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         block_insts,
         block_of_inst,
         depth,
-        cold: (0..nb).map(|b| f.is_cold(Block(b as u32))).collect(),
+        cold,
         sink_spills: f.may_sink_spills(),
         liveness,
         op_start,

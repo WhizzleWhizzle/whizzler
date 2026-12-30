@@ -37,6 +37,18 @@ use super::util::{
 
 const MAX_STORE_SINK_BLOCKS: usize = 16;
 
+/// Returns `true` when `Memcpy`/`Memmove`/`Memset` has a small constant byte length
+/// (`<= 64`) that lowers inline without clobbering caller-saved vector registers.
+pub(super) fn is_small_const_memop(func: &Function, inst: &Inst) -> bool {
+    let ops = func.inst_raw_operands(inst);
+    let Some(&len_raw) = ops.get(2) else { return false };
+    let Some(meta) = func.value_meta(ValueId::new(len_raw)) else { return false };
+    if meta.flags.contains(ValueFlags::IS_PARAM) { return false; }
+    let Some(def) = func.insts.get(meta.def as usize) else { return false };
+    def.op == Opcode::ConstInt
+        && matches!(func.aux_consts.get(def.ops_start as usize), Some(wz_ir::ConstData::Int(n)) if *n <= 64)
+}
+
 /// Returns `(has_any_call, has_hot_call)` across `blocks` (where a hot call is
 /// a `Call`/`Invoke`/`IndirectCall`/`TailCall` in a non-cold block).
 pub(super) fn classify_loop_calls(func: &Function, blocks: &[BlockId]) -> (bool, bool) {
@@ -61,6 +73,7 @@ pub(super) fn classify_loop_calls(func: &Function, blocks: &[BlockId]) -> (bool,
 /// Returns `true` when speculatively hoisting `inst` out of `!guaranteed` block
 /// `bb` into the preheader of `lp` is profitable and unlikely to blow live-across-loop
 /// register pressure or execute dead switch-arm work.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn allow_speculative_hoist(
     func: &Function,
     dom: &DomTree,
@@ -69,6 +82,7 @@ pub(super) fn allow_speculative_hoist(
     inst: &Inst,
     loop_has_hot_call: bool,
     spec_hoisted: usize,
+    ptr_bytes: u32,
 ) -> bool {
     if func.blocks[bb.index()].cold {
         return false;
@@ -81,32 +95,24 @@ pub(super) fn allow_speculative_hoist(
     if loop_has_hot_call {
         return false;
     }
-    if lp.blocks.len() > 16 {
-        if spec_hoisted >= 8 {
-            return false;
-        }
-        let is_vec_load = inst.op == Opcode::Load
-            && func.value_type(inst.result).is_some_and(|t| t.is_vec());
-        if !is_vec_load
-            && matches!(
-                inst.op,
-                Opcode::Load
-                    | Opcode::Mul
-                    | Opcode::UDiv
-                    | Opcode::SDiv
-                    | Opcode::URem
-                    | Opcode::SRem
-                    | Opcode::FDiv
-                    | Opcode::FRem
-                    | Opcode::Select
-            )
-        {
-            return false;
-        }
-    } else if spec_hoisted >= 16 {
-        return false;
+    if lp.blocks.len() <= 16 {
+        return spec_hoisted < 16;
     }
-    true
+    if inst.op == Opcode::Load {
+        return super::licm::allow_large_loop_load(func, inst, spec_hoisted, ptr_bytes);
+    }
+    spec_hoisted < 8
+        && !matches!(
+            inst.op,
+            Opcode::Mul
+                | Opcode::UDiv
+                | Opcode::SDiv
+                | Opcode::URem
+                | Opcode::SRem
+                | Opcode::FDiv
+                | Opcode::FRem
+                | Opcode::Select
+        )
 }
 
 /// Returns `true` if `inst` consumes a live register/value budget when counted
@@ -214,6 +220,7 @@ pub(super) fn loop_has_cold_barrier(
 /// Returns `true` if a loop-invariant load-only field (`!has_store`, `!barriers.is_empty()`)
 /// may be profitably promoted across cold barriers (`barriers.len() <= 2`, every barrier is
 /// cold/grow, and at least one hot load exists outside barrier blocks).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn allow_readonly_barrier_promote(
     func: &Function,
     module: Option<&Module>,

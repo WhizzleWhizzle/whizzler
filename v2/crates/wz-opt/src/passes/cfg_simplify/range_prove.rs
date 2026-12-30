@@ -25,13 +25,13 @@ const MAX_VISITED: usize = 24;
 const MAX_BLOCKS: usize = 4096;
 
 /// Directed unsigned difference constraint: `u(from) - u(to) <= weight` whenever
-/// `guard_bb` dominates the query block and `req_nonzero` (if any) is proven non-zero there.
+/// `guard_bb` dominates the query block and `req_min` (if any) `(v, lo)` holds (`u(v) >= lo`).
 #[derive(Copy, Clone, Debug)]
 struct DiffEdge {
     to: ValueId,
     weight: i128,
     guard_bb: BlockId,
-    req_nonzero: Option<ValueId>,
+    req_min: Option<(ValueId, u128)>,
     /// `to` is `from + c` marked as never wrapping. That mark says something about the sum alone:
     /// it may sit behind the very overflow check it is asked to remove, so `from` is not bounded
     /// until the sum itself is used.
@@ -134,13 +134,15 @@ fn match_add_small_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId,
     let is_nuw = op == Opcode::Add && flags.contains(InstFlags::NUW);
     if let Some((k, kw)) = const_int_of(func, b)
         && kw == w
-        && (1..=8).contains(&k)
+        && (1..=64).contains(&k)
+        && k <= mask_bits(u128::MAX, w)
     {
         return Some((a, k as i128, is_nuw));
     }
     if let Some((k, kw)) = const_int_of(func, a)
         && kw == w
-        && (1..=8).contains(&k)
+        && (1..=64).contains(&k)
+        && k <= mask_bits(u128::MAX, w)
     {
         return Some((b, k as i128, is_nuw));
     }
@@ -160,7 +162,7 @@ fn match_sub_small_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId,
             }
             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
             let (k, kw) = const_int_of(func, b)?;
-            if kw == w && (1..=8).contains(&k) {
+            if kw == w && (1..=64).contains(&k) && k <= all_ones {
                 return Some((a, k as i128, inst.flags.contains(InstFlags::NUW)));
             }
             None
@@ -177,7 +179,7 @@ fn match_sub_small_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId,
             }
             let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
             let (k, kw) = const_int_of(func, b)?;
-            if kw == w && (1..=8).contains(&k) {
+            if kw == w && (1..=64).contains(&k) && k <= all_ones {
                 return Some((a, k as i128, false));
             }
             None
@@ -194,7 +196,7 @@ fn match_sub_small_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId,
                     && kw == w
                 {
                     let neg_c = all_ones.wrapping_sub(k).wrapping_add(1) & all_ones;
-                    if (1..=8).contains(&neg_c) {
+                    if (1..=64).contains(&neg_c) && neg_c < all_ones {
                         return Some((x, neg_c as i128, false));
                     }
                 }
@@ -450,7 +452,9 @@ struct DiffProver<'a> {
     edges: FxHashMap<ValueId, Vec<DiffEdge>>,
     nonzero: FxHashMap<ValueId, Vec<NonZeroGuard>>,
     const_hi: FxHashMap<ValueId, Vec<(BlockId, u128)>>,
+    const_lo: FxHashMap<ValueId, Vec<(BlockId, u128)>>,
     ceil_shrs: FxHashMap<ValueId, (ValueId, u8)>,
+    rems: FxHashMap<ValueId, Vec<(ValueId, ValueId)>>,
 }
 
 impl<'a> DiffProver<'a> {
@@ -461,18 +465,20 @@ impl<'a> DiffProver<'a> {
             edges: FxHashMap::default(),
             nonzero: FxHashMap::default(),
             const_hi: FxHashMap::default(),
+            const_lo: FxHashMap::default(),
             ceil_shrs: FxHashMap::default(),
+            rems: FxHashMap::default(),
         }
     }
 
     #[inline]
-    fn add_edge(&mut self, from: ValueId, to: ValueId, weight: i128, guard_bb: BlockId, req_nonzero: Option<ValueId>) {
-        self.push_edge(from, DiffEdge { to, weight, guard_bb, req_nonzero, from_nuw_sum: false });
+    fn add_edge(&mut self, from: ValueId, to: ValueId, weight: i128, guard_bb: BlockId, req_min: Option<(ValueId, u128)>) {
+        self.push_edge(from, DiffEdge { to, weight, guard_bb, req_min, from_nuw_sum: false });
     }
 
     /// Relates `x` to `sum = x + c`, where the addition is marked as never wrapping.
     fn add_nuw_sum(&mut self, x: ValueId, sum: ValueId, c: i128, guard_bb: BlockId) {
-        let to_sum = DiffEdge { to: sum, weight: -c, guard_bb, req_nonzero: None, from_nuw_sum: true };
+        let to_sum = DiffEdge { to: sum, weight: -c, guard_bb, req_min: None, from_nuw_sum: true };
         self.push_edge(x, to_sum);
         self.add_edge(sum, x, c, guard_bb, None);
     }
@@ -549,6 +555,40 @@ impl<'a> DiffProver<'a> {
                 list.push((gbb, hi));
             }
         }
+        let lo_opt = match pred {
+            ICmpPred::Uge | ICmpPred::Eq if c > 0 => Some(c),
+            ICmpPred::Ugt if c < mask_bits(u128::MAX, w) => Some(c + 1),
+            _ => None,
+        };
+        if let Some(lo) = lo_opt {
+            let list = self.const_lo.entry(val).or_default();
+            if list.len() < 8 { list.push((gbb, lo)); }
+        }
+        // Derive `pos - end <= -gap` from `Sub(end, pos) >= c` (or `> c`) when `Sub` cannot wrap,
+        // and `end >= c` when `Sub(end, pos) >= c` (non-wrapping) proves `end >= pos + c >= c`.
+        if matches!(pred, ICmpPred::Uge | ICmpPred::Ugt)
+            && let Some(sub) = def_inst(self.func, val)
+            && sub.op == Opcode::Sub
+            && let &[a, b] = self.func.inst_raw_operands(sub)
+        {
+            let (end, pos) = (ValueId::new(a), ValueId::new(b));
+            let gap = (c as i128).saturating_add(i128::from(pred == ICmpPred::Ugt));
+            if gap > 0 && (sub.flags.contains(InstFlags::NUW) || self.bounded(pos, end, gbb, w)) {
+                self.add_edge(pos, end, -gap, gbb, None);
+                let list = self.const_lo.entry(end).or_default();
+                if list.len() < 8 { list.push((gbb, gap as u128)); }
+            }
+        }
+    }
+
+    fn dom_const_lo(&self, v: ValueId, bb: BlockId) -> u128 {
+        let mut best = self.func.value_range(v).map_or(0, |vr| vr.lo);
+        if let Some(entries) = self.const_lo.get(&v) {
+            for &(gbb, lo) in entries {
+                if self.dom.dominates(gbb, bb) { best = best.max(lo); }
+            }
+        }
+        best
     }
 
     fn dom_const_hi(&self, v: ValueId, bb: BlockId) -> Option<u128> {
@@ -604,7 +644,9 @@ impl<'a> DiffProver<'a> {
     #[inline]
     fn edge_active(&self, e: DiffEdge, bb: BlockId) -> bool {
         self.dom.dominates(e.guard_bb, bb)
-            && e.req_nonzero.is_none_or(|nz| self.is_nonzero(nz, bb))
+            && e.req_min.is_none_or(|(v, lo)| {
+                self.dom_const_lo(v, bb) >= lo || (lo == 1 && self.is_nonzero(v, bb))
+            })
     }
 
     /// Bounded 4-hop / 24-node zero-allocation BFS computing the tightest provable `w`
@@ -674,11 +716,25 @@ impl<'a> DiffProver<'a> {
         {
             return true;
         }
-        // Any valid outgoing edge `x -> z` with weight <= -c proves `u(x) + c <= u(z) <= MAX_W`.
-        if let Some(adj) = self.edges.get(&x) {
-            for &e in adj {
-                if e.weight <= -c && !e.from_nuw_sum && self.edge_active(e, bb) {
-                    return true;
+        // Any active non-NUW-sum path `x -> ... -> z` with cumulative weight <= -c proves `u(x) + c <= MAX_W`.
+        if !self.edges.contains_key(&x) { return false; }
+        let mut nodes = [(ValueId::INVALID, i128::MAX, 0u8); MAX_VISITED];
+        nodes[0] = (x, 0, 0);
+        let (mut head, mut count) = (0usize, 1usize);
+        while head < count {
+            let (cur, cw, hops) = nodes[head];
+            head += 1;
+            if hops >= MAX_HOPS { continue; }
+            for &e in self.edges.get(&cur).into_iter().flatten() {
+                if e.from_nuw_sum || !self.edge_active(e, bb) { continue; }
+                let nw = cw.saturating_add(e.weight);
+                if nw <= -c { return true; }
+                if hops + 1 >= MAX_HOPS { continue; }
+                if let Some(p) = (0..count).find(|&i| nodes[i].0 == e.to) {
+                    if nw < nodes[p].1 { nodes[p].1 = nw; nodes[p].2 = nodes[p].2.min(hops + 1); }
+                } else if count < MAX_VISITED {
+                    nodes[count] = (e.to, nw, hops + 1);
+                    count += 1;
                 }
             }
         }
@@ -767,7 +823,69 @@ impl<'a> DiffProver<'a> {
         None
     }
 
+    fn bounded(&self, x: ValueId, y: ValueId, bb: BlockId, w: u8) -> bool {
+        if self.prove_diff_goal(x, y, bb, w, 0).is_some() {
+            return true;
+        }
+        let Some((k, kw)) = const_int_of(self.func, y) else { return false };
+        let small = |v| const_int_of(self.func, v).is_some_and(|(c, cw)| cw == w && c <= k);
+        kw == w
+            && (small(x)
+                || self.dom_const_hi(x, bb).is_some_and(|h| h <= k)
+                || self.edges.get(&x).into_iter().flatten().any(|&e| {
+                    e.weight <= 0 && self.edge_active(e, bb) && small(e.to)
+                }))
+    }
+
+    /// Proves `0 <= a + b <= dst` (without wrap) when one operand `off <= lim` (and `lim <= dst`)
+    /// and the other operand `count <= Sub(lim, off)` (including `Select` unsigned min).
+    fn sum_fits(&self, a: ValueId, b: ValueId, dst: Option<ValueId>, bb: BlockId, w: u8) -> bool {
+        if [a, b].into_iter().any(|v| int_width_2_64(self.func, v) != Some(w)) {
+            return false;
+        }
+        [(a, b), (b, a)].into_iter().any(|(off, count)| {
+            let Some(subs) = self.rems.get(&off) else { return false };
+            let min = def_inst(self.func, count)
+                .and_then(|i| match_unsigned_minmax_select(self.func, i, w));
+            subs.iter().any(|&(rem, lim)| {
+                let fits = |v| self.prove_diff_goal(v, rem, bb, w, 0).is_some();
+                int_width_2_64(self.func, lim) == Some(w)
+                    && int_width_2_64(self.func, rem) == Some(w)
+                    && dst.is_none_or(|d| self.bounded(lim, d, bb, w))
+                    && self.bounded(off, lim, bb, w)
+                    && (fits(count) || matches!(min, Some((true, x, y)) if fits(x) || fits(y)))
+            })
+        })
+    }
+
+    fn sum_pair(&self, v: ValueId) -> Option<(ValueId, ValueId)> {
+        let mut i = def_inst(self.func, v)?;
+        if i.op == Opcode::ExtractResult && i.aux == 0 {
+            i = def_inst(self.func, ValueId::new(*self.func.inst_raw_operands(i).first()?))?;
+            if i.op != Opcode::AddOverflow || i.flags.contains(InstFlags::SIGNED) {
+                return None;
+            }
+        } else if i.op != Opcode::Add {
+            return None;
+        }
+        let &[a, b] = self.func.inst_raw_operands(i) else { return None };
+        Some((ValueId::new(a), ValueId::new(b)))
+    }
+
     fn eval_icmp(&self, lhs: ValueId, rhs: ValueId, pred: ICmpPred, w: u8, bb: BlockId) -> Option<bool> {
+        let goal = match pred {
+            ICmpPred::Ule => Some((lhs, rhs, true)),
+            ICmpPred::Ugt => Some((lhs, rhs, false)),
+            ICmpPred::Uge => Some((rhs, lhs, true)),
+            ICmpPred::Ult => Some((rhs, lhs, false)),
+            _ => None,
+        };
+        if let Some((x, y, answer)) = goal
+            && (self.sum_pair(x).is_some_and(|(a, b)| self.sum_fits(a, b, Some(y), bb, w))
+                || self.sum_pair(y).is_some_and(|(a, b)| (x == a || x == b) && self.sum_fits(a, b, None, bb, w)))
+        {
+            return Some(answer);
+        }
         // Non-zero constant-0 discharge (`x != 0`, `x == 0`, `x >u 0`, `x <=u 0`).
         match (const_int_of(self.func, lhs), const_int_of(self.func, rhs)) {
             (None, Some((0, _))) => {
@@ -791,6 +909,18 @@ impl<'a> DiffProver<'a> {
                 return None;
             }
             (None, Some((c, _))) => {
+                let lo = self.dom_const_lo(lhs, bb);
+                if lo > 0 {
+                    match pred {
+                        ICmpPred::Ult if lo >= c => return Some(false),
+                        ICmpPred::Ule if lo > c => return Some(false),
+                        ICmpPred::Uge if lo >= c => return Some(true),
+                        ICmpPred::Ugt if lo > c => return Some(true),
+                        ICmpPred::Eq if lo > c => return Some(false),
+                        ICmpPred::Ne if lo > c => return Some(true),
+                        _ => {}
+                    }
+                }
                 // Non-underflowing variable subtraction `Sub(a, b)` against constant `c`:
                 // if `b <=u a` and `u(a) <= hi`, then `u(a - b) <= hi` (and `< hi` if `b != 0`).
                 if let Some(sinst) = def_inst(self.func, lhs)
@@ -915,18 +1045,18 @@ impl<'a> DiffProver<'a> {
         match ov.op {
             Opcode::AddOverflow => {
                 if let Some((c, _)) = const_int_of(self.func, b)
-                    && (1..=8).contains(&c)
+                    && (1..=64).contains(&c)
                     && self.is_below_max_by(a, c as i128, bb, w)
                 {
                     return true;
                 }
                 if let Some((c, _)) = const_int_of(self.func, a)
-                    && (1..=8).contains(&c)
+                    && (1..=64).contains(&c)
                     && self.is_below_max_by(b, c as i128, bb, w)
                 {
                     return true;
                 }
-                false
+                self.sum_fits(a, b, None, bb, w)
             }
             Opcode::SubOverflow => {
                 if let Some((1, _)) = const_int_of(self.func, b) {
@@ -937,6 +1067,166 @@ impl<'a> DiffProver<'a> {
             }
             _ => false,
         }
+    }
+}
+
+/// Decode the edge implying a != b, including select(a == b, null, a) != null.
+fn unequal_edge(func: &Function, bb: BlockId) -> Option<(ValueId, ValueId, BlockId)> {
+    let term = func.insts.get(func.blocks[bb.index()].last_inst.index())?;
+    let &[cond, yes, no, ..] = func.inst_raw_operands(term) else { return None };
+    if term.op != Opcode::Branch || yes == no {
+        return None;
+    }
+    let (cond, inv) = unwrap_bool_neg(func, ValueId::new(cond));
+    let cmp = def_inst(func, cond)?;
+    let &[a, b] = func.inst_raw_operands(cmp) else { return None };
+    let eq = match (cmp.op, ICmpPred::from_u16(cmp.aux)?) {
+        (Opcode::ICmp, ICmpPred::Eq) => true,
+        (Opcode::ICmp, ICmpPred::Ne) => false,
+        _ => return None,
+    };
+    let dest = BlockId::new(if eq ^ inv { no } else { yes });
+    if let Some((ptr, _)) = super::super::match_ptr_zero_test(func, cond)
+        && let Some(sel) = def_inst(func, ptr)
+        && sel.op == Opcode::Select
+        && let &[test, null, val] = func.inst_raw_operands(sel)
+        && super::super::is_zero_ptr_const(func, ValueId::new(null))
+        && let Some(inner) = def_inst(func, ValueId::new(test))
+        && inner.op == Opcode::ICmp && inner.aux == ICmpPred::Eq as u16
+        && let &[x, y] = func.inst_raw_operands(inner)
+        && (x == val || y == val)
+    {
+        return Some((ValueId::new(x), ValueId::new(y), dest));
+    }
+    Some((ValueId::new(a), ValueId::new(b), dest))
+}
+
+/// At index n the pointer must equal end, so no continuing edge can pass n.
+fn record_enumerate_ptr_bounds(prover: &mut DiffProver<'_>, cfg: &CfgInfo, hdr: BlockId) {
+    let (func, dom) = (prover.func, prover.dom);
+    let &[a, b] = cfg.preds(hdr) else { return };
+    let (pre, latch) = if dom.dominates(hdr, a) { (b, a) } else { (a, b) };
+    if !dom.strictly_dominates(pre, hdr) || !dom.dominates(hdr, latch) {
+        return;
+    }
+    let incoming = |phi: &Inst| {
+        let &[p, x, q, y] = func.inst_raw_operands(phi) else { return None };
+        match (BlockId::new(p), BlockId::new(q)) {
+            pair if pair == (pre, latch) => Some((ValueId::new(x), ValueId::new(y))),
+            pair if pair == (latch, pre) => Some((ValueId::new(y), ValueId::new(x))),
+            _ => None,
+        }
+    };
+    let offset = |v| {
+        let inst = def_inst(func, v)?;
+        let &[p, d] = func.inst_raw_operands(inst) else { return None };
+        (inst.op == Opcode::PtrOffset).then_some((ValueId::new(p), ValueId::new(d)))
+    };
+    for rotated in [false, true] {
+        let Some((a, b, dest)) = unequal_edge(func, if rotated { latch } else { hdr }) else { continue };
+        if (rotated && dest != hdr) || (!rotated && (cfg.preds(dest) != [hdr]
+            || !dom.strictly_dominates(hdr, dest) || !dom.dominates(dest, latch)))
+        {
+            continue;
+        }
+        let match_len = |tested, end| {
+            let (base, extent) = offset(end)?;
+            let ptr = if rotated { offset(tested)?.0 } else { tested };
+            let phi = def_inst(func, ptr)?;
+            if phi.op != Opcode::Phi || func.inst_links[func.value_meta(ptr)?.def as usize].block != hdr {
+                return None;
+            }
+            let (init, next) = incoming(phi)?;
+            let (src, delta) = offset(next)?;
+            if init != base || src != ptr || (rotated && tested != next)
+                || func.value_type(extent) != Some(TypeId::I64)
+            {
+                return None;
+            }
+            let (stride @ 1..=1024, 64) = const_int_of(func, delta)? else { return None };
+            let mut n = extent;
+            if stride != 1 {
+                let scale = def_inst(func, extent)?;
+                let &[x, y] = func.inst_raw_operands(scale) else { return None };
+                let (x, y) = (ValueId::new(x), ValueId::new(y));
+                n = match scale.op {
+                    Opcode::Mul if const_int_of(func, y) == Some((stride, 64)) => x,
+                    Opcode::Mul if const_int_of(func, x) == Some((stride, 64)) => y,
+                    Opcode::Shl if stride.is_power_of_two()
+                        && const_int_of(func, y)?.0 == u128::from(stride.trailing_zeros()) => x,
+                    _ => return None,
+                };
+                if !scale.flags.contains(InstFlags::NUW)
+                    && prover.dom_const_hi(n, hdr)? > u128::from(u64::MAX) / stride
+                {
+                    return None;
+                }
+            }
+            if func.value_type(n) != Some(TypeId::I64)
+                || ![n, end].into_iter().all(|v| super::super::value_dominates_block_entry(func, cfg, dom, v, hdr))
+            {
+                return None;
+            }
+            if rotated {
+                let guarded = |from, to| unequal_edge(func, from).is_some_and(|(x, y, dest)| {
+                    dest == to && [(x, y), (y, x)].into_iter().any(|(u, v)| {
+                        (u, v) == (base, end) || (u == n && const_int_of(func, v) == Some((0, 64)))
+                    })
+                });
+                // Only the initial entry edge may share its destination with the backedge.
+                let mut to = hdr;
+                for _ in 0..MAX_HOPS {
+                    let from = dom.idom(to)?;
+                    if (to == hdr || cfg.preds(to) == [from]) && guarded(from, to) { return Some(n); }
+                    to = from;
+                }
+                return None;
+            }
+            Some(n)
+        };
+        let Some(n) = match_len(a, b).or_else(|| match_len(b, a)) else { continue };
+        for iid in func.block_insts(hdr) {
+            let phi = &func.insts[iid.index()];
+            if phi.op != Opcode::Phi { break; }
+            if func.value_type(phi.result) == Some(TypeId::I64)
+                && let Some((init, next)) = incoming(phi)
+                && const_int_of(func, init) == Some((0, 64))
+                && def_inst(func, next).is_some_and(|add| add.op == Opcode::Add)
+                && matches!(match_add_small_const(func, next, 64), Some((x, 1, _)) if x == phi.result)
+            {
+                prover.add_edge(phi.result, n, -1, dest, None);
+            }
+        }
+    }
+}
+
+/// Returns a proven unsigned lower bound `c > 0` on `val` guaranteed along edge `pred -> dest`.
+fn edge_const_lo(func: &Function, pred: BlockId, dest: BlockId, val: ValueId, w: u8) -> Option<u128> {
+    let last = func.blocks[pred.index()].last_inst;
+    if last.is_invalid() { return None; }
+    let term = func.insts[last.index()];
+    if term.op != Opcode::Branch { return None; }
+    let tops = func.inst_raw_operands(&term);
+    if tops.len() < 3 || tops[1] == tops[2] { return None; }
+    let (t_bb, f_bb) = (BlockId::new(tops[1]), BlockId::new(tops[2]));
+    let is_true = if dest == t_bb { true } else if dest == f_bb { false } else { return None };
+    let (cv, inv) = unwrap_bool_neg(func, ValueId::new(tops[0]));
+    let cinst = def_inst(func, cv)?;
+    let (lhs, rhs, raw_p, cw) = extract_int_icmp(func, cinst)?;
+    if cw != w { return None; }
+    let mut p = if inv { invert_pred(raw_p) } else { raw_p };
+    if !is_true { p = invert_pred(p); }
+    let (ep, c) = if lhs == val {
+        (p, const_int_of(func, rhs)?.0)
+    } else if rhs == val {
+        (super::swap_pred(p), const_int_of(func, lhs)?.0)
+    } else {
+        return None;
+    };
+    match ep {
+        ICmpPred::Uge | ICmpPred::Eq if c > 0 => Some(c),
+        ICmpPred::Ugt if c < mask_bits(u128::MAX, w) => Some(c + 1),
+        _ => None,
     }
 }
 
@@ -959,6 +1249,7 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
     // Phase 1: Collect dominating non-critical branch constraints and global SSA structural edges.
     let mut has_query_cand = false;
     for &bb in cfg.rpo() {
+        record_enumerate_ptr_bounds(&mut prover, cfg, bb);
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
             match inst.op {
@@ -980,7 +1271,26 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
             let res = inst.result;
             let ops = func.inst_raw_operands(&inst);
             match inst.op {
-                Opcode::Phi if ops.len() == 4 => {
+                Opcode::Phi if ops.len() >= 4 && ops.len() % 2 == 0 => {
+                    // Rotated-loop lower-bound join: if every incoming edge `(pi -> bb)` guards
+                    // its incoming value `vi >= lo_i > 0`, then `phi >= min(lo_i)` holds at `bb`.
+                    let mut min_lo = u128::MAX;
+                    for pair in ops.as_chunks::<2>().0 {
+                        let (pi, vi) = (BlockId::new(pair[0]), ValueId::new(pair[1]));
+                        let Some(lo) = edge_const_lo(func, pi, bb, vi, w) else {
+                            min_lo = 0;
+                            break;
+                        };
+                        min_lo = min_lo.min(lo);
+                    }
+                    if min_lo > 0 && min_lo < u128::MAX {
+                        let list = prover.const_lo.entry(res).or_default();
+                        if list.len() < 8 { list.push((bb, min_lo)); }
+                        prover.add_nonzero(res, bb, false);
+                    }
+                    if ops.len() != 4 {
+                        continue;
+                    }
                     // Counted unit-step loop induction `iv = Phi(pre: start, latch: iv + 1)`
                     // bounded strictly below a non-negative constant `C <= 2^(w-1) - 1`:
                     // whenever a dominating guard proves `iv <u N` (`N <= 2^(w-1)`), iteration 0
@@ -1134,6 +1444,12 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
                     }
                 }
                 Opcode::Sub => {
+                    if let &[lim, off] = ops {
+                        let list = prover.rems.entry(ValueId::new(off)).or_default();
+                        if list.len() < 8 {
+                            list.push((res, ValueId::new(lim)));
+                        }
+                    }
                     if let Some((x, d, udiv_bb)) = match_fused_urem(func, &inst, w) {
                         prover.add_edge(res, d, -1, udiv_bb, None);
                         prover.add_edge(res, x, 0, udiv_bb, None);
@@ -1141,9 +1457,14 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
                         if is_nuw {
                             prover.add_edge(res, x, -c, entry_bb, None);
                             prover.add_edge(x, res, c, entry_bb, None);
-                        } else if c == 1 {
-                            prover.add_edge(res, x, -1, entry_bb, Some(x));
-                            prover.add_edge(x, res, 1, entry_bb, Some(x));
+                        } else {
+                            prover.add_edge(res, x, -c, entry_bb, Some((x, c as u128)));
+                            prover.add_edge(x, res, c, entry_bb, Some((x, c as u128)));
+                        }
+                        let xlo = prover.dom_const_lo(x, bb);
+                        if xlo > c as u128 {
+                            let list = prover.const_lo.entry(res).or_default();
+                            if list.len() < 8 { list.push((bb, xlo - c as u128)); }
                         }
                     } else if ops.len() >= 2 && inst.flags.contains(InstFlags::NUW) {
                         let a = ValueId::new(ops[0]);
@@ -1155,19 +1476,19 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
                         if is_nuw {
                             prover.add_nuw_sum(x, res, c, entry_bb);
                         }
-                    } else if let Some((x, 1, _)) = match_sub_small_const(func, res, w) {
-                        // Canonicalized `x - 1` as `Add(x, all_ones)`.
-                        prover.add_edge(res, x, -1, entry_bb, Some(x));
-                        prover.add_edge(x, res, 1, entry_bb, Some(x));
+                    } else if let Some((x, c, _)) = match_sub_small_const(func, res, w) {
+                        // Canonicalized `x - c` as `Add(x, 2^w - c)`.
+                        prover.add_edge(res, x, -c, entry_bb, Some((x, c as u128)));
+                        prover.add_edge(x, res, c, entry_bb, Some((x, c as u128)));
                     }
                     if let Some((n, k)) = match_ceil_shr(func, res, w) {
                         prover.ceil_shrs.insert(res, (n, k));
                     }
                 }
                 Opcode::ExtractResult if inst.aux == 0 => {
-                    if let Some((x, 1, _)) = match_sub_small_const(func, res, w) {
-                        prover.add_edge(res, x, -1, entry_bb, Some(x));
-                        prover.add_edge(x, res, 1, entry_bb, Some(x));
+                    if let Some((x, c, _)) = match_sub_small_const(func, res, w) {
+                        prover.add_edge(res, x, -c, entry_bb, Some((x, c as u128)));
+                        prover.add_edge(x, res, c, entry_bb, Some((x, c as u128)));
                     }
                 }
                 Opcode::Select => {
@@ -1207,45 +1528,59 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
         if !true_dom && !false_dom {
             continue;
         }
-        let (cond_val, inv) = unwrap_bool_neg(func, ValueId::new(tops[0]));
-        let Some(cinst) = def_inst(func, cond_val) else {
-            continue;
-        };
-        let Some((lhs, rhs, raw_pred, w)) = extract_int_icmp(func, cinst) else {
-            continue;
-        };
-        let pred = if inv { invert_pred(raw_pred) } else { raw_pred };
-        match (const_int_of(func, lhs), const_int_of(func, rhs)) {
-            (None, None) => {
-                if true_dom {
-                    prover.record_rel_guard(lhs, rhs, pred, true_bb);
-                }
-                if false_dom {
-                    prover.record_rel_guard(lhs, rhs, invert_pred(pred), false_bb);
+        fn collect_branch_icmps(
+            func: &Function,
+            cond: ValueId,
+            want_true: bool,
+            depth: u8,
+            out: &mut Vec<(ValueId, ValueId, ICmpPred, u8)>,
+        ) {
+            if depth == 0 || out.len() >= 8 {
+                return;
+            }
+            let (cv, inv) = unwrap_bool_neg(func, cond);
+            let want = want_true ^ inv;
+            let Some(cinst) = def_inst(func, cv) else { return };
+            let ops = func.inst_raw_operands(cinst);
+            if ((want && cinst.op == Opcode::And) || (!want && cinst.op == Opcode::Or))
+                && ops.len() >= 2
+            {
+                collect_branch_icmps(func, ValueId::new(ops[0]), want, depth - 1, out);
+                collect_branch_icmps(func, ValueId::new(ops[1]), want, depth - 1, out);
+                return;
+            }
+            if let Some((lhs, rhs, raw_pred, w)) = extract_int_icmp(func, cinst) {
+                let pred = if want { raw_pred } else { invert_pred(raw_pred) };
+                out.push((lhs, rhs, pred, w));
+            }
+        }
+        let cond_v = ValueId::new(tops[0]);
+        for (dom_ok, gbb, want_true) in [(true_dom, true_bb, true), (false_dom, false_bb, false)] {
+            if !dom_ok { continue; }
+            let mut leaves = Vec::new();
+            collect_branch_icmps(prover.func, cond_v, want_true, 3, &mut leaves);
+            // Record relational guards first so `start <= len` is active before `Sub(len, start) >= c`.
+            for &(lhs, rhs, pred, _) in &leaves {
+                if const_int_of(prover.func, lhs).is_none() && const_int_of(prover.func, rhs).is_none() {
+                    prover.record_rel_guard(lhs, rhs, pred, gbb);
                 }
             }
-            (None, Some((c, _))) => {
-                if true_dom {
-                    prover.record_const_guard(lhs, pred, c, w, true_bb);
-                }
-                if false_dom {
-                    prover.record_const_guard(lhs, invert_pred(pred), c, w, false_bb);
-                }
-            }
-            (Some((c, _)), None) => {
-                let sp = super::swap_pred(pred);
-                if true_dom {
-                    prover.record_const_guard(rhs, sp, c, w, true_bb);
-                }
-                if false_dom {
-                    prover.record_const_guard(rhs, invert_pred(sp), c, w, false_bb);
+            for &(lhs, rhs, pred, w) in &leaves {
+                match (const_int_of(prover.func, lhs), const_int_of(prover.func, rhs)) {
+                    (None, Some((c, _))) => prover.record_const_guard(lhs, pred, c, w, gbb),
+                    (Some((c, _)), None) => prover.record_const_guard(rhs, super::swap_pred(pred), c, w, gbb),
+                    _ => {}
                 }
             }
-            (Some(_), Some(_)) => {}
         }
     }
 
-    if !has_query_cand || (prover.edges.is_empty() && prover.nonzero.is_empty()) {
+    if !has_query_cand
+        || (prover.edges.is_empty()
+            && prover.nonzero.is_empty()
+            && prover.rems.is_empty()
+            && prover.const_lo.is_empty())
+    {
         return false;
     }
 
@@ -1293,409 +1628,5 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
 }
 
 #[cfg(test)]
-mod tests {
-    use wz_ir::{CallingConv, ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId, verify_module};
-    use wz_target::{OptLevel, TargetSpec};
-
-    use crate::passes::CfgSimplifyPass;
-    use crate::pipeline::{OptPipeline, OptPipelineConfig};
-
-    fn run_cfg_simplify(module: &mut wz_ir::Module, target: TargetSpec) {
-        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
-        let mut pipe = OptPipeline::empty(cfg);
-        pipe.add_function_pass(CfgSimplifyPass);
-        pipe.run_module(module, None).unwrap();
-        verify_module(module).unwrap();
-    }
-
-    fn count_traps(func: &wz_ir::Function) -> usize {
-        func.blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(bi, _)| func.block_insts(wz_ir::BlockId::from_usize(bi)))
-            .filter(|&iid| func.insts[iid.index()].op == Opcode::Trap)
-            .count()
-    }
-
-    /// `x.checked_add(1).expect(..)`: the sum that cannot wrap is only reached once the check has
-    /// passed, so it must not be what removes the check.
-    #[test]
-    fn a_sum_behind_an_overflow_check_does_not_prove_the_check() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function("checked", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
-        {
-            let mut fb = mb.build_function(fid);
-            let x = fb.param(0);
-            let [entry, ok, overflowed] = std::array::from_fn(|_| fb.create_block());
-            fb.switch_to_block(entry);
-            let one = fb.const_int(TypeId::I64, 1);
-            let sum = fb.int_overflow(Opcode::AddOverflow, false, x, one);
-            let wrapped = fb.extract_result(sum, 1);
-            fb.branch(wrapped, overflowed, ok);
-            fb.switch_to_block(overflowed);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-            fb.switch_to_block(ok);
-            let next = fb.binop(Opcode::Add, InstFlags::NUW, x, one);
-            fb.ret(&[next]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        run_cfg_simplify(&mut module, target);
-        assert_eq!(count_traps(&module.functions[0]), 1, "the overflow check was removed");
-    }
-
-    #[test]
-    fn proves_bitmap_ceil_shr_bounds_check_and_rejects_unconstrained() {
-        // Positive: `if i <u n { words = (n >> 6) + zext((n & 63) != 0); check (i >> 6) <u words }`
-        // -> Trap MUST be eliminated.
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "bitmap_ceil_shr_ok",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let i = fb.param(0);
-            let n = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_in = fb.create_block();
-            let bb_ok = fb.create_block();
-            let bb_trap = fb.create_block();
-            let bb_ret = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let c6 = fb.const_int(TypeId::I64, 6);
-            let c63 = fb.const_int(TypeId::I64, 63);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let q = fb.binop(Opcode::LShr, InstFlags::NONE, n, c6);
-            let rem = fb.binop(Opcode::And, InstFlags::NONE, n, c63);
-            let has_rem = fb.icmp(ICmpPred::Ne, rem, c0);
-            let rem_u64 = fb.cast(Opcode::ZExt, has_rem, TypeId::I64);
-            let words = fb.add(q, rem_u64);
-            let in_bounds = fb.icmp(ICmpPred::Ult, i, n);
-            fb.branch(in_bounds, bb_in, bb_ret);
-
-            fb.switch_to_block(bb_in);
-            let word_idx = fb.binop(Opcode::LShr, InstFlags::NONE, i, c6);
-            let chk = fb.icmp(ICmpPred::Ult, word_idx, words);
-            fb.branch(chk, bb_ok, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok);
-            fb.ret(&[word_idx]);
-
-            fb.switch_to_block(bb_ret);
-            fb.ret(&[c0]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        run_cfg_simplify(&mut module, target);
-        assert_eq!(count_traps(&module.functions[0]), 0);
-
-        // Negative: `if i <=u n` (e.g. `i = n = 64`, `i >> 6 = 1`, `words = 1`, `1 < 1` is FALSE!)
-        // -> Trap MUST be preserved.
-        let mut mb2 = ModuleBuilder::new(target);
-        let fid2 = mb2.declare_function(
-            "bitmap_ceil_shr_ule_must_keep",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb2.build_function(fid2);
-            let i = fb.param(0);
-            let n = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_in = fb.create_block();
-            let bb_ok = fb.create_block();
-            let bb_trap = fb.create_block();
-            let bb_ret = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let c6 = fb.const_int(TypeId::I64, 6);
-            let c63 = fb.const_int(TypeId::I64, 63);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let q = fb.binop(Opcode::LShr, InstFlags::NONE, n, c6);
-            let rem = fb.binop(Opcode::And, InstFlags::NONE, n, c63);
-            let has_rem = fb.icmp(ICmpPred::Ne, rem, c0);
-            let rem_u64 = fb.cast(Opcode::ZExt, has_rem, TypeId::I64);
-            let words = fb.add(q, rem_u64);
-            let le_n = fb.icmp(ICmpPred::Ule, i, n);
-            fb.branch(le_n, bb_in, bb_ret);
-
-            fb.switch_to_block(bb_in);
-            let word_idx = fb.binop(Opcode::LShr, InstFlags::NONE, i, c6);
-            let chk = fb.icmp(ICmpPred::Ult, word_idx, words);
-            fb.branch(chk, bb_ok, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok);
-            fb.ret(&[word_idx]);
-
-            fb.switch_to_block(bb_ret);
-            fb.ret(&[c0]);
-            fb.finish();
-        }
-        let mut module2 = mb2.finish();
-        run_cfg_simplify(&mut module2, target);
-        assert_eq!(count_traps(&module2.functions[0]), 1);
-    }
-
-    #[test]
-    fn proves_and_cap_minus_one_only_when_nonzero() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        // Positive: `if cap != 0 { idx = h & (cap + -1); check idx <u cap }` -> Trap eliminated.
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "mask_cap_nonzero",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let h = fb.param(0);
-            let cap = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_in = fb.create_block();
-            let bb_ok = fb.create_block();
-            let bb_trap = fb.create_block();
-            let bb_ret = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let cm1 = fb.const_int(TypeId::I64, u64::MAX as u128);
-            let nz = fb.icmp(ICmpPred::Ne, cap, c0);
-            fb.branch(nz, bb_in, bb_ret);
-
-            fb.switch_to_block(bb_in);
-            let mask = fb.add(cap, cm1);
-            let idx = fb.binop(Opcode::And, InstFlags::NONE, h, mask);
-            let chk = fb.icmp(ICmpPred::Ult, idx, cap);
-            fb.branch(chk, bb_ok, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok);
-            fb.ret(&[idx]);
-
-            fb.switch_to_block(bb_ret);
-            fb.ret(&[c0]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        run_cfg_simplify(&mut module, target);
-        assert_eq!(count_traps(&module.functions[0]), 0);
-
-        // Negative: without `cap != 0`, `cap = 0` makes `h & u64::MAX < 0` FALSE -> keep trap!
-        let mut mb2 = ModuleBuilder::new(target);
-        let fid2 = mb2.declare_function(
-            "mask_cap_maybe_zero",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb2.build_function(fid2);
-            let h = fb.param(0);
-            let cap = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_ok = fb.create_block();
-            let bb_trap = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let mask = fb.sub(cap, c1);
-            let idx = fb.binop(Opcode::And, InstFlags::NONE, h, mask);
-            let chk = fb.icmp(ICmpPred::Ult, idx, cap);
-            fb.branch(chk, bb_ok, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok);
-            fb.ret(&[idx]);
-            fb.finish();
-        }
-        let mut module2 = mb2.finish();
-        run_cfg_simplify(&mut module2, target);
-        assert_eq!(count_traps(&module2.functions[0]), 1);
-    }
-
-    #[test]
-    fn proves_fused_div_mod_and_add_one_and_overflow_discharge() {
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "fused_urem_and_ovf",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let x = fb.param(0);
-            let d = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_ok1 = fb.create_block();
-            let bb_ok2 = fb.create_block();
-            let bb_ok3 = fb.create_block();
-            let bb_trap = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            // 1. Fused remainder `r = x - (x / d) * d` satisfies `r <u d`.
-            let q = fb.udiv(x, d);
-            let prod = fb.mul(q, d);
-            let r = fb.sub(x, prod);
-            let chk1 = fb.icmp(ICmpPred::Ult, r, d);
-            fb.branch(chk1, bb_ok1, bb_trap);
-
-            // 2. Since `r <u d`, unsigned `AddOverflow(r, 1)` cannot overflow AND `r + 1 <=u d`.
-            fb.switch_to_block(bb_ok1);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let ov_pair = fb.int_overflow(Opcode::AddOverflow, false, r, c1);
-            let r_plus_1 = fb.extract_result(ov_pair, 0);
-            let ov_flag = fb.extract_result(ov_pair, 1);
-            fb.branch(ov_flag, bb_trap, bb_ok2);
-
-            fb.switch_to_block(bb_ok2);
-            let chk2 = fb.icmp(ICmpPred::Ule, r_plus_1, d);
-            fb.branch(chk2, bb_ok3, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok3);
-            fb.ret(&[r_plus_1]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        run_cfg_simplify(&mut module, target);
-        assert_eq!(count_traps(&module.functions[0]), 0);
-    }
-
-    #[test]
-    fn rejects_wrapping_add_one_when_only_ule_known() {
-        // Negative: `if x <=u len { check (x + 1) <=u len }` -> if `x = len = u64::MAX`,
-        // `x + 1 = 0 <= u64::MAX` is TRUE, whereas if `x = len = 5`, `6 <= 5` is FALSE!
-        // Must NOT fold!
-        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "add_one_ule_must_keep",
-            vec![TypeId::I64, TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let x = fb.param(0);
-            let len = fb.param(1);
-            let bb0 = fb.create_block();
-            let bb_in = fb.create_block();
-            let bb_ok = fb.create_block();
-            let bb_trap = fb.create_block();
-            let bb_ret = fb.create_block();
-
-            fb.switch_to_block(bb0);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let le = fb.icmp(ICmpPred::Ule, x, len);
-            fb.branch(le, bb_in, bb_ret);
-
-            fb.switch_to_block(bb_in);
-            let x1 = fb.add(x, c1);
-            let chk = fb.icmp(ICmpPred::Ule, x1, len);
-            fb.branch(chk, bb_ok, bb_trap);
-
-            fb.switch_to_block(bb_trap);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(bb_ok);
-            fb.ret(&[x1]);
-
-            fb.switch_to_block(bb_ret);
-            fb.ret(&[c0]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        run_cfg_simplify(&mut module, target);
-        assert_eq!(count_traps(&module.functions[0]), 1);
-    }
-
-    #[test]
-    fn eliminates_monotonic_unit_iv_sub_start_bounds_check() {
-        // Models `coin_change`: `for j in coin..=8192 { check j <u 8193; check (j - coin) <u 8193; }`.
-        // The second check `(j - coin) <u 8193` must be eliminated because `coin <=u j` and `j <=u 8192`.
-        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
-        let mut mb = ModuleBuilder::new(target);
-        let fid = mb.declare_function(
-            "coin_change_bce",
-            vec![TypeId::I64],
-            vec![TypeId::I64],
-            CallingConv::C,
-        );
-        {
-            let mut fb = mb.build_function(fid);
-            let coin = fb.param(0);
-            let entry = fb.create_block();
-            let hdr = fb.create_block();
-            let ok1 = fb.create_block();
-            let ok2 = fb.create_block();
-            let trap1 = fb.create_block();
-            let trap2 = fb.create_block();
-            let exit = fb.create_block();
-
-            fb.switch_to_block(entry);
-            let c0 = fb.const_int(TypeId::I64, 0);
-            let c1 = fb.const_int(TypeId::I64, 1);
-            let c8193 = fb.const_int(TypeId::I64, 8193);
-            let enter = fb.icmp(ICmpPred::Slt, coin, c8193);
-            fb.branch(enter, hdr, exit);
-
-            fb.switch_to_block(hdr);
-            let (j_phi, j) = fb.phi(TypeId::I64, &[(entry, coin)]);
-            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(entry, c0)]);
-            let in_j = fb.icmp(ICmpPred::Ult, j, c8193);
-            fb.branch(in_j, ok1, trap1);
-
-            fb.switch_to_block(ok1);
-            let sub = fb.sub(j, coin);
-            let in_sub = fb.icmp(ICmpPred::Ult, sub, c8193);
-            fb.branch(in_sub, ok2, trap2);
-
-            fb.switch_to_block(ok2);
-            let acc_n = fb.add(acc, sub);
-            let j_n = fb.add(j, c1);
-            fb.add_phi_incoming(j_phi, ok2, j_n);
-            fb.add_phi_incoming(acc_phi, ok2, acc_n);
-            let more = fb.icmp(ICmpPred::Slt, j_n, c8193);
-            fb.branch(more, hdr, exit);
-
-            fb.switch_to_block(trap1);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(trap2);
-            fb.trap(wz_ir::TrapCode::BoundsCheck);
-
-            fb.switch_to_block(exit);
-            let (_, res) = fb.phi(TypeId::I64, &[(entry, c0), (ok2, acc_n)]);
-            fb.ret(&[res]);
-            fb.finish();
-        }
-        let mut module = mb.finish();
-        assert_eq!(count_traps(&module.functions[0]), 2);
-        run_cfg_simplify(&mut module, target);
-        // `in_sub` (`(j - coin) <u 8193`) must fold away, leaving at most 1 trap (`in_j`, if coin < 0).
-        assert_eq!(count_traps(&module.functions[0]), 1);
-    }
-}
+#[path = "range_prove_tests.rs"]
+mod range_prove_tests;

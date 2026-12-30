@@ -73,11 +73,11 @@ impl TFunc {
         Block(self.blocks.len() as u32 - 1)
     }
 
-    /// Creates a block outside loops that is expected to run rarely.
-    pub fn cold_block(&mut self) -> Block {
-        let block = self.block(0);
-        self.blocks[block.index()].cold = true;
-        block
+    /// Creates a cold block with loop depth `depth`.
+    pub fn block_cold(&mut self, depth: u32) -> Block {
+        let b = self.block(depth);
+        self.blocks[b.index()].cold = true;
+        b
     }
 
     /// Appends an instruction to `b`.

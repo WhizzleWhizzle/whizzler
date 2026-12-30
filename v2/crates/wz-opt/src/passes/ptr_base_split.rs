@@ -63,6 +63,7 @@ pub(crate) fn split_large_ptr_offsets(func: &mut Function) -> bool {
         return false;
     }
 
+    #[allow(clippy::type_complexity)]
     let mut groups: FxHashMap<(ValueId, u64), Vec<(BlockId, InstId, u64)>> = FxHashMap::default();
     for bi in 0..func.blocks.len() {
         if func.blocks[bi].cold {
@@ -95,6 +96,7 @@ pub(crate) fn split_large_ptr_offsets(func: &mut Function) -> bool {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     let mut candidates: Vec<(ValueId, u64, Vec<(BlockId, InstId, u64)>)> = groups
         .into_iter()
         .filter(|(_, entries)| entries.len() >= MIN_GROUP_USES)

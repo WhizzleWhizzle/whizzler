@@ -336,6 +336,250 @@ pub(super) fn run(f: &mut Function, analyses: &mut FunctionAnalysisCache) -> boo
     true
 }
 
+// Handle local tests even when the last equality was if-converted. A negative
+// multiple compares equal to zero, but never satisfies a positive test.
+fn local_guard(f: &Function, id: InstId) -> Option<(InstId, ValueId, TypeId, u128)> {
+    let cmp = f.insts[id.index()];
+    let &[a, b] = f.inst_raw_operands(&cmp) else {
+        return None;
+    };
+    let (a, b) = (ValueId::new(a), ValueId::new(b));
+    let pred = ICmpPred::from_u16(cmp.aux)?;
+    let (d, c, pred) = if let Some((c, _)) = const_int_of(f, b) {
+        (a, c, pred)
+    } else {
+        (b, const_int_of(f, a)?.0, swap_pred(pred))
+    };
+    let ty = f.value_type(d)?;
+    let rem = def(f, d)?;
+    if !matches!(ty, TypeId::I32 | TypeId::I64)
+        || rem.op != Opcode::SRem
+        || rem.flags != InstFlags::NONE
+    {
+        return None;
+    }
+    let &[x, div] = f.inst_raw_operands(&rem) else {
+        return None;
+    };
+    let (k, w) = const_int_of(f, ValueId::new(div))?;
+    let sign = 1u128 << (w - 1);
+    if k < 2
+        || def(f, ValueId::new(x))
+            .is_some_and(|i| matches!(i.op, Opcode::ConstUndef | Opcode::ConstPoison))
+        || !k.is_power_of_two()
+        || k >= sign
+        || c >= k
+    {
+        return None;
+    }
+    let mask = match pred {
+        ICmpPred::Eq | ICmpPred::Ne if c == 0 => k - 1,
+        ICmpPred::Eq | ICmpPred::Ne | ICmpPred::Sgt | ICmpPred::Sle => sign | (k - 1),
+        ICmpPred::Slt | ICmpPred::Sge if c != 0 => sign | (k - 1),
+        _ => return None,
+    };
+    Some((InstId::new(f.value_meta(d)?.def), ValueId::new(x), ty, mask))
+}
+
+// Signed remainder truncates toward zero. A second, dividing modulus can
+// use the original dividend, independently of the first division.
+fn independent_rem(f: &Function, i: wz_ir::Inst) -> Option<(ValueId, ValueId)> {
+    let &[d, b] = f.inst_raw_operands(&i) else {
+        return None;
+    };
+    let d = ValueId::new(d);
+    let r = def(f, d)?;
+    if r.op != Opcode::SRem || r.flags != InstFlags::NONE {
+        return None;
+    }
+    let &[x, a] = f.inst_raw_operands(&r) else {
+        return None;
+    };
+    if def(f, ValueId::new(x))
+        .is_some_and(|i| matches!(i.op, Opcode::ConstUndef | Opcode::ConstPoison))
+    {
+        return None;
+    }
+    let (a, w) = const_int_of(f, ValueId::new(a))?;
+    let b = const_int_of(f, ValueId::new(b))?.0;
+    (b > 1 && a > b && a < 1u128 << (w - 1) && a.is_multiple_of(b) && !b.is_power_of_two())
+        .then_some((d, ValueId::new(x)))
+}
+
+// Keep the other input of And, even when the constant is false.
+fn constant_bit(f: &Function, i: wz_ir::Inst) -> Option<(ValueId, u128)> {
+    f.inst_raw_operands(&i).iter().find_map(|&raw| {
+        let v = ValueId::new(raw);
+        let c = def(f, v)?;
+        if c.op != Opcode::ICmp || c.flags != InstFlags::NONE {
+            return None;
+        }
+        let &[a, b] = f.inst_raw_operands(&c) else {
+            return None;
+        };
+        let eq = const_int_of(f, ValueId::new(a))? == const_int_of(f, ValueId::new(b))?;
+        match ICmpPred::from_u16(c.aux)? {
+            ICmpPred::Eq => Some((v, u128::from(eq))),
+            ICmpPred::Ne => Some((v, u128::from(!eq))),
+            _ => None,
+        }
+    })
+}
+
+fn high_zero(
+    f: &Function,
+    cfg: &CfgInfo,
+    dom: &crate::analysis::DomTree,
+    id: InstId,
+    bb: BlockId,
+) -> bool {
+    let &[x, s] = f.inst_raw_operands(&f.insts[id.index()]) else {
+        return false;
+    };
+    let Some((shift @ 1..=63, _)) = const_int_of(f, ValueId::new(s)) else {
+        return false;
+    };
+    if def(f, ValueId::new(x)).is_none_or(|i| i.op != Opcode::Load) {
+        return false;
+    }
+    let mut cur = bb;
+    for _ in 0..12 {
+        let Some(p) = dom.idom(cur) else { break };
+        cur = p;
+        let t = f.insts[f.blocks[p.index()].last_inst.index()];
+        if t.op != Opcode::Branch {
+            continue;
+        }
+        let &[c, yes, no] = f.inst_raw_operands(&t) else {
+            continue;
+        };
+        let Some(i) = def(f, ValueId::new(c)) else {
+            continue;
+        };
+        if yes == no || i.op != Opcode::ICmp || i.flags != InstFlags::NONE {
+            continue;
+        }
+        let &[a, b] = f.inst_raw_operands(&i) else {
+            continue;
+        };
+        let Some((limit, _)) = const_int_of(f, ValueId::new(b)) else {
+            continue;
+        };
+        if a != x || limit > 1u128 << shift {
+            continue;
+        }
+        let good = BlockId::new(match ICmpPred::from_u16(i.aux) {
+            Some(ICmpPred::Ult) => yes,
+            Some(ICmpPred::Uge) => no,
+            _ => continue,
+        });
+        if good != BlockId::new(0) && cfg.preds(good) == [p] && dom.dominates(good, bb) {
+            return true;
+        }
+    }
+    false
+}
+
+// Secondary folds for remainder loops after short-circuiting or unrolling.
+// Never redirect control flow or speculate a load.
+pub(super) fn fold_guards(f: &mut Function, analyses: &mut FunctionAnalysisCache) -> bool {
+    use crate::passes::util::replace_all_uses_with;
+    if !f.insts.iter().any(|i| i.op == Opcode::SRem) {
+        return false;
+    }
+    let (cfg, dom) = analyses.cfg_and_dom(f);
+    let mut work = Vec::new();
+    let mut split = rustc_hash::FxHashSet::default();
+    for &bb in cfg.rpo() {
+        let block = &f.blocks[bb.index()];
+        if block.cold || block.region.is_valid() || !block.last_inst.is_valid() {
+            continue;
+        }
+        let term = f.insts[block.last_inst.index()];
+        for id in f.block_insts(bb) {
+            let i = f.insts[id.index()];
+            if i.flags != InstFlags::NONE {
+                continue;
+            }
+            match i.op {
+                Opcode::ICmp => {
+                    let Some((rid, _, ty, mask)) = local_guard(f, id) else {
+                        continue;
+                    };
+                    let sign = 1u128 << (ty.int_bits().unwrap() - 1);
+                    if mask == (sign | 3)
+                        && matches!(ICmpPred::from_u16(i.aux), Some(ICmpPred::Eq | ICmpPred::Ne))
+                        && (term.op != Opcode::Branch
+                            || f.inst_raw_operands(&term).first() != Some(&i.result.raw()))
+                    {
+                        split.insert(rid);
+                    }
+                }
+                Opcode::SRem | Opcode::LShr | Opcode::AShr => {}
+                Opcode::And if f.value_type(i.result) == Some(TypeId::I1) => {}
+                _ => continue,
+            }
+            work.push((bb, id));
+        }
+    }
+    let uses = value_use_counts(f);
+    let mut masks = rustc_hash::FxHashMap::default();
+    let mut changed = false;
+    let mut budget = 8;
+    for (bb, id) in work {
+        let i = f.insts[id.index()];
+        match i.op {
+            Opcode::ICmp => {
+                let Some((rid, x, ty, mask)) = local_guard(f, id) else {
+                    continue;
+                };
+                let d = f.insts[rid.index()].result;
+                let single = uses[d.index()] == 1;
+                if !(split.contains(&rid) || single && f.inst_links[rid.index()].block == bb) {
+                    continue;
+                }
+                let v = *masks.entry((rid, mask)).or_insert_with(|| {
+                    let m = insert_const_int_before(f, rid, ty, mask);
+                    before(f, rid, Opcode::And, ty, &[x.raw(), m.raw()], 0)
+                });
+                replace_use_in_inst(f, id, d, v);
+                if single {
+                    unlink_inst_clean(f, rid);
+                }
+            }
+            Opcode::SRem => {
+                let Some((d, x)) = independent_rem(f, i) else {
+                    continue;
+                };
+                replace_use_in_inst(f, id, d, x);
+            }
+            Opcode::And => {
+                let Some((v, bit)) = constant_bit(f, i) else {
+                    continue;
+                };
+                let c = insert_const_int_before(f, id, TypeId::I1, bit);
+                replace_use_in_inst(f, id, v, c);
+            }
+            Opcode::LShr | Opcode::AShr
+                if budget > 0
+                    && f.value_type(i.result) == Some(TypeId::I64)
+                    && high_zero(f, cfg, dom, id, bb) =>
+            {
+                let z = insert_const_int_before(f, id, TypeId::I64, 0);
+                replace_all_uses_with(f, i.result, z);
+                unlink_inst_clean(f, id);
+                budget -= 1;
+            }
+            _ => continue,
+        }
+        changed = true;
+    }
+    if changed {
+        analyses.invalidate(PreservedAnalyses::NONE);
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

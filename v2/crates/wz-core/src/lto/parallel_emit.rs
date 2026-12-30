@@ -725,6 +725,43 @@ pub fn emit_partitions_parallel(
     let total_budget = lease.as_ref().map_or(1, |l| l.threads()).clamp(1, 16);
     let worker_count = total_budget.min(n).max(1);
 
+    let lto_log_path = std::env::var_os("WHIZZLER_LTO_LOG");
+    let log_phase = |msg: String| {
+        if let Some(ref p) = lto_log_path
+            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p)
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
+        }
+    };
+    let t_oracle = std::time::Instant::now();
+    let (const_ctor_oracle, ctor_promoted_syms) = if tm.opt_level == OptLevel::Aggressive && n >= 2 {
+        match super::const_ctor_lto::build_const_ctor_oracle(&mut partitions) {
+            Some((oracle, syms)) => (Some(oracle), syms),
+            None => (None, HashSet::new()),
+        }
+    } else {
+        (None, HashSet::new())
+    };
+    let oracle_ms = t_oracle.elapsed().as_millis();
+    let (oracle_fns, oracle_data) = const_ctor_oracle
+        .as_ref()
+        .map_or((0, 0), |o| (o.functions.len(), o.data_objects.len()));
+    let t_phase_a = std::time::Instant::now();
+    let const_ctor_oracle_ref = &const_ctor_oracle;
+    let effective_early_cross_refs: Option<HashSet<String>> = thin_ctx.map(|(_, _, cross_refs)| {
+        let mut s = cross_refs.clone();
+        s.extend(ctor_promoted_syms.iter().cloned());
+        s
+    });
+    let effective_early_dce_roots: Option<HashSet<String>> = exact_roots_post_dce.map(|roots| {
+        let mut s = roots.clone();
+        s.extend(ctor_promoted_syms.iter().cloned());
+        s
+    });
+    let effective_early_cross_refs_ref = effective_early_cross_refs.as_ref();
+    let effective_early_dce_roots_ref = effective_early_dce_roots.as_ref();
+
     // Phase A: perform cross-partition ThinLTO imports. When only one partition has a
     // non-empty import plan, import directly in place via `split_at_mut` with zero clones.
     // When multiple partitions import concurrently, extract compact sparse read-only
@@ -958,6 +995,8 @@ pub fn emit_partitions_parallel(
         }
     }
 
+    let phase_a_ms = t_phase_a.elapsed().as_millis();
+    let t_phase_a2 = std::time::Instant::now();
     // Phase A2: import small immutable reloc-free `.rodata` objects (e.g. 256-byte LUTs
     // such as `serde_json::ser::ESCAPE`) across partitions as `AvailableExternally` so
     // `ScanUnrollPass`, `InstCombinePass`, `ByteReductionsPass`, and `GvnPass` see their
@@ -966,6 +1005,8 @@ pub fn emit_partitions_parallel(
     if thin_ctx.is_some() && tm.opt_level != OptLevel::None && n >= 2 {
         import_immutable_rodata_into_partitions(&mut partitions);
     }
+    let phase_a2_ms = t_phase_a2.elapsed().as_millis();
+    let t_pre_fx = std::time::Instant::now();
 
     // Phase B: schedule owned partitions largest-first onto a dynamic work-stealing pool
     // leased through cross-process codegen tokens so heavy partitions start immediately
@@ -992,6 +1033,12 @@ pub fn emit_partitions_parallel(
     } else {
         None
     };
+    let pre_fx_ms = t_pre_fx.elapsed().as_millis();
+    log_phase(format!(
+        "[wz-lto-emit] krate={krate} n={n} workers={worker_count} budget={total_budget} oracle_ms={oracle_ms} (fns={oracle_fns} data={oracle_data} prom={}) phase_a_ms={phase_a_ms} phase_a2_ms={phase_a2_ms} pre_fx_ms={pre_fx_ms}",
+        ctor_promoted_syms.len(),
+    ));
+    let t_b1 = std::time::Instant::now();
 
     let mut work_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = partitions
         .into_iter()
@@ -1052,7 +1099,7 @@ pub fn emit_partitions_parallel(
                                         &meta,
                                         roots,
                                         &thin_data.keep_external,
-                                        cross_refs,
+                                        effective_early_cross_refs_ref.unwrap_or(cross_refs),
                                     );
                                 }
                                 let mut wz_mod = WzModule::from_ir(part_name.clone(), ir);
@@ -1061,6 +1108,9 @@ pub fn emit_partitions_parallel(
                                     effective_partition_opt_level(&wz_mod.ir, tm.opt_level);
                                 let _fx_guard = wz_opt::analysis::alias_scope::push_scoped_extern_effects(
                                     pre_early_effects_ref.clone(),
+                                );
+                                let _ctor_guard = wz_opt::push_scoped_const_ctor_oracle(
+                                    const_ctor_oracle_ref.clone(),
                                 );
                                 tm.optimize_module_post_lto_early_with_extern_nounwind(
                                     &mut wz_mod,
@@ -1076,7 +1126,7 @@ pub fn emit_partitions_parallel(
                                 gc_dead_module_items(
                                     &mut wz_mod.ir,
                                     &mut mid_meta,
-                                    exact_roots_post_dce,
+                                    effective_early_dce_roots_ref,
                                 );
                                 Ok((wz_mod.ir, mid_meta))
                             })();
@@ -1094,6 +1144,13 @@ pub fn emit_partitions_parallel(
             for (_, res) in early_pairs {
                 post_early.push(res?);
             }
+            let b1_ms = t_b1.elapsed().as_millis();
+            // `ConstSpecializePass` only runs during `B1` (`early` opt), never `B2a` (`late` opt).
+            // Release the read-only oracle `Module` immediately to reclaim RSS before B1.5/B2a,
+            // and stop pinning unused `ctor_promoted_syms` so B1.5 GC/re-internalization cleans them up
+            // (any symbol referenced by materialized code in B1 stays live/external automatically).
+            drop(const_ctor_oracle);
+            let t_b15 = std::time::Instant::now();
             let mut post_early_roots_owned: Option<std::collections::HashSet<String>> =
                 exact_roots_post_dce.cloned();
             let post_early_ext_roots: Option<FxHashSet<String>> =
@@ -1145,6 +1202,8 @@ pub fn emit_partitions_parallel(
                 post_early_effects = pre_early_effects;
                 pre_early_nounwind
             };
+            let b15_ms = t_b15.elapsed().as_millis();
+            log_phase(format!("[wz-lto-emit] krate={krate} b1_ms={b1_ms} b15_ms={b15_ms}"));
             let mut items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_early
                 .into_iter()
                 .enumerate()
@@ -1169,6 +1228,7 @@ pub fn emit_partitions_parallel(
         && let Some(ref ext_roots_fx) = post_early_ext_roots
     {
         // B2a: run `late` opt + post-LTO GC across partitions in parallel.
+        let t_b2a = std::time::Instant::now();
         let pending_late = Mutex::new(
             ready_for_emit
                 .into_iter()
@@ -1239,6 +1299,8 @@ pub fn emit_partitions_parallel(
             post_late.push(res?);
         }
 
+        let b2a_ms = t_b2a.elapsed().as_millis();
+        let t_b25 = std::time::Instant::now();
         // B2.5: refresh unnamed-addr + cross-partition rodata dedup + GC/re-internalization.
         // When `merge_post_late` is true, whole-program `BisimulationIcfPass` runs right
         // after the merge, so skip the redundant serial cross-partition function dedup pass.
@@ -1306,6 +1368,8 @@ pub fn emit_partitions_parallel(
         };
         let post_late_nw_ref = post_late_nounwind.as_deref();
 
+        let b25_ms = t_b25.elapsed().as_millis();
+        let t_b2b = std::time::Instant::now();
         // B2b: schedule post-dedup partitions largest-first for final demotion and emission.
         let mut emit_items: Vec<(usize, usize, IrModule, WzModuleMeta)> = post_late
             .into_iter()
@@ -1377,6 +1441,8 @@ pub fn emit_partitions_parallel(
                 });
             }
         });
+        let b2b_ms = t_b2b.elapsed().as_millis();
+        log_phase(format!("[wz-lto-emit] krate={krate} b2a_ms={b2a_ms} b25_ms={b25_ms} b2b_ms={b2b_ms}"));
     } else {
         let pending = Mutex::new(
             ready_for_emit

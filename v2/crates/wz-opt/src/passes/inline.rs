@@ -636,6 +636,8 @@ fn inline_into_caller(
     let allow_same_scc = matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive);
     let aggressive = cfg.level == OptLevel::Aggressive && !caller_is_recursive;
     let mut changed = aggressive && reuse::run(module, caller_id, &mut call_insts, &mut block_tiers);
+    let drop_tail = if aggressive && caller_live_insts <= 4 { inline_alias::raw_vec_drop_tail(module, caller_id) } else { None };
+    call_insts.extend(drop_tail);
     let mut caller_has_seh_cache: Option<bool> = None;
     let (mut caller_has_itanium_eh_cache, mut caller_has_fp_cache, mut caller_callee_sites): (Option<bool>, Option<bool>, FxHashMap<FuncId, usize>) = (None, None, module.defined_func(caller_id).map(|c| super::inline_live::count_direct_call_sites(c, &call_insts)).unwrap_or_default());
 
@@ -662,7 +664,7 @@ fn inline_into_caller(
                 continue;
             }
             let call_inst = caller.insts[call_iid.index()];
-            if !matches!(call_inst.op, Opcode::Call | Opcode::Invoke) {
+            if !matches!(call_inst.op, Opcode::Call | Opcode::Invoke) && drop_tail != Some(call_iid) {
                 continue;
             }
             let invoke_targets = if call_inst.op == Opcode::Invoke {
@@ -862,12 +864,7 @@ fn inline_into_caller(
                     && callee_inst_count <= 200)
                     || callee_inst_count <= cfg.target.call_overhead as usize);
 
-            // Never inline call- or dealloc-containing drop glue into cold cleanup pads
-            // (even if marked `always_inline`), and block non-tiny callees (`> 30` insts,
-            // including `always_inline` helpers like `parse_escape`/`grow_one`) at `Tier::Cold`,
-            // unless inlining a small call-free `#[inline]` leaf unescapes a local `StackSlot`
-            // (e.g. `Skip::next` -> `Enumerate::nth`) so SROA can promote the hot loop's state,
-            // or PGO allows single-caller internal / size-reducing cold inlining.
+            // Keep call-containing cleanup drops outlined, including always-inline glue.
             if (callee.meta.cold && !caller.meta.cold && !callee.meta.always_inline && !unescapes_local_slot_leaf) || (call_site_tier == Tier::Cold
                 && !unescapes_local_slot_leaf
                 && !pgo_cold_allow
@@ -880,7 +877,9 @@ fn inline_into_caller(
 
             let mut accepted_callee_non_cold: Option<usize> = None;
             let mixer = aggressive && !is_same_scc && reuse::mixer(callee, callee_inst_count);
-            if !(callee.meta.always_inline || mixer) {
+            let local_drop = aggressive && !is_same_scc && summary.is_drop_glue && has_local_slot_arg
+                && inline_alias::small_buffer_drop(module, callee, callee_inst_count, call_site_tier);
+            if !(callee.meta.always_inline || mixer || drop_tail == Some(call_iid) || local_drop) {
                 // Keep tiny non-loop `<&T as Debug/Display>::fmt` forwarding thunks small
                 // instead of duplicating large formatters into every reference-impl wrapper.
                 let fmt_thunk_limit = if call_site_tier == Tier::Default { 24 } else { 12 };
@@ -2252,9 +2251,10 @@ fn inline_call_site(
         // `Invoke` is already `call_bb`'s terminator: `cont_bb` simply jumps to `normal_bb`.
         append_jump(caller, cont_bb, normal_bb);
         rename_phi_pred(caller, normal_bb, call_bb, cont_bb);
+    } else if call_inst.op == Opcode::TailCall {
+        caller.append_inst(cont_bb, Inst { op: Opcode::Return, flags: InstFlags::NONE, result: ValueId::INVALID, ops_start: 0, ops_len: 0, aux: 0 });
     } else {
-        // Move any branch_weights attached to `call_bb` over to `cont_bb` since `call_bb`'s
-        // original terminator is moving to `cont_bb`.
+        // Transfer branch weights with the terminator.
         for entry in &mut caller.branch_weights {
             if entry.0 == call_bb {
                 entry.0 = cont_bb;

@@ -54,6 +54,7 @@ pub(super) fn resolve_target(
         .unwrap_or(default_bb)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_folded_switch(
     func: &mut Function,
     dst_bb: BlockId,
@@ -110,9 +111,7 @@ pub(super) fn collect_taken_targets(
         if ops.len() < 2 || func.aux_switches.get(inst.aux as usize).is_none() {
             return None;
         }
-        if resolve_scrutinee(func, ValueId::new(ops[0]), iv, iv_init).is_none() {
-            return None;
-        }
+        resolve_scrutinee(func, ValueId::new(ops[0]), iv, iv_init)?;
         let mut cur = iv_init & mask;
         let mut tgts: FxHashSet<BlockId> = FxHashSet::default();
         for _ in 0..trip {

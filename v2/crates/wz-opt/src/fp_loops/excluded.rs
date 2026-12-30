@@ -320,12 +320,15 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
             },
         )
     };
-    let [check, start, chunk, out] = std::array::from_fn(|_| f.create_block());
+    let [check, start, chunk, fast, slow, latch, out] = std::array::from_fn(|_| f.create_block());
     replace_terminator_target(f, p.pre, p.header, check);
     rename_phi_pred(f, p.header, p.pre, check);
     let guard = term(f, check, Opcode::Branch, &[0, start.raw(), p.header.raw()]);
     let init = term(f, start, Opcode::Jump, &[chunk.raw()]);
-    let step = term(f, chunk, Opcode::Branch, &[0, chunk.raw(), out.raw()]);
+    let step = term(f, chunk, Opcode::Branch, &[0, slow.raw(), fast.raw()]);
+    let take = term(f, fast, Opcode::Jump, &[latch.raw()]);
+    let mask = term(f, slow, Opcode::Jump, &[latch.raw()]);
+    let back = term(f, latch, Opcode::Branch, &[0, chunk.raw(), out.raw()]);
     let end = term(f, out, Opcode::Jump, &[p.exit.raw()]);
     let pos = |f: &mut Function, v: ValueId| before(f, guard, Opcode::PtrToInt, I, &[v.raw()], 0);
     let cmp = |f: &mut Function, a: ValueId, b: ValueId| {
@@ -391,7 +394,7 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
     for u in &p.updates {
         let value = before(f, init, Opcode::Load, F, &[u.ptr.raw(), 8], 0);
         let phi = before(f, step, Opcode::Phi, F, &[start.raw(), value.raw()], 0);
-        accumulators.push((u, phi, phi));
+        accumulators.push((u, phi, phi, phi));
     }
     let offset = before(f, step, Opcode::Shl, I, &[index.raw(), shift.raw()], 0);
     let addr = before(
@@ -402,9 +405,37 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
         &[p.base.raw(), offset.raw()],
         0,
     );
+    let diff = before(f, step, Opcode::Sub, I, &[p.excluded.raw(), index.raw()], 0);
+    let hit = before(f, step, Opcode::ICmp, BIT, &[diff.raw(), stride.raw()], ICmpPred::Ult as u16);
+    f.operand_pool[f.insts[step.index()].ops_start as usize] = hit.raw();
+    f.branch_weights.push((chunk, 1, (n / 4).saturating_sub(1).max(1) as u32));
+    // Only widen if both fields were accessed, even at the excluded index.
+    let masks = (arch == wz_target::Arch::AArch64
+        && p.width == 2
+        && (0..2).all(|i| p.streams.iter().any(|&(_, k)| k == i))
+        && f.aux_shuffles.len() <= u16::MAX as usize - 2)
+        .then(|| {
+            [[0, 2], [1, 3]].map(|m| {
+                let id = f.aux_shuffles.len() as u16;
+                f.aux_shuffles.push(wz_ir::ShuffleMask::from_slice(&m).unwrap());
+                id
+            })
+        });
     for first in [0, 2] {
         let mut values = FxHashMap::default();
+        let xy = masks.map(|ids| {
+            let ab = [first, first + 1].map(|i| {
+                let off = insert_const_int_before(f, init, I, (16 * i) as u128);
+                let ptr = before(f, step, Opcode::PtrOffset, TypeId::PTR, &[addr.raw(), off.raw()], 0);
+                before(f, step, Opcode::Load, V, &[ptr.raw(), 8], 0).raw()
+            });
+            ids.map(|id| before(f, step, Opcode::VecShuffle, V, &ab, id))
+        });
         for &(v, k) in &p.streams {
+            if let Some(pair) = xy {
+                values.insert(v, pair[k]);
+                continue;
+            }
             let mut load = |s: usize| {
                 let offset = insert_const_int_before(f, init, I, (8 * (p.width * s + k)) as u128);
                 let ptr = before(
@@ -442,16 +473,15 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
         }
         for lane in 0..2 {
             let k = insert_const_int_before(f, init, I, (first + lane) as u128);
-            let i = before(f, step, Opcode::Add, I, &[index.raw(), k.raw()], 0);
             let active = before(
                 f,
-                step,
+                mask,
                 Opcode::ICmp,
                 BIT,
-                &[i.raw(), p.excluded.raw()],
+                &[diff.raw(), k.raw()],
                 ICmpPred::Ne as u16,
             );
-            for (u, _, sum) in &mut accumulators {
+            for (u, _, all, sum) in &mut accumulators {
                 let item = before(
                     f,
                     step,
@@ -460,10 +490,11 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
                     &[values[&u.term].raw()],
                     lane as u16,
                 );
-                let added = before(f, step, u.op, F, &[sum.raw(), item.raw()], 0);
+                *all = before(f, take, u.op, F, &[all.raw(), item.raw()], 0);
+                let added = before(f, mask, u.op, F, &[sum.raw(), item.raw()], 0);
                 *sum = before(
                     f,
-                    step,
+                    mask,
                     Opcode::Select,
                     F,
                     &[active.raw(), added.raw(), sum.raw()],
@@ -472,8 +503,11 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
             }
         }
     }
-    for (u, phi, sum) in accumulators {
-        add_edge(f, phi, chunk, sum);
+    let step = back;
+    for (u, phi, all, masked) in accumulators {
+        let args = [fast.raw(), all.raw(), slow.raw(), masked.raw()];
+        let sum = before(f, step, Opcode::Phi, F, &args, 0);
+        add_edge(f, phi, latch, sum);
         let (ops_start, ops_len) = f.push_operands(&[u.ptr.raw(), sum.raw(), 8]);
         f.insert_inst_before(
             end,
@@ -488,7 +522,7 @@ fn emit(f: &mut Function, p: Plan, arch: wz_target::Arch) {
         );
     }
     let next = before(f, step, Opcode::Add, I, &[index.raw(), stride.raw()], 0);
-    add_edge(f, index, chunk, next);
+    add_edge(f, index, latch, next);
     let more = before(
         f,
         step,

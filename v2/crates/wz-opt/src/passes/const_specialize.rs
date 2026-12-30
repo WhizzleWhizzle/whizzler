@@ -58,6 +58,14 @@ pub struct ConstSpecializePass;
 
 #[path = "bounded_calls.rs"]
 mod bounded_calls;
+#[path = "const_ctor_fold.rs"]
+pub mod const_ctor_fold;
+#[path = "const_slice_fields.rs"]
+mod const_slice_fields;
+#[path = "fmt_write_direct.rs"]
+pub mod fmt_write_direct;
+#[path = "rodata_devirt.rs"]
+pub mod rodata_devirt;
 
 impl ModulePass for ConstSpecializePass {
     fn name(&self) -> &'static str {
@@ -76,6 +84,43 @@ impl ModulePass for ConstSpecializePass {
         }
         if module.functions.is_empty() {
             return Ok(PreservedAnalyses::ALL);
+        }
+
+        // Devirtualize plain `"{}"` `core::fmt::write` calls before `rodata_devirt` and
+        // inlining so formatter targets are direct calls for inlining and `const_ctor_fold`.
+        let fw_mutated = fmt_write_direct::devirt_plain_fmt_write_in_module(module);
+        let fw_changed = !fw_mutated.is_empty();
+        for &fid in &fw_mutated {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        }
+
+        // Devirtualize immutable `.rodata` function-pointer calls (e.g. `LocalKey::inner`
+        // for Tokio `CONTEXT`, `<String as fmt::Write>` vtables, `WAKER_VTABLE`) before
+        // IPCP, specialization, and inlining so direct calls expose cross-partition imports
+        // and inline fast paths immediately.
+        let devirt_mutated = rodata_devirt::devirtualize_module(module);
+        let devirt_changed = fw_changed || !devirt_mutated.is_empty();
+        for &fid in &devirt_mutated {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        }
+
+        // Specialize callees taking a read-only local struct pointer with constant `.rodata`
+        // slice fields (e.g. `DelayedFormat { items: StrftimeItems }`) before scalar/rodata
+        // specialization so newly exposed constant slices fold immediately.
+        let csf_mutated = const_slice_fields::specialize_const_slice_fields(module, analyses);
+        let csf_changed = !csf_mutated.is_empty();
+        for &fid in &csf_mutated {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        }
+
+        // Fold constant `.rodata`-slice allocating constructors (e.g. `IntoUrlSealed::into_url` /
+        // `Url::parse("http://...")`) via bounded two-run differential interpretation so downstream
+        // `HeapOptPass` can stack-promote non-escaping allocations and fold `Result::Ok` checks.
+        let mut ctor_mutated = const_ctor_fold::fold_const_ctors(module);
+        ctor_mutated.extend(const_ctor_fold::tune_raw_vec_byte_min_cap(module));
+        let ctor_changed = !ctor_mutated.is_empty();
+        for &fid in &ctor_mutated {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
         }
 
         // Zero-bloat uniform Interprocedural Constant Propagation (IPCP): when every live
@@ -255,8 +300,12 @@ impl ModulePass for ConstSpecializePass {
         for (id, site, fold) in folds {
             fold.apply(module.defined_func_mut(id).unwrap(), site);
         }
-        if candidates.is_empty() && !folded && !ipcp_changed {
-            return Ok(PreservedAnalyses::ALL);
+        if candidates.is_empty() {
+            return if folded || ipcp_changed || devirt_changed || csf_changed || ctor_changed {
+                Ok(PreservedAnalyses::NONE)
+            } else {
+                Ok(PreservedAnalyses::ALL)
+            };
         }
 
         // Lazily snapshot only existing `.__wz_spec_` symbol names to guarantee fresh clone
@@ -288,13 +337,23 @@ impl ModulePass for ConstSpecializePass {
         // never lose clone budget to single-site single-constant specializations.
         type SpecKeyArgs = Vec<(usize, SpecConstVal)>;
         let mut group_counts: FxHashMap<(FuncId, SpecKeyArgs), usize> = FxHashMap::default();
+        let mut group_sole_caller: FxHashMap<(FuncId, SpecKeyArgs), Option<FuncId>> = FxHashMap::default();
         let mut hot_groups: FxHashSet<(FuncId, SpecKeyArgs)> = FxHashSet::default();
         let mut key_args_list: Vec<SpecKeyArgs> = Vec::with_capacity(candidates.len());
-        for (_, _, callee_id, _, spec_args, is_hot) in &candidates {
+        for (caller_id, _, callee_id, _, spec_args, is_hot) in &candidates {
             let key_args: SpecKeyArgs = spec_args.clone();
-            *group_counts.entry((*callee_id, key_args.clone())).or_insert(0) += 1;
+            let gk = (*callee_id, key_args.clone());
+            *group_counts.entry(gk.clone()).or_insert(0) += 1;
+            group_sole_caller
+                .entry(gk.clone())
+                .and_modify(|slot| {
+                    if *slot != Some(*caller_id) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(*caller_id));
             if *is_hot {
-                hot_groups.insert((*callee_id, key_args.clone()));
+                hot_groups.insert(gk);
             }
             key_args_list.push(key_args);
         }
@@ -407,6 +466,54 @@ impl ModulePass for ConstSpecializePass {
                     );
                     crate::passes::util::replace_use_in_inst(&mut cloned, br, c, folded);
                     cloned.meta.always_inline = true;
+                } else if hot
+                    && matches!(kind, Kind::Regular)
+                    && cloned.meta.personality.is_none()
+                    && cloned.blocks.len() <= 20
+                    && group_sole_caller.get(&key) == Some(&Some(caller_id))
+                    && group_counts.get(&key).copied().unwrap_or(0) <= 4
+                {
+                    // Single-caller hot specialized clone with zero loops and zero non-cold calls:
+                    // mark `always_inline` so the specialized straight-line body vanishes into its
+                    // sole caller without causing register-spill bloat from inlining loops.
+                    let cloned_cfg = crate::analysis::CfgInfo::compute(&cloned);
+                    let cloned_dom = crate::analysis::DomTree::compute(&cloned, &cloned_cfg);
+                    let cloned_loops =
+                        crate::analysis::LoopForest::compute(&cloned, &cloned_cfg, &cloned_dom);
+                    let (mut nc_insts, mut total_insts, mut nc_calls, mut calls_caller) =
+                        (0usize, 0usize, 0usize, false);
+                    for bi in 0..cloned.blocks.len() {
+                        let cold = cloned.blocks[bi].cold;
+                        for iid in cloned.block_insts(BlockId::from_usize(bi)) {
+                            total_insts += 1;
+                            if !cold {
+                                nc_insts += 1;
+                            }
+                            let op = cloned.insts[iid.index()].op;
+                            if matches!(
+                                op,
+                                Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall
+                            ) {
+                                if !cold {
+                                    nc_calls += 1;
+                                }
+                                if let Some(cd) =
+                                    cloned.aux_calls.get(cloned.insts[iid.index()].aux as usize)
+                                    && matches!(cd.target, CallTarget::Direct(id) if id == caller_id)
+                                {
+                                    calls_caller = true;
+                                }
+                            }
+                        }
+                    }
+                    if cloned_loops.loops.is_empty()
+                        && nc_calls == 0
+                        && !calls_caller
+                        && nc_insts <= 120
+                        && total_insts <= 180
+                    {
+                        cloned.meta.always_inline = true;
+                    }
                 }
 
                 let new_fid = module.define_function(
@@ -433,7 +540,7 @@ impl ModulePass for ConstSpecializePass {
             }
         }
 
-        if folded || ipcp_changed {
+        if folded || ipcp_changed || devirt_changed || csf_changed || ctor_changed {
             Ok(PreservedAnalyses::NONE)
         } else if !mutated_callers.is_empty() {
             // Specialized clones inherit their original callee's effect summary and only

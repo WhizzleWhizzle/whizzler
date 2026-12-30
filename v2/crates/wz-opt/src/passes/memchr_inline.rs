@@ -1,4 +1,4 @@
-//! Inline core's forward slice byte search on little-endian AArch64.
+//! Inline core's forward and reverse slice byte search on little-endian AArch64.
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
@@ -15,17 +15,27 @@ use crate::passes::util::{
 
 const PARAMS: [TypeId; 3] = [TypeId::I8, TypeId::PTR, TypeId::I64];
 const RETURNS: [TypeId; 2] = [TypeId::I64; 2];
+const REV16: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
-fn is_forward_search(name: &str) -> bool {
-    if matches!(
-        name,
-        "core::slice::memchr::memchr_aligned" | "core::slice::memchr::memchr"
-    ) {
-        return true;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchDir {
+    Forward,
+    Reverse,
+}
+
+fn search_dir(name: &str) -> Option<SearchDir> {
+    match name {
+        "core::slice::memchr::memchr_aligned" | "core::slice::memchr::memchr" => {
+            return Some(SearchDir::Forward);
+        }
+        "core::slice::memchr::memrchr_aligned" | "core::slice::memchr::memrchr" => {
+            return Some(SearchDir::Reverse);
+        }
+        _ => {}
     }
 
     // Allow one extra Mach-O underscore. Match the entire path, including
-    // the crate root, so wrappers and reverse searches cannot qualify.
+    // the crate root, so wrappers cannot qualify.
     let name = if name.starts_with("__") {
         &name[1..]
     } else {
@@ -33,44 +43,59 @@ fn is_forward_search(name: &str) -> bool {
     };
     if let Some(root) = name.strip_prefix("_RNvNtNtC") {
         let path = if let Some(rest) = root.strip_prefix('s') {
-            let Some((disambiguator, path)) = rest.split_once('_') else {
-                return false;
-            };
+            let (disambiguator, path) = rest.split_once('_')?;
             if !disambiguator.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return false;
+                return None;
             }
             path
         } else {
             root
         };
-        return matches!(
-            path,
-            "4core5slice6memchr14memchr_aligned" | "4core5slice6memchr6memchr"
-        );
+        return match path {
+            "4core5slice6memchr14memchr_aligned" | "4core5slice6memchr6memchr" => {
+                Some(SearchDir::Forward)
+            }
+            "4core5slice6memchr15memrchr_aligned" | "4core5slice6memchr7memrchr" => {
+                Some(SearchDir::Reverse)
+            }
+            _ => None,
+        };
     }
-    let Some(hash) = name
+    let (dir, rest) = if let Some(h) = name
         .strip_prefix("_ZN4core5slice6memchr14memchr_aligned17h")
         .or_else(|| name.strip_prefix("_ZN4core5slice6memchr6memchr17h"))
-        .and_then(|s| s.strip_suffix('E'))
-    else {
-        return false;
+    {
+        (SearchDir::Forward, h)
+    } else {
+        let h = name
+            .strip_prefix("_ZN4core5slice6memchr15memrchr_aligned17h")
+            .or_else(|| name.strip_prefix("_ZN4core5slice6memchr7memrchr17h"))?;
+        (SearchDir::Reverse, h)
     };
-    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    let hash = rest.strip_suffix('E')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(dir)
+}
+
+fn callee_dir(module: &Module, id: FuncId) -> Option<SearchDir> {
+    let sig = module.func_signature(id)?;
+    if sig.variadic
+        || sig.calling_conv != CallingConv::Rust
+        || sig.params != PARAMS
+        || sig.returns != RETURNS
+    {
+        return None;
+    }
+    search_dir(module.func_name(id)?)
 }
 
 pub(super) fn matches_callee(module: &Module, id: FuncId) -> bool {
-    module.func_signature(id).is_some_and(|sig| {
-        !sig.variadic
-            && sig.calling_conv == CallingConv::Rust
-            && sig.params == PARAMS
-            && sig.returns == RETURNS
-            && module.func_name(id).is_some_and(is_forward_search)
-    })
+    callee_dir(module, id).is_some()
 }
 
 struct Site {
     bb: BlockId,
     iid: InstId,
+    dir: SearchDir,
     args: [ValueId; 3],
     invoke: Option<(BlockId, BlockId)>,
     extracts: Option<Vec<InstId>>,
@@ -95,9 +120,10 @@ fn collect_sites(f: &Function, module: &Module) -> Vec<Site> {
             let CallTarget::Direct(id) = cd.target else {
                 continue;
             };
-            if !matches_callee(module, id)
-                || f.value_type(inst.result) != TypeId::pair(TypeId::I64, TypeId::I64)
-            {
+            let Some(dir) = callee_dir(module, id) else {
+                continue;
+            };
+            if f.value_type(inst.result) != TypeId::pair(TypeId::I64, TypeId::I64) {
                 continue;
             }
             let (invoke, args) = match (inst.op, f.inst_raw_operands(&inst)) {
@@ -118,6 +144,7 @@ fn collect_sites(f: &Function, module: &Module) -> Vec<Site> {
             sites.push(Site {
                 bb,
                 iid,
+                dir,
                 args,
                 invoke,
                 extracts: Some(Vec::new()),
@@ -193,7 +220,10 @@ pub(super) fn run(f: &mut Function, module: &Module) -> bool {
         };
         f.unlink_inst(site.iid);
         dead.push(site.iid);
-        let results = emit_scan(f, bb, site.args, merge, dest);
+        let results = match site.dir {
+            SearchDir::Forward => emit_scan(f, bb, site.args, merge, dest),
+            SearchDir::Reverse => emit_rscan(f, bb, site.args, merge, dest),
+        };
         for iid in extracts {
             let inst = f.insts[iid.index()];
             replacements.insert(inst.result, results[inst.aux as usize]);
@@ -348,6 +378,130 @@ fn emit_scan(
     [tag, idx]
 }
 
+fn emit_rscan(
+    f: &mut Function,
+    entry: BlockId,
+    [needle, base, len]: [ValueId; 3],
+    merge: BlockId,
+    dest: BlockId,
+) -> [ValueId; 2] {
+    let region = f.blocks[entry.index()].region;
+    let mut b = FunctionBuilder::new(f);
+    let mut block = || {
+        let bb = b.create_block();
+        b.set_block_region(bb, region);
+        bb
+    };
+    let setup = block();
+    let scan = block();
+    let advance = block();
+    let tail = block();
+    let last = block();
+    let scan_hit = block();
+    let tail_hit = block();
+    let short = block();
+    let scalar = block();
+    let step = block();
+    let miss = block();
+
+    b.switch_to_block(entry);
+    let zero = b.const_int(TypeId::I64, 0);
+    let one = b.const_int(TypeId::I64, 1);
+    let fifteen = b.const_int(TypeId::I64, 15);
+    let width = b.const_int(TypeId::I64, 16);
+    let full = b.icmp(ICmpPred::Uge, len, width);
+    b.branch(full, setup, short);
+
+    b.switch_to_block(setup);
+    let splat = b.vec_splat(needle, TypeId::V128_I8);
+    let start_off = b.sub(len, width);
+    let empty = b.const_int(TypeId::I16, 0);
+    b.jump(scan);
+
+    b.switch_to_block(scan);
+    let (off_phi, off) = b.phi(TypeId::I64, &[(setup, start_off)]);
+    let addr = b.ptr_offset(base, off);
+    let bytes = b.load(addr, TypeId::V128_I8, 1);
+    let equal = b.icmp(ICmpPred::Eq, bytes, splat);
+    // Keep scan-loop `VecMovemask` used solely by `ICmp(Ne, _, 0)` so AArch64 lowers it to
+    // 2-inst `shrn.8b + fmov x`.
+    let mask = b.vec_movemask(equal, TypeId::I16);
+    let found = b.icmp(ICmpPred::Ne, mask, empty);
+    b.branch(found, scan_hit, advance);
+
+    b.switch_to_block(advance);
+    let next = b.sub(off, width);
+    b.add_phi_incoming(off_phi, advance, next);
+    let more = b.icmp(ICmpPred::Uge, off, width);
+    b.branch(more, scan, tail);
+
+    b.switch_to_block(tail);
+    let done = b.icmp(ICmpPred::Eq, off, zero);
+    b.branch(done, miss, last);
+
+    // Only a partial prefix remains (`1 <= off < 16`). Overlap bytes already known
+    // to miss so the last load starts at 0 and the highest set lane is the true match.
+    b.switch_to_block(last);
+    let head_bytes = b.load(base, TypeId::V128_I8, 1);
+    let head_eq = b.icmp(ICmpPred::Eq, head_bytes, splat);
+    let head_mask = b.vec_movemask(head_eq, TypeId::I16);
+    let head_found = b.icmp(ICmpPred::Ne, head_mask, empty);
+    b.branch(head_found, tail_hit, miss);
+
+    // Reverse only once on a hit so `Ctz` also keeps the fast `shrn.8b + fmov x` lowering.
+    b.switch_to_block(scan_hit);
+    let rev = b.vec_shuffle(bytes, bytes, &REV16);
+    let req = b.icmp(ICmpPred::Eq, rev, splat);
+    let rmask = b.vec_movemask(req, TypeId::I16);
+    let rlane = b.unop(Opcode::Ctz, InstFlags::NONE, rmask);
+    let rlane = b.cast(Opcode::ZExt, rlane, TypeId::I64);
+    let lane = b.sub(fifteen, rlane);
+    let scan_index = b.add(off, lane);
+    b.jump(merge);
+
+    b.switch_to_block(tail_hit);
+    let hrev = b.vec_shuffle(head_bytes, head_bytes, &REV16);
+    let hreq = b.icmp(ICmpPred::Eq, hrev, splat);
+    let hrmask = b.vec_movemask(hreq, TypeId::I16);
+    let hrlane = b.unop(Opcode::Ctz, InstFlags::NONE, hrmask);
+    let hrlane = b.cast(Opcode::ZExt, hrlane, TypeId::I64);
+    let tail_index = b.sub(fifteen, hrlane);
+    b.jump(merge);
+
+    b.switch_to_block(short);
+    let is_empty = b.icmp(ICmpPred::Eq, len, zero);
+    let init_i = b.sub(len, one);
+    b.branch(is_empty, miss, scalar);
+
+    b.switch_to_block(scalar);
+    let (i_phi, i) = b.phi(TypeId::I64, &[(short, init_i)]);
+    let saddr = b.ptr_offset(base, i);
+    let byte = b.load(saddr, TypeId::I8, 1);
+    let seq = b.icmp(ICmpPred::Eq, byte, needle);
+    b.branch(seq, merge, step);
+
+    b.switch_to_block(step);
+    let next_i = b.sub(i, one);
+    b.add_phi_incoming(i_phi, step, next_i);
+    let at_zero = b.icmp(ICmpPred::Eq, i, zero);
+    b.branch(at_zero, miss, scalar);
+
+    b.switch_to_block(miss);
+    b.jump(merge);
+
+    b.switch_to_block(merge);
+    let (_, tag) = b.phi(
+        TypeId::I64,
+        &[(scan_hit, one), (tail_hit, one), (scalar, one), (miss, zero)],
+    );
+    let (_, idx) = b.phi(
+        TypeId::I64,
+        &[(scan_hit, scan_index), (tail_hit, tail_index), (scalar, i), (miss, zero)],
+    );
+    b.jump(dest);
+    [tag, idx]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +513,7 @@ mod tests {
     use wz_target::{OptLevel, TargetSpec};
 
     const NAME: &str = "_RNvNtNtCsfPyaJjaLHKj_4core5slice6memchr14memchr_aligned";
+    const RNAME: &str = "_RNvNtNtCsfPyaJjaLHKj_4core5slice6memchr15memrchr_aligned";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Form {
@@ -369,11 +524,11 @@ mod tests {
         Chained,
     }
 
-    fn fixture(form: Form) -> (Module, FuncId) {
+    fn fixture_named(form: Form, callee_name: &str) -> (Module, FuncId) {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut mb = ModuleBuilder::new(target);
         let sig = Signature::new(PARAMS.to_vec(), RETURNS.to_vec(), CallingConv::Rust);
-        let callee = mb.declare_extern(NAME, sig.clone());
+        let callee = mb.declare_extern(callee_name, sig.clone());
         let personality = mb.declare_extern(
             "rust_eh_personality",
             Signature::new(vec![], vec![], CallingConv::C),
@@ -452,6 +607,10 @@ mod tests {
         (m, fid)
     }
 
+    fn fixture(form: Form) -> (Module, FuncId) {
+        fixture_named(form, NAME)
+    }
+
     fn optimize(m: &mut Module, level: OptLevel) -> PreservedAnalyses {
         let cfg = OptPipelineConfig::for_level(level, m.target);
         let mut f = m.functions[0].clone();
@@ -463,7 +622,7 @@ mod tests {
         preserved
     }
 
-    fn check(m: &Module, fid: FuncId, bytes: &[u8], needle: u8) {
+    fn check_dir(m: &Module, fid: FuncId, bytes: &[u8], needle: u8, reverse: bool) {
         let mut interp = Interpreter::new(m, InterpConfig::default());
         // Start one byte into the allocation and leave no readable suffix.
         let mut storage = vec![needle];
@@ -475,15 +634,51 @@ mod tests {
             InterpValue::Ptr(ptr),
             InterpValue::i64(bytes.len() as i64),
         ];
-        let index = bytes.iter().position(|&x| x == needle);
+        let index = if reverse {
+            bytes.iter().rposition(|&x| x == needle)
+        } else {
+            bytes.iter().position(|&x| x == needle)
+        };
         assert_eq!(
             interp.run(fid, &args).unwrap().status,
             InterpStatus::Returned(vec![
                 InterpValue::i64(i64::from(index.is_some())),
                 InterpValue::i64(index.unwrap_or(0) as i64),
             ]),
-            "needle={needle}, bytes={bytes:?}"
+            "reverse={reverse}, needle={needle}, bytes={bytes:?}"
         );
+    }
+
+    fn check(m: &Module, fid: FuncId, bytes: &[u8], needle: u8) {
+        check_dir(m, fid, bytes, needle, false);
+    }
+
+    #[test]
+    fn last_match_and_exact_bounds() {
+        for form in [Form::Call, Form::Invoke] {
+            let (mut m, fid) = fixture_named(form, RNAME);
+            assert_eq!(optimize(&mut m, OptLevel::Aggressive), PreservedAnalyses::NONE);
+            let f = &m.functions[0];
+            assert!(f.aux_calls.is_empty());
+            assert!(f.insts.iter().any(|i| i.op == Opcode::VecMovemask));
+            assert!(f.aux_eh.is_empty());
+            for len in [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                for needle in [0, 0xff] {
+                    let mut bytes = vec![0x55; len];
+                    check_dir(&m, fid, &bytes, needle, true);
+                    for pos in 0..len {
+                        bytes[pos] = needle;
+                        check_dir(&m, fid, &bytes, needle, true);
+                        if pos > 0 {
+                            bytes[0] = needle;
+                            check_dir(&m, fid, &bytes, needle, true);
+                            bytes[0] = 0x55;
+                        }
+                        bytes[pos] = 0x55;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -540,16 +735,25 @@ mod tests {
             "core::slice::memchr::memchr_aligned",
             "_RNvNtNtCs123_4core5slice6memchr6memchr",
         ] {
-            assert!(is_forward_search(name));
+            assert_eq!(search_dir(name), Some(SearchDir::Forward));
+        }
+        for name in [
+            RNAME,
+            "__RNvNtNtCsfPyaJjaLHKj_4core5slice6memchr15memrchr_aligned",
+            "_ZN4core5slice6memchr15memrchr_aligned17h0123456789abcdefE",
+            "core::slice::memchr::memrchr_aligned",
+            "core::slice::memchr::memrchr",
+            "_RNvNtNtCs123_4core5slice6memchr7memrchr",
+        ] {
+            assert_eq!(search_dir(name), Some(SearchDir::Reverse));
         }
         for name in [
             "memchr",
-            "core::slice::memchr::memrchr",
-            "_RNvNtNtCs123_4core5slice6memchr7memrchr",
+            "memrchr",
             "_RNvNtNtCs123_4core5slice6memchr14memchr_aligned.extra",
             "_RNvNtNtCs123_5other4core5slice6memchr14memchr_aligned",
         ] {
-            assert!(!is_forward_search(name));
+            assert_eq!(search_dir(name), None);
         }
         let (mut m, _) = fixture(Form::Call);
         let CallTarget::Direct(id) = m.functions[0].aux_calls[0].target else {

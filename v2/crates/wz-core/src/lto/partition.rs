@@ -22,6 +22,12 @@ use crate::pre_lto::{ModuleSymbolSummary, WzModuleMeta};
 #[allow(unused_imports)]
 use super::*;
 
+#[path = "partition_affinity.rs"]
+mod partition_affinity;
+pub(super) use partition_affinity::{
+    WEIGHT_COLD, WEIGHT_LOOP, WEIGHT_NORMAL, compute_block_weights,
+};
+
 #[inline]
 pub(super) fn fn_inst_weight(inst_count: usize) -> usize {
     // Include per-function pass/codegen overhead (~48 inst-equivalents) plus bounded
@@ -212,20 +218,7 @@ pub(super) fn split_single_module(
         // 1. Call-graph-affinity LPT assignment of functions weighted by superlinear cost.
         //    Co-locates direct callers and callees inside the same chunk while staying
         //    within a 15% balance margin so multi-core compile latency stays even.
-        let mut adj: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); fn_count];
-        for (fi, func) in im.ir.functions.iter().enumerate() {
-            for call in &func.aux_calls {
-                if let CallTarget::Direct(fid) = call.target
-                    && let Some(FuncEntry::Defined(tfi)) = im.ir.func_index.get(fid.index()).copied()
-                {
-                    let ti = tfi as usize;
-                    if ti != fi && ti < fn_count {
-                        *adj[fi].entry(ti).or_insert(0) += 1;
-                        *adj[ti].entry(fi).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
+        let adj = partition_affinity::build_split_call_affinity(&im.ir);
         let mut order: Vec<(usize, usize)> = im
             .ir
             .functions
@@ -244,9 +237,9 @@ pub(super) fn split_single_module(
         for (fi, w) in order {
             scores.fill(0);
             let mut has_aff = false;
-            for (&nbr, &ew) in &adj[fi] {
+            for &(nbr, ew) in &adj[fi] {
                 if assigned[nbr] {
-                    scores[fn_chunk[nbr]] += ew;
+                    scores[fn_chunk[nbr]] = scores[fn_chunk[nbr]].saturating_add(ew);
                     has_aff = true;
                 }
             }
@@ -1053,52 +1046,7 @@ fn pack_buckets_with_call_affinity(
 
     buckets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    // Map each globally visible defined function symbol to its owning bucket index.
-    let mut sym_to_bucket: FxHashMap<String, usize> = FxHashMap::default();
-    for (bi, (_, _, mods)) in buckets.iter().enumerate() {
-        for m in mods {
-            for f in &m.ir.functions {
-                if f.meta.linkage != Linkage::AvailableExternally
-                    && !is_local_linkage(f.meta.linkage)
-                {
-                    sym_to_bucket.entry(f.name.clone()).or_insert(bi);
-                }
-            }
-        }
-    }
-
-    // Count symmetric direct call edges between distinct buckets.
-    let mut adj: Vec<FxHashMap<usize, usize>> = vec![FxHashMap::default(); nb];
-    for (bi, (_, _, mods)) in buckets.iter().enumerate() {
-        for m in mods {
-            for f in &m.ir.functions {
-                if f.meta.linkage == Linkage::AvailableExternally {
-                    continue;
-                }
-                for call in &f.aux_calls {
-                    let CallTarget::Direct(fid) = call.target else {
-                        continue;
-                    };
-                    let callee_name = match m.ir.func_index.get(fid.index()).copied() {
-                        Some(FuncEntry::Extern(ei)) => {
-                            m.ir.extern_funcs.get(ei as usize).map(|e| e.name.as_str())
-                        }
-                        Some(FuncEntry::Defined(dfi)) => {
-                            m.ir.functions.get(dfi as usize).map(|df| df.name.as_str())
-                        }
-                        None => None,
-                    };
-                    if let Some(name) = callee_name
-                        && let Some(&dst_b) = sym_to_bucket.get(name)
-                        && dst_b != bi
-                    {
-                        *adj[bi].entry(dst_b).or_insert(0) += 1;
-                        *adj[dst_b].entry(bi).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-    }
+    let adj = partition_affinity::build_bucket_call_affinity(&buckets);
 
     let total_w: usize = buckets.iter().map(|b| b.0).sum();
     let ideal = (total_w / k).max(1);
@@ -1112,9 +1060,9 @@ fn pack_buckets_with_call_affinity(
     for (bi, (w, _, b_mods)) in buckets.into_iter().enumerate() {
         scores.fill(0);
         let mut has_aff = false;
-        for (&nbr, &ew) in &adj[bi] {
+        for &(nbr, ew) in &adj[bi] {
             if let Some(bin_idx) = bucket_bin[nbr] {
-                scores[bin_idx] += ew;
+                scores[bin_idx] = scores[bin_idx].saturating_add(ew);
                 has_aff = true;
             }
         }
@@ -1145,6 +1093,423 @@ fn pack_buckets_with_call_affinity(
         .map(|(_, group)| group)
         .filter(|g| !g.is_empty())
         .collect()
+}
+
+/// Name prefix for private/internal mutable or TLS data objects speculatively promoted
+/// to hidden `External` linkage so small ThinLTO-importable functions referencing them
+/// can be imported across partitions/CGUs. Any promoted `__wzs_ti_*` data object not
+/// actually referenced by a sibling import (`keep_external`) is re-internalized back to
+/// `Linkage::Internal`.
+pub const THIN_PROMOTED_DATA_PREFIX: &str = "__wzs_ti_";
+
+struct ThinPromoteSlot<'a> {
+    module_name: &'a str,
+    ir: &'a mut Module,
+    extern_data: &'a FxHashSet<DataId>,
+    fn_link_sections: &'a FxHashMap<FuncId, String>,
+    data_link_sections: &'a FxHashMap<DataId, String>,
+    data_aliases: &'a [(DataId, DataId, Linkage, Visibility)],
+    dllimport_data: &'a FxHashSet<DataId>,
+    dllexport_data: &'a FxHashSet<DataId>,
+    used_symbols: &'a mut Vec<String>,
+}
+
+/// Speculatively promotes private/internal non-`.rodata` (`Tls`, `Data`, `Bss`) statics
+/// referenced by small ThinLTO-importable functions (and their directly called small
+/// private helpers up to depth 3) to globally unique hidden `External` symbols
+/// (`__wzs_ti_<p_idx>_<blake3_16>`).
+///
+/// This unblocks cross-partition ThinLTO importing of small helpers (such as Tokio's
+/// `RestoreOnPending::drop` referencing private TLS `CONTEXT`) while leaving private
+/// `.rodata` untouched (already cloned cleanly by `import_or_clone_data`). Any promoted
+/// static not referenced by an actual sibling import (`keep_external`) is cleanly
+/// re-internalized back to `Linkage::Internal` by `internalize_partition_module` /
+/// `internalize_thin_module_with_keep` / `gc_and_reinternalize_partitions`.
+pub fn promote_thin_importable_private_data(
+    partitions: &mut [(Module, WzModuleMeta)],
+) -> usize {
+    if partitions.len() < 2 {
+        return 0;
+    }
+    let mut slots: Vec<ThinPromoteSlot<'_>> = partitions
+        .iter_mut()
+        .map(|(ir, meta)| ThinPromoteSlot {
+            module_name: meta.module_name.as_str(),
+            ir,
+            extern_data: &meta.extern_data,
+            fn_link_sections: &meta.fn_link_sections,
+            data_link_sections: &meta.data_link_sections,
+            data_aliases: &meta.data_aliases,
+            dllimport_data: &meta.dllimport_data,
+            dllexport_data: &meta.dllexport_data,
+            used_symbols: &mut meta.used_symbols,
+        })
+        .collect();
+    promote_thin_importable_private_data_slots(&mut slots)
+}
+
+/// Companion to [`promote_thin_importable_private_data`] for `CoreThinSession` operating
+/// over `CoreModule`s before building `ModuleSymbolSummary` / `WzThinData`.
+pub fn promote_thin_importable_private_data_core(
+    modules: &mut [crate::module::CoreModule],
+) -> usize {
+    if modules.len() < 2 {
+        return 0;
+    }
+    let mut slots: Vec<ThinPromoteSlot<'_>> = modules
+        .iter_mut()
+        .map(|cm| ThinPromoteSlot {
+            module_name: cm.name.as_str(),
+            ir: &mut cm.ir,
+            extern_data: &cm.extern_data,
+            fn_link_sections: &cm.fn_link_sections,
+            data_link_sections: &cm.data_link_sections,
+            data_aliases: &cm.data_aliases,
+            dllimport_data: &cm.dllimport_data,
+            dllexport_data: &cm.dllexport_data,
+            used_symbols: &mut cm.used_symbols,
+        })
+        .collect();
+    promote_thin_importable_private_data_slots(&mut slots)
+}
+
+fn promote_thin_importable_private_data_slots(slots: &mut [ThinPromoteSlot<'_>]) -> usize {
+    const MAX_ROOT_FN_INSTS: usize = 450;
+    const MAX_HELPER_FN_INSTS: usize = 250;
+    const MAX_HELPER_DEPTH: u8 = 3;
+    const MAX_RODATA_RELOC_DEPTH: u8 = 4;
+
+    if slots.len() < 2 {
+        return 0;
+    }
+
+    // Collect all existing symbol names across every partition so newly promoted
+    // `__wzs_ti_*` names are guaranteed collision-free.
+    let mut reserved: FxHashSet<String> = FxHashSet::default();
+    let mut cross_extern_data: FxHashSet<String> = FxHashSet::default();
+    for slot in &*slots {
+        for f in &slot.ir.functions {
+            reserved.insert(f.name.clone());
+        }
+        for a in &slot.ir.aliases {
+            reserved.insert(a.name.clone());
+        }
+        for e in &slot.ir.extern_funcs {
+            reserved.insert(e.name.clone());
+        }
+        for (di, d) in slot.ir.data_objects.iter().enumerate() {
+            reserved.insert(d.name.clone());
+            if slot.extern_data.contains(&DataId::from_usize(di)) && !d.name.is_empty() {
+                cross_extern_data.insert(d.name.clone());
+            }
+        }
+    }
+
+    let mut promoted_count = 0usize;
+
+    for (p_idx, slot) in slots.iter_mut().enumerate() {
+        let data_count = slot.ir.data_objects.len();
+        if data_count == 0 {
+            continue;
+        }
+
+        // Fast skip if this partition has no promotable local data or rodata-target funcs.
+        let has_promotable_data = slot.ir.data_objects.iter().enumerate().any(|(di, d)| {
+            let did = DataId::from_usize(di);
+            is_local_linkage(d.linkage)
+                && matches!(
+                    d.section,
+                    DataSection::Tls | DataSection::Data | DataSection::Bss
+                )
+                && !d.name.is_empty()
+                && !slot.extern_data.contains(&did)
+        });
+        let has_promotable_fn = slot.ir.functions.iter().any(|f| {
+            is_local_linkage(f.meta.linkage)
+                && !f.blocks.is_empty()
+                && !f.name.is_empty()
+                && !slot.fn_link_sections.contains_key(&f.id)
+        });
+        let has_global_reloc_rodata = slot.ir.data_objects.iter().enumerate().any(|(di, d)| {
+            !slot.extern_data.contains(&DataId::from_usize(di))
+                && matches!(d.linkage, Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                && d.section == DataSection::Rodata
+                && !d.writable
+                && !d.relocs.is_empty()
+        });
+        if !has_promotable_data && !has_promotable_fn && !has_global_reloc_rodata {
+            continue;
+        }
+
+        let mut data_alias_nodes: FxHashSet<usize> = FxHashSet::default();
+        for &(aid, tid, _, _) in slot.data_aliases {
+            data_alias_nodes.insert(aid.index());
+            data_alias_nodes.insert(tid.index());
+        }
+
+        // Multi-source BFS from qualifying importable functions (depth 0) through
+        // directly called private/internal helpers (up to depth 3). Every function is
+        // visited at most once at its shortest depth from a qualifying root.
+        let fn_count = slot.ir.functions.len();
+        let mut visited_fn = vec![false; fn_count];
+        let mut fn_work: VecDeque<(usize, u8)> = VecDeque::new();
+        for (fi, f) in slot.ir.functions.iter().enumerate() {
+            if matches!(
+                f.meta.linkage,
+                Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr
+            ) && !f.blocks.is_empty()
+                && !f.meta.cold
+                && !f.meta.no_inline
+                && !f.sig.variadic
+                && f.meta.calling_conv != CallingConv::Naked
+                && !slot.fn_link_sections.contains_key(&f.id)
+                && f.insts.len() <= MAX_ROOT_FN_INSTS
+            {
+                visited_fn[fi] = true;
+                fn_work.push_back((fi, 0));
+            }
+        }
+        let mut ref_data = vec![false; data_count];
+        let mut queued_ro = vec![false; data_count];
+        let mut promote_local_rodata = vec![false; data_count];
+        let mut ref_ro_fn = vec![false; fn_count];
+        let mut ro_work: VecDeque<(usize, u8)> = VecDeque::new();
+        let is_global_reloc_ro = |di: usize, d: &DataObject| {
+            let did = DataId::from_usize(di);
+            !slot.extern_data.contains(&did)
+                && !data_alias_nodes.contains(&di)
+                && !slot.data_link_sections.contains_key(&did)
+                && matches!(d.linkage, Linkage::External | Linkage::LinkOnceOdr | Linkage::WeakOdr)
+                && d.section == DataSection::Rodata
+                && !d.writable
+                && !d.bytes.is_empty()
+                && !d.relocs.is_empty()
+                && d.bytes.len() <= MAX_CROSS_PARTITION_RODATA_RELOC_BYTES
+                && d.relocs.len() <= MAX_CROSS_PARTITION_RODATA_RELOCS
+        };
+        for (di, d) in slot.ir.data_objects.iter().enumerate() {
+            if cross_extern_data.contains(&d.name) && is_global_reloc_ro(di, d) {
+                queued_ro[di] = true;
+                ro_work.push_back((di, 0));
+            }
+        }
+        if fn_work.is_empty() && ro_work.is_empty() {
+            continue;
+        }
+        while !fn_work.is_empty() || !ro_work.is_empty() {
+            while let Some((fi, depth)) = fn_work.pop_front() {
+                let (direct_fids, _addr_fids, dids) =
+                    collect_function_global_refs(&slot.ir.functions[fi]);
+                for did in dids {
+                    let di = did.index();
+                    if di < data_count {
+                        ref_data[di] = true;
+                        let d = &slot.ir.data_objects[di];
+                        let local_ro = is_local_linkage(d.linkage)
+                            && d.section == DataSection::Rodata
+                            && !d.writable
+                            && !d.relocs.is_empty()
+                            && !slot.extern_data.contains(&did);
+                        if !queued_ro[di] && (local_ro || is_global_reloc_ro(di, d)) {
+                            queued_ro[di] = true;
+                            ro_work.push_back((di, 0));
+                        }
+                    }
+                }
+                if depth < MAX_HELPER_DEPTH {
+                    for callee_fid in direct_fids {
+                        if let Some(FuncEntry::Defined(tfi)) =
+                            slot.ir.func_index.get(callee_fid.index()).copied()
+                            && let Some(tf) = slot.ir.functions.get(tfi as usize)
+                            && !visited_fn[tfi as usize]
+                            && is_local_linkage(tf.meta.linkage)
+                            && !tf.blocks.is_empty()
+                            && !tf.sig.variadic
+                            && tf.meta.calling_conv != CallingConv::Naked
+                            && !slot.fn_link_sections.contains_key(&tf.id)
+                            && tf.insts.len() <= MAX_HELPER_FN_INSTS
+                        {
+                            visited_fn[tfi as usize] = true;
+                            fn_work.push_back((tfi as usize, depth + 1));
+                        }
+                    }
+                }
+            }
+            // Follow `.rodata` relocations (up to depth 4) so private statics and private
+            // reloc-target functions (e.g. `CONTEXT::__getit`) promote cleanly.
+            while let Some((di, rdepth)) = ro_work.pop_front() {
+                if rdepth >= MAX_RODATA_RELOC_DEPTH { continue; }
+                let src_is_global =
+                    !is_local_linkage(slot.ir.data_objects[di].linkage) || promote_local_rodata[di];
+                for r in &slot.ir.data_objects[di].relocs {
+                    if src_is_global && r.kind != wz_ir::DataRelocKind::AbsPtr { continue; }
+                    match r.target {
+                        GlobalRef::Data(tdid) => {
+                            let tdi = tdid.index();
+                            if let Some(td) = slot.ir.data_objects.get(tdi) {
+                                ref_data[tdi] = true;
+                                if is_local_linkage(td.linkage)
+                                    && td.section == DataSection::Rodata
+                                    && !td.writable
+                                    && !slot.extern_data.contains(&tdid)
+                                {
+                                    if src_is_global
+                                        && !td.bytes.is_empty()
+                                        && td.bytes.len() <= MAX_CROSS_PARTITION_RODATA_RELOC_BYTES
+                                    {
+                                        promote_local_rodata[tdi] = true;
+                                    }
+                                    if !td.relocs.is_empty() && !queued_ro[tdi] {
+                                        queued_ro[tdi] = true;
+                                        ro_work.push_back((tdi, rdepth + 1));
+                                    }
+                                }
+                            }
+                        }
+                        GlobalRef::Func(tfid) => {
+                            if let Some(FuncEntry::Defined(tfi)) =
+                                slot.ir.func_index.get(tfid.index()).copied()
+                                && let Some(tf) = slot.ir.functions.get(tfi as usize)
+                                && is_local_linkage(tf.meta.linkage)
+                                && !tf.blocks.is_empty()
+                                && !tf.name.is_empty()
+                                && !tf.meta.cold
+                                && !tf.meta.no_inline
+                                && !tf.sig.variadic
+                                && tf.meta.calling_conv != CallingConv::Naked
+                                && !slot.fn_link_sections.contains_key(&tf.id)
+                                && tf.insts.len() <= MAX_ROOT_FN_INSTS
+                            {
+                                let ti = tfi as usize;
+                                ref_ro_fn[ti] = true;
+                                if !visited_fn[ti] {
+                                    visited_fn[ti] = true;
+                                    fn_work.push_back((ti, 0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let used_set: FxHashSet<String> = slot.used_symbols.iter().cloned().collect();
+        let has_global_asm = !slot.ir.global_asm.is_empty();
+        let mut renamed_used: FxHashMap<String, String> = FxHashMap::default();
+        let mod_name = slot.module_name;
+        let mut fresh_promoted = |old: &str, tag: u8, idx: usize| -> String {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(mod_name.as_bytes());
+            hasher.update(&[0u8]);
+            hasher.update(old.as_bytes());
+            hasher.update(&[tag]);
+            hasher.update(&(p_idx as u64).to_le_bytes());
+            hasher.update(&(idx as u64).to_le_bytes());
+            let hex = hasher.finalize().to_hex();
+            let hash16 = &hex[..16];
+            let make_cand = |suffix: Option<u32>| -> String {
+                match (tag == b'f', suffix) {
+                    (true, None) => format!("{old}.{THIN_PROMOTED_DATA_PREFIX}{p_idx:x}_{hash16}"),
+                    (true, Some(n)) => {
+                        format!("{old}.{THIN_PROMOTED_DATA_PREFIX}{p_idx:x}_{hash16}_{n}")
+                    }
+                    (false, None) => format!("{THIN_PROMOTED_DATA_PREFIX}{p_idx:x}_{hash16}"),
+                    (false, Some(n)) => format!("{THIN_PROMOTED_DATA_PREFIX}{p_idx:x}_{hash16}_{n}"),
+                }
+            };
+            let mut cand = make_cand(None);
+            let mut n = 1u32;
+            while !reserved.insert(cand.clone()) {
+                cand = make_cand(Some(n));
+                n += 1;
+            }
+            cand
+        };
+
+        for (di, &is_ref) in ref_data.iter().enumerate() {
+            if !is_ref {
+                continue;
+            }
+            let did = DataId::from_usize(di);
+            if slot.extern_data.contains(&did)
+                || data_alias_nodes.contains(&di)
+                || slot.data_link_sections.contains_key(&did)
+                || slot.dllimport_data.contains(&did)
+                || slot.dllexport_data.contains(&did)
+            {
+                continue;
+            }
+            {
+                let d = &slot.ir.data_objects[di];
+                if !is_local_linkage(d.linkage)
+                    || (!matches!(d.section, DataSection::Tls | DataSection::Data | DataSection::Bss)
+                        && !(promote_local_rodata[di] && d.section == DataSection::Rodata && !d.writable))
+                    || d.name.is_empty()
+                {
+                    continue;
+                }
+                if has_global_asm
+                    && root_name_variants(&d.name).any(|v| {
+                        !v.is_empty() && slot.ir.global_asm.iter().any(|asm| asm.contains(v))
+                    })
+                {
+                    continue;
+                }
+            }
+
+            let d = &mut slot.ir.data_objects[di];
+            let old = std::mem::take(&mut d.name);
+            let cand = fresh_promoted(&old, b'd', di);
+            if used_set.contains(&old) {
+                renamed_used.insert(old, cand.clone());
+            }
+            d.name = cand;
+            d.linkage = Linkage::External;
+            d.visibility = Visibility::Hidden;
+            promoted_count += 1;
+        }
+        for (fi, &is_ref) in ref_ro_fn.iter().enumerate() {
+            if !is_ref { continue; }
+            {
+                let f = &slot.ir.functions[fi];
+                if !is_local_linkage(f.meta.linkage)
+                    || f.blocks.is_empty()
+                    || f.name.is_empty()
+                    || f.meta.calling_conv == CallingConv::Naked
+                    || slot.fn_link_sections.contains_key(&f.id)
+                {
+                    continue;
+                }
+                if has_global_asm
+                    && root_name_variants(&f.name).any(|v| {
+                        !v.is_empty() && slot.ir.global_asm.iter().any(|asm| asm.contains(v))
+                    })
+                {
+                    continue;
+                }
+            }
+            let f = &mut slot.ir.functions[fi];
+            let old = std::mem::take(&mut f.name);
+            let cand = fresh_promoted(&old, b'f', fi);
+            if used_set.contains(&old) {
+                renamed_used.insert(old, cand.clone());
+            }
+            f.name = cand;
+            f.meta.linkage = Linkage::External;
+            f.meta.visibility = Visibility::Hidden;
+            promoted_count += 1;
+        }
+
+        if !renamed_used.is_empty() {
+            for sym in &mut *slot.used_symbols {
+                if let Some(new_name) = renamed_used.get(sym) {
+                    *sym = new_name.clone();
+                }
+            }
+        }
+    }
+
+    promoted_count
 }
 
 #[cfg(test)]
@@ -1216,6 +1581,332 @@ mod partition_affinity_tests {
         assert_eq!(part_of("fn_a1"), part_of("fn_a2"));
         assert_eq!(part_of("fn_b1"), part_of("fn_b2"));
         assert_ne!(part_of("fn_a1"), part_of("fn_b1"));
+    }
+}
+
+#[cfg(test)]
+mod thin_private_data_promotion_tests {
+    use super::*;
+    use wz_ir::{ModuleBuilder, verify_module};
+    use wz_target::TargetSpec;
+
+    #[test]
+    fn promotes_small_fn_private_tls_for_thin_import_and_reinternalizes_unused() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let sig_i64 = Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let sig_void_i64 = Signature::new(vec![], vec![TypeId::I64], CallingConv::Rust);
+
+        let mut mb0 = ModuleBuilder::new(target);
+        let ctx_did = mb0.add_data("CONTEXT", 8, DataSection::Tls, vec![0u8; 8]);
+        let helper_tls_did = mb0.add_data("HELPER_TLS", 8, DataSection::Tls, vec![0u8; 8]);
+        let unused_promoted_did =
+            mb0.add_data("UNUSED_PROMOTED_TLS", 8, DataSection::Tls, vec![0u8; 8]);
+        let huge_only_did = mb0.add_data("HUGE_ONLY_TLS", 8, DataSection::Tls, vec![0u8; 8]);
+        let priv_ro_did = mb0.add_data("PRIVATE_RO", 8, DataSection::Rodata, vec![1u8; 8]);
+
+        let helper_fid = mb0.declare_function_sig("helper_touch_tls", sig_void_i64.clone());
+        {
+            let mut b = mb0.build_function(helper_fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.addr_of_data(helper_tls_did);
+            let v = b.load(p, TypeId::I64, 8);
+            b.ret(&[v]);
+            b.finish();
+        }
+
+        let drop_fid = mb0.declare_function_sig("drop_restore", sig_i64.clone());
+        {
+            let mut b = mb0.build_function(drop_fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let val = b.param(0);
+            let p_ctx = b.addr_of_data(ctx_did);
+            let cur = b.load(p_ctx, TypeId::I64, 8);
+            let p_ro = b.addr_of_data(priv_ro_did);
+            let ro_val = b.load(p_ro, TypeId::I64, 8);
+            let h_val = b.call(helper_fid, &[], TypeId::I64, None, None).unwrap();
+            let sum1 = b.binop(Opcode::Add, InstFlags::NONE, cur, ro_val);
+            let sum2 = b.binop(Opcode::Add, InstFlags::NONE, sum1, h_val);
+            b.store(p_ctx, val, 8);
+            b.ret(&[sum2]);
+            b.finish();
+        }
+
+        let uncalled_fid = mb0.declare_function_sig("uncalled_small", sig_void_i64);
+        {
+            let mut b = mb0.build_function(uncalled_fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let p = b.addr_of_data(unused_promoted_did);
+            let v = b.load(p, TypeId::I64, 8);
+            b.ret(&[v]);
+            b.finish();
+        }
+
+        let huge_fid = mb0.declare_function_sig("huge_fn", sig_i64.clone());
+        {
+            let mut b = mb0.build_function(huge_fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let mut acc = b.param(0);
+            let one = b.const_int(TypeId::I64, 1);
+            for _ in 0..460 {
+                acc = b.binop(Opcode::Add, InstFlags::NONE, acc, one);
+            }
+            let p = b.addr_of_data(huge_only_did);
+            let v = b.load(p, TypeId::I64, 8);
+            acc = b.binop(Opcode::Add, InstFlags::NONE, acc, v);
+            b.ret(&[acc]);
+            b.finish();
+        }
+
+        let mut ir0 = mb0.finish();
+        for d in &mut ir0.data_objects {
+            d.linkage = Linkage::Internal;
+        }
+        ir0.defined_func_mut(helper_fid).unwrap().meta.linkage = Linkage::Internal;
+        ir0.defined_func_mut(drop_fid).unwrap().meta.linkage = Linkage::External;
+        ir0.defined_func_mut(uncalled_fid).unwrap().meta.linkage = Linkage::External;
+        ir0.defined_func_mut(huge_fid).unwrap().meta.linkage = Linkage::External;
+
+        let mut mb1 = ModuleBuilder::new(target);
+        let ext_drop = mb1.declare_extern("drop_restore", sig_i64.clone());
+        let caller_fid = mb1.declare_function_sig("poll_caller", sig_i64);
+        {
+            let mut b = mb1.build_function(caller_fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let zero = b.const_int(TypeId::I64, 0);
+            let res = b.call(ext_drop, &[zero], TypeId::I64, None, None).unwrap();
+            b.ret(&[res]);
+            b.finish();
+        }
+        let mut ir1 = mb1.finish();
+        ir1.defined_func_mut(caller_fid).unwrap().meta.linkage = Linkage::External;
+
+        let mut partitions = vec![
+            (
+                ir0,
+                WzModuleMeta {
+                    module_name: "tokio.p0".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            ),
+            (
+                ir1,
+                WzModuleMeta {
+                    module_name: "app.p1".to_owned(),
+                    ..WzModuleMeta::default()
+                },
+            ),
+        ];
+
+        let promoted = promote_thin_importable_private_data(&mut partitions);
+        assert_eq!(promoted, 3);
+
+        let ctx_obj = &partitions[0].0.data_objects[ctx_did.index()];
+        assert!(ctx_obj.name.starts_with(THIN_PROMOTED_DATA_PREFIX));
+        assert_eq!(ctx_obj.linkage, Linkage::External);
+        assert_eq!(ctx_obj.visibility, Visibility::Hidden);
+        assert_eq!(ctx_obj.section, DataSection::Tls);
+        let ctx_promoted_name = ctx_obj.name.clone();
+
+        let helper_tls_obj = &partitions[0].0.data_objects[helper_tls_did.index()];
+        assert!(helper_tls_obj.name.starts_with(THIN_PROMOTED_DATA_PREFIX));
+        assert_eq!(helper_tls_obj.linkage, Linkage::External);
+        assert_eq!(helper_tls_obj.visibility, Visibility::Hidden);
+        let helper_tls_promoted_name = helper_tls_obj.name.clone();
+
+        let unused_obj = &partitions[0].0.data_objects[unused_promoted_did.index()];
+        assert!(unused_obj.name.starts_with(THIN_PROMOTED_DATA_PREFIX));
+        assert_eq!(unused_obj.linkage, Linkage::External);
+        assert_eq!(unused_obj.visibility, Visibility::Hidden);
+        let unused_promoted_name = unused_obj.name.clone();
+
+        let huge_obj = &partitions[0].0.data_objects[huge_only_did.index()];
+        assert_eq!(huge_obj.name, "HUGE_ONLY_TLS");
+        assert_eq!(huge_obj.linkage, Linkage::Internal);
+
+        let ro_obj = &partitions[0].0.data_objects[priv_ro_did.index()];
+        assert_eq!(ro_obj.name, "PRIVATE_RO");
+        assert_eq!(ro_obj.linkage, Linkage::Internal);
+
+        let summaries: Vec<ModuleSymbolSummary> = partitions
+            .iter()
+            .map(|(ir, meta)| {
+                ModuleSymbolSummary::from_ir_with_used(&meta.module_name, ir, &meta.used_symbols)
+            })
+            .collect();
+        let thin_data = WzThinData::build_with_imports_budget(
+            &["poll_caller".to_owned()],
+            summaries,
+            |idx| {
+                partitions.get(idx).map(|(ir, meta)| {
+                    (
+                        ir,
+                        &meta.extern_data,
+                        &meta.fn_link_sections,
+                        &meta.data_link_sections,
+                    )
+                })
+            },
+            OptLevel::Default,
+            ThinImportBudget::for_opt_level(OptLevel::Default),
+        );
+
+        assert!(
+            thin_data.import_plans[1]
+                .iter()
+                .any(|(src, name)| *src == 0 && name == "drop_restore"),
+            "Partition 1 must plan to import `drop_restore` after promoting private TLS"
+        );
+        assert!(thin_data.keep_external.contains(&ctx_promoted_name));
+        assert!(thin_data.keep_external.contains(&helper_tls_promoted_name));
+        assert!(!thin_data.keep_external.contains(&unused_promoted_name));
+
+        {
+            let (left, right) = partitions.split_at_mut(1);
+            let (p0_ir, p0_meta) = &left[0];
+            let (p1_ir, p1_meta) = &mut right[0];
+            import_thin_functions_with_dll(
+                p1_ir,
+                &mut p1_meta.extern_data,
+                &mut p1_meta.dllimport_funcs,
+                &mut p1_meta.dllimport_data,
+                1,
+                &thin_data.import_plans[1],
+                |src_idx| {
+                    (src_idx == 0).then_some((
+                        p0_ir,
+                        &p0_meta.extern_data,
+                        &p0_meta.dllimport_funcs,
+                        &p0_meta.dllimport_data,
+                    ))
+                },
+            );
+        }
+
+        let imported_drop = partitions[1]
+            .0
+            .functions
+            .iter()
+            .find(|f| f.name == "drop_restore")
+            .expect("drop_restore imported into partition 1");
+        assert_eq!(imported_drop.meta.linkage, Linkage::AvailableExternally);
+
+        for sym_name in [&ctx_promoted_name, &helper_tls_promoted_name] {
+            let (di, d) = partitions[1]
+                .0
+                .data_objects
+                .iter()
+                .enumerate()
+                .find(|(_, d)| d.name == *sym_name)
+                .expect("promoted TLS data declaration imported into partition 1");
+            assert_eq!(d.section, DataSection::Tls);
+            assert_eq!(d.linkage, Linkage::External);
+            assert!(d.bytes.is_empty());
+            assert!(d.relocs.is_empty());
+            assert!(partitions[1].1.extern_data.contains(&DataId::from_usize(di)));
+        }
+        verify_module(&partitions[1].0).unwrap();
+
+        internalize_thin_module_with_keep(
+            &mut partitions[0].0,
+            &thin_data.exported_symbols,
+            &thin_data.keep_external,
+        );
+        assert_eq!(
+            partitions[0].0.data_objects[ctx_did.index()].linkage,
+            Linkage::External
+        );
+        assert_eq!(
+            partitions[0].0.data_objects[helper_tls_did.index()].linkage,
+            Linkage::External
+        );
+        assert_eq!(
+            partitions[0].0.data_objects[unused_promoted_did.index()].linkage,
+            Linkage::Internal
+        );
+        verify_module(&partitions[0].0).unwrap();
+    }
+
+    #[test]
+    fn promote_skips_protected_data_and_updates_used_symbols_and_core_modules() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let sig = Signature::new(vec![], vec![TypeId::I64], CallingConv::Rust);
+
+        let mut mb0 = ModuleBuilder::new(target);
+        let used_rw = mb0.add_data("USED_STATIC", 8, DataSection::Data, vec![7u8; 8]);
+        let alias_id = mb0.add_data("ALIAS_STATIC", 8, DataSection::Data, Vec::new());
+        let alias_target = mb0.add_data("ALIAS_TARGET", 8, DataSection::Data, vec![2u8; 8]);
+        let custom_sec = mb0.add_data("CUSTOM_SEC", 8, DataSection::Data, vec![3u8; 8]);
+        let init_arr = mb0.add_data("INIT_ARR", 8, DataSection::InitArray, vec![0u8; 8]);
+        let dllexport_rw = mb0.add_data("DLLEXPORT_STATIC", 8, DataSection::Data, vec![4u8; 8]);
+        let asm_ref = mb0.add_data("ASM_STATIC", 8, DataSection::Bss, vec![0u8; 8]);
+        mb0.add_global_asm(".quad ASM_STATIC");
+
+        let fid = mb0.declare_function_sig("small_reader", sig);
+        {
+            let mut b = mb0.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let mut acc = b.const_int(TypeId::I64, 0);
+            for did in [
+                used_rw,
+                alias_id,
+                alias_target,
+                custom_sec,
+                init_arr,
+                dllexport_rw,
+                asm_ref,
+            ] {
+                let p = b.addr_of_data(did);
+                let v = b.load(p, TypeId::I64, 8);
+                acc = b.binop(Opcode::Add, InstFlags::NONE, acc, v);
+            }
+            b.ret(&[acc]);
+            b.finish();
+        }
+        let mut ir0 = mb0.finish();
+        for d in &mut ir0.data_objects {
+            d.linkage = Linkage::Internal;
+        }
+        ir0.defined_func_mut(fid).unwrap().meta.linkage = Linkage::External;
+
+        let mut cm0 = crate::module::CoreModule::from_ir("crate_a.cgu0".to_owned(), ir0);
+        cm0.extern_data.insert(alias_id);
+        cm0.data_aliases
+            .push((alias_id, alias_target, Linkage::Internal, Visibility::Default));
+        cm0.data_link_sections
+            .insert(custom_sec, ".my_custom_sec".to_owned());
+        cm0.dllexport_data.insert(dllexport_rw);
+        cm0.used_symbols.push("USED_STATIC".to_owned());
+
+        let cm1 = crate::module::CoreModule::from_ir("crate_a.cgu1".to_owned(), Module::new(target));
+        let mut mods = [cm0, cm1];
+
+        let promoted = promote_thin_importable_private_data_core(&mut mods);
+        assert_eq!(promoted, 1);
+
+        let used_obj = &mods[0].ir.data_objects[used_rw.index()];
+        assert!(used_obj.name.starts_with(THIN_PROMOTED_DATA_PREFIX));
+        assert_eq!(used_obj.linkage, Linkage::External);
+        assert_eq!(used_obj.visibility, Visibility::Hidden);
+        assert_eq!(mods[0].used_symbols, vec![used_obj.name.clone()]);
+
+        for (did, orig_name) in [
+            (alias_id, "ALIAS_STATIC"),
+            (alias_target, "ALIAS_TARGET"),
+            (custom_sec, "CUSTOM_SEC"),
+            (init_arr, "INIT_ARR"),
+            (dllexport_rw, "DLLEXPORT_STATIC"),
+            (asm_ref, "ASM_STATIC"),
+        ] {
+            let d = &mods[0].ir.data_objects[did.index()];
+            assert_eq!(d.name, orig_name);
+            assert_eq!(d.linkage, Linkage::Internal);
+        }
     }
 }
 

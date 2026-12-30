@@ -642,8 +642,14 @@ pub fn gc_and_reinternalize_partitions(
         partitions[pi].0.data_objects[di].linkage = Linkage::Internal;
     }
 
-    let mut dropped = 0usize;
-    for (pi, (ir, meta)) in partitions.iter_mut().enumerate() {
+    let reint_fn_ref = &reint_fn_names;
+    let reint_data_ref = &reint_data_names;
+    let compact_part = |ir: &mut Module,
+                        meta: &mut WzModuleMeta,
+                        l_fns: &FxHashSet<usize>,
+                        l_aliases: &FxHashSet<usize>,
+                        l_data: &FxHashSet<usize>|
+     -> usize {
         let alias_ids: FxHashSet<DataId> =
             meta.data_aliases.iter().map(|&(aid, _, _, _)| aid).collect();
         let before_fns = ir.functions.len();
@@ -654,28 +660,28 @@ pub fn gc_and_reinternalize_partitions(
                 !meta.extern_data.contains(&did) || alias_ids.contains(&did)
             })
             .count();
-        let has_reint_extern_fn = !reint_fn_names.is_empty()
+        let has_reint_extern_fn = !reint_fn_ref.is_empty()
             && ir
                 .extern_funcs
                 .iter()
-                .any(|e| reint_fn_names.contains(&e.name));
-        let has_reint_extern_data = !reint_data_names.is_empty()
+                .any(|e| reint_fn_ref.contains(&e.name));
+        let has_reint_extern_data = !reint_data_ref.is_empty()
             && (meta.extern_data.iter().any(|did| {
                 ir.data_objects
                     .get(did.index())
-                    .is_some_and(|d| reint_data_names.contains(&d.name))
+                    .is_some_and(|d| reint_data_ref.contains(&d.name))
             }) || ir.data_objects.iter().any(|d| {
-                d.linkage == Linkage::AvailableExternally && reint_data_names.contains(&d.name)
+                d.linkage == Linkage::AvailableExternally && reint_data_ref.contains(&d.name)
             }));
-        if live_fns[pi].len() == before_fns
-            && live_aliases[pi].len() == before_aliases
-            && live_data[pi].len() == before_data
+        if l_fns.len() == before_fns
+            && l_aliases.len() == before_aliases
+            && l_data.len() == before_data
             && !has_reint_extern_fn
             && !has_reint_extern_data
         {
-            continue;
+            return 0;
         }
-        compact_single_module(ir, meta, &live_fns[pi], &live_aliases[pi], &live_data[pi]);
+        compact_single_module(ir, meta, l_fns, l_aliases, l_data);
         let after_alias_ids: FxHashSet<DataId> =
             meta.data_aliases.iter().map(|&(aid, _, _, _)| aid).collect();
         let after_data = (0..ir.data_objects.len())
@@ -684,10 +690,49 @@ pub fn gc_and_reinternalize_partitions(
                 !meta.extern_data.contains(&did) || after_alias_ids.contains(&did)
             })
             .count();
-        dropped += before_fns.saturating_sub(ir.functions.len())
+        before_fns.saturating_sub(ir.functions.len())
             + before_aliases.saturating_sub(ir.aliases.len())
-            + before_data.saturating_sub(after_data);
-    }
+            + before_data.saturating_sub(after_data)
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(partitions.len())
+        .max(1);
+    let dropped: usize = if workers > 1 && partitions.len() >= 2 {
+        let chunk_size = partitions.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = partitions
+                .chunks_mut(chunk_size)
+                .enumerate()
+                .map(|(ci, chunk)| {
+                    let base = ci * chunk_size;
+                    let lf = &live_fns[base..base + chunk.len()];
+                    let la = &live_aliases[base..base + chunk.len()];
+                    let ld = &live_data[base..base + chunk.len()];
+                    scope.spawn(move || {
+                        let mut sum = 0usize;
+                        for (j, (ir, meta)) in chunk.iter_mut().enumerate() {
+                            sum += compact_part(ir, meta, &lf[j], &la[j], &ld[j]);
+                        }
+                        sum
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("gc compact worker panicked"))
+                .sum()
+        })
+    } else {
+        let mut sum = 0usize;
+        for (pi, (ir, meta)) in partitions.iter_mut().enumerate() {
+            sum += compact_part(ir, meta, &live_fns[pi], &live_aliases[pi], &live_data[pi]);
+        }
+        sum
+    };
 
     (dropped, reinternalized)
 }
