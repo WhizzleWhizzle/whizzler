@@ -127,7 +127,9 @@ fn dev_cutoff_crate_hash<'tcx>(tcx: TyCtxt<'tcx>, local: LocalCrate) -> Svh {
         return call_stock_crate_hash(tcx, local);
     }
 
-    let Some((iface_hex, svh, svh_hex)) = compute_interface_svh(tcx) else {
+    let Some((iface_hex, svh, svh_hex)) =
+        rustc_middle::ty::print::with_no_trimmed_paths!(compute_interface_svh(tcx))
+    else {
         remove_stale_iface_sidecar(tcx);
         return call_stock_crate_hash(tcx, local);
     };
