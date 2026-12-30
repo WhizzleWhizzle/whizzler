@@ -1,17 +1,18 @@
+<p align="center">
+  <img src="docs/assets/whizzler-logo.jpg" alt="Whizzler — The Fastest Rust Compiler" width="160" />
+</p>
+
 > [!NOTE]
-> **[We’re still in Beta]**
-> **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
->
-> - **100% coverage of tracked `stdarch` names.** Whizzler recognizes [all 3,795 ARM64 and x86/x86-64 intrinsic names](CHANGELOG.md#stdarch-intrinsic-coverage) in its Rust 1.101.0 tests, including SVE, SVE2, AVX-VNNI, AVX-512, and AMX.
-> - **3,606 ARM64 assembly gaps closed.** The [newly supported cases](CHANGELOG.md#arm64-assembly) span **425 mnemonics**, including NEON vector operations, atomics, FP16, and selected SVE and SME instructions.
-> - **Faster binaries.** Compared with Cargo/LLVM builds on Apple M4 Pro, the BFS maze solver ran **1.83×** as fast and Levenshtein ran **2.83×** as fast with identical outputs.
-> - **Hot reload & in-place fast edits.** The counter demo picked up edits in **37 ms** with `whizzler live --hot` (vs **575 ms** restarting), and small edits can [update your app or test binary in place](docs/usage-and-store.md#fast-edits) without a full relink.
-> - **Backend support.** Whizzler lowers Wasm32 SIMD and atomics, Wasm exception handling, and assembly with branch targets. The native backends also support C variadics, `f16`, software `f128`, and Linux GNU cross-linking.
->
-> **Coverage limits.** The [Top 3,000 Crates Report](docs/benchmarks-top3000.md) recorded **5,798 / 5,798 (100.0%)** host-compatible builds with **zero LLVM fallbacks**. Neither the name checks nor the host builds verify execution of every intrinsic on every target.
+> **[We’re still in Beta]** **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
 
 <p align="center">
-  <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: 2.99× faster than LLVM, 2.38× BFS beating Rattle, 3.75× faster cold release, 0.20 s fresh worktrees." width="100%" />
+  <a href="docs/hot-reload.md">
+    <img src="docs/assets/hero-whizzler.png" alt="Whizzler v1.0.5: Hot-reload Rust in debug. 3× faster runtimes in release. Drop-in replacement for cargo." width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <strong><a href="docs/hot-reload.md">Hot-reload Rust in debug → Setup, real-world use case &amp; beginner guide</a></strong>
 </p>
 
 <p align="center">
@@ -24,6 +25,7 @@
 
 <p align="center">
   <strong><a href="https://whizzle.io/whizzler">whizzle.io/whizzler</a></strong>
+  &nbsp;·&nbsp; <strong><a href="docs/hot-reload.md">Hot Reload Guide</a></strong>
   &nbsp;·&nbsp; <a href="https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5">Downloads (v1.0.5)</a>
   &nbsp;·&nbsp; <a href="CHANGELOG.md">Changelog</a>
   &nbsp;·&nbsp; <a href="docs/benchmarks.md">Full Benchmarks</a>
@@ -90,11 +92,14 @@ Verify downloads with [SHA256SUMS.txt](https://github.com/WhizzleWhizzle/whizzle
 Run Whizzler in any existing Rust workspace — your `Cargo.toml` and `Cargo.lock` stay untouched:
 
 ```bash
+whizzler live --patch              # hot-reload Rust edits while your dev app keeps running
 whizzler build                     # dev build; warm edits patch the binary in place
 whizzler build --release           # LLVM-free release build with whole-program LTO
 whizzler test                      # run tests and doctests through whizzler
 whizzler timeline build --release  # depot hits, phases, and critical path per crate
 ```
+
+New to hot-reloading Rust? Start with the step-by-step **[Hot Reload Guide](docs/hot-reload.md)** (setup, live HTTP server walkthrough, and plain-English cheat sheet).
 
 `run`, `rustc`, and `install` use the native backend and shared depot; `check`, `clippy`, `doc`, `rustdoc`, `fix`, `package`, and `publish` reuse the depot; any other Cargo subcommand passes through unchanged. Need LLVM for a single build? Pass `--codegen llvm` and keep the depot. Upgrade anytime with `whizzler kit upgrade`.
 
@@ -321,6 +326,7 @@ whizzler pool [list] [--format text|json]
 whizzler pool shutdown
 
 # Restart on edits or update a running development build (Unix)
+whizzler live --patch [--ask-restart] [--proxy ADDR] [--listen ADDR] [RUN-ARGS...] [-- APP-ARGS...]
 whizzler live [--debounce DURATION] [--no-restart | --hot] [RUN-ARGS...] [-- APP-ARGS...]
 whizzler live --native [-p PACKAGE] [--bin NAME] [-- APP-ARGS...]
 whizzler live --hot-file FILE [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
@@ -330,6 +336,8 @@ whizzler live --hot-crate DIR [--hot-fn NAME] [RUN-ARGS...] [-- APP-ARGS...]
 whizzler help [COMMAND]       # or: whizzler COMMAND --help; `whizzler help env` lists every variable
 whizzler --version            # also -V; -vV adds commit, channel, toolchains and host
 ~~~
+
+Start with the **[Hot Reload Guide](docs/hot-reload.md)** for setup, a live HTTP server walkthrough, and everyday commands in plain English.
 
 In the v1.0.6 preview, [`whizzler live --native`](docs/usage-and-store.md#native-development-with-whizzler-live---native) updates compatible functions in a running macOS or Linux app. The next call uses the new code. A failed build leaves the last working version running.
 

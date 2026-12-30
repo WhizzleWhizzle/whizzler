@@ -1145,3 +1145,120 @@ fn peels_shift_count_mask_fuses_and_test_and_folds_cross_block_scaled_index() {
         lowered.vcode.insts
     );
 }
+
+#[test]
+fn folds_single_use_fp_loads_into_scalar_fp_mem_and_ucomi_mem() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = wz_ir::ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "dot_cmp",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::F64],
+        vec![TypeId::F64],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let a = fb.param(0);
+        let b = fb.param(1);
+        let idx = fb.param(2);
+        let acc = fb.param(3);
+        let entry = fb.create_block();
+        let hi = fb.create_block();
+        let lo = fb.create_block();
+        fb.switch_to_block(entry);
+        let c3 = fb.const_int(TypeId::I64, 3);
+        let off = fb.binop(Opcode::Shl, InstFlags::NONE, idx, c3);
+        let pa = fb.ptr_offset(a, off);
+        let pb = fb.ptr_offset(b, off);
+        let va = fb.load(pa, TypeId::F64, 8);
+        let vb = fb.load(pb, TypeId::F64, 8);
+        let prod = fb.binop(Opcode::FMul, InstFlags::NONE, va, vb);
+        let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, acc, prod);
+        let vc = fb.load(pa, TypeId::F64, 8);
+        let gt = fb.fcmp(wz_ir::FCmpPred::Ogt, sum, vc);
+        fb.branch(gt, hi, lo);
+        fb.switch_to_block(hi);
+        fb.ret(&[sum]);
+        fb.switch_to_block(lo);
+        fb.ret(&[acc]);
+        fb.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(fid).unwrap().meta.opt_level = wz_target::OptLevel::Aggressive;
+    let lowered = lower_and_compile(&m);
+    assert!(
+        lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::ScalarFpMem {
+                op: crate::vcode::ScalarFpOp::Mul,
+                double: true,
+                ..
+            }
+        )),
+        "expected FMul(load, load) to fold RHS load into ScalarFpMem: {:?}",
+        lowered.vcode.insts
+    );
+    assert!(
+        lowered
+            .vcode
+            .insts
+            .iter()
+            .any(|mi| matches!(mi.kind, MKind::UcomiMem { double: true, .. })),
+        "expected FCmp(sum, load) to fold RHS load into UcomiMem: {:?}",
+        lowered.vcode.insts
+    );
+}
+
+#[test]
+fn vec_insert_splat_f64_avoids_gpr_roundtrip_and_lane0_extract_coalesces() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = wz_ir::ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "pack_unpack_f64",
+        vec![TypeId::F64, TypeId::F64, TypeId::I64, TypeId::I64],
+        vec![TypeId::F64],
+        CallingConv::Rust,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let (a, b, i, j) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let sp = fb.vec_splat(a, TypeId::V128_F64);
+        let pair = fb.vec_insert_lane(sp, 1, b);
+        let prod = fb.binop(Opcode::FMul, InstFlags::NONE, pair, pair);
+        let ne = fb.icmp(ICmpPred::Ne, i, j);
+        let lo = fb.vec_extract_lane(prod, 0);
+        let hi = fb.vec_extract_lane(prod, 1);
+        let sum = fb.binop(Opcode::FAdd, InstFlags::NONE, lo, hi);
+        let sel = fb.select(ne, sum, lo);
+        fb.ret(&[sel]);
+        fb.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(fid).unwrap().meta.opt_level = wz_target::OptLevel::Aggressive;
+    let lowered = lower_and_compile(&m);
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(mi.kind, MKind::VecSplat { .. })),
+        "dead VecSplat feeding VecInsertLane(1) must be eliminated by VCode DCE"
+    );
+    assert!(
+        !lowered.vcode.insts.iter().any(|mi| matches!(
+            mi.kind,
+            MKind::VecExtractLane {
+                lane: wz_ir::LaneType::F64,
+                index: 0,
+                ..
+            }
+        )),
+        "V128 F64 lane-0 extract must lower to coalescible Copy"
+    );
+    // Only 1 SetCc (from `ne`), never a redundant second `test + setne` in `get_or_emit_fp_mask`.
+    let setcc_cnt = lowered
+        .vcode
+        .insts
+        .iter()
+        .filter(|mi| matches!(mi.kind, MKind::SetCc { .. }))
+        .count();
+    assert_eq!(setcc_cnt, 1, "materialized ICmp i1 must negate directly without redundant SetCc");
+}

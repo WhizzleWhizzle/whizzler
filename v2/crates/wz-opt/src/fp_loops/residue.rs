@@ -13,10 +13,12 @@ struct Plan {
     state: InstId,
     init: ValueId,
     rem: InstId,
+    second_rem: Option<(InstId, u128)>,
     product: ValueId,
     divisor: ValueId,
     bits: u32,
     rotate: Option<(u128, u128)>,
+    normalize_backedge: bool,
 }
 
 // A join of residues is itself bounded. Cycles consisting entirely of
@@ -97,23 +99,28 @@ fn analyze(
     let (k, 64) = const_int_of(f, ValueId::new(c))? else {
         return None;
     };
-    // For state < 2m, product < 2mk < 2^63, and
-    // low + high <= m + floor(product / (m+1)) < 2m.
-    if !(m + 1).is_power_of_two()
-        || m > i64::MAX as u128
-        || k < 2
-        || k >= m / 2
-        || 2 * m * k > i64::MAX as u128
-    {
+    // For state < 2m and k < m/2, product < 2mk < 2^63 and low + high < 2m.
+    // For large Mersenne moduli (m >= 0xFFFF) with m/2 <= k < m and m * k <= i64::MAX
+    // (e.g. 4x-pipelined LCG stride 48271^4 mod (2^31 - 1)), normalizing the backedge
+    // to `< m` keeps product <= (m - 1)^2 < 2^62 and low + high <= 2m - 2 < 2m.
+    if !(m + 1).is_power_of_two() || m > i64::MAX as u128 || k < 2 || k >= m {
+        return None;
+    }
+    let small_k = k < m / 2 && 2 * m * k <= i64::MAX as u128;
+    let large_k = !small_k && m >= 0xFFFF && m.checked_mul(k).is_some_and(|p| p <= i64::MAX as u128);
+    if !small_k && !large_k {
         return None;
     }
     // When two consecutive steps feed the backedge, rotate the first
     // remainder to the preheader. Advance by k^2 mod m in parallel with
     // evaluating the second term. The initial wrapping product retains
     // the original sign. Later products preserve it until reaching zero.
-    let (product, divisor, output, rotate) = if input == phi.result {
-        (product, divisor, out, None)
+    let (product, divisor, output, rotate, second_rem, normalize_backedge) = if input == phi.result {
+        (product, divisor, out, None, None, large_k)
     } else {
+        if !small_k {
+            return None;
+        }
         let first = def(f, input)?;
         if first.op != Opcode::SRem || first.flags != InstFlags::NONE {
             return None;
@@ -146,7 +153,8 @@ fn analyze(
         if skip < 2 || skip >= m / 2 || 2 * m * skip > i64::MAX as u128 {
             return None;
         }
-        (p, ValueId::new(b), input, Some((k, skip)))
+        let rem2_id = InstId::new(f.value_meta(out)?.def);
+        (p, ValueId::new(b), input, Some((k, skip)), Some((rem2_id, k)), false)
     };
     let counts = uses.get_or_insert_with(|| value_use_counts(f));
     if counts[phi.result.index()] != 1 || counts[product.index()] != 1 {
@@ -174,10 +182,12 @@ fn analyze(
         state,
         init,
         rem: InstId::new(f.value_meta(output)?.def),
+        second_rem,
         rotate,
         product,
         divisor,
         bits: (m + 1).trailing_zeros(),
+        normalize_backedge,
     })
 }
 fn emit(f: &mut Function, p: Plan) {
@@ -225,35 +235,92 @@ fn emit(f: &mut Function, p: Plan) {
     );
     let high = before(f, p.rem, Opcode::LShr, I, &[p.product.raw(), n.raw()], 0);
     let sum = before(f, p.rem, Opcode::Add, I, &[low.raw(), high.raw()], 0);
-    let edge = f.push_operands(&[p.entry.raw(), start.raw(), p.latch.raw(), sum.raw()]);
+    let back_val = if p.normalize_backedge {
+        let lt = before(
+            f,
+            p.rem,
+            Opcode::ICmp,
+            TypeId::I1,
+            &[sum.raw(), p.divisor.raw()],
+            ICmpPred::Ult as u16,
+        );
+        let sub = before(f, p.rem, Opcode::Sub, I, &[sum.raw(), p.divisor.raw()], 0);
+        before(f, p.rem, Opcode::Select, I, &[lt.raw(), sum.raw(), sub.raw()], 0)
+    } else {
+        sum
+    };
+    let edge = f.push_operands(&[p.entry.raw(), start.raw(), p.latch.raw(), back_val.raw()]);
     let phi = &mut f.insts[p.state.index()];
     (phi.ops_start, phi.ops_len) = edge;
     // A rotated recurrence exposes the incoming term at the old
     // remainder site. Only the next iteration consumes the advanced sum.
-    let sum = if p.rotate.is_some() { phi.result } else { sum };
-    let test = before(
-        f,
-        p.rem,
-        Opcode::ICmp,
-        TypeId::I1,
-        &[sum.raw(), p.divisor.raw()],
-        ICmpPred::Ult as u16,
-    );
-    let sub = before(f, p.rem, Opcode::Sub, I, &[sum.raw(), p.divisor.raw()], 0);
-    let result = before(
-        f,
-        p.rem,
-        Opcode::Select,
-        I,
-        &[test.raw(), sum.raw(), sub.raw()],
-        0,
-    );
+    let result = if p.normalize_backedge && p.rotate.is_none() {
+        back_val
+    } else {
+        let cur = if p.rotate.is_some() { phi.result } else { sum };
+        if p.normalize_backedge {
+            // Rotated normalized phi is already `< m`!
+            cur
+        } else {
+            let test = before(
+                f,
+                p.rem,
+                Opcode::ICmp,
+                TypeId::I1,
+                &[cur.raw(), p.divisor.raw()],
+                ICmpPred::Ult as u16,
+            );
+            let sub = before(f, p.rem, Opcode::Sub, I, &[cur.raw(), p.divisor.raw()], 0);
+            before(
+                f,
+                p.rem,
+                Opcode::Select,
+                I,
+                &[test.raw(), cur.raw(), sub.raw()],
+                0,
+            )
+        }
+    };
     let minus = before(f, p.rem, Opcode::Sub, I, &[zero.raw(), result.raw()], 0);
     let ops = f.push_operands(&[neg.raw(), minus.raw(), result.raw()]);
     let rem = &mut f.insts[p.rem.index()];
     (rem.ops_start, rem.ops_len) = ops;
     rem.op = Opcode::Select;
     rem.aux = 0;
+    // In a 2-step recurrence, also replace the second remainder `(s1 * k) % m` using
+    // the already-normalized magnitude `result < m` and invariant sign `neg`.
+    if let Some((rem2_id, k)) = p.second_rem
+        && f.insts[rem2_id.index()].op == Opcode::SRem
+    {
+        let k_c = insert_const_int_before(f, rem2_id, I, k);
+        let p2 = before(f, rem2_id, Opcode::Mul, I, &[result.raw(), k_c.raw()], 0);
+        let low2 = before(f, rem2_id, Opcode::And, I, &[p2.raw(), p.divisor.raw()], 0);
+        let high2 = before(f, rem2_id, Opcode::LShr, I, &[p2.raw(), n.raw()], 0);
+        let sum2 = before(f, rem2_id, Opcode::Add, I, &[low2.raw(), high2.raw()], 0);
+        let test2 = before(
+            f,
+            rem2_id,
+            Opcode::ICmp,
+            TypeId::I1,
+            &[sum2.raw(), p.divisor.raw()],
+            ICmpPred::Ult as u16,
+        );
+        let sub2 = before(f, rem2_id, Opcode::Sub, I, &[sum2.raw(), p.divisor.raw()], 0);
+        let res2 = before(
+            f,
+            rem2_id,
+            Opcode::Select,
+            I,
+            &[test2.raw(), sum2.raw(), sub2.raw()],
+            0,
+        );
+        let minus2 = before(f, rem2_id, Opcode::Sub, I, &[zero.raw(), res2.raw()], 0);
+        let ops2 = f.push_operands(&[neg.raw(), minus2.raw(), res2.raw()]);
+        let r2 = &mut f.insts[rem2_id.index()];
+        (r2.ops_start, r2.ops_len) = ops2;
+        r2.op = Opcode::Select;
+        r2.aux = 0;
+    }
 }
 // Unrolled, successive positive scales of a signed remainder can all
 // start from the first observed residue. Never look through the initial
@@ -382,6 +449,7 @@ mod tests {
             (127, 5, false, true, true),
             (31, 5, false, true, false),
             (2147483647, 48271, false, true, true),
+            (2147483647, 0x7220_517d, false, false, true),
             (511, 9, false, true, true),
             (1023, 9, false, true, true),
             (32, 5, true, false, false),

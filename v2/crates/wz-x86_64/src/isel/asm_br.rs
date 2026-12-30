@@ -421,7 +421,8 @@ pub fn prepare_inline_asm_br(
     let mut reserved_literal_gprs = PRegSet::empty();
     let mut reserved_literal_vec_banks: u32 = 0;
     let mut template_uses_wide_avx = false;
-    let mut has_vzeroupper_or_all = false;
+    let mut has_vzeroupper = false;
+    let mut has_vzeroall = false;
 
     for step in &steps {
         match step {
@@ -432,10 +433,10 @@ pub fn prepare_inline_asm_br(
                     &mut reserved_literal_vec_banks,
                     &mut template_uses_wide_avx,
                 );
-                if matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper))
-                    || matches!(ai, AsmInst::Ext(e) if super::super::asm_x86_ext::is_vzeroall(e))
-                {
-                    has_vzeroupper_or_all = true;
+                if matches!(ai, AsmInst::Zero(AsmZeroOp::Vzeroupper)) {
+                    has_vzeroupper = true;
+                } else if matches!(ai, AsmInst::Ext(e) if super::super::asm_x86_ext::is_vzeroall(e)) {
+                    has_vzeroall = true;
                 }
             }
             AsmBrStep::LeaRip {
@@ -451,10 +452,13 @@ pub fn prepare_inline_asm_br(
     if template_uses_wide_avx {
         ctx.vcode.uses_wide_avx = true;
     }
-    if ctx.features.supports_avx() && has_vzeroupper_or_all {
+    if ctx.features.supports_avx() && (has_vzeroupper || has_vzeroall) {
         for n in 0..16u8 {
             if n == SCRATCH_VEC_IDX {
                 continue;
+            }
+            if has_vzeroall {
+                clobber_set.insert(crate::regs::preg_xmm(n));
             }
             clobber_set.insert(preg_ymm(n));
             if ctx.features.supports_avx512() {

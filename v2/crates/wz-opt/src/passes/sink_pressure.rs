@@ -322,3 +322,269 @@ pub(super) fn move_inst_after(func: &mut Function, inst_id: InstId, after: InstI
         func.blocks[bb.index()].last_inst = inst_id;
     }
 }
+
+/// Sinks single-use non-volatile `Load` instructions past a terminating `Branch` into a
+/// unique-predecessor successor when no memory write/call/barrier intervenes between the
+/// `Load` and the `Branch`, and also folds `Or(x, 1<<k)` to `Add(x, 1<<k)` when a
+/// dominating branch proves `(x & (1<<k)) == 0` (enabling single-insn `lea` on x86-64).
+pub(super) fn sink_loads_and_fold_disjoint_or(
+    func: &mut Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+) -> bool {
+    let mut changed = false;
+    let use_counts = value_use_counts(func);
+
+    // Build use-block sets for non-volatile `Load` values only (cheap linear scan).
+    let mut load_use_blocks: FxHashMap<ValueId, Option<BlockId>> = FxHashMap::default();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        for iid in func.block_insts(bb) {
+            let inst = &func.insts[iid.index()];
+            if inst.op == Opcode::Load && inst.flags == InstFlags::NONE && inst.result.is_valid() {
+                load_use_blocks.insert(inst.result, None);
+            }
+        }
+    }
+    if !load_use_blocks.is_empty() {
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            for iid in func.block_insts(bb) {
+                let inst = &func.insts[iid.index()];
+                if inst.op == Opcode::Phi {
+                    // Conservatively refuse sinking if used in a Phi (edge placement differs).
+                    for_each_inst_value_use(func, inst, |v| {
+                        if let Some(slot) = load_use_blocks.get_mut(&v) {
+                            *slot = Some(BlockId::INVALID);
+                        }
+                    });
+                    continue;
+                }
+                for_each_inst_value_use(func, inst, |v| {
+                    if let Some(slot) = load_use_blocks.get_mut(&v) {
+                        match *slot {
+                            None => *slot = Some(bb),
+                            Some(prev) if prev == bb => {}
+                            Some(_) => *slot = Some(BlockId::INVALID),
+                        }
+                    }
+                });
+            }
+        }
+
+        let mut moves: Vec<(InstId, BlockId)> = Vec::new();
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            if func.blocks[bi].region.is_valid() {
+                continue;
+            }
+            let term_id = func.blocks[bi].last_inst;
+            if !term_id.is_valid() {
+                continue;
+            }
+            let term = func.insts[term_id.index()];
+            if term.op != Opcode::Branch {
+                continue;
+            }
+            let tops = func.inst_raw_operands(&term);
+            if tops.len() < 3 || tops[1] == tops[2] {
+                continue;
+            }
+            let (t_bb, f_bb) = (BlockId::new(tops[1]), BlockId::new(tops[2]));
+            let mut cur = func.inst_links[term_id.index()].prev;
+            while cur.is_valid() {
+                let inst = func.insts[cur.index()];
+                if matches!(
+                    inst.op,
+                    Opcode::Store
+                        | Opcode::Call
+                        | Opcode::Invoke
+                        | Opcode::IndirectCall
+                        | Opcode::TailCall
+                        | Opcode::InlineAsm
+                        | Opcode::Memcpy
+                        | Opcode::Memmove
+                        | Opcode::Memset
+                        | Opcode::Fence
+                        | Opcode::AtomicLoad
+                        | Opcode::AtomicStore
+                        | Opcode::AtomicRmw
+                        | Opcode::AtomicCmpXchg
+                        | Opcode::CatchSwitch
+                        | Opcode::CatchPad
+                        | Opcode::CleanupPad
+                ) {
+                    break;
+                }
+                if inst.op == Opcode::Load
+                    && inst.flags == InstFlags::NONE
+                    && inst.result.is_valid()
+                    && use_counts.get(inst.result.index()).copied().unwrap_or(0) >= 1
+                    && let Some(&Some(ub)) = load_use_blocks.get(&inst.result)
+                    && ub.is_valid()
+                    && ub != bb
+                    && (ub == t_bb || ub == f_bb)
+                    && cfg.preds(ub) == [bb]
+                    && !func.blocks[ub.index()].region.is_valid()
+                {
+                    moves.push((cur, ub));
+                }
+                cur = func.inst_links[cur.index()].prev;
+            }
+        }
+        // `moves` were collected backwards in `bb`, so moving each to the front of `ub`
+        // preserves their original relative order.
+        for (iid, dst_bb) in moves {
+            if let Some(first_non_phi) = crate::passes::util::first_non_phi_inst(func, dst_bb)
+                && func.inst_links[iid.index()].block != dst_bb
+            {
+                move_inst_before(func, iid, first_non_phi);
+                changed = true;
+            }
+        }
+    }
+
+    // Fold `Or(x, mask)` -> `Add(x, mask)` when a dominating branch proves `(x & mask) == 0`
+    // (or `((x >> k) & 1) == 0` with `mask == 1 << k`), enabling single-insn `lea` on x86-64.
+    let mut zero_bit_facts: Vec<(BlockId, ValueId, u128)> = Vec::new();
+    for bi in 0..func.blocks.len() {
+        let bb = BlockId::from_usize(bi);
+        let term_id = func.blocks[bi].last_inst;
+        if !term_id.is_valid() {
+            continue;
+        }
+        let term = func.insts[term_id.index()];
+        if term.op != Opcode::Branch {
+            continue;
+        }
+        let tops = func.inst_raw_operands(&term);
+        if tops.len() < 3 || tops[1] == tops[2] {
+            continue;
+        }
+        let (cond, t_bb, f_bb) = (
+            ValueId::new(tops[0]),
+            BlockId::new(tops[1]),
+            BlockId::new(tops[2]),
+        );
+        let Some(cmeta) = func.value_meta(cond) else {
+            continue;
+        };
+        if cmeta.flags.contains(ValueFlags::IS_PARAM) {
+            continue;
+        }
+        let cinst = func.insts[cmeta.def as usize];
+        let mut extract_bit_zero = |src_v: ValueId, mask: u128, zero_bb: BlockId| {
+            if mask == 0 || cfg.preds(zero_bb) != [bb] {
+                return;
+            }
+            if let Some(smeta) = func.value_meta(src_v)
+                && !smeta.flags.contains(ValueFlags::IS_PARAM)
+            {
+                let sdef = func.insts[smeta.def as usize];
+                if sdef.op == Opcode::LShr {
+                    let sops = func.inst_raw_operands(&sdef);
+                    if sops.len() >= 2
+                        && let Some((k, bits)) = const_int_of(func, ValueId::new(sops[1]))
+                        && k < u128::from(bits)
+                        && let Some(shifted) = mask.checked_shl(k as u32)
+                        && (shifted >> (k as u32)) == mask
+                    {
+                        zero_bit_facts.push((zero_bb, ValueId::new(sops[0]), shifted));
+                        return;
+                    }
+                }
+            }
+            zero_bit_facts.push((zero_bb, src_v, mask));
+        };
+        match cinst.op {
+            Opcode::ICmp => {
+                let Some(pred) = wz_ir::ICmpPred::from_u16(cinst.aux) else {
+                    continue;
+                };
+                if !matches!(pred, wz_ir::ICmpPred::Eq | wz_ir::ICmpPred::Ne) {
+                    continue;
+                }
+                let cops = func.inst_raw_operands(&cinst);
+                if cops.len() < 2 {
+                    continue;
+                }
+                let (lhs, rhs) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+                let Some((rhs_c, _)) = const_int_of(func, rhs) else {
+                    continue;
+                };
+                let Some(lmeta) = func.value_meta(lhs) else {
+                    continue;
+                };
+                if lmeta.flags.contains(ValueFlags::IS_PARAM) {
+                    continue;
+                }
+                let ldef = func.insts[lmeta.def as usize];
+                if ldef.op != Opcode::And {
+                    continue;
+                }
+                let lops = func.inst_raw_operands(&ldef);
+                if lops.len() < 2 {
+                    continue;
+                }
+                let (a, b) = (ValueId::new(lops[0]), ValueId::new(lops[1]));
+                let Some((src_v, mask)) = const_int_of(func, b)
+                    .map(|(m, _)| (a, m))
+                    .or_else(|| const_int_of(func, a).map(|(m, _)| (b, m)))
+                else {
+                    continue;
+                };
+                if rhs_c == 0 {
+                    let zero_bb = if pred == wz_ir::ICmpPred::Eq { t_bb } else { f_bb };
+                    extract_bit_zero(src_v, mask, zero_bb);
+                } else if rhs_c == mask && mask.is_power_of_two() {
+                    let zero_bb = if pred == wz_ir::ICmpPred::Ne { t_bb } else { f_bb };
+                    extract_bit_zero(src_v, mask, zero_bb);
+                }
+            }
+            Opcode::Trunc => {
+                let cops = func.inst_raw_operands(&cinst);
+                if !cops.is_empty() && func.value_type(cond) == Some(wz_ir::TypeId::I1) {
+                    extract_bit_zero(ValueId::new(cops[0]), 1, f_bb);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !zero_bit_facts.is_empty() {
+        let mut to_add: Vec<InstId> = Vec::new();
+        for bi in 0..func.blocks.len() {
+            let bb = BlockId::from_usize(bi);
+            for iid in func.block_insts(bb) {
+                let inst = func.insts[iid.index()];
+                if inst.op != Opcode::Or || inst.flags != InstFlags::NONE {
+                    continue;
+                }
+                let ops = func.inst_raw_operands(&inst);
+                if ops.len() < 2 {
+                    continue;
+                }
+                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                let Some((src_v, c)) = const_int_of(func, b)
+                    .map(|(c, _)| (a, c))
+                    .or_else(|| const_int_of(func, a).map(|(c, _)| (b, c)))
+                else {
+                    continue;
+                };
+                if c != 0
+                    && zero_bit_facts
+                        .iter()
+                        .any(|&(zbb, zv, zmask)| zv == src_v && (c & !zmask) == 0 && dom.dominates(zbb, bb))
+                {
+                    to_add.push(iid);
+                }
+            }
+        }
+        for iid in to_add {
+            func.insts[iid.index()].op = Opcode::Add;
+            changed = true;
+        }
+    }
+
+    changed
+}

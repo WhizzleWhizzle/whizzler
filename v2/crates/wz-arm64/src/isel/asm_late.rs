@@ -33,6 +33,7 @@ pub(super) fn parse_arm64_clobbers(
     call_clobbers: PRegSet,
     err_ctx: &str,
 ) -> Result<ParsedArm64Clobbers, CodegenError> {
+    let has_sve = call_clobbers.contains(crate::regs::pz(0));
     let mut clobber_set = PRegSet::empty();
     let mut explicit_clobber_vecs = PRegSet::empty();
     let mut early_clobber_gprs = PRegSet::empty();
@@ -67,15 +68,22 @@ pub(super) fn parse_arm64_clobbers(
                     if n < 31 {
                         let p = pv(n);
                         clobber_set.insert(p);
+                        if has_sve {
+                            clobber_set.insert(crate::regs::pz(n));
+                        }
                         explicit_clobber_vecs.insert(p);
                         if is_early {
                             early_clobber_vecs.insert(p);
                         }
                     }
                 } else if let Some(rest) = other.strip_prefix('p')
-                    && rest.parse::<u8>().is_ok_and(|n| n < 16)
+                    && let Ok(n) = rest.parse::<u8>()
+                    && n < 16
                 {
-                    // SVE predicate registers `p0..=p15` clobbered by `clobber_abi("C")`.
+                    // SVE predicate registers `p0..=p14` (`p15` is scratch).
+                    if has_sve && n < 15 {
+                        clobber_set.insert(crate::regs::pp(n));
+                    }
                 } else if let Some(rest) = other.strip_prefix('z')
                     && let Ok(n) = rest.parse::<u8>()
                     && n < 32
@@ -84,6 +92,9 @@ pub(super) fn parse_arm64_clobbers(
                     if n < 31 {
                         let p = pv(n);
                         clobber_set.insert(p);
+                        if has_sve {
+                            clobber_set.insert(crate::regs::pz(n));
+                        }
                         explicit_clobber_vecs.insert(p);
                         if is_early {
                             early_clobber_vecs.insert(p);

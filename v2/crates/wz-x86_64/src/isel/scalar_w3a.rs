@@ -564,15 +564,12 @@ pub(super) fn lower_branch(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Cod
         return Ok(());
     }
 
+    if let Some((cc1, cc2, is_and)) = ctx.fused_branch_cc_pair.take() {
+        ctx.vcode.push_inst(MKind::JccPair { cc1, cc2, is_and, taken, not_taken }, &[]);
+        return Ok(());
+    }
     if let Some(cc) = ctx.fused_branch_cc.take() {
-        ctx.vcode.push_inst(
-            MKind::Jcc {
-                cc,
-                taken,
-                not_taken,
-            },
-            &[],
-        );
+        ctx.vcode.push_inst(MKind::Jcc { cc, taken, not_taken }, &[]);
         return Ok(());
     }
 
@@ -890,8 +887,11 @@ pub(in super::super) fn mark_fused_select_conds(ctx: &mut LowerCtx<'_>, inst_ids
             continue;
         }
         // Pure-XMM `f32`/`f64` selects fed by a single-`cmpss`/`cmpsd` `FCmp` (including `Oeq`/`Une`)
-        // never read EFLAGS and cache the XMM mask across intervening ops in the block.
-        if all_pure_fp && is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only) {
+        // or a `(x & 1) == 1` / `!= 0` bit test never read EFLAGS and cache the XMM mask across ops.
+        if all_pure_fp
+            && (is_fp_mask_compatible_fcmp(ctx, cond_v, all_f32_only)
+                || fp_select::match_fp_mask_zero_one_bit_icmp(ctx, cond_v).is_some())
+        {
             ctx.fused_select_conds.insert(cond_v);
             continue;
         }
@@ -1048,8 +1048,17 @@ pub(in super::super) fn find_fusible_branch_cmp(
                             | FCmpPred::Uge
                             | FCmpPred::Ord
                             | FCmpPred::Uno
-                    )
+                    ) || (matches!(lhs_ty, TypeId::F32 | TypeId::F64)
+                        && matches!(
+                            pred,
+                            FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une
+                        ))
                 })
+        }
+        Opcode::Or | Opcode::And | Opcode::Xor => {
+            lhs_ty == TypeId::I1
+                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[0]), 3)
+                && scalar_i1::is_canonical_i1_byte(ctx, ValueId::new(cops[1]), 3)
         }
         _ => false,
     };
@@ -1081,6 +1090,168 @@ pub(in super::super) fn find_fusible_branch_cmp(
         }
     }
     Some(cond_pos)
+}
+
+/// Collects pure `Add`/`Sub(src, imm32)` instructions that can be sunk to the end of the block
+/// (right before a `Jump` or a fused-`ICmp` `Branch`) so `src` dies before the increment and
+/// `wz-regalloc` coalesces the incremented loop IV directly into `src`'s register.
+pub(in super::super) fn collect_deferred_pure_incs(
+    ctx: &LowerCtx<'_>,
+    inst_ids: &[InstId],
+    term_idx: usize,
+    fused_branch_cond_pos: Option<usize>,
+) -> Vec<usize> {
+    let mut deferred = Vec::new();
+    if inst_ids.is_empty() {
+        return deferred;
+    }
+    let term_op = ctx.func.insts[inst_ids[term_idx].index()].op;
+    let allowed = match term_op {
+        Opcode::Jump => fused_branch_cond_pos.is_none(),
+        Opcode::Branch => fused_branch_cond_pos
+            .is_some_and(|cpos| ctx.func.insts[inst_ids[cpos].index()].op == Opcode::ICmp),
+        _ => false,
+    };
+    if !allowed {
+        return deferred;
+    }
+
+    let mut last_use_pos: FxHashMap<ValueId, usize> = FxHashMap::default();
+    let mut cmp_uses: [ValueId; 2] = [ValueId::INVALID; 2];
+    if let Some(cpos) = fused_branch_cond_pos {
+        let cops = ctx.func.inst_raw_operands(&ctx.func.insts[inst_ids[cpos].index()]);
+        if cops.len() >= 2 {
+            cmp_uses = [ValueId::new(cops[0]), ValueId::new(cops[1])];
+        }
+    }
+    for (pos, &iid) in inst_ids.iter().enumerate().take(term_idx) {
+        if Some(pos) == fused_branch_cond_pos {
+            continue;
+        }
+        let inst = ctx.func.insts[iid.index()];
+        if inst.op == Opcode::Phi {
+            continue;
+        }
+        match inst.op {
+            Opcode::ConstInt
+            | Opcode::ConstFloat
+            | Opcode::ConstZero
+            | Opcode::ConstUndef
+            | Opcode::ConstPoison
+            | Opcode::ConstVec
+            | Opcode::Jump
+            | Opcode::Unreachable
+            | Opcode::Trap
+            | Opcode::AddrOfSlot
+            | Opcode::AddrOfGlobal
+            | Opcode::LifetimeStart
+            | Opcode::LifetimeEnd
+            | Opcode::Fence
+            | Opcode::LandingPad
+            | Opcode::CatchSwitch
+            | Opcode::CatchPad
+            | Opcode::CleanupPad => {}
+            Opcode::InlineAsm | Opcode::InlineAsmBr => {
+                if let Some(asm) = ctx.func.aux_asm.get(inst.aux as usize) {
+                    for op in &asm.operands {
+                        match op {
+                            wz_ir::AsmOperandKind::In { value, .. } => {
+                                last_use_pos.insert(*value, pos);
+                            }
+                            wz_ir::AsmOperandKind::InOut { in_value, .. }
+                            | wz_ir::AsmOperandKind::InLateOut { in_value, .. } => {
+                                last_use_pos.insert(*in_value, pos);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {
+                let raw_ops = ctx.func.inst_raw_operands(&inst);
+                for &w in raw_ops {
+                    last_use_pos.insert(ValueId::new(w), pos);
+                }
+                // Addressing-mode folding re-reads base/index values inside `PtrOffset`/`Shl`/
+                // `Add`/`Sub` chains directly at memory ops, extending their live ranges to `pos`.
+                if matches!(
+                    inst.op,
+                    Opcode::Load
+                        | Opcode::Store
+                        | Opcode::AtomicLoad
+                        | Opcode::AtomicStore
+                        | Opcode::AtomicRmw
+                        | Opcode::AtomicCmpXchg
+                ) && let Some(&ptr_w) = raw_ops.first()
+                {
+                    let bb = ctx.func.inst_links[iid.index()].block;
+                    let mut stack = [(ValueId::new(ptr_w), 0u8); 8];
+                    let mut sp = 1usize;
+                    while sp > 0 {
+                        sp -= 1;
+                        let (cur_v, depth) = stack[sp];
+                        if depth >= 3 {
+                            continue;
+                        }
+                        let Some(def_idx) = ctx.func.values.get(cur_v.index()).map(|m| m.def)
+                        else {
+                            continue;
+                        };
+                        if def_idx == u32::MAX || ctx.func.inst_links[def_idx as usize].block != bb
+                        {
+                            continue;
+                        }
+                        let d_inst = ctx.func.insts[def_idx as usize];
+                        if matches!(
+                            d_inst.op,
+                            Opcode::PtrOffset | Opcode::Shl | Opcode::Add | Opcode::Sub
+                        ) {
+                            for &dw in ctx.func.inst_raw_operands(&d_inst) {
+                                let dv = ValueId::new(dw);
+                                last_use_pos.insert(dv, pos);
+                                if sp < stack.len() {
+                                    stack[sp] = (dv, depth + 1);
+                                    sp += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (pos, &iid) in inst_ids.iter().enumerate().take(term_idx) {
+        if Some(pos) == fused_branch_cond_pos {
+            continue;
+        }
+        let inst = ctx.func.insts[iid.index()];
+        if matches!(inst.op, Opcode::Add | Opcode::Sub)
+            && inst.result.is_valid()
+            && ctx.result_ty(inst) == TypeId::I64
+            && !last_use_pos.contains_key(&inst.result)
+        {
+            let ops = ctx.func.inst_raw_operands(&inst);
+            if ops.len() >= 2 {
+                let lhs = ValueId::new(ops[0]);
+                let rhs = ValueId::new(ops[1]);
+                let is_imm = ctx.const_imm32(rhs, TypeId::I64).is_some()
+                    || (inst.op == Opcode::Add && ctx.const_imm32(lhs, TypeId::I64).is_some());
+                let src = if ctx.const_imm32(rhs, TypeId::I64).is_some() {
+                    lhs
+                } else {
+                    rhs
+                };
+                if is_imm
+                    && last_use_pos.get(&src).copied().unwrap_or(0) > pos
+                    && cmp_uses[0] != src
+                    && cmp_uses[1] != src
+                {
+                    deferred.push(pos);
+                }
+            }
+        }
+    }
+    deferred
 }
 
 /// Peels a same-block `Add(idx, imm)` / `Sub(idx, imm)` inside a scaled index expression
@@ -1551,10 +1722,12 @@ pub(super) fn try_lower_magic_div_rem(
         );
         t = next;
     }
+    // Extract the sign bit before `sar` so `shr` and `sar` execute in parallel (preserving
+    // exact sign-bit parity since arithmetic right shift leaves bit `bits - 1` unchanged).
+    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     if s > 0 {
         t = emit_alu_ri(ctx, AluOp::Sar, size, t, s as i32);
     }
-    let sign = emit_alu_ri(ctx, AluOp::Shr, size, t, (bits - 1) as i32);
     let q = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::AluRR {

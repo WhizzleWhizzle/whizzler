@@ -581,3 +581,97 @@ pub(crate) fn is_non_local_ptr_for_noalias_param(
         &mut saw_leaf,
     ) && saw_leaf
 }
+
+/// If `v` is a pointer `Phi` whose closed `Phi`/`Select`/`Bitcast` dataflow graph derives
+/// solely from `ConstZero` (null) and a single unique fresh `Alloc`/`AllocZeroed` call site
+/// (e.g. a 1-slot loop-cached heap buffer created by `HeapOptPass`), returns `Some(alloc_iid)`.
+pub(crate) fn unique_heap_cache_alloc(
+    func: &Function,
+    module: &Module,
+    v: ValueId,
+) -> Option<InstId> {
+    let mut stack = [ValueId::INVALID; 16];
+    let mut seen = [ValueId::INVALID; 16];
+    let mut sp = 1usize;
+    let mut seen_len = 0usize;
+    stack[0] = v;
+    let mut unique_alloc: Option<InstId> = None;
+
+    while sp > 0 {
+        sp -= 1;
+        let cur = stack[sp];
+        if !cur.is_valid() || seen[..seen_len].contains(&cur) {
+            continue;
+        }
+        if seen_len >= seen.len() {
+            return None;
+        }
+        seen[seen_len] = cur;
+        seen_len += 1;
+
+        let meta = func.value_meta(cur)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = func.insts.get(meta.def as usize)?;
+        match inst.op {
+            Opcode::ConstZero => {}
+            Opcode::Call | Opcode::Invoke => {
+                let cd = func.aux_calls.get(inst.aux as usize)?;
+                let CallTarget::Direct(callee) = cd.target else {
+                    return None;
+                };
+                if !matches!(
+                    classify_callee_allocator(module, callee),
+                    Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
+                ) {
+                    return None;
+                }
+                let alloc_id = InstId::new(meta.def);
+                match unique_alloc {
+                    None => unique_alloc = Some(alloc_id),
+                    Some(prev) if prev == alloc_id => {}
+                    Some(_) => return None,
+                }
+            }
+            Opcode::Bitcast => {
+                let src = ValueId::new(*func.inst_raw_operands(inst).first()?);
+                if func.value_type(src) != Some(TypeId::PTR) || sp >= stack.len() {
+                    return None;
+                }
+                stack[sp] = src;
+                sp += 1;
+            }
+            Opcode::Select => {
+                let ops = func.inst_raw_operands(inst);
+                if ops.len() < 3 || sp + 2 > stack.len() {
+                    return None;
+                }
+                stack[sp] = ValueId::new(ops[1]);
+                stack[sp + 1] = ValueId::new(ops[2]);
+                sp += 2;
+            }
+            Opcode::Phi => {
+                let (start, len) = operand_pool_span(func, inst);
+                if len < 2 {
+                    return None;
+                }
+                let mut i = 0;
+                while i + 1 < len {
+                    let inc = ValueId::new(func.operand_pool[start + i + 1]);
+                    i += 2;
+                    if inc == cur || seen[..seen_len].contains(&inc) {
+                        continue;
+                    }
+                    if sp >= stack.len() {
+                        return None;
+                    }
+                    stack[sp] = inc;
+                    sp += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    unique_alloc
+}

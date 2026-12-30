@@ -706,3 +706,38 @@ fn csr_reclamation_splits_inner_call_free_temp_to_preserve_outer_call_crossing_c
         out.stats.spills
     );
 }
+
+#[test]
+fn call_clobber_of_wider_alias_preserves_narrower_callee_saved_reg() {
+    // Models Win64 AVX2: `PReg(27)` (`ymm6`) aliases `PReg(19)` (`xmm6`); a call clobbers
+    // `ymm6` upper bits (`CallClobberSet([..., PReg(27)])`) while preserving `xmm6` (`PReg(19)`).
+    let env = crate::testing::test_env_aliased();
+    let xmm_cs = PReg(19);
+
+    // Clobber all caller-saved Vec128 (16..=18) AND all Vec256 including `p27` (24..=27).
+    let mut clob_set = crate::types::PRegSet::empty();
+    for p in [16u8, 17, 18, 24, 25, 26, 27] {
+        clob_set.insert(PReg(p));
+    }
+    let mut t = TFunc::new();
+    let b = t.block(0);
+    let v128 = t.vreg(RegClass::Vec128);
+    let v256 = t.vreg(RegClass::Vec256);
+    t.inst(b, vec![Def(v128, AnyReg), Def(v256, AnyReg)]);
+    t.call(b, vec![crate::Operand::CallClobberSet(clob_set)]);
+    t.inst(b, vec![Use(v128, AnyReg), Use(v256, AnyReg)]);
+    let f = t.finish();
+    let out = crate::allocate(&f, &env).unwrap();
+    crate::verify::verify(&f, &env, &out).unwrap();
+    // `v128` must survive across the call in `xmm_cs` without spilling, while `v256` must spill.
+    assert_eq!(out.inst_allocs(Inst(0))[0], xmm_cs);
+    assert_eq!(out.inst_allocs(Inst(2))[0], xmm_cs);
+    assert!(
+        out.edits.iter().any(|e| matches!(
+            e.edit,
+            crate::output::Edit::Spill { src, .. } if src == out.inst_allocs(Inst(0))[1]
+        )),
+        "clobbered Vec256 must still spill across call: {:?}",
+        out.edits
+    );
+}

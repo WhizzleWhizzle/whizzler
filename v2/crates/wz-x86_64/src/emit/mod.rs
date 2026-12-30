@@ -478,6 +478,126 @@ pub(crate) fn emit_function_detailed(
             }
             bi += 1;
         }
+
+        // General Latch-at-Top rotation for rotated innermost diamond loops `[H, ..., L]`:
+        // when `L` has >= 2 in-loop predecessors (a skip/guard branch inside the loop jumps
+        // directly to `L`) and terminates in `Jcc` back to `H` vs loop exit, rotating `L`
+        // immediately before `H` (`[L, H, ...]`) makes `L` fall through into `H` so both
+        // skip and body paths execute at most 1 taken branch per iteration (zero code bloat).
+        let mut h_pos = 1usize;
+        while h_pos + 2 < emit_order.len() {
+            let h = emit_order[h_pos];
+            let h_blk = &vcode.blocks[h];
+            let prev_bi = emit_order[h_pos - 1];
+            if skip_empty_jmp[h]
+                || h_blk.cold
+                || h_blk.loop_depth == 0
+                || vcode.blocks[prev_bi].loop_depth >= h_blk.loop_depth
+                || skip_empty_jmp[prev_bi]
+                || jcc_trampoline_override[prev_bi].is_some()
+            {
+                h_pos += 1;
+                continue;
+            }
+            let h_depth = h_blk.loop_depth;
+            let mut end_pos = h_pos;
+            while end_pos + 1 < emit_order.len() {
+                let nb = emit_order[end_pos + 1];
+                let nblk = &vcode.blocks[nb];
+                if nblk.cold || nblk.loop_depth < h_depth {
+                    break;
+                }
+                end_pos += 1;
+            }
+            // If the loop's critical-edge backedge trampoline `T_back` sits right after
+            // latch `L` as a skipped empty `Jmp(H)` (`jcc_trampoline_override[L].is_some()`),
+            // rotate `[L, T_back]` together to `h_pos` so `L` still falls through past the
+            // zero-byte `T_back` straight into `H`. Otherwise peel any trailing non-skipped
+            // empty `Jmp` blocks so `l_pos` names the real `Jcc` latch.
+            let (l_pos, rot_len) = if end_pos >= h_pos + 3
+                && skip_empty_jmp[emit_order[end_pos]]
+                && jcc_trampoline_override[emit_order[end_pos - 1]].is_some()
+            {
+                (end_pos - 1, 2usize)
+            } else {
+                let mut lp = end_pos;
+                while lp > h_pos + 1
+                    && empty_jmp_target[emit_order[lp]].is_some()
+                    && !skip_empty_jmp[emit_order[lp]]
+                {
+                    lp -= 1;
+                }
+                (lp, 1usize)
+            };
+            if l_pos < h_pos + 2 {
+                h_pos += 1;
+                continue;
+            }
+            let rot_end = l_pos + rot_len - 1;
+            let l = emit_order[l_pos];
+            let l_blk = &vcode.blocks[l];
+            let last_body = emit_order[l_pos - 1];
+            let span_clean = l_blk.loop_depth == h_depth
+                && l_blk.end > l_blk.start
+                && !skip_empty_jmp[l]
+                && (rot_len == 2 || jcc_trampoline_override[l].is_none())
+                && !skip_empty_jmp[last_body]
+                && jcc_trampoline_override[last_body].is_none()
+                && (rot_end + 1 >= emit_order.len() || !skip_empty_jmp[emit_order[rot_end + 1]])
+                && (h_pos..=rot_end).all(|p| {
+                    let b = emit_order[p];
+                    tail_dup_latch[b].is_none()
+                        && !vcode.itanium_invokes.iter().any(|&(_, _, lp)| lp == b as MBlock)
+                })
+                && (l_blk.start..l_blk.end).all(|idx| !invoke_state_map.contains_key(&idx));
+            if span_clean {
+                let l_term = Inst(l_blk.end - 1);
+                let l_is_backedge_jcc = alloc.edits_at(InstPoint::def_pt(l_term)).is_empty()
+                    && match vcode.insts[l_term.index()].kind {
+                        MKind::Jcc { taken, not_taken, .. } => {
+                            let (bt, bnt) = jcc_trampoline_override[l].unwrap_or((taken, not_taken));
+                            let rt = resolve_empty_jmp(bt);
+                            let rnt = resolve_empty_jmp(bnt);
+                            let t_in = (h_pos..=end_pos).any(|p| emit_order[p] == rt as usize);
+                            let nt_in = (h_pos..=end_pos).any(|p| emit_order[p] == rnt as usize);
+                            (rt == h as MBlock && !nt_in) || (rnt == h as MBlock && !t_in)
+                        }
+                        _ => false,
+                    };
+                let in_loop_preds_of_l = (h_pos..l_pos)
+                    .filter(|&pos| {
+                        let b = emit_order[pos];
+                        if skip_empty_jmp[b] {
+                            return false;
+                        }
+                        let blk = &vcode.blocks[b];
+                        if blk.end == blk.start {
+                            return false;
+                        }
+                        match vcode.insts[(blk.end - 1) as usize].kind {
+                            MKind::Jmp { target } => resolve_empty_jmp(target) as usize == l,
+                            MKind::Jcc { taken, not_taken, .. } => {
+                                let (bt, bnt) =
+                                    jcc_trampoline_override[b].unwrap_or((taken, not_taken));
+                                resolve_empty_jmp(bt) as usize == l
+                                    || resolve_empty_jmp(bnt) as usize == l
+                            }
+                            MKind::JccPair { taken, not_taken, .. } => {
+                                resolve_empty_jmp(taken) as usize == l
+                                    || resolve_empty_jmp(not_taken) as usize == l
+                            }
+                            _ => false,
+                        }
+                    })
+                    .count();
+                if l_is_backedge_jcc && in_loop_preds_of_l >= 2 {
+                    emit_order[h_pos..=rot_end].rotate_right(rot_len);
+                    h_pos += rot_len + 1;
+                    continue;
+                }
+            }
+            h_pos += 1;
+        }
     }
 
     let mut emit_pos_of = vec![0usize; num_blocks];
@@ -491,7 +611,19 @@ pub(crate) fn emit_function_detailed(
     for (emit_pos, &bi) in emit_order.iter().enumerate() {
         let blk = &vcode.blocks[bi];
         let mb = bi as MBlock;
-        asm.bind_label(block_labels[bi]);
+        let align_loop_hdr = !cfg.opt_size
+            && !frame.is_naked
+            && shrink_wrap.is_none()
+            && !skip_empty_jmp[bi]
+            && !blk.cold
+            && blk.loop_depth >= 1
+            && emit_pos > 0
+            && vcode.blocks[emit_order[emit_pos - 1]].loop_depth < blk.loop_depth;
+        if align_loop_hdr {
+            asm.bind_aligned_label(block_labels[bi], 16);
+        } else {
+            asm.bind_label(block_labels[bi]);
+        }
         if skip_empty_jmp[bi] {
             continue;
         }
@@ -589,17 +721,80 @@ pub(crate) fn emit_function_detailed(
             }
 
             let effective_kind;
-            let kind_ref = if inst_idx + 1 == blk.end
-                && let Some((eff_taken, eff_not_taken)) =
-                    jcc_promoted_override[bi].or(jcc_trampoline_override[bi])
-                && let MKind::Jcc { cc, .. } = minst.kind
-            {
-                effective_kind = MKind::Jcc {
-                    cc,
-                    taken: eff_taken,
-                    not_taken: eff_not_taken,
-                };
-                &effective_kind
+            let can_thread = inst_idx + 1 == blk.end
+                && !is_fast_ret_block
+                && shrink_wrap.is_none()
+                && alloc
+                    .peek_edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id))
+                    .is_empty();
+            let kind_ref = if inst_idx + 1 == blk.end {
+                match minst.kind {
+                    MKind::Jcc {
+                        cc,
+                        taken,
+                        not_taken,
+                    } => {
+                        let ov = jcc_promoted_override[bi].or(jcc_trampoline_override[bi]);
+                        let (base_t, base_nt) = ov.unwrap_or((taken, not_taken));
+                        if can_thread {
+                            let res_t = resolve_empty_jmp(base_t);
+                            let res_nt = resolve_empty_jmp(base_nt);
+                            effective_kind = if res_t == res_nt {
+                                MKind::Jmp { target: res_t }
+                            } else {
+                                // Never break a real fallthrough target into an out-of-line jump,
+                                // EXCEPT when the fallthrough is itself an empty `jmp` block to a
+                                // hot target while the other branch is cold (inverting eliminates
+                                // an unconditional `jmp` on the hot backedge).
+                                let flip_cold_t = res_nt != base_nt
+                                    && vcode.blocks[res_t as usize].cold
+                                    && !vcode.blocks[res_nt as usize].cold;
+                                let flip_cold_nt = res_t != base_t
+                                    && vcode.blocks[res_nt as usize].cold
+                                    && !vcode.blocks[res_t as usize].cold;
+                                let eff_t = if Some(base_t) == next_block && !flip_cold_nt {
+                                    base_t
+                                } else {
+                                    res_t
+                                };
+                                let eff_nt = if Some(base_nt) == next_block && !flip_cold_t {
+                                    base_nt
+                                } else {
+                                    res_nt
+                                };
+                                MKind::Jcc { cc, taken: eff_t, not_taken: eff_nt }
+                            };
+                            &effective_kind
+                        } else if let Some((eff_taken, eff_not_taken)) = ov {
+                            effective_kind = MKind::Jcc { cc, taken: eff_taken, not_taken: eff_not_taken };
+                            &effective_kind
+                        } else {
+                            &minst.kind
+                        }
+                    }
+                    MKind::JccPair { cc1, cc2, is_and, taken, not_taken } if can_thread => {
+                        let res_t = resolve_empty_jmp(taken);
+                        let res_nt = resolve_empty_jmp(not_taken);
+                        effective_kind = if res_t == res_nt {
+                            MKind::Jmp { target: res_t }
+                        } else {
+                            let eff_t = if Some(taken) == next_block { taken } else { res_t };
+                            let eff_nt = if Some(not_taken) == next_block { not_taken } else { res_nt };
+                            MKind::JccPair { cc1, cc2, is_and, taken: eff_t, not_taken: eff_nt }
+                        };
+                        &effective_kind
+                    }
+                    MKind::Jmp { target } if can_thread => {
+                        let eff_t = resolve_empty_jmp(target);
+                        if Some(target) != next_block && eff_t != target {
+                            effective_kind = MKind::Jmp { target: eff_t };
+                            &effective_kind
+                        } else {
+                            &minst.kind
+                        }
+                    }
+                    _ => &minst.kind,
+                }
             } else {
                 &minst.kind
             };
@@ -1724,4 +1919,51 @@ pub(super) fn resolve_vaddr(
         VAddr::RipLabel { label, addend } => Ok(Mem::RipLabel { label, addend }),
         VAddr::RipSym { sym, reloc, addend } => Ok(Mem::RipSym { sym, reloc, addend }),
     }
+}
+
+/// Emits a 2-condition branch terminator (`Oeq`/`One`/`Ueq`/`Une` after `ucomis`/`ucomid`)
+/// using 2 `jcc` instructions and zero GPRs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_jcc_pair(
+    asm: &mut Assembler,
+    block_labels: &[LabelId],
+    cc1: crate::enc::Cc,
+    cc2: crate::enc::Cc,
+    is_and: bool,
+    taken: MBlock,
+    not_taken: MBlock,
+    next_block: Option<MBlock>,
+) -> Result<(), CodegenError> {
+    let lbl = |b: MBlock| -> Result<LabelId, CodegenError> {
+        block_labels
+            .get(b as usize)
+            .copied()
+            .ok_or_else(|| CodegenError::new(format!("wz-x86_64: invalid block label {b}")))
+    };
+    if Some(not_taken) == next_block {
+        if is_and {
+            asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+            asm.jcc_label(cc2, lbl(taken)?);
+        } else {
+            asm.jcc_label(cc1, lbl(taken)?);
+            asm.jcc_label(cc2, lbl(taken)?);
+        }
+    } else if Some(taken) == next_block {
+        if is_and {
+            asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+            asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        } else {
+            asm.jcc_label(cc1, lbl(taken)?);
+            asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        }
+    } else if is_and {
+        asm.jcc_label(cc1.invert(), lbl(not_taken)?);
+        asm.jcc_label(cc2.invert(), lbl(not_taken)?);
+        asm.jmp_label(lbl(taken)?);
+    } else {
+        asm.jcc_label(cc1, lbl(taken)?);
+        asm.jcc_label(cc2, lbl(taken)?);
+        asm.jmp_label(lbl(not_taken)?);
+    }
+    Ok(())
 }

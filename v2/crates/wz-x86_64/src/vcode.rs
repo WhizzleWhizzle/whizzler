@@ -206,6 +206,7 @@ pub enum VecArithOp {
     SwizzleInLane16,
     SwizzleVpermd,
     MulLow32To64,
+    MulLowS32To64,
     Floor,
     Ceil,
     Trunc,
@@ -703,6 +704,8 @@ pub enum MKind {
     Ucomi { double: bool },
     /// Conditional byte set (`setcc r8` + zero-extend).
     SetCc { cc: Cc },
+    /// Byte-only conditional set (`setcc r8`, upper bits undefined; for 8-bit `i1` consumers).
+    SetCc8 { cc: Cc },
     /// Conditional move (`cmovcc dst, src`; `dst` tied to false-value input).
     CmovCc { cc: Cc, size: GprSize },
 
@@ -828,11 +831,9 @@ pub enum MKind {
     /// Unconditional branch terminator (`jmp target`, 0 operands).
     Jmp { target: MBlock },
     /// Conditional branch terminator (`jcc taken; jmp not_taken`, 0 operands; uses prior `EFLAGS`).
-    Jcc {
-        cc: Cc,
-        taken: MBlock,
-        not_taken: MBlock,
-    },
+    Jcc { cc: Cc, taken: MBlock, not_taken: MBlock },
+    /// Two-condition branch terminator for `ucomi` `Oeq`/`One`/`Ueq`/`Une` (0 operands; uses `EFLAGS`).
+    JccPair { cc1: Cc, cc2: Cc, is_and: bool, taken: MBlock, not_taken: MBlock },
     /// Peeled-outlier PIC relative jump-table terminator (`ops[0]` = scrutinee GPR).
     SwitchJumpTable(Box<SwitchJumpTableData>),
     /// 128-bit integer switch terminator (`ops[0]` = `lo` GPR, `ops[1]` = `hi` GPR).
@@ -975,8 +976,12 @@ pub enum MKind {
     ScalarFpConst { double: bool, bits: u64 },
     /// Scalar FP binary op with RIP-relative constant RHS (`(v)add/sub/mul/div/min/max{ss,sd} .LCPI(%rip), %xmm`).
     ScalarFpImm { op: ScalarFpOp, double: bool, bits: u64 },
+    /// Scalar FP binary op with memory RHS (`(v)add/sub/mul/div/min/max{ss,sd} mem, %xmm`).
+    ScalarFpMem { op: ScalarFpOp, double: bool, addr: VAddr },
     /// Scalar FP comparison with RIP-relative constant RHS (`(v)ucomi{ss,sd} .LCPI(%rip), %xmm`).
     UcomiImm { double: bool, bits: u64 },
+    /// Scalar FP comparison with memory RHS (`(v)ucomi{ss,sd} mem, %xmm`).
+    UcomiMem { double: bool, addr: VAddr },
 
     // --- Runtime Feature Probe, AVX Hygiene & Allocator Pseudos ---
     /// Dynamic `cpuid` (and optional `xgetbv` for `XCR0`) feature verification probe (`07-wz-x86_64.md` §2.2).
@@ -1029,6 +1034,7 @@ impl MKind {
                 | Self::TailCallIndirect { .. }
                 | Self::Jmp { .. }
                 | Self::Jcc { .. }
+                | Self::JccPair { .. }
                 | Self::SwitchJumpTable(_)
                 | Self::Switch128(_)
                 | Self::InlineAsmBr(_)
@@ -1048,9 +1054,7 @@ impl MKind {
                 f(*unwind);
             }
             Self::Jmp { target } => f(*target),
-            Self::Jcc {
-                taken, not_taken, ..
-            } => {
+            Self::Jcc { taken, not_taken, .. } | Self::JccPair { taken, not_taken, .. } => {
                 f(*taken);
                 f(*not_taken);
             }
@@ -1181,7 +1185,8 @@ impl MKind {
             | MKind::LeaMem { addr }
             | MKind::VecLoad { addr, .. }
             | MKind::VecLoadZext { addr, .. }
-            | MKind::VecStore { addr, .. } => Some(addr),
+            | MKind::VecStore { addr, .. }
+            | MKind::ScalarFpMem { addr, .. } | MKind::UcomiMem { addr, .. } => Some(addr),
             _ => None,
         }
     }
@@ -1597,7 +1602,7 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
             }
             | MKind::ScalarFpCmpMask { .. }
             | MKind::ScalarFpBlend { .. }
-            | MKind::VecConst { .. }
+            | MKind::VecConst { .. } | MKind::VecSplat { .. }
             | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. }
             | MKind::VecShiftImm { .. }
             | MKind::VecCmp { .. }
@@ -1616,8 +1621,8 @@ fn is_flag_preserving_pure_x86(kind: &MKind, slots: &[wz_ir::StackSlot]) -> bool
 fn reads_eflags(kind: &MKind) -> bool {
     matches!(
         kind,
-        MKind::Jcc { .. }
-            | MKind::SetCc { .. }
+        MKind::Jcc { .. } | MKind::JccPair { .. }
+            | MKind::SetCc { .. } | MKind::SetCc8 { .. }
             | MKind::CmovCc { .. }
             | MKind::MaterializeCarry { .. }
             | MKind::InlineAsm(_)
@@ -1638,7 +1643,7 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
         MKind::Cmp { .. }
         | MKind::CmpMemImm { .. }
         | MKind::Test { .. }
-        | MKind::Ucomi { .. } | MKind::UcomiImm { .. }
+        | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
         | MKind::RestoreCarry { .. } => true,

@@ -6,11 +6,11 @@
 //! in bits `0..7`) prevents `not al` (`0x00 -> 0xFF`, `0x01 -> 0xFE`), `neg al`,
 //! `add`/`sub`, and signed `cmp` from corrupting boolean comparisons or stores.
 
-use wz_ir::{ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{FCmpPred, ICmpPred, Inst, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
-use crate::enc::regs::{Gpr, GprSize};
+use crate::enc::regs::{Cc, Gpr, GprSize};
 use crate::regs::preg_gpr;
 use crate::vcode::{AluOp, Bmi2Op, MKind, UnaryOp, def_any, def_fixed, def_tied, use_any, use_fixed};
 
@@ -164,6 +164,307 @@ pub(super) fn mask_i1_result(ctx: &mut LowerCtx<'_>, raw: wz_regalloc::VReg, dst
         },
         &[use_any(raw), def_tied(dst, 0)],
     );
+}
+
+/// Returns `true` when `v` (of `TypeId::I1`) is guaranteed to hold canonical `0x00` or `0x01`
+/// in its low 8 bits (bits `1..7` provably zero), so 8-bit `or`/`test`/`cmp` sets `ZF`
+/// identically to `(v & 1) == 0`.
+pub(super) fn is_canonical_i1_byte(ctx: &LowerCtx<'_>, v: ValueId, depth: u8) -> bool {
+    if depth == 0 || ctx.val_ty(v) != TypeId::I1 {
+        return false;
+    }
+    let Some(meta) = ctx.func.value_meta(v) else {
+        return false;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return false;
+    }
+    let Some(inst) = ctx.func.insts.get(meta.def as usize) else {
+        return false;
+    };
+    match inst.op {
+        Opcode::ICmp | Opcode::FCmp | Opcode::ConstZero | Opcode::Not => true,
+        Opcode::ConstInt => ctx.const_int_val(v).is_some_and(|c| c <= 1),
+        Opcode::Or | Opcode::And | Opcode::Xor => {
+            let ops = ctx.func.inst_raw_operands(inst);
+            ops.len() >= 2
+                && is_canonical_i1_byte(ctx, ValueId::new(ops[0]), depth - 1)
+                && is_canonical_i1_byte(ctx, ValueId::new(ops[1]), depth - 1)
+        }
+        Opcode::Select => {
+            let ops = ctx.func.inst_raw_operands(inst);
+            ops.len() >= 3
+                && is_canonical_i1_byte(ctx, ValueId::new(ops[1]), depth - 1)
+                && is_canonical_i1_byte(ctx, ValueId::new(ops[2]), depth - 1)
+        }
+        _ => false,
+    }
+}
+
+/// Emits `SetCc8` (omitting redundant `movzx r32, r8`) when `inst` is a single-use `ICmp`
+/// whose sole consumer in the current block is an 8-bit `TypeId::I1` `Or`/`And`/`Xor`;
+/// otherwise emits zero-extending `SetCc`.
+pub(super) fn emit_icmp_setcc(ctx: &mut LowerCtx<'_>, inst: Inst, cc: Cc, dst: VReg) {
+    let byte_only = inst.result.is_valid()
+        && ctx.total_uses.get(inst.result.index()).copied().unwrap_or(0) == 1
+        && ctx.func.value_meta(inst.result).is_some_and(|meta| {
+            let mut cur = ctx.func.inst_links[meta.def as usize].next;
+            for _ in 0..16 {
+                if cur.is_invalid() {
+                    break;
+                }
+                let u = ctx.func.insts[cur.index()];
+                if matches!(u.op, Opcode::Or | Opcode::And | Opcode::Xor)
+                    && u.result.is_valid()
+                    && ctx.val_ty(u.result) == TypeId::I1
+                {
+                    let uops = ctx.func.inst_raw_operands(&u);
+                    if uops.len() >= 2
+                        && (uops[0] == inst.result.raw() || uops[1] == inst.result.raw())
+                    {
+                        return true;
+                    }
+                }
+                cur = ctx.func.inst_links[cur.index()].next;
+            }
+            false
+        });
+    let kind = if byte_only {
+        MKind::SetCc8 { cc }
+    } else {
+        MKind::SetCc { cc }
+    };
+    ctx.vcode.push_inst(kind, &[def_any(dst)]);
+}
+
+/// Fuses `Branch(Or | And | Xor (canonical_i1, canonical_i1))` or `Branch(Trunc(LShr(x, k), I1))`
+/// directly onto `EFLAGS` (`ZF`), eliminating redundant `shr` / `test r8, 1` before `jcc`.
+pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+) -> Result<Option<Cc>, CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    if inst.op == Opcode::Trunc {
+        if ops.is_empty() || ctx.result_ty(inst) != TypeId::I1 {
+            return Ok(None);
+        }
+        let src_v = ValueId::new(ops[0]);
+        let src_ty = ctx.val_ty(src_v);
+        if !matches!(src_ty, TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64) {
+            return Ok(None);
+        }
+        let bits = src_ty.int_bits().unwrap_or(0) as u32;
+        if let Some(sdef) = ctx.same_block_def(src_v)
+            && sdef.op == Opcode::LShr
+        {
+            let sops = ctx.func.inst_raw_operands(&sdef);
+            if sops.len() >= 2
+                && let Some(k) = ctx.const_int_val(ValueId::new(sops[1]))
+                && k > 0
+                && k < u128::from(bits)
+                && k < 31
+            {
+                ctx.flush_carry_before_clobber();
+                let base_r = ctx.val_reg(ValueId::new(sops[0]))?;
+                let tsize = if src_ty == TypeId::I64 {
+                    GprSize::B32
+                } else {
+                    int_gpr_size(src_ty)?
+                };
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: tsize,
+                        imm: Some(1i32 << (k as u32)),
+                    },
+                    &[use_any(base_r)],
+                );
+                return Ok(Some(Cc::Ne));
+            }
+        }
+        return Ok(None);
+    }
+    if ops.len() < 2 {
+        return Ok(None);
+    }
+    let lhs_v = ValueId::new(ops[0]);
+    let rhs_v = ValueId::new(ops[1]);
+    if !is_canonical_i1_byte(ctx, lhs_v, 3) || !is_canonical_i1_byte(ctx, rhs_v, 3) {
+        return Ok(None);
+    }
+    ctx.flush_carry_before_clobber();
+    let lhs = ctx.val_reg(lhs_v)?;
+    let rhs = ctx.val_reg(rhs_v)?;
+    match inst.op {
+        Opcode::And => {
+            ctx.vcode.push_inst(
+                MKind::Test { size: GprSize::B8, imm: None },
+                &[use_any(lhs), use_any(rhs)],
+            );
+            Ok(Some(Cc::Ne))
+        }
+        Opcode::Xor => {
+            ctx.vcode.push_inst(
+                MKind::Cmp { size: GprSize::B8, imm: None },
+                &[use_any(lhs), use_any(rhs)],
+            );
+            Ok(Some(Cc::Ne))
+        }
+        Opcode::Or => {
+            let tmp = ctx.vcode.new_vreg(RegClass::Gpr64);
+            ctx.vcode.push_inst(
+                MKind::AluRR { op: AluOp::Or, size: GprSize::B8 },
+                &[use_any(lhs), use_any(rhs), def_tied(tmp, 0)],
+            );
+            Ok(Some(Cc::Ne))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lowers exact two's-complement integer absolute value `Select(x <s 0 | x <=s 0, -x, x)` (and
+/// mirrored `>s 0 | >=s 0`) on `I32`/`I64` to 3 instructions (`mov + neg + cmovs`), using `neg`'s
+/// own sign flag (`SF = 1` iff `x > 0` or `x == INT_MIN`, which is bit-exact for all `2^N` values
+/// including `0` and `INT_MIN`) with no separate `test`/`cmp`.
+pub(super) fn try_lower_int_abs_select(
+    ctx: &mut LowerCtx<'_>,
+    cond_v: ValueId,
+    t_val: ValueId,
+    f_val: ValueId,
+    dst_v: ValueId,
+    ty: TypeId,
+) -> Result<bool, CodegenError> {
+    let size = match ty {
+        TypeId::I32 => GprSize::B32,
+        TypeId::I64 => GprSize::B64,
+        _ => return Ok(false),
+    };
+    let is_neg_of = |cand: ValueId, x: ValueId| -> bool {
+        let Some(def) = ctx.same_block_def(cand) else {
+            return false;
+        };
+        let ops = ctx.func.inst_raw_operands(&def);
+        match def.op {
+            Opcode::Neg => ops.first().copied() == Some(x.raw()),
+            Opcode::Sub if ops.len() >= 2 => {
+                ValueId::new(ops[1]) == x && ctx.const_int_val(ValueId::new(ops[0])) == Some(0)
+            }
+            _ => false,
+        }
+    };
+    let (x, neg_on_true) = if is_neg_of(t_val, f_val) {
+        (f_val, true)
+    } else if is_neg_of(f_val, t_val) {
+        (t_val, false)
+    } else {
+        return Ok(false);
+    };
+    let Some(cdef) = ctx.same_block_def(cond_v) else {
+        return Ok(false);
+    };
+    if cdef.op != Opcode::ICmp {
+        return Ok(false);
+    }
+    let Some(pred) = ICmpPred::from_u16(cdef.aux) else {
+        return Ok(false);
+    };
+    let cops = ctx.func.inst_raw_operands(&cdef);
+    if cops.len() < 2 {
+        return Ok(false);
+    }
+    let (cl, cr) = (ValueId::new(cops[0]), ValueId::new(cops[1]));
+    let norm = if cl == x && ctx.const_int_val(cr) == Some(0) {
+        pred
+    } else if cr == x && ctx.const_int_val(cl) == Some(0) {
+        match pred {
+            ICmpPred::Slt => ICmpPred::Sgt,
+            ICmpPred::Sle => ICmpPred::Sge,
+            ICmpPred::Sgt => ICmpPred::Slt,
+            ICmpPred::Sge => ICmpPred::Sle,
+            other => other,
+        }
+    } else {
+        return Ok(false);
+    };
+    let matches_abs = if neg_on_true {
+        matches!(norm, ICmpPred::Slt | ICmpPred::Sle)
+    } else {
+        matches!(norm, ICmpPred::Sgt | ICmpPred::Sge)
+    };
+    if !matches_abs {
+        return Ok(false);
+    }
+    ctx.live_select_flags = None;
+    let xr = ctx.val_reg(x)?;
+    let dst = ctx.val_reg(dst_v)?;
+    let neg_r = ctx.vcode.new_vreg(RegClass::Gpr64);
+    ctx.vcode.push_inst(
+        MKind::UnaryR {
+            op: UnaryOp::Neg,
+            size,
+        },
+        &[use_any(xr), def_tied(neg_r, 0)],
+    );
+    ctx.vcode.push_inst(
+        MKind::CmovCc { cc: Cc::S, size },
+        &[use_any(neg_r), use_any(xr), def_tied(dst, 0)],
+    );
+    Ok(true)
+}
+
+/// Fuses `Branch(FCmp(Oeq | One | Ueq | Une))` on `F32`/`F64` into `ucomi` + `MKind::JccPair`
+/// (2 `jcc` instructions, zero GPRs, zero `setcc`).
+pub(in super::super) fn try_emit_scalar_fcmp_two_cc_branch_flags(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+) -> Result<Option<(Cc, Cc, bool)>, CodegenError> {
+    let ops = ctx.func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return Ok(None);
+    }
+    let lhs_v = ValueId::new(ops[0]);
+    let rhs_v = ValueId::new(ops[1]);
+    let double = match ctx.val_ty(lhs_v) {
+        TypeId::F32 => false,
+        TypeId::F64 => true,
+        _ => return Ok(None),
+    };
+    let Some(pred) = FCmpPred::from_u16(inst.aux) else {
+        return Ok(None);
+    };
+    let pair = match pred {
+        FCmpPred::Oeq => (Cc::E, Cc::Np, true),
+        FCmpPred::One => (Cc::Ne, Cc::Np, true),
+        FCmpPred::Ueq => (Cc::E, Cc::P, false),
+        FCmpPred::Une => (Cc::Ne, Cc::P, false),
+        _ => return Ok(None),
+    };
+    ctx.flush_carry_before_clobber();
+    let (first_v, second_v) = if super::fp_select::nonzero_fp_const_bits(ctx, rhs_v, double).is_none()
+        && super::fp_select::nonzero_fp_const_bits(ctx, lhs_v, double).is_some()
+    {
+        (rhs_v, lhs_v)
+    } else {
+        (lhs_v, rhs_v)
+    };
+    super::fp_select::emit_ucomi_vals(ctx, double, first_v, second_v)?;
+    Ok(Some(pair))
+}
+
+/// Returns `true` when `t_val` is a `Phi` defined in `ctx.cur_ir_bb` while `f_val` is not,
+/// signaling `CmovCc` to invert `cc` and tie `dst` to `t_val` for zero-copy loop Phi updates.
+pub(super) fn should_tie_select_to_true_phi(
+    ctx: &LowerCtx<'_>,
+    t_val: ValueId,
+    f_val: ValueId,
+) -> bool {
+    let is_cur_phi = |v: ValueId| -> bool {
+        ctx.func.value_meta(v).is_some_and(|m| {
+            !m.flags.contains(ValueFlags::IS_PARAM)
+                && ctx.func.inst_links[m.def as usize].block == ctx.cur_ir_bb
+                && ctx.func.insts[m.def as usize].op == Opcode::Phi
+        })
+    };
+    is_cur_phi(t_val) && !is_cur_phi(f_val)
 }
 
 /// Returns `true` when the upper 64 bits of an `I128` SSA value are provably zero
@@ -440,6 +741,118 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.kind, MKind::AluRR { op: AluOp::Imul, .. })),
             "widening u64->u128 multiply must not emit dead cross-term imulq"
+        );
+    }
+
+    #[test]
+    fn i1_or_branch_fuses_flags_and_uses_byte_only_setcc() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+                let c4 = fb.const_int(TypeId::I64, 4);
+                let a = fb.icmp(ICmpPred::Ugt, ps[0], c4);
+                let b = fb.icmp(ICmpPred::Ugt, ps[1], c4);
+                let oob = fb.binop(Opcode::Or, InstFlags::NONE, a, b);
+                fb.branch(oob, then_bb, else_bb);
+                fb.switch_to_block(then_bb);
+                let z = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[z]);
+                fb.switch_to_block(else_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+            },
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+        );
+        let setcc8_cnt = vc
+            .insts
+            .iter()
+            .filter(|i| matches!(i.kind, MKind::SetCc8 { .. }))
+            .count();
+        assert_eq!(setcc8_cnt, 2, "expected 2 byte-only SetCc8 ops without movzx");
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::Test { size: GprSize::B8, imm: Some(1) })),
+            "Branch(Or(i1, i1)) should branch directly on ZF without `test r8, 1`"
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::AluRR { op: AluOp::Or, size: GprSize::B8 })),
+            "expected 8-bit `or` feeding Jcc directly"
+        );
+    }
+
+    #[test]
+    fn fcmp_oeq_branch_fuses_with_jcc_pair() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+                let eq = fb.fcmp(wz_ir::FCmpPred::Oeq, ps[0], ps[1]);
+                fb.branch(eq, then_bb, else_bb);
+                fb.switch_to_block(then_bb);
+                let z = fb.const_int(TypeId::I64, 0);
+                fb.ret(&[z]);
+                fb.switch_to_block(else_bb);
+                let one = fb.const_int(TypeId::I64, 1);
+                fb.ret(&[one]);
+            },
+            vec![TypeId::F64, TypeId::F64],
+            vec![TypeId::I64],
+        );
+        assert!(
+            vc.insts.iter().any(|i| matches!(
+                i.kind,
+                MKind::JccPair { cc1: Cc::E, cc2: Cc::Np, is_and: true, .. }
+            )),
+            "expected MKind::JccPair for fused FCmp(Oeq) branch"
+        );
+        assert!(
+            !vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::SetCc { .. } | MKind::SetCc8 { .. } | MKind::Test { .. })),
+            "fused FCmp(Oeq) branch must emit JccPair with zero SetCc/Test ops"
+        );
+    }
+
+    #[test]
+    fn bit_test_folds_lshr_and_single_bit_eq_and_int_abs_uses_neg_cmovs() {
+        let vc = lower_single_func(
+            |fb, ps| {
+                let then_bb = fb.create_block();
+                let else_bb = fb.create_block();
+                let c2 = fb.const_int(TypeId::I64, 2);
+                let c1 = fb.const_int(TypeId::I64, 1);
+                let c0 = fb.const_int(TypeId::I64, 0);
+                let sh = fb.binop(Opcode::LShr, wz_ir::InstFlags::NONE, ps[0], c2);
+                let bit = fb.binop(Opcode::And, wz_ir::InstFlags::NONE, sh, c1);
+                let eq = fb.icmp(ICmpPred::Eq, bit, c1);
+                fb.branch(eq, then_bb, else_bb);
+                fb.switch_to_block(then_bb);
+                let neg = fb.sub(c0, ps[1]);
+                let lt0 = fb.icmp(ICmpPred::Slt, ps[1], c0);
+                let abs = fb.select(lt0, neg, ps[1]);
+                fb.ret(&[abs]);
+                fb.switch_to_block(else_bb);
+                fb.ret(&[c0]);
+            },
+            vec![TypeId::I64, TypeId::I64],
+            vec![TypeId::I64],
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::Test { imm: Some(4), .. })),
+            "((x >> 2) & 1) == 1 must fold to Test(x, 4)"
+        );
+        assert!(
+            vc.insts
+                .iter()
+                .any(|i| matches!(i.kind, MKind::CmovCc { cc: Cc::S, size: GprSize::B64 })),
+            "abs(i64) select must lower to neg + cmovs"
         );
     }
 }

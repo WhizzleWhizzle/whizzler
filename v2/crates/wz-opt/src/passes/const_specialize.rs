@@ -78,15 +78,20 @@ impl ModulePass for ConstSpecializePass {
             return Ok(PreservedAnalyses::ALL);
         }
 
-        // Zero-bloat uniform Interprocedural Constant Propagation (IPCP): when every
+        // Zero-bloat uniform Interprocedural Constant Propagation (IPCP): when every live
         // call site of a non-address-taken internal/private function passes the exact
-        // same integer constant for a parameter (and either multiple sites call it or
-        // the callee exceeds the clone size cap), materialize that constant in place
-        // without creating any clone.
-        let ipcp_mutated = propagate_uniform_const_params(module);
-        let ipcp_changed = !ipcp_mutated.is_empty();
-        for &fid in &ipcp_mutated {
-            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        // same integer constant for a parameter (including transitive wrapper forwarding
+        // and self-recursive pass-through), materialize that constant in place.
+        let mut ipcp_changed = false;
+        for _ in 0..3 {
+            let ipcp_mutated = propagate_uniform_const_params(module);
+            if ipcp_mutated.is_empty() {
+                break;
+            }
+            ipcp_changed = true;
+            for &fid in &ipcp_mutated {
+                analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+            }
         }
 
         // Snapshot existing defined function IDs before adding clones.
@@ -875,8 +880,38 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
         return Vec::new();
     }
 
+    // Skip dead stub functions (e.g. already-inlined internal bodies reduced to `Trap`/`Unreachable`).
+    let is_dead_stub = |f: &Function| -> bool {
+        f.blocks.len() == 1
+            && f.aux_calls.is_empty()
+            && f.blocks[0]
+                .last_inst
+                .is_valid()
+            && matches!(
+                f.insts[f.blocks[0].last_inst.index()].op,
+                Opcode::Unreachable | Opcode::Trap
+            )
+    };
+    let mut has_incoming_call: FxHashSet<FuncId> = FxHashSet::default();
     for caller in &module.functions {
-        if caller.blocks.is_empty() || caller.aux_calls.is_empty() {
+        if caller.blocks.is_empty() || caller.aux_calls.is_empty() || is_dead_stub(caller) {
+            continue;
+        }
+        for cd in &caller.aux_calls {
+            if let CallTarget::Direct(cid) = cd.target
+                && cid != caller.id
+            {
+                has_incoming_call.insert(cid);
+            }
+        }
+    }
+
+    for caller in &module.functions {
+        if caller.blocks.is_empty()
+            || caller.aux_calls.is_empty()
+            || is_dead_stub(caller)
+            || (!addr_taken.contains(&caller.id) && !has_incoming_call.contains(&caller.id))
+        {
             continue;
         }
         for bi in 0..caller.blocks.len() {
@@ -935,23 +970,58 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
         }
     }
 
+    let param_forwarded_to_defined_call = |callee: &Function, param: ValueId| -> bool {
+        if callee.aux_calls.is_empty() {
+            return false;
+        }
+        for bi in 0..callee.blocks.len() {
+            for iid in callee.block_insts(BlockId::from_usize(bi)) {
+                let inst = callee.insts[iid.index()];
+                if !matches!(inst.op, Opcode::Call | Opcode::Invoke | Opcode::TailCall) {
+                    continue;
+                }
+                let Some(cd) = callee.aux_calls.get(inst.aux as usize) else {
+                    continue;
+                };
+                if let CallTarget::Direct(cid) = cd.target
+                    && cid != callee.id
+                    && module.defined_func(cid).is_some()
+                    && call_arg_slice(callee, &inst).contains(&param.raw())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
     type UniformApply = (FuncId, Vec<(usize, SpecConstVal)>);
     let mut to_apply: Vec<UniformApply> = Vec::new();
     for (callee_id, (live_insts, site_count, states)) in eligible {
+        let Some(callee) = module.defined_func(callee_id) else {
+            continue;
+        };
         let has_rodata = states
             .iter()
             .any(|s| matches!(s, ParamConstState::Const(SpecConstVal::RoData(_))));
         let has_small_int = states
             .iter()
             .any(|s| matches!(s, ParamConstState::Const(SpecConstVal::Int(b, _)) if (1..=64).contains(b)));
+        let has_forwarded_int = states.iter().enumerate().any(|(idx, s)| {
+            matches!(s, ParamConstState::Const(SpecConstVal::Int(_, _)))
+                && callee
+                    .params
+                    .get(idx)
+                    .is_some_and(|&p| param_forwarded_to_defined_call(callee, p))
+        });
         if site_count == 0
-            || (site_count < 2 && live_insts <= MAX_CALLEE_INSTS && !(has_rodata && has_small_int))
+            || (site_count < 2
+                && live_insts <= MAX_CALLEE_INSTS
+                && !(has_rodata && has_small_int)
+                && !has_forwarded_int)
         {
             continue;
         }
-        let Some(callee) = module.defined_func(callee_id) else {
-            continue;
-        };
         let mut uniform_args = Vec::new();
         for (idx, state) in states.into_iter().enumerate() {
             let ParamConstState::Const(cval) = state else {
@@ -960,7 +1030,8 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
             match cval {
                 SpecConstVal::Int(_, ty) => {
                     if callee.sig.params.get(idx).copied() == Some(ty)
-                        && param_benefits_from_const(callee, callee.params[idx])
+                        && (param_benefits_from_const(callee, callee.params[idx])
+                            || param_forwarded_to_defined_call(callee, callee.params[idx]))
                     {
                         uniform_args.push((idx, cval));
                     }

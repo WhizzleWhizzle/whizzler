@@ -856,3 +856,74 @@ fn self_tail_call_through_shared_void_return_only_skips_empty_edges() {
         }
     }
 }
+
+#[test]
+fn tail_rec_converts_const_fp_scale_recursion_with_exact_ieee_parity() {
+    let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let trace = mb.declare_function(
+        "trace_scale",
+        vec![TypeId::F64, TypeId::I64],
+        vec![TypeId::F64],
+        CallingConv::Rust,
+    );
+    {
+        // Models `ray_tracing`/`path_tracing` `0.8 * trace(x + 0.1, depth - 1)` through a merge Phi.
+        let mut fb = mb.build_function(trace);
+        let x = fb.param(0);
+        let depth = fb.param(1);
+        let [entry, base, rec, merge] = std::array::from_fn(|_| fb.create_block());
+
+        fb.switch_to_block(entry);
+        let zero = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let step = fb.const_f64(0.1);
+        let factor = fb.const_f64(-0.8);
+        let done = fb.icmp(ICmpPred::Sle, depth, zero);
+        fb.branch(done, base, rec);
+
+        fb.switch_to_block(base);
+        fb.jump(merge);
+
+        fb.switch_to_block(rec);
+        let nx = fb.binop(Opcode::FAdd, InstFlags::NONE, x, step);
+        let nd = fb.binop(Opcode::Sub, InstFlags::NONE, depth, one);
+        let sub = fb.call(trace, &[nx, nd], TypeId::F64, None, None).unwrap();
+        let scaled = fb.binop(Opcode::FMul, InstFlags::NONE, factor, sub);
+        fb.jump(merge);
+
+        fb.switch_to_block(merge);
+        let (_, phi) = fb.phi(TypeId::F64, &[(base, x), (rec, scaled)]);
+        fb.ret(&[phi]);
+        fb.finish();
+    }
+    let module = mb.finish();
+    verify_module(&module).unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    for (x, depth) in [
+        (1.25f64, 0i64),
+        (1.25, 1),
+        (1.25, 5),
+        (-0.0, 0),
+        (-0.0, 3),
+        (0.0, 4),
+        (f64::NAN, 2),
+        (f64::INFINITY, 2),
+    ] {
+        let after = diff_check_pass(
+            &module,
+            &TailRecPass,
+            trace,
+            &[InterpValue::f64(x), InterpValue::i64(depth)],
+            cfg.clone(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f_after = after.defined_func(trace).unwrap();
+        let calls = (0..f_after.blocks.len())
+            .flat_map(|bi| f_after.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| matches!(f_after.insts[iid.index()].op, Opcode::Call | Opcode::TailCall))
+            .count();
+        assert_eq!(calls, 0, "const FP scale recursion should become a loop");
+    }
+}

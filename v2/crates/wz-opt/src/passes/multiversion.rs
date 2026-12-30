@@ -412,7 +412,7 @@ fn run_v3_simd_cleanup(
     Ok(())
 }
 
-fn is_multiversion_candidate(f: &Function) -> bool {
+pub(crate) fn is_multiversion_candidate(f: &Function) -> bool {
     if f.name == V3_PROBE_NAME
         || f.name.ends_with(V3_FUNC_SUFFIX)
         || f.name.ends_with(V2_FUNC_SUFFIX)
@@ -505,7 +505,7 @@ fn func_has_eh(f: &Function) -> bool {
     false
 }
 
-fn ensure_v3_state_data(module: &mut Module) -> DataId {
+pub(crate) fn ensure_v3_state_data(module: &mut Module) -> DataId {
     if let Some(d) = module.data_objects.iter().find(|d| d.name == V3_STATE_NAME) {
         return d.id;
     }
@@ -517,7 +517,7 @@ fn ensure_v3_state_data(module: &mut Module) -> DataId {
     id
 }
 
-fn ensure_v3_probe_func(module: &mut Module) -> FuncId {
+pub(crate) fn ensure_v3_probe_func(module: &mut Module) -> FuncId {
     if let Some(f) = module.functions.iter().find(|f| f.name == V3_PROBE_NAME) {
         return f.id;
     }
@@ -666,7 +666,7 @@ fn emit_dispatch_call(func: &mut Function, bb: BlockId, target_fid: FuncId) {
     }
 }
 
-fn rewrite_entry_with_dispatch(
+pub(crate) fn rewrite_entry_with_dispatch(
     func: &mut Function,
     v3_fid: FuncId,
     v2_fid: Option<FuncId>,

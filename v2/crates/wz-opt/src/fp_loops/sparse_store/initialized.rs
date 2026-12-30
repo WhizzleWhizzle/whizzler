@@ -77,84 +77,122 @@ pub(in crate::pipeline::fp_loops) fn available(
     // The vector may be dangling only on the size-zero edge. Prove
     // that edge impossible using the same SSA value passed to alloc.
     let ptr = def(f, base)?;
-    if ptr.op != IntToPtr {
-        return None;
-    }
-    let &[word] = f.inst_raw_operands(&ptr) else {
+    let root = if ptr.op == Call {
+        // Direct non-zero `alloc_zeroed` call after constant size folding:
+        // verify the allocator kind, byte size, null-check branch, and that
+        // no instruction after the call in `create` escapes `base`.
+        let CallTarget::Direct(fid) = f.aux_calls.get(ptr.aux as usize)?.target else {
+            return None;
+        };
+        if classify_callee_allocator(module, fid)? != AllocatorKind::AllocZeroed {
+            return None;
+        }
+        let &[size_arg, _] = f.inst_raw_operands(&ptr) else {
+            return None;
+        };
+        if size(f, ValueId::new(size_arg))? < 8 * n {
+            return None;
+        }
+        let def_id = InstId::new(f.value_meta(base)?.def);
+        let create = f.inst_links[def_id.index()].block;
+        let (a, null, _, success) = branch(f, create, ICmpPred::Eq)?;
+        if a != base || def(f, null)?.op != ConstZero {
+            return None;
+        }
+        let mut after_call = false;
+        for id in f.block_insts(create) {
+            if id == def_id {
+                after_call = true;
+                continue;
+            }
+            if after_call {
+                let i = f.insts[id.index()];
+                if !matches!(i.op, ConstZero | ICmp | Branch) {
+                    return None;
+                }
+            }
+        }
+        success
+    } else if ptr.op == IntToPtr {
+        let &[word] = f.inst_raw_operands(&ptr) else {
+            return None;
+        };
+        let phi = def(f, ValueId::new(word))?;
+        if phi.op != Phi || phi.ops_len != 4 {
+            return None;
+        }
+        let root = f.inst_links[f.value_meta(base)?.def as usize].block;
+        if f.inst_links[f.value_meta(phi.result)?.def as usize].block != root {
+            return None;
+        }
+        if g.preds(root).len() != 2 {
+            return None;
+        }
+        let mut arms = f.phi_incomings(&phi);
+        if const_int_of(f, arms[1].1).is_some() {
+            arms.swap(0, 1);
+        }
+        let [(empty, dangling), (full, word)] = arms[..] else {
+            return None;
+        };
+        const_int_of(f, dangling)?;
+        if g.succs(empty) != [root] || g.succs(full) != [root] {
+            return None;
+        }
+        let back = def(f, word)?;
+        if back.op != PtrToInt {
+            return None;
+        }
+        let &[p] = f.inst_raw_operands(&back) else {
+            return None;
+        };
+        let alloc = ValueId::new(p);
+        let call = def(f, alloc)?;
+        if call.op != Call {
+            return None;
+        }
+        let CallTarget::Direct(fid) = f.aux_calls.get(call.aux as usize)?.target else {
+            return None;
+        };
+        if classify_callee_allocator(module, fid)? != AllocatorKind::AllocZeroed {
+            return None;
+        }
+        let &[size_arg, _] = f.inst_raw_operands(&call) else {
+            return None;
+        };
+        let bytes = ValueId::new(size_arg);
+        if size(f, bytes)? < 8 * n {
+            return None;
+        }
+        let &[check] = g.preds(empty) else {
+            return None;
+        };
+        let &[create] = g.preds(full) else {
+            return None;
+        };
+        let (x, y, zero, nonzero) = branch(f, check, ICmpPred::Eq)?;
+        if (x, zero, nonzero) != (bytes, empty, create) || const_int_of(f, y)? != (0, 64) {
+            return None;
+        }
+        let (a, null, _, success) = branch(f, create, ICmpPred::Eq)?;
+        if success != full
+            || a != alloc
+            || def(f, null)?.op != ConstZero
+            || f.inst_links[f.value_meta(alloc)?.def as usize].block != create
+            || !f.block_insts(create).all(|id| {
+                let i = f.insts[id.index()];
+                i.result == alloc || matches!(i.op, ConstZero | ICmp | Branch)
+            })
+            || !f
+                .block_insts(full)
+                .all(|id| matches!(f.insts[id.index()].op, PtrToInt | Jump))
+        {
+            return None;
+        }
+        root
+    } else {
         return None;
     };
-    let phi = def(f, ValueId::new(word))?;
-    if phi.op != Phi || phi.ops_len != 4 {
-        return None;
-    }
-    let root = f.inst_links[f.value_meta(base)?.def as usize].block;
-    if f.inst_links[f.value_meta(phi.result)?.def as usize].block != root {
-        return None;
-    }
-    if g.preds(root).len() != 2 {
-        return None;
-    }
-    let mut arms = f.phi_incomings(&phi);
-    if const_int_of(f, arms[1].1).is_some() {
-        arms.swap(0, 1);
-    }
-    let [(empty, dangling), (full, word)] = arms[..] else {
-        return None;
-    };
-    const_int_of(f, dangling)?;
-    if g.succs(empty) != [root] || g.succs(full) != [root] {
-        return None;
-    }
-    let back = def(f, word)?;
-    if back.op != PtrToInt {
-        return None;
-    }
-    let &[p] = f.inst_raw_operands(&back) else {
-        return None;
-    };
-    let alloc = ValueId::new(p);
-    let call = def(f, alloc)?;
-    if call.op != Call {
-        return None;
-    }
-    let CallTarget::Direct(fid) = f.aux_calls.get(call.aux as usize)?.target else {
-        return None;
-    };
-    if classify_callee_allocator(module, fid)? != AllocatorKind::AllocZeroed {
-        return None;
-    }
-    let &[size_arg, _] = f.inst_raw_operands(&call) else {
-        return None;
-    };
-    let bytes = ValueId::new(size_arg);
-    if size(f, bytes)? < 8 * n {
-        return None;
-    }
-    let &[check] = g.preds(empty) else {
-        return None;
-    };
-    let &[create] = g.preds(full) else {
-        return None;
-    };
-    let (x, y, zero, nonzero) = branch(f, check, ICmpPred::Eq)?;
-    if (x, zero, nonzero) != (bytes, empty, create) || const_int_of(f, y)? != (0, 64) {
-        return None;
-    }
-    let (a, null, _, success) = branch(f, create, ICmpPred::Eq)?;
-    if success != full
-        || a != alloc
-        || def(f, null)?.op != ConstZero
-        || f.inst_links[f.value_meta(alloc)?.def as usize].block != create
-        || !f.block_insts(create).all(|id| {
-            let i = f.insts[id.index()];
-            i.result == alloc || matches!(i.op, ConstZero | ICmp | Branch)
-        })
-        || !f
-            .block_insts(full)
-            .all(|id| matches!(f.insts[id.index()].op, PtrToInt | Jump))
-    {
-        return None;
-    }
     // Walk every path back to the allocation, including the enclosing
     // loop. Nonlocal calls and even partially initialized stores fail.
     let mut seen = FxHashSet::default();

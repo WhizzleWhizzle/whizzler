@@ -67,6 +67,11 @@ pub struct Assembler {
     /// EH call sites) that must be remapped across relaxation/shifts without triggering
     /// patchable-prologue NOP prepending.
     marker_labels: Vec<bool>,
+    /// Parallel to `labels`: `code_aligns.len()` at the moment `bind_label` was called,
+    /// separating labels bound before vs after an aligned code label at the same byte offset.
+    label_align_epoch: Vec<u32>,
+    /// Requested post-relaxation multi-byte NOP code alignments `(orig_off, align)`.
+    code_aligns: Vec<(u32, u32)>,
     /// Symbol relocations emitted directly by `Assembler` helpers (e.g. TLS Local-Exec).
     extra_sym_relocs: Vec<RelocFixup>,
     /// RIP-relative local-label fixups emitted directly by `Assembler` extension helpers.
@@ -107,6 +112,8 @@ impl Assembler {
             enc: Encoder::with_capacity(cap),
             labels: Vec::new(),
             marker_labels: Vec::new(),
+            label_align_epoch: Vec::new(),
+            code_aligns: Vec::new(),
             extra_sym_relocs: Vec::new(),
             extra_rip_label_fixups: Vec::new(),
             const_pool: Vec::new(),
@@ -164,6 +171,7 @@ impl Assembler {
         let id = LabelId(self.labels.len() as u32);
         self.labels.push(None);
         self.marker_labels.push(false);
+        self.label_align_epoch.push(0);
         id
     }
 
@@ -174,6 +182,7 @@ impl Assembler {
         let id = LabelId(self.labels.len() as u32);
         self.labels.push(None);
         self.marker_labels.push(true);
+        self.label_align_epoch.push(0);
         id
     }
 
@@ -186,6 +195,7 @@ impl Assembler {
         if idx >= self.labels.len() {
             self.labels.resize(idx + 1, None);
             self.marker_labels.resize(idx + 1, false);
+            self.label_align_epoch.resize(idx + 1, 0);
         }
         if self.labels[idx].is_some() {
             if self.deferred_err.is_none() {
@@ -194,6 +204,17 @@ impl Assembler {
             return;
         }
         self.labels[idx] = Some(self.enc.offset());
+        self.label_align_epoch[idx] = self.code_aligns.len() as u32;
+    }
+
+    /// Aligns the upcoming code stream to `align` bytes (power-of-two `<= 16`) with
+    /// canonical multi-byte NOPs after branch relaxation, then binds `label` at the
+    /// aligned offset. Labels bound earlier at the same offset remain before the NOPs.
+    pub fn bind_aligned_label(&mut self, label: LabelId, align: u32) {
+        if align > 1 && align <= 16 && align.is_power_of_two() {
+            self.code_aligns.push((self.enc.offset(), align));
+        }
+        self.bind_label(label);
     }
 
     /// Emits `mov dst, qword ptr fs:[0]` (`64 [REX.W+R] 8B /r 25 00 00 00 00`)
@@ -527,6 +548,13 @@ impl Assembler {
         }
         relaxables.sort_by_key(|r| r.orig_off);
 
+        let apply_aligns = !self.code_aligns.is_empty()
+            && !opt_size
+            && self.min_patchable_prefix == 0
+            && !raw_fixups
+                .iter()
+                .any(|f| matches!(f, PendingFixup::LabelRel8 { .. }));
+
         // Monotonic fixed-point shrinking: `is_short` only transitions `false -> true`.
         loop {
             let mut changed = false;
@@ -534,14 +562,35 @@ impl Assembler {
                 if relaxables[i].is_short {
                     continue;
                 }
+                let src_orig = relaxables[i].orig_off;
                 let target_orig = code_label_off(relaxables[i].target)?;
-                let src_new = remapped_offset(relaxables[i].orig_off, &relaxables);
+                let src_new = remapped_offset(src_orig, &relaxables);
                 let mut dst_new = remapped_offset(target_orig, &relaxables);
-                if target_orig > relaxables[i].orig_off {
+                if target_orig > src_orig {
                     dst_new -= relaxables[i].shrink_bytes;
                 }
                 let disp = i64::from(dst_new) - i64::from(src_new + 2);
-                if (-128..=127).contains(&disp) {
+                let fits = if apply_aligns {
+                    let mut pad_budget = 0i64;
+                    if target_orig > src_orig {
+                        for &(a_off, align) in &self.code_aligns {
+                            if a_off > src_orig && a_off <= target_orig {
+                                pad_budget += i64::from(align - 1);
+                            }
+                        }
+                        (-128..=127).contains(&disp) && (-128..=127).contains(&(disp + pad_budget))
+                    } else {
+                        for &(a_off, align) in &self.code_aligns {
+                            if a_off >= target_orig && a_off <= src_orig {
+                                pad_budget += i64::from(align - 1);
+                            }
+                        }
+                        (-128..=127).contains(&disp) && (-128..=127).contains(&(disp - pad_budget))
+                    }
+                } else {
+                    (-128..=127).contains(&disp)
+                };
+                if fits {
                     relaxables[i].is_short = true;
                     changed = true;
                 }
@@ -660,6 +709,59 @@ impl Assembler {
                 addend,
                 imm_bytes,
             });
+        }
+
+        // Insert exact post-relaxation multi-byte NOPs for aligned hot loop headers.
+        if apply_aligns {
+            let mut applied: Vec<(u32, u32, u32)> = Vec::new();
+            let mut aligned_code =
+                Vec::with_capacity(code.len() + self.code_aligns.len() * 16);
+            let mut cursor = 0usize;
+            for (epoch_idx, &(orig_off, align)) in self.code_aligns.iter().enumerate() {
+                let post_off = remapped_offset(orig_off, &relaxables);
+                let po = post_off as usize;
+                if po > cursor {
+                    aligned_code.extend_from_slice(&code[cursor..po]);
+                    cursor = po;
+                }
+                let mask = (align as usize) - 1;
+                let pad = (align as usize - (aligned_code.len() & mask)) & mask;
+                if pad > 0 {
+                    let mut nop_enc = Encoder::with_capacity(pad);
+                    nop_enc.nop_len(pad);
+                    aligned_code.extend_from_slice(nop_enc.bytes());
+                    applied.push((post_off, pad as u32, epoch_idx as u32));
+                }
+            }
+            aligned_code.extend_from_slice(&code[cursor..]);
+            if !applied.is_empty() {
+                code = aligned_code;
+                for (idx, bound) in self.labels.iter().enumerate() {
+                    if bound.is_some() {
+                        let off = label_offsets[idx];
+                        let ep = self.label_align_epoch.get(idx).copied().unwrap_or(0);
+                        let mut delta = 0u32;
+                        for &(p_off, pad, p_ep) in &applied {
+                            if off > p_off || (off == p_off && ep > p_ep) {
+                                delta += pad;
+                            }
+                        }
+                        label_offsets[idx] = off + delta;
+                    }
+                }
+                for fixup in &mut resolved_fixups {
+                    let foff = fixup.offset();
+                    let mut delta = 0u32;
+                    for &(p_off, pad, _) in &applied {
+                        if foff >= p_off {
+                            delta += pad;
+                        }
+                    }
+                    if delta > 0 {
+                        fixup.shift_offset(delta);
+                    }
+                }
+            }
         }
 
         // Enforce patchable prologue contract (`07-wz-x86_64.md` §5):
@@ -899,6 +1001,16 @@ enum ResolvedFixup {
 }
 
 impl ResolvedFixup {
+    #[inline]
+    fn offset(&self) -> u32 {
+        match self {
+            Self::Rel8 { offset, .. }
+            | Self::Rel32 { offset, .. }
+            | Self::RipRel32 { offset, .. } => *offset,
+            Self::Sym(r) => r.offset,
+        }
+    }
+
     fn shift_offset(&mut self, delta: u32) {
         match self {
             Self::Rel8 { offset, .. }

@@ -2884,12 +2884,11 @@ fn insert_landingpad_vecdeque_free(
     elem_align: u128,
     dealloc_fid: FuncId,
 ) {
-    let Some(lp_iid) = find_cleanup_landingpad_inst(func, u_bb) else {
-        return;
-    };
-    let u_free_bb = func.create_block();
-    let u_cont_bb = func.create_block();
+    let Some(lp_iid) = find_cleanup_landingpad_inst(func, u_bb) else { return; };
+    let funclet = (func.insts[lp_iid.index()].op == Opcode::CleanupPad).then_some(func.insts[lp_iid.index()].result);
+    let (u_free_bb, u_cont_bb) = (func.create_block(), func.create_block());
     func.blocks[u_free_bb.index()].cold = true;
+    func.blocks[u_free_bb.index()].region = func.blocks[u_bb.index()].region;
     func.blocks[u_cont_bb.index()].cold = func.blocks[u_bb.index()].cold;
     func.blocks[u_cont_bb.index()].region = func.blocks[u_bb.index()].region;
     for entry in &mut func.branch_weights {
@@ -2934,6 +2933,7 @@ fn insert_landingpad_vecdeque_free(
     };
     let al = append_const_int(func, u_free_bb, TypeId::I64, elem_align);
     append_direct_void_call(func, u_free_bb, dealloc_fid, &[ptr, bytes, al]);
+    if let Some(cd) = func.aux_calls.last_mut() { cd.funclet = funclet; }
     let zf = append_const_int(func, u_free_bb, TypeId::I64, 0);
     append_store(func, u_free_bb, s_addr, zf, 8);
     append_jump(func, u_free_bb, u_cont_bb);
@@ -3488,20 +3488,10 @@ fn insert_pre_call_cache_free(
 fn find_cleanup_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> {
     for iid in func.block_insts(bb) {
         let inst = func.insts[iid.index()];
-        if inst.op == Opcode::Phi {
-            continue;
-        }
-        if inst.op != Opcode::LandingPad {
-            return None;
-        }
-        let Some(EhAux::LandingPad {
-            is_cleanup: true,
-            clauses,
-            ..
-        }) = func.aux_eh.get(inst.aux as usize)
-        else {
-            return None;
-        };
+        if inst.op == Opcode::Phi { continue; }
+        if inst.op == Opcode::CleanupPad { return Some(iid); }
+        if inst.op != Opcode::LandingPad { return None; }
+        let Some(EhAux::LandingPad { is_cleanup: true, clauses, .. }) = func.aux_eh.get(inst.aux as usize) else { return None; };
         return clauses.is_empty().then_some(iid);
     }
     None
@@ -3510,10 +3500,8 @@ fn find_cleanup_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> 
 pub(crate) fn find_landingpad_inst(func: &Function, bb: BlockId) -> Option<InstId> {
     for iid in func.block_insts(bb) {
         let op = func.insts[iid.index()].op;
-        if op == Opcode::Phi {
-            continue;
-        }
-        return (op == Opcode::LandingPad).then_some(iid);
+        if op == Opcode::Phi { continue; }
+        return matches!(op, Opcode::LandingPad | Opcode::CleanupPad).then_some(iid);
     }
     None
 }
@@ -3526,12 +3514,11 @@ fn insert_landingpad_cache_free(
     c_al_slot: SlotId,
     dealloc_fid: FuncId,
 ) {
-    let Some(lp_iid) = find_landingpad_inst(func, u_bb) else {
-        return;
-    };
-    let u_free_bb = func.create_block();
-    let u_cont_bb = func.create_block();
+    let Some(lp_iid) = find_landingpad_inst(func, u_bb) else { return; };
+    let funclet = (func.insts[lp_iid.index()].op == Opcode::CleanupPad).then_some(func.insts[lp_iid.index()].result);
+    let (u_free_bb, u_cont_bb) = (func.create_block(), func.create_block());
     func.blocks[u_free_bb.index()].cold = true;
+    func.blocks[u_free_bb.index()].region = func.blocks[u_bb.index()].region;
     func.blocks[u_cont_bb.index()].cold = func.blocks[u_bb.index()].cold;
     func.blocks[u_cont_bb.index()].region = func.blocks[u_bb.index()].region;
 
@@ -3573,6 +3560,7 @@ fn insert_landingpad_cache_free(
     let cs = append_load(func, u_free_bb, cs_addr, TypeId::I64, 8);
     let ca = append_load(func, u_free_bb, ca_addr, TypeId::I64, 8);
     append_direct_void_call(func, u_free_bb, dealloc_fid, &[cp, cs, ca]);
+    if let Some(cd) = func.aux_calls.last_mut() { cd.funclet = funclet; }
     let null_p = append_const_zero(func, u_free_bb, TypeId::PTR);
     append_store(func, u_free_bb, cp_addr, null_p, 8);
     append_jump(func, u_free_bb, u_cont_bb);
@@ -7416,11 +7404,7 @@ fn append_direct_void_call(
     let words: Vec<u32> = args.iter().map(|v| v.raw()).collect();
     let (os, ol) = func.push_operands(&words);
     let aux = func.aux_calls.len() as u16;
-    func.aux_calls.push(CallData {
-        target: CallTarget::Direct(callee),
-        fixed_arg_count: None,
-        funclet: None,
-    });
+    func.aux_calls.push(CallData { target: CallTarget::Direct(callee), fixed_arg_count: None, funclet: None });
     func.append_inst(
         bb,
         Inst {

@@ -2940,7 +2940,7 @@ fn is_cheap_pure_int_alu(op: Opcode) -> bool {
         Opcode::ConstInt
             | Opcode::ConstZero
             | Opcode::Add
-            | Opcode::Sub
+            | Opcode::Sub | Opcode::Mul
             | Opcode::And
             | Opcode::Or
             | Opcode::Xor

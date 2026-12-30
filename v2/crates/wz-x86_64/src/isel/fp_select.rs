@@ -1,7 +1,8 @@
 //! Pure-XMM `f32`/`f64` `Select` lowering (`HwMin`/`HwMax`, `ScalarFpCmpMask` + `ScalarFpBlend`)
 //! and zero-extending `And` mask lowering (`movl`/`movzbl`/`movzwl`).
 
-use wz_ir::{ConstData, FCmpPred, ICmpPred, Opcode, TypeId, ValueFlags, ValueId};
+use rustc_hash::FxHashSet;
+use wz_ir::{ConstData, FCmpPred, ICmpPred, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId};
 use wz_regalloc::{RegClass, VReg};
 
 use crate::CodegenError;
@@ -58,8 +59,147 @@ pub(super) fn nonzero_fp_const_bits(
     (bits != 0).then_some(bits)
 }
 
-/// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a non-zero
-/// `ConstFloat` operand into a 1-instruction RIP-relative memory-operand `ScalarFpImm`.
+/// Marks single-use same-block non-volatile `f32`/`f64` `Load`s eligible to fold directly
+/// into a subsequent `FAdd`/`FSub`/`FMul`/`FDiv`/`FCmp` as `ScalarFpMem` / `UcomiMem`.
+pub(in super::super) fn mark_folded_fp_loads(
+    ctx: &mut LowerCtx<'_>,
+    inst_ids: &[InstId],
+    fused_branch_cond_pos: Option<usize>,
+) {
+    if ctx.features.supports_avx512() || !ctx.func.meta.opt_level.is_optimized() {
+        return;
+    }
+    let term_idx = inst_ids.len().saturating_sub(1);
+    let mut used_consumers: FxHashSet<ValueId> = FxHashSet::default();
+    let is_safe_mid = |inst: wz_ir::Inst| -> bool {
+        matches!(
+            inst.op,
+            Opcode::ConstInt
+                | Opcode::ConstFloat
+                | Opcode::ConstZero
+                | Opcode::ConstVec
+                | Opcode::AddrOfSlot
+                | Opcode::AddrOfGlobal
+                | Opcode::PtrOffset
+                | Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::And
+                | Opcode::Or
+                | Opcode::Xor
+                | Opcode::Shl
+                | Opcode::LShr
+                | Opcode::AShr
+                | Opcode::Neg
+                | Opcode::Not
+                | Opcode::ICmp
+                | Opcode::FCmp
+                | Opcode::FAdd
+                | Opcode::FSub
+                | Opcode::FMul
+                | Opcode::FDiv
+                | Opcode::FNeg
+                | Opcode::FAbs
+                | Opcode::FSqrt
+                | Opcode::Select
+                | Opcode::Trunc
+                | Opcode::ZExt
+                | Opcode::SExt
+                | Opcode::Bitcast
+                | Opcode::SIToFP
+                | Opcode::UIToFP
+                | Opcode::FPTrunc
+                | Opcode::FPExt
+                | Opcode::PtrToInt
+                | Opcode::IntToPtr
+        ) || (inst.op == Opcode::Load && !inst.flags.contains(InstFlags::VOLATILE))
+    };
+
+    // Walk backwards so `FMul(load1, load2)` folds `load2` (closest to the consumer).
+    for pos in (0..inst_ids.len()).rev() {
+        let inst = ctx.func.insts[inst_ids[pos].index()];
+        if inst.op != Opcode::Load
+            || inst.flags.contains(InstFlags::VOLATILE)
+            || !inst.result.is_valid()
+            || ctx.total_uses.get(inst.result.index()).copied().unwrap_or(2) != 1
+        {
+            continue;
+        }
+        let ty = ctx.result_ty(inst);
+        let double = match ty {
+            TypeId::F64 => true,
+            TypeId::F32 => false,
+            _ => continue,
+        };
+        let lv = inst.result;
+        let end_k = (pos + 9).min(inst_ids.len());
+        for k in (pos + 1)..end_k {
+            let u = ctx.func.insts[inst_ids[k].index()];
+            let uops = ctx.func.inst_raw_operands(&u);
+            let uses_lv = uops.iter().any(|&w| w == lv.raw());
+            if !uses_lv {
+                if !is_safe_mid(u) {
+                    break;
+                }
+                continue;
+            }
+            if !u.result.is_valid() || used_consumers.contains(&u.result) || uops.len() < 2 {
+                break;
+            }
+            let (a, b) = (ValueId::new(uops[0]), ValueId::new(uops[1]));
+            if a == b {
+                break;
+            }
+            let ok = match u.op {
+                Opcode::FAdd | Opcode::FMul => {
+                    let other = if b == lv { a } else { b };
+                    nonzero_fp_const_bits(ctx, other, double).is_none()
+                }
+                Opcode::FSub | Opcode::FDiv => b == lv,
+                Opcode::FCmp if !ctx.fused_select_conds.contains(&u.result) => {
+                    let used_by_select = ((k + 1)..inst_ids.len()).any(|m| {
+                        let mi = ctx.func.insts[inst_ids[m].index()];
+                        mi.op == Opcode::Select
+                            && ctx
+                                .func
+                                .inst_raw_operands(&mi)
+                                .first()
+                                .copied()
+                                == Some(u.result.raw())
+                    });
+                    let safe_branch = Some(k) != fused_branch_cond_pos
+                        || ((k + 1)..term_idx)
+                            .all(|m| is_safe_mid(ctx.func.insts[inst_ids[m].index()]));
+                    !used_by_select
+                        && safe_branch
+                        && FCmpPred::from_u16(u.aux).is_some_and(|pred| match pred {
+                            FCmpPred::Olt | FCmpPred::Ole | FCmpPred::Ugt | FCmpPred::Uge => {
+                                a == lv && nonzero_fp_const_bits(ctx, b, double).is_none()
+                            }
+                            FCmpPred::Ogt
+                            | FCmpPred::Oge
+                            | FCmpPred::Ult
+                            | FCmpPred::Ule
+                            | FCmpPred::Ord
+                            | FCmpPred::Uno => b == lv,
+                            FCmpPred::Oeq | FCmpPred::One | FCmpPred::Ueq | FCmpPred::Une => {
+                                b == lv && nonzero_fp_const_bits(ctx, a, double).is_none()
+                            }
+                        })
+                }
+                _ => false,
+            };
+            if ok {
+                ctx.folded_fp_loads.insert(lv);
+                used_consumers.insert(u.result);
+            }
+            break;
+        }
+    }
+}
+
+/// Folds a binary scalar FP op (`Add`/`Sub`/`Mul`/`Div`/`HwMin`/`HwMax`) with a folded
+/// single-use `Load` (`ScalarFpMem`) or non-zero `ConstFloat` (`ScalarFpImm`).
 pub(super) fn try_lower_scalar_fp_imm(
     ctx: &mut LowerCtx<'_>,
     fp_op: ScalarFpOp,
@@ -78,6 +218,33 @@ pub(super) fn try_lower_scalar_fp_imm(
             | ScalarFpOp::HwMax
     ) {
         return Ok(false);
+    }
+    let mem_folded = if ctx.folded_fp_loads.contains(&rhs_v) {
+        Some((lhs_v, rhs_v))
+    } else if matches!(fp_op, ScalarFpOp::Add | ScalarFpOp::Mul)
+        && ctx.folded_fp_loads.contains(&lhs_v)
+    {
+        Some((rhs_v, lhs_v))
+    } else {
+        None
+    };
+    if let Some((reg_v, load_v)) = mem_folded
+        && let Some(load_def) = ctx.same_block_def(load_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut ops) = ctx.lower_addr(ptr)?;
+        let a = ctx.val_reg(reg_v)?;
+        let reg_idx = ops.len();
+        ops.push(use_any(a));
+        ops.push(if ctx.features.supports_avx() {
+            def_any(dst)
+        } else {
+            def_tied(dst, reg_idx)
+        });
+        ctx.vcode
+            .push_inst(MKind::ScalarFpMem { op: fp_op, double, addr }, &ops);
+        return Ok(true);
     }
     let folded = if let Some(bits) = nonzero_fp_const_bits(ctx, rhs_v, double) {
         Some((lhs_v, bits))
@@ -108,13 +275,24 @@ pub(super) fn try_lower_scalar_fp_imm(
     Ok(true)
 }
 
-/// Emits `(v)ucomi{ss,sd}` folding a non-zero `ConstFloat` second operand into `UcomiImm`.
+/// Emits `(v)ucomi{ss,sd}` folding a single-use `Load` (`UcomiMem`) or non-zero `ConstFloat` (`UcomiImm`).
 pub(super) fn emit_ucomi_vals(
     ctx: &mut LowerCtx<'_>,
     double: bool,
     first_v: ValueId,
     second_v: ValueId,
 ) -> Result<(), CodegenError> {
+    if ctx.folded_fp_loads.contains(&second_v)
+        && let Some(load_def) = ctx.same_block_def(second_v)
+        && load_def.op == Opcode::Load
+    {
+        let ptr = ValueId::new(ctx.func.inst_raw_operands(&load_def)[0]);
+        let (addr, mut ops) = ctx.lower_addr(ptr)?;
+        let a = ctx.val_reg(first_v)?;
+        ops.push(use_any(a));
+        ctx.vcode.push_inst(MKind::UcomiMem { double, addr }, &ops);
+        return Ok(());
+    }
     let a = ctx.val_reg(first_v)?;
     if let Some(bits) = nonzero_fp_const_bits(ctx, second_v, double) {
         ctx.vcode
@@ -259,24 +437,20 @@ fn get_or_emit_fp_mask(
 
     // Fast path: `(x & 1) == 1` or `(x & 1) != 0` on an `i64` already holds `0` or `1` in a GPR,
     // so negating it directly produces the full 64-bit `0`/`-1` mask without `cmp + sete + movzbl`.
-    let bit = if let Some(def) = ctx.same_block_def(cond_v)
-        && def.op == Opcode::ICmp
-        && let Some(pred) = ICmpPred::from_u16(def.aux)
-        && matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
-        && let dops = ctx.func.inst_raw_operands(&def)
-        && dops.len() >= 2
-        && let a_v = ValueId::new(dops[0])
-        && let b_v = ValueId::new(dops[1])
-        && ctx.val_ty(a_v) == TypeId::I64
-        && let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 }
-        && ctx.const_int_val(b_v) == Some(want_rhs)
-        && let Some(and_def) = ctx.same_block_def(a_v)
-        && and_def.op == Opcode::And
-        && let aops = ctx.func.inst_raw_operands(&and_def)
-        && aops.len() >= 2
-        && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)
-    {
+    let already_01_icmp = !ctx.fused_select_conds.contains(&cond_v)
+        && ctx.val_ty(cond_v) == TypeId::I1
+        && ctx.func.value_meta(cond_v).is_some_and(|m| {
+            !m.flags.contains(ValueFlags::IS_PARAM)
+                && matches!(
+                    ctx.func.insts[m.def as usize].op,
+                    Opcode::ICmp | Opcode::FCmp | Opcode::Trunc | Opcode::Not
+                )
+        });
+    let bit = if let Some(a_v) = match_fp_mask_zero_one_bit_icmp(ctx, cond_v) {
         ctx.val_reg(a_v)?
+    } else if already_01_icmp {
+        // Materialized `ICmp`/`FCmp` already zero-extends `0`/`1` into a full 64-bit GPR via `SetCc`.
+        ctx.val_reg(cond_v)?
     } else {
         // General path (`ICmp`, cross-block `i1`, `f16` `FCmp`, `f32` `FCmp` -> `f64` select,
         // or `One`/`Ueq` `FCmp`): produce full 64-bit `0` / `-1` in a GPR and transfer once to XMM.
@@ -304,6 +478,41 @@ fn get_or_emit_fp_mask(
     );
     ctx.fp_cmp_mask_cache.insert((cond_v, true), mask);
     Ok(mask)
+}
+
+/// Returns `Some(a_v)` when `cond_v` is a same-block `ICmp` testing `(a_v) == 1` or `(a_v) != 0`
+/// where `a_v` is a same-block `i64` `And(_, 1)` (already `0` or `1`, so `get_or_emit_fp_mask`
+/// negates `a_v` directly without evaluating the `ICmp`).
+pub(super) fn match_fp_mask_zero_one_bit_icmp(
+    ctx: &LowerCtx<'_>,
+    cond_v: ValueId,
+) -> Option<ValueId> {
+    let def = ctx.same_block_def(cond_v)?;
+    if def.op != Opcode::ICmp {
+        return None;
+    }
+    let pred = ICmpPred::from_u16(def.aux)?;
+    if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
+        return None;
+    }
+    let dops = ctx.func.inst_raw_operands(&def);
+    if dops.len() < 2 {
+        return None;
+    }
+    let (a_v, b_v) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
+    if ctx.val_ty(a_v) != TypeId::I64 {
+        return None;
+    }
+    let want_rhs = if pred == ICmpPred::Eq { 1u128 } else { 0u128 };
+    if ctx.const_int_val(b_v) != Some(want_rhs) {
+        return None;
+    }
+    let and_def = ctx.same_block_def(a_v)?;
+    if and_def.op != Opcode::And {
+        return None;
+    }
+    let aops = ctx.func.inst_raw_operands(&and_def);
+    (aops.len() >= 2 && ctx.const_int_val(ValueId::new(aops[1])) == Some(1)).then_some(a_v)
 }
 
 /// Lowers a scalar `f32`/`f64` `Select` entirely in XMM registers:
@@ -524,8 +733,44 @@ pub(super) fn peel_shift_count(ctx: &LowerCtx<'_>, mut rhs_v: ValueId, size: Gpr
     rhs_v
 }
 
-/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)` directly into `MKind::Test` (letting VCode DCE
-/// delete the dead `And`) and reuses flags from an immediately preceding flag-setting
+/// If `src_v` is a same-block `LShr(base_v, k)` where `(raw_mask << k)` fits in a positive
+/// 31-bit immediate (`1..=0x7fff_ffff`) without shifting any set bit off the top, returns
+/// `(base_v, (raw_mask << k) as i32)` so `((base >> k) & mask) ==/!= 0` folds to `test base, mask<<k`.
+fn peel_lshr_const_test(
+    ctx: &LowerCtx<'_>,
+    src_v: ValueId,
+    raw_mask: u128,
+    ty: TypeId,
+) -> Option<(ValueId, i32)> {
+    let bits = ty.int_bits()? as u32;
+    if raw_mask == 0 || raw_mask > 0x7fff_ffff {
+        return None;
+    }
+    let def = ctx.same_block_def(src_v)?;
+    if def.op != Opcode::LShr {
+        return None;
+    }
+    let ops = ctx.func.inst_raw_operands(&def);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (base_v, sh_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let k = ctx.const_int_val(sh_v)?;
+    if k == 0 || k >= u128::from(bits) || k >= 31 {
+        return None;
+    }
+    let k32 = k as u32;
+    let shifted = raw_mask.checked_shl(k32)?;
+    if shifted <= 0x7fff_ffff && (shifted >> k32) == raw_mask && shifted < (1u128 << bits) {
+        Some((base_v, shifted as i32))
+    } else {
+        None
+    }
+}
+
+/// Fuses `ICmp(Eq | Ne, And(x, imm32 | y), 0)`, `ICmp(Eq | Ne, And(x, 1<<k), 1<<k)`, and
+/// `ICmp(Eq | Ne, And(LShr(x, k), mask), 0)` directly into `MKind::Test` (letting VCode DCE
+/// delete the dead `And`/`LShr`), and reuses flags from an immediately preceding flag-setting
 /// `And`/`Or`/`Xor` (all signed/eq preds, since `OF=0`) or `Add`/`Sub` (`Eq`/`Ne`) on `Cmp(_, 0)`.
 pub(super) fn try_emit_icmp_zero_flags(
     ctx: &mut LowerCtx<'_>,
@@ -535,10 +780,50 @@ pub(super) fn try_emit_icmp_zero_flags(
     size: GprSize,
     pred: ICmpPred,
 ) -> Result<Option<Cc>, CodegenError> {
+    // 0. Fold `(x & single_bit) == single_bit` / `!= single_bit` into `test x, single_bit`
+    //    (with inverted Eq/Ne sense), also peeling `LShr(base, k)`.
+    if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
+        && let Some(rhs_c) = ctx.const_int_val(rhs_v)
+        && rhs_c.is_power_of_two()
+        && rhs_c <= 0x7fff_ffff
+        && let Some(def) = ctx.same_block_def(lhs_v)
+        && def.op == Opcode::And
+    {
+        let ops = ctx.func.inst_raw_operands(&def);
+        if ops.len() >= 2 {
+            let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let matched = if ctx.const_int_val(b) == Some(rhs_c) {
+                Some(a)
+            } else if ctx.const_int_val(a) == Some(rhs_c) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(src_v) = matched {
+                let inv_pred = if pred == ICmpPred::Eq {
+                    ICmpPred::Ne
+                } else {
+                    ICmpPred::Eq
+                };
+                let (test_v, test_imm) =
+                    peel_lshr_const_test(ctx, src_v, rhs_c, ty).unwrap_or((src_v, rhs_c as i32));
+                let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                let sr = ctx.val_reg(test_v)?;
+                ctx.vcode.push_inst(
+                    MKind::Test {
+                        size: test_size,
+                        imm: Some(test_imm),
+                    },
+                    &[use_any(sr)],
+                );
+                return Ok(Some(icmp_to_cc(inv_pred)));
+            }
+        }
+    }
     if ctx.const_imm32(rhs_v, ty) != Some(0) {
         return Ok(None);
     }
-    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test`.
+    // 1. Fuse `(x & mask) == 0` / `(x & mask) != 0` into `test` (peeling `LShr(base, k)`).
     if matches!(pred, ICmpPred::Eq | ICmpPred::Ne)
         && let Some(def) = ctx.same_block_def(lhs_v)
         && def.op == Opcode::And
@@ -551,6 +836,19 @@ pub(super) fn try_emit_icmp_zero_flags(
                 .map(|m| (a, m))
                 .or_else(|| ctx.const_int_val(a).map(|m| (b, m)))
             {
+                if let Some((base_v, shifted_imm)) = peel_lshr_const_test(ctx, src_v, raw_mask, ty)
+                {
+                    let test_size = if size == GprSize::B64 { GprSize::B32 } else { size };
+                    let sr = ctx.val_reg(base_v)?;
+                    ctx.vcode.push_inst(
+                        MKind::Test {
+                            size: test_size,
+                            imm: Some(shifted_imm),
+                        },
+                        &[use_any(sr)],
+                    );
+                    return Ok(Some(icmp_to_cc(pred)));
+                }
                 let narrow = match (size, raw_mask) {
                     (GprSize::B64, 0xFFFF_FFFF) => Some(GprSize::B32),
                     (GprSize::B32 | GprSize::B64, 0xFFFF) => Some(GprSize::B16),

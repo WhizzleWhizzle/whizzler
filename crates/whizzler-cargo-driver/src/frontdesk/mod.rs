@@ -238,7 +238,7 @@ fn apply_native_alias_path(
     {
         if ctx.knobs.cc_off
             || depot.is_none()
-            || (!ctx.knobs.cc_builtin
+            || (!(ctx.knobs.cc_builtin || ctx.knobs.cc_metal_explicit)
                 && crate::nativecc::external_cc_wrapper_configured_with_layers(env, layers))
         {
             return;

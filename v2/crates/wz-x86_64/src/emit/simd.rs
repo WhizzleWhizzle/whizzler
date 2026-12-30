@@ -44,7 +44,9 @@ pub(super) fn emit_simd_inst(
         }
         MKind::ScalarFpConst { double, bits } => { simd_ext::emit_scalar_fp_const(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
         MKind::ScalarFpImm { op, double, bits } => { simd_ext::emit_scalar_fp_imm(asm, inst_id, alloc, *op, *double, *bits, f)?; Ok(true) }
+        MKind::ScalarFpMem { op, double, addr } => { simd_ext::emit_scalar_fp_mem(asm, inst_id, alloc, frame, *op, *double, *addr, f)?; Ok(true) }
         MKind::UcomiImm { double, bits } => { simd_ext::emit_ucomi_imm(asm, inst_id, alloc, *double, *bits, f)?; Ok(true) }
+        MKind::UcomiMem { double, addr } => { simd_ext::emit_ucomi_mem(asm, inst_id, alloc, frame, *double, *addr, f)?; Ok(true) }
         MKind::VecLoad { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (dst, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_load(asm, *width, *aligned, dst, mem, f)?; Ok(true) }
         MKind::VecLoadZext { width, src_lane, dst_lane, addr } => { simd_ext::emit_vec_load_zext(asm, inst_id, alloc, frame, *width, *src_lane, *dst_lane, *addr, f)?; Ok(true) }
         MKind::VecShiftImm { op, width, lane, imm } => { simd_ext::emit_vec_shift_imm(asm, inst_id, alloc, *op, *width, *lane, *imm, f)?; Ok(true) }
@@ -52,12 +54,8 @@ pub(super) fn emit_simd_inst(
         MKind::ScalarFpBlend { double, zero_arm } => { simd_ext::emit_scalar_fp_blend(asm, inst_id, alloc, *double, *zero_arm, f)?; Ok(true) }
         MKind::VecStore { width, aligned, addr } => { let mem = resolve_vaddr(*addr, alloc, inst_id, frame)?; let (src, _) = vec_op(alloc, inst_id, addr_op_count(*addr))?; emit_vec_store(asm, *width, *aligned, mem, src, f)?; Ok(true) }
         MKind::VecMaskedLoad { width, lane } => {
-            let ptr = gpr_op(alloc, inst_id, 0)?;
-            let (mask, _) = vec_op(alloc, inst_id, 1)?;
-            let (passthru, _) = vec_op(alloc, inst_id, 2)?;
-            let (dst, _) = vec_op(alloc, inst_id, 3)?;
-            emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?;
-            Ok(true)
+            let (ptr, (mask, _), (passthru, _), (dst, _)) = (gpr_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?, vec_op(alloc, inst_id, 3)?);
+            emit_vec_masked_load(asm, *width, *lane, dst, ptr, mask, passthru, f)?; Ok(true)
         }
         MKind::VecMaskedStore { width, lane } => {
             let ptr = gpr_op(alloc, inst_id, 0)?;
@@ -312,12 +310,10 @@ fn emit_vec_splat(
         LaneType::F64 => {
             let (s, _) = vec_op(alloc, inst_id, 0)?;
             match width {
-                VecWidth::V128 if !f.supports_avx() => asm.pshufd(dst, VecRm::Reg(s), 0x44)?,
-                VecWidth::V128 => asm.vpshufd(VecWidth::V128, dst, VecRm::Reg(s), 0x44)?,
+                VecWidth::V128 if !f.supports_avx() => if f.sse3 { asm.movddup(dst, VecRm::Reg(s))? } else { asm.pshufd(dst, VecRm::Reg(s), 0x44)? },
+                VecWidth::V128 => asm.vmovddup(VecWidth::V128, dst, VecRm::Reg(s))?,
                 VecWidth::V256 if f.supports_avx2() => asm.vbroadcastsd(dst, VecRm::Reg(s))?,
-                VecWidth::V512 => {
-                    asm.evex_vpbroadcastq(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(s))?;
-                }
+                VecWidth::V512 => asm.evex_vpbroadcastq(EvexConfig::new(VecWidth::V512), dst, VecRm::Reg(s))?,
                 _ => return Err(CodegenError::unsupported("wide f64 splat")),
             }
         }
@@ -414,7 +410,7 @@ fn emit_vec_extract_lane(
                         src,
                         1,
                     )?;
-                } else if f.supports_avx2() {
+                } else if f.supports_avx2() && !matches!(lane, LaneType::F32 | LaneType::F64) {
                     asm.vextracti128(VecRm::Reg(VEC_SCRATCH), src, 1)?;
                 } else {
                     asm.vextractf128(VecRm::Reg(VEC_SCRATCH), src, 1)?;
@@ -497,9 +493,7 @@ fn emit_vec_extract_lane(
             } else if dst.enc() >= 16 {
                 asm.pshufd_vex(VEC_SCRATCH, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
                 emit_vec_mov(asm, VecWidth::V128, dst, VEC_SCRATCH, f)?;
-            } else {
-                asm.pshufd_vex(dst, VecRm::Reg(lane_reg), 0xEE, f.supports_avx())?;
-            }
+            } else if f.supports_avx() { asm.vshufpd(VecWidth::V128, dst, lane_reg, VecRm::Reg(lane_reg), 1)?; } else { asm.pshufd(dst, VecRm::Reg(lane_reg), 0xEE)?; }
         }
         LaneType::F16 => return Err(CodegenError::unsupported("f16 VecExtractLane")),
     }
@@ -593,9 +587,8 @@ fn emit_vec_insert_lane(
     dst: VecReg,
     f: X86_64Features,
 ) -> Result<(), CodegenError> {
-    if lane == LaneType::F16 {
-        return Err(CodegenError::unsupported("f16 VecInsertLane"));
-    }
+    if lane == LaneType::F16 { return Err(CodegenError::unsupported("f16 VecInsertLane")); }
+    if width == VecWidth::V128 && simd_ext::try_emit_vec_insert_lane_fp_v128(asm, inst_id, alloc, lane, index, vec_in, dst, f)? { return Ok(()); }
 
     // For FP lanes, extract the scalar bits into `SCRATCH_GPR_EMIT` first so aliasing
     // between `dst`/`VEC_SCRATCH` and the scalar XMM operand can never clobber the scalar.
@@ -980,7 +973,7 @@ fn emit_vec_arith(
             let ((table, _), (indices, _), (dst, _)) = (vec_op(alloc, inst_id, 0)?, vec_op(alloc, inst_id, 1)?, vec_op(alloc, inst_id, 2)?);
             return asm.vpermd(dst, indices, VecRm::Reg(table)).map_err(Into::into);
         }
-        VecArithOp::MulLow32To64 => return simd_ext::emit_vec_mul_low32_to_64(asm, inst_id, alloc, width, f),
+        VecArithOp::MulLow32To64 | VecArithOp::MulLowS32To64 => return simd_ext::emit_vec_mul_low32_to_64(asm, inst_id, alloc, width, op == VecArithOp::MulLowS32To64, f),
         VecArithOp::Floor | VecArithOp::Ceil | VecArithOp::Trunc | VecArithOp::Round => {
             return simd_ext::emit_vec_round(asm, inst_id, alloc, op, width, lane, f);
         }

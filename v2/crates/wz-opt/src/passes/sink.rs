@@ -203,7 +203,7 @@ impl FunctionPass for SinkColdDefsPass {
                     any_changed = true;
                 }
                 if opt_cfg.level == OptLevel::Aggressive {
-                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg);
+                    any_changed |= sink_remat::remat_across_calls(func, cfg, dom, loops, opt_cfg) | sink_loads_and_fold_disjoint_or(func, cfg, dom);
                 }
             }
         }
@@ -436,6 +436,7 @@ fn is_call_like_barrier(op: Opcode) -> bool {
 /// unconditionally executed from `def_bb`), and crosses no call-like instruction in any
 /// intermediate block strictly between `def_bb` and `lca`.
 fn conditional_sink_hops(
+    func: &Function,
     def_bb: BlockId,
     lca: BlockId,
     cfg: &CfgInfo,
@@ -447,18 +448,15 @@ fn conditional_sink_hops(
     let mut hops = 0usize;
     while cur != def_bb {
         hops += 1;
-        if hops > 8 {
-            return None;
-        }
-        if cur != lca && block_has_call[cur.index()] {
+        if hops > 8 || (cur != lca && block_has_call[cur.index()]) {
             return None;
         }
         let preds = cfg.preds(cur);
-        if preds.len() == 1 {
-            let p = preds[0];
-            if cfg.succs(p).len() >= 2 {
-                saw_branch_arm = true;
-            }
+        if preds.len() == 1 && cfg.succs(preds[0]).len() >= 2
+            && (func.blocks[cur.index()].cold
+                || cfg.succs(preds[0]).iter().any(|&s| s != cur && !func.blocks[s.index()].cold))
+        {
+            saw_branch_arm = true;
         }
         let idom = dom.idom(cur)?;
         if idom == cur || idom.is_invalid() {
@@ -586,7 +584,7 @@ fn sink_conditional_pure_defs(
         if loops.loop_depth(lca) > loops.loop_depth(def_bb) || !is_non_eh_block(func, lca) {
             continue;
         }
-        let Some(hops) = conditional_sink_hops(def_bb, lca, cfg, dom, &block_has_call) else {
+        let Some(hops) = conditional_sink_hops(func, def_bb, lca, cfg, dom, &block_has_call) else {
             continue;
         };
 

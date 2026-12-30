@@ -1049,14 +1049,26 @@ pub(super) fn concrete_inputs(
             | Opcode::ConstInt
             | Opcode::ConstFloat
             | Opcode::Load => continue,
-            // An allocator result can reach the loop through an integer phi.
-            // A mandatory load or store already observes the reconstructed
-            // address on entry, even if the allocation call has no noundef
-            // annotation. Keep rejecting pointers on optional paths.
+            // An allocator result can reach the loop either directly as a Call/Phi
+            // or through an integer phi reconstructed by IntToPtr.
+            // A mandatory load or store already observes the address on entry,
+            // even if the allocation call has no noundef annotation. Keep
+            // rejecting pointers on optional paths.
             Opcode::IntToPtr
                 if !outer
                     .blocks
                     .contains(&f.inst_links[f.values[v.index()].def as usize].block)
+                    && required
+                        .get_or_insert_with(|| required_on_entry(f, outer.header, entry, mandatory))
+                        .contains(&v) =>
+            {
+                continue;
+            }
+            Opcode::Call | Opcode::Phi
+                if f.value_type(v) == Some(TypeId::PTR)
+                    && !outer
+                        .blocks
+                        .contains(&f.inst_links[f.values[v.index()].def as usize].block)
                     && required
                         .get_or_insert_with(|| required_on_entry(f, outer.header, entry, mandatory))
                         .contains(&v) =>

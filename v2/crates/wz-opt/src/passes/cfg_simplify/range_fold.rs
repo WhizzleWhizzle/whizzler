@@ -71,6 +71,7 @@ fn extract_branch_rel_icmp(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_valid_01_inc(
     func: &Function,
     dom: &DomTree,
@@ -343,12 +344,91 @@ fn unwrap_trunc_src(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     Some((src, src_bits))
 }
 
+fn trailing_zero_bits(func: &Function, v: ValueId, w: u8) -> u8 {
+    if let Some((c, _)) = const_int_of(func, v) {
+        return if c == 0 { w } else { (c.trailing_zeros() as u8).min(w) };
+    }
+    let Some(meta) = func.value_meta(v) else {
+        return 0;
+    };
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return 0;
+    }
+    let Some(inst) = func.insts.get(meta.def as usize) else {
+        return 0;
+    };
+    let ops = func.inst_raw_operands(inst);
+    if ops.len() < 2 {
+        return 0;
+    }
+    match inst.op {
+        Opcode::Shl => const_int_of(func, ValueId::new(ops[1]))
+            .map_or(0, |(sh, _)| sh.min(u128::from(w)) as u8),
+        Opcode::And => const_int_of(func, ValueId::new(ops[1]))
+            .or_else(|| const_int_of(func, ValueId::new(ops[0])))
+            .map_or(0, |(m, _)| if m == 0 { w } else { (m.trailing_zeros() as u8).min(w) }),
+        Opcode::Mul => const_int_of(func, ValueId::new(ops[1]))
+            .or_else(|| const_int_of(func, ValueId::new(ops[0])))
+            .map_or(0, |(m, _)| if m == 0 { w } else { (m.trailing_zeros() as u8).min(w) }),
+        _ => 0,
+    }
+}
+
+fn unwrap_add_or_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId, u128, bool)> {
+    let meta = func.value_meta(v)?;
+    if meta.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts.get(meta.def as usize)?;
+    if !matches!(inst.op, Opcode::Add | Opcode::Or) {
+        return None;
+    }
+    let ops = func.inst_raw_operands(inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let (base, c) = if let Some((k, kw)) = const_int_of(func, b)
+        && kw == w
+        && k > 0
+        && k <= 64
+    {
+        (a, k)
+    } else if let Some((k, kw)) = const_int_of(func, a)
+        && kw == w
+        && k > 0
+        && k <= 64
+    {
+        (b, k)
+    } else {
+        return None;
+    };
+    if inst.op == Opcode::Or {
+        let tz = trailing_zero_bits(func, base, w);
+        if tz == 0 || tz >= 64 || c >= (1u128 << tz) {
+            return None;
+        }
+    }
+    Some((base, c, inst.op == Opcode::Or))
+}
+
 fn compute_dom_range(
     func: &Function,
     dom: &DomTree,
     facts: &FxHashMap<ValueId, Vec<(BlockId, ValueRange)>>,
     val: ValueId,
     bb: BlockId,
+) -> Option<(ValueRange, BlockId)> {
+    compute_dom_range_depth(func, dom, facts, val, bb, 0)
+}
+
+fn compute_dom_range_depth(
+    func: &Function,
+    dom: &DomTree,
+    facts: &FxHashMap<ValueId, Vec<(BlockId, ValueRange)>>,
+    val: ValueId,
+    bb: BlockId,
+    depth: u8,
 ) -> Option<(ValueRange, BlockId)> {
     let bits = func.value_type(val)?.int_bits()?;
     let max_val = if bits == 128 {
@@ -373,6 +453,17 @@ fn compute_dom_range(
                     deepest = Some(gbb);
                 }
             }
+        }
+    }
+    if depth < 4
+        && let Some((base, c, _)) = unwrap_add_or_const(func, val, bits)
+        && let Some((bvr, gbb)) = compute_dom_range_depth(func, dom, facts, base, bb, depth + 1)
+        && bvr.hi <= max_val.saturating_sub(c)
+    {
+        lo = lo.max(bvr.lo + c);
+        hi = hi.min(bvr.hi + c);
+        if deepest.is_none_or(|cur| dom.dominates(cur, gbb)) {
+            deepest = Some(gbb);
         }
     }
     if let Some((inner, inner_bits)) = unwrap_zext_src(func, val) {
@@ -432,7 +523,22 @@ fn compute_dom_range(
     if let Some(gbb) = deepest
         && lo <= hi
     {
-        Some((ValueRange::new(lo, hi), gbb))
+        let tz = trailing_zero_bits(func, val, bits);
+        if tz > 0 && tz < bits {
+            let mask = (1u128 << tz) - 1;
+            hi &= !mask;
+            if let Some(rounded_lo) = lo.checked_add(mask) {
+                let aligned_lo = rounded_lo & !mask;
+                if aligned_lo <= hi {
+                    lo = aligned_lo;
+                }
+            }
+        }
+        if lo <= hi {
+            Some((ValueRange::new(lo, hi), gbb))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -658,6 +764,11 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
         facts.contains_key(&v)
             || unwrap_zext_src(func, v).is_some_and(|(inner, _)| facts.contains_key(&inner))
             || unwrap_trunc_src(func, v).is_some_and(|(inner, _)| facts.contains_key(&inner))
+            || func
+                .value_type(v)
+                .and_then(TypeId::int_bits)
+                .and_then(|w| unwrap_add_or_const(func, v, w))
+                .is_some_and(|(base, _, _)| facts.contains_key(&base))
     };
 
     for &bb in cfg.rpo() {

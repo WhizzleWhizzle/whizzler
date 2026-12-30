@@ -170,6 +170,11 @@ jobs:
       - name: Build whizzler conductor and whizzler-cc (release)
         run: cargo build --release -p whizzler-conductor -p whizzler-cc --locked
 
+      - name: Build Apple Silicon Metal tree-sitter compiler (metal-tscc)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: make -C tools/metal-tscc -j all
+
       - name: Build shared libwhizzler_core (when wz-core crate is present)
         shell: bash
         run: |
@@ -239,6 +244,9 @@ jobs:
           set -euo pipefail
           codesign --force --sign - "target/release/${{ matrix.whizzler }}"
           codesign --force --sign - "target/release/${{ matrix.whizzler_cc }}"
+          if [ -f "tools/metal-tscc/build/metal-tscc" ]; then
+            codesign --force --sign - "tools/metal-tscc/build/metal-tscc"
+          fi
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.daemon }}"
           codesign --force --sign - "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           for CORE in "target/release/${{ matrix.core_lib }}" "v2/crates/wz-core/target/release/${{ matrix.core_lib }}" "v2/crates/wz-mir/target/release/${{ matrix.core_lib }}"; do
@@ -300,6 +308,9 @@ jobs:
               EXTRA_ARGS+=(--adapter-meta "$META")
             fi
           done
+          if [ -f "tools/metal-tscc/build/metal-tscc" ]; then
+            EXTRA_ARGS+=(--metal-tscc "tools/metal-tscc/build/metal-tscc")
+          fi
           "$PY" scripts/package_release.py package \
             --tag "${WHIZZLER_BUILD_TAG}" \
             --target "${{ matrix.target }}" \

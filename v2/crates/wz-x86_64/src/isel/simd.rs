@@ -178,9 +178,46 @@ fn lower_const_vec(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
 
 fn lower_vec_splat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ty = ctx.result_ty(inst);
-    let (width, lane, _) = vec_type_info(ty, ctx.features, true)?;
-    let scalar = ctx.val_reg(ValueId::new(ctx.func.inst_raw_operands(&inst)[0]))?;
+    let (width, lane, lanes) = vec_type_info(ty, ctx.features, true)?;
+    let scalar_v = ValueId::new(ctx.func.inst_raw_operands(&inst)[0]);
     let dst = ctx.val_reg(inst.result)?;
+    // Fold `VecSplat(ConstFloat / ConstInt / ConstZero)` directly into a rematerializable
+    // `MKind::VecConst` so constant broadcasts load directly from an aligned vector pool entry
+    // (or zero via `vxorps`) instead of emitting scalar load + `vmovddup`/`vbroadcast*`.
+    if let Some(m) = ctx.func.value_meta(scalar_v)
+        && !m.flags.contains(wz_ir::ValueFlags::IS_PARAM)
+    {
+        let def = ctx.func.insts[m.def as usize];
+        let lane_bytes: Option<[u8; 8]> = match def.op {
+            Opcode::ConstZero => Some([0u8; 8]),
+            Opcode::ConstInt => ctx
+                .const_int_val(scalar_v)
+                .map(|v| (v as u64).to_le_bytes()),
+            Opcode::ConstFloat => ctx.func.aux_consts.get(def.ops_start as usize).and_then(|c| {
+                match *c {
+                    ConstData::Float(bits) => Some((bits as u64).to_le_bytes()),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
+        if let Some(lb) = lane_bytes {
+            let lsz = lane.bytes() as usize;
+            let mut bytes = [0u8; 64];
+            for k in 0..(lanes as usize) {
+                bytes[k * lsz..(k + 1) * lsz].copy_from_slice(&lb[..lsz]);
+            }
+            ctx.vcode.push_inst(
+                MKind::VecConst {
+                    width,
+                    bytes: Box::new(bytes),
+                },
+                &[def_any(dst)],
+            );
+            return Ok(());
+        }
+    }
+    let scalar = ctx.val_reg(scalar_v)?;
     ctx.vcode.push_inst(
         MKind::VecSplat { width, lane },
         &[use_any(scalar), def_any(dst)],
@@ -203,6 +240,11 @@ fn lower_vec_extract_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Code
     }
     let vec = ctx.val_reg(vec_v)?;
     let dst = ctx.val_reg(inst.result)?;
+    // Scalar `f32`/`f64` values live in lane 0 of `Vec128`, so lane-0 extract is a coalescible copy.
+    if width == VecWidth::V128 && matches!(lane, LaneType::F32 | LaneType::F64) && index == 0 {
+        ctx.vcode.push_inst(MKind::Copy, &[use_any(vec), def_any(dst)]);
+        return Ok(());
+    }
     ctx.vcode.push_inst(
         MKind::VecExtractLane { width, lane, index },
         &[use_any(vec), def_any(dst)],
@@ -212,18 +254,22 @@ fn lower_vec_extract_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Code
 
 fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     let ops = ctx.func.inst_raw_operands(&inst);
-    let vec_v = ValueId::new(ops[0]);
+    let mut vec_v = ValueId::new(ops[0]);
     let scalar_v = ValueId::new(ops[1]);
     let (width, lane, lanes) = vec_type_info(ctx.result_ty(inst), ctx.features, true)?;
-    if !ctx.features.sse41 && lane != LaneType::I16 {
-        // Baseline SSE2 insert fallbacks use GPR shift/mask/rotate ops that clobber EFLAGS.
-        ctx.flush_carry_before_clobber();
-    }
     let index = inst.aux as u8;
     if index >= lanes {
         return Err(CodegenError::new(format!(
             "wz-x86_64: VecInsertLane index {index} out of range (lanes={lanes})"
         )));
+    }
+    let direct_xmm_fp = width == VecWidth::V128
+        && !ctx.features.supports_avx512()
+        && (lane == LaneType::F64
+            || (lane == LaneType::F32 && index == 0 && !ctx.features.supports_avx()));
+    if !ctx.features.sse41 && lane != LaneType::I16 && !direct_xmm_fp {
+        // Baseline SSE2 insert fallbacks use GPR shift/mask/rotate ops that clobber EFLAGS.
+        ctx.flush_carry_before_clobber();
     }
     if let Some((lo_v, hi_v)) = match_vec_concat_halves(ctx, inst, width, lane, lanes) {
         let lo = ctx.val_reg(lo_v)?;
@@ -239,12 +285,34 @@ fn lower_vec_insert_lane(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codeg
         );
         return Ok(());
     }
+    // `VecInsertLane(VecSplat(lo_f64), 1, hi_f64)` only needs `lo_f64`'s lane 0 for
+    // `(v)punpcklqdq`, letting VCode DCE eliminate the redundant `pshufd` splat.
+    if width == VecWidth::V128
+        && lane == LaneType::F64
+        && index == 1
+        && !ctx.features.supports_avx512()
+        && let Some(splat) = ctx.same_block_def(vec_v)
+        && splat.op == Opcode::VecSplat
+        && let Some(&lo_raw) = ctx.func.inst_raw_operands(&splat).first()
+        && ctx.val_ty(ValueId::new(lo_raw)) == TypeId::F64
+    {
+        vec_v = ValueId::new(lo_raw);
+    }
     let vec = ctx.val_reg(vec_v)?;
     let scalar = ctx.val_reg(scalar_v)?;
     let dst = ctx.val_reg(inst.result)?;
+    let dst_op = if ctx.features.supports_avx()
+        && !ctx.features.supports_avx512()
+        && width == VecWidth::V128
+        && lane == LaneType::F64
+    {
+        def_any(dst)
+    } else {
+        def_tied(dst, 0)
+    };
     ctx.vcode.push_inst(
         MKind::VecInsertLane { width, lane, index },
-        &[use_any(vec), use_any(scalar), def_tied(dst, 0)],
+        &[use_any(vec), use_any(scalar), dst_op],
     );
     Ok(())
 }

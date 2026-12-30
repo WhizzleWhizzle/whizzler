@@ -160,10 +160,10 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
-        MKind::SetCc { cc } => {
+        MKind::SetCc { cc } | MKind::SetCc8 { cc } => {
             let dst = def_gpr(ctx, inst, 0)?;
             asm.setcc(*cc, GprRm::Reg(dst))?;
-            asm.movzx(GprSize::B32, dst, GprSize::B8, GprRm::Reg(dst))?;
+            if matches!(kind, MKind::SetCc { .. }) { asm.movzx(GprSize::B32, dst, GprSize::B8, GprRm::Reg(dst))?; }
             Ok(())
         }
         MKind::CmovCc { cc, size } => emit_cmov(asm, ctx, inst, *cc, *size),
@@ -389,21 +389,21 @@ pub(super) fn emit_scalar_inst(
             }
             Ok(())
         }
-        MKind::Jcc {
-            cc,
-            taken,
-            not_taken,
-        } => {
+        MKind::Jcc { cc, taken, not_taken } => {
             if Some(*not_taken) == next_block {
                 asm.jcc_label(*cc, block_label(ctx.block_labels, *taken)?);
             } else if Some(*taken) == next_block {
                 asm.jcc_label(cc.invert(), block_label(ctx.block_labels, *not_taken)?);
+            } else if ctx.vcode.blocks[*taken as usize].cold && !ctx.vcode.blocks[*not_taken as usize].cold {
+                asm.jcc_label(cc.invert(), block_label(ctx.block_labels, *not_taken)?);
+                asm.jmp_label(block_label(ctx.block_labels, *taken)?);
             } else {
                 asm.jcc_label(*cc, block_label(ctx.block_labels, *taken)?);
                 asm.jmp_label(block_label(ctx.block_labels, *not_taken)?);
             }
             Ok(())
         }
+        MKind::JccPair { cc1, cc2, is_and, taken, not_taken } => super::emit_jcc_pair(asm, ctx.block_labels, *cc1, *cc2, *is_and, *taken, *not_taken, next_block),
         MKind::SwitchJumpTable(data) => emit_switch_jump_table(asm, ctx, inst, data, next_block),
         MKind::Switch128(data) => emit_switch_128(asm, ctx, inst, data, next_block),
         MKind::Ret => {
@@ -488,7 +488,7 @@ pub(super) fn emit_scalar_inst(
         | MKind::VecStore { .. }
         | MKind::VecMaskedLoad { .. }
         | MKind::VecMaskedStore { .. }
-        | MKind::VecConst { .. } | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. } | MKind::UcomiImm { .. } => Err(CodegenError::new(format!(
+        | MKind::VecConst { .. } | MKind::ScalarFpConst { .. } | MKind::ScalarFpImm { .. } | MKind::ScalarFpMem { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. } => Err(CodegenError::new(format!(
             "wz-x86_64: SIMD instruction {kind:?} was not handled by emit::simd"
         ))),
     }

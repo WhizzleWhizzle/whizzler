@@ -317,8 +317,8 @@ pub(super) struct LowerCtx<'a> {
     /// Active IR and machine basic blocks being lowered.
     pub cur_ir_bb: BlockId,
     pub cur_mblock: MBlock,
-    /// Optional fused branch condition code produced by the instruction immediately preceding `Branch`.
-    pub fused_branch_cc: Option<Cc>,
+    /// Optional fused branch condition(s) produced by the instruction immediately preceding `Branch`.
+    pub fused_branch_cc: Option<Cc>, pub fused_branch_cc_pair: Option<(Cc, Cc, bool)>,
     /// Same-block scalar `ICmp`/`FCmp` results fused directly into `Select`s in `cur_ir_bb`.
     pub fused_select_conds: FxHashSet<ValueId>,
     /// Live EFLAGS condition `(cond_v, cc)` and cached XMM FP compare masks in `cur_ir_bb`.
@@ -326,8 +326,8 @@ pub(super) struct LowerCtx<'a> {
     pub fp_cmp_mask_cache: FxHashMap<(ValueId, bool), VReg>,
     /// Same-block cache of signed power-of-2 bias-adjusted dividends `(lhs, size, k) -> adj`.
     pub sdiv_pow2_adj_cache: FxHashMap<(ValueId, GprSize, u32), VReg>,
-    /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)`.
-    pub folded_cmp_loads: FxHashSet<ValueId>,
+    /// Same-block single-use scalar `Load` results folded directly into an immediately following `ICmp(imm32)` or scalar FP op.
+    pub folded_cmp_loads: FxHashSet<ValueId>, pub folded_fp_loads: FxHashSet<ValueId>,
     /// Same-block single-use scalar `Load` (`i8`/`i16`/`i32`) results folded directly into `SExt(..., i64)` (`movsx`/`movsxd`).
     pub folded_sext_loads: FxHashSet<ValueId>,
     /// Same-block single-use `Trunc(..., i8|i16|i32)` results folded directly into an immediately following `Store`.
@@ -455,11 +455,11 @@ pub(crate) fn lower_function_with_cfg(
         returns_wide_avx,
         cur_ir_bb: BlockId::INVALID,
         cur_mblock: 0,
-        fused_branch_cc: None,
+        fused_branch_cc: None, fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None, fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
-        folded_cmp_loads: FxHashSet::default(),
+        folded_cmp_loads: FxHashSet::default(), folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
         folded_increments: FxHashSet::default(),
@@ -901,11 +901,11 @@ impl<'a> LowerCtx<'a> {
             self.vcode.blocks[started as usize].cold = self.cfg.blocks[mb as usize].cold;
             debug_assert_eq!(started, mb);
             self.cur_mblock = mb;
-            self.fused_branch_cc = None;
+            self.fused_branch_cc = None; self.fused_branch_cc_pair = None;
             self.fused_select_conds.clear();
             self.live_select_flags = None; self.fp_cmp_mask_cache.clear();
             self.sdiv_pow2_adj_cache.clear();
-            self.folded_cmp_loads.clear();
+            self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
             self.folded_increments.clear();
@@ -949,92 +949,16 @@ impl<'a> LowerCtx<'a> {
                 scalar::scalar_w3a::mark_fused_select_conds(self, &inst_ids);
                 simd_zext::mark_fused_simd_insts(self, &inst_ids);
                 let term_idx = inst_ids.len().saturating_sub(1);
-                let fused_branch_cond_pos =
-                    scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
+                let fused_branch_cond_pos = scalar::scalar_w3a::find_fusible_branch_cmp(self, &inst_ids, term_idx);
+                scalar::fp_select::mark_folded_fp_loads(self, &inst_ids, fused_branch_cond_pos);
                 // Sink pure live-out `Add/Sub(v, imm32)` increments past later same-block uses of `v`
-                // (when the block ends in an unconditional `Jump`) so `v` dies before the increment
-                // and `wz-regalloc` can coalesce `new_v` directly into `v`'s register.
-                let mut deferred_pure_inc: Vec<usize> = Vec::new();
-                if fused_branch_cond_pos.is_none()
-                    && !inst_ids.is_empty()
-                    && self.func.insts[inst_ids[term_idx].index()].op == Opcode::Jump
-                {
-                    let mut last_use_pos: FxHashMap<ValueId, usize> = FxHashMap::default();
-                    for (pos, &iid) in inst_ids.iter().enumerate() {
-                        let inst = self.func.insts[iid.index()];
-                        if inst.op == Opcode::Phi {
-                            continue;
-                        }
-                        match inst.op {
-                            Opcode::ConstInt
-                            | Opcode::ConstFloat
-                            | Opcode::ConstZero
-                            | Opcode::ConstUndef
-                            | Opcode::ConstPoison
-                            | Opcode::ConstVec
-                            | Opcode::Jump
-                            | Opcode::Unreachable
-                            | Opcode::Trap
-                            | Opcode::AddrOfSlot
-                            | Opcode::AddrOfGlobal
-                            | Opcode::LifetimeStart
-                            | Opcode::LifetimeEnd
-                            | Opcode::Fence
-                            | Opcode::LandingPad
-                            | Opcode::CatchSwitch
-                            | Opcode::CatchPad
-                            | Opcode::CleanupPad => {}
-                            Opcode::InlineAsm | Opcode::InlineAsmBr => {
-                                if let Some(asm) = self.func.aux_asm.get(inst.aux as usize) {
-                                    for op in &asm.operands {
-                                        match op {
-                                            AsmOperandKind::In { value, .. } => {
-                                                last_use_pos.insert(*value, pos);
-                                            }
-                                            AsmOperandKind::InOut { in_value, .. }
-                                            | AsmOperandKind::InLateOut { in_value, .. } => {
-                                                last_use_pos.insert(*in_value, pos);
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {
-                                for &w in self.func.inst_raw_operands(&inst) {
-                                    last_use_pos.insert(ValueId::new(w), pos);
-                                }
-                            }
-                        }
-                    }
-                    for (pos, &iid) in inst_ids.iter().enumerate().take(term_idx) {
-                        let inst = self.func.insts[iid.index()];
-                        if matches!(inst.op, Opcode::Add | Opcode::Sub)
-                            && inst.result.is_valid()
-                            && self.result_ty(inst) == TypeId::I64
-                            && !last_use_pos.contains_key(&inst.result)
-                        {
-                            let ops = self.func.inst_raw_operands(&inst);
-                            if ops.len() >= 2 {
-                                let lhs = ValueId::new(ops[0]);
-                                let rhs = ValueId::new(ops[1]);
-                                let is_imm = self.const_imm32(rhs, TypeId::I64).is_some()
-                                    || (inst.op == Opcode::Add
-                                        && self.const_imm32(lhs, TypeId::I64).is_some());
-                                let src = if self.const_imm32(rhs, TypeId::I64).is_some() {
-                                    lhs
-                                } else {
-                                    rhs
-                                };
-                                if is_imm
-                                    && last_use_pos.get(&src).copied().unwrap_or(0) > pos
-                                {
-                                    deferred_pure_inc.push(pos);
-                                }
-                            }
-                        }
-                    }
-                }
+                // (on `Jump` blocks and fused-`ICmp` `Branch` latches) so `v` dies before the increment.
+                let deferred_pure_inc = scalar::scalar_w3a::collect_deferred_pure_incs(
+                    self,
+                    &inst_ids,
+                    term_idx,
+                    fused_branch_cond_pos,
+                );
                 let is_pure_const_op = |op: Opcode| {
                     matches!(
                         op,
@@ -1215,7 +1139,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     if inst.result.is_valid()
                         && (self.fused_select_conds.contains(&inst.result)
-                            || self.folded_cmp_loads.contains(&inst.result)
+                            || self.folded_cmp_loads.contains(&inst.result) || self.folded_fp_loads.contains(&inst.result)
                             || self.folded_sext_loads.contains(&inst.result)
                             || self.folded_trunc_stores.contains(&inst.result)
                             || self.folded_increments.contains(&inst.result)
@@ -1606,6 +1530,10 @@ impl<'a> LowerCtx<'a> {
             )
         };
 
+        let many_gpr_loads = inst_ids[first_non_phi..term_idx].iter().filter(|id| {
+            let x = self.func.insts[id.index()];
+            x.op == Opcode::Load && x.result.is_valid() && self.result_ty(x).int_bits().is_some()
+        }).count() >= 12;
         let mut i = first_non_phi + 1;
         while i < term_idx {
             let load_inst = self.func.insts[inst_ids[i].index()];
@@ -1672,36 +1600,32 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            // Only curb load piling in blocks with >=12 integer loads (prevents GPR spills).
+            let skip_pile = many_gpr_loads
+                && (i.saturating_sub(barrier) > 10
+                    || (barrier > first_non_phi
+                        && self.func.insts[inst_ids[barrier - 1].index()].op == Opcode::Load));
             let mut shares_operand_with_passed = false;
-            for pos in barrier..i {
-                if hoist_mask[pos] {
-                    continue;
-                }
-                let p_inst = self.func.insts[inst_ids[pos].index()];
-                if has_value_operands(p_inst.op)
-                    && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
+            if !skip_pile {
+                for pos in barrier..i {
+                    if hoist_mask[pos] { continue; }
+                    let p_inst = self.func.insts[inst_ids[pos].index()];
+                    if has_value_operands(p_inst.op) && self.func.inst_raw_operands(&p_inst).iter().any(|&w| {
                         let v = ValueId::new(w);
                         needed_vals.contains(&v) && !hoisted_defs.contains(&v)
-                    })
-                {
-                    shares_operand_with_passed = true;
-                    break;
+                    }) {
+                        shares_operand_with_passed = true;
+                        break;
+                    }
                 }
             }
-
             if shares_operand_with_passed {
                 let mut hoisted = Vec::new();
                 let mut rest = Vec::new();
                 for pos in barrier..=i {
-                    if hoist_mask[pos] {
-                        hoisted.push(inst_ids[pos]);
-                    } else {
-                        rest.push(inst_ids[pos]);
-                    }
+                    if hoist_mask[pos] { hoisted.push(inst_ids[pos]); } else { rest.push(inst_ids[pos]); }
                 }
-                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) {
-                    inst_ids[dst] = id;
-                }
+                for (dst, id) in (barrier..).zip(hoisted.into_iter().chain(rest)) { inst_ids[dst] = id; }
             }
             i += 1;
         }
@@ -2905,16 +2829,21 @@ impl<'a> LowerCtx<'a> {
             }
             Opcode::FCmp => {
                 let ops = self.func.inst_raw_operands(&inst);
-                let lhs_ty = self.val_ty(ValueId::new(ops[0]));
-                if lhs_ty.is_vec() {
-                    return Ok(false);
-                }
+                if self.val_ty(ValueId::new(ops[0])).is_vec() { return Ok(false); }
                 if let Some(cc) = scalar::try_emit_scalar_fcmp_single_cc_flags(self, inst)? {
                     self.fused_branch_cc = Some(cc);
-                    Ok(true)
-                } else {
-                    Ok(false)
+                    return Ok(true);
                 }
+                if let Some(pair) = scalar::scalar_i1::try_emit_scalar_fcmp_two_cc_branch_flags(self, inst)? {
+                    self.fused_branch_cc_pair = Some(pair);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Opcode::Or | Opcode::And | Opcode::Xor | Opcode::Trunc => {
+                let Some(cc) = scalar::scalar_i1::try_emit_fused_i1_binop_branch_flags(self, inst)? else { return Ok(false); };
+                self.fused_branch_cc = Some(cc);
+                Ok(true)
             }
             _ => Ok(false),
         }

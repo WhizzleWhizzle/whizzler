@@ -205,13 +205,13 @@ fn file_print(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
     std::fs::symlink_metadata(path).ok().map(|meta| meta_print(&meta))
 }
 
-struct Ran {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct Ran {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
-fn spawn_true_compiler(call: &CcCall, extra: &[OsString]) -> std::io::Result<Ran> {
+pub(crate) fn spawn_true_compiler(call: &CcCall, extra: &[OsString]) -> std::io::Result<Ran> {
     let mut cmd = Command::new(&call.real);
     cmd.args(call.args.iter().chain(extra)).current_dir(&call.cwd);
     call.env.apply(&mut cmd);
@@ -1173,7 +1173,7 @@ pub(crate) fn drive_cached_with_line(
         extra.extend(["-MD".into(), "-MF".into(), path.clone().into_os_string()]);
     }
     let started = std::time::Instant::now();
-    let ran = match spawn_true_compiler(call, &extra) {
+    let ran = match super::metal_tscc::compile_miss(call, &ready, &extra, own_depfile.as_deref()) {
         Ok(ran) => ran,
         Err(e) => return CcOutcome::Passthrough(format!("cannot run the compiler: {e}")),
     };

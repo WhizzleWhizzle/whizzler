@@ -23,7 +23,7 @@ use super::{LowerCtx, PendingCarry, SehLowerMode, ValRep};
 #[path = "fp_select.rs"]
 pub(super) mod fp_select;
 #[path = "scalar_i1.rs"]
-mod scalar_i1;
+pub(super) mod scalar_i1;
 
 pub(super) fn lower_scalar_inst(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     match inst.op {
@@ -698,11 +698,10 @@ fn lower_int_binop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenErro
             _ => unreachable!(),
         }
     };
-    let alu_size = if size == GprSize::B8 && op == AluOp::Imul {
-        GprSize::B32
-    } else {
-        size
-    };
+    let alu_size = if size == GprSize::B8 && op == AluOp::Imul { GprSize::B32 } else { size };
+    let (lhs_v, rhs_v) = if matches!(inst.op, Opcode::Add | Opcode::Mul | Opcode::And | Opcode::Or | Opcode::Xor)
+        && ctx.const_imm32(rhs_v, ty).is_none() && ctx.const_imm32(lhs_v, ty).is_some()
+    { (rhs_v, lhs_v) } else { (lhs_v, rhs_v) };
 
     let lhs = ctx.val_reg(lhs_v)?;
     if inst.op == Opcode::Add && size == GprSize::B64 {
@@ -3048,18 +3047,11 @@ fn lower_icmp(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
     }
 
     let cc = emit_scalar_icmp_flags(ctx, inst)?;
-    ctx.vcode.push_inst(MKind::SetCc { cc }, &[def_any(dst)]);
+    scalar_i1::emit_icmp_setcc(ctx, inst, cc, dst);
     Ok(())
 }
 
-fn emit_select_single(
-    ctx: &mut LowerCtx<'_>,
-    cond_v: ValueId,
-    tv: VReg,
-    fv: VReg,
-    dst: VReg,
-    ty: TypeId,
-) -> Result<(), CodegenError> {
+fn emit_select_single(ctx: &mut LowerCtx<'_>, cond_v: ValueId, tv: VReg, fv: VReg, dst: VReg, ty: TypeId, tie_true: bool) -> Result<(), CodegenError> {
     if matches!(ty, TypeId::F32 | TypeId::F64) {
         return fp_select::emit_fp_select_single(ctx, cond_v, tv, fv, dst, ty == TypeId::F64);
     }
@@ -3119,13 +3111,8 @@ fn emit_select_single(
     }
 
     let cc = scalar_w3a::emit_select_cond_flags(ctx, cond_v)?;
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc,
-            size: GprSize::B64,
-        },
-        &[use_any(fv), use_any(tv), def_tied(dst, 0)],
-    );
+    let (cc, base, alt) = if tie_true { (cc.invert(), tv, fv) } else { (cc, fv, tv) };
+    ctx.vcode.push_inst(MKind::CmovCc { cc, size: GprSize::B64 }, &[use_any(base), use_any(alt), def_tied(dst, 0)]);
     Ok(())
 }
 
@@ -3164,21 +3151,21 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
             let (t0, t1, t2) = ctx.val_triple(t_val)?;
             let (f0, f1, f2) = ctx.val_triple(f_val)?;
             let (d0, d1, d2) = ctx.val_triple(inst.result)?;
-            emit_select_single(ctx, cond_v, t0, f0, d0, TypeId::I64)?;
-            emit_select_single(ctx, cond_v, t1, f1, d1, TypeId::I64)?;
-            emit_select_single(ctx, cond_v, t2, f2, d2, b)?;
+            emit_select_single(ctx, cond_v, t0, f0, d0, TypeId::I64, false)?;
+            emit_select_single(ctx, cond_v, t1, f1, d1, TypeId::I64, false)?;
+            emit_select_single(ctx, cond_v, t2, f2, d2, b, false)?;
         } else {
             let (t0, t1) = ctx.val_pair(t_val)?;
             let (f0, f1) = ctx.val_pair(f_val)?;
             let (d0, d1) = ctx.val_pair(inst.result)?;
-            emit_select_single(ctx, cond_v, t0, f0, d0, a)?;
-            emit_select_single(ctx, cond_v, t1, f1, d1, b)?;
+            emit_select_single(ctx, cond_v, t0, f0, d0, a, false)?;
+            emit_select_single(ctx, cond_v, t1, f1, d1, b, false)?;
         }
         return Ok(());
     }
 
-    if matches!(ty, TypeId::F32 | TypeId::F64)
-        && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?
+    if (matches!(ty, TypeId::F32 | TypeId::F64) && fp_select::try_lower_fp_select(ctx, cond_v, t_val, f_val, inst.result, ty == TypeId::F64)?)
+        || scalar_i1::try_lower_int_abs_select(ctx, cond_v, t_val, f_val, inst.result, ty)?
     {
         return Ok(());
     }
@@ -3247,7 +3234,8 @@ fn lower_select(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> 
     let tv = ctx.val_reg(t_val)?;
     let fv = ctx.val_reg(f_val)?;
     let dst = ctx.val_reg(inst.result)?;
-    emit_select_single(ctx, cond_v, tv, fv, dst, ty)
+    let tie_true = scalar_i1::should_tie_select_to_true_phi(ctx, t_val, f_val);
+    emit_select_single(ctx, cond_v, tv, fv, dst, ty, tie_true)
 }
 
 fn lower_trunc(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
@@ -4521,45 +4509,28 @@ fn lower_fp_to_int_sat(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), Codegen
 
     let raw = ctx.vcode.new_vreg(RegClass::Gpr64);
     emit_fp_to_int_core(ctx, src, double, dst_ty, signed, raw)?;
-
+    let c_max = ctx.materialize_const(GprSize::B64, max_i);
+    let c_zero = ctx.materialize_const(GprSize::B64, 0);
+    if signed && dst_ty == TypeId::I64 {
+        // `cvtt{ss,sd}2si r64` already returns `i64::MIN` for `src <= -2^63` and `-Inf`.
+        // One `ucomi src, 2^63` sets `CF=0,PF=0` for `src >= 2^63` and `CF=1,PF=1` for `NaN`.
+        let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
+        ctx.vcode.push_inst(MKind::UcomiImm { double, bits: max_f_bits }, &[use_any(src)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_max), def_tied(s1, 0)]);
+        ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s1), use_any(c_zero), def_tied(dst, 0)]);
+        return Ok(());
+    }
     let min_f = materialize_fp_const(ctx, double, min_f_bits);
     let max_f = materialize_fp_const(ctx, double, max_f_bits);
     let c_min = ctx.materialize_const(GprSize::B64, min_i);
-    let c_max = ctx.materialize_const(GprSize::B64, max_i);
-    let c_zero = ctx.materialize_const(GprSize::B64, 0);
-
-    // Clamp <= min -> min_i (swap: ucomi min_f, src; ae -> min_f >= src && ordered).
     let s1 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(raw), use_any(c_min), def_tied(s1, 0)],
-    );
-    // Clamp >= max -> max_i (`ucomi src, max_f; ae -> src >= max_f && ordered`).
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(min_f), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(raw), use_any(c_min), def_tied(s1, 0)]);
     let s2 = ctx.vcode.new_vreg(RegClass::Gpr64);
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::Ae,
-            size: GprSize::B64,
-        },
-        &[use_any(s1), use_any(c_max), def_tied(s2, 0)],
-    );
-    // Clamp NaN -> 0 (`ucomi src, src; p -> unordered`).
-    ctx.vcode
-        .push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
-    ctx.vcode.push_inst(
-        MKind::CmovCc {
-            cc: Cc::P,
-            size: GprSize::B64,
-        },
-        &[use_any(s2), use_any(c_zero), def_tied(dst, 0)],
-    );
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(max_f)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::Ae, size: GprSize::B64 }, &[use_any(s1), use_any(c_max), def_tied(s2, 0)]);
+    ctx.vcode.push_inst(MKind::Ucomi { double }, &[use_any(src), use_any(src)]);
+    ctx.vcode.push_inst(MKind::CmovCc { cc: Cc::P, size: GprSize::B64 }, &[use_any(s2), use_any(c_zero), def_tied(dst, 0)]);
     Ok(())
 }
 

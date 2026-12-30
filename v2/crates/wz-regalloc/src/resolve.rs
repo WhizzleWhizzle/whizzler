@@ -1426,9 +1426,7 @@ fn peephole_edits(
             if clob_cur < a.call_clobbers.len() && a.call_clobbers[clob_cur].0 == i {
                 let mask = a.call_clobbers[clob_cur].1;
                 for p in mask.iter() {
-                    for &q in &info.aliases[p.index()] {
-                        st.regs[q.index()] = None;
-                    }
+                    st.regs[p.index()] = None;
                 }
             }
             let plans = a.plans_of(i);

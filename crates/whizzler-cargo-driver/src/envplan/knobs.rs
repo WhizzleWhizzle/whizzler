@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use wz_runtime::conductor::env_registry::flag_is_on;
+use wz_runtime::conductor::env_registry::{default_on_flag_is_on, flag_is_on};
 
 use super::child::ConductorEnv;
 use super::names;
@@ -69,6 +69,9 @@ pub struct Knobs {
     pub cpu_sharing_off: bool,
     pub cc_off: bool,
     pub cc_builtin: bool,
+    pub cc_metal: bool,
+    pub cc_metal_explicit: bool,
+    pub cc_metal_bin: Option<PathBuf>,
     pub compile_std: bool,
     pub remap_off: bool,
     pub cold_incremental: bool,
@@ -119,6 +122,9 @@ impl Knobs {
             cpu_sharing_off: on(names::CPU_SHARING_OFF),
             cc_off: on(names::CC_OFF),
             cc_builtin: on(names::CC_BUILTIN),
+            cc_metal: default_on_flag_is_on(env.get(names::CC_METAL)),
+            cc_metal_explicit: on(names::CC_METAL),
+            cc_metal_bin: path(names::CC_METAL_BIN),
             compile_std: on(names::COMPILE_STD),
             remap_off: on(names::REMAP_OFF),
             cold_incremental: on(names::COLD_INCREMENTAL),

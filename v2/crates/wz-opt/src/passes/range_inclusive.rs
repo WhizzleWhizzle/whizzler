@@ -246,7 +246,7 @@ impl DomFactTable {
                     ICmpPred::Ult => {
                         self.record_ub(lhs, gbb, rhs, false);
                         if let Some((base, k_hi)) = non_wrapping_base_offset(func, lhs, w)
-                            && k_hi >= 1
+                            && (k_hi >= 1 || shl_alignment_shift(func, base, w).is_some())
                         {
                             self.offset_ub_guards
                                 .entry((base, rhs))
@@ -258,7 +258,7 @@ impl DomFactTable {
                     ICmpPred::Ugt => {
                         self.record_ub(rhs, gbb, lhs, false);
                         if let Some((base, k_hi)) = non_wrapping_base_offset(func, rhs, w)
-                            && k_hi >= 1
+                            && (k_hi >= 1 || shl_alignment_shift(func, base, w).is_some())
                         {
                             self.offset_ub_guards
                                 .entry((base, lhs))
@@ -918,15 +918,68 @@ fn prove_ult(
 
     // Rule 5: Dominated non-wrapping sibling-offset check `base + k_hi <u y => base + k_lo <u y`
     // for `0 <= k_lo <= k_hi` (e.g. `sorted[s + 7]` dominating `sorted[s + 4..6]` where `s = j << 3`).
+    // Rule 6: Aligned-stride sibling check `base = v << s` with `y % (1 << s) == 0`: any
+    // dominating `base + k_prev <u y` implies `base <= y - (1 << s)`, so `base + k_lo <u y`
+    // holds for every `0 <= k_lo < (1 << s)` (e.g. `a[4*j] < 384 => a[4*j+1..3] < 384`).
     if let Some((base, k_lo)) = non_wrapping_base_offset(func, x, width)
         && let Some(guards) = facts.offset_ub_guards.get(&(base, y))
-        && guards
+    {
+        if guards
             .iter()
             .any(|&(gbb, k_hi)| k_lo <= k_hi && dom.dominates(gbb, bb))
-    {
-        return true;
+        {
+            return true;
+        }
+        if let Some(s) = shl_alignment_shift(func, base, width)
+            && k_lo < (1u128 << s)
+            && known_trailing_zeros(func, y, width) >= s
+            && guards.iter().any(|&(gbb, _)| dom.dominates(gbb, bb))
+        {
+            return true;
+        }
     }
     false
+}
+
+/// If `v` is provably a multiple of `1 << s` (`1 <= s < width`) via `Shl(_, s)` or `Mul(_, c)`, returns `Some(s)`.
+fn shl_alignment_shift(func: &Function, v: ValueId, width: u8) -> Option<u32> {
+    let m = func.value_meta(v)?;
+    if m.flags.contains(ValueFlags::IS_PARAM) {
+        return None;
+    }
+    let inst = func.insts[m.def as usize];
+    let ops = func.inst_raw_operands(&inst);
+    if ops.len() < 2 {
+        return None;
+    }
+    match inst.op {
+        Opcode::Shl => {
+            let (s, _) = const_int_of(func, ValueId::new(ops[1]))?;
+            (s > 0 && s < u128::from(width)).then_some(s as u32)
+        }
+        Opcode::Mul => {
+            let c = const_int_of(func, ValueId::new(ops[1]))
+                .or_else(|| const_int_of(func, ValueId::new(ops[0])))?
+                .0
+                & mask_bits(width);
+            let tz = c.trailing_zeros();
+            (c != 0 && tz > 0 && tz < u32::from(width)).then_some(tz)
+        }
+        _ => None,
+    }
+}
+
+/// Returns a guaranteed lower bound on the trailing zero bits of `v` (0 if unknown or zero).
+fn known_trailing_zeros(func: &Function, v: ValueId, width: u8) -> u32 {
+    if let Some((c, _)) = const_int_of(func, v) {
+        let masked = c & mask_bits(width);
+        return if masked == 0 {
+            0
+        } else {
+            masked.trailing_zeros().min(u32::from(width))
+        };
+    }
+    shl_alignment_shift(func, v, width).unwrap_or(0)
 }
 
 /// Returns a guaranteed upper bound on unsigned value `v` (at `width` bits) if provably `< u_max`.
@@ -991,20 +1044,9 @@ fn non_wrapping_base_offset(func: &Function, v: ValueId, width: u8) -> Option<(V
             let nuw_ok = inst.op == Opcode::Add && inst.flags.contains(InstFlags::NUW);
             let max_ok = static_unsigned_max(func, base, width)
                 .is_some_and(|bmax| bmax.checked_add(k).is_some_and(|sum| sum <= umax));
-            // `Shl(x, s) | k` with `k < (1 << s)` has disjoint bits, so `| k == + k` and never wraps.
-            let shl_or_ok = if let Some(bm) = func.value_meta(base)
-                && !bm.flags.contains(ValueFlags::IS_PARAM)
-            {
-                let binst = func.insts[bm.def as usize];
-                let bops = func.inst_raw_operands(&binst);
-                binst.op == Opcode::Shl
-                    && bops.len() >= 2
-                    && const_int_of(func, ValueId::new(bops[1])).is_some_and(|(s, _)| {
-                        s > 0 && s < u128::from(width) && k < (1u128 << (s as u32))
-                    })
-            } else {
-                false
-            };
+            // `Shl(x, s) | k` (or `+ k`) with `k < (1 << s)` has disjoint bits and never wraps.
+            let shl_or_ok = shl_alignment_shift(func, base, width)
+                .is_some_and(|s| k < (1u128 << s));
             if nuw_ok || max_ok || shl_or_ok {
                 return Some((base, k));
             }
@@ -1641,6 +1683,94 @@ mod tests {
         assert_eq!(
             icmps, 3,
             "s+4 < len and s+5 < len must fold away under dominating s+7 < len (leaving ok7, gt, more)"
+        );
+    }
+
+    #[test]
+    fn eliminates_aligned_stride_sibling_bounds_checks() {
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let panic_fn = mb.declare_extern(
+            "panic_bounds",
+            Signature::new(vec![TypeId::I64, TypeId::I64], vec![], CallingConv::C),
+        );
+        let fid = mb.declare_function(
+            "stride4",
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let tbl = fb.param(0);
+            let n = fb.param(1);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let b1 = fb.create_block();
+            let b2 = fb.create_block();
+            let b3 = fb.create_block();
+            let latch = fb.create_block();
+            let done = fb.create_block();
+            let panic_bb = fb.create_block();
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c2 = fb.const_int(TypeId::I64, 2);
+            let c3 = fb.const_int(TypeId::I64, 3);
+            let c384 = fb.const_int(TypeId::I64, 384);
+            let c383 = fb.const_int(TypeId::I64, 383);
+            fb.jump(hdr);
+            fb.switch_to_block(hdr);
+            let (k_id, k) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let (acc_id, acc) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let off = fb.binop(Opcode::Shl, InstFlags::NONE, k, c3);
+            let p = fb.ptr_offset(tbl, off);
+            let idx = fb.load(p, TypeId::I64, 8);
+            let base = fb.binop(Opcode::Shl, InstFlags::NONE, idx, c2);
+            let ok0 = fb.icmp(ICmpPred::Ult, base, c384);
+            fb.branch(ok0, b1, panic_bb);
+            fb.switch_to_block(b1);
+            let i1 = fb.add(base, c1);
+            let ok1 = fb.icmp(ICmpPred::Ult, i1, c384);
+            fb.branch(ok1, b2, panic_bb);
+            fb.switch_to_block(b2);
+            let i3 = fb.add(base, c3);
+            let ok3 = fb.icmp(ICmpPred::Ult, i3, c384);
+            fb.branch(ok3, b3, panic_bb);
+            fb.switch_to_block(b3);
+            let ok_unaligned = fb.icmp(ICmpPred::Ult, i3, c383);
+            fb.branch(ok_unaligned, latch, panic_bb);
+            fb.switch_to_block(latch);
+            let acc2 = fb.add(acc, i3);
+            let k2 = fb.add(k, c1);
+            fb.add_phi_incoming(k_id, latch, k2);
+            fb.add_phi_incoming(acc_id, latch, acc2);
+            let more = fb.icmp(ICmpPred::Slt, k2, n);
+            fb.branch(more, hdr, done);
+            fb.switch_to_block(done);
+            fb.ret(&[acc2]);
+            fb.switch_to_block(panic_bb);
+            fb.call(panic_fn, &[base, c384], TypeId::VOID, None, None);
+            fb.unreachable();
+            fb.finish();
+        }
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_function_pass(RangeInclusiveOptPass);
+        pipe.add_function_pass(SccpPass);
+        pipe.add_function_pass(CfgSimplifyPass);
+        pipe.add_function_pass(DseAdcePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.functions.iter().find(|f| f.id == fid).unwrap();
+        let icmps = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .filter(|&iid| f.insts[iid.index()].op == Opcode::ICmp)
+            .count();
+        assert_eq!(
+            icmps, 3,
+            "base+1 < 384 and base+3 < 384 must fold away, leaving ok0, ok_unaligned, and loop exit cmp"
         );
     }
 }

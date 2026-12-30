@@ -446,7 +446,7 @@ fn emit_sweep(f: &mut Function, p: Plan) {
     let start = before(f, iter, Opcode::Phi, I, &[step.raw(), zero.raw()], 0);
     let limit = before(f, iter, Opcode::Add, I, &[start.raw(), width.raw()], 0);
     let col = before(f, more, Opcode::Phi, I, &[row.raw(), start.raw()], 0);
-    body(f, &p.grid, guard, more, col, 1, &remap);
+    body(f, &p.grid, guard, more, col, 1, &remap, V);
     let mut backedge = |from, pos, iv: ValueId, delta: ValueId, to: ValueId, t| {
         let next = before(f, pos, Opcode::Add, t, &[iv.raw(), delta.raw()], 0);
         add_edge(f, iv, from, next);

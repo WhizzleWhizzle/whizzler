@@ -1956,19 +1956,18 @@ fn alias_decomposed_inner(
                 AliasResult::MayAlias
             }
         }
-        // Distinct fresh heap allocations cannot simultaneously alias live objects,
-        // nor can a local heap allocation alias a stack slot, global, or incoming parameter.
+        // Fresh heap allocations & 1-slot loop-cached heap Phis: disjoint from distinct allocs,
+        // stack slots, globals, and incoming params.
         (BaseObj::HeapAlloc(_), BaseObj::HeapAlloc(_))
-        | (
-            BaseObj::HeapAlloc(_),
-            BaseObj::Slot(_) | BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_),
-        )
-        | (
-            BaseObj::Slot(_) | BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_),
-            BaseObj::HeapAlloc(_),
-        ) => AliasResult::NoAlias,
-        (BaseObj::HeapAlloc(_), BaseObj::Value(_))
-        | (BaseObj::Value(_), BaseObj::HeapAlloc(_)) => AliasResult::MayAlias,
+        | (BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _), BaseObj::Slot(_) | BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_))
+        | (BaseObj::Slot(_) | BaseObj::GlobalData(_) | BaseObj::GlobalFunc(_) | BaseObj::Param(_), BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _)) => AliasResult::NoAlias,
+        (BaseObj::HeapCache(a1, _), BaseObj::HeapCache(a2, _))
+        | (BaseObj::HeapAlloc(a1), BaseObj::HeapCache(a2, _))
+        | (BaseObj::HeapCache(a1, _), BaseObj::HeapAlloc(a2)) => {
+            if a1 != a2 { AliasResult::NoAlias } else { AliasResult::MayAlias }
+        }
+        (BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _), BaseObj::Value(_))
+        | (BaseObj::Value(_), BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _)) => AliasResult::MayAlias,
         // A `NO_ALIAS` parameter that is never stored into memory or captured inside `func`
         // cannot alias a pointer loaded directly from memory (`Load` / `AtomicLoad`);
         // `Select`, `Phi`, `Call`, `IntToPtr`, and depth-truncated chains remain `MayAlias`.
@@ -2429,6 +2428,7 @@ pub(crate) enum BaseObj {
     GlobalFunc(FuncId),
     Param(u32),
     HeapAlloc(InstId),
+    HeapCache(InstId, ValueId),
     Value(ValueId),
 }
 
@@ -2551,22 +2551,19 @@ pub(crate) fn decompose_ptr(
                 if let Some(m) = module
                     && let Some(cd) = func.aux_calls.get(inst.aux as usize)
                     && let CallTarget::Direct(callee) = cd.target
-                    && matches!(
-                        classify_callee_allocator(m, callee),
-                        Some(
-                            AllocatorKind::Alloc
-                                | AllocatorKind::AllocZeroed
-                                | AllocatorKind::Realloc
-                        )
-                    )
+                    && matches!(classify_callee_allocator(m, callee), Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed | AllocatorKind::Realloc))
                 {
                     exact_terms &= normalize_terms(&mut terms);
-                    return PtrDecomp {
-                        base: BaseObj::HeapAlloc(InstId::new(meta.def)),
-                        const_off,
-                        terms,
-                        exact_terms,
-                    };
+                    return PtrDecomp { base: BaseObj::HeapAlloc(InstId::new(meta.def)), const_off, terms, exact_terms };
+                }
+                break;
+            }
+            Opcode::Phi => {
+                if let Some(m) = module
+                    && let Some(alloc_id) = crate::analysis::alias_scope::unique_heap_cache_alloc(func, m, ptr)
+                {
+                    exact_terms &= normalize_terms(&mut terms);
+                    return PtrDecomp { base: BaseObj::HeapCache(alloc_id, ptr), const_off, terms, exact_terms };
                 }
                 break;
             }

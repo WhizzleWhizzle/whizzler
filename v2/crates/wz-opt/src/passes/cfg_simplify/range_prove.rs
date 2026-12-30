@@ -445,6 +445,7 @@ struct DiffProver<'a> {
     dom: &'a DomTree,
     edges: FxHashMap<ValueId, Vec<DiffEdge>>,
     nonzero: FxHashMap<ValueId, Vec<NonZeroGuard>>,
+    const_hi: FxHashMap<ValueId, Vec<(BlockId, u128)>>,
     ceil_shrs: FxHashMap<ValueId, (ValueId, u8)>,
 }
 
@@ -455,6 +456,7 @@ impl<'a> DiffProver<'a> {
             dom,
             edges: FxHashMap::default(),
             nonzero: FxHashMap::default(),
+            const_hi: FxHashMap::default(),
             ceil_shrs: FxHashMap::default(),
         }
     }
@@ -525,6 +527,30 @@ impl<'a> DiffProver<'a> {
         if is_nonneg_nonzero {
             self.add_nonzero(val, gbb, false);
         }
+        let hi_opt = match pred {
+            ICmpPred::Ult if c > 0 => Some(c - 1),
+            ICmpPred::Ule => Some(c),
+            ICmpPred::Eq => Some(c),
+            _ => None,
+        };
+        if let Some(hi) = hi_opt {
+            let list = self.const_hi.entry(val).or_default();
+            if list.len() < 8 {
+                list.push((gbb, hi));
+            }
+        }
+    }
+
+    fn dom_const_hi(&self, v: ValueId, bb: BlockId) -> Option<u128> {
+        let mut best: Option<u128> = self.func.value_range(v).map(|vr| vr.hi);
+        if let Some(entries) = self.const_hi.get(&v) {
+            for &(gbb, hi) in entries {
+                if self.dom.dominates(gbb, bb) {
+                    best = Some(best.map_or(hi, |cur| cur.min(hi)));
+                }
+            }
+        }
+        best
     }
 
     fn is_nonzero(&self, v: ValueId, bb: BlockId) -> bool {
@@ -754,7 +780,37 @@ impl<'a> DiffProver<'a> {
                 }
                 return None;
             }
-            (Some(_), _) | (_, Some(_)) => return None,
+            (None, Some((c, _))) => {
+                // Non-underflowing variable subtraction `Sub(a, b)` against constant `c`:
+                // if `b <=u a` and `u(a) <= hi`, then `u(a - b) <= hi` (and `< hi` if `b != 0`).
+                if let Some(sinst) = def_inst(self.func, lhs)
+                    && sinst.op == Opcode::Sub
+                {
+                    let sops = self.func.inst_raw_operands(sinst);
+                    if sops.len() >= 2 {
+                        let (a, b) = (ValueId::new(sops[0]), ValueId::new(sops[1]));
+                        if const_int_of(self.func, b).is_none()
+                            && (sinst.flags.contains(InstFlags::NUW)
+                                || self.bfs_diff(b, a, bb).is_some_and(|d| d <= 0))
+                            && let Some(hi) = self.dom_const_hi(a, bb)
+                        {
+                            let eff_hi = if self.is_nonzero(b, bb) { hi.saturating_sub(1) } else { hi };
+                            return match pred {
+                                ICmpPred::Ult if eff_hi < c => Some(true),
+                                ICmpPred::Ule if eff_hi <= c => Some(true),
+                                ICmpPred::Ugt if eff_hi <= c => Some(false),
+                                ICmpPred::Uge if eff_hi < c => Some(false),
+                                _ => None,
+                            };
+                        }
+                    }
+                }
+                return None;
+            }
+            (Some(_), None) => {
+                return self.eval_icmp(rhs, lhs, super::swap_pred(pred), w, bb);
+            }
+            (Some(_), Some(_)) => return None,
             (None, None) => {}
         }
 
@@ -866,12 +922,8 @@ impl<'a> DiffProver<'a> {
                 if let Some((1, _)) = const_int_of(self.func, b) {
                     return self.is_nonzero(a, bb);
                 }
-                if const_int_of(self.func, b).is_none()
+                const_int_of(self.func, b).is_none()
                     && self.prove_diff_goal(b, a, bb, w, 0).is_some()
-                {
-                    return true;
-                }
-                false
             }
             _ => false,
         }
@@ -918,6 +970,136 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
             let res = inst.result;
             let ops = func.inst_raw_operands(&inst);
             match inst.op {
+                Opcode::Phi if ops.len() == 4 => {
+                    // Counted unit-step loop induction `iv = Phi(pre: start, latch: iv + 1)`
+                    // bounded strictly below a non-negative constant `C <= 2^(w-1) - 1`:
+                    // whenever a dominating guard proves `iv <u N` (`N <= 2^(w-1)`), iteration 0
+                    // already ruled out `start < 0` or `start >= N`, so `0 <= start <= iv < C`
+                    // (hence `start <=u iv` and `u(iv - start) <= u(iv) < N`).
+                    let p0 = BlockId::new(ops[0]);
+                    let v0 = ValueId::new(ops[1]);
+                    let p1 = BlockId::new(ops[2]);
+                    let v1 = ValueId::new(ops[3]);
+                    let (start, latch_bb, step_v) = if match_add_small_const(func, v1, w)
+                        .is_some_and(|(x, c, _)| x == res && c == 1)
+                        && dom.dominates(bb, p1)
+                        && !dom.dominates(bb, p0)
+                    {
+                        (v0, p1, v1)
+                    } else if match_add_small_const(func, v0, w)
+                        .is_some_and(|(x, c, _)| x == res && c == 1)
+                        && dom.dominates(bb, p0)
+                        && !dom.dominates(bb, p1)
+                    {
+                        (v1, p0, v0)
+                    } else {
+                        continue;
+                    };
+                    let sign_bit = 1u128 << (w - 1);
+                    let mut bounded_nonneg = false;
+                    // Check latch backedge (`step_v <s/u C`) or header guard (`iv <s/u C`).
+                    for (cand_bb, cand_v) in [(latch_bb, step_v), (bb, res)] {
+                        let t_id = func.blocks[cand_bb.index()].last_inst;
+                        if t_id.is_invalid() {
+                            continue;
+                        }
+                        let t = func.insts[t_id.index()];
+                        if t.op != Opcode::Branch {
+                            continue;
+                        }
+                        let tops = func.inst_raw_operands(&t);
+                        if tops.len() < 3 || tops[1] == tops[2] {
+                            continue;
+                        }
+                        let (t_bb, f_bb) = (BlockId::new(tops[1]), BlockId::new(tops[2]));
+                        let (cond_val, inv) = unwrap_bool_neg(func, ValueId::new(tops[0]));
+                        let Some(cinst) = def_inst(func, cond_val) else {
+                            continue;
+                        };
+                        let Some((cl, cr, raw_p, cw)) = extract_int_icmp(func, cinst) else {
+                            continue;
+                        };
+                        if cw != w {
+                            continue;
+                        }
+                        let back_on_true = if cand_bb == latch_bb {
+                            t_bb == bb && f_bb != bb
+                        } else {
+                            dom.dominates(t_bb, latch_bb) && !dom.dominates(f_bb, latch_bb)
+                        };
+                        let back_on_false = if cand_bb == latch_bb {
+                            f_bb == bb && t_bb != bb
+                        } else {
+                            dom.dominates(f_bb, latch_bb) && !dom.dominates(t_bb, latch_bb)
+                        };
+                        if !back_on_true && !back_on_false {
+                            continue;
+                        }
+                        let mut p = if inv { invert_pred(raw_p) } else { raw_p };
+                        if back_on_false {
+                            p = invert_pred(p);
+                        }
+                        let ok = match (cl == cand_v, cr == cand_v) {
+                            (true, false) => const_int_of(func, cr).is_some_and(|(k, _)| match p {
+                                ICmpPred::Slt | ICmpPred::Ult => k > 0 && k < sign_bit,
+                                ICmpPred::Sle | ICmpPred::Ule => k + 1 < sign_bit,
+                                _ => false,
+                            }),
+                            (false, true) => const_int_of(func, cl).is_some_and(|(k, _)| match p {
+                                ICmpPred::Sgt | ICmpPred::Ugt => k > 0 && k < sign_bit,
+                                ICmpPred::Sge | ICmpPred::Uge => k + 1 < sign_bit,
+                                _ => false,
+                            }),
+                            _ => false,
+                        };
+                        if ok {
+                            bounded_nonneg = true;
+                            break;
+                        }
+                    }
+                    if bounded_nonneg {
+                        // Look for a dominating `iv <u N` (`N <= sign_bit`) guard in `bb` (checked
+                        // unconditionally on every iteration, including iteration 0 where `iv == start`).
+                        let t_id = func.blocks[bb.index()].last_inst;
+                        if t_id.is_valid() {
+                            let t = func.insts[t_id.index()];
+                            if t.op == Opcode::Branch {
+                                let tops = func.inst_raw_operands(&t);
+                                if tops.len() >= 3 && tops[1] != tops[2] {
+                                    let (t_bb, f_bb) = (BlockId::new(tops[1]), BlockId::new(tops[2]));
+                                    let (cv, inv) = unwrap_bool_neg(func, ValueId::new(tops[0]));
+                                    if let Some(ci) = def_inst(func, cv)
+                                        && let Some((cl, cr, rp, cw)) = extract_int_icmp(func, ci)
+                                        && cw == w
+                                    {
+                                        let p = if inv { invert_pred(rp) } else { rp };
+                                        for (succ_bb, eff_p) in [(t_bb, p), (f_bb, invert_pred(p))] {
+                                            if succ_bb != bb
+                                                && cfg.preds(succ_bb) == [bb]
+                                                && dom.dominates(succ_bb, latch_bb)
+                                            {
+                                                let lt_sign = (cl == res
+                                                    && const_int_of(func, cr).is_some_and(|(k, _)| {
+                                                        matches!(eff_p, ICmpPred::Ult) && k <= sign_bit
+                                                            || matches!(eff_p, ICmpPred::Ule) && k < sign_bit
+                                                    }))
+                                                    || (cr == res
+                                                        && const_int_of(func, cl).is_some_and(|(k, _)| {
+                                                            matches!(eff_p, ICmpPred::Ugt) && k <= sign_bit
+                                                                || matches!(eff_p, ICmpPred::Uge) && k < sign_bit
+                                                        }));
+                                                if lt_sign {
+                                                    // At `succ_bb`, `0 <= start <= iv < N` (so `start <=u iv`).
+                                                    prover.add_edge(start, res, 0, succ_bb, None);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 Opcode::And if ops.len() >= 2 => {
                     let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                     prover.add_edge(res, a, 0, entry_bb, None);
@@ -1410,6 +1592,73 @@ mod tests {
         }
         let mut module = mb.finish();
         run_cfg_simplify(&mut module, target);
+        assert_eq!(count_traps(&module.functions[0]), 1);
+    }
+
+    #[test]
+    fn eliminates_monotonic_unit_iv_sub_start_bounds_check() {
+        // Models `coin_change`: `for j in coin..=8192 { check j <u 8193; check (j - coin) <u 8193; }`.
+        // The second check `(j - coin) <u 8193` must be eliminated because `coin <=u j` and `j <=u 8192`.
+        let target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "coin_change_bce",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let coin = fb.param(0);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let ok1 = fb.create_block();
+            let ok2 = fb.create_block();
+            let trap1 = fb.create_block();
+            let trap2 = fb.create_block();
+            let exit = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let c0 = fb.const_int(TypeId::I64, 0);
+            let c1 = fb.const_int(TypeId::I64, 1);
+            let c8193 = fb.const_int(TypeId::I64, 8193);
+            let enter = fb.icmp(ICmpPred::Slt, coin, c8193);
+            fb.branch(enter, hdr, exit);
+
+            fb.switch_to_block(hdr);
+            let (j_phi, j) = fb.phi(TypeId::I64, &[(entry, coin)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(entry, c0)]);
+            let in_j = fb.icmp(ICmpPred::Ult, j, c8193);
+            fb.branch(in_j, ok1, trap1);
+
+            fb.switch_to_block(ok1);
+            let sub = fb.sub(j, coin);
+            let in_sub = fb.icmp(ICmpPred::Ult, sub, c8193);
+            fb.branch(in_sub, ok2, trap2);
+
+            fb.switch_to_block(ok2);
+            let acc_n = fb.add(acc, sub);
+            let j_n = fb.add(j, c1);
+            fb.add_phi_incoming(j_phi, ok2, j_n);
+            fb.add_phi_incoming(acc_phi, ok2, acc_n);
+            let more = fb.icmp(ICmpPred::Slt, j_n, c8193);
+            fb.branch(more, hdr, exit);
+
+            fb.switch_to_block(trap1);
+            fb.trap(wz_ir::TrapCode::BoundsCheck);
+
+            fb.switch_to_block(trap2);
+            fb.trap(wz_ir::TrapCode::BoundsCheck);
+
+            fb.switch_to_block(exit);
+            let (_, res) = fb.phi(TypeId::I64, &[(entry, c0), (ok2, acc_n)]);
+            fb.ret(&[res]);
+            fb.finish();
+        }
+        let mut module = mb.finish();
+        assert_eq!(count_traps(&module.functions[0]), 2);
+        run_cfg_simplify(&mut module, target);
+        // `in_sub` (`(j - coin) <u 8193`) must fold away, leaving at most 1 trap (`in_j`, if coin < 0).
         assert_eq!(count_traps(&module.functions[0]), 1);
     }
 }

@@ -79,11 +79,22 @@ pub(super) fn parse_x86_clobbers(
                     }
                 } else if let Some((p, _)) = parse_vec_name(other, ctx)? {
                     clobber_set.insert(p);
-                    if is_early
-                        && let Some((vr, _)) = vec_reg_of(p)
+                    if let Some((vr, _)) = vec_reg_of(p)
                         && vr.enc() < 32
                     {
-                        early_clobber_vec_banks |= 1u32 << vr.enc();
+                        let n = vr.enc();
+                        if n < 16 || (ctx.features.supports_avx512() && ctx.features.avx512vl) {
+                            clobber_set.insert(crate::regs::preg_xmm(n));
+                            if ctx.features.supports_avx() {
+                                clobber_set.insert(crate::regs::preg_ymm(n));
+                            }
+                        }
+                        if ctx.features.supports_avx512() {
+                            clobber_set.insert(crate::regs::preg_zmm(n));
+                        }
+                        if is_early {
+                            early_clobber_vec_banks |= 1u32 << n;
+                        }
                     }
                 } else if let Some(k) = parse_kreg_name(other) {
                     if ctx.features.supports_avx512() && k.enc() != 0 {

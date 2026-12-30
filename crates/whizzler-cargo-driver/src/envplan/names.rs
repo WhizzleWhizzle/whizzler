@@ -31,6 +31,8 @@ pub const CPU_FRONTEND: &str = "WHIZZLER_CPU_FRONTEND";
 pub const CPU_SHARING_OFF: &str = "WHIZZLER_CPU_SHARING_OFF";
 pub const CC_OFF: &str = "WHIZZLER_CC_OFF";
 pub const CC_BUILTIN: &str = "WHIZZLER_CC_BUILTIN";
+pub const CC_METAL: &str = "WHIZZLER_CC_METAL";
+pub const CC_METAL_BIN: &str = "WHIZZLER_CC_METAL_BIN";
 pub const COMPILE_STD: &str = "WHIZZLER_COMPILE_STD";
 pub const REMAP_OFF: &str = "WHIZZLER_REMAP_OFF";
 pub const COLD_INCREMENTAL: &str = "WHIZZLER_COLD_INCREMENTAL";
@@ -100,6 +102,10 @@ pub const CC_DEVDIR: &str = "__WHIZZLER_CC_DEVDIR";
 pub const CC_CCACHE: &str = "__WHIZZLER_CC_CCACHE";
 /// Part C (internal): absolute path to the `whizzler` driver binary for the thin `whizzler-cc` launcher.
 pub const CC_DRIVER: &str = "__WHIZZLER_CC_DRIVER";
+/// Part C (internal): `AF_UNIX` socket path of the resident Apple Silicon `metal-tscc` daemon.
+pub const CC_METAL_SOCK: &str = "__WHIZZLER_CC_METAL_SOCK";
+/// Part C (internal): resolved absolute path to the `metal-tscc` binary.
+pub const CC_METAL_EXE: &str = "__WHIZZLER_CC_METAL_EXE";
 /// Part C (internal): the executable's own crate was compiled without Cargo incremental,
 /// so its snapshot comes from a cold link (§3.10 "rebuild after a dependency fast patch").
 pub const SPLICE_COLD: &str = "__WHIZZLER_SPLICE_COLD";
