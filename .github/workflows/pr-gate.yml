@@ -61,7 +61,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
@@ -145,7 +145,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
@@ -286,7 +286,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
@@ -403,7 +403,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
@@ -516,7 +516,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib

@@ -199,6 +199,44 @@ fn help_env_and_depot_help_expose_new_knobs_and_subcommands() {
 }
 
 #[cfg(unix)]
+fn find_compiled_rlib(target_debug: &Path, crate_name: &str) -> Option<PathBuf> {
+    let prefix = format!("lib{crate_name}-");
+    let matches_rlib = |path: &Path| {
+        path.extension().and_then(|e| e.to_str()) == Some("rlib")
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix))
+    };
+    let deps = target_debug.join("deps");
+    if let Ok(entries) = std::fs::read_dir(&deps)
+        && let Some(found) = entries
+            .flatten()
+            .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_file()))
+            .map(|e| e.path())
+            .find(|p| matches_rlib(p))
+    {
+        return Some(found);
+    }
+    // Cargo 1.101+ build-dir layout places per-unit rustc outputs under
+    // `target/<profile>/build/<crate>/<hash>/out/lib<crate>-<hash>.rlib`.
+    let mut stack = vec![target_debug.join("build")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && path.parent().and_then(|p| p.file_name()) == Some(OsStr::new("out"))
+                && matches_rlib(&path)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 #[test]
 fn real_rebuild_unlinks_readonly_hardlinked_rlib_without_mutating_shared_blob() {
     use std::os::unix::fs::PermissionsExt;
@@ -225,14 +263,11 @@ fn real_rebuild_unlinks_readonly_hardlinked_rlib_without_mutating_shared_blob() 
     let first = run_build();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
 
-    // Locate the compiled `.rlib`, hard-link it to a simulated bare blob, and chmod 0o444.
-    let deps = proj.join("target/debug/deps");
-    let rlib = std::fs::read_dir(&deps)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("rlib"))
-        .expect("compiled .rlib in target/debug/deps");
+    // Locate the compiled `.rlib` across both Cargo's legacy `deps/` layout and
+    // Cargo 1.101+'s `build/<crate>/<hash>/out/` layout, hard-link it to a
+    // simulated bare blob, and chmod 0o444.
+    let rlib = find_compiled_rlib(&proj.join("target/debug"), "crate_ro")
+        .expect("compiled .rlib in target/debug/deps or target/debug/build");
     let orig_bytes = std::fs::read(&rlib).unwrap();
     let shared_blob = sb.root.join("simulated-bare-blob");
     std::fs::hard_link(&rlib, &shared_blob).unwrap();

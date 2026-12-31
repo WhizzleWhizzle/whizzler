@@ -3,7 +3,7 @@
 //! linked `__TEXT,__unwind_info` v1 record decoding.
 
 use super::{
-    ARM64_NOP, ObjFunc, TextSlot, cstr_at, cstr_from_fixed, read_le_u32, read_le_u64,
+    ARM64_NOP, ObjFunc, TextSlot, cstr_from_fixed, read_le_u32, read_le_u64,
 };
 use crate::eh_frame::{
     ParsedCie, ParsedEhFrame, ParsedFde, decode_fde_pc_begin_vaddr, parse_eh_frame,
@@ -158,11 +158,10 @@ fn parse_raw_macho_obj(buf: &[u8]) -> Result<(Vec<RawSect>, Vec<RawSym>), String
     for i in 0..nsyms {
         let off = symoff + i * 16;
         let n_strx = read_le_u32(buf, off)? as usize;
-        let name = if n_strx < strsize {
-            cstr_at(buf, stroff + n_strx).to_string()
-        } else {
-            String::new()
-        };
+        let name = super::tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+            .to_string();
         syms.push(RawSym {
             name,
             n_type: buf[off + 4],

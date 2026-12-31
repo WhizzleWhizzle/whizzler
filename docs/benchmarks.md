@@ -2,6 +2,20 @@
 
 Every number behind the [README](../README.md). Each section states its hardware, toolchain, baseline status, and method.
 
+## Working tree · Apple M4 Pro · 2026-12-31
+
+Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
+
+On macOS ARM64, `bfs_maze` took **57.42 ms** versus 107.02 ms for LLVM (1.86×) with matching traces. `levenshtein` took **145.68 ms** versus 432.53 ms (2.97×) with matching output. Both ran with zero LLVM fallbacks.
+
+Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
+
+[Paired 200](../bench/paired200/README.md) · 49.56 ms for Whizzler, 68.98 ms for LLVM and 71.95 ms for Blood. Whizzler won 189/200 against LLVM (28.2% less time) and 194/200 against Blood (31.1% less time). All 200 checksums matched.
+
+[Systems 100](../bench/systems100/README.md) · 4.539 ms for Whizzler versus 4.697 ms for LLVM (1.035× overall, 1.131× geometric mean). Whizzler won 73/100 workloads and swept all five seed groups on 62. All [900 checks](../bench/systems100/arm64-ts1951.csv) passed.
+
+## Earlier measurements
+
 > **Measurement Baseline Status (Whizzler v2.0.0)**
 >
 > - **Whizzler `main` (measured · `00193707`, 2026-12-31) — ARM64 Isel/CFG/Peephole + Runtime Parity Refresh (Apple M4 Pro):** Freshly verified on Apple M4 Pro (`aarch64-apple-darwin`, 14 cores · 24 GB RAM · macOS 27.2.1, Rust `1.101.0`, `WHIZZLER_STRICT=1`, `0` LLVM fallbacks): Track B `bfs_maze` cut to **`56.53 ms`** (`1.92×` vs LLVM `108.35 ms`, `trace_match=True`) and `levenshtein` cut to **`147.68 ms`** (`3.29×` vs LLVM `485.40 ms`, `3.02×` vs `clang -O3`, `output_match=True`); [`bench/paired200`](../bench/paired200/README.md) **`50.56 ms`** vs `70.70 ms` LLVM (`1.398×` / `−28.5%`, **189/200** wins) and `73.83 ms` Blood `0.0.20` (`−31.5%`, **193/200** wins, `200/200` bit-identical); [`bench/systems100`](../bench/systems100/README.md) **`4.70 ms`** vs `4.89 ms` LLVM (`1.040×` / `3.87%` saved, `1.131×` geomean, **69/100** wins, **63** 5-of-5 seed-group sweeps, `900/900` checks in [`arm64-00193707.csv`](../bench/systems100/arm64-00193707.csv)); [`bench/assembly`](../bench/assembly/README.md) **`48.26 ms`** vs `63.91 ms` LLVM (`1.32×`, `30,312/30,312` checks, `12/12` wins across all 7 SIMD kernels); Track A `helix` cold release **`35.11 s`** (`fb=0`, `bin=25.27 MB`, `PASS`).

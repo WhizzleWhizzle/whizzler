@@ -41,10 +41,21 @@ pub struct RustcLine {
     pub cap_lints: Option<String>,
     pub test_harness: bool,
     pub lints: Vec<String>,
+    pub has_force_warn: bool,
+    pub has_force_warn_unused_crate_deps: bool,
+    pub json_unused_externs_silent: bool,
     pub has_response_file: bool,
 }
 
 impl RustcLine {
+    /// True when any `--force-warn` lint requires running the full lint pass.
+    /// Cargo 1.101+ passes `--json=...,unused-externs-silent --force-warn=unused_crate_dependencies`
+    /// on every crate (checked in `rustc_metadata::creader`, independent of `lint_mod`);
+    /// that silent pair alone does not block `fast_deps_skip`.
+    pub fn has_blocking_force_warn(&self) -> bool {
+        self.has_force_warn
+            || (self.has_force_warn_unused_crate_deps && !self.json_unused_externs_silent)
+    }
     pub fn knob(&self, name: &str) -> Option<&str> {
         self.codegen.iter().rev().find(|(k, _)| k == name).and_then(|(_, v)| v.as_deref())
     }
@@ -246,8 +257,26 @@ fn take_option(line: &mut RustcLine, name: &str, value: String) -> Option<()> {
         "--target" => line.target = Some(value),
         "--print" => line.prints.push(value),
         "--cap-lints" => line.cap_lints = Some(value),
+        "--json" => {
+            for item in value.split(',') {
+                match item {
+                    "unused-externs-silent" => line.json_unused_externs_silent = true,
+                    "unused-externs" => line.json_unused_externs_silent = false,
+                    _ => {}
+                }
+            }
+        }
         "--remap-path-prefix" | "--remap-path-scope" => line.user_remap = true,
-        "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn" => line.lints.push(value),
+        "-A" | "-W" | "-D" | "-F" | "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn" => {
+            if name == "--force-warn" {
+                if value.replace('-', "_") == "unused_crate_dependencies" {
+                    line.has_force_warn_unused_crate_deps = true;
+                } else {
+                    line.has_force_warn = true;
+                }
+            }
+            line.lints.push(value);
+        }
         "--extern" => {
             let (spec, path) = value.split_once('=').map_or((value.as_str(), None), |(n, p)| (n, Some(PathBuf::from(p))));
             // `noprelude:core` and friends: the crate name is after the last colon.
@@ -429,5 +458,32 @@ mod tests {
         assert_eq!((both.programs.len(), both.rest), (2, vec![os("-vV")]));
         let plain = split_programs(vec![os("/t/rustc"), os("-vV")]).unwrap();
         assert_eq!(plain.programs, [PathBuf::from("/t/rustc")]);
+    }
+
+    #[test]
+    fn rustc_line_tracks_force_warn_separately_from_other_lints() {
+        let normal = read_rustc_line(words("--crate-name a src/lib.rs -W warnings --deny unused")).unwrap();
+        assert!(!normal.has_blocking_force_warn());
+        let eq = read_rustc_line(words("--crate-name a src/lib.rs --force-warn=warnings")).unwrap();
+        assert!(eq.has_blocking_force_warn());
+        assert_eq!(eq.lints, vec!["warnings"]);
+        let sep = read_rustc_line(words("--crate-name a src/lib.rs --force-warn dead_code")).unwrap();
+        assert!(sep.has_blocking_force_warn());
+        assert_eq!(sep.lints, vec!["dead_code"]);
+        let cargo_silent = read_rustc_line(words(
+            "--crate-name a src/lib.rs --json=artifacts,unused-externs-silent --force-warn=unused_crate_dependencies",
+        ))
+        .unwrap();
+        assert!(!cargo_silent.has_blocking_force_warn());
+        let loud_unused = read_rustc_line(words(
+            "--crate-name a src/lib.rs --force-warn=unused_crate_dependencies",
+        ))
+        .unwrap();
+        assert!(loud_unused.has_blocking_force_warn());
+        let loud_override = read_rustc_line(words(
+            "--crate-name a src/lib.rs --json=unused-externs-silent --json=unused-externs --force-warn=unused_crate_dependencies",
+        ))
+        .unwrap();
+        assert!(loud_override.has_blocking_force_warn());
     }
 }

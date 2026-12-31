@@ -367,6 +367,7 @@ name = "wz-ir"
 version = "2.0.0"
 dependencies = [
  "blake3",
+ "rustc-hash",
  "wz-target",
 ]
 

@@ -1,6 +1,7 @@
 //! Detached post-build upkeep orchestration: cooldown-gated `__auto-trim` and
 //! `__sweep-target` chores spawned off the critical path of `whizzler build` / `test`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,7 +17,53 @@ use crate::chores::depot_cmd::TRIM_GRACE;
 use crate::envplan::child::ConductorEnv;
 use crate::envplan::names;
 use crate::seams::{BuildPlan, Ctx};
-use crate::voice::Voice;
+use crate::hotedit::{self, HotCue};
+
+use super::json_tee::{Capture, Listing};
+
+/// Ineligible invocations retain the original lister. An interrupted capture must
+/// invalidate stale state without launching a second build.
+pub(super) fn finish_hot_build(ctx: &Ctx, plan: &BuildPlan, cue: Option<HotCue>, capture: &Capture) {
+    let Some(cue) = cue else { return };
+    match capture {
+        Capture::Skipped => hotedit::note_build_async(ctx, plan, &cue),
+        Capture::Incomplete => {
+            let _ = hotedit::prepare_note_build(plan, &cue);
+        }
+        Capture::Ready(listing) => note_captured(ctx, plan, &cue, listing, None),
+    }
+}
+
+fn hot_sync(plan: &BuildPlan) -> bool {
+    cfg!(test)
+        || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
+        || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref())
+}
+
+fn note_captured(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cue: &HotCue,
+    listing: &Listing,
+    env_names: Option<&std::collections::BTreeSet<String>>,
+) {
+    // Index before returning to the caller. The next edit can invalidate a
+    // detached worker's input snapshot even on a warm build.
+    if let Some(prepared) = hotedit::prepare_note_build(plan, cue) {
+        hotedit::note_build_with_listing(ctx, plan, cue, prepared, &listing.bytes, env_names);
+    }
+}
+
+/// Hot indexing has its own validity checks. Both cast recording paths require a
+/// successful foreground seal, including when no environment names were watched.
+pub(super) fn finish_captured(
+    names: Option<&BTreeSet<String>>,
+    index: impl FnOnce(Option<&BTreeSet<String>>),
+    record: impl FnOnce(&BTreeSet<String>) -> bool,
+) -> bool {
+    index(names);
+    names.is_some_and(record)
+}
 
 /// Runs post-build cast recording and hot-edit indexing; returns `true` when a detached
 /// background cast recorder was spawned (so post-build target sweeping skips this build).
@@ -26,20 +73,23 @@ pub(super) fn finish_post_build_cast(
     depot: &Depot,
     found: &CastPlan,
     user_words: &[OsString],
-    hot_cue_post: Option<crate::hotedit::HotCue>,
-    voice: &Voice,
+    hot_cue_post: Option<HotCue>,
+    capture: &Capture,
 ) -> bool {
     if found.is_check() {
-        let _ = depot.seal_check_noop(found);
+        if let Capture::Ready(listing) = capture {
+            let _ = depot.seal_check_noop_from_listing(found, &listing.bytes, listing.started, listing.finished);
+        } else {
+            found.discard_noop_seal();
+        }
         return false;
     }
-    if found.is_dirty_seed() {
+    if found.is_dirty_seed() || found.is_suppressed() || matches!(capture, Capture::Incomplete) {
+        finish_hot_build(ctx, plan, hot_cue_post, capture);
         return false;
     }
     let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
-    let hot_sync = cfg!(test)
-        || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
-        || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref());
+    let voice = &ctx.voice;
     let lister = Lister {
         program: plan.cargo.clone(),
         args: found.lister_words(user_words),
@@ -50,51 +100,47 @@ pub(super) fn finish_post_build_cast(
         ],
         cwd: ctx.cwd.clone(),
     };
+    if let Capture::Ready(listing) = capture {
+        let names = depot.seal_captured_noop(found, &listing.bytes, listing.started, listing.finished);
+        return finish_captured(
+            names.as_ref(),
+            |names| {
+                if let Some(cue) = hot_cue_post {
+                    note_captured(ctx, plan, &cue, listing, names);
+                }
+            },
+            |names| super::cast_helpers::record_captured(depot, found, &lister, listing, synchronous, names),
+        );
+    }
     if synchronous {
         let hot_pending = hot_cue_post
             .and_then(|cue| crate::hotedit::prepare_note_build(plan, &cue).map(|prepared| (cue, prepared)));
-        if found.is_suppressed() {
-            if let Some((cue, prepared)) = hot_pending
-                && let Some(listing) = crate::hotedit::list_gears(ctx, plan)
-            {
+        if let Some(listing) = super::capture_cast_listing(found, &lister, &plan.env, voice, super::LISTING_WAIT) {
+            if let Some((cue, prepared)) = hot_pending {
                 crate::hotedit::note_build_with_listing(ctx, plan, &cue, prepared, &listing, None);
             }
-            let _ = depot.record_cast(found, &[]);
-        } else if let Some(listing) = super::capture_cast_listing(found, &lister, &plan.env, voice, super::LISTING_WAIT) {
-            if let Some((cue, prepared)) = hot_pending {
-                let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
-                crate::hotedit::note_build_with_listing(ctx, plan, &cue, prepared, &listing, env_names.as_ref());
-                let _ = depot.record_cast_with_env_names(found, &listing, env_names.as_ref());
-            } else {
-                let _ = depot.record_cast(found, &listing);
-            }
+            // A fallback listing has no foreground seal to bind the recorder to.
+            let _ = depot.record_cast(found, &listing);
         }
         return false;
     }
-    if hot_sync {
+    if hot_sync(plan) {
         let mut hot_listing = None;
-        let mut hot_env_names = None;
         let hot_pending = hot_cue_post
             .and_then(|cue| crate::hotedit::prepare_note_build(plan, &cue).map(|prepared| (cue, prepared)));
         if let Some((cue, prepared)) = hot_pending
             && let Some(listing) = crate::hotedit::list_gears(ctx, plan)
         {
-            let env_names = whizzler_depot::build_env_names(&plan.shelf).ok();
-            crate::hotedit::note_build_with_listing(ctx, plan, &cue, prepared, &listing, env_names.as_ref());
+            crate::hotedit::note_build_with_listing(ctx, plan, &cue, prepared, &listing, None);
             hot_listing = Some(listing);
-            hot_env_names = env_names;
         }
         let spawned = depot.spawn_cast_recorder(found, &lister, SystemTime::now()).is_ok();
-        if !spawned {
-            if found.is_suppressed() {
-                let _ = depot.record_cast(found, &[]);
-            } else if let Some(listing) = hot_listing {
-                let _ = depot.record_cast_with_env_names(found, &listing, hot_env_names.as_ref());
-            } else if let Some(listing) =
+        if !spawned
+            && let Some(listing) = hot_listing.or_else(|| {
                 super::capture_cast_listing(found, &lister, &plan.env, voice, super::LISTING_WAIT)
-            {
-                let _ = depot.record_cast(found, &listing);
-            }
+            })
+        {
+            let _ = depot.record_cast(found, &listing);
         }
         return spawned;
     }
@@ -108,9 +154,7 @@ pub(super) fn finish_post_build_cast(
             &delta_dir,
             crate::hotedit::state::is_test_subcommand(&plan.subcommand),
         );
-        if found.is_suppressed() {
-            let _ = depot.record_cast(found, &[]);
-        } else if let Some(listing) =
+        if let Some(listing) =
             super::capture_cast_listing(found, &lister, &plan.env, voice, super::LISTING_WAIT)
         {
             let _ = depot.record_cast(found, &listing);

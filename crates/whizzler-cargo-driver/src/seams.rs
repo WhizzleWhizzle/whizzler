@@ -101,6 +101,7 @@ pub struct BuildFlags {
     pub jobs_frontend: Option<u32>,
     pub explain_misses: bool,
     pub all_tests: bool,
+    pub fast_deps: bool,
 }
 
 /// A Cargo-driving command as the user typed it.

@@ -10,7 +10,7 @@ pub(super) struct Header {
     pub has_value_ranges: bool,
 }
 
-pub(super) fn decode(r: &mut Reader<'_>, strings: &[String]) -> Result<Header, CodecError> {
+pub(super) fn decode(r: &mut Reader<'_>, strings: &[&str]) -> Result<Header, CodecError> {
     let id = FuncId::new(r.uleb_u32()?);
     let name = r.read_str(strings)?.to_owned();
     let sig = decode_sig(r)?;

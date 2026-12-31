@@ -74,8 +74,79 @@ fn build_sample_ir(target: TargetSpec, fn_name: &str, constant: i64) -> IrModule
 fn abi_version_and_mismatch_contract() {
     assert_eq!(wz_core_abi_version(), WZ_CORE_ABI_VERSION);
     assert_eq!(WZ_CORE_ABI_VERSION, 1);
+    let features = whizzler_core::wz_core_features();
+    assert_ne!(features & whizzler_core::WZ_CORE_FEAT_WZIR_UNHASHED, 0);
+    assert_ne!(features & whizzler_core::abi::WZ_CORE_FEAT_FUSED_OPT, 0);
+    assert_ne!(features & whizzler_core::WZ_CORE_FEAT_WZCM_COMPACT_DEBUG, 0);
     let expected_mismatch = WZ_CORE_ABI_VERSION + 1;
     assert_ne!(wz_core_abi_version(), expected_mismatch);
+}
+
+#[test]
+fn fused_full_matches_two_hop_artifacts_at_o2_and_o3() {
+    fn call(
+        f: unsafe extern "C" fn(WzCoreSlice, WzCoreSlice, *mut WzCoreBuf, *mut WzCoreBuf) -> u32,
+        input: &[u8],
+        opts: serde_json::Value,
+    ) -> Vec<u8> {
+        let json = serde_json::to_vec(&opts).unwrap();
+        let mut out = WzCoreBuf::empty();
+        let mut err = WzCoreBuf::empty();
+        // SAFETY: both inputs are live encoder outputs and the buffers are writable.
+        let rc = unsafe { f(slice_of(input), slice_of(&json), &mut out, &mut err) };
+        let (out, err) = unsafe { (take_buf(out), take_buf(err)) };
+        assert_eq!(rc, WZ_CORE_OK, "{}", String::from_utf8_lossy(&err));
+        out
+    }
+
+    let dir = temp_dir("fused");
+    let triple = "aarch64-apple-darwin";
+    let mut mb = ModuleBuilder::new(TargetSpec::parse(triple).unwrap());
+    let sig = Signature::new(vec![], vec![TypeId::I64], CallingConv::C);
+    let fid = mb.declare_function_sig("fold_me", sig);
+    {
+        let mut fb = mb.build_function(fid);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let a = fb.const_int(TypeId::I64, 19);
+        let b = fb.const_int(TypeId::I64, 23);
+        let sum = fb.add(a, b);
+        fb.ret(&[sum]);
+    }
+    let ir = mb.finish();
+    for level in ["default", "aggressive"] {
+        let optimized = call(
+            wz_core_optimize_module,
+            &encode_module(&ir),
+            serde_json::json!({"opt_level": level, "stage": "full", "threads": 1}),
+        );
+        let optimized = decode_module(&optimized).unwrap();
+        assert_ne!(wz_ir::print_module(&ir), wz_ir::print_module(&optimized));
+        let emit = |input, stage: Option<&str>, threads: Option<usize>, tag: &str| {
+            let cm = CoreModule::from_ir("fused".to_owned(), input);
+            let obj = dir.join(format!("{level}-{tag}.o"));
+            let dump = obj.with_extension("ir");
+            call(
+                wz_core_emit_object,
+                &encode_core_module(&cm).unwrap(),
+                serde_json::json!({
+                    "mode": "artifacts", "artifact_kind": "native", "threads": 1,
+                    "opt_stage": stage, "opt_threads": threads,
+                    "emit_options": {"opt_level": level, "pic": true},
+                    "tm": {"target": triple, "opt_level": level, "emitter": "arm64",
+                           "optimizer": "wz-opt", "settings": {"target_triple": triple}},
+                    "paths": {"obj_path": obj, "ir_path": dump}
+                }),
+            );
+            let bytes = std::fs::read(obj).unwrap();
+            assert!(!bytes.is_empty());
+            (bytes, std::fs::read(dump).unwrap())
+        };
+        let expected = emit(optimized, None, None, "split");
+        assert_eq!(emit(ir.clone(), Some("full"), Some(1), "fixed"), expected);
+        assert_eq!(emit(ir.clone(), Some("full"), None, "leased"), expected);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -788,6 +859,11 @@ fn core_target_machine_emit_options_enables_folding_and_cold_split_at_o1() {
 
 #[test]
 fn lazy_stub_artifacts_reuses_single_wzlt_for_bc_and_stub_obj() {
+    check_lazy_stub(false);
+    check_lazy_stub(true);
+}
+
+fn check_lazy_stub(unhashed: bool) {
     let dir = temp_dir("lazy-stub-bc-obj");
     let bc_path = dir.join("unit.rcgu.bc");
     let obj_path = dir.join("unit.rcgu.o");
@@ -799,7 +875,14 @@ fn lazy_stub_artifacts_reuses_single_wzlt_for_bc_and_stub_obj() {
     );
     cm.is_deferred_lazy = true;
     cm.pre_lto_only = true;
-    let wire = encode_core_module(&cm).unwrap();
+    let mut wire = encode_core_module(&cm).unwrap();
+    if unhashed {
+        let start = 16 + cm.name.len();
+        let mut ephemeral = Vec::new();
+        wz_ir::codec::encode_module_unhashed_into(&cm.ir, &mut ephemeral);
+        wire[start..start + ephemeral.len()].copy_from_slice(&ephemeral);
+        assert!(decode_core_module(&wire).is_err());
+    }
 
     let req = serde_json::json!({
         "mode": "artifacts",
@@ -856,6 +939,9 @@ fn lazy_stub_artifacts_reuses_single_wzlt_for_bc_and_stub_obj() {
     let info = wz_obj::inspect_wzir_member_borrowed(&obj_bytes).expect("inspect stub .o");
     assert!(info.is_deferred, "lazy stub must carry __wz_deferred_ marker");
     let embedded = info.wzir.expect("lazy stub must carry embedded .wzir");
+    assert_eq!(whizzler_core::pre_lto::decode_wzlt_module(embedded).unwrap(), cm.ir);
+    let hashed = encode_module(&cm.ir);
+    assert!(embedded.windows(hashed.len()).any(|w| w == hashed));
     assert_eq!(
         embedded,
         bc_bytes.as_slice(),

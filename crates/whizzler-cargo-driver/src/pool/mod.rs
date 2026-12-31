@@ -8,6 +8,7 @@ pub mod berth;
 pub mod encore;
 pub mod launch;
 pub mod wire;
+pub mod zygote;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -30,6 +31,10 @@ const BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 /// Delta fast-edit compiles cannot fall back to standalone `rustc`, so give them a wider
 /// busy-wait window under concurrent load before aborting fast-edit.
 const DELTA_BUSY_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Upper bound on waiting for an in-flight cold Zygote boot to unlock a live berth.
+const COLD_ZYGOTE_CLAIM_CAP: Duration = Duration::from_millis(2000);
+/// Poll interval while an in-flight cold Zygote boot is still starting workers.
+const COLD_ZYGOTE_CLAIM_POLL: Duration = Duration::from_millis(15);
 /// Upper bound for one background `prewarm: true` metadata-analysis request.
 const PREWARM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Warm workers retained per lane when all builds finish (keeps repeated cold and
@@ -180,13 +185,20 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
     }
     let ram_cache_mb = read_ram_cache_mb(&shaped.env);
     let force_vault = std::env::var_os("WHIZZLER_FORCE_PRUNE_VAULT").is_some_and(|v| v == "1");
+    let changed_files = if ask.changed_files.is_empty() && ask.prune_untouched {
+        crate::hotedit::rlib_changed_files_for_prune(ask, &shaped)
+    } else {
+        ask.changed_files.to_vec()
+    };
     let order = CrewOrder {
         cwd: ask.cwd.to_path_buf(),
         args: shaped.args,
         env: crew_env(&shaped.env),
         delta_rlib: shaped.delta_rlib.clone(),
-        changed_files: ask.changed_files.to_vec(),
-        prune_untouched: ask.prune_untouched && (!ask.changed_files.is_empty() || force_vault),
+        // Cargo still needs a complete compile on a pruned rlib miss.
+        delta_only: false,
+        prune_untouched: ask.prune_untouched && (!changed_files.is_empty() || force_vault),
+        changed_files,
         ram_cache_mb,
         ..CrewOrder::default()
     };
@@ -250,6 +262,37 @@ pub fn crew_permitted() -> bool {
     !crate::envplan::knobs::Knobs::read(&ConductorEnv::inherit()).pool_off
 }
 
+/// Claims an immediately-live berth on a cold build, or polls briefly while an early
+/// Zygote boot holds `zygote-<lane>.lock` so wave-1 crates grab forked workers as soon
+/// as `OK` unlocks them (strictly capped at [`COLD_ZYGOTE_CLAIM_CAP`]).
+fn claim_cold_live_berth(
+    home: &Path,
+    lane: crate::poolmap::Lane,
+    order: &[u8],
+    mark: &str,
+) -> Option<berth::BerthHold> {
+    if let Ok(hold) = berth::try_claim_live_or_partition(home, lane, order, mark) {
+        return Some(hold);
+    }
+    if !zygote::is_boot_in_flight(home, lane) {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + COLD_ZYGOTE_CLAIM_CAP;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(COLD_ZYGOTE_CLAIM_POLL.min(deadline - now));
+        if let Ok(hold) = berth::try_claim_live_or_partition(home, lane, order, mark) {
+            return Some(hold);
+        }
+        if !zygote::is_boot_in_flight(home, lane) {
+            return berth::try_claim_live_or_partition(home, lane, order, mark).ok();
+        }
+    }
+}
+
 /// Runs one request on a berth of the right lane. A reply of 101 with nothing
 /// streamed (lane mismatch, setup failure) counts as not served.
 ///
@@ -310,13 +353,33 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
         BUSY_WAIT_TIMEOUT
     };
     let Some((hold, mut spawn_gate)) = (if cold_live_only {
-        // Automatic cold pooling is opportunistic live-worker reuse only: claim an
-        // already-live idle worker immediately (zero spawn, zero wait, zero new RSS),
-        // else fall straight through to direct `rustc` so fresh cold builds never suffer
-        // cold daemon spawn storms or RSS bloat.
-        berth::try_claim_live_or_partition(job.home, lane, &order, &mark)
-            .ok()
+        // Automatic cold pooling claims an already-live worker immediately, or briefly
+        // waits (up to 2 s in 15 ms steps) while an early cold Zygote boot is in flight
+        // so wave-1 crates grab forked workers as soon as `OK` unlocks them, failing
+        // closed to direct `rustc` otherwise.
+        claim_cold_live_berth(job.home, lane, &order, &mark).map(|h| (h, None))
+    } else if cold_tree && !job.order.prewarm && zygote::is_boot_in_flight(job.home, lane) {
+        // Forced cold pooling (`WHIZZLER_POOL_COLD=1` / `WHIZZLER_POOL_SIZE=N`) must
+        // also wait for an in-flight Zygote boot before `acquire_berth_paced` so wave-1
+        // crates claim forked workers instead of timing out at `BUSY_WAIT_TIMEOUT`.
+        claim_cold_live_berth(job.home, lane, &order, &mark)
             .map(|h| (h, None))
+            .or_else(|| {
+                let mut active_builds_cache: Option<usize> = None;
+                acquire_berth_paced(
+                    job.home,
+                    lane,
+                    &order,
+                    &mark,
+                    job.order.prewarm,
+                    busy_wait,
+                    |live_count| {
+                        let active_builds = *active_builds_cache
+                            .get_or_insert_with(|| crate::budget::SeatBoard::active_build_count(job.home).max(1));
+                        live_berth_wait_for(job, active_builds, live_count, usize::from(count))
+                    },
+                )
+            })
     } else {
         let mut active_builds_cache: Option<usize> = None;
         acquire_berth_paced(
@@ -874,9 +937,10 @@ impl DiagSink for QuietSink {
 /// Resolves the effective `WHIZZLER_CACHE_DIR` matching `rustcwrap::inject::dress_unit`
 /// so prewarmed workers compute the exact same `CrewIdentity::badge_mark()` as compiles.
 pub(crate) fn effective_cache_dir(env: &ConductorEnv, claimed_root: Option<&Path>) -> Option<PathBuf> {
-    env.present_value(names::CACHE_DIR)
-        .map(PathBuf::from)
-        .or_else(|| claimed_root.map(|r| whizzler_depot::Depot::at(r.to_path_buf()).mono_dir()))
+    match env.get(names::CACHE_DIR) {
+        Some(v) => (!v.is_empty()).then(|| PathBuf::from(v)),
+        None => claimed_root.map(|r| whizzler_depot::Depot::at(r.to_path_buf()).mono_dir()),
+    }
 }
 
 /// Sidecar recording the exact `(mark, pid)` of a worker that has already warmed

@@ -467,7 +467,21 @@ pub fn fallback_refused_forbid(krate: &str, reason: &str) -> Said {
 pub fn fallback_opt_in_hint(krate: &str, reason: &str) -> Said {
     Said::hinted(
         format!("`{krate}` failed in the whizzler backend ({reason}); automatic LLVM fallback is off by default"),
-        format!("set WHIZZLER_FALLBACK=llvm to retry `{krate}` with LLVM, or pass --codegen llvm for the whole build"),
+        format!("set WHIZZLER_FALLBACK=llvm to retry only `{krate}` with LLVM (keeping the whizzler depot cache), or pass --codegen llvm for a full LLVM rebuild"),
+    )
+}
+
+pub fn codegen_llvm_cache_note() -> Said {
+    Said::hinted(
+        "--codegen llvm uses a separate LLVM depot cache namespace and does not reuse whizzler-built artifacts",
+        "to retry only a failing crate with LLVM while keeping the whizzler cache, use WHIZZLER_FALLBACK=llvm instead",
+    )
+}
+
+pub fn serial_cargo_jobs_note(cores: u32) -> Said {
+    Said::hinted(
+        format!("CARGO_BUILD_JOBS=1 is set in the environment; Cargo will compile 1 crate at a time on this {cores}-core host"),
+        format!("pass -j {} or unset CARGO_BUILD_JOBS to restore parallel builds", cores.min(8)),
     )
 }
 

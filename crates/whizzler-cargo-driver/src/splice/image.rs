@@ -291,11 +291,15 @@ pub fn delta_sidecars(artifact: &Path) -> DeltaSidecars {
 pub const BASELINE_SUFFIXES: [&str; 6] =
     ["whizzler-abi", "whizzler-base-rlib", "whizzler-base-rmeta", "whizzler-base-d", "whizzler-base-abi", crate::hotedit::modweb::INPUTS_SUFFIX];
 
-/// Deletes the delta and baseline sidecars of an artifact (including v2 `.wz-delta-abi.json` / `delta.o`).
-pub fn drop_sidecars(artifact: &Path) {
+pub(crate) fn drop_delta(artifact: &Path) {
     let delta = delta_sidecars(artifact);
     let _ = std::fs::remove_file(&delta.object);
     let _ = std::fs::remove_file(&delta.roots);
+}
+
+/// Deletes the delta and baseline sidecars of an artifact (including v2 `.wz-delta-abi.json` / `delta.o`).
+pub fn drop_sidecars(artifact: &Path) {
+    drop_delta(artifact);
     for suffix in BASELINE_SUFFIXES.into_iter().chain([RESTORED_SUFFIX]) {
         let _ = std::fs::remove_file(sidecar(artifact, suffix));
     }
@@ -350,8 +354,55 @@ pub fn pending_delta(artifact: &Path, older_than: Option<&Path>) -> Option<(Path
         let _ = std::fs::remove_file(&delta.roots);
         return None;
     }
-    let roots = roots_text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let mut lines = roots_text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    if let Some(first) = lines.peek().copied()
+        && first.starts_with('#')
+    {
+        lines.next();
+        let header = first.strip_prefix("# wz-obj-blake3=")?;
+        if header.len() != 64 || !header.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let obj_bytes = std::fs::read(&delta.object).ok()?;
+        if blake3::hash(&obj_bytes).to_hex().as_str() != header {
+            return None;
+        }
+    }
+    let mut roots = Vec::new();
+    for line in lines {
+        if line.starts_with('#') {
+            return None;
+        }
+        roots.push(line.to_string());
+    }
     Some((delta.object, roots))
+}
+
+/// Keep archive provenance until roots have been checked for this particular image.
+pub(super) fn library_inputs(output: &Path, deltas: Vec<super::LiveDelta>) -> (Vec<PathBuf>, Vec<String>) {
+    #[cfg(unix)]
+    let deltas = super::unlinked::active(output, deltas);
+    #[cfg(not(unix))]
+    let _ = output;
+
+    let mut objects = Vec::with_capacity(deltas.len());
+    let mut roots = Vec::new();
+    for (_, object, names) in deltas {
+        objects.push(object);
+        roots.extend(names);
+    }
+    (objects, roots)
+}
+
+pub(crate) fn pending_inputs(bin: &SpliceTicket, include_exe: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let libraries = bin.rlibs.iter().filter_map(|r| live_delta(r).map(|(obj, names)| (r.clone(), obj, names))).collect();
+    let (mut objects, mut roots) = library_inputs(&bin.output, libraries);
+    // An executable's own roots are always mandatory.
+    if include_exe && let Some((obj, names)) = pending_delta(&bin.output, None) {
+        objects.push(obj);
+        roots.extend(names);
+    }
+    (objects, roots)
 }
 
 /// What applying objects to an image produced.
@@ -614,6 +665,256 @@ mod tests {
         let deps: PathBuf = [top.as_path(), "target".as_ref(), "debug".as_ref(), "deps".as_ref()].iter().collect();
         std::fs::create_dir_all(&deps).expect("splice scratch deps dir");
         deps
+    }
+
+    #[test]
+    fn rlib_has_valid_delta_baseline_checks_relative_paths_and_externs() {
+        use crate::hotedit::{recipe::{Recipe, extern_stamps}, rlib_has_valid_delta_baseline};
+        use crate::rustcwrap::invocation::RustcLine;
+
+        let deps = scratch("delta-baseline");
+        let cwd = deps.parent().unwrap();
+        let mut line = RustcLine {
+            crate_name: Some("gear".into()),
+            crate_types: vec!["rlib".into()],
+            out_dir: Some("deps".into()),
+            externs: vec![("dep".into(), Some("deps/libdep.rmeta".into()))],
+            ..Default::default()
+        };
+        let rlib = deps.join("libgear.rlib");
+        let abi = sidecar(&rlib, "whizzler-abi");
+        let dep = deps.join("libdep.rmeta");
+        std::fs::create_dir_all(abi.parent().unwrap()).unwrap();
+        std::fs::write(&rlib, b"baseline").unwrap();
+        std::fs::write(&abi, b"abi").unwrap();
+        std::fs::write(&dep, b"dep").unwrap();
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+        let mut recipe = Recipe {
+            rlib: rlib.clone(), depinfo: None, cwd: cwd.into(), rustc: "rustc".into(),
+            argv: vec![], envs: vec![], pkg_home: None, tree_top: None, setup_print: String::new(),
+            base_stamps: Default::default(), krate: "gear".into(), exe: false,
+            rlib_stamp: rlib_identity(&rlib), abi_stamp: artifact_stamp(&abi), env_deps: vec![],
+            macro_hashes: Default::default(), extern_stamps: extern_stamps(&line, cwd).unwrap(),
+            metadata_copy: None,
+        };
+        recipe.write().unwrap();
+        assert!(rlib_has_valid_delta_baseline(&line, cwd));
+        line.test_harness = true;
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+        line.test_harness = false;
+        recipe.exe = true;
+        recipe.write().unwrap();
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+        recipe.exe = false;
+        recipe.write().unwrap();
+        std::fs::write(&dep, b"new dep").unwrap();
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+        recipe.extern_stamps = extern_stamps(&line, cwd).unwrap();
+        recipe.write().unwrap();
+        assert!(rlib_has_valid_delta_baseline(&line, cwd));
+        std::fs::write(&abi, b"new ABI").unwrap();
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+        recipe.abi_stamp = artifact_stamp(&abi);
+        recipe.write().unwrap();
+        std::fs::write(&rlib, b"replacement").unwrap();
+        assert!(!rlib_has_valid_delta_baseline(&line, cwd));
+    }
+
+    #[cfg(unix)]
+    mod unlinked {
+        use super::*;
+        use crate::hotedit::recipe::{Recipe, recipe_path};
+        use crate::splice::unlinked::link_stamp;
+        use object::write::{Object, StandardSection, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, SymbolFlags, SymbolKind, SymbolScope};
+        use std::fs;
+
+        // One ranlib entry pointing to the second member. Darwin uses an
+        // extended ar name, little-endian ranlib pairs and a string table.
+        fn archive(index: &str, symbol: &str) -> Vec<u8> {
+            let header = |name: &str, len: usize| {
+                format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{len:<10}\x60\n", 0, 0, 0, 0)
+            };
+            let bsd = index != "/";
+            let names = format!("{symbol}\0");
+            let size = if bsd { 20 + 16 } else { 8 } + names.len();
+            let offset = (68 + size.next_multiple_of(2)) as u32;
+            let mut bytes = b"!<arch>\n".to_vec();
+            bytes.extend(header(if bsd { "#1/20" } else { "/" }, size).as_bytes());
+            if bsd {
+                bytes.extend(index.as_bytes());
+                bytes.resize(68 + 20, 0);
+                for word in [8, 0, offset, names.len() as u32] {
+                    bytes.extend(word.to_le_bytes());
+                }
+            } else {
+                bytes.extend(1u32.to_be_bytes());
+                bytes.extend(offset.to_be_bytes());
+            }
+            bytes.extend(names.as_bytes());
+            bytes.resize(offset as usize, b'\n');
+            bytes.extend(header("unit.o/", 4).as_bytes());
+            bytes.extend(b"unit");
+            bytes
+        }
+
+        fn executable(format: BinaryFormat, local: bool) -> Vec<u8> {
+            let mut file = Object::new(format, Architecture::Aarch64, Endianness::Little);
+            let text = file.section_id(StandardSection::Text);
+            let data = file.section_id(StandardSection::Data);
+            file.append_section_data(text, &[0; 8], 4);
+            file.append_section_data(data, &[0; 4], 4);
+            for (name, section, kind) in [("_Rlive", text, SymbolKind::Text), ("_Rdata", data, SymbolKind::Data)] {
+                file.add_symbol(Symbol {
+                    name: name.as_bytes().to_vec(), value: 0, size: 4, kind,
+                    scope: if local { SymbolScope::Compilation } else { SymbolScope::Dynamic },
+                    weak: false, section: SymbolSection::Section(section), flags: SymbolFlags::None,
+                });
+            }
+            let mut bytes = file.write().unwrap();
+            // Mark the fixture MH_EXECUTE / ET_EXEC.
+            if format == BinaryFormat::MachO {
+                bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+            } else {
+                bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+            }
+            bytes
+        }
+
+        fn fixture(tag: &str, index: &str, symbol: &str, local: bool) -> SpliceTicket {
+            let deps = scratch(tag);
+            let output = deps.join("app");
+            let dir = ImageDir::of(&output);
+            let rlib = deps.join("libgear.rlib");
+            let format = if index == "/" { BinaryFormat::Elf } else { BinaryFormat::MachO };
+            fs::write(&rlib, archive(index, symbol)).unwrap();
+            fs::write(&output, executable(format, local)).unwrap();
+            let links = ImageLinks {
+                output: output.clone(), statics: link_stamp("hash".into(), &["-dead_strip".into()]), objects: vec![],
+                rlibs: vec![LinkedRlib { path: rlib.clone(), stamp: rlib_identity(&rlib) }],
+                cold_compile: true, snap_stamp: String::new(),
+            };
+            keep_snapshot(&dir, &output, links).unwrap();
+            Recipe {
+                rlib: output.clone(), exe: true, krate: "app".into(), cwd: deps, rustc: "rustc".into(),
+                argv: ["--crate-name", "app", "--crate-type=bin", "main.rs", "-Cstrip=none"].map(String::from).into(),
+                rlib_stamp: artifact_stamp(&output), abi_stamp: String::new(), depinfo: None, metadata_copy: None,
+                pkg_home: None, tree_top: None, setup_print: String::new(), envs: vec![], env_deps: vec![],
+                base_stamps: Default::default(), macro_hashes: Default::default(), extern_stamps: Default::default(),
+            }.write().unwrap();
+            SpliceTicket {
+                output, rlibs: vec![rlib], prev_bin: dir.snap, prep_bin: None,
+                target: None, setup: String::new(), stamp: String::new(),
+            }
+        }
+
+        fn delta(path: &Path, roots: &str) -> PathBuf {
+            let files = delta_sidecars(path);
+            fs::create_dir_all(files.object.parent().unwrap()).unwrap();
+            fs::write(&files.object, b"object").unwrap();
+            fs::write(files.roots, roots).unwrap();
+            files.object
+        }
+
+        #[test]
+        fn elf_with_surviving_local_text_keeps_all_roots() {
+            let bin = fixture("gnu", "/", "_Rdead", true);
+            let obj = delta(&bin.rlibs[0], "_Rdead\n_Rlive\n");
+            assert_eq!(pending_inputs(&bin, true), (vec![obj], vec!["_Rdead".into(), "_Rlive".into()]));
+        }
+
+        #[test]
+        fn macho_requires_unfiltered_link_and_executable_recipe() {
+            let bin = fixture("filters", "__.SYMDEF", "__Rdead", true);
+            let obj = delta(&bin.rlibs[0], "_Rdead");
+            let mandatory = || assert_eq!(pending_inputs(&bin, true), (vec![obj.clone()], vec!["_Rdead".into()]));
+            let path = recipe_path(&bin.output);
+            let mut recipe = Recipe::read(&path).unwrap();
+            let clean = recipe.argv.clone();
+            assert!(pending_inputs(&bin, true).0.is_empty());
+            for flags in [
+                &["-C", "strip=symbols"][..], &["-Cstrip=debuginfo"], &["--codegen=strip=symbols"],
+                &["-Clink-arg=-Wl,-exported_symbols_list,allow"], &["-C", "link-arg=-unexported_symbols_list"],
+                &["-Clink-arg=-Wl,-no_exported_symbols"],
+                &["-C", "link-args=-Xlinker -x"], &["-Wl,-s"], &["-S"], &["--strip-debug"],
+                &["--version-script=script"], &["--retain-symbols-file=list"], &["-Copt-level=2"],
+            ] {
+                recipe.argv.clone_from(&clean);
+                recipe.argv.extend(flags.iter().map(|s| s.to_string()));
+                recipe.write().unwrap();
+                mandatory();
+            }
+            fs::remove_file(path).unwrap();
+            mandatory();
+            recipe.argv = clean;
+            recipe.write().unwrap();
+            let dir = ImageDir::of(&bin.output);
+            let mut links = ImageLinks::read(&dir).unwrap();
+            links.statics = link_stamp("hash".into(), &["-Wl,-x".into()]);
+            fs::write(&dir.links, links.render()).unwrap();
+            mandatory();
+
+            // Torn delta pair: new object paired with old roots header fails closed.
+            let files = delta_sidecars(&bin.rlibs[0]);
+            let old_hash = blake3::hash(b"old obj").to_hex();
+            fs::write(&files.object, b"new obj").unwrap();
+            fs::write(&files.roots, format!("# wz-obj-blake3={old_hash}\n_Rlive\n")).unwrap();
+            assert!(pending_delta(&bin.rlibs[0], None).is_none());
+            fs::write(&files.roots, "# wz-obj-blake3\n_Rlive\n").unwrap();
+            assert!(pending_delta(&bin.rlibs[0], None).is_none());
+            let new_hash = blake3::hash(b"new obj").to_hex();
+            fs::write(&files.roots, format!("# wz-obj-blake3={new_hash}\n_Rlive\n")).unwrap();
+            assert_eq!(pending_delta(&bin.rlibs[0], None), Some((files.object, vec!["_Rlive".into()])));
+        }
+
+        #[test]
+        fn archive_indexes_and_mixed_roots() {
+            for (tag, index, symbol) in [
+                ("bsd", "__.SYMDEF", "_Rdead"),
+                ("sorted", "__.SYMDEF SORTED", "__Rdead"),
+            ] {
+                let bin = fixture(tag, index, symbol, true);
+                let obj = delta(&bin.rlibs[0], "_Rdead\n_Rlive\n");
+                assert_eq!(pending_inputs(&bin, true), (vec![obj], vec!["_Rlive".into()]));
+            }
+        }
+
+        #[test]
+        fn only_dead_roots_restore_snapshot_without_consuming_sidecars() {
+            let bin = fixture("all-dead", "__.SYMDEF", "__Rdead", true);
+            let dir = ImageDir::of(&bin.output);
+            let obj = delta(&bin.rlibs[0], "_Rdead");
+            let (objects, roots) = pending_inputs(&bin, true);
+            assert!(objects.is_empty() && roots.is_empty());
+            let GraftVerdict::Patched { image, roots: 0 } = graft(&dir, &bin.output, &objects, &roots, true) else {
+                panic!("expected a pristine copy");
+            };
+            assert_eq!(fs::read(&image).unwrap(), fs::read(&dir.snap).unwrap());
+            fs::remove_file(image).unwrap();
+            assert_eq!(live_delta(&bin.rlibs[0]), Some((obj, vec!["_Rdead".into()])));
+            let own = delta(&bin.output, "_Rdead");
+            assert_eq!(pending_inputs(&bin, true), (vec![own], vec!["_Rdead".into()]));
+        }
+
+        #[test]
+        fn unproved_roots_stay_mandatory() {
+            for (tag, symbol, root, local) in [
+                ("mismatch", "__Rother", "_Rdead", true),
+                ("stripped", "__Rdead", "_Rdead", false),
+                ("data", "__Rdata", "_Rdata", true),
+                ("linked", "__Rlive", "_Rlive", true),
+            ] {
+                let bin = fixture(tag, "__.SYMDEF", symbol, local);
+                let obj = delta(&bin.rlibs[0], root);
+                assert_eq!(pending_inputs(&bin, true), (vec![obj], vec![root.into()]));
+            }
+            let bin = fixture("replaced", "__.SYMDEF", "__Rdead", true);
+            let mut replacement = archive("__.SYMDEF", "__Rdead");
+            replacement.extend(b"extra");
+            fs::write(&bin.rlibs[0], replacement).unwrap();
+            let obj = delta(&bin.rlibs[0], "_Rdead");
+            assert_eq!(pending_inputs(&bin, true), (vec![obj], vec!["_Rdead".into()]));
+        }
     }
 
     #[test]

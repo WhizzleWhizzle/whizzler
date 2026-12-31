@@ -4,6 +4,20 @@ Use the same Rust input to compare compile time, execution time and the machine 
 
 > **Current v2 backend note:** Standard LLVM-vs-Whizzler comparison mode (`python3 bench/assembly`) runs end-to-end on `wz-mir` (compile timing, 30,312 output checks, disassembly, and paired kernel runtimes), skipping the optional per-pass breakdown when no pass timings are emitted. Legacy v1 per-pass flags (`WHIZZLER_OPT_TIME`, `WHIZZLER_VERIFY_EACH_PASS`, `WHIZZLER_PRINT_AFTER`, `WHIZZLER_PRINT_FUNC`, `WHIZZLER_OPT_DISABLE`) are not yet wired in `wz-mir`, so `--without`, `--trace-pass`, and per-pass optimizer tables remain pending v2 hooks. `--binary` inspection and unit tests (`python3 -m unittest discover -s bench/assembly`) also work standalone.
 
+## Apple M4 Pro · 2026-12-31 working tree
+
+Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
+
+| Kernel | LLVM (ns) | Whizzler (ns) | Time change |
+| --- | ---: | ---: | ---: |
+| `wz_bit_distance` | 1019.5 | 772.1 | -24.3% |
+| `wz_sum` | 3033.5 | 707.8 | -76.7% |
+| `wz_count` | 7566.5 | 516.9 | -93.2% |
+| `wz_digits` | 8167.0 | 746.0 | -90.9% |
+| `wz_find` | 15563.0 | 541.8 | -96.5% |
+| `wz_delimiters` | 20595.8 | 1471.9 | -92.9% |
+| `wz_min_plus` | 49214.2 | 6650.3 | -86.5% |
+
 ## Run the suite
 
 From the repository root, use the [source build toolchain](../../README.md#quick-start). The benchmark needs Python 3.9 or newer, the pinned Rust nightly with `rustc-dev` and `llvm-tools`, and a C compiler for optional sampling. It loads the release backend directly. No Whizzler installation or daemon is needed.

@@ -27,6 +27,7 @@ use std::process::Command;
 use object::macho;
 
 mod inputs;
+pub(crate) mod tls;
 mod unwind;
 mod unwind_slack;
 pub use inputs::{
@@ -181,11 +182,15 @@ struct ExeInfo {
     stub_addrs: FxHashMap<String, u64>,
     /// Indirectly bound `__got` (`S_NON_LAZY_SYMBOL_POINTERS`) symbols -> GOT slot vmaddr.
     got_addrs: FxHashMap<String, u64>,
+    /// Indirectly bound `__thread_ptrs` (`S_THREAD_LOCAL_VARIABLE_POINTERS`) symbols (`None` = ambiguous).
+    tlvp_addrs: FxHashMap<String, Option<u64>>,
+    /// Unambiguous non-weak local `__thread_vars` (`S_THREAD_LOCAL_VARIABLES`) descriptors (`None` = ambiguous).
+    tlv_var_addrs: FxHashMap<String, Option<u64>>,
 }
 
 pub(crate) const SYMIDX_MAGIC: &[u8; 8] = b"WZSYMIDX";
-pub(crate) const SYMIDX_VERSION: u32 = 2;
-pub(crate) const SYMIDX_HEADER_LEN: usize = 48;
+pub(crate) const SYMIDX_VERSION: u32 = 3;
+pub(crate) const SYMIDX_HEADER_LEN: usize = 80;
 pub(crate) const SYMIDX_ENTRY_LEN: usize = 32;
 pub(crate) const SYMIDX_FLAG_IN_TEXT: u32 = 1 << 0;
 pub(crate) const SYMIDX_FLAG_ALIASED_TEXT: u32 = 1 << 1;
@@ -207,7 +212,7 @@ pub(crate) fn write_symbol_index_for_binary(
         return Err("not 64-bit Mach-O".into());
     }
     let ncmds = read_le_u32(buf, 16)?;
-    let mut sections: Vec<(String, String, u64, u64)> = Vec::new();
+    let mut sections: Vec<(String, String, u64, u64, u32)> = Vec::new();
     let mut symoff = 0usize;
     let mut nsyms = 0usize;
     let mut stroff = 0usize;
@@ -224,7 +229,8 @@ pub(crate) fn write_symbol_index_for_binary(
                 let segname = cstr_from_fixed(&buf[spos + 16..spos + 32]).to_string();
                 let addr = read_le_u64(buf, spos + 32)?;
                 let size = read_le_u64(buf, spos + 40)?;
-                sections.push((segname, sectname, addr, size));
+                let flags = read_le_u32(buf, spos + 64)?;
+                sections.push((segname, sectname, addr, size, flags));
                 spos += 80;
             }
         } else if cmd == macho::LC_SYMTAB {
@@ -237,7 +243,7 @@ pub(crate) fn write_symbol_index_for_binary(
     }
     let text_idx = sections
         .iter()
-        .position(|(seg, sect, _, _)| seg == "__TEXT" && sect == "__text")
+        .position(|(seg, sect, ..)| seg == "__TEXT" && sect == "__text")
         .ok_or_else(|| "no __TEXT,__text".to_string())?;
     let text_addr = sections[text_idx].2;
     let text_end = text_addr + sections[text_idx].3;
@@ -250,26 +256,28 @@ pub(crate) fn write_symbol_index_for_binary(
     // Map each `__TEXT,__text` address to `Some(first_name)` when uniquely named, or
     // `None` once two distinct non-empty symbol names share that address (aliased).
     let mut text_addr_owner: FxHashMap<u64, Option<&[u8]>> = FxHashMap::default();
-    let mut raw_entries: Vec<(u64, u32, bool, u64)> = Vec::new();
+    let mut raw_entries: Vec<(u64, u32, u32, bool, bool, u64)> = Vec::new();
     for i in 0..nsyms {
         let off = symoff + i * 16;
         let n_type = buf[off + 4];
         if (n_type & macho::N_STAB) != 0 || (n_type & macho::N_TYPE) != macho::N_SECT {
             continue;
         }
-        let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-        if (n_strx as usize) >= strsize {
-            continue;
-        }
-        let name_bytes = cstr_bytes_at(buf, stroff + n_strx as usize);
-        if name_bytes.is_empty() {
-            continue;
-        }
         let n_sect = buf[off + 5];
+        let n_desc = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
         let n_value = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
         let in_text = n_sect == text_sect_num && n_value >= text_addr && n_value < text_end;
         if in_text {
             all_text_addrs.push(n_value);
+        }
+        let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let Some(name_bytes) = tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx as usize) else {
+            continue;
+        };
+        if name_bytes.is_empty() {
+            continue;
+        }
+        if in_text {
             text_addr_owner
                 .entry(n_value)
                 .and_modify(|owner| {
@@ -281,12 +289,20 @@ pub(crate) fn write_symbol_index_for_binary(
                 })
                 .or_insert(Some(name_bytes));
         }
-        raw_entries.push((fnv1a_64(name_bytes), n_strx, in_text, n_value));
+        let is_tlv_var = !in_text
+            && (n_desc & macho::N_WEAK_DEF) == 0
+            && n_sect > 0
+            && sections
+                .get((n_sect - 1) as usize)
+                .is_some_and(|s| tls::is_valid_tlv_descriptor_parts(s.4, s.2, s.3, n_value));
+        raw_entries.push((fnv1a_64(name_bytes), n_strx, i as u32, in_text, is_tlv_var, n_value));
     }
     all_text_addrs.sort_unstable();
     all_text_addrs.dedup();
     raw_entries.sort_unstable_by_key(|&(h, ..)| h);
 
+    let digest = tls::symtab_digest(buf, symoff, nsyms, stroff, strsize)
+        .ok_or_else(|| "invalid LC_SYMTAB".to_string())?;
     let mut out = Vec::with_capacity(SYMIDX_HEADER_LEN + raw_entries.len() * SYMIDX_ENTRY_LEN);
     out.extend_from_slice(SYMIDX_MAGIC);
     out.extend_from_slice(&SYMIDX_VERSION.to_le_bytes());
@@ -295,8 +311,9 @@ pub(crate) fn write_symbol_index_for_binary(
     out.extend_from_slice(&(symoff as u64).to_le_bytes());
     out.extend_from_slice(&(nsyms as u64).to_le_bytes());
     out.extend_from_slice(&(stroff as u64).to_le_bytes());
-    for (h, n_strx, in_text, n_value) in raw_entries {
-        let mut flags = 0u32;
+    out.extend_from_slice(&digest);
+    for (h, n_strx, sym_idx, in_text, is_tlv_var, n_value) in raw_entries {
+        let mut flags = if is_tlv_var { tls::SYMIDX_FLAG_TLV_VAR } else { 0u32 };
         let slot_size: u32 = if in_text {
             flags |= SYMIDX_FLAG_IN_TEXT;
             if matches!(text_addr_owner.get(&n_value), Some(None)) {
@@ -315,7 +332,7 @@ pub(crate) fn write_symbol_index_for_binary(
         out.extend_from_slice(&slot_size.to_le_bytes());
         out.extend_from_slice(&n_value.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&sym_idx.to_le_bytes());
     }
     let tmp = symidx_path.with_extension(format!("symidx.tmp-{}", std::process::id()));
     if std::fs::write(&tmp, &out).is_ok() {
@@ -339,9 +356,11 @@ fn lookup_needed_via_symbol_index(
     strsize: usize,
     text_addr: u64,
     text_offset: u32,
+    sections: &[SectInfo],
     filter: &FxHashSet<&[u8]>,
     sym_addrs: &mut FxHashMap<String, u64>,
     text_slots: &mut FxHashMap<String, TextSlot>,
+    tlv_var_addrs: &mut FxHashMap<String, Option<u64>>,
 ) -> bool {
     let Ok(idx_mmap) = MmapRo::open(symidx_path) else {
         return false;
@@ -359,12 +378,16 @@ fn lookup_needed_via_symbol_index(
     let expected_len = count
         .checked_mul(SYMIDX_ENTRY_LEN)
         .and_then(|n| SYMIDX_HEADER_LEN.checked_add(n));
+    let Some(digest) = tls::symtab_digest(buf, symoff, nsyms, stroff, strsize) else {
+        return false;
+    };
     if version != SYMIDX_VERSION
         || bin_size != buf.len()
         || idx_symoff != symoff
         || idx_nsyms != nsyms
         || idx_stroff != stroff
         || expected_len != Some(idx.len())
+        || &idx[48..80] != digest.as_slice()
     {
         return false;
     }
@@ -389,22 +412,28 @@ fn lookup_needed_via_symbol_index(
         while i < count && entry_hash(i) == target_h {
             let o = i * SYMIDX_ENTRY_LEN;
             let n_strx = u32::from_le_bytes(entries[o + 8..o + 12].try_into().unwrap()) as usize;
-            if n_strx < strsize && cstr_bytes_at(buf, stroff + n_strx) == sym_bytes {
+            if tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx) == Some(sym_bytes) {
                 let slot_size =
                     u32::from_le_bytes(entries[o + 12..o + 16].try_into().unwrap()) as usize;
                 let n_value = u64::from_le_bytes(entries[o + 16..o + 24].try_into().unwrap());
                 let flags = u32::from_le_bytes(entries[o + 24..o + 28].try_into().unwrap());
+                let sym_idx = u32::from_le_bytes(entries[o + 28..o + 32].try_into().unwrap()) as usize;
+                let is_tlv_var = (flags & tls::SYMIDX_FLAG_TLV_VAR) != 0;
+                if is_tlv_var && !tls::verify_symidx_tlv_entry(buf, symoff, nsyms, sections, sym_idx, n_strx, n_value) {
+                    sym_addrs.clear(); text_slots.clear(); tlv_var_addrs.clear();
+                    return false;
+                }
                 if let Ok(name_str) = std::str::from_utf8(sym_bytes) {
                     let name = name_str.to_string();
-                    let distinct = sym_addrs.insert(name.clone(), n_value).is_none();
+                    let distinct =
+                        tls::record_sym(sym_addrs, tlv_var_addrs, name.clone(), n_value, is_tlv_var);
                     if !distinct && let Some(slot) = text_slots.get_mut(&name) {
                         slot.indexed_unique = false;
                     }
                     if (flags & SYMIDX_FLAG_IN_TEXT) != 0 && slot_size > 0 {
                         let Some(slot) = TextSlot::indexed(text_addr, text_offset, n_value,
                             slot_size, distinct && flags == SYMIDX_FLAG_IN_TEXT, buf.len()) else {
-                            sym_addrs.clear();
-                            text_slots.clear();
+                            sym_addrs.clear(); text_slots.clear(); tlv_var_addrs.clear();
                             return false;
                         };
                         text_slots.insert(name, slot);
@@ -542,23 +571,15 @@ fn parse_executable_needed(
 
     let mut sym_addrs = FxHashMap::default();
     let mut text_slots = FxHashMap::default();
+    let mut tlv_var_addrs: FxHashMap<String, Option<u64>> = FxHashMap::default();
     let text_end = text_sect.addr + text_sect.size;
 
     if nsyms > 0 && symoff + nsyms * 16 <= buf.len() && stroff + strsize <= buf.len() {
         #[cfg(unix)]
         let used_symidx = if let (Some(filter), Some(idx_path)) = (needed_syms, symidx_path) {
             lookup_needed_via_symbol_index(
-                buf,
-                idx_path,
-                symoff,
-                nsyms,
-                stroff,
-                strsize,
-                text_sect.addr,
-                text_sect.offset,
-                filter,
-                &mut sym_addrs,
-                &mut text_slots,
+                buf, idx_path, symoff, nsyms, stroff, strsize, text_sect.addr, text_sect.offset,
+                &sections, filter, &mut sym_addrs, &mut text_slots, &mut tlv_var_addrs,
             )
         } else {
             false
@@ -585,7 +606,8 @@ fn parse_executable_needed(
                 .unwrap_or(4);
             let chunk = nsyms.div_ceil(nthreads);
 
-            type SymScanPartial = (Vec<(String, u64)>, Vec<(u64, String)>);
+            type SymScanPartial = (Vec<(String, u64, bool)>, Vec<(u64, String)>);
+            let sections_ref = &sections;
             let partials: Vec<SymScanPartial> = std::thread::scope(|s| {
                 let handles: Vec<_> = (0..nthreads)
                     .map(|tid| {
@@ -613,19 +635,24 @@ fn parse_executable_needed(
                                 if first == 0 || !first_ok[first as usize] {
                                     continue;
                                 }
-                                let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
+                                let Some(name_bytes) = tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx) else {
+                                    continue;
+                                };
                                 if !filter.contains(name_bytes) {
                                     continue;
                                 }
                                 let n_sect = buf[off + 5];
+                                let n_desc = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
                                 let n_value =
                                     u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
                                 let in_text = n_sect == text_sect_num
                                     && n_value >= text_sect.addr
                                     && n_value < text_end;
+                                let is_tlv_var = !in_text
+                                    && tls::is_tlv_var_sect_sym(sections_ref, n_sect, n_desc, n_value);
                                 if let Ok(name_str) = std::str::from_utf8(name_bytes) {
                                     let name = name_str.to_string();
-                                    local_syms.push((name.clone(), n_value));
+                                    local_syms.push((name.clone(), n_value, is_tlv_var));
                                     if in_text {
                                         local_text.push((n_value, name));
                                     }
@@ -640,8 +667,8 @@ fn parse_executable_needed(
 
             let mut kept_text_syms: Vec<(u64, String)> = Vec::new();
             for (local_syms, local_text) in partials {
-                for (name, addr) in local_syms {
-                    sym_addrs.insert(name, addr);
+                for (name, addr, is_tlv_var) in local_syms {
+                    tls::record_sym(&mut sym_addrs, &mut tlv_var_addrs, name, addr, is_tlv_var);
                 }
                 kept_text_syms.extend(local_text);
             }
@@ -717,6 +744,7 @@ fn parse_executable_needed(
                     continue;
                 }
                 let n_sect = buf[off + 5];
+                let n_desc = u16::from_le_bytes([buf[off + 6], buf[off + 7]]);
                 let n_value = read_le_u64(buf, off + 8)?;
                 let in_text =
                     n_sect == text_sect_num && n_value >= text_sect.addr && n_value < text_end;
@@ -724,10 +752,9 @@ fn parse_executable_needed(
                     all_text_addrs.push(n_value);
                 }
                 let n_strx = read_le_u32(buf, off)? as usize;
-                if n_strx >= strsize {
+                let Some(name_bytes) = tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx) else {
                     continue;
-                }
-                let name_bytes = cstr_bytes_at(buf, stroff + n_strx);
+                };
                 if name_bytes.is_empty() {
                     continue;
                 }
@@ -738,7 +765,9 @@ fn parse_executable_needed(
                 }
                 if let Ok(name_str) = std::str::from_utf8(name_bytes) {
                     let name = name_str.to_string();
-                    sym_addrs.insert(name.clone(), n_value);
+                    let is_tlv_var =
+                        !in_text && tls::is_tlv_var_sect_sym(&sections, n_sect, n_desc, n_value);
+                    tls::record_sym(&mut sym_addrs, &mut tlv_var_addrs, name.clone(), n_value, is_tlv_var);
                     if in_text {
                         kept_text_syms.push((n_value, name));
                     }
@@ -767,66 +796,16 @@ fn parse_executable_needed(
         }
     }
 
-    let mut stub_addrs = FxHashMap::default();
-    let mut got_addrs = FxHashMap::default();
     let skip_indirect = needed_syms.is_some_and(|filter| {
         !filter.is_empty()
             && filter
                 .iter()
                 .all(|s| std::str::from_utf8(s).is_ok_and(|n| sym_addrs.contains_key(n)))
     });
-    if !skip_indirect
-        && nindirectsyms > 0
-        && indirectsymoff + nindirectsyms * 4 <= buf.len()
-        && symoff + nsyms * 16 <= buf.len()
-    {
-        let sym_name_bytes = |sym_idx: usize| -> Option<&[u8]> {
-            if sym_idx >= nsyms {
-                return None;
-            }
-            let n_strx = read_le_u32(buf, symoff + sym_idx * 16).ok()? as usize;
-            if n_strx >= strsize {
-                return None;
-            }
-            let b = cstr_bytes_at(buf, stroff + n_strx);
-            (!b.is_empty()).then_some(b)
-        };
-        for sect in &sections {
-            let stype = sect.flags & macho::SECTION_TYPE;
-            if stype == macho::S_SYMBOL_STUBS && sect.reserved2 > 0 {
-                let stride = sect.reserved2 as u64;
-                let count = (sect.size / stride) as usize;
-                let start = sect.reserved1 as usize;
-                for i in 0..count {
-                    if start + i >= nindirectsyms {
-                        break;
-                    }
-                    let sym_idx = read_le_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
-                    if let Some(nb) = sym_name_bytes(sym_idx)
-                        && needed_syms.is_none_or(|f| f.contains(nb))
-                        && let Ok(name) = std::str::from_utf8(nb)
-                    {
-                        stub_addrs.insert(name.to_string(), sect.addr + (i as u64) * stride);
-                    }
-                }
-            } else if stype == macho::S_NON_LAZY_SYMBOL_POINTERS {
-                let count = (sect.size / 8) as usize;
-                let start = sect.reserved1 as usize;
-                for i in 0..count {
-                    if start + i >= nindirectsyms {
-                        break;
-                    }
-                    let sym_idx = read_le_u32(buf, indirectsymoff + (start + i) * 4)? as usize;
-                    if let Some(nb) = sym_name_bytes(sym_idx)
-                        && needed_syms.is_none_or(|f| f.contains(nb))
-                        && let Ok(name) = std::str::from_utf8(nb)
-                    {
-                        got_addrs.insert(name.to_string(), sect.addr + (i as u64) * 8);
-                    }
-                }
-            }
-        }
-    }
+    let indirect = tls::parse_indirect_addrs(
+        buf, &sections, symoff, nsyms, stroff, strsize, indirectsymoff, nindirectsyms,
+        needed_syms, skip_indirect,
+    )?;
 
     let text_vmaddr = segments
         .iter()
@@ -844,8 +823,10 @@ fn parse_executable_needed(
         existing_patch_seg_idx,
         sym_addrs,
         text_slots,
-        stub_addrs,
-        got_addrs,
+        stub_addrs: indirect.stub_addrs,
+        got_addrs: indirect.got_addrs,
+        tlvp_addrs: indirect.tlvp_addrs,
+        tlv_var_addrs,
     })
 }
 
@@ -988,6 +969,9 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
         n_sect: u8,
         n_value: u64,
     }
+    if nsyms > 0 && nsyms.checked_mul(16).and_then(|n| symoff.checked_add(n)).is_none_or(|e| e > buf.len()) {
+        return Err("object LC_SYMTAB out of bounds".into());
+    }
     let mut syms = Vec::with_capacity(nsyms);
     for i in 0..nsyms {
         let off = symoff + i * 16;
@@ -995,8 +979,12 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
         let n_type = buf[off + 4];
         let n_sect = buf[off + 5];
         let n_value = read_le_u64(buf, off + 8)?;
-        let name = if n_strx < strsize {
-            cstr_at(buf, stroff + n_strx).to_string()
+        let name = if (n_type & macho::N_STAB) == 0 {
+            let bytes = tls::strtab_cstr_bytes(buf, stroff, strsize, n_strx)
+                .ok_or_else(|| format!("object symbol {i} has invalid string offset {n_strx:#x}"))?;
+            std::str::from_utf8(bytes)
+                .map_err(|_| format!("object symbol {i} has non-UTF-8 name"))?
+                .to_string()
         } else {
             String::new()
         };
@@ -1016,7 +1004,9 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
     let mut const_data_indices: Vec<usize> = Vec::new();
     for (idx, (seg, sect, _addr, size, offset, _reloff, nreloc)) in sections.iter().enumerate() {
         if seg == "__TEXT" && sect == "__text" {
-            text_sect_idx = Some(idx);
+            if text_sect_idx.replace(idx).is_some() {
+                return Err("object file has multiple __TEXT,__text sections".into());
+            }
         } else if is_rodata_section(seg, sect) {
             if *nreloc > 0 {
                 return Err(format!("read-only section {seg},{sect} has relocations"));
@@ -1192,7 +1182,8 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
         addend: i64,
     }
     let mut raw_relocs: Vec<RawReloc> = Vec::new();
-    let mut pending_addend: i64 = 0;
+    let mut tlv_reloc_addrs: Vec<usize> = Vec::new();
+    let mut pending_addend: Option<i64> = None;
 
     for i in 0..text_nreloc {
         let roff = text_reloff + i * 8;
@@ -1206,14 +1197,21 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
 
         if r_type == macho::ARM64_RELOC_ADDEND {
             let raw = (r_symbolnum as i32) << 8 >> 8;
-            pending_addend = raw as i64;
+            pending_addend = Some(raw as i64);
             continue;
         }
 
-        let addend = pending_addend;
-        pending_addend = 0;
+        let has_addend = pending_addend.is_some();
+        let addend = pending_addend.take().unwrap_or(0);
 
-        let target = if r_extern {
+        let target = if tls::is_tlv_reloc(r_type) {
+            let sym = syms.get(r_symbolnum).map(|s| (s.name.as_str(), s.n_type, s.n_value));
+            let tgt = tls::validate_obj_tlv_reloc(
+                r_address, text_bytes.len(), r_type, r_length, r_pcrel, r_extern, has_addend, addend, sym,
+            )?;
+            tlv_reloc_addrs.push(r_address);
+            tgt
+        } else if r_extern {
             let sym = syms
                 .get(r_symbolnum)
                 .ok_or_else(|| format!("reloc symbol index {r_symbolnum} out of bounds"))?;
@@ -1312,6 +1310,7 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
         });
     }
 
+    tls::verify_tlv_relocs_covered(&tlv_reloc_addrs, &func_spans)?;
     let unwind = unwind::ObjUnwindTable::parse(
         buf,
         &funcs,
@@ -1339,6 +1338,9 @@ fn resolve_target_addr(
     const_data_base_addrs: &FxHashMap<usize, u64>,
     new_func_addrs: &FxHashMap<String, u64>,
 ) -> Result<u64, String> {
+    if tls::is_tlv_reloc(r_type) {
+        return Err("TLS relocation must be resolved via apply_tlv_reloc".into());
+    }
     let base = match target {
         ObjRelocTarget::LocalRodata { sect_idx, offset } => {
             let sect_base = rodata_base_addrs
@@ -1504,6 +1506,14 @@ fn apply_arm64_relocs(
                 r.offset,
                 code.len()
             ));
+        }
+        if tls::is_tlv_reloc(r.r_type) {
+            let pc = func_vmaddr
+                .checked_add(r.offset as u64)
+                .ok_or_else(|| "ARM64 TLS relocation PC overflow".to_string())?;
+            let insn = read_le_u32(code, r.offset)?;
+            write_le_u32(code, r.offset, tls::apply_tlv_reloc(r, pc, insn, exe)?);
+            continue;
         }
         let target = resolve_target_addr(
             &r.target,
@@ -1727,6 +1737,7 @@ fn ensure_patch_segments(
     let delta = code_seg_size + data_seg_size;
 
     let mut linkedit_cmd_pos: Option<usize> = None;
+    let delta32 = u32::try_from(delta).map_err(|_| "patch segment delta exceeds u32")?;
     let mut pos = 32usize;
     for _ in 0..exe.ncmds {
         let cmd = read_le_u32(buf, pos)?;
@@ -1736,17 +1747,17 @@ fn ensure_patch_segments(
                 let name = cstr_from_fixed(&buf[pos + 8..pos + 24]);
                 if name == "__LINKEDIT" {
                     linkedit_cmd_pos = Some(pos);
-                    let vm = read_le_u64(buf, pos + 24)?;
-                    let fo = read_le_u64(buf, pos + 40)?;
-                    write_le_u64(buf, pos + 24, vm + delta);
-                    write_le_u64(buf, pos + 40, fo + delta);
+                    let vm = read_le_u64(buf, pos + 24)?.checked_add(delta).ok_or("LINKEDIT vmaddr overflow")?;
+                    let fo = read_le_u64(buf, pos + 40)?.checked_add(delta).ok_or("LINKEDIT fileoff overflow")?;
+                    write_le_u64(buf, pos + 24, vm);
+                    write_le_u64(buf, pos + 40, fo);
                 }
             }
             macho::LC_SYMTAB => {
                 for field_off in [8usize, 16usize] {
                     let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        write_le_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v.checked_add(delta32).ok_or("LC_SYMTAB offset overflow")?);
                     }
                 }
             }
@@ -1754,7 +1765,7 @@ fn ensure_patch_segments(
                 for field_off in [32usize, 40, 48, 56, 64, 72] {
                     let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        write_le_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v.checked_add(delta32).ok_or("LC_DYSYMTAB offset overflow")?);
                     }
                 }
             }
@@ -1762,7 +1773,7 @@ fn ensure_patch_segments(
                 for field_off in [8usize, 16, 24, 32, 40] {
                     let v = read_le_u32(buf, pos + field_off)?;
                     if v != 0 && (v as u64) >= linkedit.fileoff {
-                        write_le_u32(buf, pos + field_off, v + delta as u32);
+                        write_le_u32(buf, pos + field_off, v.checked_add(delta32).ok_or("LC_DYLD_INFO offset overflow")?);
                     }
                 }
             }
@@ -1776,7 +1787,7 @@ fn ensure_patch_segments(
             | macho::LC_DYLD_CHAINED_FIXUPS => {
                 let dataoff = read_le_u32(buf, pos + 8)?;
                 if dataoff != 0 && (dataoff as u64) >= linkedit.fileoff {
-                    write_le_u32(buf, pos + 8, dataoff + delta as u32);
+                    write_le_u32(buf, pos + 8, dataoff.checked_add(delta32).ok_or("load command offset overflow")?);
                 }
             }
             _ => {}
@@ -1789,35 +1800,20 @@ fn ensure_patch_segments(
     buf.copy_within(insert_cmd_pos..header_end, insert_cmd_pos + new_cmd_size);
 
     let p_cmd = encode_segment_command(
-        &PATCH_SEGNAME,
-        &PATCH_SECTNAME,
-        code_vmaddr,
-        code_fileoff,
-        code_seg_size,
-        macho::VM_PROT_READ | macho::VM_PROT_EXECUTE,
-        macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
+        &PATCH_SEGNAME, &PATCH_SECTNAME, code_vmaddr, code_fileoff, code_seg_size,
+        macho::VM_PROT_READ | macho::VM_PROT_EXECUTE, macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
     );
     buf[insert_cmd_pos..insert_cmd_pos + 152].copy_from_slice(&p_cmd);
 
     let data_seg = if data_seg_size > 0 {
-        let data_vmaddr = code_vmaddr + code_seg_size;
-        let data_fileoff = code_fileoff + code_seg_size as usize;
+        let data_vmaddr = code_vmaddr.checked_add(code_seg_size).ok_or("data segment vmaddr overflow")?;
+        let data_fileoff = code_fileoff.checked_add(code_seg_size as usize).ok_or("data segment fileoff overflow")?;
         let d_cmd = encode_segment_command(
-            &PATCH_DATA_SEGNAME,
-            &PATCH_DATA_SECTNAME,
-            data_vmaddr,
-            data_fileoff,
-            data_seg_size,
-            macho::VM_PROT_READ | macho::VM_PROT_WRITE,
-            macho::S_REGULAR,
+            &PATCH_DATA_SEGNAME, &PATCH_DATA_SECTNAME, data_vmaddr, data_fileoff, data_seg_size,
+            macho::VM_PROT_READ | macho::VM_PROT_WRITE, macho::S_REGULAR,
         );
         buf[insert_cmd_pos + 152..insert_cmd_pos + 304].copy_from_slice(&d_cmd);
-        Some((
-            exe.linkedit_idx + 1,
-            data_vmaddr,
-            data_fileoff,
-            data_seg_size,
-        ))
+        Some((exe.linkedit_idx + 1, data_vmaddr, data_fileoff, data_seg_size))
     } else {
         None
     };
@@ -2673,7 +2669,10 @@ fn try_patch_mmap_in_place(
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
                     let rel_off = rodata_offsets[obj_idx][&rsect.sect_idx];
                     seg_buf[rel_off..rel_off + rsect.bytes.len()].copy_from_slice(&rsect.bytes);
-                    rodata_addrs[obj_idx].insert(rsect.sect_idx, seg_vmaddr + rel_off as u64);
+                    let Some(addr) = seg_vmaddr.checked_add(rel_off as u64) else {
+                        return Ok(Some(PatchOutcome::Fallback("patch segment vmaddr overflow".into())));
+                    };
+                    rodata_addrs[obj_idx].insert(rsect.sect_idx, addr);
                 }
             }
         }
@@ -2682,7 +2681,10 @@ fn try_patch_mmap_in_place(
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             if t.trampoline_from.is_none() {
-                new_func_addrs.insert(func.name.clone(), seg_vmaddr + func_offsets[idx] as u64);
+                let Some(addr) = seg_vmaddr.checked_add(func_offsets[idx] as u64) else {
+                    return Ok(Some(PatchOutcome::Fallback("patch segment vmaddr overflow".into())));
+                };
+                new_func_addrs.insert(func.name.clone(), addr);
             }
         }
 
@@ -2727,9 +2729,11 @@ fn try_patch_mmap_in_place(
                 if *needed {
                     for csect in &parsed_objs[obj_idx].const_data_sects {
                         let rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
-                        data_buf[rel_off..rel_off + csect.bytes.len()]
-                            .copy_from_slice(&csect.bytes);
-                        const_data_addrs[obj_idx].insert(csect.sect_idx, d_vmaddr + rel_off as u64);
+                        data_buf[rel_off..rel_off + csect.bytes.len()].copy_from_slice(&csect.bytes);
+                        let Some(addr) = d_vmaddr.checked_add(rel_off as u64) else {
+                            return Ok(Some(PatchOutcome::Fallback("data segment vmaddr overflow".into())));
+                        };
+                        const_data_addrs[obj_idx].insert(csect.sect_idx, addr);
                     }
                 }
             }
@@ -2853,18 +2857,14 @@ fn try_patch_mmap_in_place(
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
-            let new_vmaddr = seg_vmaddr + rel_off as u64;
+            let Some(new_vmaddr) = seg_vmaddr.checked_add(rel_off as u64) else {
+                return Ok(Some(PatchOutcome::Fallback("patch segment vmaddr overflow".into())));
+            };
             let mut relocated = func.code.clone();
             if let Err(reason) = apply_arm64_relocs(
-                &mut relocated,
-                new_vmaddr,
-                &func.relocs,
-                &exe,
-                &rodata_addrs[t.obj_idx],
-                &const_data_addrs[t.obj_idx],
-                &new_func_addrs,
-                Some(&mut island_pool),
-                None,
+                &mut relocated, new_vmaddr, &func.relocs, &exe,
+                &rodata_addrs[t.obj_idx], &const_data_addrs[t.obj_idx], &new_func_addrs,
+                Some(&mut island_pool), None,
             ) {
                 return Ok(Some(PatchOutcome::Fallback(format!("{}: {reason}", func.name))));
             }
@@ -2889,16 +2889,12 @@ fn try_patch_mmap_in_place(
             return Ok(None);
         }
         seg_buf.resize(tail_off, 0);
+        let Some(uw_vmaddr) = seg_vmaddr.checked_add(tail_off as u64) else {
+            return Ok(Some(PatchOutcome::Fallback("patch segment vmaddr overflow".into())));
+        };
         let uw_out = match unwind_slack::emit_slack_unwind_tables(
-            base_unwind.as_ref(),
-            &exe,
-            mmap.as_slice(),
-            seg_vmaddr + tail_off as u64,
-            seg_filesize - tail_off,
-            &slack_funcs,
-            &in_place_lsdas,
-            parsed_objs,
-            strict_unwind,
+            base_unwind.as_ref(), &exe, mmap.as_slice(), uw_vmaddr, seg_filesize - tail_off,
+            &slack_funcs, &in_place_lsdas, parsed_objs, strict_unwind,
         ) {
             Ok(out) => out,
             Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
@@ -3185,10 +3181,12 @@ fn patch_inner(
             if *needed {
                 for rsect in &parsed_objs[obj_idx].rodata_sects {
                     let rel_off = rodata_offsets[obj_idx][&rsect.sect_idx];
-                    binary[segs.code_fileoff + rel_off
-                        ..segs.code_fileoff + rel_off + rsect.bytes.len()]
+                    binary[segs.code_fileoff + rel_off..segs.code_fileoff + rel_off + rsect.bytes.len()]
                         .copy_from_slice(&rsect.bytes);
-                    rodata_addrs[obj_idx].insert(rsect.sect_idx, segs.code_vmaddr + rel_off as u64);
+                    let Some(addr) = segs.code_vmaddr.checked_add(rel_off as u64) else {
+                        return Ok(PatchOutcome::Fallback("patch segment vmaddr overflow".into()));
+                    };
+                    rodata_addrs[obj_idx].insert(rsect.sect_idx, addr);
                 }
             }
         }
@@ -3202,7 +3200,10 @@ fn patch_inner(
                         let rel_off = const_data_offsets[obj_idx][&csect.sect_idx];
                         binary[d_fileoff + rel_off..d_fileoff + rel_off + csect.bytes.len()]
                             .copy_from_slice(&csect.bytes);
-                        const_data_addrs[obj_idx].insert(csect.sect_idx, d_vmaddr + rel_off as u64);
+                        let Some(addr) = d_vmaddr.checked_add(rel_off as u64) else {
+                            return Ok(PatchOutcome::Fallback("data segment vmaddr overflow".into()));
+                        };
+                        const_data_addrs[obj_idx].insert(csect.sect_idx, addr);
                     }
                 }
             }
@@ -3212,7 +3213,10 @@ fn patch_inner(
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             if t.trampoline_from.is_none() {
-                new_func_addrs.insert(func.name.clone(), segs.code_vmaddr + func_offsets[idx] as u64);
+                let Some(addr) = segs.code_vmaddr.checked_add(func_offsets[idx] as u64) else {
+                    return Ok(PatchOutcome::Fallback("patch segment vmaddr overflow".into()));
+                };
+                new_func_addrs.insert(func.name.clone(), addr);
             }
         }
 
@@ -3273,18 +3277,14 @@ fn patch_inner(
         for (idx, t) in placed.iter().enumerate() {
             let func = &parsed_objs[t.obj_idx].funcs[t.func_idx];
             let rel_off = func_offsets[idx];
-            let new_vmaddr = segs.code_vmaddr + rel_off as u64;
+            let Some(new_vmaddr) = segs.code_vmaddr.checked_add(rel_off as u64) else {
+                return Ok(PatchOutcome::Fallback("patch segment vmaddr overflow".into()));
+            };
             let mut relocated = func.code.clone();
             if let Err(reason) = apply_arm64_relocs(
-                &mut relocated,
-                new_vmaddr,
-                &func.relocs,
-                &exe,
-                &rodata_addrs[t.obj_idx],
-                &const_data_addrs[t.obj_idx],
-                &new_func_addrs,
-                Some(&mut island_pool),
-                None,
+                &mut relocated, new_vmaddr, &func.relocs, &exe,
+                &rodata_addrs[t.obj_idx], &const_data_addrs[t.obj_idx], &new_func_addrs,
+                Some(&mut island_pool), None,
             ) {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
@@ -3308,16 +3308,13 @@ fn patch_inner(
         }
         let tail_off = align_up(island_pool.cursor as u64, 8) as usize;
         drop(island_pool);
+        let Some(uw_vmaddr) = segs.code_vmaddr.checked_add(tail_off as u64) else {
+            return Ok(PatchOutcome::Fallback("patch segment vmaddr overflow".into()));
+        };
         let uw_out = match unwind_slack::emit_slack_unwind_tables(
-            base_unwind.as_ref(),
-            &exe,
-            &binary,
-            segs.code_vmaddr + tail_off as u64,
+            base_unwind.as_ref(), &exe, &binary, uw_vmaddr,
             (segs.code_seg_size as usize).saturating_sub(tail_off),
-            &slack_funcs,
-            &in_place_lsdas,
-            &parsed_objs,
-            strict_unwind,
+            &slack_funcs, &in_place_lsdas, &parsed_objs, strict_unwind,
         ) {
             Ok(out) => out,
             Err(reason) => return Ok(PatchOutcome::Fallback(reason)),

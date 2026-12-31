@@ -228,9 +228,9 @@ impl Scene {
         self.manifest_dir.to_str().unwrap_or_default()
     }
 
-    /// Needles for "this file mentions `OUT_DIR`".
+    /// Scan for every spelling that the generated-file tokenizer can rewrite.
     pub(super) fn out_needles(&self) -> Vec<&[u8]> {
-        self.out_forms.iter().map(|f| f.as_bytes()).collect()
+        self.out_forms.iter().chain(&self.manifest_forms).map(String::as_bytes).collect()
     }
 
     /// True when `path` (lexically) is `OUT_DIR` or below it.
@@ -441,6 +441,25 @@ mod tests {
         let moved = two.expand_tokens(&tokens);
         assert!(moved.contains(&format!("a={}/x.rs", two.out_dir.display())), "{moved}");
         assert!(moved.contains(&format!("c={}/src", two.manifest_dir.display())), "{moved}");
+    }
+
+    #[test]
+    fn generated_manifest_only_paths_move_and_binary_paths_are_refused() {
+        use super::super::snapshot::{capture, restore};
+
+        let base = scratch_dir("yields-manifest-only");
+        let one = scene_at(&base, "first", "a");
+        let two = scene_at(&base, "second", "b");
+        let stored = base.join("snapshot");
+        let path = one.out_dir.join("generated.rs");
+        std::fs::write(&path, format!("{}/src", one.manifest_dir.display())).unwrap();
+        let items = capture(&one, &stored).unwrap();
+        assert_eq!(std::fs::read_to_string(stored.join("generated.rs")).unwrap(), format!("{MANIFEST_TOKEN}/src"));
+        restore(&two, &stored, &items, true).unwrap();
+        assert_eq!(std::fs::read_to_string(two.out_dir.join("generated.rs")).unwrap(), format!("{}/src", two.manifest_dir.display()));
+
+        std::fs::write(path, format!("bin\0{}", one.manifest_dir.display())).unwrap();
+        assert!(matches!(capture(&one, &base.join("binary")), Err(Refusal::BinaryOutDir)));
     }
 
     #[test]
