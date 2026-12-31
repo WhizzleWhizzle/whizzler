@@ -28,7 +28,7 @@ pub fn run_build_script_symlink(argv0: &OsStr, rest: &[OsString]) -> RunCode {
     RunCode(code)
 }
 
-/// `__record-replay <job>`; `args` is everything after the mode word.
+/// `__record-replay <job>` consumes the job's private listing when supplied.
 pub fn record_cast_job(args: &[OsString]) -> RunCode {
     match args {
         [job] => RunCode(whizzler_depot::run_cast_recorder(job)),
@@ -45,8 +45,8 @@ pub fn stage_base(args: Vec<OsString>) -> RunCode {
     RunCode::OK
 }
 
-/// `__note-hotedit <job>`: indexes a finished build for fast edit in the background
-/// so cold builds exit immediately without paying a synchronous second `cargo` run.
+/// `__note-hotedit <job>` indexes the listing owned by the job. Keep the path in
+/// the tokenized payload so the worker can clean it up even on supersession.
 /// Always exits 0: a failure only means the next edit falls back to Cargo.
 pub fn note_hotedit(args: &[OsString]) -> RunCode {
     if let [job] = args {

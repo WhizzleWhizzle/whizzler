@@ -31,6 +31,21 @@ impl CompileVerdict {
     }
 }
 
+/// Match rustc's JSON artifact event, including the reason-based form. The
+/// caller computes the destination from rustc's argv, never from a diagnostic.
+pub(super) fn metadata_ready(line: &[u8], cwd: &Path, expected: &Path) -> bool {
+    let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
+    if event["$message_type"] != "artifact" && event["reason"] != "emit-artifact" {
+        return false;
+    }
+    let artifact = event["artifact"].as_str().or_else(|| event["path"].as_str());
+    if artifact.is_some_and(|p| cwd.join(p) != expected) {
+        return false;
+    }
+    event["emit"] == "metadata"
+        || (event["emit"].is_null() && artifact.is_some_and(|p| p.ends_with(".rmeta")))
+}
+
 /// A hook that sees every stderr line before it is forwarded.
 pub type StderrTap<'a> = &'a mut dyn FnMut(&[u8]);
 
@@ -44,28 +59,32 @@ pub struct DiagRelay<'a> {
     /// What Cargo already saw from a pool worker that failed part-way: the direct rerun
     /// does not forward it again (it is still kept).
     pub encore: Option<EncoreLedger>,
+    /// Hold a possible ICE and all later lines until we see the whole diagnostic.
+    pub(super) hold_ice: bool,
+    held_at: Option<usize>,
 }
 
 impl<'a> DiagRelay<'a> {
     pub fn new(keep: bool) -> DiagRelay<'a> {
-        DiagRelay { keep, stderr: Vec::new(), stdout: Vec::new(), on_line: None, encore: None }
-    }
-
-    /// Before compiling a unit again after the pool failed part-way: what was forwarded
-    /// (the kept copy) is not forwarded twice, and the kept copy starts over. Pool units
-    /// always keep their output, so the kept copy is exactly what Cargo saw.
-    pub fn rerun_after_pool(&mut self) {
-        if self.stderr.is_empty() && self.stdout.is_empty() {
-            return;
+        DiagRelay {
+            keep, stderr: Vec::new(), stdout: Vec::new(), on_line: None, encore: None,
+            hold_ice: false, held_at: None,
         }
-        self.encore = Some(EncoreLedger::from_shown(&self.stderr, &self.stdout));
-        self.stderr.clear();
-        self.stdout.clear();
     }
-}
 
-impl DiagSink for DiagRelay<'_> {
-    fn stderr_line(&mut self, line: &[u8]) {
+    pub(super) fn finish_attempt(&mut self, result: &CompileVerdict, retry: bool) {
+        self.hold_ice = false;
+        let end = self.held_at.take().unwrap_or(result.stderr.len());
+        if retry {
+            self.encore = Some(EncoreLedger::from_shown(&result.stderr[..end], &result.stdout));
+        } else if end < result.stderr.len() {
+            for line in result.stderr[end..].split_inclusive(|&b| b == b'\n') {
+                self.forward_line(line);
+            }
+        }
+    }
+
+    fn forward_line(&mut self, line: &[u8]) {
         let shown = self.encore.as_mut().is_some_and(|ledger| ledger.swallow_line(line));
         if !shown {
             if let Some(hook) = self.on_line.as_mut() {
@@ -75,6 +94,30 @@ impl DiagSink for DiagRelay<'_> {
             let _ = err.write_all(line);
             let _ = err.flush();
         }
+    }
+
+    /// Before compiling a unit again after the pool failed part-way: what was forwarded
+    /// (the kept copy) is not forwarded twice, and the kept copy starts over. Pool units
+    /// always keep their output, so the kept copy is exactly what Cargo saw.
+    pub fn rerun_after_pool(&mut self) {
+        if self.stderr.is_empty() && self.stdout.is_empty() {
+            return;
+        }
+        let end = self.held_at.take().unwrap_or(self.stderr.len());
+        self.encore = Some(EncoreLedger::from_shown(&self.stderr[..end], &self.stdout));
+        self.stderr.clear();
+        self.stdout.clear();
+    }
+}
+
+impl DiagSink for DiagRelay<'_> {
+    fn stderr_line(&mut self, line: &[u8]) {
+        if self.hold_ice && (self.held_at.is_some() || super::veto::possible_incremental_ice(line)) {
+            self.held_at.get_or_insert(self.stderr.len());
+            self.stderr.extend_from_slice(line);
+            return;
+        }
+        self.forward_line(line);
         if self.keep {
             self.stderr.extend_from_slice(line);
         }
@@ -353,7 +396,8 @@ mod tests {
         let env = ConductorEnv::inherit();
         let mut seen = Vec::new();
         let mut hook = |l: &[u8]| seen.push(l.to_vec());
-        let mut relay = DiagRelay { keep: true, stderr: Vec::new(), stdout: Vec::new(), on_line: Some(&mut hook), encore: None };
+        let mut relay = DiagRelay::new(true);
+        relay.on_line = Some(&mut hook);
         let outcome = spawn_compiler(&line, &env, &mut relay, None);
         drop(relay);
         assert_eq!(outcome.exit, 3);

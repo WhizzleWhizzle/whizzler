@@ -164,6 +164,74 @@ pub fn default_dev_lazy(
     false
 }
 
+/// True when a Cargo command sets `--release` or `-r` (including inside grouped
+/// single-dash short flags such as `-qr` or `-vvr`) before any `--` separator.
+/// Value-taking short (`-p`, `-F`, `-j`, `-Z`, `-C`) and long options skip their
+/// attached or following value so `-pr`, `-p -r`, `--package -r`, or `-Zrustdoc-map`
+/// never false-positives as release.
+fn has_release_flag(words: &[OsString]) -> bool {
+    const LONG_VALUE_FLAGS: &[&str] = &[
+        "--package",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "--features",
+        "--jobs",
+        "--target",
+        "--profile",
+        "--manifest-path",
+        "--target-dir",
+        "--message-format",
+        "--color",
+        "--config",
+        "--artifact-dir",
+        "--out-dir",
+        "--lockfile-path",
+        "--cargo-profile",
+        "--build-jobs",
+    ];
+    let mut skip_next = false;
+    for word in words {
+        if word == OsStr::new("--") {
+            break;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let Some(text) = word.to_str() else {
+            continue;
+        };
+        if text == "--release" {
+            return true;
+        }
+        if text.starts_with("--") {
+            if !text.contains('=') && LONG_VALUE_FLAGS.contains(&text) {
+                skip_next = true;
+            }
+            continue;
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let bytes = cluster.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'r' => return true,
+                b'p' | b'F' | b'j' | b'Z' | b'C' => {
+                    if idx + 1 == bytes.len() {
+                        skip_next = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The Cargo profile of a command.
 pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
     // Nextest's own `--profile` picks a set of test settings.
@@ -171,7 +239,7 @@ pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
     if let Some(p) = option_values(words, option, None).pop() {
         return p;
     }
-    if has_flag(words, &["--release", "-r"]) {
+    if has_release_flag(words) {
         return "release".into();
     }
     if subcommand == "install" && !has_flag(words, &["--debug"]) {
@@ -547,6 +615,15 @@ pub fn dev_early_cutoff_eligible_for_build(release: bool, lto_active: bool, pgo_
     !release && !lto_active && !pgo_active && env_enabled
 }
 
+/// Frontdesk release/LTO/PGO isolation gate for opt-in `-O0` registry-dependency
+/// redundant-check skipping (`--fast-deps` / `WHIZZLER_FAST_DEPS_SKIP`).
+///
+/// Never activates unless explicitly opted in, and never for `--release` / `bench` /
+/// release-like profiles, or when LTO or PGO is active.
+pub fn fast_deps_skip_eligible_for_build(release: bool, lto_active: bool, pgo_active: bool, enabled: bool) -> bool {
+    enabled && !release && !lto_active && !pgo_active
+}
+
 /// Per-unit fail-closed check for third-party registry `-O0` dev-dylib linking:
 /// returns `false` (falling back to static `rlib`) for workspace crates, proc-macros,
 /// build scripts, `cdylib`/`staticlib`, optimized crates, or custom linkers.
@@ -691,6 +768,47 @@ pub fn path_with_first(dir: &Path, current: Option<&OsStr>) -> Option<OsString> 
 pub fn wholelib_note_text(tree_top: &Path) -> String {
     let escaped = tree_top.to_string_lossy().replace('\\', "\\\\").replace('\n', "\\n");
     format!("whizzler-wholelib 1\n{escaped}\n")
+}
+
+/// Inputs for non-fatal pre-build performance advisories (printed at most once per process
+/// when a build misses fast-path replay and is neither quiet nor JSON-formatted).
+pub struct BuildAdvisoryInputs<'a> {
+    pub codegen: Option<crate::seams::Backend>,
+    pub codegen_class: bool,
+    pub has_depot: bool,
+    pub plugin_available: bool,
+    pub subcommand: &'a str,
+    pub words: &'a [OsString],
+    pub env: &'a ConductorEnv,
+    pub logical_cores: u32,
+    pub quiet: bool,
+}
+
+/// Returns `(warn_llvm_cache, warn_serial_jobs)` for [`emit_build_advisories`].
+pub fn build_advisories(inputs: &BuildAdvisoryInputs<'_>) -> (bool, bool) {
+    if inputs.quiet || inputs.words.iter().any(|w| w.to_string_lossy().contains("json")) {
+        return (false, false);
+    }
+    let warn_llvm_cache = inputs.codegen == Some(crate::seams::Backend::Llvm)
+        && inputs.codegen_class
+        && inputs.has_depot
+        && inputs.plugin_available;
+    let warn_serial_jobs = inputs.logical_cores >= 4
+        && !jobs_given(inputs.subcommand, inputs.words)
+        && inputs.env.text(names::CARGO_BUILD_JOBS).map(str::trim) == Some("1");
+    (warn_llvm_cache, warn_serial_jobs)
+}
+
+/// Emits one-time performance advisories when `--codegen llvm` switches out of the whizzler
+/// depot namespace or `CARGO_BUILD_JOBS=1` in the environment serializes a multi-core build.
+pub fn emit_build_advisories(voice: &crate::voice::Voice, inputs: &BuildAdvisoryInputs<'_>) {
+    let (warn_llvm_cache, warn_serial_jobs) = build_advisories(inputs);
+    if warn_llvm_cache && voice.once("codegen-llvm-cache") {
+        voice.say_note(&crate::voice::lines::codegen_llvm_cache_note());
+    }
+    if warn_serial_jobs && voice.once("cargo-build-jobs-1") {
+        voice.say_note(&crate::voice::lines::serial_cargo_jobs_note(inputs.logical_cores));
+    }
 }
 
 #[cfg(test)]
@@ -1201,5 +1319,61 @@ mod tests {
         assert!(!dev_early_cutoff_eligible_for_build(false, true, false, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, true, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, false, false));
+    }
+
+    #[test]
+    fn fast_deps_skip_build_gate_is_opt_in_and_isolates_release_lto_and_pgo() {
+        assert!(fast_deps_skip_eligible_for_build(false, false, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, false, false, false));
+        assert!(!fast_deps_skip_eligible_for_build(true, false, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, true, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, false, true, true));
+    }
+
+    #[test]
+    fn profile_of_detects_grouped_short_release_flags_without_value_false_positives() {
+        assert_eq!(profile_of("build", &words("-r")), "release");
+        assert_eq!(profile_of("build", &words("-qr")), "release");
+        assert_eq!(profile_of("build", &words("-vvr")), "release");
+        assert_eq!(profile_of("build", &words("-rq")), "release");
+        assert_eq!(profile_of("build", &words("-pr")), "dev");
+        assert_eq!(profile_of("build", &words("-Fr")), "dev");
+        assert_eq!(profile_of("build", &words("-Zrustdoc-map")), "dev");
+        assert_eq!(profile_of("build", &words("-p -r")), "dev");
+        assert_eq!(profile_of("build", &words("--package -r")), "dev");
+        assert_eq!(profile_of("build", &words("-- -qr")), "dev");
+    }
+
+    #[test]
+    fn build_advisories_flag_llvm_cache_switch_and_env_single_job_cap() {
+        let env_one = env_of(&[(names::CARGO_BUILD_JOBS, "1")]);
+        let env_multi = env_of(&[(names::CARGO_BUILD_JOBS, "4")]);
+        let base = BuildAdvisoryInputs {
+            codegen: Some(crate::seams::Backend::Llvm),
+            codegen_class: true,
+            has_depot: true,
+            plugin_available: true,
+            subcommand: "test",
+            words: &[],
+            env: &env_one,
+            logical_cores: 14,
+            quiet: false,
+        };
+        assert_eq!(build_advisories(&base), (true, true));
+        // Explicit `-j 1` on the command line suppresses the inherited-env job note.
+        let cli_j1 = words("-j 1");
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { words: &cli_j1, ..base }), (true, false));
+        // Multi-job env or small host suppresses the single-job note.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { env: &env_multi, ..base }), (true, false));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { logical_cores: 2, ..base }), (true, false));
+        // Default whizzler backend, uncached builds, check-only, or no installed plugin suppress LLVM cache note.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { codegen: None, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { has_depot: false, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { codegen_class: false, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { plugin_available: false, ..base }), (false, true));
+        // Quiet and JSON output modes suppress both advisories.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { quiet: true, ..base }), (false, false));
+        let json_words = words("--message-format=json");
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { words: &json_words, ..base }), (false, false));
     }
 }

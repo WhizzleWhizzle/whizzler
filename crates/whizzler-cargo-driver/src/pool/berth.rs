@@ -271,7 +271,7 @@ fn berth_has_live_worker_with_sock(files: &BerthFiles, mark: &str) -> bool {
 }
 
 /// Returns whether `files` appears to host a live worker whose badge matches `mark`.
-fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
+pub(crate) fn berth_has_live_worker(files: &BerthFiles, mark: &str) -> bool {
     files.rendezvous.exists() && berth_has_live_worker_with_sock(files, mark)
 }
 
@@ -627,9 +627,9 @@ impl CrewIdentity<'_> {
         match self.core_lib {
             Some(path) => {
                 h.field("set");
-                h.field(path.as_encoded_bytes());
                 let p = Path::new(path);
                 let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                h.field(canonical.as_os_str().as_encoded_bytes());
                 h.field(inode_stamp(&canonical));
             }
             None => h.field("unset"),
