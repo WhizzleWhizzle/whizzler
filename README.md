@@ -6,6 +6,9 @@
   <strong><a href="#quick-start">Install</a> &nbsp;·&nbsp; <a href="#hot-reload">Hot reload</a> &nbsp;·&nbsp; <a href="#benchmarks">Benchmarks</a> &nbsp;·&nbsp; <a href="docs/README.md">Docs</a></strong>
 </p>
 
+> [!NOTE]
+> **[We’re still in Beta]** **New in `v1.0.6` preview (`main`)** · [Full changelog and benchmarks](CHANGELOG.md) · [Download `v1.0.5`](https://github.com/WhizzleWhizzle/whizzler/releases/tag/v1.0.5)
+
 **Hot-reload Rust. Reuse builds across worktrees. Ship native binaries.**
 
 Whizzler pairs a Cargo-compatible CLI with its own compiler backend for ARM64 and x86-64. Replace `cargo` with `whizzler`. Keep your manifest, dependencies and build flags.
