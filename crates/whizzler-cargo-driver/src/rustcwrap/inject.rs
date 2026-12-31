@@ -430,8 +430,12 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
             Some("lld-link" | names::FAST_LINKER_AUTO_LLD_LINK)
                 if target.ends_with("-windows-msvc") && target == host =>
             {
+                // Use stable `-Clinker-flavor=msvc` with `lld-link`: `-Clinker-flavor=msvc-lld`
+                // is unstable (rejected on stable rustc without `-Z unstable-options`, breaking
+                // build scripts), and `-Clinker-flavor=lld-link` passes `-flavor link` which
+                // standalone `lld-link` rejects.
                 push(&mut dress, "-Clinker=lld-link".to_string(), true);
-                push(&mut dress, "-Clinker-flavor=msvc-lld".to_string(), true);
+                push(&mut dress, "-Clinker-flavor=msvc".to_string(), true);
             }
             _ => {}
         }
@@ -1814,7 +1818,8 @@ mod tests {
         let lld_link_env = env_of(&[(names::FAST_LINKER, "lld-link")]);
         let d_win = dress(&h_win, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &lld_link_env);
         assert!(d_win.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_win.flags);
-        assert!(d_win.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_win.flags);
+        assert!(d_win.flags.contains(&"-Clinker-flavor=msvc".to_string()), "{:?}", d_win.flags);
+        assert!(!d_win.flags.iter().any(|f| f.contains("msvc-lld")), "{:?}", d_win.flags);
 
         // Fail-closed dev-dylib: injects `-Cprefer-dynamic` only for `-O0` third-party registry `lib`/`rlib`.
         let reg_env = env_of(&[
@@ -1925,7 +1930,8 @@ mod tests {
             let d = dress(&h_msvc, args, true, false, &auto_env);
             assert!(!d.redirected, "expected no splice redirect for `{args}`");
             assert!(d.flags.contains(&"-Clinker=lld-link".to_string()), "{args}: {:?}", d.flags);
-            assert!(d.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{args}: {:?}", d.flags);
+            assert!(d.flags.contains(&"-Clinker-flavor=msvc".to_string()), "{args}: {:?}", d.flags);
+            assert!(!d.flags.iter().any(|f| f.contains("msvc-lld")), "{args}: {:?}", d.flags);
         }
 
         // With `WHIZZLER_SPLICE_OFF=1`, dev exe falls through to fast auto `lld-link`.
@@ -1937,7 +1943,8 @@ mod tests {
         let d_off = dress(&h_msvc, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &splice_off_env);
         assert!(!d_off.redirected);
         assert!(d_off.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_off.flags);
-        assert!(d_off.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_off.flags);
+        assert!(d_off.flags.contains(&"-Clinker-flavor=msvc".to_string()), "{:?}", d_off.flags);
+        assert!(!d_off.flags.iter().any(|f| f.contains("msvc-lld")), "{:?}", d_off.flags);
 
         // Explicit `--linker lld` / `WHIZZLER_LINKER=lld-link` disables PE64 splice and uses `lld-link`.
         for explicit_env in [
@@ -1952,7 +1959,8 @@ mod tests {
             let d_exp = dress(&h_msvc, "--crate-name app src/main.rs --crate-type bin --emit=link", true, false, &explicit_env);
             assert!(!d_exp.redirected, "explicit lld-link must disable splice");
             assert!(d_exp.flags.contains(&"-Clinker=lld-link".to_string()), "{:?}", d_exp.flags);
-            assert!(d_exp.flags.contains(&"-Clinker-flavor=msvc-lld".to_string()), "{:?}", d_exp.flags);
+            assert!(d_exp.flags.contains(&"-Clinker-flavor=msvc".to_string()), "{:?}", d_exp.flags);
+            assert!(!d_exp.flags.iter().any(|f| f.contains("msvc-lld")), "{:?}", d_exp.flags);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
