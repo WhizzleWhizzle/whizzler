@@ -234,6 +234,22 @@ pub(super) fn forward_same_block_small_memcpy_to_load(
                                 break;
                             }
                         }
+                        Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                            let ended = ops.first().map(|&raw| SlotId::new(raw));
+                            let is_private = ended.is_some_and(|slot| {
+                                escapes[slot.index()] == EscapeKind::NoEscape
+                                    && !base_dq[slot.index()]
+                            });
+                            let is_other = match trace_ptr_root(func, src) {
+                                Some(PtrRoot::Param | PtrRoot::Global) => true,
+                                Some(PtrRoot::Slot(slot)) => ended.is_some_and(|other| other != slot),
+                                None => false,
+                            };
+                            if !is_private && !is_other {
+                                src_clean = false;
+                                break;
+                            }
+                        }
                         Opcode::Call
                         | Opcode::IndirectCall
                         | Opcode::TailCall
@@ -975,6 +991,7 @@ pub(super) fn forward_into_escaped_slot_subslice(
 
     let mut slot_addrs: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
     let mut slot_uses: Vec<Vec<InstId>> = vec![Vec::new(); num_slots];
+    let mut is_observed = vec![false; num_slots];
     let mut cands: Vec<(InstId, SlotId, SlotId, i128)> = Vec::new();
 
     for &iid in live_insts {
@@ -1031,6 +1048,10 @@ pub(super) fn forward_into_escaped_slot_subslice(
                 for_each_inst_value_use(func, &inst, |v| {
                     if let Some(&info) = ptr_map.get(&v) {
                         slot_uses[info.slot.index()].push(iid);
+                        is_observed[info.slot.index()] |= !matches!(
+                            inst.op,
+                            Opcode::Load | Opcode::Store | Opcode::Memset | Opcode::Memmove
+                        );
                     }
                 });
             }
@@ -1046,7 +1067,7 @@ pub(super) fn forward_into_escaped_slot_subslice(
 
     for (mc_iid, src_slot, dst_slot, dst_off) in cands {
         let mc_bb = func.inst_links[mc_iid.index()].block;
-        if !mc_bb.is_valid() {
+        if !mc_bb.is_valid() || is_observed[src_slot.index()] {
             continue;
         }
         let pos_map = block_pos_cache.entry(mc_bb).or_insert_with(|| {
@@ -1345,6 +1366,10 @@ pub(super) fn forward_same_block_store_to_memcpy(
     batch_unlink_insts_clean(func, &dead_mcs);
     true
 }
+
+#[cfg(test)]
+#[path = "sroa_sparse_copy_tests.rs"]
+mod slot_address_tests;
 
 #[cfg(test)]
 mod tests {

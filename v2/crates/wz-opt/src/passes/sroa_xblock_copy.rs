@@ -20,8 +20,11 @@ use std::collections::VecDeque;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{BlockId, CallTarget, Function, Inst, InstFlags, InstId, Module, Opcode, SlotId, TypeId, ValueFlags, ValueId};
 
+use super::disqualify_derived_pointers;
 use super::sparse_copy::is_mem_barrier_op;
-use super::super::{EscapeKind, SlotPtrInfo, batch_unlink_insts_clean, const_int_of};
+use super::super::{
+    EscapeKind, PtrRoot, SlotPtrInfo, batch_unlink_insts_clean, const_int_of, trace_ptr_root,
+};
 use crate::analysis::{AllocatorKind, CfgInfo, DomTree, classify_callee_allocator};
 use crate::pipeline::FunctionAnalysisCache;
 
@@ -89,8 +92,9 @@ fn inst_may_clobber(
     module: Option<&Module>,
     inst: &Inst,
     tmp_slot: SlotId,
+    src_val: ValueId,
     src_slot: Option<SlotId>,
-    escapes: &[EscapeKind],
+    private: &[bool],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
 ) -> bool {
     let ops = func.inst_raw_operands(inst);
@@ -107,7 +111,7 @@ fn inst_may_clobber(
                 if info.slot == tmp_slot || src_slot == Some(info.slot) {
                     return true;
                 }
-                if escapes.get(info.slot.index()).copied() == Some(EscapeKind::NoEscape) {
+                if private[info.slot.index()] {
                     return false;
                 }
             }
@@ -134,6 +138,13 @@ fn inst_may_clobber(
                 let sl = SlotId::new(raw);
                 if sl == tmp_slot || src_slot == Some(sl) {
                     return true;
+                }
+                if src_slot.is_none() {
+                    return match trace_ptr_root(func, src_val) {
+                        Some(PtrRoot::Param | PtrRoot::Global) => false,
+                        Some(PtrRoot::Slot(slot)) => slot == sl,
+                        None => !private[sl.index()],
+                    };
                 }
             }
             false
@@ -215,6 +226,11 @@ pub(super) fn forward_cross_block_memcpy_chain(
     if func.blocks.len() < 2 || func.blocks.len() > MAX_SCAN_BLOCKS || func.slots.is_empty() {
         return false;
     }
+    let private: Vec<bool> = disqualify_derived_pointers(func, live_insts, ptr_map, base_dq)
+        .iter()
+        .zip(escapes)
+        .map(|(&is_dq, &escape)| !is_dq && escape == EscapeKind::NoEscape)
+        .collect();
 
     // Collect candidate `Memcpy` instructions touching `NoEscape` stack slots.
     struct McWrite {
@@ -264,15 +280,13 @@ pub(super) fn forward_cross_block_memcpy_chain(
         let bb = func.inst_links[iid.index()].block;
 
         if let Some(di) = ptr_map.get(&dst)
-            && escapes.get(di.slot.index()).copied() == Some(EscapeKind::NoEscape)
-            && !base_dq[di.slot.index()]
+            && private[di.slot.index()]
             && !func.slots[di.slot.index()].scalable
             && let Ok(tmp_off) = u64::try_from(di.offset)
         {
             let src_slot = ptr_map.get(&src).and_then(|si| {
                 (si.slot != di.slot
-                    && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
-                    && !base_dq[si.slot.index()]
+                    && private[si.slot.index()]
                     && !func.slots[si.slot.index()].scalable)
                     .then_some(si.slot)
             });
@@ -292,8 +306,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
             });
         }
         if let Some(si) = ptr_map.get(&src)
-            && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
-            && !base_dq[si.slot.index()]
+            && private[si.slot.index()]
             && !func.slots[si.slot.index()].scalable
             && ptr_map.get(&dst).is_none_or(|di| di.slot != si.slot)
             && let Ok(tmp_off) = u64::try_from(si.offset)
@@ -342,9 +355,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
             } else {
                 // Non-slot `src`: require `dst` to be a fresh allocation or a `NoEscape` stack slot.
                 is_fresh_alloc_ptr(func, module, r.dst_val)
-                    || ptr_map.get(&r.dst_val).is_some_and(|di| {
-                        escapes.get(di.slot.index()).copied() == Some(EscapeKind::NoEscape)
-                    })
+                    || ptr_map.get(&r.dst_val).is_some_and(|di| private[di.slot.index()])
             };
             if !dst_disjoint {
                 continue;
@@ -362,7 +373,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
             let mut clobbered = false;
             let mut cur = func.inst_links[w.iid.index()].next;
             while cur.is_valid() {
-                if inst_may_clobber(func, module, &func.insts[cur.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                if inst_may_clobber(func, module, &func.insts[cur.index()], w.tmp_slot, w.src_val, w.src_slot, &private, ptr_map) {
                     clobbered = true;
                     break;
                 }
@@ -374,7 +385,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
             // Check no clobber in intermediate blocks.
             'mid: for &mb in &mid_blocks {
                 for iid in func.block_insts(mb) {
-                    if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                    if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_val, w.src_slot, &private, ptr_map) {
                         clobbered = true;
                         break 'mid;
                     }
@@ -388,7 +399,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
                 if iid == r.iid {
                     break;
                 }
-                if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_slot, escapes, ptr_map) {
+                if inst_may_clobber(func, module, &func.insts[iid.index()], w.tmp_slot, w.src_val, w.src_slot, &private, ptr_map) {
                     clobbered = true;
                     break;
                 }
