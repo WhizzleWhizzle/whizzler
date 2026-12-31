@@ -396,6 +396,7 @@ pub struct ObjectOptions {
     /// Optional Mach-O `LC_BUILD_VERSION` SDK version `(major, minor, patch)`.
     /// Defaults to `None` -> macOS `12.0.0` (`0x000c_0000`).
     pub macho_sdk: Option<(u16, u8, u8)>,
+    pub macho_platform: Option<u32>,
 }
 
 impl Default for ObjectOptions {
@@ -412,6 +413,7 @@ impl Default for ObjectOptions {
             debug_format: DebugFormat::Auto,
             macho_min_os: None,
             macho_sdk: None,
+            macho_platform: None,
         }
     }
 }
@@ -1033,6 +1035,9 @@ pub enum CfiOp {
     Register { reg: u16, target_reg: u16 },
     /// Toggle AArch64 pointer authentication state (`DW_CFA_AARCH64_negate_ra_state`).
     NegateRaState,
+    /// The unwinder looks this function up at the exact return address, not the call before it
+    /// (`.cfi_signal_frame`). It writes no instruction; it adds `S` to the CIE augmentation.
+    SignalFrame,
     /// Define CFA via arbitrary DWARF location expression (`DW_CFA_def_cfa_expression`, e.g. SVE `VG`).
     DefCfaExpression(Vec<u8>),
     /// Register saved at address computed by DWARF expression (`DW_CFA_expression`, e.g. SVE `z`/`p`).

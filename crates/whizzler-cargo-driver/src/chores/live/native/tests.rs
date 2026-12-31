@@ -244,20 +244,47 @@ fn actions_loader_refuses_dependency_exports_for_bind_and_entry() {
         let source = dir.join(format!("{name}.c"));
         let image = dir.join(format!("{name}.{}", std::env::consts::DLL_EXTENSION));
         fs::write(&source, code).unwrap();
-        let mut cc = Command::new("cc");
-        cc.arg(if cfg!(target_os = "macos") {
-            "-dynamiclib"
-        } else {
-            "-shared"
-        })
-        .arg("-fPIC")
-        .arg(&source)
-        .arg("-o")
-        .arg(&image);
-        if let Some(dep) = dep {
-            cc.arg(dep);
+        let compile = |sdkroot: Option<&str>| {
+            let mut cc = Command::new("cc");
+            cc.arg(if cfg!(target_os = "macos") {
+                "-dynamiclib"
+            } else {
+                "-shared"
+            })
+            .arg("-fPIC")
+            .arg(&source)
+            .arg("-o")
+            .arg(&image);
+            if let Some(dep) = dep {
+                cc.arg(dep);
+            }
+            if let Some(sdk) = sdkroot {
+                cc.env("SDKROOT", sdk);
+            }
+            cc.output().expect("invoke cc")
+        };
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut out = compile(None);
+        #[cfg(target_os = "macos")]
+        if !out.status.success() {
+            // Some hosts have a CommandLineTools SDK newer than the active
+            // Xcode linker understands; retry against the active Xcode SDK.
+            if let Some(sdk) = Command::new("xcrun")
+                .args(["--sdk", "macosx", "--show-sdk-path"])
+                .output()
+                .ok()
+                .filter(|sdk| sdk.status.success())
+                .map(|sdk| String::from_utf8_lossy(&sdk.stdout).trim().to_owned())
+                .filter(|sdk| !sdk.is_empty())
+            {
+                out = compile(Some(&sdk));
+            }
         }
-        assert!(cc.status().unwrap().success());
+        assert!(
+            out.status.success(),
+            "cc failed for {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         image
     };
     let dependency = library(

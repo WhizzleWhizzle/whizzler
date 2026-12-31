@@ -10,7 +10,7 @@
 
 Whizzler pairs a Cargo-compatible CLI with its own compiler backend for ARM64 and x86-64. Replace `cargo` with `whizzler`. Keep your manifest, dependencies and build flags.
 
-[**20 ms**](#edit-and-test) for a warm three-crate check · [**696 ms**](#hot-reload) from save to a Sculta render · [**195/200**](#release-binaries) runtime wins over LLVM
+[**20 ms**](#edit-and-test) for a warm three-crate check · [**696 ms**](#hot-reload) from save to a Sculta render · [**189/200**](#release-binaries) runtime wins over LLVM (−28.2%)
 
 ## Quick Start
 
@@ -117,7 +117,7 @@ The first build fills a shared cache in `~/.whizzler/depot`. A fresh worktree ca
 | --- | ---: | ---: | ---: |
 | `ripgrep` · fresh worktree, warm depot | 3.69 s | **0.64 s** | 5.77× |
 | `omp-diff` · fresh worktree, warm depot | 1.45 s | **0.20 s** | 7.27× |
-| `helix` · cold release build | 42.56 s | **29.11 s** | 1.46× |
+| `helix` · cold release build | — | **32.95 s** | — |
 | 2,897 crates · cold debug, total | 6,513.54 s | **4,625.69 s** | 1.41× |
 
 The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggregate. Whizzler was faster on 2,768 crates, tied on 123 and slower on six. The separate strict build check passed **5,798 of 5,798** host-compatible debug and release builds with **zero LLVM fallbacks**.
@@ -126,17 +126,19 @@ The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggr
 
 ### Release binaries
 
-**Same Rust source. Different machine code.** In the [200-workload suite](bench/paired200/README.md), Whizzler beat Rust with LLVM on **195/200** workloads and Blood on **200/200**. All 200 checksums matched across the three builds.
+In the [200-workload suite](bench/paired200/README.md), Whizzler beat LLVM on **189/200** workloads and Blood `0.0.20` on **194/200**. All 200 checksums matched across the three builds.
 
-| Runtime, single thread on Apple M4 Pro | Rust + LLVM | Blood 0.0.23 | Rust + Whizzler |
+| Runtime, single thread on Apple M4 Pro | Rust + LLVM | Blood | Rust + Whizzler |
 | --- | ---: | ---: | ---: |
-| [200 compute workloads](bench/paired200/README.md) · sum of medians | 66.68 ms | 71.80 ms | **49.36 ms** |
-| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 4.82 ms | — | **4.66 ms** (`70/100` wins) |
+| [200 compute workloads](bench/paired200/README.md) · sum of medians | 68.98 ms | 71.95 ms | **49.56 ms** |
+| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 4.697 ms | — | **4.539 ms** (73/100 wins, 1.035×) |
 | [Mandelbrot zoom](bench/mandelbrot/README.md) · 180 frames | 4.96 s | 4.92 s | **1.32 s** |
 
-These timings measure the compiled programs with zero LLVM fallbacks. In [Systems 100](bench/systems100/README.md), Whizzler took **3.37% less time** overall than LLVM. UTF-16 decoding ran **3.10×** as fast and HTTP conditional GET **2.33×** as fast. All [900 checksum comparisons](bench/systems100/arm64-c3531921.csv) passed.
+In the December 31 working-tree run, Whizzler saved **3.37%** overall on Systems 100 and won all five seed groups on 62 workloads. All [900 checksum comparisons](bench/systems100/arm64-ts1951.csv) passed.
 
-On Track B and SIMD parity, Whizzler runs `bfs_maze` in **62.18 ms** (**1.82×** vs LLVM), `levenshtein` in **150.11 ms** (**3.14×** vs LLVM, **3.03×** vs `clang -O3`), and passes **30,312/30,312** assembly-suite checks with **7/7** SIMD kernels sweeping **12/12** paired wins.
+On macOS ARM64, `bfs_maze` took **57.42 ms** versus 107.02 ms for LLVM (1.86×) with matching traces. `levenshtein` took **145.68 ms** versus 432.53 ms (2.97×) with matching output. Both ran with zero LLVM fallbacks.
+
+Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
 [Runtime hardware counters](docs/runtime-hardware-counters.md) · [SIMD and assembly](bench/assembly/README.md) · [Verification suites](docs/verification.md)
 

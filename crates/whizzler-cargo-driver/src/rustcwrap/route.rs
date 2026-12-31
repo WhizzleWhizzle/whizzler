@@ -58,6 +58,7 @@ pub struct Handoff {
     pub lazy_libs_off: bool,
     pub lto_auto: bool,
     pub dev_early_cutoff: bool,
+    pub fast_deps_skip: bool,
     pub pool_off: bool,
     pub prune_off: bool,
     pub compile_std: bool,
@@ -74,6 +75,7 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         Some(v) if flag_is_on(Some(std::ffi::OsStr::new(v))) => NightlyGate::PluginUnits,
         _ => NightlyGate::Closed,
     };
+    let fast_deps_skip = crate::rustcwrap::fast_deps::verify_fast_deps_auth(env, &engine_id);
     Some(Handoff {
         plugin: path(names::GEN_DYLIB).filter(|_| engine_id != crate::keys::LLVM_ENGINE),
         engine_id,
@@ -101,6 +103,7 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
         lazy_libs_off: env.text(names::LAZY_LIBS) == Some("0"),
         lto_auto: env.text(names::LTO) == Some("auto"),
         dev_early_cutoff: env.text(names::DEV_EARLY_CUTOFF).is_none_or(wz_runtime::keyword_flag_default_on),
+        fast_deps_skip,
         pool_off: flag(names::POOL_OFF),
         prune_off: flag(names::HOTEDIT_PRUNE_OFF),
         compile_std: flag(names::COMPILE_STD),
@@ -123,6 +126,13 @@ pub fn rustc_supports_metadata_crate_hash(release: Option<&str>) -> bool {
         return true;
     };
     (major, minor) >= (1, 101)
+}
+
+/// Drop Cargo's incremental directory on fresh trees unless explicitly requested.
+pub(crate) fn should_strip_cold_incremental(line: &RustcLine, env: &ConductorEnv) -> bool {
+    line.incremental()
+        && flag_is_on(env.get(names::TREE_FRESH))
+        && !flag_is_on(env.get(names::COLD_INCREMENTAL))
 }
 
 /// The three routes of §2.4 step 6.
@@ -181,8 +191,60 @@ mod tests {
         assert_eq!(h.plugin, Some(PathBuf::from("/p/x")));
         assert_eq!(h.nightly, NightlyGate::PluginUnits);
         assert!(h.dev_early_cutoff);
+        assert!(!h.fast_deps_skip, "fast_deps_skip defaults off");
         let off = read_handoff(&env_of(&[("__WHIZZLER_GEN_ENGINE", "whizzler:ab"), (names::DEV_EARLY_CUTOFF, "0")])).unwrap();
         assert!(!off.dev_early_cutoff);
+        let home_dir = std::env::temp_dir().join(format!(
+            "wz-route-fd-auth-{}-{}",
+            std::process::id(),
+            crate::session::mint_token_hex()
+        ));
+        let (tok, guard) = crate::rustcwrap::fast_deps::issue_fast_deps_auth(&home_dir, "whizzler:ab").unwrap();
+        let home_str = home_dir.to_string_lossy().into_owned();
+        let on = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:ab"),
+            (names::FAST_DEPS_SKIP_ACTIVE, &tok),
+        ]))
+        .unwrap();
+        assert!(on.fast_deps_skip);
+        let spoofed_public = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:ab"),
+            (names::FAST_DEPS_SKIP, "1"),
+        ]))
+        .unwrap();
+        assert!(!spoofed_public.fast_deps_skip, "public WHIZZLER_FAST_DEPS_SKIP alone must not authorize");
+        let forged_engine = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:ab"),
+            (names::FAST_DEPS_SKIP_ACTIVE, "whizzler:ab"),
+        ]))
+        .unwrap();
+        assert!(!forged_engine.fast_deps_skip, "copying __WHIZZLER_GEN_ENGINE must not authorize");
+        let forged_hex = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:ab"),
+            (names::FAST_DEPS_SKIP_ACTIVE, "0123456789abcdef0123456789abcdef"),
+        ]))
+        .unwrap();
+        assert!(!forged_hex.fast_deps_skip, "nonexistent 32-hex nonce must not authorize");
+        let wrong_engine = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "other-engine"),
+            (names::FAST_DEPS_SKIP_ACTIVE, &tok),
+        ]))
+        .unwrap();
+        assert!(!wrong_engine.fast_deps_skip, "mismatched engine_id must not authorize");
+        drop(guard);
+        let after_drop = read_handoff(&env_of(&[
+            (names::HOME, &home_str),
+            ("__WHIZZLER_GEN_ENGINE", "whizzler:ab"),
+            (names::FAST_DEPS_SKIP_ACTIVE, &tok),
+        ]))
+        .unwrap();
+        assert!(!after_drop.fast_deps_skip, "dropping auth guard must revoke token");
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 
     #[test]

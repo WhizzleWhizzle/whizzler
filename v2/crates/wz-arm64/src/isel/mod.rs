@@ -15,12 +15,15 @@
 pub(crate) mod asm;
 mod asm_neon_ext;
 mod asm_neon_ldst;
+mod bit_sets;
+mod bool_bit;
 mod call;
 mod ccmp;
 mod f128;
 mod fconst_hoist;
 mod float;
 mod int;
+mod int_shapes;
 mod mem;
 mod peephole;
 mod select_opt;
@@ -1264,16 +1267,8 @@ impl<'a> Lower<'a> {
                             && self.ty(inst.result) == TypeId::I1
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), inst)
                         {
-                            if bm.mask_reg.is_none() {
-                                let full_span_mask = if bm.exclusive_span {
-                                    u64::MAX >> (64 - bm.span)
-                                } else {
-                                    u64::MAX >> (63 - bm.span)
-                                };
-                                if bm.mask != full_span_mask {
-                                    let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                    record_imm(eff_mask, Size::X, true);
-                                }
+                            if let Some(mask) = bm.table_constant() {
+                                record_imm(mask, Size::X, true);
                             }
                             continue;
                         }
@@ -1427,17 +1422,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Select if ops.len() >= 3 => {
@@ -1448,17 +1435,9 @@ impl<'a> Lower<'a> {
                             && let Some(cdef) = self.def_inst(cond)
                             && matches!(cdef.op, Opcode::Or | Opcode::And)
                             && let Some(bm) = self.match_or_bitmask_inst(BlockId::from_usize(b), cdef)
-                            && bm.mask_reg.is_none()
+                            && let Some(mask) = bm.table_constant()
                         {
-                            let full_span_mask = if bm.exclusive_span {
-                                u64::MAX >> (64 - bm.span)
-                            } else {
-                                u64::MAX >> (63 - bm.span)
-                            };
-                            if bm.mask != full_span_mask {
-                                let (_, _, eff_mask) = Self::normalize_or_bitmask(&bm);
-                                record_imm(eff_mask, Size::X, true);
-                            }
+                            record_imm(mask, Size::X, true);
                         }
                     }
                     Opcode::Store if ops.len() >= 2 => {
@@ -3010,6 +2989,7 @@ impl<'a> Lower<'a> {
                 if self.ty(v(0)).is_vec() {
                     return self.lower_vec_icmp(pred, v(0), v(1), res);
                 }
+                if self.try_lower_bit_test_value(inst)? { return Ok(()); }
                 let cond = self.icmp_flags(pred, v(0), v(1))?;
                 let d = self.cset(cond);
                 self.set1(res, d);
@@ -3412,6 +3392,9 @@ impl<'a> Lower<'a> {
         let (tm, em) = (self.edge(then_b), self.edge(else_b));
         if self.is_fused(cond) {
             let def = self.def_inst(cond).expect("fused branch condition");
+            if self.try_lower_bool_bit_branch(def, tm, em)? {
+                return Ok(());
+            }
             if def.op == Opcode::ICmp {
                 let bb = self.cur_ir();
                 let dops = self.f.inst_raw_operands(def);
@@ -3538,6 +3521,9 @@ impl<'a> Lower<'a> {
                 },
                 OpList::default(),
             );
+            return Ok(());
+        }
+        if self.try_lower_condition_bit_branch(cond, tm, em)? {
             return Ok(());
         }
         let cond = self.strip_brbit0_src(cond);

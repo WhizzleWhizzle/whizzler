@@ -886,8 +886,7 @@ impl WzMonoBodyHook<'_> {
             return wz_arm64::MonoLookup::Miss(None);
         };
         let Some(body) = mono_cache::lookup_mono_body(self.cache, &canon.cache_key) else {
-            self.local_misses.fetch_add(1, AtomicOrdering::Relaxed);
-            GLOBAL_MONO_STATS.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            self.record_lookup(func.insts.len(), false);
             return wz_arm64::MonoLookup::Miss(Some(Box::new(canon)));
         };
         if !body.funclets.is_empty() {
@@ -924,8 +923,7 @@ impl WzMonoBodyHook<'_> {
         }
 
         let outline_meta = cached_to_arm64_outline_meta(body.outline_meta, func.meta.cold);
-        self.local_hits.fetch_add(1, AtomicOrdering::Relaxed);
-        GLOBAL_MONO_STATS.hits.fetch_add(1, AtomicOrdering::Relaxed);
+        self.record_lookup(func.insts.len(), true);
         wz_arm64::MonoLookup::Hit((
             wz_arm64::CompiledFunction {
                 func: func.id,

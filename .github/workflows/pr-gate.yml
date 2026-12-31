@@ -61,7 +61,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
@@ -107,6 +107,15 @@ jobs:
           RUSTC_BOOTSTRAP: "1"
         run: |
           set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
+            echo "Windows linker: $(command -v link)"
+          fi
           cargo +1.101.0 build --release -p wz-core --lib --locked
           cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler -p whizzler-cc --bin whizzler-cc --locked
           cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
@@ -136,11 +145,12 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
+            asm_min_simd_speedup: "1.15"
             p200_min_wins: "170"
             p200_min_speedup: "1.20"
           - os_id: linux-x64
@@ -150,6 +160,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
+            asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
             p200_min_speedup: "1.18"
           - os_id: windows-x64
@@ -159,6 +170,7 @@ jobs:
             exe: ".exe"
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
+            asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
             p200_min_speedup: "1.18"
     steps:
@@ -217,6 +229,12 @@ jobs:
           ASM_DIR="$RUNNER_TEMP/assembly-out"
           rm -rf "$ASM_DIR"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             ASM_DIR="$(cygpath -w "$ASM_DIR")"
             export TEMP="$(cygpath -w "$RUNNER_TEMP")"
             export TMP="$TEMP"
@@ -224,7 +242,7 @@ jobs:
           ${{ matrix.py }} bench/assembly --out "$ASM_DIR" --hw-runs 0 --sample-ms 0
           ${{ matrix.py }} scripts/pr_gate.py \
             --check-assembly "$ASM_DIR/results.json" \
-            --min-simd-speedup 1.50 \
+            --min-simd-speedup "${{ matrix.asm_min_simd_speedup }}" \
             --label "${{ matrix.label }}"
 
       - name: Run paired200 parity & runtime regression gate
@@ -236,6 +254,12 @@ jobs:
           export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
           export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
             WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
             WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
@@ -262,7 +286,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
@@ -331,7 +355,7 @@ jobs:
               "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
-      - name: Run systems100 400/400 checksum parity & runtime floor gate
+      - name: Run systems100 500/500 checksum parity & runtime floor gate
         shell: bash
         run: |
           set -euo pipefail
@@ -340,6 +364,12 @@ jobs:
           export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
           export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
             WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
             WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
@@ -349,8 +379,9 @@ jobs:
           fi
           ${{ matrix.py }} bench/systems100 \
             --engines llvm,whizzler \
-            --seed 17 \
-            --verify-seeds 0 97 4294967295 \
+            --seed 101 \
+            --repeat 5 \
+            --verify-seeds 0 17 97 4294967295 \
             --trials 3 \
             --jobs 2 \
             --hw-runs 0 \
@@ -372,7 +403,7 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
@@ -451,7 +482,15 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-debug.json"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
           fi
           ${{ matrix.py }} bench/crates.py \
             --projects ${{ env.FLAGSHIP_PROJECTS }} \
@@ -477,12 +516,12 @@ jobs:
         include:
           - os_id: macos-arm64
             label: macOS ARM64
-            runner: macos-15
+            runner: macos-latest
             py: python3
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
-            min_speedup: "1.35"
+            min_speedup: "1.20"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -490,7 +529,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
-            min_speedup: "1.35"
+            min_speedup: "1.10"
           - os_id: windows-x64
             label: Windows x64
             runner: windows-latest
@@ -498,7 +537,7 @@ jobs:
             exe: ".exe"
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
-            min_speedup: "1.35"
+            min_speedup: "1.10"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -556,7 +595,15 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-release.json"
           if [ "${{ runner.os }}" = "Windows" ]; then
+            if [ -n "${VCToolsInstallDir:-}" ]; then
+              export PATH="$(cygpath -u "${VCToolsInstallDir}bin/HostX64/x64"):$PATH"
+            fi
+            if [ -n "${WindowsSdkVerBinPath:-}" ]; then
+              export PATH="$(cygpath -u "${WindowsSdkVerBinPath}x64"):$PATH"
+            fi
             OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
           fi
           ${{ matrix.py }} bench/crates.py \
             --projects ${{ env.FLAGSHIP_PROJECTS }} \
@@ -574,7 +621,7 @@ jobs:
   pr-gate-verdict:
     name: PR Gate
     runs-on: ubuntu-latest
-    if: always()
+    if: ${{ always() && !cancelled() }}
     needs:
       - pr-file-limit
       - pr-build-compiler

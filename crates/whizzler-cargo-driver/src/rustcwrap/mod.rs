@@ -33,6 +33,8 @@ pub mod backend_choice;
 pub mod compile;
 pub mod depinfo;
 pub mod depot_route;
+pub mod fast_deps;
+mod incr_guard;
 pub mod inject;
 pub mod invocation;
 pub mod macronote;
@@ -111,7 +113,7 @@ pub fn run(args: Vec<OsString>) -> RunCode {
     // A cold build runs without incremental (§3.2.2). The front end hints it rather
     // than setting CARGO_INCREMENTAL=0, which would change every unit's metadata hash.
     let mut split = split;
-    if env.get(names::TREE_FRESH).is_some() && line.incremental() {
+    if route::should_strip_cold_incremental(&line, &env) {
         let words = drop_incremental(&line.words);
         split.rest = words.iter().map(OsString::from).collect();
         match read_rustc_line(words) {
@@ -332,6 +334,22 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
         || ((line.yields_exe() || line.makes_macro_lib()) && extern_count > 0)
 }
 
+/// Publish the metadata identity before Cargo can launch a consumer. The
+/// transitive link ID is only known after successful compilation.
+fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) {
+    if memchr::memmem::find(line, b"artifact").is_none() {
+        return;
+    }
+    let Some(path) = expected_rmeta_path(job.line, &job.cwd) else { return };
+    if !compile::metadata_ready(line, &job.cwd, &path) {
+        return;
+    }
+    let iface = compiled_unit_iface(job, std::slice::from_ref(&path)).map(|(_, id)| id);
+    if let Ok((sha, _)) = depot_route::digest_file_process_memoized(&path) {
+        wzid::write_wzid_with_iface(&path, &sha, None, false, iface.as_ref());
+    }
+}
+
 /// Runs one compile: the pool when it takes the unit, else a spawned compiler.
 fn run_compile(
     job: &UnitJob<'_>,
@@ -342,7 +360,27 @@ fn run_compile(
     keep: bool,
     active_units: usize,
 ) -> (CompileVerdict, bool) {
+    let mut publish = |line: &[u8]| publish_metadata(job, line);
     let mut relay = DiagRelay::new(keep);
+    relay.on_line = Some(&mut publish);
+    let attempt = |line: &RustcLine, args: &[OsString], relay: &mut DiagRelay<'_>| {
+        run_attempt(job, line, args, route, env, relay, active_units)
+    };
+    if compile_line.incremental() {
+        return incr_guard::run(job, words, &mut relay, attempt);
+    }
+    attempt(compile_line, words, &mut relay)
+}
+
+fn run_attempt(
+    job: &UnitJob<'_>,
+    compile_line: &RustcLine,
+    words: &[OsString],
+    route: UnitRoute,
+    env: &ConductorEnv,
+    relay: &mut DiagRelay<'_>,
+    active_units: usize,
+) -> (CompileVerdict, bool) {
     let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, compile_line, active_units);
     let poolable = job.plugin_unit
         && job.programs.len() == 1
@@ -369,7 +407,15 @@ fn run_compile(
             prune_untouched: !job.handoff.prune_off,
         };
         let started = Instant::now();
-        if let PoolVerdict::Done { exit, compile_ms, .. } = crate::pool::compile(&ask, &mut relay) {
+        let verdict = crate::pool::compile(&ask, relay);
+        let served = match verdict {
+            PoolVerdict::Done { exit, compile_ms, .. } => Some((exit, compile_ms)),
+            // A worker can die while printing the ICE. Reset the session before
+            // rerunning, just as for a worker returning exit code 101.
+            _ if compile_line.incremental() && veto::incremental_ice(&relay.stderr) => Some((101, 0.0)),
+            _ => None,
+        };
+        if let Some((exit, compile_ms)) = served {
             let millis = if compile_ms > 0.0 { compile_ms as u64 } else { started.elapsed().as_millis() as u64 };
             let outcome = CompileVerdict {
                 exit,
@@ -445,7 +491,7 @@ fn run_compile(
             extra_os: &job.dress.os_flags,
             cwd: None,
         };
-        let outcome = spawn_compiler(&line, &shaped.env, &mut relay, None);
+        let outcome = spawn_compiler(&line, &shaped.env, relay, None);
         if outcome.succeeded() && shaped.delta_rlib.is_some() {
             crate::pool::note_direct_served(shaped.delta_rlib, outcome.exit, direct_started);
         }
@@ -453,7 +499,7 @@ fn run_compile(
     }
     let record = crate::hotedit::analysis::prepare(job, &mut direct_flags);
     let line = CompileLine { programs: job.programs, words, extra: &direct_flags, extra_os: &job.dress.os_flags, cwd: None };
-    let outcome = spawn_compiler(&line, env, &mut relay, None);
+    let outcome = spawn_compiler(&line, env, relay, None);
     if outcome.succeeded() && let Some(path) = record {
         crate::hotedit::analysis::record_unit(job, &direct_flags, &path);
     }
@@ -554,34 +600,29 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         target: target.clone(),
         plugin_unit,
     };
-    let promoted_incremental =
-        route == UnitRoute::Direct && depot.is_some() && depot_route::can_promote_incremental_to_depot(&job);
+    // Pending .rlib IDs matter for promotion too. A stale ID from a
+    // previous build is equivalent to a missing one.
+    if depot.is_some()
+        && ((route == UnitRoute::Depot && job.line.links_artifact()) || depot_route::dev_cutoff_keying_eligible(&job))
+        && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+        && line.externs.iter().any(|(_, path)| {
+            path.as_deref().is_some_and(|p| {
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
+                    && wzid::read_wzid(&job.cwd.join(p)).is_none()
+            })
+        })
+    {
+        crate::frontdesk::shelf_worker::flush_pending(Path::new(sock));
+    }
+    let promoted_incremental = route == UnitRoute::Direct
+        && depot.is_some()
+        && depot_route::can_promote_incremental_to_depot(&job);
     if promoted_incremental {
         route = UnitRoute::Depot;
     }
     let backend = job.backend_name();
     let tag = timings_tag.unwrap_or_default();
     let start_us = crate::session::epoch_micros();
-
-    // If a linking unit (`bin`, `proc-macro`, `dylib`, `test`) sees an `.rlib` extern whose
-    // `.wzid` sidecar is still pending on the persistent frontdesk shelf worker, flush once
-    // before keying so every upstream `.rlib.wzid` is present on disk.
-    if route == UnitRoute::Depot
-        && depot.is_some()
-        && job.line.links_artifact()
-        && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
-    {
-        let missing_rlib_wzid = job.line.externs.iter().any(|(_, path)| {
-            path.as_deref().is_some_and(|rel| {
-                let abs = job.cwd.join(rel);
-                abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
-                    && !crate::rustcwrap::wzid::wzid_path(&abs).is_file()
-            })
-        });
-        if missing_rlib_wzid {
-            crate::frontdesk::shelf_worker::flush_pending(Path::new(sock));
-        }
-    }
 
     let uses_proc_macro_extern = line.externs.iter().any(|(_, path)| {
         path.as_deref().is_some_and(|p| {
@@ -674,6 +715,16 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         }
     }
 
+    // A promoted unit with a valid baseline can keep Cargo's incremental
+    // arguments and try the direct rlib delta after a depot miss.
+    let keep_direct_delta = promoted_incremental
+        && job.plugin_unit
+        && crate::hotedit::rlib_has_valid_delta_baseline(job.line, &job.cwd);
+    let compile_route = if keep_direct_delta { UnitRoute::Direct } else { route };
+    let strip_inc = promoted_incremental && !keep_direct_delta;
+    // Even a full fallback with incremental arguments must stay out of the depot.
+    let key = key.filter(|_| !keep_direct_delta);
+
     let coord_dir = resolve_coord_dir(env);
     let active_guard = coord_dir.as_deref().and_then(crate::budget::register_active_unit);
     let active_units = coord_dir.as_deref().map(crate::budget::active_unit_count).unwrap_or(1);
@@ -698,23 +749,23 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     if !job.plugin_unit || matches!(job.dress.env.text(names::DELTA), Some("0" | "refresh")) {
         purge_stale_testgraph_for_line(job.line, &job.cwd);
     }
-    let stripped_line: Option<RustcLine> =
-        promoted_incremental.then(|| strip_incremental_line(job.line));
+    let stripped_line = strip_inc.then(|| strip_incremental_line(job.line));
     let compile_line = stripped_line.as_ref().unwrap_or(job.line);
-    let stripped_rest: Option<Vec<OsString>> =
-        promoted_incremental.then(|| strip_incremental_args(&split.rest));
+    let stripped_rest = strip_inc.then(|| strip_incremental_args(&split.rest));
     let compile_args = stripped_rest.as_deref().unwrap_or(&split.rest);
-    let (outcome, pooled) = run_compile(&job, compile_line, compile_args, route, &child_env, capture_diag, active_units);
+    let (outcome, pooled) = run_compile(
+        &job, compile_line, compile_args, compile_route, &child_env, capture_diag, active_units,
+    );
     drop(seat);
     drop(active_guard);
-    say_explain(&job, lines::explain_route(&job.krate, backend, route.label(), if pooled { " (pool)" } else { "" }));
+    say_explain(&job, lines::explain_route(&job.krate, backend, compile_route.label(), if pooled { " (pool)" } else { "" }));
     if let Some(err) = &outcome.spawn_error {
         voice.say_error(&lines::rustc_spawn_failed(&split.programs[0], err));
         return 1;
     }
     if !outcome.succeeded() {
         report_failure(&job, &outcome, veto_file.as_deref(), macro_note.as_deref(), &place);
-        postunit::clock_unit(&job, start_us, false, route.label(), &tag);
+        postunit::clock_unit(&job, start_us, false, compile_route.label(), &tag);
         return outcome.exit;
     }
     if macro_retry && let Some(note) = macro_note.as_deref() && macronote::drop_macro_note(note) {
@@ -783,6 +834,9 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
             };
             let (unit, complete) = resolve_link_unit(&job, key, &variant_key);
             if depot_route::can_async_shelve(&job, &harvest)
+                // Async .rlib IDs inherit their interface via matching complete
+                // unit IDs. Without those, publish the interface synchronously.
+                && (complete || unit_iface.is_none())
                 && !(active_units <= 2 && job.line.links_artifact())
             {
                 // Synchronously hash & write `.wzid` ONLY for tiny `.rmeta` outputs (needed
@@ -886,7 +940,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     };
     postunit::shim_build_script(&job, depot.as_ref().map(Depot::root));
     postunit::note_for_hotedit(&job, &produced, settled_depinfo.as_deref());
-    postunit::clock_unit(&job, start_us, false, route.label(), &tag);
+    postunit::clock_unit(&job, start_us, false, compile_route.label(), &tag);
     outcome.exit
 }
 

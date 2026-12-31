@@ -2,7 +2,7 @@
 //! indexed sections, LEB128 varint streams, and zero-panic anti-OOM decoding.
 
 use core::fmt;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use wz_target::{
     Abi, Arch, Arm64Features, CallingConv, CpuFeatures, OptLevel, Os, TargetSpec, WasmFeatures,
@@ -154,14 +154,14 @@ impl std::error::Error for CodecError {}
 
 struct StringInterner<'a> {
     strings: Vec<&'a str>,
-    map: HashMap<&'a str, u32>,
+    map: FxHashMap<&'a str, u32>,
 }
 
 impl<'a> StringInterner<'a> {
     fn new() -> Self {
         Self {
             strings: Vec::new(),
-            map: HashMap::new(),
+            map: FxHashMap::default(),
         }
     }
 
@@ -361,11 +361,11 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn read_str<'s>(&mut self, strings: &'s [String]) -> Result<&'s str, CodecError> {
+    fn read_str<'s>(&mut self, strings: &[&'s str]) -> Result<&'s str, CodecError> {
         let idx = self.uleb_u32()?;
         strings
             .get(idx as usize)
-            .map(String::as_str)
+            .copied()
             .ok_or(CodecError::StringIndexOutOfBounds(idx))
     }
 
@@ -658,12 +658,18 @@ fn encode_function<'a>(w: &mut Writer, func: &'a Function, interner: &mut String
     codec_v3::encode_func_ext(w, func);
 }
 
+mod codec_fast;
+use codec_fast::DecodeMode;
+pub use codec_fast::{
+    WZIR_FLAG_UNHASHED, decode_module_inproc_trusted, encode_module_unhashed_into, wzir_is_unhashed,
+};
 mod codec_v3;
 mod header;
 
 fn decode_function(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[&str],
+    mode: DecodeMode,
     num_funcs: usize,
     num_data: usize,
     keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
@@ -1046,8 +1052,7 @@ fn decode_function(
         pgo_cfg_hash: ext.pgo_cfg_hash,
         locs: ext.locs, alias_scopes: ext.alias_scopes,
     };
-    validate_decoded_function(&func, num_funcs, num_data)?;
-    func.recompute_cfg();
+    mode.finish(&mut func, num_funcs, num_data)?;
     Ok(func)
 }
 
@@ -1826,6 +1831,10 @@ fn validate_decoded_function(
 /// leading `b"WZIR\x03\x00\x00\x00"` header and trailing 32-byte BLAKE3 digest,
 /// appending directly into `out` without allocating an intermediate full-module buffer.
 pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
+    encode_module_inner(module, out, 0);
+}
+
+fn encode_module_inner(module: &Module, out: &mut Vec<u8>, flags: u32) {
     let mut interner = StringInterner::new();
 
     // 1. Target section
@@ -1943,7 +1952,7 @@ pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
         out.reserve(total_wzir_bytes + (total_wzir_bytes / 8).max(4096));
     }
     out.extend_from_slice(&WZIR_HEADER_PREFIX);
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&section_count.to_le_bytes());
     out.extend_from_slice(&(payload_size as u64).to_le_bytes());
 
@@ -1959,8 +1968,7 @@ pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
     }
 
     debug_assert_eq!(out.len() - start, payload_size);
-    let digest = blake3::hash(&out[start..]);
-    out.extend_from_slice(digest.as_bytes());
+    codec_fast::append_trailer(out, start, flags);
 }
 
 /// Deterministically serializes `module` into the `WZIR` v3 binary format with
@@ -1974,7 +1982,7 @@ pub fn encode_module(module: &Module) -> Vec<u8> {
 /// Decodes a `WZIR` v3 binary buffer with strict BLAKE3 verification, bounds checking,
 /// and anti-OOM protections. Guaranteed never to panic on arbitrary byte slices.
 pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
-    decode_module_inner(bytes, true, &mut |_, _| true)
+    decode_module_inner(bytes, DecodeMode::Checked, &mut |_, _| true)
 }
 
 /// Decodes a `WZIR` v3 binary buffer while skipping the inner BLAKE3 trailer check.
@@ -1984,7 +1992,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<Module, CodecError> {
 /// Call ONLY on slices whose outer container integrity digest has just been verified
 /// (for example, a `WzirBitcode` record extracted via `LtoEnvelopeRef::decode`).
 pub fn decode_module_unchecked(bytes: &[u8]) -> Result<Module, CodecError> {
-    decode_module_inner(bytes, false, &mut |_, _| true)
+    decode_module_inner(bytes, DecodeMode::Envelope, &mut |_, _| true)
 }
 
 /// Decode a verified container's indexed WZIR records, visiting headers in definition
@@ -1995,12 +2003,12 @@ pub fn decode_module_selective_unchecked(
     bytes: &[u8],
     keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
 ) -> Result<Module, CodecError> {
-    decode_module_inner(bytes, false, keep_body)
+    decode_module_inner(bytes, DecodeMode::Envelope, keep_body)
 }
 
 fn decode_module_inner(
     bytes: &[u8],
-    verify_checksum: bool,
+    mode: DecodeMode,
     keep_body: &mut dyn FnMut(&str, Linkage) -> bool,
 ) -> Result<Module, CodecError> {
     if bytes.len() < FIXED_HEADER_LEN + BLAKE3_TRAILER_LEN {
@@ -2017,21 +2025,9 @@ fn decode_module_inner(
 
     let payload_len = bytes.len() - BLAKE3_TRAILER_LEN;
     let payload = &bytes[..payload_len];
-    if verify_checksum {
-        let trailer = &bytes[payload_len..];
-        let mut expected_bytes = [0u8; 32];
-        expected_bytes.copy_from_slice(trailer);
-        let computed = blake3::hash(payload);
-        if computed != blake3::Hash::from_bytes(expected_bytes) {
-            return Err(CodecError::ChecksumMismatch);
-        }
-    }
-
     let mut hdr = Reader::new(&payload[8..]);
     let flags = hdr.u32_le()?;
-    if flags != 0 {
-        return Err(CodecError::InvalidHeaderFlags(flags));
-    }
+    mode.verify(flags, payload, &bytes[payload_len..])?;
     let section_count = hdr.u32_le()?;
     if !(MIN_SECTIONS..=MAX_SECTIONS).contains(&section_count) {
         return Err(CodecError::InvalidSectionDirectory(format!(
@@ -2130,7 +2126,7 @@ fn decode_module_inner(
         let len = sr.read_count("string.bytes", 1 << 24, 1)?;
         let raw = sr.take(len)?;
         let s = std::str::from_utf8(raw).map_err(|_| CodecError::InvalidUtf8)?;
-        strings.push(s.to_owned());
+        strings.push(s);
     }
     sr.ensure_eof("StringTable")?;
 
@@ -2201,11 +2197,7 @@ fn decode_module_inner(
             relocs,
         });
     }
-    let gasm_count = dr.read_count("global_asm", MAX_AUX, 1)?;
-    let mut global_asm = Vec::with_capacity(gasm_count);
-    for _ in 0..gasm_count {
-        global_asm.push(dr.read_str(&strings)?.to_owned());
-    }
+    let global_asm = codec_fast::decode_global_asm(&mut dr, &strings, mode)?;
     dr.ensure_eof("DataObjects")?;
 
     // 4. Decode ExternFuncs + func_index
@@ -2338,7 +2330,7 @@ fn decode_module_inner(
     let mut functions = Vec::with_capacity(fn_count);
     for (off, end) in fn_ranges {
         let mut fr = Reader::new(&func_bodies_sec[off as usize..end as usize]);
-        functions.push(decode_function(&mut fr, &strings, num_funcs, num_data, keep_body)?);
+        functions.push(decode_function(&mut fr, &strings, mode, num_funcs, num_data, keep_body)?);
     }
 
     Ok(Module {

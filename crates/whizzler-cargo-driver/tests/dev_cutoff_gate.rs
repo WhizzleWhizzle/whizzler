@@ -189,6 +189,18 @@ fn inject_layer3_isolates_release_lto_host_and_opt_out() {
     let d_host = dress_with(&make_handoff(&[("__WHIZZLER_GEN_FOREIGN", "1")]), "--crate-name a src/lib.rs --crate-type lib", true, &on_env);
     assert!(!d_host.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_FLAG) && d_host.env.get(names::DEV_EARLY_CUTOFF).is_none());
 
+    // `WHIZZLER_PGO` env vars are hard-excluded on debug `-O0` builds (`apply_pgo_env` strips them),
+    // so they must not disable dev early cutoff or perturb debug cache keys; explicit `-C profile-*`
+    // rustc flags still opt out.
+    for mode in ["auto", "record", "use"] {
+        let pgo_env = env_of(&[(names::DEV_EARLY_CUTOFF, "1"), (names::PGO, mode)]);
+        let d_pgo = dress_with(&h, "--crate-name corelib src/lib.rs --crate-type lib --emit=dep-info,metadata,link", true, &pgo_env);
+        assert!(d_pgo.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_FLAG), "WHIZZLER_PGO={mode}: {:?}", d_pgo.flags);
+        assert_eq!(d_pgo.env.get(names::PGO), None, "WHIZZLER_PGO={mode} must be stripped on -O0");
+    }
+    let d_prof = dress_with(&h, "--crate-name a src/lib.rs --crate-type lib -C profile-generate", true, &on_env);
+    assert!(!d_prof.flags.iter().any(|f| f == DEV_EARLY_CUTOFF_FLAG));
+
     // Explicit `WHIZZLER_DEV_EARLY_CUTOFF=0` disables flag injection and forwards `0` to the plugin.
     let off_env = env_of(&[(names::DEV_EARLY_CUTOFF, "0")]);
     let d_off = dress_with(&make_handoff(&[(names::DEV_EARLY_CUTOFF, "0")]), "--crate-name a src/lib.rs --crate-type lib", true, &off_env);
@@ -238,6 +250,9 @@ fn downstream_dev_lib_hits_on_same_iface_while_linking_bin_relinks() {
     assert!(!can_promote_incremental_to_depot(&rsp_job), "@response_file must not promote incremental compile to depot");
     assert!(!with_job(&h, &app_args, &app_env, &tmp.root, can_promote_incremental_to_depot));
     let k_cold = with_job(&h, &mid_cold, &env, &tmp.root, key_unit).unwrap();
+    let k_cold_pgo = with_job(&h, &mid_cold, &env_of(&[(names::PGO, "auto")]), &tmp.root, key_unit).unwrap();
+    assert_eq!(k_cold.primary, k_cold_pgo.primary, "WHIZZLER_PGO=auto must preserve -O0 extern-iface depot key");
+    assert!(with_job(&h, &mid_warm, &env_of(&[(names::PGO, "auto")]), &tmp.root, can_promote_incremental_to_depot));
     let k_warm_1 = with_job(&h, &mid_warm, &env, &tmp.root, key_unit).unwrap();
     assert_eq!(k_cold.primary, k_warm_1.primary, "warm -C incremental must match cold depot key");
     let variant = hash_of_bytes(b"midlib-variant");
@@ -320,9 +335,14 @@ fn warm_three_crate_dev_early_cutoff_and_cli_knob_gate() {
     let ver = run_whizzler(&ws, &tmp.home, &store, &[(names::DEV_EARLY_CUTOFF, OsStr::new("0"))], ["--version"]);
     assert!(ver.status.success(), "stderr: {}", String::from_utf8_lossy(&ver.stderr));
 
-    let Some(plugin) = std::env::var_os("WHIZZLER_BACKEND_PLUGIN").filter(|p| Path::new(p).is_file()) else {
+    let Some(plugin) = std::env::var_os("WHIZZLER_BACKEND_PLUGIN").filter(|p| !p.is_empty()) else {
         return;
     };
+    assert!(
+        Path::new(&plugin).is_file(),
+        "WHIZZLER_BACKEND_PLUGIN is set but does not exist: {}",
+        Path::new(&plugin).display()
+    );
     if let Some(pdir) = Path::new(&plugin).parent()
         && pdir.join("core.manifest.json").is_file()
     {

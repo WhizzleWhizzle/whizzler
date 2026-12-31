@@ -354,6 +354,7 @@ pub fn set_daemon_mode(on: bool) {
 /// hot in RAM and batch disk publishes (every 16384 new entries, or immediately if `latest` does
 /// not exist yet) to avoid O(K²) lock-contended snapshot rewrites on large multi-crate builds.
 pub fn publish_mono_cache() {
+    super::mono_hook::log_mono_sizes();
     let Some(cache) = opened_content_cache() else { return };
     let dirty = cache.dirty_puts();
     if dirty == 0 { return }
@@ -366,7 +367,10 @@ pub fn publish_mono_cache() {
         }
         return;
     }
-    if cache.is_dir_backed() || cache.snapshot_path().is_some() {
+    if cache.is_dir_backed() {
+        // Another cold publisher can seed latest. Keep our dirty entries for a later flush.
+        let _ = cache.try_publish_namespace(WFC6_NS_MONO_BODY);
+    } else if cache.snapshot_path().is_some() {
         let _ = cache.publish_namespace(WFC6_NS_MONO_BODY);
     }
 }
@@ -895,6 +899,7 @@ pub(crate) fn hash_emit_options(h: &mut blake3::Hasher, opts: &EmitOptions) {
         u8::from(opts.object_options.strip_local_symbols),
         dbg_fmt_byte,
     ]);
+    h.update(&opts.object_options.macho_platform.unwrap_or_default().to_le_bytes());
     hash_opt_os_version(h, opts.object_options.macho_min_os);
     hash_opt_os_version(h, opts.object_options.macho_sdk);
 }

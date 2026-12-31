@@ -16,4 +16,7 @@ pub mod module;
 pub mod pre_lto;
 pub mod rmeta_slice;
 
-pub use abi::{WZ_CORE_ABI_VERSION, WzCoreBuf, WzCoreSlice, wz_core_abi_version};
+pub use abi::{
+    WZ_CORE_ABI_VERSION, WZ_CORE_FEAT_WZCM_COMPACT_DEBUG, WZ_CORE_FEAT_WZIR_UNHASHED,
+    WzCoreBuf, WzCoreSlice, wz_core_abi_version, wz_core_features,
+};

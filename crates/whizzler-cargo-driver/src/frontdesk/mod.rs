@@ -8,6 +8,8 @@ mod cast_helpers;
 mod check_fast;
 pub mod config_layers;
 pub mod install_fast;
+mod json_tee;
+mod mtime_guard;
 pub mod plan;
 pub mod retry;
 pub mod shelf_worker;
@@ -41,7 +43,7 @@ use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremen
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
+    dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, fast_deps_skip_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
     host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
     profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
     shelf_config_id, silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
@@ -1142,6 +1144,18 @@ impl BuildErrand<'_> {
         if !dev_early_cutoff_eligible_for_build(release, lto_active, pgo_active, true) {
             env.set(names::DEV_EARLY_CUTOFF, "0");
         }
+        let fast_deps_wanted = self.flags.fast_deps || knobs.fast_deps_skip;
+        let _fast_deps_auth = if fast_deps_skip_eligible_for_build(release, lto_active, pgo_active, fast_deps_wanted)
+            && let Some((token, guard)) = crate::rustcwrap::fast_deps::issue_fast_deps_auth(&ctx.home, &engine_id)
+        {
+            env.set(names::FAST_DEPS_SKIP, "1");
+            env.set(names::FAST_DEPS_SKIP_ACTIVE, token);
+            Some(guard)
+        } else {
+            env.remove(names::FAST_DEPS_SKIP);
+            env.remove(names::FAST_DEPS_SKIP_ACTIVE);
+            None
+        };
         let user_lazy = env.get(names::LAZY_LIBS).is_some();
         if self.flags.on_demand {
             env.set(names::DEV_LAZY, "1");
@@ -1172,6 +1186,10 @@ impl BuildErrand<'_> {
         let mut cargo_words = vec![OsString::from(&sub)];
         cargo_words.extend(words.iter().cloned());
         ensure_git_optional_locks(&mut env);
+        if let Some(raw) = env.present_value(names::CORE_LIB).map(PathBuf::from) && raw.is_relative() {
+            let abs = ctx.cwd.join(raw);
+            env.set(names::CORE_LIB, std::fs::canonicalize(&abs).unwrap_or(abs));
+        }
 
         let mut plan = BuildPlan {
             ctx_cwd: ctx.cwd.clone(),
@@ -1302,6 +1320,7 @@ impl BuildErrand<'_> {
         let mut early_cast_planned = false;
         let mut early_cast_env: Option<Vec<(OsString, OsString)>> = None;
         let mut replay_env_path: Option<Option<OsString>> = None;
+        let mut deferred_ccache_cast = false;
         if cast_eligible
             && replay_enabled
             && let Some(depot) = &plan.depot
@@ -1332,10 +1351,10 @@ impl BuildErrand<'_> {
             cast = depot.plan_cast(&request);
             clock_frontend_phase("cast-plan", cast_plan_us);
             early_cast_planned = true;
-            if let Some(found) = cast
-                .as_ref()
-                .filter(|c| (c.holds_record() || c.holds_noop_seal()) && !c.record_watches_ccache())
-            {
+            // A foreground seal may be present before the detached record. In either
+            // case verify ccache watches against the final environment before waiting for hot state.
+            deferred_ccache_cast = cast.as_ref().is_some_and(|c| c.record_watches_ccache() || c.seal_watches_ccache());
+            if let Some(found) = cast.as_ref().filter(|c| !deferred_ccache_cast && (c.holds_record() || c.holds_noop_seal())) {
                 let cast_restore_us = crate::session::epoch_micros();
                 let outcome = depot.try_cast(found, started, quiet);
                 clock_frontend_phase("cast-restore", cast_restore_us);
@@ -1454,9 +1473,6 @@ impl BuildErrand<'_> {
         // post-nativecc cast re-plan: on a hit, return immediately.
         // Skip early attempt if a deferred ccache-watching whole-tree cast is pending or if the
         // recorded hot state watches `CCACHE_*` variables (which `nativecc::prepare` sets later).
-        let deferred_ccache_cast = cast
-            .as_ref()
-            .is_some_and(|c| c.holds_record() && c.record_watches_ccache());
         let early_hot_ready = fast_edit_eligible
             && !cold
             && !deferred_ccache_cast
@@ -1520,6 +1536,10 @@ impl BuildErrand<'_> {
         {
             voice.note(&format!("target directory busy; using lock-free slot {} (depot-backed)", lease.slot_index));
         }
+        plan::emit_build_advisories(voice, &plan::BuildAdvisoryInputs {
+            codegen: self.flags.codegen, codegen_class, has_depot: plan.depot.is_some(), plugin_available: self.found.is_some(),
+            subcommand: &sub, words: &words, env: &plan.env, logical_cores: host_load.logical_cores, quiet,
+        });
 
         let tmp = session_tmp_dir(&plan.env);
         // Run the $TMPDIR crash-leftover scan off the startup critical path (background
@@ -1540,6 +1560,7 @@ impl BuildErrand<'_> {
         if let Some(board) = &board {
             board.export(&mut plan.env);
         }
+        let zygote_boot = crate::pool::zygote::maybe_start_cold_zygote(ctx, &plan, &self.pick, cold, release, &cpu);
         let user_words = plan.cargo_words.clone();
         if !jobs_given(&sub, &words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
             plan.cargo_words = with_jobs(&sub, &plan.cargo_words, cpu.jobs);
@@ -1690,6 +1711,9 @@ impl BuildErrand<'_> {
                 (cue, candidate, outcome)
             }
         };
+        if plan.shelf.is_dir() {
+            mtime_guard::invalidate_spoofed_fingerprints(&plan.shelf);
+        }
 
         if let Some(c) = cast.as_mut() {
             c.snapshot_git_index_mtime();
@@ -1730,11 +1754,13 @@ impl BuildErrand<'_> {
         }
         let mut ledger = RetryLedger::default();
         let mut warned: Vec<String> = Vec::new();
-        let (mut code, records) = loop {
+        let capture_listing = (fast_edit_eligible || cast.is_some())
+            && json_tee::compile_only(&plan.subcommand, &plan.cargo_words);
+        let (mut code, records, capture) = loop {
             // A retry may have changed setup_print since the previous attempt.
             if let Err(e) = sync_shelf_config_id(&plan.shelf, &shelf_cfg_id) {
                 voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
-                break (RunCode::FAILED, Vec::new());
+                break (RunCode::FAILED, Vec::new(), json_tee::Capture::Skipped);
             }
             if let Some(events) = &events {
                 let _ = std::fs::write(events, b"");
@@ -1745,14 +1771,14 @@ impl BuildErrand<'_> {
             if let Some(log) = &hot_units_log {
                 let _ = std::fs::write(log, b"");
             }
-            let code = hand_to_cargo(ctx, &plan.cargo, &plan.cargo_words, &plan.env);
+            let (code, capture) = json_tee::run(ctx, &plan, &tmp, capture_listing);
             let records = events.as_deref().map(read_journal).unwrap_or_default();
             if code == RunCode::OK || code == RunCode::TOOL_MISSING || InterruptGuard::was_broken_off() {
-                break (code, records);
+                break (code, records, capture);
             }
             let fail_closed = knobs.strict || v2 || knobs.fallback.forbids_all();
             if fail_closed && !failed_crates(&records).is_empty() {
-                break (RunCode::FAILED, records);
+                break (RunCode::FAILED, records, capture);
             }
             let dropped = delta_dropped.as_deref().is_some_and(Path::exists);
             let Some(cause) = next_retry(&records, dropped, &ledger, fail_closed) else {
@@ -1760,7 +1786,7 @@ impl BuildErrand<'_> {
                 if ledger.attempts >= RETRY_LIMIT_COUNT && next_retry(&records, dropped, &fresh, fail_closed).is_some() {
                     voice.say_error(&lines::retries_exhausted(RETRY_LIMIT_COUNT));
                 }
-                break (code, records);
+                break (code, records, capture);
             };
             note_retry(&mut ledger, &cause);
             let attempt = ledger.attempts;
@@ -1856,6 +1882,7 @@ impl BuildErrand<'_> {
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);
         drop(rundir);
+        drop(zygote_boot);
         // Do not block foreground exit scanning/shutting down surplus idle workers:
         // auto `berth_count` matches logical concurrency up to `MAX_AUTO_BERTHS` (10),
         // and any surplus workers (`berth >= WARM_RESERVE_BERTHS`) self-exit after `SURPLUS_IDLE_SECS`.
@@ -1927,17 +1954,16 @@ impl BuildErrand<'_> {
         let cast_recorder_spawned = if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
-            upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, voice)
+            upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, &capture)
         } else {
-            if let Some(cue) = hot_cue_post {
-                crate::hotedit::note_build_async(ctx, &plan, &cue);
-            }
+            upkeep::finish_hot_build(ctx, &plan, hot_cue_post, &capture);
             false
         };
         if code == RunCode::OK && cold && !release {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
         }
         if code == RunCode::OK && !yard_is_scratch {
+            mtime_guard::record(&plan.shelf, tree_top.as_deref(), &plan.yard, &plan.env, None);
             upkeep::maybe_spawn_post_build_upkeep(ctx, plan.depot.as_ref(), &plan.shelf, &plan.env, cast_recorder_spawned);
         }
         if yard_is_scratch {

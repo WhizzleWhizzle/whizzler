@@ -294,12 +294,13 @@ All measurements below were collected on Apple M4 Pro (`aarch64-apple-darwin`, R
 
 Whizzler isn't just faster at compiling and testing—its native optimizer also produces faster release binaries than both stock Rust (LLVM) and Blood, with **100% bit-identical outputs**:
 
-| Benchmark Suite | Rust + LLVM (`cargo`) | Blood (`0.0.23`) | Rust + Whizzler | Result |
+| Benchmark Suite | Rust + LLVM (`cargo`) | Blood | Rust + Whizzler | Result |
 |---|---:|---:|---:|---|
-| **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical) | 66.68 ms | 71.80 ms | **49.36 ms** | **195/200 faster than LLVM (−26.0%) · 200/200 faster than Blood (−31.3%)** |
+| **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical, `00193707`) | 70.70 ms | 73.83 ms | **50.56 ms** | **189/200 faster than LLVM (−28.5%) · 193/200 faster than Blood (−31.5%)** |
+| **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `00193707`) | 4.89 ms | — | **4.70 ms** | **69/100 wins (`1.040×`, 3.87% saved, 63 5-of-5 sweeps)** |
 | **[180-frame 4,096× Mandelbrot zoom](../bench/mandelbrot/README.md)** (single-threaded, 180/180 checksums) | 4.96 s | 4.92 s | **1.32 s** | **3.76× faster than LLVM · 3.74× faster than Blood** |
-| **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro) | 489 ms | — | **163.6 ms** | **2.99× faster than LLVM** (bit-identical SHA-256) |
-| **Track B BFS Maze** (250k solves, Apple M4 / Linux x86-64) | baseline | — | **68.3 ms / 75.7 ms** | **1.58×–1.83× ARM64 · 2.38×–3.04× x86-64** |
+| **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro, `00193707`) | 485.4 ms | — | **147.7 ms** | **3.29× faster than LLVM · 3.02× vs `clang -O3`** (bit-identical SHA-256) |
+| **Track B BFS Maze** (250k solves, Apple M4 `00193707` / Linux x86-64) | 108.4 ms | — | **56.5 ms / 75.7 ms** | **1.92× ARM64 · 2.38×–3.04× x86-64** |
 | **Native SIMD suite ([`bench/assembly`](../bench/assembly/README.md))** (7 vector kernels, 30,312 checks) | baseline | — | **4.1×–27.9×** (ARM64) | **12/12 paired wins**, compiles **1.35×–1.44×** faster |
 | **Cold release build (`helix`, 358 crates)** | 42.56 s | — | **29.11 s** | **1.46× faster** (−59% CPU, −45% RAM, 0 fallbacks) |
 | **Fresh git worktree (`omp-diff` / `ripgrep`)** | 1.45 s / 3.69 s | — | **0.20 s / 0.64 s** | **5.77×–7.27× faster** (−78% disk via shared depot) |

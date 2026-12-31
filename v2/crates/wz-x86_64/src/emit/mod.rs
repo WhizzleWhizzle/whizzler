@@ -671,6 +671,7 @@ pub(crate) fn emit_function_detailed(
         for inst_idx in blk.start..blk.end {
             let inst_id = Inst(inst_idx);
             let use_edits = alloc.edits_from(&mut edit_cursor, InstPoint::use_pt(inst_id));
+            let use_eflags_dead = !use_edits.is_empty() && remat::eflags_dead_from(vcode, inst_idx, blk.end);
             if inst_idx == blk.start {
                 if let Some(tr) = lea_tracker.as_mut() {
                     let mut split_at = 0usize;
@@ -680,22 +681,15 @@ pub(crate) fn emit_function_detailed(
                         split_at += 1;
                     }
                     if split_at > 0 {
-                        emit_edits(&mut asm, vcode, &use_edits[..split_at], frame, cfg, None)?;
+                        emit_edits(&mut asm, vcode, &use_edits[..split_at], frame, cfg, None, use_eflags_dead)?;
                     }
                     tr.reset_from_entry(alloc, wz_regalloc::Block(bi as u32));
-                    emit_edits(&mut asm, vcode, &use_edits[split_at..], frame, cfg, Some(tr))?;
+                    emit_edits(&mut asm, vcode, &use_edits[split_at..], frame, cfg, Some(tr), use_eflags_dead)?;
                 } else {
-                    emit_edits(&mut asm, vcode, use_edits, frame, cfg, None)?;
+                    emit_edits(&mut asm, vcode, use_edits, frame, cfg, None, use_eflags_dead)?;
                 }
             } else {
-                emit_edits(
-                    &mut asm,
-                    vcode,
-                    use_edits,
-                    frame,
-                    cfg,
-                    lea_tracker.as_mut(),
-                )?;
+                emit_edits(&mut asm, vcode, use_edits, frame, cfg, lea_tracker.as_mut(), use_eflags_dead)?;
             }
 
             let minst = &vcode.insts[inst_idx as usize];
@@ -994,6 +988,11 @@ pub(crate) fn emit_function_detailed(
             ) && remat::is_dead_pure_const_in_block(vcode, alloc, inst_idx, blk.end)
             {
                 skipped_dead_mov = true;
+            } else if matches!(kind_ref, MKind::MovImm { imm: 0, .. })
+                && remat::eflags_dead_from(vcode, inst_idx + 1, blk.end)
+            {
+                let dst = gpr_from_preg(reg_of(alloc, inst_id, 0)?)?;
+                asm.alu_rr(EncAluOp::Xor, GprSize::B32, dst, dst)?;
             } else if !simd::emit_simd_inst(&mut asm, inst_id, kind_ref, alloc, frame, cfg)? {
                 let forwarded_jmp;
                 let naked_asm;
@@ -1039,14 +1038,9 @@ pub(crate) fn emit_function_detailed(
             if !skipped_dead_mov && let Some(tr) = lea_tracker.as_mut() {
                 tr.apply_inst(vcode, alloc, inst_id);
             }
-            emit_edits(
-                &mut asm,
-                vcode,
-                alloc.edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id)),
-                frame,
-                cfg,
-                lea_tracker.as_mut(),
-            )?;
+            let def_edits = alloc.edits_from(&mut edit_cursor, InstPoint::def_pt(inst_id));
+            let def_eflags_dead = !def_edits.is_empty() && remat::eflags_dead_from(vcode, inst_idx + 1, blk.end);
+            emit_edits(&mut asm, vcode, def_edits, frame, cfg, lea_tracker.as_mut(), def_eflags_dead)?;
         }
 
         if is_fast_ret_block && sw_prologue_emitted {
