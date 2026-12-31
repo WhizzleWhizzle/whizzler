@@ -353,7 +353,7 @@ impl PatchChannel {
     // The child sends HELLO as soon as it discovers its dispatch slots.
     // Keep scanning and coalescing early saves without blocking startup.
     pub(super) fn awaiting_agent(&self, before: &TreeStamp, after: &TreeStamp) -> bool {
-        if self.listener.is_none() || !self.hello_until.is_some_and(|until| Instant::now() < until) {
+        if self.listener.is_none() || self.hello_until.is_none_or(|until| Instant::now() >= until) {
             return false;
         }
         // A manifest, build script or asset change already needs a rebuild.
@@ -669,7 +669,7 @@ impl<W: Write> DiagSink for PatchDiagSink<W> {
 
 fn patch_source(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "rs")
-        && !path.file_name().is_some_and(|n| n == "build.rs")
+        && path.file_name().is_none_or(|n| n != "build.rs")
 }
 
 /// Attempts an end-to-end in-process patch for `changed_files`:
@@ -1249,7 +1249,7 @@ mod tests {
         peer.prepare_replay(&mut env);
         let files = peer.replay_paths(std::slice::from_ref(&a));
         assert_eq!(env.text(ACTIVE_BODIES_ENV), Some("{}"));
-        assert_eq!(files, [a.clone()]);
+        assert_eq!(files, std::slice::from_ref(&a));
         match chan.send_patch_object(b"obj1", &direct, files, Instant::now(), 2) {
             LivePatchAttempt::Patched {
                 pid,

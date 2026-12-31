@@ -100,11 +100,9 @@ pub fn sweep_moved_aside_binaries(dir: &Path) -> usize {
 }
 
 fn remove_stale_aside_file(path: &Path) -> bool {
-    if std::fs::remove_file(path).is_ok() {
-        return true;
-    }
+    let removed = std::fs::remove_file(path).is_ok();
     #[cfg(windows)]
-    if let Ok(meta) = std::fs::symlink_metadata(path)
+    if !removed && let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.permissions().readonly()
     {
         let mut perms = meta.permissions();
@@ -113,7 +111,7 @@ fn remove_stale_aside_file(path: &Path) -> bool {
         let _ = std::fs::set_permissions(path, perms);
         return std::fs::remove_file(path).is_ok();
     }
-    false
+    removed
 }
 
 /// Best-effort sweeps stale `.wz~*` moved-aside binaries across `<home>/bin`,

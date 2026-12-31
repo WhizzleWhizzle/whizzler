@@ -452,7 +452,7 @@ fn survey_objects(line: &LinkLine) -> Option<SurveyedObjects> {
 
 fn survey_rlibs_and_deltas(line: &LinkLine) -> (Vec<LinkedRlib>, Vec<LiveDelta>) {
     let mut rlibs: Vec<LinkedRlib> =
-        line.rlibs.iter().map(|r| LinkedRlib { path: image::absolute(r), stamp: image::rlib_identity(r) }).collect();
+        line.rlibs.iter().map(|r| LinkedRlib::capture(image::absolute(r))).collect();
     rlibs.sort_by(|a, b| a.path.cmp(&b.path));
     let deltas = line.rlibs.iter().filter_map(|r| live_delta(r).map(|(obj, roots)| (image::absolute(r), obj, roots))).collect();
     (rlibs, deltas)
@@ -477,7 +477,8 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
     // On cold links (or when statics/rlibs changed), we overlap object hashing with `link_for_real`
     // so hashing never blocks the critical path.
     let prior = ImageLinks::read(&dir)
-        .filter(|m| m.output == output && m.statics == statics && sorted(m.rlibs.clone()) == rlibs);
+        .filter(|m| m.output == output && m.statics == statics && m.rlibs.len() == rlibs.len()
+            && sorted(m.rlibs.clone()).iter().zip(&rlibs).all(|(old, new)| old.matches(new)));
     let Some(prior) = prior else {
         return link_cold(voice, real, raw, line, output, &dir, statics, rlibs, None, deltas, "the link inputs changed");
     };
