@@ -30,7 +30,7 @@ impl FunctionPass for RepeatedBytePass {
         _: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
         if cfg.level != OptLevel::Aggressive
-            || cfg.target.target.arch != Arch::AArch64
+            || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
             || crate::optimize_for_size(cfg.level)
             || f.meta.cold
         {

@@ -1275,7 +1275,7 @@ pub(super) fn run_ascii_widen_simd(
 ) -> bool {
     if cfg.level != OptLevel::Aggressive
         || crate::optimize_for_size(cfg.level)
-        || cfg.target.target.arch != Arch::AArch64
+        || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
         || func.meta.cold
         || func.blocks.len() < 4
     {

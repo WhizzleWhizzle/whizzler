@@ -861,7 +861,7 @@ pub(super) fn apply_guarded_leaf_extract(
     // a single leaf imply a unique known outcome at the slow entry.
     if let GuardedLeafPlan::Branch { guards, body: LeafBody::Single { .. }, .. } = plan
         && let [step] = guards.as_slice()
-        && cfg.target.target.arch == wz_target::Arch::AArch64
+        && matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
         && orig.aux_calls.iter().any(|c| c.target == CallTarget::Direct(fid))
         && CfgInfo::compute(&orig).preds(step.bb).is_empty()
         && orig.block_insts(step.bb).all(|id| matches!(orig.insts[id.index()].op,

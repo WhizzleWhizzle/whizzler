@@ -27,12 +27,12 @@
       }
     },
     "bfs_maze": {
-      "median_ms": 66.7,
+      "median_ms": 56.53,
       "max_median_ms": 76.0,
       "min_vs_llvm": 1.4
     },
     "levenshtein": {
-      "median_ms": 158.05,
+      "median_ms": 147.68,
       "max_median_ms": 182.0,
       "min_vs_llvm": 2.4
     },

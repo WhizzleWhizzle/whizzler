@@ -8,7 +8,7 @@ Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzle
 
 ## Paired Rust & Blood Runtime Benchmarks
 
-- **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own folder (`bench/paired200/<name>/`) with `main.rs`, `package.blood`, `src/<name>.blood`, and measured timings rendered directly in [`bench/paired200/README.md`](paired200/README.md) (`49.36 ms` Whizzler vs `66.68 ms` Rust/LLVM and `71.80 ms` Blood; `195/200` faster than Rust, `200/200` faster than Blood).
+- **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own folder (`bench/paired200/<name>/`) with `main.rs`, `package.blood`, `src/<name>.blood`, and measured timings rendered directly in [`bench/paired200/README.md`](paired200/README.md) (`50.56 ms` Whizzler vs `70.70 ms` Rust/LLVM and `73.83 ms` Blood `0.0.20`; `189/200` faster than Rust −28.5%, `193/200` faster than Blood −31.5% at `00193707`).
   ```sh
   python3 bench/paired200 --list
   python3 bench/paired200 --case mandelbrot --trials 6

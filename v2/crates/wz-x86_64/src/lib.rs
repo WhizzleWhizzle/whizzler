@@ -951,9 +951,11 @@ pub(crate) fn collect_clobbered_callee_saved(
             .classes
             .iter()
             .any(|c| matches!(c, RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512))
+        && frame::vcode_may_touch_vec_scratch(&lowered.vcode, alloc, lowered.features)
     {
         // `xmm15` (`SCRATCH_VEC_IDX`) is used as emission/regalloc scratch by FP/SIMD
-        // sequences; save & restore it whenever `(abi, cc)` treats `xmm15` as callee-saved.
+        // sequences; save & restore it whenever `(abi, cc)` treats `xmm15` as callee-saved
+        // and this function can actually touch `xmm15`.
         clobbered.insert(scratch_xmm);
     }
     if strip_returns && let abi::RetLoc::Regs(ret_regs) = &lowered.func_abi.ret {
@@ -982,6 +984,10 @@ fn compile_one(
     if f.meta.opt_level.is_optimized() {
         vcode_hoist::hoist_loop_movabs(&mut lowered.vcode);
     }
+    lowered.vcode.sink_spills = matches!(
+        f.meta.opt_level,
+        wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive
+    ) && !f.meta.cold;
     let cc = lowered.func_abi.calling_conv;
     let env = regs::env_for_func(lowered.abi, cc, lowered.features, lowered.force_fp);
     wz_regalloc::allocate_into(&lowered.vcode, &env, ra_opts, alloc)

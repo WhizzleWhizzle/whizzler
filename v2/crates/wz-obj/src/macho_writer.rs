@@ -272,6 +272,7 @@ struct MachoSymbol {
 /// Direct Mach-O 64-bit relocatable object file builder.
 pub(crate) struct MachoWriter {
     arch: Arch,
+    platform: u32,
     minos: u32,
     sdk: u32,
     sections: Vec<MachoSection>,
@@ -283,11 +284,12 @@ pub(crate) struct MachoWriter {
 }
 
 impl MachoWriter {
-    pub(crate) fn new(arch: Arch, minos: u32, sdk: u32, sym_hint: usize) -> Self {
+    pub(crate) fn new(arch: Arch, platform: Option<u32>, minos: u32, sdk: u32, sym_hint: usize) -> Self {
         let mut strtab = Vec::with_capacity(1 + sym_hint.saturating_mul(48));
         strtab.push(0);
         Self {
             arch,
+            platform: platform.unwrap_or(macho::PLATFORM_MACOS),
             minos,
             sdk,
             sections: Vec::with_capacity(16),
@@ -833,7 +835,7 @@ impl MachoWriter {
         // 4c. `LC_BUILD_VERSION` (24 bytes).
         out.push_u32(macho::LC_BUILD_VERSION)?;
         out.push_u32(BUILD_VERSION_COMMAND_SIZE as u32)?;
-        out.push_u32(macho::PLATFORM_MACOS)?;
+        out.push_u32(self.platform)?;
         out.push_u32(self.minos)?;
         out.push_u32(self.sdk)?;
         out.push_u32(0)?; // ntools

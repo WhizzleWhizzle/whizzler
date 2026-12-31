@@ -1128,7 +1128,7 @@ impl<'a> LowerCtx<'a> {
                         continue;
                     }
                     if pos == term_idx {
-                        self.live_select_flags = None;
+                        if !deferred_pure_inc.is_empty() || fused_branch_cond_pos.is_some() { self.live_select_flags = None; }
                         for &dpos in &deferred_pure_inc {
                             let d_iid = inst_ids[dpos];
                             let d_inst = self.func.insts[d_iid.index()];

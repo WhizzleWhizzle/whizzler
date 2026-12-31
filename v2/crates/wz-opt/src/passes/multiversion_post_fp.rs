@@ -24,12 +24,61 @@ use crate::pipeline::{
 
 /// Maximum live instructions for late `x86-64-v3` cloning to prevent excessive code duplication.
 const MAX_POST_FP_CLONE_INSTS: usize = 2500;
+/// Extended instruction budget when a function contains SSSE3/AVX2-critical ops
+/// (`VecSwizzle`, `VecPopcnt`, `VecUDot`, `VecSDot`) whose SSE2 fallbacks are multi-instruction.
+const MAX_POST_FP_SWIZZLE_CLONE_INSTS: usize = 4500;
+
+/// Returns `true` when `func` on `Arch::X86_64` will execute with SSSE3+ (either statically
+/// enabled via target features or via `-O3` `MultiversionX86PostFpPass` specialization).
+pub(crate) fn x86_can_use_v3_simd(func: &Function, cfg: &OptPipelineConfig) -> bool {
+    if cfg.target.target.arch != Arch::X86_64 {
+        return true;
+    }
+    if matches!(cfg.target.target.features, CpuFeatures::X86_64(f) if f.ssse3)
+        || matches!(func.meta.target_features, CpuFeatures::X86_64(f) if f.ssse3)
+    {
+        return true;
+    }
+    if cfg.level != wz_target::OptLevel::Aggressive
+        || crate::optimize_for_size(cfg.level)
+        || !is_multiversion_candidate(func)
+    {
+        return false;
+    }
+    let live_insts: usize = (0..func.blocks.len())
+        .map(|bi| func.block_insts(wz_ir::BlockId::from_usize(bi)).count())
+        .sum();
+    live_insts + 160 <= MAX_POST_FP_SWIZZLE_CLONE_INSTS
+}
 
 /// Late `-O3` multiversioning pass for post-`fp_loops`/post-SLP vector and dense-FP loops.
 pub(crate) struct MultiversionX86PostFpPass;
 
+fn func_has_hot_ssse3_vec_op(func: &Function) -> bool {
+    for bi in 0..func.blocks.len() {
+        if func.blocks[bi].cold {
+            continue;
+        }
+        for iid in func.block_insts(wz_ir::BlockId::from_usize(bi)) {
+            if matches!(
+                func.insts[iid.index()].op,
+                Opcode::VecSwizzle | Opcode::VecPopcnt | Opcode::VecUDot | Opcode::VecSDot
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn func_benefits_from_late_v3(func: &Function) -> bool {
-    if func.blocks.len() < 2 {
+    let live_insts: usize = (0..func.blocks.len())
+        .map(|bi| func.block_insts(wz_ir::BlockId::from_usize(bi)).count())
+        .sum();
+    if live_insts <= MAX_POST_FP_SWIZZLE_CLONE_INSTS && func_has_hot_ssse3_vec_op(func) {
+        return true;
+    }
+    if func.blocks.len() < 2 || live_insts > MAX_POST_FP_CLONE_INSTS {
         return false;
     }
     let mut fc = FunctionAnalysisCache::new();
@@ -38,12 +87,6 @@ fn func_benefits_from_late_v3(func: &Function) -> bool {
     }
     let loops = fc.loop_forest(func).clone();
     if loops.loops.is_empty() {
-        return false;
-    }
-    let live_insts: usize = (0..func.blocks.len())
-        .map(|bi| func.block_insts(wz_ir::BlockId::from_usize(bi)).count())
-        .sum();
-    if live_insts > MAX_POST_FP_CLONE_INSTS {
         return false;
     }
     for lp in &loops.loops {

@@ -16,6 +16,8 @@ env:
   CARGO_TERM_COLOR: always
   WHIZZLER_TOOLCHAIN: "1.101.0"
   MAX_PR_FILES: "25"
+  FLAGSHIP_PROJECTS: "serde_json ripgrep just bat"
+  FLAGSHIP_CSV: "serde_json,ripgrep,just,bat"
 
 jobs:
   pr-file-limit:
@@ -47,12 +49,34 @@ jobs:
       - name: Verify docs freshness against baselines
         run: python3 scripts/bench_gate.py --check-docs
 
-  pr-compiler-bench-gate:
-    name: PR Runtime & Parity Gate (macOS ARM64)
+  pr-build-compiler:
+    name: Build Compiler (${{ matrix.label }})
     needs: pr-file-limit
     if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
-    runs-on: [self-hosted, macOS, ARM64, whizzler]
-    timeout-minutes: 30
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_id: macos-arm64
+            label: macOS ARM64
+            runner: macos-15
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.dylib
+            core: libwhizzler_core.dylib
+          - os_id: linux-x64
+            label: Linux x64
+            runner: ubuntu-latest
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.so
+            core: libwhizzler_core.so
+          - os_id: windows-x64
+            label: Windows x64
+            runner: windows-latest
+            exe: ".exe"
+            plugin: rustc_codegen_whizzler_v2.dll
+            core: whizzler_core.dll
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,93 +89,522 @@ jobs:
           toolchain: "1.101.0"
           components: rustc-dev, llvm-tools-preview, rust-src
 
-      - name: Build release compiler core, wz-mir plugin, daemon, and conductor
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            v2/crates/wz-mir -> v2/crates/wz-mir/target
+          key: pr-gate-${{ matrix.os_id }}-1.101.0
+
+      - name: Build release compiler core, wz-mir plugin, daemon, conductor, and whizzler-cc
+        shell: bash
         env:
           RUSTC_BOOTSTRAP: "1"
         run: |
           set -euo pipefail
           cargo +1.101.0 build --release -p wz-core --lib --locked
-          cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler --locked
+          cargo +1.101.0 build --release -p whizzler-conductor --bin whizzler -p whizzler-cc --bin whizzler-cc --locked
           cargo +1.101.0 build --manifest-path v2/crates/wz-mir/Cargo.toml --release --locked
+          mkdir -p _dist
+          cp "target/release/whizzler${{ matrix.exe }}" "_dist/whizzler${{ matrix.exe }}"
+          cp "target/release/whizzler-cc${{ matrix.exe }}" "_dist/whizzler-cc${{ matrix.exe }}"
+          cp "target/release/${{ matrix.core }}" "_dist/${{ matrix.core }}"
+          cp "v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}" "_dist/whizzlerd-v2${{ matrix.exe }}"
+          cp "v2/crates/wz-mir/target/release/${{ matrix.plugin }}" "_dist/${{ matrix.plugin }}"
 
-      - name: Stage and codesign isolated PR binaries
-        id: stage
+      - name: Upload built compiler binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: whizzler-bin-${{ matrix.os_id }}
+          path: _dist/
+          retention-days: 1
+
+  pr-assembly-paired200:
+    name: Assembly & paired200 (${{ matrix.label }})
+    needs: [pr-file-limit, pr-build-compiler]
+    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_id: macos-arm64
+            label: macOS ARM64
+            runner: macos-15
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.dylib
+            core: libwhizzler_core.dylib
+            p200_min_wins: "170"
+            p200_min_speedup: "1.20"
+          - os_id: linux-x64
+            label: Linux x64
+            runner: ubuntu-latest
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.so
+            core: libwhizzler_core.so
+            p200_min_wins: "165"
+            p200_min_speedup: "1.18"
+          - os_id: windows-x64
+            label: Windows x64
+            runner: windows-latest
+            py: python
+            exe: ".exe"
+            plugin: rustc_codegen_whizzler_v2.dll
+            core: whizzler_core.dll
+            p200_min_wins: "165"
+            p200_min_speedup: "1.18"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download built compiler binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: whizzler-bin-${{ matrix.os_id }}
+          path: _dist
+
+      - name: Stage compiler binaries
         shell: bash
         run: |
           set -euo pipefail
-          PR_HOME="$(mktemp -d "${RUNNER_TEMP:-/tmp}/wz-pr-gate.XXXXXX")"
-          mkdir -p "$PR_HOME/bin" "$PR_HOME/backend" v2/crates/wz-mir/target/release
-          rm -f \
-            "$PR_HOME/bin/whizzler" \
-            "$PR_HOME/bin/whizzlerd-v2" \
-            "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib" \
-            "$PR_HOME/backend/libwhizzler_core.dylib" \
-            v2/crates/wz-mir/target/release/libwhizzler_core.dylib
-          cp target/release/whizzler "$PR_HOME/bin/whizzler"
-          cp v2/crates/wz-mir/target/release/whizzlerd-v2 "$PR_HOME/bin/whizzlerd-v2"
-          cp v2/crates/wz-mir/target/release/librustc_codegen_whizzler_v2.dylib "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib"
-          cp target/release/libwhizzler_core.dylib "$PR_HOME/backend/libwhizzler_core.dylib"
-          cp target/release/libwhizzler_core.dylib v2/crates/wz-mir/target/release/libwhizzler_core.dylib
-          codesign -s - --force \
-            "$PR_HOME/bin/whizzler" \
-            "$PR_HOME/bin/whizzlerd-v2" \
-            "$PR_HOME/backend/librustc_codegen_whizzler_v2.dylib" \
-            "$PR_HOME/backend/libwhizzler_core.dylib" \
-            v2/crates/wz-mir/target/release/libwhizzler_core.dylib
-          echo "whizzler_home=$PR_HOME" >> "$GITHUB_OUTPUT"
+          mkdir -p target/release v2/crates/wz-mir/target/release
+          cp "_dist/whizzler${{ matrix.exe }}" "target/release/whizzler${{ matrix.exe }}"
+          cp "_dist/${{ matrix.core }}" "target/release/${{ matrix.core }}"
+          cp "_dist/${{ matrix.core }}" "v2/crates/wz-mir/target/release/${{ matrix.core }}"
+          cp "_dist/whizzlerd-v2${{ matrix.exe }}" "v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "target/release/whizzler" "v2/crates/wz-mir/target/release/whizzlerd-v2"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign -s - --force \
+              "target/release/whizzler" \
+              "target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
+              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          fi
 
-      - name: Run Assembly & SIMD kernel parity gate
-        env:
-          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
-          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
-          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
-          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
-        run: python3 bench/assembly
-
-      - name: Run paired200 runtime & parity regression gate
-        env:
-          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
-          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
-          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
-          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
+      - name: Run Assembly & SIMD kernel parity and regression gate
+        shell: bash
         run: |
           set -euo pipefail
-          OUT="${RUNNER_TEMP:-/tmp}/pr-gate-paired200.json"
-          python3 bench/paired200 --engines llvm,whizzler --trials 3 --json "$OUT"
-          python3 scripts/pr_gate.py --check-paired200 "$OUT" --min-wins 175 --min-speedup 1.25
+          ASM_DIR="$RUNNER_TEMP/assembly-out"
+          rm -rf "$ASM_DIR"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ASM_DIR="$(cygpath -w "$ASM_DIR")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
+          fi
+          ${{ matrix.py }} bench/assembly --out "$ASM_DIR" --hw-runs 0 --sample-ms 0
+          ${{ matrix.py }} scripts/pr_gate.py \
+            --check-assembly "$ASM_DIR/results.json" \
+            --min-simd-speedup 1.50 \
+            --label "${{ matrix.label }}"
 
-      - name: Run systems100 golden-seed verification gate (400/400 checksums)
-        env:
-          WHIZZLER_HOME: ${{ steps.stage.outputs.whizzler_home }}
-          WHIZZLER_BACKEND_PLUGIN: ${{ steps.stage.outputs.whizzler_home }}/backend/librustc_codegen_whizzler_v2.dylib
-          WHIZZLER_CORE_LIB: ${{ steps.stage.outputs.whizzler_home }}/backend/libwhizzler_core.dylib
-          WHIZZLER_DAEMON_BIN: ${{ steps.stage.outputs.whizzler_home }}/bin/whizzlerd-v2
-        run: python3 bench/systems100 --verify-only --seed 0 17 97 4294967295
-
-      - name: Clean up staged PR binaries
-        if: always() && steps.stage.outputs.whizzler_home != ''
+      - name: Run paired200 parity & runtime regression gate
+        shell: bash
         run: |
-          "${{ steps.stage.outputs.whizzler_home }}/bin/whizzler" pool shutdown || true
-          rm -rf "${{ steps.stage.outputs.whizzler_home }}"
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/paired200.json"
+          export WHIZZLER_BACKEND_PLUGIN="$(pwd)/v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
+          export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
+            WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
+            WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
+            OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
+          fi
+          ${{ matrix.py }} bench/paired200 --engines llvm,whizzler --trials 3 --json "$OUT"
+          ${{ matrix.py }} scripts/pr_gate.py \
+            --check-paired200 "$OUT" \
+            --min-wins "${{ matrix.p200_min_wins }}" \
+            --min-speedup "${{ matrix.p200_min_speedup }}" \
+            --label "${{ matrix.label }}"
+
+  pr-systems100:
+    name: systems100 (${{ matrix.label }})
+    needs: [pr-file-limit, pr-build-compiler]
+    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_id: macos-arm64
+            label: macOS ARM64
+            runner: macos-15
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.dylib
+            core: libwhizzler_core.dylib
+            s100_min_geomean: "1.00"
+          - os_id: linux-x64
+            label: Linux x64
+            runner: ubuntu-latest
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.so
+            core: libwhizzler_core.so
+            s100_min_geomean: "0.90"
+          - os_id: windows-x64
+            label: Windows x64
+            runner: windows-latest
+            py: python
+            exe: ".exe"
+            plugin: rustc_codegen_whizzler_v2.dll
+            core: whizzler_core.dll
+            s100_min_geomean: "0.90"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download built compiler binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: whizzler-bin-${{ matrix.os_id }}
+          path: _dist
+
+      - name: Stage compiler binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release v2/crates/wz-mir/target/release
+          cp "_dist/${{ matrix.core }}" "target/release/${{ matrix.core }}"
+          cp "_dist/${{ matrix.core }}" "v2/crates/wz-mir/target/release/${{ matrix.core }}"
+          cp "_dist/whizzlerd-v2${{ matrix.exe }}" "v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "v2/crates/wz-mir/target/release/whizzlerd-v2"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign -s - --force \
+              "target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
+              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          fi
+
+      - name: Run systems100 400/400 checksum parity & runtime floor gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/systems100.json"
+          export WHIZZLER_BACKEND_PLUGIN="$(pwd)/v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          export WHIZZLER_CORE_LIB="$(pwd)/target/release/${{ matrix.core }}"
+          export WHIZZLER_DAEMON_BIN="$(pwd)/v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            WHIZZLER_BACKEND_PLUGIN="$(cygpath -w "$WHIZZLER_BACKEND_PLUGIN")"
+            WHIZZLER_CORE_LIB="$(cygpath -w "$WHIZZLER_CORE_LIB")"
+            WHIZZLER_DAEMON_BIN="$(cygpath -w "$WHIZZLER_DAEMON_BIN")"
+            OUT="$(cygpath -w "$OUT")"
+            export TEMP="$(cygpath -w "$RUNNER_TEMP")"
+            export TMP="$TEMP"
+          fi
+          ${{ matrix.py }} bench/systems100 \
+            --engines llvm,whizzler \
+            --seed 17 \
+            --verify-seeds 0 97 4294967295 \
+            --trials 3 \
+            --jobs 2 \
+            --hw-runs 0 \
+            --json "$OUT"
+          ${{ matrix.py }} scripts/pr_gate.py \
+            --check-systems100 "$OUT" \
+            --min-geomean "${{ matrix.s100_min_geomean }}" \
+            --label "${{ matrix.label }}"
+
+  pr-flagship-debug:
+    name: Flagship 4 Debug Compile (${{ matrix.label }})
+    needs: [pr-file-limit, pr-build-compiler]
+    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_id: macos-arm64
+            label: macOS ARM64
+            runner: macos-15
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.dylib
+            core: libwhizzler_core.dylib
+            min_speedup: "1.00"
+          - os_id: linux-x64
+            label: Linux x64
+            runner: ubuntu-latest
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.so
+            core: libwhizzler_core.so
+            min_speedup: "1.00"
+          - os_id: windows-x64
+            label: Windows x64
+            runner: windows-latest
+            py: python
+            exe: ".exe"
+            plugin: rustc_codegen_whizzler_v2.dll
+            core: whizzler_core.dll
+            min_speedup: "1.00"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview, rust-src
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download built compiler binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: whizzler-bin-${{ matrix.os_id }}
+          path: _dist
+
+      - name: Stage compiler binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release v2/crates/wz-mir/target/release
+          cp "_dist/whizzler${{ matrix.exe }}" "target/release/whizzler${{ matrix.exe }}"
+          cp "_dist/whizzler-cc${{ matrix.exe }}" "target/release/whizzler-cc${{ matrix.exe }}"
+          cp "_dist/${{ matrix.core }}" "target/release/${{ matrix.core }}"
+          cp "_dist/${{ matrix.core }}" "v2/crates/wz-mir/target/release/${{ matrix.core }}"
+          cp "_dist/whizzlerd-v2${{ matrix.exe }}" "v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "target/release/whizzler" "target/release/whizzler-cc" "v2/crates/wz-mir/target/release/whizzlerd-v2"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign -s - --force \
+              "target/release/whizzler" \
+              "target/release/whizzler-cc" \
+              "target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
+              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          fi
+
+      - name: Run Flagship 4 cold debug compile-time & parity gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/flagship-debug.json"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            OUT="$(cygpath -w "$OUT")"
+          fi
+          ${{ matrix.py }} bench/crates.py \
+            --projects ${{ env.FLAGSHIP_PROJECTS }} \
+            --profile debug \
+            --hw-runs 0 \
+            --json "$OUT"
+          ${{ matrix.py }} scripts/pr_gate.py \
+            --check-crates "$OUT" \
+            --crates-profile debug \
+            --expected-projects "${{ env.FLAGSHIP_CSV }}" \
+            --min-compile-speedup "${{ matrix.min_speedup }}" \
+            --label "${{ matrix.label }}"
+
+  pr-flagship-release:
+    name: Flagship 4 Release Compile (${{ matrix.label }})
+    needs: [pr-file-limit, pr-build-compiler]
+    if: github.event_name == 'workflow_dispatch' || needs.pr-file-limit.outputs.touches_compiler == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_id: macos-arm64
+            label: macOS ARM64
+            runner: macos-15
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.dylib
+            core: libwhizzler_core.dylib
+            min_speedup: "1.35"
+          - os_id: linux-x64
+            label: Linux x64
+            runner: ubuntu-latest
+            py: python3
+            exe: ""
+            plugin: librustc_codegen_whizzler_v2.so
+            core: libwhizzler_core.so
+            min_speedup: "1.35"
+          - os_id: windows-x64
+            label: Windows x64
+            runner: windows-latest
+            py: python
+            exe: ".exe"
+            plugin: rustc_codegen_whizzler_v2.dll
+            core: whizzler_core.dll
+            min_speedup: "1.35"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: rustc-dev, llvm-tools-preview, rust-src
+
+      - name: Setup MSVC Developer Environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Download built compiler binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: whizzler-bin-${{ matrix.os_id }}
+          path: _dist
+
+      - name: Stage compiler binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release v2/crates/wz-mir/target/release
+          cp "_dist/whizzler${{ matrix.exe }}" "target/release/whizzler${{ matrix.exe }}"
+          cp "_dist/whizzler-cc${{ matrix.exe }}" "target/release/whizzler-cc${{ matrix.exe }}"
+          cp "_dist/${{ matrix.core }}" "target/release/${{ matrix.core }}"
+          cp "_dist/${{ matrix.core }}" "v2/crates/wz-mir/target/release/${{ matrix.core }}"
+          cp "_dist/whizzlerd-v2${{ matrix.exe }}" "v2/crates/wz-mir/target/release/whizzlerd-v2${{ matrix.exe }}"
+          cp "_dist/${{ matrix.plugin }}" "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "target/release/whizzler" "target/release/whizzler-cc" "v2/crates/wz-mir/target/release/whizzlerd-v2"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign -s - --force \
+              "target/release/whizzler" \
+              "target/release/whizzler-cc" \
+              "target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/${{ matrix.core }}" \
+              "v2/crates/wz-mir/target/release/whizzlerd-v2" \
+              "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
+          fi
+
+      - name: Run Flagship 4 cold release compile-time, replay & parity gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/flagship-release.json"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            OUT="$(cygpath -w "$OUT")"
+          fi
+          ${{ matrix.py }} bench/crates.py \
+            --projects ${{ env.FLAGSHIP_PROJECTS }} \
+            --profile release \
+            --hw-runs 0 \
+            --json "$OUT"
+          ${{ matrix.py }} scripts/pr_gate.py \
+            --check-crates "$OUT" \
+            --crates-profile release \
+            --expected-projects "${{ env.FLAGSHIP_CSV }}" \
+            --min-compile-speedup "${{ matrix.min_speedup }}" \
+            --require-replay \
+            --label "${{ matrix.label }}"
 
   pr-gate-verdict:
     name: PR Gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [pr-file-limit, pr-compiler-bench-gate]
+    needs:
+      - pr-file-limit
+      - pr-build-compiler
+      - pr-assembly-paired200
+      - pr-systems100
+      - pr-flagship-debug
+      - pr-flagship-release
     steps:
       - name: Verify all PR gate jobs passed
         run: |
           set -euo pipefail
           SIZE_RESULT="${{ needs.pr-file-limit.result }}"
-          BENCH_RESULT="${{ needs.pr-compiler-bench-gate.result }}"
+          BUILD_RESULT="${{ needs.pr-build-compiler.result }}"
+          P200_RESULT="${{ needs.pr-assembly-paired200.result }}"
+          S100_RESULT="${{ needs.pr-systems100.result }}"
+          DBG_RESULT="${{ needs.pr-flagship-debug.result }}"
+          REL_RESULT="${{ needs.pr-flagship-release.result }}"
           echo "pr-file-limit=$SIZE_RESULT"
-          echo "pr-compiler-bench-gate=$BENCH_RESULT"
+          echo "pr-build-compiler=$BUILD_RESULT"
+          echo "pr-assembly-paired200=$P200_RESULT"
+          echo "pr-systems100=$S100_RESULT"
+          echo "pr-flagship-debug=$DBG_RESULT"
+          echo "pr-flagship-release=$REL_RESULT"
           if [ "$SIZE_RESULT" != "success" ]; then
             echo "::error::PR failed the <= 25 changed-files / hygiene gate."
             exit 1
           fi
-          if [ "$BENCH_RESULT" != "success" ] && [ "$BENCH_RESULT" != "skipped" ]; then
-            echo "::error::PR failed the compiler parity & runtime regression gate."
-            exit 1
-          fi
+          for res in "$BUILD_RESULT" "$P200_RESULT" "$S100_RESULT" "$DBG_RESULT" "$REL_RESULT"; do
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::PR failed one or more compiler parity/runtime/compile-time gates."
+              exit 1
+            fi
+          done

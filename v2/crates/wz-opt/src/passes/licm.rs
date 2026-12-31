@@ -125,9 +125,9 @@ impl FunctionPass for LicmPass {
                                     inst_id,
                                     effects,
                                 );
-                            if !guaranteed && !super::licm_store_sink::allow_speculative_hoist(
+                            if !guaranteed && ((inst.op == Opcode::ConstVec && loop_has_call && cfg.target.target.os == wz_target::Os::Windows && cfg.target.target.arch == wz_target::Arch::X86_64) || !super::licm_store_sink::allow_speculative_hoist(
                                 func, &dom, lp, bb, &inst, loop_has_hot_call, spec_hoisted, ptr_bytes,
-                            ) {
+                            )) {
                                 continue;
                             }
 

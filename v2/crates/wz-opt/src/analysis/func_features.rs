@@ -801,7 +801,7 @@ pub(crate) fn can_skip_pass(
                 return false;
             }
             if cfg.level == OptLevel::Aggressive
-                && cfg.target.target.arch == Arch::AArch64
+                && matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
                 && has_module
                 && !func.aux_calls.is_empty()
                 && (feat.has(Opcode::Call) || feat.has(Opcode::Invoke))
@@ -818,12 +818,7 @@ pub(crate) fn can_skip_pass(
                 return true;
             }
             if !func.meta.cold
-                && (feat.has_flag(F_BYTE_LOAD)
-                    || (cfg.target.target.arch == Arch::AArch64 && feat.has(Opcode::Popcnt)))
-                && (cfg.target.target.arch == Arch::AArch64
-                    || (feat.block_count >= 4
-                        && feat.has(Opcode::LShr)
-                        && feat.has(Opcode::Branch)))
+                && (feat.has_flag(F_BYTE_LOAD) || feat.has(Opcode::Popcnt))
             {
                 return false;
             }

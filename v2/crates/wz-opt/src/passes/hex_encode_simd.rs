@@ -1505,7 +1505,8 @@ pub(crate) fn run_hex_encode_simd(
 ) -> bool {
     if !matches!(cfg.level, OptLevel::Default | OptLevel::Aggressive)
         || crate::optimize_for_size(cfg.level)
-        || cfg.target.target.arch != Arch::AArch64
+        || !matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64)
+        || !crate::passes::multiversion_post_fp::x86_can_use_v3_simd(func, cfg)
         || func.meta.cold
         || func.blocks.len() < 3
     {
