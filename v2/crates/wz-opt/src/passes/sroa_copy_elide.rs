@@ -850,6 +850,29 @@ pub(super) fn forward_cross_block_sret_slots(
     true
 }
 
+/// Adds to `base_dq` the slots whose address also flows through a `Select`, a `Phi` or a `Bitcast`.
+///
+/// Those pointers are not in `ptr_map`, so accesses and comparisons through them go unseen.
+fn disqualify_derived_pointers(
+    func: &Function,
+    live_insts: &[InstId],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+) -> Vec<bool> {
+    let mut dq = base_dq.to_vec();
+    for &iid in live_insts {
+        let inst = func.insts[iid.index()];
+        if matches!(inst.op, Opcode::Select | Opcode::Phi | Opcode::Bitcast) {
+            for_each_inst_value_use(func, &inst, |v| {
+                if let Some(info) = ptr_map.get(&v) {
+                    dq[info.slot.index()] = true;
+                }
+            });
+        }
+    }
+    dq
+}
+
 /// 3. Cross-block single-write `NoEscape` staging-slot `Memcpy` forwarding:
 ///    `Memcpy(tmp, src_slot, size)` dominating `Load(tmp + off)` / `Memcpy(dst, tmp, size)`
 ///    when `src_slot` is `NoEscape`, never modified after `w_iid`, and `dst` is `NoAlias`.
@@ -861,6 +884,8 @@ pub(super) fn forward_cross_block_staging_memcpys(
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
     base_dq: &[bool],
 ) -> bool {
+    let traced_dq = base_dq;
+    let base_dq = &disqualify_derived_pointers(func, live_insts, ptr_map, base_dq);
     let num_slots = func.slots.len();
     if num_slots < 2 {
         return sparse_copy::forward_same_block_small_memcpy_to_load(
@@ -1011,7 +1036,7 @@ pub(super) fn forward_cross_block_staging_memcpys(
     if cands.is_empty() {
         return forward_into_staging_subslice(func, live_insts, escapes, ptr_map, base_dq)
             || sparse_copy::forward_into_escaped_slot_subslice(
-                func, live_insts, escapes, ptr_map, base_dq,
+                func, live_insts, escapes, ptr_map, traced_dq,
             )
             || sparse_copy::forward_same_block_small_memcpy_to_load(
                 func, live_insts, escapes, ptr_map, base_dq,
@@ -1103,7 +1128,7 @@ pub(super) fn forward_cross_block_staging_memcpys(
     let Some((tmp_slot, src_slot, w_iid, w_align)) = chosen else {
         return forward_into_staging_subslice(func, live_insts, escapes, ptr_map, base_dq)
             || sparse_copy::forward_into_escaped_slot_subslice(
-                func, live_insts, escapes, ptr_map, base_dq,
+                func, live_insts, escapes, ptr_map, traced_dq,
             )
             || sparse_copy::forward_same_block_small_memcpy_to_load(
                 func, live_insts, escapes, ptr_map, base_dq,
