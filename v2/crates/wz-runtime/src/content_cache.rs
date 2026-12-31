@@ -15,18 +15,19 @@
 //! - **Payload Blob**: remaining bytes from `44 + entry_count * 44` to `file_len`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use crate::hash::{self, Digest};
 use crate::mmap::MappedFile;
+pub use crate::ram_lru::{RamLruStats, RamLruTier};
 
 /// 4-byte `WFC6` snapshot magic.
 pub const WFC6_MAGIC: [u8; 4] = *b"WFC6";
@@ -483,163 +484,6 @@ impl fmt::Debug for CacheValue {
     }
 }
 
-/// Statistics for the optional in-RAM LRU staging tier.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RamLruStats {
-    pub entries: usize,
-    pub used_bytes: usize,
-    pub max_bytes: usize,
-    pub evictions: u64,
-}
-
-#[derive(Debug, Default)]
-struct RamLruInner {
-    max_bytes: usize,
-    used_bytes: usize,
-    next_stamp: u64,
-    evictions: u64,
-    entries: HashMap<CacheKey, (u64, Arc<[u8]>)>,
-    recency: BTreeMap<u64, CacheKey>,
-}
-
-impl RamLruInner {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            max_bytes,
-            ..Self::default()
-        }
-    }
-
-    fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
-        let (old_stamp, value) = self.entries.get_mut(&key)?;
-        self.recency.remove(old_stamp);
-        self.next_stamp = self.next_stamp.wrapping_add(1);
-        *old_stamp = self.next_stamp;
-        self.recency.insert(self.next_stamp, key);
-        Some(Arc::clone(value))
-    }
-
-    fn put(&mut self, key: CacheKey, value: Arc<[u8]>) -> bool {
-        let val_len = value.len();
-        if self.max_bytes == 0 || val_len > self.max_bytes {
-            return false;
-        }
-
-        if let Some((old_stamp, old_val)) = self.entries.remove(&key) {
-            self.recency.remove(&old_stamp);
-            self.used_bytes = self.used_bytes.saturating_sub(old_val.len());
-        }
-
-        while self.used_bytes.saturating_add(val_len) > self.max_bytes {
-            let Some((&oldest_stamp, &oldest_key)) = self.recency.iter().next() else {
-                break;
-            };
-            self.recency.remove(&oldest_stamp);
-            if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
-                self.evictions += 1;
-            }
-        }
-
-        self.next_stamp = self.next_stamp.wrapping_add(1);
-        let stamp = self.next_stamp;
-        self.entries.insert(key, (stamp, value));
-        self.recency.insert(stamp, key);
-        self.used_bytes += val_len;
-        true
-    }
-
-    /// Returns all RAM entries ordered from most-recently-used to least-recently-used.
-    fn snapshot_mru_order(&self) -> Vec<(CacheKey, Arc<[u8]>)> {
-        self.recency
-            .iter()
-            .rev()
-            .filter_map(|(_, key)| {
-                self.entries
-                    .get(key)
-                    .map(|(_, val)| (*key, Arc::clone(val)))
-            })
-            .collect()
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.recency.clear();
-        self.used_bytes = 0;
-    }
-
-    fn set_max_bytes(&mut self, max_bytes: usize) {
-        self.max_bytes = max_bytes;
-        while self.used_bytes > self.max_bytes {
-            let Some((&oldest_stamp, &oldest_key)) = self.recency.iter().next() else {
-                break;
-            };
-            self.recency.remove(&oldest_stamp);
-            if let Some((_, evicted)) = self.entries.remove(&oldest_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.len());
-                self.evictions += 1;
-            }
-        }
-    }
-
-    fn stats(&self) -> RamLruStats {
-        RamLruStats {
-            entries: self.entries.len(),
-            used_bytes: self.used_bytes,
-            max_bytes: self.max_bytes,
-            evictions: self.evictions,
-        }
-    }
-}
-
-/// Thread-safe, byte-budgeted RAM LRU cache backing `ContentCache`'s write/staging tier.
-#[derive(Debug)]
-pub struct RamLruTier {
-    inner: Mutex<RamLruInner>,
-}
-
-impl RamLruTier {
-    /// Creates a new RAM LRU tier bounded by `max_bytes`.
-    pub fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new(RamLruInner::new(max_bytes)),
-        }
-    }
-
-    /// Looks up `(id, key)`, updating recency on hit.
-    pub fn get(&self, id: u32, key: Digest) -> Option<Arc<[u8]>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get((id, key))
-    }
-
-    /// Inserts `(id, key) -> value`, evicting least-recently-used entries to stay within budget.
-    ///
-    /// Returns `false` (without thrashing existing entries) if `value.len() > max_bytes`.
-    pub fn put(&self, id: u32, key: Digest, value: impl Into<Arc<[u8]>>) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.put((id, key), value.into())
-    }
-
-    /// Removes all entries from the RAM tier.
-    pub fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-    }
-
-    /// Updates the RAM tier budget without clearing existing entries (evicting LRU entries only
-    /// if current usage exceeds `max_bytes`).
-    pub fn set_max_bytes(&self, max_bytes: usize) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.set_max_bytes(max_bytes);
-    }
-
-    /// Returns current occupancy and eviction metrics.
-    pub fn stats(&self) -> RamLruStats {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.stats()
-    }
-}
-
 /// Configuration for [`ContentCache`].
 #[derive(Debug, Clone)]
 pub struct ContentCacheConfig {
@@ -670,6 +514,7 @@ pub struct ContentCache {
     store_dir: Option<PathBuf>,
     max_snapshot_bytes: usize,
     snapshot: RwLock<Option<Arc<Wfc6Snapshot>>>,
+    has_snapshot: AtomicBool,
     active_gen_file: RwLock<Option<String>>,
     ram: Option<RamLruTier>,
     dirty_puts: AtomicU64,
@@ -723,6 +568,7 @@ impl ContentCache {
             snapshot_path: config.snapshot_path,
             store_dir: None,
             max_snapshot_bytes,
+            has_snapshot: AtomicBool::new(initial_snapshot.is_some()),
             snapshot: RwLock::new(initial_snapshot),
             active_gen_file: RwLock::new(None),
             ram,
@@ -764,6 +610,7 @@ impl ContentCache {
             snapshot_path: None,
             store_dir: Some(dir),
             max_snapshot_bytes,
+            has_snapshot: AtomicBool::new(initial_snap.is_some()),
             snapshot: RwLock::new(initial_snap),
             active_gen_file: RwLock::new(active_name),
             ram,
@@ -787,6 +634,7 @@ impl ContentCache {
             snapshot_path: None,
             store_dir: None,
             max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
+            has_snapshot: AtomicBool::new(false),
             snapshot: RwLock::new(None),
             active_gen_file: RwLock::new(None),
             ram: if ram_lru_bytes > 0 {
@@ -810,6 +658,9 @@ impl ContentCache {
             && let Some(buf) = ram.get(id, key)
         {
             return Some(CacheValue::Ram(buf));
+        }
+        if !self.has_snapshot.load(AtomicOrdering::Acquire) {
+            return None;
         }
         let snap_guard = self.snapshot.read().unwrap_or_else(|e| e.into_inner());
         let snap = snap_guard.as_ref()?;
@@ -878,12 +729,17 @@ impl ContentCache {
         let Some(ref dir) = self.store_dir else {
             return false;
         };
-        let Some((_gen, name)) = read_latest_pointer(dir) else {
+        let Some((latest_gen, name)) = read_latest_pointer(dir) else {
             return false;
         };
         {
             let active = self.active_gen_file.read().unwrap_or_else(|e| e.into_inner());
-            if active.as_deref() == Some(name.as_str()) {
+            if active.as_deref() == Some(name.as_str())
+                || active
+                    .as_deref()
+                    .and_then(parse_gen_filename_generation)
+                    .is_some_and(|cur_gen| cur_gen > latest_gen)
+            {
                 return false;
             }
         }
@@ -893,10 +749,17 @@ impl ContentCache {
         let new_arc = Arc::new(new_snap);
         {
             let mut snap_guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            *snap_guard = Some(new_arc);
-        }
-        {
             let mut active = self.active_gen_file.write().unwrap_or_else(|e| e.into_inner());
+            if active.as_deref() == Some(name.as_str())
+                || active
+                    .as_deref()
+                    .and_then(parse_gen_filename_generation)
+                    .is_some_and(|cur_gen| cur_gen > latest_gen)
+            {
+                return false;
+            }
+            *snap_guard = Some(new_arc);
+            self.has_snapshot.store(true, AtomicOrdering::Release);
             *active = Some(name);
         }
         true
@@ -1014,18 +877,19 @@ impl ContentCache {
         let base_snapshot: Option<Arc<Wfc6Snapshot>> = cur_name
             .as_deref()
             .and_then(|name| {
-                // Reuse the already-mapped snapshot if its generation matches `latest`.
-                let same_active = self
-                    .active_gen_file
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_deref()
-                    == Some(name);
-                if same_active {
-                    self.snapshot()
-                } else {
-                    open_dir_snapshot(&dir.join(name)).ok().map(Arc::new)
+                // Hold snapshot + active_gen_file read locks together in canonical lock order
+                // so a concurrent reload() cannot swap snapshot between the check and clone.
+                {
+                    let snap_guard = self.snapshot.read().unwrap_or_else(|e| e.into_inner());
+                    let active = self
+                        .active_gen_file
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if active.as_deref() == Some(name) {
+                        return snap_guard.clone();
+                    }
                 }
+                open_dir_snapshot(&dir.join(name)).ok().map(Arc::new)
             })
             .or_else(|| self.snapshot());
 
@@ -1041,10 +905,9 @@ impl ContentCache {
         let new_snap = Arc::new(Wfc6Snapshot::open_trusted_without_checksum(&gen_path)?);
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(new_snap);
-        }
-        {
             let mut active = self.active_gen_file.write().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(new_snap);
+            self.has_snapshot.store(true, AtomicOrdering::Release);
             *active = Some(gen_name.clone());
         }
         let _ = self.dirty_puts.compare_exchange(
@@ -1061,14 +924,7 @@ impl ContentCache {
     fn snapshot_ram_filtered(&self, only_namespace: Option<u32>) -> Vec<(CacheKey, Arc<[u8]>)> {
         self.ram
             .as_ref()
-            .map(|ram| {
-                let guard = ram.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .snapshot_mru_order()
-                    .into_iter()
-                    .filter(|((ns, _), _)| only_namespace.is_none_or(|want| *ns == want))
-                    .collect()
-            })
+            .map(|ram| ram.snapshot_mru_order(only_namespace))
             .unwrap_or_default()
     }
 
@@ -1107,6 +963,7 @@ impl ContentCache {
         {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             *guard = Some(new_snap);
+            self.has_snapshot.store(true, AtomicOrdering::Release);
         }
         let _ = self.dirty_puts.compare_exchange(
             put_epoch,
@@ -1241,6 +1098,14 @@ fn read_latest_pointer(dir: &Path) -> Option<(u64, String)> {
         return None;
     }
     Some((generation, name.to_owned()))
+}
+
+fn parse_gen_filename_generation(name: &str) -> Option<u64> {
+    name.strip_prefix("snap.")?
+        .split('.')
+        .next()?
+        .parse::<u64>()
+        .ok()
 }
 
 fn open_dir_snapshot(path: &Path) -> Result<Wfc6Snapshot, ContentCacheError> {
@@ -1637,6 +1502,8 @@ mod tests {
 
         let stats = cache.publish().unwrap();
         assert_eq!(stats.entries_written, 3);
+        cache.clear_ram();
+        assert_eq!(cache.get(1, k1).as_deref(), Some(&b"machine-code-alpha"[..]));
         assert_eq!(stats.entries_evicted, 0);
         assert_eq!(
             stats.total_bytes as usize,

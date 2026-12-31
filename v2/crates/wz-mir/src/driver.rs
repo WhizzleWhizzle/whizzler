@@ -337,27 +337,33 @@ impl WzOptOptimizer {
         }
     }
 
-    fn run_stage(
-        &self,
+    pub(crate) fn run_stage(
+        optimizer: &dyn ModuleOptimizer,
         module: &mut IrModule,
         opt_level: OptLevel,
         stage: &str,
         threads: usize,
+        remaining_cgus: usize,
     ) -> Result<(), String> {
         if opt_level == OptLevel::None {
             return Ok(());
         }
         let lib = core_lib()?;
         let raw_ir = encode_module(module);
-        let opts = serde_json::json!({
+        let (pgo_mode, profile) = optimizer.pgo_info();
+        let mut opts = serde_json::json!({
             "optimizer": "wz-opt",
             "opt_level": opt_level_str(opt_level),
             "stage": stage,
-            "threads": threads.max(1),
+            "threads": (threads > 0).then_some(threads),
+            "remaining_cgus": remaining_cgus,
             "use_cache": true,
-            "pgo_mode": self.pgo_mode as u8,
-            "pgo_profile_path": self.pgo_profile_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "pgo_mode": pgo_mode as u8,
+            "pgo_profile_path": profile.map(|p| p.to_string_lossy()),
         });
+        if threads == 0 {
+            opts.as_object_mut().unwrap().remove("threads");
+        }
         let out = lib.optimize_ir(&raw_ir, &opts)?;
         *module = decode_module(&out).map_err(|e| format!("WZIR decode failed: {e}"))?;
         Ok(())
@@ -370,7 +376,7 @@ impl ModuleOptimizer for WzOptOptimizer {
     }
 
     fn optimize(&self, module: &mut IrModule, opt_level: OptLevel) -> Result<(), String> {
-        self.run_stage(module, opt_level, "full", 1)
+        Self::run_stage(self, module, opt_level, "full", 1, 1)
     }
 
     fn optimize_with_cache_and_threads(
@@ -380,7 +386,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         _cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
-        self.run_stage(module, opt_level, "full", threads)
+        Self::run_stage(self, module, opt_level, "full", threads, 1)
     }
 
     fn optimize_pre_lto_with_threads(
@@ -390,7 +396,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         _cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
-        self.run_stage(module, opt_level, "pre_lto", threads)
+        Self::run_stage(self, module, opt_level, "pre_lto", threads, 1)
     }
 
     fn optimize_post_lto_with_threads(
@@ -400,7 +406,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         _cache: Option<&ContentCache>,
         threads: usize,
     ) -> Result<(), String> {
-        self.run_stage(module, opt_level, "post_lto", threads)
+        Self::run_stage(self, module, opt_level, "post_lto", threads, 1)
     }
 
     fn pgo_info(&self) -> (CorePgoMode, Option<&Path>) {
@@ -445,7 +451,7 @@ fn core_emit_wz_bytes(
     opts: &EmitOptions,
 ) -> Result<Vec<u8>, String> {
     let lib = core_lib()?;
-    let mod_bytes = encode_wz_module_wire(module)?;
+    let mod_bytes = lib.encode_for_emit(module, true)?;
     let req = serde_json::json!({
         "mode": "bytes",
         "emitter": emitter_name,
@@ -465,7 +471,7 @@ fn core_emit_asm(
 ) -> Result<String, String> {
     let lib = core_lib()?;
     let wz = WzModule::from_ir("asm".to_owned(), module.clone());
-    let mod_bytes = encode_wz_module_wire(&wz)?;
+    let mod_bytes = lib.encode_for_emit(&wz, true)?;
     let req = serde_json::json!({
         "mode": "asm",
         "emitter": emitter_name,
@@ -1624,7 +1630,7 @@ impl CodegenBackend for WzCodegenBackend {
         backend.remaining_cgus = IntoDynSyncSend(Arc::clone(&remaining_cgus));
         backend.dispatched_cgus = IntoDynSyncSend(Arc::clone(&dispatched_cgus));
         let ongoing_box: Box<dyn Any> =
-            if crate::parallel_cgu::can_use_parallel_fused_o0(&backend, tcx, raw_cgu_count) {
+            if crate::parallel_cgu::can_use_parallel_fused(&backend, tcx, raw_cgu_count) {
                 let parallel = crate::parallel_cgu::start_parallel_fused_codegen(backend, tcx);
                 Box::new(WzOngoingCodegen::ParallelFused(parallel))
             } else {
@@ -2064,6 +2070,13 @@ pub(crate) fn resolve_artifact_kind(
     }
 }
 
+pub(crate) fn is_builtin_core_emitter(name: &str) -> bool {
+    matches!(
+        name,
+        "wz-arm64" | "wz-x86_64" | "wz-wasm" | "wz-ir-obj" | "no-machine-backend"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_module_artifacts_fallible(
     output_filenames: &OutputFilenames,
@@ -2072,39 +2085,8 @@ pub(crate) fn emit_module_artifacts_fallible(
     flags: EmitArtifactFlags,
     tm: &WzTargetMachine,
     opts: &EmitOptions,
-    threads: usize,
-    artifact_kind: ObjectArtifactKind,
-    _wzir_bytes: Option<&[u8]>,
-) -> Result<CompiledModule, String> {
-    emit_module_artifacts_via_core(
-        output_filenames,
-        module,
-        kind,
-        flags,
-        tm,
-        opts,
-        Some(threads),
-        artifact_kind,
-        false,
-    )
-}
-
-fn is_builtin_core_emitter(name: &str) -> bool {
-    matches!(
-        name,
-        "wz-arm64" | "wz-x86_64" | "wz-wasm" | "wz-ir-obj" | "no-machine-backend"
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_module_artifacts_via_core(
-    output_filenames: &OutputFilenames,
-    module: &mut WzModule,
-    kind: ModuleKind,
-    flags: EmitArtifactFlags,
-    tm: &WzTargetMachine,
-    opts: &EmitOptions,
     explicit_threads: Option<usize>,
+    opt_threads: Option<usize>,
     artifact_kind: ObjectArtifactKind,
     finish_post_lto: bool,
 ) -> Result<CompiledModule, String> {
@@ -2157,7 +2139,7 @@ fn emit_module_artifacts_via_core(
     }
 
     let lib = core_lib()?;
-    let mod_bytes = encode_wz_module_wire(module)?;
+    let mod_bytes = lib.encode_for_emit(module, artifact_kind == ObjectArtifactKind::NativeOnly)?;
     let req = serde_json::json!({
         "mode": "artifacts",
         "tm": tm.to_core_json(),
@@ -2165,6 +2147,8 @@ fn emit_module_artifacts_via_core(
         "artifact_kind": artifact_kind.as_str(),
         "remaining_cgus": tm.remaining_cgus(),
         "threads": explicit_threads,
+        "opt_stage": opt_threads.map(|_| "full"),
+        "opt_threads": opt_threads,
         "finish_post_lto": finish_post_lto,
         "paths": {
             "ir_path": ir_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2481,11 +2465,9 @@ impl WriteBackendMethods for WzCodegenBackend {
             || (module.kind == ModuleKind::Regular
                 && module.module_llvm.ir.global_asm.is_empty()
                 && tm.embed_wzir);
-        let res = if use_pre_lto {
-            tm.optimize_module_pre_lto_with_threads(&mut module.module_llvm, opt_level, 1)
-        } else {
-            tm.optimize_module_with_threads(&mut module.module_llvm, opt_level, 1)
-        };
+        let res = crate::win_dll::optimize_tm_with_lease(
+            &tm, &mut module.module_llvm, opt_level, use_pre_lto,
+        );
         if let Err(e) = res {
             emit_shared_fatal(shared_emitter, format!("wz-mir optimization failed: {e}"));
         }
@@ -2508,13 +2490,14 @@ impl WriteBackendMethods for WzCodegenBackend {
             && module.module_llvm.pre_lto_only
             && opt_level != OptLevel::None;
         let opts = tm.emit_options(opt_level);
-        emit_module_artifacts_via_core(
+        emit_module_artifacts_fallible(
             &cgcx.output_filenames,
             &mut module.module_llvm,
             module.kind,
             EmitArtifactFlags::from_module_config(config),
             &tm,
             &opts,
+            None,
             None,
             artifact_kind,
             finish_post_lto,

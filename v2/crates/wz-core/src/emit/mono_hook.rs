@@ -71,6 +71,29 @@ pub(crate) static GLOBAL_MONO_STATS: MonoStats = MonoStats {
     skips: AtomicU64::new(0),
 };
 
+// Collect process-wide deltas across parallel CGUs. Read the flag once per hook.
+static LOG_SIZES: AtomicBool = AtomicBool::new(false);
+static SIZE_HITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SIZE_MISSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn size_bucket(insts: usize) -> usize {
+    match insts {
+        0..8 => 0,
+        8..24 => 1,
+        24..64 => 2,
+        _ => 3,
+    }
+}
+
+pub(crate) fn log_mono_sizes() {
+    if !LOG_SIZES.load(AtomicOrdering::Relaxed) {
+        return;
+    }
+    let hits = SIZE_HITS.each_ref().map(|n| n.swap(0, AtomicOrdering::Relaxed));
+    let misses = SIZE_MISSES.each_ref().map(|n| n.swap(0, AtomicOrdering::Relaxed));
+    eprintln!("  mono_cache: insts=[<8,8..24,24..64,>=64] hits={hits:?} misses={misses:?}");
+}
+
 /// Returns cumulative `(hits, misses, stores, skips)` for the post-opt `WFC6_NS_MONO_BODY` cache.
 pub fn mono_cache_stats() -> (u64, u64, u64, u64) {
     (
@@ -87,6 +110,9 @@ pub fn reset_mono_cache_stats() {
     GLOBAL_MONO_STATS.misses.store(0, AtomicOrdering::Relaxed);
     GLOBAL_MONO_STATS.stores.store(0, AtomicOrdering::Relaxed);
     GLOBAL_MONO_STATS.skips.store(0, AtomicOrdering::Relaxed);
+    for n in SIZE_HITS.iter().chain(&SIZE_MISSES) {
+        n.store(0, AtomicOrdering::Relaxed);
+    }
 }
 
 pub(crate) fn mono_stats_logging_enabled() -> bool {
@@ -192,6 +218,19 @@ map_reloc_kinds!(
 pub(crate) const MONO_CACHE_O0_MIN_INSTS: usize = 24;
 
 pub(crate) fn mono_cache_min_insts(opt_level: OptLevel) -> usize {
+    LOG_SIZES.store(
+        std::env::var("WHIZZLER_MONO_STATS")
+            .ok()
+            .as_deref()
+            .is_some_and(wz_runtime::keyword_flag_is_on),
+        AtomicOrdering::Relaxed,
+    );
+    if let Some(min) = std::env::var("WHIZZLER_MONO_MIN_INSTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        return min;
+    }
     if opt_level != OptLevel::None {
         return 0;
     }
@@ -223,6 +262,19 @@ pub(crate) struct WzMonoBodyHook<'a> {
 }
 
 impl<'a> WzMonoBodyHook<'a> {
+    pub(crate) fn record_lookup(&self, insts: usize, hit: bool) {
+        let (local, global, sizes) = if hit {
+            (&self.local_hits, &GLOBAL_MONO_STATS.hits, &SIZE_HITS)
+        } else {
+            (&self.local_misses, &GLOBAL_MONO_STATS.misses, &SIZE_MISSES)
+        };
+        local.fetch_add(1, AtomicOrdering::Relaxed);
+        global.fetch_add(1, AtomicOrdering::Relaxed);
+        if LOG_SIZES.load(AtomicOrdering::Relaxed) {
+            sizes[size_bucket(insts)].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
     fn canonicalize(
         &self,
         sym_ctx: &wz_x86_64::MonoSymContext<'_>,
@@ -1002,8 +1054,7 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
             return wz_x86_64::MonoLookup::Miss(None);
         };
         let Some(body) = mono_cache::lookup_mono_body(self.cache, &canon.cache_key) else {
-            self.local_misses.fetch_add(1, AtomicOrdering::Relaxed);
-            GLOBAL_MONO_STATS.misses.fetch_add(1, AtomicOrdering::Relaxed);
+            self.record_lookup(func.insts.len(), false);
             return wz_x86_64::MonoLookup::Miss(Some(Box::new(canon)));
         };
 
@@ -1075,8 +1126,7 @@ impl wz_x86_64::MonoBodyHook for WzMonoBodyHook<'_> {
             });
         }
 
-        self.local_hits.fetch_add(1, AtomicOrdering::Relaxed);
-        GLOBAL_MONO_STATS.hits.fetch_add(1, AtomicOrdering::Relaxed);
+        self.record_lookup(func.insts.len(), true);
         wz_x86_64::MonoLookup::Hit((
             wz_x86_64::CompiledFunction {
                 func: func.id,
