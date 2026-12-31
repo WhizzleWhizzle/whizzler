@@ -73,8 +73,8 @@ impl FunctionPass for MemcmpInlinePass {
         };
 
         // TargetSpec only accepts little-endian aarch64 (no aarch64_be).
-        let scan_bytes =
-            cfg.level == OptLevel::Aggressive && cfg.target.target.arch == Arch::AArch64;
+        let scan_bytes = cfg.level == OptLevel::Aggressive
+            && matches!(cfg.target.target.arch, Arch::AArch64 | Arch::X86_64);
         let mut has_memcmp_aux = false;
         let mut has_memchr_aux = false;
         let mut has_utf8_aux = false;

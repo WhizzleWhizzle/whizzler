@@ -30,8 +30,8 @@ use wz_runtime::driver_contract::pruned_incremental_dir;
 use crate::driver::WzCodegenBackend;
 use crate::pruning_loader::{PrunedPathsSink, make_pruning_file_loader};
 use crate::targeted_prune::{
-    crate_root_has_pruning_sensitive_deny, file_has_cross_file_pruning_lint_attr,
-    make_targeted_check_file_loader_with_sink,
+    CrossFileLintScan, crate_root_has_pruning_sensitive_deny, file_has_cross_file_pruning_lint_attr,
+    make_targeted_check_file_loader_with_sink, scan_cross_file_pruning_lint_attr,
 };
 
 /// Validated inputs and normalized `rustc` args for a targeted check session.
@@ -93,7 +93,13 @@ fn req_env_enables_bootstrap(env: &HashMap<String, String>) -> bool {
         .is_some_and(|v| !v.is_empty() && v != "0" && v != "-1")
 }
 
-fn is_pruning_sensitive_deny_lint(raw: &str) -> bool {
+#[derive(Clone, Copy)]
+enum PruningMode {
+    TargetedCheck,
+    Delta,
+}
+
+fn is_pruning_sensitive_deny_lint(raw: &str, mode: PruningMode) -> bool {
     let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
     if let Some((tool, _)) = norm.split_once("::")
         && matches!(tool, "clippy" | "rustdoc")
@@ -101,13 +107,17 @@ fn is_pruning_sensitive_deny_lint(raw: &str) -> bool {
         return false;
     }
     let bare = norm.rsplit("::").next().unwrap_or(norm.as_str());
+    // Body-only deltas verify item visibility and reject new public items.
+    // Removing a call cannot change whether a public item is exported.
+    if bare == "unreachable_pub" {
+        return matches!(mode, PruningMode::TargetedCheck);
+    }
     matches!(
         bare,
         "warnings"
             | "unused"
             | "dead_code"
             | "unused_imports"
-            | "unreachable_pub"
             | "unused_variables"
             | "unused_mut"
             | "unused_assignments"
@@ -124,6 +134,15 @@ fn is_pruning_sensitive_deny_lint(raw: &str) -> bool {
 
 /// Returns the first crate-wide `-D`/`-F`/`--deny`/`--forbid` pruning-sensitive lint in `args`.
 pub fn args_deny_pruning_sensitive_lint(args: &[String]) -> Option<String> {
+    first_pruning_sensitive_deny(args, PruningMode::TargetedCheck)
+}
+
+/// Returns the first denied or forbidden lint that makes body-only delta pruning unsafe.
+pub fn args_deny_pruning_sensitive_lint_for_delta(args: &[String]) -> Option<String> {
+    first_pruning_sensitive_deny(args, PruningMode::Delta)
+}
+
+fn first_pruning_sensitive_deny(args: &[String], mode: PruningMode) -> Option<String> {
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -142,7 +161,7 @@ pub fn args_deny_pruning_sensitive_lint(args: &[String]) -> Option<String> {
                 .or_else(|| arg.strip_prefix("--forbid="))
                 .filter(|s| !s.is_empty())
         };
-        if let Some(lint) = deny_lint && is_pruning_sensitive_deny_lint(lint) {
+        if let Some(lint) = deny_lint && is_pruning_sensitive_deny_lint(lint, mode) {
             return Some(lint.to_string());
         }
     }
@@ -255,7 +274,9 @@ pub fn prepare_targeted_check(
                 .or_else(|| arg.strip_prefix("--forbid="))
                 .filter(|s| !s.is_empty())
         };
-        if let Some(lint) = deny_lint && is_pruning_sensitive_deny_lint(lint) {
+        if let Some(lint) = deny_lint
+            && is_pruning_sensitive_deny_lint(lint, PruningMode::TargetedCheck)
+        {
             return Err(format!("targeted_check: crate-wide denied/forbidden lint `{lint}` affected by pruning"));
         }
         rustc_args.push(stripped_incr[i].clone());
@@ -529,6 +550,21 @@ pub fn verify_dirty_files_after_expansion<'tcx>(
     checking_dirty: &mut bool,
     early_errors: &mut bool,
 ) -> Result<bool, String> {
+    verify_dirty_files_after_expansion_with_mode(
+        tcx, cwd, changed_files, pruned_set, checking_dirty, early_errors, false,
+    ).map(|(had_errors, _)| had_errors)
+}
+
+/// Returns (had_errors, needs_unchanged_local_refs). Only fast delta has a baseline.
+pub(crate) fn verify_dirty_files_after_expansion_with_mode<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cwd: Option<&Path>,
+    changed_files: &[PathBuf],
+    pruned_set: &HashSet<PathBuf>,
+    checking_dirty: &mut bool,
+    early_errors: &mut bool,
+    allow_private_field_expect: bool,
+) -> Result<(bool, bool), String> {
     let changed_set: HashSet<PathBuf> = changed_files
         .iter()
         .map(|p| resolve_session_path(cwd, p))
@@ -630,13 +666,26 @@ pub fn verify_dirty_files_after_expansion<'tcx>(
     // BEFORE inspecting `tcx.dcx().has_errors()`, so cross-file dead_code/unused/expect
     // rules fail closed with zero false greens (while ignoring tool lints like `clippy::*`
     // and private top-level items in untouched non-ancestor files).
+    let mut needs_unchanged_local_refs = false;
     for sf in sm.files().iter() {
         if sf.cnum != LOCAL_CRATE {
             continue;
         }
         let Some(src) = sf.src.as_deref() else { continue };
         let is_dirty_or_ancestor = dirty_or_ancestor_sf.contains(&sf.start_pos);
-        if let Some(lint) = file_has_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor) {
+        let blocked = if allow_private_field_expect {
+            match scan_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor) {
+                CrossFileLintScan::Clean => None,
+                CrossFileLintScan::UntouchedPrivateFieldExpectDeadCode => {
+                    needs_unchanged_local_refs = true;
+                    None
+                }
+                CrossFileLintScan::Blocked(lint) => Some(lint),
+            }
+        } else {
+            file_has_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor)
+        };
+        if let Some(lint) = blocked {
             return Err(format!(
                 "targeted_check: crate file has pruning-sensitive lint attr ({lint})"
             ));
@@ -645,7 +694,7 @@ pub fn verify_dirty_files_after_expansion<'tcx>(
 
     if tcx.dcx().has_errors().is_some() {
         *early_errors = true;
-        return Ok(true);
+        return Ok((true, needs_unchanged_local_refs));
     }
     if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
         return Err("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string());
@@ -777,11 +826,11 @@ pub fn verify_dirty_files_after_expansion<'tcx>(
         }
     }
     if tcx.dcx().has_errors().is_some() {
-        Ok(true)
+        Ok((true, needs_unchanged_local_refs))
     } else if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
         Err("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string())
     } else {
-        Ok(false)
+        Ok((false, needs_unchanged_local_refs))
     }
 }
 
@@ -913,6 +962,18 @@ mod tests {
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn delta_pruning_skips_only_unreachable_pub_and_keeps_scanning() {
+        let args = ["--deny=unreachable-pub", "-W", "missing_docs"].map(String::from);
+        assert_eq!(args_deny_pruning_sensitive_lint(&args).as_deref(), Some("unreachable-pub"));
+        assert_eq!(args_deny_pruning_sensitive_lint_for_delta(&args), None);
+
+        for lint in ["dead_code", "warnings", "unused", "unused_imports"] {
+            let args = ["-Dunreachable_pub", "--forbid", lint].map(String::from);
+            assert_eq!(args_deny_pruning_sensitive_lint_for_delta(&args).as_deref(), Some(lint));
+        }
+    }
 
     struct ScratchDir(PathBuf);
     impl ScratchDir {

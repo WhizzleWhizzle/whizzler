@@ -20,7 +20,7 @@ use crate::arm64_macho::{
     MmapRo, SYMIDX_ENTRY_LEN, SYMIDX_FLAG_ALIASED_TEXT, SYMIDX_FLAG_IN_TEXT, SYMIDX_HEADER_LEN,
     SYMIDX_MAGIC, SYMIDX_VERSION, fnv1a_64,
 };
-use crate::arm64_macho::cstr_bytes_at;
+use crate::arm64_macho::tls::strtab_cstr_bytes;
 use crate::jit_patch_bundle::parse_jit_patch_bundle;
 use crate::patch_error::strip_verbatim_prefix;
 use crate::x86_64_elf::Elf64Info;
@@ -270,46 +270,99 @@ impl MachOIndex {
             .map(|(idx, s)| ((idx + 1) as u8, s.addr, s.addr.saturating_add(s.size)))
             .unwrap_or((0, 0, 0));
 
-        // Parse indirect stubs and GOT slots so `contains_extern` resolves dynamically linked symbols.
+        // Parse indirect stubs, GOT slots, and validated TLV pointer slots so `contains_extern`
+        // resolves dynamically linked symbols consistently with the target Mach-O patcher.
         let mut extern_addrs: FxHashMap<String, u64> = FxHashMap::default();
+        if arch == Arch::AArch64 {
+            let mut tlvp_addrs: FxHashMap<String, Option<u64>> = FxHashMap::default();
+            for sect in &sections {
+                if (sect.flags & macho::SECTION_TYPE) == macho::S_THREAD_LOCAL_VARIABLE_POINTERS {
+                    crate::arm64_macho::tls::parse_tlvp_section_into(
+                        buf,
+                        &sect.segname,
+                        &sect.sectname,
+                        sect.addr,
+                        sect.size,
+                        sect.reserved1,
+                        symoff,
+                        nsyms,
+                        stroff,
+                        strsize,
+                        indirectsymoff,
+                        nindirectsyms,
+                        None,
+                        |n_sect, n_value| {
+                            n_sect > 0
+                                && sections.get((n_sect - 1) as usize).is_some_and(|s| {
+                                    crate::arm64_macho::tls::is_valid_tlv_descriptor_parts(
+                                        s.flags, s.addr, s.size, n_value,
+                                    )
+                                })
+                        },
+                        &mut tlvp_addrs,
+                    )
+                    .map_err(PatchError::format)?;
+                }
+            }
+            for (name, slot) in tlvp_addrs {
+                if let Some(addr) = slot {
+                    extern_addrs.entry(name).or_insert(addr);
+                }
+            }
+        }
         if nindirectsyms > 0
-            && indirectsymoff.saturating_add(nindirectsyms.saturating_mul(4)) <= buf.len()
+            && nindirectsyms
+                .checked_mul(4)
+                .and_then(|n| indirectsymoff.checked_add(n))
+                .is_some_and(|end| end <= buf.len())
         {
             for sect in &sections {
                 let stype = sect.flags & macho::SECTION_TYPE;
                 let (stride, count) = if stype == macho::S_SYMBOL_STUBS && sect.reserved2 > 0 {
                     let s = sect.reserved2 as u64;
-                    (s, (sect.size / s) as usize)
-                } else if stype == macho::S_NON_LAZY_SYMBOL_POINTERS {
-                    (8u64, (sect.size / 8) as usize)
+                    let Ok(c) = usize::try_from(sect.size / s) else { continue };
+                    (s, c)
+                } else if stype == macho::S_NON_LAZY_SYMBOL_POINTERS
+                    || (arch != Arch::AArch64
+                        && stype == macho::S_THREAD_LOCAL_VARIABLE_POINTERS
+                        && (sect.addr & 7) == 0)
+                {
+                    let Ok(c) = usize::try_from(sect.size / 8) else { continue };
+                    (8u64, c)
                 } else {
                     continue;
                 };
                 let start = sect.reserved1 as usize;
                 for i in 0..count {
-                    if start + i >= nindirectsyms {
-                        break;
-                    }
-                    let Ok(sym_idx) = read_le_u32(buf, indirectsymoff + (start + i) * 4) else {
+                    let Some(idx) = start.checked_add(i).filter(|&x| x < nindirectsyms) else {
                         break;
                     };
-                    let sym_idx = sym_idx as usize;
+                    let Ok(raw_idx) = read_le_u32(buf, indirectsymoff + idx * 4) else {
+                        break;
+                    };
+                    if (raw_idx & (macho::INDIRECT_SYMBOL_LOCAL | macho::INDIRECT_SYMBOL_ABS)) != 0 {
+                        continue;
+                    }
+                    let sym_idx = raw_idx as usize;
                     if sym_idx >= nsyms {
+                        continue;
+                    }
+                    if (buf[symoff + sym_idx * 16 + 4] & macho::N_STAB) != 0 {
                         continue;
                     }
                     let Ok(n_strx) = read_le_u32(buf, symoff + sym_idx * 16) else {
                         continue;
                     };
-                    if (n_strx as usize) >= strsize {
+                    let Some(nb) = strtab_cstr_bytes(buf, stroff, strsize, n_strx as usize) else {
                         continue;
-                    }
-                    let nb = cstr_bytes_at(buf, stroff + n_strx as usize);
+                    };
                     if !nb.is_empty()
                         && let Ok(name) = std::str::from_utf8(nb)
+                        && let Some(addr) = (i as u64)
+                            .checked_mul(stride)
+                            .and_then(|off| sect.addr.checked_add(off))
                     {
-                        extern_addrs
-                            .entry(name.to_string())
-                            .or_insert(sect.addr + (i as u64) * stride);
+                        extern_addrs.entry(name.to_string()).or_insert(addr);
                     }
                 }
             }
@@ -331,12 +384,15 @@ impl MachOIndex {
             let expected_len = count
                 .checked_mul(SYMIDX_ENTRY_LEN)
                 .and_then(|n| SYMIDX_HEADER_LEN.checked_add(n));
+            let digest =
+                crate::arm64_macho::tls::symtab_digest(buf, symoff, nsyms, stroff, strsize)?;
             if version == SYMIDX_VERSION
                 && bin_size == buf.len()
                 && idx_symoff == symoff
                 && idx_nsyms == nsyms
                 && idx_stroff == stroff
                 && expected_len == Some(idx.len())
+                && &idx[48..80] == digest.as_slice()
             {
                 Some((m, count))
             } else {
@@ -389,7 +445,7 @@ impl MachOIndex {
                 let o = i * SYMIDX_ENTRY_LEN;
                 let n_strx =
                     u32::from_le_bytes(entries[o + 8..o + 12].try_into().unwrap()) as usize;
-                if n_strx < self.strsize && cstr_bytes_at(buf, self.stroff + n_strx) == sym_bytes {
+                if strtab_cstr_bytes(buf, self.stroff, self.strsize, n_strx) == Some(sym_bytes) {
                     let slot_size =
                         u32::from_le_bytes(entries[o + 12..o + 16].try_into().unwrap()) as u64;
                     let n_value = u64::from_le_bytes(entries[o + 16..o + 24].try_into().unwrap());
@@ -418,10 +474,7 @@ impl MachOIndex {
                 continue;
             }
             let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-            if n_strx >= self.strsize {
-                continue;
-            }
-            if cstr_bytes_at(buf, self.stroff + n_strx) == sym_bytes {
+            if strtab_cstr_bytes(buf, self.stroff, self.strsize, n_strx) == Some(sym_bytes) {
                 let n_sect = buf[off + 5];
                 let n_value = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
                 let in_text = self.text_sect_num != 0
@@ -460,7 +513,9 @@ impl MachOIndex {
                 next_addr = n_value;
             } else if n_value == addr {
                 let n_strx = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                if n_strx < self.strsize && cstr_bytes_at(buf, self.stroff + n_strx) != sym_bytes {
+                if strtab_cstr_bytes(buf, self.stroff, self.strsize, n_strx)
+                    .is_some_and(|nb| !nb.is_empty() && nb != sym_bytes)
+                {
                     same_addr_other_names += 1;
                 }
             }
@@ -540,9 +595,7 @@ impl MachOIndex {
                     let o = i * SYMIDX_ENTRY_LEN;
                     let n_strx =
                         u32::from_le_bytes(entries[o + 8..o + 12].try_into().unwrap()) as usize;
-                    if n_strx < self.strsize
-                        && cstr_bytes_at(buf, self.stroff + n_strx) == sym_bytes
-                    {
+                    if strtab_cstr_bytes(buf, self.stroff, self.strsize, n_strx) == Some(sym_bytes) {
                         present.insert(cand_idx);
                         break;
                     }
@@ -574,7 +627,9 @@ impl MachOIndex {
             if first == 0 || !first_ok[first as usize] {
                 continue;
             }
-            let name_bytes = cstr_bytes_at(buf, self.stroff + n_strx);
+            let Some(name_bytes) = strtab_cstr_bytes(buf, self.stroff, self.strsize, n_strx) else {
+                continue;
+            };
             if let Some(&idx) = lookup.get(name_bytes) {
                 present.insert(idx);
             }

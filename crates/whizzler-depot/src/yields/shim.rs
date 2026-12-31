@@ -797,20 +797,33 @@ mod tests {
         let build = scratch_dir("yields-win-wrap-target");
         let fake_wz = build.join("whizzler.exe");
         std::fs::write(&fake_wz, b"MZfake-whizzler-pe-payload").unwrap();
+        // Backdate `whizzler.exe` to ensure the shim preserves the build script's compile
+        // mtime (preventing Cargo from marking build-dep consumers stale on NTFS).
+        let old_wz_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        crate::fsguard::set_mtime_unfollowed(&fake_wz, old_wz_mtime).unwrap();
 
         let hashed = build.join("build_script_build-abcd1234.exe");
         std::fs::write(&hashed, b"MZreal-build-script-v1").unwrap();
+        let build_mtime = std::fs::symlink_metadata(&hashed).unwrap().modified().unwrap();
 
         // Non-whizzler self exe is skipped cleanly.
         assert!(matches!(wrap_as(&build.join("cargo.exe"), &hashed, &root), ShimOutcome::Skipped(_)));
 
-        // Wrapping moves real binary to `<stem>.wz-inner.exe`, hard-links `whizzler.exe`, writes sidecar.
+        // Wrapping moves real binary to `<stem>.wz-inner.exe`, places a private copy of
+        // `whizzler.exe` carrying the build script's mtime, and writes the sidecar.
         assert_eq!(wrap_as(&fake_wz, &hashed, &root), ShimOutcome::Wrapped);
         let inner = build.join("build_script_build-abcd1234.wz-inner.exe");
         assert_eq!(inner_path(&hashed), Some(inner.clone()));
         assert_eq!(std::fs::read(&inner).unwrap(), b"MZreal-build-script-v1");
         assert_eq!(std::fs::read(&hashed).unwrap(), b"MZfake-whizzler-pe-payload");
-        assert!(crate::fsguard::same_file_identity(&fake_wz, &hashed));
+        assert!(!crate::fsguard::same_file_identity(&fake_wz, &hashed));
+        let shim_mtime = std::fs::symlink_metadata(&hashed).unwrap().modified().unwrap();
+        assert_eq!(shim_mtime, build_mtime, "shim must preserve build script compile mtime");
+        assert_eq!(
+            std::fs::symlink_metadata(&fake_wz).unwrap().modified().unwrap(),
+            old_wz_mtime,
+            "whizzler.exe mtime must never be mutated"
+        );
         assert!(wears_shim(&hashed));
         assert_eq!(wrap_as(&fake_wz, &hashed, &root), ShimOutcome::Skipped("already wrapped"));
 

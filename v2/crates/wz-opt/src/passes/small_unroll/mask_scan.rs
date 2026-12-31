@@ -128,9 +128,11 @@ pub(crate) fn late_unroll(
     if dispatch::late_unroll(f, module, analyses) {
         return true;
     }
-    if !matches!(f.meta.target_features, wz_target::CpuFeatures::AArch64(_)) {
-        return false;
-    }
+    let arch = match f.meta.target_features {
+        wz_target::CpuFeatures::AArch64(_) => wz_target::Arch::AArch64,
+        wz_target::CpuFeatures::X86_64(_) => wz_target::Arch::X86_64,
+        _ => return false,
+    };
     let (g, d, loops, tiers) = analyses.cfg_dom_loops_cold_tiers(f, module);
     let candidates = loops.loops.iter().filter(|lp| {
         tiers.tier(lp.header) == Tier::Hot
@@ -146,7 +148,7 @@ pub(crate) fn late_unroll(
             d,
             lp,
             tiers,
-            wz_target::Arch::AArch64,
+            arch,
             true,
             MaskSearch::LateOnly,
         ) {

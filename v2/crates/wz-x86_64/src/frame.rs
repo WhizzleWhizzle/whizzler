@@ -899,6 +899,278 @@ fn block_is_fast_path_clean(
     true
 }
 
+/// Returns `true` iff any emitted instruction in `vcode` or register-allocator edit in
+/// `alloc` may write `xmm15` (`SCRATCH_VEC_IDX`). Used on Win64 (where `xmm15` is
+/// callee-saved) to avoid saving/restoring `xmm15` in functions that only perform simple
+/// vector loads/stores/copies/zero-inits (`InlineCopy`, `InlineFill`, `VecLoad`/`VecStore`,
+/// `VecConst`, `VecCmp(Eq/Ule/Uge)`).
+pub(crate) fn vcode_may_touch_vec_scratch(
+    vcode: &VCode,
+    alloc: &AllocOutput,
+    features: wz_target::X86_64Features,
+) -> bool {
+    if features.supports_avx512() {
+        return true;
+    }
+    if alloc.edits.iter().any(|pe| {
+        pe.edit.written_reg().is_some_and(|p| {
+            crate::regs::vec_reg_of(p)
+                .is_some_and(|(vr, _)| vr.enc() == crate::regs::SCRATCH_VEC_IDX)
+        })
+    }) {
+        return true;
+    }
+    let use_vex128 = features.supports_avx();
+    vcode.insts.iter().enumerate().any(|(idx, mi)| {
+        let inst_id = Inst(idx as u32);
+        !match &mi.kind {
+            MKind::AluRR { .. }
+            | MKind::AluRI { .. }
+            | MKind::UnaryR { .. }
+            | MKind::DoubleShiftCl { .. }
+            | MKind::ImulWide { .. }
+            | MKind::DivRem { .. }
+            | MKind::DivRem128 { .. }
+            | MKind::MovImm { .. }
+            | MKind::MovExtend { .. }
+            | MKind::Bmi1 { .. }
+            | MKind::Bmi2 { .. }
+            | MKind::AddCarry { .. }
+            | MKind::SubBorrow { .. }
+            | MKind::MaterializeCarry { .. }
+            | MKind::RestoreCarry { .. }
+            | MKind::Cmp { .. }
+            | MKind::CmpMemImm { .. }
+            | MKind::CmpMemReg { .. }
+            | MKind::Test { .. }
+            | MKind::Ucomi { .. }
+            | MKind::SetCc { .. }
+            | MKind::SetCc8 { .. }
+            | MKind::CmovCc { .. }
+            | MKind::Load { .. }
+            | MKind::Store { .. }
+            | MKind::IncMem { .. }
+            | MKind::BitMem { .. }
+            | MKind::AluMem { .. }
+            | MKind::LockRmw { .. }
+            | MKind::LockCmpXchg { .. }
+            | MKind::LockCmpXchg16B { .. }
+            | MKind::LockStore16B { .. }
+            | MKind::LockRmw128 { .. }
+            | MKind::Atomic128MinMaxLibcall { .. }
+            | MKind::Fence { .. }
+            | MKind::Prefetch { .. }
+            | MKind::LeaSlot { .. }
+            | MKind::LeaSym { .. }
+            | MKind::LeaRip { .. }
+            | MKind::LeaMem { .. }
+            | MKind::TlsAddr { .. }
+            | MKind::VaStart
+            | MKind::CallDirect { .. }
+            | MKind::CallIndirect { .. }
+            | MKind::InvokeDirect { .. }
+            | MKind::InvokeIndirect { .. }
+            | MKind::TailCallDirect { .. }
+            | MKind::TailCallIndirect { .. }
+            | MKind::Jmp { .. }
+            | MKind::Jcc { .. }
+            | MKind::JccPair { .. }
+            | MKind::SwitchJumpTable { .. }
+            | MKind::Switch128 { .. }
+            | MKind::Ret
+            | MKind::SehCatchRet { .. }
+            | MKind::Trap { .. }
+            | MKind::Ud2
+            | MKind::VecLoad { .. }
+            | MKind::VecStore { .. }
+            | MKind::VecLoadZext { .. }
+            | MKind::VecConst { .. }
+            | MKind::VecArithConst { .. }
+            | MKind::VecArithMem { .. }
+            | MKind::ScalarFpConst { .. }
+            | MKind::ScalarFpImm { .. }
+            | MKind::ScalarFpMem { .. }
+            | MKind::UcomiImm { .. }
+            | MKind::UcomiMem { .. }
+            | MKind::CpuidXgetbvProbe { .. }
+            | MKind::InlineFill { .. }
+            | MKind::InlineFillDyn { .. }
+            | MKind::InlineCopy { .. }
+            | MKind::Vzeroupper
+            | MKind::FixedDefs
+            | MKind::FixedUses
+            | MKind::Copy
+            | MKind::Nop => true,
+            MKind::ScalarCvt { kind } => !matches!(
+                kind,
+                crate::vcode::ScalarCvtKind::F16ToF32 | crate::vcode::ScalarCvtKind::F32ToF16
+            ),
+            MKind::ScalarFp { op, .. } => {
+                use crate::vcode::ScalarFpOp;
+                match op {
+                    ScalarFpOp::Sqrt
+                    | ScalarFpOp::Neg
+                    | ScalarFpOp::Abs
+                    | ScalarFpOp::Nearest
+                    | ScalarFpOp::Floor
+                    | ScalarFpOp::Ceil
+                    | ScalarFpOp::Trunc => true,
+                    ScalarFpOp::Add
+                    | ScalarFpOp::Sub
+                    | ScalarFpOp::Mul
+                    | ScalarFpOp::Div
+                    | ScalarFpOp::HwMin
+                    | ScalarFpOp::HwMax => {
+                        if use_vex128 || matches!(op, ScalarFpOp::Add | ScalarFpOp::Mul) {
+                            true
+                        } else {
+                            let ops = vcode.inst_ops(inst_id);
+                            let regs = alloc.inst_allocs(inst_id);
+                            let mut dst_v = None;
+                            let mut lhs_v = None;
+                            let mut rhs_v = None;
+                            for (k, o) in ops.iter().enumerate() {
+                                let Some(vr) = regs.get(k).and_then(|&p| vec_reg_of(p)).map(|(v, _)| v) else { continue };
+                                if o.is_def() && dst_v.is_none() { dst_v = Some(vr); }
+                                else if o.is_use() {
+                                    if lhs_v.is_none() { lhs_v = Some(vr); } else if rhs_v.is_none() { rhs_v = Some(vr); }
+                                }
+                            }
+                            matches!((dst_v, lhs_v, rhs_v), (Some(d), Some(l), Some(r)) if d == l || d != r)
+                        }
+                    }
+                    ScalarFpOp::Fma => {
+                        let ops = vcode.inst_ops(inst_id);
+                        let regs = alloc.inst_allocs(inst_id);
+                        let mut dst_v = None;
+                        let mut uses = [None; 3];
+                        let mut u = 0;
+                        for (k, o) in ops.iter().enumerate() {
+                            let Some(vr) = regs.get(k).and_then(|&p| vec_reg_of(p)).map(|(v, _)| v) else { continue };
+                            if o.is_def() && dst_v.is_none() { dst_v = Some(vr); }
+                            else if o.is_use() && u < 3 { uses[u] = Some(vr); u += 1; }
+                        }
+                        matches!((dst_v, uses[0], uses[1], uses[2]), (Some(d), Some(a), Some(b), Some(c)) if d == a || d == b || d != c)
+                    }
+                    ScalarFpOp::Min | ScalarFpOp::Max => false,
+                }
+            }
+            MKind::VecMovemask { width, lane } => {
+                *width != crate::enc::regs::VecWidth::V512 && *lane != wz_ir::LaneType::I16
+            }
+            MKind::VecSplat { width, lane } => {
+                *width != crate::enc::regs::VecWidth::V512 && *lane != wz_ir::LaneType::F16
+            }
+            MKind::VecShiftImm { width, .. } => *width != crate::enc::regs::VecWidth::V512,
+            MKind::VecArith { op, width, lane } => {
+                use crate::enc::regs::VecWidth;
+                use crate::vcode::VecArithOp;
+                use wz_ir::LaneType;
+                if *width == VecWidth::V512 {
+                    false
+                } else {
+                    match op {
+                        VecArithOp::Sqrt => matches!(lane, LaneType::F32 | LaneType::F64),
+                        VecArithOp::SwizzleVpermd | VecArithOp::Fma => true,
+                        VecArithOp::Add
+                        | VecArithOp::Sub
+                        | VecArithOp::Mul
+                        | VecArithOp::Div
+                        | VecArithOp::Min
+                        | VecArithOp::Max
+                        | VecArithOp::UMin
+                        | VecArithOp::UMax
+                        | VecArithOp::AddSatS
+                        | VecArithOp::AddSatU
+                        | VecArithOp::SubSatS
+                        | VecArithOp::SubSatU
+                        | VecArithOp::And
+                        | VecArithOp::Or
+                        | VecArithOp::Xor
+                        | VecArithOp::AndNot => {
+                            let use_vex = features.supports_avx()
+                                && (*width == VecWidth::V256 || !lane.is_int() || features.supports_avx2());
+                            let is_fallback = (lane.is_float() && matches!(op, VecArithOp::Min | VecArithOp::Max))
+                                || (*op == VecArithOp::Mul
+                                    && (matches!(lane, LaneType::I8 | LaneType::I64)
+                                        || (*lane == LaneType::I32 && !use_vex && !features.sse41)))
+                                || (matches!(
+                                    op,
+                                    VecArithOp::AddSatS
+                                        | VecArithOp::AddSatU
+                                        | VecArithOp::SubSatS
+                                        | VecArithOp::SubSatU
+                                ) && matches!(lane, LaneType::I32 | LaneType::I64));
+                            if is_fallback {
+                                false
+                            } else if use_vex {
+                                true
+                            } else if *width == VecWidth::V128 {
+                                let is_comm_int = lane.is_int()
+                                    && matches!(
+                                        op,
+                                        VecArithOp::Add
+                                            | VecArithOp::Mul
+                                            | VecArithOp::Min
+                                            | VecArithOp::Max
+                                            | VecArithOp::UMin
+                                            | VecArithOp::UMax
+                                            | VecArithOp::AddSatS
+                                            | VecArithOp::AddSatU
+                                            | VecArithOp::And
+                                            | VecArithOp::Or
+                                            | VecArithOp::Xor
+                                    );
+                                if is_comm_int {
+                                    true
+                                } else {
+                                    let regs = alloc.inst_allocs(inst_id);
+                                    regs.len() >= 3
+                                        && (regs[2] == regs[0] || regs[2] != regs[1])
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+            }
+            MKind::VecCmp {
+                width,
+                lane,
+                pred: crate::vcode::VecCmpPred::Int(ip),
+            } => {
+                use wz_ir::{ICmpPred, LaneType};
+                let use_vex = features.supports_avx2()
+                    || (*width == crate::enc::regs::VecWidth::V128 && use_vex128);
+                *width != crate::enc::regs::VecWidth::V512
+                    && match ip {
+                        ICmpPred::Eq => *lane != LaneType::I64 || features.sse41 || use_vex,
+                        ICmpPred::Sgt | ICmpPred::Slt => {
+                            if *lane == LaneType::I64 && !features.sse42 && !use_vex {
+                                false
+                            } else if use_vex {
+                                true
+                            } else {
+                                let regs = alloc.inst_allocs(inst_id);
+                                let (a_idx, b_idx) = if *ip == ICmpPred::Sgt { (0, 1) } else { (1, 0) };
+                                regs.len() >= 3 && (regs[2] == regs[a_idx] || regs[2] != regs[b_idx])
+                            }
+                        }
+                        ICmpPred::Ule | ICmpPred::Uge => {
+                            *lane == LaneType::I8
+                                || ((features.sse41 || use_vex)
+                                    && matches!(lane, LaneType::I16 | LaneType::I32))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    })
+}
+
 #[inline]
 const fn default_cc_for_abi(abi: AbiKind) -> CallingConv {
     match abi {
@@ -1149,5 +1421,28 @@ mod tests {
             assert_eq!(fl.outgoing_area, 0);
             assert_eq!(fl.shrink_wrap, None);
         }
+    }
+
+    #[test]
+    fn vec_scratch_tracking_skips_xmm15_for_or_movemask_and_scalar_fp_add() {
+        use crate::enc::regs::VecWidth;
+        use crate::vcode::{ScalarFpOp, VecArithOp};
+        use wz_ir::LaneType;
+        let feats = wz_target::X86_64Features::baseline();
+        let alloc = AllocOutput::default();
+
+        let mut vc_safe = VCode::new();
+        vc_safe.begin_block(0);
+        vc_safe.push_inst(MKind::VecArith { op: VecArithOp::Or, width: VecWidth::V128, lane: LaneType::I8 }, &[]);
+        vc_safe.push_inst(MKind::VecMovemask { width: VecWidth::V128, lane: LaneType::I8 }, &[]);
+        vc_safe.push_inst(MKind::ScalarFp { op: ScalarFpOp::Add, double: true }, &[]);
+        vc_safe.end_block(0, &[]);
+        assert!(!vcode_may_touch_vec_scratch(&vc_safe, &alloc, feats));
+
+        let mut vc_min = VCode::new();
+        vc_min.begin_block(0);
+        vc_min.push_inst(MKind::ScalarFp { op: ScalarFpOp::Min, double: true }, &[]);
+        vc_min.end_block(0, &[]);
+        assert!(vcode_may_touch_vec_scratch(&vc_min, &alloc, feats));
     }
 }

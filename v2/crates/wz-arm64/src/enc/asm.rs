@@ -308,7 +308,7 @@ impl AsmScratch {
 }
 
 mod rotate;
-
+mod repeat_test;
 /// Per-function AArch64 assembler.
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {

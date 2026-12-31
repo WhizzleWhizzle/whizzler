@@ -18,6 +18,12 @@ import hw_metrics  # noqa: E402
 
 TOOLCHAIN = "1.101.0"
 ENGINES = ("llvm", "whizzler")
+EXE = ".exe" if sys.platform == "win32" else ""
+PLUGIN_NAME = (
+    "rustc_codegen_whizzler_v2.dll"
+    if sys.platform == "win32"
+    else f"librustc_codegen_whizzler_v2.{'dylib' if sys.platform == 'darwin' else 'so'}"
+)
 
 
 def load_cases():
@@ -57,8 +63,7 @@ def build(engine, target, rustc, host, jobs, cases):
     if engine == "whizzler":
         home = Path(env.get("WHIZZLER_HOME", Path.home() / ".whizzler")).resolve()
         env["WHIZZLER_HOME"] = str(home)
-        ext = "dylib" if sys.platform == "darwin" else "so"
-        default = home / "backend" / f"librustc_codegen_whizzler_v2.{ext}"
+        default = home / "backend" / PLUGIN_NAME
         plugin = Path(env.get("WHIZZLER_BACKEND_PLUGIN", default)).resolve()
         if not plugin.is_file():
             raise FileNotFoundError(f"Missing {plugin}, set WHIZZLER_BACKEND_PLUGIN")
@@ -72,11 +77,14 @@ def build(engine, target, rustc, host, jobs, cases):
             WHIZZLER_FALLBACK="forbid",
             CARGO_ENCODED_RUSTFLAGS=f"-Zcodegen-backend={plugin}",
         )
-        env.setdefault("WHIZZLER_DAEMON_BIN", str(home / "bin/whizzlerd-v2"))
-        lib = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-        env[lib] = os.pathsep.join(filter(None, (str(rustc.parent.parent / "lib"), env.get(lib))))
+        env.setdefault("WHIZZLER_DAEMON_BIN", str(home / "bin" / f"whizzlerd-v2{EXE}"))
+        if sys.platform == "win32":
+            env["PATH"] = os.pathsep.join((str(plugin.parent), env["PATH"]))
+        else:
+            lib = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            env[lib] = os.pathsep.join(filter(None, (str(rustc.parent.parent / "lib"), env.get(lib))))
     cmd = [
-        str(rustc.with_name("cargo")), "build", "--release", "--locked",
+        str(rustc.with_name(f"cargo{EXE}")), "build", "--release", "--locked",
         "--target", host, "--target-dir", str(target), "--jobs", str(jobs), "--quiet",
     ]
     print(f"Building {engine} for {host}...", file=sys.stderr, flush=True)
@@ -93,7 +101,7 @@ def build(engine, target, rustc, host, jobs, cases):
         )
     sys.stderr.write(result.stderr)
     result.check_returncode()
-    binary = target / host / "release" / "systems100"
+    binary = target / host / "release" / f"systems100{EXE}"
     names = subprocess.check_output([binary, "--list"], timeout=30, text=True).splitlines()
     if names != list(cases):
         raise ValueError(f"{engine} registry differs from checksums.txt")
@@ -180,6 +188,13 @@ def main():
     choice.add_argument("--category", help="Filter by group, e.g. json")
     parser.add_argument("--engines", default="llvm,whizzler", help="Comma-separated llvm,whizzler")
     parser.add_argument("--seed", nargs="+", type=int, default=[17])
+    parser.add_argument(
+        "--verify-seeds",
+        nargs="+",
+        type=int,
+        default=[],
+        help="Extra seeds to verify parity-only (0 timed trials) using the same built binaries",
+    )
     parser.add_argument("--repeat", type=int, default=1, help="Consecutive seeds per sample")
     parser.add_argument("--trials", type=int, default=6, help="Timed samples per engine and seed")
     parser.add_argument(
@@ -206,7 +221,7 @@ def main():
     engines = [e.strip() for e in args.engines.split(",")]
     if not set(engines) <= set(ENGINES) or len(set(engines)) != len(engines):
         parser.error("Choose llvm, whizzler or both without duplicates")
-    if not all(0 <= seed < 2**32 for seed in args.seed):
+    if not all(0 <= seed < 2**32 for seed in args.seed + args.verify_seeds):
         parser.error("Seeds must be unsigned 32-bit integers")
     if not 0 < args.repeat < 2**32 or args.trials < 1 or args.jobs < 1 or args.hw_runs < 0:
         parser.error("Use a positive u32 repeat count, positive trials/jobs, and non-negative hw-runs")
@@ -272,13 +287,23 @@ def main():
                     if hw_summary:
                         entry["hw"] = hw_summary
                     json_rows.append(entry)
+        verify_seeds = [s for s in args.verify_seeds if s not in args.seed]
+        for name in names:
+            for seed in verify_seeds:
+                try:
+                    checksum, _ = compare(binaries, name, seed, 1, 0, cases[name])
+                except (ValueError, subprocess.SubprocessError) as error:
+                    failures += 1
+                    print(f"FAIL {name} verify-seed {seed}: {error}", file=sys.stderr, flush=True)
+                    continue
+                print(f"{name:28} {seed:10} {checksum:20}", flush=True)
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(
             json.dumps({"host": host, "engines": engines, "rows": json_rows}, indent=2) + "\n",
             encoding="utf-8",
         )
-    total = len(names) * len(args.seed)
+    total = len(names) * (len(args.seed) + len(verify_seeds))
     print(f"{total - failures}/{total} case/seed checks passed", file=sys.stderr)
     if failures:
         raise SystemExit(1)

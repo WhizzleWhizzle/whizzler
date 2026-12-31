@@ -35,16 +35,26 @@ use crate::lto::rlib_scan::{rlib_contains_lazy_stub, rlib_contains_wzir};
 use crate::lto::thin_session::{CoreLtoModuleInput, CoreThinSession, run_fat_lto_core};
 use crate::lto::{internalize_thin_module, merge_ir_modules};
 use crate::module::{
-    CoreModule, decode_core_module, decode_core_module_with_raw_wzir, encode_core_module,
+    CoreModule, decode_core_module, decode_core_module_with_raw_wzir,
+    decode_core_module_with_raw_wzir_trusted, encode_core_module,
 };
 use crate::pre_lto::{
     decode_wzlt_bundle_full, decode_wzlt_module, decode_wzlt_summary,
-    encode_wzlt_bundle_full_with_raw_wzir,
+    encode_wzlt_bundle_full, encode_wzlt_bundle_full_with_raw_wzir,
 };
 use crate::rmeta_slice::{extract_rlib_metadata_range, find_object_section_range};
 
 /// Authoritative C ABI version checked fail-closed by every thin `wz-mir` adapter.
 pub const WZ_CORE_ABI_VERSION: u32 = 1;
+
+pub const WZ_CORE_FEAT_WZIR_UNHASHED: u64 = 1 << 0;
+pub const WZ_CORE_FEAT_WZCM_COMPACT_DEBUG: u64 = 1 << 1;
+pub const WZ_CORE_FEAT_FUSED_OPT: u64 = 1 << 2;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wz_core_features() -> u64 {
+    WZ_CORE_FEAT_WZIR_UNHASHED | WZ_CORE_FEAT_WZCM_COMPACT_DEBUG | WZ_CORE_FEAT_FUSED_OPT
+}
 
 /// C ABI status codes.
 pub const WZ_CORE_OK: u32 = 0;
@@ -279,6 +289,7 @@ fn parse_emit_options(v: &serde_json::Value) -> EmitOptions {
             debug_format: parse_debug_format(&oo["debug_format"]),
             macho_min_os: parse_os_ver(&oo["macho_min_os"]),
             macho_sdk: parse_os_ver(&oo["macho_sdk"]),
+            macho_platform: oo["macho_platform"].as_u64().and_then(|v| u32::try_from(v).ok()),
         },
     }
 }
@@ -519,11 +530,20 @@ pub unsafe extern "C" fn wz_core_optimize_module(
     })
 }
 
+fn bundle_for_emit(module: &CoreModule, raw: &[u8], thin: bool) -> Result<Vec<u8>, String> {
+    if wz_ir::codec::wzir_is_unhashed(raw) {
+        encode_wzlt_bundle_full(module, thin)
+    } else {
+        encode_wzlt_bundle_full_with_raw_wzir(module, raw, thin)
+    }
+}
+
 /// Compiles/emits a `WZCM` [`CoreModule`] into object bytes, assembly text, lazy stub,
 /// or streams directly to `CoreArtifactPaths` on disk (with optional fused post-LTO opt).
 ///
 /// # Safety
 /// `mod_bytes`/`opts_json` must be valid for reads; `out_bytes`/`out_err` writable or null.
+/// WZCM input must come directly from a trusted in-process encoder.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wz_core_emit_object(
     mod_bytes: WzCoreSlice,
@@ -537,6 +557,13 @@ pub unsafe extern "C" fn wz_core_emit_object(
         let raw_mod = unsafe { mod_bytes.as_bytes() };
         let opts = parse_json(opts_json)?;
         let mode = opts["mode"].as_str().unwrap_or("bytes");
+        let emit_opts = parse_emit_options(&opts["emit_options"]);
+        let finish_post_lto = opts["finish_post_lto"].as_bool().unwrap_or(false);
+        let opt_stage = opts["opt_stage"].as_str();
+        let opt_threads = opts["opt_threads"].as_u64().map(|t| t as usize);
+        let needs_cfg =
+            finish_post_lto || opt_stage == Some("full") || emit_opts.opt_level != OptLevel::None;
+        let decode = || decode_core_module_with_raw_wzir_trusted(raw_mod, needs_cfg);
         match mode {
             "lazy_stub" => {
                 let module_name = opts["module_name"].as_str().unwrap_or("lazy");
@@ -548,28 +575,21 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 Ok(())
             }
             "artifacts" => {
-                let (mut module, raw_wzir) = decode_core_module_with_raw_wzir(raw_mod)?;
+                let (mut module, raw_wzir) = decode()?;
                 let tm = parse_target_machine(&opts["tm"])?;
-                let emit_opts = parse_emit_options(&opts["emit_options"]);
                 let paths = parse_artifact_paths(&opts["paths"]);
                 let artifact_kind = parse_artifact_kind(&opts["artifact_kind"]);
                 let extern_nounwind = parse_string_set(&opts["extern_nounwind"]);
                 let remaining = opts["remaining_cgus"].as_u64().unwrap_or(1).max(1) as usize;
-                let finish_post_lto = opts["finish_post_lto"].as_bool().unwrap_or(false);
 
                 let mut pre_lto_wzir: Option<Vec<u8>> = None;
                 if artifact_kind == ObjectArtifactKind::NativeWithWzir {
-                    pre_lto_wzir =
-                        Some(encode_wzlt_bundle_full_with_raw_wzir(&module, raw_wzir, false)?);
+                    pre_lto_wzir = Some(bundle_for_emit(&module, raw_wzir, false)?);
                 } else if artifact_kind == ObjectArtifactKind::LazyStubWithWzir
                     && paths.ir_path.is_none()
                     && paths.asm_path.is_none()
                 {
-                    pre_lto_wzir = Some(encode_wzlt_bundle_full_with_raw_wzir(
-                        &module,
-                        raw_wzir,
-                        paths.bc_path.is_some(),
-                    )?);
+                    pre_lto_wzir = Some(bundle_for_emit(&module, raw_wzir, paths.bc_path.is_some())?);
                 }
 
                 if finish_post_lto
@@ -583,6 +603,26 @@ pub unsafe extern "C" fn wz_core_emit_object(
                         emit_opts.opt_level,
                         opt_threads,
                         extern_nounwind.clone(),
+                    );
+                    drop(opt_lease);
+                    res?;
+                } else if opt_stage == Some("full")
+                    && artifact_kind == ObjectArtifactKind::NativeOnly
+                    && emit_opts.opt_level != OptLevel::None
+                {
+                    let opt_lease = if opt_threads.is_none() {
+                        acquire_opt_lease(&module.ir, emit_opts.opt_level, remaining)
+                    } else {
+                        None
+                    };
+                    let eff_opt_threads = opt_threads
+                        .map(|t| t.max(1))
+                        .or_else(|| opt_lease.as_ref().map(|lease| lease.threads()))
+                        .unwrap_or(1);
+                    let res = tm.optimize_module_with_threads(
+                        &mut module,
+                        emit_opts.opt_level,
+                        eff_opt_threads,
                     );
                     drop(opt_lease);
                     res?;
@@ -621,13 +661,12 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 Ok(())
             }
             "asm" => {
-                let mut module = decode_core_module(raw_mod)?;
+                let (mut module, _) = decode()?;
                 let target = if let Some(ts) = opts["target"].as_str() {
                     TargetSpec::parse(ts).map_err(|e| format!("invalid target `{ts}`: {e}"))?
                 } else {
                     module.ir.target
                 };
-                let emit_opts = parse_emit_options(&opts["emit_options"]);
                 let emitter_name = opts["emitter"].as_str().unwrap_or("auto");
                 let emitter = resolve_emitter_by_name(emitter_name, &target);
                 demote_available_externally_for_module(&mut module);
@@ -637,13 +676,12 @@ pub unsafe extern "C" fn wz_core_emit_object(
             }
             _ => {
                 // In-memory object emission returning raw `.o` bytes.
-                let (mut module, raw_wzir) = decode_core_module_with_raw_wzir(raw_mod)?;
+                let (mut module, raw_wzir) = decode()?;
                 let target = if let Some(ts) = opts["target"].as_str() {
                     TargetSpec::parse(ts).map_err(|e| format!("invalid target `{ts}`: {e}"))?
                 } else {
                     module.ir.target
                 };
-                let emit_opts = parse_emit_options(&opts["emit_options"]);
                 let emitter_name = opts["emitter"].as_str().unwrap_or("auto");
                 let emitter = resolve_emitter_by_name(emitter_name, &target);
                 let threads = opts["threads"].as_u64().unwrap_or(1).max(1) as usize;
@@ -651,7 +689,7 @@ pub unsafe extern "C" fn wz_core_emit_object(
                 let extern_nounwind = parse_string_set(&opts["extern_nounwind"]);
                 let embed_wzir = opts["embed_wzir"].as_bool().unwrap_or(false);
                 let wzir_bytes = if embed_wzir {
-                    Some(encode_wzlt_bundle_full_with_raw_wzir(&module, raw_wzir, false)?)
+                    Some(bundle_for_emit(&module, raw_wzir, false)?)
                 } else {
                     None
                 };

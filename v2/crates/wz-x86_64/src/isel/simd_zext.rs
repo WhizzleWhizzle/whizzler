@@ -83,7 +83,7 @@ fn is_pure_or_nonvolatile_load(inst: Inst) -> bool {
     }
 }
 
-fn def_inst_any_block(ctx: &LowerCtx<'_>, v: ValueId) -> Option<Inst> {
+pub(super) fn def_inst_any_block(ctx: &LowerCtx<'_>, v: ValueId) -> Option<Inst> {
     let meta = ctx.func.value_meta(v)?;
     if meta.flags.contains(ValueFlags::IS_PARAM) {
         return None;
@@ -378,7 +378,7 @@ pub(super) fn try_lower_vec_load_zext(
 }
 
 /// Extracts a uniform constant integer lane value from a `ConstVec` or `VecSplat(ConstInt)`.
-fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Option<u64> {
+pub(super) fn uniform_const_vec_lane(ctx: &LowerCtx<'_>, v: ValueId, lane: LaneType) -> Option<u64> {
     let def = def_inst_any_block(ctx, v)?;
     match def.op {
         Opcode::ConstZero => Some(0),
@@ -424,8 +424,8 @@ pub(super) fn try_lower_vec_shift_imm(
         return Ok(false);
     }
     let op = match (inst.op, lane) {
-        (Opcode::Shl, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
-        (Opcode::LShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
+        (Opcode::Shl, LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::Shl,
+        (Opcode::LShr, LaneType::I8 | LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::LShr,
         (Opcode::AShr, LaneType::I16 | LaneType::I32 | LaneType::I64) => VecArithOp::AShr,
         _ => return Ok(false),
     };
@@ -593,6 +593,112 @@ pub(super) fn try_lower_vec_mul_u32_to_u64(
     ctx.vcode.push_inst(
         MKind::VecArith { op, width, lane },
         &[use_any(a), use_any(b), d],
+    );
+    Ok(true)
+}
+
+/// Rewrites constant-operand unsigned vector `Ult`/`Ugt` into `Ule`/`Uge` with each lane
+/// adjusted by `-/+ 1` (when no lane overflows/underflows) on `I8` (SSE2+) and `I16`/`I32`
+/// (SSE4.1+/AVX2), enabling 2-instruction `(v)pmaxu`/`(v)pminu` + `(v)pcmpeq` with zero
+/// `0x80` sign-bias loads and zero `VEC_SCRATCH` clobber.
+pub(super) fn try_lower_vec_icmp_const_unsigned(
+    ctx: &mut LowerCtx<'_>,
+    inst: Inst,
+    width: VecWidth,
+    lane: LaneType,
+    pred: wz_ir::ICmpPred,
+) -> Result<bool, CodegenError> {
+    use wz_ir::ICmpPred;
+    if !matches!(width, VecWidth::V128 | VecWidth::V256)
+        || !matches!(pred, ICmpPred::Ult | ICmpPred::Ugt)
+        || !(lane == LaneType::I8
+            || ((ctx.features.sse41 || ctx.features.supports_avx())
+                && matches!(lane, LaneType::I16 | LaneType::I32)))
+    {
+        return Ok(false);
+    }
+    let ops = ctx.func.inst_raw_operands(&inst);
+    let (lhs_v, rhs_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+    let nbytes = width.bytes() as usize;
+    let extract_const_bytes = |v: ValueId| -> Option<[u8; 64]> {
+        let meta = ctx.func.value_meta(v)?;
+        if meta.flags.contains(wz_ir::ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let def = *ctx.func.insts.get(meta.def as usize)?;
+        match def.op {
+            Opcode::ConstZero => Some([0u8; 64]),
+            Opcode::ConstVec => {
+                let ConstData::Vec { bytes, .. } = *ctx.func.aux_consts.get(def.ops_start as usize)? else {
+                    return None;
+                };
+                if bytes.len() < nbytes {
+                    return None;
+                }
+                let mut buf = [0u8; 64];
+                buf[..nbytes].copy_from_slice(&bytes[..nbytes]);
+                Some(buf)
+            }
+            _ => None,
+        }
+    };
+    let adjust = |mut raw: [u8; 64], dec: bool| -> Option<[u8; 64]> {
+        match lane {
+            LaneType::I8 => {
+                for b in &mut raw[..nbytes] {
+                    *b = if dec { b.checked_sub(1)? } else { b.checked_add(1)? };
+                }
+            }
+            LaneType::I16 => {
+                for ch in raw[..nbytes].as_chunks_mut::<2>().0 {
+                    let v = u16::from_le_bytes(*ch);
+                    let nv = if dec { v.checked_sub(1)? } else { v.checked_add(1)? };
+                    *ch = nv.to_le_bytes();
+                }
+            }
+            LaneType::I32 => {
+                for ch in raw[..nbytes].as_chunks_mut::<4>().0 {
+                    let v = u32::from_le_bytes(*ch);
+                    let nv = if dec { v.checked_sub(1)? } else { v.checked_add(1)? };
+                    *ch = nv.to_le_bytes();
+                }
+            }
+            _ => return None,
+        }
+        Some(raw)
+    };
+    let (var_v, adj_bytes, new_pred) = if let Some(rb) = extract_const_bytes(rhs_v) {
+        let dec = pred == ICmpPred::Ult;
+        let Some(adj) = adjust(rb, dec) else { return Ok(false); };
+        (lhs_v, adj, if dec { ICmpPred::Ule } else { ICmpPred::Uge })
+    } else if let Some(lb) = extract_const_bytes(lhs_v) {
+        // `c < y` <=> `y >= c + 1`; `c > y` <=> `y <= c - 1`.
+        let dec = pred == ICmpPred::Ugt;
+        let Some(adj) = adjust(lb, dec) else { return Ok(false); };
+        (rhs_v, adj, if dec { ICmpPred::Ule } else { ICmpPred::Uge })
+    } else {
+        return Ok(false);
+    };
+    let a = ctx.val_reg(var_v)?;
+    let vcls = if width == VecWidth::V256 {
+        wz_regalloc::RegClass::Vec256
+    } else {
+        wz_regalloc::RegClass::Vec128
+    };
+    let c_reg = ctx.vcode.new_vreg(vcls);
+    ctx.vcode.push_inst(
+        MKind::VecConst { width, fp: false, bytes: Box::new(adj_bytes) },
+        &[def_any(c_reg)],
+    );
+    let dst = ctx.val_reg(inst.result)?;
+    let d = if ctx.features.supports_avx() { def_any(dst) } else { def_tied(dst, 0) };
+    ctx.vcode.push_inst(
+        MKind::VecCmp {
+            width,
+            lane,
+            pred: crate::vcode::VecCmpPred::Int(new_pred),
+        },
+        &[use_any(a), use_any(c_reg), d],
     );
     Ok(true)
 }

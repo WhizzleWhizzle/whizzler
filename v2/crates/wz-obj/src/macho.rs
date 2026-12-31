@@ -56,7 +56,7 @@ fn build_macho_writer<'a>(
         + module.data.len()
         + module.data_aliases.len()
         + module.extern_symbols.len();
-    let mut writer = MachoWriter::new(arch, minos, sdk, sym_hint);
+    let mut writer = MachoWriter::new(arch, options.macho_platform, minos, sdk, sym_hint);
 
     let mut sym_map: FxHashMap<ObjSymbolId, MachoSymbolId> =
         FxHashMap::with_capacity_and_hasher(sym_hint, Default::default());
@@ -66,36 +66,30 @@ fn build_macho_writer<'a>(
     let emit_debug = matches!(options.debug_format, DebugFormat::Dwarf | DebugFormat::Auto);
     let strip_local_symbols = options.strip_local_symbols;
     let mut reserved_l_names: FxHashSet<&str> = FxHashSet::default();
-    let mut emitted_l_names: FxHashSet<Cow<'_, str>> = FxHashSet::default();
-    let mut seed_decl = |decl: &'a SymbolDecl| {
-        let (raw, verbatim) = decl.raw_name_and_verbatim();
-        if verbatim && let Some(rest) = raw.strip_prefix("l_") {
-            emitted_l_names.insert(Cow::Borrowed(rest));
-        }
-    };
+    let mut emitted_l_names = crate::macho_priv::PrivateNames::default();
     for func in module.functions.iter() {
         let retained = retained_set.contains(&func.symbol.id);
         record_macho_reserved_l_name(&func.symbol, false, retained, &mut reserved_l_names);
-        seed_decl(&func.symbol);
+        emitted_l_names.seed(&func.symbol);
     }
     for alias in module.function_aliases.iter() {
         let retained = retained_set.contains(&alias.symbol.id);
         record_macho_reserved_l_name(&alias.symbol, false, retained, &mut reserved_l_names);
-        seed_decl(&alias.symbol);
+        emitted_l_names.seed(&alias.symbol);
     }
     for data in module.data.iter() {
         let retained = retained_set.contains(&data.symbol.id);
         record_macho_reserved_l_name(&data.symbol, false, retained, &mut reserved_l_names);
-        seed_decl(&data.symbol);
+        emitted_l_names.seed(&data.symbol);
     }
     for alias in module.data_aliases.iter() {
         let retained = retained_set.contains(&alias.symbol.id);
         record_macho_reserved_l_name(&alias.symbol, false, retained, &mut reserved_l_names);
-        seed_decl(&alias.symbol);
+        emitted_l_names.seed(&alias.symbol);
     }
     for ext in module.extern_symbols.iter() {
         record_macho_reserved_l_name(ext, true, false, &mut reserved_l_names);
-        seed_decl(ext);
+        emitted_l_names.seed(ext);
     }
 
     // 1. Emit defined functions.
@@ -328,7 +322,7 @@ fn build_macho_writer<'a>(
     // 5. Emit Mach-O unwind tables (`__LD,__compact_unwind` + DWARF `__TEXT,__eh_frame` fallback
     //    + `__TEXT,__gcc_except_tab` LSDAs).
     if options.unwind_info {
-        emit_macho_unwind(arch, module, &mut writer, &sym_map, &mut emitted_l_names)?;
+        emit_macho_unwind(arch, module, &mut writer, &sym_map, &mut emitted_l_names.claimed)?;
     }
 
     // 6. Emit `__DWARF` debug sections if enabled.
@@ -700,7 +694,7 @@ fn add_macho_symbol<'a>(
     strip_local_symbols: bool,
     address_significant: bool,
     reserved_l_names: &FxHashSet<&str>,
-    emitted_l_names: &mut FxHashSet<Cow<'a, str>>,
+    emitted_l_names: &mut crate::macho_priv::PrivateNames<'a>,
 ) -> Result<MachoSymbolId, ObjectError> {
     let (raw, verbatim) = decl.raw_name_and_verbatim();
     let scope = if is_extern {
@@ -735,9 +729,15 @@ fn add_macho_symbol<'a>(
         strip_local_symbols,
         address_significant,
         reserved_l_names,
-        emitted_l_names,
+        &mut emitted_l_names.claimed,
     ) {
-        (NamePrefix::LocalL, private_suffix)
+        // Only compact intrinsic data after checking its original validation key.
+        let suffix = if decl.kind == SymbolKind::Data && raw.starts_with("__wz_") {
+            emitted_l_names.next_data_suffix()
+        } else {
+            private_suffix
+        };
+        (NamePrefix::LocalL, suffix)
     } else if verbatim {
         (NamePrefix::None, raw)
     } else {
@@ -931,9 +931,8 @@ fn macho_local_private_name_for_emit<'a>(
     Some(suffix)
 }
 
-/// Zero-allocation canonical key `(prefix_tag, suffix)` for the exact Mach-O
-/// symbol name emitted by `add_macho_symbol`, shared with `validate.rs` so
-/// collisions with linker-private `l_` rewrites are rejected cleanly.
+/// Canonical key before object-local data compaction. Validation keeps the
+/// original private spelling so existing duplicate diagnostics remain stable.
 ///
 /// Prefix tags: `0` = raw, `1` = leading `_` stripped, `2` = leading `l_` stripped.
 #[allow(clippy::too_many_arguments)]
@@ -971,8 +970,7 @@ pub(crate) fn macho_emitted_name_key<'a>(
     }
 }
 
-/// Formats a canonical key returned by [`macho_emitted_name_key`] back into the
-/// exact Mach-O symbol name string for diagnostics.
+/// Formats a pre-compaction key for diagnostics.
 pub(crate) fn macho_emitted_name_from_key(key: (u8, &str)) -> String {
     match key {
         (1, s) => format!("_{s}"),
@@ -1247,7 +1245,7 @@ mod tests {
             .collect();
         assert!(sym_names.contains(&"l_wz_lsda_0"), "missing l_wz_lsda_0: {sym_names:?}");
         assert!(!sym_names.contains(&"_l_wz_lsda_0"));
-        assert!(sym_names.contains(&"l___wz_rodata_0"), "missing l___wz_rodata_0: {sym_names:?}");
+        assert!(sym_names.contains(&"l_d0"), "missing l_d0: {sym_names:?}");
         assert!(!sym_names.contains(&"___wz_rodata_0"));
         assert!(sym_names.contains(&"l_anon.42"), "missing l_anon.42: {sym_names:?}");
         assert!(sym_names.contains(&"l_custom_const"), "missing l_custom_const: {sym_names:?}");

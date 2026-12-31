@@ -43,7 +43,8 @@ pub(crate) fn widen_adjacent_scalar_copies(
     if !matches!(target.arch, Arch::AArch64 | Arch::X86_64) || func.blocks.is_empty() {
         return false;
     }
-    let allow_v128 = target.arch == Arch::AArch64 && target.max_simd_width().bytes() >= 16;
+    let allow_v128 = matches!(target.arch, Arch::AArch64 | Arch::X86_64)
+        && target.max_simd_width().bytes() >= 16;
     let ptr_bytes = target.pointer_bytes() as u32;
 
     // Cheap O(I) pre-scan: require at least one barrier-free segment containing two

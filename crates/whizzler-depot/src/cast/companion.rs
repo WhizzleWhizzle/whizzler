@@ -64,7 +64,7 @@ const CUSTOM_BUILD_OUT_CAP_BYTES: u64 = 16 << 20;
 const BUILD_SCRIPTS_CAP_BYTES: u64 = 64 << 20;
 const INCREMENTAL_TREE_CAP_BYTES: u64 = 64 << 20;
 const DELTA_ABI_SIDECAR_FILENAME: &str = ".wz-delta-abi.json";
-const DELTA_ABI_SCHEMA_VERSION: u32 = 4;
+const DELTA_ABI_SCHEMA_VERSION: u32 = 5;
 
 pub(crate) struct CompanionRestore {
     #[allow(dead_code)]
@@ -409,7 +409,7 @@ pub(super) fn join_rel_native(base: &Path, rel: &str) -> PathBuf {
 
 /// Ordered longest-first `(from, placeholder)` pairs for path templating, keeping
 /// `tree_top` (`@@wz:tree@@`) distinct from `checkout_top` (`@@wz:checkout@@`).
-fn template_rules(scene: &CaptureScene) -> Vec<(String, &'static str)> {
+pub(super) fn template_rules(scene: &CaptureScene) -> Vec<(String, &'static str)> {
     let mut pairs: Vec<(String, &'static str)> = Vec::new();
     let mut push_path = |path: &Path, placeholder: &'static str| {
         for p in [Some(path.to_path_buf()), std::fs::canonicalize(path).ok()].into_iter().flatten() {
@@ -570,7 +570,7 @@ fn rewrite_json_strings_checked(val: &mut Value, f: &dyn Fn(&str) -> String) -> 
     }
 }
 
-fn template_json_text_checked(raw: &str, rules: &[(String, &'static str)]) -> Option<String> {
+pub(super) fn template_json_text_checked(raw: &str, rules: &[(String, &'static str)]) -> Option<String> {
     let mut doc = serde_json::from_str::<Value>(raw).ok()?;
     if !rewrite_json_strings_checked(&mut doc, &|s| template_text(s, rules)) {
         return None;
@@ -663,7 +663,7 @@ fn expand_json_strings_checked_in_place(val: &mut Value, shelf: &str, yard: &str
     }
 }
 
-fn expand_json_value(raw: &str, plan: &CastPlan) -> Option<Value> {
+pub(super) fn expand_json_value(raw: &str, plan: &CastPlan) -> Option<Value> {
     let mut doc: Value = serde_json::from_str(raw).ok()?;
     let shelf = plan.shelf.to_string_lossy();
     let yard = plan.yard.to_string_lossy();
@@ -1268,7 +1268,7 @@ fn ensure_safe_dir_cached(
     Ok(cur)
 }
 
-fn ensure_safe_parent_dirs(shelf: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(super) fn ensure_safe_parent_dirs(shelf: &Path, rel: &str) -> Result<PathBuf, String> {
     if !companion_rel_is_safe(rel) {
         return Err(format!("unsafe companion path: {rel}"));
     }
@@ -2171,14 +2171,10 @@ impl Depot {
         true
     }
 
-    /// Restores snapshotted `.fingerprint/`, Cargo 1.102+ `build/<pkg>/<hash>/fingerprint/`,
-    /// portable `custom-build` units, and `incremental/` directories from
-    /// `cast-companions/trees/<shard>/<cast_key>/` via APFS directory `clonefile(2)`.
-    /// Refreshes every `invoked.timestamp` (and `custom-build` `output`/`root-output`)
-    /// mtime to `now` so Cargo treats all unchanged clean-HEAD crates as fresh while any
-    /// subsequent edit has `mtime > invoked.timestamp`.
+    /// Clone fingerprints, portable build units and checkout-local incremental sessions.
+    /// Refresh `invoked.timestamp` and custom-build outputs so later edits invalidate them.
     fn restore_companion_trees(&self, cast_key: &HexKey, plan: &CastPlan) -> usize {
-        self.restore_companion_trees_into(cast_key, plan, &plan.shelf).0
+        self.restore_companion_trees_into(cast_key, plan, &plan.shelf, !plan.portable_worktree(cast_key)).0
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2362,16 +2358,6 @@ impl Depot {
             value: Some((HexKey::from_digest(&companion_digest), snapshot_safe, tree_mtimes_bytes)),
             sidecar_hit: false,
         }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    pub(crate) fn restore_companion_trees_for_snapshot(
-        &self,
-        cast_key: &HexKey,
-        plan: &CastPlan,
-        dst_shelf: &Path,
-    ) -> (usize, SystemTime) {
-        self.restore_companion_trees_into(cast_key, plan, dst_shelf)
     }
 
     /// Returns expanded `(rel, body)` for `*.trim-paths.json` companions when the cast
@@ -2573,11 +2559,12 @@ impl Depot {
         apply_restored_mtimes(&script_out_files, stamp_now, &mtime_targets, &unchecked_mtime_targets, stamp_now);
     }
 
-    fn restore_companion_trees_into(
+    pub(super) fn restore_companion_trees_into(
         &self,
         cast_key: &HexKey,
         plan: &CastPlan,
         dst_shelf: &Path,
+        include_incremental: bool,
     ) -> (usize, SystemTime) {
         if !crate::cow::supports_dir_cow_pair(&self.base(), dst_shelf) {
             return (0, SystemTime::now());
@@ -2644,7 +2631,7 @@ impl Depot {
                         top_fp_entries: manifest.top_fp_entries,
                     });
                 }
-                if manifest.has_inc {
+                if include_incremental && manifest.has_inc {
                     jobs.push(TreeRestoreJob::TopLevel {
                         src: tree_dir.join("incremental"),
                         dst: shelf.join("incremental"),
@@ -2708,6 +2695,9 @@ impl Depot {
                 from_manifest
             } else {
                 for (src_leaf, dst_leaf) in [("fingerprint", ".fingerprint"), ("incremental", "incremental")] {
+                    if !include_incremental && dst_leaf == "incremental" {
+                        continue;
+                    }
                     let src = tree_dir.join(src_leaf);
                     if std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
                         jobs.push(TreeRestoreJob::TopLevel {
@@ -3574,16 +3564,8 @@ impl Depot {
         bundle: &mut CompanionBundle,
     ) {
         let mut push_trim_paths = |path: &Path, rel: String| {
-            let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-            if !meta.is_file() || meta.len() > INLINE_FILE_CAP || !companion_rel_is_safe(&rel) {
-                return;
-            }
-            if let Ok(text) = std::fs::read_to_string(path) {
-                bundle.texts.push(CompanionText {
-                    rel,
-                    kind: "json".to_string(),
-                    body: template_json_text(&text, rules),
-                });
+            if let Some(text) = super::portable_snap::trim_template(path, rel, rules) {
+                bundle.texts.push(text);
             }
         };
 
@@ -4944,6 +4926,7 @@ mod tests {
             subcommand: "build".to_string(),
             test_mode: false,
             head: "a".repeat(40),
+            head_tree: Default::default(),
         };
         let rules = template_rules(&scene_obj);
 
@@ -5088,7 +5071,7 @@ mod tests {
         };
         assert!(audit.problems.is_empty(), "audit problems: {:?}", audit.problems);
 
-        // Restore into a second worktree and verify `.fingerprint/`, `incremental/`, and refreshed timestamp.
+        // A linked worktree gets fresh fingerprints and leaves incremental sessions behind.
         let wt2 = s.scratch.join("worktree-trees");
         git(&s.repo, &["worktree", "add", "-q", "--detach", wt2.to_str().unwrap()]);
         let wt2_real = std::fs::canonicalize(&wt2).unwrap();
@@ -5115,7 +5098,7 @@ mod tests {
 
         let shelf2 = plan2.shelf();
         assert_eq!(std::fs::read(shelf2.join(".fingerprint/app-1234/bin-app.json")).unwrap(), b"{}");
-        assert_eq!(std::fs::read(shelf2.join("incremental/app-1234/s-1/dep-graph.bin")).unwrap(), b"graph-bytes");
+        assert!(!shelf2.join("incremental").exists());
         let restored_ts = std::fs::metadata(shelf2.join(".fingerprint/app-1234/invoked.timestamp"))
             .unwrap()
             .modified()

@@ -1296,9 +1296,9 @@ fn fold_trivial_terminators(
                 if all_default {
                     rewrite_to_jump(func, bb, last, default_bb, dirty_bw);
                     changed = true;
-                } else if fold_const_switch_terminator(
-                    func, bb, last, key, default_bb, inst.aux, dirty_bw,
-                ) || (prune_unreachable
+                } else if fold_const_switch_terminator(func, bb, last, key, default_bb, inst.aux, dirty_bw)
+                    || cfg_simplify_switch::fold_select_switch_terminator(func, bb, last, key, default_bb, inst.aux, dirty_bw)
+                    || (prune_unreachable
                     && prune_unreachable_switch(
                         func, bb, last, key, default_bb, inst.aux, dirty_bw,
                     )) {

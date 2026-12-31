@@ -421,7 +421,7 @@ impl Facts {
         if matches!(m.target.arch, Arch::AArch64 | Arch::X86_64) {
             precompute_oom_and_alloc(m, s, &mut facts);
         }
-        if m.target.arch != Arch::AArch64 {
+        if !matches!(m.target.arch, Arch::AArch64 | Arch::X86_64) {
             return facts;
         }
         for e in &m.extern_funcs {
@@ -826,17 +826,48 @@ impl Proof<'_> {
         if term.op != Opcode::Branch { return None; }
         let ops = f.inst_raw_operands(term);
         let origin = f.inst_links[branch.index()].block;
-        let join = BlockId::new(ops[if eq { 1 } else { 2 }]);
+        let raw_join = BlockId::new(ops[if eq { 1 } else { 2 }]);
         let free = BlockId::new(ops[if eq { 2 } else { 1 }]);
-        if free == join || free == origin || self.cfg.preds(free) != [origin] {
+        if free == raw_join || free == origin || self.cfg.preds(free) != [origin] {
             return None;
         }
+        // Windows MSVC SEH lowering often routes the empty `cap == 0` branch through a
+        // 1-instruction trampoline (`bb_empty: jmp bb_join`) alongside `bb_free: dealloc; jmp bb_join`.
+        let (join, zero_pred) = if self.cfg.preds(raw_join) == [origin] {
+            let mut jmp_tgt = None;
+            let mut pure_tramp = true;
+            for tid in f.block_insts(raw_join) {
+                let ti = &f.insts[tid.index()];
+                match ti.op {
+                    Opcode::ConstZero
+                    | Opcode::ConstInt
+                    | Opcode::LifetimeStart
+                    | Opcode::LifetimeEnd => {}
+                    Opcode::Jump => {
+                        let tops = f.inst_raw_operands(ti);
+                        if tops.len() == 1 {
+                            jmp_tgt = Some(BlockId::new(tops[0]));
+                        } else {
+                            pure_tramp = false;
+                        }
+                    }
+                    _ => pure_tramp = false,
+                }
+            }
+            if pure_tramp && let Some(tgt) = jmp_tgt && tgt != free && tgt != origin {
+                (tgt, raw_join)
+            } else {
+                (raw_join, origin)
+            }
+        } else {
+            (raw_join, origin)
+        };
         for id in f.block_insts(join) {
             let phi = &f.insts[id.index()];
             if phi.op != Opcode::Phi { break; }
             let args = f.phi_incomings(phi);
             let incoming = |bb| args.iter().find(|x| x.0 == bb).map(|x| x.1);
-            if incoming(origin)? != incoming(free)? { return None; }
+            if incoming(zero_pred)? != incoming(free)? { return None; }
         }
         let mut call = None;
         let mut reload = None;

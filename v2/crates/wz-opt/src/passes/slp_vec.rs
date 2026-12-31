@@ -90,7 +90,7 @@ impl FunctionPass for SlpVectorizePass {
         let cold_tiers = analyses.cold_tiers(func, module).clone();
         let mut use_counts: Option<Vec<u32>> = None;
         let retry_copies = cfg.level == OptLevel::Aggressive
-            && cfg.target.target.arch == wz_target::Arch::AArch64
+            && matches!(cfg.target.target.arch, wz_target::Arch::AArch64 | wz_target::Arch::X86_64)
             && cand_blocks.iter().any(|&(_, stores, _)| stores);
 
         for (bb, has_stores, has_reds) in cand_blocks {

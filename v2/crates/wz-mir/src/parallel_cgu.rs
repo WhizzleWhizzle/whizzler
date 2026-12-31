@@ -1,4 +1,4 @@
-//! Parallel fused CGU lowering and streaming background codegen for `-O0` builds.
+//! Parallel CGU lowering and streaming optimization and codegen for non-LTO builds.
 //!
 //! `rustc_codegen_ssa::base::codegen_crate` only lowers the first `-Zthreads` CGUs in
 //! parallel (`compile_first_CGU_batch`) and then lowers all remaining CGUs serially one
@@ -7,7 +7,7 @@
 //! backend finishes each CGU far faster than serial MIR lowering can feed it, leaving
 //! cores idle.
 //!
-//! For eligible `-O0`, non-LTO, non-incremental builds, this module replaces that
+//! For eligible non-LTO, non-incremental builds, this module replaces that
 //! coordinator loop with a two-stage streaming pipeline:
 //! 1. Sort CGUs largest-first (with deterministic name tie-breaking) and lower **all**
 //!    CGUs in parallel via `rustc_data_structures::sync::par_for_each_in` when
@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use rustc_codegen_ssa::back::write::{BitcodeSection, EmitObj, produce_final_output_artifacts};
 use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
@@ -42,23 +43,22 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_session::config::{Lto, OutputFilenames, OutputType, SwitchWithOptPath};
 use rustc_span::Symbol;
-use wz_runtime::codegen_threads::{ThreadLease, acquire_module_threads};
+use wz_runtime::codegen_threads::{ThreadLease, WorkerToken, WorkerTokenPool};
 use wz_target::{Arch, OptLevel};
 
 use crate::cx::WzModule;
 use crate::driver::{
-    EmitArtifactFlags, ObjectArtifactKind, RemainingCguGuard, WzCodegenBackend,
+    EmitArtifactFlags, ObjectArtifactKind, RemainingCguGuard, WzCodegenBackend, WzLtoMode,
     emit_module_artifacts_fallible, incremental_dir_matches_mode, module_codegen,
     module_parallel_eligible, resolve_artifact_kind,
 };
-use crate::pre_lto::encode_wzlt_bundle_full;
 use crate::rustc_compat::{CrateType, opt_level_from_rustc, recommended_stack_size};
 
 /// Minimum stack size (8 MiB) for background codegen worker threads.
 /// Windows defaults OS thread stacks to 1 MiB, which can overflow during deep IR/isel recursion.
 const MIN_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Environment kill-switch (`WHIZZLER_PARALLEL_CGU=0` or `false`) disabling the `-O0` parallel path.
+/// Environment kill-switch (`WHIZZLER_PARALLEL_CGU=0` or `false`) disabling the parallel path.
 const PARALLEL_CGU_ENV: &str = "WHIZZLER_PARALLEL_CGU";
 
 /// Returns `true` when `WHIZZLER_PARALLEL_CGU` explicitly disables parallel fused CGU compilation.
@@ -75,6 +75,17 @@ fn parse_parallel_cgu_disabled(raw: Option<&str>) -> bool {
 /// Returns `true` when `crate_types` consists exclusively of `CrateType::Rlib`.
 fn is_rlib_only(crate_types: &[CrateType]) -> bool {
     !crate_types.is_empty() && crate_types.iter().all(|ct| *ct == CrateType::Rlib)
+}
+
+fn pipelining_reserve_for_crate_types(crate_types: &[CrateType], max_threads: usize) -> usize {
+    let is_metadata_producer = crate_types.iter().any(|ct| {
+        matches!(ct, CrateType::Rlib | CrateType::Dylib | CrateType::ProcMacro)
+    });
+    match (is_metadata_producer, max_threads) {
+        (true, 6..) => 2,
+        (true, 4..) => 1,
+        _ => 0,
+    }
 }
 
 /// Computes whether MSVC import-stub generation requires falling back to `rustc_codegen_ssa`.
@@ -100,12 +111,18 @@ fn effective_worker_stack_size(recommended: usize) -> usize {
     recommended.max(MIN_WORKER_STACK_SIZE)
 }
 
-/// Pure-data snapshot of all eligibility preconditions for the `-O0` parallel fused path.
+fn wz_lto_active(mode: Option<WzLtoMode>) -> bool {
+    matches!(mode, Some(WzLtoMode::Auto | WzLtoMode::Thin | WzLtoMode::Fat))
+}
+
+/// Pure-data snapshot of parallel fused path preconditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParallelFusedEligibility {
     pub disabled_by_env: bool,
     pub opt_level: OptLevel,
     pub lto_none: bool,
+    pub wz_lto_active: bool,
+    pub dev_lazy: bool,
     pub pgo_active: bool,
     pub linker_plugin_lto: bool,
     pub target_requires_lto: bool,
@@ -126,11 +143,17 @@ pub(crate) struct ParallelFusedEligibility {
 
 impl ParallelFusedEligibility {
     /// Returns `true` iff every soundness and feature gate permits using the parallel
-    /// fused `-O0` pipeline instead of `rustc_codegen_ssa::base::codegen_crate`.
+    /// fused pipeline instead of `rustc_codegen_ssa::base::codegen_crate`.
     pub(crate) fn is_eligible(&self) -> bool {
         !self.disabled_by_env
-            && self.opt_level == OptLevel::None
             && self.lto_none
+            && !self.wz_lto_active
+            && !self.dev_lazy
+            && matches!(
+                self.opt_level,
+                OptLevel::None | OptLevel::Less | OptLevel::Default
+                    | OptLevel::Aggressive | OptLevel::Size | OptLevel::MinSize
+            )
             && !self.pgo_active
             && !self.linker_plugin_lto
             && !self.target_requires_lto
@@ -150,10 +173,10 @@ impl ParallelFusedEligibility {
     }
 }
 
-/// Evaluates whether `tcx` is eligible for the parallel fused `-O0` CGU pipeline.
+/// Evaluates whether `tcx` is eligible for the parallel fused CGU pipeline.
 ///
 /// Any ineligible build falls back transparently to `rustc_codegen_ssa::base::codegen_crate`.
-pub(crate) fn can_use_parallel_fused_o0(
+pub(crate) fn can_use_parallel_fused(
     backend: &WzCodegenBackend,
     tcx: TyCtxt<'_>,
     cgu_count: usize,
@@ -192,6 +215,8 @@ pub(crate) fn can_use_parallel_fused_o0(
         disabled_by_env,
         opt_level: opt_level_from_rustc(sess.opts.optimize),
         lto_none: sess.lto() == Lto::No,
+        wz_lto_active: wz_lto_active(env.lto_mode),
+        dev_lazy: env.dev_lazy,
         pgo_active,
         linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
         target_requires_lto: sess.target.requires_lto,
@@ -213,7 +238,7 @@ pub(crate) fn can_use_parallel_fused_o0(
     eligibility.is_eligible()
 }
 
-fn o0_emit_flags(sess: &Session, kind: ModuleKind) -> EmitArtifactFlags {
+fn emit_flags(sess: &Session, kind: ModuleKind) -> EmitArtifactFlags {
     let should_emit_obj = sess.opts.output_types.contains_key(&OutputType::Exe)
         || match kind {
             ModuleKind::Regular => sess.opts.output_types.contains_key(&OutputType::Object),
@@ -245,20 +270,39 @@ struct QueueState {
     first_error: Option<String>,
 }
 
+impl QueueState {
+    fn has_work(&self) -> bool {
+        // An allocator is queued first. Don't take a token for it before Rayon
+        // has lowered at least one regular CGU.
+        !self.aborted
+            && !self.pending.is_empty()
+            && (self.closed
+                || self.pending.len() > 1
+                || self.pending[0].module.kind == ModuleKind::Regular)
+    }
+
+    fn needs_worker(&self, spawned: usize, in_flight: usize) -> bool {
+        self.has_work() && spawned < in_flight + self.pending.len()
+    }
+}
+
+// Cargo can release tokens without notifying our process.
+const TOKEN_RETRY: Duration = Duration::from_millis(15);
+
 struct SharedPool {
     queue: Mutex<QueueState>,
     available: Condvar,
     output_filenames: Arc<OutputFilenames>,
     lowering_done: AtomicBool,
     in_flight: AtomicUsize,
-    pool_threads: AtomicUsize,
+    pool: Arc<WorkerTokenPool>,
 }
 
 impl SharedPool {
     fn new(
         output_filenames: Arc<OutputFilenames>,
         expected_regular: usize,
-        pool_threads: usize,
+        pool: Arc<WorkerTokenPool>,
     ) -> Self {
         Self {
             queue: Mutex::new(QueueState {
@@ -273,20 +317,12 @@ impl SharedPool {
             output_filenames,
             lowering_done: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
-            pool_threads: AtomicUsize::new(pool_threads.max(1)),
+            pool,
         }
     }
 
-    fn push(&self, item: CodegenWorkItem) {
-        let mut state = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.aborted {
-            return;
-        }
-        state.pending.push_back(item);
-        self.available.notify_one();
+    fn state(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn mark_lowering_done_and_close(&self) {
@@ -300,10 +336,14 @@ impl SharedPool {
     }
 
     fn abort(&self) {
-        let mut state = self
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.fail(None);
+    }
+
+    fn fail(&self, error: Option<String>) {
+        let mut state = self.state();
+        if state.first_error.is_none() {
+            state.first_error = error;
+        }
         state.aborted = true;
         state.closed = true;
         state.pending.clear();
@@ -311,7 +351,7 @@ impl SharedPool {
     }
 }
 
-/// Handle returned from `WzCodegenBackend::codegen_crate` for eligible `-O0` crates.
+/// Handle returned from `WzCodegenBackend::codegen_crate` for eligible crates.
 ///
 /// Background codegen workers continue draining queued CGUs while `rustc_interface`
 /// builds `CrateInfo` and drops `TyCtxt`, and are joined in `join_codegen`.
@@ -319,77 +359,121 @@ impl SharedPool {
 /// pending work is aborted and all worker threads are cleanly joined.
 pub(crate) struct ParallelFusedCodegen {
     shared: Arc<SharedPool>,
-    handles: Vec<JoinHandle<()>>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
     stack_size: usize,
-    initial_lease: Option<ThreadLease>,
-    burst_lease: Option<ThreadLease>,
-    joined: bool,
+    max_bg_workers: usize,
 }
 
 impl Drop for ParallelFusedCodegen {
     fn drop(&mut self) {
-        if !self.joined {
+        let handles = self
+            .handles
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !handles.is_empty() {
             self.shared.abort();
-            for handle in self.handles.drain(..) {
+            for handle in handles.drain(..) {
                 let _ = handle.join();
             }
         }
-        self.burst_lease = None;
-        self.initial_lease = None;
     }
 }
 
 impl ParallelFusedCodegen {
-    /// Waits for all background codegen workers, validates zero worker errors, sorts
-    /// compiled modules deterministically, and produces final output artifacts.
-    pub(crate) fn join(
-        mut self,
-        sess: &Session,
-        outputs: &OutputFilenames,
-    ) -> (CompiledModules, WorkProductMap) {
-        // If this crate started with 1 worker because sibling Cargo jobs saturated the
-        // host when `codegen_crate` began, check once whether multiple CGUs are still
-        // queued and newly freed tokens allow bursting across idle cores.
-        let queued = {
-            let state = self
-                .shared
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.aborted { 0 } else { state.pending.len() }
-        };
-        let initial_threads = self.initial_lease.as_ref().map_or(1, ThreadLease::threads);
-        if queued >= 2 && self.handles.len() < initial_threads.max(2) {
-            let burst_lease = if initial_threads == 1 {
-                Some(acquire_module_threads(1))
-            } else {
-                None
+    fn start(
+        outputs: Arc<OutputFilenames>,
+        cgu_count: usize,
+        pool: Arc<WorkerTokenPool>,
+        stack_size: usize,
+    ) -> std::io::Result<Self> {
+        // A single regular CGU must follow its allocator on the same worker.
+        let max_bg_workers = cgu_count.min(pool.max_threads()).max(1);
+        let shared = Arc::new(SharedPool::new(outputs, cgu_count, pool));
+        let stack_size = effective_worker_stack_size(stack_size);
+        let primary = spawn_worker(0, stack_size, Arc::clone(&shared), None)?;
+        Ok(Self {
+            shared,
+            handles: Mutex::new(vec![primary]),
+            stack_size,
+            max_bg_workers,
+        })
+    }
+
+    fn push(&self, item: CodegenWorkItem) {
+        let mut state = self.shared.state();
+        if state.aborted {
+            return;
+        }
+        state.pending.push_back(item);
+        if state.has_work() {
+            self.shared.available.notify_one();
+            drop(state);
+            self.scale_workers(false);
+        }
+    }
+
+    // Serialize only the producers spawning workers. Workers never need the
+    // handles lock, so they can pop and finish work even during thread creation.
+    fn scale_workers(&self, joining: bool) {
+        self.scale_workers_with(
+            joining,
+            || self.shared.pool.try_acquire_one(),
+            |idx, token| spawn_worker(idx, self.stack_size, Arc::clone(&self.shared), Some(token)),
+        );
+    }
+
+    fn scale_workers_with<T>(
+        &self,
+        joining: bool,
+        mut acquire: impl FnMut() -> Option<T>,
+        mut spawn: impl FnMut(usize, T) -> std::io::Result<JoinHandle<()>>,
+    ) {
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while handles.len() < self.max_bg_workers {
+            let spawned = handles.len();
+            let needed = |state: &QueueState| {
+                state.needs_worker(spawned, self.shared.in_flight.load(AtomicOrdering::Acquire))
             };
-            let avail_threads = burst_lease
-                .as_ref()
-                .map_or(initial_threads, ThreadLease::threads);
-            let target_workers = avail_threads.min(self.handles.len() + queued);
-            if target_workers > self.handles.len() {
-                self.shared
-                    .pool_threads
-                    .store(avail_threads, AtomicOrdering::Release);
-                let extra = target_workers - self.handles.len();
-                let base_idx = self.handles.len();
-                for offset in 0..extra {
-                    let shared = Arc::clone(&self.shared);
-                    if let Ok(handle) = spawn_worker(base_idx + offset, self.stack_size, shared) {
-                        self.handles.push(handle);
-                    }
+            if !needed(&self.shared.state()) {
+                return;
+            }
+            let Some(token) = acquire() else {
+                if !joining {
+                    return;
                 }
-                if burst_lease.is_some() {
-                    self.burst_lease = burst_lease;
+                // During join the queue is closed and total work can only shrink.
+                let state = self.shared.state();
+                if !needed(&state) {
+                    return;
                 }
+                drop(self.shared.available.wait_timeout(state, TOKEN_RETRY));
+                continue;
+            };
+            if !needed(&self.shared.state()) {
+                return;
+            }
+            let Ok(handle) = spawn(handles.len(), token) else {
+                // The primary always makes progress after lowering.
+                return;
+            };
+            handles.push(handle);
+            if !joining {
+                return;
             }
         }
+    }
 
-        let handles = std::mem::take(&mut self.handles);
+    fn join_workers(&mut self) -> Option<String> {
+        self.scale_workers(true);
+        let handles = self
+            .handles
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut join_panic: Option<String> = None;
-        for handle in handles {
+        for handle in handles.drain(..) {
             if let Err(payload) = handle.join()
                 && join_panic.is_none()
             {
@@ -399,10 +483,17 @@ impl ParallelFusedCodegen {
                 ));
             }
         }
-        self.joined = true;
-        // Release cross-process token leases as soon as all workers have completed.
-        self.burst_lease = None;
-        self.initial_lease = None;
+        join_panic
+    }
+
+    /// Waits for all background codegen workers, validates zero worker errors, sorts
+    /// compiled modules deterministically, and produces final output artifacts.
+    pub(crate) fn join(
+        mut self,
+        sess: &Session,
+        outputs: &OutputFilenames,
+    ) -> (CompiledModules, WorkProductMap) {
+        let join_panic = self.join_workers();
 
         let (mut regular, allocator_module, first_error) = {
             let mut state = self
@@ -475,82 +566,116 @@ fn spawn_worker(
     idx: usize,
     stack_size: usize,
     shared: Arc<SharedPool>,
+    token: Option<WorkerToken>,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name(format!("wz-cg-{idx}"))
         .stack_size(stack_size)
-        .spawn(move || worker_loop(shared))
+        .spawn(move || {
+            shared.run_worker(|| worker_loop(&shared, idx == 0, token));
+        })
 }
 
-fn worker_loop(shared: Arc<SharedPool>) {
-    loop {
-        let work = {
-            let mut state = shared
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                if state.aborted {
-                    return;
-                }
-                if let Some(item) = state.pending.pop_front() {
-                    // Track in-flight workers while still holding the queue mutex so no
-                    // sibling worker can observe `in_flight == 1` concurrently.
-                    shared.in_flight.fetch_add(1, AtomicOrdering::AcqRel);
-                    break item;
-                }
-                if state.closed {
-                    return;
-                }
-                state = shared
+impl SharedPool {
+    // Catch failures in the scheduler as well as codegen. Otherwise join could
+    // keep polling for tokens after losing its only worker.
+    fn run_worker(&self, run: impl FnOnce() -> Result<(), String>) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => self.fail(Some(msg)),
+            Err(payload) => self.fail(Some(format!(
+                "wz-mir parallel codegen worker panicked: {}",
+                panic_payload_message(&*payload)
+            ))),
+        }
+    }
+
+    fn next_work<T>(
+        &self,
+        primary: bool,
+        mut token: Option<T>,
+        mut acquire: impl FnMut() -> Option<T>,
+    ) -> Option<(CodegenWorkItem, Option<T>)> {
+        let mut state = self.state();
+        loop {
+            if state.aborted || (state.closed && state.pending.is_empty()) {
+                return None;
+            }
+            if !state.has_work() {
+                // A sibling may have taken the item while we were acquiring
+                // a token or starting the thread.
+                drop(token.take());
+                state = self
                     .available
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
             }
-        };
-
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codegen_one_module(&shared, work)
-        }));
-        shared.in_flight.fetch_sub(1, AtomicOrdering::AcqRel);
-
-        let mut state = shared
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match res {
-            Ok(Ok(compiled)) => match compiled.kind {
-                ModuleKind::Regular => state.compiled_regular.push(compiled),
-                ModuleKind::Allocator => state.compiled_allocator = Some(compiled),
-            },
-            Ok(Err(msg)) => {
-                if state.first_error.is_none() {
-                    state.first_error = Some(msg);
+            if primary && self.lowering_done.load(AtomicOrdering::Acquire) {
+                // The rustc process's implicit Cargo slot is now available.
+                drop(token.take());
+            } else if token.is_none() {
+                drop(state);
+                token = acquire();
+                state = self.state();
+                if token.is_none()
+                    && state.has_work()
+                    && !(primary && self.lowering_done.load(AtomicOrdering::Acquire))
+                {
+                    (state, _) = self
+                        .available
+                        .wait_timeout(state, TOKEN_RETRY)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                state.aborted = true;
-                state.pending.clear();
-                shared.available.notify_all();
-                return;
+                continue;
             }
-            Err(payload) => {
-                if state.first_error.is_none() {
-                    state.first_error = Some(format!(
-                        "wz-mir parallel codegen worker panicked: {}",
-                        panic_payload_message(&payload)
-                    ));
-                }
-                state.aborted = true;
-                state.pending.clear();
-                shared.available.notify_all();
-                return;
+
+            let item = state.pending.pop_front().unwrap();
+            self.in_flight.fetch_add(1, AtomicOrdering::AcqRel);
+            if state.closed && state.pending.is_empty() {
+                self.available.notify_all();
             }
+            return Some((item, token));
         }
     }
+}
+
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
+fn worker_loop(
+    shared: &SharedPool,
+    primary: bool,
+    mut initial: Option<WorkerToken>,
+) -> Result<(), String> {
+    while let Some((work, token)) =
+        shared.next_work(primary, initial.take(), || shared.pool.try_acquire_one())
+    {
+        let active = InFlight(&shared.in_flight);
+        // The token is consumed by this call, including on error or unwind.
+        let compiled = codegen_one_module(shared, work, token)?;
+        drop(active);
+        let mut state = shared.state();
+        match compiled.kind {
+            ModuleKind::Regular => state.compiled_regular.push(compiled),
+            ModuleKind::Allocator => state.compiled_allocator = Some(compiled),
+        }
+        if state.closed && !state.pending.is_empty() {
+            shared.available.notify_all();
+        }
+    }
+    Ok(())
 }
 
 fn codegen_one_module(
     shared: &SharedPool,
     work: CodegenWorkItem,
+    token: Option<WorkerToken>,
 ) -> Result<CompiledModule, String> {
     let CodegenWorkItem { mut module, flags } = work;
     let tm = module.module_llvm.target_machine.clone().ok_or_else(|| {
@@ -565,45 +690,69 @@ fn codegen_one_module(
 
     let artifact_kind = resolve_artifact_kind(&module, &tm);
     let is_lazy_stub = artifact_kind == ObjectArtifactKind::LazyStubWithWzir;
-
-    if is_lazy_stub {
-        module.module_llvm.pre_lto_only = true;
-    } else if !matches!(tm.optimizer_name(), "wz-opt" | "noop") {
-        tm.optimize_module_with_threads(&mut module.module_llvm, OptLevel::None, 1)
-            .map_err(|e| format!("wz-mir optimization failed: {e}"))?;
-    }
-
-    let pre_lto_wzir = if artifact_kind == ObjectArtifactKind::NativeWithWzir {
-        Some(encode_wzlt_bundle_full(&module.module_llvm, false)?)
+    let mod_opt_level = if module.kind == ModuleKind::Allocator {
+        OptLevel::None
     } else {
-        None
+        tm.opt_level
     };
+    // Older ABI v1 cores ignore unknown JSON fields. Never skip optimization on those cores.
+    const WZ_CORE_FEAT_FUSED_OPT: u64 = 1 << 2;
+    let can_fuse = !is_lazy_stub
+        && artifact_kind == ObjectArtifactKind::NativeOnly
+        && mod_opt_level != OptLevel::None
+        && tm.optimizer_name() == "wz-opt"
+        && crate::driver::is_builtin_core_emitter(tm.emitter.name())
+        && crate::core_ffi::core_lib()?.features & WZ_CORE_FEAT_FUSED_OPT != 0;
 
     let min_insts = if module.module_llvm.ir.target.arch == Arch::AArch64 {
         4096
     } else {
         1024
     };
-    let pool_threads = shared.pool_threads.load(AtomicOrdering::Acquire).max(1);
+    let pool_threads = shared.pool.max_threads();
     let lowering_done = shared.lowering_done.load(AtomicOrdering::Acquire);
     let remaining_cgus = tm.remaining_cgus();
     let in_flight = shared.in_flight.load(AtomicOrdering::Acquire);
-    let eligible = lowering_done
+    let solo = module.kind == ModuleKind::Regular
+        && lowering_done
         && remaining_cgus <= 1
         && in_flight <= 1
-        && pool_threads > 1
-        && module_parallel_eligible(&module.module_llvm.ir, 16, min_insts);
-    let cg_threads = select_intra_module_threads(
+        && pool_threads > 1;
+    let opt_eligible = solo
+        && mod_opt_level != OptLevel::None
+        && module_parallel_eligible(&module.module_llvm.ir, 32, 6144);
+    let cg_eligible = solo && module_parallel_eligible(&module.module_llvm.ir, 16, min_insts);
+    let tail_threads = select_intra_module_threads(
         is_lazy_stub,
         flags.emit_obj,
         lowering_done,
         remaining_cgus,
         in_flight,
         pool_threads,
-        eligible,
+        opt_eligible || cg_eligible,
     );
 
-    let opts = tm.emit_options(OptLevel::None);
+    let opts = tm.emit_options(mod_opt_level);
+    // A solo tail can use the implicit slot even if an extra worker won it.
+    // Give its token back first so the lease sees the entire available budget.
+    let tail_lease = if tail_threads > 1 {
+        drop(token);
+        Some(shared.pool.acquire_tail_burst(tail_threads))
+    } else {
+        None
+    };
+    let lease_threads = tail_lease.as_ref().map_or(1, ThreadLease::threads);
+    let opt_threads = if opt_eligible { lease_threads } else { 1 };
+    let cg_threads = if cg_eligible { lease_threads } else { 1 };
+    if is_lazy_stub {
+        module.module_llvm.pre_lto_only = true;
+    } else if !can_fuse
+        && tm.optimizer_name() != "noop"
+        && (mod_opt_level != OptLevel::None || tm.optimizer_name() != "wz-opt")
+    {
+        tm.optimize_module_with_threads(&mut module.module_llvm, mod_opt_level, opt_threads)
+            .map_err(|e| format!("wz-mir optimization failed: {e}"))?;
+    }
     emit_module_artifacts_fallible(
         &shared.output_filenames,
         &mut module.module_llvm,
@@ -611,16 +760,17 @@ fn codegen_one_module(
         flags,
         &tm,
         &opts,
-        cg_threads,
+        Some(cg_threads),
+        can_fuse.then_some(opt_threads),
         artifact_kind,
-        pre_lto_wzir.as_deref(),
+        false,
     )
 }
 
 fn lower_and_enqueue_cgu(
     backend: &WzCodegenBackend,
     tcx: TyCtxt<'_>,
-    shared: &IntoDynSyncSend<Arc<SharedPool>>,
+    ongoing: &IntoDynSyncSend<&ParallelFusedCodegen>,
     regular_flags: EmitArtifactFlags,
     opt_time: bool,
     single_cgu: bool,
@@ -637,9 +787,9 @@ fn lower_and_enqueue_cgu(
         );
     }
     if single_cgu {
-        shared.lowering_done.store(true, AtomicOrdering::Release);
+        ongoing.shared.lowering_done.store(true, AtomicOrdering::Release);
     }
-    shared.push(CodegenWorkItem {
+    ongoing.push(CodegenWorkItem {
         module,
         flags: regular_flags,
     });
@@ -674,70 +824,30 @@ pub(crate) fn start_parallel_fused_codegen(
         None
     };
 
-    let regular_flags = o0_emit_flags(tcx.sess, ModuleKind::Regular);
-    let allocator_flags = o0_emit_flags(tcx.sess, ModuleKind::Allocator);
+    let regular_flags = emit_flags(tcx.sess, ModuleKind::Regular);
+    let allocator_flags = emit_flags(tcx.sess, ModuleKind::Allocator);
 
-    let initial_lease = acquire_module_threads(1);
-    let pool_threads = initial_lease.threads().max(1);
-    // For a 1-CGU crate, keep 1 worker so an optional allocator shim finishes before the
-    // regular CGU, letting the regular CGU observe `in_flight == 1` and burst intra-module.
-    // When parallel MIR lowering (`-Zthreads > 1`) is active, cap streaming backend workers
-    // to 2..=4 (leaving remaining cores to `par_for_each_in`) so Rayon lowering + backend
-    // threads never oversubscribe performance cores; `join()` bursts up if CGUs remain queued.
-    let worker_count = if cgu_count > 1 && is_dyn_thread_safe() {
-        let zthreads = tcx
-            .sess
-            .opts
-            .unstable_opts
-            .threads
-            .as_deref()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(pool_threads);
-        pool_threads
-            .saturating_sub(zthreads)
-            .clamp(2, 4)
-            .min(cgu_count)
-            .min(pool_threads)
-            .max(1)
-    } else {
-        cgu_count.min(pool_threads).max(1)
-    };
-    let stack_size = effective_worker_stack_size(recommended_stack_size(tcx.sess));
-
-    let shared = Arc::new(SharedPool::new(
+    let pool = Arc::new(WorkerTokenPool::for_process(0));
+    pool.set_reserve_headroom(pipelining_reserve_for_crate_types(
+        tcx.crate_types(),
+        pool.max_threads(),
+    ));
+    // Construct the RAII handle before lowering. The primary starts parked
+    // without borrowing any Cargo tokens from Rayon or downstream crates.
+    let ongoing = ParallelFusedCodegen::start(
         Arc::clone(tcx.output_filenames(())),
         cgu_count,
-        pool_threads,
-    ));
-
-    let mut handles = Vec::with_capacity(worker_count);
-    for idx in 0..worker_count {
-        let worker_shared = Arc::clone(&shared);
-        match spawn_worker(idx, stack_size, worker_shared) {
-            Ok(handle) => handles.push(handle),
-            Err(e) if handles.is_empty() => {
-                tcx.sess
-                    .dcx()
-                    .fatal(format!("wz-mir: failed to spawn codegen worker thread: {e}"));
-            }
-            Err(_) => break,
-        }
-    }
-
-    // Construct the RAII handle before lowering so any panic or fatal error during MIR
-    // lowering automatically aborts and joins all background workers on unwind.
-    let ongoing = ParallelFusedCodegen {
-        shared: Arc::clone(&shared),
-        handles,
-        stack_size,
-        initial_lease: Some(initial_lease),
-        burst_lease: None,
-        joined: false,
-    };
+        pool,
+        recommended_stack_size(tcx.sess),
+    )
+    .unwrap_or_else(|e| {
+        tcx.sess
+            .dcx()
+            .fatal(format!("wz-mir: failed to spawn codegen worker thread: {e}"))
+    });
 
     if let Some(allocator) = allocator_module {
-        shared.push(CodegenWorkItem {
+        ongoing.push(CodegenWorkItem {
             module: allocator,
             flags: allocator_flags,
         });
@@ -745,9 +855,8 @@ pub(crate) fn start_parallel_fused_codegen(
 
     let opt_time = std::env::var_os("WHIZZLER_OPT_TIME").is_some_and(|v| v == "1");
     let single_cgu = cgu_count == 1;
-    // `SharedPool` is `Send + Sync` (contains `Mutex` + `Condvar`); wrap in `IntoDynSyncSend`
-    // and pass by `&IntoDynSyncSend` to avoid disjoint field capture bypassing the wrapper.
-    let shared_dyn = IntoDynSyncSend(Arc::clone(&shared));
+    // Wrap the reference so parallel lowering can enqueue through the same owner.
+    let shared_dyn = IntoDynSyncSend(&ongoing);
 
     if cgu_count > 1 && is_dyn_thread_safe() {
         #[cfg(wz_rustc_1_101_plus)]
@@ -788,7 +897,7 @@ pub(crate) fn start_parallel_fused_codegen(
         }
     }
 
-    shared.mark_lowering_done_and_close();
+    ongoing.shared.mark_lowering_done_and_close();
     tcx.dcx().abort_if_errors();
 
     ongoing
@@ -803,6 +912,8 @@ mod tests {
             disabled_by_env: false,
             opt_level: OptLevel::None,
             lto_none: true,
+            wz_lto_active: false,
+            dev_lazy: false,
             pgo_active: false,
             linker_plugin_lto: false,
             target_requires_lto: false,
@@ -823,6 +934,25 @@ mod tests {
     }
 
     #[test]
+    fn all_levels_require_non_lto_and_eager_codegen() {
+        for opt_level in [
+            OptLevel::None, OptLevel::Less, OptLevel::Default,
+            OptLevel::Aggressive, OptLevel::Size, OptLevel::MinSize,
+        ] {
+            let base = ParallelFusedEligibility { opt_level, ..base_eligible() };
+            assert!(base.is_eligible());
+            for mode in [WzLtoMode::Auto, WzLtoMode::Thin, WzLtoMode::Fat] {
+                let mut gate = base;
+                gate.wz_lto_active = wz_lto_active(Some(mode));
+                assert!(!gate.is_eligible(), "{mode:?} at {opt_level:?}");
+            }
+            let mut lazy = base;
+            lazy.dev_lazy = true;
+            assert!(!lazy.is_eligible(), "WHIZZLER_DEV_LAZY=1 at {opt_level:?}");
+        }
+    }
+
+    #[test]
     fn eligibility_gate_enforces_every_precondition() {
         let base = base_eligible();
         assert!(base.is_eligible());
@@ -833,11 +963,6 @@ mod tests {
 
         let cases: Vec<(&str, Box<dyn Fn(&mut ParallelFusedEligibility)>)> = vec![
             ("disabled_by_env", Box::new(|e| e.disabled_by_env = true)),
-            ("opt_level_less", Box::new(|e| e.opt_level = OptLevel::Less)),
-            (
-                "opt_level_default",
-                Box::new(|e| e.opt_level = OptLevel::Default),
-            ),
             ("lto_active", Box::new(|e| e.lto_none = false)),
             ("pgo_active", Box::new(|e| e.pgo_active = true)),
             ("linker_plugin_lto", Box::new(|e| e.linker_plugin_lto = true)),
@@ -930,6 +1055,21 @@ mod tests {
     }
 
     #[test]
+    fn pipelining_reserve_tracks_crate_types_and_core_count() {
+        use CrateType::*;
+        for (cores, reserve) in [(1, 0), (3, 0), (4, 1), (5, 1), (6, 2), (14, 2)] {
+            for ty in [Rlib, Dylib, ProcMacro] {
+                assert_eq!(pipelining_reserve_for_crate_types(&[ty], cores), reserve);
+                assert_eq!(pipelining_reserve_for_crate_types(&[Cdylib, ty], cores), reserve);
+            }
+            for ty in [Executable, Cdylib, StaticLib] {
+                assert_eq!(pipelining_reserve_for_crate_types(&[ty], cores), 0);
+            }
+            assert_eq!(pipelining_reserve_for_crate_types(&[], cores), 0);
+        }
+    }
+
+    #[test]
     fn parallel_cgu_env_kill_switch_and_worker_stack_floor() {
         assert!(!parse_parallel_cgu_disabled(None));
         assert!(!parse_parallel_cgu_disabled(Some("")));
@@ -988,6 +1128,7 @@ mod tests {
         );
         // Module too small -> 1 thread.
         assert_eq!(select_intra_module_threads(false, obj, true, 1, 1, 14, false), 1);
+        assert_eq!(select_intra_module_threads(false, obj, true, 1, 1, 1, true), 1);
         // Final solo straggler / 1-CGU crate -> bursts to pool budget.
         assert_eq!(select_intra_module_threads(false, obj, true, 1, 1, 14, true), 14);
     }
@@ -1059,6 +1200,108 @@ mod tests {
         }
     }
 
+    fn test_pool(dir: &std::path::Path, count: usize) -> ParallelFusedCodegen {
+        ParallelFusedCodegen::start(
+            test_output_filenames(dir),
+            count,
+            Arc::new(WorkerTokenPool::for_process(0)),
+            1024 * 1024,
+        )
+        .unwrap()
+    }
+
+    fn queued_pool(count: usize) -> Arc<SharedPool> {
+        let shared = Arc::new(SharedPool::new(
+            test_output_filenames(&std::env::temp_dir()),
+            count,
+            Arc::new(WorkerTokenPool::for_process(0)),
+        ));
+        for i in 0..count {
+            let name = format!("test.{i}");
+            shared.state().pending.push_back(CodegenWorkItem {
+                module: ModuleCodegen::new_regular(name.clone(), test_empty_module(&name, None)),
+                flags: EmitArtifactFlags {
+                    emit_ir: false,
+                    emit_bc: false,
+                    emit_asm: false,
+                    emit_obj: EmitObj::None,
+                },
+            });
+        }
+        shared
+    }
+
+    #[test]
+    fn join_retries_for_late_tokens_and_scales_beyond_four_workers() {
+        // Stand in for busy workers so the pending count is deterministic.
+        let shared = queued_pool(6);
+        shared.mark_lowering_done_and_close();
+        let mut ongoing = ParallelFusedCodegen {
+            shared: Arc::clone(&shared),
+            handles: Mutex::new(vec![thread::spawn(|| {})]),
+            stack_size: MIN_WORKER_STACK_SIZE,
+            max_bg_workers: 8,
+        };
+        let mut attempts = 0usize;
+        ongoing.scale_workers_with(
+            true,
+            || {
+                assert!(shared.queue.try_lock().is_ok());
+                attempts += 1;
+                (attempts > 1).then_some(attempts)
+            },
+            |idx, token| {
+                assert_eq!(token, idx + 1);
+                Ok(thread::spawn(|| {}))
+            },
+        );
+        assert_eq!(attempts, 6);
+        assert_eq!(ongoing.handles.lock().unwrap().len(), 6);
+        shared.abort();
+        assert!(ongoing.join_workers().is_none());
+        assert!(shared.state().pending.is_empty());
+    }
+
+    #[test]
+    fn extra_renews_per_item_and_primary_can_finish_without_tokens() {
+        let shared = queued_pool(3);
+        let (first, token) = shared.next_work(false, Some(1), || unreachable!()).unwrap();
+        assert_eq!(first.module.name, "test.0");
+        assert_eq!(token, Some(1));
+        drop(InFlight(&shared.in_flight));
+        let (second, token) = shared.next_work(false, None, || Some(2)).unwrap();
+        assert_eq!(second.module.name, "test.1");
+        assert_eq!(token, Some(2));
+        drop(InFlight(&shared.in_flight));
+        let mut attempts = 0;
+        let (last, token) = shared
+            .next_work(true, None::<usize>, || {
+                attempts += 1;
+                shared.mark_lowering_done_and_close();
+                None
+            })
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(last.module.name, "test.2");
+        assert_eq!(token, None);
+        drop(InFlight(&shared.in_flight));
+        assert!(shared.next_work(false, None::<usize>, || unreachable!()).is_none());
+        assert_eq!(shared.in_flight.load(AtomicOrdering::Acquire), 0);
+    }
+
+    #[test]
+    fn worker_panic_aborts_queue_and_preserves_first_error() {
+        let shared = queued_pool(2);
+        shared.run_worker(|| {
+            let _ = shared.next_work(false, None::<usize>, || panic!("token panic"));
+            Ok(())
+        });
+        shared.fail(Some("later failure".into()));
+        let state = shared.state();
+        assert!(state.aborted && state.closed && state.pending.is_empty());
+        assert!(state.first_error.as_deref().unwrap().contains("token panic"));
+    }
+
     #[test]
     fn worker_pool_records_error_and_aborts_pending_items() {
         let tmp = std::env::temp_dir().join(format!(
@@ -1066,8 +1309,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp);
-        let shared = Arc::new(SharedPool::new(test_output_filenames(&tmp), 2, 2));
-        let handle = spawn_worker(0, 2 * 1024 * 1024, Arc::clone(&shared)).unwrap();
+        let mut ongoing = test_pool(&tmp, 2);
 
         // Missing target_machine triggers a clean Err in `codegen_one_module`.
         let bad = ModuleCodegen::new_regular("bad.0".to_owned(), test_empty_module("bad.0", None));
@@ -1079,15 +1321,15 @@ mod tests {
             emit_asm: false,
             emit_obj: EmitObj::None,
         };
-        shared.push(CodegenWorkItem { module: bad, flags });
-        shared.push(CodegenWorkItem {
+        ongoing.push(CodegenWorkItem { module: bad, flags });
+        ongoing.push(CodegenWorkItem {
             module: skipped,
             flags,
         });
-        shared.mark_lowering_done_and_close();
+        ongoing.shared.mark_lowering_done_and_close();
 
-        handle.join().expect("worker must not panic on Err");
-        let state = shared.queue.lock().unwrap();
+        assert!(ongoing.join_workers().is_none());
+        let state = ongoing.shared.queue.lock().unwrap();
         assert!(state.aborted);
         assert!(state.pending.is_empty());
         assert!(
@@ -1108,17 +1350,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp);
-        let shared = Arc::new(SharedPool::new(test_output_filenames(&tmp), 2, 2));
-        let h0 = spawn_worker(0, 2 * 1024 * 1024, Arc::clone(&shared)).unwrap();
-        let h1 = spawn_worker(1, 2 * 1024 * 1024, Arc::clone(&shared)).unwrap();
-        let ongoing = ParallelFusedCodegen {
-            shared: Arc::clone(&shared),
-            handles: vec![h0, h1],
-            stack_size: 2 * 1024 * 1024,
-            initial_lease: None,
-            burst_lease: None,
-            joined: false,
-        };
+        let ongoing = test_pool(&tmp, 1);
+        let shared = Arc::clone(&ongoing.shared);
+        assert_eq!(ongoing.max_bg_workers, 1);
+        assert_eq!(ongoing.handles.lock().unwrap().len(), 1);
         // Drop without ever closing the queue or calling `join` — must not hang.
         drop(ongoing);
         assert!(shared.queue.lock().unwrap().aborted);
@@ -1136,9 +1371,7 @@ mod tests {
 
         let remaining = Arc::new(AtomicUsize::new(3));
         let tm = test_target_machine(Arc::clone(&remaining));
-        let shared = Arc::new(SharedPool::new(test_output_filenames(&tmp), 3, 2));
-        let h0 = spawn_worker(0, 2 * 1024 * 1024, Arc::clone(&shared)).unwrap();
-        let h1 = spawn_worker(1, 2 * 1024 * 1024, Arc::clone(&shared)).unwrap();
+        let mut ongoing = test_pool(&tmp, 3);
 
         let flags = EmitArtifactFlags {
             emit_ir: false,
@@ -1146,15 +1379,17 @@ mod tests {
             emit_asm: false,
             emit_obj: EmitObj::ObjectCode(BitcodeSection::None),
         };
-        shared.push(CodegenWorkItem {
+        ongoing.push(CodegenWorkItem {
             module: ModuleCodegen::new_allocator(
                 "crate.allocator".to_owned(),
                 test_empty_module("crate.allocator", Some(tm.clone())),
             ),
             flags,
         });
+        assert_eq!(ongoing.handles.lock().unwrap().len(), 1);
+        assert_eq!(ongoing.shared.state().pending.len(), 1);
         for name in ["crate.03", "crate.01", "crate.02"] {
-            shared.push(CodegenWorkItem {
+            ongoing.push(CodegenWorkItem {
                 module: ModuleCodegen::new_regular(
                     name.to_owned(),
                     test_empty_module(name, Some(tm.clone())),
@@ -1162,12 +1397,10 @@ mod tests {
                 flags,
             });
         }
-        shared.mark_lowering_done_and_close();
+        ongoing.shared.mark_lowering_done_and_close();
+        assert!(ongoing.join_workers().is_none());
 
-        h0.join().unwrap();
-        h1.join().unwrap();
-
-        let mut state = shared.queue.lock().unwrap();
+        let mut state = ongoing.shared.queue.lock().unwrap();
         assert!(state.first_error.is_none(), "unexpected error: {:?}", state.first_error);
         // 3 regular CGUs decremented `remaining` from 3 to 0; allocator did not underflow or over-decrement.
         assert_eq!(remaining.load(AtomicOrdering::Acquire), 0);
@@ -1203,11 +1436,8 @@ mod tests {
         tm.target = target;
         tm.settings.target_triple = "x86_64-pc-windows-msvc".to_owned();
 
-        let shared = Arc::new(SharedPool::new(test_output_filenames(&tmp), 3, 2));
-        let stack = effective_worker_stack_size(1024 * 1024);
-        assert_eq!(stack, MIN_WORKER_STACK_SIZE);
-        let h0 = spawn_worker(0, stack, Arc::clone(&shared)).unwrap();
-        let h1 = spawn_worker(1, stack, Arc::clone(&shared)).unwrap();
+        let mut ongoing = test_pool(&tmp, 3);
+        assert_eq!(ongoing.stack_size, MIN_WORKER_STACK_SIZE);
 
         let flags = EmitArtifactFlags {
             emit_ir: false,
@@ -1218,17 +1448,15 @@ mod tests {
         for name in ["win_rlib.02", "win_rlib.00", "win_rlib.01"] {
             let ir = wz_ir::Module::new(target);
             let m = WzModule::from_ir(name.to_owned(), ir).with_target_machine(tm.clone());
-            shared.push(CodegenWorkItem {
+            ongoing.push(CodegenWorkItem {
                 module: ModuleCodegen::new_regular(name.to_owned(), m),
                 flags,
             });
         }
-        shared.mark_lowering_done_and_close();
+        ongoing.shared.mark_lowering_done_and_close();
+        assert!(ongoing.join_workers().is_none());
 
-        h0.join().unwrap();
-        h1.join().unwrap();
-
-        let mut state = shared.queue.lock().unwrap();
+        let mut state = ongoing.shared.queue.lock().unwrap();
         assert!(state.first_error.is_none(), "unexpected error: {:?}", state.first_error);
         assert_eq!(remaining.load(AtomicOrdering::Acquire), 0);
         assert_eq!(state.compiled_regular.len(), 3);

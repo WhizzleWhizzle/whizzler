@@ -29,7 +29,7 @@ impl FunctionPass for ByteMembershipPass {
             return Ok(PreservedAnalyses::ALL);
         };
         if cfg.level != OptLevel::Aggressive
-            || m.target.arch != Arch::AArch64
+            || !matches!(m.target.arch, Arch::AArch64 | Arch::X86_64)
             || crate::optimize_for_size(cfg.level)
             || f.meta.cold
             || f.blocks.len() < 5

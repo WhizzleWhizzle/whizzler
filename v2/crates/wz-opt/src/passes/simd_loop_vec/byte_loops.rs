@@ -15,7 +15,10 @@ pub(super) fn run(
     analyses: &mut FunctionAnalysisCache,
 ) -> bool {
     if cfg.level != wz_target::OptLevel::Aggressive
-        || !matches!(cfg.target.target.features, wz_target::CpuFeatures::AArch64(cpu) if cpu.neon)
+        || !matches!(
+            cfg.target.target.features,
+            wz_target::CpuFeatures::AArch64(cpu) if cpu.neon
+        ) && !matches!(cfg.target.target.features, wz_target::CpuFeatures::X86_64(_))
         || crate::optimize_for_size(cfg.level)
         || analyses.loop_forest(f).loops.is_empty()
     {
@@ -44,11 +47,11 @@ pub(super) fn run(
         }
         if store {
             if let Some(b) = match_counted_i64_loop(f, graph, lp, tiers, cfg)
-                && let Some(plan) = fixed_bytes::analyze(f, &b, &uses)
+                && let Some(plan) = fixed_bytes::analyze(f, &b, &uses, cfg.target.target.arch)
             {
                 fixed.push(plan);
             }
-        } else if let Some(plan) = byte_predicate::analyze(f, graph, h, &uses) {
+        } else if let Some(plan) = byte_predicate::analyze(f, graph, h, &uses, cfg.target.target.arch) {
             predicates.push(plan);
         }
     }

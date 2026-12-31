@@ -747,6 +747,8 @@ pub enum MKind {
         addr: VAddr,
         bit_imm: u8,
     },
+    /// Ordinary (unlocked) read-modify-write ALU memory update (`add`/`sub`/`and`/`or`/`xor [addr], reg|imm`).
+    AluMem { op: AluOp, size: GprSize, addr: VAddr, imm: Option<i32> },
     /// Atomic `lock` read-modify-write (`xchg`, `lock xadd`, or `lock cmpxchg` loop).
     LockRmw {
         op: AtomicRmwOp,
@@ -1177,6 +1179,7 @@ impl MKind {
             | MKind::Store { addr, .. }
             | MKind::IncMem { addr, .. }
             | MKind::BitMem { addr, .. }
+            | MKind::AluMem { addr, .. }
             | MKind::LockRmw { addr, .. }
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LockCmpXchg16B { addr }
@@ -1232,6 +1235,7 @@ pub struct VCode {
     pub variadic: Option<VariadicPrologueInfo>,
     cur_ir_inst: Option<u32>,
     next_flag_token: u32,
+    pub sink_spills: bool, // allow regalloc cold spill sinking
 }
 
 impl VCode {
@@ -1723,6 +1727,9 @@ impl MachineFunc for VCode {
         let b = &self.blocks[block.index()];
         if b.cold { 0 } else { b.loop_depth }
     }
+
+    fn is_cold(&self, block: Block) -> bool { self.blocks[block.index()].cold }
+    fn may_sink_spills(&self) -> bool { self.sink_spills }
 
     fn vreg_class(&self, vreg: VReg) -> RegClass {
         self.classes[vreg.index()]

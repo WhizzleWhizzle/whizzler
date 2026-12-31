@@ -1791,7 +1791,7 @@ impl OptPipeline {
         pipe.add_module_pass(BisimulationIcfPass);
         pipe.add_function_pass(StackColoringPass);
         pipe.add_function_pass(SinkColdDefsPass);
-        if level == OptLevel::Aggressive && target.arch == Arch::AArch64 {
+        if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
         }
         pipe.add_function_pass(MaterializeColdBlocksPass);

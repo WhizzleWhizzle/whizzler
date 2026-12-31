@@ -108,6 +108,38 @@ pub(super) fn lower_int_unop(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), C
     Ok(())
 }
 
+/// Returns `true` when `ty` lowers `Opcode::Select` purely via GPR `CmovCc` instructions
+/// (always setting `ctx.live_select_flags` and preserving EFLAGS for a trailing `Branch`).
+pub(super) fn is_gpr_cmov_select_ty(ty: TypeId) -> bool {
+    let scalar = |t: TypeId| {
+        matches!(
+            t,
+            TypeId::I1 | TypeId::I8 | TypeId::I16 | TypeId::I32 | TypeId::I64 | TypeId::I128 | TypeId::PTR
+        )
+    };
+    scalar(ty) || ty.pair_elements().is_some_and(|(a, b)| scalar(a) && scalar(b))
+}
+
+/// Verifies every instruction in `span` is guaranteed to preserve EFLAGS at x86-64 lowering
+/// time so a fused `Select` comparison remains live through a trailing `Branch(cond_v)`.
+pub(super) fn span_preserves_eflags_for_branch(
+    ctx: &LowerCtx<'_>,
+    span: &[wz_ir::InstId],
+    cond_v: ValueId,
+    is_fusable_sel: impl Fn(&LowerCtx<'_>, Inst) -> Option<ValueId>,
+) -> bool {
+    span.iter().all(|&mid_id| {
+        let mid = ctx.func.insts[mid_id.index()];
+        match mid.op {
+            Opcode::Select => is_fusable_sel(ctx, mid) == Some(cond_v) && is_gpr_cmov_select_ty(ctx.result_ty(mid)),
+            Opcode::ConstInt | Opcode::ConstUndef | Opcode::ConstPoison | Opcode::LifetimeStart | Opcode::LifetimeEnd | Opcode::AddrOfSlot => true,
+            Opcode::ConstZero => is_gpr_cmov_select_ty(ctx.result_ty(mid)),
+            Opcode::AddrOfGlobal => !super::super::tls::is_tls_addr_of_global(ctx, mid),
+            _ => false,
+        }
+    })
+}
+
 /// Maps binary arithmetic/bitwise opcodes to exact 1-bit (`GF(2)`) `AluOp`s.
 pub(super) fn i1_binop_alu(op: Opcode) -> AluOp {
     match op {
@@ -281,7 +313,13 @@ pub(in super::super) fn try_emit_fused_i1_binop_branch_flags(
                 return Ok(Some(Cc::Ne));
             }
         }
-        return Ok(None);
+        ctx.flush_carry_before_clobber();
+        let src_r = ctx.val_reg(src_v)?;
+        ctx.vcode.push_inst(
+            MKind::Test { size: GprSize::B8, imm: Some(1) },
+            &[use_any(src_r)],
+        );
+        return Ok(Some(Cc::Ne));
     }
     if ops.len() < 2 {
         return Ok(None);
@@ -396,6 +434,7 @@ pub(super) fn try_lower_int_abs_select(
     ctx.live_select_flags = None;
     let xr = ctx.val_reg(x)?;
     let dst = ctx.val_reg(dst_v)?;
+    ctx.live_select_flags = None;
     let neg_r = ctx.vcode.new_vreg(RegClass::Gpr64);
     ctx.vcode.push_inst(
         MKind::UnaryR {
