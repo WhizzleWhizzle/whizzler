@@ -84,6 +84,12 @@ pub(super) fn run(ctx: &Ctx, plan: &BuildPlan, tmp: &Path, enabled: bool) -> (Ru
             let capture = if complete
                 && let Ok(bytes) = std::fs::read(&listing.path)
             {
+                // Our internal JSON format suppresses Cargo's --no-run summary.
+                if status.success() && matches!(plan.subcommand.as_str(), "test" | "t" | "bench")
+                    && !super::plan::quiet_of(words)
+                {
+                    report_harnesses(&bytes, &plan.ctx_cwd, &mut io::stderr().lock());
+                }
                 listing.bytes = bytes;
                 Capture::Ready(listing)
             } else {
@@ -95,6 +101,25 @@ pub(super) fn run(ctx: &Ctx, plan: &BuildPlan, tmp: &Path, enabled: bool) -> (Ru
             ctx.voice.say_error(&lines::spawn_failed(&plan.cargo, &e.to_string()));
             (RunCode::TOOL_MISSING, Capture::Incomplete)
         }
+    }
+}
+
+fn report_harnesses(bytes: &[u8], cwd: &Path, err: &mut impl Write) {
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else { continue };
+        if msg["reason"] != "compiler-artifact" || msg["profile"]["test"] != true {
+            continue;
+        }
+        let (Some(exe), Some(src)) = (msg["executable"].as_str(), msg["target"]["src_path"].as_str()) else {
+            continue;
+        };
+        let kind = match msg["target"]["kind"][0].as_str() {
+            Some("test") => "tests",
+            Some("bench") => "benches",
+            _ => "unittests",
+        };
+        let relative = |path: &Path| path.strip_prefix(cwd).unwrap_or(path).display().to_string();
+        let _ = writeln!(err, "  Executable {kind} {} ({})", relative(Path::new(src)), relative(Path::new(exe)));
     }
 }
 

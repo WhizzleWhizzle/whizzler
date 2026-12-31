@@ -865,11 +865,8 @@ fn truncate_block_to_unreachable(
             }
         }
     }
-    for &iid in tail {
-        if func.inst_links[iid.index()].block == bb {
-            func.unlink_inst(iid);
-        }
-    }
+    // Drop metadata for discarded definitions along with the block suffix.
+    crate::passes::util::batch_unlink_insts_clean(func, tail);
     func.append_inst(
         bb,
         Inst {
@@ -1503,6 +1500,7 @@ mod tests {
             b.switch_to_block(b_bad);
             let nullp = b.const_zero(TypeId::PTR);
             let v = b.load(nullp, TypeId::I64, 8);
+            b.func_mut().set_value_range(v, wz_ir::ValueRange { lo: 1, hi: 10 });
             b.ret(&[v]);
             b.switch_to_block(b_good);
             let v2 = b.load(arg, TypeId::I64, 8);

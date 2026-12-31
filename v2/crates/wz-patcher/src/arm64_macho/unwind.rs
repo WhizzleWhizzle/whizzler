@@ -573,7 +573,7 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
                         ) {
                             return None;
                         }
-                    } else if !(reg == 31 && off == 0 && !capture_body)
+                    } else if (capture_body || reg != 31 || off != 0)
                         && !check_prologue_mutation(
                             &mut has_frame_setup,
                             &mut last_prologue_pc,

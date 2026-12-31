@@ -77,9 +77,9 @@ fn default_layout(configs: &DiscoveredConfigs) -> bool {
                             .iter()
                             .any(|key| b.get(key).is_some())
                     })
-                    && !doc
+                    && doc
                         .get("env")
-                        .is_some_and(|e| e.as_table().is_none_or(|t| !t.is_empty()))
+                        .is_none_or(|e| e.as_table().is_some_and(|t| t.is_empty()))
             }
             _ => false,
         })

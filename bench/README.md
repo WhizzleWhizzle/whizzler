@@ -6,9 +6,9 @@ Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzle
 
 Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
 
-On macOS ARM64, `bfs_maze` took **57.42 ms** versus 107.02 ms for LLVM (1.86×) with matching traces. `levenshtein` took **145.68 ms** versus 432.53 ms (2.97×) with matching output. Both ran with zero LLVM fallbacks.
+In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for LLVM (1.91×) with matching traces. `levenshtein` took **149.18 ms** versus 489.43 ms (3.28×) with matching output. Both ran with zero LLVM fallbacks.
 
-Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
+Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLVM (1.36×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
 ## Everyday Rust workloads
 

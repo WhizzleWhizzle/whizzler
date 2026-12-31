@@ -709,11 +709,11 @@ impl Depot {
         let wants_hl = wants_hard_link(leaf, executable);
         let wants_ro_hl = wants_readonly_dep_hard_link(leaf, executable);
         let (depot_dev, known_cap) = self.depot_dev_and_clone_cap(path, &src_meta);
-        let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size);
+        let packable = (PACK_MIN_BYTES..=OBJECT_DECODE_LIMIT_BYTES).contains(&size) && packing_enabled();
         let pack_ro_skip = wants_ro_hl && known_cap == Some(CloneCapability::Unsupported);
 
         // Packed path: read once, check needles, hash once, reuse or LZ4-pack.
-        if !wants_hl && !pack_ro_skip && packing_enabled() && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
+        if !wants_hl && !pack_ro_skip && packable && matches!(known_cap, Some(cap) if cap != CloneCapability::Works) {
             return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
         }
         // Fast move-in-place for owned dock-staged files when cloning, hard-linking, and
@@ -722,7 +722,7 @@ impl Depot {
         if consume_staged
             && !wants_hl
             && !wants_ro_hl
-            && !(packing_enabled() && packable)
+            && !packable
             && matches!(known_cap, Some(CloneCapability::Unsupported))
             && self.can_consume_staged(path, &src_meta)
         {
@@ -742,7 +742,7 @@ impl Depot {
                 linked_method = Some(Duplication::Cloned);
             } else if wants_ro_hl && capability == CloneCapability::Unsupported && std::fs::hard_link(path, &staging).is_ok() {
                 linked_method = Some(Duplication::HardLinked);
-            } else if packing_enabled() && packable && capability != CloneCapability::Works {
+            } else if packable && capability != CloneCapability::Works {
                 let _ = std::fs::remove_file(&staging);
                 return self.absorb_packed_digest(path, executable, forbidden, reject_if_dirty);
             } else if capability == CloneCapability::Works {
