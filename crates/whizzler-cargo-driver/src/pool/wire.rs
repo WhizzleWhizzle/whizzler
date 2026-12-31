@@ -23,6 +23,7 @@ pub struct CrewOrder {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub delta_rlib: Option<PathBuf>,
+    pub delta_only: bool,
     pub hotpatch_base: Option<PathBuf>,
     pub hotpatch_out: Option<PathBuf>,
     pub live_patch: bool,
@@ -45,6 +46,9 @@ impl CrewOrder {
         obj.insert("env".into(), serde_json::Value::Array(env));
         if let Some(rlib) = &self.delta_rlib {
             obj.insert("delta_rlib".into(), lossy(rlib).into());
+        }
+        if self.delta_only {
+            obj.insert("delta_only".into(), true.into());
         }
         if let Some(base) = &self.hotpatch_base {
             obj.insert("hotpatch_base".into(), lossy(base).into());
@@ -390,6 +394,7 @@ mod tests {
             args: ["--crate-name", "a"].map(String::from).to_vec(),
             env: [("K", "V")].map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec(),
             delta_rlib: Some("/t/debug/deps/liba-1.rlib".into()),
+            delta_only: true,
             changed_files: ["/w/src/a.rs"].map(PathBuf::from).to_vec(),
             prune_untouched: true,
             strip_incremental: Some(false),
@@ -403,6 +408,7 @@ mod tests {
         assert_eq!(v["args"], serde_json::json!(["--crate-name", "a"]));
         assert_eq!(v["env"], serde_json::json!([["K", "V"]]));
         assert_eq!(v["delta_rlib"], "/t/debug/deps/liba-1.rlib");
+        assert_eq!(v["delta_only"], true);
         assert_eq!(v["changed_files"], serde_json::json!(["/w/src/a.rs"]));
         assert_eq!(v["prune_untouched"], true);
         assert_eq!(v["strip_incremental"], false);
@@ -420,6 +426,7 @@ mod tests {
         assert_eq!(tv["targeted_check"], true);
         let plain = CrewOrder { args: vec!["x".into()], ..CrewOrder::default() }.render_line();
         let v: serde_json::Value = serde_json::from_str(plain.trim()).unwrap();
+        assert!(v.get("delta_only").is_none());
         assert!(v.get("delta_rlib").is_none() && v.get("changed_files").is_none() && v.get("strip_incremental").is_none() && v.get("ram_cache_mb").is_none() && v.get("targeted_check").is_none());
         let (fb_reply, fb_detail) = parse_reply_with_fallback(
             br#"{"ok":true,"exit_code":0,"compile_ms":3,"delta_hit":false,"fallback_reason":"targeted_check: deny lint"}"#,

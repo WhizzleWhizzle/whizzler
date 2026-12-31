@@ -9,6 +9,7 @@ mod asm_x86_sys;
 mod f128;
 mod f16;
 mod naked;
+mod rmw_mem;
 mod scalar;
 mod simd;
 mod simd_zext;
@@ -30,7 +31,7 @@ use crate::cfg::MachCfg;
 use crate::enc::regs::{Cc, Gpr, GprSize, Scale, SymRef, VecWidth};
 use crate::regs::{preg_gpr, vec_reg_of};
 use crate::vcode::{
-    AluOp, BitMemOp, FlagToken, InlineAsmBrData, MBlock, MKind, Switch128Data,
+    AluOp, FlagToken, InlineAsmBrData, MBlock, MKind, Switch128Data,
     SwitchJumpTableData, VAddr, VCode, def_any, def_fixed, def_tied, use_any, use_fixed,
 };
 
@@ -332,13 +333,10 @@ pub(super) struct LowerCtx<'a> {
     pub folded_sext_loads: FxHashSet<ValueId>,
     /// Same-block single-use `Trunc(..., i8|i16|i32)` results folded directly into an immediately following `Store`.
     pub folded_trunc_stores: FxHashSet<ValueId>,
-    /// Both single-use results consumed by a memory increment at the store.
-    folded_increments: FxHashSet<ValueId>,
-    /// Single-use `Or`/`And`/`Xor` results folded with their single-use `Load` into
-    /// `MKind::BitMem` (`bts`/`btr`/`btc [addr], k`) at the matching `Store`.
-    pub folded_bit_mems: FxHashMap<ValueId, (BitMemOp, u8)>,
-    /// Single-use `Load` results consumed by a folded `MKind::BitMem`.
-    folded_bit_mem_loads: FxHashSet<ValueId>,
+    /// Single-use ALU results folded with their single-use `Load` into `IncMem`/`BitMem`/`AluMem`.
+    pub(crate) folded_rmw_mems: FxHashMap<ValueId, rmw_mem::FoldedRmwMem>,
+    /// Single-use `Load` results consumed by a folded `IncMem`/`BitMem`/`AluMem`.
+    pub(crate) folded_rmw_loads: FxHashSet<ValueId>,
     /// Immediate dominators in RPO, or empty when only same-block reuse is safe.
     idom: Vec<MBlock>,
     /// Dominator-scoped cache of scaled `(index, factor)` (`factor` in `{3, 5, 9}`) LEA results
@@ -462,9 +460,8 @@ pub(crate) fn lower_function_with_cfg(
         folded_cmp_loads: FxHashSet::default(), folded_fp_loads: FxHashSet::default(),
         folded_sext_loads: FxHashSet::default(),
         folded_trunc_stores: FxHashSet::default(),
-        folded_increments: FxHashSet::default(),
-        folded_bit_mems: FxHashMap::default(),
-        folded_bit_mem_loads: FxHashSet::default(),
+        folded_rmw_mems: FxHashMap::default(),
+        folded_rmw_loads: FxHashSet::default(),
         idom,
         scaled_mul_cache: FxHashMap::default(),
         pending_carry: None,
@@ -908,9 +905,8 @@ impl<'a> LowerCtx<'a> {
             self.folded_cmp_loads.clear(); self.folded_fp_loads.clear();
             self.folded_sext_loads.clear();
             self.folded_trunc_stores.clear();
-            self.folded_increments.clear();
-            self.folded_bit_mems.clear();
-            self.folded_bit_mem_loads.clear();
+            self.folded_rmw_mems.clear();
+            self.folded_rmw_loads.clear();
             self.pending_carry = None;
             self.carry_vreg_ready.clear();
 
@@ -988,92 +984,8 @@ impl<'a> LowerCtx<'a> {
                     let next_inst = self.func.insts[inst_ids[next_pos].index()];
                     if inst.op == Opcode::Load && !inst.flags.contains(wz_ir::InstFlags::VOLATILE) {
                         let ty = self.result_ty(inst);
-                        // Keep the memory operations adjacent. Only constants may
-                        // separate the load and add, and neither value can escape.
-                        if next_inst.op == Opcode::Add
-                            && next_inst.flags == wz_ir::InstFlags::NONE
-                            && matches!(ty, TypeId::I32 | TypeId::I64)
-                            && self.total_uses[next_inst.result.index()] == 1
-                            && next_pos + 1 < term_idx
-                        {
-                            let add = self.func.inst_raw_operands(&next_inst);
-                            let store = self.func.insts[inst_ids[next_pos + 1].index()];
-                            if store.op == Opcode::Store
-                                && !store.flags.contains(wz_ir::InstFlags::VOLATILE)
-                                && ((add[0] == inst.result.raw()
-                                    && self.const_int_val(ValueId::new(add[1])) == Some(1))
-                                    || (add[1] == inst.result.raw()
-                                        && self.const_int_val(ValueId::new(add[0])) == Some(1)))
-                                && self.func.inst_raw_operands(&store)[..2]
-                                    == [self.func.inst_raw_operands(&inst)[0], next_inst.result.raw()]
-                            {
-                                self.folded_increments.insert(inst.result);
-                                self.folded_increments.insert(next_inst.result);
-                            }
-                        } else if matches!(next_inst.op, Opcode::Or | Opcode::And | Opcode::Xor)
-                            && matches!(ty, TypeId::I16 | TypeId::I32 | TypeId::I64)
-                            && self.total_uses[next_inst.result.index()] == 1
-                        {
-                            // Fold `load; or/and/xor (1<<k); store` into single-bit `bts`/`btr`/`btc [addr], k`.
-                            let mut store_pos = next_pos + 1;
-                            while store_pos < term_idx
-                                && is_pure_const_op(self.func.insts[inst_ids[store_pos].index()].op)
-                            {
-                                store_pos += 1;
-                            }
-                            if store_pos < term_idx {
-                                let store = self.func.insts[inst_ids[store_pos].index()];
-                                let bit_width = match ty {
-                                    TypeId::I16 => 16u32,
-                                    TypeId::I32 => 32u32,
-                                    _ => 64u32,
-                                };
-                                let width_mask = if bit_width == 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << bit_width) - 1
-                                };
-                                let bops = self.func.inst_raw_operands(&next_inst);
-                                let imm_opt = if bops[0] == inst.result.raw() {
-                                    self.const_int_val(ValueId::new(bops[1]))
-                                } else if bops[1] == inst.result.raw() {
-                                    self.const_int_val(ValueId::new(bops[0]))
-                                } else {
-                                    None
-                                };
-                                if store.op == Opcode::Store
-                                    && !store.flags.contains(wz_ir::InstFlags::VOLATILE)
-                                    && self.func.inst_raw_operands(&store)[..2]
-                                        == [self.func.inst_raw_operands(&inst)[0], next_inst.result.raw()]
-                                    && let Some(raw_imm) = imm_opt
-                                {
-                                    let imm_m = (raw_imm as u64) & width_mask;
-                                    let bit_match = match next_inst.op {
-                                        Opcode::Or if imm_m.is_power_of_two() => {
-                                            Some((BitMemOp::Set, imm_m.trailing_zeros() as u8))
-                                        }
-                                        Opcode::Xor if imm_m.is_power_of_two() => {
-                                            Some((BitMemOp::Complement, imm_m.trailing_zeros() as u8))
-                                        }
-                                        Opcode::And => {
-                                            let inv = (!imm_m) & width_mask;
-                                            if inv.is_power_of_two() {
-                                                Some((BitMemOp::Reset, inv.trailing_zeros() as u8))
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        _ => None,
-                                    };
-                                    if let Some((bop, bit_idx)) = bit_match
-                                        && u32::from(bit_idx) < bit_width
-                                    {
-                                        self.folded_bit_mem_loads.insert(inst.result);
-                                        self.folded_bit_mems
-                                            .insert(next_inst.result, (bop, bit_idx));
-                                    }
-                                }
-                            }
+                        if rmw_mem::try_fold_rmw_mem(self, inst, &inst_ids, next_pos, term_idx) {
+                            // Folded into IncMem / BitMem / AluMem at the matching Store.
                         } else if next_inst.op == Opcode::ICmp {
                             scalar::fp_select::try_mark_folded_cmp_load(
                                 self, &inst_ids, next_pos, term_idx, fused_branch_cond_pos, inst.result, ty,
@@ -1118,9 +1030,8 @@ impl<'a> LowerCtx<'a> {
                             || self.folded_cmp_loads.contains(&inst.result) || self.folded_fp_loads.contains(&inst.result)
                             || self.folded_sext_loads.contains(&inst.result)
                             || self.folded_trunc_stores.contains(&inst.result)
-                            || self.folded_increments.contains(&inst.result)
-                            || self.folded_bit_mem_loads.contains(&inst.result)
-                            || self.folded_bit_mems.contains_key(&inst.result))
+                            || self.folded_rmw_loads.contains(&inst.result)
+                            || self.folded_rmw_mems.contains_key(&inst.result))
                     {
                         continue;
                     }

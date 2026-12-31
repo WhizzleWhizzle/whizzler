@@ -12,6 +12,7 @@ pub(crate) mod inputs;
 mod key;
 mod noop_seal;
 mod pack;
+mod portable_snap;
 mod recorder;
 mod scriptfeeds;
 mod status;
@@ -298,6 +299,10 @@ impl CastPlan {
         out
     }
 
+    fn portable_worktree(&self, key: &HexKey) -> bool {
+        *key == self.portable && self.git_dir != self.common_dir
+    }
+
     fn capture_scene(&self) -> CaptureScene {
         CaptureScene {
             portable: self.portable,
@@ -310,6 +315,7 @@ impl CastPlan {
             subcommand: self.subcommand.clone(),
             test_mode: self.test_mode,
             head: self.head.clone(),
+            head_tree: OnceLock::new(),
         }
     }
 }
@@ -416,6 +422,12 @@ fn root_needles(canonical: &Path, given: &Path) -> Vec<Vec<u8>> {
     };
     push(key::os_bytes(canonical.as_os_str()));
     push(key::os_bytes(given.as_os_str()));
+    #[cfg(target_os = "macos")]
+    for path in [canonical, given] {
+        if let Some(alias) = path.to_str().and_then(|s| s.strip_prefix("/private")).filter(|s| s.starts_with("/tmp/") || s.starts_with("/var/")) {
+            push(alias.as_bytes().to_vec());
+        }
+    }
     #[cfg(windows)]
     {
         // Rust PE binaries embed UTF-8 paths without the `\\?\` verbatim prefix.
@@ -628,13 +640,15 @@ impl Depot {
         };
         let portable = portable_key(&facts);
         let bound = bound_key(&portable, &checkout_top);
-        let found = self.load_cast(&portable).or_else(|| self.load_cast(&bound));
+        let found = self.lookup_cast(&portable, &bound, &shelf);
         let noop_seal_candidate = read_noop_seal(&shelf)
             .is_some_and(|s| s.bound == bound && s.head == head && s.subcommand == req.subcommand);
 
         let place = GitPlace { checkout_top: checkout_top.clone(), ..place };
         let (how, max_tracked_mtime_ns, dirty_paths) = if found.is_some() || noop_seal_candidate {
-            self.judge_cleanliness_or_dirty_seed(&place, &yard, &shelf, found.as_ref())?
+            let sealed_tree = if found.is_none() { noop_seal::sealed_tree(&shelf, &bound, &head) } else { None };
+            let expected_tree = found.as_ref().map(|f| f.record.tree.as_str()).or(sealed_tree.as_deref());
+            self.judge_cleanliness_or_dirty_seed(&place, &yard, &shelf, expected_tree, found.is_some())?
         } else {
             (Cleanliness::Deferred, None, Vec::new())
         };
@@ -664,30 +678,26 @@ impl Depot {
         Ok((plan, how))
     }
 
-    /// Index fast path (Unix, record found), then `git status` with dirty-delta extraction
-    /// so fresh/cold dirty worktrees can seed from their matching `HEAD` ancestor cast.
+    /// A foreground seal can prove the tree before the recorder publishes.
+    /// Only a published record can seed a cold worktree with dirty paths.
     fn judge_cleanliness_or_dirty_seed(
         &self,
         place: &GitPlace,
         yard: &Path,
         shelf: &Path,
-        found: Option<&FoundCast>,
+        expected_tree: Option<&str>,
+        has_record: bool,
     ) -> Result<(Cleanliness, Option<i128>, Vec<String>), String> {
-        let mut index_saw_dirty = false;
-        if let Some(found) = found {
-            let outcome = index::check_index_cached(&self.base(), place, yard, &found.record.tree, self.verify_reads());
-            match outcome.verdict {
-                index::IndexVerdict::Clean { hashed } => {
-                    return Ok((Cleanliness::ByIndex { hashed }, outcome.max_tracked_mtime_ns, Vec::new()));
-                }
-                index::IndexVerdict::Never => {
-                    index_saw_dirty = true;
-                }
-                index::IndexVerdict::Unknown => {}
-            }
+        let outcome = expected_tree.map(|tree| {
+            index::check_index_cached(&self.base(), place, yard, tree, self.verify_reads())
+        });
+        if let Some(check) = &outcome && let index::IndexVerdict::Clean { hashed } = check.verdict {
+            return Ok((Cleanliness::ByIndex { hashed }, check.max_tracked_mtime_ns, Vec::new()));
         }
-        let can_dirty_seed = found.is_some() && shelf_is_cold_for_dirty_seed(shelf);
-        if index_saw_dirty && !can_dirty_seed {
+        let can_dirty_seed = has_record && shelf_is_cold_for_dirty_seed(shelf);
+        if !can_dirty_seed && let Some(check) = &outcome
+            && check.warm_verdict(&place.checkout_top) == index::IndexVerdict::Never
+        {
             return Err("the work tree is dirty".to_string());
         }
         let started = Instant::now();
@@ -743,7 +753,7 @@ impl Depot {
 
         let Some(found) = &plan.found else { return CastTry::NotRestored };
         let dirty_seed = !plan.dirty_paths.is_empty();
-        let finish = |artifacts: usize, hot_state_restored: bool, hot_shape: Option<String>| {
+        let finish = |artifacts: usize, hot_state_restored: bool, hot_shape: Option<String>, seal: bool| {
             if dirty_seed {
                 scrub_dirty_seed_shelf(plan, &found.record);
                 if trace_on() {
@@ -761,7 +771,11 @@ impl Depot {
                 };
             }
             write_head_mark(&plan.shelf, &plan.head);
-            write_noop_seal_from_record(plan, &found.record);
+            // A cold portable clone starts with no local seal. Leave the next
+            // invocation to validate the cast instead of hashing every tracked file again.
+            if seal {
+                write_noop_seal_from_record(plan, &found.record);
+            }
             let needs_touch = found
                 .mtime
                 .is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or(std::time::Duration::ZERO) >= CAST_MTIME_REFRESH_INTERVAL);
@@ -777,6 +791,14 @@ impl Depot {
             CastTry::Restored { artifacts, hot_state_restored, hot_shape }
         };
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if !dirty_seed && plan.portable_worktree(&found.key) {
+            match self.restore_portable_snapshot(plan, found) {
+                Ok(true) => return finish(found.record.artifacts.len(), false, None, false),
+                Ok(false) => {}
+                Err(why) => { trace(&why); return CastTry::NotRestored; }
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let snapshot_missing = if dirty_seed {
             false
         } else {
@@ -787,7 +809,7 @@ impl Depot {
                             "whole-shelf CoW restored {artifacts} artifact(s) (mtimes_refreshed={mtimes_refreshed})"
                         ));
                     }
-                    return finish(artifacts, false, None);
+                    return finish(artifacts, false, None, true);
                 }
                 SnapshotOutcome::Refused(why) => {
                     trace(&why);
@@ -809,7 +831,7 @@ impl Depot {
                 {
                     let _ = self.record_cast_snapshot(&found.key, &found.record, &found.record_digest, plan, false);
                 }
-                finish(artifacts, hot_state_restored, hot_shape)
+                finish(artifacts, hot_state_restored, hot_shape, true)
             }
             Err(why) => {
                 trace(&why);
@@ -1379,9 +1401,7 @@ impl Depot {
             };
             if !verify && let SeenPrint::File(expected_key) = expected {
                 let expected_digest = expected_key.digest();
-                // Only non-symlink regular files may hit the stat cache; symlinks fall back
-                // to `print_of`, matching compiler symlink-following semantics. Reuse the
-                // single `symlink_metadata` call on Unix; keep `InodeStamp::at` on Windows.
+                // Only real regular files may hit the stat cache or pass the full digest check.
                 let regular_stamp = regular_inode_stamp(&path, now);
                 let mtime_ns = regular_stamp.map(|(stamp, _)| stamp.mtime_ns);
                 let mut covered_mask = 0u8;
@@ -1421,7 +1441,7 @@ impl Depot {
                         });
                     }
                 }
-                if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
+                if print_of(&path, &plan.yard, &plan.checkout_top).ok().as_ref() != Some(expected) {
                     return Err(cast_refused_input(label));
                 }
                 let seed = if let Some((stamp, true)) = regular_stamp
@@ -1445,7 +1465,7 @@ impl Depot {
                 let lookup_dir = |child_path: &Path, stamp: InodeStamp| stat_cache.get_by_stamp(child_path, stamp);
                 let dir_ctx = DirStatCacheCtx { lookup: &lookup_dir, now };
                 let (actual, dir_max_mtime, dir_seeds) =
-                    print_of_with_max_mtime_cached(&path, &plan.yard, Some(&dir_ctx))
+                    print_of_with_max_mtime_cached(&path, &plan.yard, &plan.checkout_top, Some(&dir_ctx))
                         .map_err(|_| cast_refused_input(label))?;
                 if &actual != expected {
                     return Err(cast_refused_input(label));
@@ -1461,7 +1481,7 @@ impl Depot {
             }
             let mtime_ns = if verify { None } else { Some(i128::MIN) };
             let hashed = matches!(expected, SeenPrint::File(_));
-            if print_of(&path, &plan.yard).ok().as_ref() != Some(expected) {
+            if print_of(&path, &plan.yard, &plan.checkout_top).ok().as_ref() != Some(expected) {
                 return Err(cast_refused_input(label));
             }
             Ok(OneCheck {
@@ -1734,8 +1754,8 @@ impl Depot {
         self.record_cast_with_env_names(plan, listing_stdout, None)
     }
 
-    /// Synchronous recording reusing `precomputed_env_names` when the caller already
-    /// collected `build_env_names(&plan.shelf)` (for example, shared with fast edit).
+    /// Precomputed environment names identify a captured foreground build.
+    /// Its no-op seal must cover every output throughout artifact storage.
     pub fn record_cast_with_env_names(
         &self,
         plan: &CastPlan,
@@ -1753,77 +1773,33 @@ impl Depot {
             trace(&cast_not_recorded(&why));
             return CastRecording::NotRecorded(why);
         }
-        if let Err(why) = plan.verify_clean_head_tree() {
-            trace(&cast_not_recorded(&why));
-            return CastRecording::NotRecorded(why);
-        }
+        let tree = match plan.verify_clean_head_tree() {
+            Ok(tree) => tree,
+            Err(why) => {
+                trace(&cast_not_recorded(&why));
+                return CastRecording::NotRecorded(why);
+            }
+        };
         write_head_mark(&plan.shelf, &plan.head);
         let scene = plan.capture_scene();
         let lookup = |name: &str| env_of(&plan.cargo_env, name);
-        let now = SystemTime::now();
         let outcome = (|| {
             let listed = list_artifacts_for(listing_stdout, &scene.shelf, scene.test_mode).map_err(CaptureStop::NotRecorded)?;
-            let skip_roots = frozen_prefixes(&lookup);
-            let rels: Vec<String> = listed.iter().map(|l| l.rel.clone()).collect();
-            let (stored_res, seen_res, env_res, external_res, tree_res) = std::thread::scope(|s| {
+            let stamps = precomputed_env_names.map(|_| portable_snap::sealed_stamps(plan, &listed)).transpose()?;
+            let (gathered, stored) = std::thread::scope(|s| {
                 let stored_h = s.spawn(|| self.store_artifacts(&scene, &listed));
-                let seen_h = s.spawn(|| {
-                    let tracked = tracked_paths(&scene.checkout_top)
-                        .ok_or_else(|| CaptureStop::NotRecorded("git ls-files failed".to_string()))?;
-                    let scope = SeenScope {
-                        checkout_top: &scene.checkout_top,
-                        tree_top: &scene.tree_top,
-                        yard: &scene.yard,
-                        skip_roots: &skip_roots,
-                        tracked: &tracked,
-                        done: None,
-                    };
-                    gather_seen_with_seeds(&scene.shelf, &rels, &scope, now).map_err(|stop| match stop {
-                        SeenStop::Refused(why) => CaptureStop::NotRecorded(why),
-                        SeenStop::Changed(_) => CaptureStop::Aborted("tree"),
-                    })
-                });
-                let env_h = s.spawn(|| match precomputed_env_names {
-                    Some(names) => env_inputs(names, &lookup).map_err(CaptureStop::NotRecorded),
-                    None => {
-                        let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
-                        env_inputs(&names, &lookup).map_err(CaptureStop::NotRecorded)
-                    }
-                });
-                let external_h = s.spawn(|| {
-                    let feeds = FeedScope::new(&scene.checkout_top, &scene.yard, &skip_roots);
-                    script_feeds_with_seeds(listing_stdout, &feeds, now)
-                        .map_err(|why| CaptureStop::NotRecorded(format!("not castable: {why}")))
-                });
-                let tree_res = tree_of(&scene.checkout_top, &scene.head)
-                    .ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string()));
-                (
-                    join_phase(stored_h, "store_artifacts"),
-                    join_phase(seen_h, "gather_seen"),
-                    join_phase(env_h, "gather_env"),
-                    join_phase(external_h, "script_feeds"),
-                    tree_res,
-                )
+                let gathered = self.gather_for_with_env_names(&scene, &listed, listing_stdout, &lookup, None, precomputed_env_names);
+                (gathered, join_phase(stored_h, "store_artifacts"))
             });
-            // Deterministic error priority: gathered (seen -> env -> external) -> stored -> tree.
-            let (seen, mut stat_seeds) = seen_res?;
-            let env = env_res?;
-            let (external, ext_seeds) = external_res?;
-            stat_seeds.extend(ext_seeds);
-            let stored = stored_res?;
-            let tree = tree_res?;
-            self.publish_cast_with_tree(&scene, tree, Gathered { seen, env, external, stat_seeds }, stored)
+            let gathered = gathered?;
+            let stored = stored?;
+            if stamps.is_some_and(|expected| !recorder::outputs_still(&listed, &expected)) {
+                return Err(CaptureStop::Aborted("outputs"));
+            }
+            self.publish_cast_with_tree(&scene, tree, gathered, stored, SystemTime::now(), precomputed_env_names.is_some())
         })();
         match outcome {
             Ok(artifacts) => {
-                if !self.verify_reads() {
-                    let place = GitPlace {
-                        checkout_top: plan.checkout_top.clone(),
-                        git_dir: plan.git_dir.clone(),
-                        common_dir: plan.common_dir.clone(),
-                    };
-                    index::prepopulate_blob_cache(&self.base(), &place, SystemTime::now());
-                }
                 trace(&cast_recorded(artifacts, started.elapsed().as_millis()));
                 CastRecording::Recorded { artifacts }
             }
@@ -1843,6 +1819,18 @@ impl Depot {
         listing: &[u8],
         lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
         done: Option<SystemTime>,
+    ) -> Result<Gathered, CaptureStop> {
+        self.gather_for_with_env_names(scene, listed, listing, lookup, done, None)
+    }
+
+    fn gather_for_with_env_names(
+        &self,
+        scene: &CaptureScene,
+        listed: &[ListedArtifact],
+        listing: &[u8],
+        lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
+        done: Option<SystemTime>,
+        precomputed_env_names: Option<&BTreeSet<String>>,
     ) -> Result<Gathered, CaptureStop> {
         let now = SystemTime::now();
         let skip_roots = frozen_prefixes(&|name| lookup(name));
@@ -1865,6 +1853,9 @@ impl Depot {
                 })
             });
             let env_h = s.spawn(|| {
+                if let Some(names) = precomputed_env_names {
+                    return env_inputs(names, &|name| lookup(name)).map_err(CaptureStop::NotRecorded);
+                }
                 let names = gather_env_names(&scene.shelf).map_err(CaptureStop::NotRecorded)?;
                 env_inputs(&names, &|name| lookup(name)).map_err(CaptureStop::NotRecorded)
             });
@@ -1875,11 +1866,14 @@ impl Depot {
             let env_res = join_phase(env_h, "gather_env");
             (seen_res, env_res, external_res)
         });
-        let (seen, mut stat_seeds) = seen_res?;
+        let (mut seen, mut stat_seeds) = seen_res?;
+        let script_watches = noop_seal::append_checkout_script_watches(
+            &scene.checkout_top, &scene.tree_top, &scene.yard, listing, now, &mut seen, &mut stat_seeds,
+        )?;
         let env = env_res?;
         let (external, ext_seeds) = external_res?;
         stat_seeds.extend(ext_seeds);
-        Ok(Gathered { seen, env, external, stat_seeds })
+        Ok(Gathered { seen, env, external, stat_seeds, script_watches })
     }
 
     fn store_one_artifact(
@@ -1920,18 +1914,11 @@ impl Depot {
         let bare_root = self
             .ready_dir(&[AREA_BARE])
             .map_err(|e| CaptureStop::NotRecorded(e.to_string()))?;
-        if listed.len() <= 1 {
-            let mut artifacts = Vec::with_capacity(listed.len());
-            let mut bound = false;
-            let mut readied_shards = HashSet::new();
-            let mut buf = Vec::new();
-            for item in listed {
-                let (artifact, holds_root) =
-                    self.store_one_artifact(scene, item, &dock_dir, &bare_root, &mut readied_shards, &mut buf)?;
-                bound |= holds_root;
-                artifacts.push(artifact);
-            }
-            return Ok(Stored { artifacts, bound });
+        if let [item] = listed {
+            let (artifact, bound) = self.store_one_artifact(
+                scene, item, &dock_dir, &bare_root, &mut HashSet::new(), &mut Vec::new(),
+            )?;
+            return Ok(Stored { artifacts: vec![artifact], bound });
         }
         let workers = std::thread::available_parallelism()
             .map(usize::from)
@@ -2060,34 +2047,28 @@ impl Depot {
 
     /// Writes the record under the bound key when an artifact holds the work-tree
     /// root, otherwise under the portable key; skips silently when the latch is held.
-    fn publish_cast(&self, scene: &CaptureScene, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
-        let tree = tree_of(&scene.checkout_top, &scene.head).ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string()))?;
-        self.publish_cast_with_tree(scene, tree, gathered, stored)
-    }
-
-    fn publish_cast_with_tree(&self, scene: &CaptureScene, tree: String, gathered: Gathered, stored: Stored) -> Result<usize, CaptureStop> {
+    fn publish_cast_with_tree(
+        &self, scene: &CaptureScene, tree: String, gathered: Gathered, stored: Stored, blob_cache_now: SystemTime,
+        require_foreground_seal: bool,
+    ) -> Result<usize, CaptureStop> {
         let primary_rels: BTreeSet<String> = stored.artifacts.iter().map(|a| a.rel.clone()).collect();
         let stat_seeds = gathered.stat_seeds;
         let record = CastRecord { tree, artifacts: stored.artifacts, seen: gathered.seen, env: gathered.env, external: gathered.external };
+        if require_foreground_seal && !noop_seal::seal_matches_record_watches(scene, &record) {
+            return Err(CaptureStop::Aborted("inputs"));
+        }
         let key = if stored.bound { scene.bound } else { scene.portable };
-        self.write_cast_with_companion(&key, &record, Some((scene, &primary_rels))).map_err(|e| match e {
+        self.write_cast_with_companion(&key, &record, scene, &primary_rels, stat_seeds, blob_cache_now).map_err(|e| match e {
             DepotError::Busy => CaptureStop::NotRecorded("another process is writing this record".to_string()),
             other => CaptureStop::NotRecorded(other.to_string()),
         })?;
-        self.merge_cast_stat_cache(&key, stat_seeds);
-        write_noop_seal_from_scene(scene, &record);
         Ok(record.artifacts.len())
     }
 
-    /// Writes a cast record under `LatchKind::Cast`, staging the record first, capturing
-    /// its companion bundle and whole-`<shelf>` macOS snapshot while holding the latch,
-    /// and atomically renaming the cast record into place last so no reader can ever
-    /// observe a cast record before its companion and snapshot are ready for replay 1.
+    /// Keep the writer latch through primary publication and optional companion capture.
     fn write_cast_with_companion(
-        &self,
-        key: &HexKey,
-        record: &CastRecord,
-        companion: Option<(&CaptureScene, &BTreeSet<String>)>,
+        &self, key: &HexKey, record: &CastRecord, scene: &CaptureScene, primary_rels: &BTreeSet<String>,
+        stat_seeds: Vec<StatSeed>, blob_cache_now: SystemTime,
     ) -> Result<(), DepotError> {
         let text = record.encode();
         if text.len() as u64 > CAST_RECORD_LIMIT_BYTES {
@@ -2097,8 +2078,13 @@ impl Depot {
         if CastRecord::decode(text.as_bytes()).as_ref() != Some(record) {
             return Err(DepotError::BadName("the record does not round-trip".to_string()));
         }
-        let _latch = self.try_latch(LatchKind::Cast, key.as_str())?;
+        let latch = self.try_latch(LatchKind::Cast, key.as_str())?;
         self.ready_dir(&[AREA_CASTS, key.shard()])?;
+        let retired = self.prepare_companions(key, scene, primary_rels)?;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let record_digest = crate::hexkey::hash_of_bytes(text.as_bytes());
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        portable_snap::timed("assemble portable primary", || self.record_portable_snapshot(scene, key, record, &record_digest));
         let staging = self.dock_path("cast")?;
         let dest = sharded_path(&self.base(), AREA_CASTS, key);
         let staged = (|| {
@@ -2110,42 +2096,27 @@ impl Depot {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("publish", &dest, e));
         }
-        if let Some((scene, primary_rels)) = companion {
-            if let Err(why) = self.record_companion(key, scene, primary_rels) {
-                trace(&format!("companion capture skipped: {why}"));
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-            if !self.verify_reads() && crate::cow::supports_dir_cow_pair(&self.base(), &scene.shelf) {
-                let record_digest = crate::hexkey::hash_of_bytes(text.as_bytes());
-                let scene_plan = CastPlan {
-                    portable: scene.portable,
-                    bound: scene.bound,
-                    checkout_top: scene.checkout_top.clone(),
-                    checkout_given: scene.checkout_top.clone(),
-                    tree_top: scene.tree_top.clone(),
-                    yard: scene.yard.clone(),
-                    shelf: scene.shelf.clone(),
-                    profile: String::new(),
-                    subcommand: String::new(),
-                    test_mode: scene.test_mode,
-                    head: scene.head.clone(),
-                    git_dir: PathBuf::new(),
-                    common_dir: PathBuf::new(),
-                    max_tracked_mtime_ns: None,
-                    pre_build_index_mtime: None,
-                    found: None,
-                    noop_sealed: false,
-                    dirty_paths: Vec::new(),
-                    suppressed: false,
-                    cargo_env: Vec::new(),
-                };
-                let _ = self.record_cast_snapshot(key, record, &record_digest, &scene_plan, true);
-            }
-        }
+        // A waiting checkout can open the record as soon as the rename succeeds.
+        self.merge_cast_stat_cache(key, stat_seeds);
         if let Err(e) = std::fs::rename(&staging, &dest) {
             let _ = std::fs::remove_file(&staging);
             return Err(DepotError::io("publish", &dest, e));
         }
+        drop(self.pending_cast(&scene.portable));
+        trace("primary cast published");
+        std::thread::scope(|scope| {
+            // Local caches and companion capture are independent after publication.
+            scope.spawn(|| self.warm_local_cast(scene, record, blob_cache_now));
+            drop(retired);
+            if let Err(why) = portable_snap::timed("record companions", || self.record_companion(key, scene, primary_rels)) {
+                trace(&format!("companion capture skipped: {why}"));
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if !self.verify_reads() && crate::cow::supports_dir_cow_pair(&self.base(), &scene.shelf) {
+                let _ = self.record_cast_snapshot(key, record, &record_digest, &portable_snap::scene_plan(scene), true);
+            }
+        });
+        drop(latch);
         Ok(())
     }
 }
@@ -2463,7 +2434,7 @@ impl Depot {
             return false;
         }
         if check_live_shelf_for_delta && shelf_has_delta_or_splice(&plan.shelf) {
-            trace("whole-shelf snapshot skipped: shelf contains delta/splice state");
+            trace("checkout-specific snapshot skipped: delta/splice state requires separate replay");
             return false;
         }
         let Some((snap_key, snapshot_safe, _)) = self.snapshot_key_for_plan(cast_key, record_digest, plan) else {
@@ -2474,6 +2445,15 @@ impl Depot {
             trace("whole-shelf snapshot skipped: companion state is not snapshot-safe");
             return false;
         }
+        let Some(trim_paths) = self.snapshot_companion_trim_paths(cast_key, plan) else { return false };
+        let trees = self.companion_trees_present(cast_key).then_some(plan);
+        self.assemble_snapshot(cast_key, record, record_digest, snap_key, &trim_paths, trees)
+    }
+
+    fn assemble_snapshot(
+        &self, cast_key: &HexKey, record: &CastRecord, record_digest: &HexKey,
+        snap_key: HexKey, trim_paths: &[(String, String)], trees: Option<&CastPlan>,
+    ) -> bool {
         // Write-once: if this key already has a valid directory and `.meta`, do not touch it.
         if self.snapshot_is_valid(&snap_key, cast_key, record_digest) {
             return true;
@@ -2482,12 +2462,7 @@ impl Depot {
         if std::fs::symlink_metadata(&dest).is_ok() {
             return self.snapshot_is_valid(&snap_key, cast_key, record_digest);
         }
-        let Some(trim_paths) = self.snapshot_companion_trim_paths(cast_key, plan) else {
-            trace("whole-shelf snapshot skipped: companion trim-paths unavailable");
-            return false;
-        };
-        let has_trees = self.companion_trees_present(cast_key);
-        if record.artifacts.is_empty() && trim_paths.is_empty() && !has_trees {
+        if record.artifacts.is_empty() && trim_paths.is_empty() && trees.is_none() {
             trace("whole-shelf snapshot skipped: no artifacts, trim-paths, or trees");
             return false;
         }
@@ -2506,7 +2481,7 @@ impl Depot {
             if !place_snapshot_artifacts(&staging, &bare_root, &record.artifacts) {
                 return None;
             }
-            for (rel, body) in &trim_paths {
+            for (rel, body) in trim_paths {
                 if !artifact_rel_is_safe(rel) {
                     return None;
                 }
@@ -2522,8 +2497,9 @@ impl Depot {
                 drop(f);
                 chmod_path(&dst, RESTORED_FILE_MODE).ok()?;
             }
-            if has_trees {
-                let (restored, stamp_now) = self.restore_companion_trees_for_snapshot(cast_key, plan, &staging);
+            if let Some(plan) = trees {
+                let include_incremental = !plan.portable_worktree(cast_key);
+                let (restored, stamp_now) = self.restore_companion_trees_into(cast_key, plan, &staging, include_incremental);
                 if restored == 0 {
                     return None;
                 }
@@ -2730,12 +2706,13 @@ pub(crate) struct CaptureScene {
     pub subcommand: String,
     pub test_mode: bool,
     pub head: String,
+    head_tree: OnceLock<Option<String>>,
 }
 
 /// Why a capture stopped.
 pub(crate) enum CaptureStop {
     NotRecorded(String),
-    /// `HEAD`, `tree` or `outputs` changed (recorder only).
+    /// `HEAD`, the tree, inputs or outputs changed during capture.
     Aborted(&'static str),
 }
 
@@ -2753,6 +2730,7 @@ pub(crate) struct Gathered {
     env: Vec<(String, Option<String>)>,
     external: Vec<SeenInput>,
     stat_seeds: Vec<StatSeed>,
+    pub script_watches: Vec<PathBuf>,
 }
 
 pub(crate) struct Stored {
@@ -4833,7 +4811,7 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         std::thread::sleep(std::time::Duration::from_millis(40));
         let expected_dir_mtime = system_time_to_ns(std::fs::metadata(&dir_in).unwrap().modified().unwrap()).unwrap();
-        let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard).expect("dir print") else {
+        let SeenPrint::Dir(dir_key) = print_of(&dir_in, &plan.yard, &plan.checkout_top).expect("dir print") else {
             panic!("expected dir print");
         };
         let mut with_dir = record.clone();
@@ -4893,7 +4871,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("asset.txt", dir_in.join("sym")).unwrap();
-            let SeenPrint::Dir(sym_dir_key) = print_of(&dir_in, &plan.yard).expect("sym dir print") else {
+            let SeenPrint::Dir(sym_dir_key) = print_of(&dir_in, &plan.yard, &plan.checkout_top).expect("sym dir print") else {
                 panic!("expected dir print");
             };
             let mut with_sym_dir = record.clone();
@@ -4910,23 +4888,19 @@ mod tests {
             std::fs::remove_file(dir_in.join("sym")).unwrap();
         }
 
-        // A symlink input forces `max_mtime_ns` to `None`.
+        // A symlink root is refused even when its target has the expected digest.
         #[cfg(unix)]
         {
             let link_in = ext_dir.join("link-input.rs");
             std::os::unix::fs::symlink(ext_dir.join("in-000.rs"), &link_in).unwrap();
-            let link_print = print_of(&link_in, &plan.yard).expect("link print");
+            assert!(print_of(&link_in, &plan.yard, &plan.checkout_top).is_err());
+            let link_print = print_of(&ext_dir.join("in-000.rs"), &plan.yard, &plan.checkout_top).unwrap();
             let mut with_link = record.clone();
             with_link.external.push(SeenInput {
                 path: link_in.to_string_lossy().into_owned(),
                 print: link_print,
             });
-            let (link_tally, link_max) = s
-                .depot
-                .check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_link, false)
-                .expect("link check");
-            assert_eq!(link_tally, StatCheckTally { stat_hits: count, hashed: 1 });
-            assert_eq!(link_max, None);
+            assert!(s.depot.check_cast_inputs_with_max_mtime(&plan, &plan.portable, &with_link, false).is_err());
         }
 
         // Same-size edit with preserved mtime on one file is caught and fails closed.

@@ -4662,22 +4662,7 @@ fn lower_store(ctx: &mut LowerCtx<'_>, inst: Inst) -> Result<(), CodegenError> {
         ctx.emit_store_typed(vhi, TypeId::I64, offset_vaddr(addr, 8), &addr_ops)?;
         return Ok(());
     }
-    if ctx.folded_increments.contains(&val_v) {
-        let size = int_gpr_size(ty)?;
-        ctx.vcode.push_inst(MKind::IncMem { size, addr }, &addr_ops);
-        return Ok(());
-    }
-    if let Some(&(bop, bit_imm)) = ctx.folded_bit_mems.get(&val_v) {
-        let size = int_gpr_size(ty)?;
-        ctx.vcode.push_inst(
-            MKind::BitMem {
-                op: bop,
-                size,
-                addr,
-                bit_imm,
-            },
-            &addr_ops,
-        );
+    if super::rmw_mem::try_lower_folded_rmw_store(ctx, val_v, ty, addr, &addr_ops)? {
         return Ok(());
     }
     if ctx.folded_trunc_stores.contains(&val_v)

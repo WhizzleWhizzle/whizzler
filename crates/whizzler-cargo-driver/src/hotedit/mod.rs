@@ -12,6 +12,9 @@
 pub(crate) mod analysis;
 mod diagnostics;
 pub mod leaf;
+mod listing_bridge;
+pub(crate) use listing_bridge::{record_hot_state_from_captured_listing, rlib_changed_files_for_prune};
+pub use listing_bridge::note_build_async;
 pub mod modweb;
 pub mod recipe;
 pub mod state;
@@ -28,12 +31,12 @@ use crate::envplan::knobs::Knobs;
 use crate::envplan::names;
 use crate::pool::berth::{artifact_stamp, inode_stamp};
 use crate::pool::wire::CrewOrder;
-use crate::pool::{CrewJob, crew_env, run_job};
+use crate::pool::{CrewJob, crew_env, run_job_with_detail};
 use crate::rustcwrap::invocation::{RustcLine, drop_incremental, read_rustc_line};
 use diagnostics::DeltaSink;
 use modweb::{ModuleWeb, NotDiffable};
 use crate::seams::{BuildPlan, ClockLog, ClockRow, CompileAsk, Ctx, DiagSink, HotOutcome, PoolVerdict, RunDirLayout, UnitFacts};
-use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, pending_delta, publish_copy, sidecar};
+use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, publish_copy, sidecar};
 use crate::toolfacts::cargo_layout::{canonical_clean, path_starts_with};
 use crate::voice::lines;
 use recipe::{
@@ -125,6 +128,7 @@ pub struct ShapedRequest {
     pub args: Vec<String>,
     pub env: ConductorEnv,
     pub delta_rlib: Option<PathBuf>,
+    rlib_changes: Option<listing_bridge::RlibChanges>,
 }
 
 /// The unit's absolute output paths and workspace facts, when fast edit tracks it.
@@ -169,6 +173,24 @@ fn tracked_unit(args: &[String], cwd: &Path, env: &ConductorEnv) -> Option<Track
     None
 }
 
+/// A depot miss can still use a driver delta against this exact library and its externs.
+pub(crate) fn rlib_has_valid_delta_baseline(line: &RustcLine, cwd: &Path) -> bool {
+    if !line.only_rlib() || line.test_harness {
+        return false;
+    }
+    let Some(rlib) = line.rlib_target().map(|p| cwd.join(p)) else { return false };
+    let abi = sidecar(&rlib, "whizzler-abi");
+    if !abi.is_file() {
+        return false;
+    }
+    let Some(r) = Recipe::read(&recipe_path(&rlib)) else { return false };
+    !r.exe && paths_match(&r.rlib, &rlib)
+        && listing_bridge::rlib_matches(&rlib, &r.rlib_stamp)
+        && (!line.emits.iter().any(|e| e == "metadata") || listing_bridge::metadata_matches(&rlib, &r))
+        && whizzler_depot::artifact_stamp_if_file(&abi).as_ref() == Some(&r.abi_stamp)
+        && recipe::extern_stamps(line, &r.cwd).is_some_and(|s| s == r.extern_stamps)
+}
+
 /// True when dev live-dispatch instrumentation (`whizzler live --patch`) is active.
 fn live_dispatch_active(env: &ConductorEnv) -> bool {
     env.text("WHIZZLER_LIVE_DISPATCH").is_some_and(wz_runtime::keyword_flag_is_on)
@@ -176,17 +198,17 @@ fn live_dispatch_active(env: &ConductorEnv) -> bool {
 
 /// The baseline policy for a pool compile from the rustc wrapper:
 /// - a workspace rlib always sends `delta_rlib`, so a full compile writes a baseline;
-///   cold builds (`TREE_FRESH`) do not re-inject `-Cincremental` (avoiding rustc
-///   dep-graph hashing/writes on a 0%-hit cold build while `hotedit::attempt` still
-///   fast-patches via zero-Cargo delta compile), while warm incremental compiles keep
-///   Cargo's `-Cincremental`;
+///   the wrapper chooses whether to keep Cargo's incremental directory;
 /// - an executable always gets a fresh baseline (its old one is removed first, so the
 ///   plugin never stops early and skips the link); when its snapshot came from a cold
 ///   compile and a dependency has a live delta, Cargo's incremental flag is dropped so
 ///   its objects match the snapshot (§3.10);
 /// - `WHIZZLER_DELTA=0` never sends `delta_rlib`.
 pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
-    let mut shaped = ShapedRequest { args: ask.args.to_vec(), env: ask.env.clone(), delta_rlib: ask.delta_rlib.map(Path::to_path_buf) };
+    let mut shaped = ShapedRequest {
+        args: ask.args.to_vec(), env: ask.env.clone(),
+        delta_rlib: ask.delta_rlib.map(Path::to_path_buf), rlib_changes: None,
+    };
     if !ask.changed_files.is_empty() {
         return shaped;
     }
@@ -196,30 +218,25 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
     }
     let Some(unit) = tracked_unit(ask.args, ask.cwd, ask.env) else { return shaped };
     let incremental = unit.line.incremental();
-    let cold = (ask.env.get(names::TREE_FRESH).is_some() || ask.env.get(names::TREE_COLD).is_some()) && !incremental;
     if !unit.exe {
-        if cold || incremental {
-            let missing_base_copy = sidecar(&unit.artifact, "whizzler-abi").is_file()
-                && !unit.artifact.is_file()
-                && (!sidecar(&unit.artifact, "whizzler-base-rlib").is_file()
-                    || (unit.line.emits.iter().any(|e| e == "metadata")
-                        && !unit.artifact.with_extension("rmeta").is_file()
-                        && !sidecar(&unit.artifact, "whizzler-base-rmeta").is_file()));
-            // A refused patch can rebuild a dependency with a different
-            // rustc crate hash. A delta of a dependent would restore its old
-            // rmeta and leave the consumer with incompatible crate versions.
-            if ask.env.text(names::DELTA) == Some("refresh") || live_dispatch_active(ask.env)
-                || missing_base_copy || baseline_inputs_moved(&unit.artifact, ask.args, ask.env)
-            {
-                // The plugin compares code with the baseline's; an input that is not a
-                // source file (an `env!` value, a build script's `--cfg`) can change
-                // constants and items without any edited file, a restored baseline may
-                // lack `.whizzler-base-{rlib,rmeta}` needed by `settle_delta_hit`, or a
-                // fast-edit delta for these exact sources already failed. Compile in full.
-                forget_baseline(&unit.artifact, false);
+        let direct = incremental || ask.delta_rlib.is_some_and(|p| ask.cwd.join(p) == unit.artifact);
+        if ask.env.text(names::DELTA) == Some("refresh") || live_dispatch_active(ask.env) {
+            forget_baseline(&unit.artifact, false);
+        } else if !direct {
+            // A depot compile must produce real outputs, never cache a restored archive.
+            // Disable the old probe but request a new baseline even on warm misses.
+            let abi = sidecar(&unit.artifact, "whizzler-abi");
+            if std::fs::remove_file(abi).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                shaped.delta_rlib = None;
+                return shaped;
             }
-            shaped.delta_rlib = Some(unit.artifact);
+        } else if let Ok(changes) = listing_bridge::check_rlib_inputs(&unit, &shaped) {
+            shaped.rlib_changes = changes;
+        } else {
+            // Changed externs, non-source inputs or a refused edit require a full compile.
+            forget_baseline(&unit.artifact, false);
         }
+        shaped.delta_rlib = Some(unit.artifact);
         return shaped;
     }
     let _ = std::fs::remove_file(sidecar(&unit.artifact, "whizzler-abi"));
@@ -245,7 +262,10 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
 
 /// Records one successful plugin unit for the next fast edit.
 pub fn note_unit(facts: &UnitFacts<'_>) {
-    let served = crate::pool::last_served();
+    note_served_unit(facts, crate::pool::last_served());
+}
+
+fn note_served_unit(facts: &UnitFacts<'_>, served: Option<crate::pool::ServedUnit>) {
     if !served.as_ref().is_some_and(|s| s.exit == 0 && s.delta_hit) {
         record_unit_activity(UnitActivity::Full);
     }
@@ -261,28 +281,6 @@ pub fn note_unit(facts: &UnitFacts<'_>) {
         }
         _ => forget_baseline(&unit.artifact, unit.exe),
     }
-}
-
-/// Whether a unit's inputs differ from those its baseline was compiled with in a way the
-/// plugin's per-file diff does not handle: the `# env-dep:` values rustc recorded, the
-/// `--cfg` flags, or any file its dep-info lists, changed or gone, that is not a module
-/// file the plugin diffs (`include!`, `include_str!`, `include_bytes!`, a tracked
-/// proc-macro read, a file that defines macros).
-fn baseline_inputs_moved(artifact: &Path, args: &[String], env: &ConductorEnv) -> bool {
-    let started = crate::session::epoch_micros();
-    let Some(recipe) = Recipe::read(&recipe_path(artifact)) else { return false };
-    if read_rustc_line(args.to_vec())
-        .and_then(|line| recipe::extern_stamps(&line, &recipe.cwd))
-        .is_none_or(|stamps| stamps != recipe.extern_stamps)
-    {
-        return true;
-    }
-    let moved_now = match recipe_changed_and_check(&recipe, args, env) {
-        Err(()) => true,
-        Ok(changed) => !changed.is_empty() && splice_skip_matches(artifact, &changed),
-    };
-    clock_inputs(&recipe.krate, started);
-    moved_now
 }
 
 /// A `whizzler timeline` row for the time spent checking a unit's inputs: phase `inputs`.
@@ -510,6 +508,12 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
 /// `.whizzler-base-{rlib,rmeta,d}`: copies of the outputs the baseline describes.
 fn copy_baseline_outputs(rlib: &Path, depinfo: Option<&Path>) -> Option<()> {
     let rmeta = rlib.with_extension("rmeta");
+    if !rmeta.is_file()
+        && let Err(e) = std::fs::remove_file(sidecar(rlib, "whizzler-base-rmeta"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return None;
+    }
     let pairs = [(Some(rlib.to_path_buf()), "whizzler-base-rlib"), (rmeta.is_file().then_some(rmeta), "whizzler-base-rmeta"), (depinfo.map(Path::to_path_buf), "whizzler-base-d")];
     for (source, suffix) in pairs {
         let Some(source) = source else { continue };
@@ -550,32 +554,49 @@ pub fn settle_delta_hit(artifact: &Path, args: &[String], _env: &ConductorEnv) -
         .and_then(|m| m.modified())
         .unwrap_or_else(|_| SystemTime::now());
     let original = Recipe::read(&recipe_path(artifact));
-    for (suffix, dest) in [("whizzler-base-rlib", artifact.to_path_buf()), ("whizzler-base-rmeta", artifact.with_extension("rmeta"))] {
+    let rmeta = artifact.with_extension("rmeta");
+    let metadata_current = || original.as_ref().and_then(|r| r.metadata_copy.as_ref())
+        .is_some_and(|(stamp, _)| image::rlib_identity(&rmeta) == *stamp);
+    for (suffix, dest) in [("whizzler-base-rlib", artifact.to_path_buf()), ("whizzler-base-rmeta", rmeta.clone())] {
         let base = sidecar(artifact, suffix);
-        if dest.exists() || !base.is_file() {
+        if (dest.exists() && (dest == artifact || !emits_metadata || metadata_current())) || !base.is_file() {
+            continue;
+        }
+        let meta_copy = (dest != artifact).then(|| {
+            original.as_ref().and_then(|r| r.metadata_copy.as_ref())
+                .filter(|(_, copy)| copy != "missing" && artifact_stamp(&base) == *copy)
+        });
+        if dest != artifact && meta_copy.flatten().is_none() {
             continue;
         }
         let twin = whizzler_depot::scratch_twin(&dest);
-        let placed = whizzler_depot::duplicate_into(&base, &twin)
-            .and_then(|_| std::fs::File::options().write(true).open(&twin))
-            .and_then(|f| f.set_modified(stamp_time))
-            .and_then(|()| crate::chores::deploy::swap_into_place(&twin, &dest));
-        if placed.is_err() {
+        let verified = whizzler_depot::duplicate_into(&base, &twin).is_ok()
+            && if dest == artifact {
+                original.as_ref().is_some_and(|r| listing_bridge::verify_rlib_copy_against_abi(artifact, &twin, &r.abi_stamp))
+            } else {
+                meta_copy.flatten().is_some_and(|(_, copy)| artifact_stamp(&base) == *copy)
+            };
+        let placed = verified
+            .then(|| {
+                std::fs::File::options().write(true).open(&twin)
+                    .and_then(|f| f.set_modified(stamp_time))
+                    .and_then(|()| crate::chores::deploy::swap_into_place(&twin, &dest))
+            })
+            .transpose();
+        if !verified || placed.is_err() {
             let _ = std::fs::remove_file(&twin);
         } else if let Some(recipe) = &original {
             // Cargo cleared the output directory. Restoring those same
             // bytes must not invalidate every transitive consumer.
             if dest == artifact {
                 image::note_restored(artifact, &recipe.rlib_stamp);
-            } else if let Some((stamp, copy)) = &recipe.metadata_copy
-                && copy != "missing" && artifact_stamp(&base) == *copy
-            {
+            } else if let Some((stamp, _)) = meta_copy.flatten() {
                 image::note_restored(&dest, stamp);
             }
         }
     }
     let rlib_ok = artifact.is_file();
-    let rmeta_ok = !emits_metadata || artifact.with_extension("rmeta").is_file();
+    let rmeta_ok = !emits_metadata || (rmeta.is_file() && metadata_current());
     if rlib_ok && rmeta_ok {
         true
     } else {
@@ -752,10 +773,10 @@ pub(crate) fn note_build_with_listing(
     prepared: PreparedNoteBuild,
     listing_stdout: &[u8],
     precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
-) {
-    if let Some(state) = gather_state_with(ctx, plan, prepared.shape, listing_stdout, cue.started, &prepared.recipes, precomputed_env_names) {
-        let _ = state.write_for(&prepared.delta_dir, state::is_test_subcommand(&plan.subcommand));
-    }
+) -> bool {
+    listing_bridge::complete(listing_stdout)
+        && gather_state_with(ctx, plan, prepared.shape, listing_stdout, cue.started, &prepared.recipes, precomputed_env_names)
+            .is_some_and(|state| state.write_for(&prepared.delta_dir, state::is_test_subcommand(&plan.subcommand)).is_ok())
 }
 
 /// Records a finished `build` or `test --no-run` for the next fast edit: a no-op listing
@@ -766,19 +787,20 @@ pub fn note_build(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
     note_build_with_listing(ctx, plan, cue, prepared, &listing, None);
 }
 
-/// Detached variant of [`note_build`]: writes a tokenized `<delta_dir>/hot-state.pending`
-/// before returning and spawns `whizzler __note-hotedit <job>` in the background so cold
-/// builds exit immediately without paying a synchronous second `cargo` run or
-/// `target/debug` walk. Falls back to synchronous [`note_build`] when
-/// `WHIZZLER_REPLAY_SYNC=1`, `WHIZZLER_HOTEDIT_SYNC=1`, in unit tests, or if detached
-/// spawn fails.
-pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
+fn schedule_note_build(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue, captured_listing: Option<&Path>) {
+    let sync = || {
+        if captured_listing.is_some() {
+            record_hot_state_from_captured_listing(ctx, plan, cue, captured_listing);
+        } else {
+            note_build(ctx, plan, cue);
+        }
+    };
     if cfg!(test)
         || flag_is_on(plan.env.get(names::REPLAY_SYNC))
         || flag_is_on(plan.env.get(names::HOTEDIT_SYNC))
         || flag_is_on(std::env::var_os(names::HOTEDIT_SYNC).as_deref())
     {
-        note_build(ctx, plan, cue);
+        sync();
         return;
     }
     let delta_dir = plan.shelf.join(wz_runtime::conductor::driver_contract::DELTA_DIR_NAME);
@@ -795,7 +817,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         return;
     };
     if whizzler_depot::mint_owner_dirs(&delta_dir).is_err() {
-        note_build(ctx, plan, cue);
+        sync();
         return;
     }
     let since_epoch = cue.started.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -807,11 +829,16 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     let (Some(cargo_words), Some(env_pairs)) = (cargo_words, env_pairs) else {
-        note_build(ctx, plan, cue);
+        sync();
+        return;
+    };
+    let Ok(listing) = captured_listing.map(std::fs::read_to_string).transpose() else {
+        sync();
         return;
     };
     let token = crate::session::mint_token_hex();
     let job_json = serde_json::json!({
+        "listing": listing,
         "token": token,
         "cwd": ctx.cwd.to_string_lossy(),
         "cargo": plan.cargo.to_string_lossy(),
@@ -829,7 +856,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
         "started_nanos": since_epoch.subsec_nanos(),
     });
     let Ok(bytes) = serde_json::to_vec(&job_json) else {
-        note_build(ctx, plan, cue);
+        sync();
         return;
     };
     let pending = state::hot_state_pending_file_for(&delta_dir, is_test_build);
@@ -841,7 +868,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
             let _ = std::fs::remove_file(&pending);
         }
         let _ = std::fs::remove_file(&job_path);
-        note_build(ctx, plan, cue);
+        sync();
         return;
     }
     let mut cmd = std::process::Command::new(&ctx.self_exe);
@@ -863,7 +890,7 @@ pub fn note_build_async(ctx: &Ctx, plan: &BuildPlan, cue: &HotCue) {
                 let _ = std::fs::remove_file(&pending);
             }
             let _ = std::fs::remove_file(&job_path);
-            note_build(ctx, plan, cue);
+            sync();
         }
     }
 }
@@ -970,7 +997,7 @@ pub fn run_note_build_job(job_path: &Path) {
         self_exe: PathBuf::new(),
         toolchain_arg: None,
     };
-    let Some(listing) = list_gears(&ctx, &plan) else {
+    let Some(listing) = listing_bridge::job_listing(&val, &ctx, &plan) else {
         if pending_marker_matches(&pending, &token) { let _ = std::fs::remove_file(state::hot_state_file_for(&delta_dir, is_test)); }
         return;
     };
@@ -1030,13 +1057,7 @@ fn gather_state_with(
     precomputed_env_names: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<HotState> {
     use whizzler_depot::UnitRole;
-    // Direct builds don't have Cargo's renderer. Let Cargo replay a previous
-    // warning on unchanged builds rather than turning it into a silent success.
-    if !matches!(plan.subcommand.as_str(), "check" | "clippy")
-        && memchr::memmem::find(listing, b"\"reason\":\"compiler-message\"").is_some()
-    {
-        return None;
-    }
+    let mut gears = listing_bridge::link_warnings(plan, listing)?;
     let tree_top = plan.env.present_value(names::TREE_TOP).map(PathBuf::from)?;
     let handed = plan.env.pairs();
     let frozen = whizzler_depot::frozen_roots(&handed);
@@ -1052,7 +1073,8 @@ fn gather_state_with(
     let recorded_bins = SpliceTicket::read_all(&delta_dir);
     let mut sources: Vec<(PathBuf, Option<SourceStamp>)> = Vec::new();
     let mut index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
-    let mut gears = Vec::new();
+    let (watches, feeds) = whizzler_depot::ScriptWatch::collect_with_feeds(listing, &tree_top, &plan.yard, &frozen).ok()?;
+    let watched = listing_bridge::watch_paths(&watches, &outside)?;
     let mut manifests = std::collections::BTreeSet::new();
     let allow_harnesses = matches!(plan.subcommand.as_str(), "test" | "t");
     for unit in whizzler_depot::listed_units(listing) {
@@ -1069,28 +1091,9 @@ fn gather_state_with(
             _ => GearRole::Fixed,
         };
         let outputs = if role == GearRole::Bin { vec![unit.executable.clone()?] } else { state::gear_outputs(role, &unit.filenames) };
-        let dep_info = match unit.dep_info.as_deref() {
-            Some(path) => path,
-            None if role == GearRole::Bin => {
-                let exe = unit.executable.as_deref()?;
-                recipes
-                    .iter()
-                    .find(|r| {
-                        r.exe
-                            && r.setup_print == plan.setup_print
-                            && recorded_bins.iter().any(|b| {
-                                b.setup == plan.setup_print
-                                    && paths_match(&b.output, &r.rlib)
-                                    && uplift_path(b).is_some_and(|u| paths_match(&u, exe))
-                            })
-                    })
-                    .or_else(|| recipes.iter().find(|r| r.exe && r.setup_print == plan.setup_print && paths_match(&r.rlib, exe)))
-                    .and_then(|r| r.depinfo.as_deref())?
-            }
-            None => return None,
-        };
+        let dep_info = listing_bridge::unit_dep_info(&unit, role, recipes, &recorded_bins, &plan.setup_print)?;
         let mut inputs = Vec::new();
-        for given in whizzler_depot::dep_info_inputs(dep_info).ok()? {
+        for given in whizzler_depot::dep_info_inputs(&dep_info).ok()? {
             let path = tree_top.join(&given);
             if outside(&path) {
                 continue;
@@ -1100,7 +1103,14 @@ fn gather_state_with(
                 None => {
                     // Single metadata lookup checks both mid-build modification (mtime OR ctime)
                     // and SourceStamp so same-size, same-mtime edits racing the build fail closed.
-                    let meta = std::fs::metadata(&path).ok()?;
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && role == GearRole::Bin
+                            && unit.dep_info.is_some() && path.extension().is_none_or(|e| e != "rs")
+                            && (watched.contains(&path) || watched.contains(&canonical_or_same(&path)))
+                            && !recipes.iter().any(|r| r.base_stamps.contains_key(&path)) => continue,
+                        Err(_) => return None,
+                    };
                     let modified = meta.modified().ok()?;
                     if meta_changed_at_or_after(&path, &meta, started) {
                         return None;
@@ -1122,10 +1132,9 @@ fn gather_state_with(
     pinned.extend(manifests);
     let mut open_packages = Vec::new();
     let mut open_scripts = Vec::new();
-    let (watches, feeds) = whizzler_depot::ScriptWatch::collect_with_feeds(listing, &tree_top, &plan.yard, &frozen).ok()?;
     for watch in watches {
         match watch.watched {
-            Some(paths) => pinned.extend(paths),
+            Some(_) => {}
             None if !outside(&watch.package_dir) => {
                 if let Some(script) = read_open_script_receipt(&watch.package_dir, &watch.out_dir) {
                     let build_rs = watch.package_dir.join("build.rs");
@@ -1142,8 +1151,6 @@ fn gather_state_with(
     if let Ok(feeds) = feeds {
         pinned.extend(feeds);
     }
-    pinned.sort();
-    pinned.dedup();
     let env_seen = match precomputed_env_names {
         Some(names) => names
             .iter()
@@ -1168,7 +1175,7 @@ fn gather_state_with(
         cwd: ctx.cwd.clone(),
         cargo_words: crate::test_fast::hot_compile_words(&plan.subcommand, &plan.cargo_words),
         sources,
-        pinned: pinned.into_iter().map(|p| { let stamp = SourceStamp::of(&p); (p, stamp) }).collect(),
+        pinned: listing_bridge::pin_inputs(pinned, watched, started)?,
         gears, open_packages, open_scripts, env_seen, test_harnesses, has_doctests,
     })
 }
@@ -1323,7 +1330,7 @@ fn invalidate_spoofed_fingerprints_with(shelf: &Path, delta_dir: &Path, preloade
 
     let mut target_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut all_gear_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for gear in &state.gears {
+    for gear in state.gears.iter().filter(|g| g.role != GearRole::LinkWarning) {
         all_gear_names.insert(gear.name.clone());
         if pinned_spoofed || gear.inputs.iter().any(|i| spoofed.contains(i)) {
             target_names.insert(gear.name.clone());
@@ -1574,7 +1581,7 @@ fn attempt_and_capture_with_route_fast(
 ) -> (HotOutcome, Option<HotState>, bool) {
     let started = Instant::now();
     let is_test = state::is_test_subcommand(&plan.subcommand);
-    let Some(state) = preloaded else {
+    let Some(mut state) = preloaded else {
         explain(ctx, &Holdback::Miss("no previous build to patch".to_string()));
         let _ = std::fs::remove_file(state::hot_state_file_for(delta_dir, is_test));
         return (HotOutcome::Skipped, None, false);
@@ -1585,7 +1592,7 @@ fn attempt_and_capture_with_route_fast(
                 HotOutcome::Skipped
             } else {
                 match preflight_from_validated_state(ctx, plan, delta_dir, route, &state, &changed) {
-                    Ok(ready) => apply(ctx, plan, delta_dir, &state, &changed, ready, started),
+                    Ok(ready) => apply(ctx, plan, delta_dir, &mut state, &changed, ready, started),
                     Err(PreflightStop::Unchanged) => HotOutcome::Unchanged,
                     Err(PreflightStop::Holdback(holdback)) => { explain(ctx, &holdback); HotOutcome::Skipped }
                 }
@@ -1600,6 +1607,9 @@ fn attempt_and_capture_with_route_fast(
         let _ = std::fs::remove_file(state::hot_state_file_for(delta_dir, is_test));
     }
     let unchanged_clean = outcome == HotOutcome::Unchanged && can_short_circuit_unchanged(plan, &state);
+    if outcome == HotOutcome::Patched || unchanged_clean {
+        listing_bridge::replay_link_warnings(&state);
+    }
     let kept = (outcome == HotOutcome::Patched || unchanged_clean || (can_refresh && outcome == HotOutcome::Skipped)).then_some(state);
     (outcome, kept, unchanged_clean)
 }
@@ -1771,6 +1781,7 @@ fn preflight_from_validated_state(
                 }
             }
             GearRole::Fixed => {}
+            GearRole::LinkWarning => continue,
         }
         let outputs: Vec<PathBuf> = gear.outputs.iter().map(|o| canon(o)).collect();
         // The unit's own artifact: an rlib for a library, the executable Cargo uplifted
@@ -1979,45 +1990,58 @@ fn advance_hot_state_after_patch(delta_dir: &Path, state: &HotState, changed: &[
     state::advance_hot_state_after_patch_for(delta_dir, state, changed, false);
 }
 
+// All jobs have joined. A refused probe may still have a live delta from a previous edit.
+fn finish_delta_batch(dirty: &[DirtyCrate], results: Vec<Result<Vec<String>, String>>) -> Result<Vec<String>, String> {
+    if let Some(why) = results.iter().find_map(|r| r.as_ref().err()) {
+        for (crate_, result) in dirty.iter().zip(&results) {
+            if result.is_ok() {
+                image::drop_delta(&crate_.recipe.rlib);
+            } else {
+                note_splice_skip(&crate_.recipe.rlib, &crate_.files);
+            }
+        }
+        return Err(why.clone());
+    }
+    Ok(results.into_iter().flatten().flatten().collect())
+}
+
 /// Compiles the deltas (or drops deltas on exact revert to baseline) and publishes the
 /// patched executables.
 fn apply(
     ctx: &Ctx,
     plan: &BuildPlan,
     delta_dir: &Path,
-    state: &HotState,
+    state: &mut HotState,
     changed: &[usize],
     ready: Preflight,
     started: Instant,
 ) -> HotOutcome {
     let Preflight { route, dirty, affected } = ready;
     let compile_started = Instant::now();
-    let mut compiled_indices: Vec<usize> = Vec::new();
-    for (idx, crate_) in dirty.iter().enumerate() {
-        if crate_reverted_to_baseline(&crate_.recipe) {
-            // Exact revert back to pristine baseline bytes: drop this crate's delta
-            // sidecars so `graft` restores the pristine snapshot with zero compilation.
-            let delta = image::delta_sidecars(&crate_.recipe.rlib);
-            let _ = std::fs::remove_file(delta.object);
-            let _ = std::fs::remove_file(delta.roots);
-            clear_splice_skip(&crate_.recipe.rlib);
-            continue;
-        }
-        if let Err(why) = compile_delta(ctx, plan, crate_) {
-            // Clean up any partial deltas written by earlier crates in this attempt and
-            // plant a skip sentinel so Cargo's `try_in_cargo_exe_splice` does not pay
-            // for a second doomed delta compile + graft on these exact sources.
-            for done_idx in compiled_indices.into_iter().chain([idx]) {
-                let delta = image::delta_sidecars(&dirty[done_idx].recipe.rlib);
-                let _ = std::fs::remove_file(delta.object);
-                let _ = std::fs::remove_file(delta.roots);
-            }
-            note_splice_skip(&crate_.recipe.rlib, &crate_.files);
+    // At most four jobs. They read the cold baselines and write per-artifact sidecars.
+    // Serialize any recipes that also write the same dep-info file.
+    let independent = dirty.iter().enumerate().all(|(i, c)| {
+        dirty[..i].iter().all(|p| {
+            !paths_match(&p.recipe.rlib, &c.recipe.rlib)
+                && !matches!((&p.recipe.depinfo, &c.recipe.depinfo), (Some(a), Some(b)) if paths_match(a, b))
+        })
+    });
+    let compile = |c: &DirtyCrate| compile_delta(ctx, plan, c);
+    let results: Vec<_> = if dirty.len() > 1 && independent {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = dirty.iter().map(|c| scope.spawn(move || compile(c))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err("delta worker panicked".into()))).collect()
+        })
+    } else {
+        dirty.iter().map(compile).collect()
+    };
+    let link_warnings = match finish_delta_batch(&dirty, results) {
+        Ok(warnings) => warnings,
+        Err(why) => {
             explain(ctx, &Holdback::Miss(format!("delta refused: {why}")));
             return HotOutcome::Skipped;
         }
-        compiled_indices.push(idx);
-    }
+    };
     let compile_us = compile_started.elapsed().as_micros() as u64;
     let compile_ms = compile_us / 1000;
 
@@ -2026,18 +2050,7 @@ fn apply(
     let mut roots_total = 0usize;
     let mut published: Vec<String> = Vec::new();
     for PatchTarget { bin, uplift } in &affected {
-        let mut objects = Vec::new();
-        let mut roots = Vec::new();
-        for rlib in &bin.rlibs {
-            if let Some((obj, r)) = pending_delta(rlib, Some(rlib)) {
-                objects.push(obj);
-                roots.extend(r);
-            }
-        }
-        if let Some((obj, r)) = pending_delta(&bin.output, None) {
-            objects.push(obj);
-            roots.extend(r);
-        }
+        let (objects, roots) = image::pending_inputs(bin, true);
         let verdict = match route {
             PatchRoute::Splice => graft(
                 &ImageDir::of(&bin.output), &bin.output, &objects, &roots, requires_unwind(bin, &plan.env),
@@ -2051,9 +2064,7 @@ fn apply(
             }
             GraftVerdict::Refused(why) => {
                 for crate_ in &dirty {
-                    let delta = image::delta_sidecars(&crate_.recipe.rlib);
-                    let _ = std::fs::remove_file(delta.object);
-                    let _ = std::fs::remove_file(delta.roots);
+                    image::drop_delta(&crate_.recipe.rlib);
                     note_splice_skip(&crate_.recipe.rlib, &crate_.files);
                 }
                 explain(ctx, &Holdback::Miss(format!("patch fell back: {why}")));
@@ -2084,6 +2095,7 @@ fn apply(
         }
         published.push(shown(ctx, uplift));
     }
+    listing_bridge::merge_link_warnings(&mut state.gears, link_warnings);
     state::advance_hot_state_after_patch_for(delta_dir, state, changed, state::is_test_subcommand(&plan.subcommand));
     let patch_us = patch_started.elapsed().as_micros() as u64;
     let patch_ms = patch_us / 1000;
@@ -2148,11 +2160,8 @@ fn same_inode(a: &Path, b: &Path) -> bool {
 }
 
 fn same_bytes(a: &Path, b: &Path) -> bool {
-    let comparable = match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.is_file() && x.len() == y.len(),
-        _ => false,
-    };
-    comparable && matches!((whizzler_depot::digest_file(a), whizzler_depot::digest_file(b)), (Ok(p), Ok(q)) if p == q)
+    [a, b].iter().all(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        && Recipe::same_live_image(a, b).unwrap_or(false)
 }
 
 /// Makes `dest` another name of `published` (a hard link swapped in atomically), or a
@@ -2197,8 +2206,14 @@ fn refresh_zthreads_in_args(args: &mut [String], target_threads: u32) {
 }
 
 /// One pruned delta compile through the pool.
-fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(), String> {
+fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<Vec<String>, String> {
     let r = &crate_.recipe;
+    if crate_reverted_to_baseline(r) {
+        // Restore the pristine snapshot without compiling this crate.
+        image::drop_delta(&r.rlib);
+        clear_splice_skip(&r.rlib);
+        return Ok(Vec::new());
+    }
     let (Some(plugin), Some(recorded_plugin)) = (plan.plugin.as_deref(), r.plugin()) else {
         return Err("no plugin".to_string());
     };
@@ -2226,6 +2241,7 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
         args,
         env: crew_env(&env),
         delta_rlib: Some(r.rlib.clone()),
+        delta_only: true,
         changed_files: crate_.files.clone(),
         prune_untouched: !ctx.knobs.hotedit_prune_off,
         ..CrewOrder::default()
@@ -2245,25 +2261,18 @@ fn compile_delta(ctx: &Ctx, plan: &BuildPlan, crate_: &DirtyCrate) -> Result<(),
     };
     // rustc rewrites the dep-info before analysis; keep Cargo's copy as it was.
     let kept_depinfo = r.depinfo.as_ref().and_then(|d| std::fs::read(d).ok().map(|bytes| (d.clone(), bytes)));
-    let mut sink = DeltaSink::new(true);
+    let mut sink = DeltaSink::with_options(true, diagnostics::has_silent_unused_extern(&job.order.args));
     if ctx.knobs.pool_off {
         return Err("the compile pool is off".to_string());
     }
-    let outcome = run_job(&job, &mut sink);
+    let outcome = run_job_with_detail(&job, &mut sink);
     if let Some((path, bytes)) = kept_depinfo
         && std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice())
     {
         let _ = whizzler_depot::swap_in_owner_note(&path, &bytes);
     }
-    match outcome {
-        // Direct edits bypass Cargo's renderer and its diagnostic cache. Let
-        // Cargo render the actual messages once, with the requested format.
-        Ok(_) if !sink.messages.is_empty() => Err(format!("{} has diagnostics to show", r.krate)),
-        Ok(reply) if reply.exit_code == 0 && reply.delta_hit && sink.diagnostics == 0 => Ok(()),
-        Ok(_) if sink.diagnostics > 0 => Err(format!("{} reported diagnostics", r.krate)),
-        Ok(_) => Err(sink.last_trace.unwrap_or_else(|| format!("{} did not compile as a delta", r.krate))),
-        Err(_) => Err("the compile pool is unavailable".to_string()),
-    }
+    sink.checked_reply(&r.krate, outcome)?;
+    Ok(sink.link_warnings)
 }
 
 /// Whether `WHIZZLER_DELTA_TRACE`-style flags are on in an environment.
@@ -2631,23 +2640,8 @@ pub fn try_in_cargo_exe_splice(
             }
         }
     };
-    let drop_exe_delta = |artifact: &Path| {
-        let delta = image::delta_sidecars(artifact);
-        let _ = std::fs::remove_file(delta.object);
-        let _ = std::fs::remove_file(delta.roots);
-    };
-
     // Clear any stale exe delta sidecars so an old object can never be reused.
-    drop_exe_delta(&ready.artifact);
-
-    let mut objects = Vec::new();
-    let mut roots = Vec::new();
-    for rlib in &ready.bin.rlibs {
-        if let Some((obj, r)) = pending_delta(rlib, Some(rlib)) {
-            objects.push(obj);
-            roots.extend(r);
-        }
-    }
+    image::drop_delta(&ready.artifact);
 
     let (compile_ms, artifact_lines) = if ready.exact_revert {
         let mut synthetic = Vec::new();
@@ -2681,6 +2675,7 @@ pub fn try_in_cargo_exe_splice(
             args,
             env: crew_env(&env),
             delta_rlib: Some(ready.artifact.clone()),
+            delta_only: true,
             changed_files: ready.changed_files,
             prune_untouched: !knobs.hotedit_prune_off,
             ram_cache_mb,
@@ -2700,31 +2695,20 @@ pub fn try_in_cargo_exe_splice(
             order,
         };
 
-        let mut delta_sink = DeltaSink::new(knob_in(ask.env, "WHIZZLER_DELTA_TRACE"));
-        let outcome = run_job(&job, &mut delta_sink);
-        let Ok(reply) = outcome else {
-            trace_exe_splice(ask, "pool run_job unavailable");
-            drop_exe_delta(&ready.artifact);
-            restore_depinfo(false);
-            return None;
+        let mut delta_sink = DeltaSink::with_options(
+            knob_in(ask.env, "WHIZZLER_DELTA_TRACE"), diagnostics::has_silent_unused_extern(ask.args),
+        );
+        let outcome = run_job_with_detail(&job, &mut delta_sink);
+        let reply = match delta_sink.checked_reply(ask.affinity, outcome) {
+            Ok(reply) => reply,
+            Err(why) => {
+                trace_exe_splice(ask, &why);
+                image::drop_delta(&ready.artifact);
+                restore_depinfo(false);
+                return None;
+            }
         };
-        if reply.exit_code != 0 || !reply.delta_hit || delta_sink.diagnostics > 0 {
-            trace_exe_splice(
-                ask,
-                delta_sink
-                    .last_trace
-                    .as_deref()
-                    .unwrap_or("delta compile did not produce a clean delta hit"),
-            );
-            drop_exe_delta(&ready.artifact);
-            restore_depinfo(false);
-            return None;
-        }
-        if let Some((exe_obj, exe_roots)) = pending_delta(&ready.bin.output, None) {
-            objects.push(exe_obj);
-            roots.extend(exe_roots);
-        }
-        let mut lines = delta_sink.messages;
+        let mut lines = delta_sink.link_lines;
         lines.extend(delta_sink.artifact_lines);
         if args_request_json_artifacts(ask.args) {
             let has_link = lines.iter().any(|l| {
@@ -2741,13 +2725,14 @@ pub fn try_in_cargo_exe_splice(
         (reply.compile_ms, lines)
     };
 
+    let (objects, roots) = image::pending_inputs(&ready.bin, !ready.exact_revert);
     let image = match graft(
         &ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots, requires_unwind(&ready.bin, ask.env),
     ) {
         GraftVerdict::Patched { image, .. } => image,
         GraftVerdict::Refused(why) => {
             trace_exe_splice(ask, &format!("graft refused: {why}"));
-            drop_exe_delta(&ready.artifact);
+            image::drop_delta(&ready.artifact);
             restore_depinfo(false);
             return None;
         }
@@ -2762,7 +2747,7 @@ pub fn try_in_cargo_exe_splice(
     if publish.is_err() {
         trace_exe_splice(ask, "failed to publish patched executable");
         let _ = std::fs::remove_file(&image);
-        drop_exe_delta(&ready.artifact);
+        image::drop_delta(&ready.artifact);
         restore_depinfo(false);
         return None;
     }

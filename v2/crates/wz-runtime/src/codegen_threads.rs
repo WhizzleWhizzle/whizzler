@@ -4,7 +4,8 @@
 //! compiler processes without external dependencies:
 //! - Explicit `WHIZZLER_CODEGEN_THREADS` override (`1` disables intra-module parallelism).
 //! - Driver-enforced `__WHIZZLER_BACKEND_THREADS` cap (`1` on quiet/battery profiles; `0` = uncapped).
-//! - Cross-process token leasing via non-blocking OS file locks (`std::fs::File::try_lock`)
+//! - POSIX jobserver tokens shared fairly across CGUs, with full solo bursts.
+//! - Fallback token leasing via non-blocking OS file locks (`std::fs::File::try_lock`)
 //!   under `<__WHIZZLER_SLOT_DIR>/cg-tokens/<NN>.lock`, so concurrent Cargo jobs and multi-CGU
 //!   workers stay bounded by `token_cap` while solo crates and tail CGUs can burst across all
 //!   idle cores up to `base_budget`.
@@ -12,7 +13,10 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd as OwnedFifoFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const ENV_CODEGEN_THREADS: &str = "WHIZZLER_CODEGEN_THREADS";
 const ENV_BACKEND_THREADS: &str = "__WHIZZLER_BACKEND_THREADS";
@@ -42,6 +46,7 @@ pub struct ThreadLease {
     _locks: Vec<File>,
     #[cfg(unix)]
     _jobserver: Option<PosixJobserverLease>,
+    _permits: Option<PoolPermits>,
 }
 
 impl ThreadLease {
@@ -58,48 +63,81 @@ impl ThreadLease {
             _locks: Vec::new(),
             #[cfg(unix)]
             _jobserver: None,
+            _permits: None,
         }
     }
 }
 
 #[cfg(unix)]
+#[derive(Clone, Debug)]
+struct PosixJobserver {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+    // Inherited pipe descriptors are borrowed. Only the private FIFO is owned.
+    fifo: Option<Arc<OwnedFifoFd>>,
+    // Cross-process lock path used to serialize temporary O_NONBLOCK toggles on legacy pipes.
+    pipe_lock_path: Option<PathBuf>,
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 struct PosixJobserverLease {
-    write_fd: libc::c_int,
-    close_on_drop: bool,
+    server: PosixJobserver,
     tokens: Vec<u8>,
 }
 
 #[cfg(unix)]
 impl Drop for PosixJobserverLease {
     fn drop(&mut self) {
-        for &tok in &self.tokens {
-            let mut retries = 0u32;
-            loop {
-                // SAFETY: `write_fd` is a validated open pipe or FIFO descriptor and `&tok`
-                // points to 1 readable byte.
-                let n = unsafe {
-                    libc::write(self.write_fd, (&tok as *const u8).cast::<libc::c_void>(), 1)
+        write_tokens_back(self.server.write_fd, &self.tokens);
+    }
+}
+
+#[cfg(unix)]
+fn write_tokens_back(fd: libc::c_int, mut tokens: &[u8]) {
+    use std::io::Write;
+
+    while !tokens.is_empty() {
+        // SAFETY: the slice stays readable for the duration of the write.
+        let n = unsafe { libc::write(fd, tokens.as_ptr().cast(), tokens.len()) };
+        if n > 0 {
+            tokens = &tokens[n as usize..];
+            continue;
+        }
+        let err = if n == 0 {
+            std::io::ErrorKind::WriteZero.into()
+        } else {
+            std::io::Error::last_os_error()
+        };
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => {
+                // Wait for pipe/FIFO write space instead of abandoning tokens.
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
                 };
-                if n == 1 {
+                // SAFETY: pfd is one valid pollfd struct.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if ready > 0
+                    && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "whizzler: jobserver closed while returning {} token(s)",
+                        tokens.len()
+                    );
                     break;
                 }
-                let err = std::io::Error::last_os_error().raw_os_error();
-                if err == Some(libc::EINTR) {
-                    continue;
-                }
-                if (err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK)) && retries < 64 {
-                    retries += 1;
-                    std::thread::yield_now();
-                    continue;
-                }
-                break;
             }
-        }
-        if self.close_on_drop && self.write_fd >= 0 {
-            // SAFETY: `write_fd` was privately opened by `acquire_posix_jobserver` for a FIFO.
-            unsafe {
-                libc::close(self.write_fd);
+            _ => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "whizzler: failed to return {} jobserver token(s): {err}",
+                    tokens.len()
+                );
+                break;
             }
         }
     }
@@ -141,33 +179,27 @@ fn parse_jobserver_auth(makeflags: &str) -> Option<PosixJobserverAuth> {
 }
 
 #[cfg(unix)]
-fn try_acquire_posix_jobserver(
-    makeflags: &str,
-    extra_needed: usize,
-) -> Option<ThreadLease> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::sync::Mutex;
+fn open_jobserver(auth: PosixJobserverAuth, slot_dir: Option<&Path>) -> Option<PosixJobserver> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
-    static PIPE_MUTEX: Mutex<()> = Mutex::new(());
-
-    let auth = parse_jobserver_auth(makeflags)?;
-    let (read_fd, write_fd, close_on_drop, is_private_nonblock) = match auth {
+    match auth {
         PosixJobserverAuth::Fifo(path) => {
-            let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-            // Open O_RDWR | O_NONBLOCK | O_CLOEXEC so reading never blocks and writing back
-            // tokens on Drop always has an open reader+writer endpoint on our private FD.
-            // SAFETY: `cpath` is a valid NUL-terminated path string.
-            let fd = unsafe {
-                libc::open(
-                    cpath.as_ptr(),
-                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                )
-            };
-            if fd < 0 {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(path)
+                .ok()?;
+            if !file.metadata().ok()?.file_type().is_fifo() {
                 return None;
             }
-            (fd, fd, true, true)
+            let fd = file.as_raw_fd();
+            Some(PosixJobserver {
+                read_fd: fd,
+                write_fd: fd,
+                fifo: Some(Arc::new(file.into())),
+                pipe_lock_path: None,
+            })
         }
         PosixJobserverAuth::Pipe { read_fd, write_fd } => {
             // Validate both FDs are open and have compatible access modes before touching them.
@@ -184,101 +216,159 @@ fn try_acquire_posix_jobserver(
             {
                 return None;
             }
-            (read_fd, write_fd, false, false)
-        }
-    };
-
-    let mut tokens = Vec::with_capacity(extra_needed);
-    if extra_needed > 0 {
-        if is_private_nonblock {
-            for _ in 0..extra_needed {
-                let mut byte = 0u8;
-                loop {
-                    // SAFETY: `read_fd` is our privately opened `O_NONBLOCK` FIFO descriptor.
-                    let n = unsafe {
-                        libc::read(read_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1)
-                    };
-                    if n == 1 {
-                        tokens.push(byte);
-                        break;
-                    }
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    // EAGAIN / EOF / error: stop acquiring more tokens.
-                    return Some(ThreadLease {
-                        threads: 1 + tokens.len(),
-                        _locks: Vec::new(),
-                        _jobserver: Some(PosixJobserverLease {
-                            write_fd,
-                            close_on_drop,
-                            tokens,
-                        }),
-                    });
-                }
-            }
-        } else {
-            let _guard = PIPE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-            let mut pfd = libc::pollfd {
-                fd: read_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to 1 valid `pollfd` struct with 0ms non-blocking timeout.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                // SAFETY: `read_fd` was validated open above.
-                let orig_flags = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
-                let need_restore = orig_flags >= 0 && (orig_flags & libc::O_NONBLOCK) == 0;
-                if need_restore {
-                    // SAFETY: temporarily enable `O_NONBLOCK` under `PIPE_MUTEX` so a concurrent
-                    // process stealing the last byte between `poll` and `read` can never deadlock.
-                    unsafe {
-                        libc::fcntl(read_fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
-                    }
-                }
-                for _ in 0..extra_needed {
-                    let mut byte = 0u8;
-                    let acquired = loop {
-                        // SAFETY: `read_fd` is open and non-blocking; `&mut byte` is 1 writable byte.
-                        let n = unsafe {
-                            libc::read(read_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1)
-                        };
-                        if n == 1 {
-                            break true;
-                        }
-                        let err = std::io::Error::last_os_error().raw_os_error();
-                        if err == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break false;
-                    };
-                    if acquired {
-                        tokens.push(byte);
-                    } else {
-                        break;
-                    }
-                }
-                if need_restore {
-                    // SAFETY: restore original flags immediately before releasing `PIPE_MUTEX`.
-                    unsafe {
-                        libc::fcntl(read_fd, libc::F_SETFL, orig_flags);
-                    }
-                }
-            }
+            Some(PosixJobserver {
+                read_fd,
+                write_fd,
+                fifo: None,
+                pipe_lock_path: pipe_lock_path_for_fd(read_fd, slot_dir),
+            })
         }
     }
+}
 
-    Some(ThreadLease {
-        threads: 1 + tokens.len(),
-        _locks: Vec::new(),
-        _jobserver: Some(PosixJobserverLease {
-            write_fd,
-            close_on_drop,
-            tokens,
-        }),
-    })
+#[cfg(unix)]
+fn pipe_lock_path_for_fd(read_fd: libc::c_int, slot_dir: Option<&Path>) -> Option<PathBuf> {
+    slot_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join("jobserver-pipe.lock"))
+        .or_else(|| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: caller validated read_fd via F_GETFL.
+            if unsafe { libc::fstat(read_fd, &mut st) } == 0 {
+                Some(std::env::temp_dir().join(format!(
+                    "whizzler-jobserver-pipe-{}-{}.lock",
+                    st.st_dev, st.st_ino
+                )))
+            } else {
+                None
+            }
+        })
+}
+
+#[cfg(unix)]
+fn set_pipe_flags(fd: libc::c_int, flags: libc::c_int) -> std::io::Result<()> {
+    loop {
+        // SAFETY: F_SETFL takes integer flags on the inherited read descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } >= 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PosixJobserver {
+    fn read_tokens(&self, limit: usize) -> Vec<u8> {
+        use std::sync::Mutex;
+
+        static PIPE_MUTEX: Mutex<()> = Mutex::new(());
+        let fd = self.read_fd;
+        // Bound allocation even for an arbitrarily large caller-supplied reserve.
+        let mut tokens = Vec::with_capacity(limit.min(256));
+        let read_available = |tokens: &mut Vec<u8>| {
+            let mut buf = [0u8; 256];
+            while tokens.len() < limit {
+                let len = (limit - tokens.len()).min(buf.len());
+                // SAFETY: buf has space for len bytes and fd is nonblocking.
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), len) };
+                if n > 0 {
+                    tokens.extend_from_slice(&buf[..n as usize]);
+                    if (n as usize) < len {
+                        break;
+                    }
+                } else if n == 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
+        };
+        if self.fifo.is_some() {
+            read_available(&mut tokens);
+            return tokens;
+        }
+
+        let _guard = PIPE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // Always serialize inherited-pipe O_NONBLOCK queries/toggles across sibling
+        // processes before reading flags; fail safe to 0 extra tokens if locking fails.
+        let Some(lock_path) = self.pipe_lock_path.as_ref() else {
+            return tokens;
+        };
+        let Ok(lock_file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+        else {
+            return tokens;
+        };
+        if lock_file.lock().is_err() {
+            return tokens;
+        }
+        let _cross_proc_lock = lock_file;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd is one valid pollfd. Avoid changing shared flags on an empty pipe.
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 || pfd.revents & libc::POLLIN == 0 {
+            return tokens;
+        }
+        // SAFETY: F_GETFL only queries the inherited descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return tokens;
+        }
+        let need_restore = flags & libc::O_NONBLOCK == 0;
+        if need_restore && set_pipe_flags(fd, flags | libc::O_NONBLOCK).is_err() {
+            return tokens;
+        }
+        // Single-shot read (up to 256 bytes) prevents looping into a blocking second read
+        // if an external non-Whizzler process toggles O_NONBLOCK concurrently.
+        let mut buf = [0u8; 256];
+        let want = limit.min(buf.len());
+        loop {
+            // SAFETY: buf has space for want bytes and fd is nonblocking.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), want) };
+            if n > 0 {
+                tokens.extend_from_slice(&buf[..n as usize]);
+                break;
+            }
+            if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        if need_restore
+            && let Err(err) = set_pipe_flags(fd, flags)
+        {
+            eprintln!("whizzler: cannot restore jobserver pipe flags: {err}");
+        }
+        tokens
+    }
+
+    fn acquire(&self, extra: usize, reserve: usize) -> ThreadLease {
+        let mut tokens = self.read_tokens(extra.saturating_add(reserve));
+        let keep = tokens.len().saturating_sub(reserve).min(extra);
+        write_tokens_back(self.write_fd, &tokens[keep..]);
+        if keep == 0 {
+            return ThreadLease::unleased(1);
+        }
+        tokens.truncate(keep);
+        ThreadLease {
+            _jobserver: Some(PosixJobserverLease {
+                server: self.clone(),
+                tokens,
+            }),
+            ..ThreadLease::unleased(keep + 1)
+        }
+    }
 }
 
 /// Acquires a dynamic intra-module thread budget for a crate using `cgu_count` codegen units.
@@ -287,16 +377,36 @@ fn try_acquire_posix_jobserver(
 /// 1. `WHIZZLER_CODEGEN_THREADS` (if set to an integer `>= 1`): exact thread count, no token locks.
 /// 2. `__WHIZZLER_BACKEND_THREADS` (if set to an integer `> 0`): exact thread count, no token locks.
 /// 3. Dynamic budget from `__WHIZZLER_CPU_LLVM` (falling back to `std::thread::available_parallelism`):
-///    - When `<__WHIZZLER_SLOT_DIR>/cg-tokens` is configured, each CGU requests up to `base_budget`
+///    - A POSIX jobserver divides its cap across CGUs, allowing a solo CGU the full cap.
+///    - When `<__WHIZZLER_SLOT_DIR>/cg-tokens` is configured, each CGU can use `base_budget`
 ///      bounded by non-blocking file-lock tokens (`token_cap`), so concurrent CGUs/jobs stay bounded
 ///      while solo crates and tail CGUs immediately burst across all idle cores.
 ///    - Without `__WHIZZLER_SLOT_DIR` (direct `rustc`), `cgu_count <= 1` uses `base_budget` and
 ///      `cgu_count > 1` scales by `(base_budget / cgu_count).clamp(1, 8)`.
 pub fn acquire_module_threads(cgu_count: usize) -> ThreadLease {
-    let env = BudgetEnv::from_process();
+    acquire_module_threads_bounded(cgu_count, usize::MAX, 0)
+}
+
+/// Limit total threads (including the caller) and leave the requested number of
+/// tokens available to other clients of the jobserver or file-lock pool.
+pub fn acquire_module_threads_bounded(
+    cgu_count: usize,
+    max_threads: usize,
+    reserve_headroom: usize,
+) -> ThreadLease {
+    if max_threads <= 1 {
+        return ThreadLease::unleased(1);
+    }
+    Budget::resolve(&BudgetEnv::from_process(), cgu_count).acquire(
+        max_threads,
+        reserve_headroom,
+        next_seed(),
+    )
+}
+
+fn next_seed() -> u64 {
     let seq = ACQUIRE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let seed = (u64::from(std::process::id()) << 32) ^ seq;
-    acquire_module_threads_with_env(cgu_count, &env, seed)
+    (u64::from(std::process::id()) << 32) ^ seq
 }
 
 #[derive(Debug, Default)]
@@ -358,89 +468,205 @@ fn pid_start_offset(pid_seed: u64, modulo: usize) -> usize {
     (x as usize) % modulo
 }
 
+#[cfg(test)]
 fn acquire_module_threads_with_env(
     cgu_count: usize,
     env: &BudgetEnv,
     pid_seed: u64,
 ) -> ThreadLease {
-    if let Some(explicit) = parse_positive_usize(env.codegen_threads.as_deref()) {
-        return ThreadLease::unleased(explicit);
-    }
+    Budget::resolve(env, cgu_count).acquire(usize::MAX, 0, pid_seed)
+}
 
-    if let Some(backend_cap) = parse_positive_usize(env.backend_threads.as_deref()) {
-        return ThreadLease::unleased(backend_cap);
-    }
-
-    let base_budget = parse_positive_usize(env.cpu_llvm.as_deref())
-        .or(env.available_parallelism)
-        .unwrap_or(1)
-        .max(1);
-
-    // Prefer a real POSIX Cargo / GNU Make jobserver (`CARGO_MAKEFLAGS` / `MAKEFLAGS`)
-    // when present, falling back to `cg-tokens` file locks only if no jobserver is active.
+#[derive(Debug)]
+enum TokenSource {
+    Local,
     #[cfg(unix)]
-    if let Some(makeflags) = env.makeflags.as_deref() {
-        let job_cap = parse_positive_usize(env.slot_count.as_deref())
-            .unwrap_or(base_budget)
-            .min(base_budget)
-            .max(1);
-        let extra_needed = job_cap.saturating_sub(1);
-        if let Some(lease) = try_acquire_posix_jobserver(makeflags, extra_needed) {
-            return lease;
+    Jobserver(PosixJobserver),
+    Slots {
+        dir: PathBuf,
+        cgu_floor: usize,
+    },
+}
+
+#[derive(Debug)]
+struct Budget {
+    max_threads: usize,
+    source: TokenSource,
+}
+
+impl Budget {
+    fn local(max_threads: usize) -> Self {
+        Self {
+            max_threads,
+            source: TokenSource::Local,
         }
     }
 
-    let slot_dir = env
-        .slot_dir
-        .as_deref()
-        .filter(|p| !p.as_os_str().is_empty());
+    fn resolve(env: &BudgetEnv, cgu_count: usize) -> Self {
+        if let Some(n) = parse_positive_usize(env.codegen_threads.as_deref())
+            .or_else(|| parse_positive_usize(env.backend_threads.as_deref()))
+        {
+            return Self::local(n);
+        }
+        let base = parse_positive_usize(env.cpu_llvm.as_deref())
+            .or(env.available_parallelism)
+            .unwrap_or(1)
+            .max(1);
+        let cap = parse_positive_usize(env.slot_count.as_deref())
+            .unwrap_or(base)
+            .min(base);
+        let cgu_floor = cgu_count.max(1);
 
-    let Some(slot_dir) = slot_dir else {
-        // Direct `rustc` invocation without a cross-process token directory:
-        // solo CGUs use the full `base_budget`, while multi-CGU crates divide
-        // `base_budget` across `cgu_count` to avoid oversubscription.
-        let want = if cgu_count <= 1 {
-            base_budget
+        #[cfg(unix)]
+        if let Some(auth) = env.makeflags.as_deref().and_then(parse_jobserver_auth) {
+            // No descriptor opens, flag changes or token reads on a saturated crate.
+            if cgu_floor >= cap {
+                return Self::local(1);
+            }
+            if let Some(server) = open_jobserver(auth, env.slot_dir.as_deref()) {
+                return Self {
+                    max_threads: cap / cgu_floor,
+                    source: TokenSource::Jobserver(server),
+                };
+            }
+        }
+
+        if let Some(dir) = env.slot_dir.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            return Self {
+                max_threads: cap,
+                source: TokenSource::Slots {
+                    dir: dir.clone(),
+                    cgu_floor,
+                },
+            };
+        }
+        Self::local(if cgu_floor == 1 {
+            base
         } else {
-            (base_budget / cgu_count).clamp(1, MAX_DIRECT_MULTI_CGU_THREADS)
+            (base / cgu_floor).clamp(1, MAX_DIRECT_MULTI_CGU_THREADS)
+        })
+    }
+
+    fn acquire(&self, limit: usize, reserve: usize, seed: u64) -> ThreadLease {
+        let extra = limit.min(self.max_threads).saturating_sub(1);
+        if extra == 0 {
+            return ThreadLease::unleased(1);
+        }
+        match &self.source {
+            TokenSource::Local => ThreadLease::unleased(extra + 1),
+            #[cfg(unix)]
+            TokenSource::Jobserver(server) => server.acquire(extra, reserve),
+            TokenSource::Slots { dir, cgu_floor } => {
+                let cap = self.max_threads;
+                if *cgu_floor >= cap {
+                    return ThreadLease::unleased(1);
+                }
+                let active = count_active_lanes(dir, cap).max(*cgu_floor);
+                // Preserve the full shared lock namespace for a solo lane.
+                let headroom = if active == 1 { cap } else { cap - active };
+                if headroom <= reserve {
+                    return ThreadLease::unleased(1);
+                }
+                acquire_slot_tokens(dir, headroom, extra, reserve, seed)
+            }
+        }
+    }
+}
+
+/// Reusable per-crate budget. The caller occupies one implicit thread.
+#[derive(Debug)]
+pub struct WorkerTokenPool {
+    budget: Budget,
+    reserve: AtomicUsize,
+    available: Arc<AtomicUsize>,
+}
+
+/// Keeps one extra worker's permit and any cross-process token until drop.
+#[derive(Debug)]
+#[must_use]
+pub struct WorkerToken {
+    _lease: ThreadLease,
+}
+
+#[derive(Debug)]
+struct PoolPermits {
+    available: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Drop for PoolPermits {
+    fn drop(&mut self) {
+        self.available.fetch_add(self.count, Ordering::Release);
+    }
+}
+
+impl WorkerTokenPool {
+    /// Snapshot the process budget and open any private FIFO once.
+    pub fn for_process(reserve_headroom: usize) -> Self {
+        Self::from_env(&BudgetEnv::from_process(), reserve_headroom)
+    }
+
+    fn from_env(env: &BudgetEnv, reserve: usize) -> Self {
+        let budget = Budget::resolve(env, 1);
+        Self {
+            available: Arc::new(AtomicUsize::new(budget.max_threads - 1)),
+            budget,
+            reserve: AtomicUsize::new(reserve),
+        }
+    }
+
+    /// Total thread ceiling, including the caller.
+    pub fn max_threads(&self) -> usize {
+        self.budget.max_threads
+    }
+
+    /// Update the cross-process reserve for subsequent acquisitions.
+    pub fn set_reserve_headroom(&self, reserve_headroom: usize) {
+        self.reserve.store(reserve_headroom, Ordering::Release);
+    }
+
+    /// Try to lease one extra worker without waiting for capacity.
+    pub fn try_acquire_one(&self) -> Option<WorkerToken> {
+        let lease = self.acquire_tail_burst(2);
+        (lease.threads() == 2).then_some(WorkerToken { _lease: lease })
+    }
+
+    /// Share the same ceiling with outstanding workers and other bursts.
+    pub fn acquire_tail_burst(&self, max_threads: usize) -> ThreadLease {
+        let wanted = max_threads.saturating_sub(1);
+        let mut free = self.available.load(Ordering::Acquire);
+        let claimed = loop {
+            let n = free.min(wanted);
+            if n == 0 {
+                return ThreadLease::unleased(1);
+            }
+            match self.available.compare_exchange_weak(
+                free,
+                free - n,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break n,
+                Err(current) => free = current,
+            }
         };
-        return ThreadLease::unleased(want);
-    };
-
-    // With dynamic `cg-tokens` leasing active, treat `cgu_count` (the caller's count of
-    // currently remaining/concurrent CGUs in this crate, `>= 1`) as a lower bound on
-    // effective active lanes:
-    // - While `cgu_count >= token_cap`, peer CGUs already saturate the core budget, so
-    //   short-circuit immediately to 1 thread without scanning `lanes/*.lock`.
-    // - Once straggler CGUs drain below `token_cap`, bound extra tokens against
-    //   `max(active_lanes, cgu_count)` so concurrent CGUs + compiler lanes never
-    //   oversubscribe `token_cap`, while solo crates and final tail CGUs (`<= 1`) burst
-    //   across all idle cores.
-    let token_cap = parse_positive_usize(env.slot_count.as_deref())
-        .unwrap_or(base_budget)
-        .min(base_budget)
-        .max(1);
-
-    let cgu_floor = cgu_count.max(1);
-    if cgu_floor >= token_cap {
-        return ThreadLease::unleased(1);
+        let mut permits = PoolPermits {
+            available: Arc::clone(&self.available),
+            count: claimed,
+        };
+        let reserve = self.reserve.load(Ordering::Acquire);
+        let mut lease = self.budget.acquire(claimed + 1, reserve, next_seed());
+        let granted = lease.threads() - 1;
+        if granted == 0 {
+            return lease;
+        }
+        if granted < claimed {
+            self.available.fetch_add(claimed - granted, Ordering::Release);
+            permits.count = granted;
+        }
+        lease._permits = Some(permits);
+        lease
     }
-
-    let active_lanes = count_active_lanes(slot_dir, token_cap).max(cgu_floor);
-    let headroom = if active_lanes <= 1 {
-        token_cap
-    } else {
-        token_cap.saturating_sub(active_lanes)
-    };
-    let extra_needed = base_budget
-        .min(token_cap)
-        .saturating_sub(1)
-        .min(headroom);
-    if extra_needed == 0 || headroom == 0 {
-        return ThreadLease::unleased(1);
-    }
-
-    acquire_slot_tokens(slot_dir, headroom, extra_needed, pid_seed)
 }
 
 /// Non-blocking count of currently held scheduler lane locks under `<slot_dir>/lanes/<n>.lock`.
@@ -450,8 +676,16 @@ fn count_active_lanes(slot_dir: &Path, max_lanes: usize) -> usize {
     let mut active = 0usize;
     for idx in 0..max_lanes {
         let path = lanes_dir.join(format!("{idx}.lock"));
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-            continue;
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // claim_windows_lane holds an exclusive share_mode(0) handle.
+            #[cfg(windows)]
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => {
+                active += 1;
+                continue;
+            }
+            Err(_) => continue,
         };
         if file.try_lock().is_err() {
             active += 1;
@@ -464,6 +698,7 @@ fn acquire_slot_tokens(
     slot_dir: &Path,
     token_cap: usize,
     extra_needed: usize,
+    reserve: usize,
     pid_seed: u64,
 ) -> ThreadLease {
     let token_dir = slot_dir.join(TOKEN_SUBDIR);
@@ -472,7 +707,8 @@ fn acquire_slot_tokens(
     }
 
     let start = pid_start_offset(pid_seed, token_cap);
-    let mut locks = Vec::with_capacity(extra_needed);
+    let probe = extra_needed.saturating_add(reserve).min(token_cap);
+    let mut locks = Vec::with_capacity(probe.min(64));
     for step in 0..token_cap {
         let idx = (start + step) % token_cap;
         let path = token_dir.join(format!("{idx:02}.lock"));
@@ -487,17 +723,20 @@ fn acquire_slot_tokens(
         };
         if file.try_lock().is_ok() {
             locks.push(file);
-            if locks.len() >= extra_needed {
+            if locks.len() == probe {
                 break;
             }
         }
     }
 
+    let keep = locks.len().saturating_sub(reserve).min(extra_needed);
+    if keep == 0 {
+        return ThreadLease::unleased(1);
+    }
+    locks.truncate(keep);
     ThreadLease {
-        threads: 1 + locks.len(),
         _locks: locks,
-        #[cfg(unix)]
-        _jobserver: None,
+        ..ThreadLease::unleased(1 + keep)
     }
 }
 
@@ -748,6 +987,163 @@ mod tests {
         assert_eq!(solo._locks.len(), 11);
     }
 
+    #[test]
+    fn pool_overrides_and_direct_workers_share_a_local_limit() {
+        fn pool_traits<T: Send + Sync + std::fmt::Debug>() {}
+        fn token_traits<T: Send + 'static + std::fmt::Debug>() {}
+        assert_eq!(acquire_module_threads_bounded(1, 0, 0).threads(), 1);
+        pool_traits::<WorkerTokenPool>();
+        token_traits::<WorkerToken>();
+
+        let dir = TempDirGuard::new("pool-override");
+        let mut env = BudgetEnv {
+            codegen_threads: Some("4".into()),
+            backend_threads: Some("1".into()),
+            cpu_llvm: Some("6".into()),
+            slot_dir: Some(dir.path.clone()),
+            ..Default::default()
+        };
+        let pool = WorkerTokenPool::from_env(&env, 10);
+        assert_eq!(pool.max_threads(), 4);
+        let worker = pool.try_acquire_one().unwrap();
+        let burst = pool.acquire_tail_burst(10);
+        assert_eq!(burst.threads(), 3);
+        assert!(pool.try_acquire_one().is_none());
+        std::thread::spawn(move || drop(worker)).join().unwrap();
+        assert_eq!(pool.acquire_tail_burst(10).threads(), 2);
+        drop(burst);
+        assert_eq!(pool.acquire_tail_burst(10).threads(), 4);
+
+        env.codegen_threads = None;
+        let quiet = WorkerTokenPool::from_env(&env, 0);
+        assert_eq!(quiet.max_threads(), 1);
+        assert!(quiet.try_acquire_one().is_none());
+        assert_eq!(quiet.acquire_tail_burst(10).threads(), 1);
+        assert!(!dir.path.join(TOKEN_SUBDIR).exists());
+
+        env.backend_threads = Some("0".into());
+        env.slot_dir = None;
+        let direct = WorkerTokenPool::from_env(&env, 0);
+        assert_eq!(direct.max_threads(), 6);
+        assert_eq!(direct.acquire_tail_burst(0).threads(), 1);
+        assert_eq!(direct.acquire_tail_burst(10).threads(), 6);
+    }
+
+    #[test]
+    fn pool_reserves_free_file_locks_and_observes_active_lanes() {
+        let dir = TempDirGuard::new("pool-slots");
+        let env = BudgetEnv {
+            slot_dir: Some(dir.path.clone()),
+            slot_count: Some("5".into()),
+            cpu_llvm: Some("8".into()),
+            ..Default::default()
+        };
+        let lanes = dir.path.join(LANES_SUBDIR);
+        fs::create_dir_all(&lanes).unwrap();
+        let mut held = Vec::new();
+        for i in 0..2 {
+            let mut opts = OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(0);
+            }
+            let file = opts
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(lanes.join(format!("{i}.lock")))
+                .unwrap();
+            #[cfg(not(windows))]
+            file.try_lock().unwrap();
+            held.push(file);
+        }
+        assert_eq!(count_active_lanes(&dir.path, 5), 2);
+        let pool = WorkerTokenPool::from_env(&env, 2);
+        assert_eq!(pool.max_threads(), 5);
+        let token = pool.try_acquire_one().unwrap();
+        assert!(pool.try_acquire_one().is_none());
+        assert_eq!(pool.acquire_tail_burst(5).threads(), 1);
+        let peer = WorkerTokenPool::from_env(&env, 0);
+        assert_eq!(peer.acquire_tail_burst(5).threads(), 3);
+        pool.set_reserve_headroom(1);
+        assert_eq!(pool.acquire_tail_burst(5).threads(), 2);
+        drop(token);
+        assert_eq!(pool.acquire_tail_burst(5).threads(), 3);
+        drop(held);
+        assert_eq!(pool.acquire_tail_burst(5).threads(), 5);
+    }
+
+    #[cfg(unix)]
+    fn check_jobserver_bounds(flags: &str, read_fd: libc::c_int, write_fd: libc::c_int) {
+        let env = BudgetEnv {
+            cpu_llvm: Some("16".into()),
+            slot_count: Some("14".into()),
+            makeflags: Some(flags.into()),
+            ..Default::default()
+        };
+        let anchor = PosixJobserver {
+            read_fd,
+            write_fd,
+            fifo: None,
+            pipe_lock_path: pipe_lock_path_for_fd(read_fd, None),
+        };
+        let unlocked = PosixJobserver {
+            read_fd,
+            write_fd,
+            fifo: None,
+            pipe_lock_path: None,
+        };
+        // SAFETY: the test owns the anchor throughout this check.
+        let original = unsafe { libc::fcntl(read_fd, libc::F_GETFL) };
+        write_tokens_back(write_fd, b"abcdefghijklm");
+        assert!(
+            unlocked.read_tokens(1).is_empty(),
+            "inherited pipe without cross-process lock must fail safe"
+        );
+        for n in [14, 16] {
+            assert_eq!(acquire_module_threads_with_env(n, &env, 1).threads(), 1);
+        }
+        let share = acquire_module_threads_with_env(4, &env, 2);
+        assert_eq!(share.threads(), 3);
+        assert_eq!(anchor.read_tokens(14), b"cdefghijklm");
+        drop(share);
+        write_tokens_back(write_fd, b"cdefghijklm");
+        let solo = acquire_module_threads_with_env(1, &env, 3);
+        assert_eq!(solo.threads(), 14);
+        assert!(anchor.read_tokens(1).is_empty());
+        drop(solo);
+        assert_eq!(anchor.read_tokens(14), b"abcdefghijklm");
+
+        let budget = Budget::resolve(&env, 1);
+        write_tokens_back(write_fd, b"ABCDE");
+        let bounded = budget.acquire(3, 2, 4);
+        assert_eq!(bounded.threads(), 3);
+        // AB are held, CD returned immediately after E.
+        assert_eq!(budget.acquire(14, 3, 5).threads(), 1);
+        assert_eq!(budget.acquire(14, usize::MAX, 6).threads(), 1);
+        drop(bounded);
+        assert_eq!(anchor.read_tokens(6), b"ECDAB");
+        drop(budget);
+
+        write_tokens_back(write_fd, b"xyz");
+        let pool = WorkerTokenPool::from_env(&env, 3);
+        assert_eq!(pool.max_threads(), 14);
+        assert!(pool.try_acquire_one().is_none());
+        pool.set_reserve_headroom(1);
+        let worker = pool.try_acquire_one().unwrap();
+        let burst = pool.acquire_tail_burst(14);
+        assert_eq!(burst.threads(), 2);
+        assert!(pool.try_acquire_one().is_none());
+        drop(burst);
+        assert_eq!(anchor.read_tokens(4), b"yz");
+        drop(pool);
+        drop(worker);
+        assert_eq!(anchor.read_tokens(2), b"x");
+        // SAFETY: the inherited descriptor must still be open with its original flags.
+        assert_eq!(unsafe { libc::fcntl(read_fd, libc::F_GETFL) }, original);
+    }
+
     #[cfg(unix)]
     #[test]
     fn posix_pipe_jobserver_acquires_contention_bounds_and_releases_on_drop() {
@@ -801,6 +1197,7 @@ mod tests {
         );
         assert_eq!(&drained, b"+++");
 
+        check_jobserver_bounds(env.makeflags.as_deref().unwrap(), rfd, wfd);
         // SAFETY: close test pipe endpoints.
         unsafe {
             libc::close(rfd);
@@ -856,6 +1253,14 @@ mod tests {
         let l3 = acquire_module_threads_with_env(1, &env, 7003);
         assert_eq!(l3.threads(), 3);
         drop(l3);
+        let mut drained = [0u8; 2];
+        // SAFETY: anchor_fd is open and drained has room for both tokens.
+        assert_eq!(
+            unsafe { libc::read(anchor_fd, drained.as_mut_ptr().cast(), 2) },
+            2
+        );
+        assert_eq!(&drained, b"AB");
+        check_jobserver_bounds(env.makeflags.as_deref().unwrap(), anchor_fd, anchor_fd);
 
         // Invalid/missing FIFO path falls back cleanly to `cg-tokens` file locks.
         let fallback_env = BudgetEnv {
