@@ -32,6 +32,13 @@ pub fn zero_init_stack_slots_enabled() -> bool {
         || std::env::var_os("WHIZZLER_ZERO_INIT_SLOTS").is_some_and(|v| v == "1")
 }
 
+#[inline]
+pub(crate) fn verify_ir_enabled() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("WHIZZLER_VERIFY_IR")
+            .is_some_and(|v| v.to_str().is_none_or(wz_runtime::keyword_flag_is_on))
+}
+
 #[allow(unused_imports)]
 use std::collections::{HashSet, VecDeque};
 #[allow(unused_imports)]
@@ -512,7 +519,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe = wz_opt::OptPipeline::for_level(opt_level, module.target)
             .with_threads(threads)
             .with_pgo(self.pgo_mode, self.pgo_profile.clone());
-        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().verify_each = verify_ir_enabled();
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::emit::zero_init_stack_slots_enabled();
         pipe.run_module(module, cache)
             .map(|_| ())
@@ -541,7 +548,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe = wz_opt::OptPipeline::for_pre_lto(opt_level, module.target)
             .with_threads(threads)
             .with_pgo(self.pgo_mode, self.pgo_profile.clone());
-        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().verify_each = verify_ir_enabled();
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::emit::zero_init_stack_slots_enabled();
         pipe.run_module(module, cache)
             .map(|_| ())
@@ -572,7 +579,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe = wz_opt::OptPipeline::for_post_lto(opt_level, module.target)
             .with_threads(threads)
             .with_pgo(self.pgo_mode, self.pgo_profile.clone());
-        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().verify_each = verify_ir_enabled();
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::emit::zero_init_stack_slots_enabled();
         pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)
@@ -604,7 +611,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe = wz_opt::OptPipeline::for_post_lto_early(opt_level, module.target)
             .with_threads(threads)
             .with_pgo(self.pgo_mode, self.pgo_profile.clone());
-        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().verify_each = verify_ir_enabled();
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::emit::zero_init_stack_slots_enabled();
         pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)
@@ -636,7 +643,7 @@ impl ModuleOptimizer for WzOptOptimizer {
         let mut pipe = wz_opt::OptPipeline::for_post_lto_late(opt_level, module.target)
             .with_threads(threads)
             .with_pgo(self.pgo_mode, self.pgo_profile.clone());
-        pipe.config_mut().verify_each = cfg!(debug_assertions);
+        pipe.config_mut().verify_each = verify_ir_enabled();
         pipe.config_mut().allow_uninit_memcpy_scalarize = !crate::emit::zero_init_stack_slots_enabled();
         pipe.config_mut().extern_nounwind = extern_nounwind;
         pipe.run_module(module, cache)

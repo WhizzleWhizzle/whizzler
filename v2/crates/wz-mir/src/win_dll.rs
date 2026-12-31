@@ -200,6 +200,40 @@ pub(crate) fn record_extern_fn_dllimport(cx: &WzCodegenCx<'_>, def_id: DefId, fi
     }
 }
 
+/// SSA workers let the core size its own lease using the current CGU backlog.
+pub(crate) fn optimize_tm_with_lease(
+    tm: &crate::driver::WzTargetMachine,
+    module: &mut WzModule,
+    opt_level: wz_target::OptLevel,
+    use_pre_lto: bool,
+) -> Result<(), String> {
+    if tm.optimizer_name() != "wz-opt" {
+        return if use_pre_lto {
+            tm.optimize_module_pre_lto_with_threads(module, opt_level, 1)
+        } else {
+            tm.optimize_module_with_threads(module, opt_level, 1)
+        };
+    }
+    let stage = if use_pre_lto { "pre_lto" } else { "full" };
+    let result = run_opt_preserving_fn_meta(module, |ir| {
+        crate::driver::WzOptOptimizer::run_stage(
+            tm.optimizer.as_ref(),
+            ir,
+            opt_level,
+            stage,
+            0,
+            tm.remaining_cgus(),
+        )
+    });
+    if use_pre_lto {
+        module.pre_lto_only = true;
+    }
+    if !tm.optimizer.preserves_inst_ids() {
+        module.debug.invalidate_ir_anchors();
+    }
+    result
+}
+
 /// Runs `run` over `module.ir` while pinning and remapping function-keyed
 /// side-table metadata (`fn_link_sections`, `fn_aligns`, `dllexport_funcs`,
 /// and `dllimport_funcs`) across any `FuncId` compaction performed by `wz-opt`.

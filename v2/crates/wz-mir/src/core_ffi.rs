@@ -28,6 +28,8 @@ use crate::repr::{WzDebugLoc, WzDebugScope, WzDebugVar};
 
 /// Expected `wz_core_abi_version()` returned by `libwhizzler_core`.
 pub const EXPECTED_CORE_ABI_VERSION: u32 = 1;
+const WZ_CORE_FEAT_WZIR_UNHASHED: u64 = 1 << 0;
+const WZ_CORE_FEAT_WZCM_COMPACT_DEBUG: u64 = 1 << 1;
 /// Environment variable overriding the path to `libwhizzler_core`.
 pub const CORE_LIB_ENV: &str = "WHIZZLER_CORE_LIB";
 
@@ -114,6 +116,7 @@ pub struct CoreLib {
     _handle: usize,
     pub loaded_path: PathBuf,
     pub abi_version: u32,
+    pub features: u64,
     buf_free: FnBufFree,
     cache_control: FnCacheControl,
     optimize_module: FnOptimizeModule,
@@ -360,6 +363,10 @@ unsafe fn load_sym_raw(handle: *mut c_void, name: &str) -> Result<*mut c_void, S
     Ok(ptr)
 }
 
+unsafe fn load_sym_opt(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
+    unsafe { load_sym_raw(handle, name) }.ok()
+}
+
 /// Loads `libwhizzler_core` from `path` and verifies `wz_core_abi_version()` fail-closed.
 pub fn load_core_from_path(path: &Path) -> Result<CoreLib, String> {
     unsafe {
@@ -373,10 +380,15 @@ pub fn load_core_from_path(path: &Path) -> Result<CoreLib, String> {
                 path.display()
             ));
         }
+        let features = load_sym_opt(handle, "wz_core_features").map_or(0, |ptr| {
+            let probe: unsafe extern "C" fn() -> u64 = std::mem::transmute(ptr);
+            probe()
+        });
         let lib = CoreLib {
             _handle: handle as usize,
             loaded_path: path.to_path_buf(),
             abi_version: ver,
+            features,
             buf_free: std::mem::transmute::<*mut c_void, FnBufFree>(load_sym_raw(
                 handle,
                 "wz_core_buf_free",
@@ -496,6 +508,22 @@ pub fn core_lib() -> Result<&'static CoreLib, String> {
 }
 
 impl CoreLib {
+    pub fn supports_unhashed_wzir(&self) -> bool {
+        self.features & WZ_CORE_FEAT_WZIR_UNHASHED != 0
+    }
+
+    pub fn supports_compact_debug(&self) -> bool {
+        self.features & WZ_CORE_FEAT_WZCM_COMPACT_DEBUG != 0
+    }
+
+    pub(crate) fn encode_for_emit(&self, m: &WzModule, native_only: bool) -> Result<Vec<u8>, String> {
+        encode_wz_module_wire_with_opts(
+            m,
+            native_only && self.supports_unhashed_wzir(),
+            self.supports_compact_debug(),
+        )
+    }
+
     unsafe fn take_buf(&self, buf: WzCoreBuf) -> Vec<u8> {
         if buf.ptr.is_null() || buf.len == 0 {
             unsafe { (self.buf_free)(buf) };
@@ -909,6 +937,14 @@ const WZCM_FLAG_DLL_STORAGE: u16 = 1 << 3;
 
 /// Encodes a [`WzModule`] into compact binary `WZCM` v1 bytes for `libwhizzler_core`.
 pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
+    encode_wz_module_wire_with_opts(m, false, false)
+}
+
+pub fn encode_wz_module_wire_with_opts(
+    m: &WzModule,
+    unhashed_ir: bool,
+    compact_debug: bool,
+) -> Result<Vec<u8>, String> {
     let is_deferred_lazy = m.ir.global_asm.is_empty()
         && m.target_machine
             .as_ref()
@@ -931,6 +967,8 @@ pub fn encode_wz_module_wire(m: &WzModule) -> Result<Vec<u8>, String> {
             &m.dllexport_funcs,
             &m.dllexport_data,
         ),
+        unhashed_ir,
+        compact_debug,
     )
 }
 
@@ -963,6 +1001,8 @@ pub fn encode_wz_module_parts_wire(
         pre_lto_only,
         is_deferred_lazy,
         (&empty_funcs, &empty_data, &empty_funcs, &empty_data),
+        false,
+        false,
     )
 }
 
@@ -985,9 +1025,11 @@ fn encode_wz_module_parts_wire_with_dll(
         &FxHashSet<FuncId>,
         &FxHashSet<DataId>,
     ),
+    unhashed_ir: bool,
+    compact_debug: bool,
 ) -> Result<Vec<u8>, String> {
     let (dllimport_funcs, dllimport_data, dllexport_funcs, dllexport_data) = dll;
-    let mut out = Vec::with_capacity(4096);
+    let mut out = Vec::with_capacity(wire_capacity(ir, debug));
     out.extend_from_slice(&WZCM_MAGIC);
     put_u16(&mut out, WZCM_VERSION);
     let has_debug = debug.is_some_and(|d| {
@@ -1016,7 +1058,11 @@ fn encode_wz_module_parts_wire_with_dll(
     let len_pos = out.len();
     put_u32(&mut out, 0);
     let ir_start = out.len();
-    encode_module_into(ir, &mut out);
+    if unhashed_ir {
+        wz_ir::codec::encode_module_unhashed_into(ir, &mut out);
+    } else {
+        encode_module_into(ir, &mut out);
+    }
     let ir_len = u32::try_from(out.len() - ir_start).map_err(|_| "WZIR exceeds 4 GiB")?;
     out[len_pos..len_pos + 4].copy_from_slice(&ir_len.to_le_bytes());
 
@@ -1054,7 +1100,7 @@ fn encode_wz_module_parts_wire_with_dll(
     if let Some(dbg) = debug
         && has_debug
     {
-        encode_debug_unit_info(dbg, &mut out);
+        encode_debug_unit_info(dbg, &mut out, compact_debug);
     }
     if has_dll {
         put_sorted_raw_ids(
@@ -1077,13 +1123,36 @@ fn encode_wz_module_parts_wire_with_dll(
     Ok(out)
 }
 
-fn encode_debug_unit_info(dbg: &DebugUnitInfo, out: &mut Vec<u8>) {
+const DFLAG_COMPACT_LOCS: u8 = 1 << 2;
+const DFLAG_RLE_INST_LOCS_BY_FUNC: u8 = 1 << 3;
+const DFLAG_OMIT_FLAT_INST_LOCS: u8 = 1 << 4;
+
+fn wire_capacity(ir: &IrModule, debug: Option<&DebugUnitInfo>) -> usize {
+    let data = ir.data_objects.iter().map(|d| d.bytes.len()).sum::<usize>();
+    let code = ir.functions.iter().map(|f| 96 + 24 * f.insts.len()).sum::<usize>();
+    let side = debug.map_or(0, |d| {
+        24 * d.locs.len() + 12 * d.inst_locs.len()
+            + d.inst_locs_by_func().iter().map(|v| 4 + v.len() * 4).sum::<usize>()
+    });
+    4096 + data + code + side
+}
+
+fn encode_debug_unit_info(dbg: &DebugUnitInfo, out: &mut Vec<u8>, compact: bool) {
     let mut dflags = 0u8;
     if dbg.line_tables_only {
         dflags |= 1 << 0;
     }
     if dbg.ir_anchors_invalidated {
         dflags |= 1 << 1;
+    }
+    let by_func = dbg.inst_locs_by_func();
+    if compact && !by_func.is_empty() {
+        dflags |= DFLAG_RLE_INST_LOCS_BY_FUNC | DFLAG_OMIT_FLAT_INST_LOCS;
+    }
+    if compact && dbg.line_tables_only && dbg.locs.iter().all(|l| {
+        l.col == 0 && l.scope.0 == 0 && l.inlined_at.is_none() && l.discriminator == 0
+    }) {
+        dflags |= DFLAG_COMPACT_LOCS;
     }
     put_u8(out, dflags);
 
@@ -1105,6 +1174,9 @@ fn encode_debug_unit_info(dbg: &DebugUnitInfo, out: &mut Vec<u8>) {
     for l in &dbg.locs {
         put_u32(out, l.file_id);
         put_u32(out, l.line);
+        if dflags & DFLAG_COMPACT_LOCS != 0 {
+            continue;
+        }
         put_u32(out, l.col);
         put_u32(out, l.scope.0);
         put_u32(out, l.inlined_at.map_or(u32::MAX, |i| i.0));
@@ -1128,18 +1200,30 @@ fn encode_debug_unit_info(dbg: &DebugUnitInfo, out: &mut Vec<u8>) {
     for name in &dbg.vtable_debug_names {
         put_str(out, name);
     }
-    put_u32(out, dbg.inst_locs.len() as u32);
-    for il in &dbg.inst_locs {
-        put_u32(out, il.func.raw());
-        put_u32(out, il.inst.raw());
-        put_u32(out, il.loc.0);
+    if dflags & DFLAG_OMIT_FLAT_INST_LOCS == 0 {
+        put_u32(out, dbg.inst_locs.len() as u32);
+        for il in &dbg.inst_locs {
+            put_u32(out, il.func.raw());
+            put_u32(out, il.inst.raw());
+            put_u32(out, il.loc.0);
+        }
     }
-    let by_func = dbg.inst_locs_by_func();
     put_u32(out, by_func.len() as u32);
-    for per_fn in by_func {
-        put_u32(out, per_fn.len() as u32);
-        for loc in per_fn {
-            put_u32(out, loc.0);
+    for row in by_func {
+        if dflags & DFLAG_RLE_INST_LOCS_BY_FUNC == 0 {
+            put_u32(out, row.len() as u32);
+            for loc in row {
+                put_u32(out, loc.0);
+            }
+        } else {
+            let pos = out.len();
+            put_u32(out, 0);
+            for run in row.chunk_by(|a, b| a == b) {
+                put_u32(out, run[0].0);
+                put_u32(out, run.len() as u32);
+            }
+            let runs = ((out.len() - pos - 4) / 8) as u32;
+            out[pos..pos + 4].copy_from_slice(&runs.to_le_bytes());
         }
     }
     put_u32(out, dbg.var_bindings.len() as u32);
@@ -1197,6 +1281,14 @@ impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
+    fn count(&mut self, width: usize) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        if n > (self.buf.len() - self.pos) / width {
+            return Err("truncated WZCM table".to_owned());
+        }
+        Ok(n)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(n).ok_or("WZCM offset overflow")?;
         let s = self.buf.get(self.pos..end).ok_or("truncated WZCM payload")?;
@@ -1278,7 +1370,7 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
         m.used_symbols.push(r.string()?);
     }
     if (flags & (1 << 2)) != 0 {
-        m.debug = decode_debug_unit_info(&mut r)?;
+        m.debug = decode_debug_unit_info(&mut r, ir_len)?;
     }
     if (flags & WZCM_FLAG_DLL_STORAGE) != 0 || (ver >= WZCM_VERSION_V2 && r.pos < r.buf.len()) {
         let n_imp_f = r.u32()? as usize;
@@ -1301,20 +1393,22 @@ pub fn decode_wz_module_wire(bytes: &[u8]) -> Result<WzModule, String> {
     Ok(m)
 }
 
-fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
+fn decode_debug_unit_info(r: &mut Reader<'_>, ir_len: usize) -> Result<DebugUnitInfo, String> {
     let mut dbg = DebugUnitInfo::default();
     let dflags = r.u8()?;
     dbg.line_tables_only = (dflags & (1 << 0)) != 0;
     dbg.ir_anchors_invalidated = (dflags & (1 << 1)) != 0;
 
-    let n_files = r.u32()? as usize;
+    let n_files = r.count(8)?;
+    dbg.files.reserve_exact(n_files);
     for _ in 0..n_files {
         dbg.files.push(DebugFileRecord {
             id: r.u32()?,
             path: r.string()?,
         });
     }
-    let n_scopes = r.u32()? as usize;
+    let n_scopes = r.count(24)?;
+    dbg.scopes.reserve_exact(n_scopes);
     for _ in 0..n_scopes {
         let id = WzDebugScope(r.u32()?);
         let parent_raw = r.u32()?;
@@ -1328,14 +1422,16 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
             line: r.u32()?,
         });
     }
-    let n_locs = r.u32()? as usize;
+    let n_locs = r.count(8)?;
+    dbg.locs.reserve_exact(n_locs);
     for _ in 0..n_locs {
         let file_id = r.u32()?;
         let line = r.u32()?;
-        let col = r.u32()?;
-        let scope = WzDebugScope(r.u32()?);
-        let inl_raw = r.u32()?;
-        let discriminator = r.u32()?;
+        let (col, scope, inl_raw, discriminator) = if dflags & DFLAG_COMPACT_LOCS != 0 {
+            (0, WzDebugScope(0), u32::MAX, 0)
+        } else {
+            (r.u32()?, WzDebugScope(r.u32()?), r.u32()?, r.u32()?)
+        };
         dbg.locs.push(DebugSourceLoc {
             file_id,
             line,
@@ -1345,7 +1441,8 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
             discriminator,
         });
     }
-    let n_vars = r.u32()? as usize;
+    let n_vars = r.count(49)?;
+    dbg.vars.reserve_exact(n_vars);
     for _ in 0..n_vars {
         let id = WzDebugVar(r.u32()?);
         let name = r.string()?;
@@ -1372,11 +1469,13 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
             slot: (slot_raw != u32::MAX).then_some(SlotId::new(slot_raw)),
         });
     }
-    let n_vt = r.u32()? as usize;
+    let n_vt = r.count(4)?;
+    dbg.vtable_debug_names.reserve_exact(n_vt);
     for _ in 0..n_vt {
         dbg.vtable_debug_names.push(r.string()?);
     }
-    let n_il = r.u32()? as usize;
+    let n_il = if dflags & DFLAG_OMIT_FLAT_INST_LOCS == 0 { r.count(12)? } else { 0 };
+    dbg.inst_locs.reserve_exact(n_il);
     for _ in 0..n_il {
         dbg.inst_locs.push(DebugInstLoc {
             func: FuncId::new(r.u32()?),
@@ -1384,17 +1483,32 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
             loc: WzDebugLoc(r.u32()?),
         });
     }
-    let n_ilbf = r.u32()? as usize;
-    for fi in 0..n_ilbf {
-        let k = r.u32()? as usize;
-        for ii in 0..k {
+    let n_ilbf = r.count(4)?;
+    let rle = dflags & DFLAG_RLE_INST_LOCS_BY_FUNC != 0;
+    // Each indexed instruction has a WZIR record. Bound expansion across all rows.
+    let mut budget = ir_len;
+    let mut rows = Vec::with_capacity(n_ilbf);
+    for _ in 0..n_ilbf {
+        let n = r.count(if rle { 8 } else { 4 })?;
+        let mut row = Vec::with_capacity(n);
+        for _ in 0..n {
             let loc = WzDebugLoc(r.u32()?);
-            if loc.0 != 0 {
-                dbg.record_inst_loc_indexed(FuncId::from_usize(fi), InstId::from_usize(ii), loc);
+            if rle {
+                let len = r.u32()? as usize;
+                if len == 0 || len > budget {
+                    return Err("invalid WZCM location run".to_owned());
+                }
+                budget -= len;
+                row.resize(row.len() + len, loc);
+            } else {
+                row.push(loc);
             }
         }
+        rows.push(row);
     }
-    let n_vb = r.u32()? as usize;
+    dbg.set_inst_locs_by_func(rows);
+    let n_vb = r.count(39)?;
+    dbg.var_bindings.reserve_exact(n_vb);
     for _ in 0..n_vb {
         let var = WzDebugVar(r.u32()?);
         let func = FuncId::new(r.u32()?);
@@ -1413,7 +1527,7 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
         };
         let is_address = r.u8()? != 0;
         let direct_offset = r.u64()?;
-        let n_ind = r.u32()? as usize;
+        let n_ind = r.count(8)?;
         let mut indirect_offsets = Vec::with_capacity(n_ind);
         for _ in 0..n_ind {
             indirect_offsets.push(r.u64()?);
@@ -1444,6 +1558,38 @@ fn decode_debug_unit_info(r: &mut Reader<'_>) -> Result<DebugUnitInfo, String> {
 mod tests {
     use super::candidate_core_paths_with;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn compact_debug_roundtrip_and_legacy_layout() {
+        use super::*;
+
+        let mut dbg = DebugUnitInfo::new_line_tables_only();
+        dbg.locs.push(DebugSourceLoc {
+            file_id: 2,
+            line: 7,
+            col: 0,
+            scope: WzDebugScope(0),
+            inlined_at: None,
+            discriminator: 0,
+        });
+        for i in [0, 1, 3] {
+            dbg.record_inst_loc(FuncId::new(0), InstId::new(i), WzDebugLoc(1));
+        }
+        let mut compact = Vec::new();
+        let mut legacy = Vec::new();
+        encode_debug_unit_info(&dbg, &mut compact, true);
+        encode_debug_unit_info(&dbg, &mut legacy, false);
+        assert_eq!(legacy[0], 1);
+        assert_eq!(compact[0], 0b11101);
+        let old = decode_debug_unit_info(&mut Reader::new(&legacy), 128).unwrap();
+        let new = decode_debug_unit_info(&mut Reader::new(&compact), 128).unwrap();
+        assert_eq!(old.inst_locs, dbg.inst_locs);
+        assert!(new.inst_locs.is_empty());
+        assert_eq!(new.locs, old.locs);
+        assert_eq!(new.inst_locs_by_func(), dbg.inst_locs_by_func());
+        assert_eq!(old.inst_locs_by_func(), dbg.inst_locs_by_func());
+        assert!(compact.len() < legacy.len());
+    }
 
     #[test]
     fn candidate_core_paths_discovers_userprofile_and_deduplicates() {

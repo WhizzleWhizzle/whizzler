@@ -7,6 +7,8 @@
 
 pub mod args;
 pub mod image;
+#[cfg(unix)]
+mod unlinked;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -464,6 +466,12 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
     let _ = std::fs::remove_file(&own.roots);
     let dir = ImageDir::of(output);
     let statics = line.static_print(real);
+    #[cfg(unix)]
+    let statics = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        unlinked::link_stamp(statics, &line.words)
+    } else {
+        statics
+    };
     let (rlibs, deltas) = survey_rlibs_and_deltas(line);
     // Check whether a matching prior snapshot exists BEFORE SHA-256 hashing every `.rcgu.o`.
     // On cold links (or when statics/rlibs changed), we overlap object hashing with `link_for_real`
@@ -488,16 +496,17 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
         // Nothing stale: a real link keeps the snapshot equal to the executable's baseline.
         return link_cold(voice, real, raw, line, output, &dir, now.statics, now.rlibs, Some(now.objects), Vec::new(), "the executable's own code changed");
     }
-    let too_many = format!("more than {PATCH_OBJECT_LIMIT_COUNT} changed objects");
-    if now.deltas.len() + reworked.len() > PATCH_OBJECT_LIMIT_COUNT {
-        return refuse_patch_link(voice, output, &now.deltas, &too_many);
-    }
-    let roots: Vec<String> = now.deltas.iter().flat_map(|(_, _, r)| r.iter().cloned()).collect();
-    if !now.deltas.is_empty() && roots.is_empty() {
+    if now.deltas.iter().any(|(_, _, roots)| roots.is_empty()) {
         return refuse_patch_link(voice, output, &now.deltas, "a delta names no roots");
     }
+    // Preserve the complete stale list for refusal even if this image omits a library.
+    let (mut objects, roots) = image::library_inputs(output, now.deltas.clone());
     let strays = !reworked.is_empty();
-    let objects: Vec<PathBuf> = now.deltas.iter().map(|(_, obj, _)| obj.clone()).chain(reworked).collect();
+    objects.extend(reworked);
+    if objects.len() > PATCH_OBJECT_LIMIT_COUNT {
+        let too_many = format!("more than {PATCH_OBJECT_LIMIT_COUNT} changed objects");
+        return refuse_patch_link(voice, output, &now.deltas, &too_many);
+    }
     let require_unwind = knob_on(names::GEN_EH) || knob_on(crate::hotedit::SPLICE_HARNESS_ENV)
         || links_rust_test_crate(line);
     match graft(&dir, output, &objects, &roots, require_unwind) {

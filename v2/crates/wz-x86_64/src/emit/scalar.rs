@@ -175,24 +175,23 @@ pub(super) fn emit_scalar_inst(
         // --- Memory, Effective Addresses & Atomics ---
         MKind::Load { size, signed, addr } => emit_load(asm, ctx, inst, *size, *signed, *addr),
         MKind::Store { size, addr } => emit_store(asm, ctx, inst, *size, *addr),
-        MKind::IncMem { size, addr } => {
-            let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
-            asm.inc_rm(*size, GprRm::Mem(mem))?;
+        MKind::IncMem { size, addr } => { asm.inc_rm(*size, GprRm::Mem(resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?))?; Ok(()) }
+        MKind::BitMem { op, size, addr, bit_imm } => {
+            let mem = GprRm::Mem(resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?);
+            match op {
+                BitMemOp::Set => asm.bts_ri(*size, mem, *bit_imm)?,
+                BitMemOp::Reset => asm.btr_ri(*size, mem, *bit_imm)?,
+                BitMemOp::Complement => asm.btc_ri_prefixed(*size, mem, *bit_imm, false, None)?,
+            }
             Ok(())
         }
-        MKind::BitMem {
-            op,
-            size,
-            addr,
-            bit_imm,
-        } => {
+        MKind::AluMem { op, size, addr, imm } => {
             let mem = resolve_vaddr(*addr, ctx.alloc, inst, ctx.frame)?;
-            match op {
-                BitMemOp::Set => asm.bts_ri(*size, GprRm::Mem(mem), *bit_imm)?,
-                BitMemOp::Reset => asm.btr_ri(*size, GprRm::Mem(mem), *bit_imm)?,
-                BitMemOp::Complement => {
-                    asm.btc_ri_prefixed(*size, GprRm::Mem(mem), *bit_imm, false, None)?
-                }
+            let enc_op = map_enc_alu(*op).ok_or_else(|| CodegenError::new(format!("wz-x86_64: invalid AluMem op {op:?}")))?;
+            if let Some(i) = *imm { asm.alu_ri(enc_op, *size, GprRm::Mem(mem), i)?; } else {
+                let src_p = *non_addr_use_pregs(ctx, inst, *addr)?.first().ok_or_else(|| CodegenError::new("wz-x86_64: AluMem missing rhs".to_owned()))?;
+                let src = gpr_of(src_p).ok_or_else(|| CodegenError::new(format!("wz-x86_64: AluMem rhs not GPR: {src_p}")))?;
+                asm.alu_mr(enc_op, *size, mem, src)?;
             }
             Ok(())
         }

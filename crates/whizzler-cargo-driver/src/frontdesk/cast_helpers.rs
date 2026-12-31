@@ -26,6 +26,25 @@ pub(crate) fn ensure_git_optional_locks(env: &mut ConductorEnv) {
     }
 }
 
+/// Both recording paths require the environment names from a successful foreground
+/// seal, even when the set is empty. If spawning fails, keep the same seal and bytes.
+pub(super) fn record_captured(
+    depot: &Depot,
+    plan: &whizzler_depot::CastPlan,
+    lister: &Lister,
+    listing: &super::json_tee::Listing,
+    synchronous: bool,
+    env_names: &std::collections::BTreeSet<String>,
+) -> bool {
+    if !synchronous
+        && depot.spawn_cast_recorder_with_listing(plan, lister, listing.finished, Some(&listing.path)).is_ok()
+    {
+        return true;
+    }
+    let _ = depot.record_cast_with_env_names(plan, &listing.bytes, Some(env_names));
+    false
+}
+
 /// Formats a failed listing command exit with the prioritised stderr excerpt.
 fn format_lister_exit(status: std::process::ExitStatus, stderr: &[u8]) -> String {
     match whizzler_depot::listing_stderr_excerpt(stderr) {

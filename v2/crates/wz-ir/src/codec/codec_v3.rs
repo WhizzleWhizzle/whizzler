@@ -34,7 +34,7 @@ pub(super) fn encode_slots<'a>(
 
 pub(super) fn decode_slots(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[&str],
 ) -> Result<Vec<StackSlot>, CodecError> {
     let slot_count = r.read_count("func.slots", MAX_SLOTS, 3)?;
     let mut slots = Vec::with_capacity(slot_count);
@@ -162,7 +162,7 @@ pub(super) fn encode_aux_asm<'a>(
 
 pub(super) fn decode_aux_asm(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[&str],
 ) -> Result<Vec<AsmData>, CodecError> {
     let asm_count = r.read_count("func.aux_asm", MAX_AUX, 4)?;
     let mut aux_asm = Vec::with_capacity(asm_count);
@@ -499,7 +499,7 @@ pub(super) fn encode_extern_funcs<'a>(
 
 pub(super) fn decode_extern_funcs(
     r: &mut Reader<'_>,
-    strings: &[String],
+    strings: &[&str],
 ) -> Result<Vec<ExternFunc>, CodecError> {
     let ext_count = r.read_count("extern_funcs", MAX_FUNCS, 7)?;
     let mut extern_funcs = Vec::with_capacity(ext_count);

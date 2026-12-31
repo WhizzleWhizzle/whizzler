@@ -4,7 +4,8 @@
   "tolerance_pct": 10.0,
   "macos_arm64": {
     "assembly": {
-      "compile_ms": 42.73,
+      "measured_at": "2026-12-31",
+      "compile_ms": 46.16,
       "max_compile_ms": 53.0,
       "required_checks": 30312,
       "required_simd_kernels": [
@@ -24,20 +25,35 @@
         "wz_find": 557.0,
         "wz_delimiters": 1496.9,
         "wz_min_plus": 6814.9
+      },
+      "llvm_compile_ms": 63.31,
+      "latest_kernel_ns": {
+        "wz_bit_distance": 772.1,
+        "wz_sum": 707.8,
+        "wz_count": 516.9,
+        "wz_digits": 746.0,
+        "wz_find": 541.8,
+        "wz_delimiters": 1471.9,
+        "wz_min_plus": 6650.3
       }
     },
     "bfs_maze": {
-      "median_ms": 56.53,
+      "measured_at": "2026-12-31",
+      "median_ms": 57.42,
       "max_median_ms": 76.0,
-      "min_vs_llvm": 1.4
+      "min_vs_llvm": 1.4,
+      "llvm_median_ms": 107.02
     },
     "levenshtein": {
-      "median_ms": 147.68,
+      "measured_at": "2026-12-31",
+      "median_ms": 145.68,
       "max_median_ms": 182.0,
-      "min_vs_llvm": 2.4
+      "min_vs_llvm": 2.4,
+      "llvm_median_ms": 432.53
     },
     "helix_cold_release": {
-      "elapsed_s": 29.11,
+      "measured_at": "2026-12-31",
+      "elapsed_s": 32.949,
       "max_elapsed_s": 38.0,
       "max_llvm_fallbacks": 0
     },
@@ -119,6 +135,24 @@
           "llvm_fallbacks": 0
         }
       }
+    },
+    "paired200": {
+      "measured_at": "2026-12-31",
+      "whizzler_ms": 49.564,
+      "llvm_ms": 68.985,
+      "blood_ms": 71.952,
+      "wins_vs_llvm": 189,
+      "wins_vs_blood": 194,
+      "checks": 200
+    },
+    "systems100": {
+      "measured_at": "2026-12-31",
+      "whizzler_ms": 4.539,
+      "llvm_ms": 4.697,
+      "wins_vs_llvm": 73,
+      "seed_group_sweeps": 62,
+      "geomean_speedup": 1.131,
+      "checks": 900
     }
   }
 }
