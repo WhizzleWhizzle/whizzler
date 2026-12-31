@@ -8,6 +8,7 @@ mod cast_helpers;
 mod check_fast;
 pub mod config_layers;
 pub mod install_fast;
+mod json_tee;
 mod mtime_guard;
 pub mod plan;
 pub mod retry;
@@ -1303,6 +1304,7 @@ impl BuildErrand<'_> {
         let mut early_cast_planned = false;
         let mut early_cast_env: Option<Vec<(OsString, OsString)>> = None;
         let mut replay_env_path: Option<Option<OsString>> = None;
+        let mut deferred_ccache_cast = false;
         if cast_eligible
             && replay_enabled
             && let Some(depot) = &plan.depot
@@ -1333,10 +1335,10 @@ impl BuildErrand<'_> {
             cast = depot.plan_cast(&request);
             clock_frontend_phase("cast-plan", cast_plan_us);
             early_cast_planned = true;
-            if let Some(found) = cast
-                .as_ref()
-                .filter(|c| (c.holds_record() || c.holds_noop_seal()) && !c.record_watches_ccache())
-            {
+            // A foreground seal may be present before the detached record. In either
+            // case verify ccache watches against the final environment before waiting for hot state.
+            deferred_ccache_cast = cast.as_ref().is_some_and(|c| c.record_watches_ccache() || c.seal_watches_ccache());
+            if let Some(found) = cast.as_ref().filter(|c| !deferred_ccache_cast && (c.holds_record() || c.holds_noop_seal())) {
                 let cast_restore_us = crate::session::epoch_micros();
                 let outcome = depot.try_cast(found, started, quiet);
                 clock_frontend_phase("cast-restore", cast_restore_us);
@@ -1455,9 +1457,6 @@ impl BuildErrand<'_> {
         // post-nativecc cast re-plan: on a hit, return immediately.
         // Skip early attempt if a deferred ccache-watching whole-tree cast is pending or if the
         // recorded hot state watches `CCACHE_*` variables (which `nativecc::prepare` sets later).
-        let deferred_ccache_cast = cast
-            .as_ref()
-            .is_some_and(|c| c.holds_record() && c.record_watches_ccache());
         let early_hot_ready = fast_edit_eligible
             && !cold
             && !deferred_ccache_cast
@@ -1734,11 +1733,13 @@ impl BuildErrand<'_> {
         }
         let mut ledger = RetryLedger::default();
         let mut warned: Vec<String> = Vec::new();
-        let (mut code, records) = loop {
+        let capture_listing = (fast_edit_eligible || cast.is_some())
+            && json_tee::compile_only(&plan.subcommand, &plan.cargo_words);
+        let (mut code, records, capture) = loop {
             // A retry may have changed setup_print since the previous attempt.
             if let Err(e) = sync_shelf_config_id(&plan.shelf, &shelf_cfg_id) {
                 voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
-                break (RunCode::FAILED, Vec::new());
+                break (RunCode::FAILED, Vec::new(), json_tee::Capture::Skipped);
             }
             if let Some(events) = &events {
                 let _ = std::fs::write(events, b"");
@@ -1749,14 +1750,14 @@ impl BuildErrand<'_> {
             if let Some(log) = &hot_units_log {
                 let _ = std::fs::write(log, b"");
             }
-            let code = hand_to_cargo(ctx, &plan.cargo, &plan.cargo_words, &plan.env);
+            let (code, capture) = json_tee::run(ctx, &plan, &tmp, capture_listing);
             let records = events.as_deref().map(read_journal).unwrap_or_default();
             if code == RunCode::OK || code == RunCode::TOOL_MISSING || InterruptGuard::was_broken_off() {
-                break (code, records);
+                break (code, records, capture);
             }
             let fail_closed = knobs.strict || v2 || knobs.fallback.forbids_all();
             if fail_closed && !failed_crates(&records).is_empty() {
-                break (RunCode::FAILED, records);
+                break (RunCode::FAILED, records, capture);
             }
             let dropped = delta_dropped.as_deref().is_some_and(Path::exists);
             let Some(cause) = next_retry(&records, dropped, &ledger, fail_closed) else {
@@ -1764,7 +1765,7 @@ impl BuildErrand<'_> {
                 if ledger.attempts >= RETRY_LIMIT_COUNT && next_retry(&records, dropped, &fresh, fail_closed).is_some() {
                     voice.say_error(&lines::retries_exhausted(RETRY_LIMIT_COUNT));
                 }
-                break (code, records);
+                break (code, records, capture);
             };
             note_retry(&mut ledger, &cause);
             let attempt = ledger.attempts;
@@ -1931,11 +1932,9 @@ impl BuildErrand<'_> {
         let cast_recorder_spawned = if code == RunCode::OK
             && let (Some(depot), Some(found)) = (&plan.depot, &cast)
         {
-            upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, voice)
+            upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, &capture)
         } else {
-            if let Some(cue) = hot_cue_post {
-                crate::hotedit::note_build_async(ctx, &plan, &cue);
-            }
+            upkeep::finish_hot_build(ctx, &plan, hot_cue_post, &capture);
             false
         };
         if code == RunCode::OK && cold && !release {

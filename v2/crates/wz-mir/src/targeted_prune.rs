@@ -256,20 +256,119 @@ pub(crate) fn file_has_cross_file_pruning_lint_attr(
     src: &str,
     is_dirty_or_ancestor: bool,
 ) -> Option<&'static str> {
+    match scan_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor) {
+        CrossFileLintScan::Clean => None,
+        CrossFileLintScan::UntouchedPrivateFieldExpectDeadCode => Some("expect"),
+        CrossFileLintScan::Blocked(lint) => Some(lint),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrossFileLintScan {
+    Clean,
+    UntouchedPrivateFieldExpectDeadCode,
+    Blocked(&'static str),
+}
+
+// Require a complete top-level record header. In particular, a keyword inside
+// a macro argument or a function signature cannot introduce a field list.
+fn record_header(src: &str, header: &[Tok]) -> bool {
+    let mut i = 0;
+    if header.first().is_some_and(|t| t.is_kw(src, "pub")) {
+        i += 1;
+        if header.get(i).is_some_and(|t| t.is_punct(src, "(")) {
+            let Some(end) = find_matching_delim(src, header, i, "(", ")") else { return false };
+            i = end + 1;
+        }
+    }
+    let [kind, name, rest @ ..] = &header[i..] else { return false };
+    (kind.is_kw(src, "struct") || kind.is_kw(src, "union"))
+        && matches!(name.kind, TokKind::Ident | TokKind::RawIdent)
+        && (rest.is_empty() || (rest[0].is_punct(src, "<") && rest.last().unwrap().is_punct(src, ">")))
+}
+
+fn private_field_expect(src: &str, tokens: &[Tok], inner: &[Tok], close: usize) -> bool {
+    let [attr, open, lint, args @ .., end] = inner else { return false };
+    if !attr.is_kw(src, "expect") || !open.is_punct(src, "(")
+        || !lint.is_kw(src, "dead_code") || !end.is_punct(src, ")")
+    {
+        return false;
+    }
+    match args {
+        [] => {}
+        [comma, reason, eq, value] if comma.is_punct(src, ",") && reason.is_kw(src, "reason")
+            && eq.is_punct(src, "=") && value.kind == TokKind::Literal
+            && value.text(src).starts_with('"') && value.text(src).ends_with('"') => {}
+        _ => return false,
+    }
+    let mut j = close + 1;
+    while tokens.get(j).is_some_and(|t| t.is_punct(src, "#"))
+        && tokens.get(j + 1).is_some_and(|t| t.is_punct(src, "["))
+    {
+        let Some(end) = find_matching_delim(src, tokens, j + 1, "[", "]") else { return false };
+        j = end + 1;
+    }
+    matches!(&tokens[j..], [name, colon, ..]
+        if matches!(name.kind, TokKind::Ident | TokKind::RawIdent)
+            && !name.is_kw(src, "pub") && colon.is_punct(src, ":"))
+}
+
+pub(crate) fn scan_cross_file_pruning_lint_attr(
+    src: &str,
+    is_dirty_or_ancestor: bool,
+) -> CrossFileLintScan {
+    let mut result = CrossFileLintScan::Clean;
+    let mut item_start = 0;
+    let mut outer_groups = 0usize;
+    let mut field_start = None;
+    let mut delim_stack: Vec<u8> = Vec::new();
+    let mut angles = 0usize;
     let tokens = lex_tokens(src);
     let mut brace_depth = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i];
         if tok.is_punct(src, "{") {
+            if brace_depth == 0 {
+                field_start = (!is_dirty_or_ancestor && outer_groups == 0
+                    && record_header(src, &tokens[item_start..i]))
+                    .then_some(i + 1);
+                delim_stack.clear();
+                angles = 0;
+            }
             brace_depth += 1;
             i += 1;
             continue;
         }
         if tok.is_punct(src, "}") {
             brace_depth = brace_depth.saturating_sub(1);
+            if brace_depth == 0 {
+                item_start = i + 1;
+                field_start = None;
+                delim_stack.clear();
+                angles = 0;
+            }
             i += 1;
             continue;
+        }
+        if brace_depth == 0 && tok.kind == TokKind::Punct {
+            match tok.text(src) {
+                "(" | "[" => outer_groups += 1,
+                ")" | "]" => outer_groups = outer_groups.saturating_sub(1),
+                ";" if outer_groups == 0 => item_start = i + 1,
+                _ => {}
+            }
+        } else if brace_depth == 1 && field_start.is_some() && tok.kind == TokKind::Punct {
+            match tok.text(src) {
+                "(" => delim_stack.push(b'('),
+                "[" => delim_stack.push(b'['),
+                ")" if delim_stack.pop() != Some(b'(') => field_start = None,
+                "]" if delim_stack.pop() != Some(b'[') => field_start = None,
+                "<" if delim_stack.is_empty() => angles += 1,
+                ">" if delim_stack.is_empty() => angles = angles.saturating_sub(1),
+                "," if delim_stack.is_empty() && angles == 0 => field_start = Some(i + 1),
+                _ => {}
+            }
         }
         if tok.is_punct(src, "#") {
             let is_inner = tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "!"));
@@ -277,14 +376,23 @@ pub(crate) fn file_has_cross_file_pruning_lint_attr(
             if tokens.get(bracket).is_some_and(|t| t.is_punct(src, "["))
                 && let Some(close) = find_matching_delim(src, &tokens, bracket, "[", "]")
             {
-                if let Some(hit) = scan_lint_attr_tokens(src, &tokens[bracket + 1..close], true) {
-                    if is_inner
+                let inner = &tokens[bracket + 1..close];
+                let on_field = brace_depth == 1 && field_start == Some(i) && !is_inner;
+                if let Some(hit) = scan_lint_attr_tokens(src, inner, true) {
+                    if on_field && hit == "expect" && private_field_expect(src, &tokens, inner, close) {
+                        result = CrossFileLintScan::UntouchedPrivateFieldExpectDeadCode;
+                    } else if is_inner
                         || is_dirty_or_ancestor
                         || brace_depth > 0
                         || !outer_attr_on_private_local_item(src, &tokens, close)
                     {
-                        return Some(hit);
+                        return CrossFileLintScan::Blocked(hit);
                     }
+                }
+                if on_field {
+                    field_start = Some(close + 1);
+                } else if brace_depth == 0 && item_start == i {
+                    item_start = close + 1;
                 }
                 i = close + 1;
                 continue;
@@ -292,7 +400,7 @@ pub(crate) fn file_has_cross_file_pruning_lint_attr(
         }
         i += 1;
     }
-    None
+    result
 }
 
 /// Header-less untouched-body pruning for `after_expansion` targeted check & fast delta:
@@ -669,6 +777,39 @@ mod tests {
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![cfg_attr(not(test), deny(warnings))]\n"), Some("warnings"));
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![forbid(unsafe_code)]\n// #![deny(dead_code)]\n"), None);
         assert_eq!(crate_root_has_pruning_sensitive_deny("#![deny(clippy::dead_code)]\n"), None);
+    }
+
+    #[test]
+    fn only_untouched_private_record_fields_can_defer_dead_code() {
+        use CrossFileLintScan::*;
+        for src in [
+            r#"pub(crate) struct Host { pub id: i32, #[cfg(windows)] #[expect(dead_code, reason = "held")] #[doc = "guard"] job: Job }"#,
+            "struct S<T> { #[expect(dead_code)] x: T }",
+            "union U { #[expect(dead_code)] #[cfg(unix)] x: i32 }",
+        ] {
+            assert_eq!(scan_cross_file_pruning_lint_attr(src, false), UntouchedPrivateFieldExpectDeadCode);
+            assert_eq!(scan_cross_file_pruning_lint_attr(src, true), Blocked("expect"));
+            assert_eq!(file_has_cross_file_pruning_lint_attr(src, false), Some("expect"));
+        }
+        for src in [
+            "struct S { #[expect(dead_code)] pub x: i32 }",
+            "struct S { #[expect(dead_code)] #[cfg(unix)] pub(crate) x: i32 }",
+            "enum E { #[expect(dead_code)] V }",
+            "enum E { V { #[expect(dead_code)] x: i32 } }",
+            "struct S { #[expect(unused_imports)] x: i32 }",
+            "struct S { #[expect(dead_code, unused)] x: i32 }",
+            "struct S { #[cfg_attr(unix, expect(dead_code))] x: i32 }",
+            "struct S { #[expect(dead_code)] x: i32, #[expect(dead_code)] pub y: i32 }",
+            "mod m { struct S { #[expect(dead_code)] x: i32 } }",
+            "fn f() { #[expect(dead_code)] x: i32 }",
+            "m!(struct S { #[expect(dead_code)] x: i32 });",
+            "m!(x; struct S { #[expect(dead_code)] x: i32 });",
+            "struct S { f: fn(#[expect(dead_code)] x: i32) }",
+            "struct S { f: m!(>, #[expect(dead_code)] x: i32) }",
+            "struct S { f: m!([)], #[expect(dead_code)] x: i32) }",
+        ] {
+            assert_eq!(scan_cross_file_pruning_lint_attr(src, false), Blocked("expect"), "{src}");
+        }
     }
 
     #[test]

@@ -180,13 +180,20 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
     }
     let ram_cache_mb = read_ram_cache_mb(&shaped.env);
     let force_vault = std::env::var_os("WHIZZLER_FORCE_PRUNE_VAULT").is_some_and(|v| v == "1");
+    let changed_files = if ask.changed_files.is_empty() && ask.prune_untouched {
+        crate::hotedit::rlib_changed_files_for_prune(ask, &shaped)
+    } else {
+        ask.changed_files.to_vec()
+    };
     let order = CrewOrder {
         cwd: ask.cwd.to_path_buf(),
         args: shaped.args,
         env: crew_env(&shaped.env),
         delta_rlib: shaped.delta_rlib.clone(),
-        changed_files: ask.changed_files.to_vec(),
-        prune_untouched: ask.prune_untouched && (!ask.changed_files.is_empty() || force_vault),
+        // Cargo still needs a complete compile on a pruned rlib miss.
+        delta_only: false,
+        prune_untouched: ask.prune_untouched && (!changed_files.is_empty() || force_vault),
+        changed_files,
         ram_cache_mb,
         ..CrewOrder::default()
     };

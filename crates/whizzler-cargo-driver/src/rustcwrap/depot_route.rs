@@ -14,7 +14,7 @@ use crate::envplan::names;
 use crate::keys::flagfiles::{files_in_value, option_value, takes_value};
 use crate::keys::{unit_ident, variant_key, write_keylog, Keyer, UNIT_TAG};
 use crate::rustcwrap::depinfo::{escape_env_value, read_depinfo, TEMPLATE_MARK};
-use crate::rustcwrap::wzid::artifact_identity;
+use crate::rustcwrap::wzid::{artifact_identity, read_wzid, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::RunDirLayout;
 use crate::toolfacts::cargo_layout::canonical_clean;
@@ -391,7 +391,7 @@ fn clippy_config(job: &UnitJob<'_>) -> Option<PathBuf> {
     }
 }
 
-fn is_rlib_or_rmeta(path: &Path) -> bool {
+pub(super) fn is_rlib_or_rmeta(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("rmeta") || e.eq_ignore_ascii_case("rlib"))
@@ -400,11 +400,8 @@ fn is_rlib_or_rmeta(path: &Path) -> bool {
 /// Resolves an `--extern` artifact's identity. For an `.rlib` whose valid `.wzid` came
 /// from async shelving without `iface`, inherits `iface` from the sibling `.rmeta.wzid`
 /// only when both `.wzid` stamps match disk and share the exact same complete `unit` ID.
-fn extern_artifact_identity(
-    abs: &Path,
-    probe_rmeta_iface: bool,
-) -> Option<crate::rustcwrap::wzid::WzidStamp> {
-    let mut id = artifact_identity(abs)?;
+pub(super) fn extern_record(abs: &Path, probe_rmeta_iface: bool) -> Option<WzidStamp> {
+    let mut id = read_wzid(abs)?;
     if probe_rmeta_iface
         && id.iface.is_none()
         && id.complete
@@ -412,7 +409,7 @@ fn extern_artifact_identity(
         && abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
     {
         let sibling_rmeta = abs.with_extension("rmeta");
-        if let Some(rmeta_id) = crate::rustcwrap::wzid::read_wzid(&sibling_rmeta)
+        if let Some(rmeta_id) = read_wzid(&sibling_rmeta)
             && rmeta_id.complete
             && rmeta_id.unit == Some(unit)
             && rmeta_id.iface.is_some()
@@ -442,6 +439,8 @@ fn dev_cutoff_unit_shape(job: &UnitJob<'_>) -> bool {
     {
         return false;
     }
+    // Debug `-O0` units are hard-excluded from `WHIZZLER_PGO` (`resolve_unit_pgo` stays `Off`),
+    // so only explicit rustc `-C profile-*` flags disable early-cutoff keying.
     !(line.has_knob("prefer-dynamic")
         || job.dress.flags.iter().any(|f| f == "-Cprefer-dynamic")
         || line.has_knob("profile-generate")
@@ -449,12 +448,7 @@ fn dev_cutoff_unit_shape(job: &UnitJob<'_>) -> bool {
         || line.has_knob("profile-sample-use")
         || line.has_unstable("metadata-crate-hash")
         || line.has_unstable("always-encode-mir")
-        || line.has_unstable("hint-mostly-unused")
-        || job
-            .base_env
-            .text(names::PGO)
-            .and_then(wz_runtime::WzPgoMode::parse)
-            .is_some_and(|m| m != wz_runtime::WzPgoMode::Off))
+        || line.has_unstable("hint-mostly-unused"))
 }
 
 /// True when a non-linking dev `-O0` library unit is eligible for `extern-iface` keying.
@@ -465,8 +459,8 @@ pub fn dev_cutoff_keying_eligible(job: &UnitJob<'_>) -> bool {
 }
 
 /// True when a warm `-O0` non-linking dev library crate carrying `-C incremental=...` should
-/// promote from `UnitRoute::Direct` to `UnitRoute::Depot` because every `.rmeta`/`.rlib`
-/// `--extern` dependency carries a valid `iface` digest in `.wzid`.
+/// promote from `UnitRoute::Direct` to `UnitRoute::Depot`. One validated interface
+/// suffices. Avoid hashing unrelated archives just to decide whether to look up.
 pub fn can_promote_incremental_to_depot(job: &UnitJob<'_>) -> bool {
     if !job.line.incremental()
         || !dev_cutoff_keying_eligible(job)
@@ -475,19 +469,11 @@ pub fn can_promote_incremental_to_depot(job: &UnitJob<'_>) -> bool {
     {
         return false;
     }
-    let mut has_rlib_or_rmeta = false;
-    for (_, path) in &job.line.externs {
-        let Some(path) = path else { continue };
-        let abs = job.cwd.join(path);
-        if !is_rlib_or_rmeta(&abs) {
-            continue;
-        }
-        has_rlib_or_rmeta = true;
-        if !extern_artifact_identity(&abs, true).is_some_and(|id| id.iface.is_some()) {
-            return false;
-        }
-    }
-    has_rlib_or_rmeta
+    job.line.externs.iter().any(|(_, path)| {
+        path.as_deref().is_some_and(|p| {
+            is_rlib_or_rmeta(p) && extern_record(&job.cwd.join(p), true).is_some_and(|id| id.iface.is_some())
+        })
+    })
 }
 
 /// Builds the level-1 key, or says why the unit is uncacheable.
@@ -516,7 +502,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
     keyer.field("cwd", t.apply(text_of(&job.cwd)?));
 
     let words = &line.words;
-    let skip_incremental = dev_cutoff_keying_eligible(job);
+    let dev_cutoff = dev_cutoff_keying_eligible(job);
     let mut prev_was_option = false;
     let mut i = 0;
     while i < words.len() {
@@ -531,7 +517,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
             prev_was_option = false;
             continue;
         }
-        if skip_incremental {
+        if dev_cutoff {
             if word.starts_with("-Cincremental=") || word.starts_with("--codegen=incremental=") {
                 prev_was_option = false;
                 continue;
@@ -562,45 +548,21 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
 
     let mut complete = true;
     let linking = line.links_artifact();
-    let probe_rmeta_iface = !linking && skip_incremental;
-    let mut resolved_externs = Vec::with_capacity(line.externs.len());
-    let mut has_rlib_or_rmeta = false;
-    let mut all_rlib_or_rmeta_have_iface = true;
     for (name, path) in &line.externs {
-        let Some(path) = path else {
-            resolved_externs.push((name.as_str(), None));
-            continue;
-        };
-        let abs = job.cwd.join(path);
-        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
-        let id = extern_artifact_identity(&abs, probe_rmeta_iface)
-            .ok_or_else(|| format!("cannot read dependency {}", abs.display()))?;
-        if is_rlib_or_rmeta(&abs) {
-            has_rlib_or_rmeta = true;
-            if id.iface.is_none() {
-                all_rlib_or_rmeta_have_iface = false;
-            }
-        }
-        resolved_externs.push((name.as_str(), Some((abs, leaf, id))));
-    }
-    let use_extern_iface =
-        !linking && skip_incremental && has_rlib_or_rmeta && all_rlib_or_rmeta_have_iface;
-    for (name, info) in resolved_externs {
         keyer.field("extern", name);
-        let Some((abs, leaf, id)) = info else { continue };
-        keyer.field("extern-leaf", &leaf);
+        let Some(path) = path else { continue };
+        let abs = job.cwd.join(path);
+        let leaf = abs.file_name().unwrap_or_default().to_string_lossy();
+        keyer.field("extern-leaf", leaf.as_bytes());
+        let id = extern_record(&abs, dev_cutoff)
+            .or_else(|| artifact_identity(&abs))
+            .ok_or_else(|| format!("cannot read dependency {}", abs.display()))?;
         let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
-        if use_extern_iface
-            && is_rlib_or_rmeta(&abs)
-            && let Some(iface) = id.iface
-        {
+        if dev_cutoff && is_rlib_or_rmeta(&abs) && let Some(iface) = id.iface {
             keyer.field("extern-iface", iface.as_str());
-        } else if !linking && is_rmeta {
-            // Non-linking crate reading `.rmeta` only: Cargo pipelining may start this unit
-            // before upstream writes `<name>.rmeta.wzid`, so key the level-1 lookup on the
-            // exact `.rmeta` content SHA (cached in `.wzid` once written). Downstream link
-            // identity is resolved separately in `resolve_link_unit` using every extern's
-            // complete `unit` ID so transitive linking crates never observe stale upstream rlibs.
+        } else if dev_cutoff || (!linking && is_rmeta) {
+            // A provisional ID, an absent ID and a complete ID must agree on the
+            // fallback key. Resolve transitive units separately at publication.
             keyer.field("extern-sha", id.sha.as_str());
         } else if id.complete
             && let Some(unit) = id.unit
@@ -1032,12 +994,8 @@ pub fn unit_identity(key: &UnitKey, variant: &VariantFacts) -> HexKey {
 /// Resolves the transitive `(unit_id, complete)` identity written into `<output>.wzid`
 /// for downstream linking crates.
 ///
-/// Non-linking units key their own `.rmeta` externs by content SHA (for Cargo pipelining),
-/// so their `key.primary` intentionally ignores upstream codegen/link-only changes that do
-/// not alter `.rmeta` bytes. Folding every `.rmeta` extern's complete upstream `unit` ID
-/// here guarantees that any downstream linking crate (`C -> B -> A`) invalidates whenever
-/// `A`'s link-time unit changes, and fails closed `(None, false)` if any upstream `.wzid`
-/// is missing or incomplete.
+/// Content-only and interface-only keys omit upstream link identities. Fold
+/// every such dependency back in here, failing closed on provisional IDs.
 pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey) -> (Option<HexKey>, bool) {
     if !key.complete {
         return (None, false);
@@ -1046,22 +1004,18 @@ pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey)
     if job.line.links_artifact() {
         return (Some(base), true);
     }
-    let fold_rlib_units = dev_cutoff_keying_eligible(job);
+    let dev_cutoff = dev_cutoff_keying_eligible(job);
     let mut dep_units = Vec::new();
     for (name, path) in &job.line.externs {
         let Some(path) = path else { continue };
         let abs = job.cwd.join(path);
         let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
-        let is_rlib = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"));
-        if !is_rmeta && !(fold_rlib_units && is_rlib) {
+        if !is_rmeta && !dev_cutoff {
             continue;
         }
-        let Some(id) = extern_artifact_identity(&abs, fold_rlib_units) else {
+        let Some(id) = extern_record(&abs, dev_cutoff) else {
             return (None, false);
         };
-        if !is_rmeta && id.iface.is_none() {
-            continue;
-        }
         if !id.complete {
             return (None, false);
         }

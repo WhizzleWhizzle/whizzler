@@ -1,14 +1,16 @@
 //! Verified content-hashed no-op seal (`<shelf>/.wz-noop-seal`), `--target-dir`
 //! extraction, and dirty-worktree ancestor seeding helpers for whole-tree casts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use wz_runtime::conductor::sha256::Sha256;
+
 use crate::fsguard::{
-    has_quiesced, open_regular_unfollowed, read_capped, set_mtime_unfollowed, swap_in_owner_note,
-    InodeStamp,
+    open_regular_unfollowed, read_capped, regular_stamp_of_file, set_mtime_unfollowed, stamp_has_quiesced,
+    swap_in_owner_note, InodeStamp,
 };
 use crate::hexkey::HexKey;
 use crate::layout::Depot;
@@ -17,7 +19,7 @@ use super::codec::{artifact_rel_is_safe, CastRecord, SeenInput, SeenPrint};
 use super::gitdir::tracked_paths;
 use super::inputs::{
     env_inputs, frozen_prefixes, gather_check_outputs_and_env, gather_seen_with_seeds, print_of, seen_path,
-    SeenScope,
+    SeenScope, StatSeed,
 };
 use super::{
     env_of, CaptureScene, CastPlan, HEAD_MARK_LEAF, NOOP_SEAL_FORMAT, NOOP_SEAL_LEAF,
@@ -53,7 +55,7 @@ pub(super) fn target_dir_from_words(cargo_words: &[OsString]) -> Option<OsString
 
 /// Non-regular watched input stored inside [`NoopSeal`] so directory listings, missing
 /// files (negative watches), and symlinks are strictly verified on no-op seal hits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SealedWatch {
     Dir { path: String, key: HexKey },
     Missing { path: String },
@@ -71,9 +73,11 @@ pub(super) enum SealedWatch {
 pub(super) struct NoopSeal {
     pub(super) bound: HexKey,
     pub(super) head: String,
+    pub(super) tree: String,
     pub(super) subcommand: String,
     pub(super) artifacts: usize,
     pub(super) outputs: Vec<(String, InodeStamp)>,
+    seen_digest: HexKey,
     pub(super) inputs: Vec<(String, HexKey, InodeStamp)>,
     pub(super) watches: Vec<SealedWatch>,
     pub(super) env: Vec<(String, Option<String>)>,
@@ -114,19 +118,22 @@ impl NoopSeal {
             .iter()
             .map(|(k, v)| serde_json::json!([k, v]))
             .collect();
-        serde_json::json!({
+        let mut doc = serde_json::json!({
             "wz_noop_seal": NOOP_SEAL_FORMAT,
             "bound": self.bound.as_str(),
             "head": self.head,
             "subcommand": self.subcommand,
             "artifacts": self.artifacts,
             "outputs": outputs,
+            "seen_digest": self.seen_digest.as_str(),
             "inputs": inputs,
             "watches": watches,
             "env": env,
-        })
-        .to_string()
-        .into_bytes()
+        });
+        if !self.tree.is_empty() {
+            doc["tree"] = serde_json::Value::String(self.tree.clone());
+        }
+        doc.to_string().into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -182,16 +189,35 @@ impl NoopSeal {
             };
             env.push((k, v));
         }
+        let tree = doc.get("tree").map_or(Some(""), serde_json::Value::as_str)?;
+        if !tree.is_empty() && !super::codec::is_tree_id(tree) {
+            return None;
+        }
         Some(NoopSeal {
             bound: HexKey::parse(doc.get("bound")?.as_str()?)?,
             head: doc.get("head")?.as_str()?.to_string(),
+            tree: tree.to_owned(),
             subcommand: doc.get("subcommand")?.as_str()?.to_string(),
             artifacts: doc.get("artifacts")?.as_u64()? as usize,
             outputs,
+            seen_digest: HexKey::parse(doc.get("seen_digest")?.as_str()?)?,
             inputs,
             watches,
             env,
         })
+    }
+
+    fn matches_scene(&self, scene: &CaptureScene) -> bool {
+        self.bound == scene.bound && self.head == scene.head && self.subcommand == scene.subcommand
+    }
+
+    // Tracked files and links can be present in addition to the recorder's inputs.
+    fn covers_inputs(&self, inputs: &SealInputs) -> bool {
+        let files: HashMap<_, _> = self.inputs.iter().map(|(path, key, _)| (Path::new(path), key)).collect();
+        let watches: HashSet<_> = self.watches.iter().collect();
+        inputs.files.iter().all(|(path, key)| {
+            key.as_ref().is_some_and(|key| files.get(path.as_path()).copied() == Some(key))
+        }) && inputs.watches.iter().all(|watch| watches.contains(watch))
     }
 }
 
@@ -200,6 +226,18 @@ pub(super) fn read_noop_seal(shelf: &Path) -> Option<NoopSeal> {
     let (mut file, _meta) = open_regular_unfollowed(&path).ok()?;
     let bytes = read_capped(&mut file, NOOP_SEAL_LIMIT_BYTES).ok()?;
     NoopSeal::decode(&bytes)
+}
+
+pub(super) fn sealed_tree(shelf: &Path, bound: &HexKey, head: &str) -> Option<String> {
+    let seal = read_noop_seal(shelf)?;
+    (seal.bound == *bound && seal.head == head && !seal.tree.is_empty()).then_some(seal.tree)
+}
+
+pub(super) fn seal_matches_record_watches(scene: &CaptureScene, record: &CastRecord) -> bool {
+    let Some(seal) = read_noop_seal(&scene.shelf) else { return false };
+    seal.matches_scene(scene)
+        && classify_seen_inputs(&scene.checkout_top, &record.seen, &record.external)
+            .is_some_and(|inputs| seal.seen_digest == inputs.digest() && seal.covers_inputs(&inputs))
 }
 
 fn stamp_regular_file(path: &Path) -> Option<InodeStamp> {
@@ -217,6 +255,74 @@ fn stamp_regular_file(path: &Path) -> Option<InodeStamp> {
     }
 }
 
+struct SealInputs {
+    files: BTreeMap<PathBuf, Option<HexKey>>,
+    watches: Vec<SealedWatch>,
+}
+
+impl SealInputs {
+    // Bind the exact recorder inputs before tracked files and links augment the seal.
+    fn digest(&self) -> HexKey {
+        let mut hash = Sha256::new();
+        hash.field("whizzler-noop-seen/k1");
+        for (path, key) in &self.files {
+            hash.field("file");
+            hash.field(path.as_os_str().as_encoded_bytes());
+            // The empty field denotes None. A present key always has 64 digits.
+            hash.field(key.as_ref().map_or("", HexKey::as_str));
+        }
+        let mut watches: Vec<_> = self.watches.iter().map(|watch| match watch {
+            SealedWatch::Dir { path, key } => (path, "dir", key.as_str()),
+            SealedWatch::Missing { path } => (path, "missing", ""),
+            SealedWatch::Link { path, target } => (path, "link", target.as_str()),
+        }).collect();
+        watches.sort_unstable();
+        for (path, kind, payload) in watches {
+            hash.field(kind);
+            hash.field(path);
+            hash.field(payload);
+        }
+        HexKey::from_digest(&hash.finish())
+    }
+}
+
+// Keep the path order deterministic even when the last chunk finishes first.
+fn map_inputs<T: Sync, R: Send>(
+    inputs: &[T],
+    visit: impl Fn(&T) -> Option<R> + Sync,
+) -> Option<Vec<R>> {
+    let run = |chunk: &[T]| chunk.iter().map(&visit).collect::<Option<Vec<_>>>();
+    let workers = if inputs.len() >= 16 {
+        std::thread::available_parallelism().map_or(1, usize::from).min(inputs.len())
+    } else {
+        1
+    };
+    if workers == 1 {
+        return run(inputs);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers);
+        for chunk in inputs.chunks(inputs.len().div_ceil(workers)) {
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || run(chunk)).ok()?);
+        }
+        let mut rows = Vec::with_capacity(inputs.len());
+        for job in jobs {
+            rows.extend(job.join().ok()??);
+        }
+        Some(rows)
+    })
+}
+
+// Bind the digest to the file we statted, including across a concurrent replacement.
+fn stable_digest(path: &Path, stamp: InodeStamp) -> Option<HexKey> {
+    let (mut file, meta) = open_regular_unfollowed(path).ok()?;
+    if regular_stamp_of_file(&file, &meta)? != stamp {
+        return None;
+    }
+    let (sha, len) = crate::hexkey::digest_reader(&mut file).ok()?;
+    (len == stamp.len && stamp_regular_file(path)? == stamp).then_some(sha)
+}
+
 /// Strictly builds and writes `<shelf>/.wz-noop-seal`. Fails closed (removing any stale
 /// seal and returning `false`) if:
 /// - `output_rels` is empty or contains any unsafe/missing/non-regular path
@@ -224,34 +330,46 @@ fn stamp_regular_file(path: &Path) -> Option<InodeStamp> {
 /// - any tracked or extra regular input is non-UTF-8, missing, a symlink, or unreadable
 /// - any non-regular watch has a non-UTF-8 path.
 #[allow(clippy::too_many_arguments)]
-fn write_noop_seal_strict(
+fn write_noop_seal_strict<'a>(
     shelf: &Path,
     checkout_top: &Path,
     bound: HexKey,
     head: &str,
+    tree: &str,
     subcommand: &str,
-    output_rels: &[String],
-    extra_files: &[PathBuf],
-    watches: Vec<SealedWatch>,
+    output_rels: impl Iterator<Item = (&'a str, Option<HexKey>)>,
+    mut extra: SealInputs,
+    seeds: &[StatSeed],
     env_checks: &[(String, Option<String>)],
+    finished: Option<SystemTime>,
 ) -> bool {
     let seal_path = shelf.join(NOOP_SEAL_LEAF);
     let fail_closed = || {
         let _ = std::fs::remove_file(&seal_path);
         false
     };
-    if output_rels.is_empty() || subcommand.is_empty() {
+    if subcommand.is_empty() {
         return fail_closed();
     }
-    let mut outputs = Vec::with_capacity(output_rels.len());
-    for rel in output_rels {
+    let cutoff = finished.and_then(super::system_time_to_ns);
+    let changed = |stamp: &InodeStamp| cutoff.is_some_and(|ns| stamp.mtime_ns >= ns || stamp.ctime_ns >= ns);
+    let mut outputs = Vec::with_capacity(output_rels.size_hint().0);
+    for (rel, expected) in output_rels {
         if !artifact_rel_is_safe(rel) {
             return fail_closed();
         }
-        let Some(stamp) = stamp_regular_file(&shelf.join(rel)) else {
+        let path = shelf.join(rel);
+        let Some(stamp) = stamp_regular_file(&path) else {
             return fail_closed();
         };
-        outputs.push((rel.clone(), stamp));
+        // A restore or recorder rewrite must seal the very stamp whose content matched the stored object.
+        if changed(&stamp) || expected.is_some_and(|key| stable_digest(&path, stamp) != Some(key)) {
+            return fail_closed();
+        }
+        outputs.push((rel.to_owned(), stamp));
+    }
+    if outputs.is_empty() {
+        return fail_closed();
     }
 
     let Some(tracked) = tracked_paths(checkout_top) else {
@@ -261,8 +379,7 @@ fn write_noop_seal_strict(
         return fail_closed();
     }
 
-    let mut input_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut all_watches = watches;
+    let seen_digest = extra.digest();
     for rel in tracked {
         let abs = checkout_top.join(rel);
         let Ok(meta) = std::fs::symlink_metadata(&abs) else {
@@ -278,39 +395,55 @@ fn write_noop_seal_strict(
             let Some(target_str) = target.to_str().map(str::to_string) else {
                 return fail_closed();
             };
-            all_watches.push(SealedWatch::Link { path: path_str, target: target_str });
+            extra.watches.push(SealedWatch::Link { path: path_str, target: target_str });
         } else if meta.is_file() {
-            input_paths.insert(abs);
+            extra.files.entry(abs).or_default();
         } else {
             return fail_closed();
         }
     }
-    for p in extra_files {
-        input_paths.insert(p.clone());
-    }
-
-    let mut inputs = Vec::with_capacity(input_paths.len());
-    for path in input_paths {
-        let Some(path_str) = path.to_str() else {
-            return fail_closed();
+    // Only a seed from this gather binds a seen digest to the exact before/after
+    // stamp. Unsettled inputs, tracked-only files and restored records still hash.
+    let seeds: HashMap<_, _> = seeds.iter()
+        .map(|((path, sha), stamp)| (path.as_str(), (sha.as_str(), *stamp)))
+        .collect();
+    let paths: Vec<_> = extra.files.into_iter().collect();
+    let now = SystemTime::now();
+    let Some(inputs) = map_inputs(&paths, |(path, expected)| {
+        let name = path.to_str()?;
+        let (stamp, settled) = super::regular_inode_stamp(path, now)?;
+        if changed(&stamp) {
+            return None;
+        }
+        let sha = if let Some(key) = expected
+            && settled && seeds.get(name) == Some(&(key.as_str(), stamp))
+        {
+            *key
+        } else {
+            let key = stable_digest(path, stamp)?;
+            if expected.is_some_and(|sha| sha != key) {
+                return None;
+            }
+            key
         };
-        let Some(stamp) = stamp_regular_file(&path) else {
-            return fail_closed();
-        };
-        let Ok((sha, _)) = crate::hexkey::digest_file(&path) else {
-            return fail_closed();
-        };
-        inputs.push((path_str.to_string(), sha, stamp));
+        Some((name.to_owned(), sha, stamp))
+    }) else {
+        return fail_closed();
+    };
+    if outputs.iter().any(|(rel, stamp)| stamp_regular_file(&shelf.join(rel)) != Some(*stamp)) {
+        return fail_closed();
     }
 
     let seal = NoopSeal {
         bound,
         head: head.to_string(),
+        tree: tree.to_owned(),
         subcommand: subcommand.to_string(),
         artifacts: outputs.len(),
         outputs,
+        seen_digest,
         inputs,
-        watches: all_watches,
+        watches: extra.watches,
         env: env_checks.to_vec(),
     };
     if !shelf.is_dir() && std::fs::create_dir_all(shelf).is_err() {
@@ -329,12 +462,16 @@ fn classify_seen_inputs(
     checkout_top: &Path,
     seen: &[SeenInput],
     external: &[SeenInput],
-) -> Option<(Vec<PathBuf>, Vec<SealedWatch>)> {
-    let mut files = Vec::with_capacity(seen.len() + external.len());
+) -> Option<SealInputs> {
+    let mut files = BTreeMap::new();
     let mut watches = Vec::new();
     let mut push_one = |abs: PathBuf, print: &SeenPrint| -> Option<()> {
         match print {
-            SeenPrint::File(_) => files.push(abs),
+            SeenPrint::File(key) => {
+                if let Some(old) = files.insert(abs, Some(*key)) && old != Some(*key) {
+                    return None;
+                }
+            }
             SeenPrint::Dir(key) => {
                 let path = abs.to_str()?.to_string();
                 watches.push(SealedWatch::Dir { path, key: *key });
@@ -352,16 +489,316 @@ fn classify_seen_inputs(
     for e in external {
         push_one(PathBuf::from(&e.path), &e.print)?;
     }
-    Some((files, watches))
+    Some(SealInputs { files, watches })
+}
+
+impl CastPlan {
+    /// Retire the local proof when Cargo's diagnostics could not be captured.
+    pub fn discard_noop_seal(&self) {
+        let _ = std::fs::remove_file(self.shelf.join(NOOP_SEAL_LEAF));
+    }
+
+    /// The local seal can be the only record available while shelving is still in flight.
+    pub fn seal_watches_ccache(&self) -> bool {
+        self.noop_sealed && read_noop_seal(&self.shelf)
+            .is_some_and(|s| s.env.iter().any(|(name, _)| name.starts_with("CCACHE_")))
+    }
+}
+
+impl Depot {
+    /// Driver entry point. Retire an old seal on a failed capture, and return
+    /// the environment names for synchronous hot-state indexing on success.
+    pub fn seal_captured_noop(
+        &self,
+        plan: &CastPlan,
+        listing: &[u8],
+        started: SystemTime,
+        finished: SystemTime,
+    ) -> Option<BTreeSet<String>> {
+        let result = publish_immediate_noop_seal(self, plan, listing, started, finished);
+        if result.is_none() && !plan.suppressed && !plan.is_dirty_seed() && !plan.is_check() {
+            plan.discard_noop_seal();
+            super::trace("foreground no-op seal unavailable");
+        }
+        result
+    }
+}
+
+// As in hotedit::diagnostics, a summary consumes only the linker warnings
+// from this Cargo unit. Any other diagnostic needs Cargo to replay it.
+fn accept_linker_warning(msg: &serde_json::Value, pending: &mut usize) -> Option<()> {
+    let code = &msg["code"];
+    if msg["level"] != "warning" || !msg["spans"].as_array()?.is_empty()
+        || (!code.is_null() && code != "linker_messages" && code["code"] != "linker_messages")
+    {
+        return None;
+    }
+    if let Some(children) = msg.get("children") {
+        for child in children.as_array()? {
+            if !matches!(child["level"].as_str(), Some("note" | "help"))
+                || !child["spans"].as_array()?.is_empty()
+                || child.get("children").is_some_and(|c| !c.as_array().is_some_and(Vec::is_empty))
+            {
+                return None;
+            }
+        }
+    }
+    let text = msg["message"].as_str()?;
+    if text.starts_with("linker stderr:") {
+        *pending += 1;
+    } else {
+        let (n, tail) = text.split_once(' ')?;
+        let expected = if *pending == 1 { "warning emitted" } else { "warnings emitted" };
+        if *pending == 0 || tail != expected || n.parse::<usize>().ok()? != *pending {
+            return None;
+        }
+        *pending = 0;
+    }
+    Some(())
+}
+
+// list_artifacts_for intentionally omits missing files. Require coverage of the
+// original names too, even if an entire examples/ or test output directory vanished.
+fn require_replayable_listing<'a>(
+    plan: &CastPlan,
+    listing: &[u8],
+    outputs: impl Iterator<Item = &'a str>,
+) -> Option<()> {
+    let last = listing.rsplit(|b| *b == b'\n').find(|line| !line.trim_ascii().is_empty())?;
+    let end: serde_json::Value = serde_json::from_slice(last).ok()?;
+    if end["reason"] != "build-finished" || end["success"].as_bool() != Some(true) {
+        return None;
+    }
+    let shelf = std::fs::canonicalize(&plan.shelf).ok()?;
+    let present: BTreeSet<_> = outputs.collect();
+    let mut parents = HashMap::new();
+    let mut pending = HashMap::new();
+    for line in listing.split(|&b| b == b'\n').filter(|line| line.trim_ascii().starts_with(b"{")) {
+        let msg: serde_json::Value = serde_json::from_slice(line).ok()?;
+        if msg["reason"] == "compiler-message" {
+            let unit = (msg["package_id"].as_str().map(str::to_owned), msg["target"].to_string());
+            accept_linker_warning(&msg["message"], pending.entry(unit).or_default())?;
+            continue;
+        }
+        if msg["reason"] != super::ARTIFACT_REASON || msg["target"]["kind"].as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some(super::CUSTOM_BUILD_KIND)))
+        {
+            continue;
+        }
+        for file in msg["filenames"].as_array()? {
+            let path = Path::new(file.as_str()?);
+            let leaf = path.file_name()?.to_str()?;
+            if path.extension().is_some_and(|e| e == super::DEP_INFO_EXT)
+                || super::companion::is_trim_paths_sidecar(leaf)
+            {
+                continue;
+            }
+            let parent = path.parent()?;
+            let dir = if let Ok(dir) = parent.strip_prefix(&plan.shelf) {
+                dir
+            } else {
+                let real = parents.entry(parent.to_owned()).or_insert_with(|| super::canonical_longest_existing(parent));
+                let Ok(dir) = real.strip_prefix(&shelf) else { continue };
+                dir
+            };
+            if plan.is_check() {
+                if path.extension().is_none_or(|ext| ext != "rmeta") {
+                    continue;
+                }
+            } else if !plan.test_mode && !dir.as_os_str().is_empty() && dir != Path::new(super::EXAMPLES_DIR) {
+                continue;
+            }
+            let rel = dir.join(leaf).to_str()?.replace('\\', "/");
+            if artifact_rel_is_safe(&rel)
+                && (!present.contains(rel.as_str()) || !std::fs::symlink_metadata(path).ok()?.is_file())
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Add explicit checkout watches (including ignored Git refs and missing files)
+/// to the same record used by both the seal and the recorder. Keep outside paths
+/// for the foreground time check, even if dep-info already named them.
+pub(super) fn append_checkout_script_watches(
+    checkout_top: &Path,
+    checkout_given: &Path,
+    yard: &Path,
+    listing: &[u8],
+    now: SystemTime,
+    seen: &mut Vec<SeenInput>,
+    stat_seeds: &mut Vec<StatSeed>,
+) -> Result<Vec<PathBuf>, super::CaptureStop> {
+    use super::CaptureStop::NotRecorded;
+
+    // gather_for resolves and validates outside feeds with the Cargo environment's
+    // frozen roots. Only the explicit watches are needed from this pass.
+    let (scripts, _) = super::ScriptWatch::collect_with_feeds(listing, checkout_top, yard, &[])
+        .map_err(NotRecorded)?;
+    let volatile = super::inputs::volatile_git_paths(checkout_top);
+    // A workspace nested in a checkout is not an alias for the checkout root.
+    let alias = (checkout_given != checkout_top
+        && std::fs::canonicalize(checkout_given).ok().as_deref() == Some(checkout_top))
+        .then_some(checkout_given);
+    let mut watches = BTreeSet::new();
+    for path in scripts.into_iter().filter_map(|s| s.watched).flatten() {
+        let path = if path.starts_with(checkout_top) {
+            path
+        } else if let Some(rel) = alias.and_then(|root| path.strip_prefix(root).ok()) {
+            checkout_top.join(rel)
+        } else if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+            // The recorder may only know tree_top. Resolve checkout aliases in
+            // the parent, leaving the watched leaf itself unfollowed.
+            super::canonical_longest_existing(parent).join(leaf)
+        } else {
+            path
+        };
+        if !path.starts_with(yard) && !super::inputs::matches_volatile_git(&path, &volatile) {
+            watches.insert(path);
+        }
+    }
+
+    if watches.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known: BTreeSet<_> = seen.iter().map(|s| seen_path(checkout_top, &s.path)).collect();
+    for path in &watches {
+        let Ok(rel) = path.strip_prefix(checkout_top) else { continue };
+        if known.contains(path) {
+            continue;
+        }
+        let (print, seed) = match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() || m.is_dir() => {
+                super::inputs::print_of_with_seed_scoped(path, yard, Some(checkout_top), now)
+                    .map_err(NotRecorded)?
+            }
+            Ok(_) => return Err(NotRecorded(format!("unsupported script watch {}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (SeenPrint::Gone, None),
+            Err(e) => return Err(NotRecorded(format!("{}: {e}", path.display()))),
+        };
+        let rel = rel.to_str().ok_or_else(|| NotRecorded(format!("{} is not UTF-8", path.display())))?;
+        let path = if rel.is_empty() { "." } else { rel }.to_owned();
+        seen.push(SeenInput { path, print });
+        stat_seeds.extend(seed);
+    }
+    seen.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(watches.into_iter().collect())
+}
+
+// Check after fingerprinting. Directory mtimes alone miss edits to existing
+// children. For a negative watch a deletion changes the nearest surviving parent.
+fn guard_watch(path: &Path, yard: &Path, checkout_git: &Path, started: SystemTime) -> Option<()> {
+    let mut root = path;
+    let meta = loop {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) => break meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => root = root.parent()?,
+            Err(_) => return None,
+        }
+    };
+    let mut stack = vec![(root.to_owned(), meta)];
+    while let Some((entry, meta)) = stack.pop() {
+        if !meta.is_dir() && !meta.is_file() {
+            return None;
+        }
+        #[cfg(windows)]
+        let stamp = InodeStamp::at(&entry).ok()?;
+        #[cfg(not(windows))]
+        let stamp = InodeStamp::of(&meta);
+        if !stamp_has_quiesced(stamp, started) {
+            return None;
+        }
+        if root != path {
+            return meta.is_dir().then_some(());
+        }
+        if meta.is_dir() {
+            for child in std::fs::read_dir(entry).ok()? {
+                let child = child.ok()?;
+                let child_path = child.path();
+                if child_path != checkout_git && child_path != yard {
+                    let child_meta = std::fs::symlink_metadata(&child_path).ok()?;
+                    stack.push((child_path, child_meta));
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Publish only the local proof, without storing objects, taking the cast latch or running Cargo.
+pub fn publish_immediate_noop_seal(
+    depot: &Depot,
+    plan: &CastPlan,
+    listing: &[u8],
+    started: SystemTime,
+    finished: SystemTime,
+) -> Option<BTreeSet<String>> {
+    if started > finished || plan.suppressed || plan.is_dirty_seed() || plan.is_check() {
+        return None;
+    }
+    // This is the successful foreground run, so both fresh and newly built units
+    // are authoritative. Never infer success from a partial set of artifacts.
+    let scene = plan.capture_scene();
+    let listed = super::list_artifacts_for(listing, &plan.shelf, plan.test_mode).ok()?;
+    require_replayable_listing(plan, listing, listed.iter().map(|item| item.rel.as_str()))?;
+    let lookup = |name: &str| env_of(&plan.cargo_env, name);
+    // A cold plan can defer cleanliness entirely. Overlap the post-build Git
+    // check with gathering, but require both results before publishing anything.
+    let (gathered, tree) = std::thread::scope(|scope| {
+        let tree = scope.spawn(|| {
+            let tree = plan.verify_clean_head_tree().ok()?;
+            if !depot.verify_reads() {
+                let place = super::GitPlace {
+                    checkout_top: plan.checkout_top.clone(),
+                    git_dir: plan.git_dir.clone(),
+                    common_dir: plan.common_dir.clone(),
+                };
+                super::index::prepopulate_blob_cache(&depot.base(), &place, finished);
+            }
+            Some(tree)
+        });
+        let result = depot.gather_for(&scene, &listed, listing, &lookup, Some(finished));
+        let tree = tree.join().ok()??;
+        Some((result.map_err(|stop| super::trace(&stop.why())).ok()?, tree))
+    })?;
+
+    // Recheck even watches already present in dep-info. External feeds include
+    // link inputs too. Visit shared directories just once, after fingerprinting.
+    let frozen = frozen_prefixes(&lookup);
+    let mut watches: BTreeSet<&Path> = gathered.external.iter().map(|e| Path::new(&e.path)).collect();
+    for path in &gathered.script_watches {
+        if path.starts_with(&plan.checkout_top) || !frozen.iter().any(|root| path.starts_with(root)) {
+            watches.insert(path);
+        }
+    }
+    let checkout_git = plan.checkout_top.join(".git");
+    for path in watches {
+        guard_watch(path, &plan.yard, &checkout_git, started)?;
+    }
+    let inputs = classify_seen_inputs(&plan.checkout_top, &gathered.seen, &gathered.external)?;
+    write_noop_seal_strict(
+        &plan.shelf,
+        &plan.checkout_top,
+        plan.bound,
+        &plan.head,
+        &tree,
+        &plan.subcommand,
+        listed.iter().map(|item| (item.rel.as_str(), None)),
+        inputs,
+        &gathered.stat_seeds,
+        &gathered.env,
+        Some(finished),
+    ).then(|| gathered.env.into_iter().map(|(name, _)| name).collect())
 }
 
 pub(super) fn write_noop_seal_from_record(plan: &CastPlan, record: &CastRecord) {
     if !plan.dirty_paths.is_empty() || plan.suppressed {
         return;
     }
-    let output_rels: Vec<String> = record.artifacts.iter().map(|a| a.rel.clone()).collect();
-    let Some((extra_files, watches)) = classify_seen_inputs(&plan.checkout_top, &record.seen, &record.external) else {
-        let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
+    let Some(inputs) = classify_seen_inputs(&plan.checkout_top, &record.seen, &record.external) else {
+        plan.discard_noop_seal();
         return;
     };
     write_noop_seal_strict(
@@ -369,11 +806,13 @@ pub(super) fn write_noop_seal_from_record(plan: &CastPlan, record: &CastRecord) 
         &plan.checkout_top,
         plan.bound,
         &plan.head,
+        &record.tree,
         &plan.subcommand,
-        &output_rels,
-        &extra_files,
-        watches,
+        record.artifacts.iter().map(|art| (art.rel.as_str(), Some(art.key))),
+        inputs,
+        &[],
         &record.env,
+        None,
     );
 }
 
@@ -383,21 +822,34 @@ pub(super) fn write_noop_seal_from_scene(scene: &CaptureScene, record: &CastReco
     if scene.subcommand.is_empty() {
         return;
     }
-    let output_rels: Vec<String> = record.artifacts.iter().map(|a| a.rel.clone()).collect();
-    let Some((extra_files, watches)) = classify_seen_inputs(&scene.checkout_top, &record.seen, &record.external) else {
+    let Some(inputs) = classify_seen_inputs(&scene.checkout_top, &record.seen, &record.external) else {
         let _ = std::fs::remove_file(scene.shelf.join(NOOP_SEAL_LEAF));
         return;
     };
+    // Keep the matching foreground proof, which checked input times against
+    // the build start and bound these outputs before the recorder was launched.
+    if let Some(seal) = read_noop_seal(&scene.shelf)
+        && seal.matches_scene(scene) && seal.tree == record.tree
+        && seal.seen_digest == inputs.digest() && seal.covers_inputs(&inputs)
+        && seal.env == record.env && seal.outputs.len() == record.artifacts.len()
+        && seal.outputs.iter().zip(&record.artifacts).all(|((rel, stamp), art)| {
+            *rel == art.rel && stamp_regular_file(&scene.shelf.join(rel)) == Some(*stamp)
+        })
+    {
+        return;
+    }
     write_noop_seal_strict(
         &scene.shelf,
         &scene.checkout_top,
         scene.bound,
         &scene.head,
+        &record.tree,
         &scene.subcommand,
-        &output_rels,
-        &extra_files,
-        watches,
+        record.artifacts.iter().map(|art| (art.rel.as_str(), Some(art.key))),
+        inputs,
+        &[],
         &record.env,
+        None,
     );
 }
 
@@ -424,12 +876,7 @@ pub(super) fn verify_noop_seal(plan: &CastPlan) -> Option<usize> {
     }
     for (name, recorded) in &seal.env {
         let now = env_of(&plan.cargo_env, name);
-        let matches = match (now.as_deref().and_then(OsStr::to_str), recorded.as_deref()) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
-        if !matches {
+        if now.as_deref() != recorded.as_deref().map(OsStr::new) {
             return None;
         }
     }
@@ -443,33 +890,23 @@ pub(super) fn verify_noop_seal(plan: &CastPlan) -> Option<usize> {
         }
     }
     let now = SystemTime::now();
-    for (path_str, expected_sha, expected_stamp) in &seal.inputs {
-        let path = Path::new(path_str);
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
+    map_inputs(&seal.inputs, |(name, expected_sha, expected_stamp)| {
+        let path = Path::new(name);
+        let (actual, settled) = super::regular_inode_stamp(path, now)?;
+        if actual == *expected_stamp && settled {
+            return Some(());
         }
-        #[cfg(windows)]
-        let actual_stamp = InodeStamp::at(path).ok()?;
-        #[cfg(not(windows))]
-        let actual_stamp = InodeStamp::of(&meta);
-        if actual_stamp == *expected_stamp && has_quiesced(&meta, now) {
-            continue;
-        }
-        let (actual_sha, _) = crate::hexkey::digest_file(path).ok()?;
-        if actual_sha != *expected_sha {
-            return None;
-        }
-    }
+        (stable_digest(path, actual)? == *expected_sha).then_some(())
+    })?;
     for watch in &seal.watches {
         match watch {
             SealedWatch::Dir { path, key } => {
-                if print_of(Path::new(path), &plan.yard).ok() != Some(SeenPrint::Dir(*key)) {
+                if print_of(Path::new(path), &plan.yard, &plan.checkout_top).ok() != Some(SeenPrint::Dir(*key)) {
                     return None;
                 }
             }
             SealedWatch::Missing { path } => {
-                if std::fs::symlink_metadata(path).is_ok() {
+                if !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                     return None;
                 }
             }
@@ -646,79 +1083,107 @@ impl Depot {
         if plan.suppressed || !plan.dirty_paths.is_empty() {
             return;
         }
-        if plan.verify_clean_head_tree().is_err() {
-            return;
-        }
+        let Ok(tree) = plan.verify_clean_head_tree() else { return };
         write_noop_seal_strict(
             &plan.shelf,
             &plan.checkout_top,
             plan.bound,
             &plan.head,
+            &tree,
             &plan.subcommand,
-            output_rels,
-            extra_inputs,
-            Vec::new(),
+            output_rels.iter().map(|rel| (rel.as_str(), None)),
+            SealInputs {
+                files: extra_inputs.iter().cloned().map(|path| (path, None)).collect(),
+                watches: Vec::new(),
+            },
             &[],
+            &[],
+            None,
         );
     }
 
-    /// Writes a full verified no-op seal after a clean `cargo check` / `c` by collecting all
-    /// produced `.rmeta` artifacts in `deps/` and `build/<pkg>/<hash>/out/`, every dep-info input
-    /// (`File`/`Dir`/`Missing`/`Link`), and every build-script env var. Fails closed (never
-    /// seals) if no `.rmeta` outputs exist or if any input/env check fails.
+    /// Explicit check sealing for callers that have already vetted the check output.
     pub fn seal_check_noop(&self, plan: &CastPlan) -> bool {
-        if plan.suppressed || !plan.dirty_paths.is_empty() || !plan.is_check() {
-            return false;
-        }
-        if plan.verify_clean_head_tree().is_err() {
-            return false;
-        }
-        let Ok((output_rels, env_names)) = gather_check_outputs_and_env(&plan.shelf) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        if output_rels.is_empty() {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        }
-        let lookup = |name: &str| env_of(&plan.cargo_env, name);
-        let skip_roots = frozen_prefixes(&lookup);
-        let Some(tracked) = tracked_paths(&plan.checkout_top) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        let scope = SeenScope {
-            checkout_top: &plan.checkout_top,
-            tree_top: &plan.tree_top,
-            yard: &plan.yard,
-            skip_roots: &skip_roots,
-            tracked: &tracked,
-            done: None,
-        };
-        let Ok((seen, _seeds)) = gather_seen_with_seeds(&plan.shelf, &output_rels, &scope, SystemTime::now()) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        let Ok(env_checks) = env_inputs(&env_names, &lookup) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        let Some((extra_files, watches)) = classify_seen_inputs(&plan.checkout_top, &seen, &[]) else {
-            let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
-            return false;
-        };
-        write_noop_seal_strict(
-            &plan.shelf,
-            &plan.checkout_top,
-            plan.bound,
-            &plan.head,
-            &plan.subcommand,
-            &output_rels,
-            &extra_files,
-            watches,
-            &env_checks,
-        )
+        Self::seal_check(plan, None)
     }
+
+    /// Only a complete, replayable foreground listing can authorize skipping Cargo.
+    pub fn seal_check_noop_from_listing(
+        &self,
+        plan: &CastPlan,
+        listing: &[u8],
+        started: SystemTime,
+        finished: SystemTime,
+    ) -> bool {
+        Self::seal_check(plan, Some((listing, started, finished)))
+    }
+
+    fn seal_check(plan: &CastPlan, capture: Option<(&[u8], SystemTime, SystemTime)>) -> bool {
+        if !plan.is_check() {
+            return false;
+        }
+        if !plan.suppressed && !plan.is_dirty_seed() && write_check_seal(plan, capture).is_some() {
+            return true;
+        }
+        plan.discard_noop_seal();
+        false
+    }
+}
+
+fn write_check_seal(plan: &CastPlan, capture: Option<(&[u8], SystemTime, SystemTime)>) -> Option<()> {
+    let (outputs, env_names) = gather_check_outputs_and_env(&plan.shelf).ok()?;
+    if outputs.is_empty() {
+        return None;
+    }
+    let done = if let Some((listing, started, finished)) = capture {
+        if started > finished {
+            return None;
+        }
+        require_replayable_listing(plan, listing, outputs.iter().map(String::as_str))?;
+        Some(finished)
+    } else {
+        None
+    };
+    let tree = plan.verify_clean_head_tree().ok()?;
+    let lookup = |name: &str| env_of(&plan.cargo_env, name);
+    let scope = SeenScope {
+        checkout_top: &plan.checkout_top,
+        tree_top: &plan.tree_top,
+        yard: &plan.yard,
+        skip_roots: &frozen_prefixes(&lookup),
+        tracked: &tracked_paths(&plan.checkout_top)?,
+        done,
+    };
+    let now = done.unwrap_or_else(SystemTime::now);
+    let (mut seen, mut seeds) = gather_seen_with_seeds(&plan.shelf, &outputs, &scope, now).ok()?;
+    if let Some((listing, started, finished)) = capture {
+        let watches = append_checkout_script_watches(
+            &plan.checkout_top, &plan.checkout_given, &plan.yard, listing, finished, &mut seen, &mut seeds,
+        ).ok()?;
+        let checkout_git = plan.checkout_top.join(".git");
+        for path in watches {
+            // The helper appends only checkout entries. Keep absolute outside watches too.
+            if !path.starts_with(&plan.checkout_top) {
+                let (print, seed) = super::inputs::print_of_with_seed(&path, &plan.yard, finished).ok()?;
+                seen.push(SeenInput { path: path.to_str()?.to_owned(), print });
+                seeds.extend(seed);
+            }
+            guard_watch(&path, &plan.yard, &checkout_git, started)?;
+        }
+    }
+    write_noop_seal_strict(
+        &plan.shelf,
+        &plan.checkout_top,
+        plan.bound,
+        &plan.head,
+        &tree,
+        &plan.subcommand,
+        outputs.iter().map(|rel| (rel.as_str(), None)),
+        classify_seen_inputs(&plan.checkout_top, &seen, &[])?,
+        &seeds,
+        &env_inputs(&env_names, &lookup).ok()?,
+        done,
+    ).then_some(())
 }
 
 #[cfg(test)]
@@ -731,6 +1196,392 @@ mod tests {
     use super::super::fixture::git;
     use super::super::fixture::scene;
     use super::super::*;
+
+    #[test]
+    fn foreground_listing_seals_offline_before_shelving_and_preserves_watches() {
+        let mut s = scene("seal-foreground");
+        s.words.push("--offline".into());
+        let plan = s.plan().unwrap();
+        let shelf = plan.shelf();
+        let _ = s.fake_build(shelf, b"app");
+        let script = shelf.join("build/app-1");
+        std::fs::write(script.join("output"), concat!(
+            "cargo:rerun-if-env-changed=CCACHE_NODIRECT\n",
+            "cargo:rerun-if-changed=.git/HEAD\n",
+            "cargo:rerun-if-changed=.git/refs\n",
+            "cargo:rerun-if-changed=.git/packed-refs\n",
+        )).unwrap();
+        let artifact = |fresh: bool| serde_json::json!({
+            "reason": "compiler-artifact", "fresh": fresh, "package_id": "app",
+            "manifest_path": s.repo.join("Cargo.toml"), "filenames": [shelf.join("app")],
+        });
+        let script = serde_json::json!({
+            "reason": "build-script-executed", "package_id": "app", "out_dir": script.join("out"),
+        });
+        let refs = s.repo.join(".git/refs/tags/example");
+        let packed = s.repo.join(".git/packed-refs");
+        for fresh in [false, true] {
+            let listing = format!("{}\n{script}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", artifact(fresh));
+            // Simulate a build starting after the fixture's Git writes have settled.
+            let start = SystemTime::now() + Duration::from_secs(3);
+            let names = s.depot.seal_captured_noop(&plan, listing.as_bytes(), start, start).unwrap();
+            assert_eq!(super::sealed_tree(shelf, &plan.bound, &plan.head), tree_of(&s.repo, &plan.head));
+            assert!(names.contains("CCACHE_NODIRECT"));
+            let mut again = s.plan().unwrap();
+            assert!(again.holds_noop_seal() && !again.holds_record() && again.seal_watches_ccache());
+            assert!(matches!(s.depot.try_cast(&again, Instant::now(), true), CastTry::NoOpSealed { artifacts: 1 }));
+            again.cargo_env.push(("CCACHE_NODIRECT".into(), "changed".into()));
+            assert_eq!(verify_noop_seal(&again), None);
+            std::fs::write(&refs, b"new tag").unwrap();
+            assert_eq!(verify_noop_seal(&plan), None);
+            std::fs::remove_file(&refs).unwrap();
+            assert_eq!(verify_noop_seal(&plan), Some(1));
+            std::fs::write(&packed, b"# pack-refs\n").unwrap();
+            assert_eq!(verify_noop_seal(&plan), None);
+            std::fs::remove_file(&packed).unwrap();
+        }
+    }
+
+    #[test]
+    fn foreground_seal_requires_every_listed_shelf_output() {
+        let s = scene("seal-all-outputs");
+        let plan = s.plan().unwrap();
+        let shelf = plan.shelf();
+        let _ = s.fake_build(shelf, b"app");
+        let second = shelf.join("other");
+        let example = shelf.join("examples/demo");
+        std::fs::create_dir_all(shelf.join("examples")).unwrap();
+        std::fs::write(&second, b"other").unwrap();
+        std::fs::write(&example, b"demo").unwrap();
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "filenames": [
+                shelf.join("app"), second, example, shelf.join("deps/ignored"), s.scratch.join("outside-bin")
+            ]
+        });
+        let listing = format!("{artifact}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+        let done = SystemTime::now() + Duration::from_secs(3);
+        let seal = || s.depot.seal_captured_noop(&plan, listing.as_bytes(), done, done);
+        assert!(seal().is_some());
+        assert_eq!(verify_noop_seal(&plan), Some(3));
+        std::fs::remove_file(&second).unwrap();
+        assert!(seal().is_none());
+        assert!(read_noop_seal(shelf).is_none());
+        std::fs::create_dir(&second).unwrap();
+        assert!(seal().is_none());
+        std::fs::remove_dir(&second).unwrap();
+        std::fs::write(&second, b"replacement").unwrap();
+        set_mtime_unfollowed(&second, done + Duration::from_secs(5)).unwrap();
+        assert!(seal().is_none());
+        set_mtime_unfollowed(&second, done - Duration::from_secs(1)).unwrap();
+        assert!(seal().is_some());
+        std::fs::remove_dir_all(shelf.join("examples")).unwrap();
+        assert!(seal().is_none());
+    }
+
+    #[test]
+    fn foreground_seal_rejects_script_changes_before_publication() {
+        let s = scene("seal-watch-time");
+        let plan = s.plan().unwrap();
+        let shelf = plan.shelf();
+        let _ = s.fake_build(shelf, b"app");
+        let script = shelf.join("build/app-1");
+        std::fs::write(script.join("output"), concat!(
+            "cargo:rerun-if-changed=.git/refs\n",
+            "cargo:rerun-if-changed=.git/packed-refs\n",
+        )).unwrap();
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "package_id": "app",
+            "manifest_path": s.repo.join("Cargo.toml"), "filenames": [shelf.join("app")],
+        });
+        let script = serde_json::json!({
+            "reason": "build-script-executed", "package_id": "app", "out_dir": script.join("out"),
+        });
+        let listing = format!("{artifact}\n{script}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+        let start = SystemTime::now() + Duration::from_secs(3);
+        let done = start + Duration::from_secs(10);
+        let seal = || s.depot.seal_captured_noop(&plan, listing.as_bytes(), start, done);
+        assert!(seal().is_some());
+        let tag = s.repo.join(".git/refs/tags/example");
+        std::fs::write(&tag, format!("{}\n", plan.head)).unwrap();
+        set_mtime_unfollowed(&tag, done + Duration::from_secs(5)).unwrap();
+        assert!(seal().is_none());
+        std::fs::remove_file(tag).unwrap();
+        assert!(seal().is_some());
+        let packed = s.repo.join(".git/packed-refs");
+        std::fs::write(&packed, b"# pack-refs with: peeled \n").unwrap();
+        set_mtime_unfollowed(&packed, start + Duration::from_secs(5)).unwrap();
+        assert!(seal().is_none());
+        assert!(read_noop_seal(shelf).is_none());
+    }
+
+    #[test]
+    fn shared_watches_preserve_nested_workspace_paths_and_negative_watches() {
+        let s = scene("seal-nested-watches");
+        let member = s.repo.join("member");
+        let yard = s.repo.join("target");
+        let unit = yard.join("build/app-1");
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("version"), b"v1").unwrap();
+        std::fs::write(unit.join("output"), concat!(
+            "cargo:rerun-if-changed=version\n",
+            "cargo:rerun-if-changed=missing\n",
+            "cargo:rerun-if-changed=../target\n",
+            "cargo:rerun-if-changed=../../outside\n",
+        )).unwrap();
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "package_id": "app", "manifest_path": member.join("Cargo.toml"),
+        });
+        let script = serde_json::json!({
+            "reason": "build-script-executed", "package_id": "app", "out_dir": unit.join("out"),
+        });
+        let listing = format!("{artifact}\n{script}\n");
+        let now = SystemTime::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let mut seeds = Vec::new();
+        for _ in 0..2 {
+            let paths = super::append_checkout_script_watches(
+                &s.repo, &member, &yard, listing.as_bytes(), now, &mut seen, &mut seeds,
+            ).map_err(|stop| stop.why()).unwrap();
+            assert_eq!(paths.len(), 3);
+            assert!(paths.contains(&s.scratch.join("outside")));
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen_path(&s.repo, &seen[0].path), member.join("missing"));
+            assert_eq!(seen[0].print, SeenPrint::Gone);
+            assert_eq!(seen_path(&s.repo, &seen[1].path), member.join("version"));
+            assert!(matches!(seen[1].print, SeenPrint::File(_)));
+        }
+    }
+
+    #[test]
+    fn foreground_seal_guards_existing_children_of_external_script_directories() {
+        let s = scene("seal-outside-watch");
+        let plan = s.plan().unwrap();
+        let shelf = plan.shelf();
+        let _ = s.fake_build(shelf, b"app");
+        let shared = s.scratch.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let version = shared.join("version");
+        std::fs::write(&version, b"v1").unwrap();
+        let script = shelf.join("build/app-1");
+        std::fs::write(script.join("output"), b"cargo:rerun-if-changed=../shared\n").unwrap();
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "package_id": "app",
+            "manifest_path": s.repo.join("Cargo.toml"), "filenames": [shelf.join("app")],
+        });
+        let script = serde_json::json!({
+            "reason": "build-script-executed", "package_id": "app", "out_dir": script.join("out"),
+        });
+        let listing = format!("{artifact}\n{script}\n{{\"reason\":\"build-finished\",\"success\":true}}\n");
+        let start = SystemTime::now() + Duration::from_secs(5);
+        let done = start + Duration::from_secs(10);
+        let seal = || s.depot.seal_captured_noop(&plan, listing.as_bytes(), start, done);
+        assert!(seal().is_some());
+        std::fs::write(&version, b"v2").unwrap();
+        set_mtime_unfollowed(&version, start + Duration::from_secs(5)).unwrap();
+        assert!(seal().is_none());
+        assert!(read_noop_seal(shelf).is_none());
+    }
+
+    #[test]
+    fn external_watch_guards_in_place_git_head_edits() {
+        let root = crate::testkit::scratch_dir("seal-external-git");
+        let checkout = root.join("repo");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(shared.join(".git")).unwrap();
+        let head = shared.join(".git/HEAD");
+        std::fs::write(&head, b"old").unwrap();
+        let start = SystemTime::now() + Duration::from_secs(5);
+        let guard = || super::guard_watch(&shared, &checkout.join("target"), &checkout.join(".git"), start);
+        assert!(guard().is_some());
+        std::fs::write(&head, b"new").unwrap();
+        set_mtime_unfollowed(&head, start + Duration::from_secs(1)).unwrap();
+        assert!(guard().is_none());
+    }
+
+    #[test]
+    fn foreground_seal_allows_only_linker_warnings_and_matching_unit_summaries() {
+        let s = scene("seal-diagnostics");
+        let plan = s.plan().unwrap();
+        let listing = String::from_utf8(s.fake_build(plan.shelf(), b"app")).unwrap();
+        let done = SystemTime::now() + Duration::from_secs(5);
+        let seal = |diagnostics: &str| {
+            let bytes = format!("{diagnostics}\n{listing}");
+            s.depot.seal_captured_noop(&plan, bytes.as_bytes(), done, done)
+        };
+        assert!(seal("").is_some());
+        let mut warning = serde_json::json!({
+            "reason": "compiler-message", "package_id": "app", "target": {"name": "app"},
+            "message": {
+                "level": "warning", "code": {"code": "unused_variables"}, "spans": [{}],
+                "message": "unused variable: `x`", "children": [],
+            },
+        });
+        assert!(seal(&warning.to_string()).is_none());
+        assert!(read_noop_seal(plan.shelf()).is_none());
+        warning["message"] = serde_json::json!({
+            "level": "warning", "code": {"code": "linker_messages"}, "spans": [],
+            "message": "linker stderr: ld: warning: x", "children": [{"level": "note", "spans": []}],
+        });
+        assert!(seal(&warning.to_string()).is_some());
+        let mut summary = warning.clone();
+        summary["message"] = serde_json::json!({
+            "level": "warning", "code": null, "spans": [], "message": "1 warning emitted",
+        });
+        assert!(seal(&format!("{warning}\n{summary}")).is_some());
+        assert!(seal(&format!("{warning}\n{summary}\n{summary}")).is_none());
+        summary["target"]["name"] = serde_json::json!("other");
+        assert!(seal(&format!("{warning}\n{summary}")).is_none());
+        warning["message"]["children"][0]["spans"] = serde_json::json!([{}]);
+        assert!(seal(&warning.to_string()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_guard_refuses_symlinks_and_fifos_in_a_directory() {
+        let root = crate::testkit::scratch_dir("seal-watch-special");
+        let yard = root.join("target");
+        let file = root.join("file");
+        std::fs::write(&file, b"regular").unwrap();
+        let start = SystemTime::now() + Duration::from_secs(5);
+        let guard = || super::guard_watch(&root, &yard, &root.join(".git"), start);
+        assert!(guard().is_some());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(guard().is_none());
+        std::fs::remove_file(link).unwrap();
+        let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: fifo is a live, NUL-terminated pathname.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(guard().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_guard_checks_ctime_and_the_parent_of_a_deleted_file() {
+        let root = crate::testkit::scratch_dir("seal-watch-ctime");
+        let file = root.join("watched");
+        let yard = root.join("target");
+        let start = SystemTime::now() - Duration::from_secs(60);
+        std::fs::write(&file, b"changed").unwrap();
+        set_mtime_unfollowed(&file, start - Duration::from_secs(5)).unwrap();
+        let git = root.join(".git");
+        assert!(super::guard_watch(&file, &yard, &git, start).is_none());
+        std::fs::remove_file(&file).unwrap();
+        assert!(super::guard_watch(&file, &yard, &git, start).is_none());
+    }
+
+    #[test]
+    fn parallel_seal_checks_every_input_even_when_mtime_is_restored() {
+        let s = scene("seal-parallel");
+        let plan = s.plan().unwrap();
+        let _ = s.fake_build(plan.shelf(), b"app");
+        let files: Vec<_> = (0..35).map(|i| s.scratch.join(format!("extra-{i:02}"))).collect();
+        for file in &files {
+            std::fs::write(file, b"v1").unwrap();
+        }
+        s.depot.seal_noop(&plan, &["app".into()], &files);
+        let seal = read_noop_seal(plan.shelf()).unwrap();
+        assert!(seal.inputs.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        assert_eq!(verify_noop_seal(&plan), Some(1));
+        let last = files.last().unwrap();
+        let mtime = std::fs::metadata(last).unwrap().modified().unwrap();
+        std::fs::write(last, b"v2").unwrap();
+        set_mtime_unfollowed(last, mtime).unwrap();
+        assert_eq!(verify_noop_seal(&plan), None);
+        std::fs::remove_file(last).unwrap();
+        s.depot.seal_noop(&plan, &["app".into()], &files);
+        assert!(read_noop_seal(plan.shelf()).is_none());
+    }
+
+    #[test]
+    fn foreground_seal_refuses_partial_failed_dirty_and_suppressed_builds() {
+        let s = scene("seal-foreground-refused");
+        let mut plan = s.plan().unwrap();
+        let listing = s.fake_build(plan.shelf(), b"app");
+        let publish = |p: &CastPlan, bytes: &[u8]| {
+            let now = SystemTime::now();
+            super::publish_immediate_noop_seal(&s.depot, p, bytes, now, now)
+        };
+        let text = std::str::from_utf8(&listing).unwrap();
+        let partial = text.split("{\"reason\":\"build-finished\"").next().unwrap();
+        assert!(publish(&plan, partial.as_bytes()).is_none());
+        assert!(publish(&plan, text.replace("true", "false").as_bytes()).is_none());
+        std::fs::write(s.repo.join("src/main.rs"), b"changed").unwrap();
+        assert!(publish(&plan, &listing).is_none());
+        std::fs::write(s.repo.join("src/main.rs"), super::super::fixture::MAIN_RS).unwrap();
+        plan.suppress();
+        assert!(publish(&plan, &listing).is_none());
+        assert!(!plan.shelf.join(NOOP_SEAL_LEAF).exists());
+    }
+
+    #[test]
+    fn check_listing_preserves_script_watches_and_refuses_warnings() {
+        let s = scene("check-listing");
+        let plan = s.depot.plan_cast(&CastRequest {
+            subcommand: "check",
+            cargo_words: &["check".into()],
+            ..s.request(&s.env)
+        }).unwrap();
+        let shelf = plan.shelf();
+        crate::testkit::sow_files(shelf, &[
+            ("deps/libapp.rmeta", b"meta"),
+            ("deps/app.d", b"libapp.rmeta: src/main.rs\n"),
+            ("build/app-1/output", b"cargo:rerun-if-changed=.git/packed-refs\ncargo:rerun-if-changed=../outside\n"),
+        ]);
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "package_id": "app",
+            "manifest_path": s.repo.join("Cargo.toml"), "filenames": [shelf.join("deps/libapp.rmeta")],
+        });
+        let script = serde_json::json!({
+            "reason": "build-script-executed", "package_id": "app", "out_dir": shelf.join("build/app-1/out"),
+        });
+        let start = SystemTime::now() + Duration::from_secs(5);
+        let end = r#"{"reason":"build-finished","success":true}"#;
+        let seal = |diagnostic: &str| {
+            let listing = format!("{diagnostic}\n{artifact}\n{script}\n{end}\n");
+            s.depot.seal_check_noop_from_listing(&plan, listing.as_bytes(), start, start)
+        };
+        assert!(seal(""));
+        assert_eq!(verify_noop_seal(&plan), Some(1));
+        assert!(super::sealed_tree(shelf, &plan.bound, &plan.head).is_some());
+        std::fs::write(&s.outside, b"v2").unwrap();
+        assert_eq!(verify_noop_seal(&plan), None);
+        assert!(seal(""));
+        std::fs::write(s.repo.join(".git/packed-refs"), b"# pack-refs\n").unwrap();
+        assert_eq!(verify_noop_seal(&plan), None);
+        std::fs::remove_file(s.repo.join(".git/packed-refs")).unwrap();
+        assert_eq!(verify_noop_seal(&plan), Some(1));
+        let warning = serde_json::json!({
+            "reason": "compiler-message", "message": {
+                "level": "warning", "code": {"code": "unused_variables"}, "spans": [{}],
+                "message": "unused variable: `x`",
+            },
+        });
+        assert!(!seal(&warning.to_string()));
+        assert!(read_noop_seal(shelf).is_none());
+    }
+
+    #[test]
+    fn recorder_rewrite_rejects_replaced_executable() {
+        let s = scene("seal-replaced");
+        let plan = s.plan().unwrap();
+        let shelf = plan.shelf();
+        let listing = s.fake_build(shelf, b"old");
+        assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { .. }));
+        let record = s.depot.load_cast(&plan.portable).unwrap().record;
+        assert_eq!(verify_noop_seal(&plan), Some(1));
+        let mut legacy = read_noop_seal(shelf).unwrap();
+        legacy.tree.clear();
+        let mut doc: serde_json::Value = serde_json::from_slice(&legacy.encode()).unwrap();
+        doc.as_object_mut().unwrap().remove("seen_digest");
+        assert!(super::NoopSeal::decode(&serde_json::to_vec(&doc).unwrap()).is_none());
+        assert_eq!(super::NoopSeal::decode(&legacy.encode()), Some(legacy));
+        std::fs::rename(shelf.join("app"), shelf.join("old-app")).unwrap();
+        std::fs::write(shelf.join("app"), b"new").unwrap();
+        super::write_noop_seal_from_scene(&plan.capture_scene(), &record);
+        assert!(read_noop_seal(shelf).is_none());
+    }
 
     #[test]
     fn check_seal_tracks_both_cargo_layouts_and_their_dep_info() {
@@ -851,6 +1702,17 @@ mod tests {
         );
         std::fs::write(plan.shelf().join("app.d"), dep_info).unwrap();
         assert!(matches!(s.depot.record_cast(&plan, &listing), CastRecording::Recorded { artifacts: 1 }));
+        let mut record = s.depot.load_cast(&plan.portable).unwrap().record;
+        let capture = plan.capture_scene();
+        assert!(super::seal_matches_record_watches(&capture, &record));
+        let mut reordered = record.clone();
+        reordered.seen.reverse();
+        assert!(super::seal_matches_record_watches(&capture, &reordered));
+        reordered.seen.retain(|s| !matches!(s.print, SeenPrint::File(_)));
+        assert!(!super::seal_matches_record_watches(&capture, &reordered));
+        let mut added = record.clone();
+        added.seen.push(SeenInput { path: "extra".into(), print: SeenPrint::Gone });
+        assert!(!super::seal_matches_record_watches(&capture, &added));
 
         // Unchanged tree hits NoOpSealed.
         let p1 = s.plan().expect("plans");
@@ -858,6 +1720,12 @@ mod tests {
 
         // 1. Editing a file inside a watched `SeenPrint::Dir` MUST invalidate the no-op seal!
         std::fs::write(&asset_file, b"v2").unwrap();
+        let index = record.seen.iter().position(|s| matches!(s.print, SeenPrint::Dir(_))).unwrap();
+        let mut dir = record.seen.remove(index);
+        assert!(!super::seal_matches_record_watches(&capture, &record));
+        dir.print = print_of(&assets, &plan.yard, &plan.checkout_top).unwrap();
+        record.external.push(dir);
+        assert!(!super::seal_matches_record_watches(&capture, &record));
         let p2 = s.plan().expect("plans");
         assert!(
             !matches!(s.depot.try_cast(&p2, Instant::now(), true), CastTry::NoOpSealed { .. }),

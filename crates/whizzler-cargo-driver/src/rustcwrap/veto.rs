@@ -43,6 +43,42 @@ pub fn write_veto(file: &Path, krate: &str, reason: &str) {
     let _ = whizzler_depot::swap_in_owner_file(file, format!("{krate}: {reason}\n").as_bytes());
 }
 
+fn uncolored(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if memchr::memchr(0x1b, bytes).is_none() {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    strip_ansi_csi(&String::from_utf8_lossy(bytes)).into_bytes().into()
+}
+
+/// Start holding output before enough context exists to decide whether to retry.
+pub(super) fn possible_incremental_ice(line: &[u8]) -> bool {
+    let line = uncolored(line);
+    let mentions = |needle: &[u8]| memchr::memmem::find(&line, needle).is_some();
+    mentions(b"internal compiler error:")
+        || mentions(b"thread 'rustc' panicked")
+        || mentions(b"encountered incremental compilation error")
+        || mentions(b"Found unstable fingerprints")
+}
+
+/// rustc's incremental consistency checks reject a saved query graph. Switching
+/// codegen backends cannot repair it, even if rustc also panics or aborts.
+pub(super) fn incremental_ice(stderr: &[u8]) -> bool {
+    let stderr = uncolored(stderr);
+    let has = |needle: &[u8]| memchr::memmem::find(&stderr, needle).is_some();
+    if !has(b"internal compiler error:") {
+        return false;
+    }
+    let verifier = has(b"verify_ich.rs") || has(b"panicked at");
+    // An unrelated backend panic can follow a warning quoting the verifier.
+    stderr.split(|&b| b == b'\n').any(|line| {
+        let mentions = |needle: &[u8]| memchr::memmem::find(line, needle).is_some();
+        (mentions(b"encountered incremental compilation error")
+            || (verifier && mentions(b"Found unstable fingerprints")))
+            && !line.trim_ascii_start().starts_with(b"warning:")
+            && !mentions(br#""level":"warning""#)
+    })
+}
+
 /// Why a failed plugin compile counts as a backend failure under the default policy,
 /// or `None` for a user error (or an opt-in-only unsupported construct).
 pub fn backend_failure(exit: Option<i32>, signalled: bool, stderr: &[u8]) -> Option<&'static str> {
@@ -64,6 +100,9 @@ pub fn backend_failure_with_policy(
 ) -> Option<&'static str> {
     if signalled {
         return Some("killed by a signal");
+    }
+    if incremental_ice(stderr) {
+        return None;
     }
     let text = String::from_utf8_lossy(stderr);
     if text.contains("couldn't load codegen backend") {
@@ -221,6 +260,34 @@ mod tests {
         assert_eq!(backend_failure(Some(101), false, b"thread 'rustc' panicked at src/x.rs"), Some("panicked"));
         assert_eq!(backend_failure(None, true, b""), Some("killed by a signal"));
         assert_eq!(backend_failure(Some(1), false, b"error: couldn't load codegen backend /x.dylib"), Some("the plugin failed to load"));
+    }
+
+    #[test]
+    fn incremental_ice_requires_rustc_context_and_never_masks_signals() {
+        assert!(!incremental_ice(b"warning: encountered incremental compilation error"));
+        assert!(!incremental_ice(b"warning: Found unstable fingerprints"));
+        assert!(!incremental_ice(b"thread 'rustc' panicked at verify_ich.rs: Found unstable fingerprints"));
+        assert!(!incremental_ice(b"internal compiler error: Found unstable fingerprints"));
+
+        let backend = b"warning: Found unstable fingerprints\n\
+                        error: internal compiler error: codegen\nthread 'rustc' panicked at backend.rs";
+        assert_eq!(backend_failure(Some(101), false, backend), Some("internal compiler error"));
+        assert_eq!(backend_failure(None, true, backend), Some("killed by a signal"));
+
+        let colored = b"\x1b[33mwarning\x1b[0m: encountered incremental compilation error\n\
+                        error: internal compiler error: codegen";
+        assert!(!incremental_ice(colored));
+        assert_eq!(backend_failure(Some(101), false, colored), Some("internal compiler error"));
+
+        let json = br#"{"level":"warning","message":"encountered incremental compilation error"}
+error: internal compiler error: codegen"#;
+        assert_eq!(backend_failure(Some(101), false, json), Some("internal compiler error"));
+
+        let ice = b"internal compiler error: query failed\n\
+                    thread 'rustc' panicked at query.rs:12:\nFound unstable fingerprints";
+        assert!(incremental_ice(ice));
+        assert_eq!(backend_failure(Some(101), false, ice), None);
+        assert_eq!(backend_failure(None, true, ice), Some("killed by a signal"));
     }
 
     #[test]

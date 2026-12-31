@@ -886,6 +886,7 @@ struct DaemonRequest {
     changed_files: Vec<PathBuf>,
     prune_untouched: bool,
     delta_base_dir: Option<PathBuf>,
+    delta_only: bool,
     delta_rlib: Option<PathBuf>,
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
@@ -1029,6 +1030,7 @@ impl DaemonRequest {
             changed_files,
             prune_untouched,
             delta_base_dir,
+            delta_only: opt_bool("delta_only", false)?,
             delta_rlib,
             hotpatch_base,
             hotpatch_out,
@@ -1487,11 +1489,7 @@ fn clear_speculative_delta_outputs(req: &DaemonRequest, delta_dir: Option<&Path>
 
 /// Returns `true` when a speculative delta fallback reason is structural or
 /// baseline-level and therefore cannot turn into a delta hit on an unpruned retry.
-///
-/// For driver-orchestrated delta requests (`delta_rlib.is_some() && !changed_files.is_empty()`),
-/// the caller discards any non-`delta_hit` response and falls back to Cargo incremental
-/// compilation, so retrying an unpruned full compile inside `whizzlerd-v2` would compile
-/// the crate twice back-to-back.
+/// Only probes can skip the retry. Ordinary Cargo requests still need outputs on a miss.
 fn delta_fallback_never_hits_unpruned(reason: Option<&DeltaFallbackReason>) -> bool {
     matches!(
         reason,
@@ -1749,6 +1747,7 @@ struct DaemonCallbacks<'a> {
     read_digests: ReadDigestsSink,
     changed_files: Vec<PathBuf>,
     delta_dir: Option<PathBuf>,
+    delta_only: bool,
     delta_rlib: Option<PathBuf>,
     hotpatch_base: Option<PathBuf>,
     hotpatch_out: Option<PathBuf>,
@@ -1892,10 +1891,11 @@ impl DaemonCallbacks<'_> {
         paths
     }
 
-    fn attempt_delta<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Result<(), Option<DeltaFallbackReason>> {
+    fn attempt_delta<'tcx>(&self, tcx: TyCtxt<'tcx>, require_unchanged_local_refs: bool) -> Result<(), Option<DeltaFallbackReason>> {
         dispatch_daemon_delta(
             tcx,
             &DaemonDeltaRequest {
+                require_unchanged_local_refs,
                 preloaded_baseline: self.preloaded_baseline,
                 pruned_paths: self.pruned_paths.as_ref(),
                 read_digests: &self.read_digests,
@@ -1946,13 +1946,9 @@ impl DaemonCallbacks<'_> {
 impl Callbacks for DaemonCallbacks<'_> {
     fn config(&mut self, config: &mut interface::Config) {
         config.make_codegen_backend = Some(Box::new(|_sess| Box::new(WzCodegenBackend::new())));
-        if self.prewarm || self.speculative_pruning || self.live_patch {
-            // Prewarm, speculative pruned delta, and Phase 1 live-patch probes never emit
-            // normal artifacts or `DepInfo` (written before `after_analysis` stops).
+        if self.prewarm || self.speculative_pruning || self.live_patch || self.delta_only {
+            // DepInfo and incremental writes can precede the stop in after_analysis.
             config.opts.output_types = OutputTypes::new(&[]);
-        }
-        if self.prewarm || self.speculative_pruning || self.live_patch {
-            // Never write probe/pruned query-cache state into `-C incremental=...`.
             config.opts.incremental = None;
         } else if config.opts.incremental.is_some() && config.opts.cg.codegen_units.is_none() {
             // Without an explicit `-C codegen-units`, rustc jumps from 16 to 256 CGUs
@@ -1987,7 +1983,7 @@ impl Callbacks for DaemonCallbacks<'_> {
             self.delta_rlib.as_deref().or(self.hotpatch_base.as_deref()),
             &mut hit,
             &mut fallback,
-            |t| self.attempt_delta(t),
+            |t, require_refs| self.attempt_delta(t, require_refs),
         );
         self.delta_hit = hit;
         self.delta_fallback = fallback;
@@ -2008,7 +2004,7 @@ impl Callbacks for DaemonCallbacks<'_> {
             // emit a delta object or report `delta_hit: true` for a failing compile.
             return Compilation::Stop;
         }
-        match self.attempt_delta(tcx) {
+        match self.attempt_delta(tcx, false) {
             Ok(()) => {
                 self.delta_hit = true;
                 if !self.speculative_pruning
@@ -2034,15 +2030,8 @@ impl Callbacks for DaemonCallbacks<'_> {
                 Compilation::Stop
             }
             Err(reason) => {
-                if self.speculative_pruning || self.live_patch {
-                    // Fail closed: pruned runs and live-patch probes stop immediately without
-                    // mutating target artifacts or invalidating baselines.
-                    self.delta_fallback = reason;
-                    return Compilation::Stop;
-                }
-                // Fail closed: every miss and every non-delta request takes the same
-                // full-compile gate; no path may continue around it.
-                if let Some(ref why) = reason
+                // Speculative misses are traced by the retry decision outside rustc.
+                if !self.speculative_pruning && let Some(ref why) = reason
                     && wz_runtime::conductor::env_registry::flag_is_on(
                         std::env::var_os("WHIZZLER_DELTA_TRACE").as_deref(),
                     )
@@ -2050,6 +2039,9 @@ impl Callbacks for DaemonCallbacks<'_> {
                     eprintln!("[whizzler-delta] {why:?}");
                 }
                 self.delta_fallback = reason;
+                if self.speculative_pruning || self.live_patch || self.delta_only {
+                    return Compilation::Stop;
+                }
                 self.begin_full_compile(tcx)
             }
         }
@@ -2785,12 +2777,10 @@ fn execute_compile_request(
         && preloaded_baseline.is_some()
         && crate_root_rs.is_some()
         && args_allow_speculative_pruning(&rustc_args)
+        && rustc_codegen_whizzler_v2::targeted_check::args_deny_pruning_sensitive_lint_for_delta(&rustc_args).is_none()
         && !rustc_codegen_whizzler_v2::live_patch::needs_full_callers(req.live_patch, &req.env);
     let spec_plan = plan_speculative_delta(
-        speculative_pruning,
-        &rustc_args,
-        preloaded_baseline.as_deref(),
-        crate_root_rs.as_deref(),
+        speculative_pruning, &rustc_args, preloaded_baseline.as_deref(), crate_root_rs.as_deref(),
     );
     let after_expansion_fast_delta = spec_plan.after_expansion_fast_delta;
     let skip_prune_files = spec_plan.skip_prune_files;
@@ -2820,6 +2810,7 @@ fn execute_compile_request(
             read_digests,
             changed_files: req.changed_files.clone(),
             delta_dir: delta_dir.clone(),
+            delta_only: req.delta_only,
             delta_rlib: req.delta_rlib.clone(),
             hotpatch_base: req.hotpatch_base.clone(),
             hotpatch_out: req.hotpatch_out.clone(),
@@ -2911,12 +2902,14 @@ fn execute_compile_request(
         }
     };
     if speculative_pruning && (!callbacks.delta_hit || spec_emitted_diag) {
-        clear_speculative_delta_outputs(&req, delta_dir.as_deref());
+        if callbacks.delta_hit {
+            clear_speculative_delta_outputs(&req, delta_dir.as_deref());
+        }
         let trace = wz_runtime::conductor::env_registry::flag_is_on(
             std::env::var_os("WHIZZLER_DELTA_TRACE").as_deref(),
         );
         let spec_fallback = callbacks.delta_fallback.clone();
-        let skip_unpruned_retry = (req.delta_rlib.is_some() || req.live_patch)
+        let skip_unpruned_retry = (req.delta_only || req.live_patch)
             && !req.changed_files.is_empty()
             && !spec_emitted_diag
             && exit_code == 0
@@ -4481,6 +4474,9 @@ mod tests {
     #[test]
     fn daemon_request_parses_strip_incremental_and_prewarm() {
         let defaults = DaemonRequest::from_json(r#"{"args":["src/lib.rs"]}"#).unwrap();
+        assert!(!defaults.delta_only);
+        assert!(DaemonRequest::from_json(r#"{"args":[],"delta_only":true}"#).unwrap().delta_only);
+        assert!(DaemonRequest::from_json(r#"{"args":[],"delta_only":1}"#).is_err());
         assert_eq!(defaults.strip_incremental, None);
         assert!(!defaults.prewarm);
         assert!(!defaults.targeted_check);
@@ -5645,6 +5641,7 @@ mod tests {
             changed_files: Vec::new(),
             prune_untouched: true,
             delta_base_dir: None,
+            delta_only: false,
             delta_rlib: Some(rlib),
             hotpatch_base: None,
             hotpatch_out: Some(hotpatch_out.clone()),
@@ -5788,8 +5785,6 @@ mod tests {
 
         fn make_fp(crate_name: &str, artifact_hash: &str) -> DeltaAbiFingerprint {
             let items = BTreeMap::new();
-            let body_hashes = BTreeMap::new();
-            let inline_dependents = BTreeMap::new();
             let source_files = BTreeMap::new();
             let inline_callee_files = std::collections::BTreeSet::new();
             let target_triple = "aarch64-apple-darwin".to_string();
@@ -5809,8 +5804,9 @@ mod tests {
                 target_triple,
                 crate_abi_hash,
                 items,
-                body_hashes,
-                inline_dependents,
+                body_hashes: BTreeMap::new(),
+                body_local_refs: BTreeMap::new(),
+                inline_dependents: BTreeMap::new(),
                 source_files,
                 inline_callee_files,
                 source_files_hash,

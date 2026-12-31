@@ -128,14 +128,12 @@ pub fn dev_early_cutoff_eligible(
     {
         return false;
     }
+    // Debug `-O0` units are hard-excluded from `WHIZZLER_PGO` (`apply_pgo_env` strips
+    // `WHIZZLER_PGO*` from child env), so only explicit rustc `-C profile-*` flags opt out here.
     !(line.has_knob("prefer-dynamic")
         || line.has_knob("profile-generate")
         || line.has_knob("profile-use")
         || line.has_knob("profile-sample-use")
-        || base
-            .text(names::PGO)
-            .and_then(wz_runtime::WzPgoMode::parse)
-            .is_some_and(|m| m != wz_runtime::WzPgoMode::Off)
         || line.has_unstable("cross-crate-inline-threshold")
         || line.has_unstable("metadata-crate-hash")
         || line.has_unstable("always-encode-mir")

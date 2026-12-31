@@ -125,6 +125,13 @@ pub fn rustc_supports_metadata_crate_hash(release: Option<&str>) -> bool {
     (major, minor) >= (1, 101)
 }
 
+/// Drop Cargo's incremental directory on fresh trees unless explicitly requested.
+pub(crate) fn should_strip_cold_incremental(line: &RustcLine, env: &ConductorEnv) -> bool {
+    line.incremental()
+        && flag_is_on(env.get(names::TREE_FRESH))
+        && !flag_is_on(env.get(names::COLD_INCREMENTAL))
+}
+
 /// The three routes of §2.4 step 6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitRoute {
