@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pr_gate  # noqa: E402
@@ -255,6 +259,215 @@ class PrGateTests(unittest.TestCase):
                 min_speedup=1.0,
             )
             self.assertEqual(len(errs_dbg), 2)
+
+    def test_paired200_and_debug_warning_bands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p200_warn = root / "p200_warn.json"
+            p200_warn.write_text(
+                json.dumps(
+                    {
+                        "summary": {
+                            "count": 200,
+                            "whizzler_wins": 167,
+                            "total_speedup": 1.386,
+                            "total_whizzler_ms": 99.14,
+                            "total_llvm_ms": 137.38,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            errs, summary = pr_gate.check_paired200_report(
+                p200_warn, min_wins=165, warn_wins=170, min_speedup=1.33
+            )
+            self.assertEqual(errs, [])
+            self.assertEqual(len(summary["warnings"]), 1)
+            self.assertIn("167/200", summary["warnings"][0])
+
+            # Below 1.33x fails even with >= 170 wins.
+            p200_slow = root / "p200_slow.json"
+            p200_slow.write_text(
+                json.dumps(
+                    {
+                        "summary": {
+                            "count": 200,
+                            "whizzler_wins": 174,
+                            "total_speedup": 1.326,
+                            "total_whizzler_ms": 89.54,
+                            "total_llvm_ms": 118.73,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            slow_errs, slow_sum = pr_gate.check_paired200_report(
+                p200_slow, min_wins=165, warn_wins=170, min_speedup=1.33
+            )
+            self.assertEqual(len(slow_errs), 1)
+            self.assertEqual(slow_sum["warnings"], [])
+
+            # Linux debug 0.98x passes with warning under [0.97x, 1.00x).
+            crates_warn = root / "crates_warn.json"
+            crates_warn.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            name: {
+                                "cold_debug_s": {"cargo": 9.8, "whizzler": 10.0},
+                                "llvm_fallbacks": {"release": [], "debug": []},
+                            }
+                            for name in ("serde_json", "ripgrep", "just", "bat")
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c_errs, c_sum = pr_gate.check_crates_report(
+                crates_warn,
+                profile="debug",
+                expected_projects=["serde_json", "ripgrep", "just", "bat"],
+                min_speedup=0.97,
+                warn_speedup=1.00,
+            )
+            self.assertEqual(c_errs, [])
+            self.assertEqual(len(c_sum["warnings"]), 1)
+            self.assertIn("0.98x", c_sum["warnings"][0])
+
+            # Below 0.97x hard-fails without duplicate warning.
+            c_fail, c_fail_sum = pr_gate.check_crates_report(
+                crates_warn,
+                profile="debug",
+                expected_projects=["serde_json", "ripgrep", "just", "bat"],
+                min_speedup=0.99,
+                warn_speedup=1.00,
+            )
+            self.assertEqual(len(c_fail), 1)
+            self.assertEqual(c_fail_sum["warnings"], [])
+
+    def test_whizzle_webhook_sent_on_warning_and_nonfatal_on_failure(self) -> None:
+        received: list[dict] = []
+        status_code = [200]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8")
+                received.append(json.loads(body))
+                self.send_response(status_code[0])
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                warn_report = root / "p200_warn.json"
+                warn_report.write_text(
+                    json.dumps(
+                        {
+                            "summary": {
+                                "count": 200,
+                                "whizzler_wins": 168,
+                                "total_speedup": 1.38,
+                                "total_whizzler_ms": 90.0,
+                                "total_llvm_ms": 124.2,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                clean_report = root / "p200_clean.json"
+                clean_report.write_text(
+                    json.dumps(
+                        {
+                            "summary": {
+                                "count": 200,
+                                "whizzler_wins": 180,
+                                "total_speedup": 1.40,
+                                "total_whizzler_ms": 80.0,
+                                "total_llvm_ms": 112.0,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                env_patch = {
+                    "WHIZZLE_PR_GATE_WEBHOOK_URL": f"http://127.0.0.1:{port}/hook",
+                    "GITHUB_REPOSITORY": "WhizzleWhizzle/whizzler",
+                    "PR_NUMBER": "50",
+                    "GITHUB_HEAD_REF": "pr/arm64-narrow-jump-tables",
+                    "GITHUB_RUN_ID": "52914522265",
+                }
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    # Clean run: passes and sends no webhook.
+                    rc_clean = pr_gate.main(
+                        [
+                            "--check-paired200",
+                            str(clean_report),
+                            "--min-wins",
+                            "165",
+                            "--warn-wins",
+                            "170",
+                            "--min-speedup",
+                            "1.33",
+                            "--label",
+                            "macOS ARM64",
+                        ]
+                    )
+                    self.assertEqual(rc_clean, 0)
+                    self.assertEqual(received, [])
+
+                    # Warning run: passes and sends Whizzle JSON payload.
+                    rc_warn = pr_gate.main(
+                        [
+                            "--check-paired200",
+                            str(warn_report),
+                            "--min-wins",
+                            "165",
+                            "--warn-wins",
+                            "170",
+                            "--min-speedup",
+                            "1.33",
+                            "--label",
+                            "macOS ARM64",
+                        ]
+                    )
+                    self.assertEqual(rc_warn, 0)
+                    self.assertEqual(len(received), 1)
+                    payload = received[0]
+                    self.assertIn("macOS ARM64", payload["title"])
+                    self.assertIn("PR #50", payload["title"])
+                    self.assertIn("168/200", payload["text"])
+                    self.assertIn("actions/runs/52914522265", payload["url"])
+                    self.assertEqual(payload["url_label"], "View Actions run")
+
+                    # Webhook outage does not fail a passing PR gate.
+                    status_code[0] = 500
+                    rc_outage = pr_gate.main(
+                        [
+                            "--check-paired200",
+                            str(warn_report),
+                            "--min-wins",
+                            "165",
+                            "--warn-wins",
+                            "170",
+                            "--min-speedup",
+                            "1.33",
+                            "--label",
+                            "macOS ARM64",
+                        ]
+                    )
+                    self.assertEqual(rc_outage, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

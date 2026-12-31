@@ -2123,7 +2123,7 @@ fn bin_is_current(bin: &SpliceTicket, route: PatchRoute) -> bool {
         return true;
     }
     let Some(links) = ImageLinks::read(&ImageDir::of(&bin.output)) else { return false };
-    let current = links.rlibs.iter().all(|r| image::rlib_identity(&r.path) == r.stamp);
+    let current = links.rlibs.iter().all(|r| r.is_current());
     if !current {
         // An rlib was rebuilt without relinking this executable: it is not part of the
         // last build, and its record is stale for good.

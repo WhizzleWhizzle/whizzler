@@ -179,7 +179,7 @@ impl Tree {
             output: self.exe.clone(),
             statics: "s".into(),
             objects: vec![],
-            rlibs: vec![LinkedRlib { path: self.rlib.clone(), stamp: artifact_stamp(&self.rlib) }],
+            rlibs: vec![LinkedRlib { path: self.rlib.clone(), stamp: artifact_stamp(&self.rlib), digest: None }],
             cold_compile: false,
             snap_stamp: String::new(),
         };

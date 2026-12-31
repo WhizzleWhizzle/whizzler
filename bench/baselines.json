@@ -5,7 +5,7 @@
   "macos_arm64": {
     "assembly": {
       "measured_at": "2026-12-31",
-      "compile_ms": 46.16,
+      "compile_ms": 46.13,
       "max_compile_ms": 53.0,
       "required_checks": 30312,
       "required_simd_kernels": [
@@ -26,30 +26,30 @@
         "wz_delimiters": 1496.9,
         "wz_min_plus": 6814.9
       },
-      "llvm_compile_ms": 63.31,
+      "llvm_compile_ms": 62.79,
       "latest_kernel_ns": {
-        "wz_bit_distance": 772.1,
-        "wz_sum": 707.8,
-        "wz_count": 516.9,
-        "wz_digits": 746.0,
-        "wz_find": 541.8,
-        "wz_delimiters": 1471.9,
-        "wz_min_plus": 6650.3
+        "wz_bit_distance": 784.5,
+        "wz_sum": 758.8,
+        "wz_count": 507.9,
+        "wz_digits": 773.8,
+        "wz_find": 570.5,
+        "wz_delimiters": 1541.3,
+        "wz_min_plus": 7088.4
       }
     },
     "bfs_maze": {
       "measured_at": "2026-12-31",
-      "median_ms": 57.42,
+      "median_ms": 57.31,
       "max_median_ms": 76.0,
       "min_vs_llvm": 1.4,
-      "llvm_median_ms": 107.02
+      "llvm_median_ms": 109.57
     },
     "levenshtein": {
       "measured_at": "2026-12-31",
-      "median_ms": 145.68,
+      "median_ms": 149.18,
       "max_median_ms": 182.0,
       "min_vs_llvm": 2.4,
-      "llvm_median_ms": 432.53
+      "llvm_median_ms": 489.43
     },
     "helix_cold_release": {
       "measured_at": "2026-12-31",

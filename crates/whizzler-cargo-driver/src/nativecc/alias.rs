@@ -89,18 +89,11 @@ fn is_shim_den_with(dir: &Path, native_wrappers: Option<&OsStr>) -> bool {
     }
     native_wrappers.filter(|v| !v.is_empty()).is_some_and(|marked| {
         let marked_path = Path::new(marked);
-        if marked_path == dir {
-            return true;
-        }
+        let same = marked_path == dir;
         #[cfg(windows)]
-        {
-            if whizzler_depot::same_file_identity(marked_path, dir)
-                || normalize_win_dir_key(marked_path) == normalize_win_dir_key(dir)
-            {
-                return true;
-            }
-        }
-        false
+        let same = same || whizzler_depot::same_file_identity(marked_path, dir)
+            || normalize_win_dir_key(marked_path) == normalize_win_dir_key(dir);
+        same
     })
 }
 
