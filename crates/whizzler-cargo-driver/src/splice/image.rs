@@ -94,6 +94,28 @@ pub fn absolute(p: &Path) -> PathBuf {
 pub struct LinkedRlib {
     pub path: PathBuf,
     pub stamp: String,
+    pub digest: Option<whizzler_depot::HexKey>,
+}
+
+impl LinkedRlib {
+    pub fn capture(path: PathBuf) -> Self {
+        let stamp = rlib_identity(&path);
+        let digest = crate::rustcwrap::wzid::read_wzid(&path).map(|id| id.sha);
+        Self { path, stamp, digest }
+    }
+
+    // Cargo can replace a transitive dependency with identical depot bytes.
+    // Only accept the full archive digest, never an interface-only match.
+    pub fn is_current(&self) -> bool {
+        rlib_identity(&self.path) == self.stamp || self.digest.as_ref().is_some_and(|expected| {
+            crate::rustcwrap::wzid::read_wzid(&self.path).is_some_and(|id| &id.sha == expected)
+        })
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.path == other.path && (self.stamp == other.stamp
+            || (self.digest.is_some() && self.digest == other.digest))
+    }
 }
 
 /// The link manifest (`image.links`).
@@ -111,7 +133,11 @@ pub struct ImageLinks {
 impl ImageLinks {
     pub fn render(&self) -> String {
         let objects: Vec<Value> = self.objects.iter().map(|(k, sha)| json!({"path": k, "sha": sha})).collect();
-        let rlibs: Vec<Value> = self.rlibs.iter().map(|r| json!({"path": r.path.to_string_lossy(), "stamp": r.stamp})).collect();
+        let rlibs: Vec<Value> = self.rlibs.iter().map(|r| json!({
+            "path": r.path.to_string_lossy(),
+            "stamp": r.stamp,
+            "digest": r.digest.as_ref().map(|key| key.as_str()),
+        })).collect();
         json!({
             "links": LINKS_FORMAT,
             "output": self.output.to_string_lossy(),
@@ -137,7 +163,11 @@ impl ImageLinks {
             .get("rlibs")?
             .as_array()?
             .iter()
-            .map(|r| Some(LinkedRlib { path: PathBuf::from(r.get("path")?.as_str()?), stamp: r.get("stamp")?.as_str()?.to_string() }))
+            .map(|r| Some(LinkedRlib {
+                path: PathBuf::from(r.get("path")?.as_str()?),
+                stamp: r.get("stamp")?.as_str()?.to_string(),
+                digest: r.get("digest").and_then(Value::as_str).and_then(whizzler_depot::HexKey::parse),
+            }))
             .collect::<Option<Vec<_>>>()?;
         Some(ImageLinks {
             output: PathBuf::from(v.get("output")?.as_str()?),
@@ -791,7 +821,7 @@ mod tests {
             fs::write(&output, executable(format, local)).unwrap();
             let links = ImageLinks {
                 output: output.clone(), statics: link_stamp("hash".into(), &["-dead_strip".into()]), objects: vec![],
-                rlibs: vec![LinkedRlib { path: rlib.clone(), stamp: rlib_identity(&rlib) }],
+                rlibs: vec![LinkedRlib { path: rlib.clone(), stamp: rlib_identity(&rlib), digest: None }],
                 cold_compile: true, snap_stamp: String::new(),
             };
             keep_snapshot(&dir, &output, links).unwrap();
@@ -934,6 +964,29 @@ mod tests {
     }
 
     #[test]
+    fn replaced_rlib_needs_a_current_matching_archive_digest() {
+        use crate::rustcwrap::wzid::write_wzid;
+        use std::fs;
+
+        let deps = scratch("rlib-digest");
+        let path = deps.join("libbridge.rlib");
+        let record = || write_wzid(&path, &whizzler_depot::digest_file(&path).unwrap().0, None, false);
+        fs::write(&path, b"first").unwrap();
+        record();
+        let linked = LinkedRlib::capture(path.clone());
+        fs::rename(&path, deps.join("previous")).unwrap();
+        fs::write(&path, b"first").unwrap();
+        assert!(!linked.is_current(), "the old identity record is stale");
+        record();
+        assert!(linked.is_current());
+        assert!(linked.matches(&LinkedRlib::capture(path.clone())));
+        fs::write(&path, b"other").unwrap();
+        record();
+        assert!(!linked.is_current());
+        assert!(!linked.matches(&LinkedRlib::capture(path)));
+    }
+
+    #[test]
     fn splice_snapshot_and_manifest_are_a_pair() {
         let deps = scratch("pair");
         let out = deps.join("app-1");
@@ -943,7 +996,7 @@ mod tests {
             output: out.clone(),
             statics: "s".into(),
             objects: vec![("a.o".into(), "00".into())],
-            rlibs: vec![LinkedRlib { path: deps.join("liba.rlib"), stamp: "1 2".into() }],
+            rlibs: vec![LinkedRlib { path: deps.join("liba.rlib"), stamp: "1 2".into(), digest: None }],
             cold_compile: true,
             snap_stamp: String::new(),
         };
