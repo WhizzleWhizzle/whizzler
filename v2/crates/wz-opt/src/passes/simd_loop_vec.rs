@@ -442,10 +442,10 @@ impl FunctionPass for TinyConstLoopUnrollPass {
                     if let Some(p) = analyze_peel_const_backedge_loop(
                         func,
                         cfg_info,
+                        dom,
                         lp,
                         cold_tiers,
                         cfg,
-                        has_children,
                         peels,
                     ) {
                         found = Some(UnrollOrPeel::Peel(p));
@@ -1068,10 +1068,9 @@ struct PeelConstBackedgePlan {
     /// (supports any exit block in `exit_set` whose preds are all in `loop_set` as well
     /// as a unique normal exit block).
     direct_outside_uses: Vec<(BlockId, ExitPhiUseList)>,
-    /// Per-exit-block LCSSA PHIs for outside PHIs whose incoming predecessor is a direct
-    /// exit trampoline block `exit_pred` (`preds(exit_pred) ⊆ loop_set`), e.g. `RangeInclusive`
-    /// `exhausted -> bb10 -> exit_ret` or `Table::put`'s `bb5/bb8 -> bb12`.
-    phi_exit_trampolines: Vec<(BlockId, ExitPhiUseList)>,
+    /// (LCSSA insertion block, outside PHI's incoming predecessor, uses).
+    /// The predecessor may be further downstream than the exit.
+    phi_exit_trampolines: Vec<(BlockId, BlockId, ExitPhiUseList)>,
     /// Non-PHI outside uses in a merge block `merge_bb` whose predecessors are all either
     /// in `loop_set` or exit blocks in `exit_set` with `preds(e) ⊆ loop_set` (e.g.
     /// `quiet_history`'s `bb12` reached from `bb9` directly and `bb1 -> bb10 -> bb12`).
@@ -1134,12 +1133,13 @@ fn value_feeds_branch_in_loop(
 fn analyze_peel_const_backedge_loop(
     func: &Function,
     cfg_info: &CfgInfo,
+    dom: &crate::analysis::DomTree,
     lp: &LoopInfo,
     cold_tiers: &ColdTierMap,
     cfg: &OptPipelineConfig,
-    has_children: bool,
     peels: u8,
 ) -> Option<PeelConstBackedgePlan> {
+    let has_children = !lp.children.is_empty();
     if has_children {
         if cfg.level != wz_target::OptLevel::Aggressive {
             return None;
@@ -1470,18 +1470,18 @@ fn analyze_peel_const_backedge_loop(
         exit_set.contains(&eb)
             && cfg_info.preds(eb).iter().all(|p| loop_set.contains(p))
     };
-    let mut normal_exits: Vec<BlockId> = Vec::new();
-    for &eb in &exit_set {
-        if !cfg_info.succs(eb).is_empty() {
-            normal_exits.push(eb);
-        }
-    }
-    let single_normal = (normal_exits.len() == 1).then(|| normal_exits[0]);
+    let mut normal = exit_set.iter().copied().filter(|&eb| !cfg_info.succs(eb).is_empty());
+    let single_normal = normal.next().filter(|&eb| normal.next().is_none() && is_pure_exit(eb));
+    // A terminal exit can bypass the only non-terminal exit. The value must
+    // reach every input of the new PHI, and that PHI must dominate the use.
+    let fallback_exit = |v: ValueId, use_bb: BlockId| {
+        single_normal.filter(|&eb| dom.dominates(loop_defs[&v], eb) && dom.dominates(eb, use_bb))
+    };
 
-    let mut per_exit: FxHashMap<BlockId, FxHashMap<ValueId, Vec<InstId>>> = FxHashMap::default();
-    let mut per_trampoline: FxHashMap<BlockId, FxHashMap<ValueId, Vec<InstId>>> =
-        FxHashMap::default();
-    type MergedExitUsers = (Vec<BlockId>, FxHashMap<ValueId, Vec<InstId>>);
+    type ExitUsers = FxHashMap<ValueId, Vec<InstId>>;
+    let mut per_exit: FxHashMap<BlockId, ExitUsers> = FxHashMap::default();
+    let mut per_trampoline: FxHashMap<(BlockId, BlockId), ExitUsers> = FxHashMap::default();
+    type MergedExitUsers = (Vec<BlockId>, ExitUsers);
     let mut per_merged: FxHashMap<BlockId, MergedExitUsers> = FxHashMap::default();
     let mut per_phi_merged: FxHashMap<BlockId, MergedExitUsers> = FxHashMap::default();
 
@@ -1508,16 +1508,8 @@ fn analyze_peel_const_backedge_loop(
                 });
                 entry.1.entry(v).or_default().push(uid);
             } else {
-                let target_exit = single_normal?;
-                if !is_pure_exit(target_exit) {
-                    return None;
-                }
-                per_exit
-                    .entry(target_exit)
-                    .or_default()
-                    .entry(v)
-                    .or_default()
-                    .push(uid);
+                let exit = fallback_exit(v, ubb)?;
+                per_exit.entry(exit).or_default().entry(v).or_default().push(uid);
             }
         }
     }
@@ -1526,7 +1518,7 @@ fn analyze_peel_const_backedge_loop(
         for (_ubb, pred, uid) in users {
             if is_pure_exit(pred) {
                 per_trampoline
-                    .entry(pred)
+                    .entry((pred, pred))
                     .or_default()
                     .entry(v)
                     .or_default()
@@ -1550,12 +1542,10 @@ fn analyze_peel_const_backedge_loop(
                 });
                 entry.1.entry(v).or_default().push(uid);
             } else {
-                let target_exit = single_normal?;
-                if !is_pure_exit(target_exit) {
-                    return None;
-                }
-                per_exit
-                    .entry(target_exit)
+                // Replace just this edge, not other occurrences of v in the same PHI.
+                let exit = fallback_exit(v, pred)?;
+                per_trampoline
+                    .entry((exit, pred))
                     .or_default()
                     .entry(v)
                     .or_default()
@@ -1575,13 +1565,13 @@ fn analyze_peel_const_backedge_loop(
     }
 
     let mut phi_exit_trampolines = Vec::with_capacity(per_trampoline.len());
-    for (eb, vmap_users) in per_trampoline {
+    for ((eb, pred), vmap_users) in per_trampoline {
         let mut list = Vec::with_capacity(vmap_users.len());
         for (v, users) in vmap_users {
             let ty = func.value_type(v)?;
             list.push((v, ty, users));
         }
-        phi_exit_trampolines.push((eb, list));
+        phi_exit_trampolines.push((eb, pred, list));
     }
 
     let mut merged_exit_uses = Vec::with_capacity(per_merged.len());
@@ -2269,11 +2259,10 @@ fn emit_peel_const_backedge_loop(func: &mut Function, p: &PeelConstBackedgePlan)
         }
     }
 
-    // Insert LCSSA PHIs in exit trampoline blocks referenced by outside PHIs, updating
-    // only the `(exit_pred, orig_v)` incoming edge on each outside PHI.
-    for (exit_pred, list) in &p.phi_exit_trampolines {
+    // Insert at the exit, but match the original edge at the outside PHI.
+    for (exit_bb, exit_pred, list) in &p.phi_exit_trampolines {
         for (orig_v, ty, phi_users) in list {
-            let lcssa_v = get_or_insert_exit_lcssa(func, *exit_pred, *orig_v, *ty);
+            let lcssa_v = get_or_insert_exit_lcssa(func, *exit_bb, *orig_v, *ty);
             for &pid in phi_users {
                 let (start, len) = operand_pool_span(func, &func.insts[pid.index()]);
                 let end = start + len;

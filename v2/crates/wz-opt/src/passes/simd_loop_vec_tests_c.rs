@@ -12,6 +12,77 @@ fn i16_bytes(vals: &[i16]) -> Vec<u8> {
 }
 
 #[test]
+fn tiny_peel_checks_exit_dominance_and_rewrites_only_the_matching_phi_edge() {
+    // The early return bypasses normal -> mid -> via. A direct use in ret
+    // needs dominance of ret, but a PHI input only needs it on its own edge.
+    let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+    for (early, use_phi) in [(false, false), (true, true), (true, false)] {
+        let mut mb = ModuleBuilder::new(target);
+        let k = mb.declare_function(
+            "counter",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let mut b = mb.build_function(k);
+        let stop = b.param(0);
+        let pre = b.create_block();
+        let hdr = b.create_block();
+        let body = b.create_block();
+        let latch = b.create_block();
+        let normal = b.create_block();
+        let mid = b.create_block();
+        let via = b.create_block();
+        let ret = b.create_block();
+
+        b.switch_to_block(pre);
+        let zero = b.const_int(TypeId::I64, 0);
+        let one = b.const_int(TypeId::I64, 1);
+        let two = b.const_int(TypeId::I64, 2);
+        b.jump(hdr);
+        b.switch_to_block(hdr);
+        let (ph, i) = b.phi(TypeId::I64, &[(pre, zero)]);
+        let done = b.icmp(ICmpPred::Uge, i, two);
+        b.branch(done, normal, body);
+        b.switch_to_block(body);
+        let found = b.icmp(ICmpPred::Eq, i, stop);
+        b.branch(found, if early { ret } else { normal }, latch);
+        b.switch_to_block(latch);
+        let next = b.binop(Opcode::Add, InstFlags::NONE, i, one);
+        b.jump(hdr);
+        b.add_phi_incoming(ph, latch, next);
+
+        b.switch_to_block(normal);
+        b.jump(mid);
+        b.switch_to_block(mid);
+        b.jump(via);
+        b.switch_to_block(via);
+        b.jump(ret);
+        b.switch_to_block(ret);
+        let result = if use_phi {
+            b.phi(TypeId::I64, &[(body, i), (via, i)]).1
+        } else {
+            i
+        };
+        b.ret(&[result]);
+        b.finish();
+
+        let mut m = mb.finish();
+        wz_ir::verify_function(&m, k).unwrap();
+        let f = m.defined_func_mut(k).unwrap();
+        let before = f.blocks.len();
+        TinyConstLoopUnrollPass
+            .run(f, None, &cfg, &mut FunctionAnalysisCache::new())
+            .unwrap();
+        if !early || use_phi {
+            assert!(f.blocks.len() > before, "legal peel should still fire");
+        }
+        wz_ir::verify_function(&m, k).unwrap();
+    }
+}
+
+#[test]
 fn part_b1_tiny_const_loop_unroll_handles_6_cold_panic_blocks() {
     // Part B.1: 2-trip outer loop with a child inner loop and 6 cold panic stubs
     // (matching `Network::evaluate`'s 6 `slice_index_fail` blocks) must unroll completely!
