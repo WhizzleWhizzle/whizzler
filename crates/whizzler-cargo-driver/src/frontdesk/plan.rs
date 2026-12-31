@@ -693,6 +693,47 @@ pub fn wholelib_note_text(tree_top: &Path) -> String {
     format!("whizzler-wholelib 1\n{escaped}\n")
 }
 
+/// Inputs for non-fatal pre-build performance advisories (printed at most once per process
+/// when a build misses fast-path replay and is neither quiet nor JSON-formatted).
+pub struct BuildAdvisoryInputs<'a> {
+    pub codegen: Option<crate::seams::Backend>,
+    pub codegen_class: bool,
+    pub has_depot: bool,
+    pub plugin_available: bool,
+    pub subcommand: &'a str,
+    pub words: &'a [OsString],
+    pub env: &'a ConductorEnv,
+    pub logical_cores: u32,
+    pub quiet: bool,
+}
+
+/// Returns `(warn_llvm_cache, warn_serial_jobs)` for [`emit_build_advisories`].
+pub fn build_advisories(inputs: &BuildAdvisoryInputs<'_>) -> (bool, bool) {
+    if inputs.quiet || inputs.words.iter().any(|w| w.to_string_lossy().contains("json")) {
+        return (false, false);
+    }
+    let warn_llvm_cache = inputs.codegen == Some(crate::seams::Backend::Llvm)
+        && inputs.codegen_class
+        && inputs.has_depot
+        && inputs.plugin_available;
+    let warn_serial_jobs = inputs.logical_cores >= 4
+        && !jobs_given(inputs.subcommand, inputs.words)
+        && inputs.env.text(names::CARGO_BUILD_JOBS).map(str::trim) == Some("1");
+    (warn_llvm_cache, warn_serial_jobs)
+}
+
+/// Emits one-time performance advisories when `--codegen llvm` switches out of the whizzler
+/// depot namespace or `CARGO_BUILD_JOBS=1` in the environment serializes a multi-core build.
+pub fn emit_build_advisories(voice: &crate::voice::Voice, inputs: &BuildAdvisoryInputs<'_>) {
+    let (warn_llvm_cache, warn_serial_jobs) = build_advisories(inputs);
+    if warn_llvm_cache && voice.once("codegen-llvm-cache") {
+        voice.say_note(&crate::voice::lines::codegen_llvm_cache_note());
+    }
+    if warn_serial_jobs && voice.once("cargo-build-jobs-1") {
+        voice.say_note(&crate::voice::lines::serial_cargo_jobs_note(inputs.logical_cores));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1201,5 +1242,38 @@ mod tests {
         assert!(!dev_early_cutoff_eligible_for_build(false, true, false, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, true, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, false, false));
+    }
+
+    #[test]
+    fn build_advisories_flag_llvm_cache_switch_and_env_single_job_cap() {
+        let env_one = env_of(&[(names::CARGO_BUILD_JOBS, "1")]);
+        let env_multi = env_of(&[(names::CARGO_BUILD_JOBS, "4")]);
+        let base = BuildAdvisoryInputs {
+            codegen: Some(crate::seams::Backend::Llvm),
+            codegen_class: true,
+            has_depot: true,
+            plugin_available: true,
+            subcommand: "test",
+            words: &[],
+            env: &env_one,
+            logical_cores: 14,
+            quiet: false,
+        };
+        assert_eq!(build_advisories(&base), (true, true));
+        // Explicit `-j 1` on the command line suppresses the inherited-env job note.
+        let cli_j1 = words("-j 1");
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { words: &cli_j1, ..base }), (true, false));
+        // Multi-job env or small host suppresses the single-job note.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { env: &env_multi, ..base }), (true, false));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { logical_cores: 2, ..base }), (true, false));
+        // Default whizzler backend, uncached builds, check-only, or no installed plugin suppress LLVM cache note.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { codegen: None, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { has_depot: false, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { codegen_class: false, ..base }), (false, true));
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { plugin_available: false, ..base }), (false, true));
+        // Quiet and JSON output modes suppress both advisories.
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { quiet: true, ..base }), (false, false));
+        let json_words = words("--message-format=json");
+        assert_eq!(build_advisories(&BuildAdvisoryInputs { words: &json_words, ..base }), (false, false));
     }
 }

@@ -1520,6 +1520,10 @@ impl BuildErrand<'_> {
         {
             voice.note(&format!("target directory busy; using lock-free slot {} (depot-backed)", lease.slot_index));
         }
+        plan::emit_build_advisories(voice, &plan::BuildAdvisoryInputs {
+            codegen: self.flags.codegen, codegen_class, has_depot: plan.depot.is_some(), plugin_available: self.found.is_some(),
+            subcommand: &sub, words: &words, env: &plan.env, logical_cores: host_load.logical_cores, quiet,
+        });
 
         let tmp = session_tmp_dir(&plan.env);
         // Run the $TMPDIR crash-leftover scan off the startup critical path (background
