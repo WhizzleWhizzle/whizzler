@@ -631,19 +631,14 @@ pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
     }
     let p = canonical_clean(path);
     let b = canonical_clean(base);
-    if p.starts_with(&b) {
-        return true;
-    }
+    let matches = p.starts_with(&b);
     #[cfg(windows)]
-    {
+    let matches = matches || {
         let p_norm = strip_verbatim_raw(&p).unwrap_or(p);
         let b_norm = strip_verbatim_raw(&b).unwrap_or(b);
         p_norm.starts_with(&b_norm)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    };
+    matches
 }
 
 #[cfg(test)]
