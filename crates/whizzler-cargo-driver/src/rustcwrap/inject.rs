@@ -531,6 +531,7 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
         }
     }
     crate::rustcwrap::backend_choice::apply_pgo_env(handoff, line, place, &mut dress.env);
+    crate::rustcwrap::fast_deps::apply_fast_deps_skip(handoff, line, place, plugin_unit, base, &mut dress);
     dress
 }
 

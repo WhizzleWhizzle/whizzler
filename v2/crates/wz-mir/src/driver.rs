@@ -60,7 +60,10 @@ use crate::core_ffi::{
 use crate::cx::{WzCodegenCx, WzModule};
 use crate::debuginfo::COVERAGE_UNSUPPORTED_MSG;
 use crate::dev_cutoff::{install_dev_cutoff_providers, parse_dev_early_cutoff_env};
-use crate::fast_deps::{install_fast_deps_providers, parse_fast_deps_env};
+use crate::fast_deps::{
+    install_fast_deps_providers, install_fast_deps_skip_providers, parse_fast_deps_env,
+    parse_fast_deps_skip_env,
+};
 use crate::lto::WzThinData;
 use crate::pgo::CorePgoMode;
 use crate::pre_lto::WzModuleBuffer;
@@ -821,11 +824,6 @@ fn is_mono_cache_enabled_for(opt_level: OptLevel) -> bool {
 // Compiler Build Identity, Incremental Mode Tag (with PGO folding!), & Cache Keys
 // ---------------------------------------------------------------------------
 
-fn hash_field(h: &mut blake3::Hasher, bytes: &[u8]) {
-    h.update(&(bytes.len() as u64).to_le_bytes());
-    h.update(bytes);
-}
-
 fn backend_image_digest() -> Option<[u8; 32]> {
     let v = cache_ctl(serde_json::json!({ "op": "backend_image_digest" }))?;
     parse_hex32(v["digest"].as_str()?)
@@ -839,62 +837,9 @@ pub fn compiler_build_id(rustc_version: &str) -> Option<[u8; 32]> {
     parse_hex32(v["build_id"].as_str()?)
 }
 
-/// Deterministic tag (`wz-<16hex>`) identifying the active backend image digest and
-/// EVERY `WzBackendEnv` mode flag that affects emitted artifacts — including PGO mode
-/// and the BLAKE3 content digest of the active `.wzpgo` profile (`TS-1602`).
-pub fn incremental_mode_tag(env: &WzBackendEnv) -> Option<String> {
-    let image = backend_image_digest()?;
-    let mut h = blake3::Hasher::new();
-    hash_field(&mut h, b"wz-incr-mode-v4");
-    hash_field(&mut h, &image);
-    hash_field(&mut h, &[u8::from(env.dev_lazy)]);
-    hash_field(&mut h, &[u8::from(env.live_dispatch)]);
-    hash_field(&mut h, &[u8::from(env.lazy_libs)]);
-    hash_field(&mut h, &[u8::from(env.dev_early_cutoff)]);
-    let lto_byte = match env.lto_mode {
-        None => 0u8,
-        Some(WzLtoMode::Off) => 1u8,
-        Some(WzLtoMode::Auto) => 2u8,
-        Some(WzLtoMode::Thin) => 3u8,
-        Some(WzLtoMode::Fat) => 4u8,
-    };
-    hash_field(&mut h, &[lto_byte]);
-    hash_field(&mut h, &[u8::from(env.ir_only_emitter)]);
-    hash_field(&mut h, &[u8::from(env.arm64_emitter)]);
-    hash_field(&mut h, &[u8::from(env.x86_64_emitter)]);
-    hash_field(&mut h, &[u8::from(env.wasm_emitter)]);
-
-    // Fold PGO mode tag and active `.wzpgo` content digest so `-C incremental` never
-    // reuses stale `.rcgu.o` WorkProducts across PGO mode/profile changes.
-    let pgo_mode_byte = match env.pgo_mode {
-        wz_runtime::WzPgoMode::Off => 0u8,
-        wz_runtime::WzPgoMode::Record => 1u8,
-        wz_runtime::WzPgoMode::Sample => 2u8,
-        wz_runtime::WzPgoMode::Use => 3u8,
-        wz_runtime::WzPgoMode::Auto => 4u8,
-    };
-    hash_field(&mut h, &[pgo_mode_byte]);
-    if let Some(ref prof_path) = env.pgo_profile {
-        hash_field(&mut h, b"pgo-profile");
-        if let Ok(raw) = fs::read(prof_path) {
-            let digest = blake3::hash(&raw);
-            hash_field(&mut h, digest.as_bytes());
-        } else {
-            // File absent/unreadable: fold its path string so missing vs present still differs.
-            hash_field(&mut h, b"missing");
-            hash_field(&mut h, prof_path.to_string_lossy().as_bytes());
-        }
-    } else {
-        hash_field(&mut h, b"no-pgo-profile");
-    }
-
-    let hex = h.finalize().to_hex();
-    Some(format!("wz-{}", &hex[..16]))
-}
-
 #[path = "driver_incremental.rs"]
 mod driver_incremental;
-pub use driver_incremental::{incremental_dir_matches_mode, scope_incremental_dir};
+pub use driver_incremental::{incremental_dir_matches_mode, incremental_mode_tag, scope_incremental_dir};
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ObjectArtifactKind {
@@ -1001,6 +946,7 @@ impl WzLtoMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WzBackendEnv {
     pub fast_deps: bool,
+    pub fast_deps_skip: bool,
     pub dev_early_cutoff: bool,
     pub rmeta_cache_mb: Option<u64>,
     pub cache_dir: Option<PathBuf>,
@@ -1021,6 +967,7 @@ impl Default for WzBackendEnv {
     fn default() -> Self {
         Self {
             fast_deps: true,
+            fast_deps_skip: false,
             dev_early_cutoff: true,
             rmeta_cache_mb: None,
             cache_dir: None,
@@ -1042,6 +989,7 @@ impl Default for WzBackendEnv {
 impl WzBackendEnv {
     pub fn parse(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let fast_deps = parse_fast_deps_env(lookup("WHIZZLER_FAST_DEPS").as_deref())?;
+        let fast_deps_skip = parse_fast_deps_skip_env(lookup("WHIZZLER_FAST_DEPS_SKIP").as_deref())?;
         let dev_early_cutoff = parse_dev_early_cutoff_env(lookup("WHIZZLER_DEV_EARLY_CUTOFF").as_deref())?;
         let rmeta_cache_mb = match lookup("WHIZZLER_RMETA_CACHE_MB") {
             None => None,
@@ -1121,6 +1069,7 @@ impl WzBackendEnv {
             .map(PathBuf::from);
         Ok(Self {
             fast_deps,
+            fast_deps_skip,
             dev_early_cutoff,
             rmeta_cache_mb,
             cache_dir,
@@ -1610,6 +1559,10 @@ impl CodegenBackend for WzCodegenBackend {
     fn provide(&self, providers: &mut Providers) {
         let env = self.env();
         install_fast_deps_providers(providers, env.fast_deps);
+        let fast_deps_skip_allowed = env.fast_deps_skip
+            && matches!(env.lto_mode, None | Some(WzLtoMode::Off))
+            && env.pgo_mode == wz_runtime::WzPgoMode::Off;
+        install_fast_deps_skip_providers(providers, fast_deps_skip_allowed);
         install_dev_cutoff_providers(providers, env.dev_early_cutoff);
     }
 

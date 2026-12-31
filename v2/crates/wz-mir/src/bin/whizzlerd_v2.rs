@@ -49,6 +49,8 @@ extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+#[path = "whizzlerd_v2/cli.rs"]
+mod cli;
 #[path = "whizzlerd_v2/host_ram.rs"]
 mod host_ram;
 #[path = "whizzlerd_v2/local_const.rs"]
@@ -59,6 +61,12 @@ mod win_mem;
 #[cfg(windows)]
 #[path = "whizzlerd_v2/win_os.rs"]
 mod win_os;
+#[path = "whizzlerd_v2/zygote.rs"]
+mod zygote;
+
+use cli::{CliConfig, parse_cli};
+#[cfg(test)]
+use cli::parse_cli_from;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -2613,7 +2621,7 @@ impl Drop for CapturedStdio {
 /// them on drop.
 struct ScopedProcessEnv {
     prev_cwd: Option<PathBuf>,
-    prev_env: Vec<(String, Option<String>)>,
+    prev_env: Vec<(String, Option<std::ffi::OsString>)>,
 }
 
 impl ScopedProcessEnv {
@@ -2625,13 +2633,27 @@ impl ScopedProcessEnv {
         } else {
             None
         };
-        let mut prev_env = Vec::with_capacity(env.len());
+        let mut prev_env = Vec::with_capacity(env.len() + 4);
         for (k, v) in env {
-            prev_env.push((k.clone(), std::env::var(k).ok()));
+            prev_env.push((k.clone(), std::env::var_os(k)));
             // SAFETY: compile requests are serialized through `DaemonShared::compile_lock`;
             // concurrent handler threads only perform socket I/O and never read the environment.
             unsafe {
                 std::env::set_var(k, v);
+            }
+        }
+        // Fail closed on per-request opt-in `WHIZZLER_FAST_DEPS_SKIP` and Cargo home
+        // variables: if a request omits them, never inherit ambient values (including
+        // non-UTF-8 Unix values) from the daemon's birth environment.
+        for key in ["WHIZZLER_FAST_DEPS_SKIP", "CARGO_HOME", "HOME", "USERPROFILE"] {
+            if !env.contains_key(key)
+                && let Some(old) = std::env::var_os(key)
+            {
+                prev_env.push((key.to_string(), Some(old)));
+                // SAFETY: serialized under `DaemonShared::compile_lock`.
+                unsafe {
+                    std::env::remove_var(key);
+                }
             }
         }
         Ok(Self { prev_cwd, prev_env })
@@ -3429,93 +3451,6 @@ fn handle_client<S: Read + Write + Send + 'static>(stream: S, shared: &DaemonSha
     }
 }
 
-struct CliConfig {
-    socket_path: PathBuf,
-    auth_token: Option<String>,
-    idle_timeout: Duration,
-    parent_pid: Option<u32>,
-}
-
-fn parse_cli() -> Result<CliConfig, String> {
-    parse_cli_from(std::env::args().skip(1))
-}
-
-fn parse_cli_from<I, S>(args: I) -> Result<CliConfig, String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut args = args.into_iter();
-    let mut socket_path: Option<PathBuf> = None;
-    let mut auth_token: Option<String> = None;
-    let mut idle_secs = DEFAULT_IDLE_TIMEOUT_SECS;
-    let mut parent_pid: Option<u32> = None;
-
-    while let Some(arg) = args.next() {
-        match arg.as_ref() {
-            "--socket" | "--sock" | "-s" => {
-                let p = args
-                    .next()
-                    .ok_or_else(|| "--socket requires a path argument".to_string())?;
-                socket_path = Some(PathBuf::from(p.as_ref()));
-            }
-            "--auth-token" => {
-                let t = args
-                    .next()
-                    .ok_or_else(|| "--auth-token requires a hex token argument".to_string())?;
-                auth_token = Some(t.as_ref().to_string());
-            }
-            "--idle-secs" => {
-                let s = args
-                    .next()
-                    .ok_or_else(|| "--idle-secs requires an integer".to_string())?;
-                let raw = s.as_ref();
-                idle_secs = raw
-                    .parse::<u64>()
-                    .map_err(|e| format!("invalid --idle-secs `{raw}`: {e}"))?;
-            }
-            "--parent-pid" => {
-                let s = args
-                    .next()
-                    .ok_or_else(|| "--parent-pid requires a PID".to_string())?;
-                let raw = s.as_ref();
-                let pid = raw
-                    .parse::<u32>()
-                    .map_err(|e| format!("invalid --parent-pid `{raw}`: {e}"))?;
-                if pid == 0 {
-                    return Err("invalid --parent-pid `0`: PID must be non-zero".to_string());
-                }
-                #[cfg(unix)]
-                if libc::pid_t::try_from(pid).is_err() {
-                    return Err(format!(
-                        "invalid --parent-pid `{pid}`: PID exceeds maximum Unix pid_t ({})",
-                        libc::pid_t::MAX
-                    ));
-                }
-                parent_pid = Some(pid);
-            }
-            "--version" | "-V" => {
-                println!("whizzlerd-v2 {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            other => {
-                return Err(format!("unknown argument `{other}`"));
-            }
-        }
-    }
-
-    let socket_path = socket_path
-        .or_else(|| std::env::var_os("WHIZZLER_DAEMON_SOCKET").map(PathBuf::from))
-        .ok_or_else(|| "missing --socket <path> (or WHIZZLER_DAEMON_SOCKET)".to_string())?;
-
-    Ok(CliConfig {
-        socket_path,
-        auth_token,
-        idle_timeout: Duration::from_secs(idle_secs),
-        parent_pid,
-    })
-}
-
 /// RAII guard for the `--parent-pid` watchdog thread.
 ///
 /// Signals the watchdog loop to stop and joins the thread on drop so normal
@@ -4210,6 +4145,7 @@ fn run_windows_daemon(cfg: CliConfig) -> io::Result<()> {
 fn main() {
     configure_daemon_allocator();
     local_const::dispatch();
+    zygote::maybe_run_from_args();
     let cfg = match parse_cli() {
         Ok(c) => c,
         Err(e) => {

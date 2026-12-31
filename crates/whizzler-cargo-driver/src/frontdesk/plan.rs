@@ -164,6 +164,74 @@ pub fn default_dev_lazy(
     false
 }
 
+/// True when a Cargo command sets `--release` or `-r` (including inside grouped
+/// single-dash short flags such as `-qr` or `-vvr`) before any `--` separator.
+/// Value-taking short (`-p`, `-F`, `-j`, `-Z`, `-C`) and long options skip their
+/// attached or following value so `-pr`, `-p -r`, `--package -r`, or `-Zrustdoc-map`
+/// never false-positives as release.
+fn has_release_flag(words: &[OsString]) -> bool {
+    const LONG_VALUE_FLAGS: &[&str] = &[
+        "--package",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "--features",
+        "--jobs",
+        "--target",
+        "--profile",
+        "--manifest-path",
+        "--target-dir",
+        "--message-format",
+        "--color",
+        "--config",
+        "--artifact-dir",
+        "--out-dir",
+        "--lockfile-path",
+        "--cargo-profile",
+        "--build-jobs",
+    ];
+    let mut skip_next = false;
+    for word in words {
+        if word == OsStr::new("--") {
+            break;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let Some(text) = word.to_str() else {
+            continue;
+        };
+        if text == "--release" {
+            return true;
+        }
+        if text.starts_with("--") {
+            if !text.contains('=') && LONG_VALUE_FLAGS.contains(&text) {
+                skip_next = true;
+            }
+            continue;
+        }
+        let Some(cluster) = text.strip_prefix('-').filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let bytes = cluster.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b'r' => return true,
+                b'p' | b'F' | b'j' | b'Z' | b'C' => {
+                    if idx + 1 == bytes.len() {
+                        skip_next = true;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// The Cargo profile of a command.
 pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
     // Nextest's own `--profile` picks a set of test settings.
@@ -171,7 +239,7 @@ pub fn profile_of(subcommand: &str, words: &[OsString]) -> String {
     if let Some(p) = option_values(words, option, None).pop() {
         return p;
     }
-    if has_flag(words, &["--release", "-r"]) {
+    if has_release_flag(words) {
         return "release".into();
     }
     if subcommand == "install" && !has_flag(words, &["--debug"]) {
@@ -545,6 +613,15 @@ pub fn dev_dylib_eligible_for_build(inputs: &DevDylibBuildInputs<'_>) -> bool {
 /// Never activates for `--release` / `bench` / release-like profiles, or when LTO or PGO is active.
 pub fn dev_early_cutoff_eligible_for_build(release: bool, lto_active: bool, pgo_active: bool, env_enabled: bool) -> bool {
     !release && !lto_active && !pgo_active && env_enabled
+}
+
+/// Frontdesk release/LTO/PGO isolation gate for opt-in `-O0` registry-dependency
+/// redundant-check skipping (`--fast-deps` / `WHIZZLER_FAST_DEPS_SKIP`).
+///
+/// Never activates unless explicitly opted in, and never for `--release` / `bench` /
+/// release-like profiles, or when LTO or PGO is active.
+pub fn fast_deps_skip_eligible_for_build(release: bool, lto_active: bool, pgo_active: bool, enabled: bool) -> bool {
+    enabled && !release && !lto_active && !pgo_active
 }
 
 /// Per-unit fail-closed check for third-party registry `-O0` dev-dylib linking:
@@ -1242,6 +1319,29 @@ mod tests {
         assert!(!dev_early_cutoff_eligible_for_build(false, true, false, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, true, true));
         assert!(!dev_early_cutoff_eligible_for_build(false, false, false, false));
+    }
+
+    #[test]
+    fn fast_deps_skip_build_gate_is_opt_in_and_isolates_release_lto_and_pgo() {
+        assert!(fast_deps_skip_eligible_for_build(false, false, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, false, false, false));
+        assert!(!fast_deps_skip_eligible_for_build(true, false, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, true, false, true));
+        assert!(!fast_deps_skip_eligible_for_build(false, false, true, true));
+    }
+
+    #[test]
+    fn profile_of_detects_grouped_short_release_flags_without_value_false_positives() {
+        assert_eq!(profile_of("build", &words("-r")), "release");
+        assert_eq!(profile_of("build", &words("-qr")), "release");
+        assert_eq!(profile_of("build", &words("-vvr")), "release");
+        assert_eq!(profile_of("build", &words("-rq")), "release");
+        assert_eq!(profile_of("build", &words("-pr")), "dev");
+        assert_eq!(profile_of("build", &words("-Fr")), "dev");
+        assert_eq!(profile_of("build", &words("-Zrustdoc-map")), "dev");
+        assert_eq!(profile_of("build", &words("-p -r")), "dev");
+        assert_eq!(profile_of("build", &words("--package -r")), "dev");
+        assert_eq!(profile_of("build", &words("-- -qr")), "dev");
     }
 
     #[test]

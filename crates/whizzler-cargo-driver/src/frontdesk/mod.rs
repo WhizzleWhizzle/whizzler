@@ -43,7 +43,7 @@ use crate::frontdesk::config_layers::{build_flag_words, profile_chooses_incremen
 use crate::keys::flagfiles::files_in_flags;
 use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
-    dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
+    dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, fast_deps_skip_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
     host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
     profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
     shelf_config_id, silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
@@ -1144,6 +1144,18 @@ impl BuildErrand<'_> {
         if !dev_early_cutoff_eligible_for_build(release, lto_active, pgo_active, true) {
             env.set(names::DEV_EARLY_CUTOFF, "0");
         }
+        let fast_deps_wanted = self.flags.fast_deps || knobs.fast_deps_skip;
+        let _fast_deps_auth = if fast_deps_skip_eligible_for_build(release, lto_active, pgo_active, fast_deps_wanted)
+            && let Some((token, guard)) = crate::rustcwrap::fast_deps::issue_fast_deps_auth(&ctx.home, &engine_id)
+        {
+            env.set(names::FAST_DEPS_SKIP, "1");
+            env.set(names::FAST_DEPS_SKIP_ACTIVE, token);
+            Some(guard)
+        } else {
+            env.remove(names::FAST_DEPS_SKIP);
+            env.remove(names::FAST_DEPS_SKIP_ACTIVE);
+            None
+        };
         let user_lazy = env.get(names::LAZY_LIBS).is_some();
         if self.flags.on_demand {
             env.set(names::DEV_LAZY, "1");
@@ -1174,6 +1186,10 @@ impl BuildErrand<'_> {
         let mut cargo_words = vec![OsString::from(&sub)];
         cargo_words.extend(words.iter().cloned());
         ensure_git_optional_locks(&mut env);
+        if let Some(raw) = env.present_value(names::CORE_LIB).map(PathBuf::from) && raw.is_relative() {
+            let abs = ctx.cwd.join(raw);
+            env.set(names::CORE_LIB, std::fs::canonicalize(&abs).unwrap_or(abs));
+        }
 
         let mut plan = BuildPlan {
             ctx_cwd: ctx.cwd.clone(),
@@ -1544,6 +1560,7 @@ impl BuildErrand<'_> {
         if let Some(board) = &board {
             board.export(&mut plan.env);
         }
+        let zygote_boot = crate::pool::zygote::maybe_start_cold_zygote(ctx, &plan, &self.pick, cold, release, &cpu);
         let user_words = plan.cargo_words.clone();
         if !jobs_given(&sub, &words) && plan.env.present_value(names::CARGO_BUILD_JOBS).is_none() {
             plan.cargo_words = with_jobs(&sub, &plan.cargo_words, cpu.jobs);
@@ -1865,6 +1882,7 @@ impl BuildErrand<'_> {
         let hot_units = rundir.as_ref().and_then(|d| crate::hotedit::read_unit_activity(&d.layout));
         drop(board);
         drop(rundir);
+        drop(zygote_boot);
         // Do not block foreground exit scanning/shutting down surplus idle workers:
         // auto `berth_count` matches logical concurrency up to `MAX_AUTO_BERTHS` (10),
         // and any surplus workers (`berth >= WARM_RESERVE_BERTHS`) self-exit after `SURPLUS_IDLE_SECS`.

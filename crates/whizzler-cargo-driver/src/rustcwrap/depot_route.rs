@@ -611,6 +611,7 @@ pub fn key_unit(job: &UnitJob<'_>) -> Result<UnitKey, String> {
                     | names::PGO
                     | names::PGO_PROFILE
                     | names::PGO_OUT
+                    | names::FAST_DEPS_SKIP
             ) {
                 continue;
             }

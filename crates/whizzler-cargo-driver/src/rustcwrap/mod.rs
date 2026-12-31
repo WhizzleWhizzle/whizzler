@@ -33,6 +33,7 @@ pub mod backend_choice;
 pub mod compile;
 pub mod depinfo;
 pub mod depot_route;
+pub mod fast_deps;
 mod incr_guard;
 pub mod inject;
 pub mod invocation;

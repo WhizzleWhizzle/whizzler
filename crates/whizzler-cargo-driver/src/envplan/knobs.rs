@@ -56,6 +56,7 @@ pub struct Knobs {
     pub pool_off: bool,
     pub pool_size: Option<u32>,
     pub pool_exe: Option<PathBuf>,
+    pub zygote_off: bool,
     pub hotedit_off: bool,
     pub hotedit_explain: bool,
     pub hotedit_prune_off: bool,
@@ -81,6 +82,7 @@ pub struct Knobs {
     pub linker: Option<String>,
     pub dev_dylib: Option<bool>,
     pub dev_early_cutoff: Option<bool>,
+    pub fast_deps_skip: bool,
     pub pgo: Option<String>,
     pub pgo_profile: Option<PathBuf>,
     pub pgo_out: Option<PathBuf>,
@@ -109,6 +111,7 @@ impl Knobs {
             pool_off: on(names::POOL_OFF),
             pool_size: count(names::POOL_SIZE).map(|n| n.min(POOL_SIZE_LIMIT_COUNT)),
             pool_exe: path(names::POOL_EXE),
+            zygote_off: on(names::ZYGOTE_OFF),
             hotedit_off: on(names::HOTEDIT_OFF),
             hotedit_explain: on(names::HOTEDIT_EXPLAIN),
             hotedit_prune_off: on(names::HOTEDIT_PRUNE_OFF),
@@ -141,6 +144,7 @@ impl Knobs {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(wz_runtime::keyword_flag_default_on),
+            fast_deps_skip: env.text(names::FAST_DEPS_SKIP).is_some_and(wz_runtime::keyword_flag_is_on),
             pgo: text(names::PGO),
             pgo_profile: path(names::PGO_PROFILE),
             pgo_out: path(names::PGO_OUT),
@@ -170,6 +174,8 @@ mod tests {
         assert!(Knobs::read(&env_of(&[("WHIZZLER_STRICT", "1")])).strict);
         assert!(Knobs::read(&env_of(&[("WHIZZLER_STRICT", "false")])).strict, "anything else is on");
         assert!(Knobs::read(&env_of(&[("WHIZZLER_POOL_OFF", "yes")])).pool_off);
+        assert!(!Knobs::read(&env_of(&[])).zygote_off);
+        assert!(Knobs::read(&env_of(&[(names::ZYGOTE_OFF, "1")])).zygote_off);
     }
 
     #[test]
@@ -216,6 +222,17 @@ mod tests {
         }
         for on in ["1", "true", "yes", "on"] {
             assert_eq!(Knobs::read(&env_of(&[(names::DEV_EARLY_CUTOFF, on)])).dev_early_cutoff, Some(true), "{on}");
+        }
+    }
+
+    #[test]
+    fn fast_deps_skip_knob_defaults_off_and_honors_keywords() {
+        assert!(!Knobs::read(&env_of(&[])).fast_deps_skip);
+        for off in ["", "0", "false", "FALSE", "no", "off", "maybe"] {
+            assert!(!Knobs::read(&env_of(&[(names::FAST_DEPS_SKIP, off)])).fast_deps_skip, "{off}");
+        }
+        for on in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(Knobs::read(&env_of(&[(names::FAST_DEPS_SKIP, on)])).fast_deps_skip, "{on}");
         }
     }
 }

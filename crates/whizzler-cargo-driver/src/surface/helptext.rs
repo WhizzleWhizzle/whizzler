@@ -35,6 +35,7 @@ argument is forwarded to Cargo unchanged, in order.
       --no-dev-dylib              Disable automatic dev-dylib linking for third-party crates
       --explain-misses            Explain why unit cache keys missed after the build
       --all-tests                 Run the full test suite (bypass call-graph test scoping)
+      --fast-deps                 Skip redundant checks on -O0 registry dependencies (opt-in)
 
 Commands:
   kit                 Show the installation
@@ -236,6 +237,7 @@ mod tests {
         assert!(TOP_HELP.ends_with("Run 'whizzler <command> --help' for details on a command.\n"));
         let flags = build_flags_help("build");
         assert!(flags.contains("--codegen <whizzler|whizzler-v2|llvm>") && flags.contains("--cpu <BUDGET>"));
+        assert!(flags.contains("--fast-deps"));
     }
 
     #[test]
@@ -251,6 +253,8 @@ mod tests {
         assert!(text.contains("WHIZZLER_STRICT"));
         assert!(text.contains("WHIZZLER_FALLBACK"));
         assert!(text.contains("WHIZZLER_CPU_BUDGET"));
+        assert!(text.contains("WHIZZLER_ZYGOTE_OFF"));
+        assert!(text.contains("WHIZZLER_FAST_DEPS_SKIP"));
         assert!(text.contains("(default: 150ms)"));
         assert!(!text.contains("__WHIZZLER_"), "internal names are never documented");
     }

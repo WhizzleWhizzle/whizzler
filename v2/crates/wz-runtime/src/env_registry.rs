@@ -162,6 +162,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_SIZE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Pool workers per lane, 1-32" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_EXE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "The whizzlerd executable to use" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_COLD", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Route cold builds through the whizzlerd pool instead of direct rustc" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_ZYGOTE_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Disable early Zygote cold-pool worker pre-forking" },
     CanonicalWhizzlerSpec { name: "WHIZZLERD_SOCK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Explicit whizzlerd daemon socket or endpoint file" },
     // --- Hot-edit & binary patching ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_HOTEDIT_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Never skip Cargo for a fast edit" },
@@ -229,6 +230,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_WORKER_SOFT_RSS_MB", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Soft RSS ceiling in MiB for clearing resident whizzlerd caches between compiles (default 640; 0 disables)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_WORKER_MAX_RSS_MB", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Hard RSS ceiling in MiB for recycling resident whizzlerd workers between compiles (default 768; 0 disables)" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_FAST_DEPS", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Toggle guarded fast_deps metadata bypass (default on; 0 disables)" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_FAST_DEPS_SKIP", kind: CanonicalKind::Codegen, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: false, description: "Opt-in: skip redundant checks on -O0 registry dependencies" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_FUNCTION_CACHE", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Path to WFC6 compiled-function snapshot cache" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_FUNCTION_CACHE_RAM_MB", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "WFC6 in-RAM LRU staging budget in MiB" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_JOBS", kind: CanonicalKind::DriverOnly, readers: Readers::COMPILER, lto_cache_safe: true, description: "Worker pool concurrency ceiling override" },
@@ -968,6 +970,9 @@ mod tests {
         assert_eq!(class_of("WHIZZLER_POOL_COLD"), Some(EnvClass::CacheKeyNeutral));
         assert!(!affects_codegen("WHIZZLER_POOL_COLD"));
         assert!(!disables_lto_object_cache("WHIZZLER_POOL_COLD"));
+        assert_eq!(class_of("WHIZZLER_ZYGOTE_OFF"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("WHIZZLER_ZYGOTE_OFF"));
+        assert!(!disables_lto_object_cache("WHIZZLER_ZYGOTE_OFF"));
         assert_eq!(class_of("__WHIZZLER_BACKEND_BLAKE3"), Some(EnvClass::CacheKeyNeutral));
         assert!(!affects_codegen("__WHIZZLER_BACKEND_BLAKE3"));
         assert!(!disables_lto_object_cache("__WHIZZLER_BACKEND_BLAKE3"));
@@ -1191,5 +1196,27 @@ mod tests {
         let default_env = ChildEnv::from_source(&EnvSource::from_pairs::<[(&str, &str); 0], &str, &str>([]), reg);
         let off_env = ChildEnv::from_source(&EnvSource::from_pairs([("WHIZZLER_DEV_EARLY_CUTOFF", "0")]), reg);
         assert_ne!(default_env.codegen_fingerprint(), off_env.codegen_fingerprint());
+    }
+
+    #[test]
+    fn fast_deps_skip_is_codegen_affecting_and_separates_fingerprints() {
+        use crate::conductor::env_registry as conductor_reg;
+
+        assert_eq!(class_of("WHIZZLER_FAST_DEPS_SKIP"), Some(EnvClass::CodegenAffecting));
+        assert!(affects_codegen("WHIZZLER_FAST_DEPS_SKIP"));
+        assert!(disables_lto_object_cache("WHIZZLER_FAST_DEPS_SKIP"));
+
+        let var = conductor_reg::lookup("WHIZZLER_FAST_DEPS_SKIP")
+            .expect("WHIZZLER_FAST_DEPS_SKIP registered in conductor registry");
+        assert_eq!(var.class, ConductorEnvClass::AffectsCodegen);
+        assert!(conductor_reg::affects_codegen("WHIZZLER_FAST_DEPS_SKIP"));
+        assert!(!var.lto_cache_safe);
+        assert!(var.readers.contains(Readers::DRIVER));
+        assert!(var.readers.contains(Readers::COMPILER));
+
+        let reg = EnvRegistry::global();
+        let default_env = ChildEnv::from_source(&EnvSource::from_pairs::<[(&str, &str); 0], &str, &str>([]), reg);
+        let on_env = ChildEnv::from_source(&EnvSource::from_pairs([("WHIZZLER_FAST_DEPS_SKIP", "1")]), reg);
+        assert_ne!(default_env.codegen_fingerprint(), on_env.codegen_fingerprint());
     }
 }
