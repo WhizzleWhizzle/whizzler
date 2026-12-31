@@ -1214,3 +1214,148 @@ fn inlines_single_caller_loop_closure_loop_pure_leaf_and_fast_ret_slot_helper() 
     assert!(!calls_in(big_slot_callers[0], "header_get2_fast_ret"), "1C fast-ret must inline");
     assert!(calls_in(big_slot_callers[0], "header_get2_no_fast_ret"), "1C no-fast-ret stays out");
 }
+
+#[test]
+fn wave5_async_imported_helper_switch_drop_and_large_caller_unwrap_inline() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let ext_panic = mb.declare_extern(
+        "core::panicking::panic_fmt",
+        wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::Rust),
+    );
+    let ext_drop = mb.declare_extern(
+        "drop_payload",
+        wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+    );
+
+    // 1. 4-way Switch drop_glue with a trivial 1-inst Return empty arm.
+    let sw_drop = mb.declare_function(
+        "core::ptr::drop_glue<BufKind>",
+        vec![TypeId::PTR],
+        vec![],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(sw_drop);
+        let p = b.param(0);
+        let [entry, empty, a, d] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let tag = b.load(p, TypeId::I64, 8);
+        b.switch(tag, empty, vec![(1, a), (2, d)]);
+        b.switch_to_block(a);
+        b.call(ext_drop, &[p], TypeId::VOID, None, None);
+        b.ret(&[]);
+        b.switch_to_block(d);
+        b.call(ext_drop, &[p], TypeId::VOID, None, None);
+        b.ret(&[]);
+        b.switch_to_block(empty);
+        b.ret(&[]);
+        b.finish();
+    }
+
+    // 2. Compact AvailableExternally helper (50 non-cold insts + cold panic blocks).
+    let imported = mb.declare_function(
+        "imported_inject_push",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(imported);
+        let mut x = b.param(0);
+        let b0 = b.create_block();
+        b.switch_to_block(b0);
+        let c1 = b.const_int(TypeId::I64, 1);
+        for i in 0..4u128 {
+            let pbb = b.create_block();
+            let nxt = b.create_block();
+            let k = b.const_int(TypeId::I64, i + 1000);
+            let bad = b.icmp(ICmpPred::Eq, x, k);
+            b.branch(bad, pbb, nxt);
+            b.switch_to_block(pbb);
+            b.set_block_cold(pbb, true);
+            b.call(ext_panic, &[x], TypeId::VOID, None, None);
+            b.unreachable();
+            b.switch_to_block(nxt);
+        }
+        for _ in 0..42 {
+            x = b.add(x, c1);
+        }
+        b.ret(&[x]);
+        b.finish();
+    }
+
+    // 3. Tiny cold-panic unwrap called from a >1800-inst caller.
+    let unwrap_fn = mb.declare_function(
+        "panic_if_poisoned_like",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(unwrap_fn);
+        let x = b.param(0);
+        let [entry, ok_bb, bad_bb] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let z = b.const_int(TypeId::I64, 0);
+        let is_bad = b.icmp(ICmpPred::Eq, x, z);
+        b.branch(is_bad, bad_bb, ok_bb);
+        b.switch_to_block(ok_bb);
+        b.ret(&[x]);
+        b.switch_to_block(bad_bb);
+        b.set_block_cold(bad_bb, true);
+        b.call(ext_panic, &[x], TypeId::VOID, None, None);
+        b.unreachable();
+        b.finish();
+    }
+
+    let caller = mb.declare_function(
+        "async_big_caller",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(caller);
+        let mut acc = b.param(0);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let sp = { let s = b.create_slot(8, 8); b.addr_of_slot(s) };
+        b.store(sp, acc, 8);
+        let c1 = b.const_int(TypeId::I64, 1);
+        for _ in 0..1850 {
+            acc = b.add(acc, c1);
+        }
+        acc = b.call(imported, &[acc], TypeId::I64, None, None).unwrap();
+        acc = b.call(unwrap_fn, &[acc], TypeId::I64, None, None).unwrap();
+        b.call(sw_drop, &[sp], TypeId::VOID, None, None);
+        b.ret(&[acc]);
+        b.finish();
+    }
+
+    let mut m = mb.finish();
+    m.defined_func_mut(sw_drop).unwrap().meta.linkage = Linkage::Internal;
+    m.defined_func_mut(imported).unwrap().meta.linkage = Linkage::AvailableExternally;
+    m.defined_func_mut(unwrap_fn).unwrap().meta.linkage = Linkage::Internal;
+    verify_module(&m).unwrap();
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    pipe.add_module_pass(InlinePass);
+    pipe.run_module(&mut m, None).unwrap();
+    verify_module(&m).unwrap();
+
+    let cf = m.defined_func(caller).unwrap();
+    let remaining: Vec<&str> = (0..cf.blocks.len())
+        .flat_map(|bi| cf.block_insts(wz_ir::BlockId::from_usize(bi)))
+        .filter_map(|iid| {
+            let inst = cf.insts[iid.index()];
+            if inst.op != Opcode::Call { return None; }
+            match cf.aux_calls[inst.aux as usize].target {
+                wz_ir::CallTarget::Direct(f) => m.func_name(f),
+                _ => None,
+            }
+        })
+        .collect();
+    assert!(!remaining.contains(&"imported_inject_push"), "AvailableExternally helper must inline: {remaining:?}");
+    assert!(!remaining.contains(&"panic_if_poisoned_like"), "unwrap helper must inline into >1800-inst caller: {remaining:?}");
+    assert!(!remaining.contains(&"core::ptr::drop_glue<BufKind>"), "switch-entry drop_glue must inline: {remaining:?}");
+}

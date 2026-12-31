@@ -173,6 +173,20 @@ fn a_boolean_against_a_constant_or_an_ordering_is_left_alone() {
 }
 
 #[test]
+fn constant_conditions_jump_without_a_bit_test() {
+    let targets = [0, 1].map(|bit| {
+        let l = lower_branch_on(OptLevel::Default, |fb, _, _, _| fb.const_int(TypeId::I1, bit));
+        assert_eq!(branch_bit(&l), None);
+        let entry = &l.vcode.blocks[0];
+        match l.vcode.insts[entry.end as usize - 1].kind {
+            MKind::Jump { target } => target,
+            _ => panic!("expected a jump"),
+        }
+    });
+    assert_ne!(targets[0], targets[1]);
+}
+
+#[test]
 fn unoptimised_code_is_left_alone() {
     let l = lower_branch_on(OptLevel::None, |fb, x, y, word| {
         let less = fb.icmp(ICmpPred::Slt, x, y);

@@ -137,6 +137,93 @@ fn a_chain_of_cold_calls_stores_and_reloads_once() {
     assert_eq!(loads, vec![second.0]);
 }
 
+fn env_with_callee_saved() -> MachineEnv {
+    let mut env = env_without_callee_saved();
+    env.classes[Gpr64.index()].non_preferred_callee_saved = vec![PReg(6)];
+    env
+}
+
+fn checked(f: &TestFunc, env: &MachineEnv) -> AllocOutput {
+    let out = crate::allocate(f, env).expect("allocate");
+    crate::verify(f, env, &out).expect("verify");
+    out
+}
+
+#[test]
+fn partial_clobber_keeps_a_surviving_caller_register() {
+    let env = env_with_callee_saved();
+    let mut t = TFunc::new();
+    let b = t.block(0);
+    let value = t.vreg(Gpr64);
+    let result = t.vreg(Gpr64);
+    let mask = PRegSet::from_slice(&[PReg(0), PReg(2)]);
+    t.inst(b, vec![Def(value, AnyReg)]);
+    t.call(b, vec![Def(result, Fixed(PReg(0))), CallClobberSet(mask)]);
+    t.inst(b, vec![Use(value, AnyReg)]);
+    let out = checked(&t.finish(), &env);
+    assert_eq!(out.inst_allocs(crate::types::Inst(0)), &[PReg(1)]);
+    assert_eq!(out.inst_allocs(crate::types::Inst(2)), &[PReg(1)]);
+    assert!(out.clobbered_callee_saved.is_empty());
+    assert!(out.edits.is_empty());
+}
+
+#[test]
+fn only_cold_full_calls_justify_splitting_before_a_fresh_save() {
+    let env = env_with_callee_saved();
+    for cold in [true, false] {
+        let (f, [first, second]) = two_guarded_calls(cold);
+        let out = checked(&f, &env);
+        if cold {
+            let calls = vec![first.0, second.0];
+            assert_eq!(accessed_blocks(&f, &out), (calls.clone(), calls));
+            assert!(out.clobbered_callee_saved.is_empty());
+            assert_eq!(out.stats.splits, 1);
+        } else {
+            assert!(out.clobbered_callee_saved.contains(PReg(6)));
+            assert!(out.edits.is_empty());
+            assert_eq!(out.stats.splits, 0);
+        }
+    }
+}
+
+#[test]
+fn a_hot_partial_call_and_cold_full_call_need_one_common_survivor() {
+    let env = env_with_callee_saved();
+    for blocked in [false, true] {
+        let mut t = TFunc::new();
+        let entry = t.block(0);
+        let hot = t.block(0);
+        let slow = t.block_cold(0);
+        let v = t.vreg(Gpr64);
+        let full = caller_saved_set(&env);
+        let partial = full.difference(PRegSet::from_slice(&[PReg(1)]));
+        t.inst(entry, vec![Def(v, AnyReg)]);
+        t.call(entry, vec![CallClobberSet(partial)]);
+        if blocked {
+            let other = t.vreg(Gpr64);
+            t.inst(entry, vec![Def(other, Fixed(PReg(1)))]);
+        }
+        t.inst(entry, vec![Use(v, AnyReg)]);
+        t.inst(hot, vec![Use(v, AnyReg)]);
+        t.call(slow, vec![CallClobberSet(full)]);
+        t.inst(slow, vec![Use(v, AnyReg)]);
+        t.edge(entry, hot);
+        t.edge(entry, slow);
+        let f = t.finish();
+        let out = checked(&f, &env);
+        if blocked {
+            assert!(out.clobbered_callee_saved.contains(PReg(6)));
+            assert_eq!(out.stats.splits, 0);
+            assert!(out.edits.is_empty());
+        } else {
+            assert_eq!(out.inst_allocs(crate::types::Inst(0)), &[PReg(1)]);
+            assert!(out.clobbered_callee_saved.is_empty());
+            assert_eq!(accessed_blocks(&f, &out), (vec![slow.0], vec![slow.0]));
+            assert_eq!(out.stats.splits, 1);
+        }
+    }
+}
+
 /// `arriving` is defined and read in `p6`, the only register that survives a call; `busy` is
 /// live together with it and crosses one call.
 fn call_between_uses(cold: bool) -> (TestFunc, MachineEnv) {

@@ -39,11 +39,43 @@ impl ModulePass for InvokeToCallPass {
             return Ok(PreservedAnalyses::ALL);
         }
 
+        // Elide provably no-op 1-ptr-arg void calls/invokes on known-constant non-escaping
+        // stack slots first so newly exposed empty cleanup landing pads fold in the same pass.
+        let (elided_fids, elided_cfg) = super::invoke_cleanup::elide_noop_const_slot_calls(module);
+        for &fid in &elided_fids {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        }
+        if elided_cfg {
+            analyses.invalidate_module(PreservedAnalyses::FUNC_CACHES_MANAGED);
+        }
+
+        // Fold empty multi-block/Rust cleanup pads (e.g. Phi-guarded or post-inline dead pads)
+        // while preserving bare synthetic single-block `landingpad ptr; resume lp` pads.
+        let mut empty_folded_fids: Vec<FuncId> = Vec::new();
+        for func in &mut module.functions {
+            if super::invoke_cleanup::fold_empty_cleanup_invokes(func, true) {
+                if prune_dead_blocks_and_eh_pads(func).is_none() {
+                    func.recompute_cfg();
+                }
+                empty_folded_fids.push(func.id);
+            }
+        }
+        for &fid in &empty_folded_fids {
+            analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
+        }
+        if !empty_folded_fids.is_empty() {
+            analyses.invalidate_module(PreservedAnalyses::FUNC_CACHES_MANAGED);
+        }
+
         // Fast pre-scan: skip `call_graph` / `effects` computation when no function in the
         // module contains an `Invoke` terminator.
         let has_any_invoke = module.functions.iter().any(func_has_invoke);
         if !has_any_invoke {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if !elided_fids.is_empty() || !empty_folded_fids.is_empty() {
+                PreservedAnalyses::FUNC_CACHES_MANAGED
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         analyses.set_extern_nounwind(cfg.extern_nounwind.clone());
@@ -100,7 +132,11 @@ impl ModulePass for InvokeToCallPass {
         }
 
         if rewrites.is_empty() {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if !elided_fids.is_empty() || !empty_folded_fids.is_empty() {
+                PreservedAnalyses::FUNC_CACHES_MANAGED
+            } else {
+                PreservedAnalyses::ALL
+            });
         }
 
         let mut any_blocks_pruned = false;
@@ -152,7 +188,7 @@ impl ModulePass for InvokeToCallPass {
             analyses.func_cache(fid).invalidate(PreservedAnalyses::NONE);
         }
 
-        if any_blocks_pruned {
+        if any_blocks_pruned || !elided_fids.is_empty() || !empty_folded_fids.is_empty() {
             // Dead blocks (e.g. orphaned `LandingPad`/`Resume` pads) were removed, so let
             // downstream passes lazily recompute `call_graph` and improved `nounwind` effects.
             Ok(PreservedAnalyses::FUNC_CACHES_MANAGED)

@@ -455,6 +455,15 @@ pub(super) fn profitable_non_loop(
         for iid in f.block_insts(bb) {
             let inst = &f.insts[iid.index()];
             let op = inst.op;
+            // A call-free enum arm alone is weak evidence for outlining most
+            // variants. Count explicit labels even when they share a target.
+            if keep && !atomic && op == Opcode::Switch {
+                let cases = &f.aux_switches[inst.aux as usize].cases;
+                let exits = cases.iter().filter(|(_, dst)| !hot[dst.index()]).count();
+                if exits >= 2 && exits * 2 >= cases.len() {
+                    return false;
+                }
+            }
             if !keep {
                 removed += 1;
                 eliminated |= removes_frame(op);

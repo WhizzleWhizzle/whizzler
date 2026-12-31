@@ -4,6 +4,12 @@
 #[path = "gvn_bool.rs"]
 mod gvn_bool;
 
+use super::gvn_subwidth::{
+    SameBlockCopy, extract_ptr_null_eq_const, insert_const_or_null_at_block_top,
+    invalidate_copies_for_write, is_redundant_same_value_store, mem_const_of,
+    try_forward_mem_const, try_forward_subwidth_int_load, try_rewrite_load_from_copy,
+};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use wz_ir::{
     AsmOperandKind, BlockId, CallTarget, ConstData, EhAux, FuncId, Function, ICmpPred, Inst,
@@ -21,8 +27,7 @@ use crate::analysis::{
 };
 use crate::passes::util::{
     batch_unlink_insts_clean, const_int_of, for_each_inst_value_use,
-    insert_const_int_at_block_top, insert_const_int_before, mask_bits, remove_phi_incoming,
-    replace_use_in_inst, sign_extend_bits,
+    mask_bits, remove_phi_incoming, replace_use_in_inst, sign_extend_bits,
 };
 use crate::pipeline::{
     FunctionAnalysisCache, FunctionPass, OptPipelineConfig, PreservedAnalyses,
@@ -748,6 +753,7 @@ impl FunctionPass for GvnPass {
                     let mut outgoing_branch: Option<(ValueId, BlockId, BlockId)> = None;
                     let mut outgoing_switch: Option<(ValueId, TypeId, BlockId, u16)> = None;
                     let mut seen_phis = Vec::new();
+                    let mut same_block_copies: Vec<SameBlockCopy> = Vec::new();
                     let mut next_inst = func.blocks[bb.index()].first_inst;
                     while next_inst.is_valid() {
                         let inst_id = next_inst;
@@ -870,6 +876,7 @@ impl FunctionPass for GvnPass {
                                 }
                                 if inst.flags.contains(InstFlags::VOLATILE) {
                                     mem_state.clear();
+                                    same_block_copies.clear();
                                     continue;
                                 }
                                 let ops = func.inst_raw_operands(&inst);
@@ -878,10 +885,21 @@ impl FunctionPass for GvnPass {
                                     && let Some(res_ty) = func.value_type(inst.result)
                                     && let Some(size) = res_ty.byte_size(ptr_bytes)
                                 {
-                                    let ptr = resolve_val(replacements, ValueId::new(ptr_raw));
+                                    let mut ptr = resolve_val(replacements, ValueId::new(ptr_raw));
                                     let size_u64 = u64::from(size);
-                                    if !mem_state.is_empty() {
+                                    if !mem_state.is_empty() || !same_block_copies.is_empty() {
                                         ensure_decomp(decomp_cache, func, module, ptr);
+                                    }
+                                    if !same_block_copies.is_empty() {
+                                        let load_align = ops.get(1).copied().unwrap_or(1);
+                                        if let Some(new_src) = try_rewrite_load_from_copy(
+                                            func, decomp_cache, inst_id, ptr, size_u64, load_align,
+                                            &same_block_copies,
+                                        ) {
+                                            ptr = new_src;
+                                            ensure_decomp(decomp_cache, func, module, ptr);
+                                            pre_cfg_changed = true;
+                                        }
                                     }
                                     if let Some(found) = mem_state.iter().rev().find(|e| {
                                         e.val.is_valid()
@@ -903,7 +921,13 @@ impl FunctionPass for GvnPass {
                                         dead_insts.push(inst_id);
                                     } else if let Some(new_val) = try_forward_mem_const(
                                         func, decomp_cache, inst_id, ptr, res_ty, size_u64, &mem_state,
-                                    ).or_else(|| {
+                                    )
+                                    .or_else(|| {
+                                        try_forward_subwidth_int_load(
+                                            func, decomp_cache, known_consts, inst_id, ptr, res_ty, size_u64, &mem_state,
+                                        )
+                                    })
+                                    .or_else(|| {
                                         super::gvn_load_pre::try_forward_select_load(
                                             func, module, &escapes, &param_safe, decomp_cache,
                                             replacements, inst_id, ptr, res_ty, size_u64, &mem_state,
@@ -934,6 +958,7 @@ impl FunctionPass for GvnPass {
                             Opcode::Store => {
                                 if inst.flags.contains(InstFlags::VOLATILE) {
                                     mem_state.clear();
+                                    same_block_copies.clear();
                                     continue;
                                 }
                                 let ops = func.inst_raw_operands(&inst);
@@ -945,6 +970,21 @@ impl FunctionPass for GvnPass {
                                     {
                                         let size_u64 = u64::from(size);
                                         ensure_decomp(decomp_cache, func, module, ptr);
+                                        if !same_block_copies.is_empty() {
+                                            invalidate_copies_for_write(
+                                                func, module, &escapes, &param_safe, decomp_cache,
+                                                &mut same_block_copies, ptr, size_u64,
+                                            );
+                                        }
+                                        let val_const_mem = mem_const_of(func, val, size_u64);
+                                        if is_redundant_same_value_store(
+                                            func, module, &escapes, &param_safe, decomp_cache,
+                                            known_consts, ptr, size_u64, val_ty, val, val_const_mem,
+                                            &mem_state,
+                                        ) {
+                                            dead_insts.push(inst_id);
+                                            continue;
+                                        }
                                         mem_state.retain(|e| {
                                             e.ptr != ptr
                                                 && (crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
@@ -959,18 +999,21 @@ impl FunctionPass for GvnPass {
                                             size: size_u64,
                                             ty: val_ty,
                                             val,
-                                            const_mem: mem_const_of(func, val, size_u64),
+                                            const_mem: val_const_mem,
                                             iid: inst_id,
                                         });
                                     } else {
                                         mem_state.clear();
+                                        same_block_copies.clear();
                                     }
                                 } else {
                                     mem_state.clear();
+                                    same_block_copies.clear();
                                 }
                                 continue;
                             }
                             Opcode::Call | Opcode::Invoke => {
+                                same_block_copies.clear();
                                 let callee_sum = func
                                     .aux_calls
                                     .get(inst.aux as usize)
@@ -1027,15 +1070,8 @@ impl FunctionPass for GvnPass {
                                         sum.alloc_kind,
                                         Some(AllocatorKind::Alloc | AllocatorKind::AllocZeroed)
                                     ) {
-                                        // Extern fresh allocations take no pointer args and cannot
-                                        // modify non-captured (`NoEscape`/`ArgEscape`) slots,
-                                        // distinct live heap allocs, or safe `NO_ALIAS` params.
-                                        mem_state.retain(|e| {
-                                            ptr_base_slot(func, e.ptr).is_some_and(|s| matches!(escapes.get(s.index()).copied(), Some(EscapeKind::NoEscape | EscapeKind::ArgEscape)))
-                                                || ptr_is_heap_alloc(func, module, e.ptr)
-                                                || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
-                                                || ptr_base_safe_noalias_param(func, &param_safe, e.ptr).is_some()
-                                        });
+                                        // Fresh allocations only touch inaccessible allocator
+                                        // metadata and never modify caller-visible memory.
                                     } else if matches!(
                                         sum.alloc_kind,
                                         Some(AllocatorKind::Dealloc | AllocatorKind::Realloc)
@@ -1215,6 +1251,7 @@ impl FunctionPass for GvnPass {
                                 continue;
                             }
                             Opcode::IndirectCall | Opcode::TailCall => {
+                                same_block_copies.clear();
                                 mem_state.retain(|e| {
                                     ptr_base_noescape_slot(func, &escapes, e.ptr).is_some()
                                         || crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
@@ -1225,6 +1262,7 @@ impl FunctionPass for GvnPass {
                                 let ops = func.inst_raw_operands(&inst);
                                 if inst.flags.contains(InstFlags::VOLATILE) || ops.len() < 3 {
                                     mem_state.clear();
+                                    same_block_copies.clear();
                                 } else {
                                     let (dst, op1, len_v, align) = (
                                         resolve_val(replacements, ValueId::new(ops[0])),
@@ -1243,6 +1281,12 @@ impl FunctionPass for GvnPass {
                                         )
                                     });
                                     ensure_decomp(decomp_cache, func, module, dst);
+                                    if !same_block_copies.is_empty() {
+                                        invalidate_copies_for_write(
+                                            func, module, &escapes, &param_safe, decomp_cache,
+                                            &mut same_block_copies, dst, len_alias,
+                                        );
+                                    }
                                     mem_state.retain(|e| {
                                         crate::analysis::alias::ptr_base_readonly_noalias_param(func, e.ptr).is_some()
                                             || crate::analysis::scoped_noalias(func, inst_id, e.iid)
@@ -1252,6 +1296,11 @@ impl FunctionPass for GvnPass {
                                         dead_insts.push(inst_id);
                                         if mem_state.len() >= MAX_MEM_STATE { mem_state.drain(..MAX_MEM_STATE / 4); }
                                         mem_state.push(MemEntry { ptr: dst, size: len_alias, ty, val, const_mem: mem_const_of(func, val, len_alias), iid: store_iid });
+                                    } else if inst.op == Opcode::Memcpy && let Some(len_u64) = len_opt && len_u64 > 0 {
+                                        ensure_decomp(decomp_cache, func, module, op1);
+                                        if same_block_copies.len() < 8 {
+                                            same_block_copies.push(SameBlockCopy { dst, src: op1, len: len_u64, align });
+                                        }
                                     } else if inst.op == Opcode::Memset && let Some(len_u64) = len_opt && len_u64 > 0
                                         && let Some((fill_bits, _)) = const_int_of(func, op1)
                                     {
@@ -1265,6 +1314,7 @@ impl FunctionPass for GvnPass {
                                 continue;
                             }
                             Opcode::LifetimeStart | Opcode::LifetimeEnd => {
+                                same_block_copies.clear();
                                 if let Some(&slot_raw) = func.inst_raw_operands(&inst).first() {
                                     let s = SlotId::new(slot_raw);
                                     mem_state.retain(|e| {
@@ -1293,6 +1343,7 @@ impl FunctionPass for GvnPass {
                             | Opcode::VecMaskedStore
                             | Opcode::InlineAsm | Opcode::InlineAsmBr | Opcode::MemGrow | Opcode::AtomicWait | Opcode::AtomicNotify | Opcode::SveOp | Opcode::VaStart => {
                                 mem_state.clear();
+                                same_block_copies.clear();
                                 continue;
                             }
                             _ => {}
@@ -1543,7 +1594,7 @@ impl FunctionPass for GvnPass {
                 let old_val = resolve_val(replacements, raw_old_val);
                 let c_val = *const_cache
                     .entry((dom_root, ty, c))
-                    .or_insert_with(|| insert_const_int_at_block_top(func, dom_root, ty, c));
+                    .or_insert_with(|| insert_const_or_null_at_block_top(func, dom_root, ty, c));
                 replace_use_in_inst(func, use_iid, old_val, c_val);
             }
             for (phi_iid, inc_pred, raw_old_val, dom_root, ty, c) in phi_const_rewrites.drain(..) {
@@ -1569,7 +1620,7 @@ impl FunctionPass for GvnPass {
                 }
                 let c_val = *const_cache
                     .entry((dom_root, ty, c))
-                    .or_insert_with(|| insert_const_int_at_block_top(func, dom_root, ty, c));
+                    .or_insert_with(|| insert_const_or_null_at_block_top(func, dom_root, ty, c));
                 let mut j = 0;
                 while j + 1 < len {
                     if BlockId::new(func.operand_pool[start + j]) == inc_pred
@@ -1662,142 +1713,6 @@ fn take_or_clone_mem_state(
         *rem -= 1;
         mem_states[idx].clone().unwrap_or_default()
     }
-}
-
-fn mem_const_of(func: &Function, val: ValueId, size: u64) -> Option<MemConst> {
-    let meta = func.value_meta(val)?;
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return None;
-    }
-    let inst = func.insts.get(meta.def as usize)?;
-    match inst.op {
-        Opcode::ConstZero => Some(MemConst::FillByte(0)),
-        Opcode::ConstInt => {
-            let sz = usize::try_from(size).ok()?;
-            if sz == 0 || sz > 16 {
-                return None;
-            }
-            let bits = meta.ty.int_bits()?;
-            let ConstData::Int(raw) = *func.aux_consts.get(inst.ops_start as usize)? else {
-                return None;
-            };
-            let masked = mask_bits(raw, bits);
-            if masked == 0 {
-                return Some(MemConst::FillByte(0));
-            }
-            if usize::from(bits) != sz * 8 {
-                return None;
-            }
-            let le = masked.to_le_bytes();
-            let first = le[0];
-            if le[1..sz].iter().all(|&b| b == first) {
-                Some(MemConst::FillByte(first))
-            } else {
-                Some(MemConst::Int {
-                    bits: masked,
-                    size: sz as u8,
-                })
-            }
-        }
-        _ => None,
-    }
-}
-
-fn try_forward_mem_const(
-    func: &mut Function,
-    decomp_cache: &FxHashMap<ValueId, PtrDecomp>,
-    load_iid: InstId,
-    load_ptr: ValueId,
-    res_ty: TypeId,
-    load_size: u64,
-    mem_state: &[MemEntry],
-) -> Option<ValueId> {
-    if load_size == 0 {
-        return None;
-    }
-    let d_load = decomp_cache.get(&load_ptr)?;
-    for e in mem_state.iter().rev() {
-        let Some(mc) = e.const_mem else {
-            continue;
-        };
-        if e.size == 0 {
-            continue;
-        }
-        let Some(d_store) = decomp_cache.get(&e.ptr) else {
-            continue;
-        };
-        if d_load.base != d_store.base
-            || !d_load.exact_terms
-            || !d_store.exact_terms
-            || d_load.terms != d_store.terms
-        {
-            continue;
-        }
-        let Some(rel_i128) = d_load.const_off.checked_sub(d_store.const_off) else {
-            continue;
-        };
-        let Ok(rel) = u64::try_from(rel_i128) else {
-            continue;
-        };
-        let Some(end) = rel.checked_add(load_size) else {
-            continue;
-        };
-        if end > e.size {
-            continue;
-        }
-        match mc {
-            MemConst::FillByte(0) => {
-                if res_ty.is_int() {
-                    return Some(insert_const_int_before(func, load_iid, res_ty, 0));
-                }
-                if res_ty == TypeId::PTR || res_ty.is_float() {
-                    let next_id = func.insts.len() as u32;
-                    let v = func.alloc_value(next_id, res_ty, ValueFlags::NONE);
-                    func.insert_inst_before(
-                        load_iid,
-                        Inst {
-                            op: Opcode::ConstZero,
-                            flags: InstFlags::NONE,
-                            result: v,
-                            ops_start: 0,
-                            ops_len: 0,
-                            aux: 0,
-                        },
-                    );
-                    return Some(v);
-                }
-            }
-            MemConst::FillByte(b) => {
-                if load_size <= 16
-                    && let Some(res_bits) = res_ty.int_bits()
-                    && u64::from(res_bits) == load_size * 8
-                {
-                    let mut le = [0u8; 16];
-                    for byte in &mut le[..load_size as usize] {
-                        *byte = b;
-                    }
-                    let val = mask_bits(u128::from_le_bytes(le), res_bits);
-                    return Some(insert_const_int_before(func, load_iid, res_ty, val));
-                }
-            }
-            MemConst::Int { bits, size } => {
-                if load_size <= 16
-                    && end <= u64::from(size)
-                    && let Some(res_bits) = res_ty.int_bits()
-                    && u64::from(res_bits) == load_size * 8
-                {
-                    let src_le = bits.to_le_bytes();
-                    let mut dst_le = [0u8; 16];
-                    let r = rel as usize;
-                    let sz = load_size as usize;
-                    dst_le[..sz].copy_from_slice(&src_le[r..r + sz]);
-                    let val = mask_bits(u128::from_le_bytes(dst_le), res_bits);
-                    return Some(insert_const_int_before(func, load_iid, res_ty, val));
-                }
-            }
-        }
-    }
-    None
 }
 
 fn intersect_pred_mem_states(
@@ -2711,6 +2626,7 @@ fn extract_branch_eq_consts(
                 if !matches!(pred, ICmpPred::Eq | ICmpPred::Ne) {
                     continue;
                 }
+                extract_ptr_null_eq_const(func, pred, truth, lhs, rhs, out);
                 let Some((key, c_val)) = (if let Some((c, _)) = const_int_of(func, rhs) {
                     if const_int_of(func, lhs).is_some() {
                         None

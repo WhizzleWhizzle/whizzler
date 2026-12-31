@@ -334,8 +334,8 @@ pub(super) fn wire_resume_phis(
 }
 
 /// Returns `true` if `callee`'s entry block has a short guard (`<= 8` live insts) ending
-/// in a `Branch` where at least one arm is a trivial 1-inst `Ret` block (e.g.
-/// `RestoreOnPending::drop` checking `if self.0.is_none() { return; }`).
+/// in a `Branch` or `Switch` where at least one arm is a trivial 1-inst `Ret` block (e.g.
+/// `RestoreOnPending::drop` or `drop_glue<BufKind<Bytes>>` empty-variant early return).
 pub(super) fn entry_has_early_ret(callee: &Function) -> bool {
     if callee.blocks.len() < 2 {
         return false;
@@ -353,27 +353,34 @@ pub(super) fn entry_has_early_ret(callee: &Function) -> bool {
     if !last.is_valid() {
         return false;
     }
-    let term = callee.insts[last.index()];
-    if term.op != Opcode::Branch {
-        return false;
-    }
-    let ops = callee.inst_raw_operands(&term);
-    if ops.len() < 3 {
-        return false;
-    }
-    for &raw_bb in &ops[1..3] {
-        let bb = BlockId::new(raw_bb);
-        if bb.index() < callee.blocks.len() {
-            let mut it = callee.block_insts(bb);
-            if let Some(first) = it.next()
-                && it.next().is_none()
-                && callee.insts[first.index()].op == Opcode::Return
-            {
-                return true;
-            }
+    let is_trivial_ret = |bb: BlockId| -> bool {
+        if bb.index() >= callee.blocks.len() {
+            return false;
         }
+        let mut it = callee.block_insts(bb);
+        it.next()
+            .is_some_and(|first| it.next().is_none() && callee.insts[first.index()].op == Opcode::Return)
+    };
+    let term = callee.insts[last.index()];
+    match term.op {
+        Opcode::Branch => {
+            let ops = callee.inst_raw_operands(&term);
+            ops.len() >= 3
+                && ops[1..3]
+                    .iter()
+                    .any(|&raw_bb| is_trivial_ret(BlockId::new(raw_bb)))
+        }
+        Opcode::Switch => {
+            let ops = callee.inst_raw_operands(&term);
+            ops.get(1)
+                .is_some_and(|&raw_bb| is_trivial_ret(BlockId::new(raw_bb)))
+                || callee
+                    .aux_switches
+                    .get(term.aux as usize)
+                    .is_some_and(|sw| sw.cases.iter().any(|&(_, bb)| is_trivial_ret(bb)))
+        }
+        _ => false,
     }
-    false
 }
 
 #[cfg(test)]

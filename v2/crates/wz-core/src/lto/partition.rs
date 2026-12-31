@@ -1298,8 +1298,21 @@ fn promote_thin_importable_private_data_slots(slots: &mut [ThinPromoteSlot<'_>])
         }
         while !fn_work.is_empty() || !ro_work.is_empty() {
             while let Some((fi, depth)) = fn_work.pop_front() {
-                let (direct_fids, _addr_fids, dids) =
+                let (direct_fids, addr_fids, dids) =
                     collect_function_global_refs(&slot.ir.functions[fi]);
+                for afid in addr_fids {
+                    if let Some(FuncEntry::Defined(tfi)) =
+                        slot.ir.func_index.get(afid.index()).copied()
+                        && let Some(tf) = slot.ir.functions.get(tfi as usize)
+                        && is_local_linkage(tf.meta.linkage)
+                        && !tf.blocks.is_empty()
+                        && !tf.name.is_empty()
+                        && tf.meta.calling_conv != CallingConv::Naked
+                        && !slot.fn_link_sections.contains_key(&tf.id)
+                    {
+                        ref_ro_fn[tfi as usize] = true;
+                    }
+                }
                 for did in dids {
                     let di = did.index();
                     if di < data_count {

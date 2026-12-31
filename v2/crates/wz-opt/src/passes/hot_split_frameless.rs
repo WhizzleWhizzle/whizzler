@@ -1097,7 +1097,6 @@ fn try_frameless_fast_path_split(
                     ew.saturating_mul(10) < ow
                 });
             let has_cold_evidence = func.blocks[t.index()].cold
-                || !shared_cold_callees.is_empty()
                 || !reach_has_ret
                 || pred_unlikely;
             let resources = eh::analyze_region(
@@ -1127,6 +1126,14 @@ fn try_frameless_fast_path_split(
         if needs_scan_proof && !eh::private_scan_exits(
             func, &hot, &loops, out_plans.iter().map(|p| p.reach.as_slice()),
         ) {
+            return None;
+        }
+        if !has_hot_loop
+            && !atomic
+            && func.sig.sret_index().is_some()
+            && total_cloned_insts > 48
+            && !out_plans.iter().any(|p| p.is_cold)
+        {
             return None;
         }
         if !has_hot_loop
@@ -1709,6 +1716,38 @@ mod tests {
     use wz_ir::interp::{InterpConfig, InterpValue, Interpreter};
     use wz_ir::{ICmpPred, ModuleBuilder, verify_module};
     use wz_target::TargetSpec;
+
+    #[test]
+    fn frameless_split_keeps_multi_variant_drop_dispatch() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let drop_fn = mb.declare_extern(
+            "drop_payload",
+            wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::Rust),
+        );
+        let id = mb.declare_function(
+            "drop_enum", vec![TypeId::I64, TypeId::PTR], vec![], CallingConv::Rust,
+        );
+        let mut fb = mb.build_function(id);
+        let [entry, empty, a, b, c] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let (tag, ptr) = (fb.param(0), fb.param(1));
+        fb.switch(tag, empty, vec![(1, a), (2, b), (3, c)]);
+        for arm in [a, b, c] {
+            fb.switch_to_block(arm);
+            fb.call(drop_fn, &[ptr], TypeId::VOID, None, None);
+            fb.ret(&[]);
+        }
+        fb.switch_to_block(empty);
+        fb.ret(&[]);
+        fb.finish();
+        let mut m = mb.finish();
+        verify_module(&m).unwrap();
+        let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+        FramelessFastPathSplitPass.run(&mut m, &cfg, &mut AnalysisCache::new(), None).unwrap();
+        verify_module(&m).unwrap();
+        assert_eq!(m.functions.len(), 1);
+    }
 
     #[test]
     fn frameless_split_peels_self_restart_and_eliminates_all_caller_calls_bit_exact() {

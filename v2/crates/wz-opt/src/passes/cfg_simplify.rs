@@ -414,55 +414,24 @@ impl FunctionPass for CfgSimplifyPass {
                 }
 
                 if !heavy_cfg_mutated
-                    && flags.has_phi
-                    && flags.has_non_const_branch
-                    && super::cfg_empty_thread::thread_partial_phi_merge_branches(
-                        func,
-                        &mut shared_cfg,
-                        &mut shared_dom,
-                        &mut shared_val_uses,
-                    )
-                {
-                    shared_cfg = None;
-                    shared_dom = None;
-                    shared_val_uses.invalidate();
-                    cfg_dirty = true; needs_prune = true;
-                    cfg_shape_changed = true;
-                    flags_dirty = true;
-                    round_changed = true;
-                    heavy_cfg_mutated = true;
-                }
-
-                if !heavy_cfg_mutated
-                    && flags.has_phi
-                    && flags.has_switch
-                    && super::cfg_switch_thread::thread_phi_merge_switches(
-                        func,
-                        &mut shared_cfg,
-                        &mut shared_dom,
-                        &mut shared_val_uses,
-                    )
-                {
-                    shared_cfg = None;
-                    shared_dom = None;
-                    shared_val_uses.invalidate();
-                    cfg_dirty = true; needs_prune = true;
-                    cfg_shape_changed = true;
-                    flags_dirty = true;
-                    round_changed = true;
-                    heavy_cfg_mutated = true;
-                }
-
-                if !heavy_cfg_mutated
-                    && flags.has_phi
-                    && flags.has_non_const_branch
-                    && thread_null_check_diamond(
-                        func,
-                        ptr_bits,
-                        &mut shared_cfg,
-                        &mut shared_dom,
-                        &mut shared_val_uses,
-                    )
+                    && ((flags.has_phi
+                        && flags.has_non_const_branch
+                        && super::cfg_empty_thread::thread_partial_phi_merge_branches(
+                            func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses,
+                        ))
+                        || (flags.has_phi
+                            && flags.has_switch
+                            && super::cfg_switch_thread::thread_phi_merge_switches(
+                                func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses,
+                            ))
+                        || (flags.has_switch
+                            && super::cfg_load_thread::thread_const_store_switches(
+                                func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses,
+                            ))
+                        || (flags.has_phi && flags.has_non_const_branch
+                            && super::cfg_dup_thread::thread_small_merge_branches(func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses))
+                        || (flags.has_phi && flags.has_non_const_branch
+                            && thread_null_check_diamond(func, ptr_bits, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses)))
                 {
                     shared_cfg = None;
                     shared_dom = None;
@@ -6986,7 +6955,7 @@ fn thread_full_phi_merge_branches(
         }
         let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
         let mut phi_list: Vec<ThreadedPhi> = Vec::new();
-        let mut non_phi_defs: Vec<ValueId> = Vec::new();
+        let mut non_phi_defs: Vec<(InstId, ValueId)> = Vec::new();
         let mut defs_ok = true;
         for &iid in &m_insts[..m_insts.len() - 1] {
             let inst = func.insts[iid.index()];
@@ -7051,7 +7020,7 @@ fn thread_full_phi_merge_branches(
                     used_in_f: false,
                 });
             } else {
-                non_phi_defs.push(inst.result);
+                non_phi_defs.push((iid, inst.result));
             }
         }
         if !defs_ok {
@@ -7069,14 +7038,31 @@ fn thread_full_phi_merge_branches(
         }
 
         // Validate every external use via the sparse ValUses map before mutating.
+        // Zero-operand constants/addresses defined in `m` with external uses can be
+        // hoisted to entry block `bb0` without blocking jump-threading.
         let val_uses = shared_val_uses.get_or_build(func);
         let mut all_uses_ok = true;
-        'check_nonphi: for &v in &non_phi_defs {
+        let mut hoist_consts: Vec<InstId> = Vec::new();
+        let bb0_last = func.blocks[0].last_inst;
+        let can_hoist_to_bb0 = bb0_last.is_valid() && func.insts[bb0_last.index()].op != Opcode::CatchSwitch;
+        'check_nonphi: for &(diid, v) in &non_phi_defs {
+            let mut has_ext_use = false;
             if let Some(uses) = val_uses.get(v.index()) {
                 for &(ubb, iid) in uses {
                     if ubb == m || orphaned[ubb.index()] || !cfg.is_reachable(ubb) || func.inst_links[iid.index()].block != ubb {
                         continue;
                     }
+                    has_ext_use = true;
+                    break;
+                }
+            }
+            if has_ext_use {
+                if can_hoist_to_bb0 && matches!(
+                    func.insts[diid.index()].op,
+                    Opcode::ConstInt | Opcode::ConstZero | Opcode::ConstUndef | Opcode::AddrOfSlot | Opcode::AddrOfGlobal
+                ) {
+                    hoist_consts.push(diid);
+                } else {
                     all_uses_ok = false;
                     break 'check_nonphi;
                 }
@@ -7116,6 +7102,15 @@ fn thread_full_phi_merge_branches(
             }
         }
         if !all_uses_ok { continue; }
+        for diid in hoist_consts {
+            let inst = func.insts[diid.index()];
+            func.unlink_inst(diid);
+            func.insts[diid.index()].result = ValueId::INVALID;
+            let new_iid = func.insert_inst_before(bb0_last, inst);
+            if inst.result.is_valid() {
+                func.values[inst.result.index()].def = new_iid.raw();
+            }
+        }
         let mut expanded_uses: Vec<(ValueId, BlockId, InstId)> = Vec::new();
         super::cfg_empty_thread::expand_arm_phis_for_threaded_edges(func, m, t_bb, &t_edge_bbs, &t_phi_map, &mut expanded_uses);
         super::cfg_empty_thread::expand_arm_phis_for_threaded_edges(func, m, f_bb, &f_edge_bbs, &f_phi_map, &mut expanded_uses);
@@ -8642,7 +8637,7 @@ pub(super) fn determine_threaded_target(
     if let Some((bits, _)) = const_along_pred_with_term(func, m, pred, Some(p_term), cond, 0) {
         return Some(if (bits & 1) != 0 { t_bb } else { f_bb });
     }
-    super::cfg_empty_thread::eval_known_bits_cond_along_pred(func, m, pred, cond).map(|b| if b { t_bb } else { f_bb })
+    super::cfg_known_bits::eval_known_bits_cond_along_pred(func, m, pred, cond).map(|b| if b { t_bb } else { f_bb })
 }
 
 /// Resolves an `i1` branch condition inside `m` along `Jump(m)` predecessor `pred` to a

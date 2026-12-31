@@ -986,8 +986,6 @@ pub(super) fn thread_partial_phi_merge_branches(
             continue;
         }
 
-        let t_sole = cfg.preds(t_bb) == [m];
-        let f_sole = cfg.preds(f_bb) == [m];
         let m_insts: Vec<InstId> = func.block_insts(m).collect();
 
         struct PartialPhi {
@@ -999,7 +997,7 @@ pub(super) fn thread_partial_phi_merge_branches(
             used_in_f: bool,
         }
         let mut raw_phis: Vec<(ValueId, TypeId, FxHashMap<BlockId, ValueId>)> = Vec::new();
-        let mut non_phi_defs: Vec<ValueId> = Vec::new();
+        let mut non_phi_defs: Vec<(InstId, ValueId)> = Vec::new();
         let mut defs_ok = true;
         for &iid in &m_insts[..m_insts.len() - 1] {
             let inst = func.insts[iid.index()];
@@ -1017,7 +1015,7 @@ pub(super) fn thread_partial_phi_merge_branches(
                 });
                 raw_phis.push((inst.result, ty, inc_map));
             } else {
-                non_phi_defs.push(inst.result);
+                non_phi_defs.push((iid, inst.result));
             }
         }
         if !defs_ok {
@@ -1093,14 +1091,51 @@ pub(super) fn thread_partial_phi_merge_branches(
             continue;
         }
 
+        let arm_dom_ok = |arm_bb: BlockId, other_empty: bool| -> bool {
+            let ap = cfg.preds(arm_bb);
+            ap == [m]
+                || (dom.dominates(m, arm_bb)
+                    && !ap.is_empty()
+                    && ap.iter().all(|&op| {
+                        cfg.is_reachable(op)
+                            && (op == m
+                                || dom.dominates(arm_bb, op)
+                                || (other_empty && dom.dominates(m, op)))
+                    }))
+        };
+        let t_dom_ok = arm_dom_ok(t_bb, f_edges.is_empty());
+        let f_dom_ok = arm_dom_ok(f_bb, t_edges.is_empty());
+
         let val_uses = shared_val_uses.get_or_build(func);
         let mut all_uses_ok = true;
-        'check_nonphi: for &v in &non_phi_defs {
+        let mut hoist_consts: Vec<InstId> = Vec::new();
+        let bb0_last = func.blocks[0].last_inst;
+        let can_hoist_to_bb0 =
+            bb0_last.is_valid() && func.insts[bb0_last.index()].op != Opcode::CatchSwitch;
+        'check_nonphi: for &(diid, v) in &non_phi_defs {
+            let mut has_ext_use = false;
             if let Some(uses) = val_uses.get(v.index()) {
                 for &(ubb, iid) in uses {
                     if ubb == m || !cfg.is_reachable(ubb) || func.inst_links[iid.index()].block != ubb {
                         continue;
                     }
+                    has_ext_use = true;
+                    break;
+                }
+            }
+            if has_ext_use {
+                if can_hoist_to_bb0
+                    && matches!(
+                        func.insts[diid.index()].op,
+                        Opcode::ConstInt
+                            | Opcode::ConstZero
+                            | Opcode::ConstUndef
+                            | Opcode::AddrOfSlot
+                            | Opcode::AddrOfGlobal
+                    )
+                {
+                    hoist_consts.push(diid);
+                } else {
                     all_uses_ok = false;
                     break 'check_nonphi;
                 }
@@ -1124,17 +1159,17 @@ pub(super) fn thread_partial_phi_merge_branches(
                             }
                             if (ubb == t_bb || ubb == f_bb) && inc_bb == m {
                                 // Handled by appending threaded incoming edges to `arm_bb` Phis.
-                            } else if t_sole && dom.dominates(t_bb, inc_bb) {
+                            } else if t_dom_ok && dom.dominates(t_bb, inc_bb) {
                                 tp.used_in_t = true;
-                            } else if f_sole && dom.dominates(f_bb, inc_bb) {
+                            } else if f_dom_ok && dom.dominates(f_bb, inc_bb) {
                                 tp.used_in_f = true;
                             } else {
                                 all_uses_ok = false;
                             }
                         });
-                    } else if t_sole && dom.dominates(t_bb, ubb) {
+                    } else if t_dom_ok && dom.dominates(t_bb, ubb) {
                         tp.used_in_t = true;
-                    } else if f_sole && dom.dominates(f_bb, ubb) {
+                    } else if f_dom_ok && dom.dominates(f_bb, ubb) {
                         tp.used_in_f = true;
                     } else {
                         all_uses_ok = false;
@@ -1147,6 +1182,15 @@ pub(super) fn thread_partial_phi_merge_branches(
         }
         if !all_uses_ok {
             continue;
+        }
+        for diid in hoist_consts {
+            let inst = func.insts[diid.index()];
+            func.unlink_inst(diid);
+            func.insts[diid.index()].result = ValueId::INVALID;
+            let new_iid = func.insert_inst_before(bb0_last, inst);
+            if inst.result.is_valid() {
+                func.values[inst.result.index()].def = new_iid.raw();
+            }
         }
 
         // Append threaded edges to existing Phis in `t_bb` / `f_bb` while keeping `m`.
@@ -1195,7 +1239,7 @@ pub(super) fn thread_partial_phi_merge_branches(
         append_arm_phis(func, val_uses, t_bb, &t_edge_bbs, &t_phi_map);
         append_arm_phis(func, val_uses, f_bb, &f_edge_bbs, &f_phi_map);
 
-        // Insert fresh Phis at the top of `t_bb` / `f_bb` for any `m`-Phi used under a threaded sole arm.
+        // Insert fresh Phis at the top of `t_bb` / `f_bb` for any `m`-Phi used under a threaded arm.
         let mut new_arm_phis: FxHashSet<InstId> = FxHashSet::default();
         let insert_partial_phi = |func: &mut Function,
                                   val_uses: &mut ValUses,
@@ -1205,15 +1249,19 @@ pub(super) fn thread_partial_phi_merge_branches(
                                   incomings: &[(BlockId, ValueId)],
                                   created: &mut FxHashSet<InstId>|
          -> ValueId {
-            let mut words = Vec::with_capacity((incomings.len() + 1) * 2);
-            words.push(m.raw());
-            words.push(orig.raw());
+            let existing_preds = cfg.preds(arm_bb);
+            let next_iid = func.insts.len() as u32;
+            let new_val = func.alloc_value(next_iid, ty, ValueFlags::NONE);
+            let mut words = Vec::with_capacity((existing_preds.len() + incomings.len()) * 2);
+            for &op in existing_preds {
+                let ov = if op != m && dom.dominates(arm_bb, op) { new_val } else { orig };
+                words.push(op.raw());
+                words.push(ov.raw());
+            }
             for &(p, v) in incomings {
                 words.push(p.raw());
                 words.push(v.raw());
             }
-            let next_iid = func.insts.len() as u32;
-            let new_val = func.alloc_value(next_iid, ty, ValueFlags::NONE);
             let (ops_start, ops_len) = func.push_operands(&words);
             let anchor = func.blocks[arm_bb.index()].first_inst;
             let new_iid = func.insert_inst_before(
@@ -1280,7 +1328,7 @@ pub(super) fn thread_partial_phi_merge_branches(
                         let inc_bb = BlockId::new(func.operand_pool[start + i]);
                         let inc_v = ValueId::new(func.operand_pool[start + i + 1]);
                         if inc_bb != m && let Some(&(vt, vf)) = phi_lookup.get(&inc_v) {
-                            let repl = if t_sole && dom.dominates(t_bb, inc_bb) { vt } else if f_sole && dom.dominates(f_bb, inc_bb) { vf } else { None };
+                            let repl = if t_dom_ok && dom.dominates(t_bb, inc_bb) { vt } else if f_dom_ok && dom.dominates(f_bb, inc_bb) { vf } else { None };
                             if let Some(r) = repl {
                                 func.operand_pool[start + i + 1] = r.raw();
                                 record_val_use(val_uses, r, ubb, iid);
@@ -1292,7 +1340,7 @@ pub(super) fn thread_partial_phi_merge_branches(
                     let mut repl_map: Vec<(ValueId, ValueId)> = Vec::new();
                     for_each_inst_value_use(func, &inst, |v| {
                         if let Some(&(vt, vf)) = phi_lookup.get(&v) {
-                            let repl = if t_sole && dom.dominates(t_bb, ubb) { vt } else if f_sole && dom.dominates(f_bb, ubb) { vf } else { None };
+                            let repl = if t_dom_ok && dom.dominates(t_bb, ubb) { vt } else if f_dom_ok && dom.dominates(f_bb, ubb) { vf } else { None };
                             if let Some(r) = repl {
                                 repl_map.push((v, r));
                             }
@@ -1332,117 +1380,6 @@ pub(super) fn thread_partial_phi_merge_branches(
     }
 
     changed
-}
-
-
-/// Computes `(known_zeros, known_ones, width)` for an integer SSA value `v` along incoming
-/// edge `pred -> m`, propagating known bits through `Phi` nodes in `m` and through shifts,
-/// masks, and casts (e.g., packed Rust `Result<u32, E>` values `(val << 32) | 0`).
-///
-/// What a `Phi` of `m` takes from `pred` was computed before `m` is entered again, so on a loop's
-/// back edge a `Phi` of `m` found inside it (`in_pred`) still holds the previous iteration's value.
-fn known_bits_along_pred(
-    func: &Function,
-    m: BlockId,
-    pred: BlockId,
-    v: ValueId,
-    in_pred: bool,
-    depth: u8,
-) -> Option<(u128, u128, u8)> {
-    let bits = func.value_type(v)?.int_bits()?;
-    let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
-    if let Some((c, _)) = const_int_of(func, v) {
-        let cv = c & mask;
-        return Some(((!cv) & mask, cv, bits));
-    }
-    if depth >= 8 { return Some((0, 0, bits)); }
-    let meta = func.value_meta(v)?;
-    if meta.flags.contains(ValueFlags::IS_PARAM) { return Some((0, 0, bits)); }
-    let def_iid = InstId::new(meta.def);
-    let def_bb = func.inst_links.get(def_iid.index())?.block;
-    let inst = func.insts[def_iid.index()];
-    let ops = func.inst_raw_operands(&inst);
-    match inst.op {
-        Opcode::Phi if def_bb == m && !in_pred => {
-            let mut inc_v = None;
-            func.for_each_phi_incoming(&inst, |p, val| {
-                if inc_v.is_none() && p == pred { inc_v = Some(val); }
-            });
-            known_bits_along_pred(func, m, pred, inc_v?, true, depth + 1)
-        }
-        Opcode::Shl if ops.len() >= 2 => {
-            if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
-                && sh < u128::from(bits)
-            {
-                let sh32 = sh as u32;
-                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-                let lo = if sh32 == 0 { 0 } else { (1u128 << sh32) - 1 };
-                return Some((((az << sh32) | lo) & mask, (ao << sh32) & mask, bits));
-            }
-            Some((0, 0, bits))
-        }
-        Opcode::LShr if ops.len() >= 2 => {
-            if let Some((sh, _)) = const_int_of(func, ValueId::new(ops[1]))
-                && sh < u128::from(bits)
-            {
-                let sh32 = sh as u32;
-                let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-                let hi = if sh32 == 0 { 0 } else { mask & !(mask >> sh32) };
-                return Some((((az >> sh32) | hi) & mask, (ao >> sh32) & mask, bits));
-            }
-            Some((0, 0, bits))
-        }
-        Opcode::And if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
-            Some(((az | bz) & mask, (ao & bo) & mask, bits))
-        }
-        Opcode::Or if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
-            Some(((az & bz) & mask, (ao | bo) & mask, bits))
-        }
-        Opcode::Xor if ops.len() >= 2 => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            let (bz, bo, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
-            Some((((az & bz) | (ao & bo)) & mask, ((az & bo) | (ao & bz)) & mask, bits))
-        }
-        Opcode::Not if !ops.is_empty() => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            Some((ao & mask, az & mask, bits))
-        }
-        Opcode::Trunc if !ops.is_empty() => {
-            let (az, ao, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            Some((az & mask, ao & mask, bits))
-        }
-        Opcode::ZExt if !ops.is_empty() => {
-            let (az, ao, sw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            let smask = if sw >= 128 { u128::MAX } else { (1u128 << sw) - 1 };
-            Some(((az | (mask & !smask)) & mask, ao & smask, bits))
-        }
-        Opcode::ICmp if ops.len() >= 2 && def_bb == m => {
-            let pred_cmp = ICmpPred::from_u16(inst.aux)?;
-            let (lz, lo, lw) = known_bits_along_pred(func, m, pred, ValueId::new(ops[0]), in_pred, depth + 1)?;
-            let (rz, ro, _) = known_bits_along_pred(func, m, pred, ValueId::new(ops[1]), in_pred, depth + 1)?;
-            let lmask = if lw >= 128 { u128::MAX } else { (1u128 << lw) - 1 };
-            let must_ne = ((lo & rz) | (lz & ro)) != 0;
-            let must_eq = (lz | lo) == lmask && (rz | ro) == lmask && lo == ro;
-            Some(match pred_cmp {
-                ICmpPred::Eq if must_eq => (0, 1, 1),
-                ICmpPred::Eq if must_ne => (1, 0, 1),
-                ICmpPred::Ne if must_ne => (0, 1, 1),
-                ICmpPred::Ne if must_eq => (1, 0, 1),
-                _ => (0, 0, 1),
-            })
-        }
-        _ => Some((0, 0, bits)),
-    }
-}
-
-/// Evaluates an `i1` branch condition `cond` in `m` along `pred -> m` using known bits.
-pub(super) fn eval_known_bits_cond_along_pred(func: &Function, m: BlockId, pred: BlockId, cond: ValueId) -> Option<bool> {
-    let (kz, ko, _) = known_bits_along_pred(func, m, pred, cond, false, 0)?;
-    if (ko & 1) != 0 { Some(true) } else if (kz & 1) != 0 { Some(false) } else { None }
 }
 
 #[cfg(test)]

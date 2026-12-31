@@ -1234,3 +1234,145 @@ fn b1a_gates_cold_funcs_and_non_loop_slot_or_loop_bearing_dyn_memcpy_and_memmove
         "only loop memmove in >120-inst fn may emit InlineCopyDyn and it MUST have inline_fast=true"
     );
 }
+
+#[test]
+fn subword_phi_masks_only_for_wide_uses() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for (ty, align) in [(TypeId::I8, 1), (TypeId::I16, 2)] {
+        for (atomic, wide) in [(false, false), (true, false), (true, true)] {
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "decrement", vec![TypeId::PTR, TypeId::I64], vec![TypeId::I64], CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let [entry, dec, join] = std::array::from_fn(|_| fb.create_block());
+            fb.switch_to_block(entry);
+            let (p, flag) = (fb.param(0), fb.param(1));
+            let x = fb.load(p, ty, align);
+            let zero = fb.const_int(TypeId::I64, 0);
+            let cond = fb.icmp(wz_ir::ICmpPred::Ne, flag, zero);
+            fb.branch(cond, dec, join);
+            fb.switch_to_block(dec);
+            let one = fb.const_int(ty, 1);
+            let y = fb.binop(Opcode::Sub, wz_ir::InstFlags::NONE, x, one);
+            fb.jump(join);
+            fb.switch_to_block(join);
+            let (_, z) = fb.phi(ty, &[(entry, x), (dec, y)]);
+            if atomic {
+                fb.atomic_store(p, z, align, AtomicOrder::Relaxed);
+            } else {
+                fb.store(p, z, align);
+            }
+            let result = if wide { fb.cast(Opcode::ZExt, z, TypeId::I64) } else { zero };
+            fb.ret(&[result]);
+            fb.finish();
+            let m = mb.finish();
+            wz_ir::verify_module(&m).unwrap();
+            let ctx = ModuleCtx {
+                func_syms: &[SymRef(0)], data_syms: &[], extern_data: &[], first_free_sym: 1,
+                pic: true, emit_debug: false, verify_regalloc: true, force_dwarf_unwind: false,
+                patchable_min_prefix: 0, outline_size_opt: false,
+            };
+            let mi = ModuleInfo::new(&m, &ctx);
+            let l = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Aggressive).unwrap();
+            assert_eq!(l.vcode.insts.iter().any(|i| matches!(i.kind,
+                MKind::Real(A64Inst::LogicalImm { op: crate::enc::LogicImmOp::And, .. })
+            )), wide);
+        }
+    }
+}
+
+#[test]
+fn non_loop_192b_zero_memset_uses_inline_fill_and_lse_zero_uses_zr() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let ctx = ModuleCtx {
+        func_syms: &[SymRef(0)],
+        data_syms: &[],
+        extern_data: &[],
+        first_free_sym: 1,
+        pic: true,
+        emit_debug: false,
+        verify_regalloc: true,
+        force_dwarf_unwind: false,
+        patchable_min_prefix: 0,
+        outline_size_opt: false,
+    };
+
+    // 1. Non-loop 192B constant-zero memset at -O3 emits InlineFill (NEON stp q, q), not InlineFillDyn.
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "zero_192",
+        vec![TypeId::PTR],
+        vec![],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let b0 = fb.create_block();
+        let dst = fb.param(0);
+        fb.switch_to_block(b0);
+        let z = fb.const_int(TypeId::I8, 0);
+        let n = fb.const_int(TypeId::I64, 192);
+        fb.memset(dst, z, n, 8, false);
+        fb.ret(&[]);
+        fb.finish();
+    }
+    let mut m = mb.finish();
+    m.defined_func_mut(fid).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+    let mi = ModuleInfo::new(&m, &ctx);
+    let lowered = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Aggressive)
+        .expect("lower 192B zero memset");
+    assert!(
+        lowered.vcode.insts.iter().any(|vi| matches!(vi.kind, MKind::InlineFill { len: 192, byte: Some(0) })),
+        "192B non-loop zero memset at -O3 must lower to straight-line InlineFill"
+    );
+
+    // 2. LSE `swpal` / `casal` with constant 0 encodes WZR/XZR directly without `mov #0`.
+    let mut mb2 = ModuleBuilder::new(target);
+    let fid2 = mb2.declare_function(
+        "lse_zero_atomics",
+        vec![TypeId::PTR, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Aapcs64,
+    );
+    {
+        let mut fb = mb2.build_function(fid2);
+        let b0 = fb.create_block();
+        let (p, exp) = (fb.param(0), fb.param(1));
+        fb.switch_to_block(b0);
+        let z = fb.const_int(TypeId::I64, 0);
+        let old1 = fb.atomic_rmw(wz_ir::AtomicRmwOp::Xchg, p, z, 8, wz_ir::AtomicOrder::AcqRel);
+        let cas = fb.atomic_cmpxchg(p, exp, z, 8, wz_ir::AtomicOrder::AcqRel, wz_ir::AtomicOrder::Acquire, false);
+        let old2 = fb.extract_result(cas, 0);
+        let sum = fb.add(old1, old2);
+        fb.ret(&[sum]);
+        fb.finish();
+    }
+    let mut m2 = mb2.finish();
+    m2.defined_func_mut(fid2).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+    let mi = ModuleInfo::new(&m2, &ctx);
+    let l = lower_function_with_opt(&mi, &m2.functions[0], OptLevel::Aggressive).unwrap();
+    assert!(!l.vcode.insts.iter().any(|i| matches!(i.kind,
+        MKind::Real(A64Inst::AddSubShifted { op: AddSubOp::Subs, .. }
+            | A64Inst::AddSubImm { op: AddSubOp::Subs, .. })
+    )), "extracting only the old CAS value needs no success comparison");
+    let compiled = crate::compile_module_with_opt(&m2, &ctx, OptLevel::Aggressive)
+        .expect("compile lse zero atomics");
+    let words: Vec<u32> = compiled.functions[0]
+        .bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    // SWPAL XZR, Xt, [Xn]: bits [20:16] == 31 (XZR).
+    assert!(
+        words.iter().any(|&w| (w & 0xFFE0_FC00) == 0xF8E0_8000 && ((w >> 16) & 0x1f) == 31),
+        "swpal with const 0 must encode rs=XZR: {words:#x?}"
+    );
+    // CASAL Xs, XZR, [Xn]: bits [4:0] == 31 (XZR).
+    assert!(
+        words.iter().any(|&w| (w & 0xFFE0_FC00) == 0xC8E0_FC00 && (w & 0x1f) == 31),
+        "casal with const 0 must encode rt=XZR: {words:#x?}"
+    );
+}

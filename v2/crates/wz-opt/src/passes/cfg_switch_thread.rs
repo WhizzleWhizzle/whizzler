@@ -162,6 +162,7 @@ pub(super) fn thread_phi_merge_switches(
                 && m_body_trap_free_along_pred(func, m, pred)
                 && let Some((bits, _)) =
                     const_along_pred_with_term(func, m, pred, Some(&p_term), scrut, 0)
+                        .or_else(|| super::cfg_known_bits::known_bits_const_along_pred(func, m, pred, scrut))
             {
                 let tgt = func.aux_switches[sw_aux]
                     .cases

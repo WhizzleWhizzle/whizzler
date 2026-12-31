@@ -18,30 +18,40 @@ struct Hole {
 }
 
 impl Allocator<'_> {
-    /// Splits bundle `id` around all calls it crosses if that costs less than using the slot at
+    /// Splits bundle `id` around full calls it crosses if that costs less than using the slot at
     /// every use.
     pub(crate) fn split_around_rare_calls(&mut self, id: u32) -> bool {
         let most = slot_cost(self.analysis(), &self.bundles[id as usize].ranges);
         self.split_around_calls_below(id, most)
     }
 
-    /// Splits bundle `id` around all calls it crosses if that costs less than `limit` runs of a
+    /// Splits bundle `id` around full calls it crosses if that costs less than `limit` runs of a
     /// store or load.
     pub(crate) fn split_around_calls_below(&mut self, id: u32, limit: f64) -> bool {
-        let Some((holes, cost)) = call_holes(self.analysis(), &self.bundles[id as usize].ranges) else {
+        let Some((kept, spilled)) = self.call_fragments(id, limit, f64::INFINITY) else {
             return false;
         };
-        if cost >= limit {
-            return false;
-        }
-        self.split_out(id, &holes)
+        let fragments = std::iter::once(kept).chain(spilled).filter(|ranges| !ranges.is_empty());
+        self.replace_by_fragments(id, fragments.collect());
+        true
     }
 
-    /// Replaces bundle `id` by one bundle outside `holes` and one for each run of holes.
-    fn split_out(&mut self, id: u32, holes: &[(u32, u32)]) -> bool {
+    /// Partition without changing the allocator so a speculative split can be rejected.
+    pub(crate) fn call_fragments(
+        &self,
+        id: u32,
+        limit: f64,
+        max_runs: f64,
+    ) -> Option<(Vec<VRange>, Vec<Vec<VRange>>)> {
+        let a = self.analysis();
+        let b = &self.bundles[id as usize];
+        let (holes, cost) = call_holes(a, &b.ranges, a.full_calls(b.class), max_runs)?;
+        if cost >= limit {
+            return None;
+        }
         let mut kept: Vec<VRange> = Vec::new();
         let mut spilled: Vec<Vec<VRange>> = vec![Vec::new(); holes.len()];
-        for range in &self.bundles[id as usize].ranges {
+        for range in &b.ranges {
             let mut from = range.from;
             let mut next = holes.partition_point(|hole| hole.1 <= from);
             while from < range.to {
@@ -59,12 +69,7 @@ impl Allocator<'_> {
                 next += 1;
             }
         }
-        if kept.is_empty() {
-            return false;
-        }
-        let fragments = std::iter::once(kept).chain(spilled).filter(|ranges| !ranges.is_empty());
-        self.replace_by_fragments(id, fragments.collect());
-        true
+        (!kept.is_empty()).then_some((kept, spilled))
     }
 }
 
@@ -82,13 +87,21 @@ fn slot_cost(a: &Analysis, ranges: &[VRange]) -> f64 {
     ranges.iter().map(accesses).sum()
 }
 
-/// The holes around every call in `ranges`, ascending, and what storing before and reloading
-/// after them costs. `None` without such a call.
-fn call_holes(a: &Analysis, ranges: &[VRange]) -> Option<(Vec<(u32, u32)>, f64)> {
+/// Count stores and reloads around full calls. A finite per-call bound lets
+/// speculative splits stop at the first common call, before building all holes.
+fn call_holes(
+    a: &Analysis,
+    ranges: &[VRange],
+    calls: &[u32],
+    max_runs: f64,
+) -> Option<(Vec<(u32, u32)>, f64)> {
     let mut holes: Vec<Hole> = Vec::new();
     for range in ranges {
-        let first = a.calls.partition_point(|&call| 2 * call < range.from);
-        for &call in a.calls[first..].iter().take_while(|&&call| 2 * call + 2 <= range.to) {
+        let first = calls.partition_point(|&call| 2 * call < range.from);
+        for &call in calls[first..].iter().take_while(|&&call| 2 * call + 2 <= range.to) {
+            if a.runs[a.block_of_inst[call as usize] as usize] >= max_runs {
+                return None;
+            }
             add_call(a, range, call, &mut holes);
         }
     }

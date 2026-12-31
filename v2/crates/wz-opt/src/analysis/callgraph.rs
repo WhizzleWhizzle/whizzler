@@ -445,12 +445,12 @@ fn is_in_cold_or_eh_region(func: &Function, mut region: wz_ir::RegionId) -> bool
 pub fn compute_cold_or_noreturn_funcs(module: &Module) -> FxHashSet<FuncId> {
     let mut out = FxHashSet::default();
     for func in &module.functions {
-        if func.meta.cold || is_defined_noreturn(func) || is_cold_symbol_name(&func.name) {
+        if func.meta.cold || is_defined_noreturn(func) || is_cold_slow_path_name(&func.name) {
             out.insert(func.id);
         }
     }
     for ef in &module.extern_funcs {
-        if is_cold_symbol_name(&ef.name) {
+        if is_cold_panic_or_abort_name(&ef.name) || is_cold_slow_path_name(&ef.name) {
             out.insert(ef.id);
         }
     }
@@ -462,14 +462,14 @@ fn is_cold_or_noreturn_callee(module: Option<&Module>, callee: FuncId) -> bool {
         return false;
     };
 
-    if let Some(callee_fn) = m.defined_func(callee)
-        && (callee_fn.meta.cold || is_defined_noreturn(callee_fn))
-    {
-        return true;
+    if let Some(callee_fn) = m.defined_func(callee) {
+        return callee_fn.meta.cold
+            || is_defined_noreturn(callee_fn)
+            || is_cold_slow_path_name(&callee_fn.name);
     }
 
     if let Some(name) = m.func_name(callee)
-        && is_cold_symbol_name(name)
+        && (is_cold_panic_or_abort_name(name) || is_cold_slow_path_name(name))
     {
         return true;
     }
@@ -501,9 +501,23 @@ fn is_defined_noreturn(func: &Function) -> bool {
     has_abort_term
 }
 
-fn is_cold_symbol_name(name: &str) -> bool {
-    name.contains("panic")
-        || name.contains("abort")
+fn is_cold_panic_or_abort_name(name: &str) -> bool {
+    let is_panic_sym = name.contains("panic")
+        && !name.contains("panic_if_")
+        && !name.contains("catch_unwind")
+        && !name.contains("AssertUnwindSafe")
+        && !name.contains("unwind_safe")
+        && !name.contains("panic_count")
+        && !name.contains("7do_call")
+        && !name.contains("8do_catch")
+        && !name.contains("9panicking3try");
+    let is_abort_sym = name.contains("abort")
+        && !name.contains("AbortHandle")
+        && !name.contains("abort_on_drop")
+        && !name.contains("10JoinHandle")
+        && !name.contains("4task");
+    is_panic_sym
+        || is_abort_sym
         || name.contains("_Unwind_")
         || name.contains("begin_unwind")
         || name.contains("rust_eh_")
@@ -517,7 +531,12 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("unwrap_failed")
         || name.contains("expect_failed")
         || name.contains("unreachable_default_msg")
-        || name.contains("drop_slow")
+        || matches!(name, "exit" | "_exit" | "_Exit")
+        || name.ends_with("::exit")
+}
+
+fn is_cold_slow_path_name(name: &str) -> bool {
+    name.contains("drop_slow")
         || name.contains("grow_one")
         || name.contains("grow_amortized")
         || name.contains("finish_grow")
@@ -543,8 +562,6 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || (name.contains("12Deserializer") && name.contains("5error"))
         || (name.contains("4Once") && (name.contains("4call") || name.contains("15call_once_force")))
         || (name.contains("LazyLock") && name.contains("5force"))
-        || matches!(name, "exit" | "_exit" | "_Exit")
-        || name.ends_with("::exit")
 }
 
 /// Returns `true` if `pred` terminates with a conditional `Branch` whose weight metadata
@@ -946,5 +963,92 @@ mod tests {
         assert_eq!(tiers.tier(loop_hdr), Tier::Hot);
         assert_eq!(tiers.tier(ret_bb), Tier::Default);
         assert_eq!(tiers.tier(unwind_bb), Tier::Cold);
+    }
+
+    #[test]
+    fn defined_returning_panic_wrappers_are_not_cold() {
+        let mut mb = ModuleBuilder::new(test_target());
+        let ok_wrapper = mb.declare_function(
+            "LockResultExt::panic_if_poisoned",
+            vec![],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(ok_wrapper);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let catch_wrapper = mb.declare_function(
+            "_RINvNvNtCs_3std9panicking12catch_unwind7do_call",
+            vec![],
+            vec![],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(catch_wrapper);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let noreturn_panic = mb.declare_function("my_panic", vec![], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(noreturn_panic);
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            fb.unreachable();
+            fb.finish();
+        }
+        let ext_ok = mb.declare_extern(
+            "LockResultExt::panic_if_poisoned_ext",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let ext_panic = mb.declare_extern(
+            "core::panicking::panic_fmt",
+            Signature::new(vec![], vec![], CallingConv::Rust),
+        );
+        let caller = mb.declare_function("caller", vec![TypeId::I1], vec![], CallingConv::Rust);
+        let [b_ok, b_catch, b_ext_ok, b_noreturn, b_ext_panic] = {
+            let mut fb = mb.build_function(caller);
+            let c = fb.param(0);
+            let b_ok = fb.create_block();
+            let b_catch = fb.create_block();
+            let b_ext_ok = fb.create_block();
+            let b_noreturn = fb.create_block();
+            let b_ext_panic = fb.create_block();
+            fb.switch_to_block(b_ok);
+            fb.call(ok_wrapper, &[], TypeId::VOID, None, None);
+            fb.jump(b_catch);
+            fb.switch_to_block(b_catch);
+            fb.call(catch_wrapper, &[], TypeId::VOID, None, None);
+            fb.jump(b_ext_ok);
+            fb.switch_to_block(b_ext_ok);
+            fb.call(ext_ok, &[], TypeId::VOID, None, None);
+            fb.branch(c, b_noreturn, b_ext_panic);
+            fb.switch_to_block(b_noreturn);
+            fb.call(noreturn_panic, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.switch_to_block(b_ext_panic);
+            fb.call(ext_panic, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.finish();
+            [b_ok, b_catch, b_ext_ok, b_noreturn, b_ext_panic]
+        };
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(caller).unwrap();
+        let cfg = CfgInfo::compute(f);
+        let dom = DomTree::compute(f, &cfg);
+        let pdom = PostDomTree::compute(f, &cfg);
+        let loops = LoopForest::compute(f, &cfg, &dom);
+        let tiers = ColdTierMap::compute(f, Some(&module), &cfg, &pdom, &loops);
+        assert_eq!(tiers.tier(b_ok), Tier::Default);
+        assert_eq!(tiers.tier(b_catch), Tier::Default);
+        assert_eq!(tiers.tier(b_ext_ok), Tier::Default);
+        assert_eq!(tiers.tier(b_noreturn), Tier::Cold);
+        assert_eq!(tiers.tier(b_ext_panic), Tier::Cold);
     }
 }

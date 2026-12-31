@@ -573,11 +573,14 @@ impl<'a> Allocator<'a> {
     }
 
     fn is_free(&self, id: u32, p: PReg) -> bool {
-        let b = &self.bundles[id as usize];
+        self.is_free_over(&self.bundles[id as usize].ranges, p)
+    }
+
+    fn is_free_over(&self, ranges: &[VRange], p: PReg) -> bool {
         self.info.aliases[p.index()].iter().all(|&q| {
             let bm = &self.bmap[q.index()];
             let rm = &self.res[q.index()];
-            b.ranges.iter().all(|r| {
+            ranges.iter().all(|r| {
                 !bm.has_overlap(r.from, r.to)
                     && overlapping(rm, r.from, r.to)
                         .all(|(_, _, owner)| owner == r.vreg || (q != p && owner == NONE))
@@ -614,7 +617,7 @@ impl<'a> Allocator<'a> {
     }
 
     fn first_crossed_call(&self, id: u32) -> Option<u32> {
-        let calls = &self.a.calls;
+        let calls = self.a.full_calls(self.bundles[id as usize].class);
         self.bundles[id as usize].ranges.iter().find_map(|r| {
             let k = calls.partition_point(|&c| 2 * c < r.from);
             calls.get(k).copied().filter(|&c| 2 * c + 2 <= r.to)
@@ -625,7 +628,7 @@ impl<'a> Allocator<'a> {
     // Splitting only needs the two endpoints, even for a long tail of calls.
     fn crossed_call_bounds(&self, id: u32) -> Option<(u32, u32)> {
         let first = self.first_crossed_call(id)?;
-        let calls = &self.a.calls;
+        let calls = self.a.full_calls(self.bundles[id as usize].class);
         let last = self.bundles[id as usize].ranges.iter().rev().find_map(|r| {
             let k = calls.partition_point(|&c| 2 * c + 2 <= r.to);
             calls[..k].last().copied().filter(|&c| r.from <= 2 * c)
@@ -652,7 +655,7 @@ impl<'a> Allocator<'a> {
     }
 
     fn max_crossed_call_depth(&self, id: u32) -> Option<u32> {
-        let calls = &self.a.calls;
+        let calls = self.a.full_calls(self.bundles[id as usize].class);
         let mut max_d: Option<u32> = None;
         for r in &self.bundles[id as usize].ranges {
             let mut k = calls.partition_point(|&c| 2 * c < r.from);
@@ -710,7 +713,7 @@ impl<'a> Allocator<'a> {
         pts
     }
 
-    /// Returns whether the bundle crosses a call.
+    /// Returns whether the bundle crosses a full call for its register class.
     fn candidates_into(&self, id: u32, out: &mut Vec<PReg>) -> bool {
         out.clear();
         let b = &self.bundles[id as usize];
@@ -830,6 +833,12 @@ impl<'a> Allocator<'a> {
         out
     }
 
+    fn needs_register(&self, r: &VRange) -> bool {
+        let req = &self.a.vregs[r.vreg as usize].req;
+        let first = req.partition_point(|q| q.to <= r.from);
+        req.get(first).is_some_and(|q| q.from < r.to)
+    }
+
     pub fn run(&mut self) -> Result<(), RegallocError> {
         let budget = 16 * (self.bundles.len() as u64 + self.a.block_of_inst.len() as u64) + 4096;
         let mut steps = 0u64;
@@ -845,11 +854,7 @@ impl<'a> Allocator<'a> {
             // in its group's existing register if free; otherwise leave it on the stack so we never
             // reload dead-in-loop values on every loop iteration or steal regs from hot loop values.
             if id >= self.num_groups && !self.bundles[id as usize].minimal {
-                let has_req = self.bundles[id as usize].ranges.iter().any(|r| {
-                    let req = &self.a.vregs[r.vreg as usize].req;
-                    let s = req.partition_point(|q| q.to <= r.from);
-                    req.get(s).is_some_and(|q| q.from < r.to)
-                });
+                let has_req = self.bundles[id as usize].ranges.iter().any(|r| self.needs_register(r));
                 if !has_req {
                     let group = self.bundles[id as usize].group as usize;
                     let hint = self.bundles[id as usize].hint;
@@ -903,7 +908,7 @@ impl<'a> Allocator<'a> {
                 self.spill(id);
                 continue;
             }
-            let free = cands.iter().copied().find(|&p| self.is_free(id, p));
+            let mut free = cands.iter().copied().find(|&p| self.is_free(id, p));
             if let Some(first) = free
                 && !self.fast_o0
                 && !self.bundles[id as usize].minimal
@@ -911,12 +916,13 @@ impl<'a> Allocator<'a> {
             {
                 let is_unclaimed = |p: PReg| self.is_free(id, p) && self.waiting_for(id, p).is_none();
                 if let Some(other) = cands.iter().copied().find(|&p| is_unclaimed(p)) {
-                    self.assign(id, other);
-                    continue;
-                }
-                let move_cost = self.a.runs[self.a.block_of_point(self.bundles[waiting as usize].ranges[0].from)];
-                if !self.is_remat_bundle(id) && self.split_around_calls_below(id, move_cost) {
-                    continue;
+                    free = Some(other);
+                } else {
+                    let start = self.bundles[waiting as usize].ranges[0].from;
+                    let move_cost = self.a.runs[self.a.block_of_point(start)];
+                    if !self.is_remat_bundle(id) && self.split_around_calls_below(id, move_cost) {
+                        continue;
+                    }
                 }
             }
             if let Some(p) = free {
@@ -924,10 +930,18 @@ impl<'a> Allocator<'a> {
                     && !self.bundles[id as usize].minimal
                     && self.info.callee_saved.contains(p)
                     && !self.dirty_callee.contains(p)
-                    && self.is_trivial_remat_no_loop_uses(id)
                 {
-                    self.spill(id);
-                    continue;
+                    if self.is_trivial_remat_no_loop_uses(id) {
+                        self.spill(id);
+                        continue;
+                    }
+                    if id_crosses
+                        && steps <= budget
+                        && id < self.num_groups
+                        && self.try_avoid_fresh_callee(id, &cands)
+                    {
+                        continue;
+                    }
                 }
                 self.assign(id, p);
                 continue;
@@ -1076,6 +1090,54 @@ impl<'a> Allocator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Trade a fresh save/restore for cold stack traffic only if one caller register
+    /// can hold the entire remainder, including across every partial clobber.
+    fn try_avoid_fresh_callee(&mut self, id: u32, cands: &[PReg]) -> bool {
+        let b = &self.bundles[id as usize];
+        if self.info.caller[b.class.index()].is_empty()
+            || b.hint.is_some_and(|p| self.info.callee_saved.contains(p))
+            || self.is_remat_bundle(id)
+        {
+            return false;
+        }
+        // Leave headroom for paired saves and the cost of growing the frame.
+        let limit = 0.5 * self.a.runs[0].min(1.0);
+        let Some((kept, spilled)) = self.call_fragments(id, limit, limit) else {
+            return false;
+        };
+        // Only pure live-through holes can go straight to the stack. In particular
+        // an AnyReg use at the call itself would need a register at UsePt.
+        if spilled.iter().flatten().any(|r| self.needs_register(r)) {
+            return false;
+        }
+        let Some(p) = cands.iter().copied().find(|&p| {
+            !self.info.callee_saved.contains(p)
+                && self.is_free_over(&kept, p)
+                && self.waiting_for(id, p).is_none()
+        }) else {
+            return false;
+        };
+
+        // Commit both pieces without queueing the holes. The original id retains
+        // no full call, even if it is later evicted and queued again.
+        self.group_spilled[b.group as usize] = true;
+        self.bundles.push(Bundle {
+            ranges: spilled.into_iter().flatten().collect(),
+            class: b.class,
+            group: b.group,
+            hint: None,
+            weight: 0,
+            len: 0,
+            minimal: false,
+            state: BState::Spilled,
+        });
+        self.bundles[id as usize].ranges = kept;
+        self.refresh(id);
+        self.assign(id, p);
+        self.stats.splits += 1;
+        true
     }
 
     /// A bundle defined or read in `p` that still waits for a register and is live together with

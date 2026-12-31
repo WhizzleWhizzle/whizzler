@@ -1597,12 +1597,12 @@ impl OptPipeline {
 
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
-            AllocZeroedFoldPass, BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CarriedValuesPass,
+            AllocZeroedFoldPass, BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CallArgCopyElidePass, CarriedValuesPass,
             CfgSimplifyPass, ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
             FormatOptPass, FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
             LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, MergeColdPanicsPass,
             MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
-            PrefixScanPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
+            PrefixScanPass, PtrIvFoldPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
             SimdLoopVecPass, SinkColdDefsPass, SlpVectorizePass, SmallConstLoopUnrollPass,
             SroaMem2RegPass, StackColoringPass, StrLenSwitchPass, SwitchBitTestPass, SwitchLutPass,
             TailRecPass, TinyConstLoopUnrollPass, X86VecExtPass, MemcmpInlinePass, SwarToSimdPass,
@@ -1647,6 +1647,7 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass)]);
         }
         pipe.add_function_pass(NarrowCopiesPass);
+        pipe.add_function_pass(CallArgCopyElidePass);
         pipe.add_function_pass(LoadJoinPass);
         pipe.add_function_pass(CarriedValuesPass);
         if target.arch == Arch::X86_64 {
@@ -1715,19 +1716,11 @@ impl OptPipeline {
         // (PrefixScan, FillMemset, ByteReductions, ScanUnroll) so top-tested SIMD shapes
         // stay intact while scalar loops still get bottom-tested backedges and LICM/GVN.
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
-            pipe.add_function_then_cleanup(
-                LoopRotatePass,
-                vec![
-                    Box::new(CfgSimplifyPass),
-                    Box::new(LicmPass),
-                    Box::new(InstCombinePass),
-                    Box::new(GvnPass),
-                    // Retry SIMD only on functions changed by loop rotation.
-                    Box::new(SimdLoopVecPass),
-                    Box::new(CfgSimplifyPass),
-                    Box::new(DseAdcePass),
-                ],
-            );
+            pipe.add_function_then_cleanup(LoopRotatePass, vec![
+                Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass),
+                Box::new(SimdLoopVecPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass),
+            ]);
+            pipe.add_function_then_cleanup(PtrIvFoldPass, vec![Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(SwarToSimdPass, vec![Box::new(CfgSimplifyPass), Box::new(LicmPass), Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_function_then_cleanup(crate::passes::byte_membership::ByteMembershipPass, vec![Box::new(LicmPass)]);
         }
@@ -1747,6 +1740,7 @@ impl OptPipeline {
             pipe.add_module_then_cleanup(AllocZeroedFoldPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         if matches!(level, OptLevel::Default | OptLevel::Aggressive) {
+            pipe.add_module_pass(InvokeToCallPass);
             pipe.add_function_pass(TailRecPass);
         }
         if level == OptLevel::Aggressive {
@@ -1757,7 +1751,7 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(FormatOptPass, vec![Box::new(SroaMem2RegPass), Box::new(InstCombinePass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
             pipe.add_module_then_cleanup(
                 crate::passes::FramelessFastPathSplitPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
+                vec![Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
             pipe.add_function_then_cleanup(
                 NarrowLoopArrayPass,

@@ -98,6 +98,8 @@ pub(crate) struct Analysis {
     pub reservations: Vec<Reservation>,
     /// Instructions with a clobber set or flagged `is_call`, ascending.
     pub calls: Vec<u32>,
+    /// A class shares `calls` until the first mask that preserves a caller-saved register.
+    full_calls: [Option<Vec<u32>>; RegClass::COUNT],
     /// Exact `(inst, mask)` for instructions carrying an `Operand::CallClobberSet`, ascending.
     pub call_clobbers: Vec<(u32, crate::types::PRegSet)>,
     /// Coalesced tied pairs `(input, def)`.
@@ -122,6 +124,10 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
+    pub fn full_calls(&self, class: RegClass) -> &[u32] {
+        self.full_calls[class.index()].as_deref().unwrap_or(&self.calls)
+    }
+
     pub fn block_start_pt(&self, b: usize) -> u32 {
         self.block_insts[b].0 * 2
     }
@@ -286,6 +292,8 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
     // ---- Forward pass: occurrences, required ranges, hints, reservations, calls. ----
     let mut reservations = Vec::new();
     let mut calls = Vec::new();
+    let mut full_calls: [Option<Vec<u32>>; RegClass::COUNT] = Default::default();
+    let callers = info.allocatable.map(|regs| regs.difference(info.callee_saved));
     let mut call_clobbers = Vec::new();
     for i in 0..ni as u32 {
         let bi = block_of_inst[i as usize] as usize;
@@ -293,7 +301,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         let base = op_start[i as usize] as usize;
         let ops = f.operands(Inst(i));
         let mut fixed_def_regs = crate::types::PRegSet::empty();
-        let mut is_call = f.is_call(Inst(i));
+        let mut has_mask = false;
         for &plan in &plans[base..base + ops.len()] {
             let (v, point, units, req, fixed) = match plan {
                 OpPlan::UseReg(v) => (v, 2 * i, 2, Some(Range::new(2 * i, 2 * i + 1)), None),
@@ -305,7 +313,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
                 OpPlan::EcReg(v) => (v, 2 * i, 2, Some(Range::new(2 * i, 2 * i + 2)), None),
                 OpPlan::EcFixed(v, p) => (v, 2 * i, 3, None, Some((p, Range::new(2 * i, 2 * i + 2)))),
                 OpPlan::Clobber => {
-                    is_call = true;
+                    has_mask = true;
                     continue;
                 }
             };
@@ -352,7 +360,16 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         if !inst_clobber_mask.is_empty() {
             call_clobbers.push((i, inst_clobber_mask));
         }
-        if is_call {
+        if has_mask || f.is_call(Inst(i)) {
+            // Keep flag-only calls conservative. Use the union of explicit masks, including
+            // registers whose clobber reservations were subsumed by fixed definitions.
+            for (filtered, regs) in full_calls.iter_mut().zip(&callers) {
+                if has_mask && !regs.difference(inst_clobber_mask).is_empty() {
+                    filtered.get_or_insert_with(|| calls.clone());
+                } else if let Some(list) = filtered {
+                    list.push(i);
+                }
+            }
             calls.push(i);
         }
     }
@@ -465,6 +482,7 @@ pub(crate) fn analyze<F: MachineFunc>(f: &F, info: &EnvInfo) -> Result<Analysis,
         vregs,
         reservations,
         calls,
+        full_calls,
         call_clobbers,
         tied_pairs,
         preds,

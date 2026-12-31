@@ -442,6 +442,30 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
     {
         return true;
     }
+    // Tiny cold-panic / unwrap helpers with zero hot calls (e.g. `panic_if_poisoned`,
+    // `Result::expect` wrappers): inlining replaces call overhead with a branch to a
+    // cold panic block and exposes the unwrapped `MutexGuard`/struct to SROA.
+    if has_calls
+        && !callee_has_loop
+        && non_cold_calls == 0
+        && non_cold_insts <= 20
+        && callee_inst_count <= 110
+        && caller_non_cold_insts <= 2200
+    {
+        return true;
+    }
+    // Tiny loop-free, EH-free forwarding wrappers (e.g. `http::request::Builder::header`):
+    // inlining removes wrapper frame/spill overhead and exposes constant arguments.
+    if !has_eh
+        && !callee_has_loop
+        && non_cold_calls == 1
+        && callee.blocks.len() <= 3
+        && non_cold_insts <= 20
+        && callee_inst_count <= 32
+        && caller_non_cold_insts <= 3200
+    {
+        return true;
+    }
     if caller_non_cold_insts > 1800 {
         return false;
     }
@@ -481,14 +505,6 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
             } else {
                 420
             };
-    // Tiny cold-panic / unwrap helpers with zero hot calls (e.g. `panic_if_poisoned`,
-    // `Result::expect` wrappers): inlining replaces call overhead with a branch to a
-    // cold panic block and exposes the unwrapped `MutexGuard`/struct to SROA.
-    let tiny_cold_panic_unwrap = !callee_has_loop
-        && non_cold_calls == 0
-        && non_cold_insts <= 20
-        && callee_inst_count <= 80
-        && caller_non_cold_insts <= 2200;
     // Tiny loop-free local-slot / `sret` helpers with 1-2 calls (e.g. `Wakers::wake`,
     // `Mutex<T>::lock`, `HeaderMap::get_all<HeaderName>`, `Replacer::no_expansion`):
     // inlining exposes local stack slots to SROA/copy-elision and folds constant keys/drops.
@@ -601,7 +617,6 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         || small_hot_cold_call_leaf
         || small_hint_cold_call_leaf
         || fast_path_cold_slot_helper
-        || tiny_cold_panic_unwrap
         || tiny_slot_or_sret_helper
         || small_hint_pure_leaf
         || local_sret_consumer
@@ -637,6 +652,155 @@ pub(super) fn single_caller_default_ok(
             && non_cold_insts <= 180
             && callee_inst_count <= 360
             && caller_non_cold_insts <= 2400)
+        || (!has_fp
+            && !is_drop_glue
+            && non_cold_insts <= 750
+            && callee_inst_count <= 2400
+            && caller_non_cold_insts <= 24)
+}
+
+/// Returns `true` for compact local-slot or early-return `drop_glue` / `Drop::drop` helpers
+/// (e.g. `drop_glue<BufKind<Bytes>>` with an empty-arm `Switch` or `MutexGuard<T>::drop`
+/// with a single unlock tail call and cold panic check) safe to inline up to 2400 insts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_guarded_local_drop(
+    aggressive: bool,
+    tier: crate::Tier,
+    caller_cold: bool,
+    caller_rec: bool,
+    same_scc: bool,
+    is_drop_glue: bool,
+    has_local_slot_arg: bool,
+    callee_has_loop: bool,
+    has_eh: bool,
+    entry_early_ret: bool,
+    param_count: usize,
+    non_cold_calls: u32,
+    non_cold_insts: usize,
+    callee_inst_count: usize,
+    caller_non_cold_insts: usize,
+) -> bool {
+    aggressive
+        && tier != crate::Tier::Cold
+        && !caller_cold
+        && !caller_rec
+        && !same_scc
+        && is_drop_glue
+        && !callee_has_loop
+        && caller_non_cold_insts <= 2400
+        && ((entry_early_ret
+            && ((has_local_slot_arg && callee_inst_count <= 40)
+                || (callee_inst_count <= 32 && non_cold_calls <= 2)))
+            || (has_local_slot_arg
+                && !has_eh
+                && param_count == 1
+                && non_cold_calls <= 1
+                && non_cold_insts <= 32
+                && callee_inst_count <= 64))
+}
+
+/// Returns a boosted inline threshold (`320`, or `0` if ineligible) for compact
+/// loop-free non-FP `Tier::Default` helpers called from async state machines or imported
+/// cross-CGU as `AvailableExternally` (e.g. `Inject::push`, `CachedDate::check`,
+/// `Full<Bytes>::new`, `oneshot::Inner::complete`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn small_async_or_imported_threshold(
+    aggressive: bool,
+    tier: crate::Tier,
+    caller_cold: bool,
+    caller_rec: bool,
+    same_scc: bool,
+    callee_rec: bool,
+    is_drop_glue: bool,
+    has_fp: bool,
+    callee_has_loop: bool,
+    linkage: wz_ir::Linkage,
+    hot_site_count: usize,
+    non_cold_insts: usize,
+    callee_inst_count: usize,
+    caller_non_cold_insts: usize,
+) -> u32 {
+    if !aggressive
+        || tier != crate::Tier::Default
+        || caller_cold
+        || caller_rec
+        || same_scc
+        || callee_rec
+        || is_drop_glue
+        || has_fp
+        || callee_has_loop
+        || caller_non_cold_insts > 2600
+    {
+        return 0;
+    }
+    let is_avail = linkage == wz_ir::Linkage::AvailableExternally;
+    let is_local = matches!(linkage, wz_ir::Linkage::Internal | wz_ir::Linkage::Private);
+    if (is_avail || is_local)
+        && non_cold_insts <= 64
+        && callee_inst_count <= 145
+        && (hot_site_count == 1
+            || (is_avail
+                && hot_site_count <= 3
+                && non_cold_insts <= 58
+                && callee_inst_count <= 135))
+    {
+        return 320;
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_tiny_leaf_or_fwd(
+    level: wz_target::OptLevel,
+    tier: crate::Tier,
+    caller_cold: bool,
+    is_drop_glue: bool,
+    has_calls: bool,
+    has_invoke_or_dealloc: bool,
+    has_eh: bool,
+    callee_inst_count: usize,
+) -> bool {
+    tier != crate::Tier::Cold
+        && !caller_cold
+        && matches!(level, wz_target::OptLevel::Default | wz_target::OptLevel::Aggressive)
+        && !is_drop_glue
+        && !has_invoke_or_dealloc
+        && ((!has_calls && callee_inst_count <= 44)
+            || (level == wz_target::OptLevel::Aggressive && has_calls && !has_eh && callee_inst_count <= 28))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_small_non_fp_default_early(
+    aggressive: bool,
+    tier: crate::Tier,
+    caller_cold: bool,
+    caller_rec: bool,
+    same_scc: bool,
+    callee_rec: bool,
+    is_drop_glue: bool,
+    has_fp: bool,
+    has_invoke_or_dealloc: bool,
+    linkage: wz_ir::Linkage,
+    caller_site_count: usize,
+    callee_inst_count: usize,
+    callee_stack_bytes: u64,
+) -> bool {
+    aggressive
+        && tier == crate::Tier::Default
+        && !caller_cold
+        && !same_scc
+        && !callee_rec
+        && !is_drop_glue
+        && !has_fp
+        && ((!has_invoke_or_dealloc
+            && matches!(linkage, wz_ir::Linkage::Internal | wz_ir::Linkage::Private)
+            && caller_site_count == 1
+            && callee_inst_count <= 130
+            && (!caller_rec || callee_stack_bytes <= 64))
+            || (!caller_rec
+                && linkage == wz_ir::Linkage::AvailableExternally
+                && ((caller_site_count == 1 && callee_inst_count <= 145)
+                    || (caller_site_count <= 3 && callee_inst_count <= 135))))
 }
 
 /// Fast O(42) check used to enqueue newly-exposed tiny call-free loop leaves
@@ -962,6 +1126,84 @@ pub(super) fn small_buffer_drop(
         return f.insts.get(f.blocks[0].last_inst.index()).is_some_and(|i| i.op == Opcode::Return);
     }
     tier == crate::Tier::Hot && crate::passes::heap_opt::check_buffer_only_drop_glue(module, None, f.id)
+}
+
+/// Counts direct call sites originating from non-cold, non-drop-glue, non-`.__wz_cold_*` callers
+/// in non-cold blocks so cold/cleanup callers don't inflate multi-caller penalties for hot sites.
+pub(super) fn count_non_cold_callers(
+    module: &wz_ir::Module,
+    cg: &crate::analysis::CallGraph,
+) -> rustc_hash::FxHashMap<wz_ir::FuncId, usize> {
+    let mut counts: rustc_hash::FxHashMap<wz_ir::FuncId, usize> = Default::default();
+    for (&caller_fid, sites) in &cg.edges {
+        let Some(caller) = module.defined_func(caller_fid) else { continue };
+        if caller.meta.cold
+            || super::is_drop_glue_name(&caller.name)
+            || crate::passes::hot_split::cold_fragment_parent(&caller.name).is_some()
+        {
+            continue;
+        }
+        for site in sites {
+            let bb = caller.inst_links.get(site.inst.index()).map(|l| l.block);
+            if bb.is_some_and(|b| b.is_valid() && caller.blocks[b.index()].cold) {
+                continue;
+            }
+            *counts.entry(site.callee).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// Returns `true` for a small direct void `TailCall` safe for `inline_call_site` (which emits a
+/// void `Return` continuation block) so small post-`TailRecPass` cross-CGU helpers like
+/// `Scoped::with` can inline into non-cold wrappers.
+pub(super) fn is_small_void_tail_call(
+    module: &wz_ir::Module,
+    caller: &Function,
+    call_iid: InstId,
+) -> bool {
+    if caller.meta.cold || !caller.sig.returns.is_empty() {
+        return false;
+    }
+    let inst = caller.insts[call_iid.index()];
+    if inst.op != Opcode::TailCall || inst.result.is_valid() {
+        return false;
+    }
+    let Some(cd) = caller.aux_calls.get(inst.aux as usize) else { return false };
+    if cd.funclet.is_some() {
+        return false;
+    }
+    let wz_ir::CallTarget::Direct(cid) = cd.target else { return false };
+    let Some(callee) = module.defined_func(cid) else { return false };
+    if callee.meta.cold
+        || callee.meta.no_inline
+        || !callee.sig.returns.is_empty()
+        || callee.meta.personality.is_some()
+        || super::is_drop_glue_name(&callee.name)
+    {
+        return false;
+    }
+    let live: usize = (0..callee.blocks.len())
+        .map(|bi| callee.block_insts(BlockId::from_usize(bi)).count())
+        .sum();
+    live <= 80
+}
+
+/// Adjusts the inline threshold for constant constructors and small void tail calls
+/// (e.g. `with_scheduler` tail-calling `Scoped::with`).
+#[inline]
+pub(super) fn adjust_tail_or_ctor_threshold(
+    mut threshold: u32,
+    is_const_ctor: bool,
+    call_op: Opcode,
+    non_cold_insts: usize,
+) -> u32 {
+    if is_const_ctor {
+        threshold = threshold.max(600);
+    } else if call_op == Opcode::TailCall && non_cold_insts <= 60 {
+        threshold = threshold.max(260);
+    }
+    threshold
 }
 
 #[cfg(test)]

@@ -1549,14 +1549,17 @@ impl<'a> Lower<'a> {
                         if ops.len() == 1
                             && self.ty(ValueId::new(ops[0])) == TypeId::I32
                             && self.use_count(ValueId::new(ops[0])) == 1 => {}
-                    Opcode::Store if ops.len() >= 2 => {
+                    Opcode::Phi if matches!(self.ty(inst.result), TypeId::I8 | TypeId::I16) => {}
+                    Opcode::Store | Opcode::AtomicStore if ops.len() >= 2 => {
                         // Only the pointer needs all 64 bits for a narrow store.
                         let ptr = ValueId::new(ops[0]);
                         if let Some(slot) = needs_zext.get_mut(ptr.index()) {
                             *slot = true;
                         }
                     }
-                    Opcode::Add | Opcode::Sub | Opcode::Mul if ops.len() >= 2 => {
+                    Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Or | Opcode::Xor
+                        if ops.len() >= 2 =>
+                    {
                         let res_ty = self.ty(inst.result);
                         for &raw in &ops[..2] {
                             let v = ValueId::new(raw);
@@ -1587,17 +1590,6 @@ impl<'a> Lower<'a> {
                         let amt = ValueId::new(ops[1]);
                         if let Some(slot) = needs_zext.get_mut(amt.index()) {
                             *slot = true;
-                        }
-                    }
-                    Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
-                        let res_ty = self.ty(inst.result);
-                        for &raw in &ops[..2] {
-                            let v = ValueId::new(raw);
-                            if self.ty(v) != res_ty
-                                && let Some(slot) = needs_zext.get_mut(v.index())
-                            {
-                                *slot = true;
-                            }
                         }
                     }
                     Opcode::Select if ops.len() >= 3 => {
@@ -1660,7 +1652,7 @@ impl<'a> Lower<'a> {
             }
         }
         // Propagate `needs_zext` backward across ops that forward upper bits without masking
-        // (`And` without a subword mask immediate, `Or`, `Xor`, `Select`).
+        // (`Phi`, `And` without a subword mask immediate, `Or`, `Xor`, `Select`).
         let mut worklist: Vec<ValueId> = needs_zext
             .iter()
             .enumerate()
@@ -1684,6 +1676,7 @@ impl<'a> Lower<'a> {
                 }
             };
             match def.op {
+                Opcode::Phi => f.for_each_phi_incoming(def, |_, input| mark(input)),
                 Opcode::Or | Opcode::Xor if ops.len() >= 2 => {
                     mark(ValueId::new(ops[0]));
                     mark(ValueId::new(ops[1]));
@@ -3388,6 +3381,9 @@ impl<'a> Lower<'a> {
         let (then_b, else_b) = (BlockId::new(ops[1]), BlockId::new(ops[2]));
         if then_b == else_b {
             return self.lower_edge_jump(then_b);
+        }
+        if let Some(bits) = self.const_int(cond) {
+            return self.lower_edge_jump(if bits & 1 != 0 { then_b } else { else_b });
         }
         let (tm, em) = (self.edge(then_b), self.edge(else_b));
         if self.is_fused(cond) {

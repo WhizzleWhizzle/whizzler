@@ -1144,7 +1144,7 @@ impl Lower<'_> {
         let in_loop = self.cfg.blocks[self.cur as usize].loop_depth > 0;
         let copy_max = if opt_speed {
             if !is_cold && const_byte == Some(0) {
-                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_MEMSET_MAX_OPT }
+                if in_loop { INLINE_MEMSET_ZERO_MAX_OPT } else { INLINE_COPY_MAX_OPT }
             } else if in_loop {
                 INLINE_MEMSET_MAX_OPT
             } else {
@@ -1403,45 +1403,50 @@ impl Lower<'_> {
             self.set1(res, old);
             return Ok(());
         }
-        let (aop, operand) = match op {
-            AtomicRmwOp::Xchg => (AtomicOp::Swp, self.reg(val)?),
-            AtomicRmwOp::Add => (AtomicOp::Add, self.reg(val)?),
+        let const_val = self.const_int(val).map(|c| {
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            (c as u64) & mask
+        });
+        let (aop, operand): (AtomicOp, Option<VReg>) = match op {
+            AtomicRmwOp::Xchg => (AtomicOp::Swp, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::Add => (AtomicOp::Add, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
             AtomicRmwOp::Sub => {
-                if let Some(c) = self.const_int(val) {
+                if let Some(c) = const_val {
                     let neg_c = if bits == 64 {
-                        0u64.wrapping_sub(c as u64)
+                        0u64.wrapping_sub(c)
                     } else {
                         u64::from(0u32.wrapping_sub(c as u32))
                     };
-                    (AtomicOp::Add, self.iconst(neg_c))
+                    (AtomicOp::Add, if neg_c == 0 { None } else { Some(self.iconst(neg_c)) })
                 } else {
                     let v = self.reg(val)?;
                     let n = self.new_g();
                     self.real(|o| A64Inst::neg(rsz, o.dg(n), o.ug(v)));
-                    (AtomicOp::Add, n)
+                    (AtomicOp::Add, Some(n))
                 }
             }
             AtomicRmwOp::And => {
-                if let Some(c) = self.const_int(val) {
+                if let Some(c) = const_val {
                     let inv_c = if bits == 64 {
-                        !(c as u64)
+                        !c
                     } else {
-                        u64::from(!(c as u32))
+                        let mask = (1u64 << bits) - 1;
+                        (!c) & mask
                     };
-                    (AtomicOp::Clr, self.iconst(inv_c))
+                    (AtomicOp::Clr, if inv_c == 0 { None } else { Some(self.iconst(inv_c)) })
                 } else {
                     let v = self.reg(val)?;
                     let n = self.new_g();
                     self.real(|o| A64Inst::mvn(rsz, o.dg(n), o.ug(v)));
-                    (AtomicOp::Clr, n)
+                    (AtomicOp::Clr, Some(n))
                 }
             }
-            AtomicRmwOp::Or => (AtomicOp::Set, self.reg(val)?),
-            AtomicRmwOp::Xor => (AtomicOp::Eor, self.reg(val)?),
-            AtomicRmwOp::Max => (AtomicOp::Smax, self.reg(val)?),
-            AtomicRmwOp::Min => (AtomicOp::Smin, self.reg(val)?),
-            AtomicRmwOp::UMax => (AtomicOp::Umax, self.reg(val)?),
-            AtomicRmwOp::UMin => (AtomicOp::Umin, self.reg(val)?),
+            AtomicRmwOp::Or => (AtomicOp::Set, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::Xor => (AtomicOp::Eor, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::Max => (AtomicOp::Smax, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::Min => (AtomicOp::Smin, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::UMax => (AtomicOp::Umax, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
+            AtomicRmwOp::UMin => (AtomicOp::Umin, if const_val == Some(0) { None } else { Some(self.reg(val)?) }),
             other => return Err(CodegenError::unsupported(&format!("atomic rmw {other:?}"))),
         };
         self.real(|o| A64Inst::AtomicRmw {
@@ -1449,7 +1454,10 @@ impl Lower<'_> {
             size,
             acquire,
             release,
-            rs: o.ug(operand),
+            rs: match operand {
+                Some(v) => o.ug(v),
+                None => Gpr::ZR,
+            },
             rt: o.dg(old),
             rn: o.ug(p),
         });
@@ -1532,13 +1540,21 @@ impl Lower<'_> {
         let size = mem_size(bits);
         let p = self.reg(ptr)?;
         let e = self.reg(expected)?;
-        let n = self.reg(desired)?;
+        let desired_is_zero = self.const_int(desired).is_some_and(|c| {
+            let mask = if bits >= 64 { u128::MAX } else { (1u128 << bits) - 1 };
+            (c & mask) == 0
+        });
         let old = self.new_g();
         if self.features.lse {
             let mut o = OpList::default();
             let ke = o.raw(Operand::Use(e, Constraint::AnyReg));
             let kd = o.raw(Operand::Def(old, Constraint::Tied(usize::from(ke))));
-            let rt = o.ug(n);
+            let rt = if desired_is_zero {
+                Gpr::ZR
+            } else {
+                let n = self.reg(desired)?;
+                o.ug(n)
+            };
             let rn = o.ug(p);
             self.emit(
                 MKind::Real(A64Inst::Cas {
@@ -1552,6 +1568,7 @@ impl Lower<'_> {
                 o,
             );
         } else {
+            let n = self.reg(desired)?;
             let mut o = OpList::default();
             o.raw(Operand::EarlyClobber(old, Constraint::AnyReg));
             o.raw(Operand::Use(p, Constraint::AnyReg));
@@ -1565,6 +1582,22 @@ impl Lower<'_> {
                 },
                 o,
             );
+        }
+        // CAS does not set NZCV. Skip the success comparison only when the
+        // pair is unused or its sole consumer extracts the old value.
+        if self.use_count(res) == 0 {
+            return Ok(());
+        }
+        if self.use_count(res) == 1
+            && let Some(i) = self.cur_ir_inst
+            && let Some(next) = self.f.insts.get(self.f.inst_links[i as usize].next.index())
+            && next.op == Opcode::ExtractResult
+            && next.aux == 0
+            && self.f.inst_raw_operands(next).first() == Some(&res.raw())
+        {
+            let old = if bits == 1 { self.zext_from(old, 1) } else { old };
+            self.set(res, vec![old]);
+            return Ok(());
         }
         let csz = if bits == 64 { Size::X } else { Size::W };
         self.real(|o| A64Inst::cmp(csz, o.ug(old), o.ug(e)));

@@ -277,12 +277,16 @@ impl ModulePass for ConstSpecializePass {
                         if cfg.cold_tier_enabled && tier == Tier::Cold {
                             break;
                         }
+                        let default_rodata_slice_ok = has_rodata_slice
+                            && callee.meta.inline_hint
+                            && callee_live_insts <= MAX_CALLEE_INSTS_RODATA_SLICE;
                         if callee_live_insts > MAX_CALLEE_INSTS
-                            && !(tier == Tier::Hot && has_rodata_slice)
+                            && !(has_rodata_slice && (tier == Tier::Hot || callee.meta.inline_hint))
                         {
                             continue;
                         }
                         if tier != Tier::Hot
+                            && !default_rodata_slice_ok
                             && callee_live_insts > MAX_CALLEE_INSTS_DEFAULT_TIER
                             && !(spec_args.len() >= 2 && callee_live_insts <= 260)
                         {
@@ -431,7 +435,8 @@ impl ModulePass for ConstSpecializePass {
                     mode_copies += 1;
                     mode_insts += size;
                 } else {
-                    let rodata = hot && spec_args.iter().any(|(_, val)| matches!(val, SpecConstVal::RoData(_)));
+                    let rodata = spec_args.iter().any(|(_, val)| matches!(val, SpecConstVal::RoData(_)));
+                    let _ = hot;
                     let (total, limit, cap) = if rodata {
                         (&mut total_rodata_clones, MAX_TOTAL_RODATA_CLONES, MAX_CLONES_PER_CALLEE_RODATA)
                     } else {

@@ -111,16 +111,26 @@ fn inst_may_clobber(
                     return false;
                 }
             }
-            // Write to unknown/escaping memory: cannot touch `NoEscape` stack slots,
-            // so safe iff `src` is also a `NoEscape` stack slot.
+            // Unknown stores cannot reach a fully traced, uncaptured slot.
+            // A non-slot source still needs a disjoint destination.
             src_slot.is_none()
         }
         Opcode::Call | Opcode::Invoke | Opcode::IndirectCall | Opcode::TailCall => {
+            // Even a nocapture call may write through its arguments.
+            if (escapes[tmp_slot.index()] == EscapeKind::ArgEscape
+                || src_slot.is_some_and(|s| escapes[s.index()] == EscapeKind::ArgEscape))
+                && ops.iter().skip(if inst.op == Opcode::Invoke { 2 } else { 0 }).any(|&raw| {
+                    ptr_map.get(&ValueId::new(raw)).is_some_and(|p| {
+                        p.slot == tmp_slot || Some(p.slot) == src_slot
+                    })
+                })
+            {
+                return true;
+            }
             if is_alloc_only_call(func, module, inst) {
                 return false;
             }
-            // Any general call cannot touch `NoEscape` stack slots; safe iff `src` is a
-            // `NoEscape` stack slot (and `tmp_slot` is already verified `NoEscape`).
+            // Other calls may still mutate a non-slot source.
             src_slot.is_none()
         }
         Opcode::AtomicStore
@@ -216,7 +226,63 @@ pub(super) fn forward_cross_block_memcpy_chain(
         return false;
     }
 
-    // Collect candidate `Memcpy` instructions touching `NoEscape` stack slots.
+    if forward_traced(func, module, analyses, live_insts, escapes, ptr_map, base_dq, false) {
+        return true;
+    }
+    if !escapes.contains(&EscapeKind::ArgEscape)
+        || live_insts.iter().filter(|i| func.insts[i.index()].op == Opcode::Memcpy).nth(1).is_none()
+    {
+        return false;
+    }
+
+    // The ordinary tracer excludes ArgEscape. Relax only its root selection
+    // here, never the escape facts used for alias or destination checks.
+    let mut roots = escapes.to_vec();
+    for e in &mut roots {
+        if *e == EscapeKind::ArgEscape {
+            *e = EscapeKind::NoEscape;
+        }
+    }
+    let (map, mut dq) = super::super::trace_slot_pointers(
+        func, live_insts, &roots, &mut super::super::SroaScratch::default(),
+    );
+    // Require a closed set of aliases for both slots. The tracer follows
+    // constant PtrOffsets and rejects dynamic ones. Reject Phi, Select,
+    // Bitcast and any other derivation it doesn't follow, even before the
+    // first copy. Escape analysis already rejects capturing arguments.
+    for &iid in live_insts {
+        let inst = &func.insts[iid.index()];
+        match inst.op {
+            Opcode::PtrOffset | Opcode::Load | Opcode::Memcpy | Opcode::Memmove
+            | Opcode::Memset | Opcode::Call | Opcode::Invoke => continue,
+            Opcode::Store => {
+                let value = ValueId::new(func.inst_raw_operands(inst)[1]);
+                if let Some(info) = map.get(&value) {
+                    dq[info.slot.index()] = true;
+                }
+            }
+            _ => crate::passes::util::for_each_inst_value_use(func, inst, |v| {
+                if let Some(info) = map.get(&v) {
+                    dq[info.slot.index()] = true;
+                }
+            }),
+        }
+    }
+    forward_traced(func, module, analyses, live_insts, escapes, &map, &dq, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_traced(
+    func: &mut Function,
+    module: Option<&Module>,
+    analyses: &mut FunctionAnalysisCache,
+    live_insts: &[InstId],
+    escapes: &[EscapeKind],
+    ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
+    base_dq: &[bool],
+    arg_tmp: bool,
+) -> bool {
+    let tmp_kind = if arg_tmp { EscapeKind::ArgEscape } else { EscapeKind::NoEscape };
     struct McWrite {
         iid: InstId,
         bb: BlockId,
@@ -264,20 +330,20 @@ pub(super) fn forward_cross_block_memcpy_chain(
         let bb = func.inst_links[iid.index()].block;
 
         if let Some(di) = ptr_map.get(&dst)
-            && escapes.get(di.slot.index()).copied() == Some(EscapeKind::NoEscape)
+            && escapes.get(di.slot.index()).copied() == Some(tmp_kind)
             && !base_dq[di.slot.index()]
             && !func.slots[di.slot.index()].scalable
             && let Ok(tmp_off) = u64::try_from(di.offset)
         {
             let src_slot = ptr_map.get(&src).and_then(|si| {
                 (si.slot != di.slot
-                    && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
+                    && (arg_tmp || escapes[si.slot.index()] == EscapeKind::NoEscape)
                     && !base_dq[si.slot.index()]
                     && !func.slots[si.slot.index()].scalable)
                     .then_some(si.slot)
             });
-            // If `src` is in `ptr_map` with an escaping or same slot, skip.
-            if ptr_map.get(&src).is_some_and(|si| si.slot == di.slot) {
+            // The extended path requires a fully traced stack source.
+            if (arg_tmp && src_slot.is_none()) || ptr_map.get(&src).is_some_and(|si| si.slot == di.slot) {
                 continue;
             }
             writes_by_slot.entry(di.slot).or_default().push(McWrite {
@@ -292,7 +358,7 @@ pub(super) fn forward_cross_block_memcpy_chain(
             });
         }
         if let Some(si) = ptr_map.get(&src)
-            && escapes.get(si.slot.index()).copied() == Some(EscapeKind::NoEscape)
+            && escapes.get(si.slot.index()).copied() == Some(tmp_kind)
             && !base_dq[si.slot.index()]
             && !func.slots[si.slot.index()].scalable
             && ptr_map.get(&dst).is_none_or(|di| di.slot != si.slot)
@@ -593,6 +659,74 @@ mod tests {
     use crate::pipeline::{FunctionPass, OptPipelineConfig};
     use wz_ir::{ICmpPred, InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, Opcode, TypeId, verify_module};
     use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn arg_escape_cleanup_is_safe_but_capture_and_intervening_writes_block_forwarding() {
+        use crate::analysis::{EscapeKind, FnEffectSummary, compute_escape_map_with_live};
+        use crate::passes::sroa::{SroaScratch, trace_slot_pointers};
+        for (capture, clobber) in [(false, false), (true, false), (false, true)] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let touch = mb.declare_extern(
+                "touch", wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+            let save = mb.declare_extern(
+                "save", wz_ir::Signature::new(vec![TypeId::PTR], vec![], CallingConv::C),
+            );
+            let id = mb.declare_function(
+                "chain", vec![TypeId::I1], vec![TypeId::I64], CallingConv::Rust,
+            );
+            let mut b = mb.build_function(id);
+            let [entry, mid, cleanup, end] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let flag = b.param(0);
+            let [src, tmp, dst] = std::array::from_fn(|_| b.create_slot(176, 8));
+            let (sp, tp, dp) = (b.addr_of_slot(src), b.addr_of_slot(tmp), b.addr_of_slot(dst));
+            let n = b.const_int(TypeId::I64, 176);
+            let off = b.const_int(TypeId::I64, 8);
+            let field = b.ptr_offset(tp, off);
+            b.store(sp, n, 8);
+            if capture {
+                b.call(save, &[field], TypeId::VOID, None, None);
+            }
+            b.memcpy(tp, sp, n, 8, false);
+            b.branch(flag, mid, cleanup);
+            b.switch_to_block(cleanup);
+            b.call(touch, &[tp], TypeId::VOID, None, None);
+            b.ret(&[n]);
+            b.switch_to_block(mid);
+            if clobber {
+                b.call(touch, &[field], TypeId::VOID, None, None);
+            }
+            b.jump(end);
+            b.switch_to_block(end);
+            let read = b.memcpy(dp, tp, n, 8, false);
+            let result = b.load(dp, TypeId::I64, 8);
+            b.ret(&[result]);
+            b.finish();
+            let mut m = mb.finish();
+            verify_module(&m).unwrap();
+            let mut effects = rustc_hash::FxHashMap::default();
+            effects.insert(touch, FnEffectSummary {
+                nocapture_params: vec![true], ..Default::default()
+            });
+            let f = m.defined_func_mut(id).unwrap();
+            let (escapes, live, _) = compute_escape_map_with_live(f, Some(&effects));
+            assert_eq!(escapes[tmp.index()], if capture {
+                EscapeKind::GlobalEscape
+            } else {
+                EscapeKind::ArgEscape
+            });
+            let (map, dq) = trace_slot_pointers(f, &live, &escapes, &mut SroaScratch::default());
+            let changed = super::forward_cross_block_memcpy_chain(
+                f, None, &mut Default::default(), &live, &escapes, &map, &dq,
+            );
+            assert_eq!(changed, !capture && !clobber);
+            let raw = f.inst_raw_operands(&f.insts[read.index()])[1];
+            assert_eq!(raw, if changed { sp.raw() } else { tp.raw() });
+            verify_module(&m).unwrap();
+        }
+    }
 
     #[test]
     fn forwards_cross_block_memcpy_chain_across_alloc_oom_check_and_rejects_clobber() {

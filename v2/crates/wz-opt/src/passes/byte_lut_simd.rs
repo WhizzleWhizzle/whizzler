@@ -872,8 +872,6 @@ fn apply_byte_lut_simd(func: &mut Function, m: &ByteLutLoop) {
     let simd16_tail = func.create_block();
     let check8_bb = func.create_block();
     let simd8_bb = func.create_block();
-    let check4_bb = func.create_block();
-    let simd4_bb = func.create_block();
 
     let region = func.blocks[m.header.index()].region;
     for bb in [
@@ -883,8 +881,6 @@ fn apply_byte_lut_simd(func: &mut Function, m: &ByteLutLoop) {
         simd16_tail,
         check8_bb,
         simd8_bb,
-        check4_bb,
-        simd4_bb,
     ] {
         func.blocks[bb.index()].region = region;
     }
@@ -1074,7 +1070,7 @@ fn apply_byte_lut_simd(func: &mut Function, m: &ByteLutLoop) {
         func,
         check8_bb,
         Opcode::Branch,
-        &[is_8_15.raw(), simd8_bb.raw(), check4_bb.raw()],
+        &[is_8_15.raw(), simd8_bb.raw(), m.header.raw()],
     );
 
     let consts8 = emit_lut_consts(func, simd8_bb, m.mode, m.lo_tbl, m.hi_tbl);
@@ -1184,146 +1180,12 @@ fn apply_byte_lut_simd(func: &mut Function, m: &ByteLutLoop) {
     append_store(func, simd8_bb, d8_hi_ptr, res8_hi, 1);
     append_term(func, simd8_bb, Opcode::Jump, &[m.exit_bb.raw()]);
 
-    // 4. `4 <= count < 8`: pack two overlapping 4-byte chunks into ONE V128 transform!
-    let c4 = append_const_int(func, check4_bb, TypeId::I64, 4);
-    let exc4 = append_val(
-        func,
-        check4_bb,
-        Opcode::Sub,
-        TypeId::I64,
-        &[m.count.raw(), c4.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let is_4_7 = append_val(
-        func,
-        check4_bb,
-        Opcode::ICmp,
-        TypeId::I1,
-        &[exc4.raw(), c4.raw()],
-        ICmpPred::Ult as u16,
-        ValueFlags::NONE,
-    )
-    .1;
-    append_term(
-        func,
-        check4_bb,
-        Opcode::Branch,
-        &[is_4_7.raw(), simd4_bb.raw(), m.header.raw()],
-    );
-
-    let consts4 = emit_lut_consts(func, simd4_bb, m.mode, m.lo_tbl, m.hi_tbl);
-    let s4_hi_ptr = append_val(
-        func,
-        simd4_bb,
-        Opcode::PtrOffset,
-        TypeId::PTR,
-        &[m.src_base.raw(), exc4.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let d4_hi_ptr = append_val(
-        func,
-        simd4_bb,
-        Opcode::PtrOffset,
-        TypeId::PTR,
-        &[m.dst_base.raw(), exc4.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let lo4 = append_val(
-        func,
-        simd4_bb,
-        Opcode::Load,
-        TypeId::F32,
-        &[m.src_base.raw(), 1],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let hi4 = append_val(
-        func,
-        simd4_bb,
-        Opcode::Load,
-        TypeId::F32,
-        &[s4_hi_ptr.raw(), 1],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let z_f32v = append_const_vec16(func, simd4_bb, TypeId::V128_F32, [0; 16]);
-    let v4_a = append_val(
-        func,
-        simd4_bb,
-        Opcode::VecInsertLane,
-        TypeId::V128_F32,
-        &[z_f32v.raw(), lo4.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let v4_b = append_val(
-        func,
-        simd4_bb,
-        Opcode::VecInsertLane,
-        TypeId::V128_F32,
-        &[v4_a.raw(), hi4.raw()],
-        1,
-        ValueFlags::NONE,
-    )
-    .1;
-    let v4_i8 = append_val(
-        func,
-        simd4_bb,
-        Opcode::Bitcast,
-        TypeId::V128_I8,
-        &[v4_b.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let out4_i8 = emit_lut_transform(func, simd4_bb, v4_i8, &consts4);
-    let out4_f32 = append_val(
-        func,
-        simd4_bb,
-        Opcode::Bitcast,
-        TypeId::V128_F32,
-        &[out4_i8.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let res4_lo = append_val(
-        func,
-        simd4_bb,
-        Opcode::VecExtractLane,
-        TypeId::F32,
-        &[out4_f32.raw()],
-        0,
-        ValueFlags::NONE,
-    )
-    .1;
-    let res4_hi = append_val(
-        func,
-        simd4_bb,
-        Opcode::VecExtractLane,
-        TypeId::F32,
-        &[out4_f32.raw()],
-        1,
-        ValueFlags::NONE,
-    )
-    .1;
-    append_store(func, simd4_bb, m.dst_base, res4_lo, 1);
-    append_store(func, simd4_bb, d4_hi_ptr, res4_hi, 1);
-    append_term(func, simd4_bb, Opcode::Jump, &[m.exit_bb.raw()]);
-
-    // 5. Rewire `header` Phis (`outside_pred` -> `check4_bb`) and `exit_bb` Phis.
-    rename_phi_pred(func, m.header, outside_pred, check4_bb);
+    // 4. `count < 8` falls straight through from `check8_bb` into the scalar loop
+    //    (avoiding 4-byte NEON setup/lane-pack overhead on short 4..7B header names).
+    //    Rewire `header` Phis (`outside_pred` -> `check8_bb`) and `exit_bb` Phis.
+    rename_phi_pred(func, m.header, outside_pred, check8_bb);
     for &(phi_iid, inc_val) in &m.exit_phis {
-        for pred in [tail_check_bb, simd16_tail, simd8_bb, simd4_bb] {
+        for pred in [tail_check_bb, simd16_tail, simd8_bb] {
             add_phi_inc(func, phi_iid, pred, inc_val);
         }
     }
