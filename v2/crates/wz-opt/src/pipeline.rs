@@ -1789,10 +1789,10 @@ impl OptPipeline {
         pipe.add_module_then_cleanup(SwitchLutPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         pipe.add_function_pass(MergeColdPanicsPass);
         pipe.add_module_pass(BisimulationIcfPass);
-        pipe.add_function_pass(StackColoringPass);
-        pipe.add_function_pass(SinkColdDefsPass);
+        pipe.add_function_pass(StackColoringPass); pipe.add_function_pass(SinkColdDefsPass);
         if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_pass(crate::passes::repeated_byte::RepeatedBytePass);
+            pipe.add_function_pass(crate::passes::negative_offset::NegativeOffsetPass);
         }
         pipe.add_function_pass(MaterializeColdBlocksPass);
     }
