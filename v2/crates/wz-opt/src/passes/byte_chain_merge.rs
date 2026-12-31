@@ -835,6 +835,9 @@ fn rewrite_chain(func: &mut Function, steps: &[ByteTestStep], min_off: i64, expe
         }
     }
 
+    // Bypassed blocks no longer end in a conditional branch.
+    func.branch_weights.retain(|(bb, _, _)| !bypassed_set.contains(bb));
+
     // Clear bypassed single-predecessor chain blocks to `Unreachable` so their outgoing CFG
     // edges vanish immediately (keeping `Phi` incoming lists valid before `CfgSimplifyPass`).
     for step in &steps[1..] {
@@ -1063,6 +1066,7 @@ mod tests {
                 let eq = b.icmp(ICmpPred::Eq, byte, exp);
                 let next = if i + 1 < 14 { b14[i + 1] } else { b_ok14 };
                 b.branch(eq, next, b_fail);
+                b.set_branch_weight(b14[i], 10, 1);
             }
             for (i, &ch) in target6.iter().enumerate() {
                 b.switch_to_block(b6[i]);
@@ -1100,6 +1104,7 @@ mod tests {
         pipe.add_function_pass(LoadJoinPass);
         pipe.run_module(&mut opt, None).unwrap();
         verify_module(&opt).expect("merged byte chain IR must verify right after LoadJoinPass");
+        assert_eq!(opt.defined_func(fid).unwrap().branch_weights.len(), 1);
         let mut cleanup = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
         cleanup.add_function_pass(CfgSimplifyPass);
         cleanup.add_function_pass(DseAdcePass);
