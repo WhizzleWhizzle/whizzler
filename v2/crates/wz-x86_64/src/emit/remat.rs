@@ -13,11 +13,65 @@ use super::{
 };
 use crate::CodegenError;
 use crate::enc::Assembler;
-use crate::enc::encode::EvexConfig;
+use crate::enc::encode::{AluOp as EncAluOp, EvexConfig};
 use crate::enc::regs::{Gpr, GprSize, KReg, Mem, Scale, VecReg, VecRm, VecWidth};
 use crate::frame::FrameLayout;
 use crate::regs::{SCRATCH_GPR_EMIT, gpr_of, vec_reg_of};
-use crate::vcode::{MKind, VCode};
+use crate::vcode::{AluOp, MKind, VCode};
+
+/// Returns `true` if `EFLAGS` is provably dead across `start_idx..blk_end` (no instruction
+/// reads `EFLAGS` before either an unconditional flag overwrite or the end of the block;
+/// `wz-x86_64` never carries live `EFLAGS` across basic-block boundaries).
+pub(super) fn eflags_dead_from(vcode: &VCode, start_idx: u32, blk_end: u32) -> bool {
+    for j in start_idx..blk_end {
+        match &vcode.insts[j as usize].kind {
+            MKind::Jcc { .. }
+            | MKind::JccPair { .. }
+            | MKind::CmovCc { .. }
+            | MKind::SetCc { .. }
+            | MKind::SetCc8 { .. }
+            | MKind::AddCarry { .. }
+            | MKind::SubBorrow { .. }
+            | MKind::MaterializeCarry { .. }
+            | MKind::InlineAsm(_)
+            | MKind::InlineAsmBr(_) => return false,
+            MKind::Cmp { .. }
+            | MKind::CmpMemImm { .. }
+            | MKind::CmpMemReg { .. }
+            | MKind::Test { .. }
+            | MKind::Ucomi { .. }
+            | MKind::UcomiImm { .. }
+            | MKind::UcomiMem { .. }
+            | MKind::AluRR {
+                op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+                ..
+            }
+            | MKind::AluRI {
+                op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+                ..
+            }
+            | MKind::AluMem {
+                op: AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor,
+                ..
+            }
+            | MKind::CallDirect { .. }
+            | MKind::CallIndirect { .. }
+            | MKind::InvokeDirect { .. }
+            | MKind::InvokeIndirect { .. }
+            | MKind::TailCallDirect { .. }
+            | MKind::TailCallIndirect { .. }
+            | MKind::Ret
+            | MKind::Jmp { .. }
+            | MKind::SwitchJumpTable(_)
+            | MKind::Switch128(_)
+            | MKind::Trap { .. }
+            | MKind::Ud2
+            | MKind::SehCatchRet { .. } => return true,
+            _ => {}
+        }
+    }
+    true
+}
 
 /// Returns `true` if `inst_idx` (a single-def pure constant such as `MovImm`,
 /// `ScalarFpConst`, or `VecConst`) writes a GPR or vector register that is provably
@@ -285,6 +339,7 @@ pub(super) fn emit_edits(
     frame: &FrameLayout,
     cfg: &EmitConfig,
     mut tracker: Option<&mut LeaRematTracker>,
+    can_clobber_eflags: bool,
 ) -> Result<(), CodegenError> {
     for placed in edits {
         match placed.edit {
@@ -334,7 +389,7 @@ pub(super) fn emit_edits(
                 class,
                 vreg,
             } => {
-                emit_remat(asm, vcode, frame, cfg, kind, dst, class)?;
+                emit_remat(asm, vcode, frame, cfg, kind, dst, class, can_clobber_eflags)?;
                 if let Some(tr) = tracker.as_deref_mut()
                     && class == RegClass::Gpr64
                 {
@@ -547,6 +602,7 @@ pub(super) fn emit_vec_load_unaligned(
 
 /// Emits a rematerialization edit (`ConstInt`, `ConstF32`, `ConstF64`, `StackSlotAddr`, `GlobalAddr`)
 /// using strictly flag-preserving instructions so live `EFLAGS.CF` carry chains are never clobbered.
+#[allow(clippy::too_many_arguments)]
 fn emit_remat(
     asm: &mut Assembler,
     vcode: &VCode,
@@ -555,12 +611,17 @@ fn emit_remat(
     kind: RematKind,
     dst: PReg,
     class: RegClass,
+    can_clobber_eflags: bool,
 ) -> Result<(), CodegenError> {
     match kind {
         RematKind::ConstInt(imm) => match class {
             RegClass::Gpr64 => {
                 let d = gpr_from_preg(dst)?;
-                emit_mov_imm_gpr(asm, GprSize::B64, d, imm);
+                if imm == 0 && can_clobber_eflags {
+                    asm.alu_rr(EncAluOp::Xor, GprSize::B32, d, d)?;
+                } else {
+                    emit_mov_imm_gpr(asm, GprSize::B64, d, imm);
+                }
             }
             RegClass::Vec128 | RegClass::Vec256 | RegClass::Vec512 => {
                 let (dv, _) = vec_from_preg(dst)?;
