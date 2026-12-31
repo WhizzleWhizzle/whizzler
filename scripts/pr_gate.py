@@ -12,11 +12,15 @@ Enforces repository PR merge requirements in CI:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import math
 import os
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 DEFAULT_MAX_FILES = 25
@@ -156,23 +160,37 @@ def check_paired200_report(
     expected_count: int = 200,
     min_wins: int = 175,
     min_speedup: float = 1.25,
+    warn_wins: int = 0,
+    warn_speedup: float = 0.0,
 ) -> tuple[list[str], dict]:
     data = json.loads(report_path.read_text(encoding="utf-8"))
-    summary = data.get("summary", {})
+    summary = dict(data.get("summary", {}))
     count = int(summary.get("count", 0))
     wins = int(summary.get("whizzler_wins", 0))
     speedup = float(summary.get("total_speedup", 0.0))
     errors: list[str] = []
+    warnings: list[str] = []
     if count != expected_count:
         errors.append(f"paired200 count={count}, expected {expected_count}")
     if wins < min_wins:
         errors.append(
             f"paired200 whizzler_wins={wins}/{count} is below gate minimum {min_wins}/{expected_count}"
         )
+    elif warn_wins > min_wins and wins < warn_wins:
+        warnings.append(
+            f"paired200 whizzler_wins={wins}/{count} is below warning threshold "
+            f"{warn_wins}/{expected_count} (hard floor {min_wins}/{expected_count})"
+        )
     if speedup < min_speedup:
         errors.append(
             f"paired200 total_speedup={speedup:.4f}x is below gate minimum {min_speedup:.2f}x"
         )
+    elif warn_speedup > min_speedup and speedup < warn_speedup:
+        warnings.append(
+            f"paired200 total_speedup={speedup:.4f}x is below warning threshold "
+            f"{warn_speedup:.2f}x (hard floor {min_speedup:.2f}x)"
+        )
+    summary["warnings"] = warnings
     return errors, summary
 
 
@@ -268,12 +286,14 @@ def check_crates_report(
     profile: str,
     expected_projects: list[str],
     min_speedup: float,
+    warn_speedup: float = 0.0,
     require_replay: bool = False,
 ) -> tuple[list[str], dict]:
     data = json.loads(report_path.read_text(encoding="utf-8"))
     projects = data.get("projects", {})
     key = "cold_release_s" if profile == "release" else "cold_debug_s"
     errors: list[str] = []
+    warnings: list[str] = []
     rows: list[dict] = []
     tot_cargo = 0.0
     tot_wz = 0.0
@@ -315,11 +335,18 @@ def check_crates_report(
             }
         )
     agg_speedup = (tot_cargo / tot_wz) if tot_wz > 0.0 else 0.0
-    if len(rows) == len(expected_projects) and agg_speedup < min_speedup:
-        errors.append(
-            f"crates({profile}) aggregate speedup={agg_speedup:.2f}x "
-            f"({tot_wz:.1f}s vs {tot_cargo:.1f}s Cargo) is below gate minimum {min_speedup:.2f}x"
-        )
+    if len(rows) == len(expected_projects):
+        if agg_speedup < min_speedup:
+            errors.append(
+                f"crates({profile}) aggregate speedup={agg_speedup:.2f}x "
+                f"({tot_wz:.1f}s vs {tot_cargo:.1f}s Cargo) is below gate minimum {min_speedup:.2f}x"
+            )
+        elif warn_speedup > min_speedup and agg_speedup < warn_speedup:
+            warnings.append(
+                f"crates({profile}) aggregate speedup={agg_speedup:.2f}x "
+                f"({tot_wz:.1f}s vs {tot_cargo:.1f}s Cargo) is below warning threshold "
+                f"{warn_speedup:.2f}x (hard floor {min_speedup:.2f}x)"
+            )
     return errors, {
         "profile": profile,
         "rows": rows,
@@ -327,7 +354,104 @@ def check_crates_report(
         "total_whizzler_s": tot_wz,
         "aggregate_speedup": agg_speedup,
         "total_fallbacks": total_fallbacks,
+        "warnings": warnings,
     }
+
+
+def build_whizzle_warning_payload(
+    warnings: list[str],
+    *,
+    label: str = "",
+    failed: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    env_map = os.environ if env is None else env
+    repo = (env_map.get("GITHUB_REPOSITORY") or "").strip()
+    pr_num = (env_map.get("PR_NUMBER") or "").strip()
+    if not pr_num:
+        ref = (env_map.get("GITHUB_REF") or "").strip()
+        if ref.startswith("refs/pull/"):
+            parts = ref.split("/")
+            if len(parts) >= 3 and parts[2].isdigit():
+                pr_num = parts[2]
+    branch = (env_map.get("GITHUB_HEAD_REF") or env_map.get("GITHUB_REF_NAME") or "").strip()
+    pr_title = (env_map.get("PR_TITLE") or "").strip()
+    server = (env_map.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    pr_url = (env_map.get("PR_URL") or "").strip()
+    if not pr_url and repo and pr_num:
+        pr_url = f"{server}/{repo}/pull/{pr_num}"
+    run_id = (env_map.get("GITHUB_RUN_ID") or "").strip()
+    run_url = f"{server}/{repo}/actions/runs/{run_id}" if (repo and run_id) else ""
+
+    status = "FAILED" if failed else "PASS with warning"
+    scope = f" ({label})" if label else ""
+    title = f"PR Gate warning{scope} [{status}]"
+    context_parts: list[str] = []
+    if repo:
+        context_parts.append(repo)
+    if pr_num:
+        context_parts.append(f"PR #{pr_num}")
+    if branch:
+        context_parts.append(f"({branch})")
+    if context_parts:
+        title = f"{title} — {' '.join(context_parts)}"
+
+    lines: list[str] = []
+    if pr_title:
+        lines.append(f"Title: {pr_title}")
+    for warn in warnings:
+        lines.append(f"- {warn}")
+    if pr_url and run_url:
+        lines.append(f"PR: {pr_url}")
+
+    payload: dict[str, str] = {
+        "title": title,
+        "text": "\n".join(lines) if lines else title,
+    }
+    if run_url:
+        payload["url"] = run_url
+        payload["url_label"] = "View Actions run"
+    elif pr_url:
+        payload["url"] = pr_url
+        payload["url_label"] = "View pull request"
+    return payload
+
+
+def send_whizzle_webhook(
+    webhook_url: str,
+    payload: Mapping[str, str] | str,
+    *,
+    timeout: float = 10.0,
+) -> tuple[bool, str]:
+    parsed = urllib.parse.urlparse(webhook_url)
+    is_https = parsed.scheme == "https" and bool(parsed.netloc)
+    is_local_http = parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    if not (is_https or is_local_http):
+        return False, "unsupported webhook URL scheme"
+
+    body = {"text": payload} if isinstance(payload, str) else dict(payload)
+    encoded = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=encoded,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "whizzler-pr-gate/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = getattr(resp, "status", 200)
+            if 200 <= code < 300:
+                return True, f"HTTP {code}"
+            return False, f"HTTP {code}"
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except urllib.error.URLError as exc:
+        return False, f"network error ({type(exc.reason).__name__})"
+    except TimeoutError:
+        return False, "timeout"
 
 
 def write_github_outputs(outputs: dict[str, str]) -> None:
@@ -371,7 +495,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Validate a paired200 JSON report against the runtime regression floor.",
     )
     p.add_argument("--min-wins", type=int, default=175, help="Minimum paired200 wins vs LLVM.")
+    p.add_argument("--warn-wins", type=int, default=0, help="Warn if paired200 wins pass --min-wins but fall below this.")
     p.add_argument("--min-speedup", type=float, default=1.25, help="Minimum paired200 total speedup.")
+    p.add_argument("--warn-speedup", type=float, default=0.0, help="Warn if paired200 speedup passes --min-speedup but falls below this.")
     p.add_argument("--check-assembly", type=Path, default=None, help="Validate bench/assembly results.json.")
     p.add_argument("--min-simd-speedup", type=float, default=1.5, help="Minimum per-kernel assembly SIMD speedup.")
     p.add_argument("--check-systems100", type=Path, default=None, help="Validate bench/systems100 JSON report.")
@@ -381,14 +507,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--crates-profile", choices=["release", "debug"], default="release")
     p.add_argument("--expected-projects", type=str, default="serde_json,ripgrep,just,bat")
     p.add_argument("--min-compile-speedup", type=float, default=1.0, help="Minimum aggregate compile speedup vs Cargo.")
+    p.add_argument(
+        "--warn-compile-speedup",
+        type=float,
+        default=0.0,
+        help="Warn if aggregate compile speedup passes --min-compile-speedup but falls below this.",
+    )
     p.add_argument("--require-replay", action="store_true", help="Require whole-tree replay on release flagship crates.")
     p.add_argument("--label", type=str, default="", help="Optional platform label for step summary headings.")
+    p.add_argument(
+        "--whizzle-webhook-url",
+        type=str,
+        default="",
+        help="Optional Whizzle channel webhook URL for warnings (defaults to WHIZZLE_PR_GATE_WEBHOOK_URL env var).",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     errors: list[str] = []
+    warnings: list[str] = []
     summary_lines: list[str] = []
 
     if args.base:
@@ -459,18 +598,44 @@ def main(argv: list[str] | None = None) -> int:
             args.check_paired200,
             min_wins=args.min_wins,
             min_speedup=args.min_speedup,
+            warn_wins=args.warn_wins,
+            warn_speedup=args.warn_speedup,
         )
+        p_warns = p_sum.get("warnings", [])
         errors.extend(p_errs)
+        warnings.extend(p_warns)
         wins = p_sum.get("whizzler_wins", 0)
         count = p_sum.get("count", 0)
         speedup = p_sum.get("total_speedup", 0.0)
         wz_ms = p_sum.get("total_whizzler_ms", 0.0)
         llvm_ms = p_sum.get("total_llvm_ms", 0.0)
-        status = "PASS" if not p_errs else "FAIL"
+        status = "FAIL" if p_errs else ("WARN" if p_warns else "PASS")
+        warn_wins_note = f", warn < {args.warn_wins}" if args.warn_wins > args.min_wins else ""
+        warn_spd_note = f", warn < {args.warn_speedup:.2f}x" if args.warn_speedup > args.min_speedup else ""
         print(
-            f"[pr-gate] paired200{tag} wins={wins}/{count} (min {args.min_wins}) "
-            f"speedup={speedup:.4f}x (min {args.min_speedup:.2f}x) "
+            f"[pr-gate] paired200{tag} wins={wins}/{count} (min {args.min_wins}{warn_wins_note}) "
+            f"speedup={speedup:.4f}x (min {args.min_speedup:.2f}x{warn_spd_note}) "
             f"time={wz_ms:.2f}ms vs {llvm_ms:.2f}ms status={status}"
+        )
+        wins_status = (
+            "FAIL"
+            if wins < args.min_wins or count != 200
+            else ("WARN" if args.warn_wins > args.min_wins and wins < args.warn_wins else "PASS")
+        )
+        spd_status = (
+            "FAIL"
+            if speedup < args.min_speedup
+            else ("WARN" if args.warn_speedup > args.min_speedup and speedup < args.warn_speedup else "PASS")
+        )
+        wins_gate = (
+            f">= {args.min_wins}/200 (warn < {args.warn_wins})"
+            if args.warn_wins > args.min_wins
+            else f">= {args.min_wins}/200"
+        )
+        spd_gate = (
+            f">= {args.min_speedup:.2f}x (warn < {args.warn_speedup:.2f}x)"
+            if args.warn_speedup > args.min_speedup
+            else f">= {args.min_speedup:.2f}x"
         )
         summary_lines.extend(
             [
@@ -478,8 +643,8 @@ def main(argv: list[str] | None = None) -> int:
                 "",
                 "| Metric | Measured | Gate | Status |",
                 "| --- | ---: | ---: | --- |",
-                f"| Wins vs LLVM | {wins}/{count} | >= {args.min_wins}/200 | {'PASS' if wins >= args.min_wins and count == 200 else 'FAIL'} |",
-                f"| Total speedup | {speedup:.4f}x ({wz_ms:.2f} ms vs {llvm_ms:.2f} ms) | >= {args.min_speedup:.2f}x | {'PASS' if speedup >= args.min_speedup else 'FAIL'} |",
+                f"| Wins vs LLVM | {wins}/{count} | {wins_gate} | {wins_status} |",
+                f"| Total speedup | {speedup:.4f}x ({wz_ms:.2f} ms vs {llvm_ms:.2f} ms) | {spd_gate} | {spd_status} |",
                 "",
             ]
         )
@@ -517,14 +682,22 @@ def main(argv: list[str] | None = None) -> int:
             profile=args.crates_profile,
             expected_projects=expected,
             min_speedup=args.min_compile_speedup,
+            warn_speedup=args.warn_compile_speedup,
             require_replay=args.require_replay,
         )
+        c_warns = c_sum.get("warnings", [])
         errors.extend(c_errs)
-        status = "PASS" if not c_errs else "FAIL"
+        warnings.extend(c_warns)
+        status = "FAIL" if c_errs else ("WARN" if c_warns else "PASS")
+        warn_note = (
+            f", warn < {args.warn_compile_speedup:.2f}x"
+            if args.warn_compile_speedup > args.min_compile_speedup
+            else ""
+        )
         print(
             f"[pr-gate] flagship-{args.crates_profile}{tag} "
             f"total={c_sum['total_whizzler_s']:.2f}s vs {c_sum['total_cargo_s']:.2f}s Cargo "
-            f"({c_sum['aggregate_speedup']:.2f}x, min {args.min_compile_speedup:.2f}x) "
+            f"({c_sum['aggregate_speedup']:.2f}x, min {args.min_compile_speedup:.2f}x{warn_note}) "
             f"fallbacks={c_sum['total_fallbacks']} status={status}"
         )
         summary_lines.extend(
@@ -544,14 +717,43 @@ def main(argv: list[str] | None = None) -> int:
         summary_lines.extend(
             [
                 f"| **Total ({len(c_sum['rows'])}/{len(expected)})** | **{c_sum['total_cargo_s']:.2f}** | "
-                f"**{c_sum['total_whizzler_s']:.2f}** | **{c_sum['aggregate_speedup']:.2f}x** (min {args.min_compile_speedup:.2f}x) | "
-                f"**{c_sum['total_fallbacks']}** | **{'PASS' if not c_errs else 'FAIL'}** |",
+                f"**{c_sum['total_whizzler_s']:.2f}** | **{c_sum['aggregate_speedup']:.2f}x** "
+                f"(min {args.min_compile_speedup:.2f}x{warn_note}) | "
+                f"**{c_sum['total_fallbacks']}** | **{status}** |",
                 "",
             ]
         )
 
     if summary_lines:
         write_step_summary(summary_lines)
+
+    if warnings:
+        for warn in warnings:
+            print(f"[pr-gate] WARNING: {warn}", file=sys.stderr)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=PR Gate{tag}::{warn}")
+        webhook_url = (
+            args.whizzle_webhook_url or os.environ.get("WHIZZLE_PR_GATE_WEBHOOK_URL", "")
+        ).strip()
+        if webhook_url:
+            payload = build_whizzle_warning_payload(
+                warnings,
+                label=args.label,
+                failed=bool(errors),
+            )
+            ok, detail = send_whizzle_webhook(webhook_url, payload)
+            if ok:
+                print(f"[pr-gate] Sent {len(warnings)} warning(s) to Whizzle ({detail})")
+            else:
+                print(
+                    f"[pr-gate] WARNING: failed to notify Whizzle webhook ({detail})",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "[pr-gate] WHIZZLE_PR_GATE_WEBHOOK_URL not set; skipping Whizzle notification.",
+                file=sys.stderr,
+            )
 
     if errors:
         for err in errors:

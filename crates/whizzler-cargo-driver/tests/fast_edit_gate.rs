@@ -662,6 +662,9 @@ fn first_regular_incremental_edit_after_cold_build_patches_without_fallback() {
         .command(&whizzler)
         .args(build_args(&[]))
         .env("WHIZZLER_HOTEDIT_OFF", "1")
+        // Speculative pruning deliberately strips -Cincremental. Exercise the
+        // full analysis delta path that can finalize a reusable Cargo session.
+        .env("WHIZZLER_HOTEDIT_PRUNE_OFF", "1")
         .env("WHIZZLER_SPLICE_REPORT", "1")
         .env("WHIZZLER_DELTA_TRACE", "1")
         .current_dir(&ws)
@@ -915,8 +918,14 @@ fn edited(n: u32) -> u32 {
 #[test]
 fn cleanup_after_edit() {
     assert_eq!(edited(1), std::env::var("EXPECTED").unwrap().parse::<u32>().unwrap());
+    let per_call = std::env::var("DROPS_PER_CALL").unwrap().parse::<usize>().unwrap();
+    assert_eq!(DROPS.load(Ordering::SeqCst), per_call);
     assert!(std::panic::catch_unwind(|| edited(0)).is_err());
-    assert_eq!(DROPS.load(Ordering::SeqCst), std::env::var("NUM_DROPS").unwrap().parse::<usize>().unwrap());
+    assert_eq!(DROPS.load(Ordering::SeqCst), 2 * per_call);
+    if std::env::var("NEW_SITE").unwrap() == "true" {
+        assert!(std::panic::catch_unwind(|| edited(4)).is_err());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 3 * per_call);
+    }
 }
 "#).unwrap();
     install(&scratch, &tools);
@@ -934,36 +943,36 @@ fn cleanup_after_edit() {
         line.contains("Executable unittests").then(|| line.rsplit_once(" (")?.1.strip_suffix(')'))?
     }).unwrap_or_else(|| panic!("missing harness:\n{cold}"));
     let harness = ws.join(harness);
-    let run = |expected: &str, drops: &str| {
+    let run = |expected: &str, drops: &str, new_site: bool| {
         let sig = Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&harness).output().unwrap();
         assert!(sig.status.success(), "{}", text(&sig));
-        let out = Command::new(&harness).env("EXPECTED", expected).env("NUM_DROPS", drops).output().unwrap();
+        let out = Command::new(&harness).env("EXPECTED", expected)
+            .env("DROPS_PER_CALL", drops).env("NEW_SITE", new_site.to_string()).output().unwrap();
         assert!(out.status.success() && text(&out).contains("1 passed"), "{}", text(&out));
     };
-    run("6", "2");
+    run("6", "1", false);
     edit(&source, "n + 5", "n + 6");
     let patched = build();
     assert!(patched.contains("Fast-patched "), "{}", patched);
-    run("7", "2");
+    run("7", "1", false);
     // Adding a new panic site must never reuse the original cleanup record.
     edit(&source, "n + 6", "if n == 4 { panic!(\"new site\"); }\n    n + 7");
     let changed = build();
     assert!(!changed.contains("Fast-patched "), "{}", changed);
-    run("8", "2");
-    // The absence of a new cleanup table is not proof that the old one is safe.
+    run("8", "1", true);
+    // Mach-O can relocate the function with fresh unwind records. Check both
+    // panic sites for stale cleanup actions after removing and restoring Guard.
     edit(&source, "let _guard = Guard;", "let _guard = ();");
-    let removed = build();
-    assert!(!removed.contains("Fast-patched "), "{}", removed);
-    run("8", "0");
+    build();
+    run("8", "0", true);
     // An ordinary frame must still propagate a panic to catch_unwind.
     edit(&source, "n + 7", "n + 8");
     let plain = build();
     assert!(plain.contains("Fast-patched "), "{}", plain);
-    run("9", "0");
+    run("9", "0", true);
     edit(&source, "let _guard = ();", "let _guard = Guard;");
-    let restored = build();
-    assert!(!restored.contains("Fast-patched "), "{}", restored);
-    run("9", "2");
+    build();
+    run("9", "1", true);
 }
 
 #[test]

@@ -6,17 +6,17 @@ Use the same Rust input to compare compile time, execution time and the machine 
 
 ## Apple M4 Pro · 2026-12-31 working tree
 
-Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
+Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLVM (1.36×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
 | Kernel | LLVM (ns) | Whizzler (ns) | Time change |
 | --- | ---: | ---: | ---: |
-| `wz_bit_distance` | 1019.5 | 772.1 | -24.3% |
-| `wz_sum` | 3033.5 | 707.8 | -76.7% |
-| `wz_count` | 7566.5 | 516.9 | -93.2% |
-| `wz_digits` | 8167.0 | 746.0 | -90.9% |
-| `wz_find` | 15563.0 | 541.8 | -96.5% |
-| `wz_delimiters` | 20595.8 | 1471.9 | -92.9% |
-| `wz_min_plus` | 49214.2 | 6650.3 | -86.5% |
+| `wz_bit_distance` | 1026.0 | 784.5 | -23.5% |
+| `wz_sum` | 3112.1 | 758.8 | -75.6% |
+| `wz_count` | 7925.7 | 507.9 | -93.6% |
+| `wz_digits` | 8434.9 | 773.8 | -90.8% |
+| `wz_find` | 16526.7 | 570.5 | -96.5% |
+| `wz_delimiters` | 20790.4 | 1541.3 | -92.6% |
+| `wz_min_plus` | 50906.7 | 7088.4 | -86.1% |
 
 ## Run the suite
 
