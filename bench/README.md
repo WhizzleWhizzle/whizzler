@@ -2,13 +2,21 @@
 
 Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzler.
 
+## Working tree · Apple M4 Pro · 2026-12-31
+
+Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
+
+On macOS ARM64, `bfs_maze` took **57.42 ms** versus 107.02 ms for LLVM (1.86×) with matching traces. `levenshtein` took **145.68 ms** versus 432.53 ms (2.97×) with matching output. Both ran with zero LLVM fallbacks.
+
+Whizzler compiled the assembly suite in **46.16 ms** versus **63.31 ms** for LLVM (1.37×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
+
 ## Everyday Rust workloads
 
-- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
+- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.539 ms for Whizzler versus 4.697 ms for LLVM (1.035× overall, 1.131× geometric mean). Whizzler won 73/100 workloads and swept all five seed groups on 62. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
 
 ## Paired Rust & Blood Runtime Benchmarks
 
-- **[`paired200/`](paired200/)** — **200 standalone Rust & Blood workloads**, each in its own folder (`bench/paired200/<name>/`) with `main.rs`, `package.blood`, `src/<name>.blood`, and measured timings rendered directly in [`bench/paired200/README.md`](paired200/README.md) (`50.56 ms` Whizzler vs `70.70 ms` Rust/LLVM and `73.83 ms` Blood `0.0.20`; `189/200` faster than Rust −28.5%, `193/200` faster than Blood −31.5% at `00193707`).
+- [Paired 200](paired200/README.md) · 49.56 ms for Whizzler, 68.98 ms for LLVM and 71.95 ms for Blood. Whizzler won 189/200 against LLVM (28.2% less time) and 194/200 against Blood (31.1% less time).
   ```sh
   python3 bench/paired200 --list
   python3 bench/paired200 --case mandelbrot --trials 6

@@ -133,6 +133,8 @@ const ABBREV_SUBROUTINE_PARAM: u64 = 19;
 const ABBREV_CU_CONTIGUOUS: u64 = 20;
 const ABBREV_SUBPROGRAM_EXTERNAL_NO_FB: u64 = 21;
 const ABBREV_SUBPROGRAM_LOCAL_NO_FB: u64 = 22;
+const ABBREV_LINES_EXTERNAL: u64 = 23;
+const ABBREV_LINES_LOCAL: u64 = 24;
 
 /// Identifies one of the emitted DWARF sections.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -394,6 +396,20 @@ fn build_abbrev() -> Vec<u8> {
             (DW_AT_DECL_LINE, DW_FORM_UDATA),
         ],
     );
+    let line_attrs = [
+        (DW_AT_LOW_PC, DW_FORM_ADDR),
+        (DW_AT_HIGH_PC, DW_FORM_DATA4),
+        (DW_AT_NAME, DW_FORM_STRP),
+        (DW_AT_DECL_FILE, DW_FORM_UDATA),
+        (DW_AT_DECL_LINE, DW_FORM_UDATA),
+        (DW_AT_EXTERNAL, DW_FORM_FLAG_PRESENT),
+    ];
+    for (code, attrs) in [
+        (ABBREV_LINES_EXTERNAL, &line_attrs[..]),
+        (ABBREV_LINES_LOCAL, &line_attrs[..line_attrs.len() - 1]),
+    ] {
+        push_abbrev(&mut out, code, DW_TAG_SUBPROGRAM, DW_CHILDREN_NO, attrs);
+    }
     push_abbrev(
         &mut out,
         ABBREV_FORMAL_PARAM,
@@ -1139,7 +1155,13 @@ fn build_info<'a>(
     for func in functions {
         let is_external = func.symbol.linkage != Linkage::Local;
         let has_local_vars = !func.local_vars.is_empty();
+        let line_tables_only = !has_local_vars && debug_info.types.is_empty();
+        if line_tables_only && func.line_entries.is_empty() {
+            continue;
+        }
         let abbrev = match (is_external, has_local_vars) {
+            (true, false) if line_tables_only => ABBREV_LINES_EXTERNAL,
+            (false, false) if line_tables_only => ABBREV_LINES_LOCAL,
             (true, true) => ABBREV_SUBPROGRAM_EXTERNAL,
             (false, true) => ABBREV_SUBPROGRAM_LOCAL,
             (true, false) => ABBREV_SUBPROGRAM_EXTERNAL_NO_FB,
@@ -1164,12 +1186,18 @@ fn build_info<'a>(
             bytes.push(DW_OP_CALL_FRAME_CFA);
         }
 
-        // DWARF DW_AT_linkage_name uses the unprefixed ABI linkage name (no Mach-O
-        // leading `_`), so it shares the exact `__debug_str` entry with DW_AT_name.
+        // The ABI name precedes Mach-O prefixing. Full debug info shares
+        // its string offset between DW_AT_name and DW_AT_linkage_name.
         let (raw_name, _) = func.symbol.raw_name_and_verbatim();
-        let name_off = str_pool.intern(raw_name);
+        let name_off = str_pool.intern(if line_tables_only {
+            crate::dwarf_names::short_subprogram_name(raw_name)
+        } else {
+            raw_name
+        });
         push_debug_off(&mut bytes, &mut relocs, DwarfSectionKind::Str, name_off);
-        push_debug_off(&mut bytes, &mut relocs, DwarfSectionKind::Str, name_off);
+        if !line_tables_only {
+            push_debug_off(&mut bytes, &mut relocs, DwarfSectionKind::Str, name_off);
+        }
 
         let (decl_file, decl_line) = func
             .line_entries
@@ -1480,7 +1508,7 @@ mod tests {
             emit_codeview: false,
             types: Vec::new(),
         };
-        let sym_name = "_RNvCs12345678_my_crate12long_fn_name";
+        let sym_name = "_RNvCs12345678_8my_crate12long_fn_name";
         let func = DefinedFunction {
             symbol: SymbolDecl {
                 id: ObjSymbolId(1),
@@ -1499,16 +1527,30 @@ mod tests {
             address_significant: false,
             comdat: None,
             section_override: None,
-            line_entries: Vec::new(),
+            line_entries: vec![LineEntry {
+                code_offset: 0,
+                file_id: 0,
+                line: 7,
+                column: 1,
+                is_stmt: true,
+            }],
             local_vars: Vec::new(),
         };
+        let mut local = func.clone();
+        local.symbol.id = ObjSymbolId(2);
+        local.symbol.linkage = Linkage::Local;
+        local.symbol.name = "_ZN3app12long_fn_name17h0123456789abcdefE".to_owned();
+        let mut skipped = func.clone();
+        skipped.symbol.id = ObjSymbolId(3);
+        skipped.symbol.name = "without_lines".to_owned();
+        skipped.line_entries.clear();
 
         let built = build_dwarf(
             Arch::AArch64,
             ObjectFormat::MachO,
             &debug_info,
-            &[func],
-            Some((ObjSymbolId(1), 32)),
+            &[func, local, skipped],
+            Some((ObjSymbolId(1), 96)),
         );
         // No __debug_ranges / __debug_rnglists when contiguous range is provided.
         assert!(
@@ -1517,7 +1559,7 @@ mod tests {
                 .iter()
                 .all(|s| !matches!(s.kind, DwarfSectionKind::Ranges | DwarfSectionKind::Rnglists))
         );
-        // __debug_str must contain `sym_name` once and must NOT contain a `_`-prefixed duplicate.
+        // Different ABI names share one leaf. The line-less function needs no string.
         let str_sec = built
             .sections
             .iter()
@@ -1529,11 +1571,15 @@ mod tests {
             .filter(|s| !s.is_empty())
             .map(|s| std::str::from_utf8(s).unwrap())
             .collect();
-        assert_eq!(strings.iter().filter(|&&s| s == sym_name).count(), 1);
-        assert!(
-            !strings.contains(&format!("_{sym_name}").as_str()),
-            "Mach-O __debug_str must not duplicate symbol with leading underscore: {strings:?}"
-        );
+        assert_eq!(strings, ["wz-test", "lib.rs", "/tmp", "long_fn_name"]);
+
+        let info = built.sections.iter().find(|s| s.kind == DwarfSectionKind::Info).unwrap();
+        // One CU low_pc, then just the two functions with line rows. Each
+        // subprogram's single-byte abbreviation immediately precedes low_pc.
+        assert_eq!(info.relocs.len(), 3);
+        for (r, code) in info.relocs[1..].iter().zip([ABBREV_LINES_EXTERNAL, ABBREV_LINES_LOCAL]) {
+            assert_eq!(u64::from(info.bytes[r.offset as usize - 1]), code);
+        }
     }
 
     #[test]
@@ -1571,7 +1617,7 @@ mod tests {
             scope_end: 16,
         };
         let functions = vec![
-            mk_fn(1, "ext_with_var", Linkage::Global, vec![param.clone()]),
+            mk_fn(1, "_RNvC3app4main", Linkage::Global, vec![param.clone()]),
             mk_fn(2, "loc_with_var", Linkage::Local, vec![param]),
             mk_fn(3, "ext_no_var", Linkage::Global, Vec::new()),
             mk_fn(4, "loc_no_var", Linkage::Local, Vec::new()),
@@ -1610,12 +1656,9 @@ mod tests {
                 .find(|s| s.kind == DwarfSectionKind::Abbrev)
                 .unwrap()
                 .bytes;
-            let info_bytes = &built
-                .sections
-                .iter()
-                .find(|s| s.kind == DwarfSectionKind::Info)
-                .unwrap()
-                .bytes;
+            let info = built.sections.iter().find(|s| s.kind == DwarfSectionKind::Info).unwrap();
+            let info_bytes = &info.bytes;
+            let strings = &built.sections.iter().find(|s| s.kind == DwarfSectionKind::Str).unwrap().bytes;
 
             // Parse `.debug_abbrev`.
             type AbbrevEntry = (u64, bool, Vec<(u64, u64)>);
@@ -1640,6 +1683,14 @@ mod tests {
                 }
                 abbrevs.insert(code, (tag, has_children, attrs));
             }
+            for code in [ABBREV_LINES_EXTERNAL, ABBREV_LINES_LOCAL] {
+                let (tag, children, attrs) = &abbrevs[&code];
+                assert_eq!(*tag, DW_TAG_SUBPROGRAM);
+                assert!(!*children);
+                assert!(attrs.contains(&(DW_AT_NAME, DW_FORM_STRP)));
+                assert!(!attrs.iter().any(|&(attr, _)| attr == DW_AT_LINKAGE_NAME));
+                assert_eq!(attrs.contains(&(DW_AT_EXTERNAL, DW_FORM_FLAG_PRESENT)), code == ABBREV_LINES_EXTERNAL);
+            }
 
             // Parse `.debug_info` and record each DW_TAG_subprogram's abbrev and DW_AT_frame_base.
             let unit_len = u32::from_le_bytes(info_bytes[0..4].try_into().unwrap()) as usize;
@@ -1663,6 +1714,14 @@ mod tests {
                     abbrevs.get(&code).expect("unknown abbrev code");
                 let mut frame_base = None;
                 for &(attr, form) in attrs {
+                    if attr == DW_AT_LINKAGE_NAME {
+                        let reloc = info.relocs.iter().find(|r| r.offset as usize == pos).unwrap();
+                        let DwarfRelocTarget::DebugOffset { section: DwarfSectionKind::Str, offset } = reloc.target else {
+                            panic!("expected linkage name relocation into .debug_str");
+                        };
+                        let name = strings[offset as usize..].split(|&b| b == 0).next().unwrap();
+                        assert_eq!(name, functions[subprograms.len()].symbol.name.as_bytes());
+                    }
                     match form {
                         DW_FORM_ADDR => pos += 8,
                         DW_FORM_DATA4 | DW_FORM_STRP | DW_FORM_REF4 | DW_FORM_SEC_OFFSET => {
@@ -1689,6 +1748,7 @@ mod tests {
                     }
                 }
                 if tag == DW_TAG_SUBPROGRAM {
+                    assert!(attrs.contains(&(DW_AT_LINKAGE_NAME, DW_FORM_STRP)));
                     subprograms.push((code, has_children, frame_base));
                 }
                 if has_children {

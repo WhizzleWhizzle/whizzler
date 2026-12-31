@@ -147,6 +147,7 @@ pub(crate) struct CastJob {
     pub dir: String,
     /// The listing command the detached worker runs after pre-flight checks pass.
     pub lister: JobLister,
+    pub captured_listing: Option<PathBuf>,
 }
 
 fn utf8(path: &Path) -> Result<String, String> {
@@ -252,6 +253,7 @@ impl CastJob {
             seen,
             dir: utf8(&lister.cwd)?,
             lister: JobLister::from_lister(lister)?,
+            captured_listing: None,
         })
     }
 
@@ -286,6 +288,7 @@ impl CastJob {
             "done_ns": self.done_ns,
             "seen": seen,
             "dir": self.dir,
+            "captured_listing": self.captured_listing,
             "lister": {
                 "program": self.lister.program,
                 "args": self.lister.args,
@@ -371,6 +374,10 @@ impl CastJob {
             done_ns: number(top, "done_ns")?,
             seen,
             dir: text(top, "dir")?,
+            captured_listing: match top.get("captured_listing") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(PathBuf::from(value.as_str()?)),
+            },
             lister: JobLister { program, args, base_env, env },
         })
     }
@@ -408,6 +415,7 @@ impl CastJob {
             subcommand: self.subcommand.clone(),
             test_mode: self.test_mode,
             head: self.head.clone(),
+            head_tree: Default::default(),
         }
     }
 }
@@ -624,6 +632,12 @@ impl Depot {
     /// `Ok(None)` when recording is suppressed, or `Err` if the job could not be written
     /// or spawned (so the caller may fall back to synchronous recording).
     pub(crate) fn spawn_recorder_with(&self, program: &Path, plan: &CastPlan, lister: &Lister, done: SystemTime) -> Result<Option<PathBuf>, String> {
+        self.spawn_with_capture(program, plan, lister, done, None)
+    }
+
+    pub(super) fn spawn_with_capture(
+        &self, program: &Path, plan: &CastPlan, lister: &Lister, done: SystemTime, captured: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
         if plan.suppressed {
             trace(&cast_not_recorded("the configuration changed during the build"));
             return Ok(None);
@@ -633,11 +647,17 @@ impl Depot {
             return Ok(None);
         }
         write_head_mark(&plan.shelf, &plan.head);
-        let seen = snapshot_shelf(&plan.shelf, plan.test_mode);
-        let job = CastJob::from_plan(&self.real_root(), plan, lister, seen, done)?;
+        let seen = if captured.is_some() {
+            super::portable_snap::sealed_snapshot(plan).map_err(|stop| stop.why())?
+        } else {
+            snapshot_shelf(&plan.shelf, plan.test_mode)
+        };
+        let mut job = CastJob::from_plan(&self.real_root(), plan, lister, seen, done)?;
         let mut path = self.dock_flat_path(JOB_KIND).map_err(|e| e.to_string())?.into_os_string();
         path.push(JOB_EXT);
         let path = PathBuf::from(path);
+        let mut listing = super::portable_snap::ListingCopy::new(captured, &path)?;
+        job.captured_listing = listing.0.clone();
         let text = job.encode();
         if text.len() as u64 > JOB_LIMIT_BYTES {
             return Err("the recorder job is too large".to_string());
@@ -657,6 +677,8 @@ impl Depot {
         let _std_guard = win::ScopedStdInherit::pause(tracing);
         match spawn_detached_best_effort(&mut cmd) {
             Ok(child) => {
+                listing.0 = None; // The child now owns the private copy.
+                self.announce_cast(&job.portable, child.id(), &path);
                 drop(child); // never waited for
                 trace(&cast_recorder_spawned(&job.yard));
                 Ok(Some(path))
@@ -732,6 +754,10 @@ pub fn run_cast_recorder(job: &OsStr) -> i32 {
         return 1;
     }
     let depot = Depot::at(&root);
+    let _pending = depot.pending_cast(&job.portable);
+    let _listing = job.captured_listing.as_ref()
+        .filter(|p| **p == path.with_extension("listing"))
+        .cloned().map(JobDisposal);
     let lock_name = hash_of_bytes(job.yard.as_bytes());
     let _latch = match depot.try_latch(LatchKind::Recorder, lock_name.as_str()) {
         Ok(latch) => latch,
@@ -751,18 +777,6 @@ pub fn run_cast_recorder(job: &OsStr) -> i32 {
         Err(CaptureStop::NotRecorded(why)) => trace(&cast_not_recorded(&why)),
     }
     0
-}
-
-/// `HEAD` unchanged and the tree still clean (slow path).
-fn still_same(scene: &CaptureScene) -> Result<(), CaptureStop> {
-    let head = discover(&scene.checkout_top).and_then(|place| read_head(&place));
-    if head.as_deref() != Some(scene.head.as_str()) {
-        return Err(CaptureStop::Aborted("HEAD"));
-    }
-    if status::tree_is_clean(&scene.checkout_top, &scene.yard) != Some(true) {
-        return Err(CaptureStop::Aborted("tree"));
-    }
-    Ok(())
 }
 
 /// Directories of the profile directory a listing Cargo lays out before it compiles
@@ -835,13 +849,15 @@ fn sweep_listing_scaffold(noted: &[ScaffoldNote]) {
 
 /// The listing's own run, as wall-clock nanoseconds: from just before it was started to
 /// just after it exited.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListingSpan {
     began_ns: i128,
     ended_ns: i128,
 }
 
 impl ListingSpan {
+    const CAPTURED: Self = Self { began_ns: i128::MAX, ended_ns: i128::MAX };
+
     fn begin_ns() -> i128 {
         // On Windows, NTFS change/write timestamps come from the coarse system tick
         // (`GetSystemTimeAsFileTime`, ~15.6 ms). On Linux, pre-6.13 kernels and unqueried
@@ -907,7 +923,7 @@ impl ListingSpan {
 /// Anything else (a write after the listing exited, or a change time too coarse to
 /// place) fails the record.
 fn outputs_match_build(listed: &[ListedArtifact], stamps: &[InodeStamp], snapshot: &[ShelfFile], span: ListingSpan) -> bool {
-    if listed.len() != stamps.len() {
+    if listed.len() != stamps.len() || (span == ListingSpan::CAPTURED && listed.len() != snapshot.len()) {
         return false;
     }
     let by_rel: HashMap<&str, &ShelfFile> = snapshot.iter().map(|s| (s.rel.as_str(), s)).collect();
@@ -946,7 +962,7 @@ fn stamp_outputs(listed: &[ListedArtifact]) -> Result<Vec<InodeStamp>, CaptureSt
 }
 
 /// Every listed output still carries the stamp taken after the listing.
-fn outputs_still(listed: &[ListedArtifact], stamps: &[InodeStamp]) -> bool {
+pub(super) fn outputs_still(listed: &[ListedArtifact], stamps: &[InodeStamp]) -> bool {
     listed.len() == stamps.len()
         && listed.iter().zip(stamps).all(|(item, stamp)| {
             std::fs::symlink_metadata(&item.path).is_ok_and(|meta| meta.is_file())
@@ -1129,13 +1145,14 @@ pub(crate) fn run_listing(lister: &Lister) -> Result<Vec<u8>, ListingFailure> {
 /// Verifies that the target and profile directories still exist as real directories
 /// and their outputs still match the post-build snapshot before the detached worker
 /// invokes Cargo (so `rm -rf target` or a concurrent build never gets touched by Cargo).
-fn shelf_matches_snapshot(scene: &CaptureScene, expected: &[ShelfFile]) -> Result<(), CaptureStop> {
+fn shelf_matches_snapshot(scene: &CaptureScene, job: &CastJob) -> Result<(), CaptureStop> {
     if !std::fs::symlink_metadata(&scene.yard).is_ok_and(|m| m.is_dir())
         || !std::fs::symlink_metadata(&scene.shelf).is_ok_and(|m| m.is_dir())
     {
         return Err(CaptureStop::Aborted("outputs"));
     }
-    if snapshot_shelf(&scene.shelf, scene.test_mode) != expected {
+    // A captured job carries only sealed artifacts. outputs_match_build checks the entire set.
+    if job.captured_listing.is_none() && snapshot_shelf(&scene.shelf, scene.test_mode) != job.seen {
         return Err(CaptureStop::Aborted("outputs"));
     }
     Ok(())
@@ -1150,8 +1167,16 @@ impl Depot {
         lookup: &(dyn Fn(&str) -> Option<OsString> + Sync),
     ) -> Result<usize, CaptureStop> {
         let scene = job.scene();
-        still_same(&scene)?;
-        shelf_matches_snapshot(&scene, &job.seen)?;
+        if job.captured_listing.is_none() {
+            super::portable_snap::timed("check checkout", || self.still_same_fast(&scene))?;
+        }
+        shelf_matches_snapshot(&scene, job)?;
+
+        if let Some(path) = &job.captured_listing {
+            let listing = super::portable_snap::read_listing(path)?;
+            // No second Cargo process ran, so no replacement can count as a recopy.
+            return self.record_listed_job(&scene, &job.seen, job.done_ns, &listing, ListingSpan::CAPTURED, true, lookup);
+        }
 
         let lister = job.lister.to_lister(Path::new(&job.dir));
         let scaffold = note_scaffold(&scene);
@@ -1250,20 +1275,20 @@ impl Depot {
             return Err(CaptureStop::Aborted("outputs"));
         }
         let done = UNIX_EPOCH + Duration::from_nanos(done_ns);
-        let gathered = self.gather_for(scene, &listed, listing, lookup, Some(done))?;
-        let stored = self.store_artifacts(scene, &listed)?;
-        self.stored_intact(&listed, &stamps, &stored)?;
-        still_same(scene)?;
+        use super::portable_snap::timed;
+        let (gathered, stored, tree) = std::thread::scope(|scope| {
+            let tree = scope.spawn(|| scene.head_tree().map(str::to_owned)
+                .ok_or_else(|| CaptureStop::NotRecorded("the tree id cannot be read".to_string())));
+            let gather = scope.spawn(|| timed("gather inputs", || self.gather_for(scene, &listed, listing, lookup, Some(done))));
+            let stored = timed("store artifacts", || self.store_artifacts(scene, &listed))?;
+            timed("verify objects", || self.stored_intact(&listed, &stamps, &stored))?;
+            Ok::<_, CaptureStop>((super::join_phase(gather, "gather")?, stored, super::join_phase(tree, "tree")?))
+        })?;
+        timed("recheck checkout", || self.still_same_fast(scene))?;
         if !outputs_still(&listed, &stamps) {
             return Err(CaptureStop::Aborted("outputs"));
         }
-        let artifacts = self.publish_cast(scene, gathered, stored)?;
-        if !self.verify_reads()
-            && let Some(place) = discover(&scene.checkout_top)
-        {
-            super::index::prepopulate_blob_cache(&self.base(), &place, blob_cache_now);
-        }
-        Ok(artifacts)
+        self.publish_cast_with_tree(scene, tree, gathered, stored, blob_cache_now, span == ListingSpan::CAPTURED)
     }
 
     /// Each stored artifact's source still carries its post-listing stamp, and the
@@ -1336,6 +1361,7 @@ mod tests {
             done_ns: 1_734_430_000_123_456_789,
             seen: vec![ShelfFile { rel: "app".to_string(), dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 }],
             dir: "/w".to_string(),
+            captured_listing: None,
             lister: JobLister {
                 program: "/usr/bin/cargo".to_string(),
                 args: vec!["build".to_string(), "--message-format=json-render-diagnostics".to_string()],
@@ -1410,6 +1436,7 @@ mod tests {
             subcommand: "build".to_string(),
             test_mode: false,
             head: String::new(),
+            head_tree: Default::default(),
         };
         // Untouched tree: a failed listing that created `incremental` and `examples`
         // removes only those (the empty one), never `deps` or `build`.

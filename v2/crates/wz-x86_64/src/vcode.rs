@@ -747,6 +747,8 @@ pub enum MKind {
         addr: VAddr,
         bit_imm: u8,
     },
+    /// Ordinary (unlocked) read-modify-write ALU memory update (`add`/`sub`/`and`/`or`/`xor [addr], reg|imm`).
+    AluMem { op: AluOp, size: GprSize, addr: VAddr, imm: Option<i32> },
     /// Atomic `lock` read-modify-write (`xchg`, `lock xadd`, or `lock cmpxchg` loop).
     LockRmw {
         op: AtomicRmwOp,
@@ -1177,6 +1179,7 @@ impl MKind {
             | MKind::Store { addr, .. }
             | MKind::IncMem { addr, .. }
             | MKind::BitMem { addr, .. }
+            | MKind::AluMem { addr, .. }
             | MKind::LockRmw { addr, .. }
             | MKind::LockCmpXchg { addr, .. }
             | MKind::LockCmpXchg16B { addr }

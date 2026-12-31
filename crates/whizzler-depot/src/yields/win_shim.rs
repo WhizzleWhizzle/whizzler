@@ -1,7 +1,8 @@
 //! Windows build-script shim installer: moves `build-script-build.exe` aside to
-//! `<stem>.wz-inner.exe`, places `whizzler.exe` at the original path via same-volume
-//! hard-link (falling back to CoW clone or byte copy across volumes, requiring zero
-//! admin or symlink privileges), and writes the `<exe>.wz-shim` sidecar with the
+//! `<stem>.wz-inner.exe`, places a private copy (ReFS CoW clone or byte copy, never
+//! a hard-link sharing `whizzler.exe`'s older mtime) of `whizzler.exe` at the original
+//! path with the build script's compile mtime preserved so Cargo's build-dependency
+//! freshness check stays valid, and writes the `<exe>.wz-shim` sidecar with the
 //! installed shim's NTFS [`InodeStamp`] for fail-closed verification.
 
 use std::io;
@@ -42,17 +43,16 @@ pub(super) fn install_win_shim(
     }
     let ok = (|| -> io::Result<()> {
         let _ = std::fs::remove_file(sidecar);
-        let copied = if std::fs::hard_link(self_exe, exe).is_ok() {
-            false
-        } else {
-            let _ = std::fs::remove_file(exe);
-            if duplicate_into(self_exe, exe).is_err() {
-                std::fs::copy(self_exe, exe)?;
-            }
-            true
-        };
-        if copied && let Some(mtime) = inner_mtime {
-            // Only stamp a private copy; never mutate `self_exe`'s shared mtime.
+        // Always materialize a private file (CoW clone on ReFS, byte copy on NTFS) rather
+        // than hard-linking `self_exe`: NTFS hard links share one mtime, so a hard-linked
+        // shim inherits `whizzler.exe`'s older mtime and tricks Cargo into treating any
+        // build script with build-dependencies (e.g. `encoding_rs -> rustversion`) as
+        // permanently stale on subsequent builds and whole-tree cast listings.
+        let _ = std::fs::remove_file(exe);
+        if duplicate_into(self_exe, exe).is_err() {
+            std::fs::copy(self_exe, exe)?;
+        }
+        if let Some(mtime) = inner_mtime {
             let _ = set_mtime_unfollowed(exe, mtime);
         }
         let stamp = InodeStamp::at(exe)?;
