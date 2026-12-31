@@ -718,7 +718,7 @@ pub fn emit_partitions_parallel(
         return Ok(Vec::new());
     }
     let lease = if n > 1 {
-        Some(wz_runtime::codegen_threads::acquire_module_threads(1))
+        Some(wz_runtime::codegen_threads::acquire_module_threads_bounded(1, 16, 0))
     } else {
         None
     };

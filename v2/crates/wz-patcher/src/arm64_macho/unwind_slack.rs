@@ -479,11 +479,12 @@ impl BaseUnwindInfo {
                             {
                                 let noff = symoff + (sidx as usize) * 16;
                                 let strx = read_le_u32(buf, noff)? as usize;
-                                if strx < strsize {
-                                    let nm = cstr_at(buf, stroff + strx);
-                                    if !nm.is_empty() {
-                                        resolved_name = Some(nm.to_string());
-                                    }
+                                if let Some(nm) =
+                                    super::tls::strtab_cstr_bytes(buf, stroff, strsize, strx)
+                                        .and_then(|b| std::str::from_utf8(b).ok())
+                                    && !nm.is_empty()
+                                {
+                                    resolved_name = Some(nm.to_string());
                                 }
                                 if (buf[noff + 4] & macho::N_TYPE) == macho::N_SECT {
                                     resolved_addr = Some(read_le_u64(buf, noff + 8)?);

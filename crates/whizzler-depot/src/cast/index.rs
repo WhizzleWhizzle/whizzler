@@ -56,10 +56,20 @@ pub(crate) enum IndexVerdict {
 
 /// Verdict plus the maximum tracked entry `mtime` (ns since Unix epoch) observed
 /// during the live `symlink_metadata` sweep (zero extra syscalls).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IndexCheckOutcome {
     pub verdict: IndexVerdict,
     pub max_tracked_mtime_ns: Option<i128>,
+    changed_blob: Option<String>,
+}
+
+impl IndexCheckOutcome {
+    pub(super) fn warm_verdict(&self, top: &Path) -> IndexVerdict {
+        if let Some(name) = &self.changed_blob && super::inputs::unfiltered_blob(top, name) {
+            return IndexVerdict::Never;
+        }
+        self.verdict
+    }
 }
 
 /// One stage-0 index entry borrowing `id` (and `name` for v2/v3) from the raw index buffer.
@@ -674,8 +684,7 @@ pub(crate) fn check_index(place: &GitPlace, yard: &Path, expected_tree: &str) ->
 /// Like [`check_index`], reusing 2-second-quiesced depot sidecars keyed by canonical
 /// `git_dir` (`.idx` caches `object_format` + `.git/index` checksum/tree id; `.blobs`
 /// caches verified non-symlink regular file `(rel_path, blob_oid, mode) -> InodeStamp`).
-/// Always reads index entries (checking flags/safety), always runs live `symlink_metadata`
-/// on every tracked entry, and always runs the full live worktree walk.
+/// A clean verdict requires live checks of every tracked entry and the full worktree walk.
 /// Callers must pass a canonical `place.checkout_top`.
 pub(crate) fn check_index_cached(
     depot_base: &Path,
@@ -696,17 +705,14 @@ fn check_index_inner(
     now: SystemTime,
 ) -> (IndexCheckOutcome, bool, usize) {
     let unknown = |hit: bool, blob_hits: usize| {
-        (IndexCheckOutcome { verdict: IndexVerdict::Unknown, max_tracked_mtime_ns: None }, hit, blob_hits)
+        (IndexCheckOutcome { verdict: IndexVerdict::Unknown, max_tracked_mtime_ns: None, changed_blob: None }, hit, blob_hits)
     };
     let index_path = place.git_dir.join("index");
     let Ok((mut file, meta)) = open_regular_unfollowed(&index_path) else { return unknown(false, 0) };
     let Some(stamp) = file_stamp(&file, &meta) else { return unknown(false, 0) };
     let quiesced = stamp_is_quiesced(stamp, now);
-    let sidecar_target = if !verify_reads {
-        depot_base.map(|base| index_sidecar_paths_for_place(base, place, true))
-    } else {
-        None
-    };
+    let sidecar_target = depot_base.filter(|_| !verify_reads)
+        .map(|base| index_sidecar_paths_for_place(base, place, true));
     let cached_idx = if quiesced
         && let Some((idx_path, _, git_dir_hash)) = &sidecar_target
         && let Some(cached) = load_index_sidecar(idx_path)
@@ -733,7 +739,7 @@ fn check_index_inner(
     }
     let entries = match decode_git_index_inner(&bytes, format, !cache_hit) {
         Ok(entries) => entries,
-        Err(verdict) => return (IndexCheckOutcome { verdict, max_tracked_mtime_ns: None }, cache_hit, 0),
+        Err(verdict) => return (IndexCheckOutcome { verdict, max_tracked_mtime_ns: None, changed_blob: None }, cache_hit, 0),
     };
     if !cache_hit {
         let Some(id) = tree_id_of(&entries, format) else { return unknown(false, 0) };
@@ -753,48 +759,36 @@ fn check_index_inner(
     }
     let ctx = BlobCheckCtx {
         top: &place.checkout_top,
-        index_mtime: stamp_mtime_secs(stamp),
+        index_mtime_ns: stamp.mtime_ns,
         format,
         verify_reads,
         now,
-        blobs_source: sidecar_target
-            .as_ref()
+        blobs_source: sidecar_target.as_ref()
             .map(|(_, blobs_path, git_dir_hash)| (blobs_path.as_path(), git_dir_hash)),
         prev_blobs: OnceLock::new(),
+        mismatch: OnceLock::new(),
         failed: AtomicBool::new(false),
     };
-    let (walk_ok, check_res) = if entries.len() < OVERLAP_WALK_FROM_COUNT {
+    // An inconclusive walk must not cancel a tracked edit that can rule out replay.
+    let walk = || {
         let (tracked, gitlinks) = build_tracked_sets(&entries);
-        if !walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed) {
-            return unknown(cache_hit, 0);
-        }
-        (true, check_entries(&ctx, &entries))
+        walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed)
+    };
+    let checked = if entries.len() < OVERLAP_WALK_FROM_COUNT {
+        check_entries(&ctx, &entries).filter(|_| walk())
     } else {
         std::thread::scope(|scope| {
-            let walk_handle = scope.spawn(|| {
-                let (tracked, gitlinks) = build_tracked_sets(&entries);
-                let ok = walk_is_clean(&place.checkout_top, &place.git_dir, &place.common_dir, yard, &tracked, &gitlinks, &ctx.failed);
-                if !ok {
-                    ctx.failed.store(true, Ordering::Relaxed);
-                }
-                ok
-            });
-            let res = check_entries(&ctx, &entries);
-            if res.is_none() {
-                ctx.failed.store(true, Ordering::Relaxed);
-            }
-            let walk_ok = walk_handle.join().unwrap_or(false);
-            (walk_ok, res)
+            let walker = scope.spawn(walk);
+            let result = check_entries(&ctx, &entries);
+            let ok = walker.join().unwrap_or(false);
+            result.filter(|_| ok)
         })
     };
-    if !walk_ok {
-        return unknown(cache_hit, 0);
-    }
-    let Some(checked) = check_res else {
-        return unknown(cache_hit, 0);
+    let Some(checked) = checked else {
+        let (verdict, changed_blob) = ctx.mismatch.into_inner().unwrap_or((IndexVerdict::Unknown, None));
+        return (IndexCheckOutcome { verdict, max_tracked_mtime_ns: None, changed_blob }, cache_hit, 0);
     };
-    let BlobCheckCtx { prev_blobs, .. } = ctx;
-    let loaded_prev_blobs = prev_blobs.into_inner();
+    let loaded_prev_blobs = ctx.prev_blobs.into_inner();
     if !checked.new_seeds.is_empty()
         && let Some((_, blobs_path, git_dir_hash)) = sidecar_target
     {
@@ -806,6 +800,7 @@ fn check_index_inner(
         IndexCheckOutcome {
             verdict: IndexVerdict::Clean { hashed: checked.hashed },
             max_tracked_mtime_ns: checked.max_mtime_ns,
+            changed_blob: None,
         },
         cache_hit,
         checked.blob_hits,
@@ -928,12 +923,13 @@ fn worker_thread_count(entry_count: usize, cpus: usize) -> usize {
 
 struct BlobCheckCtx<'a> {
     top: &'a Path,
-    index_mtime: i64,
+    index_mtime_ns: i128,
     format: ObjectFormat,
     verify_reads: bool,
     now: SystemTime,
     blobs_source: Option<(&'a Path, &'a [u8; 32])>,
     prev_blobs: OnceLock<Option<IndexBlobCache>>,
+    mismatch: OnceLock<(IndexVerdict, Option<String>)>,
     failed: AtomicBool,
 }
 
@@ -1112,7 +1108,14 @@ fn symlink_mtime_ns_from_ns(top: &Path, path: &Path, lstat_mtime_ns: i128) -> Op
 /// quiesced non-symlink regular files when `!verify_reads`.
 fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch: &mut Vec<u8>) -> Option<EntryCheck> {
     let path = join_index_name(ctx.top, entry.name.as_ref())?;
-    let stat = stat_entry(&path)?;
+    let Some(stat) = stat_entry(&path) else {
+        if matches!(entry.mode, MODE_FILE | MODE_EXEC)
+            && std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            let _ = ctx.mismatch.set((IndexVerdict::Never, None));
+        }
+        return None;
+    };
     if !kind_matches_stat(entry.mode, &stat) {
         return None;
     }
@@ -1129,7 +1132,7 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
             seed: None,
         });
     }
-    if entry_stat_matches_stat(&stat, entry, ctx.index_mtime) {
+    if super::inputs::index_stat_matches(&stat, entry, ctx.index_mtime_ns, ctx.verify_reads) {
         let mtime_ns = if entry.mode == MODE_LINK {
             symlink_mtime_ns_from_ns(ctx.top, &path, stat.stamp.mtime_ns)
         } else {
@@ -1164,13 +1167,14 @@ fn entry_matches_with_buf(ctx: &BlobCheckCtx<'_>, entry: &StagedRow<'_>, scratch
     read_capped_into(&mut file, open_meta.len(), scratch).ok()?;
     let mut hbuf = [0u8; 32];
     let header = blob_hash_header(scratch.len(), &mut hbuf);
+    let stable = || file_stamp(&file, &open_meta) == Some(fstamp) && file_stamp_after(&file) == Some(fstamp);
     if ctx.format.hash(&[header, scratch]) != entry.id {
+        if stable() && !scratch.contains(&b'\r') && let Ok(name) = std::str::from_utf8(&entry.name) {
+            let _ = ctx.mismatch.set((IndexVerdict::Unknown, Some(name.to_owned())));
+        }
         return None;
     }
-    let seed = if quiesced
-        && file_stamp(&file, &open_meta) == Some(fstamp)
-        && file_stamp_after(&file) == Some(fstamp)
-    {
+    let seed = if quiesced && stable() {
         BlobCacheEntry::from_row(entry, fstamp).map(|e| (entry.name.to_vec(), e))
     } else {
         None
@@ -2577,12 +2581,13 @@ pub(crate) mod tests {
         let now = SystemTime::now() + Duration::from_secs(10);
         let ctx = BlobCheckCtx {
             top: &place.checkout_top,
-            index_mtime: index_meta.mtime(),
+            index_mtime_ns: InodeStamp::of(&index_meta).mtime_ns,
             format: ObjectFormat::Sha1,
             verify_reads: false,
             now,
             blobs_source: Some((blobs_path.as_path(), &git_dir_hash)),
             prev_blobs: OnceLock::new(),
+            mismatch: OnceLock::new(),
             failed: AtomicBool::new(false),
         };
         let checked = check_entries(&ctx, &entries).expect("stat-matched entries are clean");
@@ -2592,14 +2597,8 @@ pub(crate) mod tests {
 
         // Forcing racy `.git/index` mtime triggers lazy load once on the first non-stat-matched entry.
         let racy_ctx = BlobCheckCtx {
-            top: &place.checkout_top,
-            index_mtime: past.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64 - 60,
-            format: ObjectFormat::Sha1,
-            verify_reads: false,
-            now,
-            blobs_source: Some((blobs_path.as_path(), &git_dir_hash)),
-            prev_blobs: OnceLock::new(),
-            failed: AtomicBool::new(false),
+            index_mtime_ns: past.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() as i128 - 60_000_000_000,
+            ..ctx
         };
         let racy_checked = check_entries(&racy_ctx, &entries).expect("racy entries hash cleanly");
         assert_eq!(racy_checked.hashed, 1);

@@ -240,6 +240,12 @@ impl DebugUnitInfo {
         }
     }
 
+    /// Replaces the dense per-function `InstId -> WzDebugLoc` table in bulk (used by `core_ffi` decode).
+    #[inline]
+    pub(crate) fn set_inst_locs_by_func(&mut self, rows: Vec<Vec<WzDebugLoc>>) {
+        self.inst_locs_by_func = rows;
+    }
+
     /// Returns the dense per-function `InstId -> WzDebugLoc` slice when indexed
     /// (empty sentinel `WzDebugLoc(0)` means no location recorded for that `InstId`).
     #[inline]

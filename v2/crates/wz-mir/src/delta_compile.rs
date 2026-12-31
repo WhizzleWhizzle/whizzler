@@ -42,6 +42,9 @@ use crate::driver::{EmitOptions, ObjectOptions, WzCodegenBackend, WzTargetMachin
 use crate::repr::ParamAbi;
 use crate::rustc_compat::{effective_fn_features, effective_fn_opt_level, opt_level_from_rustc};
 
+mod closures;
+mod local_refs;
+
 /// Raw base binary container passed to `libwhizzler_core` (`wz_patcher`) for delta verification.
 #[derive(Clone, Debug)]
 pub struct BaseBinarySymbols {
@@ -116,7 +119,8 @@ pub fn driver_sidecar_path(artifact: &Path, suffix: &str) -> PathBuf {
 /// adds BLAKE3-digested `source_files` and `inline_callee_files` (integrity-checked by
 /// `source_files_hash`) so warm changed-file delta diffs skip untouched MIR/ABI/layout
 /// queries and speculative body pruning can spare inline callees fail-closed.
-pub const DELTA_ABI_SCHEMA_VERSION: u32 = 4;
+/// Version 5 includes item and field visibility and per-body local references.
+pub const DELTA_ABI_SCHEMA_VERSION: u32 = 5;
 
 /// Maximum number of clean inline-dependent callers that may be pulled into the
 /// dirty set before `delta_compile` fails closed (`04-wz-mir.md` §7.4 rule 3).
@@ -144,6 +148,8 @@ pub enum DeltaFallbackReason {
     /// inline-exposed/const/generic body, or other non-layout structural item changed
     /// (or an item was removed) since the baseline.
     SignatureChanged(String),
+    /// Pruned verification cannot prove unchanged dead-code reachability. Retry unpruned.
+    LocalRefsUnverified(String),
     /// A `struct`/`enum`/`union`/type alias definition, `static`, or `const` changed.
     LayoutChanged(String),
     /// The edit introduces a new item (and therefore potentially new mono items or
@@ -177,6 +183,7 @@ impl DeltaFallbackReason {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::SignatureChanged(_) => "SignatureChanged",
+            Self::LocalRefsUnverified(_) => "LocalRefsUnverified",
             Self::LayoutChanged(_) => "LayoutChanged",
             Self::NewMonoItem(_) => "NewMonoItem",
             Self::InlineFanoutExceeded(_) => "InlineFanoutExceeded",
@@ -321,6 +328,8 @@ pub struct DeltaAbiFingerprint {
     pub items: BTreeMap<String, String>,
     /// Sorted map of canonical eligible-function key -> BLAKE3 hex digest of its span-independent MIR body.
     pub body_hashes: BTreeMap<String, String>,
+    /// Local references per eligible body. A missing entry cannot authorize pruning.
+    pub body_local_refs: BTreeMap<String, String>,
     /// `baseline_inline_dependents`: canonical callee key -> sorted canonical keys of
     /// local bodies into which the MIR inliner inlined that callee.
     pub inline_dependents: BTreeMap<String, Vec<String>>,
@@ -489,6 +498,8 @@ impl DeltaAbiFingerprint {
     fn append_json_suffix(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(b",\"body_hashes\":");
         Self::push_json_str_map(out, &self.body_hashes);
+        out.extend_from_slice(b",\"body_local_refs\":");
+        Self::push_json_str_map(out, &self.body_local_refs);
         out.extend_from_slice(b",\"crate_abi_hash\":");
         Self::push_json_str(out, &self.crate_abi_hash);
         out.extend_from_slice(b",\"crate_name\":");
@@ -534,7 +545,7 @@ impl DeltaAbiFingerprint {
     pub fn to_json_suffix_bytes(&self) -> Vec<u8> {
         let est_cap = 256
             + self.items.len() * 140
-            + self.body_hashes.len() * 140
+            + (self.body_hashes.len() + self.body_local_refs.len()) * 140
             + self.source_files.len() * 140
             + self.inline_dependents.len() * 128
             + self.inline_callee_files.len() * 80;
@@ -548,7 +559,7 @@ impl DeltaAbiFingerprint {
     pub fn to_json_string(&self) -> Result<String, String> {
         let est_cap = 256
             + self.items.len() * 140
-            + self.body_hashes.len() * 140
+            + (self.body_hashes.len() + self.body_local_refs.len()) * 140
             + self.source_files.len() * 140
             + self.inline_dependents.len() * 128
             + self.inline_callee_files.len() * 80
@@ -562,10 +573,10 @@ impl DeltaAbiFingerprint {
 
     /// Parses and integrity-checks a `.wz-delta-abi.json` string.
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let val: serde_json::Value =
+        let mut val: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| format!("invalid delta ABI JSON: {e}"))?;
         let obj = val
-            .as_object()
+            .as_object_mut()
             .ok_or_else(|| "delta ABI sidecar must be a JSON object".to_string())?;
 
         let schema_version_u64 = obj
@@ -608,15 +619,14 @@ impl DeltaAbiFingerprint {
             items.insert(k.clone(), s.to_string());
         }
 
-        let mut body_hashes = BTreeMap::new();
-        if let Some(body_obj) = obj.get("body_hashes").and_then(|v| v.as_object()) {
-            for (k, v) in body_obj {
-                let s = v
-                    .as_str()
-                    .ok_or_else(|| format!("delta ABI sidecar body hash `{k}` must be a string"))?;
-                body_hashes.insert(k.clone(), s.to_string());
+        let mut take_hashes = |name: &str| -> Result<BTreeMap<String, String>, String> {
+            match obj.remove(name) {
+                Some(v) => serde_json::from_value(v).map_err(|e| format!("invalid {name}: {e}")),
+                None => Ok(BTreeMap::new()),
             }
-        }
+        };
+        let body_hashes = take_hashes("body_hashes")?;
+        let body_local_refs = take_hashes("body_local_refs")?;
 
         // Required: a sidecar without inline-dependent tracking cannot prove that a dirty
         // body was not inlined into clean callers, so it must not enable the delta path.
@@ -717,6 +727,7 @@ impl DeltaAbiFingerprint {
             crate_abi_hash,
             items,
             body_hashes,
+            body_local_refs,
             inline_dependents,
             source_files,
             inline_callee_files,
@@ -844,80 +855,78 @@ pub fn invalidate_delta_abi_baseline(dir: &Path) -> Result<(), String> {
     invalidate_delta_abi_sidecar(&delta_abi_sidecar_path(dir))
 }
 
-/// Temp-sibling write + rename of sidecar `bytes` to `path` through `write` (a seam so
-/// tests can inject a write that fails partway). On any failure both the temporary
-/// file and the previous sidecar at `path` are removed (best effort, reported).
+struct StagedSidecar(Option<PathBuf>);
+
+impl Drop for StagedSidecar {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.0.take() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+impl StagedSidecar {
+    fn write(
+        path: &Path,
+        bytes: &[u8],
+        write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<Self, String> {
+        let counter = SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let tmp = path.with_file_name(format!("{name}.tmp.{}.{counter}", std::process::id()));
+        let open = || fs::File::create_new(&tmp);
+        let file = open().or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            fs::create_dir_all(path.parent().ok_or(e)?)?;
+            open()
+        }).map_err(|e| format!("failed to create temporary sidecar `{}`: {e}", tmp.display()))?;
+        let guard = Self(Some(tmp));
+        let mut file = file;
+        write(&mut file, bytes).map_err(|e| format!("failed to stage `{}`: {e}", path.display()))?;
+        drop(file);
+        Ok(guard)
+    }
+
+    fn commit(mut self, path: &Path) -> Result<(), String> {
+        fs::rename(self.0.as_ref().unwrap(), path)
+            .map_err(|e| format!("failed to commit sidecar `{}`: {e}", path.display()))?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+fn save_delta_pair_with(
+    obj: (&Path, &[u8]),
+    roots: (&Path, &[u8]),
+    mut write: impl FnMut(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let obj_tmp = StagedSidecar::write(obj.0, obj.1, &mut write)?;
+    let roots_tmp = StagedSidecar::write(roots.0, roots.1, write)?;
+    obj_tmp.commit(obj.0)?;
+    roots_tmp.commit(roots.0).map_err(|mut msg| {
+        // Only this failure can leave a new object paired with old roots.
+        for path in [obj.0, roots.0] {
+            if let Err(e) = invalidate_delta_abi_sidecar(path) {
+                let _ = write!(msg, "; {e}");
+            }
+        }
+        msg
+    })
+}
+
+/// A failed baseline save must invalidate the previous, now unvouched-for baseline.
 pub(crate) fn save_sidecar_bytes_with(
     path: &Path,
     bytes: &[u8],
     write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    /// Removes the temporary sibling on drop unless the rename committed it.
-    struct TmpGuard(Option<PathBuf>);
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-
-    let attempt = || -> Result<(), String> {
-        let counter = SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            "{}.tmp.{}.{counter}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(DELTA_ABI_SIDECAR_FILENAME),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let write_err = |e: std::io::Error| {
-            format!(
-                "failed to write temporary delta ABI sidecar `{}`: {e}",
-                tmp_path.display()
-            )
-        };
-        let mut f = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(|dir_err| {
-                        format!(
-                            "failed to create delta ABI sidecar dir `{}`: {dir_err}",
-                            parent.display()
-                        )
-                    })?;
-                }
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)
-                    .map_err(write_err)?
-            }
-            Err(e) => return Err(write_err(e)),
-        };
-        let mut guard = TmpGuard(Some(tmp_path.clone()));
-        write(&mut f, bytes).map_err(write_err)?;
-        drop(f);
-        fs::rename(&tmp_path, path).map_err(|e| {
-            format!(
-                "failed to commit delta ABI sidecar `{}`: {e}",
-                path.display()
-            )
-        })?;
-        guard.0 = None;
-        Ok(())
-    };
-
-    attempt().map_err(|msg| match invalidate_delta_abi_sidecar(path) {
-        Ok(()) => msg,
-        Err(stale) => format!("{msg}; additionally {stale}"),
-    })
+    StagedSidecar::write(path, bytes, write).and_then(|tmp| tmp.commit(path))
+        .map_err(|msg| match invalidate_delta_abi_sidecar(path) {
+            Ok(()) => msg,
+            Err(stale) => format!("{msg}; additionally {stale}"),
+        })
 }
 
 /// Verifies that `current` matches the persisted `baseline` ABI/signature/layout
@@ -1258,12 +1267,14 @@ fn compute_item_digest<'tcx>(
     let is_foreign = tcx.is_foreign_item(def_id);
 
     let mut h = blake3::Hasher::new();
+    let mut closure_type = None;
     fmt_buf.clear();
     let _ = write!(fmt_buf, "{def_kind:?}");
     update_tagged_str(&mut h, b"K:", fmt_buf);
     let def_path = key.rsplit_once('#').map_or(key, |(p, _)| p);
     update_tagged_str(&mut h, b"P:", def_path);
     h.update(&[u8::from(is_foreign)]);
+    local_refs::hash_visibility(tcx, def_id, def_kind, &mut h);
 
     match def_kind {
         DefKind::Struct | DefKind::Enum | DefKind::Union => {
@@ -1286,6 +1297,7 @@ fn compute_item_digest<'tcx>(
                 for field in &variant.fields {
                     let fty = tcx.type_of(field.did).skip_binder();
                     update_tagged_str(&mut h, b"FLDN:", field.name.as_str());
+                    local_refs::hash_visibility(tcx, field.did, DefKind::Field, &mut h);
                     hash_stable_tagged(&mut h, b"FLDT:", tcx, &fty);
                 }
             }
@@ -1451,6 +1463,12 @@ fn compute_item_digest<'tcx>(
             let ty = tcx.type_of(def_id).skip_binder();
             hash_stable_tagged(&mut h, b"CLTY:", tcx, &ty);
             if let Some(hir_body) = tcx.hir_maybe_body_owned_by(local_def_id) {
+                if def_kind == DefKind::Closure && matches!(ty.kind(), ty::Closure(..))
+                    && tcx.coroutine_kind(local_def_id).is_none()
+                {
+                    closure_type = Some(closures::type_digest(tcx, local_def_id, key, &mut h));
+                    h.reset();
+                }
                 let body_digest = hash_hir_body(tcx, hir_body);
                 update_tagged_str(&mut h, b"CLMIR:", &body_digest);
             }
@@ -1461,7 +1479,6 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::Use => {
-            hash_stable_tagged(&mut h, b"UVIS:", tcx, &tcx.visibility(def_id));
             #[cfg(wz_rustc_1_100_plus)]
             if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
                 && let rustc_hir::ItemKind::Use(tree) = item.kind
@@ -1497,7 +1514,6 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::ExternCrate => {
-            hash_stable_tagged(&mut h, b"ECVIS:", tcx, &tcx.visibility(def_id));
             if let rustc_hir::Node::Item(item) = tcx.hir_node_by_def_id(local_def_id)
                 && let rustc_hir::ItemKind::ExternCrate(orig, ident) = item.kind
             {
@@ -1506,7 +1522,6 @@ fn compute_item_digest<'tcx>(
             }
         }
         DefKind::Mod => {
-            hash_stable_tagged(&mut h, b"MVIS:", tcx, &tcx.visibility(def_id));
             let hir_id = tcx.local_def_id_to_hir_id(local_def_id);
             let attrs = tcx.hir_attrs(hir_id);
             let attrs_hash = if let Some((mod_path, inner_sf_start)) =
@@ -1550,7 +1565,11 @@ fn compute_item_digest<'tcx>(
     }
 
     let class = item_class_for_def(tcx, local_def_id, def_kind);
-    format!("{class}:{}", hex_of(h.finalize().as_bytes()))
+    let digest = hex_of(h.finalize().as_bytes());
+    match closure_type {
+        Some(ty) => format!("{class}:{ty}:{digest}"),
+        None => format!("{class}:{digest}"),
+    }
 }
 
 fn collect_all_local_defs(tcx: TyCtxt<'_>) -> Vec<LocalDefId> {
@@ -1777,6 +1796,7 @@ fn compute_crate_abi_fingerprint_inner<'tcx>(
         target_triple,
         crate_abi_hash,
         items,
+        body_local_refs: local_refs::collect(tcx, &body_hashes, &key_to_def),
         body_hashes,
         inline_dependents,
         source_files,
@@ -2068,6 +2088,7 @@ pub(crate) fn canonicalize_changed_set(changed_files: &[PathBuf]) -> HashSet<Pat
 #[derive(Clone, Copy, Default)]
 pub struct DeltaFastContext<'a> {
     pub preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
+    pub require_unchanged_local_refs: bool,
     pub pruned_files: Option<&'a HashSet<PathBuf>>,
     pub read_digests: Option<&'a HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
     pub prefetched_artifact: Option<(&'a Path, u64, &'a str)>,
@@ -2263,6 +2284,32 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
     pruned_files: Option<&HashSet<PathBuf>>,
     read_digests: Option<&HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
 ) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>, BTreeMap<String, String>), DeltaFallbackReason> {
+    // Direct and live patches need their own proof before replacing closure code.
+    diff_changed_files(tcx, baseline, changed, allow_new_private_helpers, pruned_files, read_digests, None)
+}
+
+fn diff_changed_files<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    baseline: &DeltaAbiFingerprint,
+    changed: &HashSet<PathBuf>,
+    allow_new_private_helpers: bool,
+    pruned_files: Option<&HashSet<PathBuf>>,
+    read_digests: Option<&HashMap<PathBuf, (crate::pruning_loader::FileFingerprint, [u8; 32])>>,
+    driver_owners: Option<&mut FxHashSet<LocalDefId>>,
+) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>, BTreeMap<String, String>), DeltaFallbackReason> {
+    let ctx = DeltaFastContext { pruned_files, read_digests, ..Default::default() };
+    diff_changed_files_with_context(tcx, baseline, changed, allow_new_private_helpers, ctx, driver_owners)
+}
+
+fn diff_changed_files_with_context<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    baseline: &DeltaAbiFingerprint,
+    changed: &HashSet<PathBuf>,
+    allow_new_private_helpers: bool,
+    fast_ctx: DeltaFastContext<'_>,
+    mut driver_owners: Option<&mut FxHashSet<LocalDefId>>,
+) -> Result<(Vec<Instance<'tcx>>, Vec<String>, HashSet<LocalDefId>, BTreeMap<String, String>), DeltaFallbackReason> {
+    let DeltaFastContext { pruned_files, read_digests, require_unchanged_local_refs, .. } = fast_ctx;
     let cwd = std::env::current_dir().ok();
     let crate_sym = tcx.crate_name(LOCAL_CRATE);
     let crate_name = crate_sym.as_str();
@@ -2339,7 +2386,6 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
     let mut changed_body_hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut new_local_defs: HashSet<LocalDefId> = HashSet::new();
     let mut changed_in_baseline = 0usize;
-    let mut eff_vis = None;
     let mut fmt_buf = String::with_capacity(256);
 
     for &(local_def_id, ref key) in &changed_defs {
@@ -2364,34 +2410,17 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
             Some(base_h) => {
                 changed_in_baseline += 1;
                 if &cur_h != base_h {
-                    return Err(item_mismatch_reason(key, base_h, &cur_h));
+                    let Some(owners) = driver_owners.as_deref_mut() else {
+                        return Err(item_mismatch_reason(key, base_h, &cur_h));
+                    };
+                    owners.insert(closures::edited_owner(tcx, baseline, local_def_id, key, base_h, &cur_h)?);
                 }
             }
             None => {
-                if !allow_new_private_helpers {
-                    return Err(DeltaFallbackReason::NewMonoItem(format!(
-                        "new item `{key}` added since baseline"
-                    )));
-                }
-                let ev = *eff_vis.get_or_insert_with(|| tcx.effective_visibilities(()));
-                let cfa = tcx.codegen_fn_attrs(local_def_id);
-                let has_default_linkage_and_section = cfa.link_section.is_none()
-                    && cfa.symbol_name.is_none()
-                    && cfa.linkage.is_none()
-                    && !cfa.flags.contains(CodegenFnAttrFlags::USED_LINKER)
-                    && !cfa.flags.contains(CodegenFnAttrFlags::USED_COMPILER);
-                let allowed_private_helper = matches!(def_kind, DefKind::Fn | DefKind::AssocFn)
-                    && !tcx.visibility(local_def_id).is_public()
-                    && !ev.is_exported(local_def_id)
-                    && has_default_linkage_and_section
-                    && is_delta_eligible_fn(tcx, local_def_id);
-                let allowed_plain_closure = def_kind == DefKind::Closure
-                    && tcx.coroutine_kind(local_def_id).is_none()
-                    && tcx
-                        .generics_of(local_def_id)
-                        .parent
-                        .is_none_or(|p| !tcx.generics_of(p).requires_monomorphization(tcx));
-                if allowed_private_helper || allowed_plain_closure {
+                if allow_new_private_helpers && closures::allowed_new_helper(tcx, local_def_id) {
+                    if require_unchanged_local_refs {
+                        local_refs::verify_new_leaf(tcx, local_def_id, key)?;
+                    }
                     new_local_defs.insert(local_def_id);
                 } else {
                     return Err(DeltaFallbackReason::NewMonoItem(format!(
@@ -2457,7 +2486,10 @@ pub(crate) fn collect_changed_file_delta<'tcx>(
                 )));
             }
         };
-        if body_changed {
+        if body_changed || driver_owners.as_deref().is_some_and(|set| set.contains(&local_def_id)) {
+            if require_unchanged_local_refs {
+                local_refs::verify(tcx, baseline, local_def_id, key)?;
+            }
             dirty_keys.push(key.clone());
         }
     }
@@ -2588,14 +2620,8 @@ fn collect_dirty_instances<'tcx>(
         ))
     })?;
 
-    let (instances, ..) = collect_changed_file_delta(
-        tcx,
-        baseline,
-        &changed,
-        false,
-        fast_ctx.pruned_files,
-        fast_ctx.read_digests,
-    )?;
+    let (instances, ..) =
+        diff_changed_files_with_context(tcx, baseline, &changed, false, fast_ctx, None)?;
     if instances.is_empty() {
         return Err(DeltaFallbackReason::NoDirtyFunctions);
     }
@@ -3065,28 +3091,8 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
     let obj_path = driver_sidecar_path(delta_rlib, DRIVER_DELTA_OBJ_SUFFIX);
     let roots_path = driver_sidecar_path(delta_rlib, DRIVER_DELTA_ROOTS_SUFFIX);
 
-    /// Removes stale previous delta outputs on any early return (fallback or revert),
-    /// avoiding extra NTFS delete syscalls on the happy path where atomic `rename` replaces
-    /// both files in place.
-    struct ClearOnExit<'a> {
-        obj: &'a Path,
-        roots: &'a Path,
-        armed: bool,
-    }
-    impl Drop for ClearOnExit<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = clear_previous_delta_output(self.obj);
-                let _ = clear_previous_delta_output(self.roots);
-            }
-        }
-    }
-    let mut clear_guard = ClearOnExit {
-        obj: &obj_path,
-        roots: &roots_path,
-        armed: true,
-    };
-
+    // A refused delta-only probe must leave the last successful pair intact.
+    // Full compiles invalidate it separately in PendingDriverBaseline::invalidate_existing.
     let loaded_baseline;
     let baseline = match fast_ctx.preloaded_baseline {
         Some(b) => b,
@@ -3110,19 +3116,14 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
     let changed = canonicalize_changed_set(changed_files);
     let crate_name = tcx.crate_name(LOCAL_CRATE).as_str().to_string();
 
+    let mut dirty_owners = FxHashSet::default();
     let (root_instances, root_symbol_names, new_local_defs) = if !changed.is_empty() {
-        collect_changed_file_delta(
-            tcx,
-            baseline,
-            &changed,
-            true,
-            fast_ctx.pruned_files,
-            fast_ctx.read_digests,
-        ).map(|(roots, symbols, defs, _)| (roots, symbols, defs))?
+        diff_changed_files_with_context(tcx, baseline, &changed, true, fast_ctx, Some(&mut dirty_owners))
+            .map(|(roots, symbols, defs, _)| (roots, symbols, defs))?
     } else {
         // Warm Cargo incremental rlib rebuild without explicit `changed_files`: perform full
         // crate ABI verification (never runs under speculative body pruning).
-        if fast_ctx.pruned_files.is_some_and(|s| !s.is_empty()) {
+        if fast_ctx.require_unchanged_local_refs || fast_ctx.pruned_files.is_some_and(|s| !s.is_empty()) {
             return Err(DeltaFallbackReason::BaselineUnavailable(
                 "refusing full-crate diff under speculative pruning".to_string(),
             ));
@@ -3154,7 +3155,10 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         for (k, base_h) in &baseline.items {
             match current.items.get(k) {
                 Some(cur_h) if cur_h == base_h => {}
-                Some(cur_h) => return Err(item_mismatch_reason(k, base_h, cur_h)),
+                Some(cur_h) => {
+                    let &id = key_to_def.get(k).ok_or_else(|| item_mismatch_reason(k, base_h, cur_h))?;
+                    dirty_owners.insert(closures::edited_owner(tcx, baseline, id, k, base_h, cur_h)?);
+                }
                 None => {
                     return Err(DeltaFallbackReason::SignatureChanged(format!(
                         "item `{k}` removed since baseline"
@@ -3163,7 +3167,6 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
             }
         }
         let mut new_local_defs: HashSet<LocalDefId> = HashSet::new();
-        let eff_vis = tcx.effective_visibilities(());
         for k in current.items.keys() {
             if baseline.items.contains_key(k) {
                 continue;
@@ -3173,25 +3176,7 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
                     "new item `{k}` added since baseline"
                 )));
             };
-            let def_kind = tcx.def_kind(local_def_id);
-            let cfa = tcx.codegen_fn_attrs(local_def_id);
-            let has_default_linkage_and_section = cfa.link_section.is_none()
-                && cfa.symbol_name.is_none()
-                && cfa.linkage.is_none()
-                && !cfa.flags.contains(CodegenFnAttrFlags::USED_LINKER)
-                && !cfa.flags.contains(CodegenFnAttrFlags::USED_COMPILER);
-            let allowed_private_helper = matches!(def_kind, DefKind::Fn | DefKind::AssocFn)
-                && !tcx.visibility(local_def_id).is_public()
-                && !eff_vis.is_exported(local_def_id)
-                && has_default_linkage_and_section
-                && is_delta_eligible_fn(tcx, local_def_id);
-            let allowed_plain_closure = def_kind == DefKind::Closure
-                && tcx.coroutine_kind(local_def_id).is_none()
-                && tcx
-                    .generics_of(local_def_id)
-                    .parent
-                    .is_none_or(|p| !tcx.generics_of(p).requires_monomorphization(tcx));
-            if allowed_private_helper || allowed_plain_closure {
+            if closures::allowed_new_helper(tcx, local_def_id) {
                 new_local_defs.insert(local_def_id);
             } else {
                 return Err(DeltaFallbackReason::NewMonoItem(format!(
@@ -3218,7 +3203,7 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
                     )));
                 }
             };
-            if body_changed {
+            if body_changed || dirty_owners.contains(&local_def_id) {
                 dirty_keys.push(key);
             }
         }
@@ -3269,12 +3254,12 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         }
     };
 
+    let private = closures::private_instances(tcx, &root_instances, &dirty_owners)?;
     if root_instances.is_empty() {
         // Reverted to baseline (or comment/whitespace-only edit): remove any stale delta
         // sidecars so `splice::image::graft` restores the pristine snapshot cleanly with 0 roots.
         clear_previous_delta_output(&obj_path)?;
         clear_previous_delta_output(&roots_path)?;
-        clear_guard.armed = false;
         let diff_us = u64::try_from(t_diff.elapsed().as_micros()).unwrap_or(u64::MAX);
         crate::timings::record_delta(&crate_name, diff_us, 0, 0, 0);
         crate::timings::record_snapshot(
@@ -3296,7 +3281,7 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
         tcx,
         "wz_driver_delta",
         &root_instances,
-        &[],
+        &private,
         &new_local_defs,
         fast_ctx.pruned_files,
         |_| Ok(true),
@@ -3330,25 +3315,14 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
             DeltaFallbackReason::EmitFailed(format!("delta object emission failed: {e}"))
         })?;
 
-    if let Err(e) = save_sidecar_bytes_with(&obj_path, &obj_bytes, |f, b| f.write_all(b)) {
-        let _ = fs::remove_file(&obj_path);
-        return Err(DeltaFallbackReason::EmitFailed(e));
-    }
-    let mut roots_text = String::new();
+    let mut roots_text = format!("# wz-obj-blake3={}\n", blake3::hash(&obj_bytes).to_hex());
     for sym in &root_symbol_names {
         roots_text.push_str(sym);
         roots_text.push('\n');
     }
-    if let Err(e) = save_sidecar_bytes_with(&roots_path, roots_text.as_bytes(), |f, b| {
-        f.write_all(b)
-    }) {
-        let _ = fs::remove_file(&obj_path);
-        let _ = fs::remove_file(&roots_path);
-        return Err(DeltaFallbackReason::EmitFailed(e));
-    }
+    save_delta_pair_with((&obj_path, &obj_bytes), (&roots_path, roots_text.as_bytes()), |f, b| f.write_all(b))
+        .map_err(DeltaFallbackReason::EmitFailed)?;
 
-    clear_guard.armed = false;
-    drop(clear_guard);
     let codegen_us = u64::try_from(t_codegen.elapsed().as_micros()).unwrap_or(u64::MAX);
     crate::timings::record_delta(
         &crate_name,
@@ -3694,10 +3668,11 @@ pub(crate) fn lower_driver_delta_module<'tcx>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod closure_edits;
     use super::*;
 
-    fn scratch_dir(tag: &str) -> PathBuf {
+    pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
         let n = SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("wz_mir_sidecar_{tag}_{}_{n}", std::process::id()));
@@ -3803,6 +3778,7 @@ mod tests {
             crate_abi_hash,
             items,
             body_hashes,
+            body_local_refs: BTreeMap::from([("crate::a".to_string(), "a".repeat(64))]),
             inline_dependents,
             source_files,
             inline_callee_files,
@@ -3850,33 +3826,9 @@ mod tests {
                     .collect(),
             ),
         );
-        root.insert(
-            "body_hashes".to_string(),
-            serde_json::Value::Object(
-                fp.body_hashes
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "inline_dependents".to_string(),
-            serde_json::Value::Object(
-                fp.inline_dependents
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.clone(),
-                            serde_json::Value::Array(
-                                v.iter()
-                                    .map(|s| serde_json::Value::String(s.clone()))
-                                    .collect(),
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
+        root.insert("body_hashes".into(), serde_json::json!(fp.body_hashes));
+        root.insert("body_local_refs".into(), serde_json::json!(fp.body_local_refs));
+        root.insert("inline_dependents".into(), serde_json::json!(fp.inline_dependents));
         root.insert(
             "source_files".to_string(),
             serde_json::Value::Object(
@@ -3946,7 +3898,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn test_rustc_sysroot() -> String {
+    pub(crate) fn test_rustc_sysroot() -> String {
         std::process::Command::new(
             std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc")),
         )
@@ -4155,6 +4107,13 @@ pub static MY_STATIC: u64 = 123;
         assert!(prepend_report.object_path.is_none());
 
         // 4. Revert back to baseline bytes -> still a clean 0-root delta hit.
+        let obj = driver_sidecar_path(&out_rlib, DRIVER_DELTA_OBJ_SUFFIX);
+        let roots = driver_sidecar_path(&out_rlib, DRIVER_DELTA_ROOTS_SUFFIX);
+        let seed_delta = || {
+            fs::write(&obj, b"prior object").unwrap();
+            fs::write(&roots, b"prior root\n").unwrap();
+        };
+        seed_delta();
         let p_revert = run_probe(
             base_src,
             &[],
@@ -4169,8 +4128,10 @@ pub static MY_STATIC: u64 = 123;
             .expect("revert to baseline must succeed as 0-root delta hit");
         assert!(revert_report.dirty_symbols.is_empty());
         assert!(revert_report.object_path.is_none());
+        assert!(!obj.exists() && !roots.exists());
 
         // 5. Real APIT trait clause change (`Fn` -> `FnMut`) MUST still fail closed.
+        seed_delta();
         let changed_clause = base_src.replace(
             "join: impl Fn(&[&'a T]) -> V,",
             "mut join: impl FnMut(&[&'a T]) -> V,",
@@ -4189,6 +4150,8 @@ pub static MY_STATIC: u64 = 123;
             matches!(res_clause, Err(DeltaFallbackReason::SignatureChanged(_))),
             "expected SignatureChanged for APIT clause change, got {res_clause:?}"
         );
+        assert_eq!(fs::read(&obj).unwrap(), b"prior object");
+        assert_eq!(fs::read(&roots).unwrap(), b"prior root\n");
 
         // 6. Real nested fn-ptr signature change MUST still fail closed.
         let changed_fn_ptr = base_src.replace(

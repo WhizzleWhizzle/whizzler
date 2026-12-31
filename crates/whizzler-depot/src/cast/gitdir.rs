@@ -292,6 +292,26 @@ pub(crate) fn tree_of(checkout_top: &Path, commit: &str) -> Option<String> {
     is_object_id(id).then(|| id.to_string())
 }
 
+/// Retain the index mode so a directory replacing a tracked file can never
+/// be mistaken for an uninitialized submodule. Reject unmerged stages.
+pub(super) fn tracked_entries(top: &Path) -> Option<Vec<(String, bool)>> {
+    let out = git_output(top, &["ls-files", "--stage", "-z", "--full-name"])?;
+    out.split(|&b| b == 0)
+        .filter(|row| !row.is_empty())
+        .map(|row| {
+            let (meta, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
+            let (mode, rest) = meta.split_once(' ')?;
+            rest.strip_suffix(" 0")?;
+            Some((path.to_owned(), mode == "160000"))
+        })
+        .collect()
+}
+
+pub(super) fn empty_gitlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// Every tracked path (relative to the work-tree root, `/`-separated).
 pub(crate) fn tracked_paths(checkout_top: &Path) -> Option<HashSet<String>> {
     let out = git_output(checkout_top, &["ls-files", "-z", "--full-name"])?;
