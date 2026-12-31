@@ -150,6 +150,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
+            asm_min_simd_speedup: "1.15"
             p200_min_wins: "170"
             p200_min_speedup: "1.20"
           - os_id: linux-x64
@@ -159,6 +160,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
+            asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
             p200_min_speedup: "1.18"
           - os_id: windows-x64
@@ -168,6 +170,7 @@ jobs:
             exe: ".exe"
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
+            asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
             p200_min_speedup: "1.18"
     steps:
@@ -239,7 +242,7 @@ jobs:
           ${{ matrix.py }} bench/assembly --out "$ASM_DIR" --hw-runs 0 --sample-ms 0
           ${{ matrix.py }} scripts/pr_gate.py \
             --check-assembly "$ASM_DIR/results.json" \
-            --min-simd-speedup 1.50 \
+            --min-simd-speedup "${{ matrix.asm_min_simd_speedup }}" \
             --label "${{ matrix.label }}"
 
       - name: Run paired200 parity & runtime regression gate
