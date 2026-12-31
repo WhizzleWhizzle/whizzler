@@ -16,6 +16,8 @@ pub const POOL_SIZE: &str = "WHIZZLER_POOL_SIZE";
 pub const POOL_EXE: &str = "WHIZZLER_POOL_EXE";
 /// Opt-in to route cold (`TREE_FRESH`) builds through the `whizzlerd` pool instead of direct `rustc`.
 pub const POOL_COLD: &str = "WHIZZLER_POOL_COLD";
+/// Disable early Zygote cold-pool worker pre-forking.
+pub const ZYGOTE_OFF: &str = "WHIZZLER_ZYGOTE_OFF";
 /// Path to the baseline artifact passed to direct `rustc` so the plugin writes `.whizzler-abi` / `.whizzler-inputs`.
 pub const DELTA_BASELINE: &str = "WHIZZLER_DELTA_BASELINE";
 pub const HOTEDIT_OFF: &str = "WHIZZLER_HOTEDIT_OFF";
@@ -42,6 +44,7 @@ pub const FAST_INSTALL_OFF: &str = "WHIZZLER_FAST_INSTALL_OFF";
 pub const LINKER: &str = "WHIZZLER_LINKER";
 pub const DEV_DYLIB: &str = "WHIZZLER_DEV_DYLIB";
 pub const DEV_EARLY_CUTOFF: &str = "WHIZZLER_DEV_EARLY_CUTOFF";
+pub const FAST_DEPS_SKIP: &str = "WHIZZLER_FAST_DEPS_SKIP";
 pub const SCOPED_TESTS: &str = "WHIZZLER_SCOPED_TESTS";
 pub const PGO: &str = "WHIZZLER_PGO";
 pub const PGO_PROFILE: &str = "WHIZZLER_PGO_PROFILE";
@@ -138,6 +141,11 @@ pub const FAST_LINKER_AUTO_LLD: &str = "auto:lld";
 pub const FAST_LINKER_AUTO_LLD_LINK: &str = "auto:lld-link";
 /// Set to `1` when fail-closed auto dev-dylib eligibility is enabled for third-party `-O0` registry crates.
 pub const DEV_DYLIB_ACTIVE: &str = "__WHIZZLER_DEV_DYLIB_ACTIVE";
+/// Set to a per-build 128-bit random hex nonce by frontdesk when opt-in `--fast-deps` /
+/// `WHIZZLER_FAST_DEPS_SKIP` passed build-level release/LTO/PGO isolation; verified by
+/// `rustcwrap` against an owner-only token file under `<home>/run/fast-deps-<nonce>.tok`
+/// containing the active engine ID (prevents `build.rs` `cargo:rustc-env` spoofing).
+pub const FAST_DEPS_SKIP_ACTIVE: &str = "__WHIZZLER_FAST_DEPS_SKIP";
 pub const GEN_EH: &str = "__WHIZZLER_GEN_EH";
 pub const GEN_EH_MSVC: &str = "__WHIZZLER_GEN_EH_MSVC";
 pub const GEN_FOREIGN: &str = "__WHIZZLER_GEN_FOREIGN";
@@ -311,6 +319,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(POOL_SIZE, "CPUs, 2-8", "Pool workers per lane, 1-32"),
     knob(POOL_EXE, "discovered", "The whizzlerd executable to use"),
     knob(POOL_COLD, "off", "Route cold builds through the whizzlerd pool instead of direct rustc"),
+    knob(ZYGOTE_OFF, "off", "Disable early Zygote cold-pool worker pre-forking"),
     knob(HOTEDIT_OFF, "off", "Never skip Cargo for a fast edit"),
     knob(HOTEDIT_EXPLAIN, "off", "Explain fast-edit hits and misses"),
     knob(HOTEDIT_PRUNE_OFF, "off", "Compile whole bodies in fast-edit compiles"),
@@ -334,6 +343,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(LINKER, "auto", "Fast linker policy override: auto, ld64, wild, mold, lld or system"),
     knob(DEV_DYLIB, "off", "Fail-closed auto dev-dylib linking for third-party -O0 crates (0 disables)"),
     knob(DEV_EARLY_CUTOFF, "on (dev -O0)", "Dev/test-only -O0 Cargo rmeta early cutoff and downstream depot reuse; 0 turns it off"),
+    knob(FAST_DEPS_SKIP, "off", "Opt-in: skip redundant checks on -O0 registry dependencies"),
     knob(SCOPED_TESTS, "on", "Call-graph-scoped warm test runs; 0 runs the full test suite"),
     knob(PGO, "off", "Profile-guided optimization mode (off, record, sample, use, auto)"),
     knob(PGO_PROFILE, "unset", "Path to a .wzpgo v1 profile file for PGO use mode"),

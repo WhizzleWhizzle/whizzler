@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wz_runtime::conductor::sha256::Sha256;
 
 use super::codec::{artifact_rel_is_safe, SeenInput, SeenPrint, BUILD_DIR, DEPS_DIR, OUT_DIR};
-use crate::fsguard::{has_exec_bit, has_quiesced, lexical_normalise, open_unfollowed, read_capped, InodeStamp};
-use crate::hexkey::{digest_file, digest_reader, HexKey};
+use crate::fsguard::{has_exec_bit, has_quiesced, lexical_normalise, open_regular_unfollowed, open_unfollowed, read_capped, InodeStamp};
+use crate::hexkey::{digest_reader, HexKey};
 
 const DIRPRINT_TAG: &str = "whizzler-dirprint/k1";
 /// Directory inputs are fingerprinted up to 20,000 entries or 1 GiB (§11.8.6).
@@ -33,6 +33,42 @@ const UNWATCHED_ENV_PREFIXES: [&str; 2] = ["CARGO_", "__WHIZZLER_"];
 const DEP_INFO_LIMIT_BYTES: u64 = 64 << 20;
 const PARALLEL_SCAN_MIN: usize = 16;
 const DOT_GIT: &str = ".git";
+
+/// A non-zero fractional timestamp can still come from a coarse clock. Only
+/// allow a same-second shortcut on macOS, and never during read verification.
+pub(super) fn index_stat_matches(
+    stat: &super::index_plat::EntryStat,
+    entry: &super::index::StagedRow<'_>,
+    index_ns: i128,
+    verify: bool,
+) -> bool {
+    const SECOND: i128 = 1_000_000_000;
+    let stamp = stat.stamp;
+    let earlier_second = stamp.mtime_ns.div_euclid(SECOND) < index_ns.div_euclid(SECOND);
+    #[cfg(target_os = "macos")]
+    let earlier_tick = !verify && stat.is_file && index_ns % SECOND != 0
+        && [stamp.mtime_ns, stamp.ctime_ns].into_iter().all(|t| t % SECOND != 0 && t < index_ns);
+    #[cfg(not(target_os = "macos"))]
+    let earlier_tick = {
+        let _ = verify;
+        false
+    };
+    (earlier_second || earlier_tick)
+        && stamp.len == u64::from(entry.size)
+        && super::index_plat::entry_stat_matches_stat(stat, entry, i64::MAX)
+}
+
+/// Called once on a warm raw-blob mismatch, only for bytes without CR.
+/// Autocrlf and EOL rules cannot change those bytes. Ask Git about all
+/// attribute sources (including nested, global and info/attributes) without
+/// running clean filters. Any other attribute or query failure needs status.
+pub(super) fn unfiltered_blob(top: &Path, name: &str) -> bool {
+    let Some(attrs) = super::gitdir::git_output(top, &["check-attr", "-z", "--all", "--", name]) else {
+        return false;
+    };
+    // NUL-delimited triples of path, attribute name and value.
+    attrs.split(|&b| b == 0).skip(1).step_by(3).all(|a| matches!(a, b"text" | b"eol" | b"crlf"))
+}
 
 /// Why unseen inputs could not be gathered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,25 +159,52 @@ fn rule_rhs(line: &str) -> Option<&str> {
     None
 }
 
-/// The fingerprint of one input (following symlinks, like the compiler did).
-pub(crate) fn print_of(path: &Path, yard: &Path) -> Result<SeenPrint, String> {
-    let meta = match std::fs::metadata(path) {
+fn digest_regular(path: &Path) -> io::Result<HexKey> {
+    // A regular file seen during the walk can become a FIFO before the open.
+    let (mut file, _) = open_regular_unfollowed(path)?;
+    digest_reader(&mut file).map(|(key, _)| key)
+}
+
+/// The target directory can live outside the checkout. Never infer which
+/// repository owns a watched directory from the location of build outputs.
+fn directory_skip<'a>(
+    path: &'a Path,
+    yard: &'a Path,
+    checkout_top: Option<&'a Path>,
+) -> impl Fn(&str, &OsStr) -> bool + 'a {
+    let yard_rel = yard.strip_prefix(path).ok()
+        .or_else(|| yard.strip_prefix(path.canonicalize().ok()?).ok());
+    move |rel, _| {
+        yard_rel == Some(Path::new(rel)) || rel == DOT_GIT && checkout_top.is_some_and(|top| {
+            // Compare the roots without following a nested repository's .git symlink.
+            path == top || matches!((path.canonicalize(), top.canonicalize()), (Ok(a), Ok(b)) if a == b)
+        })
+    }
+}
+
+/// Fingerprint a real file or directory without following a root symlink.
+pub(crate) fn print_of(path: &Path, yard: &Path, checkout_top: &Path) -> Result<SeenPrint, String> {
+    print_of_scoped(path, yard, Some(checkout_top))
+}
+
+fn print_of_scoped(path: &Path, yard: &Path, checkout_top: Option<&Path>) -> Result<SeenPrint, String> {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SeenPrint::Gone),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if meta.is_dir() {
-        let check_yard = yard.starts_with(path);
-        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || (check_yard && path.join(rel) == yard);
+        let skip = directory_skip(path, yard, checkout_top);
         return match fingerprint_tree(path, &skip, SEEN_TREE_CAP) {
             Ok(key) => Ok(SeenPrint::Dir(key)),
             Err(PrintFault::OverCap) => Err(format!("{} is too large to fingerprint", path.display())),
             Err(PrintFault::Unreadable(why)) => Err(why),
         };
     }
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (key, _) = digest_reader(&mut file).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(SeenPrint::File(key))
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    digest_regular(path).map(SeenPrint::File).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub(crate) struct DirStatCacheCtx<'a> {
@@ -163,43 +226,31 @@ fn fold_mtime_ns(acc: &mut Option<i128>, meta: &std::fs::Metadata) {
 
 /// Computes the exact same [`SeenPrint`] as [`print_of`] while also tracking the
 /// maximum mtime (ns since Unix epoch) across `path` itself and every visited entry.
-/// Fails closed with `None` if `path` or any visited entry is a symlink or has an
-/// unreadable or unrepresentable mtime.
+/// Rejects a symlink root. A nested symlink or unavailable mtime clears the maximum.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn print_of_with_max_mtime(path: &Path, yard: &Path) -> io::Result<(SeenPrint, Option<i128>)> {
-    print_of_with_max_mtime_cached(path, yard, None).map(|(p, m, _)| (p, m))
+pub(crate) fn print_of_with_max_mtime(
+    path: &Path,
+    yard: &Path,
+    checkout_top: &Path,
+) -> io::Result<(SeenPrint, Option<i128>)> {
+    print_of_with_max_mtime_cached(path, yard, checkout_top, None).map(|(p, m, _)| (p, m))
 }
 
 pub(crate) fn print_of_with_max_mtime_cached(
     path: &Path,
     yard: &Path,
+    checkout_top: &Path,
     stat_ctx: Option<&DirStatCacheCtx<'_>>,
 ) -> io::Result<(SeenPrint, Option<i128>, Vec<DirStatSeed>)> {
-    let lmeta = match std::fs::symlink_metadata(path) {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, Some(i128::MIN), Vec::new())),
         Err(e) => return Err(e),
     };
-    let root_is_symlink = lmeta.file_type().is_symlink();
-    let meta = if root_is_symlink {
-        match std::fs::metadata(path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((SeenPrint::Gone, None, Vec::new())),
-            Err(e) => return Err(e),
-        }
-    } else {
-        lmeta
-    };
-    let initial_mtime = if root_is_symlink {
-        None
-    } else {
-        meta.modified().ok().and_then(super::system_time_to_ns)
-    };
+    let initial_mtime = meta.modified().ok().and_then(super::system_time_to_ns);
     if meta.is_dir() {
-        let check_yard = yard.starts_with(path);
-        let skip = |rel: &str, name: &OsStr| name == DOT_GIT || (check_yard && path.join(rel) == yard);
-        let child_stat = if root_is_symlink { None } else { stat_ctx };
-        return match fingerprint_tree_inner(path, &skip, SEEN_TREE_CAP, true, initial_mtime, child_stat) {
+        let skip = directory_skip(path, yard, Some(checkout_top));
+        return match fingerprint_tree_inner(path, &skip, SEEN_TREE_CAP, true, initial_mtime, stat_ctx) {
             Ok((key, max_mtime, seeds)) => Ok((SeenPrint::Dir(key), max_mtime, seeds)),
             Err(PrintFault::OverCap) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -208,9 +259,10 @@ pub(crate) fn print_of_with_max_mtime_cached(
             Err(PrintFault::Unreadable(why)) => Err(io::Error::other(why)),
         };
     }
-    let mut file = std::fs::File::open(path)?;
-    let (key, _) = digest_reader(&mut file)?;
-    Ok((SeenPrint::File(key), initial_mtime, Vec::new()))
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    Ok((SeenPrint::File(digest_regular(path)?), initial_mtime, Vec::new()))
 }
 
 /// The absolute path of a recorded input (relative ones are below the work tree).
@@ -289,29 +341,29 @@ pub(crate) fn matches_volatile_git(path: &Path, volatile_git: &HashSet<PathBuf>)
 /// A depot-local stat-cache seed: `((absolute_path, sha256_hex), InodeStamp)`.
 pub(crate) type StatSeed = ((String, String), InodeStamp);
 
-/// Fingerprints `path` like [`print_of`], and when `path` is a quiesced non-symlink
-/// regular file whose `InodeStamp` is unchanged across the read, returns a [`StatSeed`]
-/// keyed by `path` so the first whole-tree replay can skip re-hashing it.
+/// FeedScope has already excluded the checkout from external script feeds.
+/// No external directory gets the checkout's Git metadata exemption.
 pub(crate) fn print_of_with_seed(
     path: &Path,
     yard: &Path,
     now: SystemTime,
 ) -> Result<(SeenPrint, Option<StatSeed>), String> {
-    let stamp_before = std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.is_file())
-        .and_then(|m| {
-            if !has_quiesced(&m, now) {
-                return None;
-            }
-            InodeStamp::at(path).ok()
-        });
-    let print = print_of(path, yard)?;
-    let seed = if let (SeenPrint::File(key), Some(before)) = (&print, stamp_before)
-        && let Ok(meta_after) = std::fs::symlink_metadata(path)
-        && meta_after.is_file()
-        && has_quiesced(&meta_after, now)
-        && InodeStamp::at(path).ok() == Some(before)
+    print_of_with_seed_scoped(path, yard, None, now)
+}
+
+/// Fingerprints `path` like [`print_of`], and when `path` is a quiesced non-symlink
+/// regular file whose `InodeStamp` is unchanged across the read, returns a [`StatSeed`]
+/// keyed by `path` so the first whole-tree replay can skip re-hashing it.
+pub(super) fn print_of_with_seed_scoped(
+    path: &Path,
+    yard: &Path,
+    checkout_top: Option<&Path>,
+    now: SystemTime,
+) -> Result<(SeenPrint, Option<StatSeed>), String> {
+    let stamp_before = super::regular_inode_stamp(path, now);
+    let print = print_of_scoped(path, yard, checkout_top)?;
+    let seed = if let (SeenPrint::File(key), Some((before, true))) = (&print, stamp_before)
+        && super::regular_inode_stamp(path, now) == Some((before, true))
     {
         Some(((path.to_string_lossy().into_owned(), key.as_str().to_string()), before))
     } else {
@@ -397,10 +449,44 @@ pub(crate) fn gather_seen_with_seeds(
     let yard_canonical = std::fs::canonicalize(scope.yard).unwrap_or_else(|_| scope.yard.to_path_buf());
     let skip_roots: Vec<&Path> = scope.skip_roots.iter().map(PathBuf::as_path).collect();
     let volatile_git = volatile_git_paths(scope.checkout_top);
+    let deps: Vec<_> = deps.into_iter().collect();
+    let gather = |batch: &[String]| gather_seen_batch(batch, scope, now, &yard_canonical, &skip_roots, &volatile_git);
+    // Resolving paths in a large dep-info file is costly even if all
+    // paths eventually turn out to be tracked. Preserve sorted dependency order
+    // across chunks so aliases still resolve identically to the serial pass.
+    let (seen, seeds) = if deps.len() < 4 * PARALLEL_SCAN_MIN {
+        gather(&deps)?
+    } else {
+        let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(4);
+        std::thread::scope(|threads| {
+            let jobs: Vec<_> = deps.chunks(deps.len().div_ceil(workers))
+                .map(|batch| threads.spawn(move || gather(batch)))
+                .collect();
+            let mut combined = BTreeMap::new();
+            let mut seeds = Vec::new();
+            for job in jobs {
+                let (batch, local) = job.join().map_err(|_| SeenStop::Refused("dep-info worker panicked".into()))??;
+                combined.extend(batch);
+                seeds.extend(local);
+            }
+            Ok::<_, SeenStop>((combined, seeds))
+        })?
+    };
+    Ok((seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect(), seeds))
+}
+
+fn gather_seen_batch(
+    deps: &[String],
+    scope: &SeenScope<'_>,
+    now: SystemTime,
+    yard_canonical: &Path,
+    skip_roots: &[&Path],
+    volatile_git: &HashSet<PathBuf>,
+) -> Result<(BTreeMap<String, SeenPrint>, Vec<StatSeed>), SeenStop> {
     let mut seen: BTreeMap<String, SeenPrint> = BTreeMap::new();
     let mut seeds: Vec<StatSeed> = Vec::new();
     for dep in deps {
-        let given = Path::new(&dep);
+        let given = Path::new(dep);
         let abs = if given.is_absolute() {
             lexical_normalise(given)
         } else {
@@ -410,17 +496,17 @@ pub(crate) fn gather_seen_with_seeds(
             }
             abs
         };
-        if inside_any(&abs, &[scope.yard, &yard_canonical]) || inside_any(&abs, &skip_roots) {
+        if inside_any(&abs, &[scope.yard, yard_canonical]) || inside_any(&abs, skip_roots) {
             continue;
         }
-        if matches_volatile_git(&abs, &volatile_git) {
+        if matches_volatile_git(&abs, volatile_git) {
             continue;
         }
         let canonical = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if inside_any(&canonical, &[scope.yard, &yard_canonical]) || inside_any(&canonical, &skip_roots) {
+        if inside_any(&canonical, &[scope.yard, yard_canonical]) || inside_any(&canonical, skip_roots) {
             continue;
         }
-        if matches_volatile_git(&canonical, &volatile_git) {
+        if matches_volatile_git(&canonical, volatile_git) {
             continue;
         }
         let rel = canonical
@@ -445,15 +531,17 @@ pub(crate) fn gather_seen_with_seeds(
         }
         let cache_path = seen_path(scope.checkout_top, &recorded);
         let (print, seed) = if cache_path == abs {
-            print_of_with_seed(&abs, scope.yard, now).map_err(SeenStop::Refused)?
+            print_of_with_seed_scoped(&abs, scope.yard, Some(scope.checkout_top), now)
+                .map_err(SeenStop::Refused)?
         } else {
             let same_regular = std::fs::symlink_metadata(&abs).ok().is_some_and(|m| m.is_file())
                 && std::fs::symlink_metadata(&cache_path).ok().is_some_and(|m| m.is_file())
                 && matches!((InodeStamp::at(&abs), InodeStamp::at(&cache_path)), (Ok(a), Ok(b)) if a == b);
             if same_regular {
-                print_of_with_seed(&cache_path, scope.yard, now).map_err(SeenStop::Refused)?
+                print_of_with_seed_scoped(&cache_path, scope.yard, Some(scope.checkout_top), now)
+                    .map_err(SeenStop::Refused)?
             } else {
-                (print_of(&abs, scope.yard).map_err(SeenStop::Refused)?, None)
+                (print_of(&abs, scope.yard, scope.checkout_top).map_err(SeenStop::Refused)?, None)
             }
         };
         if let Some(seed) = seed {
@@ -461,7 +549,7 @@ pub(crate) fn gather_seen_with_seeds(
         }
         seen.insert(recorded, print);
     }
-    Ok((seen.into_iter().map(|(path, print)| SeenInput { path, print }).collect(), seeds))
+    Ok((seen, seeds))
 }
 
 fn scan_env_file(
@@ -785,7 +873,7 @@ fn fingerprint_tree_inner(
             if let Some(digest) = (ctx.lookup)(path, stamp) {
                 return Ok(((rel.to_vec(), kind, HexKey::from_digest(&digest).to_string()), None));
             }
-            let (mut file, open_meta) = crate::fsguard::open_regular_unfollowed(path)
+            let (mut file, open_meta) = open_regular_unfollowed(path)
                 .map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
             let open_stamp = crate::fsguard::regular_stamp_of_file(&file, &open_meta);
             let (sha, read_len) = digest_reader(&mut file)
@@ -801,7 +889,7 @@ fn fingerprint_tree_inner(
             .then(|| (path.to_path_buf(), sha.digest(), stamp));
             return Ok(((rel.to_vec(), kind, sha.to_string()), seed));
         }
-        let (sha, _) = digest_file(path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
+        let sha = digest_regular(path).map_err(|e| PrintFault::Unreadable(format!("{}: {e}", path.display())))?;
         Ok::<_, PrintFault>(((rel.to_vec(), kind, sha.to_string()), None))
     };
     if files.len() < PARALLEL_SCAN_MIN {
@@ -1010,6 +1098,33 @@ mod tests {
     }
 
     #[test]
+    fn batched_seen_inputs_keep_sorted_seeds_and_check_untracked_files() {
+        let repo = scratch_dir("seen-batches");
+        let yard = repo.join("target");
+        let names: Vec<_> = (0..96).map(|i| format!("input-{i:02}")).collect();
+        let tracked: HashSet<_> = names.iter().step_by(2).cloned().collect();
+        for name in &names {
+            std::fs::write(repo.join(name), name.as_bytes()).unwrap();
+        }
+        let deps = names.iter().rev().cloned().collect::<Vec<_>>().join(" ");
+        crate::testkit::sow_files(&yard, &[("app.d", format!("app: {deps}\n").as_bytes())]);
+        let scope = SeenScope {
+            checkout_top: &repo, tree_top: &repo, yard: &yard, skip_roots: &[], tracked: &tracked, done: None,
+        };
+        let now = SystemTime::now() + std::time::Duration::from_secs(10);
+        let (seen, seeds) = gather_seen_with_seeds(&yard, &["app".into()], &scope, now).unwrap();
+        assert_eq!(seen.len(), 48);
+        assert_eq!(seeds.len(), seen.len());
+        for ((input, ((path, _), _)), name) in seen.iter().zip(&seeds).zip(names.iter().skip(1).step_by(2)) {
+            assert_eq!(&input.path, name);
+            assert_eq!(Path::new(path), repo.join(name));
+        }
+        let scope = SeenScope { done: Some(SystemTime::UNIX_EPOCH), ..scope };
+        assert_eq!(gather_seen(&yard, &["app".into()], &scope), Err(SeenStop::Changed("input-01".into())));
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
     fn gather_seen_skips_volatile_git_index_and_reflog_but_keeps_head_and_refs() {
         let repo = scratch_dir("seen-git-volatile");
         let yard = repo.join("target");
@@ -1182,6 +1297,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn watched_fifo_is_refused_without_a_writer() {
+        let dir = scratch_dir("watch-fifo");
+        let assets = dir.join("assets");
+        let yard = dir.join("target");
+        let file = assets.join("input");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(&file, b"original").unwrap();
+        assert!(print_of(&file, &yard, &dir).is_ok());
+        std::fs::remove_file(&file).unwrap();
+        let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: path is a live, NUL-terminated pathname in the test directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let checkout = dir.clone();
+        let worker = std::thread::spawn(move || {
+            let refused = [&file, &assets].into_iter().all(|root| {
+                print_of(root, &yard, &checkout).is_err()
+                    && print_of_with_max_mtime(root, &yard, &checkout).is_err()
+            });
+            tx.send(refused).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).expect("FIFO read blocked"));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_watches_include_external_and_nested_git_metadata() {
+        let dir = scratch_dir("watch-external-git");
+        let repo = dir.join("repo");
+        let yard = repo.join("target");
+        let shared = dir.join("shared");
+        for root in [&repo, &shared] {
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            std::fs::write(root.join(".git/HEAD"), b"one").unwrap();
+        }
+        let fingerprint = |path: &Path| {
+            let print = print_of(path, &yard, &repo).unwrap();
+            assert_eq!(print_of_with_max_mtime(path, &yard, &repo).unwrap().0, print);
+            print
+        };
+        let before = fingerprint(&shared);
+        std::fs::write(shared.join(".git/HEAD"), b"two").unwrap();
+        assert_ne!(fingerprint(&shared), before);
+
+        let nested = repo.join("nested/.git");
+        std::fs::create_dir_all(&nested).unwrap();
+        let before = fingerprint(&repo);
+        std::fs::write(repo.join(".git/HEAD"), b"two").unwrap();
+        std::fs::create_dir_all(&yard).unwrap();
+        assert_eq!(fingerprint(&repo), before);
+        std::fs::write(nested.join("HEAD"), b"three").unwrap();
+        assert_ne!(fingerprint(&repo), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_target_directory_does_not_hide_the_watched_repository() {
+        let dir = scratch_dir("watch-shared-target");
+        let repo = dir.join("repo");
+        let shared = dir.join("shared");
+        let yard = shared.join("target");
+        crate::testkit::sow_files(&dir, &[
+            ("repo/.git/HEAD", b"one"),
+            ("shared/.git/HEAD", b"one"),
+            ("shared/target/foo", b"one"),
+        ]);
+        let fingerprint = |path: &Path| {
+            let print = print_of(path, &yard, &repo).unwrap();
+            assert_eq!(print_of_with_max_mtime(path, &yard, &repo).unwrap().0, print);
+            print
+        };
+        let external = || {
+            let print = fingerprint(&shared);
+            assert_eq!(print_of_with_seed(&shared, &yard, SystemTime::now()).unwrap().0, print);
+            print
+        };
+        let before = external();
+        let checkout = fingerprint(&repo);
+        std::fs::write(yard.join("foo"), b"two").unwrap();
+        assert_eq!(external(), before);
+        std::fs::write(repo.join(".git/HEAD"), b"two").unwrap();
+        assert_eq!(fingerprint(&repo), checkout);
+        assert_eq!(external(), before);
+        std::fs::write(shared.join(".git/HEAD"), b"two").unwrap();
+        assert_ne!(external(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn print_of_with_max_mtime_matches_print_and_fails_closed_on_symlinks() {
         let dir = scratch_dir("print-max-mtime");
@@ -1197,26 +1404,25 @@ mod tests {
         crate::fsguard::set_mtime_unfollowed(&assets, past).unwrap();
         let expected_ns = super::super::system_time_to_ns(std::fs::metadata(&file).unwrap().modified().unwrap()).unwrap();
 
-        let (actual, max_mtime) = print_of_with_max_mtime(&assets, &yard).expect("dir print with mtime");
-        assert_eq!(actual, print_of(&assets, &yard).expect("dir print"));
+        let (actual, max_mtime) = print_of_with_max_mtime(&assets, &yard, &dir).expect("dir print with mtime");
+        assert_eq!(actual, print_of(&assets, &yard, &dir).expect("dir print"));
         assert_eq!(max_mtime, Some(expected_ns));
 
         let missing = dir.join("does-not-exist");
-        assert_eq!(print_of_with_max_mtime(&missing, &yard).unwrap(), (SeenPrint::Gone, Some(i128::MIN)));
+        assert_eq!(print_of_with_max_mtime(&missing, &yard, &dir).unwrap(), (SeenPrint::Gone, Some(i128::MIN)));
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("sub/theme.txt", assets.join("sym")).unwrap();
-            let (sym_print, sym_max) = print_of_with_max_mtime(&assets, &yard).expect("dir with symlink");
-            assert_eq!(sym_print, print_of(&assets, &yard).expect("dir print with symlink"));
+            let (sym_print, sym_max) = print_of_with_max_mtime(&assets, &yard, &dir).expect("dir with symlink");
+            assert_eq!(sym_print, print_of(&assets, &yard, &dir).expect("dir print with symlink"));
             assert_eq!(sym_max, None, "symlink inside watched dir must fail closed");
             std::fs::remove_file(assets.join("sym")).unwrap();
 
             let root_sym = dir.join("assets-link");
             std::os::unix::fs::symlink(&assets, &root_sym).unwrap();
-            let (root_print, root_max) = print_of_with_max_mtime(&root_sym, &yard).expect("symlink root dir");
-            assert_eq!(root_print, print_of(&root_sym, &yard).expect("symlink root dir print"));
-            assert_eq!(root_max, None, "symlink root must fail closed");
+            assert!(print_of(&root_sym, &yard, &dir).is_err());
+            assert!(print_of_with_max_mtime(&root_sym, &yard, &dir).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

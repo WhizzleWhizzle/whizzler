@@ -440,9 +440,9 @@ fn pack_shared_denom_fdiv(f: &mut Function) -> bool {
                 deferred_extract_ids.iter().map(|&(iid, _, _, _)| iid).collect();
             for (e, base_lane) in lane_map {
                 if e.is_v128 {
-                    if let Some(exts) = extract_users.get(&e.res)
-                        && exts.len() == uses[e.res.index()] as usize
-                    {
+                    let in_block_exts = extract_users.get(&e.res);
+                    let mut rewritten_exts = 0usize;
+                    if let Some(exts) = in_block_exts {
                         for &eid in exts {
                             let lane = f.insts[eid.index()].aux + base_lane;
                             if deferred_id_set.contains(&eid) {
@@ -457,8 +457,10 @@ fn pack_shared_denom_fdiv(f: &mut Function) -> bool {
                                 f.insts[eid.index()].ops_len = ops_len;
                                 f.insts[eid.index()].aux = lane;
                             }
+                            rewritten_exts += 1;
                         }
-                    } else {
+                    }
+                    if rewritten_exts != uses[e.res.index()] as usize {
                         let half = extract_half_v128(f, last_inst, q256, base_lane >= 2);
                         replace_map.insert(e.res, half);
                     }
@@ -561,5 +563,50 @@ mod tests {
             InterpConfig::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn pack_shared_denom_relocates_deferred_extracts_when_v128_also_has_other_uses() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "norm_with_mixed_uses",
+            vec![TypeId::V128_F64, TypeId::F64, TypeId::F64, TypeId::PTR],
+            vec![TypeId::F64],
+            CallingConv::Rust,
+        );
+        {
+            let mut fb = mb.build_function(fid);
+            let (xy, z, den, out_ptr) = (fb.param(0), fb.param(1), fb.param(2), fb.param(3));
+            let bb = fb.create_block();
+            fb.switch_to_block(bb);
+            let vden = fb.vec_splat(den, TypeId::V128_F64);
+            // Earlier V128_F64 FDiv followed immediately by in-block VecExtractLanes
+            // BEFORE the later scalar FDiv, plus a non-extract Store use of `q_xy` AFTER.
+            let q_xy = fb.binop(FDiv, InstFlags::NONE, xy, vden);
+            let ex0 = fb.vec_extract_lane(q_xy, 0);
+            let ex1 = fb.vec_extract_lane(q_xy, 1);
+            let q_z = fb.binop(FDiv, InstFlags::NONE, z, den);
+            fb.store(out_ptr, q_xy, 8);
+            let s0 = fb.binop(FAdd, InstFlags::NONE, ex0, ex1);
+            let sum = fb.binop(FAdd, InstFlags::NONE, s0, q_z);
+            fb.ret(&[sum]);
+            fb.finish();
+        }
+        let before = mb.finish();
+        verify_module(&before).unwrap();
+        let mut after = before.clone();
+        assert!(run(&mut after.functions[0]));
+        verify_module(&after).unwrap();
+        let v256_divs = after.functions[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                i.op == Opcode::FDiv
+                    && i.result.is_valid()
+                    && after.functions[0].value_type(i.result) == Some(TypeId::V256_F64)
+            })
+            .count();
+        assert_eq!(v256_divs, 1);
     }
 }

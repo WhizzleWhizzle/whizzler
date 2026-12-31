@@ -22,10 +22,13 @@ pub mod hash;
 pub mod lto_envelope;
 mod mmap;
 pub mod pgo;
+mod ram_lru;
 pub mod rmeta_cache;
 pub mod worker_pool;
 
-pub use codegen_threads::{ThreadLease, acquire_module_threads};
+pub use codegen_threads::{
+    ThreadLease, WorkerToken, WorkerTokenPool, acquire_module_threads, acquire_module_threads_bounded,
+};
 pub use content_cache::{
     ContentCache, ContentCacheConfig, ContentCacheError, MAX_SNAPSHOT_BYTES, PublishStats,
     Wfc6Snapshot, max_index_entries_for_snapshot, with_function_cache, with_function_cache_at,

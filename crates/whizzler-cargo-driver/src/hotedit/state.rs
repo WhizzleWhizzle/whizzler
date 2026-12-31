@@ -29,6 +29,8 @@ pub enum GearRole {
     Bin,
     /// Anything fast edit never recompiles: proc macros, build scripts, harnesses.
     Fixed,
+    /// Rendered diagnostic for the linked image, with no inputs or outputs.
+    LinkWarning,
 }
 
 impl GearRole {
@@ -37,6 +39,7 @@ impl GearRole {
             GearRole::Lib => "lib",
             GearRole::Bin => "bin",
             GearRole::Fixed => "fixed",
+            GearRole::LinkWarning => "link-warning",
         }
     }
 
@@ -45,6 +48,7 @@ impl GearRole {
             "lib" => GearRole::Lib,
             "bin" => GearRole::Bin,
             "fixed" => GearRole::Fixed,
+            "link-warning" => GearRole::LinkWarning,
             _ => return None,
         })
     }

@@ -21,7 +21,9 @@ use crate::pruning_loader::{
     FileFingerprint, PrunedPathsSink, ReadDigestsSink, make_pruning_file_loader_with_digests,
     make_speculative_pruning_file_loader_with_digests,
 };
-use crate::targeted_check::{args_deny_pruning_sensitive_lint, verify_dirty_files_after_expansion};
+use crate::targeted_check::{
+    args_deny_pruning_sensitive_lint_for_delta, verify_dirty_files_after_expansion_with_mode,
+};
 use crate::targeted_prune::make_after_expansion_delta_file_loader;
 
 /// Speculative pruning and `after_expansion` fast-delta plan for one daemon request.
@@ -39,7 +41,7 @@ pub fn plan_speculative_delta(
     crate_root_rs: Option<&Path>,
 ) -> SpeculativePlan {
     let after_expansion_fast_delta =
-        speculative_pruning && args_deny_pruning_sensitive_lint(rustc_args).is_none();
+        speculative_pruning && args_deny_pruning_sensitive_lint_for_delta(rustc_args).is_none();
     let mut skip_prune_files: HashSet<PathBuf> = if speculative_pruning
         && let Some(base) = preloaded_baseline
     {
@@ -224,6 +226,7 @@ pub(crate) fn verify_driver_rlib_artifact(
 
 /// Inputs for [`dispatch_daemon_delta`].
 pub struct DaemonDeltaRequest<'a> {
+    pub require_unchanged_local_refs: bool,
     pub preloaded_baseline: Option<&'a DeltaAbiFingerprint>,
     pub pruned_paths: Option<&'a PrunedPathsSink>,
     pub read_digests: &'a ReadDigestsSink,
@@ -259,6 +262,7 @@ pub fn dispatch_daemon_delta<'tcx>(
         .rlib_prefetch
         .and_then(|pf| rlib_target.as_deref().and_then(|t| pf.verified_for(t)));
     let fast_ctx = DeltaFastContext {
+        require_unchanged_local_refs: req.require_unchanged_local_refs,
         preloaded_baseline: req.preloaded_baseline,
         pruned_files: pruned_snapshot.as_ref(),
         read_digests: (!read_digests_snapshot.is_empty()).then_some(&read_digests_snapshot),
@@ -268,6 +272,10 @@ pub fn dispatch_daemon_delta<'tcx>(
         && let (Some(base), Some(out_obj)) = (req.hotpatch_base, req.hotpatch_out)
     {
         if req.live_patch {
+            // Active live revisions may differ from the launch fingerprint.
+            if fast_ctx.require_unchanged_local_refs {
+                return Err(None);
+            }
             return compile_live_patch_traced_with_prefetch(
                 tcx, base, req.changed_files, out_obj, fast_ctx, req.patch_trace, req.live_base_prefetch,
             )
@@ -314,24 +322,25 @@ pub fn run_after_expansion_fast_delta<'tcx>(
     artifact_hint: Option<&Path>,
     delta_hit: &mut bool,
     delta_fallback: &mut Option<DeltaFallbackReason>,
-    attempt_delta: impl FnOnce(TyCtxt<'tcx>) -> Result<(), Option<DeltaFallbackReason>>,
+    attempt_delta: impl FnOnce(TyCtxt<'tcx>, bool) -> Result<(), Option<DeltaFallbackReason>>,
 ) -> Compilation {
     let pruned_set: HashSet<PathBuf> = pruned_paths
         .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default();
     let (mut checking_dirty, mut early_errors) = (false, false);
-    match verify_dirty_files_after_expansion(
+    let require_refs = match verify_dirty_files_after_expansion_with_mode(
         tcx,
         cwd,
         changed_files,
         &pruned_set,
         &mut checking_dirty,
         &mut early_errors,
+        true,
     ) {
-        Ok(false) => {}
-        Ok(true) | Err(_) => return Compilation::Stop,
-    }
-    match attempt_delta(tcx) {
+        Ok((false, needs_unchanged_local_refs)) => needs_unchanged_local_refs,
+        Ok((true, _)) | Err(_) => return Compilation::Stop,
+    };
+    match attempt_delta(tcx, require_refs) {
         Ok(()) => {
             *delta_hit = true;
             crate::test_graph::update_test_graph_for_delta(tcx, artifact_hint, changed_files);
@@ -347,6 +356,136 @@ pub fn run_after_expansion_fast_delta<'tcx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_delta_requires_matching_refs_for_a_pruned_sibling_field_expectation() {
+        use crate::delta_compile::{compute_crate_abi_fingerprint, tests::{scratch_dir, test_rustc_sysroot}};
+        use rustc_driver::Callbacks;
+        use rustc_interface::interface;
+
+        struct Probe {
+            source: PathBuf,
+            artifact: PathBuf,
+            base: Option<DeltaAbiFingerprint>,
+            pruned: PrunedPathsSink,
+            reads: ReadDigestsSink,
+            hit: bool,
+            miss: Option<DeltaFallbackReason>,
+        }
+
+        impl Callbacks for Probe {
+            fn config(&mut self, config: &mut interface::Config) {
+                if self.base.is_some() {
+                    self.pruned = Default::default();
+                    self.reads = Default::default();
+                    config.file_loader = Some(make_after_expansion_delta_file_loader(
+                        std::slice::from_ref(&self.source), &HashSet::new(),
+                        self.pruned.clone(), self.reads.clone(),
+                    ));
+                }
+            }
+
+            fn after_analysis<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+                assert!(self.base.is_none());
+                let mut base = compute_crate_abi_fingerprint(tcx);
+                base.bind_artifacts(std::slice::from_ref(&self.artifact)).unwrap();
+                assert_eq!(base.body_hashes.len(), base.body_local_refs.len());
+                self.base = Some(DeltaAbiFingerprint::from_json_str(&base.to_json_string().unwrap()).unwrap());
+                Compilation::Stop
+            }
+
+            fn after_expansion<'tcx>(&mut self, _: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+                let Some(base) = &self.base else { return Compilation::Continue };
+                self.hit = false;
+                self.miss = None;
+                let files = std::slice::from_ref(&self.source);
+                let sibling = self.source.with_file_name("sibling.rs").canonicalize().unwrap();
+                assert!(self.pruned.lock().unwrap().contains(&sibling));
+                run_after_expansion_fast_delta(
+                    tcx, None, files, Some(&self.pruned), None, &mut self.hit, &mut self.miss,
+                    |tcx, require_unchanged_local_refs| {
+                        assert!(require_unchanged_local_refs);
+                        dispatch_daemon_delta(tcx, &DaemonDeltaRequest {
+                            require_unchanged_local_refs,
+                            preloaded_baseline: Some(base),
+                            pruned_paths: Some(&self.pruned),
+                            read_digests: &self.reads,
+                            changed_files: files,
+                            delta_dir: None,
+                            delta_rlib: Some(&self.artifact),
+                            hotpatch_base: None,
+                            hotpatch_out: None,
+                            live_patch: false,
+                            live_base_prefetch: None,
+                            rlib_prefetch: None,
+                            patch_trace: &PatchTrace::default(),
+                        })
+                    },
+                )
+            }
+        }
+
+        let dir = scratch_dir("field_expect");
+        let source = dir.join("lib.rs");
+        let artifact = dir.join("libfield_expect.rlib");
+        fs::write(&artifact, b"baseline rlib").unwrap();
+        fs::write(dir.join("sibling.rs"), r#"
+            pub struct Host {
+                #[expect(dead_code, reason = "held while running")]
+                guard: i32,
+            }
+            pub fn value() -> i32 { 7 }
+        "#).unwrap();
+        let args = vec![
+            "rustc".into(), "--crate-type=lib".into(), "--crate-name=field_expect".into(),
+            "--edition=2024".into(), "--sysroot".into(), test_rustc_sysroot(),
+            source.to_str().unwrap().into(), "-o".into(), artifact.to_str().unwrap().into(),
+        ];
+        let mut probe = Probe {
+            source, artifact, base: None, pruned: Default::default(), reads: Default::default(),
+            hit: false, miss: None,
+        };
+        let run = |p: &mut Probe, src: &str| {
+            fs::write(&p.source, src).unwrap();
+            let status = rustc_driver::catch_with_exit_code(|| {
+                crate::rustc_compat::run_rustc_driver_with_callbacks(&args, p);
+            });
+            assert_eq!(status, std::process::ExitCode::SUCCESS);
+        };
+        let src = "pub mod sibling; pub fn f() -> i32 { sibling::value() + 1 }";
+        run(&mut probe, src);
+        run(&mut probe, &format!("{src}\n#[allow(dead_code)] fn leaf() -> i32 {{ 0 }}"));
+        assert!(probe.hit, "{:?}", probe.miss);
+        let changed = src.replace("+ 1", "+ 2");
+        run(&mut probe, &changed);
+        assert!(probe.hit, "{:?}", probe.miss);
+        let outputs = [crate::delta_compile::DRIVER_DELTA_OBJ_SUFFIX, crate::delta_compile::DRIVER_DELTA_ROOTS_SUFFIX]
+            .map(|suffix| driver_sidecar_path(&probe.artifact, suffix));
+        let saved = outputs.each_ref().map(|path| fs::read(path).unwrap());
+        run(&mut probe, &src.replace("sibling::value()", "7"));
+        assert!(!probe.hit);
+        assert!(matches!(probe.miss, Some(DeltaFallbackReason::LocalRefsUnverified(_))));
+        run(&mut probe, &format!("{src}\n#[allow(dead_code)] fn leaf() -> i32 {{ sibling::value() }}"));
+        assert!(!probe.hit);
+        assert!(matches!(probe.miss, Some(DeltaFallbackReason::LocalRefsUnverified(_))));
+        probe.base.as_mut().unwrap().body_local_refs.clear();
+        run(&mut probe, &changed);
+        assert!(!probe.hit);
+        assert!(matches!(probe.miss, Some(DeltaFallbackReason::LocalRefsUnverified(_))));
+        assert_eq!(outputs.each_ref().map(|path| fs::read(path).unwrap()), saved);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delta_pruning_respects_cross_file_lints() {
+        let args = ["-D", "unreachable_pub", "-Wmissing_docs"].map(String::from);
+        assert!(plan_speculative_delta(true, &args, None, None).after_expansion_fast_delta);
+        assert!(!plan_speculative_delta(false, &args, None, None).after_expansion_fast_delta);
+
+        let args = ["-D", "dead_code"].map(String::from);
+        assert_eq!(args_deny_pruning_sensitive_lint_for_delta(&args).as_deref(), Some("dead_code"));
+        assert!(!plan_speculative_delta(true, &args, None, None).after_expansion_fast_delta);
+    }
 
     #[test]
     fn artifact_hash_prefetch_hits_unchanged_and_rejects_mutation() {
