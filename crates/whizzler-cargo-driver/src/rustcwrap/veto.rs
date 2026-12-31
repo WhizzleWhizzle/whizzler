@@ -219,8 +219,8 @@ fn classify_whizzler_backend_message(msg: &str) -> Option<&'static str> {
         || msg.starts_with("wz-patcher:")
         || msg.starts_with("WZIR decode failed:")
         || msg.starts_with("WZIR ")
-        || msg.starts_with("ThinLTO encode failed:")
-        || msg.starts_with("ThinLTO plan failed:");
+        || msg.starts_with("ThinLTO ")
+        || msg.starts_with("FatLTO ");
     if !is_backend_prefix {
         return None;
     }
@@ -362,6 +362,20 @@ error: internal compiler error: codegen"#;
             backend_failure_with_policy(Some(101), false, phi_plain, FallbackPolicy::Llvm),
             Some(REASON_BACKEND_ERROR)
         );
+        let thin_lto_codegen = b"error: ThinLTO codegen failed for `monstertruck_geometry.cgu.01`: wz-x86_64 regalloc failed\n";
+        let fat_lto_failed = b"error: FatLTO failed: wz-ir verification failed\n";
+        for lto_diag in [thin_lto_codegen.as_slice(), fat_lto_failed.as_slice()] {
+            assert_eq!(
+                backend_failure_with_policy(Some(101), false, lto_diag, FallbackPolicy::Default),
+                None,
+                "default policy must not auto-fallback on LTO backend error",
+            );
+            assert_eq!(
+                backend_failure_with_policy(Some(101), false, lto_diag, FallbackPolicy::Llvm),
+                Some(REASON_BACKEND_ERROR),
+                "WHIZZLER_FALLBACK=llvm must classify ThinLTO/FatLTO backend errors",
+            );
+        }
         assert_eq!(
             backend_failure_with_policy(Some(1), false, intrinsic_plain, FallbackPolicy::Llvm),
             Some(REASON_UNSUPPORTED_INTRINSIC)
