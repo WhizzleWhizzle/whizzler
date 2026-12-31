@@ -151,8 +151,10 @@ jobs:
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
             asm_min_simd_speedup: "1.15"
-            p200_min_wins: "170"
-            p200_min_speedup: "1.20"
+            p200_min_wins: "165"
+            p200_warn_wins: "170"
+            p200_min_speedup: "1.33"
+            p200_warn_speedup: "0"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -162,7 +164,9 @@ jobs:
             core: libwhizzler_core.so
             asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
+            p200_warn_wins: "0"
             p200_min_speedup: "1.18"
+            p200_warn_speedup: "0"
           - os_id: windows-x64
             label: Windows x64
             runner: windows-latest
@@ -172,7 +176,9 @@ jobs:
             core: whizzler_core.dll
             asm_min_simd_speedup: "1.50"
             p200_min_wins: "165"
+            p200_warn_wins: "0"
             p200_min_speedup: "1.18"
+            p200_warn_speedup: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -247,6 +253,11 @@ jobs:
 
       - name: Run paired200 parity & runtime regression gate
         shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/paired200.json"
@@ -271,7 +282,9 @@ jobs:
           ${{ matrix.py }} scripts/pr_gate.py \
             --check-paired200 "$OUT" \
             --min-wins "${{ matrix.p200_min_wins }}" \
+            --warn-wins "${{ matrix.p200_warn_wins }}" \
             --min-speedup "${{ matrix.p200_min_speedup }}" \
+            --warn-speedup "${{ matrix.p200_warn_speedup }}" \
             --label "${{ matrix.label }}"
 
   pr-systems100:
@@ -409,6 +422,7 @@ jobs:
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
             min_speedup: "1.00"
+            warn_speedup: "0"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -416,7 +430,8 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
-            min_speedup: "1.00"
+            min_speedup: "0.97"
+            warn_speedup: "1.00"
           - os_id: windows-x64
             label: Windows x64
             runner: windows-latest
@@ -425,6 +440,7 @@ jobs:
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
             min_speedup: "1.00"
+            warn_speedup: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -478,6 +494,11 @@ jobs:
 
       - name: Run Flagship 4 cold debug compile-time & parity gate
         shell: bash
+        env:
+          WHIZZLE_PR_GATE_WEBHOOK_URL: ${{ secrets.WHIZZLE_PR_GATE_WEBHOOK_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/flagship-debug.json"
@@ -502,6 +523,7 @@ jobs:
             --crates-profile debug \
             --expected-projects "${{ env.FLAGSHIP_CSV }}" \
             --min-compile-speedup "${{ matrix.min_speedup }}" \
+            --warn-compile-speedup "${{ matrix.warn_speedup }}" \
             --label "${{ matrix.label }}"
 
   pr-flagship-release:

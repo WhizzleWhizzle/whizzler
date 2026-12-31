@@ -582,7 +582,7 @@ mod tests {
         assert!(changes().is_empty());
         for value in [11, 222] {
             fs::write(&src, format!("pub fn size() -> u32 {{ {value} }}")).unwrap();
-            assert_eq!(changes(), [src.clone()]);
+            assert_eq!(changes(), std::slice::from_ref(&src));
             note_served_unit(&facts, served(true));
             assert_eq!(Recipe::read(&recipe).unwrap().base_stamps, baseline);
         }

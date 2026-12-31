@@ -146,7 +146,7 @@ pub fn fast_deps_skip_eligible_unit(
     {
         return false;
     }
-    if !line.opt_level().is_none_or(|o| o == "0")
+    if line.opt_level().is_some_and(|o| o != "0")
         || base.text("WHIZZLER_OPT_LEVEL").is_some_and(|v| !matches!(v.trim(), "" | "0"))
     {
         return false;

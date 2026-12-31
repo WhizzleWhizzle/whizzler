@@ -81,17 +81,18 @@ fn trim_trailing_sep(given: &str) -> &str {
 fn spellings(given: &str) -> Vec<String> {
     let trimmed = trim_trailing_sep(given);
     let mut forms = vec![trimmed.to_string()];
-    if let Some(canon) = std::fs::canonicalize(trimmed).ok().and_then(|p| p.to_str().map(str::to_string)) {
-        if !forms.contains(&canon) {
-            forms.push(canon.clone());
-        }
-        #[cfg(windows)]
-        if !canon.starts_with(r"\\?\UNC\")
-            && let Some(plain) = canon.strip_prefix(r"\\?\")
-            && !forms.iter().any(|f| f == plain)
-        {
-            forms.push(plain.to_string());
-        }
+    let Some(canon) = std::fs::canonicalize(trimmed).ok().and_then(|p| p.to_str().map(str::to_string)) else {
+        return forms;
+    };
+    if !forms.contains(&canon) {
+        forms.push(canon.clone());
+    }
+    #[cfg(windows)]
+    if !canon.starts_with(r"\\?\UNC\")
+        && let Some(plain) = canon.strip_prefix(r"\\?\")
+        && !forms.iter().any(|f| f == plain)
+    {
+        forms.push(plain.to_string());
     }
     forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
     forms
