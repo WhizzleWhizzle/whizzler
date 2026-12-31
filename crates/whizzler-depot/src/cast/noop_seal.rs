@@ -16,7 +16,7 @@ use crate::hexkey::HexKey;
 use crate::layout::Depot;
 
 use super::codec::{artifact_rel_is_safe, CastRecord, SeenInput, SeenPrint};
-use super::gitdir::tracked_paths;
+use super::gitdir::{empty_gitlink, tracked_entries, tracked_paths};
 use super::inputs::{
     env_inputs, frozen_prefixes, gather_check_outputs_and_env, gather_seen_with_seeds, print_of, seen_path,
     SeenScope, StatSeed,
@@ -57,6 +57,7 @@ pub(super) fn target_dir_from_words(cargo_words: &[OsString]) -> Option<OsString
 /// files (negative watches), and symlinks are strictly verified on no-op seal hits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum SealedWatch {
+    EmptyGitlink { path: String },
     Dir { path: String, key: HexKey },
     Missing { path: String },
     Link { path: String, target: String },
@@ -108,6 +109,7 @@ impl NoopSeal {
             .watches
             .iter()
             .map(|w| match w {
+                SealedWatch::EmptyGitlink { path } => serde_json::json!(["gitlink", path]),
                 SealedWatch::Dir { path, key } => serde_json::json!(["dir", path, key.as_str()]),
                 SealedWatch::Missing { path } => serde_json::json!(["missing", path]),
                 SealedWatch::Link { path, target } => serde_json::json!(["link", path, target]),
@@ -167,6 +169,7 @@ impl NoopSeal {
             let kind = row.get(0)?.as_str()?;
             let path = row.get(1)?.as_str()?.to_string();
             match kind {
+                "gitlink" => watches.push(SealedWatch::EmptyGitlink { path }),
                 "dir" => watches.push(SealedWatch::Dir {
                     path,
                     key: HexKey::parse(row.get(2)?.as_str()?)?,
@@ -272,6 +275,7 @@ impl SealInputs {
             hash.field(key.as_ref().map_or("", HexKey::as_str));
         }
         let mut watches: Vec<_> = self.watches.iter().map(|watch| match watch {
+            SealedWatch::EmptyGitlink { path } => (path, "gitlink", ""),
             SealedWatch::Dir { path, key } => (path, "dir", key.as_str()),
             SealedWatch::Missing { path } => (path, "missing", ""),
             SealedWatch::Link { path, target } => (path, "link", target.as_str()),
@@ -372,7 +376,7 @@ fn write_noop_seal_strict<'a>(
         return fail_closed();
     }
 
-    let Some(tracked) = tracked_paths(checkout_top) else {
+    let Some(tracked) = tracked_entries(checkout_top) else {
         return fail_closed();
     };
     if tracked.len() > NOOP_SEAL_MAX_TRACKED_FILES {
@@ -380,8 +384,15 @@ fn write_noop_seal_strict<'a>(
     }
 
     let seen_digest = extra.digest();
-    for rel in tracked {
+    for (rel, gitlink) in tracked {
         let abs = checkout_top.join(rel);
+        if gitlink {
+            let Some(path) = abs.to_str().filter(|_| empty_gitlink(&abs)) else {
+                return fail_closed();
+            };
+            extra.watches.push(SealedWatch::EmptyGitlink { path: path.to_owned() });
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&abs) else {
             return fail_closed();
         };
@@ -900,6 +911,11 @@ pub(super) fn verify_noop_seal(plan: &CastPlan) -> Option<usize> {
     })?;
     for watch in &seal.watches {
         match watch {
+            SealedWatch::EmptyGitlink { path } => {
+                if !empty_gitlink(Path::new(path)) {
+                    return None;
+                }
+            }
             SealedWatch::Dir { path, key } => {
                 if print_of(Path::new(path), &plan.yard, &plan.checkout_top).ok() != Some(SeenPrint::Dir(*key)) {
                     return None;
@@ -1185,6 +1201,9 @@ fn write_check_seal(plan: &CastPlan, capture: Option<(&[u8], SystemTime, SystemT
         done,
     ).then_some(())
 }
+
+#[cfg(test)]
+mod gitlink_tests;
 
 #[cfg(test)]
 mod tests {

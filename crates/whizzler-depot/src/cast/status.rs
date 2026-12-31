@@ -4,9 +4,9 @@
 
 use std::path::Path;
 
-use super::gitdir::git_output;
+use super::gitdir::{empty_gitlink, git_output, tracked_entries};
 
-const STATUS_ARGS: [&str; 5] = ["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames"];
+const STATUS_ARGS: [&str; 6] = ["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--no-renames", "--ignore-submodules=none"];
 
 /// Outcome of parsing `git status --porcelain=v2 -z --untracked-files=normal --no-renames`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +52,10 @@ pub(crate) fn porcelain_status(output: &[u8], yard_rel: Option<&str>) -> Worktre
         }
         if let Some(rest) = record.strip_prefix(b"1 ") {
             // Ordinary changed entry: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` (7 spaces before path).
+            // A changed gitlink cannot be represented by an ordinary dirty file seed.
+            if rest.split(|&b| b == b' ').skip(2).take(3).any(|mode| mode == b"160000") {
+                return WorktreeStatus::Dirty(None);
+            }
             if let Some(path) = nth_space_tail(rest, 7).and_then(|b| std::str::from_utf8(b).ok()) {
                 dirty.push(path.to_string());
             } else {
@@ -118,6 +122,11 @@ pub(crate) fn porcelain_clean(output: &[u8], yard_rel: Option<&str>) -> bool {
 /// `Dirty(None)`, or `None` when `git` fails.
 pub(crate) fn tree_status(checkout_top: &Path, yard: &Path) -> Option<WorktreeStatus> {
     let out = git_output(checkout_top, &STATUS_ARGS)?;
+    // Git can report a populated submodule as clean. Match the fast index
+    // check even when the submodule is at the expected commit.
+    if tracked_entries(checkout_top)?.iter().any(|(path, gitlink)| *gitlink && !empty_gitlink(&checkout_top.join(path))) {
+        return Some(WorktreeStatus::Dirty(None));
+    }
     let yard_rel = yard.strip_prefix(checkout_top).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
     let yard_rel = yard_rel.filter(|r| !r.is_empty());
     Some(porcelain_status(&out, yard_rel.as_deref()))
