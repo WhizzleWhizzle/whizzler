@@ -477,6 +477,7 @@ pub(super) fn fold_word_byte_cmps(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
+    merged_blocks: &mut bool,
 ) -> bool {
     if func.blocks.is_empty() {
         return false;
@@ -641,6 +642,7 @@ pub(super) fn fold_word_byte_cmps(
         func.recompute_cfg();
         *shared_cfg = None;
         *shared_dom = None;
+        *merged_blocks = true;
     }
     changed
 }

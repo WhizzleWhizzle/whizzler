@@ -553,6 +553,7 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
     func: &mut Function,
     shared_cfg: &mut Option<CfgInfo>,
     shared_dom: &mut Option<DomTree>,
+    merged_blocks: &mut bool,
 ) -> bool {
     let has_guard_br = (0..func.blocks.len()).any(|bi| {
         let last = func.blocks[bi].last_inst;
@@ -577,7 +578,7 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
         let mut early = super::range_prove::prove_dominated_unsigned_relations(
             func, shared_cfg, shared_dom,
         );
-        early |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom);
+        early |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom, merged_blocks);
         return early;
     }
 
@@ -694,7 +695,7 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
         let mut early = super::range_prove::prove_dominated_unsigned_relations(
             func, shared_cfg, shared_dom,
         );
-        early |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom);
+        early |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom, merged_blocks);
         return early;
     }
 
@@ -880,7 +881,7 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
         changed = true;
     }
     changed |= super::range_prove::prove_dominated_unsigned_relations(func, shared_cfg, shared_dom);
-    changed |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom);
+    changed |= super::byte_cmp_fold::fold_word_byte_cmps(func, shared_cfg, shared_dom, merged_blocks);
     changed
 }
 

@@ -491,14 +491,14 @@ impl FunctionPass for CfgSimplifyPass {
                     round_changed = true;
                 }
 
+                let mut merged_blocks = false;
                 if !heavy_cfg_mutated && flags.has_non_const_branch
                     && (fold_dominated_branch_conds(func, &mut shared_cfg, &mut shared_dom, &mut shared_val_uses)
-                        | assume::fold_dominated_const_range_icmps(func, &mut shared_cfg, &mut shared_dom))
+                        | assume::fold_dominated_const_range_icmps(func, &mut shared_cfg, &mut shared_dom, &mut merged_blocks))
                 {
                     shared_val_uses.invalidate();
-                    cfg_dirty |= shared_cfg.is_none(); needs_prune |= shared_cfg.is_none();
-                    cfg_shape_changed |= shared_cfg.is_none();
-                    (flags_dirty, round_changed) = (true, true);
+                    cfg_dirty |= merged_blocks; needs_prune |= merged_blocks; cfg_shape_changed |= merged_blocks;
+                    heavy_cfg_mutated |= merged_blocks; (flags_dirty, round_changed) = (true, true);
                 }
             }
 
