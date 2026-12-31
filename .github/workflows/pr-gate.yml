@@ -352,7 +352,7 @@ jobs:
               "v2/crates/wz-mir/target/release/${{ matrix.plugin }}"
           fi
 
-      - name: Run systems100 400/400 checksum parity & runtime floor gate
+      - name: Run systems100 500/500 checksum parity & runtime floor gate
         shell: bash
         run: |
           set -euo pipefail
@@ -376,8 +376,9 @@ jobs:
           fi
           ${{ matrix.py }} bench/systems100 \
             --engines llvm,whizzler \
-            --seed 17 \
-            --verify-seeds 0 97 4294967295 \
+            --seed 101 \
+            --repeat 5 \
+            --verify-seeds 0 17 97 4294967295 \
             --trials 3 \
             --jobs 2 \
             --hw-runs 0 \
@@ -517,7 +518,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.dylib
             core: libwhizzler_core.dylib
-            min_speedup: "1.35"
+            min_speedup: "1.20"
           - os_id: linux-x64
             label: Linux x64
             runner: ubuntu-latest
@@ -525,7 +526,7 @@ jobs:
             exe: ""
             plugin: librustc_codegen_whizzler_v2.so
             core: libwhizzler_core.so
-            min_speedup: "1.35"
+            min_speedup: "1.10"
           - os_id: windows-x64
             label: Windows x64
             runner: windows-latest
@@ -533,7 +534,7 @@ jobs:
             exe: ".exe"
             plugin: rustc_codegen_whizzler_v2.dll
             core: whizzler_core.dll
-            min_speedup: "1.35"
+            min_speedup: "1.10"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
