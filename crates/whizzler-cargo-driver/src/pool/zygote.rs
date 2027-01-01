@@ -292,7 +292,14 @@ impl Drop for ZygoteBootHandle {
     }
 }
 
-fn zygote_gate_allows(ctx: &Ctx, plan: &BuildPlan, cold: bool, release: bool, allow_in_test: bool) -> bool {
+fn zygote_gate_allows_on(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    cold: bool,
+    release: bool,
+    allow_in_test: bool,
+    is_linux: bool,
+) -> bool {
     if !cfg!(unix) || (cfg!(test) && !allow_in_test) {
         return false;
     }
@@ -302,7 +309,23 @@ fn zygote_gate_allows(ctx: &Ctx, plan: &BuildPlan, cold: bool, release: bool, al
     if ctx.knobs.pool_off || ctx.knobs.zygote_off {
         return false;
     }
-    plan.env.text(names::POOL_COLD).map(str::trim) != Some("0")
+    if plan.env.text(names::POOL_COLD).map(str::trim) == Some("0") {
+        return false;
+    }
+    // Linux cold `-O0` builds default to direct `rustc` (zero cold Zygote boot stall
+    // and lower peak RSS), so only boot a cold Zygote on Linux when explicitly opted in.
+    if is_linux {
+        let forced = wz_runtime::conductor::env_registry::flag_is_on(plan.env.get(names::POOL_COLD))
+            || super::explicit_pool_workers(&plan.env, ctx.knobs.pool_size).is_some();
+        if !forced {
+            return false;
+        }
+    }
+    true
+}
+
+fn zygote_gate_allows(ctx: &Ctx, plan: &BuildPlan, cold: bool, release: bool, allow_in_test: bool) -> bool {
+    zygote_gate_allows_on(ctx, plan, cold, release, allow_in_test, cfg!(target_os = "linux"))
 }
 
 /// Starts an early background `whizzlerd-v2 --zygote` pre-fork wave for cold debug
@@ -849,8 +872,11 @@ mod tests {
         assert!(maybe_start_cold_zygote(&ctx, &plan, &pick, true, false, &cpu).is_none());
         assert!(!zygote_gate_allows(&ctx, &plan, true, false, false));
 
-        // On Unix, cold debug with plugin and GEN_DYLIB passes the gate; on non-Unix it stays off.
-        assert_eq!(zygote_gate_allows(&ctx, &plan, true, false, true), cfg!(unix));
+        // On non-Linux Unix (macOS), cold debug passes by default; on Linux it requires explicit opt-in.
+        assert_eq!(zygote_gate_allows_on(&ctx, &plan, true, false, true, false), cfg!(unix));
+        assert!(!zygote_gate_allows_on(&ctx, &plan, true, false, true, true));
+        let linux_forced = test_plan(&home, plugin.clone(), ConductorEnv::from_text_pairs(&[(names::POOL_COLD, "1")]));
+        assert_eq!(zygote_gate_allows_on(&ctx, &linux_forced, true, false, true, true), cfg!(unix));
         // Non-codegen errand (`whizzler check` strips GEN_DYLIB even when plugin is present) -> None.
         let mut check_plan = test_plan(&home, plugin.clone(), ConductorEnv::default());
         check_plan.env.remove(names::GEN_DYLIB);

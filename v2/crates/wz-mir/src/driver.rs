@@ -1559,12 +1559,11 @@ impl CodegenBackend for WzCodegenBackend {
     fn provide(&self, providers: &mut Providers) {
         let env = self.env();
         install_fast_deps_providers(providers, env.fast_deps);
-        let fast_deps_skip_allowed = env.fast_deps_skip
-            && matches!(env.lto_mode, None | Some(WzLtoMode::Off))
-            && env.pgo_mode == wz_runtime::WzPgoMode::Off;
+        let fast_deps_skip_allowed = env.fast_deps_skip && matches!(env.lto_mode, None | Some(WzLtoMode::Off)) && env.pgo_mode == wz_runtime::WzPgoMode::Off;
         install_fast_deps_skip_providers(providers, fast_deps_skip_allowed);
         install_dev_cutoff_providers(providers, env.dev_early_cutoff);
         crate::parallel_mono::install_providers(providers);
+        crate::early_rmeta::install_providers(providers);
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
@@ -1572,6 +1571,7 @@ impl CodegenBackend for WzCodegenBackend {
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
+        crate::early_rmeta::finish(tcx);
         BACKEND_START_US.store(crate::timings::epoch_micros(), AtomicOrdering::Relaxed);
         *PENDING_DIRECT_DRIVER_BASELINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let raw_cgu_count = tcx.collect_and_partition_mono_items(()).codegen_units.len();

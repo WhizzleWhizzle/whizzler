@@ -172,12 +172,13 @@ pub fn resolve_direct_zthreads(
     if base_env.get(names::CPU_QOS).is_some() || handoff.zthreads.is_none() || handoff.zthreads == Some(1) {
         return handoff.zthreads;
     }
+    if let Some(wide) = super::cold::cold_debug_zthreads_for(base_env, line, host_cpus) {
+        return Some(wide);
+    }
     Some(crate::budget::dynamic_direct_zthreads(active_units, host_cpus))
 }
 
-/// Resolves the `-Zthreads` setting for a pooled `whizzlerd-v2` request so `Lane::Many`
-/// workers stay fixed at `2..=3` threads (matching prewarm) on cold wide bursts instead of
-/// initializing Rayon with 6..10 threads.
+/// Resolves `-Zthreads` for a pooled `whizzlerd-v2` request (`Lane::Many`).
 pub fn resolve_pool_zthreads(
     handoff: &Handoff,
     line: &RustcLine,
@@ -196,7 +197,7 @@ pub fn resolve_pool_zthreads(
     }
     let is_cold = base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some();
     if is_cold {
-        Some(crate::budget::POOL_WIDE_ZTHREADS)
+        Some(super::cold::cold_debug_zthreads_for(base_env, line, super::host_logical_cpus()).unwrap_or(crate::budget::POOL_WIDE_ZTHREADS))
     } else {
         Some(z.clamp(2, 3))
     }
@@ -1744,10 +1745,10 @@ mod tests {
         let h_quiet = handoff("aarch64-apple-darwin", &[("__WHIZZLER_CPU_ZTHREADS", "1")]);
         assert_eq!(resolve_direct_zthreads(&h_quiet, &plain, &quiet, true, 1, 14), Some(1));
 
-        // Cold pool keeps `Lane::Many` workers fixed at 2 threads even when cold handoff says 6.
-        let cold_env = env_of(&[(names::TREE_COLD, "1")]);
-        assert_eq!(resolve_pool_zthreads(&h, &plain, &cold_env, true), Some(2));
-        // Warm pool clamps to 2..=3.
+        let cold_env = env_of(&[(names::TREE_COLD, "1"), (names::SLOT_COUNT, "8")]);
+        let opt_line = read_rustc_line(vec!["--crate-name".into(), "demo".into(), "lib.rs".into(), "-Copt-level=3".into()]).unwrap();
+        assert_eq!(resolve_direct_zthreads(&h, &plain, &cold_env, true, 8, 8), Some(8));
+        assert_eq!(resolve_pool_zthreads(&h, &opt_line, &cold_env, true), Some(2));
         assert_eq!(resolve_pool_zthreads(&h, &plain, &empty, true), Some(3));
 
         // `set_injected_zthreads` deduplicates cleanly and removes when <= 1.

@@ -42,6 +42,7 @@ pub mod debuginfo;
 pub mod delta_compile;
 pub mod dev_cutoff;
 pub mod driver;
+pub(crate) mod early_rmeta;
 pub mod fast_delta;
 pub mod fast_deps;
 pub mod intrinsics;

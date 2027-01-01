@@ -303,15 +303,20 @@ fn host_logical_cpus() -> usize {
 /// Hybrid cold-pool routing decision for cold (`TREE_COLD` or `TREE_FRESH`) builds:
 /// - Respects explicit `WHIZZLER_POOL_COLD=0` (skip pool) and `WHIZZLER_POOL_COLD=1` /
 ///   `WHIZZLER_POOL_SIZE` / `WHIZZLER_POOL_WORKERS` (use pool).
+/// - On Linux, cold `-O0` debug builds bypass the cold pool by default so direct `rustc`
+///   runs immediately without cold Zygote boot latency, berth caps, or resident RAM growth
+///   (while warm edits keep the pool and Linux dev-tier `opt-level != 0` stays pooled).
 /// - Cold release/optimized units (`opt-level != 0`) bypass the pool for direct `rustc`
 ///   with dynamic `-Zthreads`.
-/// - Cold debug/dev wide bursts (`active_units > 2`) route into the `Wide` cold pool
-///   (workers fixed at 2 threads) to eliminate repeated `rustc` spawn + dylib init.
-/// - Cold debug/dev solo/pair tails (`active_units <= 2`): heavy crates (`extern_count >= 4`
-///   or bin/proc-macro with deps) bypass the 2-thread pool for wide direct `-Zthreads=8..10`
-///   (`active == 1`) / `6` (`active == 2`), while tiny leaf crates (`extern_count < 4`, e.g.
-///   `bitflags`) reuse the warm pool.
-fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_units: usize) -> bool {
+/// - On non-Linux hosts (e.g. macOS where `dyld` spawn overhead is larger), cold debug
+///   wide bursts (`active_units >= 5`) route into the cold pool while narrow necks/tails
+///   (`active_units <= 4`, `extern >= 2` or bin/proc-macro) run direct `rustc`.
+fn should_skip_pool_for_cold_on(
+    base_env: &ConductorEnv,
+    line: &RustcLine,
+    active_units: usize,
+    is_linux: bool,
+) -> bool {
     let is_cold = base_env.get(names::TREE_COLD).is_some() || base_env.get(names::TREE_FRESH).is_some();
     if !is_cold {
         return false;
@@ -326,8 +331,12 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
     {
         return false;
     }
+    let opt_is_zero = line.opt_level().is_none_or(|o| o == "0");
+    if is_linux && opt_is_zero {
+        return true;
+    }
     let is_dev_tier = matches!(base_env.text(names::GEN_TIER), Some("dev" | "test"));
-    if !is_dev_tier && line.opt_level().is_some_and(|o| o != "0") {
+    if !is_dev_tier && !opt_is_zero {
         return true;
     }
     if active_units >= COLD_WIDE_BURST_MIN_ACTIVE || line.has_unstable("threads") {
@@ -336,6 +345,10 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
     let extern_count = line.externs.len();
     extern_count >= COLD_TAIL_DIRECT_MIN_EXTERNS
         || ((line.yields_exe() || line.makes_macro_lib()) && extern_count > 0)
+}
+
+fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_units: usize) -> bool {
+    should_skip_pool_for_cold_on(base_env, line, active_units, cfg!(target_os = "linux"))
 }
 
 /// Publish the metadata identity before Cargo can launch a consumer. The
@@ -475,7 +488,7 @@ fn run_attempt(
         active_units,
         host_logical_cpus(),
     ) {
-        set_injected_zthreads(&mut direct_flags, wide_threads.unwrap_or(direct_z));
+        set_injected_zthreads(&mut direct_flags, wide_threads.map_or(direct_z, |w| w.max(direct_z)));
     }
     if job.plugin_unit
         && job.programs.len() == 1
@@ -1518,23 +1531,29 @@ mod tests {
         assert!(!should_skip_pool_for_cold(&warm, &heavy_tail, 1));
         assert!(!should_skip_pool_for_cold(&warm, &release_unit, 1));
 
-        // Cold debug builds: wide bursts (`active >= 5`) route to the hybrid cold pool.
+        // Cold debug builds on non-Linux hosts: wide bursts (`active >= 5`) route to the hybrid cold pool.
         let cold = ConductorEnv::seeded_with([(names::TREE_COLD.into(), "1".into())]);
-        assert!(!should_skip_pool_for_cold(&cold, &heavy_tail, 5));
-        assert!(!should_skip_pool_for_cold(&cold, &heavy_tail, 12));
-        assert!(!should_skip_pool_for_cold(&cold, &bin_with_dep, 5));
+        assert!(!should_skip_pool_for_cold_on(&cold, &heavy_tail, 5, false));
+        assert!(!should_skip_pool_for_cold_on(&cold, &heavy_tail, 12, false));
+        assert!(!should_skip_pool_for_cold_on(&cold, &bin_with_dep, 5, false));
+
+        // Cold debug builds on Linux bypass the cold pool by default for `-O0` units
+        // (avoiding cold Zygote stall & berth caps) while honoring explicit overrides.
+        assert!(should_skip_pool_for_cold_on(&cold, &heavy_tail, 8, true));
+        assert!(should_skip_pool_for_cold_on(&cold, &tiny_leaf, 8, true));
+        assert!(should_skip_pool_for_cold_on(&cold, &bin_with_dep, 8, true));
 
         // Cold debug narrow neck & tails (`active <= 4`): heavy crates (`extern >= 2`) bypass
-        // the 2-thread pool for wide direct `-Zthreads=4..8`.
-        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 1));
-        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 2));
-        assert!(should_skip_pool_for_cold(&cold, &heavy_tail, 4));
-        assert!(should_skip_pool_for_cold(&cold, &bin_with_dep, 1));
+        // the pool for wide direct `-Zthreads`.
+        assert!(should_skip_pool_for_cold_on(&cold, &heavy_tail, 1, false));
+        assert!(should_skip_pool_for_cold_on(&cold, &heavy_tail, 2, false));
+        assert!(should_skip_pool_for_cold_on(&cold, &heavy_tail, 4, false));
+        assert!(should_skip_pool_for_cold_on(&cold, &bin_with_dep, 1, false));
 
-        // Cold debug tiny leaf crates (`extern_count < 2`, e.g. `bitflags`) reuse the warm pool.
-        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 1));
-        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 2));
-        assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 4));
+        // Cold debug tiny leaf crates (`extern_count < 2`, e.g. `bitflags`) reuse the warm pool on non-Linux.
+        assert!(!should_skip_pool_for_cold_on(&cold, &tiny_leaf, 1, false));
+        assert!(!should_skip_pool_for_cold_on(&cold, &tiny_leaf, 2, false));
+        assert!(!should_skip_pool_for_cold_on(&cold, &tiny_leaf, 4, false));
 
         // Dev-tier `[profile.dev.package.*] opt-level = 3` crates stay in the live Zygote pool
         // (`mimalloc` + warm `RmetaCache`/mono cache), while release/unknown-tier opt units skip it.
@@ -1542,16 +1561,17 @@ mod tests {
             (names::TREE_COLD.into(), "1".into()),
             (names::GEN_TIER.into(), "dev".into()),
         ]);
-        assert!(!should_skip_pool_for_cold(&cold_dev, &release_unit, 8));
-        assert!(should_skip_pool_for_cold(&cold, &release_unit, 8));
-        assert!(should_skip_pool_for_cold(&cold, &release_unit, 1));
+        assert!(!should_skip_pool_for_cold_on(&cold_dev, &release_unit, 8, false));
+        assert!(!should_skip_pool_for_cold_on(&cold_dev, &release_unit, 8, true));
+        assert!(should_skip_pool_for_cold_on(&cold, &release_unit, 8, false));
+        assert!(should_skip_pool_for_cold_on(&cold, &release_unit, 1, false));
 
         // Tail units with user-pinned `-Zthreads=N` cannot boost threads via direct `rustc`,
-        // so they stay in the warm Zygote pool instead of paying cold `rustc` startup.
+        // so they stay in the warm Zygote pool on non-Linux hosts instead of paying cold `rustc` startup.
         let pinned_tail = line(
             "--crate-name nsh_cli src/main.rs --crate-type bin -Zthreads=3 --extern a=a.rlib --extern b=b.rlib",
         );
-        assert!(!should_skip_pool_for_cold(&cold_dev, &pinned_tail, 1));
+        assert!(!should_skip_pool_for_cold_on(&cold_dev, &pinned_tail, 1, false));
 
         // Explicit `WHIZZLER_POOL_COLD=0` disables cold pooling even for wide bursts & tiny leaves.
         let cold_opt_out = ConductorEnv::seeded_with([
