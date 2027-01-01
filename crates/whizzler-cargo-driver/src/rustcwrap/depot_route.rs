@@ -14,7 +14,7 @@ use crate::envplan::names;
 use crate::keys::flagfiles::{files_in_value, option_value, takes_value};
 use crate::keys::{unit_ident, variant_key, write_keylog, Keyer, UNIT_TAG};
 use crate::rustcwrap::depinfo::{escape_env_value, read_depinfo, TEMPLATE_MARK};
-use crate::rustcwrap::wzid::{artifact_identity, read_wzid, WzidStamp};
+use crate::rustcwrap::wzid::{artifact_identity, read_wzid, PendingLinkUnit, WzidStamp};
 use crate::rustcwrap::UnitJob;
 use crate::seams::RunDirLayout;
 use crate::toolfacts::cargo_layout::canonical_clean;
@@ -400,8 +400,46 @@ pub(super) fn is_rlib_or_rmeta(path: &Path) -> bool {
 /// Resolves an `--extern` artifact's identity. For an `.rlib` whose valid `.wzid` came
 /// from async shelving without `iface`, inherits `iface` from the sibling `.rmeta.wzid`
 /// only when both `.wzid` stamps match disk and share the exact same complete `unit` ID.
+/// When Cargo pipelining recorded a deferred `pending` link-unit recipe because an
+/// upstream `.rmeta` finished later, resolves it recursively once all upstream IDs complete.
 pub(super) fn extern_record(abs: &Path, probe_rmeta_iface: bool) -> Option<WzidStamp> {
+    extern_record_depth(abs, probe_rmeta_iface, 0)
+}
+
+fn extern_record_depth(abs: &Path, probe_rmeta_iface: bool, depth: usize) -> Option<WzidStamp> {
     let mut id = read_wzid(abs)?;
+    if !id.complete
+        && depth < 32
+        && let Some(pending) = id.pending.clone()
+    {
+        let mut dep_units = Vec::with_capacity(pending.deps.len());
+        let mut all_complete = true;
+        for (name, leaf, dep_path) in &pending.deps {
+            let Some(dep_id) = extern_record_depth(dep_path, pending.probe_rmeta_iface, depth + 1) else {
+                all_complete = false;
+                break;
+            };
+            if !dep_id.complete {
+                all_complete = false;
+                break;
+            }
+            let Some(dep_unit) = dep_id.unit else {
+                all_complete = false;
+                break;
+            };
+            dep_units.push((
+                name.as_str(),
+                leaf.as_str(),
+                dep_unit,
+                dep_id.iface.is_some().then_some(dep_id.sha),
+            ));
+        }
+        if all_complete {
+            id.unit = Some(finish_link_unit(&pending.base, &dep_units));
+            id.complete = true;
+            id.pending = None;
+        }
+    }
     if probe_rmeta_iface
         && id.iface.is_none()
         && id.complete
@@ -409,7 +447,7 @@ pub(super) fn extern_record(abs: &Path, probe_rmeta_iface: bool) -> Option<WzidS
         && abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
     {
         let sibling_rmeta = abs.with_extension("rmeta");
-        if let Some(rmeta_id) = read_wzid(&sibling_rmeta)
+        if let Some(rmeta_id) = extern_record_depth(&sibling_rmeta, true, depth + 1)
             && rmeta_id.complete
             && rmeta_id.unit == Some(unit)
             && rmeta_id.iface.is_some()
@@ -702,11 +740,31 @@ impl VariantFacts {
     }
 }
 
+fn is_relocated_env_dep(name: &str) -> bool {
+    matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
+}
+
 /// Reads the inputs and env-deps of a compile from its (unmodified) dep-info.
 pub fn gather_variant(job: &UnitJob<'_>, depinfo: &str, started: Option<SystemTime>) -> Result<VariantFacts, String> {
     let t = &job.relocation.templates;
     let info = read_depinfo(depinfo);
-    let mut facts = VariantFacts { settled: true, env: info.env_deps, ..VariantFacts::default() };
+    let env = info
+        .env_deps
+        .into_iter()
+        .map(|(name, recorded)| {
+            if job.relocation.relocated
+                && is_relocated_env_dep(&name)
+                && let Some(rec) = &recorded
+                && let Some(raw) = job.base_env.get(&name).and_then(|v| v.to_str())
+                && escape_env_value(raw) == *rec
+            {
+                (name, Some(escape_env_value(&t.apply(raw))))
+            } else {
+                (name, recorded)
+            }
+        })
+        .collect();
+    let mut facts = VariantFacts { settled: true, env, ..VariantFacts::default() };
     for input in info.inputs {
         if input.contains(TEMPLATE_MARK) {
             return Err(format!("the input {input} cannot be templated"));
@@ -738,7 +796,14 @@ fn variant_matches(job: &UnitJob<'_>, record: &UnitRecord) -> bool {
         }
     }
     record.env.iter().all(|(name, recorded)| {
-        let now = job.base_env.get(name).map(|v| escape_env_value(&v.to_string_lossy()));
+        let now = job.base_env.get(name).map(|v| {
+            let text = v.to_string_lossy();
+            if job.relocation.relocated && is_relocated_env_dep(name) {
+                escape_env_value(&t.apply(&text))
+            } else {
+                escape_env_value(&text)
+            }
+        });
         &now == recorded
     })
 }
@@ -992,21 +1057,50 @@ pub fn unit_identity(key: &UnitKey, variant: &VariantFacts) -> HexKey {
     unit_ident(&key.primary, &variant.key())
 }
 
+fn finish_link_unit(base: &HexKey, dep_units: &[(&str, &str, HexKey, Option<HexKey>)]) -> HexKey {
+    let mut keyer = Keyer::new("whizzler-link-unit-v1", false);
+    keyer.field("base-unit", base.as_str());
+    for &(name, leaf, unit, sha) in dep_units {
+        keyer.field("extern", name);
+        keyer.field("extern-leaf", leaf);
+        keyer.field("extern-unit", unit.as_str());
+        if let Some(sha) = sha {
+            keyer.field("extern-sha", sha.as_str());
+        }
+    }
+    keyer.finish().0
+}
+
 /// Resolves the transitive `(unit_id, complete)` identity written into `<output>.wzid`
 /// for downstream linking crates.
 ///
 /// Content-only and interface-only keys omit upstream link identities. Fold
 /// every such dependency back in here, failing closed on provisional IDs.
 pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey) -> (Option<HexKey>, bool) {
+    let (unit, complete, _) = resolve_link_unit_or_pending(job, key, variant_key);
+    (unit, complete)
+}
+
+/// Like [`resolve_link_unit`], additionally returning a [`PendingLinkUnit`] recipe when
+/// a pipelined upstream `.rmeta` dependency is still provisional (`complete == false`)
+/// so downstream linking units can resolve the identical `whizzler-link-unit-v1` ID once
+/// Cargo waits for every upstream `.rlib` to finish.
+pub fn resolve_link_unit_or_pending(
+    job: &UnitJob<'_>,
+    key: &UnitKey,
+    variant_key: &HexKey,
+) -> (Option<HexKey>, bool, Option<PendingLinkUnit>) {
     if !key.complete {
-        return (None, false);
+        return (None, false, None);
     }
     let base = unit_ident(&key.primary, variant_key);
     if job.line.links_artifact() {
-        return (Some(base), true);
+        return (Some(base), true, None);
     }
     let dev_cutoff = dev_cutoff_keying_eligible(job);
-    let mut dep_units = Vec::new();
+    let mut dep_units: Vec<(&str, String, HexKey, Option<HexKey>)> = Vec::new();
+    let mut all_deps: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut any_incomplete = false;
     for (name, path) in &job.line.externs {
         let Some(path) = path else { continue };
         let abs = job.cwd.join(path);
@@ -1014,33 +1108,41 @@ pub fn resolve_link_unit(job: &UnitJob<'_>, key: &UnitKey, variant_key: &HexKey)
         if !is_rmeta && !dev_cutoff {
             continue;
         }
+        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+        all_deps.push((name.clone(), leaf.clone(), abs.clone()));
+        if any_incomplete {
+            continue;
+        }
         let Some(id) = extern_record(&abs, dev_cutoff) else {
-            return (None, false);
+            any_incomplete = true;
+            continue;
         };
         if !id.complete {
-            return (None, false);
+            any_incomplete = true;
+            continue;
         }
         let Some(unit) = id.unit else {
-            return (None, false);
+            any_incomplete = true;
+            continue;
         };
-        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
         dep_units.push((name.as_str(), leaf, unit, id.iface.is_some().then_some(id.sha)));
     }
+    if any_incomplete {
+        let pending = (!all_deps.is_empty()).then_some(PendingLinkUnit {
+            base,
+            probe_rmeta_iface: dev_cutoff,
+            deps: all_deps,
+        });
+        return (None, false, pending);
+    }
     if dep_units.is_empty() {
-        return (Some(base), true);
+        return (Some(base), true, None);
     }
-    let mut keyer = Keyer::new("whizzler-link-unit-v1", false);
-    keyer.field("base-unit", base.as_str());
-    for (name, leaf, unit, sha) in dep_units {
-        keyer.field("extern", name);
-        keyer.field("extern-leaf", &leaf);
-        keyer.field("extern-unit", unit.as_str());
-        if let Some(sha) = sha {
-            keyer.field("extern-sha", sha.as_str());
-        }
-    }
-    let (link_unit, _) = keyer.finish();
-    (Some(link_unit), true)
+    let refs: Vec<(&str, &str, HexKey, Option<HexKey>)> = dep_units
+        .iter()
+        .map(|(n, l, u, s)| (*n, l.as_str(), *u, *s))
+        .collect();
+    (Some(finish_link_unit(&base, &refs)), true, None)
 }
 
 #[cfg(test)]
@@ -1279,6 +1381,74 @@ mod tests {
         assert_ne!(key_of(&depinfo("a")), base, "source content");
     }
 
+    #[test]
+    fn relocated_out_dir_env_dep_matches_across_worktrees() {
+        let bench_a = UnitBench::new("l2-reloc-a");
+        let bench_b = UnitBench::new("l2-reloc-longer-worktree-b");
+        let run_reloc = |bench: &UnitBench, f: &mut dyn FnMut(&UnitJob<'_>) -> bool| -> bool {
+            let handoff = read_handoff(&ConductorEnv::seeded_with([
+                ("__WHIZZLER_GEN_ENGINE".into(), "llvm".into()),
+                ("__WHIZZLER_TREE_REMAP".into(), "1".into()),
+            ]))
+            .unwrap();
+            let line = read_rustc_line(bench.words.clone()).unwrap();
+            let env = ConductorEnv::seeded_with(bench.env.iter().map(|(k, v)| (k.into(), v.into())));
+            let out_dir = bench.dir.join("build/x-1/out");
+            let roots = crate::rustcwrap::remap::UnitRoots {
+                tree_top: Some(bench.dir.clone()),
+                yard: Some(bench.dir.clone()),
+                out_dir: Some(out_dir),
+                cargo_home: None,
+                sysroot: None,
+            };
+            let relocation = crate::rustcwrap::remap::plan_relocation(&handoff, &line, &env, &roots);
+            assert!(relocation.relocated);
+            let programs = [PathBuf::from("/nonexistent-wz/rustc")];
+            let job = UnitJob {
+                handoff: &handoff,
+                line: &line,
+                programs: &programs,
+                cwd: bench.dir.clone(),
+                base_env: &env,
+                dress: bench.dress.clone(),
+                relocation,
+                krate: "x".into(),
+                engine: bench.engine.clone(),
+                rustc_id: bench.rustc_id.clone(),
+                target: "aarch64-apple-darwin".into(),
+                plugin_unit: false,
+            };
+            f(&job)
+        };
+        let out_a = bench_a.dir.join("build/x-1/out");
+        let dep_a = format!(
+            "out/x.d: src/lib.rs\n\nsrc/lib.rs:\n\n# env-dep:OUT_DIR={}\n",
+            escape_env_value(out_a.to_str().unwrap())
+        );
+        let mut recorded: Option<VariantFacts> = None;
+        run_reloc(&bench_a, &mut |job| {
+            recorded = Some(gather_variant(job, &dep_a, None).unwrap());
+            true
+        });
+        let variant_a = recorded.unwrap();
+        let record = UnitRecord {
+            label: "x".into(),
+            created_secs: 0,
+            compile_ms: 1,
+            inputs: variant_a.inputs,
+            env: variant_a.env,
+            outputs: Vec::new(),
+            depinfo: None,
+            stderr: whizzler_depot::Payload::Empty,
+            stdout: whizzler_depot::Payload::Empty,
+        };
+        assert!(
+            run_reloc(&bench_b, &mut |job| variant_matches(job, &record)),
+            "relocated OUT_DIR env-dep must match in another worktree: {:?}",
+            record.env
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn digest_file_memoized_persists_in_session_dir_and_invalidates_on_change() {
@@ -1476,6 +1646,46 @@ mod tests {
 
         crate::rustcwrap::wzid::write_wzid(&b_rlib, &b_sha, Some(&unit_b2), false);
         assert!(bench_c.with_job(key_unit).is_err(), "linking crate C must reject incomplete dependency wzid");
+    }
+
+    #[test]
+    fn pending_link_unit_resolves_lazily_to_identical_id_after_pipelined_rmeta_completes() {
+        let mut bench_b = UnitBench::new("pending-link-b");
+        bench_b.write("deps/liba-1.rmeta", b"pipelined metadata bytes");
+        bench_b.write("deps/libb-1.rlib", b"rlib-b bytes");
+        let a_rmeta = bench_b.dir.join("deps/liba-1.rmeta");
+        let b_rlib = bench_b.dir.join("deps/libb-1.rlib");
+        for w in &mut bench_b.words {
+            if *w == "dep=deps/libdep-1.rlib" {
+                *w = format!("a={}", a_rmeta.display());
+            }
+        }
+        let variant = whizzler_depot::hash_of_bytes(b"variant-b");
+        let (a_sha, _) = digest_file(&a_rmeta).unwrap();
+        let (b_sha, _) = digest_file(&b_rlib).unwrap();
+
+        // A emitted provisional `.rmeta.wzid` (`complete=false`) while still compiling its `.rlib`.
+        crate::rustcwrap::wzid::write_wzid(&a_rmeta, &a_sha, None, false);
+        let key_b = bench_b.with_job(key_unit).unwrap();
+        let (u0, c0, pending) = bench_b.with_job(|job| resolve_link_unit_or_pending(job, &key_b, &variant));
+        assert_eq!((u0, c0), (None, false));
+        let pending = pending.expect("provisional pipelined rmeta must produce a pending recipe");
+        crate::rustcwrap::wzid::write_wzid_with_pending(&b_rlib, &b_sha, None, false, None, Some(&pending));
+
+        // While A is still incomplete, `extern_record(b_rlib)` stays incomplete (fail-closed).
+        let unresolved = extern_record(&b_rlib, false).expect("b wzid readable");
+        assert!(!unresolved.complete);
+        assert_eq!(unresolved.unit, None);
+
+        // Once A finishes compiling and writes complete `a_rmeta.wzid`, `extern_record(b_rlib)`
+        // resolves lazily to the exact same `whizzler-link-unit-v1` ID as synchronous resolution.
+        let unit_a = whizzler_depot::hash_of_bytes(b"unit-a-finished");
+        crate::rustcwrap::wzid::write_wzid(&a_rmeta, &a_sha, Some(&unit_a), true);
+        let (sync_unit, sync_complete) = bench_b.with_job(|job| resolve_link_unit(job, &key_b, &variant));
+        assert!(sync_complete);
+        let resolved = extern_record(&b_rlib, false).expect("b wzid lazily resolved");
+        assert!(resolved.complete);
+        assert_eq!(resolved.unit, sync_unit);
     }
 
     #[test]

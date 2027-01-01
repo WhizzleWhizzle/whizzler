@@ -318,8 +318,8 @@ pub fn delta_sidecars(artifact: &Path) -> DeltaSidecars {
 }
 
 /// The baseline sidecars the binary deletes to force a fresh baseline.
-pub const BASELINE_SUFFIXES: [&str; 6] =
-    ["whizzler-abi", "whizzler-base-rlib", "whizzler-base-rmeta", "whizzler-base-d", "whizzler-base-abi", crate::hotedit::modweb::INPUTS_SUFFIX];
+pub const BASELINE_SUFFIXES: [&str; 7] =
+    ["whizzler-abi", "whizzler-base-rlib", "whizzler-base-rmeta", "whizzler-base-d", "whizzler-base-abi", "whizzler-source-pack", crate::hotedit::modweb::INPUTS_SUFFIX];
 
 pub(crate) fn drop_delta(artifact: &Path) {
     let delta = delta_sidecars(artifact);
@@ -629,30 +629,32 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
-    use wz_patcher::aarch64_elf::{patch_elf_aarch64_with_options, prepare_patchable_elf_aarch64_base};
+    use wz_patcher::aarch64_elf::{patch_elf_aarch64_into, prepare_patchable_elf_aarch64_base_sidecar};
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
             stage_with_lock(&dir.snap, &dir.prepared, || {
-                let _ = prepare_patchable_elf_aarch64_base(&dir.snap, &dir.prepared);
+                let _ = prepare_patchable_elf_aarch64_base_sidecar(&dir.snap, &dir.prepared);
             });
             if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
                 return GraftVerdict::Refused("the patchable base is not ready".to_string());
             }
         }
     }
-    if let Err(e) = whizzler_depot::duplicate_into(&dir.prepared, twin) {
-        return GraftVerdict::Refused(format!("cannot copy the base ({e})"));
-    }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_elf_aarch64_with_options(twin, &objs, &root_refs, elf_patch_options(require_unwind)) {
+    let symidx = dir.symidx();
+    match patch_elf_aarch64_into(
+        &dir.prepared,
+        twin,
+        &objs,
+        &root_refs,
+        symidx.is_file().then_some(symidx.as_path()),
+        elf_patch_options(require_unwind),
+    ) {
         Ok(PatchOutcome::Patched(rep)) => {
             let patched = rep.functions_trampolined + rep.functions_patched_in_place;
-            if patched == 0 {
-                let _ = whizzler_depot::refresh_mtime(twin);
-            }
             GraftVerdict::Patched { image: twin.to_path_buf(), roots: patched }
         }
         Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
@@ -724,7 +726,7 @@ mod tests {
             argv: vec![], envs: vec![], pkg_home: None, tree_top: None, setup_print: String::new(),
             base_stamps: Default::default(), krate: "gear".into(), exe: false,
             rlib_stamp: rlib_identity(&rlib), abi_stamp: artifact_stamp(&abi), env_deps: vec![],
-            macro_hashes: Default::default(), extern_stamps: extern_stamps(&line, cwd).unwrap(),
+            macro_hashes: Default::default(), extern_stamps: extern_stamps(&line, cwd).unwrap(), extern_digests: Default::default(),
             metadata_copy: None,
         };
         recipe.write().unwrap();
@@ -830,7 +832,7 @@ mod tests {
                 argv: ["--crate-name", "app", "--crate-type=bin", "main.rs", "-Cstrip=none"].map(String::from).into(),
                 rlib_stamp: artifact_stamp(&output), abi_stamp: String::new(), depinfo: None, metadata_copy: None,
                 pkg_home: None, tree_top: None, setup_print: String::new(), envs: vec![], env_deps: vec![],
-                base_stamps: Default::default(), macro_hashes: Default::default(), extern_stamps: Default::default(),
+                base_stamps: Default::default(), macro_hashes: Default::default(), extern_stamps: Default::default(), extern_digests: Default::default(),
             }.write().unwrap();
             SpliceTicket {
                 output, rlibs: vec![rlib], prev_bin: dir.snap, prep_bin: None,

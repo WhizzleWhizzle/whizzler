@@ -1318,6 +1318,7 @@ impl BuildErrand<'_> {
         // load, opening the seat board, or setting up native C/C++ alias symlinks / ccache.
         let replay_enabled = wz_runtime::conductor::env_registry::default_on_flag_is_on(plan.env.get(names::REPLAY));
         let mut early_cast_planned = false;
+        let mut dirty_seeded = false;
         let mut early_cast_env: Option<Vec<(OsString, OsString)>> = None;
         let mut replay_env_path: Option<Option<OsString>> = None;
         let mut deferred_ccache_cast = false;
@@ -1381,6 +1382,7 @@ impl BuildErrand<'_> {
                         return RunCode::OK;
                     }
                     CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
+                        dirty_seeded = true;
                         let adopted = hot_state_restored
                             && hot_shape(&plan, &plan.env, false).is_some_and(|shape| {
                                 crate::hotedit::state::adopt_ancestor_hot_state_for(&plan.shelf, found.checkout_top(), &shape, &dirty_paths, is_test_sub)
@@ -1645,6 +1647,7 @@ impl BuildErrand<'_> {
                             return RunCode::OK;
                         }
                         CastTry::DirtySeeded { hot_state_restored, dirty_paths, .. } => {
+                            dirty_seeded = true;
                             let adopted = hot_state_restored
                                 && hot_shape(&plan, &plan.env, incremental_hinted).is_some_and(|shape| {
                                     crate::hotedit::state::adopt_ancestor_hot_state_for(&plan.shelf, found.checkout_top(), &shape, &dirty_paths, is_test_sub)
@@ -1713,6 +1716,14 @@ impl BuildErrand<'_> {
         };
         if plan.shelf.is_dir() {
             mtime_guard::invalidate_spoofed_fingerprints(&plan.shelf);
+        }
+        if dirty_seeded
+            && !keep_incremental
+            && !plan.shelf.join("incremental").is_dir()
+            && plan.env.get(names::CARGO_INCREMENTAL).is_none()
+            && plan.env.get(names::CARGO_BUILD_INCREMENTAL).is_none()
+        {
+            plan.env.set(names::TREE_FRESH, "1");
         }
 
         if let Some(c) = cast.as_mut() {
@@ -1917,47 +1928,40 @@ impl BuildErrand<'_> {
         } else {
             None
         };
-        if code == RunCode::OK
-            && ccache_only_cast_env_diff
-            && cast.as_ref().is_some_and(|c| !c.is_suppressed())
-            && let (Some(depot), Some(flag_files)) = (&plan.depot, &flag_files)
-            && whizzler_depot::build_env_names(&plan.shelf)
-                .ok()
-                .is_some_and(|names_seen| names_seen.iter().any(|n| n.starts_with("CCACHE_")))
-        {
-            let filtered_handed = (incremental_hinted && plan.env.get(names::CARGO_INCREMENTAL).is_some()).then(|| {
-                let mut pairs = plan.env.pairs();
-                pairs.retain(|(name, _)| name != names::CARGO_INCREMENTAL);
-                pairs
+        let make_req = |handed: &[(OsString, OsString)], ff: &[(String, String)], f: &mut dyn FnMut(&CastRequest<'_>)| {
+            f(&CastRequest {
+                cargo_words: &user_words, subcommand: &sub, profile: &profile, targets: &targets, quiet,
+                uncached: self.flags.uncached, timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
+                compiler_banner: &plan.compiler_banner, setup_print: &plan.setup_print, handed_env: handed,
+                flag_files: ff, cwd: &ctx.cwd, facts: &facts, cargo_config_paths: config_paths_for_cast.as_deref(),
+                cargo_config_contents: config_contents_for_cast.as_deref(), canonical_cwd: canon_cwd_for_cast.as_deref(),
             });
-            let handed_slice = filtered_handed.as_deref().unwrap_or_else(|| plan.env.as_pairs());
-            let request = CastRequest {
-                cargo_words: &user_words,
-                subcommand: &sub,
-                profile: &profile,
-                targets: &targets,
-                quiet,
-                uncached: self.flags.uncached,
-                timings_active: plan.env.present_value(names::TIMINGS_LOG).is_some(),
-                compiler_banner: &plan.compiler_banner,
-                setup_print: &plan.setup_print,
-                handed_env: handed_slice,
-                flag_files,
-                cwd: &ctx.cwd,
-                facts: &facts,
-                cargo_config_paths: config_paths_for_cast.as_deref(),
-                cargo_config_contents: config_contents_for_cast.as_deref(),
-                canonical_cwd: canon_cwd_for_cast.as_deref(),
-            };
-            cast = depot.plan_cast(&request);
-        }
-        let cast_recorder_spawned = if code == RunCode::OK
-            && let (Some(depot), Some(found)) = (&plan.depot, &cast)
+        };
+        if code == RunCode::OK && ccache_only_cast_env_diff && cast.as_ref().is_some_and(|c| !c.is_suppressed())
+            && let (Some(depot), Some(ff)) = (&plan.depot, &flag_files)
+            && whizzler_depot::build_env_names(&plan.shelf).ok().is_some_and(|ns| ns.iter().any(|n| n.starts_with("CCACHE_")))
         {
+            let filtered = (incremental_hinted && plan.env.get(names::CARGO_INCREMENTAL).is_some()).then(|| {
+                let mut p = plan.env.pairs(); p.retain(|(n, _)| n != names::CARGO_INCREMENTAL); p
+            });
+            make_req(filtered.as_deref().unwrap_or_else(|| plan.env.as_pairs()), ff, &mut |req| cast = depot.plan_cast(req));
+        }
+        let cast_recorder_spawned = if code == RunCode::OK && let (Some(depot), Some(found)) = (&plan.depot, &cast) {
             upkeep::finish_post_build_cast(ctx, &plan, depot, found, &user_words, hot_cue_post, &capture)
         } else {
             upkeep::finish_hot_build(ctx, &plan, hot_cue_post, &capture);
-            false
+            let mut spawned = false;
+            if code == RunCode::OK && cast.is_none() && cast_eligible && replay_enabled && ledger.fallen_back.is_empty()
+                && let (Some(depot), Some(ff)) = (&plan.depot, &flag_files)
+            {
+                let filtered = (incremental_hinted && plan.env.get(names::CARGO_INCREMENTAL).is_some()).then(|| {
+                    let mut p = plan.env.pairs(); p.retain(|(n, _)| n != names::CARGO_INCREMENTAL); p
+                });
+                make_req(filtered.as_deref().unwrap_or_else(|| plan.env.as_pairs()), ff, &mut |req| {
+                    spawned = upkeep::maybe_record_dirty_cast(ctx, &plan, depot, req, &user_words, &capture);
+                });
+            }
+            spawned
         };
         if code == RunCode::OK && cold && !release {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);

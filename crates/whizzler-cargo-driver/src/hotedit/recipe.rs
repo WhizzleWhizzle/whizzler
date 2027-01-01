@@ -389,6 +389,9 @@ pub struct Recipe {
     /// The dependent rmeta must never be restored against a different
     /// upstream crate version, even when none of its own sources changed.
     pub extern_stamps: BTreeMap<PathBuf, String>,
+    /// Optional full-file SHA-256 digests (from `.wzid`) for `extern_stamps` so
+    /// byte-identical depot-restored externs across worktrees verify without matching inodes.
+    pub extern_digests: BTreeMap<PathBuf, String>,
     /// (original rmeta identity, private copy identity) for a verified restore.
     pub metadata_copy: Option<(String, String)>,
 }
@@ -460,6 +463,35 @@ pub(crate) fn extern_stamps(line: &crate::rustcwrap::invocation::RustcLine, cwd:
     Some(stamps)
 }
 
+/// Captures full-file `.wzid` SHA-256 digests for recorded externs (best-effort; missing
+/// entries fall back to strict `rlib_identity` stamp matching).
+pub(super) fn baseline_extern_digests(stamps: &BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
+    let mut digests = BTreeMap::new();
+    for path in stamps.keys() {
+        if let Some(id) = crate::rustcwrap::wzid::read_wzid(path) {
+            digests.insert(path.clone(), id.sha.as_str().to_string());
+        }
+    }
+    digests
+}
+
+/// Verifies `line`'s explicit `--extern` set matches `recipe.extern_stamps`: accepts either
+/// an exact `rlib_identity` stamp match or a full-file `.wzid` SHA-256 match against
+/// `recipe.extern_digests` (never interface-only).
+pub(crate) fn extern_stamps_match(line: &crate::rustcwrap::invocation::RustcLine, recipe: &Recipe) -> bool {
+    let Some(current) = extern_stamps(line, &recipe.cwd) else { return false };
+    if current.len() != recipe.extern_stamps.len() {
+        return false;
+    }
+    current.iter().all(|(path, stamp)| {
+        let Some(expected) = recipe.extern_stamps.get(path) else { return false };
+        stamp == expected
+            || recipe.extern_digests.get(path).is_some_and(|want_sha| {
+                crate::rustcwrap::wzid::read_wzid(path).is_some_and(|id| id.sha.as_str() == want_sha)
+            })
+    })
+}
+
 impl Recipe {
     pub fn render(&self) -> String {
         let stamps: serde_json::Map<String, Value> =
@@ -485,6 +517,9 @@ impl Recipe {
             "extern_stamps": self.extern_stamps,
             "metadata_copy": self.metadata_copy,
         });
+        if !self.extern_digests.is_empty() {
+            doc["extern_digests"] = json!(self.extern_digests);
+        }
         if !self.macro_hashes.is_empty() {
             let hashes: serde_json::Map<String, Value> = self
                 .macro_hashes
@@ -539,6 +574,10 @@ impl Recipe {
             macro_hashes,
             metadata_copy: serde_json::from_value(doc["metadata_copy"].clone()).ok()?,
             extern_stamps: match doc.get("extern_stamps") {
+                Some(v) => serde_json::from_value(v.clone()).ok()?,
+                None => BTreeMap::new(),
+            },
+            extern_digests: match doc.get("extern_digests") {
                 Some(v) => serde_json::from_value(v.clone()).ok()?,
                 None => BTreeMap::new(),
             },
@@ -839,7 +878,7 @@ mod tests {
             env_deps: vec![("FOO".into(), Some("a b".into())), ("BAR".into(), None)],
             macro_hashes: BTreeMap::new(),
             metadata_copy: None,
-            extern_stamps: BTreeMap::new(),
+            extern_stamps: BTreeMap::new(), extern_digests: BTreeMap::new(),
         }
     }
 

@@ -296,7 +296,7 @@ pub trait DiagSink {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PoolVerdict {
     NotHandled, // caller spawns rustc
-    Done { exit: i32, compile_ms: f64, delta_hit: bool },
+    Done { exit: i32, compile_ms: f64, delta_hit: bool, standalone_published: bool },
 }
 
 /// What fast edit did before Cargo runs.

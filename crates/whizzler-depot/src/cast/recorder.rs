@@ -148,6 +148,8 @@ pub(crate) struct CastJob {
     /// The listing command the detached worker runs after pre-flight checks pass.
     pub lister: JobLister,
     pub captured_listing: Option<PathBuf>,
+    pub dirty_record: bool,
+    pub dirty_started_ns: Option<u64>,
 }
 
 fn utf8(path: &Path) -> Result<String, String> {
@@ -254,6 +256,8 @@ impl CastJob {
             dir: utf8(&lister.cwd)?,
             lister: JobLister::from_lister(lister)?,
             captured_listing: None,
+            dirty_record: false,
+            dirty_started_ns: None,
         })
     }
 
@@ -289,6 +293,8 @@ impl CastJob {
             "seen": seen,
             "dir": self.dir,
             "captured_listing": self.captured_listing,
+            "dirty_record": self.dirty_record,
+            "dirty_started_ns": self.dirty_started_ns,
             "lister": {
                 "program": self.lister.program,
                 "args": self.lister.args,
@@ -378,6 +384,8 @@ impl CastJob {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(PathBuf::from(value.as_str()?)),
             },
+            dirty_record: top.get("dirty_record").and_then(Value::as_bool).unwrap_or(false),
+            dirty_started_ns: top.get("dirty_started_ns").and_then(Value::as_u64),
             lister: JobLister { program, args, base_env, env },
         })
     }
@@ -401,7 +409,7 @@ impl CastJob {
         tree_of(checkout_top, &self.head).ok_or_else(|| "the tree id cannot be read".to_string())
     }
 
-    fn scene(&self) -> CaptureScene {
+    pub(super) fn scene(&self) -> CaptureScene {
         let checkout_top = PathBuf::from(&self.checkout_top);
         let given = discover(Path::new(&self.dir)).map(|p| p.checkout_top).unwrap_or_else(|| checkout_top.clone());
         CaptureScene {
@@ -524,8 +532,11 @@ fn cut_loose(cmd: &mut Command) {
 #[cfg(not(any(unix, windows)))]
 fn cut_loose(_cmd: &mut Command) {}
 
-/// Spawns a detached recorder command; on Windows tries `CREATE_BREAKAWAY_FROM_JOB` first
-/// and falls back without breakaway if the parent Job Object denies it (`ERROR_ACCESS_DENIED`).
+pub(super) fn spawn_detached_pub(cmd: &mut Command, _tracing: bool) -> std::io::Result<process::Child> {
+    #[cfg(windows)]
+    let _std_guard = win::ScopedStdInherit::pause(_tracing);
+    spawn_detached_best_effort(cmd)
+}
 fn spawn_detached_best_effort(cmd: &mut Command) -> std::io::Result<process::Child> {
     #[cfg(windows)]
     {
@@ -754,24 +765,25 @@ pub fn run_cast_recorder(job: &OsStr) -> i32 {
         return 1;
     }
     let depot = Depot::at(&root);
-    let _pending = depot.pending_cast(&job.portable);
-    let _listing = job.captured_listing.as_ref()
-        .filter(|p| **p == path.with_extension("listing"))
-        .cloned().map(JobDisposal);
+    let _pending = if job.dirty_record {
+        depot.pending_dirty_cast(&job.portable)
+    } else {
+        depot.pending_cast(&job.portable)
+    };
+    let _listing = job.captured_listing.as_ref().filter(|p| **p == path.with_extension("listing")).cloned().map(JobDisposal);
     let lock_name = hash_of_bytes(job.yard.as_bytes());
     let _latch = match depot.try_latch(LatchKind::Recorder, lock_name.as_str()) {
         Ok(latch) => latch,
-        Err(DepotError::Busy) => {
-            trace(&cast_recorder_busy(&job.yard));
-            return 0;
-        }
-        Err(e) => {
-            trace(&cast_not_recorded(&e.to_string()));
-            return 0;
-        }
+        Err(DepotError::Busy) => { trace(&cast_recorder_busy(&job.yard)); return 0; }
+        Err(e) => { trace(&cast_not_recorded(&e.to_string())); return 0; }
     };
     let started = Instant::now();
-    match depot.record_job(&job, &|name| std::env::var_os(name)) {
+    let res = if job.dirty_record {
+        depot.record_dirty_cast_from_job(&job, &|name| std::env::var_os(name))
+    } else {
+        depot.record_job(&job, &|name| std::env::var_os(name))
+    };
+    match res {
         Ok(artifacts) => trace(&cast_recorded(artifacts, started.elapsed().as_millis())),
         Err(CaptureStop::Aborted(what)) => trace(&cast_recorder_aborted(what)),
         Err(CaptureStop::NotRecorded(why)) => trace(&cast_not_recorded(&why)),
@@ -949,16 +961,12 @@ fn listing_is_fresh(listing: &[u8]) -> bool {
     })
 }
 
-/// Device, inode, size, mtime and ctime of every listed output, taken right after the
-/// listing proved the tree fresh.
+pub(super) fn stamp_outputs_pub(listed: &[ListedArtifact]) -> Result<Vec<InodeStamp>, CaptureStop> { stamp_outputs(listed) }
 fn stamp_outputs(listed: &[ListedArtifact]) -> Result<Vec<InodeStamp>, CaptureStop> {
-    listed
-        .iter()
-        .map(|item| match std::fs::symlink_metadata(&item.path) {
-            Ok(meta) if meta.is_file() => InodeStamp::at(&item.path).map_err(|_| CaptureStop::Aborted("outputs")),
-            _ => Err(CaptureStop::Aborted("outputs")),
-        })
-        .collect()
+    listed.iter().map(|item| match std::fs::symlink_metadata(&item.path) {
+        Ok(meta) if meta.is_file() => InodeStamp::at(&item.path).map_err(|_| CaptureStop::Aborted("outputs")),
+        _ => Err(CaptureStop::Aborted("outputs")),
+    }).collect()
 }
 
 /// Every listed output still carries the stamp taken after the listing.
@@ -1293,7 +1301,7 @@ impl Depot {
 
     /// Each stored artifact's source still carries its post-listing stamp, and the
     /// stored object re-hashes to the key computed while storing it.
-    fn stored_intact(&self, listed: &[ListedArtifact], stamps: &[InodeStamp], stored: &Stored) -> Result<(), CaptureStop> {
+    pub(super) fn stored_intact(&self, listed: &[ListedArtifact], stamps: &[InodeStamp], stored: &Stored) -> Result<(), CaptureStop> {
         if !outputs_still(listed, stamps) || stored.artifacts.len() != listed.len() {
             return Err(CaptureStop::Aborted("outputs"));
         }
@@ -1345,31 +1353,18 @@ mod tests {
 
     fn sample_job() -> CastJob {
         CastJob {
-            portable: hash_of_bytes(b"p"),
-            bound: hash_of_bytes(b"b"),
-            root: "/d".to_string(),
-            checkout_top: "/w".to_string(),
-            tree_top: "/w".to_string(),
-            yard: "/w/target".to_string(),
-            shelf: "/w/target/debug".to_string(),
-            profile: "dev".to_string(),
-            subcommand: "build".to_string(),
-            test_mode: false,
-            head: "a".repeat(40),
-            git_dir: "/w/.git".to_string(),
-            pre_build_index_mtime_ns: Some(1_734_430_000_000_000_000),
-            done_ns: 1_734_430_000_123_456_789,
-            seen: vec![ShelfFile { rel: "app".to_string(), dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 }],
-            dir: "/w".to_string(),
-            captured_listing: None,
+            portable: hash_of_bytes(b"p"), bound: hash_of_bytes(b"b"), root: "/d".into(),
+            checkout_top: "/w".into(), tree_top: "/w".into(), yard: "/w/target".into(),
+            shelf: "/w/target/debug".into(), profile: "dev".into(), subcommand: "build".into(),
+            test_mode: false, head: "a".repeat(40), git_dir: "/w/.git".into(),
+            pre_build_index_mtime_ns: Some(1_734_430_000_000_000_000), done_ns: 1_734_430_000_123_456_789,
+            seen: vec![ShelfFile { rel: "app".into(), dev: 1, ino: 2, len: 3, mod_ns: 4, chg_ns: 5 }],
+            dir: "/w".into(), captured_listing: None, dirty_record: false, dirty_started_ns: None,
             lister: JobLister {
-                program: "/usr/bin/cargo".to_string(),
-                args: vec!["build".to_string(), "--message-format=json-render-diagnostics".to_string()],
-                base_env: vec![("PATH".to_string(), "/usr/bin".to_string())],
-                env: vec![
-                    ("__WHIZZLER_SESSION".to_string(), None),
-                    (LISTING_ONLY_ENV.to_string(), Some("1".to_string())),
-                ],
+                program: "/usr/bin/cargo".into(),
+                args: vec!["build".into(), "--message-format=json-render-diagnostics".into()],
+                base_env: vec![("PATH".into(), "/usr/bin".into())],
+                env: vec![("__WHIZZLER_SESSION".into(), None), (LISTING_ONLY_ENV.into(), Some("1".into()))],
             },
         }
     }

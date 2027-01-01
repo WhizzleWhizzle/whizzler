@@ -61,6 +61,51 @@ fn owner(tcx: TyCtxt<'_>, id: LocalDefId) -> Option<LocalDefId> {
     Some(parent)
 }
 
+fn eligible_owner(
+    tcx: TyCtxt<'_>,
+    baseline: &DeltaAbiFingerprint,
+    owner: LocalDefId,
+    closure_key: Option<&str>,
+) -> bool {
+    if !is_delta_eligible_fn(tcx, owner) {
+        return false;
+    }
+    let owner_key = canonical_item_key(tcx, owner);
+    if !baseline.body_hashes.contains_key(&owner_key) {
+        return false;
+    }
+    if let Some(key) = closure_key
+        && baseline
+            .inline_dependents
+            .get(key)
+            .is_some_and(|users| users.iter().any(|user| user != &owner_key))
+    {
+        return false;
+    }
+    // An opaque result can expose the closure type to callers that were
+    // compiled independently of the owner, outside our private helper set.
+    let result = tcx.fn_sig(owner).instantiate_identity().skip_binder().output();
+    !result.walk().filter_map(|a| a.as_type()).any(|t| {
+        matches!(t.kind(), ty::Alias(..) | ty::Closure(..))
+    })
+}
+
+fn allows_private_closure_reshaping(tcx: TyCtxt<'_>) -> bool {
+    // On Apple Silicon Mach-O and Linux ELF64 (x86-64/AArch64), the driver
+    // patchers place all non-root `Linkage::Internal` functions privately in
+    // slack without trampolining over same-named base symbols, so renumbering
+    // or changing captures/signatures of a concrete owner's plain closures is
+    // collision-free.
+    matches!(
+        tcx.sess.opts.target_triple.tuple(),
+        "aarch64-apple-darwin"
+            | "aarch64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-musl"
+            | "x86_64-unknown-linux-gnu"
+            | "x86_64-unknown-linux-musl"
+    )
+}
+
 /// A changed closure forces its owner dirty even if the owner's HIR contains
 /// only a reference to the nested body. Legacy combined hashes cannot prove ABI.
 pub(super) fn edited_owner(
@@ -75,30 +120,102 @@ pub(super) fn edited_owner(
     let (Some((a, before)), Some((b, after))) = (parts(old), parts(new)) else {
         return Err(reject());
     };
-    if a != b || before == after || !plain(tcx, id) {
-        return Err(reject());
-    }
-    let owner = owner(tcx, id).ok_or_else(reject)?;
-    if !is_delta_eligible_fn(tcx, owner) {
-        return Err(reject());
-    }
-    let owner_key = canonical_item_key(tcx, owner);
-    if !baseline.body_hashes.contains_key(&owner_key)
-        || baseline.inline_dependents.get(key).is_some_and(|users| {
-            users.iter().any(|user| user != &owner_key)
-        })
+    let type_changed = a != b;
+    if (type_changed && !allows_private_closure_reshaping(tcx))
+        || (!type_changed && before == after)
+        || !plain(tcx, id)
     {
         return Err(reject());
     }
-    // An opaque result can expose the closure type to callers that were
-    // compiled independently of the owner, outside our private helper set.
-    let result = tcx.fn_sig(owner).instantiate_identity().skip_binder().output();
-    if result.walk().filter_map(|a| a.as_type()).any(|t| {
-        matches!(t.kind(), ty::Alias(..) | ty::Closure(..))
-    }) {
+    let owner = owner(tcx, id).ok_or_else(reject)?;
+    if !eligible_owner(tcx, baseline, owner, Some(key)) {
         return Err(reject());
     }
     Ok(owner)
+}
+
+/// A newly added plain closure inside an eligible concrete owner marks that owner
+/// dirty; its local refs are checked together with the owner's body via `visit_nested_body`.
+pub(super) fn new_closure_owner(
+    tcx: TyCtxt<'_>,
+    baseline: &DeltaAbiFingerprint,
+    id: LocalDefId,
+) -> Option<LocalDefId> {
+    if !plain(tcx, id) {
+        return None;
+    }
+    let owner = owner(tcx, id)?;
+    eligible_owner(tcx, baseline, owner, None).then_some(owner)
+}
+
+/// Verify missing baseline items on an unpruned or pruned driver delta. Under
+/// speculative pruning, untouched bodies omit nested `ITEM_CLASS_MONO` items; on
+/// Apple Silicon driver deltas, removing plain closures inside a dirty concrete
+/// owner is also allowed when no outside function inlined them.
+pub(super) fn check_missing_baseline_items(
+    tcx: TyCtxt<'_>,
+    baseline: &DeltaAbiFingerprint,
+    all_defs: &[LocalDefId],
+    changed_defs: &[(LocalDefId, String)],
+    pruned_files: Option<&HashSet<PathBuf>>,
+    mut driver_owners: Option<&mut FxHashSet<LocalDefId>>,
+) -> Result<(), DeltaFallbackReason> {
+    let allow_removed_closures =
+        driver_owners.is_some() && allows_private_closure_reshaping(tcx);
+    if pruned_files.is_none() && !allow_removed_closures {
+        return Err(DeltaFallbackReason::SignatureChanged(
+            "one or more baseline items were removed since baseline".to_string(),
+        ));
+    }
+    let mut present: FxHashSet<String> =
+        FxHashSet::with_capacity_and_hasher(all_defs.len(), Default::default());
+    for &def_id in all_defs {
+        present.insert(canonical_item_key(tcx, def_id));
+    }
+    let mut missing_sample: Vec<String> = Vec::new();
+    let mut ok = true;
+    for (k, v) in &baseline.items {
+        if k.starts_with("dep:") || present.contains(k) {
+            continue;
+        }
+        if pruned_files.is_some() && item_class_of(v) == ITEM_CLASS_MONO {
+            continue;
+        }
+        if allow_removed_closures
+            && item_class_of(v) == ITEM_CLASS_MONO
+            && let Some((prefix, _)) = k.split_once("::{closure#")
+            && let Some(&(owner_def, ref owner_key)) = changed_defs.iter().find(|(_, ck)| {
+                ck.split_once('#').is_some_and(|(p, _)| p == prefix)
+            })
+            && eligible_owner(tcx, baseline, owner_def, Some(k))
+            && baseline
+                .inline_dependents
+                .get(k)
+                .is_none_or(|users| users.iter().all(|u| u == owner_key))
+        {
+            if let Some(owners) = driver_owners.as_deref_mut() {
+                owners.insert(owner_def);
+            }
+            continue;
+        }
+        ok = false;
+        if missing_sample.len() < 4 {
+            missing_sample.push(format!("{k} ({})", item_class_of(v)));
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        let detail = if missing_sample.is_empty() {
+            "one or more baseline items were removed since baseline".to_string()
+        } else {
+            format!(
+                "one or more baseline items were removed since baseline: {}",
+                missing_sample.join(", ")
+            )
+        };
+        Err(DeltaFallbackReason::SignatureChanged(detail))
+    }
 }
 
 /// Seed private helpers even when inlining removed the direct call. The

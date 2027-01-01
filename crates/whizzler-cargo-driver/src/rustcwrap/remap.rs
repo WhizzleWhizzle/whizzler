@@ -76,9 +76,9 @@ fn spellings_of(path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn flag(from: &Path, to: &str) -> Option<(usize, String)> {
-    let from = from.to_str()?.trim_end_matches(['/', '\\']);
-    Some((from.len(), format!("--remap-path-prefix={from}={to}")))
+fn flag(tier: u8, from: &Path, to: &str) -> Option<(u8, usize, PathBuf, String)> {
+    let text = from.to_str()?.trim_end_matches(['/', '\\']);
+    Some((tier, text.len(), PathBuf::from(text), format!("--remap-path-prefix={text}={to}")))
 }
 
 /// Drops empty marks, exact duplicates, and any mark that contains a shorter mark:
@@ -130,24 +130,34 @@ pub fn plan_relocation(handoff: &Handoff, line: &RustcLine, env: &ConductorEnv, 
     }
     let Some(templates) = PathTemplates::from_roots(&named) else { return off };
 
-    let mut flags: Vec<(usize, String)> = Vec::new();
+    let mut flags: Vec<(u8, usize, PathBuf, String)> = Vec::new();
     for spelling in spellings_of(top) {
-        flags.extend(flag(&spelling, WORKSPACE_ALIAS));
+        flags.extend(flag(0, &spelling, WORKSPACE_ALIAS));
+    }
+    if let (Some(sysroot), Some(commit)) = (&roots.sysroot, handoff.commit.as_deref()) {
+        let src = sysroot.join("lib").join("rustlib").join("src").join("rust");
+        flags.extend(flag(1, &src, &format!("{SYSROOT_SOURCE_ALIAS}/{commit}")));
     }
     if let (Some(out), Some(krate)) = (&roots.out_dir, line.crate_name.as_deref()) {
         let to = format!("{OUT_DIR_ALIAS}/{krate}");
         for spelling in spellings_of(out) {
-            flags.extend(flag(&spelling, &to));
+            flags.extend(flag(2, &spelling, &to));
         }
     }
-    if let (Some(sysroot), Some(commit)) = (&roots.sysroot, handoff.commit.as_deref()) {
-        let src = sysroot.join("lib").join("rustlib").join("src").join("rust");
-        flags.extend(flag(&src, &format!("{SYSROOT_SOURCE_ALIAS}/{commit}")));
+    // Keep cross-worktree depot keys invariant to workspace path length by sorting
+    // by canonical root tier (`ws` < `sysroot` < `outdir`) unless one tier is nested
+    // inside a higher tier (in which case rustc requires the more specific prefix last).
+    flags.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.3.cmp(&b.3)));
+    let tier_order_valid = (0..flags.len()).all(|i| {
+        (i + 1..flags.len()).all(|j| {
+            flags[i].2 == flags[j].2 || !path_starts_with(&flags[i].2, &flags[j].2)
+        })
+    });
+    if !tier_order_valid {
+        flags.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.3.cmp(&b.3)));
     }
-    // rustc applies the last matching remap: the most specific prefix goes last.
-    flags.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    flags.dedup();
-    UnitRelocation { relocated: true, remaps: flags.into_iter().map(|(_, f)| f).collect(), templates, leak_marks }
+    flags.dedup_by(|a, b| a.3 == b.3);
+    UnitRelocation { relocated: true, remaps: flags.into_iter().map(|(_, _, _, f)| f).collect(), templates, leak_marks }
 }
 
 #[cfg(test)]
@@ -198,6 +208,31 @@ mod tests {
                 "--remap-path-prefix=/nonexistent-wz/w/target/debug/build/x-1/out=/whizzler-out-dir/x".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn remap_flag_order_is_invariant_to_worktree_path_length() {
+        let line = read_rustc_line(vec!["--crate-name".into(), "x".into(), "src/lib.rs".into()]).unwrap();
+        let sysroot = PathBuf::from("/Users/dev/.rustup/toolchains/1.101.0-aarch64-apple-darwin");
+        let short_roots = UnitRoots {
+            tree_top: Some(PathBuf::from("/tmp/w/src")),
+            yard: Some(PathBuf::from("/tmp/w/src/target")),
+            out_dir: Some(PathBuf::from("/tmp/w/src/target/debug/build/x-1/out")),
+            cargo_home: Some(PathBuf::from("/Users/dev/.cargo")),
+            sysroot: Some(sysroot.clone()),
+        };
+        let long_roots = UnitRoots {
+            tree_top: Some(PathBuf::from("/tmp/w/very-long-fresh-worktree-name")),
+            yard: Some(PathBuf::from("/tmp/w/very-long-fresh-worktree-name/target")),
+            out_dir: Some(PathBuf::from("/tmp/w/very-long-fresh-worktree-name/target/debug/build/x-1/out")),
+            cargo_home: Some(PathBuf::from("/Users/dev/.cargo")),
+            sysroot: Some(sysroot),
+        };
+        let short = plan_relocation(&handoff("1"), &line, &env_of(&[("CARGO_MANIFEST_DIR", "/tmp/w/src/x")]), &short_roots);
+        let long = plan_relocation(&handoff("1"), &line, &env_of(&[("CARGO_MANIFEST_DIR", "/tmp/w/very-long-fresh-worktree-name/x")]), &long_roots);
+        let short_keyed: Vec<String> = short.remaps.iter().map(|f| short.templates.apply(f)).collect();
+        let long_keyed: Vec<String> = long.remaps.iter().map(|f| long.templates.apply(f)).collect();
+        assert_eq!(short_keyed, long_keyed);
     }
 
     #[test]

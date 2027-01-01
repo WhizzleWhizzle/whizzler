@@ -673,13 +673,7 @@ struct ElfObjReloc {
 }
 
 #[derive(Debug, Clone)]
-struct ElfObjFunc {
-    name: String,
-    code: Vec<u8>,
-    align: usize,
-    relocs: Vec<ElfObjReloc>,
-    uses_local_data: bool,
-}
+struct ElfObjFunc { name: String, is_external: bool, code: Vec<u8>, align: usize, relocs: Vec<ElfObjReloc>, uses_local_data: bool }
 
 #[derive(Debug, Clone)]
 struct ElfObjDataSect {
@@ -745,7 +739,7 @@ fn is_rodata_elf_section(name: &str, kind: SectionKind) -> bool {
 
 fn is_relro_elf_section(name: &str, kind: SectionKind) -> bool {
     name == ".data.rel.ro"
-        || name.starts_with(".data.rel.ro.")
+        || name.starts_with(".data.rel.ro.") || name.starts_with(".data.DW.ref.")
         || name == ".gcc_except_table"
         || name.starts_with(".gcc_except_table.")
         || kind == SectionKind::ReadOnlyDataWithRel
@@ -865,6 +859,7 @@ fn parse_delta_elf_object_with_dedup(
     let mut text_func_ranges: FxHashMap<SectionIndex, Vec<(usize, usize, String)>> =
         FxHashMap::default();
     let mut text_func_names: FxHashSet<String> = FxHashSet::default();
+    let mut text_func_external: FxHashMap<String, bool> = FxHashMap::default();
     let mut text_sec_aligns: FxHashMap<SectionIndex, usize> = FxHashMap::default();
     for &text_idx in &text_sections {
         let sec = obj
@@ -876,7 +871,7 @@ fn parse_delta_elf_object_with_dedup(
         let sec_name = sec.name().unwrap_or(".text");
         text_sec_aligns.insert(text_idx, parse_section_align(sec.align(), 16, sec_name)?);
 
-        let mut defs: Vec<(usize, usize, String)> = Vec::new();
+        let mut defs: Vec<(usize, usize, String, bool)> = Vec::new();
         for sym in obj.symbols() {
             if sym.section_index() != Some(text_idx)
                 || !sym.is_definition()
@@ -895,17 +890,17 @@ fn parse_delta_elf_object_with_dedup(
             if start > text_bytes.len() {
                 return Err(format!("function `{name}` offset exceeds text section"));
             }
-            defs.push((start, sym.size() as usize, name.to_string()));
+            defs.push((start, sym.size() as usize, name.to_string(), sym.is_global() || sym.is_weak()));
         }
-        defs.sort_by_key(|(off, _, _)| *off);
+        defs.sort_by_key(|(off, _, _, _)| *off);
 
         let mut ranges_for_sec = Vec::with_capacity(defs.len());
         for i in 0..defs.len() {
-            let (start, sym_size, ref name) = defs[i];
+            let (start, sym_size, ref name, is_ext) = defs[i];
             let next_start = defs[i + 1..]
                 .iter()
-                .find(|(o, _, _)| *o > start)
-                .map_or(text_bytes.len(), |(o, _, _)| *o);
+                .find(|(o, _, _, _)| *o > start)
+                .map_or(text_bytes.len(), |(o, _, _, _)| *o);
             let end = if sym_size > 0 {
                 start.saturating_add(sym_size).min(next_start)
             } else {
@@ -915,6 +910,7 @@ fn parse_delta_elf_object_with_dedup(
                 return Err(format!("invalid code range for `{name}`"));
             }
             text_func_names.insert(name.clone());
+            text_func_external.insert(name.clone(), is_ext);
             ranges_for_sec.push((start, end, name.clone()));
         }
         text_func_ranges.insert(text_idx, ranges_for_sec);
@@ -1221,13 +1217,7 @@ fn parse_delta_elf_object_with_dedup(
                     });
                 }
             }
-            funcs.push(ElfObjFunc {
-                name: name.clone(),
-                code,
-                align: sec_align,
-                relocs,
-                uses_local_data,
-            });
+            funcs.push(ElfObjFunc { name: name.clone(), is_external: text_func_external.get(name).copied().unwrap_or(true), code, align: sec_align, relocs, uses_local_data });
         }
     }
 
@@ -1706,9 +1696,8 @@ pub fn patch_elf_x86_64_with_options(
         if let Some(ref eh) = obj.eh_frame {
             for r in &eh.relocs {
                 match &r.target {
-                    ElfEhRelocTarget::FuncName(n) | ElfEhRelocTarget::Symbol(n) => {
-                        needed_names.insert(n.clone());
-                    }
+                    ElfEhRelocTarget::FuncName(n) => { needed_names.insert(n.clone()); }
+                    ElfEhRelocTarget::Symbol(n) => { needed_names.insert(n.clone()); cross_obj_data_refs.insert(n.clone()); }
                     ElfEhRelocTarget::LocalSection { .. } | ElfEhRelocTarget::SkippedComdat => {}
                 }
             }
@@ -1777,12 +1766,14 @@ pub fn patch_elf_x86_64_with_options(
         }
     }
 
+    let driver_delta = required_roots.iter().any(|r| !r.is_empty());
+    let is_private_helper = |f: &ElfObjFunc| {
+        driver_delta && !f.is_external && !required_roots.contains(&f.name.as_str())
+    };
     let new_func_names: FxHashSet<&str> = parsed_objs
-        .iter()
-        .flat_map(|o| o.funcs.iter())
-        .filter(|f| !exe.text_slots.contains_key(&f.name))
-        .map(|f| f.name.as_str())
-        .collect();
+        .iter().flat_map(|o| o.funcs.iter())
+        .filter(|f| is_private_helper(f) || !exe.text_slots.contains_key(&f.name))
+        .map(|f| f.name.as_str()).collect();
 
     struct PendingInPlace {
         obj_idx: usize,
@@ -1807,6 +1798,10 @@ pub fn patch_elf_x86_64_with_options(
 
     for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
         for (func_idx, func) in pobj.funcs.iter().enumerate() {
+            if is_private_helper(func) {
+                placed.push(PendingPlaced { obj_idx, func_idx, trampoline_from: None });
+                continue;
+            }
             if exe.ambiguous_syms.contains(&func.name) {
                 return Ok(PatchOutcome::Fallback(format!(
                     "function `{}` is ambiguous across multiple distinct base ELF addresses",

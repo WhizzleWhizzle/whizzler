@@ -1697,7 +1697,16 @@ pub(crate) fn append_elf_slack_segments(
         }
     }
 
-    let patch_code_size = align_up_u64(patch_text_size as u64, ELF_PAGE_SIZE).max(ELF_PAGE_SIZE);
+    let extra_eh_hdr_sz = info
+        .phdrs
+        .iter()
+        .find(|p| p.p_type == elf::PT_GNU_EH_FRAME)
+        .map_or(0, |p| p.p_filesz);
+    let patch_code_size = align_up_u64(
+        (patch_text_size as u64).saturating_add(extra_eh_hdr_sz),
+        ELF_PAGE_SIZE,
+    )
+    .max(ELF_PAGE_SIZE);
     let extra_rela_sz = if info.e_type == elf::ET_DYN {
         existing_dt_rela_size(buf, &info.phdrs)
     } else {

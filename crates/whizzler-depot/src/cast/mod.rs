@@ -3,6 +3,7 @@
 
 pub(crate) mod codec;
 pub(crate) mod companion;
+mod dirty_cast;
 pub(crate) mod gitdir;
 mod hotfeed;
 mod gitsha1;
@@ -15,6 +16,7 @@ mod pack;
 mod portable_snap;
 mod recorder;
 mod scriptfeeds;
+mod seed_tree;
 mod status;
 
 use std::borrow::Cow;
@@ -182,47 +184,31 @@ pub struct CastPlan {
     max_tracked_mtime_ns: Option<i128>,
     pre_build_index_mtime: Option<SystemTime>,
     found: Option<FoundCast>,
-    /// True when `<shelf>/.wz-noop-seal` matches `(bound, head)` on a clean tree.
     noop_sealed: bool,
-    /// Non-empty when a fresh/cold dirty worktree is being seeded from its matching `HEAD` ancestor cast.
     dirty_paths: Vec<String>,
+    dirty_mode: dirty_cast::DirtyCastMode,
     suppressed: bool,
     cargo_env: Vec<(OsString, OsString)>,
 }
 
 impl CastPlan {
-    /// The profile directory.
-    pub fn shelf(&self) -> &Path {
-        &self.shelf
+    pub fn shelf(&self) -> &Path { &self.shelf }
+    pub fn yard(&self) -> &Path { &self.yard }
+    pub fn checkout_top(&self) -> &Path { &self.checkout_top }
+    pub fn holds_record(&self) -> bool { self.found.is_some() }
+    pub fn holds_noop_seal(&self) -> bool { self.noop_sealed }
+    pub fn is_dirty_seed(&self) -> bool { !self.dirty_paths.is_empty() }
+    pub fn dirty_paths(&self) -> &[String] { &self.dirty_paths }
+    pub fn is_dirty_overlay_hit(&self) -> bool { matches!(self.dirty_mode, dirty_cast::DirtyCastMode::OverlayHit(_)) }
+    pub fn can_record_dirty_cast(&self) -> bool {
+        matches!(self.dirty_mode, dirty_cast::DirtyCastMode::DeferredRecord { .. } | dirty_cast::DirtyCastMode::Seeded(Some(_)))
     }
-
-    /// The target directory.
-    pub fn yard(&self) -> &Path {
-        &self.yard
-    }
-
-    /// The Git worktree root (base for `dirty_paths`).
-    pub fn checkout_top(&self) -> &Path {
-        &self.checkout_top
-    }
-
-    pub fn holds_record(&self) -> bool {
-        self.found.is_some()
-    }
-
-    /// True when a verified no-op seal candidate matched during planning.
-    pub fn holds_noop_seal(&self) -> bool {
-        self.noop_sealed
-    }
-
-    /// True when this plan seeds a cold dirty worktree from its matching `HEAD` ancestor cast.
-    pub fn is_dirty_seed(&self) -> bool {
-        !self.dirty_paths.is_empty()
-    }
-
-    /// Dirty relative paths detected when seeding from an ancestor cast (empty for clean trees).
-    pub fn dirty_paths(&self) -> &[String] {
-        &self.dirty_paths
+    pub(super) fn dirty_ancestor_portable(&self) -> HexKey {
+        match &self.dirty_mode {
+            dirty_cast::DirtyCastMode::DeferredRecord { ancestor_portable } => *ancestor_portable,
+            dirty_cast::DirtyCastMode::Seeded(Some(ov)) | dirty_cast::DirtyCastMode::OverlayHit(ov) => ov.ancestor_portable,
+            _ => self.portable,
+        }
     }
 
     /// True when this plan targets `cargo check` / `c`.
@@ -652,28 +638,31 @@ impl Depot {
         } else {
             (Cleanliness::Deferred, None, Vec::new())
         };
-        let noop_sealed = noop_seal_candidate && dirty_paths.is_empty();
+        let (mut portable, mut bound, mut found, mut dirty_paths, mut dirty_mode) =
+            (portable, bound, found, dirty_paths, dirty_cast::DirtyCastMode::Clean);
+        if !dirty_paths.is_empty() {
+            let overlay = dirty_cast::compute_dirty_overlay(&portable, &checkout_top, &dirty_paths, None);
+            if let Some(ov) = overlay {
+                if let Some(dirty_found) = self.lookup_dirty_cast(&ov, &shelf) {
+                    portable = ov.portable;
+                    bound = ov.bound;
+                    found = Some(dirty_found);
+                    dirty_paths.clear();
+                    dirty_mode = dirty_cast::DirtyCastMode::OverlayHit(ov);
+                } else {
+                    dirty_mode = dirty_cast::DirtyCastMode::Seeded(Some(ov));
+                }
+            } else {
+                dirty_mode = dirty_cast::DirtyCastMode::Seeded(None);
+            }
+        }
+        let noop_sealed = noop_seal_candidate && dirty_paths.is_empty() && matches!(dirty_mode, dirty_cast::DirtyCastMode::Clean);
         let plan = CastPlan {
-            portable,
-            bound,
-            checkout_top,
-            checkout_given,
-            tree_top,
-            yard,
-            shelf,
-            profile: req.profile.to_string(),
-            subcommand: req.subcommand.to_string(),
-            test_mode: is_test_subcommand(req.subcommand),
-            head,
-            git_dir: place.git_dir,
-            common_dir: place.common_dir,
-            max_tracked_mtime_ns,
-            pre_build_index_mtime: None,
-            found,
-            noop_sealed,
-            dirty_paths,
-            suppressed: false,
-            cargo_env: env.to_vec(),
+            portable, bound, checkout_top, checkout_given, tree_top, yard, shelf,
+            profile: req.profile.to_string(), subcommand: req.subcommand.to_string(),
+            test_mode: is_test_subcommand(req.subcommand), head, git_dir: place.git_dir,
+            common_dir: place.common_dir, max_tracked_mtime_ns, pre_build_index_mtime: None,
+            found, noop_sealed, dirty_paths, dirty_mode, suppressed: false, cargo_env: env.to_vec(),
         };
         Ok((plan, how))
     }
@@ -755,7 +744,8 @@ impl Depot {
         let dirty_seed = !plan.dirty_paths.is_empty();
         let finish = |artifacts: usize, hot_state_restored: bool, hot_shape: Option<String>, seal: bool| {
             if dirty_seed {
-                scrub_dirty_seed_shelf(plan, &found.record);
+                let tree_dir = self.companion_tree_dir(&found.key);
+                scrub_dirty_seed_shelf(plan, &found.record, tree_dir.is_dir().then_some(tree_dir.as_path()));
                 if trace_on() {
                     say_cast_trace(&format!(
                         "seeded dirty worktree with {artifacts} ancestor artifact(s) in {} ms ({} dirty path(s))",
@@ -770,11 +760,11 @@ impl Depot {
                     dirty_paths: plan.dirty_paths.clone(),
                 };
             }
-            write_head_mark(&plan.shelf, &plan.head);
-            // A cold portable clone starts with no local seal. Leave the next
-            // invocation to validate the cast instead of hashing every tracked file again.
-            if seal {
-                write_noop_seal_from_record(plan, &found.record);
+            if !plan.is_dirty_overlay_hit() {
+                write_head_mark(&plan.shelf, &plan.head);
+                if seal {
+                    write_noop_seal_from_record(plan, &found.record);
+                }
             }
             let needs_touch = found
                 .mtime

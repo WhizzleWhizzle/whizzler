@@ -694,7 +694,10 @@ fn apply_extra_elf_eh_reloc(
             .and_then(|b| b.checked_add(*offset as u64))
             .ok_or_else(|| format!(".eh_frame unresolved local section {:?}", sec_idx))?,
         ElfEhRelocTarget::Symbol(name) => {
-            if exe.ambiguous_syms.contains(name) {
+            if !patched_func_vaddrs.contains_key(name)
+                && !placed_data_addrs.contains_key(name)
+                && exe.ambiguous_syms.contains(name)
+            {
                 return Err(format!(
                     ".eh_frame relocation references ambiguous duplicate base symbol `{name}`"
                 ));
@@ -1002,17 +1005,40 @@ pub(crate) fn parse_delta_elf_eh_frame(
         let offset = usize::try_from(off)
             .map_err(|_| ".eh_frame relocation offset overflows usize".to_string())?;
         let addend = rel.addend();
+        let is_fde_pc_begin = parsed.fdes.iter().any(|fde| fde.pc_begin_off == offset);
         let (target, eff_addend) = match rel.target() {
             RelocationTarget::Symbol(sym_idx) => {
                 let sym = obj
                     .symbol_by_index(sym_idx)
                     .map_err(|e| format!("invalid .eh_frame reloc symbol index: {e}"))?;
-                if dedup.skipped_symbols.contains(&(obj_idx, sym_idx)) {
-                    (ElfEhRelocTarget::SkippedComdat, 0)
-                } else if let Some(sec_idx) = sym.section_index() {
-                    if dedup.skipped_sections.contains(&(obj_idx, sec_idx)) {
+                let skipped_sym = dedup.skipped_symbols.contains(&(obj_idx, sym_idx));
+                let skipped_sec = sym
+                    .section_index()
+                    .is_some_and(|sec_idx| dedup.skipped_sections.contains(&(obj_idx, sec_idx)));
+                if skipped_sym || skipped_sec {
+                    if is_fde_pc_begin {
                         (ElfEhRelocTarget::SkippedComdat, 0)
-                    } else if let Some(ranges) = text_func_ranges.get(&sec_idx) {
+                    } else {
+                        let name = if sym.kind() != SymbolKind::Section {
+                            sym.name().unwrap_or("").to_string()
+                        } else {
+                            String::new()
+                        };
+                        let resolved = if !name.is_empty() {
+                            Some(name)
+                        } else {
+                            sym.section_index().and_then(|sec_idx| {
+                                dedup.skipped_sec_leaders.get(&(obj_idx, sec_idx)).cloned()
+                            })
+                        };
+                        if let Some(leader) = resolved {
+                            (ElfEhRelocTarget::Symbol(leader), addend)
+                        } else {
+                            (ElfEhRelocTarget::SkippedComdat, 0)
+                        }
+                    }
+                } else if let Some(sec_idx) = sym.section_index() {
+                    if let Some(ranges) = text_func_ranges.get(&sec_idx) {
                         let raw_off = (sym.address() as i128) + (addend as i128);
                         let text_off = usize::try_from(raw_off).map_err(|_| {
                             format!(".eh_frame text relocation offset out of range: {raw_off}")
@@ -1063,7 +1089,13 @@ pub(crate) fn parse_delta_elf_eh_frame(
             }
             RelocationTarget::Section(sec_idx) => {
                 if dedup.skipped_sections.contains(&(obj_idx, sec_idx)) {
-                    (ElfEhRelocTarget::SkippedComdat, 0)
+                    if !is_fde_pc_begin
+                        && let Some(leader) = dedup.skipped_sec_leaders.get(&(obj_idx, sec_idx))
+                    {
+                        (ElfEhRelocTarget::Symbol(leader.clone()), addend)
+                    } else {
+                        (ElfEhRelocTarget::SkippedComdat, 0)
+                    }
                 } else if let Some(ranges) = text_func_ranges.get(&sec_idx) {
                     let text_off = usize::try_from(addend).map_err(|_| {
                         format!(".eh_frame section relocation offset out of range: {addend}")

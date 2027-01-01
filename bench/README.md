@@ -10,6 +10,12 @@ In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for
 
 Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLVM (1.36×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
+The standalone library, fresh-worktree, and Linux ELF changes passed all 10 worktree checks on `omp-diff` and `ripgrep` with zero LLVM fallbacks (both on `ba074814` with Helix cold release at **32.20 s** and re-verified on `96273155` with `omp-diff`/`ripgrep` 10/10 PASS and Helix `fb=0` PASS at **40.37 s**).
+
+In the [nsh debug comparison](../docs/benchmarks.md#standalone-archive-rebuilds), Whizzler now **sweeps all 8/8 `nsh-core` workflows against `huacnlee/cargo` (`v0.103.0-6`) on both macOS ARM64 and Linux ARM64**: macOS 5-pair medians hit **1.318 s vs 2.965 s** (**2.25×**) on edit 1, **1.104 s vs 2.924 s** (**2.65×**) on later edits, **0.106 s vs 0.279 s** (**2.64×**) on identical fresh worktrees, and **1.488 s vs 2.918 s** (**1.96×**) on fresh-worktree new edits; Linux ARM64 3-pair medians hit **1.863 s vs 5.283 s** (**2.84×**) on edit 1, **0.132 s vs 0.436 s** (**3.32×**) on identical fresh worktrees, and **2.137 s vs 5.821 s** (**2.72×**) on fresh-worktree new edits.
+
+Across 7 diverse [`nsh-cli` edit types](../docs/benchmarks.md#diverse-nsh-cli-edits-macos-arm64--linux-arm64) (3 alternating pairs per platform, live `nsh` execution verified on all 54/54 steps), Whizzler wins **8 of 9 workflows on macOS ARM64** (`0.79 s–1.38 s`, **2.49×–12.10×** on fast-patched edits, **20.36×** on `noop`) and **8 of 9 workflows on Linux ARM64** (**2.98×–19.63×** on fast-patched edits to the 516 MB ELF64 binary, **20.26×** on `noop`).
+
 ## Everyday Rust workloads
 
 - **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.539 ms for Whizzler versus 4.697 ms for LLVM (1.035× overall, 1.131× geometric mean). Whizzler won 73/100 workloads and swept all five seed groups on 62. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.

@@ -163,7 +163,7 @@ impl Tree {
             env_deps: vec![("GEAR_MODE".into(), Some("fast".into()))],
             macro_hashes,
             metadata_copy: None,
-            extern_stamps: BTreeMap::new(),
+            extern_stamps: BTreeMap::new(), extern_digests: BTreeMap::new(),
         }
         .write()
         .unwrap();

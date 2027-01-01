@@ -384,6 +384,100 @@ pub fn try_async_shelve(
     }
 }
 
+/// Stages compiled outputs into `$depot/ed1/dock/stage-<pid>-<seq>/` via CoW clone and
+/// spawns a detached `whizzler __shelve-staged <job>` worker that stores the unit into
+/// the depot after the current build exits (zero blocking on `ShelfWorker::drain`).
+pub fn try_detached_shelve(
+    depot: &Depot,
+    job: &UnitJob<'_>,
+    harvest: &Harvest<'_>,
+    unit_id: Option<&HexKey>,
+    complete: bool,
+) -> Result<bool, String> {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DETACHED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Ok(self_exe) = std::env::current_exe() else { return Ok(false) };
+    let prepared = prepare_staged_unit(job, harvest)?;
+
+    struct StageDirGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    let dock_root = depot.base().join("dock");
+    if whizzler_depot::mint_owner_dirs(&dock_root).is_err() {
+        return Ok(false);
+    }
+    let seq = DETACHED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = dock_root.join(format!("stage-bg-{}-{seq}", std::process::id()));
+    if whizzler_depot::mint_owner_dirs(&stage_dir).is_err() {
+        return Ok(false);
+    }
+    let mut guard = StageDirGuard { path: stage_dir.clone(), armed: true };
+
+    let mut staged_outputs = Vec::with_capacity(prepared.outputs.len());
+    for out in &prepared.outputs {
+        let dest = join_rel_path(&stage_dir, &out.rel_path);
+        if let Some(parent) = dest.parent()
+            && parent != stage_dir
+            && whizzler_depot::mint_owner_dirs(parent).is_err()
+        {
+            return Ok(false);
+        }
+        if whizzler_depot::stage_for_shelve(&out.source_path, &dest, out.executable).is_err() {
+            return Ok(false);
+        }
+        staged_outputs.push((out.rel_path.clone(), out.executable));
+    }
+
+    let payload = crate::frontdesk::shelf_worker::ShelvePayload {
+        depot_root: depot.root().to_path_buf(),
+        stage_dir: stage_dir.clone(),
+        primary: prepared.primary,
+        variant: prepared.variant,
+        label: prepared.label,
+        compile_ms: prepared.compile_ms,
+        inputs: prepared.inputs,
+        env: prepared.env,
+        depinfo_name: prepared.depinfo_name,
+        depinfo_text: prepared.depinfo_text,
+        stderr_text: prepared.stderr_text,
+        leak_needles: prepared.leak_needles,
+        outputs: staged_outputs,
+        wzid_targets: Vec::new(),
+        unit_id: unit_id.copied(),
+        complete,
+    };
+    let Some(bytes) = crate::frontdesk::shelf_worker::encode_detached_shelve_payload(&payload) else {
+        return Ok(false);
+    };
+    let job_file = stage_dir.join("wz-detached-shelve.json");
+    if std::fs::write(&job_file, bytes).is_err() {
+        return Ok(false);
+    }
+    let mut cmd = Command::new(&self_exe);
+    cmd.arg(crate::routing::MODE_SHELVE_STAGED)
+        .arg(&job_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if cmd.spawn().is_ok() {
+        guard.armed = false;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Stores a fresh compile. `Ok(None)` when another writer held the entry; `Err` says
 /// why nothing may be stored. Returns the output identities and total byte size when stored.
 pub fn shelve_unit(depot: &Depot, job: &UnitJob<'_>, harvest: &Harvest<'_>) -> Result<Option<ShelvedUnit>, String> {

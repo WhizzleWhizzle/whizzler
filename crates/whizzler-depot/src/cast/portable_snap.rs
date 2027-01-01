@@ -64,6 +64,12 @@ pub(super) fn read_listing(path: &Path) -> Result<Vec<u8>, CaptureStop> {
 
 pub(super) struct Pending(PathBuf);
 
+impl Pending {
+    pub(super) fn from_path(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -206,7 +212,7 @@ impl Depot {
         self.marker_path(key, std::process::id()).map(Pending)
     }
 
-    fn live_marker(&self, path: &Path) -> Option<bool> {
+    pub(super) fn live_marker(&self, path: &Path) -> Option<bool> {
         let (mut file, _) = open_regular_unfollowed(path).ok()?;
         let bytes = read_capped(&mut file, 256).ok()?;
         let mut fields = std::str::from_utf8(&bytes).ok()?.split_whitespace();
@@ -309,7 +315,7 @@ pub(super) fn scene_plan(scene: &CaptureScene) -> CastPlan {
         subcommand: scene.subcommand.clone(), test_mode: scene.test_mode, head: scene.head.clone(),
         git_dir: PathBuf::new(), common_dir: PathBuf::new(), max_tracked_mtime_ns: None,
         pre_build_index_mtime: None, found: None, noop_sealed: false, dirty_paths: Vec::new(),
-        suppressed: false, cargo_env: Vec::new(),
+        dirty_mode: Default::default(), suppressed: false, cargo_env: Vec::new(),
     }
 }
 

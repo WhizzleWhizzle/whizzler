@@ -8,6 +8,7 @@ use whizzler_depot::HexKey;
 
 const WZID_HEAD: &str = "wzid 1";
 const WZID_HEAD_V2: &str = "wzid 2";
+const WZID_HEAD_V3: &str = "wzid 3";
 const IFACE_HEAD: &str = "wz-iface 1";
 /// Suffix of the compiler-emitted interface-digest sidecar (`<artifact>.wz-iface`).
 pub const IFACE_SIDECAR_SUFFIX: &str = ".wz-iface";
@@ -109,6 +110,15 @@ impl FileStamp {
     }
 }
 
+/// Deferred transitive link-unit recipe recorded when a pipelined `--extern` `.rmeta`
+/// had not finished compiling yet; resolved lazily once upstream `.rmeta.wzid`s complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLinkUnit {
+    pub base: HexKey,
+    pub probe_rmeta_iface: bool,
+    pub deps: Vec<(String, String, PathBuf)>,
+}
+
 /// What an ID record says about one artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WzidStamp {
@@ -117,6 +127,8 @@ pub struct WzidStamp {
     pub complete: bool,
     /// Interface-only BLAKE3 digest for dev early-cutoff `.rmeta` artifacts (valid only with matching `FileStamp`).
     pub iface: Option<HexKey>,
+    /// Deferred link-unit recipe when an upstream pipelined `.rmeta` was still provisional.
+    pub pending: Option<PendingLinkUnit>,
 }
 
 pub fn wzid_path(artifact: &Path) -> PathBuf {
@@ -162,45 +174,135 @@ pub fn write_wzid(artifact: &Path, sha: &HexKey, unit: Option<&HexKey>, complete
 
 /// Writes the record for `artifact`, encoding an optional dev early-cutoff `iface` digest (`wzid 2`).
 pub fn write_wzid_with_iface(artifact: &Path, sha: &HexKey, unit: Option<&HexKey>, complete: bool, iface: Option<&HexKey>) {
+    write_wzid_with_pending(artifact, sha, unit, complete, iface, None);
+}
+
+fn can_encode_pending_line(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n' | b'\0'))
+}
+
+/// Writes the record for `artifact`, optionally encoding a deferred link-unit recipe (`wzid 3`)
+/// when Cargo pipelining let this library finish before an upstream `.rmeta` unit completed.
+pub fn write_wzid_with_pending(
+    artifact: &Path,
+    sha: &HexKey,
+    unit: Option<&HexKey>,
+    complete: bool,
+    iface: Option<&HexKey>,
+    pending: Option<&PendingLinkUnit>,
+) {
     let Ok(stamp) = FileStamp::at(artifact) else { return };
     let unit_text = unit.map_or_else(|| "-".to_string(), |u| u.as_str().to_string());
     let complete_bit = u8::from(complete && unit.is_some());
-    let text = match iface {
-        Some(iface) => format!(
-            "{WZID_HEAD_V2}\nsha {sha}\nunit {unit_text}\ncomplete {complete_bit}\niface {iface}\nstamp {}\n",
-            stamp.render()
-        ),
-        None => format!(
-            "{WZID_HEAD}\nsha {sha}\nunit {unit_text}\ncomplete {complete_bit}\nstamp {}\n",
-            stamp.render()
-        ),
+    let pending = pending.filter(|p| {
+        !complete
+            && !p.deps.is_empty()
+            && p.deps.iter().all(|(name, leaf, path)| {
+                can_encode_pending_line(name)
+                    && can_encode_pending_line(leaf)
+                    && path.to_str().is_some_and(can_encode_pending_line)
+            })
+    });
+    let text = if let Some(pending) = pending {
+        let iface_text = iface.map_or_else(|| "-".to_string(), |i| i.as_str().to_string());
+        let mut out = format!(
+            "{WZID_HEAD_V3}\nsha {sha}\nunit {unit_text}\ncomplete 0\niface {iface_text}\npending-base {} {}\n",
+            pending.base,
+            u8::from(pending.probe_rmeta_iface),
+        );
+        for (name, leaf, path) in &pending.deps {
+            if let Some(p) = path.to_str() {
+                out.push_str("pending-dep ");
+                out.push_str(name);
+                out.push('\t');
+                out.push_str(leaf);
+                out.push('\t');
+                out.push_str(p);
+                out.push('\n');
+            }
+        }
+        out.push_str("stamp ");
+        out.push_str(&stamp.render());
+        out.push('\n');
+        out
+    } else {
+        match iface {
+            Some(iface) => format!(
+                "{WZID_HEAD_V2}\nsha {sha}\nunit {unit_text}\ncomplete {complete_bit}\niface {iface}\nstamp {}\n",
+                stamp.render()
+            ),
+            None => format!(
+                "{WZID_HEAD}\nsha {sha}\nunit {unit_text}\ncomplete {complete_bit}\nstamp {}\n",
+                stamp.render()
+            ),
+        }
     };
     let _ = whizzler_depot::swap_in_owner_note(&wzid_path(artifact), text.as_bytes());
 }
 
-/// Reads the record (`wzid 1` or `wzid 2`) when it still describes the artifact on disk.
+/// Reads the record (`wzid 1`, `wzid 2`, or `wzid 3`) when it still describes the artifact on disk.
 pub fn read_wzid(artifact: &Path) -> Option<WzidStamp> {
     let now = FileStamp::at(artifact).ok()?;
     let text = std::fs::read_to_string(wzid_path(artifact)).ok()?;
     let mut lines = text.lines();
     let head = lines.next()?;
-    let is_v2 = match head {
-        WZID_HEAD => false,
-        WZID_HEAD_V2 => true,
+    let version = match head {
+        WZID_HEAD => 1u8,
+        WZID_HEAD_V2 => 2u8,
+        WZID_HEAD_V3 => 3u8,
         _ => return None,
     };
     let sha = HexKey::parse(lines.next()?.strip_prefix("sha ")?)?;
     let unit_text = lines.next()?.strip_prefix("unit ")?;
     let unit = if unit_text == "-" { None } else { Some(HexKey::parse(unit_text)?) };
     let complete = lines.next()?.strip_prefix("complete ")? == "1";
-    let iface = if is_v2 {
+    let iface = if version >= 2 {
         let iface_text = lines.next()?.strip_prefix("iface ")?;
         if iface_text == "-" { None } else { Some(HexKey::parse(iface_text)?) }
     } else {
         None
     };
-    let stamp = FileStamp::parse(lines.next()?.strip_prefix("stamp ")?)?;
-    (stamp == now).then_some(WzidStamp { sha, unit, complete: complete && unit.is_some(), iface })
+    let mut pending = None;
+    let stamp_line = if version >= 3 {
+        let base_line = lines.next()?.strip_prefix("pending-base ")?;
+        let (base_hex, probe_bit) = base_line.split_once(' ')?;
+        let base = HexKey::parse(base_hex)?;
+        let probe_rmeta_iface = match probe_bit {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let mut deps = Vec::new();
+        let mut next = lines.next()?;
+        while let Some(rest) = next.strip_prefix("pending-dep ") {
+            let mut parts = rest.split('\t');
+            let name = parts.next()?.to_string();
+            let leaf = parts.next()?.to_string();
+            let path = PathBuf::from(parts.next()?);
+            if parts.next().is_some() || name.is_empty() || leaf.is_empty() || path.as_os_str().is_empty() {
+                return None;
+            }
+            deps.push((name, leaf, path));
+            next = lines.next()?;
+        }
+        if !deps.is_empty() {
+            pending = Some(PendingLinkUnit { base, probe_rmeta_iface, deps });
+        }
+        next
+    } else {
+        lines.next()?
+    };
+    let stamp = FileStamp::parse(stamp_line.strip_prefix("stamp ")?)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    (stamp == now).then_some(WzidStamp {
+        sha,
+        unit,
+        complete: complete && unit.is_some(),
+        iface,
+        pending,
+    })
 }
 
 /// The identity of a dependency artifact: its record when valid, else its memoized raw SHA.
@@ -209,7 +311,7 @@ pub fn artifact_identity(artifact: &Path) -> Option<WzidStamp> {
         return Some(id);
     }
     let (sha, _) = crate::rustcwrap::depot_route::digest_file_memoized(artifact).ok()?;
-    Some(WzidStamp { sha, unit: None, complete: false, iface: None })
+    Some(WzidStamp { sha, unit: None, complete: false, iface: None, pending: None })
 }
 
 #[cfg(test)]
@@ -238,7 +340,7 @@ mod tests {
         let unit = whizzler_depot::hash_of_bytes(b"unit");
         let first = put(b"one");
         write_wzid(&rlib, &first, Some(&unit), true);
-        assert_eq!(read_wzid(&rlib), Some(WzidStamp { sha: first, unit: Some(unit), complete: true, iface: None }));
+        assert_eq!(read_wzid(&rlib), Some(WzidStamp { sha: first, unit: Some(unit), complete: true, iface: None, pending: None }));
 
         std::thread::sleep(std::time::Duration::from_millis(20));
         let second = put(b"two!");
@@ -267,7 +369,7 @@ mod tests {
         let first = digest_file(&rlib).unwrap().0;
         let unit = whizzler_depot::hash_of_bytes(b"unit-ntfs");
         write_wzid(&rlib, &first, Some(&unit), true);
-        assert_eq!(read_wzid(&rlib), Some(WzidStamp { sha: first, unit: Some(unit), complete: true, iface: None }));
+        assert_eq!(read_wzid(&rlib), Some(WzidStamp { sha: first, unit: Some(unit), complete: true, iface: None, pending: None }));
 
         // Overwrite in place with equal byte length and spoof mtime back: chg_ns / ChangeTime changes.
         std::thread::sleep(std::time::Duration::from_millis(35));
@@ -293,10 +395,35 @@ mod tests {
         write_wzid_with_iface(&rmeta, &sha, Some(&unit), true, Some(&iface));
         assert_eq!(
             read_wzid(&rmeta),
-            Some(WzidStamp { sha, unit: Some(unit), complete: true, iface: Some(iface) })
+            Some(WzidStamp { sha, unit: Some(unit), complete: true, iface: Some(iface), pending: None })
         );
         std::thread::sleep(std::time::Duration::from_millis(25));
         std::fs::write(&rmeta, b"meta2222").unwrap();
         assert_eq!(read_wzid(&rmeta), None, "overwriting artifact must invalidate wzid v2");
+    }
+
+    #[test]
+    fn wzid_v3_pending_round_trips_and_invalidates_on_overwrite() {
+        let sandbox = Sandbox(std::env::temp_dir().join(format!("wz-wzid-v3-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&sandbox.0);
+        std::fs::create_dir_all(&sandbox.0).unwrap();
+        let rlib = sandbox.0.join("libb-1.rlib");
+        std::fs::write(&rlib, b"rlib1111").unwrap();
+        let sha = digest_file(&rlib).unwrap().0;
+        let base = whizzler_depot::hash_of_bytes(b"base-b");
+        let iface = whizzler_depot::hash_of_bytes(b"iface-b");
+        let pending = PendingLinkUnit {
+            base,
+            probe_rmeta_iface: true,
+            deps: vec![("syn".into(), "libsyn-1.rmeta".into(), sandbox.0.join("libsyn-1.rmeta"))],
+        };
+        write_wzid_with_pending(&rlib, &sha, None, false, Some(&iface), Some(&pending));
+        assert_eq!(
+            read_wzid(&rlib),
+            Some(WzidStamp { sha, unit: None, complete: false, iface: Some(iface), pending: Some(pending) })
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&rlib, b"rlib2222").unwrap();
+        assert_eq!(read_wzid(&rlib), None, "overwriting artifact must invalidate wzid v3");
     }
 }

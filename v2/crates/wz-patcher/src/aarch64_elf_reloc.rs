@@ -917,6 +917,38 @@ impl AArch64GotPool<'_> {
     }
 }
 
+/// Optional `.wz.patch` long-branch veneer allocator (`ADRP X16; ADD X16; BR X16`,
+/// 12 bytes, ±4 GiB, ASLR/PIE-safe) for `CALL26`/`JUMP26` targets beyond ±128 MiB.
+pub(crate) struct AArch64VeneerPool<'a> {
+    pub(crate) veneer_base_vaddr: u64,
+    pub(crate) max_veneer_bytes: usize,
+    pub(crate) buf: &'a mut Vec<u8>,
+    pub(crate) entries: FxHashMap<u64, u64>,
+}
+
+impl AArch64VeneerPool<'_> {
+    fn get_or_alloc(&mut self, target_vaddr: u64) -> Result<u64, String> {
+        if let Some(&existing) = self.entries.get(&target_vaddr) {
+            return Ok(existing);
+        }
+        let off = self.buf.len();
+        if off
+            .checked_add(12)
+            .is_none_or(|end| end > self.max_veneer_bytes)
+        {
+            return Err("AArch64 branch veneer exceeds .wz.patch slack capacity".into());
+        }
+        let veneer_vaddr = self
+            .veneer_base_vaddr
+            .checked_add(off as u64)
+            .ok_or_else(|| "AArch64 veneer vaddr overflow".to_string())?;
+        let stub = encode_aarch64_pc_rel_trampoline(veneer_vaddr, target_vaddr)?;
+        self.buf.extend_from_slice(&stub);
+        self.entries.insert(target_vaddr, veneer_vaddr);
+        Ok(veneer_vaddr)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum GotStrategy {
     ExistingSlot(u64),
@@ -1001,6 +1033,7 @@ pub(crate) fn apply_aarch64_elf_relocs(
     placed_data_addrs: &FxHashMap<String, u64>,
     tls: Option<&AArch64ElfTlsInfo>,
     mut got_pool: Option<&mut AArch64GotPool<'_>>,
+    mut veneer_pool: Option<&mut AArch64VeneerPool<'_>>,
     mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
 ) -> Result<(), String> {
     let is_pie = exe.e_type == elf::ET_DYN;
@@ -1167,14 +1200,26 @@ pub(crate) fn apply_aarch64_elf_relocs(
                     all_patched_func_vaddrs,
                     placed_data_addrs,
                 )?;
-                let delta = (s as i128) + (r.addend as i128) - (p as i128);
+                let target_signed = (s as i128) + (r.addend as i128);
+                let mut delta = target_signed - (p as i128);
                 if (delta & 3) != 0 {
                     return Err(format!("CALL26/JUMP26 misaligned delta {delta}"));
                 }
                 if !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
-                    return Err(format!(
-                        "CALL26/JUMP26 displacement {delta} exceeds ±128 MiB"
-                    ));
+                    let target_vaddr = u64::try_from(target_signed)
+                        .map_err(|_| format!("CALL26/JUMP26 target underflow: {target_signed}"))?;
+                    let Some(vpool) = veneer_pool.as_deref_mut() else {
+                        return Err(format!(
+                            "CALL26/JUMP26 displacement {delta} exceeds ±128 MiB (veneer pool unavailable)"
+                        ));
+                    };
+                    let veneer_vaddr = vpool.get_or_alloc(target_vaddr)?;
+                    delta = (veneer_vaddr as i128) - (p as i128);
+                    if (delta & 3) != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
+                        return Err(format!(
+                            "CALL26/JUMP26 veneer displacement {delta} exceeds ±128 MiB"
+                        ));
+                    }
                 }
                 let insn = read_le_u32(bytes, r.offset)?;
                 let imm26 = ((delta >> 2) as u32) & 0x03FF_FFFF;

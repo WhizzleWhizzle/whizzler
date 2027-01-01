@@ -123,6 +123,12 @@ The first build fills a shared cache in `~/.whizzler/depot`. A fresh worktree ca
 | `helix` · cold release build | — | **32.95 s** | — |
 | 2,897 crates · cold debug, total | 6,513.54 s | **4,625.69 s** | 1.41× |
 
+The standalone library, fresh-worktree, and Linux ELF changes passed all 10 worktree checks on `omp-diff` and `ripgrep` with zero LLVM fallbacks (both on `ba074814` with Helix cold release at **32.20 s** and re-verified on `96273155` with `omp-diff`/`ripgrep` 10/10 PASS and Helix `fb=0` PASS at **40.37 s**).
+
+In the [nsh debug comparison](docs/benchmarks.md#standalone-archive-rebuilds), Whizzler **sweeps all 8/8 `nsh-core` workflows against `huacnlee/cargo` (`v0.103.0-6`) on both macOS ARM64 and Linux ARM64** — **2.25×** on macOS edit 1 (**1.318 s vs 2.965 s**), **2.65×** on later edits, **2.64×** on identical fresh worktrees (**0.106 s vs 0.279 s**), and **1.96×** on fresh-worktree new edits (**1.488 s vs 2.918 s**), plus **2.26×–6.26×** across all edits, fresh worktrees, and reverts on Linux ARM64 (`edit1` **1.863 s vs 5.283 s**, **2.84×**).
+
+Across 7 diverse [`nsh-cli` edit types](docs/benchmarks.md#diverse-nsh-cli-edits-macos-arm64--linux-arm64) (3 alternating pairs per platform, live execution verified on every step), Whizzler wins **8 of 9 workflows on macOS ARM64** (**2.49×–12.10×** on fast-patched edits, **20.36×** on `noop`) and **8 of 9 workflows on Linux ARM64** (**2.98×–19.63×** on fast-patched edits to the 516 MB ELF64 binary, **20.26×** on `noop`).
+
 The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggregate. Whizzler was faster on 2,768 crates, tied on 123 and slower on six. The separate strict build check passed **5,798 of 5,798** host-compatible debug and release builds with **zero LLVM fallbacks**.
 
 [Worktree runs](docs/README.md#worktrees-shared-cache--disk-space) · [Cold builds and machine specs](docs/benchmarks.md) · [How replay works](docs/usage-and-store.md#whole-build-replay--caches)

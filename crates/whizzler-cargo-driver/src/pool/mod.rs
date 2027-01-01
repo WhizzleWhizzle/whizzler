@@ -166,6 +166,9 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
             return verdict;
         }
     }
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let (mut shaped, archive) = crate::hotedit::standalone::shape(ask);
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
     let mut shaped = crate::hotedit::shape_request(ask);
     let active_seats = shaped.env.text(names::SLOT_COUNT).and_then(|raw| {
         let parsed = raw.trim().parse::<usize>().ok()?;
@@ -217,23 +220,51 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
         order,
     };
     let started = SystemTime::now();
-    match run_job(&job, sink) {
+    let result = run_job(&job, sink);
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let mut job = job;
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let (result, published) = if let Some(candidate) = archive
+        && result.as_ref().is_ok_and(|r| r.delta_hit && r.exit_code == 0)
+    {
+        if candidate.publish() {
+            (result, true)
+        } else {
+            // The compiler could isolate the edit, but the archive could not.
+            // Retry once through the pool so the regular compiler can seed its
+            // scoped incremental directory. Never restore an old primary rlib.
+            job.order.changed_files.clear();
+            job.order.prune_untouched = false;
+            let retry = run_job(&job, sink);
+            if retry.as_ref().is_ok_and(|r| r.delta_hit) {
+                return PoolVerdict::NotHandled;
+            }
+            (retry, false)
+        }
+    } else {
+        (result, false)
+    };
+    #[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+    let published = false;
+    match result {
         Ok(reply) => {
-            if reply.delta_hit
-                && reply.exit_code == 0
+            let hit = reply.delta_hit && reply.exit_code == 0;
+            if hit && !published
                 && let Some(artifact) = shaped.delta_rlib.as_deref()
                 && !crate::hotedit::settle_delta_hit(artifact, &job.order.args, job.env)
             {
                 return PoolVerdict::NotHandled;
             }
-            let activity = if reply.delta_hit && reply.exit_code == 0 {
+            let activity = if hit && !published {
                 crate::hotedit::UnitActivity::Delta
             } else {
                 crate::hotedit::UnitActivity::Full
             };
             crate::hotedit::record_unit_activity(activity);
+            // A published edit is complete for Cargo, but must never become
+            // the baseline for a later delta against the original compiler ABI.
             note_served(ServedUnit { delta_rlib: shaped.delta_rlib, delta_hit: reply.delta_hit, exit: reply.exit_code, started });
-            PoolVerdict::Done { exit: reply.exit_code, compile_ms: reply.compile_ms, delta_hit: reply.delta_hit }
+            PoolVerdict::Done { exit: reply.exit_code, compile_ms: reply.compile_ms, delta_hit: hit && !published, standalone_published: published }
         }
         Err(Some(why)) => {
             if let Some(log) = RunJournal::read_from_env() {
@@ -1574,7 +1605,7 @@ mod prewarm_tests {
             env_deps: Vec::new(),
             macro_hashes: std::collections::BTreeMap::new(),
             metadata_copy: None,
-            extern_stamps: Default::default(),
+            extern_stamps: Default::default(), extern_digests: Default::default(),
         };
         make_recipe("libhelper.rlib", false, vec!["--emit=link".into(), "--extern".into(), "a=1".into(), "--extern".into(), "b=2".into()]).write().unwrap();
         make_recipe("small_bin", true, vec!["--emit=dep-info,link".into(), "-Zthreads=8".into()]).write().unwrap();

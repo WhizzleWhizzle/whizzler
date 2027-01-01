@@ -585,11 +585,127 @@ fn fast_edit_matches_a_full_build() {
 
 #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
 #[test]
+fn standalone_library_edits_publish_the_current_archive() {
+    fn has_cached_object(dir: &Path) -> bool {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return has_cached_object(&path);
+            }
+            path.extension().is_some_and(|ext| ext == "o" || ext == "obj")
+                && dir.join("work-products.bin").is_file()
+                && dir.join("dep-graph.bin").is_file()
+                && dir.file_name().is_some_and(|name| !name.to_string_lossy().ends_with("-working"))
+        })
+    }
+
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    write_workspace(&ws);
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin").join(format!("whizzler{EXE}"));
+    let consumer = ws.join("consumer.rs");
+    fs::write(&consumer, "fn main() { gatelib::run(); }").unwrap();
+    let exe = ws.join(format!("consumer{EXE}"));
+    let mut previous = "v1";
+    for label in ["v1", "v2", "v3", "v1"] {
+        if label != previous {
+            edit(&ws.join("lib/src/gen.rs"), &format!("\"{previous}\""), &format!("\"{label}\""));
+        }
+        previous = label;
+        let build = scratch.command(&whizzler).current_dir(&ws).args(build_args(&[]))
+            .args(["-p", "gatelib"]).output().unwrap();
+        assert!(build.status.success(), "build failed:\n{}", text(&build));
+        if label == "v2" {
+            assert!(
+                has_cached_object(&ws.join("target/debug/incremental")),
+                "first edit did not cache a reusable library object"
+            );
+        }
+        // Link outside Whizzler so neither a patched executable nor a sidecar can mask a stale rlib.
+        let link = scratch.command(Path::new("rustc")).current_dir(&ws)
+            .args(["--edition=2021", "--extern", "gatelib=target/debug/libgatelib.rlib"])
+            .arg(&consumer).arg("-o").arg(&exe).output().unwrap();
+        assert!(link.status.success(), "link failed:\n{}", text(&link));
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "consumer failed:\n{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("{label} tag-v1 [0, 1, 2] other=[7, 7, 7]"));
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn standalone_isolated_edit_links_without_the_driver() {
+    let Some(tools) = toolset() else { return };
+    let scratch = Scratch::new();
+    let ws = scratch.ws();
+    write_workspace(&ws);
+    install(&scratch, &tools);
+    let whizzler = scratch.home().join("bin/whizzler");
+    fs::write(ws.join("lib/src/lib.rs"), r#"
+        mod gen;
+        pub use gen::label;
+        pub trait Required { fn hidden(&self) -> impl Copy; }
+        pub fn number() -> impl std::fmt::Display { 42u32 }
+        pub fn word() -> impl AsRef<str> { "unchanged" }
+    "#).unwrap();
+    let consumer = ws.join("consumer.rs");
+    fs::write(&consumer, r#"fn main() {
+        assert_eq!(gatelib::number().to_string(), "42");
+        assert_eq!(gatelib::word().as_ref(), "unchanged");
+        println!("{}", gatelib::label());
+    }"#).unwrap();
+    let exe = ws.join("consumer");
+    for (label, attr, replaced) in [
+        ("old", "", false),
+        ("new", "", true),
+        ("longer", "", true),
+        ("recovered", "", false),
+        ("inline", "#[inline]", false),
+        ("changed", "#[inline]", false),
+        ("old", "", false),
+    ] {
+        if label == "recovered" {
+            // An unreadable or damaged baseline must not turn into a hit,
+            // even if the previous build left a valid edited archive.
+            let dir = ws.join("target/debug/.whizzler-delta");
+            let snapshot = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "whizzler-source-pack")).unwrap();
+            let mut bytes = fs::read(&snapshot).unwrap();
+            let pos = bytes.windows(5).position(|s| s == b"\"old\"").unwrap();
+            bytes[pos + 1] ^= 1;
+            fs::write(snapshot, bytes).unwrap();
+        }
+        let source = format!("{attr}\npub fn label() -> &'static str {{ \"{label}\" }}\n");
+        fs::write(ws.join("lib/src/gen.rs"), source).unwrap();
+        let build = scratch.command(&whizzler).current_dir(&ws)
+            .args(["build", "-p", "gatelib", "--offline"]).output().unwrap();
+        assert!(build.status.success(), "build failed:\n{}", text(&build));
+        let bytes = fs::read(ws.join("target/debug/libgatelib.rlib")).unwrap();
+        let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice()).unwrap();
+        let edited = archive.members().any(|m| m.unwrap().name() == b"wz-edit.rcgu.o");
+        assert_eq!(edited, replaced, "archive for {label}");
+        let link = scratch.command(Path::new("rustc")).current_dir(&ws)
+            .args(["--edition=2021", "--extern", "gatelib=target/debug/libgatelib.rlib"])
+            .arg(&consumer).arg("-o").arg(&exe).output().unwrap();
+        assert!(link.status.success(), "link failed:\n{}", text(&link));
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "consumer failed:\n{}", text(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), label);
+    }
+}
+
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))]
+#[test]
 fn first_regular_incremental_edit_after_cold_build_patches_without_fallback() {
     let Some(tools) = toolset() else { return };
     let scratch = Scratch::new();
     let ws = scratch.ws();
     write_workspace(&ws);
+    // Exercise a dependency-only delta. Selecting both packages also requests
+    // a standalone gatelib archive, which must be fully rebuilt after an edit.
+    edit(&ws.join("Cargo.toml"), "[workspace]", "[workspace]\ndefault-members = [\"app\"]");
 
     install(&scratch, &tools);
 

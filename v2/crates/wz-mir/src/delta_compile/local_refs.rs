@@ -191,9 +191,20 @@ impl<'tcx> Visitor<'tcx> for LocalRefs<'tcx> {
                 let Some(ty) = self.types.expr_ty_adjusted_opt(base) else { return Break(()) };
                 match *ty.kind() {
                     ty::Adt(adt, _) if !adt.is_enum() => {
-                        self.insert("projection", adt.did());
-                        let role = if self.writes.contains(&id) { "write" } else { "read" };
-                        self.field(adt.non_enum_variant(), id, role)?;
+                        if self.types.opt_field_index(id).is_none() {
+                            return Break(());
+                        }
+                        // Same-module field reads/writes cannot alter dead-code reachability
+                        // of untouched sibling modules (`tables()` still records the field's type).
+                        let same_mod = adt.did().as_local().is_some_and(|local| {
+                            self.tcx.parent_module_from_def_id(local)
+                                == self.tcx.parent_module_from_def_id(self.owner)
+                        });
+                        if !same_mod {
+                            self.insert("projection", adt.did());
+                            let role = if self.writes.contains(&id) { "write" } else { "read" };
+                            self.field(adt.non_enum_variant(), id, role)?;
+                        }
                     }
                     ty::Tuple(..) => {}
                     _ => return Break(()),

@@ -189,7 +189,7 @@ struct ExeInfo {
 }
 
 pub(crate) const SYMIDX_MAGIC: &[u8; 8] = b"WZSYMIDX";
-pub(crate) const SYMIDX_VERSION: u32 = 3;
+pub(crate) const SYMIDX_VERSION: u32 = 4;
 pub(crate) const SYMIDX_HEADER_LEN: usize = 80;
 pub(crate) const SYMIDX_ENTRY_LEN: usize = 32;
 pub(crate) const SYMIDX_FLAG_IN_TEXT: u32 = 1 << 0;
@@ -855,6 +855,7 @@ enum ObjRelocTarget {
 #[derive(Debug, Clone)]
 struct ObjFunc {
     name: String,
+    is_external: bool,
     code: Vec<u8>,
     relocs: Vec<ObjReloc>,
     uses_local_rodata: bool,
@@ -1048,7 +1049,7 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
         .ok_or_else(|| "__TEXT,__text out of bounds".to_string())?;
     let text_sect_num = (text_idx + 1) as u8;
 
-    let mut text_defs: Vec<(usize, String)> = Vec::new();
+    let mut text_defs: Vec<(usize, String, bool)> = Vec::new();
     for s in &syms {
         if (s.n_type & macho::N_STAB) == 0
             && (s.n_type & macho::N_TYPE) == macho::N_SECT
@@ -1059,10 +1060,10 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
             && !s.name.starts_with("ltmp")
             && !s.name.starts_with('L')
         {
-            text_defs.push(((s.n_value - text_addr) as usize, s.name.clone()));
+            text_defs.push(((s.n_value - text_addr) as usize, s.name.clone(), (s.n_type & macho::N_EXT) != 0));
         }
     }
-    text_defs.sort_by_key(|(off, _)| *off);
+    text_defs.sort_by_key(|(off, ..)| *off);
 
     let mut const_data_sects = Vec::with_capacity(const_data_indices.len());
     for cidx in const_data_indices {
@@ -1146,8 +1147,8 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
                 } else if sidx == text_idx {
                     let fname = text_defs
                         .iter()
-                        .find(|(off, _)| *off == off_in_sect)
-                        .map(|(_, name)| name.clone())
+                        .find(|(off, ..)| *off == off_in_sect)
+                        .map(|(_, name, _)| name.clone())
                         .ok_or_else(|| {
                             format!("non-extern data reloc into __text+{off_in_sect:#x} has no symbol")
                         })?;
@@ -1270,9 +1271,9 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
     let mut funcs = Vec::with_capacity(text_defs.len());
     let mut func_spans = Vec::with_capacity(text_defs.len());
     for i in 0..text_defs.len() {
-        let (start, ref name) = text_defs[i];
+        let (start, ref name, is_external) = text_defs[i];
         let mut end = text_bytes.len();
-        for &(next_off, _) in &text_defs[i + 1..] {
+        for &(next_off, ..) in &text_defs[i + 1..] {
             if next_off > start {
                 end = next_off;
                 break;
@@ -1301,13 +1302,7 @@ fn parse_object_file(buf: &[u8], require_unwind: bool) -> Result<ParsedObject, S
             }
         }
         func_spans.push((start, end, name.clone()));
-        funcs.push(ObjFunc {
-            name: name.clone(),
-            code,
-            relocs,
-            uses_local_rodata,
-            uses_local_const_data,
-        });
+        funcs.push(ObjFunc { name: name.clone(), is_external, code, relocs, uses_local_rodata, uses_local_const_data });
     }
 
     tls::verify_tlv_relocs_covered(&tlv_reloc_addrs, &func_spans)?;
@@ -2587,9 +2582,7 @@ fn try_patch_mmap_in_place(
     if let Err(reason) = unwind_slack::verify_objects_unwind(parsed_objs, strict_unwind) {
         return Ok(Some(PatchOutcome::Fallback(reason)));
     }
-    let classified = match unwind_slack::classify_patch_targets(
-        mmap.as_slice(), &exe, base_unwind.as_ref(), parsed_objs, strict_unwind,
-    ) {
+    let classified = match unwind_slack::classify_patch_targets(mmap.as_slice(), &exe, base_unwind.as_ref(), parsed_objs, required_roots, strict_unwind) {
         Ok(c) => c,
         Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
     };
@@ -3099,9 +3092,7 @@ fn patch_inner(
     if let Err(reason) = unwind_slack::verify_objects_unwind(&parsed_objs, strict_unwind) {
         return Ok(PatchOutcome::Fallback(reason));
     }
-    let classified = match unwind_slack::classify_patch_targets(
-        &binary, &exe, base_unwind.as_ref(), &parsed_objs, strict_unwind,
-    ) {
+    let classified = match unwind_slack::classify_patch_targets(&binary, &exe, base_unwind.as_ref(), &parsed_objs, required_roots, strict_unwind) {
         Ok(c) => c,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };

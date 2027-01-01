@@ -23,6 +23,7 @@ pub struct CompileVerdict {
     pub stdout: Vec<u8>,
     pub millis: u64,
     pub spawn_error: Option<String>,
+    pub standalone_published: bool,
 }
 
 impl CompileVerdict {
@@ -358,6 +359,7 @@ pub fn spawn_compiler(line: &CompileLine<'_>, env: &ConductorEnv, relay: &mut Di
         stdout: std::mem::take(&mut relay.stdout),
         millis: started.elapsed().as_millis() as u64,
         spawn_error: None,
+        standalone_published: false,
     }
 }
 

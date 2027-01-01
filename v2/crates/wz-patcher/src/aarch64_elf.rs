@@ -48,10 +48,11 @@ pub use crate::aarch64_elf_reloc::{
     encode_aarch64_wide_literal_trampoline,
 };
 use crate::aarch64_elf_reloc::{
-    AArch64ElfTlsInfo, AArch64GotPool, AArch64ObjReloc, AArch64RelocTarget, ARM64_BRK0, ARM64_NOP,
-    apply_aarch64_elf_relocs, elf_segment_page_size, encode_aarch64_elf_trampoline_for_patch,
-    fill_arm64_word, is_aarch64_elf_tls_reloc, is_aarch64_mapping_symbol,
-    parse_aarch64_elf_info, parse_aarch64_elf_tls_info, resize_with_arm64_word,
+    AArch64ElfTlsInfo, AArch64GotPool, AArch64ObjReloc, AArch64RelocTarget, AArch64VeneerPool,
+    ARM64_BRK0, ARM64_NOP, apply_aarch64_elf_relocs, elf_segment_page_size,
+    encode_aarch64_elf_trampoline_for_patch, fill_arm64_word, is_aarch64_elf_tls_reloc,
+    is_aarch64_mapping_symbol, parse_aarch64_elf_info, parse_aarch64_elf_tls_info,
+    resize_with_arm64_word,
 };
 use crate::arm64_macho::{PatchOutcome, PatchReport, file_source_stamp};
 pub use crate::eh_frame::EhFrameDeltaInfo;
@@ -190,7 +191,16 @@ fn append_aarch64_elf_slack_segments(
         }
     }
 
-    let patch_code_size = align_up_u64(patch_text_size as u64, page_size).max(page_size);
+    let extra_eh_hdr_sz = info
+        .phdrs
+        .iter()
+        .find(|p| p.p_type == elf::PT_GNU_EH_FRAME)
+        .map_or(0, |p| p.p_filesz);
+    let patch_code_size = align_up_u64(
+        (patch_text_size as u64).saturating_add(extra_eh_hdr_sz),
+        page_size,
+    )
+    .max(page_size);
     let extra_rela_sz = if info.e_type == elf::ET_DYN {
         existing_dt_rela_size(buf, &info.phdrs)
     } else {
@@ -392,6 +402,23 @@ pub fn prepare_patchable_elf_aarch64_base(
     )
 }
 
+/// Prepare a patchable ELF64 AArch64 base executable (`dst_prepared`) with the
+/// default 1 MiB `.wz.patch` RX segment, 256 KiB `.wz.data` RW segment, and
+/// `.prepared.symidx` (`WZELFSY1`) sidecar only (omitting the duplicate embedded
+/// `.wz.symidx` section so large prepared binaries avoid extra disk I/O).
+pub fn prepare_patchable_elf_aarch64_base_sidecar(
+    src_binary: &Path,
+    dst_prepared: &Path,
+) -> Result<bool, PatchError> {
+    prepare_patchable_elf_aarch64_base_impl(
+        src_binary,
+        dst_prepared,
+        ELF_PATCH_TEXT_SIZE,
+        ELF_PATCH_DATA_SIZE,
+        false,
+    )
+}
+
 /// Variant of [`prepare_patchable_elf_aarch64_base`] with explicit `.wz.patch`
 /// and `.wz.data` slack sizes (rounded up to the binary's `PT_LOAD` page size:
 /// 4 KiB, 16 KiB, or 64 KiB).
@@ -400,6 +427,22 @@ pub fn prepare_patchable_elf_aarch64_base_with_sizes(
     dst_prepared: &Path,
     patch_text_size: usize,
     patch_data_size: usize,
+) -> Result<bool, PatchError> {
+    prepare_patchable_elf_aarch64_base_impl(
+        src_binary,
+        dst_prepared,
+        patch_text_size,
+        patch_data_size,
+        true,
+    )
+}
+
+fn prepare_patchable_elf_aarch64_base_impl(
+    src_binary: &Path,
+    dst_prepared: &Path,
+    patch_text_size: usize,
+    patch_data_size: usize,
+    embed_symidx: bool,
 ) -> Result<bool, PatchError> {
     let Some(stamp_before) = file_source_stamp(src_binary) else {
         return Ok(false);
@@ -418,7 +461,7 @@ pub fn prepare_patchable_elf_aarch64_base_with_sizes(
             &info,
             patch_text_size,
             patch_data_size,
-            Some(&symidx_bytes),
+            embed_symidx.then_some(symidx_bytes.as_slice()),
             false,
         )
         .is_err()
@@ -451,6 +494,7 @@ pub fn prepare_patchable_elf_aarch64_base_with_sizes(
 #[derive(Debug, Clone)]
 struct AArch64ObjFunc {
     name: String,
+    is_external: bool,
     code: Vec<u8>,
     align: usize,
     relocs: Vec<AArch64ObjReloc>,
@@ -498,6 +542,7 @@ fn is_rodata_elf_section(name: &str, kind: SectionKind) -> bool {
 fn is_relro_elf_section(name: &str, kind: SectionKind) -> bool {
     name == ".data.rel.ro"
         || name.starts_with(".data.rel.ro.")
+        || name.starts_with(".data.DW.ref.")
         || name == ".gcc_except_table"
         || name.starts_with(".gcc_except_table.")
         || kind == SectionKind::ReadOnlyDataWithRel
@@ -614,6 +659,7 @@ fn parse_delta_aarch64_object_with_dedup(
     let mut text_func_ranges: FxHashMap<SectionIndex, Vec<(usize, usize, String)>> =
         FxHashMap::default();
     let mut text_func_names: FxHashSet<String> = FxHashSet::default();
+    let mut text_func_external: FxHashMap<String, bool> = FxHashMap::default();
     let mut text_sec_aligns: FxHashMap<SectionIndex, usize> = FxHashMap::default();
 
     for &text_idx in &text_sections {
@@ -629,7 +675,7 @@ fn parse_delta_aarch64_object_with_dedup(
             parse_section_align(sec.align(), 4, max_page_size, sec_name)?,
         );
 
-        let mut defs: Vec<(usize, usize, String)> = Vec::new();
+        let mut defs: Vec<(usize, usize, String, bool)> = Vec::new();
         for sym in obj.symbols() {
             if sym.section_index() != Some(text_idx)
                 || !sym.is_definition()
@@ -649,17 +695,17 @@ fn parse_delta_aarch64_object_with_dedup(
             if start > text_bytes.len() {
                 return Err(format!("function `{name}` offset exceeds text section"));
             }
-            defs.push((start, sym.size() as usize, name.to_string()));
+            defs.push((start, sym.size() as usize, name.to_string(), sym.is_global() || sym.is_weak()));
         }
-        defs.sort_by_key(|(off, _, _)| *off);
+        defs.sort_by_key(|(off, _, _, _)| *off);
 
         let mut ranges_for_sec = Vec::with_capacity(defs.len());
         for i in 0..defs.len() {
-            let (start, sym_size, ref name) = defs[i];
+            let (start, sym_size, ref name, is_ext) = defs[i];
             let next_start = defs[i + 1..]
                 .iter()
-                .find(|(o, _, _)| *o > start)
-                .map_or(text_bytes.len(), |(o, _, _)| *o);
+                .find(|(o, _, _, _)| *o > start)
+                .map_or(text_bytes.len(), |(o, _, _, _)| *o);
             let end = if sym_size > 0 {
                 start.saturating_add(sym_size).min(next_start)
             } else {
@@ -669,6 +715,7 @@ fn parse_delta_aarch64_object_with_dedup(
                 return Err(format!("invalid code range for `{name}`"));
             }
             text_func_names.insert(name.clone());
+            text_func_external.insert(name.clone(), is_ext);
             ranges_for_sec.push((start, end, name.clone()));
         }
         text_func_ranges.insert(text_idx, ranges_for_sec);
@@ -957,6 +1004,7 @@ fn parse_delta_aarch64_object_with_dedup(
             }
             funcs.push(AArch64ObjFunc {
                 name: name.clone(),
+                is_external: text_func_external.get(name).copied().unwrap_or(true),
                 code,
                 align: sec_align,
                 relocs,
@@ -1047,12 +1095,33 @@ pub fn patch_elf_aarch64_with_options(
     required_roots: &[&str],
     options: ElfPatchOptions,
 ) -> Result<PatchOutcome, PatchError> {
+    patch_elf_aarch64_into(
+        binary_path,
+        binary_path,
+        changed_objects,
+        required_roots,
+        None,
+        options,
+    )
+}
+
+/// Patch `src_binary` into `dst_binary` in a single read + write pass, using an
+/// optional explicit `WZELFSY1` sidecar index (`explicit_symidx`) to avoid
+/// pre-copying large prepared ELF images on non-CoW filesystems.
+pub fn patch_elf_aarch64_into(
+    src_binary: &Path,
+    dst_binary: &Path,
+    changed_objects: &[&Path],
+    required_roots: &[&str],
+    explicit_symidx: Option<&Path>,
+    options: ElfPatchOptions,
+) -> Result<PatchOutcome, PatchError> {
     if changed_objects.is_empty() {
         return Ok(PatchOutcome::Fallback("no changed object files".into()));
     }
 
-    let mut binary = fs::read(binary_path)
-        .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
+    let mut binary = fs::read(src_binary)
+        .map_err(|e| PatchError::io(format!("read {}", src_binary.display()), e))?;
 
     // Inspect ELF headers first to confirm `EM_AARCH64` and derive segment page size.
     let header_probe = match Elf64Info::parse_headers_and_plt_got(&binary, false) {
@@ -1155,8 +1224,12 @@ pub fn patch_elf_aarch64_with_options(
         if let Some(ref eh) = obj.eh_frame {
             for r in &eh.relocs {
                 match &r.target {
-                    ElfEhRelocTarget::FuncName(n) | ElfEhRelocTarget::Symbol(n) => {
+                    ElfEhRelocTarget::FuncName(n) => {
                         needed_names.insert(n.clone());
+                    }
+                    ElfEhRelocTarget::Symbol(n) => {
+                        needed_names.insert(n.clone());
+                        cross_obj_data_refs.insert(n.clone());
                     }
                     ElfEhRelocTarget::LocalSection { .. } | ElfEhRelocTarget::SkippedComdat => {}
                 }
@@ -1164,12 +1237,16 @@ pub fn patch_elf_aarch64_with_options(
         }
     }
 
-    let (mut exe, _symidx) =
-        match parse_elf64_with_symidx(&binary, false, Some(binary_path), None, Some(&needed_names))
-        {
-            Ok(parsed) => parsed,
-            Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
-        };
+    let (mut exe, _symidx) = match parse_elf64_with_symidx(
+        &binary,
+        false,
+        Some(src_binary),
+        explicit_symidx,
+        Some(&needed_names),
+    ) {
+        Ok(parsed) => parsed,
+        Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
+    };
     if exe.e_machine != elf::EM_AARCH64 {
         return Ok(PatchOutcome::Fallback(format!(
             "not AArch64 ELF (e_machine={})",
@@ -1233,10 +1310,17 @@ pub fn patch_elf_aarch64_with_options(
         }
     }
 
+    // Non-root `STB_LOCAL` helpers (bundled generic monomorphizations/closures) belong
+    // exclusively to the delta roots; place them privately in `.wz.patch` without
+    // colliding with duplicate base-CGU copies or trampolining unrelated base slots.
+    let driver_delta = required_roots.iter().any(|r| !r.is_empty());
+    let is_private_helper = |f: &AArch64ObjFunc| {
+        driver_delta && !f.is_external && !required_roots.contains(&f.name.as_str())
+    };
     let new_func_names: FxHashSet<&str> = parsed_objs
         .iter()
         .flat_map(|o| o.funcs.iter())
-        .filter(|f| !exe.text_slots.contains_key(&f.name))
+        .filter(|f| is_private_helper(f) || !exe.text_slots.contains_key(&f.name))
         .map(|f| f.name.as_str())
         .collect();
 
@@ -1263,6 +1347,14 @@ pub fn patch_elf_aarch64_with_options(
 
     for (obj_idx, pobj) in parsed_objs.iter().enumerate() {
         for (func_idx, func) in pobj.funcs.iter().enumerate() {
+            if is_private_helper(func) {
+                placed.push(PendingPlaced {
+                    obj_idx,
+                    func_idx,
+                    trampoline_from: None,
+                });
+                continue;
+            }
             if exe.ambiguous_syms.contains(&func.name) {
                 return Ok(PatchOutcome::Fallback(format!(
                     "function `{}` is ambiguous across multiple distinct base ELF addresses",
@@ -1316,6 +1408,7 @@ pub fn patch_elf_aarch64_with_options(
                     tls_info.as_ref(),
                     None,
                     None,
+                    None,
                 ) {
                     Ok(()) => {
                         let unwind_ok = fde_unwind_matches_base_eh(
@@ -1343,8 +1436,11 @@ pub fn patch_elf_aarch64_with_options(
                             continue;
                         }
                     }
-                    Err(reason) if reason.contains("GOT pool unavailable") => {
-                        // Promote to `.wz.patch` placement where `.wz.data` GOT allocation is available.
+                    Err(reason)
+                        if reason.contains("GOT pool unavailable")
+                            || reason.contains("veneer pool unavailable") =>
+                    {
+                        // Promote to `.wz.patch` placement where `.wz.data` GOT and `.wz.patch` veneer pools are available.
                     }
                     Err(reason) => {
                         return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
@@ -1577,6 +1673,7 @@ pub fn patch_elf_aarch64_with_options(
                 &placed_data_addrs,
                 tls_info.as_ref(),
                 None,
+                None,
                 is_pie.then_some(&mut pie_relatives),
             ) {
                 return Ok(PatchOutcome::Fallback(format!(
@@ -1589,11 +1686,22 @@ pub fn patch_elf_aarch64_with_options(
             .wz_data_section()
             .map(|s| (s.sh_addr, s.sh_size as usize));
         let mut got_slot_cache: FxHashMap<String, u64> = FxHashMap::default();
+        let veneer_start_off = align_up_usize(patch_buf.len(), 4);
+        let veneer_base_vaddr = patch_vaddr + veneer_start_off as u64;
+        let max_veneer_bytes = patch_cap.saturating_sub(veneer_start_off);
+        let mut veneer_buf: Vec<u8> = Vec::new();
+        let mut veneer_entries: FxHashMap<u64, u64> = FxHashMap::default();
         for (idx, p) in placed.iter().enumerate() {
             let func = &parsed_objs[p.obj_idx].funcs[p.func_idx];
             let off = func_offsets[idx];
             let new_vaddr = patch_vaddr + off as u64;
             let slice = &mut patch_buf[off..off + func.code.len()];
+            let mut vpool = AArch64VeneerPool {
+                veneer_base_vaddr,
+                max_veneer_bytes,
+                buf: &mut veneer_buf,
+                entries: std::mem::take(&mut veneer_entries),
+            };
             let reloc_res = if let Some((wz_data_vaddr, wz_data_cap)) = wz_data_bounds {
                 let mut fn_pie_relatives: Vec<(u64, u64)> = Vec::new();
                 let (res, slots) = {
@@ -1616,6 +1724,7 @@ pub fn patch_elf_aarch64_with_options(
                         &placed_data_addrs,
                         tls_info.as_ref(),
                         Some(&mut pool),
+                        Some(&mut vpool),
                         is_pie.then_some(&mut fn_pie_relatives),
                     );
                     (res, pool.slots)
@@ -1635,9 +1744,11 @@ pub fn patch_elf_aarch64_with_options(
                     &placed_data_addrs,
                     tls_info.as_ref(),
                     None,
+                    Some(&mut vpool),
                     is_pie.then_some(&mut pie_relatives),
                 )
             };
+            veneer_entries = vpool.entries;
             if let Err(reason) = reloc_res {
                 return Ok(PatchOutcome::Fallback(format!("{}: {reason}", func.name)));
             }
@@ -1657,6 +1768,10 @@ pub fn patch_elf_aarch64_with_options(
                 };
                 trampolines.push((old_fileoff, tramp));
             }
+        }
+        if !veneer_buf.is_empty() {
+            resize_with_arm64_word(&mut patch_buf, veneer_start_off, ARM64_BRK0);
+            patch_buf.extend_from_slice(&veneer_buf);
         }
 
         let mut emitted_eh_vaddr: Option<u64> = None;
@@ -1802,9 +1917,19 @@ pub fn patch_elf_aarch64_with_options(
         binary[off..off + tramp.len()].copy_from_slice(&tramp);
     }
 
-    if !in_place_patches.is_empty() || trampolined_count > 0 || patch_segment_bytes > 0 {
-        write_atomic_exec(binary_path, &binary, Some(binary_path))
-            .map_err(|e| PatchError::io(format!("write {}", binary_path.display()), e))?;
+    let writing_new_dst = src_binary != dst_binary;
+    if writing_new_dst
+        || !in_place_patches.is_empty()
+        || trampolined_count > 0
+        || patch_segment_bytes > 0
+    {
+        if writing_new_dst {
+            fs::write(dst_binary, &binary)
+                .map_err(|e| PatchError::io(format!("write {}", dst_binary.display()), e))?;
+        } else {
+            write_atomic_exec(dst_binary, &binary, Some(src_binary))
+                .map_err(|e| PatchError::io(format!("write {}", dst_binary.display()), e))?;
+        }
     }
 
     Ok(PatchOutcome::Patched(PatchReport {

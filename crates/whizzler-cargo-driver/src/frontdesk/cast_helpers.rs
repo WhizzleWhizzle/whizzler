@@ -45,6 +45,26 @@ pub(super) fn record_captured(
     false
 }
 
+/// Spawns detached (or synchronous when `synchronous` is true) dirty-overlay whole-tree
+/// cast recording from a captured foreground listing.
+pub(super) fn record_dirty_captured(
+    depot: &Depot,
+    plan: &whizzler_depot::CastPlan,
+    lister: &Lister,
+    listing: &super::json_tee::Listing,
+    synchronous: bool,
+) -> bool {
+    if !synchronous
+        && depot
+            .spawn_dirty_cast_recorder(plan, lister, listing.started, listing.finished, &listing.path)
+            .is_ok()
+    {
+        return true;
+    }
+    let _ = depot.record_dirty_cast_sync(plan, &listing.bytes, listing.started, listing.finished);
+    false
+}
+
 /// Formats a failed listing command exit with the prioritised stderr excerpt.
 fn format_lister_exit(status: std::process::ExitStatus, stderr: &[u8]) -> String {
     match whizzler_depot::listing_stderr_excerpt(stderr) {

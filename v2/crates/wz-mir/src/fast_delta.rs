@@ -24,12 +24,126 @@ use crate::pruning_loader::{
 use crate::targeted_check::{
     args_deny_pruning_sensitive_lint_for_delta, verify_dirty_files_after_expansion_with_mode,
 };
-use crate::targeted_prune::make_after_expansion_delta_file_loader;
+use crate::targeted_prune::{
+    make_after_expansion_delta_file_loader_with_flags, pack_prune_flags,
+    prewarm_after_expansion_vault_with_flags,
+};
 
 /// Speculative pruning and `after_expansion` fast-delta plan for one daemon request.
 pub struct SpeculativePlan {
     pub after_expansion_fast_delta: bool,
+    pub strip_cfg_test: bool,
+    pub prune_flags: u8,
     pub skip_prune_files: HashSet<PathBuf>,
+}
+
+/// Returns `true` when `rustc_args` guarantees MIR inlining is disabled (`-O0` dev
+/// profile with no `-Zinline-mir=yes`, `+Inline`, or `-Zmir-opt-level >= 3`).
+pub fn args_disable_mir_inlining(rustc_args: &[String]) -> bool {
+    let mut opt_nonzero = false;
+    let mut inline_mir_yes = false;
+    let mut mir_opt_high = false;
+    let mut i = 0usize;
+    while i < rustc_args.len() {
+        let arg = rustc_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('@') {
+            return false;
+        }
+        if arg == "-O" {
+            opt_nonzero = true;
+            i += 1;
+            continue;
+        }
+        if let Some(cval) = if arg == "-C" {
+            i += 1;
+            rustc_args.get(i).map(String::as_str)
+        } else {
+            arg.strip_prefix("-C")
+        } {
+            if let Some(lvl) = cval.strip_prefix("opt-level=") {
+                opt_nonzero = lvl != "0";
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(zval) = if arg == "-Z" {
+            i += 1;
+            rustc_args.get(i).map(String::as_str)
+        } else {
+            arg.strip_prefix("-Z")
+        } {
+            if let Some(v) = zval.strip_prefix("inline-mir=") {
+                inline_mir_yes = matches!(v, "yes" | "y" | "on" | "true" | "1");
+            } else if zval == "inline-mir" {
+                inline_mir_yes = true;
+            } else if let Some(passes) = zval.strip_prefix("mir-enable-passes=") {
+                if passes.split(',').any(|p| p.trim() == "+Inline") {
+                    return false;
+                }
+            } else if let Some(lvl) = zval.strip_prefix("mir-opt-level=") {
+                mir_opt_high = lvl.parse::<u32>().map_or(true, |n| n >= 3);
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    !opt_nonzero && !inline_mir_yes && !mir_opt_high
+}
+
+/// Computes packed pruning flags from parsed rustc `Options` for `DaemonCallbacks::config`.
+pub fn daemon_prune_flags(
+    opts: &rustc_session::config::Options,
+    cfg_test: bool,
+    after_expansion_fast_delta: bool,
+    is_driver_delta: bool,
+) -> u8 {
+    if !after_expansion_fast_delta {
+        return 0;
+    }
+    let strip_cfg_test = !cfg_test;
+    let mir_inline_on = opts
+        .unstable_opts
+        .mir_enable_passes
+        .iter()
+        .any(|(name, enabled)| *enabled && name == "Inline")
+        || opts.unstable_opts.inline_mir == Some(true)
+        || opts.optimize != rustc_session::config::OptLevel::No
+        || opts.unstable_opts.mir_opt_level.is_some_and(|lvl| lvl >= 3);
+    let prune_generic_and_inline = is_driver_delta && !cfg_test && !opts.actually_rustdoc && !mir_inline_on;
+    pack_prune_flags(strip_cfg_test, prune_generic_and_inline)
+}
+
+/// Returns `true` when `rustc_args` enables `cfg(test)` (via `--test` or `--cfg test`).
+pub fn args_enable_cfg_test(rustc_args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < rustc_args.len() {
+        let arg = rustc_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" {
+            return true;
+        }
+        let cfg_val = if arg == "--cfg" {
+            let v = rustc_args.get(i + 1).map(String::as_str);
+            i += 2;
+            v
+        } else {
+            i += 1;
+            arg.strip_prefix("--cfg=")
+        };
+        if let Some(val) = cfg_val {
+            let name = val.split_once('=').map_or(val, |(k, _)| k).trim();
+            if name == "test" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Computes whether `after_expansion` header-less fast delta applies and which
@@ -40,8 +154,31 @@ pub fn plan_speculative_delta(
     preloaded_baseline: Option<&DeltaAbiFingerprint>,
     crate_root_rs: Option<&Path>,
 ) -> SpeculativePlan {
+    plan_speculative_delta_for_request(
+        speculative_pruning,
+        rustc_args,
+        preloaded_baseline,
+        crate_root_rs,
+        false,
+    )
+}
+
+/// Like [`plan_speculative_delta`], also taking `is_driver_delta` to enable `-O0`
+/// generic/`#[inline]`/doc-comment pruning guarded by `lower_driver_delta_module`.
+pub fn plan_speculative_delta_for_request(
+    speculative_pruning: bool,
+    rustc_args: &[String],
+    preloaded_baseline: Option<&DeltaAbiFingerprint>,
+    crate_root_rs: Option<&Path>,
+    is_driver_delta: bool,
+) -> SpeculativePlan {
     let after_expansion_fast_delta =
         speculative_pruning && args_deny_pruning_sensitive_lint_for_delta(rustc_args).is_none();
+    let cfg_test = args_enable_cfg_test(rustc_args);
+    let strip_cfg_test = after_expansion_fast_delta && !cfg_test;
+    let prune_generic_and_inline =
+        after_expansion_fast_delta && is_driver_delta && !cfg_test && args_disable_mir_inlining(rustc_args);
+    let prune_flags = pack_prune_flags(strip_cfg_test, prune_generic_and_inline);
     let mut skip_prune_files: HashSet<PathBuf> = if speculative_pruning
         && let Some(base) = preloaded_baseline
     {
@@ -58,7 +195,25 @@ pub fn plan_speculative_delta(
         }
         skip_prune_files.insert(root_rs.to_path_buf());
     }
-    SpeculativePlan { after_expansion_fast_delta, skip_prune_files }
+    SpeculativePlan { after_expansion_fast_delta, strip_cfg_test, prune_flags, skip_prune_files }
+}
+
+/// Pre-populates the targeted prune vault concurrently for cold untouched inputs in `baseline`.
+pub fn prewarm_speculative_vault(
+    plan: &SpeculativePlan,
+    baseline: Option<&DeltaAbiFingerprint>,
+    changed_files: &[PathBuf],
+) {
+    if !plan.after_expansion_fast_delta {
+        return;
+    }
+    let Some(base) = baseline else { return };
+    prewarm_after_expansion_vault_with_flags(
+        &base.source_files,
+        changed_files,
+        &plan.skip_prune_files,
+        plan.prune_flags,
+    );
 }
 
 /// Selects the appropriate `FileLoader` for a non-prewarm daemon compilation.
@@ -66,6 +221,7 @@ pub fn build_daemon_file_loader(
     after_expansion_fast_delta: bool,
     speculative_pruning: bool,
     prune_untouched: bool,
+    prune_flags: u8,
     changed_files: &[PathBuf],
     skip_prune_files: &HashSet<PathBuf>,
     pruned_paths: Option<&PrunedPathsSink>,
@@ -74,9 +230,10 @@ pub fn build_daemon_file_loader(
     if after_expansion_fast_delta
         && let Some(sink) = pruned_paths
     {
-        Some(make_after_expansion_delta_file_loader(
+        Some(make_after_expansion_delta_file_loader_with_flags(
             changed_files,
             skip_prune_files,
+            prune_flags,
             std::sync::Arc::clone(sink),
             std::sync::Arc::clone(read_digests),
         ))
@@ -356,6 +513,7 @@ pub fn run_after_expansion_fast_delta<'tcx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::targeted_prune::make_after_expansion_delta_file_loader;
 
     #[test]
     fn fast_delta_requires_matching_refs_for_a_pruned_sibling_field_expectation() {

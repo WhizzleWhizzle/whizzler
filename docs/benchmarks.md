@@ -26,6 +26,154 @@ Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLV
 
 [Multi-Tool 4-Way Suite](#multi-tool-4-way-suite--apple-m4-pro--docker-linux-x86-64-whizzler-v200-measured) · [Top 3,000 Crates Benchmark](benchmarks-top3000.md) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)
 
+### Track A verification for standalone library edits
+
+The standalone library, fresh-worktree, and Linux ELF changes passed all 10 worktree checks on `omp-diff` and `ripgrep` with zero LLVM fallbacks (both on `ba074814` where Helix cold release took **32.20 s**, and re-verified on `96273155` where `omp-diff` / `ripgrep` passed 10/10 and Helix cold release passed with `fb=0` at **40.37 s**, reflecting +54 s CPU from `96273155`'s new `wz-opt` passes). The table below shows the `96273155` post-change debug worktree wall times in seconds (`14` jobs, default mode).
+
+| Debug workspace | Fresh | Unchanged test | Single edit | Four parallel edits | Same size and mtime |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `omp-diff` | 0.054 | 0.073 | 0.410 | 1.978 | 0.455 |
+| `ripgrep` | 0.024 | 0.017 | 0.111 | 3.325 | 1.494 |
+
+The earlier check on `ba074814` (`32.20 s` Helix) and `f8262206` (`33.12 s` Helix) are preserved in [the raw data](../bench/baselines.json) under `macos_arm64.standalone_rlib_track_a` and `macos_arm64.standalone_archive_track_a`.
+
+The follow-up on `ba074814` held the final backend and daemon fixed. Two rounds of seven `omp-diff` edits per driver, in reversed order, gave medians of **391.2 ms before and 389.2 ms after** the driver change. The slower single observation did not repeat in this comparison.
+
+## nsh debug builds
+
+### Standalone archive rebuilds
+
+Whizzler now **sweeps all 8/8 `nsh-core` workflows on both macOS ARM64 (5 alternating pairs) and Linux ARM64 (3 alternating pairs)**, beating `huacnlee/cargo` (`v0.103.0-6`) by **2.25× on macOS first edit (`1.318 s` vs `2.965 s`)**, **2.65× on macOS later edits**, **2.64× on identical fresh worktrees (`0.106 s` vs `0.279 s`)**, and **1.96× on fresh-worktree new edits (`1.488 s` vs `2.918 s`)** — and by **2.26×–6.26× across all edits, fresh worktrees, and reverts on Linux ARM64 (`aarch64-unknown-linux-gnu`)**.
+
+| `nsh-core` workflow | macOS Whizzler (s) | macOS huacnlee (s) | macOS H/W | Linux ARM64 Whizzler (s) | Linux ARM64 huacnlee (s) | Linux H/W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold build | **13.7539** | 16.2107 | **1.18×** | **23.7658** | 27.3073 | **1.15×** |
+| No changes | **0.0406** | 0.2347 | **5.78×** | **0.0565** | 0.2959 | **5.24×** |
+| First edit (`edit1`) | **1.3177** | 2.9646 | **2.25×** | **1.8631** | 5.2825 | **2.84×** |
+| Edits 2 and 3 (pooled) | **1.1041** | 2.9236 | **2.65×** | **2.0900** | 4.8304 | **2.31×** |
+| Fresh worktree with edit 3 | **0.1057** | 0.2787 | **2.64×** | **0.1315** | 0.4362 | **3.32×** |
+| Fresh worktree with new edit 4 | **1.4875** | 2.9178 | **1.96×** | **2.1370** | 5.8208 | **2.72×** |
+| Revert in original worktree | **0.2294** | 2.9245 | **12.75×** | **0.6599** | 4.1290 | **6.26×** |
+
+### Diverse `nsh-cli` edits (macOS ARM64 & Linux ARM64)
+
+Across 3 alternating pairs of 7 diverse edit types on `nsh-cli` (live `nsh` binary output verified on every step, 54/54 checks per platform), Whizzler wins **8 of 9 workflows on macOS ARM64 (1.30×–20.36×)** and **8 of 9 workflows on Linux ARM64 (1.05×–20.26×, including 10.8×–19.6× on logic/multi-root edits to the 516 MB ELF64 PIE binary)**.
+
+| `nsh-cli` workflow | macOS Whizzler (s) | macOS huacnlee (s) | macOS H/W | Linux ARM64 Whizzler (s) | Linux ARM64 huacnlee (s) | Linux H/W |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold build | **52.3607** | 68.0539 | **1.30×** | **145.4533** | 200.8393 | **1.38×** |
+| No changes | **0.0585** | 1.1913 | **20.36×** | **0.1187** | 2.4053 | **20.26×** |
+| `plat_literal` (first edit, 1 root) | **1.1621** | 2.8901 | **2.49×** | **18.5002** | 55.0501 | **2.98×** |
+| `plat_logic` (branching + format, 1 root) | **0.7929** | 3.4479 | **4.35×** | **3.9630** | 42.8617 | **10.82×** |
+| `main_logic` (closure reshaping, 2 roots) | **1.0041** | 3.4437 | **3.43×** | **3.3528** | 65.8233 | **19.63×** |
+| `ui_submod` (submodule + caller, 3 roots) | **0.9376** | 2.8572 | **3.05×** | **4.4661** | 57.5985 | **12.90×** |
+| `main_new_call` (new cross-crate symbol fallback) | 8.9719 | **3.5539** | 0.40× | **59.7987** | 62.8773 | **1.05×** |
+| `main_followup` (follow-up edit, 1 root) | **1.0743** | 2.8875 | **2.69×** | **4.9001** | 60.1627 | **12.28×** |
+| `core_for_cli` (cross-crate `nsh-core` edit -> `nsh`) | **1.3768** | 16.6578 | **12.10×** | 107.5393 | **79.0317** | 0.73× |
+
+macOS runs used an Apple M4 Pro (`14` jobs, `RUSTFLAGS=-Zthreads=3`, `CARGO_PROFILE_DEV_DEBUG=1`, Rust `1.101.0`, SDK `26.5`); Linux runs used native `aarch64-unknown-linux-gnu` in a 6-CPU Colima container (`ext4`, `6` jobs, same `RUSTFLAGS`/`DEBUG`/Rust `1.101.0`). Both tools built `nsh` at `6286a6c2f` against `huacnlee/cargo` `v0.103.0-6` (`50f80389b`) with fresh per-run caches and preloaded offline crates. Every `nsh-core` archive was verified by an independent stock-`rustc` consumer outside the timer; every Whizzler `fresh` archive matched `edit3` byte-for-byte and every `revert` matched `cold` byte-for-byte. Raw arrays for all series (including preliminary macOS `archive_only`, `parallel_return_types`, and `parallel_owners_and_return_types`) live in [the raw data](../bench/baselines.json) under `macos_arm64.nsh_debug` and `linux_arm64.nsh_debug`.
+
+Key mechanics behind these numbers: standalone Mach-O & ELF64 archive publication (updating the archive symbol index in-place while localizing replaced members and keeping `.eh_frame` COMDAT `DW.ref.*` + `.llvm_addrsig` valid), speculative AST pruning + parallel HIR/opaque-return query scheduling, fail-closed `seed-meta.json` build-dep & 32 MiB `.whizzler-abi` depot seeding across fresh worktrees (with non-CoW `ext4` per-package mtime clamping), and ELF64 large-binary patching (`.data.DW.ref.*` relro classification, `.wz.patch` capacity for `PT_GNU_EH_FRAME`, AArch64 ±4 GiB long-branch veneers, sidecar-only single-pass ELF patching, and private `STB_LOCAL` helper placement + closure reshaping).
+
+### Earlier comparisons
+
+On 2026-12-31, Whizzler `f8262206` led on cold builds and unchanged rebuilds. Stock Cargo won the first CLI edit. The huacnlee fork won all four edited worktrees. **Exclude the original standalone library edit timings.** In all six cases Whizzler reported success while leaving the published archive stale.
+
+These runs used `nsh` at `6286a6c2f` on a 14-core Apple M4 Pro with 24 GB RAM, macOS ARM64, Rust 1.101.0, SDK 26.5, huacnlee/cargo `v0.103.0-6` and stock Cargo 1.101.0. Each tool ran serially with its debug defaults, preloaded dependencies, an empty build cache and a private home. Debug info and host load varied. Whizzler used `WHIZZLER_STRICT=1` with a fresh worker pool.
+
+Run `build --offline --locked -p nsh-core` or `-p nsh-cli` with each tool. The CLI edits changed a numbered marker printed alongside `ByteSize::mib(1)`. Library edits changed the display suffix in `byte_size.rs` to `MiB1`, `MiB2`, then `MiB3`. Two fresh worktrees received the last version. The repeat used two clean worktrees before any edits. Cells list wall times in seconds in run order, excluding edits and verification. A dash means unmeasured.
+
+| Package and workflow | Whizzler | huacnlee/cargo | Stock Cargo |
+| --- | ---: | ---: | ---: |
+| `nsh-core` · cold | 19.8471 | 25.1928 | 26.4239 |
+| `nsh-core` · no change | 0.0577 / 0.0502 / 0.0503 | 0.3277 / 0.3084 / 0.3005 | 0.4384 / 0.2031 / 0.1968 |
+| `nsh-core` · library edits | 1.9403 / 1.6982 / 1.6776 (stale) | 3.9909 / 3.5282 / 3.2139 | 3.2886 / 3.2125 / 3.3389 |
+| `nsh-core` · edited worktrees | 10.7859 / 3.5970 | 0.2661 / 0.2641 | 32.8680 / 28.0112 |
+| `nsh-cli` · cold | 74.0342 | 82.1860 | 119.6552 |
+| `nsh-cli` · no change | 0.0640 / 0.0476 / 0.0437 | 1.2075 / 0.4705 / 0.4885 | 0.9283 / 0.3351 / 0.3305 |
+| `nsh-cli` · CLI edits | 10.1053 / 1.3797 / 1.2202 | 3.6111 / 3.6052 / 6.1071 | 3.5114 / 2.9928 / 2.8811 |
+| `nsh-cli` · library edits | 2.1385 / 1.9936 / 1.9919 | 31.3438 / 31.7625 / 24.8173 | 16.8853 / 15.1455 / 22.7168 |
+| `nsh-cli` · edited worktrees | 33.5175 / 11.9595 | 4.1613 / 3.0488 | 117.4367 / 117.3497 |
+| `nsh-core` · repeat cold | 12.2039 | 21.6709 | — |
+| `nsh-core` · clean worktrees | 0.1145 / 0.0613 | 0.2943 / 0.2869 | — |
+| `nsh-core` · repeat no change | 0.0395 / 0.0365 / 0.0360 | 0.2237 / 0.2284 / 0.2117 | — |
+| `nsh-core` · repeat library edits | 1.5550 / 1.4929 / 1.4702 (stale) | 3.0031 / 2.9997 / 3.0394 | — |
+| `nsh-cli` · repeat cold | 49.7146 | 75.8922 | — |
+| `nsh-cli` · clean worktrees | 32.2022 / 18.9418 | 3.5619 / 3.0027 | — |
+
+The edited CLIs printed the expected results. Both Cargo variants published updated standalone libraries. On the original Whizzler repeat, the cold and three edited libraries all had SHA-256 `3e8cd9b733b53373a3b488148e7ea03c8e7b9b64e8808775ffa620bae5459e72`.
+
+### Standalone library fix
+
+The publication fix writes a complete archive for the requested library. All six edits then contained the expected markers. The first edit took 16.37 s with edits first and 8.50 s with clean worktrees first. See `macos_arm64.nsh_debug.core_publication_fix` in [the raw data](../bench/baselines.json) for both runs.
+
+### First incremental rebuild of nsh-core
+
+The median first edit fell from **8.62 s to 7.94 s** (7.9% less time). It was faster in 4 of 5 pairs. Cold medians were 11.98 s before and 12.18 s after. The median across edits 2 and 3 was 3.51 s before and 3.56 s after. Pair 3 includes a slower first edit and a 6.72 s second edit. These results do not rule out small regressions in other workflows.
+
+Both builds used the same publication fix on `f8262206`, CPU settings, worker pool settings, SDK, core library and CLI. Only the compiler backend and matching daemon changed. Each run started with an empty target, a private home and a fresh pool. The table shows wall seconds in execution order. No profiling flags or thread overrides were used.
+
+| Pair | Backend | Cold | No change | Edit 1 | Edit 2 | Edit 3 | Revert |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Before | 11.9830 | 0.0458 | 7.9458 | 3.3740 | 3.2430 | 0.2223 |
+| 1 | After | 10.8461 | 0.0455 | 7.2465 | 3.3253 | 3.3633 | 0.2256 |
+| 2 | After | 12.1758 | 0.0459 | 7.9408 | 3.6336 | 3.3789 | 0.2345 |
+| 2 | Before | 12.2776 | 0.0434 | 8.6223 | 3.6466 | 3.4942 | 0.2300 |
+| 3 | Before | 12.6351 | 0.0409 | 8.8487 | 3.5911 | 3.5662 | 0.2347 |
+| 3 | After | 12.3642 | 0.0449 | 9.1526 | 6.7219 | 4.1656 | 0.2476 |
+| 4 | After | 13.6663 | 0.0445 | 8.0648 | 3.6629 | 3.7135 | 0.2289 |
+| 4 | Before | 11.4295 | 0.0452 | 8.7221 | 3.5751 | 3.5047 | 0.2196 |
+| 5 | Before | 11.1981 | 0.0570 | 8.4640 | 3.5148 | 3.2996 | 0.2334 |
+| 5 | After | 11.1957 | 0.0463 | 7.7235 | 3.4782 | 3.3160 | 0.2215 |
+
+All 30 edited archives contained only the expected numbered suffix. Each revert matched its own cold SHA-256. Each second and third edit reused 255 of 256 objects. In a separate run, an external program linked by stock rustc printed `1 MiB`, `1 MiB1`, `1 MiB2`, `1 MiB3` and `1 MiB` on revert.
+
+Separate `-Ztime-passes` profiles put first-edit code generation at 1.839 s before and 0.946 s after. Before the change, the first edit also spent 1.438 s type checking, 1.687 s borrow checking and 1.608 s generating metadata. The corresponding second-edit times were 0.180 s, 0.034 s and 0.927 s. Already-running Zygote workers handled the edits. The first edit still has to populate rustc's incremental cache.
+
+### First edit against huacnlee/cargo
+
+In three additional alternating pairs, Whizzler took **7.69 s** on the first edit versus **3.42 s** for huacnlee/cargo. A 5× speedup would require **0.684 s**. Whizzler led on cold builds, unchanged builds and exact reverts. The fork led on each new edit.
+
+Both tools built the same locked package with rustc 1.101.0 on the same 14-core machine, using the same edit sequence and fresh private caches per run. Both kept their default concurrency and debug settings. Internal compiler parallelism and debug info can differ. All 18 edited archives contained the expected suffix, and all six reverts removed it.
+
+| Pair | Tool | Cold | No change | Edit 1 | Edit 2 | Edit 3 | Revert |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | huacnlee/cargo | 22.4369 | 0.2405 | 3.4201 | 3.1199 | 3.1526 | 3.1569 |
+| 1 | Whizzler | 11.9679 | 0.0444 | 7.4655 | 3.5555 | 3.4519 | 0.2303 |
+| 2 | Whizzler | 11.5194 | 0.0429 | 9.4599 | 3.5889 | 3.2211 | 0.2235 |
+| 2 | huacnlee/cargo | 23.0814 | 0.5331 | 3.5177 | 3.1772 | 3.2092 | 4.0729 |
+| 3 | huacnlee/cargo | 25.1072 | 0.3789 | 3.2506 | 3.2202 | 3.1861 | 3.2242 |
+| 3 | Whizzler | 11.7796 | 0.0447 | 7.6921 | 3.5447 | 3.4064 | 0.2379 |
+
+### Matched nsh-core builds
+
+A separate comparison on `ba074814` held Cargo jobs at 14, rustc frontend threads at 3 and debug level at 1. All tools used `RUSTC_BOOTSTRAP=1`, `RUSTFLAGS=-Zthreads=3`, `CARGO_PROFILE_DEV_DEBUG=1` and `build -j 14 --offline --locked -p nsh-core`. Both Whizzler runs used the same release driver with the archive publication fix. Each tool ran once per round for three rounds, rotating which tool ran first. Each run had a new home, empty build outputs and preloaded dependency sources. All 27 edited archives contained the expected suffix. Medians are in seconds. Later edits pool edits 2 and 3.
+
+| Build | Cold | No change | First edit | Later edits | Revert |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Whizzler before | 13.582 | 0.046 | 8.657 | 3.585 | 0.230 |
+| Whizzler after | 13.360 | 0.045 | 7.716 | 3.406 | 0.222 |
+| huacnlee/cargo | 16.538 | 0.237 | 3.028 | 2.984 | 3.081 |
+
+Whizzler saved 10.9% on the first edit and led the corrected baseline in all three rounds. The fork was still 2.55× faster on that edit. The fivefold target is 0.606 s. See `macos_arm64.nsh_debug.core_first_edit.matched` in [the raw data](../bench/baselines.json).
+
+### What huacnlee/cargo reuses
+
+The [fork at 50f80389b](https://github.com/huacnlee/cargo/blob/50f80389b0479e134d39be6d42eb1a939731124b/src/compiler/build_runner/compilation_files.rs#L970-L1026) includes source content in the build directory key while preserving the compiler identity across edits. A [stable output link and incremental directory](https://github.com/huacnlee/cargo/blob/50f80389b0479e134d39be6d42eb1a939731124b/src/compiler/build_runner/compilation_files.rs#L416-L472) and [working directory remap](https://github.com/huacnlee/cargo/blob/50f80389b0479e134d39be6d42eb1a939731124b/src/compiler/mod.rs#L1745-L1767) let rustc reuse its state. We observed 255 of 256 unchanged object file identities on the first edit in each of the two rounds instrumented for reuse. Whizzler’s cold build left no incremental session. It reused 255 objects on subsequent edits.
+
+The fork ran one separate `-v -Ztime-passes` diagnostic per condition, keeping dependencies built and moving aside only the indicated part of the library session before the first edit. Stock rustc linked all four successful archives. Each consumer printed `1 MiB1`.
+
+| State available to the fork | Wall (s) | Type check (s) | Borrow check (s) | Code generation (s) | Reused objects |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Intact session | 3.213 | 0.159 | 0.031 | 0.056 | 255 |
+| Object index removed | 6.074 | 0.168 | 0.038 | 2.819 | 0 |
+| Indexed objects missing | 8.547 | 1.443 | 1.547 | 2.071 | 0 |
+| Entire session removed | 8.607 | 1.492 | 1.575 | 2.019 | 0 |
+
+[The Rust 1.101.0 loader](https://github.com/rust-lang/rust/blob/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/compiler/rustc_incremental/src/persist/load.rs#L35-L110) rejects a session when its index names missing objects. Deliberately removing only the query cache produced an internal rustc error during fingerprint verification. This failed control has no valid time.
+
+In a separate worktree using the intact cache, identical source took 0.474 s with no rustc compilations and a matching archive SHA-256. A new edit took 4.457 s, ran rustc once and kept 255 objects. Consumers linked outside the fork printed `1 MiB1` and `1 MiB2`.
+
 ## Multi-Tool 4-Way Suite — Apple M4 Pro & Docker Linux x86-64 (Whizzler v1.0.4 Measured)
 
 > **Whizzler v1.0.4 (measured · 2026-12-24)** · Apple M4 Pro (`Mac16,7`, 14 cores: 10P/4E, 24 GB RAM, macOS `27.2.1`) + Docker `29.4.0` (`debian:bookworm-slim`, `--platform linux/amd64`, pinned `taskset -c 0`) · pinned `nightly-2026-11-13` (`rustc 1.102.0-nightly 8eb778d04`) · **Cargo** (`1.102.0-nightly`), **Kache `2.5.1`**, **Forge `v0.2.3` (`1a743bd24ca2`)**, **Whizzler `v1.0.4`** (`WHIZZLER_STRICT=1`, **0 LLVM fallbacks** across every passing row), **Rattle** (Linux x86-64 ELF, `sha256:d0954c1e7d4b`).

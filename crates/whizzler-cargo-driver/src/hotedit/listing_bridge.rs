@@ -228,7 +228,7 @@ pub(super) fn check_rlib_inputs(unit: &TrackedUnit, shaped: &ShapedRequest) -> R
         || (unit.line.emits.iter().any(|e| e == "metadata")
             && (recipe.metadata_copy.is_some() || !unit.artifact.is_file())
             && !metadata_matches(&unit.artifact, &recipe))
-        || super::recipe::extern_stamps(&unit.line, &recipe.cwd).is_none_or(|s| s != recipe.extern_stamps)
+        || !super::recipe::extern_stamps_match(&unit.line, &recipe)
     {
         return Err(());
     }
@@ -422,7 +422,7 @@ mod tests {
             rlib_stamp: artifact_stamp(&rlib), abi_stamp: artifact_stamp(&abi),
             metadata_copy: Some((artifact_stamp(&rmeta), artifact_stamp(&sidecar(&rlib, "whizzler-base-rmeta")))),
             base_stamps: [(src.clone(), SourceStamp::of(&src).unwrap())].into(),
-            macro_hashes: Default::default(), extern_stamps: Default::default(), envs: vec![], env_deps: vec![],
+            macro_hashes: Default::default(), extern_stamps: Default::default(), extern_digests: Default::default(), envs: vec![], env_deps: vec![],
         }
     }
 
@@ -732,7 +732,7 @@ mod tests {
             depinfo: None, pkg_home: Some(root.clone()), tree_top: Some(root.clone()), setup_print: "cfg".into(),
             argv: vec![], envs: vec![], env_deps: vec![], metadata_copy: None,
             base_stamps: [(main.clone(), SourceStamp::of(&main).unwrap())].into(),
-            macro_hashes: Default::default(), extern_stamps: Default::default(),
+            macro_hashes: Default::default(), extern_stamps: Default::default(), extern_digests: Default::default(),
         }.write().unwrap();
         let dir = ImageDir::of(&exe);
         keep_snapshot(&dir, &exe, ImageLinks {

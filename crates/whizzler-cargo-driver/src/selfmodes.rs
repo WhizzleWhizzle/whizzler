@@ -88,6 +88,15 @@ pub fn sweep_target(args: &[OsString]) -> RunCode {
     RunCode::OK
 }
 
+/// `__shelve-staged <job>`: shelves a staged standalone unit into the depot in the
+/// background without blocking the build's exit. Always exits 0.
+pub fn shelve_staged(args: &[OsString]) -> RunCode {
+    if let [job] = args {
+        crate::frontdesk::shelf_worker::run_detached_shelve_job(Path::new(job));
+    }
+    RunCode::OK
+}
+
 /// Prepares `prepared` from `prev` unless it already matches, under a per-directory lock
 /// so a background preparer and a fast edit never write the same files at once.
 pub fn stage_now(prev: &Path, prepared: &Path) {
@@ -128,7 +137,7 @@ fn ready_stage_copy(prev: &Path, prepared: &Path) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn ready_stage_copy(prev: &Path, prepared: &Path) {
-    let _ = wz_patcher::aarch64_elf::prepare_patchable_elf_aarch64_base(prev, prepared);
+    let _ = wz_patcher::aarch64_elf::prepare_patchable_elf_aarch64_base_sidecar(prev, prepared);
 }
 
 #[cfg(not(any(

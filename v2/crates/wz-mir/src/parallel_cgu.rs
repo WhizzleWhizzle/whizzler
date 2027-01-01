@@ -7,7 +7,7 @@
 //! backend finishes each CGU far faster than serial MIR lowering can feed it, leaving
 //! cores idle.
 //!
-//! For eligible non-LTO, non-incremental builds, this module replaces that
+//! For eligible non-LTO builds with no reusable objects, this module replaces that
 //! coordinator loop with a two-stage streaming pipeline:
 //! 1. Sort CGUs largest-first (with deterministic name tie-breaking) and lower **all**
 //!    CGUs in parallel via `rustc_data_structures::sync::par_for_each_in` when
@@ -40,8 +40,8 @@ use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::CodegenUnitNameBuilder;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::Session;
 use rustc_session::config::{Lto, OutputFilenames, OutputType, SwitchWithOptPath};
+use rustc_session::{IncrCompSession, Session};
 use rustc_span::Symbol;
 use wz_runtime::codegen_threads::{ThreadLease, WorkerToken, WorkerTokenPool};
 use wz_target::{Arch, OptLevel};
@@ -127,7 +127,7 @@ pub(crate) struct ParallelFusedEligibility {
     pub linker_plugin_lto: bool,
     pub target_requires_lto: bool,
     pub target_obj_is_bitcode: bool,
-    pub allow_incr_work_product: bool,
+    pub needs_ssa_reuse: bool,
     pub query_dep_graph: bool,
     pub save_temps: bool,
     pub emit_llvm_ir: bool,
@@ -158,7 +158,7 @@ impl ParallelFusedEligibility {
             && !self.linker_plugin_lto
             && !self.target_requires_lto
             && !self.target_obj_is_bitcode
-            && !self.allow_incr_work_product
+            && !self.needs_ssa_reuse
             && !self.query_dep_graph
             && !self.save_temps
             && !self.emit_llvm_ir
@@ -173,14 +173,36 @@ impl ParallelFusedEligibility {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FusedMode {
+    Ordinary,
+    SeedIncremental,
+}
+
+/// When the cold build omitted incremental state, the first edit has no
+/// objects to reuse. As soon as any CGU has a prior product, leave the whole
+/// crate to rustc so it can mark green nodes and reuse their objects.
+fn can_seed_incremental(tcx: TyCtxt<'_>) -> bool {
+    cfg!(wz_rustc_1_101_plus)
+        && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        && !tcx.sess.opts.test
+        && is_rlib_only(tcx.crate_types())
+        && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+        && tcx.dep_graph.is_fully_enabled()
+        && !tcx.sess.opts.unstable_opts.disable_incr_comp_backend_caching
+        && tcx.collect_and_partition_mono_items(()).codegen_units.iter().all(|cgu| {
+            tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none()
+        })
+}
+
 /// Evaluates whether `tcx` is eligible for the parallel fused CGU pipeline.
 ///
 /// Any ineligible build falls back transparently to `rustc_codegen_ssa::base::codegen_crate`.
-pub(crate) fn can_use_parallel_fused(
+pub(crate) fn fused_mode(
     backend: &WzCodegenBackend,
     tcx: TyCtxt<'_>,
     cgu_count: usize,
-) -> bool {
+) -> Option<FusedMode> {
     let sess = tcx.sess;
     let output_types = &sess.opts.output_types;
     let env = backend.env();
@@ -221,7 +243,7 @@ pub(crate) fn can_use_parallel_fused(
         linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
         target_requires_lto: sess.target.requires_lto,
         target_obj_is_bitcode: sess.target.obj_is_bitcode,
-        allow_incr_work_product,
+        needs_ssa_reuse: allow_incr_work_product && !can_seed_incremental(tcx),
         query_dep_graph: sess.opts.unstable_opts.query_dep_graph,
         save_temps: sess.opts.cg.save_temps,
         emit_llvm_ir: output_types.contains_key(&OutputType::LlvmAssembly),
@@ -235,7 +257,11 @@ pub(crate) fn can_use_parallel_fused(
         cgu_count,
     };
 
-    eligibility.is_eligible()
+    eligibility.is_eligible().then_some(if allow_incr_work_product {
+        FusedMode::SeedIncremental
+    } else {
+        FusedMode::Ordinary
+    })
 }
 
 fn emit_flags(sess: &Session, kind: ModuleKind) -> EmitArtifactFlags {
@@ -358,6 +384,7 @@ impl SharedPool {
 /// If dropped without calling `join` (e.g., unwinding on a post-monomorphization error),
 /// pending work is aborted and all worker threads are cleanly joined.
 pub(crate) struct ParallelFusedCodegen {
+    mode: FusedMode,
     shared: Arc<SharedPool>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     stack_size: usize,
@@ -392,6 +419,7 @@ impl ParallelFusedCodegen {
         let stack_size = effective_worker_stack_size(stack_size);
         let primary = spawn_worker(0, stack_size, Arc::clone(&shared), None)?;
         Ok(Self {
+            mode: FusedMode::Ordinary,
             shared,
             handles: Mutex::new(vec![primary]),
             stack_size,
@@ -492,6 +520,7 @@ impl ParallelFusedCodegen {
         mut self,
         sess: &Session,
         outputs: &OutputFilenames,
+        incr_comp_session: Option<&IncrCompSession>,
     ) -> (CompiledModules, WorkProductMap) {
         let join_panic = self.join_workers();
 
@@ -519,10 +548,44 @@ impl ParallelFusedCodegen {
             modules: regular,
             allocator_module,
         };
+        let products = match self.mode {
+            FusedMode::Ordinary => WorkProductMap::default(),
+            FusedMode::SeedIncremental => save_objects(sess, incr_comp_session, &compiled_modules),
+        };
         produce_final_output_artifacts(sess, &compiled_modules, outputs);
 
-        (compiled_modules, WorkProductMap::default())
+        (compiled_modules, products)
     }
+}
+
+/// Save the regular objects before final output handling removes temporaries.
+/// The fused pipeline excludes IR, bitcode and assembly emission.
+fn save_objects(
+    sess: &Session,
+    session: Option<&IncrCompSession>,
+    modules: &CompiledModules,
+) -> WorkProductMap {
+    let mut products = WorkProductMap::default();
+    #[cfg(wz_rustc_1_101_plus)]
+    if let Some(session) = session {
+        for module in &modules.modules {
+            let mut files = Vec::new();
+            if let Some(obj) = module.object.as_deref() {
+                files.push((OutputType::Object.extension(), obj));
+            }
+            if let Some(asm) = module.global_asm_object.as_deref() {
+                files.push(("asm.o", asm));
+            }
+            if let Some(dwo) = module.dwarf_object.as_deref() {
+                files.push(("dwo", dwo));
+            }
+            let (id, product) = rustc_incremental::copy_cgu_workproduct_to_incr_comp_cache_dir(
+                sess, session, &module.name, &files,
+            );
+            products.insert(id, product);
+        }
+    }
+    products
 }
 
 fn sort_compiled_modules(modules: &mut [CompiledModule]) {
@@ -776,9 +839,14 @@ fn lower_and_enqueue_cgu(
     single_cgu: bool,
     cgu_name: Symbol,
 ) {
-    backend.record_dispatched_cgu();
-    let t_mir = opt_time.then(std::time::Instant::now);
-    let module = module_codegen(backend, tcx, cgu_name);
+    let t_mir = (opt_time && ongoing.0.mode == FusedMode::Ordinary).then(std::time::Instant::now);
+    let module = if ongoing.0.mode == FusedMode::SeedIncremental {
+        // Use the same dependency task as rustc's normal incremental path.
+        backend.compile_codegen_unit_inner(tcx, cgu_name).0
+    } else {
+        backend.record_dispatched_cgu();
+        module_codegen(backend, tcx, cgu_name)
+    };
     if let Some(t_mir) = t_mir {
         eprintln!(
             "  stage:mir_lower        {:8.3} ms {:6} runs  unchanged:    0.000 ms      0 runs",
@@ -800,6 +868,7 @@ fn lower_and_enqueue_cgu(
 pub(crate) fn start_parallel_fused_codegen(
     backend: WzCodegenBackend,
     tcx: TyCtxt<'_>,
+    mode: FusedMode,
 ) -> ParallelFusedCodegen {
     let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
     let mut sorted_cgus: Vec<_> = cgus.iter().collect();
@@ -834,7 +903,7 @@ pub(crate) fn start_parallel_fused_codegen(
     ));
     // Construct the RAII handle before lowering. The primary starts parked
     // without borrowing any Cargo tokens from Rayon or downstream crates.
-    let ongoing = ParallelFusedCodegen::start(
+    let mut ongoing = ParallelFusedCodegen::start(
         Arc::clone(tcx.output_filenames(())),
         cgu_count,
         pool,
@@ -846,6 +915,7 @@ pub(crate) fn start_parallel_fused_codegen(
             .fatal(format!("wz-mir: failed to spawn codegen worker thread: {e}"))
     });
 
+    ongoing.mode = mode;
     if let Some(allocator) = allocator_module {
         ongoing.push(CodegenWorkItem {
             module: allocator,
@@ -918,7 +988,7 @@ mod tests {
             linker_plugin_lto: false,
             target_requires_lto: false,
             target_obj_is_bitcode: false,
-            allow_incr_work_product: false,
+            needs_ssa_reuse: false,
             query_dep_graph: false,
             save_temps: false,
             emit_llvm_ir: false,
@@ -972,8 +1042,8 @@ mod tests {
                 Box::new(|e| e.target_obj_is_bitcode = true),
             ),
             (
-                "allow_incr_work_product",
-                Box::new(|e| e.allow_incr_work_product = true),
+                "needs_ssa_reuse",
+                Box::new(|e| e.needs_ssa_reuse = true),
             ),
             ("query_dep_graph", Box::new(|e| e.query_dep_graph = true)),
             ("save_temps", Box::new(|e| e.save_temps = true)),
@@ -1237,6 +1307,7 @@ mod tests {
         let shared = queued_pool(6);
         shared.mark_lowering_done_and_close();
         let mut ongoing = ParallelFusedCodegen {
+            mode: FusedMode::Ordinary,
             shared: Arc::clone(&shared),
             handles: Mutex::new(vec![thread::spawn(|| {})]),
             stack_size: MIN_WORKER_STACK_SIZE,

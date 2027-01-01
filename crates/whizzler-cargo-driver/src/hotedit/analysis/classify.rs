@@ -639,6 +639,87 @@ fn collect_maskable_bodies(
     Some(())
 }
 
+/// Require the exact same source outside a single literal in a concrete body.
+/// This is stricter than the check/clippy classifier: adding a private item or
+/// changing definition order could invalidate indices in published metadata.
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub(crate) fn isolated_literal(before: &str, after: &str) -> bool {
+    fn literal_at(src: &str, at: usize) -> Option<Range<usize>> {
+        use proc_macro2::{TokenStream, TokenTree};
+        let mut tokens = src.parse::<TokenStream>().ok()?;
+        let ast = syn::parse2::<syn::File>(tokens.clone()).ok()?;
+        let mut probe = FileProbe::default();
+        probe.visit_file(&ast);
+        if probe.has_tait || probe.has_macro_shadow || probe.has_include_code || probe.has_include_data {
+            return None;
+        }
+        let mut bodies = Vec::new();
+        collect_maskable_bodies(src, &ast.items, false, &mut bodies)?;
+        let (body, _) = bodies.iter().find(|(r, _)| r.contains(&at))?;
+        loop {
+            let token = tokens.into_iter().find(|t| t.span().byte_range().contains(&at))?;
+            match token {
+                TokenTree::Group(group) => tokens = group.stream(),
+                TokenTree::Literal(lit) => {
+                    let range = lit.span().byte_range();
+                    return (body.start <= range.start && range.end <= body.end).then_some(range);
+                }
+                _ => return None,
+            }
+        }
+    }
+    if before == after {
+        return false;
+    }
+    let at = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    // The first difference can be just beyond the old token (e.g. 1 -> 12).
+    let token = |src: &str| literal_at(src, at).or_else(|| literal_at(src, at.checked_sub(1)?));
+    let (Some(old), Some(new)) = (token(before), token(after)) else { return false };
+    if before[..old.start] != after[..new.start] || before[old.end..] != after[new.end..] {
+        return false;
+    }
+    let (a, b) = (&before[old], &after[new]);
+    if a.contains(['\n', '\r']) || b.contains(['\n', '\r']) {
+        return false;
+    }
+    match (syn::parse_str::<syn::Lit>(a), syn::parse_str::<syn::Lit>(b)) {
+        (Ok(syn::Lit::Int(x)), Ok(syn::Lit::Int(y))) => x.suffix() == y.suffix(),
+        (Ok(syn::Lit::Str(x)), Ok(syn::Lit::Str(y))) => {
+            // Keep all format placeholders (including captured names) unchanged.
+            let fields = |s: &str| {
+                s.split('{').skip(1).map(|p| p.split('}').next().unwrap_or("").to_owned()).collect::<Vec<_>>()
+            };
+            fields(&x.value()) == fields(&y.value())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
+#[test]
+fn archive_edit_preserves_the_public_metadata() {
+    let simple = "pub fn value() -> u32 { 1 }";
+    assert!(isolated_literal(simple, &simple.replace('1', "123")));
+    let fmt = r#"fn write() { println!("λ {} xyz", 1); }"#;
+    assert!(isolated_literal(fmt, &fmt.replace("xyz", "zz")));
+    assert!(!isolated_literal(fmt, &fmt.replace("{}", "{x}")));
+    assert!(!isolated_literal(simple, simple));
+    assert!(!isolated_literal(simple, &simple.replace('1', "1u32")));
+    assert!(!isolated_literal(simple, &simple.replace("u32", "u64")));
+    for src in [
+        "#[inline] pub fn value() -> u32 { 1 }",
+        "pub const fn value() -> u32 { 1 }",
+        "pub fn value<T>() -> u32 { 1 }",
+        "pub fn value() -> impl Copy { 1 }",
+        "pub static VALUE: u32 = 1;",
+        "pub fn value() -> u32 { 1 + 1 }",
+        "pub fn value() -> u32 { custom!(1) }",
+        "pub fn value() -> u32 { include!(\"1\") }",
+    ] {
+        assert!(!isolated_literal(src, &src.replace('1', "2")), "{src}");
+    }
+}
+
 fn feed_token(hasher: &mut blake3::Hasher, tag: u8, bytes: &[u8]) {
     hasher.update(&[tag]);
     hasher.update(&(bytes.len() as u64).to_le_bytes());

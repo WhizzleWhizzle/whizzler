@@ -1039,6 +1039,24 @@ mod imp {
         };
         enqueue_raw_frame(sock_path, &bytes)
     }
+
+    pub fn encode_detached_shelve_payload(req: &ShelvePayload) -> Option<Vec<u8>> {
+        encode_shelve_payload(req)
+    }
+
+    /// Executes a detached `whizzler __shelve-staged <job_file>` job and removes its `stage_dir`.
+    pub fn run_detached_shelve_job(job_file: &Path) {
+        let Ok(file) = whizzler_depot::open_unfollowed(job_file) else { return };
+        let mut raw = Vec::new();
+        if file.take((MAX_FRAME_BYTES as u64) + 1).read_to_end(&mut raw).is_err() || raw.len() > MAX_FRAME_BYTES {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&raw) else { return };
+        let Some(job) = decode_shelve_job(&val, None) else { return };
+        let depot = Depot::at(job.depot_root.clone());
+        let _ = shelve_owned_staged_unit(&depot, &job.unit);
+        // Dropping `job` deletes `job.stage_dir` (including `job_file`).
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1068,9 +1086,17 @@ mod imp {
     pub fn enqueue_shelve(_sock_path: &Path, _req: &ShelvePayload) -> bool {
         false
     }
+
+    pub fn encode_detached_shelve_payload(_req: &ShelvePayload) -> Option<Vec<u8>> {
+        None
+    }
+
+    pub fn run_detached_shelve_job(_job_file: &Path) {}
 }
 
-pub use imp::{enqueue_shelve, flush_pending, ShelfWorker};
+pub use imp::{
+    encode_detached_shelve_payload, enqueue_shelve, flush_pending, run_detached_shelve_job, ShelfWorker,
+};
 #[cfg(unix)]
 pub(crate) use imp::enqueue_raw_frame;
 

@@ -710,20 +710,38 @@ fn pad_in_place_nops(mut relocated: Vec<u8>, slot_size: usize, fileoff: usize, b
     relocated
 }
 
+fn is_required_root_name(name: &str, required_roots: &[&str]) -> bool {
+    required_roots.iter().any(|&r| {
+        !r.is_empty()
+            && (name == r
+                || name.strip_prefix('_') == Some(r)
+                || r.strip_prefix('_') == Some(name))
+    })
+}
+
 pub(super) fn classify_patch_targets(
     binary: &[u8],
     exe: &ExeInfo,
     base_unwind: Option<&BaseUnwindInfo>,
     parsed_objs: &[ParsedObject],
+    required_roots: &[&str],
     strict_unwind: bool,
 ) -> Result<ClassifiedTargets, String> {
     if strict_unwind && base_unwind.is_none() {
         return Err("require_unwind: base executable lacks valid __TEXT,__unwind_info".into());
     }
+    // In a driver delta (`!required_roots.is_empty()`), non-root `Linkage::Internal`
+    // functions (closures, bundled generics, drop/vtable shims) belong exclusively to
+    // the delta object's roots. Place them privately in `__WHIZZLER_P` without ever
+    // trampolining over same-named base symbols (which may be unrelated 4-byte slots).
+    let driver_delta = required_roots.iter().any(|r| !r.is_empty());
+    let is_private_helper = |f: &ObjFunc| {
+        driver_delta && !f.is_external && !is_required_root_name(&f.name, required_roots)
+    };
     let new_func_names: FxHashSet<&str> = parsed_objs
         .iter()
         .flat_map(|obj| obj.funcs.iter())
-        .filter(|f| !exe.text_slots.contains_key(&f.name))
+        .filter(|f| is_private_helper(f) || !exe.text_slots.contains_key(&f.name))
         .map(|f| f.name.as_str())
         .collect();
 
@@ -736,6 +754,14 @@ pub(super) fn classify_patch_targets(
 
     for (obj_idx, obj) in parsed_objs.iter().enumerate() {
         for (func_idx, func) in obj.funcs.iter().enumerate() {
+            if is_private_helper(func) {
+                placed.push(PendingPlaced {
+                    obj_idx,
+                    func_idx,
+                    trampoline_from: None,
+                });
+                continue;
+            }
             let Some(slot) = exe.text_slots.get(&func.name) else {
                 placed.push(PendingPlaced {
                     obj_idx,

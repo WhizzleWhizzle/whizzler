@@ -77,6 +77,7 @@ fn route(argv: Vec<OsString>) -> RunCode {
         Role::PrewarmPool => selfmodes::prewarm_pool(&words.skip(1).collect::<Vec<_>>()),
         Role::AutoTrim => selfmodes::auto_trim(&words.skip(1).collect::<Vec<_>>()),
         Role::SweepTarget => selfmodes::sweep_target(&words.skip(1).collect::<Vec<_>>()),
+        Role::ShelveStaged => selfmodes::shelve_staged(&words.skip(1).collect::<Vec<_>>()),
         Role::Linker => splice::run(words.collect()),
         Role::RustcWrapper => rustcwrap::run(words.collect()),
         Role::UserCommand => run_user_command(words.collect()),

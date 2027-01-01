@@ -3,6 +3,208 @@
   "updated_at": "2026-12-26",
   "tolerance_pct": 10.0,
   "macos_arm64": {
+    "nsh_debug": {
+      "measured_at": "2026-12-31",
+      "whizzler": "f8262206",
+      "nsh": "6286a6c2f",
+      "rustc": "1.101.0",
+      "huacnlee": "v0.103.0-6",
+      "sdk": "26.5",
+      "unit": "seconds",
+      "tool_order": [
+        "whizzler",
+        "huacnlee",
+        "stock"
+      ],
+      "invalid": "Whizzler core_edits and core_repeat_standalone_edits returned stale standalone libraries",
+      "standalone_rlib_sha256": "3e8cd9b733b53373a3b488148e7ea03c8e7b9b64e8808775ffa620bae5459e72",
+      "core_cold": [[19.8471], [25.1928], [26.4239]],
+      "core_noop": [[0.0577, 0.0502, 0.0503], [0.3277, 0.3084, 0.3005], [0.4384, 0.2031, 0.1968]],
+      "core_edits": [[1.9403, 1.6982, 1.6776], [3.9909, 3.5282, 3.2139], [3.2886, 3.2125, 3.3389]],
+      "core_fresh": [[10.7859, 3.597], [0.2661, 0.2641], [32.868, 28.0112]],
+      "cli_cold": [[74.0342], [82.186], [119.6552]],
+      "cli_noop": [[0.064, 0.0476, 0.0437], [1.2075, 0.4705, 0.4885], [0.9283, 0.3351, 0.3305]],
+      "cli_leaf": [[10.1053, 1.3797, 1.2202], [3.6111, 3.6052, 6.1071], [3.5114, 2.9928, 2.8811]],
+      "cli_edits": [[2.1385, 1.9936, 1.9919], [31.3438, 31.7625, 24.8173], [16.8853, 15.1455, 22.7168]],
+      "cli_fresh": [[33.5175, 11.9595], [4.1613, 3.0488], [117.4367, 117.3497]],
+      "core_repeat_cold": [[12.2039], [21.6709]],
+      "core_clean_worktrees": [[0.1145, 0.0613], [0.2943, 0.2869]],
+      "core_repeat_no_change": [[0.0395, 0.0365, 0.036], [0.2237, 0.2284, 0.2117]],
+      "core_repeat_standalone_edits": [[1.555, 1.4929, 1.4702], [3.0031, 2.9997, 3.0394]],
+      "cli_repeat_cold": [[49.7146], [75.8922]],
+      "cli_clean_worktrees": [[32.2022, 18.9418], [3.5619, 3.0027]],
+      "core_first_edit": {
+        "standalone_archive": {
+          "build": "ba074814 with local standalone archive changes, macOS ARM64",
+          "jobs": 14,
+          "rustc_threads": 3,
+          "dev_debug": 1,
+          "fork": "50f80389b0479e134d39be6d42eb1a939731124b",
+          "command": "build -j 14 --offline --locked -p nsh-core",
+          "order": ["cold", "noop", "edit1", "edit2", "edit3", "fresh_same_edit3", "fresh_new_edit4", "revert_original_tree"],
+          "verified": "The first two series each covered 48 archives and 42 stock-rustc links. The final series covered 80 archives and 70 links. Every marker and consumer passed. Whizzler reverts matched the cold SHA-256.",
+          "archive_only": {
+            "run_order": ["huacnlee","whizzler","whizzler","huacnlee","huacnlee","whizzler"],
+            "whizzler_s": [
+              [12.9699, 0.0412, 1.6548, 1.4431, 1.4219, 7.9540, 7.8781, 0.2712],
+              [12.9691, 0.0410, 1.5053, 1.4472, 1.4427, 8.3535, 8.3327, 0.3084],
+              [13.1655, 0.0424, 1.7180, 1.6221, 1.4523, 8.0398, 8.0398, 0.2345]
+            ],
+            "huacnlee_s": [
+              [16.2736, 0.2381, 2.9465, 3.0093, 2.9032, 0.2813, 2.9347, 2.9108],
+              [16.8257, 0.2433, 3.0712, 2.9521, 3.0783, 0.2917, 3.0475, 3.0490],
+              [16.0021, 0.2542, 3.0608, 3.0402, 2.9303, 0.2445, 2.9564, 2.9113]
+            ]
+          },
+          "parallel_return_types": {
+            "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+            "whizzler_s": [
+              [13.3726, 0.0418, 1.5713, 1.3992, 1.3308, 7.9409, 8.1770, 0.2433],
+              [13.0791, 0.0415, 1.5791, 1.4271, 1.3540, 7.9991, 7.8118, 0.2522],
+              [12.8731, 0.0406, 1.5640, 1.4089, 1.3218, 8.4432, 7.9451, 0.2460]
+            ],
+            "huacnlee_s": [
+              [15.6044, 0.2361, 2.9419, 3.0044, 2.8841, 0.2605, 2.8693, 2.8538],
+              [15.4263, 0.2370, 3.0045, 2.9744, 2.9602, 0.2497, 2.8709, 2.8896],
+              [15.9575, 0.2330, 2.8848, 2.8939, 2.9831, 0.2570, 2.8994, 2.8848]
+            ]
+          },
+          "parallel_owners_and_return_types": {
+            "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+            "whizzler_s": [
+              [13.2906, 0.0411, 1.4971, 1.3265, 1.3436, 8.0089, 7.8969, 0.2455],
+              [13.1994, 0.0417, 1.4975, 1.2682, 1.3341, 8.1101, 8.6488, 0.2604],
+              [13.6932, 0.0404, 1.5183, 1.3384, 1.2505, 8.1275, 7.8848, 0.2480],
+              [13.2426, 0.0407, 1.4934, 1.3183, 1.2397, 7.9627, 7.8896, 0.2463],
+              [13.0940, 0.0413, 1.3672, 1.2563, 1.3321, 7.8906, 7.8582, 0.2787]
+            ],
+            "huacnlee_s": [
+              [16.0816, 0.2430, 2.9750, 2.8937, 2.8975, 0.2567, 3.0049, 3.0004],
+              [18.4717, 0.2341, 2.8444, 2.8953, 2.9931, 0.2331, 2.9075, 2.9267],
+              [15.9301, 0.2362, 3.1207, 3.0125, 2.9902, 0.2555, 2.9159, 2.9454],
+              [15.9530, 0.2370, 2.8875, 2.9198, 2.9283, 0.2875, 2.9668, 2.8724],
+              [15.7050, 0.2354, 2.8863, 2.8674, 2.9017, 0.2521, 2.9930, 2.8573]
+            ]
+          },
+          "final_full_sweep": {
+            "build": "local standalone archive, pruned frontend, seed-tree build-deps, and 32 MiB delta-ABI depot reuse (macOS ARM64)",
+            "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+            "whizzler_s": [
+              [14.1125, 0.0405, 1.3891, 1.1672, 1.1672, 0.1088, 1.5849, 0.2210],
+              [17.0154, 0.0403, 1.3177, 1.1183, 1.0623, 0.1076, 1.4842, 0.2306],
+              [13.1905, 0.0416, 1.2921, 1.0899, 1.0543, 0.0950, 1.4875, 0.2274],
+              [12.9887, 0.0413, 1.3068, 1.0831, 1.0531, 0.1057, 1.4707, 0.2360],
+              [13.7539, 0.0406, 1.3727, 1.1580, 1.1712, 0.0939, 1.5440, 0.2294]
+            ],
+            "huacnlee_s": [
+              [17.7054, 0.2439, 3.1612, 3.2690, 3.0969, 0.2963, 3.0779, 3.1292],
+              [17.0780, 0.2330, 2.9411, 2.8623, 2.8807, 0.2376, 2.9005, 2.9415],
+              [16.1274, 0.2347, 2.9646, 2.9508, 2.8964, 0.2833, 2.9178, 2.8961],
+              [15.6501, 0.2309, 2.9373, 2.8581, 2.8763, 0.2337, 2.8546, 2.8474],
+              [16.2107, 0.2408, 3.0643, 2.9950, 2.9575, 0.2787, 2.9839, 2.9245]
+            ]
+          }
+        },
+        "cli_diverse_edits": {
+          "command": "build -j 14 --offline --locked -p nsh-cli",
+          "jobs": 14,
+          "rustc_threads": 3,
+          "dev_debug": 1,
+          "order": ["cold", "noop", "plat_literal", "plat_logic", "main_logic", "ui_submod", "main_new_call", "main_followup", "core_for_cli"],
+          "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+          "whizzler_s": [
+            [61.9701, 0.0485, 1.1621, 0.7929, 1.0041, 0.9376, 8.9719, 1.0616, 1.3232],
+            [52.3607, 0.0585, 1.1414, 0.7912, 1.0003, 0.9140, 8.9277, 1.1328, 1.4202],
+            [50.5981, 0.0718, 1.1922, 0.8421, 1.1311, 0.9648, 9.3693, 1.0743, 1.3768]
+          ],
+          "huacnlee_s": [
+            [68.0539, 1.1913, 2.8700, 3.4134, 3.4310, 2.8572, 3.5539, 2.8875, 15.7709],
+            [72.4319, 1.1807, 2.8901, 3.4479, 3.4437, 2.8251, 3.5405, 2.8778, 17.1968],
+            [67.6140, 1.2060, 3.1131, 3.5350, 3.5650, 2.9748, 3.7507, 3.0686, 16.6578]
+          ]
+        },
+        "matched": {
+          "driver": "ba074814 + primary archive publication fix",
+          "backend": "before and after parallel generation on the first incremental library build",
+          "fork": "50f80389b0479e134d39be6d42eb1a939731124b",
+          "jobs": 14,
+          "rustflags": "-Zthreads=3",
+          "CARGO_PROFILE_DEV_DEBUG": "1",
+          "RUSTC_BOOTSTRAP": "1",
+          "order": ["cold", "noop", "edit1", "edit2", "edit3", "revert"],
+          "run_order": ["base-trace-j1", "test-trace-j1", "fork-trace-j1", "test-trace-j2", "fork-trace-j2", "base-trace-j2", "fork-trace-j3", "base-trace-j3", "test-trace-j3"],
+          "base": [[14.0342, 0.0454, 9.451, 3.8765, 4.0348, 0.2751], [13.5818, 0.0457, 8.6566, 3.6201, 3.4894, 0.23], [13.4453, 0.0456, 8.5645, 3.4629, 3.5501, 0.2209]],
+          "test": [[14.7718, 0.0446, 7.716, 3.6536, 3.4351, 0.222], [13.3595, 0.0456, 7.8273, 3.3312, 3.7804, 0.2202], [13.1819, 0.0439, 7.5545, 3.3769, 3.2627, 0.2268]],
+          "fork_runs": [[16.5378, 0.2427, 3.0282, 3.1223, 3.2786, 3.2031], [16.1317, 0.237, 3.1748, 2.9235, 2.9722, 3.0238], [16.5483, 0.2349, 2.975, 2.9952, 2.9732, 3.0814]],
+          "verified_edits": 27,
+          "fivefold_target_s": 0.60564,
+          "observed_fork_cold_objects": 256,
+          "observed_fork_first_edit_reused": [255, 255],
+          "fork_time_passes": {
+            "intact": {
+              "cold_s": 16.2538,
+              "edit1_s": 3.2125,
+              "reused": 255,
+              "type_s": 0.159,
+              "borrow_s": 0.031,
+              "metadata_s": 0.783,
+              "codegen_s": 0.056
+            },
+            "index_removed": {
+              "cold_s": 18.1587,
+              "edit1_s": 6.0735,
+              "reused": 0,
+              "type_s": 0.168,
+              "borrow_s": 0.038,
+              "metadata_s": 0.714,
+              "codegen_s": 2.819
+            },
+            "indexed_objects_removed": {
+              "cold_s": 16.1908,
+              "edit1_s": 8.5466,
+              "reused": 0,
+              "type_s": 1.443,
+              "borrow_s": 1.547,
+              "metadata_s": 1.471,
+              "codegen_s": 2.071
+            },
+            "session_removed": {
+              "cold_s": 15.923,
+              "edit1_s": 8.6071,
+              "reused": 0,
+              "type_s": 1.492,
+              "borrow_s": 1.575,
+              "metadata_s": 1.519,
+              "codegen_s": 2.019
+            },
+            "query_cache_removed": {
+              "cold_s": 19.0799,
+              "edit1_s": null,
+              "error": "rustc ICE after deliberately removing query-cache.bin"
+            }
+          },
+          "fork_time_passes_worktree": [{"edit": 1, "s": 0.4735, "same_as_first_worktree": true, "reused": 256, "rustc": 0, "fresh_nsh_core": true, "printed": "1 MiB1"}, {"edit": 2, "s": 4.4568, "same_as_first_worktree": false, "reused": 255, "rustc": 1, "fresh_nsh_core": false, "printed": "1 MiB2"}]
+        },
+        "base": "f8262206 + primary archive publication fix",
+        "candidate": "same driver with fused code generation for empty incremental library caches",
+        "order": ["cold", "noop", "edit1", "edit2", "edit3", "revert"],
+        "run_order": ["base-trace-m1", "test-trace-m1", "test-trace-m2", "base-trace-m2", "base-trace-m3", "test-trace-m3", "test-trace-m4", "base-trace-m4", "base-trace-m5", "test-trace-m5"],
+        "before": [[11.983, 0.0458, 7.9458, 3.374, 3.243, 0.2223], [12.2776, 0.0434, 8.6223, 3.6466, 3.4942, 0.23], [12.6351, 0.0409, 8.8487, 3.5911, 3.5662, 0.2347], [11.4295, 0.0452, 8.7221, 3.5751, 3.5047, 0.2196], [11.1981, 0.057, 8.464, 3.5148, 3.2996, 0.2334]],
+        "after": [[10.8461, 0.0455, 7.2465, 3.3253, 3.3633, 0.2256], [12.1758, 0.0459, 7.9408, 3.6336, 3.3789, 0.2345], [12.3642, 0.0449, 9.1526, 6.7219, 4.1656, 0.2476], [13.6663, 0.0445, 8.0648, 3.6629, 3.7135, 0.2289], [11.1957, 0.0463, 7.7235, 3.4782, 3.316, 0.2215]],
+        "verified_edits": 30,
+        "verified_reverts": 10,
+        "objects": 256,
+        "reused_on_following_edits": 255,
+        "profile_seconds": {"order": ["type checking", "MIR borrow checking", "generate crate metadata", "codegen_crate", "serialize_dep_graph"], "before_first": [1.438, 1.687, 1.608, 1.839, 0.172], "before_second": [0.18, 0.034, 0.927, 0.344, 0.254], "after_first": [1.466, 1.559, 1.756, 0.946, 0.185]},
+        "comparison": {"run_order": ["fork-trace-h1", "test-trace-h1", "test-trace-h2", "fork-trace-h2", "fork-trace-h3", "test-trace-h3"], "huacnlee": [[22.4369, 0.2405, 3.4201, 3.1199, 3.1526, 3.1569], [23.0814, 0.5331, 3.5177, 3.1772, 3.2092, 4.0729], [25.1072, 0.3789, 3.2506, 3.2202, 3.1861, 3.2242]], "whizzler": [[11.9679, 0.0444, 7.4655, 3.5555, 3.4519, 0.2303], [11.5194, 0.0429, 9.4599, 3.5889, 3.2211, 0.2235], [11.7796, 0.0447, 7.6921, 3.5447, 3.4064, 0.2379]], "verified_edits": 18, "verified_reverts": 6, "concurrency": "14 cores, tool defaults, no overrides", "fivefold_target_s": 0.68402}
+      },
+      "core_publication_fix": {
+        "base": "f8262206",
+        "markers_verified": 6,
+        "edits_first": {"cold": 20.3954, "noop1": 0.0467, "noop2": 0.0509, "noop3": 0.0428, "core1": 16.3657, "core2": 5.5414, "core3": 3.6183, "fresh1": 10.3406, "fresh2": 1.9721},
+        "clean_worktrees_first": {"cold": 12.9863, "clean1": 0.0529, "clean2": 0.0421, "noop1": 0.0441, "noop2": 0.0406, "noop3": 0.0367, "core1": 8.4995, "core2": 3.2798, "core3": 3.3613}
+      }
+    },
     "assembly": {
       "measured_at": "2026-12-31",
       "compile_ms": 46.13,
@@ -50,6 +252,52 @@
       "max_median_ms": 182.0,
       "min_vs_llvm": 2.4,
       "llvm_median_ms": 489.43
+    },
+    "standalone_rlib_track_a": {
+      "measured_at": "2026-12-31",
+      "build": "f8262206 with standalone rlib publication and first-edit codegen changes",
+      "mode": "defaults",
+      "jobs": 14,
+      "helix_cold_release_s": 33.1172,
+      "helix_peak_rss_mb": 4023.19,
+      "workflows": ["fresh_worktree", "unchanged_test", "single_edit", "parallel_4_edit", "same_size_mtime_edit"],
+      "wall_s": {"omp-diff": [0.0578, 0.0753, 0.3741, 2.9769, 0.6438], "ripgrep": [0.0275, 0.0193, 0.1365, 7.8101, 0.1692]},
+      "passed": 11,
+      "llvm_fallbacks": 0
+    },
+    "standalone_archive_track_a": {
+      "measured_at": "2026-12-31",
+      "build": "ba074814 with standalone archive publication and parallel query preparation",
+      "mode": "defaults",
+      "jobs": 14,
+      "helix_cold_release_s": 32.2023,
+      "helix_peak_rss_mb": 3655.69,
+      "omp_diff_single_edit_control": {
+        "comparison": "ba074814 drivers before and after standalone archive reuse, identical final backend and daemon",
+        "run_order": ["before", "after", "after", "before"],
+        "samples_s": [
+          [0.4447, 0.4483, 0.3912, 0.3949, 0.3924, 0.3836, 0.3912],
+          [0.4083, 0.3902, 0.3881, 0.3859, 0.4028, 0.3922, 0.3909],
+          [0.3905, 0.3859, 0.3872, 0.3821, 0.3825, 0.3909, 0.3808],
+          [0.3914, 0.3912, 0.3812, 0.3896, 0.3803, 0.3866, 0.3963]
+        ],
+        "median_before_s": 0.3912,
+        "median_after_s": 0.38915
+      },
+      "workflows": ["fresh_worktree", "unchanged_test", "single_edit", "parallel_4_edit", "same_size_mtime_edit"],
+      "wall_s": {"omp-diff": [0.0579, 0.0761, 0.3931, 1.6929, 0.4445], "ripgrep": [0.0263, 0.0141, 0.1177, 4.9007, 0.1564]},
+      "post_96273155_verify": {
+        "measured_at": "2027-01-01",
+        "build": "96273155 with final macOS + Linux standalone archive, seed-tree, and ELF patcher changes",
+        "helix_cold_release_s": 40.3673,
+        "helix_cpu_s": 210.123,
+        "helix_peak_rss_mb": 3439.41,
+        "wall_s": {"omp-diff": [0.054, 0.073, 0.41, 1.978, 0.455], "ripgrep": [0.024, 0.017, 0.111, 3.325, 1.494]},
+        "passed": 11,
+        "llvm_fallbacks": 0
+      },
+      "passed": 11,
+      "llvm_fallbacks": 0
     },
     "helix_cold_release": {
       "measured_at": "2026-12-31",
@@ -153,6 +401,47 @@
       "seed_group_sweeps": 62,
       "geomean_speedup": 1.131,
       "checks": 900
+    }
+  },
+  "linux_arm64": {
+    "nsh_debug": {
+      "measured_at": "2027-01-01",
+      "platform": "aarch64-unknown-linux-gnu (Colima 6-CPU VM, ext4, rustc 1.101.0)",
+      "nsh": "6286a6c2f",
+      "huacnlee": "v0.103.0-6",
+      "jobs": 6,
+      "rustc_threads": 3,
+      "dev_debug": 1,
+      "standalone_archive": {
+        "command": "build -j 6 --offline --locked -p nsh-core",
+        "order": ["cold", "noop", "edit1", "edit2", "edit3", "fresh_same_edit3", "fresh_new_edit4", "revert_original_tree"],
+        "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+        "whizzler_s": [
+          [20.4375, 3.9858, 5.6952, 2.1535, 12.6757, 0.1209, 2.0359, 0.6065],
+          [24.5474, 0.0565, 1.8631, 2.0732, 2.1068, 0.1315, 2.4048, 1.6619],
+          [23.7658, 0.0497, 1.6751, 1.8088, 1.7528, 2.1275, 2.1370, 0.6599]
+        ],
+        "huacnlee_s": [
+          [31.5043, 0.2959, 5.2825, 4.8958, 4.7650, 0.4362, 6.5210, 6.2736],
+          [27.3073, 0.4041, 7.2307, 7.3784, 6.1680, 0.4544, 5.8208, 4.1290],
+          [24.9801, 0.2459, 4.0491, 3.4805, 4.2038, 0.2379, 4.2308, 3.6341]
+        ]
+      },
+      "cli_diverse_edits": {
+        "command": "build -j 6 --offline --locked -p nsh-cli",
+        "order": ["cold", "noop", "plat_literal", "plat_logic", "main_logic", "ui_submod", "main_new_call", "main_followup", "core_for_cli"],
+        "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+        "whizzler_s": [
+          [131.4786, 0.1128, 5.7623, 15.3252, 5.5652, 24.3526, 59.7987, 4.4358, 90.2559],
+          [177.8147, 0.3465, 18.5002, 3.9630, 3.0586, 4.4661, 72.1786, 44.5803, 117.3346],
+          [145.4533, 0.1187, 78.2309, 3.5972, 3.3528, 2.9782, 55.3126, 4.9001, 107.5393]
+        ],
+        "huacnlee_s": [
+          [257.4656, 2.4169, 55.0501, 40.7379, 56.2283, 52.8562, 35.9457, 83.6576, 79.0317],
+          [193.5099, 2.4053, 62.7515, 42.8617, 65.8233, 72.3911, 62.8773, 60.1627, 150.4092],
+          [200.8393, 2.0938, 39.8970, 65.9905, 107.1709, 57.5985, 70.8975, 46.1207, 72.0711]
+        ]
+      }
     }
   }
 }

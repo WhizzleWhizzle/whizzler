@@ -2,6 +2,8 @@
 //! (`clippy-driver`) fast path across stable and nightly toolchains, including
 //! multi-target workspaces. Cargo owns the baseline and all of its outputs.
 mod classify;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub(crate) use classify::isolated_literal;
 mod clippy;
 mod daemon;
 mod queries;

@@ -13,6 +13,8 @@ pub(crate) mod analysis;
 mod diagnostics;
 pub mod leaf;
 mod listing_bridge;
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub(crate) mod standalone;
 pub(crate) use listing_bridge::{record_hot_state_from_captured_listing, rlib_changed_files_for_prune};
 pub use listing_bridge::note_build_async;
 pub mod modweb;
@@ -188,7 +190,7 @@ pub(crate) fn rlib_has_valid_delta_baseline(line: &RustcLine, cwd: &Path) -> boo
         && listing_bridge::rlib_matches(&rlib, &r.rlib_stamp)
         && (!line.emits.iter().any(|e| e == "metadata") || listing_bridge::metadata_matches(&rlib, &r))
         && whizzler_depot::artifact_stamp_if_file(&abi).as_ref() == Some(&r.abi_stamp)
-        && recipe::extern_stamps(line, &r.cwd).is_some_and(|s| s == r.extern_stamps)
+        && recipe::extern_stamps_match(line, &r)
 }
 
 /// True when dev live-dispatch instrumentation (`whizzler live --patch`) is active.
@@ -222,9 +224,9 @@ pub fn shape_request(ask: &CompileAsk<'_>) -> ShapedRequest {
         let direct = incremental || ask.delta_rlib.is_some_and(|p| ask.cwd.join(p) == unit.artifact);
         if ask.env.text(names::DELTA) == Some("refresh") || live_dispatch_active(ask.env) {
             forget_baseline(&unit.artifact, false);
-        } else if !direct {
-            // A depot compile must produce real outputs, never cache a restored archive.
-            // Disable the old probe but request a new baseline even on warm misses.
+        } else if !direct || ask.env.get("CARGO_PRIMARY_PACKAGE").is_some() {
+            // Depot entries and Cargo's published primary rlibs need complete archives.
+            // A delta only patches a downstream executable and restores the old rlib.
             let abi = sidecar(&unit.artifact, "whizzler-abi");
             if std::fs::remove_file(abi).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
                 shaped.delta_rlib = None;
@@ -474,13 +476,12 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
     if !unit.exe {
         copy_baseline_outputs(&unit.artifact, Some(&depinfo_path))?;
     }
+    let extern_stamps = recipe::baseline_externs(unit, facts, started)?;
+    let extern_digests = recipe::baseline_extern_digests(&extern_stamps);
     let recipe = Recipe {
-        rlib: unit.artifact.clone(),
-        depinfo: Some(depinfo_path),
-        cwd: facts.cwd.to_path_buf(),
-        rustc: facts.rustc.to_path_buf(),
-        argv: facts.args.to_vec(),
-        envs: recordable_env(facts.env),
+        rlib: unit.artifact.clone(), depinfo: Some(depinfo_path),
+        cwd: facts.cwd.to_path_buf(), rustc: facts.rustc.to_path_buf(),
+        argv: facts.args.to_vec(), envs: recordable_env(facts.env),
         pkg_home: facts.pkg_home.map(Path::to_path_buf),
         tree_top: facts.tree_top.map(Path::to_path_buf),
         setup_print: facts.setup_print.to_string(),
@@ -495,9 +496,11 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
             artifact_stamp(&unit.artifact.with_extension("rmeta")),
             artifact_stamp(&sidecar(&unit.artifact, "whizzler-base-rmeta")),
         )),
-        extern_stamps: recipe::baseline_externs(unit, facts, started)?,
+        extern_stamps, extern_digests,
     };
     recipe.write().ok()?;
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    standalone::capture(&recipe, facts.env);
     clear_splice_skip(&unit.artifact);
     if unit.exe && leaf::leaf_host() {
         leaf::keep_snapshot(&unit.artifact, &unit.line, facts);
@@ -505,7 +508,6 @@ fn record_baseline(facts: &UnitFacts<'_>, unit: &TrackedUnit, started: SystemTim
     Some(())
 }
 
-/// `.whizzler-base-{rlib,rmeta,d}`: copies of the outputs the baseline describes.
 fn copy_baseline_outputs(rlib: &Path, depinfo: Option<&Path>) -> Option<()> {
     let rmeta = rlib.with_extension("rmeta");
     if !rmeta.is_file()
@@ -524,12 +526,8 @@ fn copy_baseline_outputs(rlib: &Path, depinfo: Option<&Path>) -> Option<()> {
     Some(())
 }
 
-/// After a delta hit the compiler stopped before writing the rlib, and Cargo may have
-/// emptied the unit's output directory first: put the baseline outputs back. Their
-/// time is the delta's, so the delta stays live and Cargo sees fresh outputs.
-/// Returns `true` when all expected `.rlib`/`.rmeta` outputs exist on disk afterward;
-/// returns `false` (and drops the stale baseline) if a required output could not be
-/// restored, so the caller can fall back to a clean full compile.
+/// Restore the baseline for a dependency delta consumed by a downstream executable.
+/// A missing or mismatched output forces a normal compile.
 pub fn settle_delta_hit(artifact: &Path, args: &[String], _env: &ConductorEnv) -> bool {
     if artifact.extension().is_none_or(|e| e != "rlib") {
         return true;
@@ -2758,7 +2756,7 @@ pub fn try_in_cargo_exe_splice(
     for line in &artifact_lines {
         sink.stderr_line(line);
     }
-    Some((ready.artifact, PoolVerdict::Done { exit: 0, compile_ms, delta_hit: true }))
+    Some((ready.artifact, PoolVerdict::Done { exit: 0, compile_ms, delta_hit: true, standalone_published: false }))
 }
 
 #[cfg(test)]

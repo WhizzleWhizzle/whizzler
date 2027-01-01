@@ -890,7 +890,7 @@ pub(crate) fn find_matching_delim(src: &str, tokens: &[Tok], open_idx: usize, op
 }
 
 /// Returns `true` if `#[ ... ]` is safe for speculative body pruning.
-fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
+fn is_safe_item_attr(src: &str, inner: &[Tok], allow_inline_hint: bool) -> bool {
     let Some(first) = inner.first() else {
         return false;
     };
@@ -903,17 +903,22 @@ fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
     }
     if matches!(
         name,
-        "doc" | "allow" | "warn" | "expect" | "cold" | "must_use" | "cfg" | "ignore" | "should_panic"
+        "doc" | "allow" | "warn" | "expect" | "cold" | "must_use" | "cfg" | "ignore"
+            | "should_panic" | "track_caller" | "deprecated"
     ) {
         if inner.len() == 1 {
             return true;
         }
         return inner[1].is_punct(src, "(") || inner[1].is_punct(src, "=");
     }
-    if name == "inline" && inner.len() == 4 {
-        return inner[1].is_punct(src, "(")
-            && inner[2].is_kw(src, "never")
-            && inner[3].is_punct(src, ")");
+    if name == "inline" {
+        if allow_inline_hint && inner.len() == 1 {
+            return true;
+        }
+        if inner.len() == 4 && inner[1].is_punct(src, "(") && inner[3].is_punct(src, ")") {
+            return inner[2].is_kw(src, "never")
+                || (allow_inline_hint && inner[2].is_kw(src, "always"));
+        }
     }
     false
 }
@@ -924,7 +929,7 @@ fn is_safe_item_attr(src: &str, inner: &[Tok]) -> bool {
 /// `[x; N]` array repeats (classified as `ITEM_CLASS_MONO`) are allowed.
 fn body_contains_sensitive_token(src: &str, body_inner: &[Tok], allow_body_mono: bool) -> bool {
     let mut bracket_depth = 0usize;
-    for tok in body_inner {
+    for (idx, tok) in body_inner.iter().enumerate() {
         if tok.kind == TokKind::Punct {
             match tok.text(src) {
                 "[" => bracket_depth += 1,
@@ -935,36 +940,18 @@ fn body_contains_sensitive_token(src: &str, body_inner: &[Tok], allow_body_mono:
             }
             continue;
         }
-        if tok.kind == TokKind::Ident
-            && matches!(
-                tok.text(src),
-                "macro_rules"
-                    | "macro"
-                    | "include"
-                    | "include_str"
-                    | "include_bytes"
-                    | "global_asm"
-                    | "mod"
-                    | "pub"
-                    | "extern"
-                    | "no_mangle"
-                    | "export_name"
-                    | "used"
-                    | "link_section"
-                    | "static"
-                    | "const"
-                    | "async"
-                    | "fn"
-                    | "struct"
-                    | "enum"
-                    | "union"
-                    | "trait"
-                    | "impl"
-                    | "type"
-            )
-        {
-            return true;
-        }
+        if tok.kind != TokKind::Ident { continue; }
+        let hit = match tok.text(src) {
+            "macro_rules" | "macro" | "include" | "include_str" | "include_bytes" | "global_asm"
+            | "mod" | "pub" | "extern" | "async" | "struct" | "enum" | "union" | "trait"
+            | "impl" | "type" => true,
+            "no_mangle" | "export_name" | "used" | "link_section" => bracket_depth > 0,
+            "static" => !(idx > 0 && body_inner[idx - 1].is_punct(src, "'")),
+            "const" => !(idx > 0 && body_inner[idx - 1].is_punct(src, "*")),
+            "fn" => !body_inner.get(idx + 1).is_some_and(|t| t.is_punct(src, "(")),
+            _ => false,
+        };
+        if hit { return true; }
     }
     false
 }
@@ -1072,83 +1059,86 @@ fn inner_attr_insert_offset(src: &str) -> usize {
 /// Conservative Rust function-body pruner for untouched `.rs` files during speculative
 /// delta compilation (prepends `#![allow(...)]` and skips parent modules with `mod child;`).
 pub fn prune_rust_bodies(src: &str) -> Option<String> {
-    prune_rust_bodies_core(src, false)
+    prune_rust_bodies_core(src, false, false)
 }
 
 /// Shared pruner core for speculative delta (`no_lint_header = false`) and targeted check
-/// (`no_lint_header = true`) modes.
-pub(crate) fn prune_rust_bodies_core(src: &str, no_lint_header: bool) -> Option<String> {
+/// (`no_lint_header = true`) modes. When `strip_cfg_test` is true (non-`--test` builds),
+/// untouched `#[cfg(test)]` inline `mod`/`impl`/`fn` blocks are emptied to `{}`.
+pub(crate) fn prune_rust_bodies_core(
+    src: &str,
+    no_lint_header: bool,
+    strip_cfg_test: bool,
+) -> Option<String> {
+    prune_rust_bodies_core_with_flags(src, no_lint_header, strip_cfg_test, false)
+}
+
+/// Extended pruner core that also prunes generic/`where`/`#[inline]` bodies and strips
+/// safe item doc comments on `-O0` driver deltas (guarded fail-closed by `pruned_files`).
+pub(crate) fn prune_rust_bodies_core_with_flags(
+    src: &str,
+    no_lint_header: bool,
+    strip_cfg_test: bool,
+    prune_generic_and_inline: bool,
+) -> Option<String> {
     let tokens = lex_tokens(src);
-    if tokens.is_empty() {
-        return None;
-    }
+    if tokens.is_empty() { return None; }
 
     // Bail out on `forbid(...)`, `define_opaque(...)`, or TAIT (`type X = impl ...;`).
     for pair in tokens.windows(2) {
-        if (pair[0].is_kw(src, "forbid") || pair[0].is_kw(src, "define_opaque"))
-            && pair[1].is_punct(src, "(")
-        {
+        if (pair[0].is_kw(src, "forbid") || pair[0].is_kw(src, "define_opaque")) && pair[1].is_punct(src, "(") {
             return None;
         }
     }
-    if crate::targeted_prune::contains_tait_alias(src, &tokens) {
-        return None;
-    }
+    if crate::targeted_prune::contains_tait_alias(src, &tokens) { return None; }
 
-    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, &'static str)> = Vec::new();
     let mut scopes: Vec<bool> = vec![true]; // `true` = prunable container scope
-    let mut attrs_safe = true;
-    let mut mod_const = false;
-    let mut mod_async = false;
-    let mut mod_extern = false;
+    let (mut attrs_safe, mut has_cfg_test, mut mod_const, mut mod_async, mut mod_extern) = (true, false, false, false, false);
+    let mut item_gaps: Vec<(usize, usize)> = Vec::new();
+    let mut prev_tok_end: usize = 0;
 
-    let reset_item_state = |attrs_safe: &mut bool,
-                            mod_const: &mut bool,
-                            mod_async: &mut bool,
-                            mod_extern: &mut bool| {
-        *attrs_safe = true;
-        *mod_const = false;
-        *mod_async = false;
-        *mod_extern = false;
+    let reset_item_state = |attrs_safe: &mut bool, has_cfg_test: &mut bool, mod_const: &mut bool, mod_async: &mut bool, mod_extern: &mut bool, item_gaps: &mut Vec<(usize, usize)>| {
+        (*attrs_safe, *has_cfg_test, *mod_const, *mod_async, *mod_extern) = (true, false, false, false, false);
+        item_gaps.clear();
     };
 
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i];
         let in_prunable = scopes.last().copied().unwrap_or(false);
+        if in_prunable && prune_generic_and_inline && tok.start > prev_tok_end {
+            item_gaps.push((prev_tok_end, tok.start));
+        }
 
         if tok.is_punct(src, "}") {
-            if scopes.len() > 1 {
-                scopes.pop();
-            }
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            if scopes.len() > 1 { scopes.pop(); }
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+            prev_tok_end = tok.end;
             i += 1;
             continue;
         }
-
         if tok.is_punct(src, "{") {
             scopes.push(false);
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+            prev_tok_end = tok.end;
             i += 1;
             continue;
         }
-
         if !in_prunable {
             // With `#![allow(...)]` enabled, out-of-line child modules inherit the header.
-            if !no_lint_header
-                && tok.is_kw(src, "mod")
-                && i + 2 < tokens.len()
-                && matches!(tokens[i + 1].kind, TokKind::Ident | TokKind::RawIdent)
-                && tokens[i + 2].is_punct(src, ";")
+            if !no_lint_header && tok.is_kw(src, "mod") && i + 2 < tokens.len()
+                && matches!(tokens[i + 1].kind, TokKind::Ident | TokKind::RawIdent) && tokens[i + 2].is_punct(src, ";")
             {
                 return None;
             }
+            prev_tok_end = tok.end;
             i += 1;
             continue;
         }
-
         if tok.is_punct(src, ";") {
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+            prev_tok_end = tok.end;
             i += 1;
             continue;
         }
@@ -1157,251 +1147,213 @@ pub(crate) fn prune_rust_bodies_core(src: &str, no_lint_header: bool) -> Option<
         if tok.is_punct(src, "#") {
             let is_inner = i + 1 < tokens.len() && tokens[i + 1].is_punct(src, "!");
             let bracket_idx = if is_inner { i + 2 } else { i + 1 };
-            if bracket_idx < tokens.len()
-                && tokens[bracket_idx].is_punct(src, "[")
-                && let Some(close_idx) =
-                    find_matching_delim(src, &tokens, bracket_idx, "[", "]")
+            if bracket_idx < tokens.len() && tokens[bracket_idx].is_punct(src, "[")
+                && let Some(close_idx) = find_matching_delim(src, &tokens, bracket_idx, "[", "]")
             {
                 if !is_inner {
                     let inner = &tokens[bracket_idx + 1..close_idx];
-                    if !is_safe_item_attr(src, inner) {
-                        attrs_safe = false;
+                    if strip_cfg_test && crate::targeted_prune::is_cfg_test_attr(src, inner) {
+                        has_cfg_test = true;
                     }
+                    if !is_safe_item_attr(src, inner, prune_generic_and_inline) { attrs_safe = false; }
+                } else {
+                    item_gaps.clear();
                 }
+                prev_tok_end = tokens[close_idx].end;
                 i = close_idx + 1;
                 continue;
             }
             attrs_safe = false;
+            prev_tok_end = tok.end;
             i += 1;
             continue;
         }
 
         // Visibility qualifier `pub` / `pub(...)`.
         if tok.is_kw(src, "pub") {
+            prev_tok_end = tok.end;
             i += 1;
-            if i < tokens.len()
-                && tokens[i].is_punct(src, "(")
+            if i < tokens.len() && tokens[i].is_punct(src, "(")
                 && let Some(close_idx) = find_matching_delim(src, &tokens, i, "(", ")")
             {
+                prev_tok_end = tokens[close_idx].end;
                 i = close_idx + 1;
             }
             continue;
         }
 
         // Item modifiers.
-        if tok.is_kw(src, "unsafe") || tok.is_kw(src, "default") {
-            i += 1;
-            continue;
-        }
-        if tok.is_kw(src, "const") {
-            mod_const = true;
-            i += 1;
-            continue;
-        }
-        if tok.is_kw(src, "async") {
-            mod_async = true;
-            i += 1;
-            continue;
-        }
+        if tok.is_kw(src, "unsafe") || tok.is_kw(src, "default") { prev_tok_end = tok.end; i += 1; continue; }
+        if tok.is_kw(src, "const") { mod_const = true; prev_tok_end = tok.end; i += 1; continue; }
+        if tok.is_kw(src, "async") { mod_async = true; prev_tok_end = tok.end; i += 1; continue; }
         if tok.is_kw(src, "extern") {
             mod_extern = true;
+            prev_tok_end = tok.end;
             i += 1;
-            if i < tokens.len() && tokens[i].kind == TokKind::Literal {
-                i += 1;
-            }
-            // `extern "ABI" { ... }` block is always skipped.
+            if i < tokens.len() && tokens[i].kind == TokKind::Literal { prev_tok_end = tokens[i].end; i += 1; }
             if i < tokens.len() && tokens[i].is_punct(src, "{") {
                 scopes.push(false);
-                reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+                reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+                prev_tok_end = tokens[i].end;
                 i += 1;
             }
             continue;
         }
 
-        // Module declaration `mod name { ... }` or out-of-line `mod name;`. Skip parent
-        // modules only when injecting `#![allow(...)]` (`!no_lint_header`).
+        // Module declaration `mod name { ... }` or out-of-line `mod name;`.
         if tok.is_kw(src, "mod") {
             let safe_mod = attrs_safe && !mod_const && !mod_async && !mod_extern;
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
-            let mut j = i + 1;
-            while j < tokens.len() && !tokens[j].is_punct(src, "{") && !tokens[j].is_punct(src, ";") {
-                j += 1;
+            let drop_test = strip_cfg_test && has_cfg_test;
+            if prune_generic_and_inline && attrs_safe {
+                crate::targeted_prune::push_safe_doc_strips(src, &item_gaps, &mut replacements);
             }
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+            let mut j = i + 1;
+            while j < tokens.len() && !tokens[j].is_punct(src, "{") && !tokens[j].is_punct(src, ";") { j += 1; }
             if j < tokens.len() && tokens[j].is_punct(src, "{") {
+                if drop_test && let Some(close_idx) = find_matching_delim(src, &tokens, j, "{", "}") {
+                    replacements.push((tokens[j].start, tokens[close_idx].end, "{}"));
+                    prev_tok_end = tokens[close_idx].end;
+                    i = close_idx + 1;
+                    continue;
+                }
                 scopes.push(safe_mod);
+                prev_tok_end = tokens[j].end;
                 i = j + 1;
             } else if j < tokens.len() {
-                if no_lint_header { i = j + 1; } else { return None; }
-            } else {
-                break;
-            }
+                if no_lint_header { prev_tok_end = tokens[j].end; i = j + 1; } else { return None; }
+            } else { break; }
             continue;
         }
 
-        // Non-generic `impl` block without `where` clause (respects const-generic `{ ... }`).
+        // `impl` block (respects const-generic `{ ... }` and lifetime-only `<'a>`).
         if tok.is_kw(src, "impl") {
             let safe_hdr = attrs_safe && !mod_const && !mod_async && !mod_extern;
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
-            let is_generic = i + 1 < tokens.len() && tokens[i + 1].is_punct(src, "<");
-            let Some(hdr) = scan_header_until_delim(src, &tokens, i + 1) else {
-                break;
-            };
-            if hdr.is_brace {
-                scopes.push(safe_hdr && !is_generic && !hdr.has_where && !hdr.ambiguous);
-                i = hdr.term_idx + 1;
-            } else {
-                i = hdr.term_idx + 1;
+            let drop_test = strip_cfg_test && has_cfg_test;
+            if prune_generic_and_inline && attrs_safe {
+                crate::targeted_prune::push_safe_doc_strips(src, &item_gaps, &mut replacements);
             }
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
+            let (after_gen, is_generic) = if i + 1 < tokens.len() && tokens[i + 1].is_punct(src, "<") {
+                match crate::targeted_prune::scan_angle_generics(src, &tokens, i + 1) {
+                    Some((close_gt, lt_only)) => (close_gt + 1, !lt_only),
+                    None => (i + 1, true),
+                }
+            } else { (i + 1, false) };
+            let Some(hdr) = scan_header_until_delim(src, &tokens, after_gen) else { break; };
+            if hdr.is_brace {
+                if drop_test && let Some(close_idx) = find_matching_delim(src, &tokens, hdr.term_idx, "{", "}") {
+                    replacements.push((tokens[hdr.term_idx].start, tokens[close_idx].end, "{}"));
+                    prev_tok_end = tokens[close_idx].end;
+                    i = close_idx + 1;
+                    continue;
+                }
+                let gen_ok = !is_generic || prune_generic_and_inline;
+                let where_ok = !hdr.has_where || prune_generic_and_inline;
+                scopes.push(safe_hdr && gen_ok && where_ok && !hdr.ambiguous);
+                prev_tok_end = tokens[hdr.term_idx].end;
+                i = hdr.term_idx + 1;
+            } else { prev_tok_end = tokens[hdr.term_idx].end; i = hdr.term_idx + 1; }
             continue;
         }
 
         // `macro_rules!`, `macro`, `trait`, `struct`, `enum`, `union`: skip entire body.
         if tok.is_kw(src, "macro_rules") || tok.is_kw(src, "macro") {
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
             let mut j = i + 1;
-            while j < tokens.len()
-                && !tokens[j].is_punct(src, "{")
-                && !tokens[j].is_punct(src, "(")
-                && !tokens[j].is_punct(src, "[")
-                && !tokens[j].is_punct(src, ";")
-            {
-                j += 1;
-            }
-            if j >= tokens.len() {
-                break;
-            }
-            if let Some((open, close)) = match tokens[j].text(src) {
-                "{" => Some(("{", "}")),
-                "(" => Some(("(", ")")),
-                "[" => Some(("[", "]")),
-                _ => None,
-            } {
+            while j < tokens.len() && !tokens[j].is_punct(src, "{") && !tokens[j].is_punct(src, "(") && !tokens[j].is_punct(src, "[") && !tokens[j].is_punct(src, ";") { j += 1; }
+            if j >= tokens.len() { break; }
+            if let Some((open, close)) = match tokens[j].text(src) { "{" => Some(("{", "}")), "(" => Some(("(", ")")), "[" => Some(("[", "]")), _ => None } {
                 if let Some(close_idx) = find_matching_delim(src, &tokens, j, open, close) {
+                    prev_tok_end = tokens[close_idx].end;
                     i = close_idx + 1;
                     continue;
                 }
                 break;
             }
+            prev_tok_end = tokens[j].end;
             i = j + 1;
             continue;
         }
 
-        if tok.is_kw(src, "trait")
-            || tok.is_kw(src, "struct")
-            || tok.is_kw(src, "enum")
-            || tok.is_kw(src, "union")
-        {
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+        if tok.is_kw(src, "trait") || tok.is_kw(src, "struct") || tok.is_kw(src, "enum") || tok.is_kw(src, "union") {
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
             let mut j = i + 1;
-            while j < tokens.len() && !tokens[j].is_punct(src, "{") && !tokens[j].is_punct(src, ";") {
-                j += 1;
-            }
-            if j < tokens.len() && tokens[j].is_punct(src, "{") {
-                scopes.push(false);
-                i = j + 1;
-            } else if j < tokens.len() {
-                i = j + 1;
-            } else {
-                break;
-            }
+            while j < tokens.len() && !tokens[j].is_punct(src, "{") && !tokens[j].is_punct(src, ";") { j += 1; }
+            if j < tokens.len() && tokens[j].is_punct(src, "{") { scopes.push(false); prev_tok_end = tokens[j].end; i = j + 1; }
+            else if j < tokens.len() { prev_tok_end = tokens[j].end; i = j + 1; } else { break; }
             continue;
         }
 
         // Function definition.
         if tok.is_kw(src, "fn") {
             let eligible_prefix = attrs_safe && !mod_const && !mod_async && !mod_extern;
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            let drop_test = strip_cfg_test && has_cfg_test;
+            if prune_generic_and_inline && attrs_safe {
+                crate::targeted_prune::push_safe_doc_strips(src, &item_gaps, &mut replacements);
+            }
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
 
             let name_idx = i + 1;
-            if name_idx >= tokens.len() {
-                break;
-            }
+            if name_idx >= tokens.len() { break; }
             let name_ok = matches!(tokens[name_idx].kind, TokKind::Ident | TokKind::RawIdent);
-            let lparen_idx = name_idx + 1;
-            let has_no_generics = name_ok
-                && lparen_idx < tokens.len()
-                && tokens[lparen_idx].is_punct(src, "(");
+            let (lparen_idx, is_generic) = if name_ok && name_idx + 1 < tokens.len() && tokens[name_idx + 1].is_punct(src, "<") {
+                match crate::targeted_prune::scan_angle_generics(src, &tokens, name_idx + 1) {
+                    Some((close_gt, lt_only)) => (close_gt + 1, !lt_only),
+                    None => (name_idx + 1, true),
+                }
+            } else { (name_idx + 1, false) };
+            let paren_ok = name_ok && lparen_idx < tokens.len() && tokens[lparen_idx].is_punct(src, "(");
 
             let mut has_apit = false;
-            let hdr_start = if has_no_generics {
+            let hdr_start = if paren_ok {
                 match find_matching_delim(src, &tokens, lparen_idx, "(", ")") {
                     Some(close_paren) => {
-                        has_apit = tokens[lparen_idx + 1..close_paren]
-                            .iter()
-                            .any(|t| t.is_kw(src, "impl"));
+                        has_apit = tokens[lparen_idx + 1..close_paren].iter().any(|t| t.is_kw(src, "impl"));
                         close_paren + 1
                     }
                     None => break,
                 }
-            } else {
-                lparen_idx
-            };
+            } else { lparen_idx };
 
-            let Some(hdr) = scan_header_until_delim(src, &tokens, hdr_start) else {
-                break;
-            };
-            if !hdr.is_brace {
-                i = hdr.term_idx + 1;
-                continue;
-            }
+            let Some(hdr) = scan_header_until_delim(src, &tokens, hdr_start) else { break; };
+            if !hdr.is_brace { prev_tok_end = tokens[hdr.term_idx].end; i = hdr.term_idx + 1; continue; }
             let body_open = hdr.term_idx;
-            let Some(body_close) = find_matching_delim(src, &tokens, body_open, "{", "}") else {
-                break;
-            };
-            if eligible_prefix
-                && has_no_generics
-                && !has_apit
-                && !hdr.has_where
-                && !hdr.has_rpit
-                && !hdr.ambiguous
-                && !body_contains_sensitive_token(src, &tokens[body_open + 1..body_close], no_lint_header)
+            let Some(body_close) = find_matching_delim(src, &tokens, body_open, "{", "}") else { break; };
+            let gen_ok = paren_ok && (!is_generic || prune_generic_and_inline);
+            let apit_ok = !has_apit || prune_generic_and_inline;
+            let where_ok = !hdr.has_where || prune_generic_and_inline;
+            if drop_test {
+                replacements.push((tokens[body_open].start, tokens[body_close].end, "{}"));
+            } else if eligible_prefix && gen_ok && apit_ok && where_ok && !hdr.has_rpit
+                && !hdr.ambiguous && !body_contains_sensitive_token(src, &tokens[body_open + 1..body_close], no_lint_header)
             {
-                replacements.push((tokens[body_open].start, tokens[body_close].end));
+                replacements.push((tokens[body_open].start, tokens[body_close].end, PRUNED_BODY_STUB));
             }
+            prev_tok_end = tokens[body_close].end;
             i = body_close + 1;
             continue;
         }
 
-        // Skip macro invocations (`foo!(...)`, `foo![...]`, `foo!{...}`) wholesale so
-        // tokens inside macro arguments are never treated as Rust items.
-        if matches!(tok.kind, TokKind::Ident | TokKind::RawIdent)
-            && i + 2 < tokens.len()
-            && tokens[i + 1].is_punct(src, "!")
-            && let Some((open, close)) = match tokens[i + 2].text(src) {
-                "{" => Some(("{", "}")),
-                "(" => Some(("(", ")")),
-                "[" => Some(("[", "]")),
-                _ => None,
-            }
+        // Skip macro invocations (`foo!(...)`, `foo![...]`, `foo!{...}`) wholesale.
+        if matches!(tok.kind, TokKind::Ident | TokKind::RawIdent) && i + 2 < tokens.len() && tokens[i + 1].is_punct(src, "!")
+            && let Some((open, close)) = match tokens[i + 2].text(src) { "{" => Some(("{", "}")), "(" => Some(("(", ")")), "[" => Some(("[", "]")), _ => None }
         {
-            reset_item_state(&mut attrs_safe, &mut mod_const, &mut mod_async, &mut mod_extern);
+            reset_item_state(&mut attrs_safe, &mut has_cfg_test, &mut mod_const, &mut mod_async, &mut mod_extern, &mut item_gaps);
             if let Some(close_idx) = find_matching_delim(src, &tokens, i + 2, open, close) {
+                prev_tok_end = tokens[close_idx].end;
                 i = close_idx + 1;
                 continue;
             }
             break;
         }
-
-        // Skip delimiters of non-item constructs (e.g. `use foo::{a, b};`, `const X: T = ...;`).
-        if tok.is_punct(src, "(")
-            && let Some(close_idx) = find_matching_delim(src, &tokens, i, "(", ")")
-        {
-            i = close_idx + 1;
-            continue;
-        }
-        if tok.is_punct(src, "[")
-            && let Some(close_idx) = find_matching_delim(src, &tokens, i, "[", "]")
-        {
-            i = close_idx + 1;
-            continue;
-        }
-
+        if tok.is_punct(src, "(") && let Some(close_idx) = find_matching_delim(src, &tokens, i, "(", ")") { prev_tok_end = tokens[close_idx].end; i = close_idx + 1; continue; }
+        if tok.is_punct(src, "[") && let Some(close_idx) = find_matching_delim(src, &tokens, i, "[", "]") { prev_tok_end = tokens[close_idx].end; i = close_idx + 1; continue; }
+        prev_tok_end = tok.end;
         i += 1;
     }
 
-    if replacements.is_empty() {
-        return None;
-    }
+    if replacements.is_empty() { return None; }
 
     let insert_at = if no_lint_header { 0 } else { inner_attr_insert_offset(src) };
     let extra = if no_lint_header { 64 } else { PRUNED_FILE_ALLOW_ATTR.len() + 64 };
@@ -1411,12 +1363,10 @@ pub(crate) fn prune_rust_bodies_core(src: &str, no_lint_header: bool) -> Option<
         out.push_str(PRUNED_FILE_ALLOW_ATTR);
     }
     let mut cursor = insert_at;
-    for (start, end) in replacements {
-        if start < cursor {
-            continue;
-        }
+    for (start, end, stub) in replacements {
+        if start < cursor { continue; }
         out.push_str(&src[cursor..start]);
-        out.push_str(PRUNED_BODY_STUB);
+        out.push_str(stub);
         cursor = end;
     }
     out.push_str(&src[cursor..]);

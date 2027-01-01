@@ -90,8 +90,10 @@ pub(crate) fn strtab_cstr_bytes(
     Some(&tail[..nul])
 }
 
-/// Compute a 32-byte SHA-256 digest binding a `.prepared.symidx` header to the exact
-/// `LC_SYMTAB` symbol table and string table bytes of the executable.
+/// Compute a deterministic 32-byte BLAKE3 digest binding a `.prepared.symidx` header
+/// to the exact `LC_SYMTAB` symbol table and string table bytes of the executable.
+/// Large tables (>= 4 MiB) hash fixed 4 MiB chunks in parallel so the digest stays
+/// independent of host core count while validating 200+ MiB debug binaries in ~10 ms.
 pub(crate) fn symtab_digest(
     buf: &[u8],
     symoff: usize,
@@ -99,16 +101,58 @@ pub(crate) fn symtab_digest(
     stroff: usize,
     strsize: usize,
 ) -> Option<[u8; 32]> {
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
     let sym_end = nsyms.checked_mul(16).and_then(|n| symoff.checked_add(n))?;
     let str_end = stroff.checked_add(strsize)?;
     let symtab = buf.get(symoff..sym_end)?;
     let strtab = buf.get(stroff..str_end)?;
-    let mut h = wz_runtime::hash::Sha256Hasher::new();
-    h.update(&(nsyms as u64).to_le_bytes());
-    h.update(&(strsize as u64).to_le_bytes());
-    h.update(symtab);
-    h.update(strtab);
-    Some(h.finalize())
+
+    let hash_slice_chunks = |data: &[u8]| -> Vec<[u8; 32]> {
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let chunks: Vec<&[u8]> = data.chunks(CHUNK_BYTES).collect();
+        if chunks.len() <= 1 {
+            let mut h = wz_runtime::hash::Blake3Hasher::new();
+            h.update(chunks[0]);
+            return vec![h.finalize()];
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4)
+            .min(chunks.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<[u8; 32]>> =
+            (0..chunks.len()).map(|_| std::sync::Mutex::new([0u8; 32])).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let chunks = &chunks;
+                let next = &next;
+                let results = &results;
+                s.spawn(move || loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= chunks.len() {
+                        break;
+                    }
+                    let mut h = wz_runtime::hash::Blake3Hasher::new();
+                    h.update(chunks[idx]);
+                    *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = h.finalize();
+                });
+            }
+        });
+        results.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    };
+
+    let mut root = wz_runtime::hash::Blake3Hasher::new_domain("wz-symtab-b3/v1");
+    root.field_u64("nsyms", nsyms as u64);
+    root.field_u64("strsize", strsize as u64);
+    for d in hash_slice_chunks(symtab) {
+        root.field_digest("sym", &d);
+    }
+    for d in hash_slice_chunks(strtab) {
+        root.field_digest("str", &d);
+    }
+    Some(root.finalize())
 }
 
 #[inline]

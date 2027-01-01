@@ -20,7 +20,8 @@ use rustc_span::source_map::{FileLoader, RealFileLoader};
 
 use crate::pruning_loader::{
     FileFingerprint, PrunedPathsSink, ReadDigestsSink, STAT_RAM_OPENS, Tok, TokKind,
-    find_matching_delim, lex_tokens, prune_rust_bodies_core, record_vault_publish,
+    find_matching_delim, lex_tokens, prune_rust_bodies_core, prune_rust_bodies_core_with_flags,
+    record_vault_publish,
 };
 
 /// Upper bound on total UTF-8 byte weight held in the isolated targeted-check vault (32 MiB).
@@ -36,12 +37,55 @@ pub struct PruneOptions {
 
 /// Prunes eligible untouched function bodies according to `opts`.
 pub fn prune_rust_bodies_with_options(src: &str, opts: PruneOptions) -> Option<String> {
-    prune_rust_bodies_core(src, opts.no_lint_header)
+    prune_rust_bodies_core(src, opts.no_lint_header, false)
 }
 
 /// Header-less body pruner used by [`TargetedPruneFileLoader`] for targeted `check`.
 pub fn prune_rust_bodies_without_header(src: &str) -> Option<String> {
-    prune_rust_bodies_core(src, true)
+    prune_rust_bodies_core(src, true, false)
+}
+
+/// Header-less body pruner with optional non-test `#[cfg(test)]` block stripping.
+pub fn prune_rust_bodies_after_expansion(src: &str, strip_cfg_test: bool) -> Option<String> {
+    prune_rust_bodies_core(src, true, strip_cfg_test)
+}
+
+/// Returns `true` when an outer attribute's inner tokens represent `cfg(test)` or
+/// `cfg(all(..., test, ...))` (guaranteed inactive when `cfg(test)` is not enabled).
+pub(crate) fn is_cfg_test_attr(src: &str, inner: &[Tok]) -> bool {
+    if inner.len() < 4 || !inner[0].is_kw(src, "cfg") || !inner[1].is_punct(src, "(") {
+        return false;
+    }
+    let Some(close) = find_matching_delim(src, inner, 1, "(", ")") else {
+        return false;
+    };
+    if close + 1 != inner.len() {
+        return false;
+    }
+    let args = &inner[2..close];
+    if args.len() == 1 && args[0].is_kw(src, "test") {
+        return true;
+    }
+    if args.len() >= 4 && args[0].is_kw(src, "all") && args[1].is_punct(src, "(")
+        && find_matching_delim(src, args, 1, "(", ")") == Some(args.len() - 1)
+    {
+        let mut depth = 0usize;
+        let mut seg_start = 2usize;
+        for j in 2..args.len() {
+            let at_end = j == args.len() - 1;
+            if !at_end && args[j].is_punct(src, "(") {
+                depth += 1;
+            } else if !at_end && args[j].is_punct(src, ")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && (at_end || args[j].is_punct(src, ",")) {
+                if j == seg_start + 1 && args[seg_start].is_kw(src, "test") {
+                    return true;
+                }
+                seg_start = j + 1;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` if `tokens` contains a TAIT/ATPIT declaration (`type Alias = ... impl ...;`).
@@ -317,6 +361,11 @@ pub(crate) fn scan_cross_file_pruning_lint_attr(
     src: &str,
     is_dirty_or_ancestor: bool,
 ) -> CrossFileLintScan {
+    // Every hit in scan_lint_attr_tokens needs one of these exact keywords.
+    // Avoid a second full tokenization of untouched files without them.
+    if !src.contains("expect") && !src.contains("deny") && !src.contains("forbid") {
+        return CrossFileLintScan::Clean;
+    }
     let mut result = CrossFileLintScan::Clean;
     let mut item_start = 0;
     let mut outer_groups = 0usize;
@@ -403,11 +452,84 @@ pub(crate) fn scan_cross_file_pruning_lint_attr(
     result
 }
 
+/// Scans `<...>` starting at `open_lt`, returning `(close_gt, is_lifetime_only)`.
+pub(crate) fn scan_angle_generics(src: &str, tokens: &[Tok], open_lt: usize) -> Option<(usize, bool)> {
+    let (mut angle, mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize, 0usize);
+    let mut lt_only = true;
+    let mut idx = open_lt;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.kind == TokKind::Punct {
+            match tok.text(src) {
+                "<" if brace == 0 => angle += 1,
+                ">" if brace == 0 => {
+                    if idx > open_lt && tokens[idx - 1].is_punct(src, "=") {
+                        lt_only = false;
+                    } else if angle <= 1 {
+                        return Some((idx, lt_only));
+                    } else {
+                        angle -= 1;
+                    }
+                }
+                "(" => { paren += 1; lt_only = false; }
+                ")" => paren = paren.saturating_sub(1),
+                "[" => { bracket += 1; lt_only = false; }
+                "]" => bracket = bracket.saturating_sub(1),
+                "{" => { brace += 1; lt_only = false; }
+                "}" => brace = brace.saturating_sub(1),
+                "'" | "," | ":" | "+" if angle == 1 && paren == 0 && bracket == 0 && brace == 0 => {}
+                _ => lt_only = false,
+            }
+        } else if idx > open_lt && !tokens[idx - 1].is_punct(src, "'") {
+            lt_only = false;
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Strips non-doc `//` comments and `///` doc lines inside inter-token gaps preceding
+/// attribute-safe `fn`/`impl`/`mod` items (preserving newlines so line numbers stay exact).
+pub(crate) fn push_safe_doc_strips(
+    src: &str,
+    gaps: &[(usize, usize)],
+    out: &mut Vec<(usize, usize, &'static str)>,
+) {
+    for &(g_start, g_end) in gaps {
+        let slice = &src[g_start..g_end];
+        if !slice.contains("//") || slice.contains("/*") {
+            continue;
+        }
+        let mut off = 0usize;
+        while off < slice.len() {
+            let line_end = slice[off..].find('\n').map_or(slice.len(), |n| off + n);
+            let seg = &slice[off..line_end];
+            if let Some(c) = seg.find("//") && !seg[c..].starts_with("//!") {
+                let trim_ws = (off > 0 || g_start == 0 || src.as_bytes()[g_start - 1] == b'\n')
+                    && seg[..c].bytes().all(|b| b == b' ' || b == b'\t');
+                let s = g_start + if trim_ws { off } else { off + c };
+                let e = g_start + line_end;
+                if e > s {
+                    out.push((s, e, ""));
+                }
+            }
+            off = if line_end < slice.len() { line_end + 1 } else { slice.len() };
+        }
+    }
+}
+
 /// Header-less untouched-body pruning for `after_expansion` targeted check & fast delta:
 /// `lint_mod` only runs on dirty modules, so both leaf and parent modules (`mod child;`)
 /// are pruned header-less (`no_lint_header = true`) with zero `#![allow(...)]` injection.
-fn prune_untouched_safely(src: &str) -> Option<String> {
-    prune_rust_bodies_core(src, true)
+fn prune_untouched_safely(src: &str, flags: u8) -> Option<String> {
+    let strip_cfg_test = (flags & 1) != 0;
+    let prune_generic_and_inline = (flags & 2) != 0;
+    prune_rust_bodies_core_with_flags(src, true, strip_cfg_test, prune_generic_and_inline)
+}
+
+#[inline]
+pub(crate) fn pack_prune_flags(strip_cfg_test: bool, prune_generic_and_inline: bool) -> u8 {
+    u8::from(strip_cfg_test) | (u8::from(prune_generic_and_inline) << 1)
 }
 
 struct TargetedVaultEntry {
@@ -415,18 +537,40 @@ struct TargetedVaultEntry {
     text: sync::Arc<str>,
     raw_blake3: Option<[u8; 32]>,
     was_pruned: bool,
+    lint_scan_non_ancestor: CrossFileLintScan,
     weight: usize,
     ticket: AtomicU64,
     indexed_ticket: u64,
 }
 
-/// Isolated 16 MiB byte-bounded LRU cache for header-less targeted-check sources.
+type VaultKey = (PathBuf, u8);
+
+#[inline]
+fn fast_text_sig(bytes: &[u8]) -> (usize, u64, u64) {
+    let n = bytes.len();
+    let head = if n >= 8 {
+        u64::from_le_bytes(bytes[..8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        buf[..n].copy_from_slice(bytes);
+        u64::from_le_bytes(buf)
+    };
+    let tail = if n >= 8 {
+        u64::from_le_bytes(bytes[n - 8..].try_into().unwrap())
+    } else {
+        head
+    };
+    (n, head, tail)
+}
+
+/// Isolated 32 MiB byte-bounded LRU cache for header-less targeted-check sources.
 struct TargetedPruneVault {
     cap_bytes: usize,
     used_bytes: usize,
     next_ticket: AtomicU64,
-    by_path: HashMap<PathBuf, TargetedVaultEntry>,
-    recency: BTreeMap<u64, PathBuf>,
+    by_path: HashMap<VaultKey, TargetedVaultEntry>,
+    by_sig: HashMap<(usize, u64, u64), Vec<VaultKey>>,
+    recency: BTreeMap<u64, VaultKey>,
 }
 
 impl TargetedPruneVault {
@@ -436,6 +580,7 @@ impl TargetedPruneVault {
             used_bytes: 0,
             next_ticket: AtomicU64::new(0),
             by_path: HashMap::new(),
+            by_sig: HashMap::new(),
             recency: BTreeMap::new(),
         }
     }
@@ -446,20 +591,43 @@ impl TargetedPruneVault {
 
     fn clear(&mut self) {
         self.by_path.clear();
+        self.by_sig.clear();
         self.recency.clear();
         self.used_bytes = 0;
         self.next_ticket.store(0, Ordering::Relaxed);
     }
 
-    fn evict_path(&mut self, path: &Path) {
-        if let Some(removed) = self.by_path.remove(path) {
+    fn unlink_sig(&mut self, key: &VaultKey, text: &str) {
+        let sig = fast_text_sig(text.as_bytes());
+        if let Some(bucket) = self.by_sig.get_mut(&sig) {
+            bucket.retain(|k| k != key);
+            if bucket.is_empty() {
+                self.by_sig.remove(&sig);
+            }
+        }
+    }
+
+    fn evict_key(&mut self, key: &VaultKey) {
+        if let Some(removed) = self.by_path.remove(key) {
+            self.unlink_sig(key, &removed.text);
             self.recency.remove(&removed.indexed_ticket);
             self.used_bytes = self.used_bytes.saturating_sub(removed.weight);
         }
     }
 
-    fn get(&self, path: &Path, expected: &FileFingerprint) -> Option<(sync::Arc<str>, Option<[u8; 32]>, bool)> {
-        let entry = self.by_path.get(path)?;
+    fn evict_path(&mut self, path: &Path) {
+        for flags in 0..4u8 {
+            self.evict_key(&(path.to_path_buf(), flags));
+        }
+    }
+
+    fn get(
+        &self,
+        path: &Path,
+        flags: u8,
+        expected: &FileFingerprint,
+    ) -> Option<(sync::Arc<str>, Option<[u8; 32]>, bool)> {
+        let entry = self.by_path.get(&(path.to_path_buf(), flags))?;
         if &entry.fingerprint != expected {
             return None;
         }
@@ -468,15 +636,37 @@ impl TargetedPruneVault {
         Some((sync::Arc::clone(&entry.text), entry.raw_blake3, entry.was_pruned))
     }
 
+    fn has_warm_with_digest(&self, path: &Path, flags: u8, expected: &FileFingerprint) -> bool {
+        self.by_path
+            .get(&(path.to_path_buf(), flags))
+            .is_some_and(|e| &e.fingerprint == expected && e.raw_blake3.is_some())
+    }
+
+    fn lookup_non_ancestor_lint_by_src(&self, src: &str) -> Option<CrossFileLintScan> {
+        let sig = fast_text_sig(src.as_bytes());
+        let keys = self.by_sig.get(&sig)?;
+        for key in keys {
+            if let Some(entry) = self.by_path.get(key)
+                && entry.text.as_bytes() == src.as_bytes()
+            {
+                return Some(entry.lint_scan_non_ancestor);
+            }
+        }
+        None
+    }
+
     fn record(
         &mut self,
         path: PathBuf,
+        flags: u8,
         fingerprint: FileFingerprint,
         text: sync::Arc<str>,
         raw_blake3: Option<[u8; 32]>,
         was_pruned: bool,
+        lint_scan_non_ancestor: CrossFileLintScan,
     ) {
-        self.evict_path(&path);
+        let key = (path, flags);
+        self.evict_key(&key);
         let weight = text.len().saturating_add(if raw_blake3.is_some() { 32 } else { 0 }).max(1);
         if weight > self.cap_bytes {
             return;
@@ -497,19 +687,23 @@ impl TargetedPruneVault {
                 continue;
             }
             if let Some(evicted) = self.by_path.remove(&oldest) {
+                self.unlink_sig(&oldest, &evicted.text);
                 self.used_bytes = self.used_bytes.saturating_sub(evicted.weight);
             }
         }
         let ticket = self.alloc_ticket();
-        self.recency.insert(ticket, path.clone());
+        let sig = fast_text_sig(text.as_bytes());
+        self.by_sig.entry(sig).or_default().push(key.clone());
+        self.recency.insert(ticket, key.clone());
         self.used_bytes = self.used_bytes.saturating_add(weight);
         self.by_path.insert(
-            path,
+            key,
             TargetedVaultEntry {
                 fingerprint,
                 text,
                 raw_blake3,
                 was_pruned,
+                lint_scan_non_ancestor,
                 weight,
                 ticket: AtomicU64::new(ticket),
                 indexed_ticket: ticket,
@@ -532,9 +726,136 @@ fn write_vault() -> sync::RwLockWriteGuard<'static, TargetedPruneVault> {
     shared_targeted_vault().write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Clears the isolated 16 MiB [`TargetedPruneVault`].
+/// Clears the isolated 32 MiB [`TargetedPruneVault`].
 pub fn clear_targeted_prune_cache() {
     write_vault().clear();
+}
+
+/// Returns the cached non-ancestor cross-file lint scan result when `src` matches an
+/// untouched vault entry by exact byte content (immune to `--remap-path-prefix`),
+/// avoiding serial re-lexing of unchanged files on every fast delta.
+pub(crate) fn cached_non_ancestor_lint_scan(src: &str) -> Option<CrossFileLintScan> {
+    read_vault().lookup_non_ancestor_lint_by_src(src)
+}
+
+/// Pre-populates [`TargetedPruneVault`] in parallel across worker threads for cold
+/// untouched `.rs` files recorded in the crate's delta baseline before `rustc` starts
+/// parsing serially, cutting cold first-edit pruning latency by ~5-8x.
+pub fn prewarm_after_expansion_vault(
+    source_files: &BTreeMap<String, String>,
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    strip_cfg_test: bool,
+) {
+    prewarm_after_expansion_vault_with_flags(
+        source_files,
+        changed_files,
+        skip_prune_files,
+        pack_prune_flags(strip_cfg_test, false),
+    );
+}
+
+/// Like [`prewarm_after_expansion_vault`], accepting packed pruning mode flags.
+pub fn prewarm_after_expansion_vault_with_flags(
+    source_files: &BTreeMap<String, String>,
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    prune_flags: u8,
+) {
+    if source_files.len() < 4 {
+        return;
+    }
+    let mut excluded: HashSet<PathBuf> = HashSet::with_capacity(
+        (changed_files.len() + skip_prune_files.len()).saturating_mul(2),
+    );
+    for p in changed_files.iter().chain(skip_prune_files.iter()) {
+        if let Ok(c) = fs::canonicalize(p) {
+            excluded.insert(c);
+        }
+        excluded.insert(p.clone());
+    }
+    let cold: Vec<(PathBuf, FileFingerprint)> = {
+        let vault = read_vault();
+        source_files
+            .keys()
+            .filter_map(|raw| {
+                let path = PathBuf::from(raw);
+                if path.extension().and_then(OsStr::to_str) != Some("rs")
+                    || excluded.contains(&path)
+                {
+                    return None;
+                }
+                let fp = FileFingerprint::capture(&path)?;
+                if vault.has_warm_with_digest(&path, prune_flags, &fp) {
+                    return None;
+                }
+                Some((path, fp))
+            })
+            .collect()
+    };
+    if cold.len() < 4 {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(cold.len());
+    let chunk_size = cold.len().div_ceil(threads);
+    let results: Vec<(PathBuf, FileFingerprint, sync::Arc<str>, [u8; 32], bool, CrossFileLintScan, u64, Instant)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cold
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (path, pre_fp) in chunk {
+                            let Ok(contents) = fs::read_to_string(path) else {
+                                continue;
+                            };
+                            let t0 = Instant::now();
+                            let digest = *blake3::hash(contents.as_bytes()).as_bytes();
+                            let (out, was_pruned) = match prune_untouched_safely(&contents, prune_flags) {
+                                Some(pruned) => (pruned, true),
+                                None => (contents, false),
+                            };
+                            let lint_scan = scan_cross_file_pruning_lint_attr(&out, false);
+                            let Some(post_fp) = FileFingerprint::capture(path) else {
+                                continue;
+                            };
+                            if *pre_fp == post_fp {
+                                let len = out.len() as u64;
+                                local.push((
+                                    path.clone(),
+                                    post_fp,
+                                    sync::Arc::from(out.as_str()),
+                                    digest,
+                                    was_pruned,
+                                    lint_scan,
+                                    len,
+                                    t0,
+                                ));
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(cold.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        });
+    if results.is_empty() {
+        return;
+    }
+    let mut vault = write_vault();
+    for (path, fp, text, digest, was_pruned, lint_scan, len, t0) in results {
+        vault.record(path, prune_flags, fp, text, Some(digest), was_pruned, lint_scan);
+        record_vault_publish(len, t0);
+    }
 }
 
 /// Header-less body-pruning [`FileLoader`] backed by the isolated 32 MiB [`TargetedPruneVault`].
@@ -542,6 +863,7 @@ pub fn clear_targeted_prune_cache() {
 pub struct TargetedPruneFileLoader {
     bypassed: HashSet<PathBuf>,
     skip_prune: HashSet<PathBuf>,
+    prune_flags: u8,
     pruned_paths: Option<PrunedPathsSink>,
     read_digests: Option<ReadDigestsSink>,
 }
@@ -555,7 +877,23 @@ impl TargetedPruneFileLoader {
             }
             bypassed.insert(item.clone());
         }
-        Self { bypassed, skip_prune: HashSet::new(), pruned_paths: None, read_digests: None }
+        Self {
+            bypassed,
+            skip_prune: HashSet::new(),
+            prune_flags: 0,
+            pruned_paths: None,
+            read_digests: None,
+        }
+    }
+
+    pub fn with_strip_cfg_test(mut self, strip_cfg_test: bool) -> Self {
+        self.prune_flags = (self.prune_flags & !1) | u8::from(strip_cfg_test);
+        self
+    }
+
+    pub fn with_prune_flags(mut self, prune_flags: u8) -> Self {
+        self.prune_flags = prune_flags;
+        self
     }
 
     pub fn with_skip_prune(mut self, skip_prune_files: &HashSet<PathBuf>) -> Self {
@@ -611,7 +949,8 @@ impl TargetedPruneFileLoader {
         let pre_fp = FileFingerprint::capture(&canonical);
         if want_prune
             && let Some(fp) = pre_fp
-            && let Some((arc, raw_blake3, was_pruned)) = read_vault().get(&canonical, &fp)
+            && let Some((arc, raw_blake3, was_pruned)) =
+                read_vault().get(&canonical, self.prune_flags, &fp)
             && (self.read_digests.is_none() || raw_blake3.is_some())
         {
             if let Some(digest) = raw_blake3 {
@@ -636,7 +975,7 @@ impl TargetedPruneFileLoader {
             .is_some()
             .then(|| *blake3::hash(contents.as_bytes()).as_bytes());
         let (out, was_pruned) = if want_prune {
-            match prune_untouched_safely(&contents) {
+            match prune_untouched_safely(&contents, self.prune_flags) {
                 Some(pruned) => (pruned, true),
                 None => (contents, false),
             }
@@ -652,7 +991,16 @@ impl TargetedPruneFileLoader {
                 self.note_digest(&canonical, after, digest);
             }
             if want_prune {
-                write_vault().record(canonical, after, sync::Arc::from(out.as_str()), raw_blake3, was_pruned);
+                let lint_scan = scan_cross_file_pruning_lint_attr(&out, false);
+                write_vault().record(
+                    canonical,
+                    self.prune_flags,
+                    after,
+                    sync::Arc::from(out.as_str()),
+                    raw_blake3,
+                    was_pruned,
+                    lint_scan,
+                );
                 record_vault_publish(out.len() as u64, t0);
             }
         } else {
@@ -683,11 +1031,47 @@ pub fn make_after_expansion_delta_file_loader(
     pruned_paths: PrunedPathsSink,
     read_digests: ReadDigestsSink,
 ) -> Box<dyn FileLoader + Send + Sync> {
+    make_after_expansion_delta_file_loader_with_opts(
+        changed_files,
+        skip_prune_files,
+        false,
+        pruned_paths,
+        read_digests,
+    )
+}
+
+/// Like [`make_after_expansion_delta_file_loader`], with packed pruning mode flags.
+pub fn make_after_expansion_delta_file_loader_with_flags(
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    prune_flags: u8,
+    pruned_paths: PrunedPathsSink,
+    read_digests: ReadDigestsSink,
+) -> Box<dyn FileLoader + Send + Sync> {
     Box::new(
         TargetedPruneFileLoader::new(changed_files)
             .with_skip_prune(skip_prune_files)
+            .with_prune_flags(prune_flags)
             .with_pruned_paths(pruned_paths)
             .with_read_digests(read_digests),
+    )
+}
+
+/// Like [`make_after_expansion_delta_file_loader`], with optional non-test `#[cfg(test)]`
+/// block stripping for untouched files.
+pub fn make_after_expansion_delta_file_loader_with_opts(
+    changed_files: &[PathBuf],
+    skip_prune_files: &HashSet<PathBuf>,
+    strip_cfg_test: bool,
+    pruned_paths: PrunedPathsSink,
+    read_digests: ReadDigestsSink,
+) -> Box<dyn FileLoader + Send + Sync> {
+    make_after_expansion_delta_file_loader_with_flags(
+        changed_files,
+        skip_prune_files,
+        pack_prune_flags(strip_cfg_test, false),
+        pruned_paths,
+        read_digests,
     )
 }
 

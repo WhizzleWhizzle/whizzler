@@ -84,8 +84,19 @@ pub(super) fn finish_post_build_cast(
         }
         return false;
     }
-    if found.is_dirty_seed() || found.is_suppressed() || matches!(capture, Capture::Incomplete) {
+    if found.is_suppressed() || matches!(capture, Capture::Incomplete) {
         finish_hot_build(ctx, plan, hot_cue_post, capture);
+        return false;
+    }
+    if found.is_dirty_seed() {
+        finish_hot_build(ctx, plan, hot_cue_post, capture);
+        if let Capture::Ready(listing) = capture
+            && found.can_record_dirty_cast()
+        {
+            let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
+            let lister = dirty_lister(ctx, plan, found, user_words, synchronous);
+            return super::cast_helpers::record_dirty_captured(depot, found, &lister, listing, synchronous);
+        }
         return false;
     }
     let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
@@ -161,6 +172,42 @@ pub(super) fn finish_post_build_cast(
         }
     }
     spawned
+}
+
+fn dirty_lister(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    found: &CastPlan,
+    user_words: &[OsString],
+    synchronous: bool,
+) -> Lister {
+    Lister {
+        program: plan.cargo.clone(),
+        args: found.lister_words(user_words),
+        base_env: if synchronous { Vec::new() } else { plan.env.pairs() },
+        env: vec![
+            (OsString::from(names::SESSION), None),
+            (OsString::from(crate::rustcwrap::LISTING_ONLY), Some(OsString::from("1"))),
+        ],
+        cwd: ctx.cwd.clone(),
+    }
+}
+
+/// Attempts post-build detached dirty-overlay cast recording for a warm dirty worktree
+/// whose clean `HEAD` ancestor cast already exists in the depot.
+pub(super) fn maybe_record_dirty_cast(
+    ctx: &Ctx,
+    plan: &BuildPlan,
+    depot: &Depot,
+    req: &whizzler_depot::CastRequest<'_>,
+    user_words: &[OsString],
+    capture: &Capture,
+) -> bool {
+    let Capture::Ready(listing) = capture else { return false };
+    let Some(dirty_plan) = depot.plan_dirty_record(req) else { return false };
+    let synchronous = flag_is_on(plan.env.get(names::REPLAY_SYNC));
+    let lister = dirty_lister(ctx, plan, &dirty_plan, user_words, synchronous);
+    super::cast_helpers::record_dirty_captured(depot, &dirty_plan, &lister, listing, synchronous)
 }
 
 /// Checks lightweight cooldown stamps (single `stat` per chore) and spawns detached

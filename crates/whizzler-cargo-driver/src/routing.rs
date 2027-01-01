@@ -26,6 +26,8 @@ pub const MODE_PREWARM_POOL: &str = "__prewarm-pool";
 pub const MODE_AUTO_TRIM: &str = "__auto-trim";
 /// The first argument of the detached target-profile sweep mode.
 pub const MODE_SWEEP_TARGET: &str = "__sweep-target";
+/// The first argument of the detached staged-unit depot shelving mode.
+pub const MODE_SHELVE_STAGED: &str = "__shelve-staged";
 /// The ccache compiler-check probe alias (Appendix A §4).
 pub const IDENTITY_PROBE_ALIAS: &str = "whizzler-cc-id";
 /// Internal handoff carrying the intercepted compiler alias when a thin wrapper
@@ -59,6 +61,8 @@ pub enum Role {
     AutoTrim,
     /// Row 5: `__sweep-target <shelf>`.
     SweepTarget,
+    /// Row 5: `__shelve-staged <job>`.
+    ShelveStaged,
     /// Row 6: linker marker set and the first argument is not rustc.
     Linker,
     /// Row 7: wrapper marker set and the first argument names rustc or clippy-driver, or
@@ -265,6 +269,8 @@ fn internal_mode_of(arg: &OsStr) -> Option<Role> {
         Some(Role::AutoTrim)
     } else if arg == MODE_SWEEP_TARGET {
         Some(Role::SweepTarget)
+    } else if arg == MODE_SHELVE_STAGED {
+        Some(Role::ShelveStaged)
     } else {
         None
     }

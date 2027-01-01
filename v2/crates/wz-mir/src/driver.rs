@@ -1583,8 +1583,8 @@ impl CodegenBackend for WzCodegenBackend {
         backend.remaining_cgus = IntoDynSyncSend(Arc::clone(&remaining_cgus));
         backend.dispatched_cgus = IntoDynSyncSend(Arc::clone(&dispatched_cgus));
         let ongoing_box: Box<dyn Any> =
-            if crate::parallel_cgu::can_use_parallel_fused(&backend, tcx, raw_cgu_count) {
-                let parallel = crate::parallel_cgu::start_parallel_fused_codegen(backend, tcx);
+            if let Some(mode) = crate::parallel_cgu::fused_mode(&backend, tcx, raw_cgu_count) {
+                let parallel = crate::parallel_cgu::start_parallel_fused_codegen(backend, tcx, mode);
                 Box::new(WzOngoingCodegen::ParallelFused(parallel))
             } else {
                 let ongoing = codegen_crate(backend, tcx);
@@ -1624,7 +1624,7 @@ impl CodegenBackend for WzCodegenBackend {
             .expect("ongoing_codegen must be WzOngoingCodegen");
         let result = match *ongoing {
             WzOngoingCodegen::Ssa(ongoing) => ongoing.join(sess, incr_comp_session, crate_info),
-            WzOngoingCodegen::ParallelFused(parallel) => parallel.join(sess, outputs),
+            WzOngoingCodegen::ParallelFused(parallel) => parallel.join(sess, outputs, incr_comp_session),
         };
         let end_us = crate::timings::epoch_micros();
         let start_us = BACKEND_START_US.swap(0, AtomicOrdering::Relaxed);
@@ -1836,7 +1836,7 @@ impl ExtraBackendMethods for WzCodegenBackend {
 }
 
 impl WzCodegenBackend {
-    fn compile_codegen_unit_inner(
+    pub(crate) fn compile_codegen_unit_inner(
         &self,
         tcx: TyCtxt<'_>,
         cgu_name: Symbol,

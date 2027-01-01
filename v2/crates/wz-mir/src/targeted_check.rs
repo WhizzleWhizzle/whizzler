@@ -641,6 +641,19 @@ pub(crate) fn verify_dirty_files_after_expansion_with_mode<'tcx>(
         }
     };
 
+    // The crate-wide body index walks all owners serially on its first use.
+    // Warm the same queries on the frontend pool for fast deltas. Keep
+    // standalone checks, tests, and ordinary full builds on their usual path.
+    #[cfg(wz_rustc_1_101_plus)]
+    let parallel_delta = allow_private_field_expect
+        && rustc_data_structures::sync::is_dyn_thread_safe()
+        && !tcx.sess.opts.actually_rustdoc
+        && !tcx.sess.opts.test
+        && tcx.dcx().has_errors().is_none();
+    #[cfg(wz_rustc_1_101_plus)]
+    if parallel_delta {
+        prefetch_owners(tcx);
+    }
     for def_id in tcx.hir_body_owners() {
         if !span_in_map(tcx.def_span(def_id), &sf_is_dirty) {
             continue;
@@ -674,7 +687,14 @@ pub(crate) fn verify_dirty_files_after_expansion_with_mode<'tcx>(
         let Some(src) = sf.src.as_deref() else { continue };
         let is_dirty_or_ancestor = dirty_or_ancestor_sf.contains(&sf.start_pos);
         let blocked = if allow_private_field_expect {
-            match scan_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor) {
+            let scan = if !is_dirty_or_ancestor
+                && let Some(cached) = crate::targeted_prune::cached_non_ancestor_lint_scan(src)
+            {
+                cached
+            } else {
+                scan_cross_file_pruning_lint_attr(src, is_dirty_or_ancestor)
+            };
+            match scan {
                 CrossFileLintScan::Clean => None,
                 CrossFileLintScan::UntouchedPrivateFieldExpectDeadCode => {
                     needs_unchanged_local_refs = true;
@@ -821,6 +841,10 @@ pub(crate) fn verify_dirty_files_after_expansion_with_mode<'tcx>(
         tcx.ensure_ok().check_mod_privacy(mod_id);
     }
     if tcx.dcx().has_errors().is_none() {
+        #[cfg(wz_rustc_1_101_plus)]
+        if parallel_delta && !dirty_mods.is_empty() {
+            prefetch_return_types(tcx);
+        }
         for &mod_id in &dirty_mods {
             tcx.ensure_ok().lint_mod(mod_id);
         }
@@ -831,6 +855,39 @@ pub(crate) fn verify_dirty_files_after_expansion_with_mode<'tcx>(
         Err("targeted_check: ambiguous compiler diagnostic state (delayed bug)".to_string())
     } else {
         Ok((false, needs_unchanged_local_refs))
+    }
+}
+
+/// Let rustc resolve the root first. Only entries with their own AST may be
+/// independently lowered. Other definitions are children of these owners.
+#[cfg(wz_rustc_1_101_plus)]
+fn prefetch_owners(tcx: TyCtxt<'_>) {
+    let _ = tcx.hir_root_module();
+    let ids: Vec<_> = tcx.index_ast(()).iter_enumerated()
+        .filter_map(|(id, node)| node.is_some().then_some(id))
+        .collect();
+    rustc_data_structures::sync::par_for_each_in(&ids[..], |&id| {
+        let _ = tcx.hir_owner(id);
+    });
+}
+
+/// The first late lint asks for effective_visibilities, which visits the
+/// hidden types of return-position impl Traits serially. Each query can force
+/// borrow checking. Fill that same query cache on rustc's existing pool.
+#[cfg(wz_rustc_1_101_plus)]
+fn prefetch_return_types(tcx: TyCtxt<'_>) {
+    let ids: Vec<_> = tcx.hir_crate_items(()).opaques().filter(|&id| {
+        // Only infer returns with a definition. In particular, a required
+        // trait method has no hidden type in this crate.
+        matches!(tcx.hir_node_by_def_id(id).expect_opaque_ty().origin,
+            hir::OpaqueTyOrigin::FnReturn { in_trait_or_impl: None | Some(hir::RpitContext::TraitImpl), .. }
+            | hir::OpaqueTyOrigin::AsyncFn { in_trait_or_impl: None | Some(hir::RpitContext::TraitImpl), .. }
+        )
+    }).collect();
+    if ids.len() > 1 {
+        rustc_data_structures::sync::par_for_each_in(&ids[..], |&id| {
+            let _ = tcx.type_of(id);
+        });
     }
 }
 

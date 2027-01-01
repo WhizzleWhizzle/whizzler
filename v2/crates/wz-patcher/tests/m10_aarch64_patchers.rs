@@ -193,6 +193,7 @@ type Arm64TlsSpec<'a> = (u64, u64, u64, &'a [(&'a str, u64)]);
 struct Arm64ElfCfg<'a> {
     is_pie: bool,
     page_size: u64,
+    rw_memsz: u64,
     text: &'a [u8],
     text_syms: &'a [(&'a str, u64, u64, u8)],
     include_mapping_syms: bool,
@@ -206,7 +207,7 @@ struct Arm64ElfCfg<'a> {
 impl Default for Arm64ElfCfg<'_> {
     fn default() -> Self {
         Self {
-            is_pie: false, page_size: 4096, text: &[], text_syms: &[],
+            is_pie: false, page_size: 4096, rw_memsz: 0, text: &[], text_syms: &[],
             include_mapping_syms: false, eh_fdes: &[], tls: None,
             plt_imports: &[], plt_with_bti: false, got_globals: &[],
         }
@@ -366,7 +367,7 @@ fn build_arm64_elf64(cfg: &Arm64ElfCfg<'_>) -> BuiltArm64Elf {
         (elf::PT_PHDR, elf::PF_R, 64u64, base + 64, 0u64, 0u64, 8u64),
         (elf::PT_LOAD, elf::PF_R, 0, base, ps, ps, ps),
         (elf::PT_LOAD, elf::PF_R | elf::PF_X, ps, text_va, ps, ps, ps),
-        (elf::PT_LOAD, elf::PF_R | elf::PF_W, 2 * ps, got_va, ps, ps, ps),
+        (elf::PT_LOAD, elf::PF_R | elf::PF_W, 2 * ps, got_va, ps, cfg.rw_memsz.max(ps), ps),
     ];
     if hdr_len > 0 {
         phdrs.push((elf::PT_GNU_EH_FRAME, elf::PF_R, hdr_off as u64, hdr_va, hdr_len as u64, hdr_len as u64, 4));
@@ -1106,6 +1107,142 @@ fn aarch64_elf_comdat_weak_dedup_and_live_eh_frame_hdr_with_lsda() {
     let locs: Vec<u64> = (0..count).map(|i| (h_va as i64 + (r32(hdr, 12 + i * 8) as i32) as i64) as u64).collect();
     assert!(locs.windows(2).all(|w| w[0] < w[1]), "unsorted .eh_frame_hdr: {locs:#x?}");
     assert_eq!(read_elf_aarch64_eh_frame_delta(&patched).unwrap().unwrap().fde_count, 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aarch64_elf_dw_ref_comdat_eh_hdr_slack_and_long_branch_veneer() {
+    let dir = temp_dir("elf-dw-ref-veneer");
+    let (src, prep, work, o1p, o2p) = (
+        dir.join("big.prev"),
+        dir.join("big.prev.prepared"),
+        dir.join("big"),
+        dir.join("cgu1.o"),
+        dir.join("cgu2.o"),
+    );
+    let base_cfa = &[0x41u8, 0x0E, 0x10];
+    // 144 MiB RW BSS gap forces `.wz.patch` past ±128 MiB from `.text`, exercising
+    // both wide entry trampolines and 12-byte `ADRP+ADD+BR` long-branch veneers.
+    let built = build_arm64_elf64(&Arm64ElfCfg {
+        is_pie: true,
+        rw_memsz: 0x0900_0000,
+        text_syms: &[
+            ("fn_a", 0x00, 16, elf::STB_GLOBAL),
+            ("fn_b", 0x20, 16, elf::STB_GLOBAL),
+            ("far_callee", 0x40, 16, elf::STB_GLOBAL),
+            ("rust_eh_personality", 0x60, 16, elf::STB_GLOBAL),
+            ("dup_mono_helper", 0x80, 8, elf::STB_LOCAL),
+            ("dup_mono_helper", 0x90, 8, elf::STB_LOCAL),
+        ],
+        eh_fdes: &[(0x00, 16, base_cfa), (0x20, 16, base_cfa)],
+        ..Default::default()
+    });
+    fs::write(&src, &built.bytes).unwrap();
+    // Base `PT_GNU_EH_FRAME` is non-empty, so `.wz.patch` must grow above the requested 1 page.
+    assert!(prepare_patchable_elf_aarch64_base_with_sizes(&src, &prep, 0x1000, 0x4000).unwrap());
+    let prep_bytes = fs::read(&prep).unwrap();
+    let (wz_va, _, wz_sz) = find_elf_section(&prep_bytes, ".wz.patch").unwrap();
+    assert!(wz_sz >= 0x2000, "expected .wz.patch to reserve space for PT_GNU_EH_FRAME, got {wz_sz:#x}");
+    assert!(wz_va - built.text_va > (128 << 20), "expected >128 MiB gap, got {:#x}", wz_va - built.text_va);
+
+    let build_dw_ref_obj = |fn_name: &[u8], calls_far: bool| -> Vec<u8> {
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+        let tsec = obj.add_section(vec![], [b".text.".as_slice(), fn_name].concat(), SectionKind::Text);
+        let code = if calls_far {
+            words(&[0x9400_0000, 0x9400_0000, movz_w0(7), ARM64_RET, ARM64_NOP])
+        } else {
+            words(&[movz_w0(9), ARM64_NOP, ARM64_NOP, ARM64_NOP, ARM64_RET])
+        };
+        obj.append_section_data(tsec, &code, 4);
+        let fn_sym = add_def(&mut obj, fn_name, tsec, 0, code.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
+        let mut helper_sym = None;
+        if calls_far {
+            let far_sym = add_undef(&mut obj, b"far_callee", SymbolKind::Text);
+            add_rel(&mut obj, tsec, 0, far_sym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_CALL26 });
+            let helper_sec = obj.add_section(vec![], b".text.dup_mono_helper".to_vec(), SectionKind::Text);
+            obj.append_section_data(helper_sec, &words(&[movz_w0(3), ARM64_RET]), 4);
+            let hsym = add_def(&mut obj, b"dup_mono_helper", helper_sec, 0, 8, SymbolKind::Text, SymbolScope::Compilation, false);
+            add_rel(&mut obj, tsec, 4, hsym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_CALL26 });
+            helper_sym = Some(hsym);
+        }
+        let dw_sec = obj.add_section(vec![], b".data.DW.ref.rust_eh_personality".to_vec(), SectionKind::Data);
+        obj.append_section_data(dw_sec, &[0u8; 8], 8);
+        let pers_sym = add_undef(&mut obj, b"rust_eh_personality", SymbolKind::Text);
+        add_rel(&mut obj, dw_sec, 0, pers_sym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_ABS64 });
+        let dw_sym = add_def(&mut obj, b"DW.ref.rust_eh_personality", dw_sec, 0, 8, SymbolKind::Data, SymbolScope::Dynamic, true);
+        obj.add_comdat(Comdat { kind: ComdatKind::Any, symbol: dw_sym, sections: vec![dw_sec] });
+
+        // CIE with `zPR` personality encoding `0x9B` (indirect pcrel sdata4) -> `DW.ref.rust_eh_personality`.
+        let mut cie = vec![0, 0, 0, 0, 1, b'z', b'P', b'R', 0, 4, 0x78, 30, 6, 0x9B, 0, 0, 0, 0, 0x1B, 0x0C, 31, 0];
+        let pers_rel_off = 4 + 14;
+        while !(cie.len() + 4).is_multiple_of(8) { cie.push(0); }
+        let mut eh = Vec::new();
+        eh.extend_from_slice(&(cie.len() as u32).to_le_bytes());
+        eh.extend_from_slice(&cie);
+        let push_fde = |eh: &mut Vec<u8>, len: u32| -> usize {
+            let fde_start = eh.len();
+            let mut fde = Vec::new();
+            fde.extend_from_slice(&((fde_start + 4) as u32).to_le_bytes());
+            let pc_off = fde_start + 4 + fde.len();
+            fde.extend_from_slice(&0i32.to_le_bytes());
+            fde.extend_from_slice(&len.to_le_bytes());
+            fde.push(0);
+            fde.extend_from_slice(&[0x41, 0x0E, 0x20]);
+            while !(fde.len() + 4).is_multiple_of(8) { fde.push(0); }
+            eh.extend_from_slice(&(fde.len() as u32).to_le_bytes());
+            eh.extend_from_slice(&fde);
+            pc_off
+        };
+        let pc_rel_off = push_fde(&mut eh, code.len() as u32);
+        let helper_pc_off = helper_sym.map(|_| push_fde(&mut eh, 8));
+        eh.extend_from_slice(&0u32.to_le_bytes());
+
+        let eh_sec = obj.add_section(vec![], b".eh_frame".to_vec(), SectionKind::ReadOnlyData);
+        obj.append_section_data(eh_sec, &eh, 8);
+        add_rel(&mut obj, eh_sec, pers_rel_off as u64, dw_sym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 });
+        add_rel(&mut obj, eh_sec, pc_rel_off as u64, fn_sym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 });
+        if let (Some(hsym), Some(h_off)) = (helper_sym, helper_pc_off) {
+            add_rel(&mut obj, eh_sec, h_off as u64, hsym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_PREL32 });
+        }
+        obj.write().unwrap()
+    };
+
+    fs::write(&o1p, build_dw_ref_obj(b"fn_a", true)).unwrap();
+    fs::write(&o2p, build_dw_ref_obj(b"fn_b", false)).unwrap();
+
+    fs::copy(&prep, &work).unwrap();
+    match patch_elf_aarch64_with_options(
+        &work,
+        &[o1p.as_path(), o2p.as_path()],
+        &["fn_a", "fn_b"],
+        ElfArm64PatchOptions { require_unwind: true, ..ElfArm64PatchOptions::default() },
+    )
+    .unwrap()
+    {
+        PatchOutcome::Patched(rep) => assert_eq!(rep.functions_trampolined, 2),
+        PatchOutcome::Fallback(why) => panic!("DW.ref COMDAT + veneer patch failed: {why}"),
+    }
+
+    let patched = fs::read(&work).unwrap();
+    let (wz_va, wz_off, _) = find_elf_section(&patched, ".wz.patch").unwrap();
+    let (wd_va, wd_off, _) = find_elf_section(&patched, ".wz.data").unwrap();
+    // `.data.DW.ref.rust_eh_personality` sits at the start of `.wz.data` holding `rust_eh_personality`.
+    assert_eq!(r64(&patched, wd_off as usize), built.text_va + 0x60);
+    // `fn_a` entry uses a 12-byte ADRP+LDR+BR wide trampoline; follow it to `.wz.patch`,
+    // then verify `BL` targets an in-range veneer that decodes to `far_callee` (`text_va + 0x40`).
+    let (ti0, ti1) = (r32(&patched, built.text_off), r32(&patched, built.text_off + 4));
+    let slot_va = decode_adrp_page(built.text_va, ti0) + ((((ti1 >> 10) & 0xFFF) * 8) as u64);
+    let fn_a_va = r64(&patched, (wd_off + (slot_va - wd_va)) as usize);
+    let fn_a_off = (wz_off + (fn_a_va - wz_va)) as usize;
+    let bl_insn = r32(&patched, fn_a_off);
+    assert_eq!(bl_insn & 0xFC00_0000, 0x9400_0000);
+    let veneer_va = decode_b26(fn_a_va, bl_insn);
+    let veneer_off = (wz_off + (veneer_va - wz_va)) as usize;
+    let (vi0, vi1, vi2) = (r32(&patched, veneer_off), r32(&patched, veneer_off + 4), r32(&patched, veneer_off + 8));
+    let veneer_target = decode_adrp_page(veneer_va, vi0) + (((vi1 >> 10) & 0xFFF) as u64);
+    assert_eq!(veneer_target, built.text_va + 0x40);
+    assert_eq!(vi2, 0xD61F_0200); // BR X16
+    assert_eq!(read_elf_aarch64_eh_frame_delta(&patched).unwrap().unwrap().fde_count, 3);
     let _ = fs::remove_dir_all(&dir);
 }
 

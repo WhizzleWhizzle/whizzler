@@ -14,6 +14,9 @@ pub fn generic<T>(_: T) -> bool {
     let compare = |n: i32| n < 1;
     compare(2)
 }
+pub fn leaky(a: i32) -> impl Fn(i32) -> i32 {
+    move |x| x + a
+}
 pub async fn future() -> i32 { 7 }
 "#;
 
@@ -22,6 +25,7 @@ enum Edit {
     Baseline,
     Parent,
     Body,
+    Reshape(usize),
     Reject,
 }
 
@@ -54,13 +58,19 @@ impl Callbacks for Probe {
         assert_eq!(roots.len(), 1);
         assert_eq!(tcx.item_name(roots[0].def_id()).as_str(), "stale");
         assert_eq!(symbols.len(), 1);
-        assert!(new_defs.is_empty());
+        if !matches!(self.edit, Edit::Reshape(_)) {
+            assert!(new_defs.is_empty());
+        }
         if matches!(self.edit, Edit::Body) {
             assert!(owners.contains(&roots[0].def_id().expect_local()));
             assert!(collect_changed_file_delta(tcx, base, &changed, true, None, None).is_err());
         }
+        let expected_private = match self.edit {
+            Edit::Reshape(n) => n,
+            _ => 2,
+        };
         let private = closures::private_instances(tcx, &roots, &owners).unwrap();
-        assert_eq!(private.len(), 2);
+        assert_eq!(private.len(), expected_private);
         let module = lower_driver_delta_module(
             tcx, "closure_edit", &roots, &private, &new_defs, None, |_| Ok(true),
         ).unwrap();
@@ -84,6 +94,13 @@ fn closure_edits_rebuild_owner_and_private_instance() {
         "--edition=2024".into(), "--sysroot".into(), test_rustc_sysroot(),
         source.to_str().unwrap().into(), "-o".into(), dir.join("lib.rlib").to_str().unwrap().into(),
     ];
+    let supports_reshape = cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    ));
+    let reshape_mode = if supports_reshape { Edit::Reshape(2) } else { Edit::Reject };
+    let add_mode = if supports_reshape { Edit::Reshape(3) } else { Edit::Reject };
+    let remove_mode = if supports_reshape { Edit::Reshape(1) } else { Edit::Reject };
     let mut probe = Probe { source, base: None, edit: Edit::Baseline };
     for (edit, text) in [
         (Edit::Baseline, BASE.to_owned()),
@@ -91,10 +108,13 @@ fn closure_edits_rebuild_owner_and_private_instance() {
         (Edit::Parent, BASE.replace("check(b)", "!check(b)")),
         (Edit::Body, BASE.replace("x > a", "x >= a")),
         (Edit::Body, BASE.replace("y > 0", "y >= 0")),
-        (Edit::Reject, BASE.replace("x > a", "x > b")),
-        (Edit::Reject, BASE.replace("x: i32|", "x: i64|").replace("x > a", "x > a as i64")
+        (reshape_mode, BASE.replace("x > a", "x > b")),
+        (reshape_mode, BASE.replace("x: i32|", "x: i64|").replace("x > a", "x > a as i64")
             .replace("check(b)", "check(b as i64)")),
+        (add_mode, BASE.replace("let check", "let early = |z: i32| z == a;\n    if early(b) { return true; }\n    let check")),
+        (remove_mode, BASE.replace("let positive = |y| y > 0;\n        positive(x) && x > a", "x > 0 && x > a")),
         (Edit::Reject, BASE.replace("n < 1", "n < 0")),
+        (Edit::Reject, BASE.replace("x + a", "x + a + 1")),
         (Edit::Reject, BASE.replace("{ 7 }", "{ 8 }")),
     ] {
         probe.edit = edit;

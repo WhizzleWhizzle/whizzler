@@ -2418,7 +2418,11 @@ fn diff_changed_files_with_context<'tcx>(
             }
             None => {
                 if allow_new_private_helpers && closures::allowed_new_helper(tcx, local_def_id) {
-                    if require_unchanged_local_refs {
+                    if let Some(owners) = driver_owners.as_deref_mut()
+                        && let Some(owner_def) = closures::new_closure_owner(tcx, baseline, local_def_id)
+                    {
+                        owners.insert(owner_def);
+                    } else if require_unchanged_local_refs {
                         local_refs::verify_new_leaf(tcx, local_def_id, key)?;
                     }
                     new_local_defs.insert(local_def_id);
@@ -2434,38 +2438,9 @@ fn diff_changed_files_with_context<'tcx>(
     // Under speculative body pruning, untouched bodies omit nested `ITEM_CLASS_MONO`
     // items (closures, fn-scoped uses, body-internal `[x; N]` anon consts).
     if untouched_count + changed_in_baseline + dep_count != baseline.items.len() {
-        let mut only_pruned_mono_missing = false;
-        let mut missing_sample: Vec<String> = Vec::new();
-        if pruned_files.is_some()
-            && untouched_count + changed_in_baseline + dep_count < baseline.items.len()
-        {
-            let mut present: FxHashSet<String> =
-                FxHashSet::with_capacity_and_hasher(all_defs.len(), Default::default());
-            for &def_id in &all_defs {
-                present.insert(canonical_item_key(tcx, def_id));
-            }
-            only_pruned_mono_missing = true;
-            for (k, v) in &baseline.items {
-                if k.starts_with("dep:")
-                    || present.contains(k)
-                    || item_class_of(v) == ITEM_CLASS_MONO
-                {
-                    continue;
-                }
-                only_pruned_mono_missing = false;
-                if missing_sample.len() < 4 {
-                    missing_sample.push(format!("{k} ({})", item_class_of(v)));
-                }
-            }
-        }
-        if !only_pruned_mono_missing {
-            let detail = if missing_sample.is_empty() {
-                "one or more baseline items were removed since baseline".to_string()
-            } else {
-                format!("one or more baseline items were removed since baseline: {}", missing_sample.join(", "))
-            };
-            return Err(DeltaFallbackReason::SignatureChanged(detail));
-        }
+        closures::check_missing_baseline_items(
+            tcx, baseline, &all_defs, &changed_defs, pruned_files, driver_owners.as_deref_mut(),
+        )?;
     }
 
     let mut dirty_keys: Vec<String> = Vec::new();
@@ -3302,18 +3277,20 @@ pub fn compile_driver_rlib_delta_with_context<'tcx>(
     let opts = EmitOptions {
         opt_level: tm.opt_level,
         pic: tm.pic,
-        emit_debug: false,
-        object_options: ObjectOptions {
-            emit_per_symbol_comdats: false,
-            ..ObjectOptions::default()
-        },
+        // A standalone replacement is linked as a normal object from the rlib.
+        emit_debug: cfg!(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        ))
+            && tm.emit_debug
+            && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+            && delta_rlib.extension().is_some_and(|ext| ext == "rlib"),
+        object_options: ObjectOptions::default(),
     };
     let obj_bytes = tm
         .emitter
         .emit_wz_object(&wz_mod, &wz_mod.ir.target, &opts)
-        .map_err(|e| {
-            DeltaFallbackReason::EmitFailed(format!("delta object emission failed: {e}"))
-        })?;
+        .map_err(|e| DeltaFallbackReason::EmitFailed(format!("delta object emission failed: {e}")))?;
 
     let mut roots_text = format!("# wz-obj-blake3={}\n", blake3::hash(&obj_bytes).to_hex());
     for sym in &root_symbol_names {

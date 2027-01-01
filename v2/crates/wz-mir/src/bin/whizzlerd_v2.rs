@@ -89,8 +89,8 @@ use rustc_codegen_whizzler_v2::delta_compile::{
 };
 use rustc_codegen_whizzler_v2::pruning_loader::{PrunedPathsSink, ReadDigestsSink};
 use rustc_codegen_whizzler_v2::fast_delta::{
-    ArtifactHashPrefetch, DaemonDeltaRequest, build_daemon_file_loader, dispatch_daemon_delta,
-    plan_speculative_delta, run_after_expansion_fast_delta,
+    ArtifactHashPrefetch, DaemonDeltaRequest, build_daemon_file_loader, daemon_prune_flags,
+    dispatch_daemon_delta, plan_speculative_delta_for_request, run_after_expansion_fast_delta,
 };
 use rustc_codegen_whizzler_v2::driver::{
     PostCodegenHookGuard, WzBackendEnv, clear_post_codegen_tcx_hook, publish_mono_cache_force,
@@ -1966,14 +1966,13 @@ impl Callbacks for DaemonCallbacks<'_> {
             config.opts.cg.codegen_units = Some(16);
         }
         if !self.prewarm {
+            let cfg_test = config.opts.test || config.crate_cfg.iter().any(|c| c == "test" || c.starts_with("test="));
+            let is_driver_delta = self.delta_rlib.is_some() && self.delta_dir.is_none() && self.hotpatch_out.is_none() && self.hotpatch_base.is_none();
+            let prune_flags = daemon_prune_flags(&config.opts, cfg_test, self.after_expansion_fast_delta, is_driver_delta);
             config.file_loader = build_daemon_file_loader(
-                self.after_expansion_fast_delta,
-                self.speculative_pruning,
-                self.prune_untouched,
-                &self.changed_files,
-                self.skip_prune_files,
-                self.pruned_paths.as_ref(),
-                &self.read_digests,
+                self.after_expansion_fast_delta, self.speculative_pruning, self.prune_untouched,
+                prune_flags, &self.changed_files, self.skip_prune_files,
+                self.pruned_paths.as_ref(), &self.read_digests,
             );
         }
     }
@@ -2801,20 +2800,12 @@ fn execute_compile_request(
         && args_allow_speculative_pruning(&rustc_args)
         && rustc_codegen_whizzler_v2::targeted_check::args_deny_pruning_sensitive_lint_for_delta(&rustc_args).is_none()
         && !rustc_codegen_whizzler_v2::live_patch::needs_full_callers(req.live_patch, &req.env);
-    let spec_plan = plan_speculative_delta(
-        speculative_pruning, &rustc_args, preloaded_baseline.as_deref(), crate_root_rs.as_deref(),
-    );
-    let after_expansion_fast_delta = spec_plan.after_expansion_fast_delta;
-    let skip_prune_files = spec_plan.skip_prune_files;
-    let live_base_prefetch = req
-        .live_patch
-        .then(|| req.hotpatch_base.as_deref())
-        .flatten()
-        .map(rustc_codegen_whizzler_v2::live_patch::BasePrefetch::spawn);
-    let rlib_prefetch = (!req.live_patch && !req.prewarm && preloaded_baseline.is_some())
-        .then(|| req.delta_rlib.as_deref())
-        .flatten()
-        .and_then(ArtifactHashPrefetch::spawn_for_delta_rlib);
+    let is_driver_delta = req.delta_rlib.is_some() && delta_dir.is_none() && req.hotpatch_out.is_none() && req.hotpatch_base.is_none();
+    let spec_plan = plan_speculative_delta_for_request(speculative_pruning, &rustc_args, preloaded_baseline.as_deref(), crate_root_rs.as_deref(), is_driver_delta);
+    let live_base_prefetch = req.live_patch.then(|| req.hotpatch_base.as_deref()).flatten().map(rustc_codegen_whizzler_v2::live_patch::BasePrefetch::spawn);
+    let rlib_prefetch = (!req.live_patch && !req.prewarm && preloaded_baseline.is_some()).then(|| req.delta_rlib.as_deref()).flatten().and_then(ArtifactHashPrefetch::spawn_for_delta_rlib);
+    rustc_codegen_whizzler_v2::fast_delta::prewarm_speculative_vault(&spec_plan, preloaded_baseline.as_deref(), &req.changed_files);
+    let (after_expansion_fast_delta, skip_prune_files) = (spec_plan.after_expansion_fast_delta, spec_plan.skip_prune_files);
 
     let preloaded_ref = preloaded_baseline.as_deref();
     let run_once = |speculative: bool, live_sink: Option<LiveFrameSink>| {

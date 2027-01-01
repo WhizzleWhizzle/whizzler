@@ -984,7 +984,7 @@ pub(super) fn dirty_seed_stamp_time(checkout_top: &Path, dirty_paths: &[String])
 /// 3. Scrubs `<shelf>/.fingerprint/<pkg>-<hash>/` entries whose dep-info references any file
 ///    under `plan.checkout_top` (workspace members) or any dirty path, or that lack a readable
 ///    `dep-*` file (fail closed). Third-party external registry fingerprints stay intact.
-pub(super) fn scrub_dirty_seed_shelf(plan: &CastPlan, record: &CastRecord) {
+pub(super) fn scrub_dirty_seed_shelf(plan: &CastPlan, record: &CastRecord, tree_dir: Option<&Path>) {
     let _ = std::fs::remove_file(plan.shelf.join(HEAD_MARK_LEAF));
     let _ = std::fs::remove_file(plan.shelf.join(NOOP_SEAL_LEAF));
 
@@ -1034,27 +1034,7 @@ pub(super) fn scrub_dirty_seed_shelf(plan: &CastPlan, record: &CastRecord) {
         }
     }
 
-    // Also scrub Cargo 1.102+ `<shelf>/build/<pkg>/<hash>/fingerprint/` directories whose
-    // dep-info references any workspace/dirty path.
-    let build_root = plan.shelf.join("build");
-    if let Ok(pkgs) = std::fs::read_dir(&build_root) {
-        for pkg in pkgs.flatten() {
-            if !pkg.file_type().is_ok_and(|ft| ft.is_dir()) {
-                continue;
-            }
-            if let Ok(hashes) = std::fs::read_dir(pkg.path()) {
-                for hash in hashes.flatten() {
-                    if !hash.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        continue;
-                    }
-                    let fp_dir = hash.path().join("fingerprint");
-                    if fp_dir.is_dir() && fingerprint_should_scrub(&fp_dir, &checkout_needles, &dirty_bytes) {
-                        let _ = std::fs::remove_dir_all(&fp_dir);
-                    }
-                }
-            }
-        }
-    }
+    super::seed_tree::scrub_dirty_seed_build_dir(plan, tree_dir, &checkout_needles, &dirty_bytes, contains_subslice);
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
