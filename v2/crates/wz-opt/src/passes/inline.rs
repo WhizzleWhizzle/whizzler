@@ -1038,7 +1038,7 @@ fn inline_into_caller(
                 // (`attacks::piece`) inline cleanly without inflating recursive FP CSR saves
                 // (keeping float+libm `Pruning::reduction` out-of-line) and without pulling
                 // looping callees into recursive callers.
-                let is_huge_cold_panic_single_caller = !(is_single_caller_internal && !caller_is_recursive && ((call_site_tier == Tier::Hot && callee.sig.sret_index() == Some(0) && has_local_slot_arg && caller_non_cold_insts <= 850 && non_cold_insts <= 1800 && callee_inst_count <= 4000) || (call_site_tier == Tier::Default && caller_non_cold_insts <= 24 && non_cold_insts <= 750 && callee_inst_count <= 2400))) && ((callee_inst_count > 280 && has_non_cold_calls && summary.cold_panic_blocks >= 3 && is_cold_heavy) || (call_site_tier == Tier::Hot && non_cold_calls >= 6 && callee_inst_count > 750 && callee_has_loop && (caller_non_cold_insts > 200 || callee_inst_count > 1050 || non_cold_insts > 600)));
+                let is_huge_cold_panic_single_caller = inline_alias::is_huge_cold_panic_single_caller(is_single_caller_internal, caller_is_recursive, matches!(caller.meta.linkage, Linkage::Internal | Linkage::Private) && total_callers.get(&caller_id).copied().unwrap_or(0) > 0, caller.sig.sret_index() == Some(0), call_site_tier, callee.sig.sret_index() == Some(0), has_local_slot_arg, callee_has_loop, is_cold_heavy, has_non_cold_calls, non_cold_calls, summary.cold_panic_blocks, non_cold_insts, callee_inst_count, caller_non_cold_insts);
                 let is_single_caller_hot_internal = is_single_caller_hot_candidate
                     && !is_huge_cold_panic_single_caller
                     && !is_multi_call_bloat_callee

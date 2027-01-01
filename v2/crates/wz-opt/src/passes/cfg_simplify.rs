@@ -2794,7 +2794,7 @@ fn convert_tiny_diamonds_to_select(
             .block_insts(m_bb)
             .take_while(|&iid| func.insts[iid.index()].op == Opcode::Phi)
             .collect();
-        if m_phis.len() > 2 || guarded_fp::keep(func, cond, &m_phis, &t_body, &f_body) {
+        if m_phis.len() > 2 || guarded_fp::keep(func, cond, t_bb, f_bb, &m_phis, &t_body, &f_body) {
             continue;
         }
         let phis_selectable = m_phis.iter().all(|&pid| {

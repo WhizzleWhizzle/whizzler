@@ -1206,6 +1206,58 @@ pub(super) fn adjust_tail_or_ctor_threshold(
     threshold
 }
 
+/// Returns `true` when a single-caller callee is too cold-panic-heavy or multi-call-heavy to
+/// take the aggressive single-caller bonus. For `Tier::Default` tiny wrappers (`<= 24` non-cold
+/// insts), avoid swallowing a cold-heavy `sret` callee into a direct-called internal non-`sret`
+/// wrapper (e.g. `MaybeDone<receive>::poll` wrapping `framed_io::receive`), which would erase
+/// the callee's `sret` signature and prevent its own `Tier::Hot` caller from inlining it.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn is_huge_cold_panic_single_caller(
+    is_single_caller_internal: bool,
+    caller_is_recursive: bool,
+    caller_is_internal_direct_wrapper: bool,
+    caller_is_sret: bool,
+    tier: crate::Tier,
+    is_sret: bool,
+    has_local_slot_arg: bool,
+    callee_has_loop: bool,
+    is_cold_heavy: bool,
+    has_non_cold_calls: bool,
+    non_cold_calls: u32,
+    cold_panic_blocks: u16,
+    non_cold_insts: usize,
+    callee_inst_count: usize,
+    caller_non_cold_insts: usize,
+) -> bool {
+    let default_tiny_wrapper_ok = tier == crate::Tier::Default
+        && caller_non_cold_insts <= 24
+        && non_cold_insts <= 750
+        && callee_inst_count <= 2400
+        && !(is_sret && !caller_is_sret && caller_is_internal_direct_wrapper);
+    let exempt = is_single_caller_internal
+        && !caller_is_recursive
+        && ((tier == crate::Tier::Hot
+            && is_sret
+            && has_local_slot_arg
+            && caller_non_cold_insts <= 850
+            && non_cold_insts <= 1800
+            && callee_inst_count <= 4000)
+            || default_tiny_wrapper_ok);
+    !exempt
+        && ((callee_inst_count > 280
+            && has_non_cold_calls
+            && cold_panic_blocks >= 3
+            && is_cold_heavy)
+            || (tier == crate::Tier::Hot
+                && non_cold_calls >= 6
+                && callee_inst_count > 750
+                && callee_has_loop
+                && (caller_non_cold_insts > 200
+                    || callee_inst_count > 1050
+                    || non_cold_insts > 600)))
+}
+
 #[cfg(test)]
 #[path = "inline_alias_tests.rs"]
 mod tests;

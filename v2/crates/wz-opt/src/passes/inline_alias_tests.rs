@@ -1359,3 +1359,155 @@ fn wave5_async_imported_helper_switch_drop_and_large_caller_unwrap_inline() {
     assert!(!remaining.contains(&"panic_if_poisoned_like"), "unwrap helper must inline into >1800-inst caller: {remaining:?}");
     assert!(!remaining.contains(&"core::ptr::drop_glue<BufKind>"), "switch-entry drop_glue must inline: {remaining:?}");
 }
+
+/// A tiny direct-called internal non-`sret` wrapper (like `MaybeDone<receive>::poll`) must not
+/// prematurely swallow a cold-heavy `sret` future (`framed_io::receive`) at `Tier::Default`;
+/// leaving the wrapper tiny lets the outer `Tier::Hot` join loop inline both the wrapper and
+/// the `sret` future via the hot `sret` exemption.
+#[test]
+fn tiny_internal_wrapper_defers_cold_heavy_sret_callee_to_hot_caller() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let ext_io = mb.declare_extern(
+        "poll_duplex_read",
+        wz_ir::Signature::new(vec![TypeId::I64], vec![TypeId::I64], CallingConv::C),
+    );
+    let ext_panic = mb.declare_extern(
+        "core::panicking::panic_fmt",
+        wz_ir::Signature::new(vec![TypeId::I64], vec![], CallingConv::C),
+    );
+
+    let mut sret_sig = wz_ir::Signature::new(
+        vec![TypeId::PTR, TypeId::I64],
+        vec![],
+        CallingConv::Rust,
+    );
+    sret_sig.param_attrs = vec![wz_ir::ParamAttrs::SRET, wz_ir::ParamAttrs::PLAIN];
+    let sret_poll = mb.declare_function_sig("framed_receive_sret_poll", sret_sig);
+    {
+        let mut b = mb.build_function(sret_poll);
+        let (out_ptr, mut v) = (b.param(0), b.param(1));
+        let [entry, p1, c1, p2, c2, p3, c3, done] = std::array::from_fn(|_| b.create_block());
+
+        b.switch_to_block(entry);
+        let c0 = b.const_int(TypeId::I64, 0);
+        let one = b.const_int(TypeId::I64, 1);
+        for _ in 0..75 {
+            v = b.add(v, one);
+        }
+        v = b.call(ext_io, &[v], TypeId::I64, None, None).unwrap();
+        let cond1 = b.icmp(ICmpPred::Eq, v, c0);
+        b.branch(cond1, p1, c1);
+
+        b.switch_to_block(c1);
+        let cond2 = b.icmp(ICmpPred::Eq, v, one);
+        b.branch(cond2, p2, c2);
+
+        b.switch_to_block(c2);
+        let two = b.const_int(TypeId::I64, 2);
+        let cond3 = b.icmp(ICmpPred::Eq, v, two);
+        b.branch(cond3, p3, c3);
+
+        b.switch_to_block(c3);
+        b.jump(done);
+
+        for pb in [p1, p2, p3] {
+            b.switch_to_block(pb);
+            b.set_block_cold(pb, true);
+            let mut pad = v;
+            for _ in 0..85 {
+                pad = b.add(pad, one);
+            }
+            b.call(ext_panic, &[pad], TypeId::VOID, None, None);
+            b.unreachable();
+        }
+
+        b.switch_to_block(done);
+        b.store(out_ptr, v, 8);
+        b.ret(&[]);
+        b.finish();
+    }
+
+    let wrapper = mb.declare_function(
+        "maybe_done_receive_poll",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(wrapper);
+        let x = b.param(0);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let slot = b.create_slot(24, 8);
+        let out_ptr = b.addr_of_slot(slot);
+        b.call(sret_poll, &[out_ptr, x], TypeId::VOID, None, None);
+        let res = b.load(out_ptr, TypeId::I64, 8);
+        b.ret(&[res]);
+        b.finish();
+    }
+
+    let caller = mb.declare_function(
+        "join_poll_loop",
+        vec![TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::Rust,
+    );
+    {
+        let mut b = mb.build_function(caller);
+        let n = b.param(0);
+        let [entry, hdr, body, exit] = std::array::from_fn(|_| b.create_block());
+
+        b.switch_to_block(entry);
+        let z = b.const_int(TypeId::I64, 0);
+        let one = b.const_int(TypeId::I64, 1);
+        b.jump(hdr);
+
+        b.switch_to_block(hdr);
+        let (i_phi_inst, i_phi) = b.phi(TypeId::I64, &[(entry, z)]);
+        let (acc_phi_inst, acc_phi) = b.phi(TypeId::I64, &[(entry, z)]);
+        let cmp = b.icmp(ICmpPred::Slt, i_phi, n);
+        b.branch(cmp, body, exit);
+
+        b.switch_to_block(body);
+        let next_acc = b.call(wrapper, &[acc_phi], TypeId::I64, None, None).unwrap();
+        let next_i = b.add(i_phi, one);
+        b.add_phi_incoming(i_phi_inst, body, next_i);
+        b.add_phi_incoming(acc_phi_inst, body, next_acc);
+        b.jump(hdr);
+
+        b.switch_to_block(exit);
+        b.ret(&[acc_phi]);
+        b.finish();
+    }
+
+    let mut m = mb.finish();
+    m.defined_func_mut(sret_poll).unwrap().meta.linkage = Linkage::Internal;
+    m.defined_func_mut(wrapper).unwrap().meta.linkage = Linkage::Internal;
+    verify_module(&m).unwrap();
+
+    let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+    pipe.add_module_pass(InlinePass);
+    pipe.run_module(&mut m, None).unwrap();
+    verify_module(&m).unwrap();
+
+    let cf = m.defined_func(caller).unwrap();
+    let remaining: Vec<&str> = (0..cf.blocks.len())
+        .flat_map(|bi| cf.block_insts(wz_ir::BlockId::from_usize(bi)))
+        .filter_map(|iid| {
+            let inst = cf.insts[iid.index()];
+            if inst.op != Opcode::Call {
+                return None;
+            }
+            match cf.aux_calls[inst.aux as usize].target {
+                wz_ir::CallTarget::Direct(f) => m.func_name(f),
+                _ => None,
+            }
+        })
+        .collect();
+    assert!(
+        !remaining.contains(&"maybe_done_receive_poll")
+            && !remaining.contains(&"framed_receive_sret_poll"),
+        "hot join loop must inline both MaybeDone wrapper and its sret future: {remaining:?}"
+    );
+}
