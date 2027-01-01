@@ -615,6 +615,78 @@
         "whizzlerd-v2": "2904af60667a0dddd33535b3fb4b313b2d55e4c7cee73c3b243cfca975fa5431"
       }
     },
+    "ripgrep_brr_external_disk": {
+      "measured_at": "2027-01-02",
+      "whizzler": "1a4a600c",
+      "ripgrep": "16.0.0",
+      "ripgrep_commit": "669cb4c755db20b26c3af3d923c042ae224c7496",
+      "rustc": "1.101.0 (4fe83d837)",
+      "cargo": "1.101.0 (6b5fa4792)",
+      "brr": "269823b4e88cb1e26860574392698353fa1a9cdb",
+      "brr_rustc": "1.101.0-dev",
+      "brr_cargo": "1.101.0 (4f3fb2428)",
+      "brr_backend": "Cranelift, PGO for both rustc and backend, mold 2.30.0",
+      "machine": "Apple M4 Pro, Lima Linux-6.8.0-117-generic-aarch64-with-glibc2.39, 8 vCPUs, 13 GiB",
+      "jobs": 8,
+      "dev_debug": "line-tables-only",
+      "build_args": ["build", "--offline", "-j", "8", "--locked", "-p", "ripgrep", "--bin", "rg"],
+      "trials": 6,
+      "note": "Shared host, guest disk on external storage. Six orders per sequence. The executable_only control starts from fresh targets. Arrays follow tool_order with samples in trial order. A second Whizzler kit ran adjacent to the measured kit in alternating order. Only the current kit is reported.",
+      "tool_order": ["cargo", "whizzler", "brr"],
+      "validated_builds": 90,
+      "validated_edits": 72,
+      "llvm_fallbacks": 0,
+      "wall_s": {
+        "clean": [
+          [3.858132502, 3.78645271, 3.984505543, 3.83752171, 3.836541251, 3.889281335],
+          [2.308622168, 2.312455793, 2.49178746, 2.159851459, 2.721940126, 1.795716585],
+          [2.923994002, 2.272871209, 2.145251126, 2.333564168, 2.074876709, 1.949772751]
+        ],
+        "library_first": [
+          [1.071927292, 1.151717126, 1.031045126, 0.994227875, 1.013890584, 1.094766751],
+          [0.1850275, 0.187802792, 0.176344959, 0.164100917, 0.16244325, 0.182650292],
+          [0.351845042, 0.427622333, 0.354002583, 0.32127775, 0.523240876, 0.363088042]
+        ],
+        "library_body": [
+          [0.911820625, 0.948850001, 0.911355125, 0.920283292, 0.927534042, 2.381786334],
+          [0.163228209, 0.165530167, 0.161955208, 0.16057375, 0.166423541, 0.584739792],
+          [0.212409584, 0.221505292, 0.20826175, 0.191713376, 0.193487959, 0.308550416]
+        ],
+        "library_lines": [
+          [0.962820667, 1.019851709, 1.037084876, 0.987905792, 1.001520917, 1.29191175],
+          [0.163923, 0.178765667, 0.179498125, 0.166094459, 0.156093834, 0.266289542],
+          [0.357789833, 0.347187708, 0.419527584, 0.329302667, 0.338356709, 0.689270125]
+        ],
+        "executable_body": [
+          [0.945480834, 1.086327084, 0.815902333, 0.806403709, 0.801027751, 1.0032215],
+          [0.178695125, 0.232960417, 0.180859, 0.177332667, 0.158489334, 0.374853334],
+          [0.306428125, 0.380511583, 0.296713208, 0.286757875, 0.305326125, 0.463069292]
+        ]
+      },
+      "executable_only": {
+        "trials": 6,
+        "validated_builds": 36,
+        "validated_edits": 18,
+        "llvm_fallbacks": 0,
+        "wall_s": {
+          "clean": [
+            [4.052134502, 3.803253543, 4.221155794, 5.984273294, 4.066892586, 4.126578752],
+            [2.908261002, 2.508045668, 3.584468585, 2.748176168, 3.835208502, 2.524358376],
+            [3.29483946, 2.382398668, 2.541141959, 3.360080335, 3.08756346, 3.049329918]
+          ],
+          "executable_first": [
+            [0.978886959, 1.243417751, 1.084539, 0.870264084, 1.320960293, 0.870887084],
+            [0.137218792, 0.193343833, 0.183053916, 0.180724625, 0.149871083, 0.180040167],
+            [0.341619125, 0.551841083, 0.422519209, 0.420830334, 0.902775001, 0.42372]
+          ]
+        }
+      },
+      "whizzler_sha256": {
+        "whizzler": "e2883c545a0f898eaaab7ab04b7c32bd44fb38e634ee65012de973587314f745",
+        "librustc_codegen_whizzler_v2.so": "fcba397f17bc5e1cb1bb037fc8784570155b3fd94b8d86eaefc4f03b0a3f81ac",
+        "whizzlerd-v2": "a6b3a7f6770c9afe095900d96b7f57a53944dd919f5fdc52e616ce5273005da0"
+      }
+    },
     "nsh_debug": {
       "measured_at": "2027-01-01",
       "platform": "aarch64-unknown-linux-gnu (Colima 6-CPU VM, ext4, rustc 1.101.0)",

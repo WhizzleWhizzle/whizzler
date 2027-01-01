@@ -55,6 +55,24 @@ Each row shows the median of six trials covering all six tool orders. Each trial
 
 All 126 reported builds passed version and search checks. All 90 edited binaries contained the expected markers. Whizzler ran in strict mode with zero reported LLVM fallbacks. [Raw seconds](../bench/baselines.json) are under `linux_arm64.ripgrep_brr.wall_s` and `linux_arm64.ripgrep_brr.executable_only.wall_s`.
 
+### Linux ARM64 with an external guest disk
+
+On 2027-01-02 we ran the same six tool orders in a Lima guest with its disk on external storage. The guest had eight virtual CPUs and 13 GiB of memory. We used the same source revisions, eight jobs and debug settings as in the internal-disk run. Other work shared the host, so these runs cannot isolate the effect of disk placement.
+
+| Build | Cargo | Whizzler | BRR | Faster of Whizzler and BRR |
+| --- | ---: | ---: | ---: | --- |
+| Clean target | 3.848 s | 2.311 s | **2.209 s** | BRR 1.05× |
+| First library edit | 1.051 s | **0.179 s** | 0.359 s | Whizzler 2.00× |
+| Same-line library edit | 0.924 s | **0.164 s** | 0.210 s | Whizzler 1.28× |
+| Library edit that shifts lines | 1.011 s | **0.172 s** | 0.352 s | Whizzler 2.04× |
+| Executable edit after library edits | 0.881 s | **0.180 s** | 0.306 s | Whizzler 1.70× |
+| Clean target in the independent control | 4.097 s | **2.828 s** | 3.068 s | Whizzler 1.08× |
+| Executable edit directly after clean | 1.032 s | **0.180 s** | 0.423 s | Whizzler 2.35× |
+
+Whizzler finished the clean build and four edits first in all six trials. The median of the six trial totals was **3.134 s for Whizzler**, 3.556 s for BRR and 7.765 s for Cargo. Across the full sequence and the independent control, Whizzler won 29 of 30 edits against BRR. Each won six of 12 clean builds.
+
+All 126 reported builds passed version and search checks. All 90 edited binaries contained the expected markers. Whizzler reported zero LLVM fallbacks in strict mode. The [raw times](../bench/baselines.json) are under `linux_arm64.ripgrep_brr_external_disk` in `wall_s` and `executable_only.wall_s`.
+
 ### Native macOS ARM64 with Cargo and Whizzler
 
 On 2027-01-02 we ran six paired trials of [BRR-style edits](../bench/README.md#ripgrep-executable-rebuilds) on ripgrep 16.0.0 (`669cb4c7`) using Rust 1.101.0 and Whizzler `1a4a600c` on a 14-core Apple M4 Pro. Both tools built the debug `rg` executable offline with 14 jobs and the same locked dependencies. Speedup divides Cargo's median wall time by Whizzler's.

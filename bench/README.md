@@ -73,6 +73,8 @@ Across 7 diverse [`nsh-cli` edit types](../docs/benchmarks.md#diverse-nsh-cli-ed
 
 On [Linux ARM64](../docs/benchmarks.md#ripgrep-executable-rebuilds), Whizzler won 29 of 30 edits against BRR. The median `main.rs` edit took 0.195 s with Whizzler and 0.345 s with BRR after three library edits. Directly after a clean build, it took 0.152 s and 0.394 s, respectively. BRR won eight of 12 clean builds.
 
+In a separate [Linux ARM64 guest with an external disk](../docs/benchmarks.md#linux-arm64-with-an-external-guest-disk), the median `main.rs` edit took 0.180 s with Whizzler in both sequences. BRR took 0.306 s after library edits and 0.423 s directly after a clean build. Whizzler won 29 of 30 edits against BRR. Each won six of 12 clean builds.
+
 On [native macOS](../docs/benchmarks.md#native-macos-arm64-with-cargo-and-whizzler), median clean builds took 2.027 s with Whizzler and 4.714 s with Cargo. The executable edit took 0.175 s and 0.512 s, respectively. Other work shared the Mac during both comparisons.
 
 Run `python3 bench/ripgrep_brr.py --trials 6` on macOS or Linux after [building the release kit](../README.md#build-from-source). Use `--build-root` to select a different built Whizzler checkout. The benchmark uses the [BRR edit sites](https://github.com/eisbaw/rustc-brr/blob/269823b4e88cb1e26860574392698353fa1a9cdb/candidates/suite/bench.py#L27-L28) in Track A’s pinned ripgrep 16.0.0.
