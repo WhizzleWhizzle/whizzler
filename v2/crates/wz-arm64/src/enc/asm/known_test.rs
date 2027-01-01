@@ -208,6 +208,11 @@ impl Assembler {
         }
         let before = self.labels;
         self.repeat_short_tests_with_spills(block_labels.clone(), spills);
+        if self.labels != before {
+            let pre_len = self.items.len();
+            self.peephole_sxtw_zero_select();
+            self.nominal = self.nominal.saturating_sub(((pre_len - self.items.len()) * 4) as u32);
+        }
         let mut pads = landing_pads.into_iter().peekable();
         let allow_cross_bind = pads.peek().is_none();
         let items = &self.items;
