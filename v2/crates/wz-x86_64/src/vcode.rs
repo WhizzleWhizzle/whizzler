@@ -873,6 +873,8 @@ pub enum MKind {
     },
     /// Extract lane MSBs into scalar integer bitmask (`pmovmskb`/`movmskps`/`movmskpd`/`vpmov*2m`).
     VecMovemask { width: VecWidth, lane: LaneType },
+    /// Test `(a & b) == 0` across all vector bits into EFLAGS `ZF` (`ptest`/`vptest`).
+    VecTestZero { width: VecWidth },
     /// Extract scalar lane `index` into GPR or low scalar XMM.
     VecExtractLane {
         width: VecWidth,
@@ -1647,7 +1649,7 @@ fn overwrites_eflags_without_reading(kind: &MKind) -> bool {
     match kind {
         MKind::Cmp { .. }
         | MKind::CmpMemImm { .. } | MKind::CmpMemReg { .. }
-        | MKind::Test { .. }
+        | MKind::Test { .. } | MKind::VecTestZero { .. }
         | MKind::Ucomi { .. } | MKind::UcomiImm { .. } | MKind::UcomiMem { .. }
         | MKind::InlineFillDyn { .. }
         | MKind::InlineCopyDyn { .. }
