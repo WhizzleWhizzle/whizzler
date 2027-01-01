@@ -13,6 +13,12 @@
 //!    `>= 2` pairs (or 2-instruction `add` for `>= 3` pairs above 4 KB), strictly
 //!    shrinking instruction count on every rewrite.
 //!
+//! 3. **Windowed gap-1..3 pairing (hoist & sink):** After contiguous bursts are
+//!    folded, scans a 1–3 instruction window for adjacent `[sp, #off]` pairs split
+//!    by register-allocator moves/remats, pure ALU, disjoint `[sp]` loads/stores/pairs,
+//!    or (for stack loads) general memory loads. Hoists the second access or sinks the
+//!    first when provably dependency-free, also reusing any active `x17 = sp + base`.
+//!
 //! Preserves Apple Silicon narrow-store-forwarding hazard guards (refusing to pair
 //! loads that overlap a recent narrower or misaligned stack store) and never crosses
 //! `PinnedWord`, label bindings, calls, or control-flow boundaries.
@@ -512,12 +518,335 @@ fn choose_x17_cluster(
     None
 }
 
+/// Conservative register and memory summary for an intervening `Item::Word` in Phase 2
+/// windowed `[sp, #off]` pairing. Anything unrecognized sets `unknown = true`.
+#[derive(Clone, Copy, Default)]
+struct WordEff {
+    gpr_r: u32,
+    gpr_w: u32,
+    fp_r: u32,
+    fp_w: u32,
+    writes_sp: bool,
+    reads_mem: bool,
+    writes_mem: bool,
+    /// Exact `[sp, #off .. off + sz)` range when memory access is strictly `sp`-relative.
+    sp_mem: Option<(i32, i32)>,
+    unknown: bool,
+}
+
+impl WordEff {
+    const UNKNOWN: Self = Self {
+        gpr_r: 0,
+        gpr_w: 0,
+        fp_r: 0,
+        fp_w: 0,
+        writes_sp: false,
+        reads_mem: false,
+        writes_mem: false,
+        sp_mem: None,
+        unknown: true,
+    };
+}
+
+#[inline]
+const fn gpr_bit(r: u8) -> u32 {
+    if r < 31 { 1u32 << r } else { 0 }
+}
+
+/// Decodes `(is_store, byte_size, is_prfm)` for unsigned-offset or unscaled single load/store.
+#[inline]
+fn decode_single_mem_op(is_vec: bool, size: u32, opc: u32) -> Option<(bool, i32, bool)> {
+    if is_vec {
+        match (size, opc) {
+            (0, 2) => Some((true, 16, false)),  // STR Q / STUR Q
+            (0, 3) => Some((false, 16, false)), // LDR Q / LDUR Q
+            (_, 0) => Some((true, 1i32 << size, false)),
+            (_, 1) => Some((false, 1i32 << size, false)),
+            _ => None,
+        }
+    } else {
+        match (size, opc) {
+            (_, 0) => Some((true, 1i32 << size, false)),
+            (_, 1) => Some((false, 1i32 << size, false)),
+            (3, 2) => Some((false, 0, true)), // PRFM / PRFUM
+            (0..=2, 2) => Some((false, 1i32 << size, false)),
+            (0..=1, 3) => Some((false, 1i32 << size, false)),
+            _ => None,
+        }
+    }
+}
+
+/// Classifies register and memory effects of `w` for windowed stack-pair hoisting/sinking.
+/// `ldr`/`str`/`ldp`/`stp` neither read nor write NZCV flags, so flag effects are ignored.
+fn classify_word_effect(w: u32) -> WordEff {
+    if w == 0xD503_201F {
+        return WordEff::default();
+    }
+    let rd = (w & 0x1F) as u8;
+    let rn = ((w >> 5) & 0x1F) as u8;
+    let ra = ((w >> 10) & 0x1F) as u8;
+    let rm = ((w >> 16) & 0x1F) as u8;
+    let mut e = WordEff::default();
+
+    // Move wide immediate (`movn` / `movz` / `movk`).
+    if (w & 0x1F80_0000) == 0x1280_0000 {
+        let opc = (w >> 29) & 3;
+        if opc == 1 {
+            return WordEff::UNKNOWN;
+        }
+        if opc == 3 {
+            e.gpr_r |= gpr_bit(rd);
+        }
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // Add/Sub immediate (`add`/`adds`/`sub`/`subs`, including `cmp #imm`).
+    if (w & 0x1F80_0000) == 0x1100_0000 {
+        let s = ((w >> 29) & 1) != 0;
+        e.gpr_r |= gpr_bit(rn);
+        if !s && rd == 31 {
+            e.writes_sp = true;
+        } else {
+            e.gpr_w |= gpr_bit(rd);
+        }
+        return e;
+    }
+    // Logical immediate (`and`/`orr`/`eor`/`ands`).
+    if (w & 0x1F80_0000) == 0x1200_0000 {
+        let opc = (w >> 29) & 3;
+        e.gpr_r |= gpr_bit(rn);
+        if opc != 3 && rd == 31 {
+            e.writes_sp = true;
+        } else {
+            e.gpr_w |= gpr_bit(rd);
+        }
+        return e;
+    }
+    // Bitfield (`sbfm`/`bfm`/`ubfm`).
+    if (w & 0x1F80_0000) == 0x1300_0000 {
+        let opc = (w >> 29) & 3;
+        if opc == 3 {
+            return WordEff::UNKNOWN;
+        }
+        e.gpr_r |= gpr_bit(rn);
+        if opc == 1 {
+            e.gpr_r |= gpr_bit(rd);
+        }
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // Extract (`extr`).
+    if (w & 0x1F80_0000) == 0x1380_0000 {
+        e.gpr_r |= gpr_bit(rn) | gpr_bit(rm);
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // Logical shifted (`and`/`bic`/`orr`/`orn`/`eor`/`eon`/`ands`/`bics`, incl. `mov rD, rM`).
+    if (w & 0x1F00_0000) == 0x0A00_0000 {
+        e.gpr_r |= gpr_bit(rn) | gpr_bit(rm);
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // Add/Sub shifted or extended.
+    if (w & 0x1F20_0000) == 0x0B00_0000 || (w & 0x1F20_0000) == 0x0B20_0000 {
+        let is_ext = (w & 0x1F20_0000) == 0x0B20_0000;
+        let s = ((w >> 29) & 1) != 0;
+        e.gpr_r |= gpr_bit(rn) | gpr_bit(rm);
+        if is_ext && !s && rd == 31 {
+            e.writes_sp = true;
+        } else {
+            e.gpr_w |= gpr_bit(rd);
+        }
+        return e;
+    }
+    // Conditional compare (`ccmp`/`ccmn`).
+    if (w & 0x3FE0_0410) == 0x3A40_0000 {
+        let is_imm = ((w >> 11) & 1) != 0;
+        e.gpr_r |= gpr_bit(rn);
+        if !is_imm {
+            e.gpr_r |= gpr_bit(rm);
+        }
+        return e;
+    }
+    // Add/Sub carry, CondSelect, DP 2-source.
+    if (w & 0x1FE0_FC00) == 0x1A00_0000
+        || (w & 0x3FE0_0800) == 0x1A80_0000
+        || (w & 0x5FE0_0000) == 0x1AC0_0000
+    {
+        e.gpr_r |= gpr_bit(rn) | gpr_bit(rm);
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // DP 3-source (`madd`/`msub`/etc.).
+    if (w & 0x1F00_0000) == 0x1B00_0000 {
+        e.gpr_r |= gpr_bit(rn) | gpr_bit(rm) | gpr_bit(ra);
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // DP 1-source (`rbit`/`rev`/`clz`/`cls`).
+    if (w & 0x7FFF_0000) == 0x5AC0_0000 {
+        e.gpr_r |= gpr_bit(rn);
+        e.gpr_w |= gpr_bit(rd);
+        return e;
+    }
+    // Unsigned-offset single load/store (no writeback).
+    if (w & 0x3B00_0000) == 0x3900_0000 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let size = (w >> 30) & 3;
+        let opc = (w >> 22) & 3;
+        let Some((is_store, sz, is_prfm)) = decode_single_mem_op(is_vec, size, opc) else {
+            return WordEff::UNKNOWN;
+        };
+        e.gpr_r |= gpr_bit(rn);
+        if is_prfm {
+            e.reads_mem = true;
+            return e;
+        }
+        let off = (((w >> 10) & 0xFFF) as i32) * sz;
+        if is_store {
+            e.writes_mem = true;
+            if is_vec {
+                e.fp_r |= 1u32 << rd;
+            } else {
+                e.gpr_r |= gpr_bit(rd);
+            }
+        } else {
+            e.reads_mem = true;
+            if is_vec {
+                e.fp_w |= 1u32 << rd;
+            } else {
+                e.gpr_w |= gpr_bit(rd);
+            }
+        }
+        if rn == 31 {
+            e.sp_mem = Some((off, sz));
+        }
+        return e;
+    }
+    // Unscaled `ldur`/`stur` (no writeback).
+    if (w & 0x3B20_0C00) == 0x3800_0000 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let size = (w >> 30) & 3;
+        let opc = (w >> 22) & 3;
+        let Some((is_store, sz, is_prfm)) = decode_single_mem_op(is_vec, size, opc) else {
+            return WordEff::UNKNOWN;
+        };
+        e.gpr_r |= gpr_bit(rn);
+        if is_prfm {
+            e.reads_mem = true;
+            return e;
+        }
+        let imm9 = ((((w >> 12) & 0x1FF) as i32) << 23) >> 23;
+        if is_store {
+            e.writes_mem = true;
+            if is_vec {
+                e.fp_r |= 1u32 << rd;
+            } else {
+                e.gpr_r |= gpr_bit(rd);
+            }
+        } else {
+            e.reads_mem = true;
+            if is_vec {
+                e.fp_w |= 1u32 << rd;
+            } else {
+                e.gpr_w |= gpr_bit(rd);
+            }
+        }
+        if rn == 31 {
+            e.sp_mem = Some((imm9, sz));
+        }
+        return e;
+    }
+    // Signed-offset `ldp`/`stp` (no writeback).
+    if (w & 0x3B80_0000) == 0x2900_0000 {
+        let is_vec = (w & 0x0400_0000) != 0;
+        let is_load = ((w >> 22) & 1) != 0;
+        let opc = (w >> 30) & 3;
+        let step = match (is_vec, is_load, opc) {
+            (false, _, 0) | (false, true, 1) | (true, _, 0) => 4,
+            (false, _, 2) | (true, _, 1) => 8,
+            (true, _, 2) => 16,
+            _ => return WordEff::UNKNOWN,
+        };
+        let imm7 = ((((w >> 15) & 0x7F) as i32) << 25) >> 25;
+        e.gpr_r |= gpr_bit(rn);
+        if is_load {
+            e.reads_mem = true;
+            if is_vec {
+                e.fp_w |= (1u32 << rd) | (1u32 << ra);
+            } else {
+                e.gpr_w |= gpr_bit(rd) | gpr_bit(ra);
+            }
+        } else {
+            e.writes_mem = true;
+            if is_vec {
+                e.fp_r |= (1u32 << rd) | (1u32 << ra);
+            } else {
+                e.gpr_r |= gpr_bit(rd) | gpr_bit(ra);
+            }
+        }
+        if rn == 31 {
+            e.sp_mem = Some((imm7 * step, step * 2));
+        }
+        return e;
+    }
+    WordEff::UNKNOWN
+}
+
+/// Returns `true` iff a `[sp, #off .. off + step)` load/store on `rt` can safely move
+/// across an intervening instruction summarized by `mid`.
+#[inline]
+fn can_move_sp_across(is_load: bool, is_fp: bool, rt: u8, off: i32, step: i32, mid: WordEff) -> bool {
+    if mid.unknown || mid.writes_sp {
+        return false;
+    }
+    if is_load {
+        let clash = if is_fp {
+            ((mid.fp_r | mid.fp_w) & (1u32 << rt)) != 0
+        } else {
+            ((mid.gpr_r | mid.gpr_w) & gpr_bit(rt)) != 0
+        };
+        if clash {
+            return false;
+        }
+        if mid.writes_mem {
+            if let Some((mo, msz)) = mid.sp_mem {
+                return mo.saturating_add(msz) <= off || off.saturating_add(step) <= mo;
+            }
+            return false;
+        }
+        true
+    } else {
+        let clash = if is_fp {
+            (mid.fp_w & (1u32 << rt)) != 0
+        } else {
+            (mid.gpr_w & gpr_bit(rt)) != 0
+        };
+        if clash {
+            return false;
+        }
+        if mid.reads_mem || mid.writes_mem {
+            if let Some((mo, msz)) = mid.sp_mem {
+                return mo.saturating_add(msz) <= off || off.saturating_add(step) <= mo;
+            }
+            return false;
+        }
+        true
+    }
+}
+
 impl Assembler {
-    /// Pairs out-of-order `[sp, #off]` load/store bursts into `ldp`/`stp` and clusters
-    /// multi-pair `> imm7` bursts via scratch register `x17`.
+    /// Pairs out-of-order `[sp, #off]` load/store bursts into `ldp`/`stp`, clusters
+    /// multi-pair `> imm7` bursts via scratch register `x17`, and fuses windowed gap-1..3
+    /// stack pairs across independent intervening instructions (hoist or sink).
     ///
-    /// Zero-allocation fast exit when no two consecutive words form a `[sp]` burst.
+    /// Zero-allocation fast exit when neither phase has a candidate.
     pub fn peephole_sp_pair(&mut self) {
+        self.peephole_sp_pair_bursts();
+        self.peephole_sp_pair_windowed();
+    }
+
+    fn peephole_sp_pair_bursts(&mut self) {
         let n = self.items.len();
         if n < 2 {
             return;
@@ -753,12 +1082,195 @@ impl Assembler {
             self.compact_kept(&keep);
         }
     }
+
+    /// Phase 2: Fuses adjacent `[sp, #off]` load/store pairs separated by 0–3 intervening
+    /// independent instructions (including materialized regalloc moves/remats, pure ALU,
+    /// disjoint `[sp]` loads/stores/pairs, and general loads across stack loads) by either
+    /// hoisting the second access or sinking the first.
+    fn peephole_sp_pair_windowed(&mut self) {
+        const MAX_GAP: usize = 3;
+        let n = self.items.len();
+        if n < 2 {
+            return;
+        }
+        // Zero-allocation pre-scan: require at least one same-kind adjacent `[sp]` pair
+        // within MAX_GAP intervening `Item::Word` instructions.
+        let mut has_cand = false;
+        'scan: for i in 0..(n - 1) {
+            let Item::Word(w1) = self.items[i] else {
+                continue;
+            };
+            let Some((k1, rt1, o1)) = decode_sp_ldst(w1) else {
+                continue;
+            };
+            let step = k1.step();
+            let lim = (i + 2 + MAX_GAP).min(n);
+            for item in &self.items[(i + 1)..lim] {
+                let Item::Word(w2) = *item else {
+                    break;
+                };
+                if let Some((k2, rt2, o2)) = decode_sp_ldst(w2)
+                    && k2 == k1
+                    && o1.abs_diff(o2) as i32 == step
+                    && (!k1.is_load() || rt1 != rt2)
+                {
+                    has_cand = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !has_cand {
+            return;
+        }
+
+        let mut keep = vec![true; n];
+        let mut modified = false;
+        let mut last_x17_sp_base: Option<i32> = None;
+
+        for i in 0..n {
+            if !keep[i] {
+                continue;
+            }
+            let Item::Word(w1) = self.items[i] else {
+                last_x17_sp_base = None;
+                continue;
+            };
+            let Some((k1, rt1, o1)) = decode_sp_ldst(w1) else {
+                if let Some(base) = decode_add_x17_sp_imm(w1) {
+                    last_x17_sp_base = Some(base);
+                } else if word_gpr_effect(w1, X17 as usize) != RegEffect::None
+                    || word_may_write_sp(w1)
+                {
+                    last_x17_sp_base = None;
+                }
+                continue;
+            };
+
+            let step = k1.step();
+            let max_off = k1.max_pair_off();
+            let min_s = k1.min_signed_off();
+            let is_load = k1.is_load();
+            let is_fp = k1.is_fp();
+
+            // Walk forward up to MAX_GAP live intervening instructions.
+            let mut mid_effs = [WordEff::default(); MAX_GAP];
+            let mut live_gap = 0usize;
+            let mut j = i + 1;
+            let mut paired = false;
+            let mut clobbers_x17 = is_load && !is_fp && rt1 == X17;
+            while j < n {
+                if !keep[j] {
+                    j += 1;
+                    continue;
+                }
+                let Item::Word(w2) = self.items[j] else {
+                    break;
+                };
+                if let Some((k2, rt2, o2)) = decode_sp_ldst(w2)
+                    && k2 == k1
+                    && o1.abs_diff(o2) as i32 == step
+                    && (!is_load || rt1 != rt2)
+                {
+                    let (o_lo, rt_lo, rt_hi) = if o1 < o2 {
+                        (o1, rt1, rt2)
+                    } else {
+                        (o2, rt2, rt1)
+                    };
+                    // Resolve addressing: direct `[sp, #o_lo]` or free active `x17` reuse.
+                    let addr_choice = if o_lo <= max_off {
+                        Some((Gpr::SP, o_lo as i16, false))
+                    } else if let Some(base) = last_x17_sp_base
+                        && (is_fp || (rt1 != X17 && rt2 != X17))
+                    {
+                        let delta = o_lo - base;
+                        (delta >= min_s && delta <= max_off && delta % step == 0)
+                            .then_some((Gpr::IP1, delta as i16, true))
+                    } else {
+                        None
+                    };
+                    if let Some((rn, disp, uses_x17)) = addr_choice {
+                        let can_hoist = mid_effs[..live_gap]
+                            .iter()
+                            .all(|&m| can_move_sp_across(is_load, is_fp, rt2, o2, step, m));
+                        let can_sink = mid_effs[..live_gap].iter().all(|&m| {
+                            can_move_sp_across(is_load, is_fp, rt1, o1, step, m)
+                                && (!uses_x17 || (m.gpr_w & gpr_bit(X17)) == 0)
+                        });
+                        if can_hoist
+                            && (!is_load
+                                || !has_narrow_store_hazard_sp(
+                                    &self.items,
+                                    &keep,
+                                    i,
+                                    o_lo,
+                                    step,
+                                    last_x17_sp_base,
+                                ))
+                        {
+                            self.items[i] = Item::Word(encode_pair(k1, rt_lo, rt_hi, rn, disp));
+                            keep[j] = false;
+                            modified = true;
+                            paired = true;
+                            clobbers_x17 |= is_load && !is_fp && rt2 == X17;
+                            break;
+                        }
+                        if can_sink
+                            && (!is_load
+                                || !has_narrow_store_hazard_sp(
+                                    &self.items,
+                                    &keep,
+                                    j,
+                                    o_lo,
+                                    step,
+                                    None,
+                                ))
+                        {
+                            self.items[j] = Item::Word(encode_pair(k1, rt_lo, rt_hi, rn, disp));
+                            keep[i] = false;
+                            modified = true;
+                            paired = true;
+                            clobbers_x17 |= is_load && !is_fp && rt2 == X17;
+                            break;
+                        }
+                    }
+                }
+                if live_gap >= MAX_GAP {
+                    break;
+                }
+                let eff = classify_word_effect(w2);
+                if eff.unknown || eff.writes_sp {
+                    break;
+                }
+                mid_effs[live_gap] = eff;
+                live_gap += 1;
+                j += 1;
+            }
+            let _ = paired;
+            if clobbers_x17 {
+                last_x17_sp_base = None;
+            }
+        }
+
+        if modified {
+            self.compact_kept(&keep);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enc::{AddrMode, LdStOp};
+    use crate::enc::{AddrMode, LdStOp, MovWideOp};
+
+    fn movz_x(rd: Gpr, imm16: u16) -> A64Inst {
+        A64Inst::MovWide {
+            op: MovWideOp::Movz,
+            size: Size::X,
+            rd,
+            imm16,
+            shift: 0,
+        }
+    }
 
     fn collect_words(a: &Assembler) -> Vec<u32> {
         a.items
@@ -1007,5 +1519,163 @@ mod tests {
             6,
             "add + 2 stp + 2 UNPAIRED ldr + ret (misaligned overlap blocked)"
         );
+    }
+
+    #[test]
+    fn windowed_sinks_store_across_mov_imm_and_hoists_load_across_alu() {
+        // Sink-only store: `str x9, [sp, #16]; movz x10, #1; str x10, [sp, #24]`
+        // -> `movz x10, #1; stp x9, x10, [sp, #16]`.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(movz_x(Gpr::new(10), 1));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(10), Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ret());
+        a.peephole_sp_pair();
+        let words = collect_words(&a);
+        assert_eq!(words.len(), 3, "movz + stp + ret");
+        assert_eq!(words[0], encode(&movz_x(Gpr::new(10), 1)));
+        assert_eq!(
+            words[1],
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: Gpr::new(9),
+                rt2: Gpr::new(10),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+
+        // Hoist load across ALU that reads rt1 (`x0`):
+        // `ldr x0, [sp, #16]; add x1, x0, #1; ldr x2, [sp, #24]`
+        // -> `ldp x0, x2, [sp, #16]; add x1, x0, #1`.
+        let mut b = Assembler::new();
+        b.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        b.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::new(1), Gpr::new(0), 1));
+        b.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(2), Gpr::SP, AddrMode::Scaled(24)));
+        b.emit(A64Inst::ret());
+        b.peephole_sp_pair();
+        let words_b = collect_words(&b);
+        assert_eq!(words_b.len(), 3, "ldp + add + ret");
+        assert_eq!(
+            words_b[0],
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: Gpr::new(0),
+                rt2: Gpr::new(2),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+        assert_eq!(
+            words_b[1],
+            encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::new(1), Gpr::new(0), 1))
+        );
+
+        // Sink-only load when middle writes rt2 (`x2`) without touching rt1 (`x0`):
+        // `ldr x0, [sp, #16]; mov x2, x3; ldr x2, [sp, #24]` -> `mov x2, x3; ldp x0, x2, [sp, #16]`.
+        let mut c = Assembler::new();
+        c.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        c.emit(A64Inst::mov(Size::X, Gpr::new(2), Gpr::new(3)));
+        c.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(2), Gpr::SP, AddrMode::Scaled(24)));
+        c.emit(A64Inst::ret());
+        c.peephole_sp_pair();
+        let words_c = collect_words(&c);
+        assert_eq!(words_c.len(), 3, "mov + ldp + ret");
+        assert_eq!(words_c[0], encode(&A64Inst::mov(Size::X, Gpr::new(2), Gpr::new(3))));
+        assert_eq!(
+            words_c[1],
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: Gpr::new(0),
+                rt2: Gpr::new(2),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn windowed_pairs_across_disjoint_sp_ldp_stp_and_heap_ldr_for_loads() {
+        // Two loads split by an already-fused disjoint `ldp [sp, #32]` and a heap `ldr [x5]`.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(A64Inst::LoadStorePair {
+            op: PairOp::LdpX,
+            rt: Gpr::new(3),
+            rt2: Gpr::new(4),
+            rn: Gpr::SP,
+            mode: PairMode::Offset,
+            offset: 32,
+        });
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(6), Gpr::new(5), AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ret());
+        a.peephole_sp_pair();
+        let words = collect_words(&a);
+        assert_eq!(words.len(), 4, "gap-2 load pair fused across disjoint sp ldp + heap ldr");
+        assert_eq!(
+            words[0],
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::LdpX,
+                rt: Gpr::new(0),
+                rt2: Gpr::new(1),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn windowed_rejects_same_temp_reg_alias_str_q_overlap_and_hazard() {
+        // 1. Same temp register reused: `str x9, [sp, #16]; movz x9, #1; str x9, [sp, #24]`.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(movz_x(Gpr::new(9), 1));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ret());
+        let before_a = collect_words(&a);
+        a.peephole_sp_pair();
+        assert_eq!(collect_words(&a), before_a, "must not pair when middle clobbers rt1==rt2");
+
+        // 2. General pointer load between two stack stores (conservative alias guard).
+        let mut b = Assembler::new();
+        b.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(16)));
+        b.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), Gpr::new(5), AddrMode::Scaled(0)));
+        b.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(11), Gpr::SP, AddrMode::Scaled(24)));
+        b.emit(A64Inst::ret());
+        let before_b = collect_words(&b);
+        b.peephole_sp_pair();
+        assert_eq!(collect_words(&b), before_b, "must not move stack store across potential alias");
+
+        // 3. `str q0, [sp, #16]` (opc=2!) writes [16..32) — must block moving either overlapping ldr x!
+        let mut c = Assembler::new();
+        c.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        c.emit(A64Inst::LoadStoreFp {
+            load: false,
+            size: FpMemSize::Q,
+            rt: VReg::new(0),
+            rn: Gpr::SP,
+            mode: AddrMode::Scaled(16),
+        });
+        c.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(24)));
+        c.emit(A64Inst::ret());
+        let before_c = collect_words(&c);
+        c.peephole_sp_pair();
+        assert_eq!(collect_words(&c), before_c, "str q0 [sp, #16] overlaps both #16 and #24");
+
+        // 4. Overlapping narrow store before gap-1 load pair must stay blocked.
+        let mut d = Assembler::new();
+        d.emit(A64Inst::ldst(LdStOp::StrW, Gpr::new(5), Gpr::SP, AddrMode::Scaled(20)));
+        d.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        d.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, Gpr::new(3), Gpr::new(4), 1));
+        d.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(24)));
+        d.emit(A64Inst::ret());
+        let before_d = collect_words(&d);
+        d.peephole_sp_pair();
+        assert_eq!(collect_words(&d), before_d, "narrow store hazard must block windowed ldp");
     }
 }
