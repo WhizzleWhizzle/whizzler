@@ -18,6 +18,7 @@ pub mod inst;
 pub mod isa_tables;
 pub mod peephole_extra;
 pub mod peephole_mine;
+pub mod peephole_range;
 pub mod regs;
 pub mod reloc;
 pub mod sve;

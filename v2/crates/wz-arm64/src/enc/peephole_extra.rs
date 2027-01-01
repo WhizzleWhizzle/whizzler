@@ -527,6 +527,7 @@ impl Assembler {
     /// flag fusion, redundant `and #1` / `tst #1` cleanup, and immediate add/offset combining)
     /// with a zero-allocation fast exit when no candidate matches.
     pub fn peephole_extra(&mut self) {
+        self.peephole_range_and_cmp();
         let n = self.items.len();
         if n < 2 {
             return;
