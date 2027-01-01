@@ -385,21 +385,21 @@
       }
     },
     "paired200": {
-      "measured_at": "2026-12-31",
-      "whizzler_ms": 49.564,
-      "llvm_ms": 68.985,
-      "blood_ms": 71.952,
+      "measured_at": "2027-01-01",
+      "whizzler_ms": 49.978,
+      "llvm_ms": 69.847,
+      "blood_ms": 72.984,
       "wins_vs_llvm": 189,
-      "wins_vs_blood": 194,
+      "wins_vs_blood": 196,
       "checks": 200
     },
     "systems100": {
-      "measured_at": "2026-12-31",
-      "whizzler_ms": 4.539,
-      "llvm_ms": 4.697,
-      "wins_vs_llvm": 73,
-      "seed_group_sweeps": 62,
-      "geomean_speedup": 1.131,
+      "measured_at": "2027-01-01",
+      "whizzler_ms": 4.766,
+      "llvm_ms": 5.036,
+      "wins_vs_llvm": 75,
+      "seed_group_sweeps": 60,
+      "geomean_speedup": 1.144,
       "checks": 900
     }
   },

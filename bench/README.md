@@ -2,7 +2,7 @@
 
 Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzler.
 
-## Working tree · Apple M4 Pro · 2026-12-31
+## Working tree · Apple M4 Pro · 2027-01-01
 
 Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
 
@@ -18,11 +18,11 @@ Across 7 diverse [`nsh-cli` edit types](../docs/benchmarks.md#diverse-nsh-cli-ed
 
 ## Everyday Rust workloads
 
-- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.539 ms for Whizzler versus 4.697 ms for LLVM (1.035× overall, 1.131× geometric mean). Whizzler won 73/100 workloads and swept all five seed groups on 62. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
+- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.766 ms for Whizzler versus 5.036 ms for LLVM (1.057× overall, 5.36% less time, 1.144× geometric mean). Whizzler won 75/100 workloads and swept all five seed groups on 60. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
 
 ## Paired Rust & Blood Runtime Benchmarks
 
-- [Paired 200](paired200/README.md) · 49.56 ms for Whizzler, 68.98 ms for LLVM and 71.95 ms for Blood. Whizzler won 189/200 against LLVM (28.2% less time) and 194/200 against Blood (31.1% less time).
+- [Paired 200](paired200/README.md) · 49.98 ms for Whizzler, 69.85 ms for LLVM and 72.98 ms for Blood. Whizzler won 189/200 against LLVM (28.4% less time) and 196/200 against Blood (31.5% less time).
   ```sh
   python3 bench/paired200 --list
   python3 bench/paired200 --case mandelbrot --trials 6

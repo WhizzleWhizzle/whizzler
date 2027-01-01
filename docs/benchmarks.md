@@ -2,7 +2,7 @@
 
 Every number behind the [README](../README.md). Each section states its hardware, toolchain, baseline status, and method.
 
-## Working tree · Apple M4 Pro · 2026-12-31
+## Working tree · Apple M4 Pro · 2027-01-01
 
 Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
 
@@ -10,9 +10,9 @@ In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for
 
 Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLVM (1.36×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
-[Paired 200](../bench/paired200/README.md) · 49.56 ms for Whizzler, 68.98 ms for LLVM and 71.95 ms for Blood. Whizzler won 189/200 against LLVM (28.2% less time) and 194/200 against Blood (31.1% less time). All 200 checksums matched.
+[Paired 200](../bench/paired200/README.md) · 49.98 ms for Whizzler, 69.85 ms for LLVM and 72.98 ms for Blood. Whizzler won 189/200 against LLVM (28.4% less time) and 196/200 against Blood (31.5% less time). All 200 checksums matched.
 
-[Systems 100](../bench/systems100/README.md) · 4.539 ms for Whizzler versus 4.697 ms for LLVM (1.035× overall, 1.131× geometric mean). Whizzler won 73/100 workloads and swept all five seed groups on 62. All [900 checks](../bench/systems100/arm64-ts1951.csv) passed.
+[Systems 100](../bench/systems100/README.md) · 4.766 ms for Whizzler versus 5.036 ms for LLVM (1.057× overall, 5.36% less time, 1.144× geometric mean). Whizzler won 75/100 workloads and swept all five seed groups on 60. All [900 checks](../bench/systems100/arm64-6ca45154.csv) passed.
 
 ## Earlier measurements
 

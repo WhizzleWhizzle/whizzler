@@ -296,8 +296,8 @@ Whizzler isn't just faster at compiling and testing—its native optimizer also 
 
 | Benchmark Suite | Rust + LLVM (`cargo`) | Blood | Rust + Whizzler | Result |
 |---|---:|---:|---:|---|
-| **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical, `00193707`) | 70.70 ms | 73.83 ms | **50.56 ms** | **189/200 faster than LLVM (−28.5%) · 193/200 faster than Blood (−31.5%)** |
-| **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `00193707`) | 4.89 ms | — | **4.70 ms** | **69/100 wins (`1.040×`, 3.87% saved, 63 5-of-5 sweeps)** |
+| **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical, `6ca45154`) | 69.85 ms | 72.98 ms | **49.98 ms** | **189/200 faster than LLVM (−28.4%) · 196/200 faster than Blood (−31.5%)** |
+| **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `6ca45154`) | 5.036 ms | — | **4.766 ms** | **75/100 wins (`1.057×`, 5.36% saved, `1.144×` geomean, 60 5-of-5 sweeps)** |
 | **[180-frame 4,096× Mandelbrot zoom](../bench/mandelbrot/README.md)** (single-threaded, 180/180 checksums) | 4.96 s | 4.92 s | **1.32 s** | **3.76× faster than LLVM · 3.74× faster than Blood** |
 | **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro, `00193707`) | 485.4 ms | — | **147.7 ms** | **3.29× faster than LLVM · 3.02× vs `clang -O3`** (bit-identical SHA-256) |
 | **Track B BFS Maze** (250k solves, Apple M4 `00193707` / Linux x86-64) | 108.4 ms | — | **56.5 ms / 75.7 ms** | **1.92× ARM64 · 2.38×–3.04× x86-64** |

@@ -13,7 +13,7 @@
 
 Whizzler pairs a Cargo-compatible CLI with its own compiler backend for ARM64 and x86-64. Replace `cargo` with `whizzler`. Keep your manifest, dependencies and build flags.
 
-[**20 ms**](#edit-and-test) for a warm three-crate check · [**696 ms**](#hot-reload) from save to a Sculta render · [**189/200**](#release-binaries) runtime wins over LLVM (−28.2%)
+[**20 ms**](#edit-and-test) for a warm three-crate check · [**696 ms**](#hot-reload) from save to a Sculta render · [**189/200**](#release-binaries) runtime wins over LLVM (−28.4%)
 
 ## Quick Start
 
@@ -135,15 +135,15 @@ The [crates.io sweep](docs/benchmarks-top3000.md) saved **31.5 minutes** in aggr
 
 ### Release binaries
 
-In the [200-workload suite](bench/paired200/README.md), Whizzler beat LLVM on **189/200** workloads and Blood `0.0.20` on **194/200**. All 200 checksums matched across the three builds.
+In the [200-workload suite](bench/paired200/README.md), Whizzler beat LLVM on **189/200** workloads and Blood `0.0.20` on **196/200**. All 200 checksums matched across the three builds.
 
 | Runtime, single thread on Apple M4 Pro | Rust + LLVM | Blood | Rust + Whizzler |
 | --- | ---: | ---: | ---: |
-| [200 compute workloads](bench/paired200/README.md) · sum of medians | 68.98 ms | 71.95 ms | **49.56 ms** |
-| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 4.697 ms | — | **4.539 ms** (73/100 wins, 1.035×) |
+| [200 compute workloads](bench/paired200/README.md) · sum of medians | 69.85 ms | 72.98 ms | **49.98 ms** |
+| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 5.036 ms | — | **4.766 ms** (75/100 wins, 1.057×) |
 | [Mandelbrot zoom](bench/mandelbrot/README.md) · 180 frames | 4.96 s | 4.92 s | **1.32 s** |
 
-In the December 31 working-tree run, Whizzler saved **3.37%** overall on Systems 100 and won all five seed groups on 62 workloads. All [900 checksum comparisons](bench/systems100/arm64-ts1951.csv) passed.
+Whizzler saved **5.36%** overall on Systems 100 (1.144× geometric mean) and won all five seed groups on 60 workloads. All [900 checksum comparisons](bench/systems100/arm64-6ca45154.csv) passed.
 
 In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for LLVM (1.91×) with matching traces. `levenshtein` took **149.18 ms** versus 489.43 ms (3.28×) with matching output. Both ran with zero LLVM fallbacks.
 
