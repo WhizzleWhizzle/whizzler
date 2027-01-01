@@ -110,6 +110,41 @@ pub fn read_handoff(env: &ConductorEnv) -> Option<Handoff> {
     })
 }
 
+/// Resolves the pinned compiler's content fingerprint from the direct env var or,
+/// during cold-build overlap with Cargo startup, from the atomic session file written
+/// by the front end's `compiler-id` thread. Fails closed (`None`) if unpinned or missing.
+pub fn resolve_rustc_id(handoff: &Handoff, env: &ConductorEnv, pinned: bool) -> Option<String> {
+    if !pinned {
+        return None;
+    }
+    if let Some(id) = handoff.rustc_id.as_deref().filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    let path = env.present_value(names::TC_FINGERPRINT_FILE).map(PathBuf::from)?;
+    wait_for_tc_fingerprint_file(&path, std::time::Duration::from_secs(10))
+}
+
+fn wait_for_tc_fingerprint_file(path: &std::path::Path, limit: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(parent) = path.parent()
+            && !parent.is_dir()
+        {
+            return None;
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Returns `true` when the active `rustc` release supports `-Zmetadata-crate-hash=no`
 /// (introduced in Rust 1.101 where `-Zmetadata-crate-hash` defaults to `yes`).
 /// Returns `true` when the release string is absent (e.g. synthetic unit tests).

@@ -46,7 +46,7 @@ use crate::frontdesk::install_fast::FastInstall;
 use crate::frontdesk::plan::{
     dev_dylib_eligible_for_build, dev_early_cutoff_eligible_for_build, fast_deps_skip_eligible_for_build, hand_depot, hands_out_rlib, has_flag,
     host_macros_by_default, is_no_run_test_build, jobs_given, lazy_libs_policy, load_root_manifest, lto_mapping, manifest_home, option_values, path_with_first,
-    profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in, resolve_fast_linker,
+    profile_env_prefix, profile_folder, profile_lto_in, profile_of, quiet_of, release_like_in,
     shelf_config_id, silence_cargo_lto, sync_shelf_config_id, targets_of, user_lto_is_active, wholelib_note_text, with_jobs,
     DevDylibBuildInputs,
 };
@@ -838,7 +838,7 @@ fn has_fingerprint(dir: &Path) -> bool {
 }
 
 impl BuildErrand<'_> {
-    fn carry_out(self, ctx: &Ctx, mut env: ConductorEnv, fingerprint: Option<std::thread::ScopedJoinHandle<'_, String>>) -> RunCode {
+    fn carry_out(self, ctx: &Ctx, mut env: ConductorEnv, mut cold_prep: Option<cold::ColdPrep<'_>>) -> RunCode {
         let voice = &ctx.voice;
         let knobs = &ctx.knobs;
         let build_started_us = crate::session::epoch_micros();
@@ -990,8 +990,11 @@ impl BuildErrand<'_> {
         env.set(names::RUSTC_WRAPPER, &ctx.self_exe);
         env.remove(names::CARGO_BUILD_RUSTC_WRAPPER);
         env.set(names::ROLE_WRAPPER, "1");
-        let identity = fingerprint.and_then(|job| job.join().ok()).unwrap_or_else(|| self.pick.tc_print_cached(&ctx.home));
-        env.set(names::TC_FINGERPRINT, identity);
+        if let Some(prep) = cold_prep.as_mut() {
+            prep.try_set_ready_identity(&mut env);
+        } else {
+            env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
+        }
         env.set(names::TC_HOST, &host);
         if !self.pick.release.is_empty() {
             env.set(names::TC_RELEASE, &self.pick.release);
@@ -1094,9 +1097,9 @@ impl BuildErrand<'_> {
         if let Some(choice_flag) = self.flags.linker {
             env.set(names::LINKER, choice_flag.as_str());
         }
-        if let Some(resolved_linker) =
-            resolve_fast_linker(linker_choice, &host, &targets, env.get(names::PATH), env.get(names::PATHEXT))
-        {
+        if let Some(resolved_linker) = crate::toolfacts::linker_probe::resolve_fast_linker_cached(
+            &ctx.home, linker_choice, &host, &targets, env.get("CC"), env.get(names::PATH), env.get(names::PATHEXT),
+        ) {
             env.set(names::FAST_LINKER, resolved_linker);
         } else {
             env.remove(names::FAST_LINKER);
@@ -1570,6 +1573,7 @@ impl BuildErrand<'_> {
         if let Some(dir) = &rundir {
             dir.export(&mut plan.env);
         }
+        cold::attach_for_cargo(&mut cold_prep, &mut plan.env, rundir.as_ref().map(|d| d.layout.tc_fingerprint.as_path()), || self.pick.tc_print_cached(&ctx.home));
         let board = SeatBoard::open(&ctx.home, &cpu, knobs);
         if let Some(board) = &board {
             board.export(&mut plan.env);
@@ -1874,6 +1878,7 @@ impl BuildErrand<'_> {
             worker.drain();
         }
         plan.env.remove(shelf_worker::SHELF_SOCK_ENV);
+        cold::finish_into_env(&mut cold_prep, &mut plan.env, || self.pick.tc_print_cached(&ctx.home));
         if code == RunCode::OK && let Err(e) = sync_shelf_config_id(&plan.shelf, &shelf_cfg_id) {
             voice.error(&format!("cannot sync incremental state in {}: {e}", plan.shelf.display()), None);
             code = RunCode::FAILED;
@@ -1979,7 +1984,7 @@ impl BuildErrand<'_> {
             crate::pool::spawn_detached_prewarm(ctx, &plan, warm_lane);
         }
         if code == RunCode::OK && !yard_is_scratch {
-            mtime_guard::record(&plan.shelf, tree_top.as_deref(), &plan.yard, &plan.env, None);
+            mtime_guard::record(&plan.shelf, tree_top.as_deref(), &plan.yard, &plan.env, capture.listing_bytes());
             upkeep::maybe_spawn_post_build_upkeep(ctx, plan.depot.as_ref(), &plan.shelf, &plan.env, cast_recorder_spawned);
         }
         if yard_is_scratch {

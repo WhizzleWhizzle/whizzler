@@ -154,6 +154,7 @@ pub struct RunDirLayout {
     pub memos: PathBuf,
     pub linker_answers: PathBuf,
     pub delta_dropped: PathBuf,
+    pub tc_fingerprint: PathBuf,
 }
 
 impl RunDirLayout {
@@ -166,13 +167,16 @@ impl RunDirLayout {
 
     /// The layout of the session directory `dir`.
     pub fn under(dir: &Path) -> RunDirLayout {
-        use crate::session::rundir::{DELTA_DROPPED_LEAF, EVENTS_LEAF, LINKER_ANSWERS_LEAF, MEMOS_LEAF};
+        use crate::session::rundir::{
+            DELTA_DROPPED_LEAF, EVENTS_LEAF, LINKER_ANSWERS_LEAF, MEMOS_LEAF, TC_FINGERPRINT_LEAF,
+        };
         RunDirLayout {
             dir: dir.to_path_buf(),
             events: dir.join(EVENTS_LEAF),
             memos: dir.join(MEMOS_LEAF),
             linker_answers: dir.join(LINKER_ANSWERS_LEAF),
             delta_dropped: dir.join(DELTA_DROPPED_LEAF),
+            tc_fingerprint: dir.join(TC_FINGERPRINT_LEAF),
         }
     }
 }

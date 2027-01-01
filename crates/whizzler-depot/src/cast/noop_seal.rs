@@ -346,11 +346,11 @@ fn write_noop_seal_strict<'a>(
     seeds: &[StatSeed],
     env_checks: &[(String, Option<String>)],
     finished: Option<SystemTime>,
-) -> bool {
+) -> Option<Vec<(InodeStamp, HexKey)>> {
     let seal_path = shelf.join(NOOP_SEAL_LEAF);
     let fail_closed = || {
         let _ = std::fs::remove_file(&seal_path);
-        false
+        None
     };
     if subcommand.is_empty() {
         return fail_closed();
@@ -420,7 +420,7 @@ fn write_noop_seal_strict<'a>(
         .collect();
     let paths: Vec<_> = extra.files.into_iter().collect();
     let now = SystemTime::now();
-    let Some(inputs) = map_inputs(&paths, |(path, expected)| {
+    let Some(rows) = map_inputs(&paths, |(path, expected)| {
         let name = path.to_str()?;
         let (stamp, settled) = super::regular_inode_stamp(path, now)?;
         if changed(&stamp) {
@@ -437,10 +437,16 @@ fn write_noop_seal_strict<'a>(
             }
             key
         };
-        Some((name.to_owned(), sha, stamp))
+        Some((name.to_owned(), sha, stamp, settled))
     }) else {
         return fail_closed();
     };
+    let mut inputs = Vec::with_capacity(rows.len());
+    let mut settled_digests = Vec::with_capacity(rows.len());
+    for (name, sha, stamp, settled) in rows {
+        if settled && stamp.ino != 0 { settled_digests.push((stamp, sha)); }
+        inputs.push((name, sha, stamp));
+    }
     if outputs.iter().any(|(rel, stamp)| stamp_regular_file(&shelf.join(rel)) != Some(*stamp)) {
         return fail_closed();
     }
@@ -464,7 +470,7 @@ fn write_noop_seal_strict<'a>(
     if encoded.len() as u64 > NOOP_SEAL_LIMIT_BYTES {
         return fail_closed();
     }
-    swap_in_owner_note(&seal_path, &encoded).is_ok()
+    swap_in_owner_note(&seal_path, &encoded).is_ok().then_some(settled_digests)
 }
 
 /// Splits recorded `seen` + `external` inputs into regular file paths and non-regular watches
@@ -519,14 +525,13 @@ impl CastPlan {
 impl Depot {
     /// Driver entry point. Retire an old seal on a failed capture, and return
     /// the environment names for synchronous hot-state indexing on success.
-    pub fn seal_captured_noop(
-        &self,
-        plan: &CastPlan,
-        listing: &[u8],
-        started: SystemTime,
-        finished: SystemTime,
-    ) -> Option<BTreeSet<String>> {
-        let result = publish_immediate_noop_seal(self, plan, listing, started, finished);
+    pub fn seal_captured_noop(&self, plan: &CastPlan, listing: &[u8], started: SystemTime, finished: SystemTime) -> Option<BTreeSet<String>> {
+        self.seal_captured_noop_with_digests(plan, listing, started, finished).map(|c| c.env_names)
+    }
+
+    /// Like [`Self::seal_captured_noop`], also returning settled `(InodeStamp, HexKey)` digests.
+    pub fn seal_captured_noop_with_digests(&self, plan: &CastPlan, listing: &[u8], started: SystemTime, finished: SystemTime) -> Option<super::NoopSealCapture> {
+        let result = publish_immediate_noop_seal_with_digests(self, plan, listing, started, finished);
         if result.is_none() && !plan.suppressed && !plan.is_dirty_seed() && !plan.is_check() {
             plan.discard_noop_seal();
             super::trace("foreground no-op seal unavailable");
@@ -739,13 +744,12 @@ fn guard_watch(path: &Path, yard: &Path, checkout_git: &Path, started: SystemTim
 }
 
 /// Publish only the local proof, without storing objects, taking the cast latch or running Cargo.
-pub fn publish_immediate_noop_seal(
-    depot: &Depot,
-    plan: &CastPlan,
-    listing: &[u8],
-    started: SystemTime,
-    finished: SystemTime,
-) -> Option<BTreeSet<String>> {
+#[cfg(test)]
+pub fn publish_immediate_noop_seal(depot: &Depot, plan: &CastPlan, listing: &[u8], started: SystemTime, finished: SystemTime) -> Option<BTreeSet<String>> {
+    publish_immediate_noop_seal_with_digests(depot, plan, listing, started, finished).map(|c| c.env_names)
+}
+
+fn publish_immediate_noop_seal_with_digests(depot: &Depot, plan: &CastPlan, listing: &[u8], started: SystemTime, finished: SystemTime) -> Option<super::NoopSealCapture> {
     if started > finished || plan.suppressed || plan.is_dirty_seed() || plan.is_check() {
         return None;
     }
@@ -801,7 +805,10 @@ pub fn publish_immediate_noop_seal(
         &gathered.stat_seeds,
         &gathered.env,
         Some(finished),
-    ).then(|| gathered.env.into_iter().map(|(name, _)| name).collect())
+    ).map(|settled_digests| super::NoopSealCapture {
+        env_names: gathered.env.into_iter().map(|(name, _)| name).collect(),
+        settled_digests,
+    })
 }
 
 pub(super) fn write_noop_seal_from_record(plan: &CastPlan, record: &CastRecord) {
@@ -1179,7 +1186,7 @@ fn write_check_seal(plan: &CastPlan, capture: Option<(&[u8], SystemTime, SystemT
         &seeds,
         &env_inputs(&env_names, &lookup).ok()?,
         done,
-    ).then_some(())
+    ).map(|_| ())
 }
 
 #[cfg(test)]

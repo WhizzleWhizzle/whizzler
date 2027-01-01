@@ -2,6 +2,7 @@
 //! markers, the trust walk, rustup facts, bounded spawning and the Cargo layout.
 
 pub mod cargo_layout;
+pub mod linker_probe;
 pub mod plugin_file;
 pub mod run;
 pub mod rustup;

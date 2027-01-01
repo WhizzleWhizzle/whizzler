@@ -36,6 +36,15 @@ pub(super) enum Capture {
     Ready(Listing),
 }
 
+impl Capture {
+    pub(super) fn listing_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Capture::Ready(listing) => Some(listing.bytes.as_slice()),
+            Capture::Skipped | Capture::Incomplete => None,
+        }
+    }
+}
+
 pub(super) struct Listing {
     pub path: PathBuf,
     pub bytes: Vec<u8>,

@@ -112,7 +112,11 @@ pub(super) fn finish_post_build_cast(
         cwd: ctx.cwd.clone(),
     };
     if let Capture::Ready(listing) = capture {
-        let names = depot.seal_captured_noop(found, &listing.bytes, listing.started, listing.finished);
+        let sealed = depot.seal_captured_noop_with_digests(found, &listing.bytes, listing.started, listing.finished);
+        if let Some(ref capture_seal) = sealed {
+            crate::rustcwrap::depot_route::seed_process_digest_memo(&capture_seal.settled_digests);
+        }
+        let names = sealed.map(|s| s.env_names);
         return finish_captured(
             names.as_ref(),
             |names| {

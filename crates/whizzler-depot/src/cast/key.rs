@@ -134,21 +134,97 @@ pub(crate) struct ExeIdentity {
 
 impl ExeIdentity {
     pub(crate) fn current() -> ExeIdentity {
-        static CACHED: std::sync::OnceLock<ExeIdentity> = std::sync::OnceLock::new();
-        CACHED
-            .get_or_init(|| {
-                let version = option_env!("WHIZZLER_BUILD_TAG")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(env!("CARGO_PKG_VERSION"))
-                    .to_string();
-                let digest = std::env::current_exe()
-                    .ok()
-                    .and_then(|path| crate::hexkey::digest_file(&path).ok().map(|(key, _)| key.digest()))
-                    .unwrap_or([0u8; 32]);
-                ExeIdentity { version, digest }
-            })
-            .clone()
+        Self::current_in(None)
     }
+
+    pub(crate) fn current_in(home: Option<&Path>) -> ExeIdentity {
+        static CACHED: std::sync::OnceLock<ExeIdentity> = std::sync::OnceLock::new();
+        CACHED.get_or_init(|| Self::compute(home)).clone()
+    }
+
+    fn compute(home: Option<&Path>) -> ExeIdentity {
+        let version = option_env!("WHIZZLER_BUILD_TAG")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string();
+        let digest = std::env::current_exe()
+            .ok()
+            .and_then(|path| exe_digest_cached(&path, home))
+            .unwrap_or([0u8; 32]);
+        ExeIdentity { version, digest }
+    }
+}
+
+const EXE_DIGEST_KEY_TAG: &str = "whizzler-exe-digest/k1";
+
+fn exe_stamp(path: &Path, meta: &std::fs::Metadata) -> Option<crate::fsguard::InodeStamp> {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        crate::fsguard::InodeStamp::at(path).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Some(crate::fsguard::InodeStamp::of(meta))
+    }
+}
+
+fn exe_digest_slot(home: &Path, path: &Path, stamp: &crate::fsguard::InodeStamp) -> PathBuf {
+    let mut sha = Sha256::new();
+    sha.field(EXE_DIGEST_KEY_TAG.as_bytes());
+    sha.field(path.as_os_str().as_encoded_bytes());
+    for number in [
+        stamp.dev.to_string(),
+        stamp.ino.to_string(),
+        stamp.len.to_string(),
+        stamp.mtime_ns.to_string(),
+        stamp.ctime_ns.to_string(),
+    ] {
+        sha.field(number.as_bytes());
+    }
+    home.join("cache").join("toolfacts").join(format!("{}.exe", sha.hex()))
+}
+
+fn exe_digest_cached(path: &Path, home: Option<&Path>) -> Option<[u8; 32]> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let before_meta = std::fs::metadata(&canonical).ok()?;
+    let before_stamp = exe_stamp(&canonical, &before_meta);
+    let cache_home = match home {
+        Some(h) => Some(h.to_path_buf()),
+        None => {
+            let h = crate::whereabouts::home_base();
+            h.is_dir().then_some(h)
+        }
+    };
+    let slot = match (&cache_home, before_stamp) {
+        (Some(h), Some(stamp)) => {
+            let slot = exe_digest_slot(h, &canonical, &stamp);
+            if let Some(hit) = std::fs::read_to_string(&slot)
+                .ok()
+                .and_then(|t| HexKey::parse(t.trim()))
+            {
+                return Some(hit.digest());
+            }
+            Some(slot)
+        }
+        _ => None,
+    };
+    let (key, _) = crate::hexkey::digest_file(&canonical).ok()?;
+    if let (Some(slot), Some(before)) = (slot, before_stamp)
+        && let Ok(after_meta) = std::fs::metadata(&canonical)
+        && exe_stamp(&canonical, &after_meta) == Some(before)
+        && crate::fsguard::has_quiesced(&after_meta, std::time::SystemTime::now())
+    {
+        let _ = crate::fsguard::swap_in_owner_note(&slot, key.as_str().as_bytes());
+    }
+    Some(key.digest())
+}
+
+/// Pre-computes and memoizes the running executable's SHA-256 identity under
+/// `<home>/cache/toolfacts/` so later whole-tree cast / hot-edit keys hit memory.
+pub fn prewarm_exe_identity(home: &Path) {
+    let _ = ExeIdentity::current_in(Some(home));
 }
 
 /// Host OS name, CPU architecture and the OS release description.
@@ -553,5 +629,31 @@ mod tests {
             buffered.field(buffered_pack(case.iter().copied()));
             assert_eq!(streamed.finish(), buffered.finish());
         }
+    }
+
+    #[test]
+    fn exe_digest_cached_roundtrips_and_invalidates_on_change() {
+        let dir = crate::testkit::scratch_dir("exe-digest-cache");
+        let home = dir.join("home");
+        let bin = dir.join("whizzler-bin");
+        std::fs::create_dir_all(&home).unwrap();
+        let body_v1 = b"whizzler-binary-payload-v1";
+        std::fs::write(&bin, body_v1).unwrap();
+        let expected_v1 = crate::hexkey::hash_of_bytes(body_v1).digest();
+        assert_eq!(exe_digest_cached(&bin, Some(&home)), Some(expected_v1));
+
+        // Verify disk memo is reused on hit and invalidated when contents change.
+        let canonical = std::fs::canonicalize(&bin).unwrap();
+        let meta = std::fs::metadata(&canonical).unwrap();
+        let stamp = exe_stamp(&canonical, &meta).unwrap();
+        let slot = exe_digest_slot(&home, &canonical, &stamp);
+        let fake_hex = "11".repeat(32);
+        crate::fsguard::swap_in_owner_note(&slot, fake_hex.as_bytes()).unwrap();
+        assert_eq!(exe_digest_cached(&bin, Some(&home)), Some([0x11; 32]));
+
+        let body_v2 = b"whizzler-binary-payload-v2-longer";
+        std::fs::write(&bin, body_v2).unwrap();
+        let expected_v2 = crate::hexkey::hash_of_bytes(body_v2).digest();
+        assert_eq!(exe_digest_cached(&bin, Some(&home)), Some(expected_v2));
     }
 }

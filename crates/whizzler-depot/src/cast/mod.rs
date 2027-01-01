@@ -32,8 +32,8 @@ use wz_runtime::conductor::env_registry::{default_on_flag_is_on, env_flag};
 use wz_runtime::conductor::sha256::Sha256;
 
 pub use recorder::{listing_reports_compile, listing_stderr_excerpt, run_cast_recorder, LISTING_ONLY_ENV};
-pub use hotfeed::{build_env_names, dep_info_inputs, frozen_roots, hot_shape_print, listed_test_metadata, listed_units, script_link_feeds, HotShapeFacts, ListedBuildScript, ListedHarness, ListedTestMeta, ListedUnit, UnitRole};
-pub use scriptfeeds::{script_watches, ScriptWatch};
+pub use hotfeed::{build_env_names, dep_info_inputs, frozen_roots, hot_shape_print, listed_test_metadata, listed_units, script_link_feeds, HotShapeFacts, ListedBuildScript, ListedHarness, ListedTestMeta, ListedUnit, NoopSealCapture, UnitRole};
+pub use scriptfeeds::{script_watches, ScriptWatch}; pub use key::prewarm_exe_identity;
 
 use self::codec::{
     artifact_rel_is_safe, leaf_is_safe, unescape_text, CastArtifact, CastRecord, SeenInput,

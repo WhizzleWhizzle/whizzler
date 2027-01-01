@@ -19,6 +19,8 @@ pub const MEMOS_LEAF: &str = "memos";
 pub const LINKER_ANSWERS_LEAF: &str = "xcrun-answers";
 /// Paths of rlibs dropped by a fail-closed delta link (§2.5).
 pub const DELTA_DROPPED_LEAF: &str = "delta-dropped";
+/// Deferred toolchain content fingerprint published once background `compiler-id` finishes.
+pub const TC_FINGERPRINT_LEAF: &str = "tc-fingerprint";
 
 /// A session directory `$TMPDIR/wz-run-<16 random hex>/` (0700); removed on drop.
 pub struct RunDir {

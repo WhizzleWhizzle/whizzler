@@ -21,6 +21,13 @@ const ARTIFACT_REASON: &str = "compiler-artifact";
 const PATH_SOURCE_PREFIX: &str = "path+";
 const DEP_INFO_LIMIT_BYTES: u64 = 64 << 20;
 
+/// Foreground no-op seal result with settled `(InodeStamp, HexKey)` file digests so
+/// subsequent post-build steps (`hotedit`, `mtime_guard`) avoid re-hashing workspace inputs.
+pub struct NoopSealCapture {
+    pub env_names: BTreeSet<String>,
+    pub settled_digests: Vec<(crate::fsguard::InodeStamp, crate::hexkey::HexKey)>,
+}
+
 /// The inputs of the shaping print.
 pub struct HotShapeFacts<'a> {
     pub cargo_words: &'a [OsString],

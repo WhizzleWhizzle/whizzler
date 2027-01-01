@@ -104,6 +104,26 @@ pub fn digest_file_process_memoized(path: &Path) -> std::io::Result<(HexKey, u64
     digest_file_memoized_in(path, None, u64::MAX)
 }
 
+/// Seeds the process-local `(InodeStamp -> HexKey)` digest memo with settled file digests
+/// already computed by an earlier foreground step (such as `seal_captured_noop`) so
+/// subsequent post-build indexers (`hotedit`, `mtime_guard`) avoid re-hashing the same files.
+pub(crate) fn seed_process_digest_memo(entries: &[(InodeStamp, HexKey)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut memo = process_digest_memo().lock().unwrap_or_else(|p| p.into_inner());
+    for &(stamp, sha) in entries {
+        if stamp.ino == 0 {
+            continue;
+        }
+        #[cfg(windows)]
+        if !digest_stamp_settled(stamp) {
+            continue;
+        }
+        memo.insert(stamp, sha);
+    }
+}
+
 #[cfg(unix)]
 fn digest_regular_unfollowed(path: &Path) -> std::io::Result<(HexKey, u64, DigestStamp, DigestStamp)> {
     use std::io::Read;

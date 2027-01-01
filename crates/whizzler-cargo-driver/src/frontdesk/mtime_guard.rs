@@ -482,6 +482,14 @@ pub(super) fn record(
                         && old.stamp == stamp
                     {
                         old.sha.clone()
+                    } else if quiesced {
+                        let Ok((digest, len)) = crate::rustcwrap::depot_route::digest_file_process_memoized(&path) else {
+                            continue;
+                        };
+                        if len != stamp.len {
+                            continue;
+                        }
+                        digest.as_str().to_owned()
                     } else {
                         let Ok((digest, len)) = digest_file(&path) else {
                             continue;
@@ -532,6 +540,7 @@ fn collect_from_listing(
     outside: &dyn Fn(&Path) -> bool,
 ) -> Vec<CollectedUnit> {
     let mut out = Vec::new();
+    let mut pkg_names: HashMap<PathBuf, Option<String>> = HashMap::new();
     for unit in listed_units(listing) {
         if !unit.local {
             continue;
@@ -560,7 +569,11 @@ fn collect_from_listing(
         if input_paths.is_empty() {
             continue;
         }
-        let pkg = nearest_package_name(&unit.package_dir).unwrap_or_else(|| unit.name.clone());
+        let pkg = pkg_names
+            .entry(unit.package_dir.clone())
+            .or_insert_with(|| nearest_package_name(&unit.package_dir))
+            .clone()
+            .unwrap_or_else(|| unit.name.clone());
         out.push(CollectedUnit { name: unit.name, pkg, fp_rel, input_paths });
     }
     out

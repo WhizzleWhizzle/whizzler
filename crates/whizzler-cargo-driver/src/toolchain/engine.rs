@@ -29,7 +29,7 @@ const MEMO_SUFFIX: &str = "memo";
 const MEMO_HEAD: &str = "wz-engine-memo 4";
 const MEMO_KEY_HEX_LEN: usize = 32;
 const BOOTSTRAP_REFUSED: &str = "-1";
-const READ_CHUNK_BYTES: usize = 1 << 20;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 const TORN_READ_TRIES: usize = 2;
 
 #[cfg(target_arch = "x86_64")]
@@ -226,7 +226,7 @@ pub(super) fn judge(ctx: &Ctx, v2: bool, env: &ConductorEnv, pick: &ToolchainPic
         // uncached `sysroot_driver_tags` dir walk and `seek_plugin_for_sysroot` scan.
         let mut fast_matched = false;
         if let Some(candidate) = found
-            && let Some(memo) = load_or_compute_memo(candidate, &ctx.home, Remember::Yes, SystemTime::now())
+            && let Some(memo) = load_or_compute_memo_for_sysroot(candidate, &ctx.home, Some(&pick.sysroot), Remember::Yes, SystemTime::now())
         {
             let sysroot_drivers = sysroot_tags_for(&pick.sysroot, &memo, Remember::Yes, SystemTime::now());
             let driver_ok = memo
@@ -365,6 +365,16 @@ fn core_file_state(plugin: &Path, home: &Path) -> (Option<PathBuf>, String, Opti
 }
 
 fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, reference: SystemTime) -> Option<MemoState> {
+    load_or_compute_memo_for_sysroot(plugin, home, None, remember, reference)
+}
+
+fn load_or_compute_memo_for_sysroot(
+    plugin: &Path,
+    home: &Path,
+    sysroot_hint: Option<&Path>,
+    remember: Remember,
+    reference: SystemTime,
+) -> Option<MemoState> {
     let canonical = std::fs::canonicalize(plugin).ok()?;
     let slot = memo_slot(home, &canonical);
     let mark = FileMark::of_path(&canonical, &std::fs::metadata(&canonical).ok()?);
@@ -376,10 +386,11 @@ fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, referenc
         return Some(MemoState { canonical, slot, mark, core_esc, core_mark, settled: true, recall: known, sysroot });
     }
     let (known, mark, final_core_mark, settled) = fresh_recall(&canonical, core_path.as_deref(), reference)?;
+    let sysroot_memo = sysroot_hint.and_then(|sr| compute_sysroot_memo(sr, reference));
     if remember == Remember::Yes && settled {
         let _ = whizzler_depot::swap_in_owner_note(
             &slot,
-            memo_text_with_core(&canonical, &mark, &core_esc, final_core_mark, &known, None).as_bytes(),
+            memo_text_with_core(&canonical, &mark, &core_esc, final_core_mark, &known, sysroot_memo.as_ref()).as_bytes(),
         );
     }
     Some(MemoState {
@@ -390,7 +401,28 @@ fn load_or_compute_memo(plugin: &Path, home: &Path, remember: Remember, referenc
         core_mark: final_core_mark,
         settled,
         recall: known,
-        sysroot: None,
+        sysroot: sysroot_memo,
+    })
+}
+
+fn compute_sysroot_memo(sysroot: &Path, reference: SystemTime) -> Option<SysrootMemo> {
+    let lib_before = sysroot_dir_mark(&sysroot.join("lib"));
+    let bin_before = sysroot_dir_mark(&sysroot.join("bin"));
+    let lib_mark_before = lib_before.as_ref().map(|(f, _)| *f);
+    let bin_mark_before = bin_before.as_ref().map(|(f, _)| *f);
+    let tags = sysroot_driver_tags(sysroot);
+    let lib_after = sysroot_dir_mark(&sysroot.join("lib"));
+    let bin_after = sysroot_dir_mark(&sysroot.join("bin"));
+    let same_marks = lib_after.as_ref().map(|(f, _)| *f) == lib_mark_before
+        && bin_after.as_ref().map(|(f, _)| *f) == bin_mark_before;
+    let settled = same_marks
+        && lib_after.as_ref().is_none_or(|(_, m)| whizzler_depot::has_quiesced(m, reference))
+        && bin_after.as_ref().is_none_or(|(_, m)| whizzler_depot::has_quiesced(m, reference));
+    settled.then(|| SysrootMemo {
+        sysroot_esc: memo_escape(sysroot),
+        lib_mark: lib_mark_before,
+        bin_mark: bin_mark_before,
+        tags,
     })
 }
 
@@ -440,7 +472,7 @@ fn hash_core_blake3_settled(core: &Path, reference: SystemTime) -> Option<(Strin
         let before = FileMark::of_path(core, &before_meta);
         let mut file = std::fs::File::open(core).ok()?;
         let mut hasher = wz_runtime::hash::Blake3Hasher::new();
-        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        let mut chunk = [0u8; READ_CHUNK_BYTES];
         loop {
             let n = file.read(&mut chunk).ok()?;
             if n == 0 {
@@ -466,25 +498,45 @@ fn fresh_recall(
     core_path: Option<&Path>,
     reference: SystemTime,
 ) -> Option<(Recall, FileMark, Option<FileMark>, bool)> {
-    for _ in 0..TORN_READ_TRIES {
-        let before_meta = std::fs::metadata(canonical).ok()?;
-        let before = FileMark::of_path(canonical, &before_meta);
-        let (digest, blake3, driver) = file_digest_and_driver(canonical)?;
-        let after_meta = std::fs::metadata(canonical).ok()?;
-        if FileMark::of_path(canonical, &after_meta) == before {
-            let mut settled = whizzler_depot::has_quiesced(&after_meta, reference);
-            let (core_blake3, core_mark) = match core_path {
-                Some(core) => {
-                    let (hex, cm, core_settled) = hash_core_blake3_settled(core, reference)?;
-                    settled = settled && core_settled;
-                    (Some(hex), Some(cm))
-                }
-                None => (None, None),
+    let hash_plugin_settled = || -> Option<(String, String, Option<String>, FileMark, bool)> {
+        for _ in 0..TORN_READ_TRIES {
+            let before_meta = std::fs::metadata(canonical).ok()?;
+            let before = FileMark::of_path(canonical, &before_meta);
+            let (digest, blake3, driver) = file_digest_and_driver(canonical)?;
+            let after_meta = std::fs::metadata(canonical).ok()?;
+            if FileMark::of_path(canonical, &after_meta) == before {
+                let settled = whizzler_depot::has_quiesced(&after_meta, reference);
+                return Some((digest, blake3, driver, before, settled));
+            }
+        }
+        None
+    };
+
+    match core_path {
+        Some(core) => std::thread::scope(|scope| {
+            let core_job = std::thread::Builder::new()
+                .name("engine-core-hash".into())
+                .spawn_scoped(scope, move || hash_core_blake3_settled(core, reference))
+                .ok();
+            let plugin_res = hash_plugin_settled();
+            let core_res = match core_job {
+                Some(job) => job.join().ok()?,
+                None => hash_core_blake3_settled(core, reference),
             };
-            return Some((Recall { digest, blake3, driver, core_blake3 }, before, core_mark, settled));
+            let (digest, blake3, driver, before, plugin_settled) = plugin_res?;
+            let (hex, cm, core_settled) = core_res?;
+            Some((
+                Recall { digest, blake3, driver, core_blake3: Some(hex) },
+                before,
+                Some(cm),
+                plugin_settled && core_settled,
+            ))
+        }),
+        None => {
+            let (digest, blake3, driver, before, settled) = hash_plugin_settled()?;
+            Some((Recall { digest, blake3, driver, core_blake3: None }, before, None, settled))
         }
     }
-    None
 }
 
 /// Computes the plugin file digest, BLAKE3 hex digest, and linked `rustc_driver-<hash>`
@@ -494,7 +546,7 @@ fn fresh_recall(
 /// file handle.
 fn file_digest_and_driver(path: &Path) -> Option<(String, String, Option<String>)> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
     let mut scanner = DriverTagScanner::new();
     let mut header = [0u8; 4];
     let mut header_len = 0usize;

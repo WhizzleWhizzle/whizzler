@@ -546,7 +546,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let cwd = std::env::current_dir().unwrap_or_default();
     let rustc = split.programs.last().cloned().unwrap_or_default();
     let pinned = env.get(names::RUSTC).is_some_and(|r| Path::new(r) == rustc);
-    let rustc_id = handoff.rustc_id.clone().filter(|_| pinned);
+    let rustc_id = route::resolve_rustc_id(handoff, env, pinned);
     let krate = line.crate_name.clone().unwrap_or_else(|| "unknown".to_string());
     let depot = if handoff.bypass || rustc_id.is_none() { None } else { Depot::from_handoff() };
     let target = unit_target(handoff, line).to_string();
