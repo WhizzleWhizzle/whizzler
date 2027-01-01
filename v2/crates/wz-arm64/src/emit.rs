@@ -937,7 +937,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
             e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow), format != ObjectFormat::MachO);
         }
     }
-
+    if !skip_opts && crate::enc::peephole_mine::enabled() { e.a.mine_peephole_windows(opt_level, func_is_cold, (0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], l.vcode.blocks[b].loop_depth, l.vcode.blocks[b].cold))); }
     let code_end_lbl = e.a.new_label();
     e.a.bind(code_end_lbl);
 
