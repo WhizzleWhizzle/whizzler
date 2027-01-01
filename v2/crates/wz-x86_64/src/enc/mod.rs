@@ -1,6 +1,7 @@
 //! Clean-room x86-64 machine-code encoder and assembler (`07-wz-x86_64.md` §1–§3, §5).
 
 pub mod asm;
+mod branch_peephole;
 pub mod encode;
 pub(crate) mod encode_ext;
 pub(crate) mod encode_vex;

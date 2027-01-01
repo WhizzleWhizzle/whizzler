@@ -13,8 +13,8 @@ use wz_ir::{CallTarget, FuncId, Function, Linkage, Module, Opcode, TypeId, Value
 use wz_target::{Arch, CpuFeatures, X86_64Features};
 
 use crate::passes::multiversion::{
-    V3_FUNC_SUFFIX, ensure_v3_probe_func, ensure_v3_state_data, is_multiversion_candidate,
-    rewrite_entry_with_dispatch,
+    V3_FUNC_SUFFIX, ensure_v3_probe_func, ensure_v3_state_data, install_frameless_dispatch,
+    is_multiversion_candidate,
 };
 use crate::passes::util::const_int_of;
 use crate::pipeline::{
@@ -262,6 +262,9 @@ impl ModulePass for MultiversionX86PostFpPass {
             v3_fn.meta.visibility = Visibility::Hidden;
             v3_fn.meta.address_significant = false;
             v3_fn.meta.no_inline = true;
+            v3_fn.meta.inline_hint = false;
+            v3_fn.meta.always_inline = false;
+            v3_fn.meta.pin_identity = false;
             v3_fn.meta.target_features = CpuFeatures::X86_64(X86_64Features::x86_64_v3());
             // Run x86-64-v3 post-SLP optimizations (FMA3 exact reciprocals + AVX2 strided
             // distance probing) on the `v3` clone while baseline SSE2 stays untouched.
@@ -278,9 +281,7 @@ impl ModulePass for MultiversionX86PostFpPass {
             module.functions.push(v3_fn);
             module.func_index.push(wz_ir::FuncEntry::Defined(fn_idx));
 
-            let orig_mut = module.defined_func_mut(orig_fid).expect("candidate exists");
-            rewrite_entry_with_dispatch(orig_mut, v3_fid, None, sid, pfid);
-            orig_mut.recompute_cfg();
+            install_frameless_dispatch(module, orig_fid, v3_fid, None, sid, pfid, &mut names);
             analyses.invalidate_function(orig_fid, PreservedAnalyses::NONE);
             changed = true;
         }
