@@ -160,6 +160,8 @@ pub const CPU_QOS: &str = "__WHIZZLER_CPU_QOS";
 pub const TREE_REMAP: &str = "__WHIZZLER_TREE_REMAP";
 pub const TREE_TOP: &str = "__WHIZZLER_TREE_TOP";
 pub const TREE_FRESH: &str = "__WHIZZLER_TREE_FRESH";
+/// Enable native dev dependency scheduling on a cold build.
+pub const COLD_DEV_DEPS: &str = "__WHIZZLER_COLD_DEV_DEPS";
 /// Set on every cold shelf build (even when project config specifies `incremental`),
 /// used for cold direct-`rustc` routing and cold `-Zthreads` scaling.
 pub const TREE_COLD: &str = "__WHIZZLER_TREE_COLD";

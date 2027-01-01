@@ -30,6 +30,7 @@ use crate::voice::lines;
 use crate::voice::Voice;
 
 pub mod backend_choice;
+mod cold;
 pub mod compile;
 pub mod depinfo;
 pub mod depot_route;
@@ -339,18 +340,26 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
 
 /// Publish the metadata identity before Cargo can launch a consumer. The
 /// transitive link ID is only known after successful compilation.
-fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) {
+fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) -> bool {
     if memchr::memmem::find(line, b"artifact").is_none() {
-        return;
+        return false;
     }
-    let Some(path) = expected_rmeta_path(job.line, &job.cwd) else { return };
+    let Some(path) = expected_rmeta_path(job.line, &job.cwd) else { return false };
     if !compile::metadata_ready(line, &job.cwd, &path) {
-        return;
+        return false;
     }
     let iface = compiled_unit_iface(job, std::slice::from_ref(&path)).map(|(_, id)| id);
     if let Ok((sha, _)) = depot_route::digest_file_process_memoized(&path) {
         wzid::write_wzid_with_iface(&path, &sha, None, false, iface.as_ref());
     }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct FrontendSchedule {
+    active_units: usize,
+    direct: bool,
+    wide_threads: Option<u32>,
 }
 
 /// Runs one compile: the pool when it takes the unit, else a spawned compiler.
@@ -363,11 +372,20 @@ fn run_compile(
     keep: bool,
     active_units: usize,
 ) -> (CompileVerdict, bool) {
-    let mut publish = |line: &[u8]| publish_metadata(job, line);
+    let direct = should_skip_pool_for_cold(job.base_env, compile_line, active_units);
+    let mut wide = if direct { None } else { cold::wide_frontend(job) };
+    let schedule = FrontendSchedule { active_units, direct, wide_threads: wide.as_ref().map(|(_, n)| *n) };
+    // This callback runs before Cargo receives the artifact. A dependent can
+    // start a wide frontend while its producer is still emitting object code.
+    let mut publish = |line: &[u8]| {
+        if publish_metadata(job, line) {
+            drop(wide.take());
+        }
+    };
     let mut relay = DiagRelay::new(keep);
     relay.on_line = Some(&mut publish);
     let attempt = |line: &RustcLine, args: &[OsString], relay: &mut DiagRelay<'_>| {
-        run_attempt(job, line, args, route, env, relay, active_units)
+        run_attempt(job, line, args, route, env, relay, schedule)
     };
     if compile_line.incremental() {
         return incr_guard::run(job, words, &mut relay, attempt);
@@ -382,10 +400,22 @@ fn run_attempt(
     route: UnitRoute,
     env: &ConductorEnv,
     relay: &mut DiagRelay<'_>,
-    active_units: usize,
+    schedule: FrontendSchedule,
 ) -> (CompileVerdict, bool) {
-    let skip_pool_for_cold = should_skip_pool_for_cold(job.base_env, compile_line, active_units)
+    let FrontendSchedule { active_units, direct, wide_threads } = schedule;
+    let skip_pool_for_cold = (direct || wide_threads.is_some())
         && !crate::hotedit::rlib_has_valid_delta_baseline(compile_line, &job.cwd);
+    if job.dress.tags.contains(&cold::STOCK_METADATA)
+        && let Some(log) = crate::seams::ClockLog::read_from_env()
+    {
+        let now = crate::session::epoch_micros();
+        log.append(&crate::seams::ClockRow::Phase {
+            krate: &job.krate,
+            phase: if wide_threads.is_some() && skip_pool_for_cold { "cold-wide" } else { "cold-metadata" },
+            start_us: now,
+            end_us: now,
+        });
+    }
     let poolable = job.plugin_unit
         && job.programs.len() == 1
         && !compile_line.wants_whole_lto()
@@ -445,7 +475,7 @@ fn run_attempt(
         active_units,
         host_logical_cpus(),
     ) {
-        set_injected_zthreads(&mut direct_flags, direct_z);
+        set_injected_zthreads(&mut direct_flags, wide_threads.unwrap_or(direct_z));
     }
     if job.plugin_unit
         && job.programs.len() == 1

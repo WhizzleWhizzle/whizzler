@@ -15,6 +15,26 @@ use crate::envplan::child::ConductorEnv;
 use crate::seams::{Ctx, ToolchainView};
 use crate::voice::lines::Said;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn cold_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut state = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(state.finalize().into());
+        }
+        state.update(&buf[..n]);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+use wz_runtime::hash::sha256_file as cold_sha256;
+
 /// The toolchain a build runs with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolchainPick {
@@ -55,21 +75,26 @@ impl ToolchainPick {
     /// different paths (`stable` vs `1.100.1`, moved toolchains, containers) share 100%
     /// of unit cache entries!
     pub fn tc_print(&self) -> String {
-        self.tc_print_with_cache(None)
+        self.tc_print_using(|path| digest_file_cached(path, None, wz_runtime::hash::sha256_file))
     }
 
     /// Like [`Self::tc_print`], caching the SHA-256 of the primary compiler library
     /// (e.g. ~210 MB `rustc_driver-*.dll`) under `<home>/cache/toolfacts/` keyed by path
     /// and NTFS/POSIX stat identity so repeated `whizzler` runs avoid re-hashing it.
     pub fn tc_print_cached(&self, home: &Path) -> String {
-        self.tc_print_with_cache(Some(home))
+        self.tc_print_using(|path| digest_file_cached(path, Some(home), wz_runtime::hash::sha256_file))
     }
 
-    fn tc_print_with_cache(&self, home: Option<&Path>) -> String {
+    /// Preserve the exact SHA-256, cache slots and compiler identity framing.
+    pub(crate) fn tc_print_for_cold(&self, home: &Path) -> String {
+        self.tc_print_using(|path| digest_file_cached(path, Some(home), cold_sha256))
+    }
+
+    fn tc_print_using(&self, digest_file: impl Fn(&Path) -> Option<[u8; 32]>) -> String {
         let mut sha = wz_runtime::conductor::sha256::Sha256::new();
         sha.field(b"whizzler-rustc-identity/k2");
         sha.field(self.compiler_banner.as_bytes());
-        if let Some((kind, digest)) = self.primary_compiler_content_digest(home) {
+        if let Some((kind, digest)) = self.primary_compiler_content_digest(digest_file) {
             sha.field(kind.as_bytes());
             sha.field(digest);
         } else {
@@ -83,21 +108,21 @@ impl ToolchainPick {
         sha.hex()
     }
 
-    fn primary_compiler_content_digest(&self, home: Option<&Path>) -> Option<(&'static str, [u8; 32])> {
+    fn primary_compiler_content_digest(&self, digest_file: impl Fn(&Path) -> Option<[u8; 32]>) -> Option<(&'static str, [u8; 32])> {
         // On Windows `rustc_driver-*.dll` lives under `<sysroot>/bin`, whereas on Unix
         // `librustc_driver-*.{dylib,so}` lives under `<sysroot>/lib`.
         if let Some(driver) = find_rustc_driver(&self.lib_dir()).or_else(|| find_rustc_driver(&self.tools_dir()))
-            && let Some(digest) = digest_file_cached(&driver, home)
+            && let Some(digest) = digest_file(&driver)
         {
             return Some(("rustc_driver", digest));
         }
         let target_lib = self.sysroot.join("lib").join("rustlib").join(&self.host).join("lib");
         if let Some(std_rlib) = find_libstd_rlib(&target_lib)
-            && let Some(digest) = digest_file_cached(&std_rlib, home)
+            && let Some(digest) = digest_file(&std_rlib)
         {
             return Some(("libstd", digest));
         }
-        digest_file_cached(&self.rustc, home).map(|digest| ("rustc", digest))
+        digest_file(&self.rustc).map(|digest| ("rustc", digest))
     }
 
     /// The toolchain name, or the release when unnamed.
@@ -181,7 +206,7 @@ fn format_hex_32(digest: &[u8; 32]) -> String {
     out
 }
 
-fn digest_file_cached(path: &Path, home: Option<&Path>) -> Option<[u8; 32]> {
+fn digest_file_cached(path: &Path, home: Option<&Path>, compute: fn(&Path) -> std::io::Result<[u8; 32]>) -> Option<[u8; 32]> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     type DigestCache = Mutex<HashMap<(PathBuf, u64, u128), [u8; 32]>>;
@@ -212,17 +237,7 @@ fn digest_file_cached(path: &Path, home: Option<&Path>) -> Option<[u8; 32]> {
         }
         _ => None,
     };
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = wz_runtime::conductor::sha256::Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finish();
+    let digest = compute(path).ok()?;
     if let (Some(slot), Some(before_mark)) = (disk_slot, disk_mark)
         && let Ok(after_meta) = std::fs::metadata(path)
         && banner::FileMark::of_path(path, &after_meta) == before_mark
@@ -277,6 +292,20 @@ pub fn checkup_view(ctx: &Ctx) -> Option<ToolchainView> {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn cold_driver_identity_matches_standard_sha256_across_read_boundaries() {
+        let dir = crate::chores::burrow::scratch_den("cold-id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("compiler");
+        assert!(cold_sha256(&path).is_err());
+        for len in [0, 1, 63, 64, 65, 65535, 65536, 65537, 2 * 65536 + 43] {
+            let input: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+            std::fs::write(&path, &input).unwrap();
+            assert_eq!(cold_sha256(&path).unwrap(), wz_runtime::hash::sha256_bytes(&input));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn tc_print_is_path_free_for_identical_compilers_and_changes_on_upgrade() {

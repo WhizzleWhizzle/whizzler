@@ -2,6 +2,26 @@
 
 Reproducible compile-time, runtime, SIMD, and conformance benchmarks for Whizzler.
 
+## Cold debug builds
+
+Whizzler built ripgrep 16.0.0 in a median **2.370 s** on macOS ARM64 and **2.305 s** in a Linux ARM64 guest. BRR took **1.790 s** in the guest. All ten Mac worktree checks also passed. [Test conditions and results](../docs/benchmarks.md#cold-debug-builds) · [Raw seconds](baselines.json)
+
+Build the release driver, core, backend and daemon first. Use the pinned Rust toolchain with its development libraries installed. Run these commands in the repository root, each on its respective host.
+
+```sh
+# macOS
+python3 bench/cold_debug.py --jobs 8 --cycles 6 --out bench/out/mac-cold.json
+
+# Linux with BRR installed
+python3 bench/cold_debug.py --jobs 8 --cycles 3 --brr /path/to/brr --out bench/out/linux-cold.json
+```
+
+Each cycle runs every ordering once. Use `--source` to supply a clean checkout of ripgrep at `669cb4c7` with dependencies already fetched. For a driver comparison, `--baseline-cli` takes another Whizzler executable and uses the same backend for both. The harness times the offline build through linking and exit, then checks the version, anchored search, Unicode and directory filtering. A failed build, LLVM fallback from Whizzler or incorrect result aborts the run.
+
+For diagnostics, pass `--trace` and a new output path. The harness checks the `cold-metadata` and `cold-wide` routing markers, rejects recorded depot hits and pairs compiler phases by invocation ID. It edits a private source copy and verifies the first rebuild produces a new executable with the correct search behavior. Keep diagnostic runs separate from timed trials.
+
+To check worktree reuse, run `python3 bench/multi_tool.py --repos omp-diff,ripgrep --tools whizzler --modes matched --jobs 8 --profiles debug --workflows fresh_worktree,unchanged_test,single_edit,parallel_4_edit,same_size_mtime_edit`.
+
 ## Working tree · Apple M4 Pro · 2027-01-01
 
 Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.

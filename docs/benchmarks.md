@@ -2,6 +2,21 @@
 
 Every number behind the [README](../README.md). Each section states its hardware, toolchain, baseline status, and method.
 
+## Cold debug builds
+
+`whizzler build` automatically overlaps compiler identification with startup for eligible dev builds. On a cold native build, eligible nonincremental registry and Git dependencies use Rust's standard metadata hash. For large registry packages the driver can lend extra compiler threads to one crate at a time. It frees that slot as soon as the crate publishes metadata. The driver respects explicit thread controls and leaves release optimization settings unchanged.
+
+We measured ripgrep 16.0.0 (`669cb4c7`) on 2027-01-01. Each number is the median of six offline builds with eight jobs, locked dependencies and line tables. Each trial used a fresh source copy, target directory, Cargo home and compiler state. Toolchains and registry sources were available before the timer started. The operating system's file cache remained available.
+
+| Host | Whizzler | BRR |
+| --- | ---: | ---: |
+| Apple M4 Pro, macOS ARM64, 24 GiB | **2.370 s** | — |
+| Linux ARM64 guest on the same Mac, 8 virtual CPUs, 13 GiB | **2.305 s** | **1.790 s** |
+
+The [harness](../bench/cold_debug.py) timed each command through linking and exit. On Linux we alternated tool order. On macOS the six Whizzler builds were interleaved with six control builds using the same backend. Whizzler used Rust 1.101.0. BRR used its bundled compiler, Cranelift and mold 2.30.0. All 18 reported executables passed version and search checks. Whizzler reported zero LLVM fallbacks. [Reproduction instructions](../bench/README.md#cold-debug-builds) and [raw samples](../bench/baselines.json) under `cold_debug_ripgrep` include the test setup and binary hashes.
+
+On the Mac, `omp-diff` and `ripgrep` each passed five additional checks covering fresh worktrees, unchanged tests, one edit, four concurrent edits and a same-size edit with the timestamp preserved. These checks used a seeded depot. All ten passed with zero LLVM fallbacks. We recorded correctness alone because another build overlapped that run. See `macos_arm64.debug_worktree_checks`.
+
 ## Working tree · Apple M4 Pro · 2027-01-01
 
 Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.

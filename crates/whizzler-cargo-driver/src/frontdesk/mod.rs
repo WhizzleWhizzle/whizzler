@@ -6,6 +6,7 @@ mod analysis;
 pub mod cargo_facts;
 mod cast_helpers;
 mod check_fast;
+mod cold;
 pub mod config_layers;
 pub mod install_fast;
 mod json_tee;
@@ -691,7 +692,7 @@ pub(crate) fn drive_with_env(ctx: &Ctx, run: CargoRun, base: ConductorEnv) -> Ru
         }
     }
     let errand = BuildErrand { flags: &run.flags, subcommand: resolved.subcommand, words: resolved.args, class, pick, found, searched };
-    errand.carry_out(ctx, env)
+    cold::drive(errand, ctx, env)
 }
 
 /// `RUSTC`, `RUSTDOC`, `RUSTUP_TOOLCHAIN`, `PATH` and the dynamic-library path of the toolchain.
@@ -837,7 +838,7 @@ fn has_fingerprint(dir: &Path) -> bool {
 }
 
 impl BuildErrand<'_> {
-    fn carry_out(self, ctx: &Ctx, mut env: ConductorEnv) -> RunCode {
+    fn carry_out(self, ctx: &Ctx, mut env: ConductorEnv, fingerprint: Option<std::thread::ScopedJoinHandle<'_, String>>) -> RunCode {
         let voice = &ctx.voice;
         let knobs = &ctx.knobs;
         let build_started_us = crate::session::epoch_micros();
@@ -989,7 +990,8 @@ impl BuildErrand<'_> {
         env.set(names::RUSTC_WRAPPER, &ctx.self_exe);
         env.remove(names::CARGO_BUILD_RUSTC_WRAPPER);
         env.set(names::ROLE_WRAPPER, "1");
-        env.set(names::TC_FINGERPRINT, self.pick.tc_print_cached(&ctx.home));
+        let identity = fingerprint.and_then(|job| job.join().ok()).unwrap_or_else(|| self.pick.tc_print_cached(&ctx.home));
+        env.set(names::TC_FINGERPRINT, identity);
         env.set(names::TC_HOST, &host);
         if !self.pick.release.is_empty() {
             env.set(names::TC_RELEASE, &self.pick.release);
@@ -1443,6 +1445,9 @@ impl BuildErrand<'_> {
                         &profile,
                     )
             });
+        let cold_deps = cold && self.flags.jobs_frontend.is_none() && cold::eligible(self.flags, &sub, &profile)
+            && is_v2_engine && !policy.foreign && !lto_active && !pgo_active && plan.plugin.is_some();
+        put_switch(&mut plan.env, names::COLD_DEV_DEPS, cold_deps);
         if cold {
             plan.env.set(names::TREE_COLD, "1");
         }

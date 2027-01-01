@@ -3,6 +3,52 @@
   "updated_at": "2026-12-26",
   "tolerance_pct": 10.0,
   "macos_arm64": {
+    "cold_debug_ripgrep": {
+      "measured_at": "2027-01-01",
+      "host": "Apple M4 Pro, 24 GiB, macOS ARM64",
+      "source": "669cb4c755db20b26c3af3d923c042ae224c7496",
+      "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+      "profile": "dev",
+      "debug": "line-tables-only",
+      "jobs": 8,
+      "samples_s": {
+        "whizzler": [
+          2.511578,
+          2.286224,
+          2.088849,
+          2.666126,
+          2.447992,
+          2.292974
+        ]
+      },
+      "medians_s": {
+        "whizzler": 2.370483
+      },
+      "artifacts_sha256": {
+        "whizzler": "fe3414d2e8cb80622e8c0ded5b2aa4c43508870a3944f3ad8cdcfdb4b2a34646",
+        "librustc_codegen_whizzler_v2.dylib": "01eff5af6034c9ac0343065a3b5dca32f51a1405b9567ceb825f4711d77826ce",
+        "whizzlerd-v2": "4b23a8f0807c009f24ca3bffc6cc92a25d1dc5da66c72a23659f35daff97a4d2",
+        "libwhizzler_core.dylib": "5965cb26dbbb561f13be8f3970b9d77535d781cbb65369037ef0fce3b4ee2ccc"
+      }
+    },
+    "debug_worktree_checks": {
+      "measured_at": "2027-01-01",
+      "jobs": 8,
+      "workflows": [
+        "fresh_worktree",
+        "unchanged_test",
+        "single_edit",
+        "parallel_4_edit",
+        "same_size_mtime_edit"
+      ],
+      "projects": [
+        "omp-diff",
+        "ripgrep"
+      ],
+      "verification_only": true,
+      "passed": 10,
+      "llvm_fallbacks": 0
+    },
     "nsh_debug": {
       "measured_at": "2026-12-31",
       "whizzler": "f8262206",
@@ -405,6 +451,56 @@
     }
   },
   "linux_arm64": {
+    "cold_debug_ripgrep": {
+      "measured_at": "2027-01-01",
+      "host": "Linux ARM64 VM on Apple M4 Pro, 8 vCPUs, 13 GiB",
+      "source": "669cb4c755db20b26c3af3d923c042ae224c7496",
+      "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+      "profile": "dev",
+      "debug": "line-tables-only",
+      "jobs": 8,
+      "samples_s": {
+        "whizzler": [
+          2.336809,
+          2.103753,
+          2.272723,
+          2.139438,
+          2.336806,
+          2.44717
+        ],
+        "brr": [
+          1.834828,
+          1.651886,
+          1.764975,
+          1.685083,
+          1.924162,
+          1.81562
+        ]
+      },
+      "medians_s": {
+        "whizzler": 2.304765,
+        "brr": 1.790297
+      },
+      "artifacts_sha256": {
+        "whizzler": "519091a9ee0ac028d3fd30b7bfac8680777abd7870851ae2b34c5cb9f43652f0",
+        "librustc_codegen_whizzler_v2.so": "759077c9e0e18b7aec38fd045e56567858f1501c800f16cba2fcf6cfb431d92e",
+        "whizzlerd-v2": "973cad9e20afbbc336d755b1096adef4652043b2e332aa071b15446c7222cad9",
+        "libwhizzler_core.so": "e95e0d184b30d9d6e172598aa792a59ca84148ff422ee159a23ca8d0badafcb9"
+      },
+      "brr": {
+        "flags": "-Zunstable-options --jobs-frontend=8 -Zinterface-hash -Zstable-impl-numbers -Zgeneric-keys -Zmacros-ahead -Zparallel-metadata -Zearly-visibilities -Zearly-collection -Zmetadata-beside-lints -Zcodegen-beside-metadata -Zcomplete-units -Zincremental-result-files=32 -Zfast-exit -Zparallel-parsing -Zlink-all-sections -Zcodegen-backend=cranelift",
+        "cargo": "cargo 1.101.0 (4f3fb2428 2026-09-30)",
+        "mold": "mold 2.30.0 (compatible with GNU ld)"
+      },
+      "order": [
+        "whizzler/brr",
+        "brr/whizzler",
+        "whizzler/brr",
+        "brr/whizzler",
+        "whizzler/brr",
+        "brr/whizzler"
+      ]
+    },
     "nsh_debug": {
       "measured_at": "2027-01-01",
       "platform": "aarch64-unknown-linux-gnu (Colima 6-CPU VM, ext4, rustc 1.101.0)",

@@ -89,6 +89,8 @@ Edit a function body, save, and call it again. Look for `Patched` and `PID … k
 
 ## Benchmarks
 
+**Cold debug builds.** With eight jobs, `whizzler build` compiled ripgrep 16.0.0 from source in **2.370 s** on an Apple M4 Pro and **2.305 s** in a Linux ARM64 VM. BRR took **1.790 s** in the same VM. These are medians of six fresh builds per tool. [Results and validation](docs/benchmarks.md#cold-debug-builds)
+
 ### Edit and test
 
 **Four tests in 460 ms from cold.** With the `unindent` filter in `just`, Whizzler compiled the code those tests needed. Both tools ran all four matching tests.

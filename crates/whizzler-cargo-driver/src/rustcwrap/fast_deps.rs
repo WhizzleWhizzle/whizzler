@@ -107,7 +107,7 @@ fn is_registry_or_git_path(path: &Path, cargo_home: Option<&Path>) -> bool {
         || git.is_some_and(|g| canon.starts_with(&g) && canon != g)
 }
 
-fn is_immutable_dep_checkout(line: &RustcLine, base: &ConductorEnv) -> bool {
+pub(super) fn is_immutable_dep_checkout(line: &RustcLine, base: &ConductorEnv) -> bool {
     let Some(input_raw) = line.input.as_deref().filter(|s| !s.is_empty() && *s != "-") else {
         return false;
     };
@@ -317,6 +317,10 @@ mod tests {
     }
 
     fn unit_key_for(handoff: &Handoff, args: &str, base: &ConductorEnv) -> String {
+        with_job(handoff, args, base, |job| key_unit(job).unwrap().primary.as_str().to_string())
+    }
+
+    fn with_job<T>(handoff: &Handoff, args: &str, base: &ConductorEnv, f: impl FnOnce(&UnitJob<'_>) -> T) -> T {
         let line = parse_line(args);
         let place = UnitPlace { target: unit_target(handoff, &line), host_side: host_side(handoff, &line) };
         let target = place.target.to_string();
@@ -340,7 +344,86 @@ mod tests {
             target,
             plugin_unit: true,
         };
-        key_unit(&job).unwrap().primary.as_str().to_string()
+        f(&job)
+    }
+
+    #[test]
+    fn cold_frontend_respects_concurrency_and_explicit_controls() {
+        use crate::rustcwrap::cold::wide_frontend;
+
+        let fx = TestFixture::new();
+        let cache = fx.cargo_home.join("registry/cache").join(fx.reg_manifest.parent().unwrap().file_name().unwrap());
+        std::fs::create_dir_all(&cache).unwrap();
+        let archive = cache.join("serde-1.0.215.crate");
+        let handoff = fx.make_handoff(false, &[(names::CPU_ZTHREADS, "2")]);
+        let mut env = fx.env_of(&[
+            (names::COLD_DEV_DEPS, "1"), (names::TREE_COLD, "1"), (names::GEN_TIER, "dev"),
+            (names::SLOT_COUNT, "8"), (names::SLOT_JOBS, "8"),
+        ]);
+        env.set(names::CARGO_MANIFEST_DIR, &fx.reg_manifest);
+        env.set(names::SESSION, fx.root.join("events.tsv"));
+        let probe = |base: &ConductorEnv| with_job(&handoff, &fx.reg_args(""), base, wide_frontend);
+        assert!(probe(&env).is_none());
+        let file = std::fs::File::create(archive).unwrap();
+        file.set_len(300 * 1024).unwrap();
+        drop(file);
+        let cpus = crate::rustcwrap::host_logical_cpus();
+        let lease = probe(&env);
+        assert_eq!(lease.is_some(), cpus >= 6);
+        assert!(probe(&env).is_none());
+        with_job(&handoff, &fx.reg_args(""), &env, |job| {
+            let ready = |emit: &str, artifact: &str| {
+                let event = serde_json::json!({"$message_type":"artifact","emit":emit,"artifact":artifact});
+                crate::rustcwrap::publish_metadata(job, event.to_string().as_bytes())
+            };
+            assert!(!ready("link", "out/libserde.rlib"));
+            assert!(!ready("metadata", "out/libother.rmeta"));
+            assert!(ready("metadata", "out/libserde.rmeta"));
+        });
+        drop(lease);
+        assert_eq!(probe(&env).is_some(), cpus >= 6);
+        for key in [names::CPU_QOS, names::POOL_COLD, names::POOL_SIZE, names::CPU_FRONTEND,
+                    names::SLOT_JOBS, names::SLOT_COUNT, crate::rustcwrap::inject::RUSTC_THREADS_ENV] {
+            let mut limited = env.clone();
+            limited.set(key, "1");
+            assert!(probe(&limited).is_none(), "{key}");
+        }
+        assert!(with_job(&handoff, &fx.reg_args("-Zthreads=3"), &env, wide_frontend).is_none());
+    }
+
+    #[test]
+    fn cold_metadata_is_isolated_from_workspace_optimized_and_warm_units() {
+        let fx = TestFixture::new();
+        let handoff = fx.make_handoff(false, &[]);
+        let cold = fx.env_of(&[
+            (names::COLD_DEV_DEPS, "1"),
+            (names::TREE_COLD, "1"),
+            (names::GEN_TIER, "dev"),
+        ]);
+        let args = fx.reg_args("");
+        let tag = "cold-stock-metadata-v1";
+        let selected = dress_with(&handoff, &args, true, &cold);
+        assert!(selected.tags.contains(&tag));
+        assert_eq!(selected.env.text(names::DEV_EARLY_CUTOFF), Some("0"));
+        assert!(!selected.flags.iter().any(|v| v.starts_with("-Zcross-crate-inline")));
+        assert!(!selected.tags.contains(&FAST_DEPS_SKIP_TAG));
+        assert!(!dress_with(&handoff, &args, false, &cold).tags.contains(&tag));
+        for key in [names::COLD_DEV_DEPS, names::TREE_COLD, names::GEN_TIER] {
+            let mut off = cold.clone();
+            off.remove(key);
+            assert!(!dress_with(&handoff, &args, true, &off).tags.contains(&tag));
+            assert_ne!(unit_key_for(&handoff, &args, &cold), unit_key_for(&handoff, &args, &off));
+        }
+        let workspace = args.replace(fx.reg_input.to_str().unwrap(), fx.ws_input.to_str().unwrap());
+        assert!(!dress_with(&handoff, &workspace, true, &cold).tags.contains(&tag));
+        for extra in ["-Copt-level=2", "-Copt-level=3", "-Clto=fat", "-Cprofile-use=p",
+                      "-Cincremental=inc", "-Cinstrument-coverage", "--test",
+                      "-Zhint-mostly-unused=yes", "-Zmetadata-crate-hash=no"] {
+            assert!(!dress_with(&handoff, &fx.reg_args(extra), true, &cold).tags.contains(&tag), "{extra}");
+        }
+        let mut pinned = cold;
+        pinned.set(names::DEV_EARLY_CUTOFF, "1");
+        assert!(!dress_with(&handoff, &args, true, &pinned).tags.contains(&tag));
     }
 
     #[test]

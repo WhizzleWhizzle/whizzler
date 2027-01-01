@@ -34,3 +34,8 @@ syn = { version = "3", features = ["full", "visit"] }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 object = { workspace = true }
+
+# Use runtime ARM SHA2 dispatch for compiler identification without
+# changing the workspace's hash implementation for unrelated callers.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.11", default-features = false }

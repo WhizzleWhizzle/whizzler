@@ -62,7 +62,8 @@ pub const DEV_EARLY_CUTOFF_NO_META_HASH_FLAG: &str = "-Zmetadata-crate-hash=no";
 
 /// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off,
 /// the host-macro defaults, and driver-only cold-pool/threading/shelving switches.
-const FRONT_END_ONLY: [&str; 8] = [
+const FRONT_END_ONLY: [&str; 9] = [
+    names::COLD_DEV_DEPS,
     names::REMAP_OFF,
     names::MACRO_FORCE,
     names::MACRO_OFF,
@@ -462,7 +463,20 @@ pub fn dress_unit(inputs: &DressInputs<'_>, base: &ConductorEnv) -> UnitDress {
     // Layer-3 release/LTO/host isolation gate for dev-only -O0 Cargo .rmeta early cutoff.
     let dev_cutoff_active = dev_early_cutoff_eligible(handoff, line, place, plugin_unit, base)
         && !dress.flags.iter().any(|f| f == "-Cprefer-dynamic");
-    if dev_cutoff_active {
+    // Cargo treats registry/git sources as immutable. Only editable crates benefit
+    // from a separate HIR walk to keep the interface hash stable across body edits.
+    // Retain the normal per-unit gates, including user-supplied rustc overrides.
+    if dev_cutoff_active && base.text(names::COLD_DEV_DEPS) == Some("1")
+        && base.text(names::GEN_TIER) == Some("dev")
+        && base.text(names::TREE_COLD) == Some("1")
+        && base.get(names::DEV_EARLY_CUTOFF).is_none()
+        && !line.has_knob("instrument-coverage") && !line.incremental()
+        && line.cap_lints.as_deref() == Some("allow")
+        && super::fast_deps::is_immutable_dep_checkout(line, base)
+    {
+        dress.env.set(names::DEV_EARLY_CUTOFF, "0");
+        dress.tags.push(super::cold::STOCK_METADATA);
+    } else if dev_cutoff_active {
         push(&mut dress, DEV_EARLY_CUTOFF_FLAG.to_string(), true);
         if crate::rustcwrap::route::rustc_supports_metadata_crate_hash(handoff.release.as_deref()) {
             push(&mut dress, DEV_EARLY_CUTOFF_NO_META_HASH_FLAG.to_string(), true);
