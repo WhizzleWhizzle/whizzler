@@ -1330,32 +1330,6 @@ pub(in super::super) fn peel_scaled_index_disp(
     }
 }
 
-/// Returns `true` if every emitted machine instruction in `insts` preserves x86-64 EFLAGS.
-pub(in super::super) fn all_preserve_eflags(insts: &[crate::vcode::MInst]) -> bool {
-    insts.iter().all(|mi| {
-        matches!(
-            mi.kind,
-            MKind::Nop
-                | MKind::Copy
-                | MKind::MovImm { .. }
-                | MKind::MovExtend { .. }
-                | MKind::Load { .. }
-                | MKind::Store { .. }
-                | MKind::LeaMem { .. }
-                | MKind::LeaSlot { .. }
-                | MKind::LeaSym { .. }
-                | MKind::CmovCc { .. }
-                | MKind::SetCc { .. }
-                | MKind::ScalarFpCmpMask { .. }
-                | MKind::ScalarFpBlend { .. }
-                | MKind::ScalarFp {
-                    op: crate::vcode::ScalarFpOp::HwMin | crate::vcode::ScalarFpOp::HwMax,
-                    ..
-                }
-        )
-    })
-}
-
 /// Strength-reduces constant power-of-two (and `+/-1`) `i32`/`i64` div/rem without `div`/`idiv`.
 ///
 /// For signed `d = +/-2^k` (`1 <= k <= bits - 2`), caches the rounding-adjusted dividend
@@ -1583,7 +1557,7 @@ pub(super) fn try_lower_magic_div_rem(
     let emit_mul_d = |ctx: &mut LowerCtx<'_>, q: VReg, d_imm: u64| -> VReg {
         if size == GprSize::B64 && d_imm > 1 {
             let prod = ctx.vcode.new_vreg(RegClass::Gpr64);
-            if super::scalar_i1::try_lower_const_mul64(ctx, q, u128::from(d_imm), prod) {
+            if super::scalar_i1::try_lower_const_mul64(ctx, None, q, u128::from(d_imm), prod) {
                 return prod;
             }
         }

@@ -85,6 +85,7 @@ pub(super) fn lower_naked_function(
         fused_branch_cc_pair: None,
         fused_select_conds: FxHashSet::default(),
         live_select_flags: None,
+        live_overflow_flags: None,
         fp_cmp_mask_cache: FxHashMap::default(),
         sdiv_pow2_adj_cache: FxHashMap::default(),
         folded_cmp_loads: FxHashSet::default(),
