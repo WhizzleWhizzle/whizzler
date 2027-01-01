@@ -10,9 +10,9 @@
 //!        │   (x19..x28 then d8..d15)     │  (Apple compact-unwind FRAME order)
 //!        ├──────────────────────────────┤  <- sp after pushes
 //!        │ (alignment padding)           │
+//!        │ frame objects (large buffers  │  sp + obj_offsets[i]
+//!        │   high, hot direct-mem low)   │
 //!        │ spill area                    │  sp + spill_base
-//!        │ frame objects (IR slots,      │  sp + obj_offsets[i]
-//!        │   byval / helper temporaries) │
 //!        │ outgoing stack arguments      │  sp + 0
 //!  low   └──────────────────────────────┘  <- sp (16-byte aligned)
 //! ```
@@ -227,6 +227,7 @@ impl FrameLayout {
         // Only allocate frame space for frame objects actually referenced by the lowered
         // VCode (IR stack slots promoted away by mem2reg leave zero references and need no space).
         let mut obj_used = vec![false; l.frame_objs.len()];
+        let mut obj_mem_weight = vec![0u32; l.frame_objs.len()];
         for vi in &l.vcode.insts {
             match vi.kind {
                 MKind::FrameAddr { obj, .. }
@@ -239,6 +240,30 @@ impl FrameLayout {
                     }
                 }
                 _ => {}
+            }
+        }
+        for blk in &l.vcode.blocks {
+            let weight: u32 = if blk.cold {
+                0
+            } else if blk.loop_depth > 0 {
+                16
+            } else {
+                1
+            };
+            if weight == 0 {
+                continue;
+            }
+            let start = (blk.start as usize).min(l.vcode.insts.len());
+            let end = (blk.end as usize).min(l.vcode.insts.len());
+            for vi in &l.vcode.insts[start..end] {
+                if let MKind::Mem {
+                    base: MBase::Frame(obj),
+                    ..
+                } = vi.kind
+                    && let Some(w) = obj_mem_weight.get_mut(obj as usize)
+                {
+                    *w = w.saturating_add(weight);
+                }
             }
         }
         for &(obj, _) in &l.vcode.remat_tables.frame {
@@ -268,6 +293,23 @@ impl FrameLayout {
         let no_realign = force_used_objs.is_some();
         let mut off = u64::from(l.out_args).next_multiple_of(16);
         let mut max_align = 16u32;
+        let sa = if no_realign {
+            16
+        } else {
+            alloc.spill_slots.max_align.max(16)
+        };
+        max_align = max_align.max(sa);
+        // Place register-allocator spill slots at the lowest `sp` offsets (right above
+        // outgoing stack arguments) so spill bursts stay inside ARM64's 504-byte `ldp`/`stp`
+        // signed imm7 range even when the function has large stack buffers.
+        let spill_base = if alloc.spill_slots.frame_size > 0 {
+            off = off.next_multiple_of(u64::from(sa));
+            let base = off;
+            off = off.saturating_add(u64::from(alloc.spill_slots.frame_size));
+            base
+        } else {
+            off
+        };
         let mut obj_offsets = vec![0u64; l.frame_objs.len()];
         let obj_is_scalable: Vec<bool> = l.frame_objs.iter().map(|o| o.scalable).collect();
         let mut scalable_slot_vl_units = 0u32;
@@ -285,7 +327,29 @@ impl FrameLayout {
             };
             if no_realign { a.min(16) } else { a }
         };
-        used_indices.sort_unstable_by_key(|&idx| (Reverse(eff_align(idx)), idx));
+        // Keep directly `sp`-accessed small/medium objects (hot-loop first) before large
+        // buffers and address-only slots so `ldr`/`str` bursts stay <= 504 B, while keeping
+        // descending-alignment packing inside each tier to avoid padding waste.
+        let obj_tier = |idx: usize| -> u8 {
+            let sz = l.frame_objs[idx].size;
+            let w = obj_mem_weight[idx];
+            if w >= 16 && sz <= 128 {
+                0
+            } else if w > 0 && sz <= 128 {
+                1
+            } else if w == 0 && sz <= 64 {
+                2
+            } else if w > 0 {
+                3
+            } else {
+                4
+            }
+        };
+        used_indices.sort_unstable_by_key(|&idx| {
+            let tier = obj_tier(idx);
+            let size_order = if tier >= 3 { l.frame_objs[idx].size } else { 0 };
+            (tier, size_order, Reverse(eff_align(idx)), idx)
+        });
         for idx in used_indices {
             let o = &l.frame_objs[idx];
             let a = eff_align(idx);
@@ -308,16 +372,7 @@ impl FrameLayout {
             obj_offsets[idx] = u64::from(slot_vl_cursor);
             slot_vl_cursor = slot_vl_cursor.saturating_add(vl_units);
         }
-        let sa = if no_realign {
-            16
-        } else {
-            alloc.spill_slots.max_align.max(16)
-        };
-        max_align = max_align.max(sa);
-        let spill_base = off.next_multiple_of(u64::from(sa));
-        let locals_size = spill_base
-            .saturating_add(u64::from(alloc.spill_slots.frame_size))
-            .next_multiple_of(16);
+        let locals_size = off.next_multiple_of(16);
         let realign = if max_align > 16 { max_align } else { 0 };
 
         let abi_cs = callee_saved_reg_set_for_cc(cc);
@@ -1030,5 +1085,121 @@ mod tests {
         assert!(sw.slow_prolog_offset > 0);
         let cfi = crate::unwind::shrink_wrap_cfi(&layout, &sw);
         assert!(cfi.iter().any(|op| matches!(op, CfiOp::DefCfaOffset(32))));
+    }
+
+    #[test]
+    fn spills_and_hot_direct_objects_sit_below_large_buffers() {
+        use crate::enc::LdStOp;
+        use crate::isel::FrameObj;
+        use crate::vcode::MemOp;
+        use wz_regalloc::{SpillSlotDesc, SpillSlotTable};
+
+        let mut vc = VCode::default();
+        // Block 0 (entry, depth 0): address of a 1024-byte buffer (obj 0) + direct load of obj 1.
+        vc.insts.push(VInst {
+            kind: MKind::FrameAddr { obj: 0, addend: 0 },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        vc.insts.push(VInst {
+            kind: MKind::Mem {
+                load: true,
+                op: MemOp::Int(LdStOp::LdrX),
+                base: MBase::Frame(1),
+                off: 0,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        // Block 1 (hot loop, depth 1): direct load of obj 2 (32B struct).
+        vc.insts.push(VInst {
+            kind: MKind::Mem {
+                load: true,
+                op: MemOp::Int(LdStOp::LdrX),
+                base: MBase::Frame(2),
+                off: 0,
+                volatile: false,
+                zero: false,
+            },
+            ops_start: 0,
+            ops_len: 0,
+            is_call: false,
+            move_dst: VInst::NO_MOVE,
+            move_src: VInst::NO_MOVE,
+            ir_inst: None,
+        });
+        vc.blocks.push(VBlock {
+            start: 0,
+            end: 2,
+            loop_depth: 0,
+            ..VBlock::default()
+        });
+        vc.blocks.push(VBlock {
+            start: 2,
+            end: 3,
+            loop_depth: 1,
+            ..VBlock::default()
+        });
+
+        let lowered = Lowered {
+            vcode: vc,
+            frame_objs: vec![
+                FrameObj { size: 1024, align: 16, scalable: false }, // obj 0: large addr-only buffer
+                FrameObj { size: 64, align: 16, scalable: false },   // obj 1: non-loop direct mem
+                FrameObj { size: 32, align: 16, scalable: false },   // obj 2: hot-loop direct mem
+            ],
+            out_args: 0,
+            landing_pads: Vec::new(),
+            itanium_personality: None,
+            itanium_landing_pads: Vec::new(),
+            has_calls: true,
+            has_inline_asm: false,
+            force_fp: false,
+            is_naked: false,
+        };
+        let alloc = AllocOutput {
+            inst_op_start: vec![0, 0, 0, 0],
+            spill_slots: SpillSlotTable {
+                slots: vec![
+                    SpillSlotDesc {
+                        offset: 0,
+                        size: 8,
+                        align: 8,
+                        class: RegClass::Gpr64,
+                        is_scalable: false,
+                    },
+                    SpillSlotDesc {
+                        offset: 8,
+                        size: 8,
+                        align: 8,
+                        class: RegClass::Gpr64,
+                        is_scalable: false,
+                    },
+                ],
+                frame_size: 16,
+                max_align: 8,
+                scalable_z_units: 0,
+                scalable_p_units: 0,
+            },
+            ..AllocOutput::default()
+        };
+
+        let layout = FrameLayout::compute(&lowered, &alloc, Os::MacOs);
+        assert_eq!(layout.spill_base, 0, "spills must start at sp+0");
+        assert_eq!(layout.obj_offsets[2], 16, "hot-loop direct object must follow spills");
+        assert_eq!(layout.obj_offsets[1], 48, "non-loop direct object must follow hot-loop object");
+        assert_eq!(layout.obj_offsets[0], 112, "1024B addr-only buffer must sit last");
+        assert!(layout.obj_offsets[2] <= 504 && layout.obj_offsets[1] <= 504);
+        assert_eq!(layout.locals_size, 1136);
     }
 }

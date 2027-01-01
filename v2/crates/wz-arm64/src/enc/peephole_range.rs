@@ -1019,7 +1019,7 @@ impl Assembler {
         }
     }
 
-    fn compact_kept(&mut self, keep: &[bool]) {
+    pub(super) fn compact_kept(&mut self, keep: &[bool]) {
         let n = self.items.len();
         let mut da_read = 0usize;
         let mut da_write = 0usize;

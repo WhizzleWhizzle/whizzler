@@ -528,6 +528,7 @@ impl Assembler {
     /// with a zero-allocation fast exit when no candidate matches.
     pub fn peephole_extra(&mut self) {
         self.peephole_range_and_cmp();
+        self.peephole_sp_pair();
         let n = self.items.len();
         if n < 2 {
             return;
