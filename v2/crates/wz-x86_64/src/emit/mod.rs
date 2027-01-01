@@ -618,7 +618,23 @@ pub(crate) fn emit_function_detailed(
             && !blk.cold
             && blk.loop_depth >= 1
             && emit_pos > 0
-            && vcode.blocks[emit_order[emit_pos - 1]].loop_depth < blk.loop_depth;
+            && {
+                let prev_blk = &vcode.blocks[emit_order[emit_pos - 1]];
+                let prev_no_fallthrough = prev_blk.end > prev_blk.start
+                    && match vcode.insts[(prev_blk.end - 1) as usize].kind {
+                        MKind::Jmp { target } => resolve_empty_jmp(target) != mb,
+                        MKind::Ret
+                        | MKind::TailCallDirect { .. }
+                        | MKind::TailCallIndirect { .. }
+                        | MKind::Trap { .. }
+                        | MKind::Ud2
+                        | MKind::SwitchJumpTable(_)
+                        | MKind::Switch128(_) => true,
+                        _ => false,
+                    };
+                prev_blk.loop_depth < blk.loop_depth
+                    && (prev_blk.loop_depth == 0 || prev_no_fallthrough)
+            };
         if align_loop_hdr {
             asm.bind_aligned_label(block_labels[bi], 16);
         } else {

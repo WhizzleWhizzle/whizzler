@@ -448,16 +448,9 @@ pub(crate) fn optimize_rpo_layout_for_func(
             let d = blocks[s].loop_depth;
             if blocks[s].cold
                 || is_loop_header[s]
-                || enters_deeper_loop[s]
                 || d > blocks[cur_b].loop_depth
                 || warm_preds_at_depth[s] <= 1
                 || unplaced_warm[s] == 0
-            {
-                return false;
-            }
-            if blocks[cur_b].ir.is_none()
-                && blocks[cur_b].preds.len() == 1
-                && blocks[blocks[cur_b].preds[0] as usize].loop_depth > d
             {
                 return false;
             }
@@ -1086,6 +1079,98 @@ mod tests {
         assert!(
             m_latch < m_call,
             "unconditional backedge latch should stay before call detour"
+        );
+    }
+
+    #[test]
+    fn unrolled_loop_before_shared_scalar_tail_stays_in_forward_order() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("unrolled_tail", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let (unrolled_hdr, scalar_join, scalar_hdr, outer_latch) = {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let outer_hdr = fb.create_block();
+            let scalar_init = fb.create_block();
+            let unrolled_pre = fb.create_block();
+            let unrolled_hdr = fb.create_block();
+            let unrolled_exit = fb.create_block();
+            let scalar_join = fb.create_block();
+            let scalar_hdr = fb.create_block();
+            let outer_latch = fb.create_block();
+            let exit = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            let four = fb.const_int(TypeId::I64, 4);
+            fb.jump(outer_hdr);
+
+            fb.switch_to_block(outer_hdr);
+            let (oi_phi, oi) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (acc_phi, acc) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let big = fb.icmp(ICmpPred::Sgt, n, four);
+            // Put `scalar_init` first in terminator order so RPO visits it before `unrolled_pre`.
+            fb.branch(big, scalar_init, unrolled_pre);
+
+            fb.switch_to_block(scalar_init);
+            fb.jump(scalar_join);
+
+            fb.switch_to_block(unrolled_pre);
+            fb.jump(unrolled_hdr);
+
+            fb.switch_to_block(unrolled_hdr);
+            let (uk_phi, uk) = fb.phi(TypeId::I64, &[(unrolled_pre, z)]);
+            let (us_phi, us) = fb.phi(TypeId::I64, &[(unrolled_pre, acc)]);
+            let uk1 = fb.add(uk, four);
+            let us1 = fb.add(us, uk);
+            let u_more = fb.icmp(ICmpPred::Slt, uk1, n);
+            fb.add_phi_incoming(uk_phi, unrolled_hdr, uk1);
+            fb.add_phi_incoming(us_phi, unrolled_hdr, us1);
+            fb.branch(u_more, unrolled_hdr, unrolled_exit);
+
+            fb.switch_to_block(unrolled_exit);
+            fb.jump(scalar_join);
+
+            fb.switch_to_block(scalar_join);
+            let (_, sj_k) = fb.phi(TypeId::I64, &[(scalar_init, z), (unrolled_exit, uk1)]);
+            let (_, sj_s) = fb.phi(TypeId::I64, &[(scalar_init, acc), (unrolled_exit, us1)]);
+            fb.jump(scalar_hdr);
+
+            fb.switch_to_block(scalar_hdr);
+            let (sk_phi, sk) = fb.phi(TypeId::I64, &[(scalar_join, sj_k)]);
+            let (ss_phi, ss) = fb.phi(TypeId::I64, &[(scalar_join, sj_s)]);
+            let sk1 = fb.add(sk, one);
+            let ss1 = fb.add(ss, sk);
+            let s_more = fb.icmp(ICmpPred::Slt, sk1, n);
+            fb.add_phi_incoming(sk_phi, scalar_hdr, sk1);
+            fb.add_phi_incoming(ss_phi, scalar_hdr, ss1);
+            fb.branch(s_more, scalar_hdr, outer_latch);
+
+            fb.switch_to_block(outer_latch);
+            let oi1 = fb.add(oi, one);
+            let o_more = fb.icmp(ICmpPred::Slt, oi1, n);
+            fb.add_phi_incoming(oi_phi, outer_latch, oi1);
+            fb.add_phi_incoming(acc_phi, outer_latch, ss1);
+            fb.branch(o_more, outer_hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[ss1]);
+            fb.finish();
+            (unrolled_hdr, scalar_join, scalar_hdr, outer_latch)
+        };
+
+        let func = mb.module().defined_func(fid).unwrap();
+        let cfg = MachCfg::build(func).unwrap();
+        let m_unrolled = cfg.map_block(unrolled_hdr).unwrap();
+        let m_join = cfg.map_block(scalar_join).unwrap();
+        let m_scalar = cfg.map_block(scalar_hdr).unwrap();
+        let m_latch = cfg.map_block(outer_latch).unwrap();
+
+        assert!(
+            m_unrolled < m_join && m_join < m_scalar && m_scalar < m_latch,
+            "unrolled loop ({m_unrolled}) must precede shared scalar tail ({m_join} -> {m_scalar}) and outer latch ({m_latch})"
         );
     }
 }
