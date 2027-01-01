@@ -38,6 +38,8 @@ pub struct AssembledCode {
     pub relocs: Vec<Relocation>,
     pub align: u32,
     pub label_offsets: Vec<u32>,
+    /// Byte offset where executable instructions end (before any inline const pool / jump table).
+    pub code_end: u32,
 }
 
 /// PC-relative fixup referencing an externalized constant pool entry (`pool_idx`).
@@ -857,6 +859,8 @@ impl Assembler {
             }
         }
 
+        let code_end = code.len() as u32;
+
         // Map each constant pool label to its pool index when externalizing to `.rodata`.
         let mut const_pool_label_idx: Vec<Option<u32>> = vec![None; label_count];
         if external_const_pool {
@@ -969,6 +973,7 @@ impl Assembler {
                 relocs,
                 align,
                 label_offsets,
+                code_end,
             },
             const_pool: out_pool,
             const_pool_fixups,

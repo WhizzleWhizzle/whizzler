@@ -6,8 +6,10 @@ pub mod encode;
 pub(crate) mod encode_ext;
 pub(crate) mod encode_vex;
 pub mod isa_tables;
+pub mod peephole_mine;
 pub mod regs;
 pub mod table_emit;
+pub mod x64_decode;
 
 pub use asm::{AssembledCode, Assembler, ConstantPoolEntry, JumpTableDef};
 pub use encode::{

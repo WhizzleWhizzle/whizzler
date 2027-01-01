@@ -93,6 +93,8 @@ pub(crate) struct EmittedFunctionDetails {
     pub emitted: EmittedFunction,
     /// Resolved byte offset of each machine block `0..vcode.blocks.len()`.
     pub block_offsets: Vec<u32>,
+    /// Byte offset where executable instructions end (before any trailing inline jump table / pool).
+    pub code_end: u32,
     /// Resolved `(call_start, call_end, eh_state)` spans for Win64 MSVC SEH `IPtoStateMap`.
     pub invoke_spans: Vec<(u32, u32, i32)>,
     /// Externalized constant pool entries (populated when `EmitConfig::external_const_pool`).
@@ -1164,6 +1166,7 @@ pub(crate) fn emit_function_detailed(
             inst_offsets,
         },
         block_offsets,
+        code_end: assembled.code_end,
         invoke_spans,
         const_pool,
         const_pool_fixups,
