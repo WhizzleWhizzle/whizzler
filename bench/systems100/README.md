@@ -1,38 +1,42 @@
 # Systems 100
 
-**75 of 100 Rust workloads ran faster with Whizzler than with LLVM.**
+**78 of 100 Rust workloads ran faster with Whizzler than with LLVM.**
 We built the same [Cargo project](Cargo.toml) in release mode with each backend.
-The checksums matched in [all 900 comparisons](arm64-6ca45154.csv). Whizzler
+The checksums matched in [all 900 comparisons](arm64-ts1968.csv). Whizzler
 ran with LLVM fallback disabled.
 
 | Sum of workload medians | Rust + LLVM | Rust + Whizzler | Speedup | Time saved |
 | --- | ---: | ---: | ---: | ---: |
-| 100 workloads | 5.036 ms | **4.766 ms** | **1.057×** | 5.36% |
+| 100 workloads | 4.897 ms | **4.613 ms** | **1.062×** | 5.80% |
 
-Apple M4 Pro · macOS ARM64 · Rust 1.101.0 · Whizzler `6ca45154` · 2027-01-01
+Apple M4 Pro · macOS ARM64 · Rust 1.101.0 · Whizzler `TS-1968` working tree on `951db134` · 2027-01-01
 
-[All 100 workloads](#all-100-workloads) · [Run the suite](#run-from-the-repository-root) · [Measurement method](#what-is-measured) · [Results CSV](arm64-6ca45154.csv)
+Whizzler led on combined Tokio time in four of five seed groups.
+HTTP roundtrip ran 18.650 µs faster with Whizzler. The other nine together
+ran 7.809 µs slower with Whizzler.
+
+[All 100 workloads](#all-100-workloads) · [Run the suite](#run-from-the-repository-root) · [Measurement method](#what-is-measured) · [Results CSV](arm64-ts1968.csv)
 
 ## Results by category
 
-The geometric mean of the 100 workload speedups was **1.144×**.
+The geometric mean of the 100 workload speedups was **1.150×**.
 
 Each category sums ten workload medians. Speedup is LLVM time divided by
 Whizzler time. Values above 1× favor Whizzler.
 
 | Category | LLVM (µs) | Whizzler (µs) | Speedup | Whizzler wins |
 | --- | ---: | ---: | ---: | ---: |
-| [JSON parsing and serialization](src/json.rs) | 754.150 | **650.976** | 1.158× | 10/10 |
-| [HTTP headers and requests](src/http.rs) | 561.232 | **509.301** | 1.102× | 9/10 |
-| [Tokio, Hyper and async I/O](src/tokio.rs) | **917.984** | 926.100 | 0.991× | 4/10 |
-| [URLs, routing and addresses](src/url.rs) | 588.409 | **538.191** | 1.093× | 7/10 |
-| [CSV, TOML, XML, dates and UUIDs](src/formats.rs) | 586.392 | **585.776** | 1.001× | 5/10 |
-| [Protobuf and wire formats](src/wire.rs) | 119.451 | **93.207** | 1.282× | 10/10 |
-| [Compression and text codecs](src/codec.rs) | 256.375 | **244.025** | 1.051× | 6/10 |
-| [Log analysis and redaction](src/logs.rs) | **1,056.892** | 1,060.834 | 0.996× | 6/10 |
-| [Indexes, caches and joins](src/storage.rs) | 142.425 | **117.249** | 1.215× | 8/10 |
-| [Scheduling, rate limits and accounting](src/service.rs) | 52.292 | **39.966** | 1.308× | 10/10 |
-| **Total** | 5,035.601 | **4,765.625** | **1.057×** | **75/100** |
+| [JSON parsing and serialization](src/json.rs) | 743.858 | **643.559** | 1.156× | 10/10 |
+| [HTTP headers and requests](src/http.rs) | 543.983 | **492.208** | 1.105× | 10/10 |
+| [Tokio, Hyper and async I/O](src/tokio.rs) | 900.433 | **889.592** | 1.012× | 5/10 |
+| [URLs, routing and addresses](src/url.rs) | 561.075 | **506.491** | 1.108× | 9/10 |
+| [CSV, TOML, XML, dates and UUIDs](src/formats.rs) | **574.425** | 584.017 | 0.984× | 6/10 |
+| [Protobuf and wire formats](src/wire.rs) | 116.143 | **90.150** | 1.288× | 9/10 |
+| [Compression and text codecs](src/codec.rs) | 248.600 | **240.600** | 1.033× | 4/10 |
+| [Log analysis and redaction](src/logs.rs) | 1,011.400 | **1,006.034** | 1.005× | 6/10 |
+| [Indexes, caches and joins](src/storage.rs) | 147.766 | **120.767** | 1.224× | 9/10 |
+| [Scheduling, rate limits and accounting](src/service.rs) | 49.550 | **39.649** | 1.250× | 10/10 |
+| **Total** | 4,897.232 | **4,613.067** | **1.062×** | **78/100** |
 
 ## Run from the repository root
 
@@ -65,7 +69,7 @@ The first command checks **400** case/seed pairs. The second checks and times
 101 through 105 in each trial. Each group produces one combined checksum
 per workload.
 
-The [results CSV](arm64-6ca45154.csv) contains both sets of rows. Blank times
+The [results CSV](arm64-ts1968.csv) contains both sets of rows. Blank times
 mark verification-only rows.
 
 By default the runner collects [hardware counters](../../docs/runtime-hardware-counters.md)
@@ -113,8 +117,8 @@ validation and counter normalization.
 
 ## All 100 workloads
 
-Whizzler won all five seed groups on **60** workloads and LLVM won all five
-on **14**. The winner varied by seed group on the remaining **26**.
+Whizzler won all five seed groups on **66** workloads and LLVM won all five
+on **16**. Neither backend swept the remaining **18** workloads.
 Small differences can vary between runs.
 
 Bold marks the lower median time per seed. The last column counts the groups
@@ -122,103 +126,103 @@ where Whizzler was faster. Each workload links to its Rust source.
 
 | Workload | LLVM (µs) | Whizzler (µs) | Speedup | Groups won |
 | --- | ---: | ---: | ---: | ---: |
-| [`json_typed`](src/json.rs) | 69.808 | **59.175** | 1.180× | 5/5 |
-| [`json_pointer`](src/json.rs) | 175.700 | **142.575** | 1.232× | 5/5 |
-| [`json_projection`](src/json.rs) | 43.900 | **38.742** | 1.133× | 5/5 |
-| [`json_ndjson`](src/json.rs) | 50.367 | **48.375** | 1.041× | 5/5 |
-| [`json_raw_envelope`](src/json.rs) | 82.225 | **79.509** | 1.034× | 5/5 |
-| [`json_update`](src/json.rs) | 181.858 | **147.384** | 1.234× | 5/5 |
-| [`json_compact`](src/json.rs) | 33.700 | **25.508** | 1.321× | 5/5 |
-| [`json_line_writer`](src/json.rs) | 29.000 | **23.259** | 1.247× | 5/5 |
-| [`json_escapes`](src/json.rs) | 18.575 | **17.725** | 1.048× | 3/5 |
-| [`json_reject_bad_rows`](src/json.rs) | 69.016 | **68.725** | 1.004× | 3/5 |
-| [`http_request_head`](src/http.rs) | 17.925 | **17.650** | 1.016× | 4/5 |
-| [`http_response_head`](src/http.rs) | 22.075 | **17.858** | 1.236× | 5/5 |
-| [`http_incremental`](src/http.rs) | 46.850 | **45.308** | 1.034× | 4/5 |
-| [`http_proxy_headers`](src/http.rs) | **74.867** | 76.342 | 0.981× | 2/5 |
-| [`http_query`](src/http.rs) | 104.475 | **96.333** | 1.085× | 5/5 |
-| [`http_post_json`](src/http.rs) | 103.684 | **95.975** | 1.080× | 5/5 |
-| [`http_form`](src/http.rs) | 152.275 | **138.975** | 1.096× | 5/5 |
-| [`http_chunks`](src/http.rs) | 4.991 | **4.117** | 1.213× | 5/5 |
-| [`http_cookies`](src/http.rs) | 10.850 | **8.150** | 1.331× | 5/5 |
-| [`http_conditional_get`](src/http.rs) | 23.241 | **8.592** | 2.705× | 5/5 |
-| [`tokio_http_roundtrip`](src/tokio.rs) | 627.517 | **618.450** | 1.015× | 4/5 |
-| [`tokio_bounded_queue`](src/tokio.rs) | 17.383 | **17.208** | 1.010× | 3/5 |
-| [`tokio_actor_rpc`](src/tokio.rs) | 44.175 | **42.350** | 1.043× | 5/5 |
-| [`tokio_broadcast`](src/tokio.rs) | **22.408** | 23.533 | 0.952× | 0/5 |
-| [`tokio_config_watch`](src/tokio.rs) | **14.033** | 16.250 | 0.864× | 0/5 |
-| [`tokio_limited_tasks`](src/tokio.rs) | **88.692** | 97.434 | 0.910× | 0/5 |
-| [`tokio_shared_cache`](src/tokio.rs) | **12.650** | 14.300 | 0.885× | 0/5 |
-| [`tokio_framed_io`](src/tokio.rs) | **38.267** | 39.583 | 0.967× | 1/5 |
-| [`tokio_read_lines`](src/tokio.rs) | 21.916 | **21.833** | 1.004× | 4/5 |
-| [`tokio_fan_in`](src/tokio.rs) | **30.942** | 35.158 | 0.880× | 0/5 |
-| [`url_components`](src/url.rs) | 72.933 | **66.117** | 1.103× | 5/5 |
-| [`url_resolve`](src/url.rs) | 69.008 | **46.517** | 1.484× | 5/5 |
-| [`url_encode_form`](src/url.rs) | 57.300 | **54.867** | 1.044× | 4/5 |
-| [`url_decode_query`](src/url.rs) | 65.133 | **61.750** | 1.055× | 4/5 |
-| [`url_route_params`](src/url.rs) | 5.458 | **4.158** | 1.313× | 5/5 |
-| [`url_international_host`](src/url.rs) | **133.725** | 141.791 | 0.943× | 0/5 |
-| [`url_redirects`](src/url.rs) | 77.458 | **73.725** | 1.051× | 5/5 |
-| [`url_path_segments`](src/url.rs) | **46.967** | 48.267 | 0.973× | 2/5 |
-| [`url_subnet`](src/url.rs) | **8.625** | 8.700 | 0.991× | 1/5 |
-| [`url_socket_addr`](src/url.rs) | 51.800 | **32.300** | 1.604× | 5/5 |
-| [`formats_csv_typed`](src/formats.rs) | 64.300 | **57.700** | 1.114× | 5/5 |
-| [`formats_csv_write`](src/formats.rs) | 24.250 | **22.159** | 1.094× | 5/5 |
-| [`formats_csv_filter`](src/formats.rs) | 31.600 | **28.000** | 1.129× | 5/5 |
-| [`formats_toml_config`](src/formats.rs) | **104.542** | 112.550 | 0.929× | 0/5 |
-| [`formats_toml_patch`](src/formats.rs) | **225.142** | 227.408 | 0.990× | 1/5 |
-| [`formats_xml_read`](src/formats.rs) | **21.992** | 22.967 | 0.958× | 1/5 |
-| [`formats_xml_write`](src/formats.rs) | 44.133 | **40.225** | 1.097× | 5/5 |
-| [`formats_parse_time`](src/formats.rs) | **4.683** | 5.425 | 0.863× | 0/5 |
-| [`formats_format_time`](src/formats.rs) | **61.717** | 66.867 | 0.923× | 0/5 |
-| [`formats_uuid`](src/formats.rs) | 4.033 | **2.475** | 1.630× | 5/5 |
-| [`wire_protobuf_encode`](src/wire.rs) | 11.483 | **10.233** | 1.122× | 5/5 |
-| [`wire_protobuf_decode`](src/wire.rs) | 19.092 | **14.191** | 1.345× | 5/5 |
-| [`wire_protobuf_stream`](src/wire.rs) | 19.708 | **15.983** | 1.233× | 5/5 |
-| [`wire_frame_encode`](src/wire.rs) | 2.833 | **2.059** | 1.376× | 5/5 |
-| [`wire_frame_split`](src/wire.rs) | 17.792 | **15.383** | 1.157× | 5/5 |
-| [`wire_shared_slices`](src/wire.rs) | 10.067 | **10.050** | 1.002× | 2/5 |
-| [`wire_tagged_fields`](src/wire.rs) | 5.708 | **4.883** | 1.169× | 5/5 |
-| [`wire_redis_reply`](src/wire.rs) | 7.833 | **6.825** | 1.148× | 5/5 |
-| [`wire_dns_names`](src/wire.rs) | 19.275 | **10.033** | 1.921× | 5/5 |
-| [`wire_varints`](src/wire.rs) | 5.659 | **3.566** | 1.587× | 5/5 |
-| [`codec_gzip`](src/codec.rs) | **56.408** | 62.192 | 0.907× | 0/5 |
-| [`codec_gunzip`](src/codec.rs) | **67.434** | 71.675 | 0.941× | 0/5 |
-| [`codec_lz4`](src/codec.rs) | **25.183** | 26.417 | 0.953× | 1/5 |
-| [`codec_unlz4`](src/codec.rs) | 14.050 | **13.091** | 1.073× | 4/5 |
-| [`codec_base64`](src/codec.rs) | 15.092 | **14.925** | 1.011× | 2/5 |
-| [`codec_unbase64`](src/codec.rs) | 14.009 | **13.967** | 1.003× | 3/5 |
-| [`codec_url_token`](src/codec.rs) | 16.408 | **13.717** | 1.196× | 5/5 |
-| [`codec_hex`](src/codec.rs) | 3.075 | **1.683** | 1.827× | 5/5 |
-| [`codec_utf16`](src/codec.rs) | 28.242 | **9.092** | 3.106× | 5/5 |
-| [`codec_lossy_utf8`](src/codec.rs) | **16.475** | 17.267 | 0.954× | 2/5 |
-| [`logs_capture`](src/logs.rs) | **193.700** | 203.433 | 0.952× | 1/5 |
-| [`logs_redact`](src/logs.rs) | **491.708** | 510.333 | 0.964× | 2/5 |
-| [`logs_classify`](src/logs.rs) | 322.058 | **298.875** | 1.078× | 5/5 |
-| [`logs_line_scan`](src/logs.rs) | 5.475 | **4.733** | 1.157× | 5/5 |
-| [`logs_trace_context`](src/logs.rs) | 14.925 | **13.850** | 1.078× | 5/5 |
-| [`logs_group_errors`](src/logs.rs) | 5.492 | **5.450** | 1.008× | 3/5 |
-| [`logs_percentiles`](src/logs.rs) | **8.850** | 10.033 | 0.882× | 0/5 |
-| [`logs_slow_requests`](src/logs.rs) | 9.142 | **8.517** | 1.073× | 5/5 |
-| [`logs_sessionize`](src/logs.rs) | 2.125 | **1.867** | 1.139× | 5/5 |
-| [`logs_byte_search`](src/logs.rs) | **3.417** | 3.742 | 0.913× | 0/5 |
-| [`storage_range_scan`](src/storage.rs) | 15.133 | **13.667** | 1.107× | 5/5 |
-| [`storage_hash_join`](src/storage.rs) | 2.458 | **1.867** | 1.317× | 5/5 |
-| [`storage_ttl`](src/storage.rs) | 16.242 | **13.692** | 1.186× | 5/5 |
-| [`storage_lru`](src/storage.rs) | 6.675 | **6.283** | 1.062× | 5/5 |
-| [`storage_inverted_index`](src/storage.rs) | 59.342 | **44.408** | 1.336× | 5/5 |
-| [`storage_prefix`](src/storage.rs) | 21.692 | **16.566** | 1.309× | 5/5 |
-| [`storage_top_k`](src/storage.rs) | 5.075 | **4.517** | 1.124× | 5/5 |
-| [`storage_sorted_merge`](src/storage.rs) | **3.009** | 3.050 | 0.986× | 1/5 |
-| [`storage_latest_version`](src/storage.rs) | 11.008 | **10.583** | 1.040× | 4/5 |
-| [`storage_bitmap`](src/storage.rs) | **1.792** | 2.617 | 0.685× | 0/5 |
-| [`service_deadlines`](src/service.rs) | 11.200 | **10.367** | 1.080× | 5/5 |
-| [`service_token_bucket`](src/service.rs) | 2.508 | **1.583** | 1.584× | 5/5 |
-| [`service_retry`](src/service.rs) | 4.533 | **2.775** | 1.634× | 5/5 |
-| [`service_sliding_window`](src/service.rs) | 5.516 | **3.600** | 1.532× | 5/5 |
-| [`service_circuit_breaker`](src/service.rs) | 3.908 | **1.884** | 2.075× | 5/5 |
-| [`service_load_balance`](src/service.rs) | 6.825 | **4.325** | 1.578× | 5/5 |
-| [`service_shard_lookup`](src/service.rs) | 12.300 | **11.117** | 1.106× | 5/5 |
-| [`service_quota`](src/service.rs) | 2.425 | **1.692** | 1.434× | 5/5 |
-| [`service_invoice`](src/service.rs) | 1.067 | **0.942** | 1.133× | 5/5 |
-| [`service_inventory`](src/service.rs) | 2.008 | **1.683** | 1.193× | 5/5 |
+| [`json_typed`](src/json.rs) | 69.342 | **60.384** | 1.148× | 5/5 |
+| [`json_pointer`](src/json.rs) | 173.692 | **139.083** | 1.249× | 5/5 |
+| [`json_projection`](src/json.rs) | 44.258 | **39.517** | 1.120× | 5/5 |
+| [`json_ndjson`](src/json.rs) | 49.542 | **48.267** | 1.026× | 5/5 |
+| [`json_raw_envelope`](src/json.rs) | 82.375 | **80.658** | 1.021× | 5/5 |
+| [`json_update`](src/json.rs) | 178.425 | **144.333** | 1.236× | 5/5 |
+| [`json_compact`](src/json.rs) | 31.059 | **24.975** | 1.244× | 5/5 |
+| [`json_line_writer`](src/json.rs) | 28.767 | **23.484** | 1.225× | 5/5 |
+| [`json_escapes`](src/json.rs) | 18.642 | **17.467** | 1.067× | 5/5 |
+| [`json_reject_bad_rows`](src/json.rs) | 67.758 | **65.392** | 1.036× | 5/5 |
+| [`http_request_head`](src/http.rs) | 18.083 | **16.900** | 1.070× | 5/5 |
+| [`http_response_head`](src/http.rs) | 21.183 | **17.042** | 1.243× | 5/5 |
+| [`http_incremental`](src/http.rs) | 44.442 | **43.550** | 1.020× | 5/5 |
+| [`http_proxy_headers`](src/http.rs) | 71.991 | **70.942** | 1.015× | 4/5 |
+| [`http_query`](src/http.rs) | 102.375 | **95.125** | 1.076× | 5/5 |
+| [`http_post_json`](src/http.rs) | 99.575 | **94.917** | 1.049× | 4/5 |
+| [`http_form`](src/http.rs) | 148.866 | **133.467** | 1.115× | 5/5 |
+| [`http_chunks`](src/http.rs) | 4.900 | **3.967** | 1.235× | 5/5 |
+| [`http_cookies`](src/http.rs) | 10.684 | **8.100** | 1.319× | 5/5 |
+| [`http_conditional_get`](src/http.rs) | 21.883 | **8.200** | 2.669× | 5/5 |
+| [`tokio_http_roundtrip`](src/tokio.rs) | 606.375 | **587.725** | 1.032× | 5/5 |
+| [`tokio_bounded_queue`](src/tokio.rs) | 17.767 | **17.383** | 1.022× | 5/5 |
+| [`tokio_actor_rpc`](src/tokio.rs) | 44.617 | **44.608** | 1.000× | 2/5 |
+| [`tokio_broadcast`](src/tokio.rs) | **23.525** | 24.566 | 0.958× | 0/5 |
+| [`tokio_config_watch`](src/tokio.rs) | **14.508** | 15.825 | 0.917× | 0/5 |
+| [`tokio_limited_tasks`](src/tokio.rs) | **86.391** | 92.791 | 0.931× | 0/5 |
+| [`tokio_shared_cache`](src/tokio.rs) | **13.500** | 13.842 | 0.975× | 0/5 |
+| [`tokio_framed_io`](src/tokio.rs) | 38.900 | **38.450** | 1.012× | 4/5 |
+| [`tokio_read_lines`](src/tokio.rs) | 23.867 | **21.484** | 1.111× | 5/5 |
+| [`tokio_fan_in`](src/tokio.rs) | **30.983** | 32.917 | 0.941× | 0/5 |
+| [`url_components`](src/url.rs) | 68.608 | **63.000** | 1.089× | 5/5 |
+| [`url_resolve`](src/url.rs) | 64.892 | **42.500** | 1.527× | 5/5 |
+| [`url_encode_form`](src/url.rs) | 53.600 | **50.908** | 1.053× | 5/5 |
+| [`url_decode_query`](src/url.rs) | 61.567 | **56.516** | 1.089× | 5/5 |
+| [`url_route_params`](src/url.rs) | 5.150 | **4.175** | 1.233× | 5/5 |
+| [`url_international_host`](src/url.rs) | **127.642** | 132.117 | 0.966× | 1/5 |
+| [`url_redirects`](src/url.rs) | 75.367 | **71.583** | 1.053× | 5/5 |
+| [`url_path_segments`](src/url.rs) | 45.692 | **45.583** | 1.002× | 2/5 |
+| [`url_subnet`](src/url.rs) | 8.475 | **8.383** | 1.011× | 4/5 |
+| [`url_socket_addr`](src/url.rs) | 50.083 | **31.725** | 1.579× | 5/5 |
+| [`formats_csv_typed`](src/formats.rs) | 64.242 | **55.033** | 1.167× | 5/5 |
+| [`formats_csv_write`](src/formats.rs) | 22.675 | **22.558** | 1.005× | 3/5 |
+| [`formats_csv_filter`](src/formats.rs) | 31.542 | **27.084** | 1.165× | 5/5 |
+| [`formats_toml_config`](src/formats.rs) | **103.758** | 121.233 | 0.856× | 0/5 |
+| [`formats_toml_patch`](src/formats.rs) | **218.100** | 226.025 | 0.965× | 0/5 |
+| [`formats_xml_read`](src/formats.rs) | 24.283 | **22.417** | 1.083× | 5/5 |
+| [`formats_xml_write`](src/formats.rs) | 42.542 | **39.616** | 1.074× | 5/5 |
+| [`formats_parse_time`](src/formats.rs) | **4.292** | 4.950 | 0.867× | 0/5 |
+| [`formats_format_time`](src/formats.rs) | **59.192** | 62.634 | 0.945× | 0/5 |
+| [`formats_uuid`](src/formats.rs) | 3.800 | **2.467** | 1.541× | 5/5 |
+| [`wire_protobuf_encode`](src/wire.rs) | 11.333 | **9.492** | 1.194× | 5/5 |
+| [`wire_protobuf_decode`](src/wire.rs) | 17.600 | **13.909** | 1.265× | 5/5 |
+| [`wire_protobuf_stream`](src/wire.rs) | 18.600 | **15.200** | 1.224× | 5/5 |
+| [`wire_frame_encode`](src/wire.rs) | 2.675 | **1.617** | 1.655× | 5/5 |
+| [`wire_frame_split`](src/wire.rs) | 16.883 | **14.492** | 1.165× | 5/5 |
+| [`wire_shared_slices`](src/wire.rs) | **9.775** | 10.025 | 0.975× | 0/5 |
+| [`wire_tagged_fields`](src/wire.rs) | 5.825 | **4.850** | 1.201× | 5/5 |
+| [`wire_redis_reply`](src/wire.rs) | 7.917 | **7.225** | 1.096× | 5/5 |
+| [`wire_dns_names`](src/wire.rs) | 19.459 | **9.767** | 1.992× | 5/5 |
+| [`wire_varints`](src/wire.rs) | 6.075 | **3.575** | 1.699× | 5/5 |
+| [`codec_gzip`](src/codec.rs) | **56.392** | 64.842 | 0.870× | 0/5 |
+| [`codec_gunzip`](src/codec.rs) | **63.250** | 68.575 | 0.922× | 0/5 |
+| [`codec_lz4`](src/codec.rs) | **21.908** | 24.208 | 0.905× | 0/5 |
+| [`codec_unlz4`](src/codec.rs) | **13.092** | 13.125 | 0.998× | 2/5 |
+| [`codec_base64`](src/codec.rs) | **14.950** | 14.958 | 0.999× | 3/5 |
+| [`codec_unbase64`](src/codec.rs) | 13.542 | **13.408** | 1.010× | 4/5 |
+| [`codec_url_token`](src/codec.rs) | 17.367 | **13.725** | 1.265× | 5/5 |
+| [`codec_hex`](src/codec.rs) | 2.983 | **1.617** | 1.845× | 5/5 |
+| [`codec_utf16`](src/codec.rs) | 28.534 | **9.258** | 3.082× | 5/5 |
+| [`codec_lossy_utf8`](src/codec.rs) | **16.583** | 16.883 | 0.982× | 1/5 |
+| [`logs_capture`](src/logs.rs) | **183.208** | 196.075 | 0.934× | 0/5 |
+| [`logs_redact`](src/logs.rs) | **475.142** | 482.850 | 0.984× | 2/5 |
+| [`logs_classify`](src/logs.rs) | 304.617 | **282.592** | 1.078× | 5/5 |
+| [`logs_line_scan`](src/logs.rs) | 5.275 | **4.342** | 1.215× | 5/5 |
+| [`logs_trace_context`](src/logs.rs) | 14.692 | **12.659** | 1.161× | 5/5 |
+| [`logs_group_errors`](src/logs.rs) | 4.759 | **4.758** | 1.000× | 3/5 |
+| [`logs_percentiles`](src/logs.rs) | **8.083** | 8.991 | 0.899× | 0/5 |
+| [`logs_slow_requests`](src/logs.rs) | 9.716 | **8.100** | 1.200× | 5/5 |
+| [`logs_sessionize`](src/logs.rs) | 2.217 | **1.833** | 1.209× | 5/5 |
+| [`logs_byte_search`](src/logs.rs) | **3.692** | 3.834 | 0.963× | 1/5 |
+| [`storage_range_scan`](src/storage.rs) | 15.133 | **13.759** | 1.100× | 5/5 |
+| [`storage_hash_join`](src/storage.rs) | 2.717 | **2.275** | 1.194× | 5/5 |
+| [`storage_ttl`](src/storage.rs) | 16.867 | **14.558** | 1.159× | 5/5 |
+| [`storage_lru`](src/storage.rs) | 7.108 | **6.683** | 1.064× | 4/5 |
+| [`storage_inverted_index`](src/storage.rs) | 61.475 | **44.758** | 1.373× | 5/5 |
+| [`storage_prefix`](src/storage.rs) | 23.125 | **17.608** | 1.313× | 5/5 |
+| [`storage_top_k`](src/storage.rs) | 5.283 | **4.475** | 1.181× | 5/5 |
+| [`storage_sorted_merge`](src/storage.rs) | 3.108 | **2.925** | 1.063× | 5/5 |
+| [`storage_latest_version`](src/storage.rs) | 11.250 | **11.192** | 1.005× | 3/5 |
+| [`storage_bitmap`](src/storage.rs) | **1.700** | 2.534 | 0.671× | 0/5 |
+| [`service_deadlines`](src/service.rs) | 10.742 | **10.058** | 1.068× | 4/5 |
+| [`service_token_bucket`](src/service.rs) | 2.316 | **1.500** | 1.544× | 5/5 |
+| [`service_retry`](src/service.rs) | 4.242 | **2.666** | 1.591× | 5/5 |
+| [`service_sliding_window`](src/service.rs) | 5.608 | **3.917** | 1.432× | 5/5 |
+| [`service_circuit_breaker`](src/service.rs) | 3.533 | **1.725** | 2.048× | 5/5 |
+| [`service_load_balance`](src/service.rs) | 5.917 | **4.234** | 1.398× | 5/5 |
+| [`service_shard_lookup`](src/service.rs) | 11.775 | **11.250** | 1.047× | 5/5 |
+| [`service_quota`](src/service.rs) | 2.325 | **1.608** | 1.446× | 5/5 |
+| [`service_invoice`](src/service.rs) | 1.192 | **0.983** | 1.212× | 5/5 |
+| [`service_inventory`](src/service.rs) | 1.900 | **1.708** | 1.112× | 5/5 |

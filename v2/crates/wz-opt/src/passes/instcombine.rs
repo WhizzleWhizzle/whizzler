@@ -20,6 +20,8 @@ use crate::pipeline::{
 mod mul_fold;
 #[path = "instcombine_pack_fold.rs"]
 mod pack_fold;
+#[path = "instcombine_phi_select.rs"]
+mod phi_select;
 #[path = "instcombine_sub_fold.rs"]
 mod sub_fold;
 
@@ -2728,7 +2730,7 @@ fn try_combine_inst(
                     }
                 }
             }
-            if let Some(act) = sub_fold::fold_sub_identities(func, res_ty, bits, a, b) {
+            if let Some(act) = sub_fold::fold(func, inst.flags, res_ty, bits, a, b) {
                 return Some(act);
             }
             // `ptrtoint(ptr_offset(base, off)) - ptrtoint(base) -> off` (slice `end - start`
@@ -4117,16 +4119,13 @@ fn try_combine_inst(
             })
         }
         Opcode::Select if ops.len() >= 3 => {
-            let cond = ValueId::new(ops[0]);
-            let t_val = ValueId::new(ops[1]);
-            let f_val = ValueId::new(ops[2]);
+            let [cond, t_val, f_val] = [ops[0], ops[1], ops[2]].map(ValueId::new);
             if t_val == f_val || (res_ty == TypeId::I1 && are_equiv_i1(func, t_val, f_val)) {
                 return Some(Action::ReplaceWithValue(t_val));
             }
-            if let Some((c, _)) = const_int_of(func, cond) {
-                return Some(Action::ReplaceWithValue(if c != 0 { t_val } else { f_val }));
+            if let Some(v) = phi_select::fold(func, iid, cond, t_val, f_val) {
+                return Some(Action::ReplaceWithValue(v));
             }
-            // Known-bits constant boolean condition.
             let (cz, co) = kb.get(func, cond, 1);
             if (co & 1) != 0 {
                 return Some(Action::ReplaceWithValue(t_val));

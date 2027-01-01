@@ -2,8 +2,8 @@
 //!
 //! Value representation:
 //! - `i1..=i64`, `ptr`: one 64-bit GPR vreg, **canonically zero-extended** from the
-//!   value's width (every producer masks; consumers rely on it, e.g. unsigned
-//!   compares, `udiv`, zero-extension casts and narrow stores are free).
+//!   value's width unless all uses ignore the upper bits, as for a boolean
+//!   call result used only by a bit-test branch.
 //! - `i128`: two GPR vregs (low, high).
 //! - `f32`/`f64`: one vector-class vreg holding the scalar in its low bits.
 //! - pairs `(T0, T1)`: the parts of `T0` followed by those of `T1`.
@@ -3869,7 +3869,7 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                     self.emit(MKind::FixedDefs, o);
-                    let canon = self.canon_call_results(&results, &ret_tys, &ret_exts)?;
+                    let canon = self.call_results_for_use(result, &results, &ret_tys, &ret_exts)?;
                     if let Some(r) = result {
                         self.set(r, canon);
                     }

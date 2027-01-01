@@ -60,11 +60,27 @@ impl FunctionPass for ReassocPass {
         // nor any 2-deep same-block associative chain; avoid computing/cloning CfgInfo & LoopForest.
         let mut has_or = false;
         let mut has_assoc_chain = false;
-        'scan: for bi in 0..func.blocks.len() {
+        let mut has_mul = false;
+        let mut masked = Vec::new();
+        for bi in 0..func.blocks.len() {
             let bb = BlockId::from_usize(bi);
             for iid in func.block_insts(bb) {
                 let inst = &func.insts[iid.index()];
                 let op = inst.op;
+                has_mul |= op == Opcode::Mul;
+                if op == Opcode::And
+                    && inst.flags == InstFlags::NONE
+                    && func.value_type(inst.result) == Some(TypeId::I64)
+                    && let &[a, b] = func.inst_raw_operands(inst)
+                {
+                    for (v, mask) in [(a, b), (b, a)] {
+                        if const_int_of(func, ValueId::new(mask))
+                            .is_some_and(|(c, _)| c <= LOW_16)
+                        {
+                            masked.push(ValueId::new(v));
+                        }
+                    }
+                }
                 if op == Opcode::Or
                     && inst.result.is_valid()
                     && func
@@ -101,21 +117,13 @@ impl FunctionPass for ReassocPass {
                         }
                     }
                 }
-                if has_or && has_assoc_chain {
-                    break 'scan;
-                }
             }
         }
+        let mut changed = has_mul && !masked.is_empty() && narrow_masked_constants(func, masked);
         if !has_or && !has_assoc_chain {
-            return Ok(PreservedAnalyses::ALL);
+            return Ok(if changed { PreservedAnalyses::CFG_ONLY } else { PreservedAnalyses::ALL });
         }
-
         let cfg_info = analyses.cfg(func).clone();
-        if cfg_info.rpo().is_empty() {
-            return Ok(PreservedAnalyses::ALL);
-        }
-
-        let mut changed = false;
 
         // Run Disjoint-OR-to-Add first so newly created `Add` ops feed into Huffman reassociation.
         let or_changed = has_or && run_disjoint_or_to_add(func, &cfg_info);
@@ -140,6 +148,105 @@ impl FunctionPass for ReassocPass {
             Ok(PreservedAnalyses::ALL)
         }
     }
+}
+
+// A single 16-bit immediate suffices even for sparse masks. Keep the entire
+// low halfword because carries can feed any bit below the highest set bit.
+const LOW_16: u128 = u16::MAX as u128;
+
+fn narrow_masked_constants(func: &mut Function, mut work: Vec<ValueId>) -> bool {
+    use crate::passes::util::for_each_inst_value_use;
+
+    // Count edges from masks and modular operations, expanding each def only
+    // once. A phi backedge still counts even when its def was already visited.
+    let mut local = rustc_hash::FxHashMap::default();
+    let mut constants = Vec::new();
+    while let Some(v) = work.pop() {
+        let Some(meta) = func.value_meta(v) else {
+            continue;
+        };
+        if meta.flags.contains(ValueFlags::IS_PARAM) || meta.flags.contains(ValueFlags::NON_NULL) {
+            continue;
+        }
+        let Some(inst) = func.insts.get(meta.def as usize) else {
+            continue;
+        };
+        if inst.flags != InstFlags::NONE
+            || !matches!(
+                inst.op,
+                Opcode::Phi | Opcode::Xor | Opcode::Mul | Opcode::ConstInt
+            )
+        {
+            continue;
+        }
+        let count = local.entry(v).or_insert(0u32);
+        *count += 1;
+        if *count != 1 {
+            continue;
+        }
+        if inst.op == Opcode::ConstInt {
+            let Some((c, _)) = const_int_of(func, v) else {
+                continue;
+            };
+            // Avoid turning an encodable XOR into a register operation.
+            // Logical immediates repeat a pattern or have one circular run.
+            let word = c as u64;
+            if c > LOW_16
+                && c < u128::from(u64::MAX) - LOW_16
+                && word.rotate_left(32) != word
+                && (word ^ word.rotate_left(1)).count_ones() > 2
+            {
+                constants.push((v, c & LOW_16));
+            }
+        } else {
+            for_each_inst_value_use(func, inst, |u| work.push(u));
+        }
+    }
+    if constants.is_empty() {
+        return false;
+    }
+
+    // An outside user may observe high bits. Propagate that demand backwards
+    // through the entire cycle before changing any shared constant.
+    let uses = value_use_counts(func);
+    for (&v, &count) in &local {
+        if count != uses[v.index()] {
+            work.push(v);
+        }
+    }
+    while let Some(v) = work.pop() {
+        if local.remove(&v).is_some() {
+            let inst = &func.insts[func.values[v.index()].def as usize];
+            for_each_inst_value_use(func, inst, |u| work.push(u));
+        }
+    }
+
+    for (v, bits) in constants {
+        if local.contains_key(&v) {
+            let id = InstId::new(func.values[v.index()].def);
+            rewrite_inst_to_const(func, id, FoldConst::Int { bits, width: 64 });
+            work.push(v);
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    if func.value_ranges.iter().any(|(v, _)| local.contains_key(v)) {
+        // Independent masked inputs can still supply known bits to later rewrites.
+        let mut users = rustc_hash::FxHashMap::<_, Vec<_>>::default();
+        for &v in local.keys() {
+            let inst = &func.insts[func.values[v.index()].def as usize];
+            for_each_inst_value_use(func, inst, |u| users.entry(u).or_default().push(v));
+        }
+        let mut affected = FxHashSet::default();
+        while let Some(v) = work.pop() {
+            if affected.insert(v) && let Some(next) = users.remove(&v) {
+                work.extend(next);
+            }
+        }
+        func.value_ranges.retain(|(v, _)| !affected.contains(v));
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1251,116 @@ mod tests {
 
     use super::*;
     use crate::fuzz::diff_check_pass;
+
+    #[test]
+    fn narrowing_preserves_independent_masked_range() {
+        let t = TypeId::I64;
+        let wrap = InstFlags::NONE;
+        let mut mb = ModuleBuilder::new(TargetSpec::host());
+        let id = mb.declare_function("ranges", vec![t], vec![t, t], CallingConv::Rust);
+        let (u, factor, tagged);
+        {
+            let mut fb = mb.build_function(id);
+            let entry = fb.create_block();
+            fb.switch_to_block(entry);
+            let x = fb.param(0);
+            let high = fb.const_int(t, u128::from(!15u64));
+            let y = fb.binop(Opcode::And, wrap, x, high);
+            u = fb.binop(Opcode::Xor, wrap, x, y);
+            fb.set_value_range(u, ValueRange { lo: 0, hi: 15 });
+            let mask = fb.const_int(t, 255);
+            let low = fb.binop(Opcode::And, wrap, u, mask);
+            let bit = fb.const_int(t, 16);
+            tagged = fb.binop(Opcode::Or, wrap, low, bit);
+            factor = fb.const_int(t, 0x1000_0003);
+            let product = fb.binop(Opcode::Mul, wrap, x, factor);
+            let out = fb.binop(Opcode::And, wrap, product, mask);
+            fb.ret(&[tagged, out]);
+            fb.finish();
+        }
+        let after = diff_check_pass(
+            &mb.finish(),
+            &ReassocPass,
+            id,
+            &[InterpValue::i64(17)],
+            default_cfg(),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f = after.defined_func(id).unwrap();
+        assert_eq!(const_int_of(f, factor), Some((3, 64)));
+        assert!(f.value_range(u).is_some());
+        assert_eq!(f.insts[f.value_meta(tagged).unwrap().def as usize].op, Opcode::Add);
+    }
+
+    #[test]
+    fn masked_product_cycle_requires_all_uses_and_modular_ops() {
+        let t = TypeId::I64;
+        let wrap = InstFlags::NONE;
+        let seed = 0x1234_5678u128;
+        let factor = 0x1000_0003u128;
+        for (flags, escape, mask, fold) in [
+            (wrap, false, 0x8011, true),
+            (wrap, true, 0x8011, false),
+            (InstFlags::NUW, false, 0x8011, false),
+            (wrap, false, 0x1_0001, false),
+        ] {
+            let mut mb = ModuleBuilder::new(TargetSpec::host());
+            let results = if escape { vec![t, t] } else { vec![t] };
+            let id = mb.declare_function("cycle", vec![t], results, CallingConv::Rust);
+            let (a, b);
+            {
+                let mut fb = mb.build_function(id);
+                let entry = fb.create_block();
+                let body = fb.create_block();
+                let exit = fb.create_block();
+                fb.switch_to_block(entry);
+                let x = fb.param(0);
+                a = fb.const_int(t, seed);
+                b = fb.const_int(t, factor);
+                fb.set_value_range(a, ValueRange { lo: seed, hi: seed });
+                let bits = fb.const_int(t, mask);
+                let zero = fb.const_int(t, 0);
+                let one = fb.const_int(t, 1);
+                let start = fb.binop(Opcode::Xor, wrap, a, x);
+                let init = fb.binop(Opcode::Mul, flags, start, b);
+                fb.jump(body);
+                fb.switch_to_block(body);
+                let (iv, i) = fb.phi(t, &[(entry, zero)]);
+                let (phi, state) = fb.phi(t, &[(entry, init)]);
+                let mixed = fb.binop(Opcode::Xor, wrap, state, x);
+                let step = fb.binop(Opcode::Mul, wrap, mixed, b);
+                let next = fb.add(i, one);
+                fb.add_phi_incoming(iv, body, next);
+                fb.add_phi_incoming(phi, body, step);
+                let again = fb.icmp(ICmpPred::Ult, next, x);
+                fb.branch(again, body, exit);
+                fb.switch_to_block(exit);
+                let out = fb.binop(Opcode::And, wrap, bits, state);
+                if escape {
+                    fb.ret(&[out, mixed]);
+                } else {
+                    fb.ret(&[out]);
+                }
+                fb.finish();
+            }
+            let after = diff_check_pass(
+                &mb.finish(),
+                &ReassocPass,
+                id,
+                &[InterpValue::i64(4)],
+                default_cfg(),
+                InterpConfig::default(),
+            )
+            .unwrap();
+            let f = after.defined_func(id).unwrap();
+            for (v, c) in [(a, seed), (b, factor)] {
+                let expected = if fold { c & 0xffff } else { c };
+                assert_eq!(const_int_of(f, v), Some((expected, 64)));
+            }
+            assert_eq!(f.value_range(a).is_none(), fold);
+        }
+    }
 
     fn default_cfg() -> OptPipelineConfig {
         let mut cfg = OptPipelineConfig::for_level(OptLevel::Default, TargetSpec::host());

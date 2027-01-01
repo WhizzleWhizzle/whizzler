@@ -1060,7 +1060,7 @@ fn split_phi_pred_into_two(
     }
 }
 
-/// Zero-allocation check whether `val` is used by any non-`Load` instruction inside `loop_blocks`.
+/// Checks whether `val` has any use other than a direct plain or atomic load in the loop.
 pub(super) fn has_non_load_use_in_loop(
     func: &Function,
     loop_blocks: &[BlockId],
@@ -1069,7 +1069,7 @@ pub(super) fn has_non_load_use_in_loop(
     for &b in loop_blocks {
         for iid in func.block_insts(b) {
             let inst = &func.insts[iid.index()];
-            if inst.op == Opcode::Load {
+            if matches!(inst.op, Opcode::Load | Opcode::AtomicLoad) {
                 continue;
             }
             let mut found = false;
@@ -1431,6 +1431,9 @@ fn sink_single_succ_branch_loads(
     }
     changed
 }
+
+#[cfg(test)]
+mod atomic_addr_tests;
 
 #[cfg(test)]
 mod tests {

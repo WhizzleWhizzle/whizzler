@@ -6,11 +6,10 @@
 //!    SSA value for `(ptr, size, ty)` (e.g. a store in one branch and a load in another),
 //!    inserts a `Phi` at the merge block and removes the redundant load without inserting
 //!    any new loads.
-//! 2. **Partial redundancy (Load PRE)**: when `>= 1` predecessor provides the value and
-//!    `1..=2` missing predecessors are non-critical `Jump` edges (either cold / calling a
-//!    cold callee, or fewer than the available predecessors), hoists a trap-safe `Load`
-//!    into each missing predecessor, merges all incoming values with a `Phi` at the merge
-//!    block, and eliminates the hot-path load (and any store-to-load forwarding stall).
+//! 2. **Partial redundancy (Load PRE)**: when some predecessors provide the value,
+//!    issue the load only on the missing paths and merge the results with a `Phi`.
+//!    A jump can take the load directly. A cold branch or a state dispatch may
+//!    need a separate block so the load runs only on the edge to the merge.
 
 use rustc_hash::FxHashMap;
 use wz_ir::{
@@ -280,12 +279,14 @@ fn insert_phi_at_top(
     vid
 }
 
-/// Splits a cold conditional `Branch` edge `mp -> bb` into `mp -> split_bb -> bb`,
+/// Splits a conditional edge `mp -> bb` into `mp -> split_bb -> bb`,
 /// rewriting `mp`'s branch target and all existing `Phi` incoming labels in `bb`.
-fn split_cold_branch_edge(func: &mut Function, mp: BlockId, bb: BlockId) -> BlockId {
+fn split_load_edge(func: &mut Function, mp: BlockId, bb: BlockId) -> BlockId {
     let split_bb = func.create_block();
     func.blocks[split_bb.index()].region = func.blocks[mp.index()].region;
-    func.blocks[split_bb.index()].cold = true;
+    let term_iid = func.blocks[mp.index()].last_inst;
+    let switch = func.insts[term_iid.index()].op == Opcode::Switch;
+    func.blocks[split_bb.index()].cold = !switch || func.blocks[mp.index()].cold;
     let (j_start, j_len) = func.push_operands(&[bb.raw()]);
     func.append_inst(
         split_bb,
@@ -298,10 +299,10 @@ fn split_cold_branch_edge(func: &mut Function, mp: BlockId, bb: BlockId) -> Bloc
             aux: 0,
         },
     );
-    // Patch `mp`'s Branch terminator target `bb -> split_bb`.
-    let term_iid = func.blocks[mp.index()].last_inst;
+    // The default target of a switch is stored in operand 1. A case
+    // sharing that target would also require rewriting the case table.
     let mut term_ops = func.inst_raw_operands(&func.insts[term_iid.index()]).to_vec();
-    if term_ops.len() >= 3 {
+    if switch || term_ops.len() >= 3 {
         if term_ops[1] == bb.raw() {
             term_ops[1] = split_bb.raw();
         } else if term_ops[2] == bb.raw() {
@@ -336,14 +337,31 @@ fn split_cold_branch_edge(func: &mut Function, mp: BlockId, bb: BlockId) -> Bloc
     split_bb
 }
 
+// A state dispatch can join an initialization path that has just written
+// the fields. Split only the default edge, never speculate a load on a
+// different state, and require distinct cold exits to bound code growth.
+fn dispatch_default(func: &Function, mp: BlockId, bb: BlockId) -> bool {
+    let term = &func.insts[func.blocks[mp.index()].last_inst.index()];
+    if term.op != Opcode::Switch || func.inst_raw_operands(term).get(1) != Some(&bb.raw()) {
+        return false;
+    }
+    let cases = &func.aux_switches[term.aux as usize].cases;
+    if !(2..=8).contains(&cases.len()) || cases.iter().any(|&(_, dst)| dst == bb) {
+        return false;
+    }
+    let mut cold = cases.iter().map(|&(_, dst)| dst).filter(|b| func.blocks[b.index()].cold);
+    cold.next().is_some_and(|first| cold.any(|dst| dst != first))
+}
+
 /// Checks whether a missing predecessor `mp -> bb` can accept hoisted loads either
-/// directly (non-critical `Jump`) or by splitting a cold conditional `Branch` edge.
+/// directly or by splitting a cold branch or the unique default edge of a switch.
 fn missing_pred_hoist_kind(
     func: &Function,
     module: Option<&Module>,
     cfg_info: &CfgInfo,
     mp: BlockId,
     bb: BlockId,
+    flag_edge: bool,
     branches_to_fold: &[(BlockId, InstId, BlockId, BlockId)],
 ) -> Option<bool> {
     let last = func.blocks[mp.index()].last_inst;
@@ -354,8 +372,11 @@ fn missing_pred_hoist_kind(
     if term.op == Opcode::Jump && cfg_info.succs(mp) == [bb] {
         return Some(false); // direct insert before Jump
     }
+    if dispatch_default(func, mp, bb) {
+        return Some(true);
+    }
     if term.op == Opcode::Branch
-        && is_pred_cold_or_cold_call(func, module, mp)
+        && (flag_edge || is_pred_cold_or_cold_call(func, module, mp))
         && !branches_to_fold.iter().any(|&(b, _, _, _)| b == mp)
     {
         let ops = func.inst_raw_operands(&term);
@@ -572,8 +593,7 @@ pub(crate) fn try_merge_load_pre(
         return Vec::new();
     }
 
-    // Track lazily split cold Branch edges `(orig_mp -> split_bb)` so multiple hoisted
-    // loads into the same cold edge share one split block (and pair into `ldp`!).
+    // Share the split block between loads moved to the same edge.
     let mut split_map: FxHashMap<BlockId, BlockId> = FxHashMap::default();
     let mut saw_remaining_trapping = false;
     let mut seeded: Vec<MemEntry> = Vec::new();
@@ -596,12 +616,27 @@ pub(crate) fn try_merge_load_pre(
         let mut avail_const_mem: Vec<Option<MemConst>> = Vec::with_capacity(preds.len());
         let mut missing: Vec<BlockId> = Vec::new();
         let mut saw_memset_const = false;
+        let mut direct_ptrs = !from_succ && res_ty == TypeId::PTR;
         for &p in preds {
             let mut found_val: Option<(ValueId, Option<MemConst>)> = None;
             if let Some(entries) = mem_states[p.index()].as_deref() {
                 for entry in entries.iter().rev() {
+                    // Scalarization often stores a pointer via a pointer-sized
+                    // integer. Recover only the original pointer of a lossless cast.
+                    let stored_ptr = if res_ty == TypeId::PTR && entry.size == size_u64
+                        && entry.ty.int_bits() == Some((size_u64 * 8) as u8)
+                        && entry.val.is_valid()
+                    {
+                        func.value_meta(entry.val)
+                            .filter(|m| !m.flags.contains(ValueFlags::IS_PARAM))
+                            .and_then(|m| func.insts.get(m.def as usize))
+                            .filter(|i| i.op == Opcode::PtrToInt)
+                            .map(|i| ValueId::new(func.inst_raw_operands(i)[0]))
+                    } else {
+                        None
+                    };
                     if entry.size == size_u64
-                        && (entry.ty == res_ty
+                        && (entry.ty == res_ty || stored_ptr.is_some()
                             || (entry.val.is_invalid() && entry.const_mem.is_some()))
                     {
                         let d_e = decomp_cache.get(&entry.ptr);
@@ -618,10 +653,11 @@ pub(crate) fn try_merge_load_pre(
                                 saw_memset_const = true;
                                 break;
                             }
-                            if entry.ty == res_ty && entry.val.is_valid() {
-                                let rv = resolve_val(replacements, entry.val);
+                            if (entry.ty == res_ty || stored_ptr.is_some()) && entry.val.is_valid() {
+                                let rv = resolve_val(replacements, stored_ptr.unwrap_or(entry.val));
                                 if val_dominates_block(func, dom, rv, p) {
-                                    found_val = Some((rv, entry.const_mem));
+                                    direct_ptrs &= entry.ptr == ptr && entry.ty == TypeId::PTR;
+                                    found_val = Some((rv, if stored_ptr.is_some() { None } else { entry.const_mem }));
                                     break;
                                 }
                             }
@@ -650,11 +686,16 @@ pub(crate) fn try_merge_load_pre(
         if missing.is_empty() {
             // If all predecessors agree on one dominating value or one identical constant
             // memory value, let normal GVN / `intersect_pred_mem_states` fold it without a Phi.
-            // Also keep 2-pred hot diamonds untouched unless they go through cold Load PRE.
+            // For two hot paths, only merge direct pointer values at the same SSA
+            // address on dedicated edges. Let GVN reuse a previously seeded load.
             let first_v = avail[0].1;
             let same_const = avail_const_mem[0].is_some()
                 && avail_const_mem.iter().all(|&cm| cm == avail_const_mem[0]);
-            if preds.len() < 3
+            if (preds.len() == 2
+                && (!direct_ptrs
+                    || avail[1].1 == first_v
+                    || preds.iter().any(|&p| cfg_info.succs(p) != [bb])
+                    || seeded.iter().any(|e| e.ptr == ptr && e.ty == res_ty)))
                 || same_const
                 || (avail.iter().all(|&(_, v)| v == first_v)
                     && val_dominates_block(func, dom, first_v, bb))
@@ -696,8 +737,7 @@ pub(crate) fn try_merge_load_pre(
             continue;
         }
 
-        // Partial redundancy (Load PRE): hoist `Load` into each missing predecessor (either
-        // directly before a non-critical `Jump`, or into a freshly split cold `Branch` edge).
+        // Partial redundancy (Load PRE): hoist `Load` onto each missing edge.
         if missing.len() > MAX_PRE_MISSING_PREDS {
             if !from_succ {
                 saw_remaining_trapping = true;
@@ -717,13 +757,29 @@ pub(crate) fn try_merge_load_pre(
             }
             continue;
         };
+        // A known flag makes the following test constant on the storing edge.
+        // Match both a diamond and a triangle after an empty arm was bypassed.
+        let flag = !from_succ && preds.len() == 2 && avail.len() == 1 && res_ty == TypeId::I8
+            && cfg_info.succs(avail[0].0) == [bb]
+            && const_int_of(func, avail[0].1).is_some()
+            && {
+                let next = func.inst_links[iid.index()].next;
+                let term = &func.insts[bb_last.index()];
+                next.is_valid() && term.op == Opcode::Branch && {
+                    let trunc = &func.insts[next.index()];
+                    trunc.op == Opcode::Trunc && func.inst_links[next.index()].next == bb_last
+                        && func.inst_raw_operands(trunc).first() == Some(&old_res.raw())
+                        && func.inst_raw_operands(term).first() == Some(&trunc.result.raw())
+                }
+            };
         let mut missing_kinds: Vec<(BlockId, bool)> = Vec::with_capacity(missing.len());
         let mut all_hoistable = true;
         for &mp in &missing {
             if split_map.contains_key(&mp) {
                 missing_kinds.push((mp, true));
             } else if let Some(needs_split) =
-                missing_pred_hoist_kind(func, module, cfg_info, mp, bb, branches_to_fold)
+                missing_pred_hoist_kind(func, module, cfg_info, mp, bb,
+                    flag && cfg_info.succs(mp).contains(&avail[0].0), branches_to_fold)
             {
                 missing_kinds.push((mp, needs_split));
             } else {
@@ -740,14 +796,17 @@ pub(crate) fn try_merge_load_pre(
         let any_missing_cold = missing
             .iter()
             .any(|&mp| is_pred_cold_or_cold_call(func, module, mp));
-        if (from_succ && !any_missing_cold) || (!any_missing_cold && avail.len() <= missing.len()) {
+        let init_path = !from_succ && preds.len() == 2 && missing.len() == 1
+            && (split_map.contains_key(&missing[0]) || dispatch_default(func, missing[0], bb))
+            && cfg_info.succs(avail[0].0) == [bb];
+        if !any_missing_cold && !flag && (from_succ || (!init_path && avail.len() <= missing.len())) {
             if !from_succ {
                 saw_remaining_trapping = true;
             }
             continue;
         }
 
-        // Materialize any needed cold edge splits BEFORE building `incomings` so all
+        // Materialize any needed edge splits before building `incomings` so all
         // existing Phis in `bb` (including earlier Load PRE Phis) stay synchronized.
         let mut hoisted_targets: Vec<BlockId> = Vec::with_capacity(missing_kinds.len());
         for &(mp, needs_split) in &missing_kinds {
@@ -755,7 +814,10 @@ pub(crate) fn try_merge_load_pre(
                 if let Some(&sb) = split_map.get(&mp) {
                     sb
                 } else {
-                    let sb = split_cold_branch_edge(func, mp, bb);
+                    let sb = split_load_edge(func, mp, bb);
+                    if flag && !any_missing_cold {
+                        func.blocks[sb.index()].cold = false;
+                    }
                     split_map.insert(mp, sb);
                     *cfg_changed = true;
                     sb
@@ -1043,6 +1105,197 @@ mod tests {
         Opcode, TypeId, verify_module,
     };
     use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn full_pointer_join_uses_both_edges_without_inserting_loads() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Distinct,
+            Same,
+            Volatile,
+            Clobber,
+            Cast,
+        }
+        use Case::{Cast, Clobber, Distinct, Same, Volatile};
+
+        for case in [Distinct, Same, Volatile, Clobber, Cast] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "pointer_join",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::PTR, TypeId::I1],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let mut b = mb.build_function(fid);
+            let (base, x, other, cond) = (b.param(0), b.param(1), b.param(2), b.param(3));
+            let entry = b.create_block();
+            let join = b.create_block();
+            let keep = b.create_block();
+            let update = b.create_block();
+            b.switch_to_block(entry);
+            let off = b.const_int(TypeId::I64, 16);
+            let field = b.ptr_offset(base, off);
+            b.store(field, x, 8);
+            b.store(base, x, 8);
+            b.branch(cond, keep, update);
+            b.switch_to_block(keep);
+            b.jump(join);
+            b.switch_to_block(update);
+            let one = b.const_int(TypeId::I64, 1);
+            let y = b.ptr_offset(x, one);
+            let stored = match case {
+                Same => x,
+                Cast => b.cast(Opcode::PtrToInt, y, TypeId::I64),
+                _ => y,
+            };
+            b.store(field, stored, 8);
+            b.store(base, y, 8);
+            if case == Clobber {
+                b.store(other, x, 8);
+            }
+            b.jump(join);
+            b.switch_to_block(join);
+            let flags = if case == Volatile { InstFlags::VOLATILE } else { InstFlags::NONE };
+            let result = b.load_with_flags(field, TypeId::PTR, 8, flags);
+            b.ret(&[result]);
+            b.finish();
+            let mut m = mb.finish();
+            verify_module(&m).unwrap();
+            let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            verify_module(&m).unwrap();
+
+            let f = &m.functions[fid.index()];
+            assert_eq!(f.blocks.len(), 4);
+            for bb in [entry, keep, update, join] {
+                let count = |op| f.block_insts(bb).filter(|i| f.insts[i.index()].op == op).count();
+                let reload = bb == join && matches!(case, Volatile | Clobber | Cast);
+                assert_eq!(count(Opcode::Load), usize::from(reload), "{case:?}");
+                assert_eq!(count(Opcode::Phi), usize::from(bb == join && case == Distinct), "{case:?}");
+            }
+            if case == Distinct {
+                let phi = &f.insts[f.blocks[join.index()].first_inst.index()];
+                let inputs = f.phi_incomings(phi);
+                assert!(inputs.contains(&(keep, x)) && inputs.contains(&(update, y)));
+            }
+        }
+    }
+
+    #[test]
+    fn forward_byte_flag_on_storing_arm_only() {
+        for (triangle, volatile) in [(true, false), (false, false), (true, true)] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function("flag", vec![TypeId::PTR, TypeId::I1],
+                vec![TypeId::I1], CallingConv::Rust);
+            let mut b = mb.build_function(fid);
+            let (p, cond) = (b.param(0), b.param(1));
+            let entry = b.create_block();
+            let clear = b.create_block();
+            let join = b.create_block();
+            let skip = if triangle { join } else { b.create_block() };
+            let yes = b.create_block();
+            let no = b.create_block();
+            b.switch_to_block(entry);
+            b.branch(cond, clear, skip);
+            b.switch_to_block(clear);
+            let zero = b.const_int(TypeId::I8, 0);
+            b.store(p, zero, 1);
+            b.jump(join);
+            if !triangle {
+                b.switch_to_block(skip);
+                b.jump(join);
+            }
+            b.switch_to_block(join);
+            let flags = if volatile { InstFlags::VOLATILE } else { InstFlags::NONE };
+            let byte = b.load_with_flags(p, TypeId::I8, 1, flags);
+            let bit = b.cast(Opcode::Trunc, byte, TypeId::I1);
+            b.branch(bit, yes, no);
+            for (bb, n) in [(yes, 1), (no, 0)] {
+                b.switch_to_block(bb);
+                let result = b.const_int(TypeId::I1, n);
+                b.ret(&[result]);
+            }
+            b.finish();
+            let mut m = mb.finish();
+            verify_module(&m).unwrap();
+            let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            verify_module(&m).unwrap();
+            let f = &m.functions[fid.index()];
+            let has = |bb, op| f.block_insts(bb).any(|i| f.insts[i.index()].op == op);
+            assert_eq!(has(join, Opcode::Load), volatile);
+            assert_eq!(has(join, Opcode::Phi), !volatile);
+            assert!(!has(entry, Opcode::Load) && !has(clear, Opcode::Load));
+            let term = &f.insts[f.blocks[entry.index()].last_inst.index()];
+            let other = wz_ir::BlockId::new(f.inst_raw_operands(term)[2]);
+            assert!(has(other, Opcode::Load));
+            assert!(!f.blocks[other.index()].cold);
+        }
+    }
+
+    #[test]
+    fn forward_initial_pointer_only_on_unique_dispatch_default() {
+        for shared in [false, true] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "init_or_resume",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I1, TypeId::I32],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let mut b = mb.build_function(fid);
+            let (slot, value, init, state) = (b.param(0), b.param(1), b.param(2), b.param(3));
+            let entry = b.create_block();
+            let fresh = b.create_block();
+            let resume = b.create_block();
+            let done = b.create_block();
+            let failed = b.create_block();
+            let join = b.create_block();
+            b.switch_to_block(entry);
+            b.branch(init, fresh, resume);
+            b.switch_to_block(fresh);
+            let bits = b.cast(Opcode::PtrToInt, value, TypeId::I64);
+            b.store(slot, bits, 8);
+            b.jump(join);
+            b.switch_to_block(resume);
+            let mut cases = vec![(1, done), (2, failed)];
+            if shared {
+                cases.push((3, join));
+            }
+            b.switch(state, join, cases);
+            for bb in [done, failed] {
+                b.switch_to_block(bb);
+                b.ret(&[value]);
+            }
+            b.switch_to_block(join);
+            let result = b.load(slot, TypeId::PTR, 8);
+            b.ret(&[result]);
+            b.finish();
+            let mut m = mb.finish();
+            for bb in [done, failed] {
+                m.functions[fid.index()].blocks[bb.index()].cold = true;
+            }
+            verify_module(&m).unwrap();
+            let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut m, None).unwrap();
+            verify_module(&m).unwrap();
+            let f = &m.functions[fid.index()];
+            let has = |bb, op| f.block_insts(bb).any(|i| f.insts[i.index()].op == op);
+            assert_eq!(has(join, Opcode::Load), shared);
+            assert_eq!(has(join, Opcode::Phi), !shared);
+            assert!(!has(resume, Opcode::Load));
+            let switch = &f.insts[f.blocks[resume.index()].last_inst.index()];
+            let default = wz_ir::BlockId::new(f.inst_raw_operands(switch)[1]);
+            assert!(has(default, Opcode::Load));
+            assert_eq!(default == join, shared);
+        }
+    }
 
     #[test]
     fn gvn_load_pre_rematerializes_merge_local_offset_in_cold_pred() {

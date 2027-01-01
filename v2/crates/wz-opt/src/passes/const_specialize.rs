@@ -974,17 +974,19 @@ fn collect_ipcp_addr_taken(module: &Module) -> FxHashSet<FuncId> {
 enum ParamConstState {
     Unseen,
     Const(SpecConstVal),
+    // Only the callback loaded at offset zero is known. Other fields and the
+    // identity of the object may differ between call sites.
+    Callback(FuncId),
     Varying,
 }
 
-/// Propagates integer arguments that are identical constants across 100% of direct call
+/// Propagates constants and callback targets that agree across all live direct call
 /// sites of a non-address-taken `Internal`/`Private` function, rewriting the callee in
 /// place with zero code duplication (for multi-caller callees or callees exceeding
 /// `MAX_CALLEE_INSTS`). Returns mutated `FuncId`s.
 fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
     let addr_taken = collect_ipcp_addr_taken(module);
-    let mut eligible: FxHashMap<FuncId, (usize, usize, Vec<ParamConstState>)> =
-        FxHashMap::default();
+    let mut eligible = FxHashMap::default();
     for f in &module.functions {
         if addr_taken.contains(&f.id)
             || f.blocks.is_empty()
@@ -1003,7 +1005,12 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
         }
         eligible.insert(
             f.id,
-            (live_insts, 0, vec![ParamConstState::Unseen; f.params.len()]),
+            (
+                live_insts,
+                0usize,
+                vec![ParamConstState::Unseen; f.params.len()],
+                f.aux_calls.iter().any(|cd| matches!(cd.target, CallTarget::Indirect(_))),
+            ),
         );
     }
     if eligible.is_empty() {
@@ -1056,7 +1063,7 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
                 let CallTarget::Direct(callee_id) = cd.target else {
                     continue;
                 };
-                let Some((_, site_count, states)) = eligible.get_mut(&callee_id) else {
+                let Some((_, site_count, states, has_indirect)) = eligible.get_mut(&callee_id) else {
                     continue;
                 };
                 *site_count += 1;
@@ -1086,14 +1093,18 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
                     } else {
                         None
                     };
-                    let Some(cval) = val else {
-                        *state = ParamConstState::Varying;
-                        continue;
+                    let incoming = if let Some(cval) = val {
+                        ParamConstState::Const(cval)
+                    } else if *has_indirect && arg_ty == TypeId::PTR {
+                        rodata_devirt::callback_at_base(module, caller, arg_v)
+                            .map_or(ParamConstState::Varying, ParamConstState::Callback)
+                    } else {
+                        ParamConstState::Varying
                     };
-                    match *state {
-                        ParamConstState::Unseen => *state = ParamConstState::Const(cval),
-                        ParamConstState::Const(prev) if prev == cval => {}
-                        _ => *state = ParamConstState::Varying,
+                    if *state == ParamConstState::Unseen {
+                        *state = incoming;
+                    } else if *state != incoming {
+                        *state = ParamConstState::Varying;
                     }
                 }
             }
@@ -1127,10 +1138,17 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
 
     type UniformApply = (FuncId, Vec<(usize, SpecConstVal)>);
     let mut to_apply: Vec<UniformApply> = Vec::new();
-    for (callee_id, (live_insts, site_count, states)) in eligible {
+    let mut callbacks = Vec::new();
+    for (callee_id, (live_insts, site_count, states, has_indirect)) in eligible {
         let Some(callee) = module.defined_func(callee_id) else {
             continue;
         };
+        // A single site is enough for devirtualization, even without a constant
+        // length. Keep relocations out of the byte-oriented specializations.
+        if has_indirect && states.iter().any(|s| matches!(s, ParamConstState::Callback(_)))
+        {
+            callbacks.push((callee_id, states.clone()));
+        }
         let has_rodata = states
             .iter()
             .any(|s| matches!(s, ParamConstState::Const(SpecConstVal::RoData(_))));
@@ -1183,6 +1201,14 @@ fn propagate_uniform_const_params(module: &mut Module) -> Vec<FuncId> {
     to_apply.sort_by_key(|(fid, _)| *fid);
 
     let mut mutated = Vec::with_capacity(to_apply.len());
+    callbacks.sort_by_key(|(fid, _)| *fid);
+    for (id, states) in callbacks {
+        if let wz_ir::FuncEntry::Defined(ci) = module.func_index[id.index()]
+            && rodata_devirt::resolve_calls_in_func(module, ci as usize, &states)
+        {
+            mutated.push(id);
+        }
+    }
     for (callee_id, uniform_args) in to_apply {
         if let Some(callee) = module.defined_func_mut(callee_id) {
             materialize_const_params(callee, &uniform_args);

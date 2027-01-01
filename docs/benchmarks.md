@@ -19,7 +19,7 @@ On the Mac, `omp-diff` and `ripgrep` each passed five additional checks covering
 
 ## Working tree · Apple M4 Pro · 2027-01-01
 
-Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
+Helix cold release took **40.22 s** with zero LLVM fallbacks, 4,171.4 MB peak RSS and 0.000 s daemon time. The build exceeded the 38.00 s limit.
 
 In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for LLVM (1.91×) with matching traces. `levenshtein` took **149.18 ms** versus 489.43 ms (3.28×) with matching output. Both ran with zero LLVM fallbacks.
 
@@ -27,7 +27,7 @@ Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLV
 
 [Paired 200](../bench/paired200/README.md) · 49.98 ms for Whizzler, 69.85 ms for LLVM and 72.98 ms for Blood. Whizzler won 189/200 against LLVM (28.4% less time) and 196/200 against Blood (31.5% less time). All 200 checksums matched.
 
-[Systems 100](../bench/systems100/README.md) · 4.766 ms for Whizzler versus 5.036 ms for LLVM (1.057× overall, 5.36% less time, 1.144× geometric mean). Whizzler won 75/100 workloads and swept all five seed groups on 60. All [900 checks](../bench/systems100/arm64-6ca45154.csv) passed.
+[Systems 100](../bench/systems100/README.md) · 4.613 ms for Whizzler versus 4.897 ms for LLVM (1.062× overall, 5.80% less time, 1.150× geometric mean). Whizzler won 78/100 workloads and swept all five seed groups on 66. All [900 checks](../bench/systems100/arm64-ts1968.csv) passed.
 
 
 [Track A worktree verification](#track-a-worktree-verification) · [nsh debug builds](#nsh-debug-builds) · [Top 3,000 Crates Benchmark](benchmarks-top3000.md) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)

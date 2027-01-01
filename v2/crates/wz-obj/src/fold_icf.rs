@@ -85,9 +85,13 @@ fn frameless_thunk_unwind(format: ObjectFormat) -> UnwindRecord {
     }
 }
 
-fn fingerprint_function(func: &DefinedFunction, options: &ObjectOptions) -> [u8; 32] {
+fn fingerprint_function(
+    func: &DefinedFunction,
+    options: &ObjectOptions,
+    local_leaf: bool,
+) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"WZ_ICF_V2");
+    h.update(if local_leaf { b"WZ_ICF_L2" } else { b"WZ_ICF_V2" });
     h.update(&(func.bytes.len() as u64).to_le_bytes());
     h.update(&func.bytes);
     h.update(&(func.relocs.len() as u64).to_le_bytes());
@@ -161,7 +165,16 @@ pub(crate) fn fold_identical_functions(
     // removed or folded into a `SymbolAlias`, so `.xdata` emission always has
     // their exact parent length and parent `.xdata` offset.
     let mut chained_parents: FxHashSet<ObjSymbolId> = FxHashSet::default();
+    let darwin_arm64 = target.arch == Arch::AArch64 && format == ObjectFormat::MachO;
+    let mut direct_calls = FxHashSet::default();
     for func in functions.iter() {
+        if darwin_arm64 {
+            for r in &func.relocs {
+                if r.kind == RelocKind::Arm64Call26 {
+                    direct_calls.insert(r.symbol);
+                }
+            }
+        }
         if let Some(UnwindRecord::Win64Unwind {
             chained_parent: Some(parent_id),
             ..
@@ -169,6 +182,10 @@ pub(crate) fn fold_identical_functions(
         {
             chained_parents.insert(parent_id);
         }
+    }
+    // wz-arm64::local_calls excludes alias owners from specialization.
+    for alias in function_aliases.iter() {
+        direct_calls.remove(&alias.target);
     }
 
     let mut remap: FxHashMap<ObjSymbolId, ObjSymbolId> = FxHashMap::default();
@@ -180,7 +197,14 @@ pub(crate) fn fold_identical_functions(
                 .get(&(func.bytes.len(), func.relocs.len()))
                 .is_some_and(|&(count, has_foldable)| count >= 2 && has_foldable)
         {
-            let fp = fingerprint_function(func, options);
+            // A BL may rely on registers preserved by this exact leaf. Keep
+            // both ICF remaps and thunks local. Even a same-address export
+            // can cause ld64 to rebind a local branch by name.
+            let local_leaf = darwin_arm64
+                && func.symbol.linkage == Linkage::Local
+                && func.relocs.is_empty()
+                && direct_calls.contains(&func.symbol.id);
+            let fp = fingerprint_function(func, options, local_leaf);
             groups.entry(fp).or_default().push(idx);
         }
     }

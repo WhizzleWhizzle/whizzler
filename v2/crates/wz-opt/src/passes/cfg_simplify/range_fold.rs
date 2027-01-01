@@ -13,6 +13,7 @@ use crate::passes::util::{
     insert_const_int_before, operand_pool_span, replace_use_in_inst,
 };
 
+use super::range_prove::trailing_zero_bits;
 use super::{
     eval_range_icmp_const, icmp_implies, invert_pred, range_from_icmp_const, swap_pred,
 };
@@ -344,36 +345,6 @@ fn unwrap_trunc_src(func: &Function, v: ValueId) -> Option<(ValueId, u8)> {
     Some((src, src_bits))
 }
 
-fn trailing_zero_bits(func: &Function, v: ValueId, w: u8) -> u8 {
-    if let Some((c, _)) = const_int_of(func, v) {
-        return if c == 0 { w } else { (c.trailing_zeros() as u8).min(w) };
-    }
-    let Some(meta) = func.value_meta(v) else {
-        return 0;
-    };
-    if meta.flags.contains(ValueFlags::IS_PARAM) {
-        return 0;
-    }
-    let Some(inst) = func.insts.get(meta.def as usize) else {
-        return 0;
-    };
-    let ops = func.inst_raw_operands(inst);
-    if ops.len() < 2 {
-        return 0;
-    }
-    match inst.op {
-        Opcode::Shl => const_int_of(func, ValueId::new(ops[1]))
-            .map_or(0, |(sh, _)| sh.min(u128::from(w)) as u8),
-        Opcode::And => const_int_of(func, ValueId::new(ops[1]))
-            .or_else(|| const_int_of(func, ValueId::new(ops[0])))
-            .map_or(0, |(m, _)| if m == 0 { w } else { (m.trailing_zeros() as u8).min(w) }),
-        Opcode::Mul => const_int_of(func, ValueId::new(ops[1]))
-            .or_else(|| const_int_of(func, ValueId::new(ops[0])))
-            .map_or(0, |(m, _)| if m == 0 { w } else { (m.trailing_zeros() as u8).min(w) }),
-        _ => 0,
-    }
-}
-
 fn unwrap_add_or_const(func: &Function, v: ValueId, w: u8) -> Option<(ValueId, u128, bool)> {
     let meta = func.value_meta(v)?;
     if meta.flags.contains(ValueFlags::IS_PARAM) {
@@ -542,6 +513,65 @@ fn compute_dom_range_depth(
     } else {
         None
     }
+}
+
+/// `(K - phi) & mask` is zero when every incoming value is in `[0, K]`
+/// and the lowest bit selected by mask is worth more than K.
+fn masked_sub_is_zero(
+    func: &Function,
+    dom: &DomTree,
+    facts: &FxHashMap<ValueId, Vec<(BlockId, ValueRange)>>,
+    upper: &mut FxHashMap<ValueId, Option<u128>>,
+    inst: &Inst,
+) -> bool {
+    let Some(ty) = func.value_type(inst.result) else { return false };
+    let Some(width) = ty.int_bits() else { return false };
+    let constant = |v| const_int_of(func, v).filter(|&(_, w)| w == width).map(|(c, _)| c);
+    let operands = |v, op| {
+        let meta = func.value_meta(v)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) || meta.ty != ty {
+            return None;
+        }
+        let def = func.insts.get(meta.def as usize)?;
+        (def.op == op && def.result == v && def.flags == wz_ir::InstFlags::NONE).then(|| func.inst_raw_operands(def))
+    };
+    let &[a, b] = func.inst_raw_operands(inst) else { return false };
+    let (a, b) = (ValueId::new(a), ValueId::new(b));
+    let (diff, mask) = if let Some(mask) = constant(b) {
+        (a, mask)
+    } else if let Some(mask) = constant(a) {
+        (b, mask)
+    } else {
+        return false;
+    };
+    let Some(&[lhs, rhs]) = operands(diff, Opcode::Sub) else { return false };
+    let Some(k) = constant(ValueId::new(lhs)) else { return false };
+    if k >= mask.isolate_lowest_one() {
+        return false;
+    }
+    let Some(inputs) = operands(ValueId::new(rhs), Opcode::Phi) else { return false };
+    // Check the incoming value at its predecessor. A guard on a different
+    // arm of the join cannot rule out unsigned wrap on this one.
+    let (pairs, rest) = inputs.as_chunks::<2>();
+    if pairs.is_empty() || !rest.is_empty() {
+        return false;
+    }
+    // Multiple masks and subtractions can share this Phi. Cache its maximum,
+    // not the outcome of comparing that maximum with a particular K.
+    let bound = *upper.entry(ValueId::new(rhs)).or_insert_with(|| {
+        pairs.iter().try_fold(0u128, |hi, pair| {
+            let pred = BlockId::new(pair[0]);
+            let v = ValueId::new(pair[1]);
+            (func.value_type(v)? == ty).then_some(())?;
+            let edge = constant(v).or_else(|| {
+                facts.get(&v)?.iter()
+                    .filter(|&&(bb, _)| bb != BlockId::new(0) && dom.dominates(bb, pred))
+                    .map(|&(_, range)| range.hi).min()
+            })?;
+            Some(hi.max(edge))
+        })
+    });
+    bound.is_some_and(|hi| hi <= k)
 }
 
 /// Propagates constant unsigned range bounds from non-critical `Branch` edges (both `true_bb`
@@ -757,6 +787,7 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
 
     let mut to_fold: Vec<(InstId, ValueId, bool)> = Vec::new();
     let mut folded_set: FxHashSet<InstId> = FxHashSet::default();
+    let mut upper = FxHashMap::default();
     let mut singleton_inst_edits: Vec<(InstId, ValueId, BlockId, TypeId, u128)> = Vec::new();
     let mut singleton_phi_edits: Vec<(usize, BlockId, TypeId, u128)> = Vec::new();
 
@@ -771,14 +802,49 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
                 .is_some_and(|(base, _, _)| facts.contains_key(&base))
     };
 
+    let eval_cmp = |val, pred, c, w: u8, bb| {
+        if has_fact_for(func, val)
+            && let Some((vr, _)) = compute_dom_range(func, dom, &facts, val, bb)
+            && let Some(result) = eval_range_icmp_const(vr, pred, c, u32::from(w))
+        {
+            return Some(result);
+        }
+
+        let meta = func.value_meta(val)?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let shift = func.insts.get(meta.def as usize)?;
+        if shift.op != Opcode::LShr || shift.flags != wz_ir::InstFlags::NONE || shift.result != val {
+            return None;
+        }
+        let &[base, count] = func.inst_raw_operands(shift) else { return None };
+        let (k, _) = const_int_of(func, ValueId::new(count))?;
+        if k == 0 || k >= u128::from(w) || func.value_type(ValueId::new(base))?.int_bits()? != w {
+            return None;
+        }
+
+        // Only the guarded value and its zero extension are known defined here.
+        // Recursing through an add.nsw could hide signed overflow.
+        let guarded = |v| {
+            facts.get(&v)?.iter().find_map(|&(edge, vr)| {
+                if edge == entry_bb || !dom.dominates(edge, bb) {
+                    return None;
+                }
+                let shifted = ValueRange::new(vr.lo >> k, vr.hi >> k);
+                eval_range_icmp_const(shifted, pred, c, u32::from(w))
+            })
+        };
+        let base = ValueId::new(base);
+        guarded(base).or_else(|| guarded(unwrap_zext_src(func, base)?.0))
+    };
+
     for &bb in cfg.rpo() {
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
             if inst.op == Opcode::ICmp && inst.result.is_valid() {
                 if let Some((val, pred, c, w)) = extract_const_icmp(func, &inst)
-                    && has_fact_for(func, val)
-                    && let Some((vr, _)) = compute_dom_range(func, dom, &facts, val, bb)
-                    && let Some(bval) = eval_range_icmp_const(vr, pred, c, u32::from(w))
+                    && let Some(bval) = eval_cmp(val, pred, c, w, bb)
                 {
                     to_fold.push((iid, inst.result, bval));
                     folded_set.insert(iid);
@@ -797,6 +863,13 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
                     folded_set.insert(iid);
                     continue;
                 }
+            }
+            if inst.op == Opcode::And && inst.result.is_valid()
+                && masked_sub_is_zero(func, dom, &facts, &mut upper, &inst)
+            {
+                to_fold.push((iid, inst.result, false));
+                folded_set.insert(iid);
+                continue;
             }
             if inst.op == Opcode::Phi {
                 let (start, len) = operand_pool_span(func, &inst);
@@ -870,7 +943,8 @@ pub(in crate::passes::cfg_simplify) fn fold_dominated_const_range_icmps(
             let mut replacements: FxHashMap<ValueId, ValueId> = FxHashMap::default();
             let mut dead_iids: Vec<InstId> = Vec::with_capacity(to_fold.len());
             for (iid, old_val, bval) in to_fold {
-                let cval = insert_const_int_before(func, iid, TypeId::I1, u128::from(bval));
+                let ty = func.value_type(old_val).expect("folded result has a type");
+                let cval = insert_const_int_before(func, iid, ty, u128::from(bval));
                 replacements.insert(old_val, cval);
                 dead_iids.push(iid);
             }
@@ -891,6 +965,84 @@ mod tests {
 
     use crate::passes::CfgSimplifyPass;
     use crate::pipeline::{OptPipeline, OptPipelineConfig};
+
+    #[test]
+    fn shifted_unsigned_bounds_require_a_defined_guarded_input() {
+        use wz_ir::{InstFlags, ValueId};
+
+        #[derive(Clone, Copy)]
+        enum Case { Direct, Wide, Signed, Bypass, Exact, AddNsw }
+        use Case::*;
+
+        let check = |pred, bound, shift, case| {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let id = mb.declare_function(
+                "shifted_bounds",
+                vec![TypeId::I8, TypeId::I1],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            let mut b = mb.build_function(id);
+            let x = b.param(0);
+            let [entry, yes, no] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            if matches!(case, Bypass) {
+                let guard = b.create_block();
+                b.branch(b.param(1), yes, guard);
+                b.switch_to_block(guard);
+            }
+            let limit = b.const_int(TypeId::I8, bound);
+            let guard = b.icmp(pred, x, limit);
+            b.branch(guard, yes, no);
+            for bb in [yes, no] {
+                b.switch_to_block(bb);
+                let (base, ty) = match case {
+                    Direct => (x, TypeId::I8),
+                    AddNsw => {
+                        let one = b.const_int(TypeId::I8, 1);
+                        (b.binop(Opcode::Add, InstFlags::NSW, x, one), TypeId::I8)
+                    }
+                    Signed => (b.cast(Opcode::SExt, x, TypeId::I64), TypeId::I64),
+                    _ => (b.cast(Opcode::ZExt, x, TypeId::I64), TypeId::I64),
+                };
+                let flags = if matches!(case, Exact) { InstFlags::EXACT } else { InstFlags::NONE };
+                let k = b.const_int(ty, shift);
+                let idx = b.binop(Opcode::LShr, flags, base, k);
+                let end = b.const_int(ty, if matches!(case, AddNsw) { 5 } else { 4 });
+                let ok = b.icmp(ICmpPred::Ult, idx, end);
+                b.ret(&[ok]);
+            }
+            b.finish();
+            let mut m = mb.finish();
+            verify_module(&m).unwrap();
+            super::fold_dominated_const_range_icmps(
+                m.defined_func_mut(id).unwrap(),
+                &mut None,
+                &mut None,
+            );
+            verify_module(&m).unwrap();
+            let f = m.defined_func(id).unwrap();
+            [yes, no].map(|bb| {
+                let ret = &f.insts[f.blocks[bb.index()].last_inst.index()];
+                let v = ValueId::new(f.inst_raw_operands(ret)[0]);
+                super::const_int_of(f, v).map(|(bits, _)| bits)
+            })
+        };
+
+        use ICmpPred::{Sle, Ugt, Ule};
+        assert_eq!(check(Ule, 127, 5, Direct), [Some(1), Some(0)]);
+        assert_eq!(check(Ule, 127, 5, Wide), [Some(1), Some(0)]);
+        assert_eq!(check(Ugt, 127, 5, Wide), [Some(0), Some(1)]);
+        assert_eq!(check(Ule, 128, 5, Wide), [None, Some(0)]);
+        assert_eq!(check(Ule, 127, 4, Wide), [None, Some(0)]);
+        assert_eq!(check(Ule, 127, 5, Bypass), [None, Some(0)]);
+        assert_eq!(check(Sle, 100, 5, Wide)[0], None);
+        assert_eq!(check(Ule, 191, 6, Signed)[0], None);
+        // x = 1 poisons the exact shift. x = 127 poisons the signed increment.
+        assert_eq!(check(Ule, 127, 5, Exact), [None, None]);
+        assert_eq!(check(Ule, 127, 5, AddNsw), [None, None]);
+    }
 
     #[test]
     fn dominated_const_range_folds_false_branch_bounds_checks() {
@@ -951,6 +1103,82 @@ mod tests {
             .filter(|&i| f.insts[i.index()].op == Opcode::Trap)
             .count();
         assert_eq!(traps, 0, "all dominated x == 0 / x <= 7 bounds checks must fold away");
+    }
+
+    #[test]
+    fn masked_sub_requires_a_bound_on_every_phi_edge() {
+        use wz_ir::InstFlags;
+
+        let high = u128::from(!7u64);
+        for (k, alt, pred, bypass, mask, fold) in [
+            (2, 0, ICmpPred::Ult, false, high, true),
+            (7, 1, ICmpPred::Ult, false, high, true),
+            (8, 0, ICmpPred::Ult, false, high, false),
+            (2, 3, ICmpPred::Ult, false, high, false),
+            (2, 0, ICmpPred::Slt, false, high, false),
+            (2, 0, ICmpPred::Ult, true, high, false),
+            (4, 1, ICmpPred::Ult, false, 3, false),
+        ] {
+            let target = TargetSpec::host();
+            let mut mb = ModuleBuilder::new(target);
+            let ty = TypeId::I64;
+            let id = mb.declare_function("bounded", vec![ty, TypeId::I1], vec![ty], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let [entry, guard, other, take, join, body, exit] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let x = b.param(0);
+            let skip = b.param(1);
+            let limit = b.const_int(ty, k);
+            let c = b.const_int(ty, alt);
+            b.branch(skip, if bypass { take } else { other }, guard);
+            b.switch_to_block(guard);
+            let too_big = b.icmp(pred, limit, x);
+            b.branch(too_big, other, take);
+            b.switch_to_block(other);
+            b.jump(join);
+            b.switch_to_block(take);
+            b.jump(join);
+            b.switch_to_block(join);
+            let (_, start) = b.phi(ty, &[(other, c), (take, x)]);
+            let left = b.sub(limit, start);
+            let m = b.const_int(ty, mask);
+            let (a, d) = if k == 7 { (m, left) } else { (left, m) };
+            let end = b.binop(Opcode::And, InstFlags::NONE, a, d);
+            let smaller = (k == 2 && fold).then(|| {
+                let one = b.const_int(ty, 1);
+                let diff = b.sub(one, start);
+                b.binop(Opcode::And, InstFlags::NONE, diff, m)
+            });
+            let more = b.icmp(ICmpPred::Ult, start, end);
+            b.branch(more, body, exit);
+            b.switch_to_block(body);
+            b.trap(wz_ir::TrapCode::BoundsCheck);
+            b.switch_to_block(exit);
+            b.ret(&[left]);
+            b.finish();
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+            let f = module.defined_func_mut(id).unwrap();
+            super::fold_dominated_const_range_icmps(f, &mut None, &mut None);
+            assert_eq!(f.block_insts(join).any(|i| f.insts[i.index()].result == end), !fold);
+            if let Some(v) = smaller {
+                // The same bound of two still allows 1 - start to wrap.
+                assert!(f.block_insts(join).any(|i| f.insts[i.index()].result == v));
+            }
+            verify_module(&module).unwrap();
+
+            if fold {
+                let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+                pipe.add_function_pass(crate::passes::InstCombinePass);
+                pipe.add_function_pass(CfgSimplifyPass);
+                pipe.run_module(&mut module, None).unwrap();
+                verify_module(&module).unwrap();
+                let f = module.defined_func(id).unwrap();
+                assert!(!(0..f.blocks.len())
+                    .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+                    .any(|i| f.insts[i.index()].op == Opcode::Trap));
+            }
+        }
     }
 
     #[test]

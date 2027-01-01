@@ -45,30 +45,71 @@ impl Lower<'_> {
         Ok(true)
     }
 
-    /// Lowers a branch on whether a boolean equals one bit of a word, for `def` being the
-    /// `ICmp(Eq|Ne)` or `Xor` over `i1` that decides the branch.
+    /// An unsigned comparison at the midpoint of the range tests just the top bit.
+    fn unsigned_sign_bit(&self, pred: wz_ir::ICmpPred, a: ValueId, b: ValueId) -> Option<WordBit> {
+        use wz_ir::ICmpPred::{Uge, Ugt, Ule, Ult};
+
+        let (src, bound, pred) = if let Some(c) = self.ir_const_int(b) {
+            (a, c, pred)
+        } else {
+            (b, self.ir_const_int(a)?, int::swap_pred(pred))
+        };
+        let bits = self.ty(src).int_bits()?;
+        if !(2..=64).contains(&bits) || !self.is_in_register(src) {
+            return None;
+        }
+        let bit = bits - 1;
+        let half = 1u128 << bit;
+        let inverted = match pred {
+            Ugt | Ule if bound == half - 1 => pred == Ule,
+            Uge | Ult if bound == half => pred == Ult,
+            _ => return None,
+        };
+        Some(WordBit { src, bit, inverted })
+    }
+
+    /// Lowers a branch on an unsigned midpoint comparison or a boolean compared to a bit.
     pub(crate) fn try_lower_bool_bit_branch(
         &mut self,
         def: &Inst,
         taken: MBlock,
         not_taken: MBlock,
     ) -> Result<bool, CodegenError> {
+        use wz_ir::ICmpPred::{Uge, Ugt, Ule, Ult};
+
         if self.is_o0 {
             return Ok(false);
         }
+        let &[a, b] = self.f.inst_raw_operands(def) else {
+            return Ok(false);
+        };
+        let (a, b) = (ValueId::new(a), ValueId::new(b));
         let branch_if_different = match def.op {
             Opcode::Xor => true,
             Opcode::ICmp => match wz_ir::ICmpPred::from_u16(def.aux) {
                 Some(wz_ir::ICmpPred::Ne) => true,
                 Some(wz_ir::ICmpPred::Eq) => false,
+                Some(pred @ (Uge | Ugt | Ule | Ult)) => {
+                    let Some(word) = self.unsigned_sign_bit(pred, a, b) else {
+                        return Ok(false);
+                    };
+                    let mut o = OpList::default();
+                    o.ug(self.reg(word.src)?);
+                    self.emit(
+                        MKind::BrBit {
+                            bit: word.bit,
+                            nonzero: !word.inverted,
+                            taken,
+                            not_taken,
+                        },
+                        o,
+                    );
+                    return Ok(true);
+                }
                 _ => return Ok(false),
             },
             _ => return Ok(false),
         };
-        let &[a, b] = self.f.inst_raw_operands(def) else {
-            return Ok(false);
-        };
-        let (a, b) = (ValueId::new(a), ValueId::new(b));
         if self.ty(a) != TypeId::I1 || self.ty(b) != TypeId::I1 {
             return Ok(false);
         }

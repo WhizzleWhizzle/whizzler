@@ -22,6 +22,8 @@
 use std::fmt;
 
 use crate::FxHashMap;
+mod bool_count;
+use bool_count::decode_cset;
 mod pc_relative;
 mod tls;
 use pc_relative::PcRelative;
@@ -2445,19 +2447,6 @@ impl Assembler {
                 None
             }
         };
-        let decode_cset = |w: u32| -> Option<(usize, Cond)> {
-            // `csinc wD/xD, zr, zr, cond.invert()`
-            if (w & 0x7FFF_0FE0) != 0x1A9F_07E0 {
-                return None;
-            }
-            let rd = (w & 0x1F) as usize;
-            let inv = ((w >> 12) & 0xF) as u8;
-            if rd < 31 && inv < 14 {
-                Some((rd, Cond::from_bits(inv ^ 1)))
-            } else {
-                None
-            }
-        };
         let is_mov_zero = |w: u32| -> Option<usize> {
             if (w & 0x7FFF_FFE0) == 0x5280_0000 || (w & 0x7FFF_FFE0) == 0x2A1F_03E0 {
                 let rd = (w & 0x1F) as usize;
@@ -2661,6 +2650,15 @@ impl Assembler {
             if let Item::Word(w_cset) = self.items[i]
                 && let Some((rd, cond)) = decode_cset(w_cset)
             {
+                if let Some(word) = bool_count::combine(&self.items, &lbl_idx, i + 1, rd, cond) {
+                    if has_anchors {
+                        idx_map[i + 1] = new_items.len() as u32;
+                    }
+                    new_items.push(Item::Word(word));
+                    changed = true;
+                    i += 2;
+                    continue;
+                }
                 let mut folded = false;
                 for gap in 0..=6usize {
                     let cmp_idx = i + 1 + gap;
@@ -4761,8 +4759,8 @@ pub(super) fn word_gpr_effect(w: u32, r: usize) -> RegEffect {
     if (w & 0x1F00_0000) == 0x1B00_0000 {
         return rw_effect(rn == r || rm == r || ra == r, rd == r);
     }
-    // DP 1-source (rbit/rev/clz/cls).
-    if (w & 0x5FE0_0000) == 0x5AC0_0000 {
+    // DP 1-source with opcode2 = 0. PAC instructions like XPACI also read Rd.
+    if (w & 0x7FFF_0000) == 0x5AC0_0000 {
         return rw_effect(rn == r, rd == r);
     }
     // Unsigned-offset or unscaled single load/store.

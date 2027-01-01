@@ -11,12 +11,12 @@
 //! flag-preserving instructions.
 
 use rustc_hash::FxHashMap;
-use wz_ir::{BlockId, InstId, Opcode, ValueId};
+use wz_ir::{BlockId, ICmpPred, InstId, Opcode, ValueId};
 use wz_regalloc::Operand;
 
 use super::{Lower, int, int_bits, mask64};
 use crate::CodegenError;
-use crate::enc::{A64Inst, AddSubOp, CondSelOp, Gpr, LogicOp, Shift, Size};
+use crate::enc::{A64Inst, AddSubOp, Cond, CondSelOp, Gpr, LogicOp, Shift, Size};
 use crate::vcode::{MKind, VCode};
 
 #[derive(Copy, Clone, Debug)]
@@ -143,8 +143,53 @@ impl Lower<'_> {
         })
     }
 
-    /// Post-`compute_low_bits_only` fusion pass marking single-use `Add/Or(x, 1<<k)`
-    /// arms of matched bit-flag `Select`s as fused so they are not emitted separately.
+    /// Match memcmp_inline::emit_word_cmp_result. Both comparisons must already
+    /// be fused into their sole same-block selects, and the sign must be private.
+    fn match_word_cmp(
+        &self,
+        bb: BlockId,
+        eq: ValueId,
+        zero: ValueId,
+        sign: ValueId,
+    ) -> Option<(Size, Size, ValueId, ValueId)> {
+        if !self.is_fused(eq) || self.ir_const_int(zero)? != 0 || !self.is_single_use_in_block(sign, bb) {
+            return None;
+        }
+        let bits = self.ty(sign).int_bits()?;
+        let select = self.def_inst(sign)?;
+        if !matches!(bits, 32 | 64) || select.op != Opcode::Select {
+            return None;
+        }
+        let &[lt, neg, pos] = self.f.inst_raw_operands(select) else {
+            return None;
+        };
+        let lt = ValueId::new(lt);
+        if !self.is_fused(lt)
+            || self.ir_const_int(ValueId::new(neg))? != u128::from(mask64(bits))
+            || self.ir_const_int(ValueId::new(pos))? != 1
+        {
+            return None;
+        }
+        let eq = self.def_inst(eq)?;
+        let lt = self.def_inst(lt)?;
+        if eq.op != Opcode::ICmp || eq.aux != ICmpPred::Eq as u16
+            || lt.op != Opcode::ICmp || lt.aux != ICmpPred::Ult as u16
+            || self.f.inst_raw_operands(eq) != self.f.inst_raw_operands(lt)
+        {
+            return None;
+        }
+        let &[a, b] = self.f.inst_raw_operands(lt) else {
+            return None;
+        };
+        let (a, b) = (ValueId::new(a), ValueId::new(b));
+        let width = self.ty(a).int_bits()?;
+        if !matches!(width, 32 | 64) || self.ty(a) != self.ty(b) || self.is_fused(a) || self.is_fused(b) {
+            return None;
+        }
+        Some((int::sz(width), int::sz(bits), a, b))
+    }
+
+    /// Fuse private sign selects and single-use bit-flag arms after low-bit analysis.
     pub(super) fn fuse_select_bitflags(&mut self) {
         let f = self.f;
         for b in 0..f.blocks.len() {
@@ -165,23 +210,20 @@ impl Lower<'_> {
                 if ops.len() < 3 {
                     continue;
                 }
-                if let Some(SelectBitflag::AddOrBit {
+                let (c, t, fv) = (ValueId::new(ops[0]), ValueId::new(ops[1]), ValueId::new(ops[2]));
+                if self.match_word_cmp(bb, c, t, fv).is_some() {
+                    self.fused[fv.index()] = true;
+                } else if let Some(SelectBitflag::AddOrBit {
                     fused_arm: Some(arm),
                     ..
-                }) = self.match_select_bitflag(
-                    Some(bb),
-                    ValueId::new(ops[0]),
-                    ValueId::new(ops[1]),
-                    ValueId::new(ops[2]),
-                    res,
-                ) {
+                }) = self.match_select_bitflag(Some(bb), c, t, fv, res) {
                     self.fused[arm.index()] = true;
                 }
             }
         }
     }
 
-    /// Attempts to lower `Select(c, t, f)` using a single flag-preserving shifted op.
+    /// Lower a fused three-way comparison or a materialized bit-flag select.
     pub(super) fn try_lower_select_bitflag(
         &mut self,
         c: ValueId,
@@ -189,6 +231,17 @@ impl Lower<'_> {
         f: ValueId,
         res: ValueId,
     ) -> Result<bool, CodegenError> {
+        if self.is_fused(f)
+            && let Some((word, size, a, b)) = self.match_word_cmp(self.cur_ir(), c, t, f)
+        {
+            // Use a real CMP: an equality-only flag producer need not set C correctly.
+            let (a, b) = (self.reg(a)?, self.reg(b)?);
+            self.real(|o| A64Inst::cmp(word, o.ug(a), o.ug(b)));
+            let gt = self.cset(Cond::Hi);
+            let d = self.rr(|d, x| A64Inst::csel(CondSelOp::Csinv, size, d, x, Gpr::ZR, Cond::Hs), gt);
+            self.set1(res, d);
+            return Ok(true);
+        }
         let Some(plan) = self.match_select_bitflag(None, c, t, f, res) else {
             return Ok(false);
         };
@@ -436,7 +489,7 @@ mod tests {
     use wz_ir::{CallingConv, ICmpPred, InstFlags, ModuleBuilder, Opcode, TypeId};
     use wz_target::TargetSpec;
 
-    use crate::enc::{A64Inst, AddSubOp, CondSelOp, Gpr, LogicOp, Shift};
+    use crate::enc::{A64Inst, AddSubOp, Cond, CondSelOp, Gpr, LogicOp, Shift, Size};
     use crate::isel::{ModuleInfo, lower_function};
     use crate::vcode::MKind;
     use crate::{ModuleCtx, SymRef};
@@ -461,6 +514,64 @@ mod tests {
         };
         let mi = ModuleInfo::new(m, &ctx);
         lower_function(&mi, &m.functions[0]).unwrap()
+    }
+
+    fn word_cmp(input: TypeId, result: TypeId, shared: bool) -> crate::isel::Lowered {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function("word_cmp", vec![input, input], vec![result], CallingConv::Aapcs64);
+        {
+            let mut b = mb.build_function(fid);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let (x, y) = (b.param(0), b.param(1));
+            let neg = b.const_int(result, u128::from(super::mask64(result.int_bits().unwrap())));
+            let pos = b.const_int(result, 1);
+            let lt = b.icmp(ICmpPred::Ult, x, y);
+            let sign = b.select(lt, neg, pos);
+            let zero = b.const_int(result, 0);
+            let eq = b.icmp(ICmpPred::Eq, x, y);
+            let cmp = b.select(eq, zero, sign);
+            let out = if shared { b.add(cmp, sign) } else { cmp };
+            b.ret(&[out]);
+            b.finish();
+        }
+        lower_first(&mb.finish())
+    }
+
+    #[test]
+    fn word_cmp_shares_flags_across_mixed_widths() {
+        for (input, result, word, size) in [
+            (TypeId::I32, TypeId::I32, Size::W, Size::W),
+            (TypeId::I64, TypeId::I32, Size::X, Size::W),
+            (TypeId::I32, TypeId::I64, Size::W, Size::X),
+        ] {
+            let lowered = word_cmp(input, result, false);
+            let mut compares = Vec::new();
+            let mut selects = Vec::new();
+            for inst in &lowered.vcode.insts {
+                match inst.kind {
+                    MKind::Real(A64Inst::AddSubShifted { op: AddSubOp::Subs, size, .. }) => compares.push(size),
+                    MKind::Real(A64Inst::CondSelect { op, size, rm, cond, .. }) => selects.push((op, size, rm, cond)),
+                    _ => {}
+                }
+            }
+            assert_eq!(compares, [word]);
+            assert_eq!(selects, [
+                (CondSelOp::Csinc, Size::W, Gpr::ZR, Cond::Ls),
+                (CondSelOp::Csinv, size, Gpr::ZR, Cond::Hs),
+            ]);
+        }
+    }
+
+    #[test]
+    fn word_cmp_keeps_shared_or_subword_sign() {
+        for (result, shared) in [(TypeId::I32, true), (TypeId::I8, false), (TypeId::I16, false)] {
+            let lowered = word_cmp(TypeId::I32, result, shared);
+            assert!(lowered.vcode.insts.iter().any(|inst| matches!(
+                inst.kind,
+                MKind::Real(A64Inst::CondSelect { op: CondSelOp::Csel, .. })
+            )));
+        }
     }
 
     #[test]

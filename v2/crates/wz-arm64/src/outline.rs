@@ -321,7 +321,7 @@ fn is_relocated_pageoff(w: u32, rel: Option<&Relocation>) -> bool {
 
 /// Returns a conservative bitmask of GPRs (`0..31`) that `w` may overwrite,
 /// or `u32::MAX` (fail-closed) for unrecognized/branch/call instructions.
-fn written_gpr_mask(w: u32) -> u32 {
+pub(crate) fn written_gpr_mask(w: u32) -> u32 {
     if w == 0xD503_201F || is_noreturn_trap(w) {
         return 0; // NOP, BRK, UDF
     }
@@ -468,7 +468,7 @@ fn is_pc_rel_or_branch(w: u32) -> bool {
 }
 
 /// Decodes the word-index target of an intra-function PC-relative branch at word `idx`.
-fn decode_internal_branch_target(w: u32, idx: usize) -> Option<isize> {
+pub(crate) fn decode_internal_branch_target(w: u32, idx: usize) -> Option<isize> {
     let sign_ext = |val: u32, bits: u32| -> isize {
         let shift = 32 - bits;
         (((val << shift) as i32) >> shift) as isize

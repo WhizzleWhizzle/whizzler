@@ -29,6 +29,87 @@ fn run_cfg_instcombine(orig: &Module) -> Module {
 }
 
 #[test]
+fn indexed_ranges_keep_exact_carry_boundary() {
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+    let fid = mb.declare_function("bounds", vec![TypeId::I8; 10], vec![TypeId::I8], CallingConv::Rust);
+    let mut b = mb.build_function(fid);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    for i in 0..9 {
+        b.set_value_range(b.param(i), wz_ir::ValueRange::new(0, 255 - i as u128));
+    }
+    let x = b.param(8);
+    let y = b.param(9);
+    b.ret(&[x]);
+    b.finish();
+    let m = mb.finish();
+    verify_module(&m).unwrap();
+    let f = m.defined_func(fid).unwrap();
+    let cfg = super::CfgInfo::compute(f);
+    let dom = super::DomTree::compute(f, &cfg);
+    let p = super::DiffProver::new(f, &dom);
+    assert!(p.is_below_max_by(x, 8, entry, 8));
+    assert!(!p.is_below_max_by(x, 9, entry, 8));
+    assert!(!p.is_below_max_by(y, 1, entry, 8));
+}
+
+#[test]
+fn checked_product_low_bits_prove_only_safe_unsigned_adds() {
+    for (scale, offset, signed, flags) in [
+        (2, 1, false, 1),
+        (32, 7, false, 1),
+        (256, 255, false, 1),
+        (2, 2, false, 2),
+        (3, 1, false, 2),
+        (2, 1, true, 2),
+        (2, 2, true, 2),
+    ] {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("index", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        {
+            let mut b = mb.build_function(fid);
+            let [entry, add, fail, ok] = std::array::from_fn(|_| b.create_block());
+            b.switch_to_block(entry);
+            let x = b.param(0);
+            let k = b.const_int(TypeId::I64, scale);
+            let c = b.const_int(TypeId::I64, offset);
+            let mul = b.int_overflow(Opcode::MulOverflow, false, k, x);
+            let product = b.extract_result(mul, 0);
+            let overflow = b.extract_result(mul, 1);
+            b.branch(overflow, fail, add);
+            b.switch_to_block(add);
+            let sum = b.int_overflow(Opcode::AddOverflow, signed, c, product);
+            let carry = b.extract_result(sum, 1);
+            b.branch(carry, fail, ok);
+            b.switch_to_block(fail);
+            b.trap(wz_ir::TrapCode::Overflow);
+            b.switch_to_block(ok);
+            let result = b.extract_result(sum, 0);
+            b.ret(&[result]);
+            b.finish();
+        }
+        let orig = mb.finish();
+        let opt = run_cfg_simplify(&orig);
+        let f = opt.defined_func(fid).unwrap();
+        let remaining = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(BlockId::from_usize(bi)))
+            .map(|iid| &f.insts[iid.index()])
+            .filter(|i| i.op == Opcode::ExtractResult && i.aux == 1)
+            .count();
+        assert_eq!(remaining, flags, "{scale} * x + {offset}, signed={signed}");
+        let last = u64::MAX / scale as u64;
+        for x in [0, 1, i64::MAX as u64 / 2, last, last + 1, u64::MAX] {
+            let eval = |m: &Module| {
+                let mut vm = Interpreter::new(m, InterpConfig::default());
+                vm.run(fid, &[InterpValue::i64(x as i64)]).unwrap().status
+            };
+            assert_eq!(eval(&opt), eval(&orig));
+        }
+    }
+}
+
+#[test]
 fn offset_plus_min_rem_fits_and_does_not_overflow_bit_exact() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let mut mb = ModuleBuilder::new(target);

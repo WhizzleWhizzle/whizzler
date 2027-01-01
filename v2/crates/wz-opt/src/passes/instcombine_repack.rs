@@ -12,7 +12,7 @@ use crate::passes::util::sign_extend_bits;
 
 /// Walk backwards, carrying a mask in the current operand's coordinates.
 /// Each surviving bit must end at the *same* position in one common source.
-/// Zeros are harmless under OR. A missing bit or shifted field rejects the fold.
+/// Zero bits are harmless under OR. Only an intact low prefix may survive.
 struct Repack<'a> {
     f: &'a Function,
     width: u8,
@@ -63,9 +63,9 @@ impl Repack<'_> {
                     let r = self.trace(ValueId::new(ops[1]), mask, shift)?;
                     return Some(l | r);
                 }
-                // A load is kept at its original location. Never synthesize
-                // or widen a load, including on unaligned inputs.
-                Opcode::Load => {}
+                // Reuse one SSA result, without moving or repeating the
+                // operation that produced it.
+                Opcode::Load | Opcode::Call | Opcode::Invoke | Opcode::IndirectCall => {}
                 _ => return None,
             }
         }
@@ -76,7 +76,7 @@ impl Repack<'_> {
     }
 }
 
-pub(super) fn identity(f: &Function, width: u8, a: ValueId, b: ValueId) -> Option<ValueId> {
+pub(super) fn source_and_mask(f: &Function, width: u8, a: ValueId, b: ValueId) -> Option<(ValueId, u64)> {
     if !matches!(width, 32 | 64) {
         return None;
     }
@@ -94,10 +94,12 @@ pub(super) fn identity(f: &Function, width: u8, a: ValueId, b: ValueId) -> Optio
         remaining: 48,
     };
     let covered = proof.trace(a, all, 0)? | proof.trace(b, all, 0)?;
-    if covered == all { proof.source } else { None }
+    // A low prefix can be rebuilt with one immediate mask. Keep sparse
+    // layouts unchanged so we never introduce a large materialized constant.
+    (covered != 0 && covered & covered.wrapping_add(1) == 0).then_some((proof.source?, covered))
 }
 
-/// Folds same-block `Memcpy(slot + o1, src, N <= 64, align A); ...; Load(scalar_ty, slot + o2)`
+/// Folds same-block `Memcpy(slot + o1, src, N, align A); ...; Load(scalar_ty, slot + o2)`
 /// directly into `Load(scalar_ty, src + (o2 - o1), align A')` for `NoEscape`, non-scalable
 /// stack slots whose pointers only derive via constant `PtrOffset`.
 ///
@@ -254,13 +256,12 @@ pub(crate) fn fold_small_slot_memcpy_loads(func: &mut Function) -> bool {
                     }
                 }
             }
-            _ => {
-                for &r in ops {
-                    if let Some(&(s, _)) = ptr_map.get(&ValueId::new(r)) {
-                        base_dq[s.index()] = true;
-                    }
+            // Labels and global IDs can have the same index as a slot pointer.
+            _ => crate::passes::util::for_each_inst_value_use(func, &inst, |v| {
+                if let Some(&(s, _)) = ptr_map.get(&v) {
+                    base_dq[s.index()] = true;
                 }
-            }
+            }),
         }
     }
     ptr_map.retain(|_, &mut (s, _)| !base_dq[s.index()]);
@@ -350,7 +351,14 @@ pub(crate) fn fold_small_slot_memcpy_loads(func: &mut Function) -> bool {
                             let d_hi = d_lo.saturating_add(len);
                             let src = ValueId::new(ops[1]);
                             if !inst.flags.contains(InstFlags::VOLATILE)
-                                && len <= 64
+                                // Larger aggregate copies are profitable when
+                                // scalarization immediately reads the fields back.
+                                && (len <= 64 || (len <= 128 && ld_pos - idx <= 48
+                                    && bb_insts[idx + 1..ld_pos].iter().all(|id| {
+                                        let i = &func.insts[id.index()];
+                                        matches!(i.op, Opcode::Load | Opcode::PtrOffset | Opcode::ConstInt)
+                                            && !i.flags.contains(InstFlags::VOLATILE)
+                                    })))
                                 && d_lo <= ld_lo
                                 && ld_hi <= d_hi
                                 && ptr_map.get(&src).is_none_or(|&(ss, _)| ss != slot)
@@ -577,7 +585,7 @@ mod tests {
             let module = m.finish();
             wz_ir::verify_module(&module).unwrap();
             let func = module.defined_func(id).unwrap();
-            assert_eq!(identity(func, 32, a, mid), expected.then_some(x));
+            assert_eq!(source_and_mask(func, 32, a, mid), expected.then_some((x, 0xffff_ffff)));
             if expected {
                 let mut opt = func.clone();
                 super::super::tests::run_ic_and_dce(&mut opt, target);
@@ -586,6 +594,81 @@ mod tests {
                         .all(|i| opt.insts[i.index()].op != Opcode::Or)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repacked_call_result_keeps_only_the_low_three_bytes() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let t = TypeId::I32;
+        let next = mb.declare_extern("next", wz_ir::Signature::new(vec![], vec![t], CallingConv::Rust));
+        let id = mb.declare_function("unpack", vec![], vec![t], CallingConv::Rust);
+        let mut b = mb.build_function(id);
+        let bb = b.create_block();
+        b.switch_to_block(bb);
+        let x = b.call(next, &[], t, None, None).unwrap();
+        let shift = b.const_int(t, 16);
+        let byte = b.const_int(t, 255);
+        let half = b.const_int(t, 65535);
+        let top = b.binop(Opcode::LShr, InstFlags::NONE, x, shift);
+        let top = b.binop(Opcode::And, InstFlags::NONE, top, byte);
+        let top = b.binop(Opcode::Shl, InstFlags::NONE, top, shift);
+        let mut result = x;
+        for _ in 0..2 {
+            let low = b.binop(Opcode::And, InstFlags::NONE, result, half);
+            result = b.binop(Opcode::Or, InstFlags::NONE, low, top);
+        }
+        b.ret(&[result]);
+        b.finish();
+        let mut m = mb.finish();
+        let f = m.defined_func_mut(id).unwrap();
+        super::super::tests::run_ic_and_dce(f, target);
+        let live: Vec<_> = f.block_insts(bb).map(|i| &f.insts[i.index()]).collect();
+        assert_eq!(live.iter().filter(|i| i.op == Opcode::Call).count(), 1);
+        let ret = f.inst_raw_operands(live.last().unwrap());
+        let mask = defining_inst(f, ValueId::new(ret[0])).unwrap();
+        assert_eq!(mask.op, Opcode::And);
+        let ops = f.inst_raw_operands(&mask);
+        assert_eq!(ops[0], x.raw());
+        assert_eq!(const_int_of(f, ValueId::new(ops[1])).unwrap().0, 0xff_ffff);
+        wz_ir::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn staged_aggregate_reads_stop_at_a_write_or_lifetime_end() {
+        for barrier in ["none", "store", "end"] {
+            let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+            let id = mb.declare_function("stage", vec![], vec![TypeId::I64], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let src = b.create_slot(144, 8);
+            let tmp = b.create_slot(144, 8);
+            b.lifetime_start(src);
+            let sp = b.addr_of_slot(src);
+            let tp = b.addr_of_slot(tmp);
+            let n = b.const_int(TypeId::I64, 128);
+            let off = b.const_int(TypeId::I64, 16);
+            let from = b.ptr_offset(sp, off);
+            let to = b.ptr_offset(tp, off);
+            b.store(from, n, 8);
+            b.memcpy(to, from, n, 8, false);
+            if barrier == "store" {
+                b.store(from, off, 8);
+            } else if barrier == "end" {
+                b.lifetime_end(src);
+            }
+            let result = b.load(to, TypeId::I64, 8);
+            b.ret(&[result]);
+            b.finish();
+            let mut m = mb.finish();
+            let f = m.defined_func_mut(id).unwrap();
+            let changed = fold_small_slot_memcpy_loads(f);
+            assert_eq!(changed, barrier == "none", "{barrier}");
+            let load = &f.insts[f.values[result.index()].def as usize];
+            assert_eq!(f.inst_raw_operands(load)[0], if changed { from } else { to }.raw());
+            wz_ir::verify_module(&m).unwrap();
         }
     }
 

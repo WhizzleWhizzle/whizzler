@@ -11,6 +11,9 @@
 //! it does not. Loops tested at the top gain that instruction in every round.
 use super::{Assembler, BranchKind, Item, Label};
 
+#[path = "known_test.rs"]
+mod known_test;
+
 /// The most instructions a test may have in front of its conditional branch.
 const MAX_TEST_WORDS: usize = 7;
 
@@ -82,11 +85,56 @@ fn cold_items(items: &[Item], is_cold: &[Option<bool>]) -> Vec<bool> {
         .collect()
 }
 
+// A repeated test bypasses the shared header. Omit only its leading stores
+// proven redundant on this edge. No facts survive a bind or an opaque item.
+fn unchanged_spill(before: &[Item], first: &Item, spills: &std::ops::Range<u64>) -> bool {
+    const MASK: u32 = 0xffc0_03e0; // opcode and Rn, ignoring imm12 and Rt
+    const STR_SP: u32 = 0xf900_03e0;
+    const LOAD: u32 = 1 << 22;
+    let in_bank = |word: u32| {
+        let off = u64::from((word >> 10) & 0xfff) * 8;
+        spills.start <= off && off + 8 <= spills.end
+    };
+    let Item::Word(store) = *first else { return false };
+    let rt = store & 31;
+    if store & MASK != STR_SP || rt == 31 || !in_bank(store) {
+        return false;
+    }
+    for item in before.iter().rev().take(16) {
+        let Item::Word(w) = *item else { return false };
+        let rd = w & 31;
+        if rd == rt {
+            return w == (store | LOAD);
+        }
+        // Only single-destination instructions. Reject SP writes and all
+        // intervening stores, including partial and paired accesses.
+        if rd == 31
+            || !(w & MASK == (STR_SP | LOAD) && in_bank(w)
+                || w & 0xffe0_ffe0 == 0xaa00_03e0 // mov Xd, Xm
+                || w & 0xff80_0000 == 0xd280_0000 // movz Xd, #imm
+                || w & 0xffe0_ffe0 == 0x8b20_63e0) // add Xd, sp, Xm
+        {
+            return false;
+        }
+    }
+    false
+}
+
 impl Assembler {
     /// Repeats short tests at the end of the hot blocks that branch to them.
     ///
     /// `block_labels` gives each block's label and whether the block is cold.
     pub fn repeat_short_tests(&mut self, block_labels: impl IntoIterator<Item = (Label, bool)>) {
+        self.repeat_short_tests_with_spills(block_labels, 0..0);
+    }
+
+    /// Only the emitter can identify the private fixed spill bank. Frame
+    /// objects, outgoing arguments and saved registers are outside this range.
+    pub(crate) fn repeat_short_tests_with_spills(
+        &mut self,
+        block_labels: impl IntoIterator<Item = (Label, bool)>,
+        spills: std::ops::Range<u64>,
+    ) {
         if !self.entries.is_empty() || self.pool_islands != 0 {
             return;
         }
@@ -112,16 +160,21 @@ impl Assembler {
             if in_cold[at] || in_cold[label] {
                 continue;
             }
-            if let Some(test) = test_at(&self.items, label) {
+            if let Some(mut test) = test_at(&self.items, label) {
+                while test.start < test.branch
+                    && unchanged_spill(&self.items[..at], &self.items[test.start], &spills)
+                {
+                    test.start += 1;
+                }
                 repeats.push((at, test));
             }
         }
         if !repeats.is_empty() {
-            self.insert_repeats(&repeats);
+            self.insert_repeats(&repeats, &bind_at);
         }
     }
 
-    fn insert_repeats(&mut self, repeats: &[(usize, Test)]) {
+    fn insert_repeats(&mut self, repeats: &[(usize, Test)], bind_at: &[Option<usize>]) {
         let mut passed = vec![None; self.items.len()];
         for (_, test) in repeats {
             if passed[test.branch].is_none() {
@@ -140,11 +193,20 @@ impl Assembler {
                     let Item::Branch { kind, target } = old[test.branch] else {
                         unreachable!("a test ends in a branch");
                     };
-                    self.items.extend_from_slice(&old[test.start..test.branch]);
+                    let mut start = test.start;
+                    if let Some(Item::Word(last)) = self.items.last_mut()
+                        && let Some((tmp, cond)) = super::bool_count::decode_cset(*last)
+                        && let Some(word) = super::bool_count::combine(&old, bind_at, start, tmp, cond)
+                    {
+                        *last = word;
+                        moved_to[at] -= 1;
+                        start += 1;
+                    }
+                    self.items.extend_from_slice(&old[start..test.branch]);
                     self.items.extend(invert(kind).zip(passed[test.branch]).map(
                         |(kind, target)| Item::Branch { kind, target },
                     ));
-                    self.nominal += 4 * (test.branch - test.start + 1) as u32;
+                    self.nominal += 4 * (test.branch - start + 1) as u32;
                     if !falls_through_to(&old[at + 1..], target) {
                         self.items.push(Item::Branch { kind: BranchKind::B, target });
                     }

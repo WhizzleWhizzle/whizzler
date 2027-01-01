@@ -79,6 +79,10 @@ impl Lower<'_> {
                             off: fp_off.wrapping_add(off),
                         });
                     }
+                    // FrameAddr accounts for the vector length of scalable slots.
+                    if self.has_sve && self.f.slots[slot as usize].scalable {
+                        break;
+                    }
                     return Ok(Addr {
                         base: MBase::Frame(slot),
                         reg: None,
@@ -126,7 +130,10 @@ impl Lower<'_> {
         for _ in 0..4 {
             let Some(def) = self.def_inst(cur) else { break };
             match def.op {
-                Opcode::AddrOfSlot => return None,
+                Opcode::AddrOfSlot => {
+                    let slot = self.f.inst_raw_operands(def)[0] as usize;
+                    return (self.has_sve && self.f.slots[slot].scalable).then_some(cur);
+                }
                 Opcode::PtrOffset => {
                     let ops = self.f.inst_raw_operands(def);
                     let o = ValueId::new(ops[1]);
@@ -646,12 +653,46 @@ impl Lower<'_> {
         {
             self.emit_reg_offset_mem(true, op, d, base, idx, extend, shifted);
         } else {
-            let addr = self.addr_of(ptr)?;
+            let mut addr = self.addr_of(ptr)?;
+            // A vector copy may have just materialized the destination slot.
+            // Keep that base for adjacent 64-bit loads so LDP can reach fields
+            // even when the slot itself is beyond SP + 504.
+            if !volatile && op == MemOp::Int(LdStOp::LdrX)
+                && let MBase::Frame(obj) = addr.base
+                && self.opt_level == wz_target::OptLevel::Aggressive
+                && (0..=504).contains(&addr.off) && addr.off % 8 == 0
+                && let Some(base) = self.recent_copy_base(obj, addr.off)
+            {
+                addr.base = MBase::Reg;
+                addr.reg = Some(base);
+            }
             self.mem_with_volatile(true, op, d, &addr, 0, volatile);
         }
         let d = if ty == TypeId::I1 { self.zext_from(d, 1) } else { d };
         self.set1(res, d);
         Ok(())
+    }
+
+    fn recent_copy_base(&self, obj: u32, off: i64) -> Option<VReg> {
+        let last = self.vc.insts.last()?;
+        let MKind::Mem { load, op, base: MBase::Reg, off: prev, volatile: false, zero: false } = last.kind else {
+            return None;
+        };
+        match (load, op) {
+            (false, MemOp::Fp(FpMemSize::Q)) => {}
+            (true, MemOp::Int(LdStOp::LdrX)) if prev == off - 8 => {}
+            _ => return None,
+        }
+        if self.f.inst_links[last.ir_inst? as usize].block != self.cur_ir() {
+            return None;
+        }
+        let [_, Operand::Use(base, _)] = self.vc.inst_ops(self.vc.insts.len() - 1) else {
+            return None;
+        };
+        let wz_regalloc::RematKind::StackSlotAddr(idx) = self.vc.remat[base.index()]? else {
+            return None;
+        };
+        (self.vc.remat_tables.frame[idx as usize] == (obj, 0)).then_some(*base)
     }
 
     pub(crate) fn lower_store(&mut self, ptr: ValueId, val: ValueId, volatile: bool) -> Result<(), CodegenError> {
@@ -1318,7 +1359,11 @@ impl Lower<'_> {
             return Ok(());
         }
         let bits = self.atomic_bits(val)?;
-        let v = self.reg(val)?;
+        let v = if self.const_int(val) == Some(0) {
+            None
+        } else {
+            Some(self.reg(val)?)
+        };
         let size = mem_size(bits);
         if order == AtomicOrder::Relaxed {
             let op = match size {
@@ -1328,12 +1373,16 @@ impl Lower<'_> {
                 MemSize::X => LdStOp::StrX,
             };
             let addr = self.addr_of(ptr)?;
-            self.mem_with_volatile(false, MemOp::Int(op), v, &addr, 0, true);
+            if let Some(v) = v {
+                self.mem_with_volatile(false, MemOp::Int(op), v, &addr, 0, true);
+            } else {
+                self.mem_zero(op, &addr, 0, true);
+            }
         } else {
             let p = self.reg(ptr)?;
             self.real(|o| A64Inst::StoreRelease {
                 size,
-                rt: o.ug(v),
+                rt: v.map_or(Gpr::ZR, |v| o.ug(v)),
                 rn: o.ug(p),
             });
         }
@@ -1600,7 +1649,22 @@ impl Lower<'_> {
             return Ok(());
         }
         let csz = if bits == 64 { Size::X } else { Size::W };
-        self.real(|o| A64Inst::cmp(csz, o.ug(old), o.ug(e)));
+        // LSE CAS overwrites its expected operand. Comparing against an
+        // immediate lets the allocator reuse that register for the old value.
+        if let Some((imm12, lsl12)) = self.const_int(expected)
+            .and_then(|c| super::int::addsub_imm(c as u64))
+        {
+            self.real(|o| A64Inst::AddSubImm {
+                op: AddSubOp::Subs,
+                size: csz,
+                rd: Gpr::ZR,
+                rn: o.ug(old),
+                imm12,
+                lsl12,
+            });
+        } else {
+            self.real(|o| A64Inst::cmp(csz, o.ug(old), o.ug(e)));
+        }
         let ok = self.cset(Cond::Eq);
         self.record_live_flags(res, Cond::Eq);
         let old = if bits == 1 { self.zext_from(old, 1) } else { old };

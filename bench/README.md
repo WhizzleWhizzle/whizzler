@@ -24,7 +24,7 @@ To check worktree reuse, run `python3 bench/multi_tool.py --repos omp-diff,ripgr
 
 ## Working tree · Apple M4 Pro · 2027-01-01
 
-Helix cold release passed in **32.95 s** with zero LLVM fallbacks, 3,854.1 MB peak RSS and 0.000 s daemon time.
+Helix cold release took **40.22 s** with zero LLVM fallbacks, 4,171.4 MB peak RSS and 0.000 s daemon time. The build exceeded the 38.00 s limit.
 
 In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for LLVM (1.91×) with matching traces. `levenshtein` took **149.18 ms** versus 489.43 ms (3.28×) with matching output. Both ran with zero LLVM fallbacks.
 
@@ -38,7 +38,7 @@ Across 7 diverse [`nsh-cli` edit types](../docs/benchmarks.md#diverse-nsh-cli-ed
 
 ## Everyday Rust workloads
 
-- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.766 ms for Whizzler versus 5.036 ms for LLVM (1.057× overall, 5.36% less time, 1.144× geometric mean). Whizzler won 75/100 workloads and swept all five seed groups on 60. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
+- **[`systems100/`](systems100/)** compares Whizzler and stock Rust on 100 seeded workloads, including Tokio and Hyper requests, Reqwest, JSON, Protobuf, compression, and storage. 4.613 ms for Whizzler versus 4.897 ms for LLVM (1.062× overall, 5.80% less time, 1.150× geometric mean). Whizzler won 78/100 workloads and swept all five seed groups on 66. Run `python3 bench/systems100 --verify-only` to check all 100 or `python3 bench/systems100 --list` to browse them.
 
 ## Paired Rust & Blood Runtime Benchmarks
 

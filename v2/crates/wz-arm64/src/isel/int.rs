@@ -1101,10 +1101,7 @@ impl Lower<'_> {
             if let Some(c) = self.const_int(a) {
                 return self.set_const(res, (!c) & super::mask128(bits));
             }
-            if bits == 1
-                && !self.is_o0
-                && let Some(cc) = self.live_flags_cond(a)
-            {
+            if bits == 1 && !self.is_o0 && let Some(cc) = self.live_flags_cond(a) {
                 let d = self.cset(cc.invert());
                 self.set1(res, d);
                 self.record_live_flags(res, cc.invert());
@@ -1117,6 +1114,8 @@ impl Lower<'_> {
                 let t = self.rr(|d, x| A64Inst::neg(size, d, x), ra);
                 if skip_zext { t } else { self.zext_subword(t, bits) }
             }
+            // i1 is canonical, so invert just bit zero without a second mask.
+            Opcode::Not if bits == 1 => self.rr(|d, x| A64Inst::logic_imm(LogicImmOp::Eor, Size::W, d, x, 1).unwrap(), ra),
             Opcode::Not => {
                 let t = self.rr(|d, x| A64Inst::mvn(size, d, x), ra);
                 if skip_zext { t } else { self.zext_subword(t, bits) }

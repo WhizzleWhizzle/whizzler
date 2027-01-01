@@ -147,7 +147,18 @@ pub(super) fn try_fold_or_repack(
             return Some(Action::ReplaceWithValue(x1));
         }
     }
-    repack::identity(func, bits, a, b).map(Action::ReplaceWithValue)
+    let (src, mask) = repack::source_and_mask(func, bits, a, b)?;
+    if u128::from(mask) == mask_bits(u128::MAX, bits) {
+        Some(Action::ReplaceWithValue(src))
+    } else {
+        Some(Action::RewriteBinary {
+            op: Opcode::And,
+            flags: InstFlags::NONE,
+            lhs: src,
+            rhs_const: u128::from(mask),
+            ty: func.value_type(src)?,
+        })
+    }
 }
 
 #[path = "instcombine_repack.rs"]
@@ -169,7 +180,11 @@ fn bounded_count(f: &Function, count: ValueId, width: u8) -> bool {
 
 // Follow small, wrapping induction expressions through loop phis. The
 // visited set breaks cycles, but all incoming initializers must still pass.
-fn concrete_count(f: &Function, v: ValueId, seen: &mut Vec<ValueId>) -> bool {
+fn concrete_count<const MAX_PHI_ARITY: usize>(
+    f: &Function,
+    v: ValueId,
+    seen: &mut Vec<ValueId>,
+) -> bool {
     use Opcode::*;
     if const_int_of(f, v).is_some() || seen.contains(&v) {
         return true;
@@ -193,11 +208,15 @@ fn concrete_count(f: &Function, v: ValueId, seen: &mut Vec<ValueId>) -> bool {
     let ops = f.inst_raw_operands(&i);
     match i.op {
         Phi => {
+            // Each incoming edge occupies a block/value pair, even for constants.
+            if ops.len() > MAX_PHI_ARITY.saturating_mul(2) {
+                return false;
+            }
             let mut ok = true;
             let mut any = false;
             f.for_each_phi_incoming(&i, |_, arg| {
                 any = true;
-                ok = ok && concrete_count(f, arg, seen);
+                ok = ok && concrete_count::<MAX_PHI_ARITY>(f, arg, seen);
             });
             return any && ok;
         }
@@ -211,13 +230,17 @@ fn concrete_count(f: &Function, v: ValueId, seen: &mut Vec<ValueId>) -> bool {
         _ => return false,
     }
     ops.iter()
-        .all(|&r| concrete_count(f, ValueId::new(r), seen))
+        .all(|&r| concrete_count::<MAX_PHI_ARITY>(f, ValueId::new(r), seen))
+}
+
+pub(super) fn is_concrete_int(f: &Function, v: ValueId) -> bool {
+    concrete_count::<16>(f, v, &mut Vec::new())
 }
 
 pub(super) fn zero_shift(f: &Function, bits: u8, x: ValueId, count: ValueId) -> Option<Action> {
     (const_int_of(f, x) == Some((0, bits))
         && bounded_count(f, count, bits)
-        && concrete_count(f, count, &mut Vec::new()))
+        && concrete_count::<{ usize::MAX }>(f, count, &mut Vec::new()))
     .then_some(Action::ReplaceWithValue(x))
 }
 
@@ -288,6 +311,44 @@ fn fold_lshr_pair(f: &Function, ty: TypeId, outer: &Inst) -> Option<Action> {
     None
 }
 
+// A tag check can only clear a payload already zero above the shift.
+fn unguarded_payload(
+    f: &Function,
+    kb: &mut LazyKnownBits<'_>,
+    ops: &[u32],
+    high: u128,
+) -> Option<ValueId> {
+    let &[cond, yes, no] = ops else { return None };
+    let cmp = defining_inst(f, ValueId::new(cond))?;
+    if cmp.op != Opcode::ICmp {
+        return None;
+    }
+    let (zero, src) = match ICmpPred::from_u16(cmp.aux)? {
+        ICmpPred::Eq => (yes, no),
+        ICmpPred::Ne => (no, yes),
+        _ => return None,
+    };
+    let &[low, key] = f.inst_raw_operands(&cmp) else { return None };
+    let (tag, width) = const_int_of(f, ValueId::new(key))?;
+    let trunc = defining_inst(f, ValueId::new(low))?;
+    if trunc.op != Opcode::Trunc || f.inst_raw_operands(&trunc) != [src]
+        || const_int_of(f, ValueId::new(zero))?.0 != 0
+    {
+        return None;
+    }
+    let src = ValueId::new(src);
+    let phi = defining_inst(f, src)?;
+    let edges = f.inst_raw_operands(&phi);
+    if phi.op != Opcode::Phi || edges.is_empty() || edges.len() > 16 {
+        return None;
+    }
+    let low_mask = mask_bits(u128::MAX, width);
+    edges.as_chunks::<2>().0.iter().all(|edge| {
+        let (z, o) = kb.get(f, ValueId::new(edge[1]), high | low_mask);
+        z & high == high || ((z & tag) | (o & !tag)) & low_mask != 0
+    }).then_some(src)
+}
+
 /// Folds constant-amount `Shl`/`LShr`/`AShr` (`0 < sh < bits`) using `KnownBits`
 /// and packed-integer shift patterns.
 pub(super) fn try_fold_shift_pack(
@@ -327,6 +388,17 @@ pub(super) fn try_fold_shift_pack(
             // - `LShr(And(x, M), sh) -> LShr(x, sh)` when `M` keeps all bits >= `sh`.
             if let Some(def) = defining_inst(func, a) {
                 let dops = func.inst_raw_operands(&def);
+                if def.op == Opcode::Select && inst.flags == InstFlags::NONE
+                    && let Some(lhs) = unguarded_payload(func, kb, dops, hi_mask)
+                {
+                    return Some(Action::RewriteBinary {
+                        op: Opcode::LShr,
+                        flags: InstFlags::NONE,
+                        lhs,
+                        rhs_const: u128::from(sh),
+                        ty: res_ty,
+                    });
+                }
                 if dops.len() >= 2 {
                     let (l, r) = (ValueId::new(dops[0]), ValueId::new(dops[1]));
                     match def.op {
@@ -392,9 +464,15 @@ pub(super) fn try_fold_shift_pack(
             None
         }
         Opcode::Shl => {
-            let lo_mask = mask >> sh;
+            // A no-wrap shift can overflow even when all surviving bits are zero.
+            let required = if inst.flags.contains(InstFlags::NUW) || inst.flags.contains(InstFlags::NSW)
+            {
+                mask
+            } else {
+                mask >> sh
+            };
             let (az, _) = kb.get(func, a, mask);
-            if (az & lo_mask) == lo_mask {
+            if (az & required) == required {
                 return Some(Action::ReplaceWithConst(res_ty, 0));
             }
             None

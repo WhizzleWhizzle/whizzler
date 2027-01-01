@@ -258,8 +258,7 @@ impl FunctionPass for SroaMem2RegPass {
         if has_memcpy
             && scalarize_noescape_slot_memcpys(
                 func,
-                ptr_bytes,
-                cfg.allow_uninit_memcpy_scalarize,
+                cfg,
                 analyses,
                 &live_insts,
                 &traced.0,
@@ -2213,15 +2212,18 @@ fn forward_readonly_rodata_slots(
 
 const MAX_SCALARIZE_MEMCPY_BYTES: u32 = 128;
 
+#[path = "sroa_wide_copy.rs"]
+mod wide_copy;
+
 fn scalarize_noescape_slot_memcpys(
     func: &mut Function,
-    ptr_bytes: u32,
-    allow_uninit_memcpy_scalarize: bool,
+    cfg: &OptPipelineConfig,
     analyses: &mut FunctionAnalysisCache,
     live_insts: &[InstId],
     ptr_map: &FxHashMap<ValueId, SlotPtrInfo>,
     base_dq: &[bool],
 ) -> bool {
+    let ptr_bytes = cfg.target.target.pointer_bytes() as u32;
     let mut sroa_dq = base_dq.to_vec();
 
     let num_slots = func.slots.len();
@@ -2471,6 +2473,7 @@ fn scalarize_noescape_slot_memcpys(
         }
     }
 
+    wide_copy::hint_slots(cfg, func, live_insts, ptr_map, &sroa_dq, &slot_ever_written, &mut slot_slices);
     let mut dead_memcpys: Vec<InstId> = Vec::new();
     for &bb in cfg_info.rpo() {
         let bb_insts: Vec<InstId> = func.block_insts(bb).collect();
@@ -2586,7 +2589,7 @@ fn scalarize_noescape_slot_memcpys(
                     }
                 };
                 if (ever_in_range & !must_mask) != 0 {
-                    if allow_uninit_memcpy_scalarize {
+                    if cfg.allow_uninit_memcpy_scalarize {
                         // Native machine targets copy in-bounds stack bytes identically with
                         // scalar loads/stores; keep skipping bytes never written anywhere.
                         must_mask | ever_in_range
@@ -2600,16 +2603,11 @@ fn scalarize_noescape_slot_memcpys(
                 full_mask
             };
 
-            let dst_slices = dst_info.and_then(|di| {
-                slot_slices[di.slot.index()]
-                    .as_deref()
-                    .map(|sl| (di.offset as u32, sl))
-            });
-            let src_slices = src_info.and_then(|si| {
-                slot_slices[si.slot.index()]
-                    .as_deref()
-                    .map(|sl| (si.offset as u32, sl))
-            });
+            let slices = |info: SlotPtrInfo| {
+                slot_slices[info.slot.index()].as_deref().map(|sl| (info.offset as u32, sl))
+            };
+            let dst_slices = dst_info.and_then(slices);
+            let src_slices = src_info.and_then(slices);
 
             // Emit scalarized chunks for each contiguous run of 1-bits in `copy_mask`.
             let mut bit = 0u32;

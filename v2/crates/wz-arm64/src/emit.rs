@@ -933,7 +933,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
             let max_lbl = (0..nb).filter(|&b| !skip_block[b]).map(|b| e.labels[b].index() as usize + 1).max().unwrap_or(0);
             let mut allow = vec![false; max_lbl]; for b in 0..nb { if !skip_block[b] { let blk = &l.vcode.blocks[b]; if !blk.cold && blk.loop_depth > 0 && blk.preds.iter().any(|&p| l.vcode.blocks[p.0 as usize].loop_depth < blk.loop_depth) { allow[e.labels[b].index() as usize] = true; } } }
-            if format != ObjectFormat::Coff { e.a.repeat_short_tests((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold))); }
+            if format != ObjectFormat::Coff { e.a.repeat_short_tests_with_cfg((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), e.invoke_sites.iter().map(|site| e.labels[site.3 as usize]), layout.spill_base..layout.spill_base.saturating_add(u64::from(alloc.spill_slots.frame_size))); }
             e.a.align_hot_loop_headers_with_allow((0..nb).filter(|&b| !skip_block[b]).map(|b| (e.labels[b], e.vc.blocks[b].cold)), Some(&allow), format != ObjectFormat::MachO);
         }
     }

@@ -8,6 +8,131 @@ use crate::analysis::{CallGraph, compute_module_effects};
 use crate::passes::{DseAdcePass, GvnPass, InlinePass, LicmPass};
 use crate::pipeline::{OptPipeline, OptPipelineConfig};
 
+#[test]
+fn inline_guarded_loop_into_small_sret_adapter() {
+    let probe = r#"target = "aarch64-apple-darwin"
+extern func @personality() -> i32 [cc=c]
+extern func @step(ptr) [cc=rust]
+func @probe(%dst: ptr sret, %p: ptr) [opt=aggressive cc=rust inline_hint=true linkage=internal] {
+bb0:
+  %zero: i64 = const.i64 0
+  %v: i64 = load %p, align 8
+  %empty: i1 = icmp.eq %v, %zero
+  br %empty, bb1, bb2
+bb1:
+  store %dst, %zero, align 8
+  ret
+bb2:
+  call @step(%p)
+  PADDING
+  %n: i64 = load %p, align 8
+  %again: i1 = icmp.eq %n, %v
+  br %again, bb2, bb3
+bb3:
+  store %dst, %n, align 8
+  ret
+}
+"#;
+    let wrapper = r#"func @adapterN(%out: ptr sret, %p: ptr, %other: ptr) [opt=aggressive cc=rust personality=@personality] {
+  slot %s0: size 24, align 8
+bb0:
+  %tmp: ptr = slot_addr %s0
+  invoke @probe(%tmp, %p) to bb1 unwind bb2
+bb1:
+  %tag: i64 = load %tmp, align 8
+  store %out, %tag, align 8
+  ret
+bb2 [cold]:
+  %lp: (ptr, i32) = landingpad personality=@personality cleanup=true []
+  %exn: ptr = extract_result %lp, 0
+  resume %exn
+}
+"#;
+    // Exceed the default shared-helper budget even with an inline hint.
+    for (sites, dst, read, expected) in [
+        (3, "%tmp", "%tmp", "step"),
+        (3, "%tmp", "%other", "probe"),
+        (3, "%other", "%other", "probe"),
+        (4, "%tmp", "%tmp", "probe"),
+    ] {
+        let mut text = probe.replace("PADDING", &"store %dst, %v, align 8\n  ".repeat(132));
+        for n in 0..sites {
+            text.push_str(&wrapper.replace("adapterN", &format!("adapter{n}"))
+                .replace("probe(%tmp,", &format!("probe({dst},"))
+                .replace("load %tmp", &format!("load {read}")));
+        }
+        let mut m = wz_ir::parse_module(&text).unwrap();
+        verify_module(&m).unwrap();
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+        pipe.add_module_pass(InlinePass);
+        pipe.run_module(&mut m, None).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.functions.iter().find(|f| f.name == "adapter0").unwrap();
+        let invokes: Vec<_> = (0..f.blocks.len())
+            .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+            .filter_map(|iid| {
+                let inst = f.insts[iid.index()];
+                if inst.op != Opcode::Invoke {
+                    return None;
+                }
+                match f.aux_calls[inst.aux as usize].target {
+                    wz_ir::CallTarget::Direct(id) => m.func_name(id),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(invokes, [expected], "sites={sites}, read={read}");
+    }
+}
+
+#[test]
+fn constant_inputs_require_the_guarded_local_field() {
+    let text = r#"target = "aarch64-apple-darwin"
+func @update(%state: ptr, %n: i64) [cc=rust inline_hint=true linkage=internal] {
+bb0:
+  %zero: i64 = const.i64 0
+  %off: i64 = const.i64 8
+  %field: ptr = ptr_offset %state, %off
+  %old: i64 = load %field, align 8
+  %empty: i1 = icmp.eq %old, %zero
+  br %empty, bb1, bb2
+bb1:
+  store %state, %n, align 8
+  ret
+bb2:
+  ret
+}
+func @caller(%n: i64) {
+  slot %s0: size 16, align 8
+bb0:
+  %state: ptr = slot_addr %s0
+  %off: i64 = const.i64 8
+  %field: ptr = ptr_offset %state, %off
+  store %field, %off, align 8
+  call @update(%state, %n)
+  call @update(%state, %n)
+  store %state, %off, align 8
+  call @update(%state, %n)
+  store %field, %n, align 8
+  call @update(%state, %n)
+  call @update(%state, %off)
+  ret
+}
+"#;
+    let m = wz_ir::parse_module(text).unwrap_or_else(|err| panic!("{err:?}"));
+    let caller = m.functions.iter().find(|f| f.name == "caller").unwrap();
+    let callee = m.functions.iter().find(|f| f.name == "update").unwrap();
+    let counts = |enabled| {
+        caller.block_insts(wz_ir::BlockId::new(0))
+            .filter(|id| caller.insts[id.index()].op == Opcode::Call)
+            .map(|id| super::constant_inputs(caller, id, callee, enabled))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(true), [1, 0, 0, 0, 1]);
+    assert_eq!(counts(false), [0, 0, 0, 0, 1]);
+}
+
 /// Inlining `helper(src: noalias ptr, dst: noalias ptr)` called with pointers loaded from
 /// opaque memory (`BaseObj::Value`) must preserve disjointness so GVN forwards `*src` across
 /// `*dst = ...` and DSE removes redundant dead stores to `*dst` across loads from `*src`.

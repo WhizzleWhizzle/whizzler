@@ -21,6 +21,10 @@ use crate::passes::util::{
     operand_pool_span, unlink_inst_clean, value_use_counts,
 };
 
+#[path = "instcombine_eq_pair.rs"]
+mod eq_pair;
+#[path = "instcombine_not_phi.rs"]
+mod not_phi;
 #[path = "instcombine_range.rs"]
 pub(crate) mod instcombine_range;
 
@@ -40,7 +44,7 @@ pub(super) const PM_MEMCPY: u16 = 1 << 12;
 pub(super) const PM_SUB: u16 = 1 << 13;
 pub(super) const PM_SUB_AND: u16 = PM_SUB | PM_OR_AND;
 
-fn scan_pred_op_mask(func: &Function) -> u16 {
+fn scan_pred_op_mask(func: &Function, not_phis: &mut Vec<(InstId, InstId)>) -> u16 {
     let mut mask = 0u16;
     for bi in 0..func.blocks.len() {
         for iid in func.block_insts(BlockId::from_usize(bi)) {
@@ -59,6 +63,14 @@ fn scan_pred_op_mask(func: &Function) -> u16 {
                 {
                     mask |= PM_VEC_NOT;
                 }
+                Opcode::Not if func.value_type(inst.result) == Some(TypeId::I1) => {
+                    if let &[src] = func.inst_raw_operands(&inst)
+                        && let Some((phi, p)) = def_inst_id(func, ValueId::new(src))
+                        && p.op == Opcode::Phi && p.ops_len == 4
+                    {
+                        not_phis.push((iid, phi));
+                    }
+                }
                 Opcode::Bitcast => mask |= PM_BITCAST,
                 Opcode::SRem | Opcode::SDiv => mask |= PM_SREM_SDIV,
                 Opcode::Branch => mask |= PM_BRANCH,
@@ -72,11 +84,12 @@ fn scan_pred_op_mask(func: &Function) -> u16 {
 }
 
 pub(super) fn run(func: &mut Function, analyses: &mut FunctionAnalysisCache) -> (bool, u16) {
-    let mut mask = scan_pred_op_mask(func);
+    let mut not_phis = Vec::new();
+    let mut mask = scan_pred_op_mask(func, &mut not_phis);
     if mask == 0 {
         return (false, 0);
     }
-    let mut changed = false;
+    let mut changed = not_phi::fold(func, &not_phis);
     if (mask & PM_EXTRACT) != 0 && fold_const_overflow_extract(func) {
         changed = true;
         mask = u16::MAX;
@@ -105,7 +118,7 @@ pub(super) fn run(func: &mut Function, analyses: &mut FunctionAnalysisCache) -> 
         changed = true;
         mask = u16::MAX;
     }
-    if (mask & (PM_OR_AND | PM_ICMP)) == (PM_OR_AND | PM_ICMP) && fold_ascii_case_alpha_range(func) {
+    if (mask & (PM_OR_AND | PM_ICMP)) == (PM_OR_AND | PM_ICMP) && fold_cmp_pairs(func) {
         changed = true;
         mask = u16::MAX;
     }
@@ -1383,10 +1396,12 @@ fn match_ascii_alpha_half(func: &Function, v: ValueId, want_in_range: bool) -> O
     }
 }
 
+/// Folds paired equality comparisons differing in one bit and ASCII ranges.
 /// Folds `Or((b - 0x41) <=u 25, (b - 0x61) <=u 25)` -> `((b | 0x20) - 0x61) <=u 25`
 /// and its De Morgan dual `And((b - 0x41) >u 25, (b - 0x61) >u 25)` -> `((b | 0x20) - 0x61) >u 25`.
-fn fold_ascii_case_alpha_range(func: &mut Function) -> bool {
+fn fold_cmp_pairs(func: &mut Function) -> bool {
     let mut changed = false;
+    let mut uses = None;
     let nblocks = func.blocks.len();
     for bi in 0..nblocks {
         let bb = BlockId::from_usize(bi);
@@ -1404,12 +1419,12 @@ fn fold_ascii_case_alpha_range(func: &mut Function) -> bool {
                 continue;
             }
             let want_in = inst.op == Opcode::Or;
-            let Some((b1, ty1, base1)) = match_ascii_alpha_half(func, ValueId::new(ops[0]), want_in)
-            else {
+            let (lhs, rhs) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+            let Some((b1, ty1, base1)) = match_ascii_alpha_half(func, lhs, want_in) else {
+                changed |= eq_pair::fold(func, iid, lhs, rhs, &mut uses);
                 continue;
             };
-            let Some((b2, ty2, base2)) = match_ascii_alpha_half(func, ValueId::new(ops[1]), want_in)
-            else {
+            let Some((b2, ty2, base2)) = match_ascii_alpha_half(func, rhs, want_in) else {
                 continue;
             };
             if b1 != b2 || ty1 != ty2 || base1 == base2 {

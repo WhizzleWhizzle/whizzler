@@ -1,4 +1,5 @@
 //! Direct calls through immutable function tables exposed by inlining.
+pub(super) mod callback;
 use crate::passes::util::resolve_rodata_ptr;
 use wz_ir::{
     CallTarget, DataId, DataRelocKind, DataSection, FuncId, Function, GlobalRef, Inst, InstFlags,

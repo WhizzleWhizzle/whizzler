@@ -347,8 +347,8 @@
       "llvm_fallbacks": 0
     },
     "helix_cold_release": {
-      "measured_at": "2026-12-31",
-      "elapsed_s": 32.949,
+      "measured_at": "2027-01-01",
+      "elapsed_s": 40.2176,
       "max_elapsed_s": 38.0,
       "max_llvm_fallbacks": 0
     },
@@ -442,11 +442,11 @@
     },
     "systems100": {
       "measured_at": "2027-01-01",
-      "whizzler_ms": 4.766,
-      "llvm_ms": 5.036,
-      "wins_vs_llvm": 75,
-      "seed_group_sweeps": 60,
-      "geomean_speedup": 1.144,
+      "whizzler_ms": 4.613,
+      "llvm_ms": 4.897,
+      "wins_vs_llvm": 78,
+      "seed_group_sweeps": 66,
+      "geomean_speedup": 1.15,
       "checks": 900
     }
   },

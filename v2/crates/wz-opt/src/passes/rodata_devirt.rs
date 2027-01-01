@@ -6,6 +6,7 @@
 //! `<String as fmt::Write>` vtables, and `WAKER_VTABLE`) to both defined and `ExternFunc`
 //! targets, as well as direct `AddrOfGlobal(Func)` and 1-level `.rodata -> .rodata` chains.
 
+use super::ParamConstState;
 use crate::passes::util::resolve_rodata_ptr;
 use wz_ir::{
     CallTarget, DataId, DataRelocKind, DataSection, FuncId, Function, GlobalRef, Inst,
@@ -120,12 +121,23 @@ fn callee_matches_sig(module: &Module, fid: FuncId, sig: &Signature) -> bool {
     }
 }
 
+/// An immutable pointer slot may be passed to a wrapper instead of loaded
+/// locally. Record the target, never the placeholder bytes in the object.
+pub(super) fn callback_at_base(module: &Module, f: &Function, arg: ValueId) -> Option<FuncId> {
+    let (id, off) = resolve_rodata_ptr(f, arg)?;
+    match rodata_abs_reloc(module, id, off)? {
+        (GlobalRef::Func(fid), 0) => Some(fid),
+        _ => None,
+    }
+}
+
 /// Resolves an indirect callee pointer `raw_ptr` to a proven direct `FuncId` matching `sig`.
-pub(crate) fn resolve_indirect_callee(
+fn resolve_indirect_callee(
     module: &Module,
     f: &Function,
     raw_ptr: ValueId,
     sig: &Signature,
+    params: &[ParamConstState],
 ) -> Option<FuncId> {
     let ptr = strip_ptr_casts(f, raw_ptr);
     let inst = def(f, ptr)?;
@@ -140,6 +152,13 @@ pub(crate) fn resolve_indirect_callee(
         return None;
     }
     let addr = ValueId::new(*f.inst_raw_operands(inst).first()?);
+    if !params.is_empty()
+        && let Some(idx) = f.params.iter().position(|&v| v == addr)
+        && f.sig.param_attr(idx) == wz_ir::ParamAttrs::PLAIN
+        && let ParamConstState::Callback(fid) = params[idx]
+    {
+        return callee_matches_sig(module, fid, sig).then_some(fid);
+    }
     let (data_id, offset) = resolve_rodata_ptr_ind(module, f, addr)?;
     let (GlobalRef::Func(fid), 0) = rodata_abs_reloc(module, data_id, offset)? else {
         return None;
@@ -148,11 +167,11 @@ pub(crate) fn resolve_indirect_callee(
 }
 
 /// Devirtualizes indirect calls (`IndirectCall`, indirect `Invoke`, indirect `TailCall`) in
-/// `module.functions[ci]` from instruction index `start` onward. Returns `true` if any call changed.
-pub(crate) fn resolve_calls_in_func(module: &mut Module, ci: usize, start: usize) -> bool {
+/// `module.functions[ci]` using optional parameter facts. Returns `true` if any call changed.
+pub(super) fn resolve_calls_in_func(module: &mut Module, ci: usize, params: &[ParamConstState]) -> bool {
     let mut changed = false;
     let inst_count = module.functions[ci].insts.len();
-    for i in start..inst_count {
+    for i in 0..inst_count {
         let (op, fid) = {
             let f = &module.functions[ci];
             if f.aux_calls.len() >= u16::MAX as usize {
@@ -176,7 +195,7 @@ pub(crate) fn resolve_calls_in_func(module: &mut Module, ci: usize, start: usize
             let Some(&raw_ptr) = ops.get(ptr_idx) else {
                 continue;
             };
-            let Some(fid) = resolve_indirect_callee(module, f, ValueId::new(raw_ptr), sig) else {
+            let Some(fid) = resolve_indirect_callee(module, f, ValueId::new(raw_ptr), sig, params) else {
                 continue;
             };
             (inst.op, fid)
@@ -232,7 +251,7 @@ pub fn devirtualize_module(module: &mut Module) -> Vec<FuncId> {
                     .iter()
                     .any(|cd| matches!(cd.target, CallTarget::Indirect(_)))
         };
-        if has_indirect && resolve_calls_in_func(module, ci, 0) {
+        if has_indirect && resolve_calls_in_func(module, ci, &[]) {
             mutated.push(module.functions[ci].id);
         }
     }
@@ -353,5 +372,67 @@ mod tests {
             .count();
         assert_eq!(direct_calls, vec![ext_cb, def_cb, def_cb, ext_cb]);
         assert_eq!(indirect_calls, 1, "WeakAny target must stay indirect");
+    }
+
+    #[test]
+    fn uniform_callback_requires_a_closed_set_of_matching_immutable_slots() {
+        for mode in ["same", "different", "writable", "escaped", "addend", "volatile", "wrong_sig"] {
+            let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+            let sig = Signature::new(vec![], vec![TypeId::I64], CallingConv::Rust);
+            let mut target_sig = sig.clone();
+            if mode == "wrong_sig" {
+                target_sig = Signature::new(vec![], vec![TypeId::I32], CallingConv::Rust);
+            }
+            let cb = mb.declare_extern("cb", target_sig);
+            let other = mb.declare_extern("other", sig.clone());
+            let wrapper = mb.declare_function("wrapper", vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Rust);
+            {
+                let mut fb = mb.build_function(wrapper);
+                fb.func_mut().meta.linkage = Linkage::Internal;
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                let arg = fb.param(0);
+                let fp = fb.load(arg, TypeId::PTR, 8);
+                if mode == "volatile" {
+                    fb.func_mut().insts.last_mut().unwrap().flags = InstFlags::VOLATILE;
+                }
+                let r = fb.indirect_call(fp, sig, &[], None, None).unwrap();
+                fb.ret(&[r]);
+                fb.finish();
+            }
+            for name in ["first", "second"] {
+                let second = name == "second";
+                let slot = mb.add_data(format!("{name}_table"), 8, DataSection::Rodata, vec![0; 8]);
+                let data = &mut mb.module_mut().data_objects[slot.index()];
+                if second && mode == "writable" {
+                    data.writable = true;
+                    data.section = DataSection::Data;
+                }
+                let target = if second && mode == "different" { other } else { cb };
+                let addend = i64::from(second && mode == "addend");
+                data.relocs.push(DataReloc::abs_ptr(0, GlobalRef::Func(target), addend));
+                let entry = mb.declare_function(name, vec![], vec![TypeId::I64], CallingConv::Rust);
+                let mut fb = mb.build_function(entry);
+                fb.func_mut().meta.linkage = Linkage::External;
+                let bb = fb.create_block();
+                fb.switch_to_block(bb);
+                if mode == "escaped" {
+                    fb.addr_of_func(wrapper);
+                }
+                let ptr = fb.addr_of_data(slot);
+                let r = fb.call(wrapper, &[ptr], TypeId::I64, None, None).unwrap();
+                fb.ret(&[r]);
+                fb.finish();
+            }
+            let mut m = mb.finish();
+            verify_module(&m).unwrap();
+            let changed = super::super::propagate_uniform_const_params(&mut m);
+            verify_module(&m).unwrap();
+            let f = m.defined_func(wrapper).unwrap();
+            let call = f.insts.iter().find(|i| matches!(i.op, Opcode::Call | Opcode::IndirectCall)).unwrap();
+            assert_eq!(changed.contains(&wrapper), mode == "same", "{mode}");
+            assert_eq!(matches!(f.aux_calls[call.aux as usize].target, CallTarget::Direct(id) if id == cb),
+                       mode == "same", "{mode}");
+        }
     }
 }

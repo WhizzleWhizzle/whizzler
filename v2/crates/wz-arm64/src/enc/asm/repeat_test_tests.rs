@@ -172,6 +172,65 @@ fn debug_anchors_follow_their_instructions() {
 }
 
 #[test]
+fn only_the_backedge_omits_unchanged_spills() {
+    let mut a = Assembler::new();
+    let [head, done] = std::array::from_fn(|_| a.new_label());
+    let stores = [0xf900_23e2, 0xf900_27e3]; // x2, x3 at sp+64, sp+72
+    a.bind(head);
+    for store in stores {
+        a.emit_word(store);
+    }
+    a.emit_word(CMP);
+    a.b_cond(Cond::Eq, done);
+    for store in stores {
+        a.emit_word(store | (1 << 22));
+    }
+    a.emit_word(0xaa05_03e4); // mov x4, x5
+    a.emit_word(0xd280_2011); // mov x17, #256
+    a.emit_word(0x8b31_63e5); // add x5, sp, x17
+    a.b(head);
+    a.bind(done);
+    a.emit_word(NOP);
+
+    for (bank, copies) in [(0..0, 2), (80..96, 2), (64..80, 1)] {
+        let mut repeated = a.clone();
+        repeated.repeat_short_tests_with_spills([], bank);
+        let words = code(repeated);
+        assert_eq!(&words[..2], &stores);
+        assert_eq!(words.iter().filter(|&&w| w == CMP).count(), 2);
+        for store in stores {
+            assert_eq!(words.iter().filter(|&&w| w == store).count(), copies);
+            assert!(words.contains(&(store | (1 << 22))));
+        }
+    }
+}
+
+#[test]
+fn spill_proof_stops_at_side_entries_clobbers_and_other_memory() {
+    let store = Item::Word(0xf900_23e2);
+    let load = Item::Word(0xf940_23e2);
+    let target = Assembler::new().new_label();
+    let matches = |before: &[Item]| super::unchanged_spill(before, &store, &(64..72));
+    assert!(matches(std::slice::from_ref(&load)));
+    for barrier in [
+        Item::Bind(target),
+        Item::Branch { kind: BranchKind::B, target },
+        Item::PinnedWord(0xf940_23e2),
+        Item::Word(0x9400_0001), // bl
+        Item::Word(0xaa05_03e2), // mov x2, x5
+        Item::Word(0x2a05_03e2), // mov w2, w5
+        Item::Word(0x8b31_63ff), // add sp, sp, x17
+        Item::Word(0xf940_27e2), // wrong slot
+        Item::Word(0xb900_43e3), // overlapping str w3
+        Item::Word(0xa944_0fe2), // ldp
+    ] {
+        assert!(!matches(&[load.clone(), barrier]));
+    }
+    assert!(!matches(&[Item::Word(0xf940_23e3)]));
+    assert!(!super::unchanged_spill(&[load], &store, &(64..71)));
+}
+
+#[test]
 fn pending_literal_pool_entries_disable_repeat_short_tests() {
     let (mut a, _) = top_tested_loop(&[Item::Word(CMP)]);
     a.load_literal(crate::enc::PoolDst::X(Gpr::new(1)), 0x1234_5678_9abc_def0);

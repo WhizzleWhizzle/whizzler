@@ -729,61 +729,27 @@ fn emit_overlap_chunk_blocks(
         return;
     }
 
-    let aw0 = append_val_inst(
-        func,
-        bb,
-        Opcode::Bswap,
-        word_ty,
-        &[a0.raw()],
-        0,
-        ValueFlags::NONE,
-    );
-    let bw0 = append_val_inst(
-        func,
-        bb,
-        Opcode::Bswap,
-        word_ty,
-        &[b0.raw()],
-        0,
-        ValueFlags::NONE,
-    );
-    let aw1 = append_val_inst(
-        func,
-        bb,
-        Opcode::Bswap,
-        word_ty,
-        &[a1.raw()],
-        0,
-        ValueFlags::NONE,
-    );
-    let bw1 = append_val_inst(
-        func,
-        bb,
-        Opcode::Bswap,
-        word_ty,
-        &[b1.raw()],
-        0,
-        ValueFlags::NONE,
-    );
+    // The first word wins on any mismatch. Otherwise any overlap in the
+    // last word is equal, so only the selected pair needs byte reversal.
     let ne0 = append_icmp(func, bb, ICmpPred::Ne, a0, b0);
-    let fa = append_val_inst(
-        func,
-        bb,
-        Opcode::Select,
-        word_ty,
-        &[ne0.raw(), aw0.raw(), aw1.raw()],
-        0,
-        ValueFlags::NONE,
-    );
-    let fb = append_val_inst(
-        func,
-        bb,
-        Opcode::Select,
-        word_ty,
-        &[ne0.raw(), bw0.raw(), bw1.raw()],
-        0,
-        ValueFlags::NONE,
-    );
+    let mut select_word = |head: ValueId, tail: ValueId| {
+        append_val_inst(
+            func,
+            bb,
+            Opcode::Select,
+            word_ty,
+            &[ne0.raw(), head.raw(), tail.raw()],
+            0,
+            ValueFlags::NONE,
+        )
+    };
+    let a = select_word(a0, a1);
+    let b = select_word(b0, b1);
+    let mut swap = |word: ValueId| {
+        append_val_inst(func, bb, Opcode::Bswap, word_ty, &[word.raw()], 0, ValueFlags::NONE)
+    };
+    let fa = swap(a);
+    let fb = swap(b);
     let res = emit_word_cmp_result(func, bb, fa, fb, res_ty, true);
     append_jump(func, bb, cont_bb);
     incomings.push((bb, res));
@@ -1713,6 +1679,14 @@ mod tests {
             .run(&mut f, Some(&opt), &cfg, &mut cache)
             .unwrap();
         assert_eq!(pres, PreservedAnalyses::NONE);
+        for ty in [TypeId::I32, TypeId::I64] {
+            let swaps = f
+                .insts
+                .iter()
+                .filter(|i| i.op == Opcode::Bswap && f.value_type(i.result) == Some(ty))
+                .count();
+            assert_eq!(swaps, 2, "expected one reversal per selected {ty:?} word");
+        }
         opt.functions[0] = f;
         verify_module(&opt).unwrap();
 
@@ -1738,6 +1712,15 @@ mod tests {
                 b_ext[pos] = 0xff;
                 cases.push((a_ext.clone(), b_ext.clone()));
                 cases.push((b_ext, a_ext));
+            }
+            // Keep byte zero equal and give the final byte the opposite order.
+            // Exercise both sides of the head/tail boundary in both directions.
+            for pos in 1..len.saturating_sub(1) {
+                let mut other = base.clone();
+                other[pos] = 0;
+                other[len - 1] = 0xff;
+                cases.push((base.clone(), other.clone()));
+                cases.push((other, base.clone()));
             }
             for (buf1, buf2) in cases {
                 let run_one = |m: &Module, is_opt: bool| -> i32 {

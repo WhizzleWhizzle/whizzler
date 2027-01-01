@@ -28,11 +28,12 @@ impl<'a> Lower<'a> {
             match di.op {
                 Opcode::AddrOfSlot => {
                     let slot = SlotId::new(*self.f.inst_raw_operands(di).first()?);
-                    let sz = self.f.slots.get(slot.index())?.size;
-                    if sz == 0 || sz > INLINE_COPY_SMALL_MAX {
+                    let slot = self.f.slots.get(slot.index())?;
+                    // A scalable slot's size is a minimum multiplied by vscale.
+                    if slot.scalable || slot.size == 0 || slot.size > INLINE_COPY_SMALL_MAX {
                         return None;
                     }
-                    max_size = max_size.max(sz);
+                    max_size = max_size.max(slot.size);
                 }
                 Opcode::PtrOffset | Opcode::Bitcast => {
                     let next = ValueId::new(*self.f.inst_raw_operands(di).first()?);

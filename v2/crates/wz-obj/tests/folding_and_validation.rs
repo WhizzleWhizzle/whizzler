@@ -202,6 +202,52 @@ fn safe_icf_folds_non_addr_sig_and_preserves_addr_sig_identity() {
 }
 
 #[test]
+fn arm64_macho_icf_keeps_called_leaves_separate_from_exports() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let opts = ObjectOptions {
+        fold_identical: true,
+        ..ObjectOptions::default()
+    };
+    for (alias, sig) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut m = ObjectModule::new(target);
+        let body = vec![0, 4, 0, 0x91, 0xc0, 3, 0x5f, 0xd6]; // add x0, x0, #1; ret
+        let linkage = if alias { Linkage::Local } else { Linkage::Global };
+        m.functions = vec![
+            empty_fn(1, "export", linkage, body.clone(), sig),
+            empty_fn(2, "leaf", Linkage::Local, body.clone(), sig),
+            empty_fn(3, "other", Linkage::Local, body, false),
+        ];
+        if alias {
+            m.function_aliases.push(SymbolAlias {
+                symbol: make_sym(4, "public", Linkage::Global, SymbolKind::Function),
+                target: ObjSymbolId(1),
+            });
+        }
+        let mut caller = empty_fn(5, "caller", Linkage::Global, [0, 0, 0, 0x94].repeat(3), false);
+        for id in 1..=3 {
+            caller.relocs.push(Relocation {
+                offset: (id - 1) * 4,
+                symbol: ObjSymbolId(id),
+                kind: RelocKind::Arm64Call26,
+                addend: 0,
+            });
+        }
+        m.functions.push(caller);
+
+        let bytes = write_object(&target, &m, &opts).unwrap();
+        let file = File::parse(&*bytes).unwrap();
+        let export = file.symbol_by_name(if alias { "_public" } else { "_export" }).unwrap();
+        let leaf = file.symbol_by_name("_leaf").unwrap();
+        assert_ne!(export.address(), leaf.address());
+        assert!(file.symbol_by_name("_other").is_none());
+        let text = file.section_by_name("__text").unwrap();
+        assert_eq!(text.relocations().count(), 3, "unexpected branch thunk");
+        let local = object::RelocationTarget::Symbol(leaf.index());
+        assert_eq!(text.relocations().filter(|(_, r)| r.target() == local).count(), 2);
+    }
+}
+
+#[test]
 fn fold_rodata_deduplicates_constants_and_cascades_into_icf() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     let mut module = ObjectModule::new(target);

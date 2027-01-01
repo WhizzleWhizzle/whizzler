@@ -1327,7 +1327,7 @@ impl FunctionPass for GvnPass {
                                             | BaseObj::GlobalFunc(_)
                                             | BaseObj::Param(_)
                                             | BaseObj::HeapAlloc(_) | BaseObj::HeapCache(_, _) => true,
-                                            BaseObj::Value(_) => false,
+                                            BaseObj::Value(_) => super::gvn_subwidth::store_before_unrelated_start(func, cfg_info, inst_id, e, d),
                                         }
                                     });
                                 } else {

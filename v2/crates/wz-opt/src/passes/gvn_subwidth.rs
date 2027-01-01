@@ -485,12 +485,126 @@ pub(super) fn is_redundant_same_value_store(
     false
 }
 
+/// Preserve only an adjacent pointer store/reload across a lifetime start.
+/// A pointer loaded before the first materialization of the slot address
+/// cannot refer to that local. Check the entire prefix on a unique path
+/// from entry, even when the slot escapes or is reused later in the function.
+pub(super) fn store_before_unrelated_start(
+    func: &Function,
+    cfg: &crate::analysis::CfgInfo,
+    marker: InstId,
+    entry: &MemEntry,
+    d: &PtrDecomp,
+) -> bool {
+    use crate::analysis::alias::BaseObj;
+
+    let link = &func.inst_links[marker.index()];
+    if entry.ty != TypeId::PTR
+        || link.prev.is_invalid()
+        || link.prev != entry.iid
+        || func.insts[link.prev.index()].op != Opcode::Store
+        || func.insts[marker.index()].op != Opcode::LifetimeStart
+        || link.next.is_invalid()
+    {
+        return false;
+    }
+    let reload = &func.insts[link.next.index()];
+    if reload.op != Opcode::Load
+        || reload.flags.contains(InstFlags::VOLATILE)
+        || func.value_type(reload.result) != Some(entry.ty)
+        || func.inst_raw_operands(reload).first() != Some(&entry.ptr.raw())
+    {
+        return false;
+    }
+    let Some((BaseObj::Value(base), _)) = d.exact_const_offset() else { return false };
+    let Some(meta) = func.value_meta(base) else { return false };
+    if meta.flags.contains(ValueFlags::IS_PARAM) || meta.ty != TypeId::PTR {
+        return false;
+    }
+    let def = InstId::new(meta.def);
+    if func.insts.get(def.index()).is_none_or(|i| i.op != Opcode::Load) {
+        return false;
+    }
+    let slot = func.inst_raw_operands(&func.insts[marker.index()])[0];
+    let mut bb = func.inst_links[def.index()].block;
+    let mut cur = func.inst_links[def.index()].prev;
+    for _ in 0..32 {
+        if bb.is_invalid() {
+            return false;
+        }
+        if cur.is_invalid() {
+            if bb == BlockId::new(0) {
+                return cfg.preds(bb).is_empty();
+            }
+            let &[pred] = cfg.preds(bb) else { return false };
+            bb = pred;
+            cur = func.blocks[bb.index()].last_inst;
+            continue;
+        }
+        let inst = &func.insts[cur.index()];
+        if matches!(inst.op, Opcode::InlineAsm | Opcode::InlineAsmBr)
+            || (inst.op == Opcode::AddrOfSlot && func.inst_raw_operands(inst)[0] == slot)
+        {
+            return false;
+        }
+        cur = func.inst_links[cur.index()].prev;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use crate::passes::gvn::GvnPass;
     use crate::pipeline::{OptPipeline, OptPipelineConfig};
     use wz_ir::{ICmpPred, ModuleBuilder, Opcode, TypeId, verify_module};
     use wz_target::{CallingConv, OptLevel, TargetSpec};
+
+    #[test]
+    fn forwards_pointer_across_start_only_with_disjoint_origin() {
+        for early_address in [false, true] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let fid = mb.declare_function(
+                "slot_start",
+                vec![TypeId::PTR, TypeId::PTR],
+                vec![TypeId::PTR],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(fid);
+            let src = fb.param(0);
+            let value = fb.param(1);
+            let slot = fb.create_slot(16, 8);
+            let entry = fb.create_block();
+            let body = fb.create_block();
+            fb.switch_to_block(entry);
+            if early_address {
+                let addr = fb.addr_of_slot(slot);
+                fb.store(value, addr, 8);
+            }
+            fb.jump(body);
+            fb.switch_to_block(body);
+            let base = fb.load(src, TypeId::PTR, 8);
+            let offset = fb.const_int(TypeId::I64, 8);
+            let field = fb.ptr_offset(base, offset);
+            fb.store(field, value, 8);
+            fb.lifetime_start(slot);
+            let result = fb.load(field, TypeId::PTR, 8);
+            fb.ret(&[result]);
+            fb.finish();
+
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+            let mut pipe = OptPipeline::empty(OptPipelineConfig::for_level(OptLevel::Aggressive, target));
+            pipe.add_function_pass(GvnPass);
+            pipe.run_module(&mut module, None).unwrap();
+            verify_module(&module).unwrap();
+            let f = module.defined_func(fid).unwrap();
+            let ret = &f.insts[f.blocks[body.index()].last_inst.index()];
+            let expected = if early_address { result } else { value };
+            assert_eq!(f.inst_raw_operands(ret)[0], expected.raw());
+            assert!(f.block_insts(body).any(|id| f.insts[id.index()].op == Opcode::Store));
+        }
+    }
 
     #[test]
     fn forwards_subwidth_int_load_from_nonconst_i16_store() {

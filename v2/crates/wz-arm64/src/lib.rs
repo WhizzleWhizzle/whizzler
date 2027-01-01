@@ -30,6 +30,7 @@ pub mod enc;
 pub mod frame;
 pub mod global_asm;
 mod isel;
+mod local_calls;
 pub mod outline;
 pub mod regs;
 pub mod unwind;
@@ -655,14 +656,12 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
     let next_sym_atomic = AtomicU32::new(mi.next_free_sym);
     let next_sym_ref = &next_sym_atomic;
 
-    type CompiledOneResult = (
-        CompiledFunction,
-        outline::OutlineFuncMeta,
-        Vec<OutlinedFunction>,
-    );
+    use local_calls::CompiledOneResult;
+    let leaves = local_calls::Leaves::new(&mi, ctx, opt_level);
 
-    let compile_or_cached =
+    let compile_body =
         |f: &wz_ir::Function,
+         masks: &local_calls::Masks,
          alloc: &mut wz_regalloc::AllocOutput,
          o0_scratch: &mut wz_regalloc::O0Scratch,
          lower_scratch: &mut isel::LowerScratch,
@@ -684,7 +683,9 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
                 )
                 .map_err(|e| e.in_function(&f.name));
             }
-            let miss_token = if let Some(hook) = active_hook {
+            // Mono keys do not bind a callee's machine code. Never look up
+            // or publish a dependent caller under the ordinary key.
+            let miss_token = if let Some(hook) = active_hook.filter(|_| masks.is_empty()) {
                 match hook.lookup_with_meta(&sym_ctx, f) {
                     MonoLookup::Hit((mut cf, mut meta)) => {
                         cf.func = f.id;
@@ -708,12 +709,22 @@ pub fn compile_module_with_opt_mono_cache_threads_nounwind_tls_and_dllimport(
                 o0_scratch,
                 lower_scratch,
                 asm_scratch,
+                masks,
             )
             .map_err(|e| e.in_function(&f.name))?;
             if let (Some(hook), Some(tok)) = (active_hook, miss_token) {
                 hook.store_with_meta(&sym_ctx, f, &cf, &meta, tok);
             }
             Ok((cf, meta, Vec::new()))
+        };
+
+    let compile_or_cached =
+        |f: &wz_ir::Function,
+         alloc: &mut wz_regalloc::AllocOutput,
+         o0: &mut wz_regalloc::O0Scratch,
+         lower: &mut isel::LowerScratch,
+         asm: &mut enc::asm::AsmScratch| {
+            leaves.compile(mi.func_syms, f, |g, masks| compile_body(g, masks, alloc, o0, lower, asm))
         };
 
     if !use_parallel {
@@ -1610,6 +1621,7 @@ fn compile_one(
     o0_scratch: &mut wz_regalloc::O0Scratch,
     lower_scratch: &mut isel::LowerScratch,
     asm_scratch: &mut enc::asm::AsmScratch,
+    masks: &local_calls::Masks,
 ) -> Result<(CompiledFunction, outline::OutlineFuncMeta), CodegenError> {
     let os = mi.m.target.os;
     let format = mi.m.target.object_format();
@@ -1629,6 +1641,7 @@ fn compile_one(
         env
     };
     let mut lowered = isel::lower_function_with_opt_and_scratch(mi, f, opt_level, lower_scratch)?;
+    local_calls::refine(&mut lowered.vcode, masks);
     if opt_level == OptLevel::Aggressive && os != Os::Windows
         && !uses_sve && !has_custom_cc && !f.meta.cold
         && ctx.patchable_min_prefix == 0

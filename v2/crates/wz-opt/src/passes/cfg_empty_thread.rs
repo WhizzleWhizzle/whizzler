@@ -150,7 +150,7 @@ pub(super) fn diamond_arm_inst_matches(
     }
 }
 
-/// Matches sparse in-loop byte `Or`-chains (`(ch == 32 | ch == 10) | (ch == 9 | ch == 13)`)
+/// Matches sparse in-loop byte membership and non-membership tests
 /// feeding a `Branch` terminator and lowers them to the 2-step range + bit-test guard via
 /// [`emit_loop_byte_switch_two_step`].
 pub(crate) fn try_lower_loop_byte_or_chain_two_step(
@@ -162,7 +162,7 @@ pub(crate) fn try_lower_loop_byte_or_chain_two_step(
         return false;
     }
 
-    // Cheap O(B) pre-scan: collect blocks with a matching sparse byte `Or`-chain
+    // Cheap O(B) pre-scan: collect blocks with a matching sparse byte set
     // before computing CfgInfo / DomTree / LoopForest.
     let mut candidates: Vec<(BlockId, InstId, ValueId, u64, u64, BlockId, BlockId)> = Vec::new();
     for bi in 0..num_blocks {
@@ -191,12 +191,17 @@ pub(crate) fn try_lower_loop_byte_or_chain_two_step(
         if meta.flags.contains(ValueFlags::IS_PARAM)
             || meta.ty != TypeId::I1
             || (meta.def as usize) >= func.insts.len()
-            || func.insts[meta.def as usize].op != Opcode::Or
+            || !matches!(func.insts[meta.def as usize].op, Opcode::Or | Opcode::And | Opcode::Not)
         {
             continue;
         }
-        if let Some((scrut, max_v, bitmask)) = match_sparse_byte_or_chain(func, bb, cond) {
-            candidates.push((bb, last, scrut, max_v, bitmask, target_bb, default_bb));
+        if let Some((scrut, max_v, bitmask, negative)) = match_sparse_byte_or_chain(func, bb, cond) {
+            let (hit, miss) = if negative {
+                (default_bb, target_bb)
+            } else {
+                (target_bb, default_bb)
+            };
+            candidates.push((bb, last, scrut, max_v, bitmask, hit, miss));
         }
     }
     if candidates.is_empty() {
@@ -235,73 +240,37 @@ fn match_sparse_byte_or_chain(
     func: &Function,
     bb: BlockId,
     root: ValueId,
-) -> Option<(ValueId, u64, u64)> {
-    let mut stack = vec![(root, 0u8)];
-    let mut scrut: Option<ValueId> = None;
-    let mut vals: Vec<u64> = Vec::with_capacity(8);
-    while let Some((v, depth)) = stack.pop() {
-        if depth > 6 || vals.len() > 8 {
-            return None;
-        }
-        let meta = func.value_meta(v)?;
-        if meta.flags.contains(ValueFlags::IS_PARAM) || meta.ty != TypeId::I1 {
-            return None;
-        }
-        let def_id = InstId::new(meta.def);
-        if def_id.index() >= func.insts.len() || func.inst_links[def_id.index()].block != bb {
-            return None;
-        }
-        let inst = func.insts[def_id.index()];
-        let ops = func.inst_raw_operands(&inst);
-        match inst.op {
-            Opcode::Or if ops.len() >= 2 => {
-                stack.push((ValueId::new(ops[0]), depth + 1));
-                stack.push((ValueId::new(ops[1]), depth + 1));
-            }
-            Opcode::ICmp
-                if ops.len() >= 2 && ICmpPred::from_u16(inst.aux) == Some(ICmpPred::Eq) =>
-            {
-                let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                let (x, k) = if let Some((c, _)) = const_int_of(func, b) {
-                    (a, c)
-                } else if let Some((c, _)) = const_int_of(func, a) {
-                    (b, c)
-                } else {
-                    return None;
-                };
-                if func.value_type(x) != Some(TypeId::I8) {
-                    return None;
-                }
-                match scrut {
-                    None => scrut = Some(x),
-                    Some(prev) if prev == x => {}
-                    Some(_) => return None,
-                }
-                vals.push((k & 0xff) as u64);
-            }
-            _ => return None,
-        }
-    }
-    let scrut = scrut?;
-    vals.sort_unstable();
-    vals.dedup();
-    if !(3..=8).contains(&vals.len()) {
-        return None;
-    }
-    let max_v = *vals.last()?;
-    if max_v >= 64 {
-        return None;
-    }
+) -> Option<(ValueId, u64, u64, bool)> {
+    let mut cases = Vec::new();
+    let negative = byte_chain::collect(func, bb, root, 0, &mut cases)?;
+    // Keep a common scrutinee intact, even when it is itself masked.
+    let first = cases.first()?.0;
+    let mixed = cases.iter().any(|&(x, _)| x != first);
+    let mut scrut = None;
     let mut bitmask = 0u64;
-    for &v in &vals {
-        bitmask |= 1u64 << v;
+    for (mut x, k) in cases {
+        if mixed && let Some((base, other)) = byte_pair::expand(func, x, k) {
+            x = base;
+            bitmask |= 1u64.checked_shl(u32::from(other))?;
+        }
+        if *scrut.get_or_insert(x) != x {
+            return None;
+        }
+        bitmask |= 1u64.checked_shl(u32::from(k))?;
     }
+    if !(3..=8).contains(&bitmask.count_ones()) {
+        return None;
+    }
+    let max_v = 63 - u64::from(bitmask.leading_zeros());
     let full_mask = u64::MAX >> (63 - max_v);
     if bitmask == full_mask {
         return None;
     }
-    Some((scrut, max_v, bitmask))
+    Some((scrut?, max_v, bitmask, negative))
 }
+
+mod byte_chain;
+mod byte_pair;
 
 /// Lowers a sparse in-loop byte switch (`bits == 8`, `0 <= max_v < 64`, `vals.len() <= 8`,
 /// e.g. `serde_json` whitespace `b' ' | b'\n' | b'\t' | b'\r'`) to a 2-step range + bit-test:

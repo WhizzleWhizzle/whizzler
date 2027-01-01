@@ -11,8 +11,12 @@
 //!    `Memcpy(tmp, src_slot, N)` dominating `Load(&tmp + off)` / `Memcpy(dst, &tmp, N)`
 //!    when `src_slot` is never mutated after the copy and `dst` does not alias `src_slot`.
 
+#[path = "sroa_roundtrip.rs"]
+mod roundtrip;
 #[path = "sroa_sparse_copy.rs"]
 mod sparse_copy;
+#[path = "sroa_tail_copy.rs"]
+mod tail_copy;
 #[path = "sroa_xblock_copy.rs"]
 mod xblock_copy;
 
@@ -277,6 +281,12 @@ pub(super) fn forward_byval_moved_arg_slots(
                 });
             }
         }
+    }
+
+    if roundtrip::try_forward(
+        func, analyses, &arg_memcpy, &slot_uses, &val_exact_slot, ptr_map,
+    ) {
+        return true;
     }
 
     let mut cands: Vec<(SlotId, SlotId, InstId, InstId, usize)> = Vec::new();
@@ -1260,7 +1270,7 @@ fn forward_into_staging_subslice(
     }
 
     if cands.is_empty() {
-        return false;
+        return tail_copy::forward(func, &slot_accesses, ptr_map, base_dq);
     }
 
     let mut block_pos_cache: FxHashMap<BlockId, FxHashMap<InstId, usize>> = FxHashMap::default();
@@ -1423,7 +1433,7 @@ fn forward_into_staging_subslice(
     }
 
     let Some((mc_iid, src_slot, dst_slot, dst_off)) = chosen else {
-        return false;
+        return tail_copy::forward(func, &slot_accesses, ptr_map, base_dq);
     };
     let req_align = func.slots[src_slot.index()].align.max(1);
     func.slots[dst_slot.index()].align = func.slots[dst_slot.index()].align.max(req_align);

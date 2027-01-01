@@ -1766,7 +1766,7 @@ fn insert_memcpy_before(
     );
 }
 
-fn insert_ptr_offset_before(
+pub(super) fn insert_ptr_offset_before(
     func: &mut Function,
     before: InstId,
     base: ValueId,

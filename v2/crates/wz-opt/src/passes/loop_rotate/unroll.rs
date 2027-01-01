@@ -8,6 +8,7 @@ use crate::passes::util::const_int_of;
 use wz_ir::{FunctionBuilder, ICmpPred, TypeId};
 
 mod bounded_extremum;
+mod byte_lut;
 mod forward_store;
 mod masked_scan;
 
@@ -123,13 +124,25 @@ pub(super) fn counter_loop(
         return None;
     }
     let add = f.insts[step.def as usize];
-    if add.op != Opcode::Add || add.flags != InstFlags::NONE {
+    if add.op != Opcode::Add {
         return None;
     }
     let [base, one] = *f.inst_raw_operands(&add) else {
         return None;
     };
     if base != idx || const_int_of(f, ValueId::new(one))?.0 != 1 {
+        return None;
+    }
+    if lp.blocks.len() == 2
+        && state.len() == 1
+        && yes == latch.raw()
+        && cfg.preds(latch) == [head]
+        && (add.flags == InstFlags::NONE || add.flags == InstFlags::NUW)
+        && byte_lut::run(f, dom, lp, iv, end).is_some()
+    {
+        return Some(());
+    }
+    if add.flags != InstFlags::NONE {
         return None;
     }
 

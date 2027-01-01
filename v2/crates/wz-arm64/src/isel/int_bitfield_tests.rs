@@ -681,3 +681,16 @@ fn adding_a_constant_that_can_carry_stays_an_add() {
     assert!(adds_masked_constant(TypeId::I64, 1 << 63, 0x7ff8_0001 << 32));
     assert!(adds_masked_constant(TypeId::I64, 0xff0, 1));
 }
+
+#[test]
+fn negating_a_boolean_flips_only_the_low_bit() {
+    use crate::enc::LogicImmOp;
+    let lowered = lower_fn("invert", vec![TypeId::I1], TypeId::I1, |fb, args| {
+        let result = fb.unop(Opcode::Not, InstFlags::NONE, args[0]);
+        fb.ret(&[result]);
+    });
+    assert!(lowered.vcode.insts.iter().any(|i| matches!(
+        i.kind,
+        MKind::Real(A64Inst::LogicalImm { op: LogicImmOp::Eor, size: Size::W, .. })
+    )));
+}

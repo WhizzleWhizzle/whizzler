@@ -61,6 +61,35 @@ fn def_inst(func: &Function, v: ValueId) -> Option<&Inst> {
     func.insts.get(meta.def as usize)
 }
 
+pub(super) fn trailing_zero_bits(func: &Function, v: ValueId, w: u8) -> u8 {
+    let zeros = |c: u128| (c.trailing_zeros() as u8).min(w);
+    if let Some((c, _)) = const_int_of(func, v) {
+        return zeros(c);
+    }
+    let Some(inst) = def_inst(func, v) else { return 0 };
+    let ops = func.inst_raw_operands(inst);
+    let factors = match (inst.op, ops) {
+        (Opcode::Shl, [_, sh, ..]) => {
+            return const_int_of(func, ValueId::new(*sh))
+                .map_or(0, |(n, _)| n.min(u128::from(w)) as u8);
+        }
+        (Opcode::Mul | Opcode::And, _) => ops,
+        (Opcode::ExtractResult, [pair, ..]) if inst.aux == 0 => {
+            // Lane zero is the wrapped product even when the multiply overflows.
+            let Some(mul) = def_inst(func, ValueId::new(*pair)) else { return 0 };
+            if mul.op != Opcode::MulOverflow {
+                return 0;
+            }
+            func.inst_raw_operands(mul)
+        }
+        _ => return 0,
+    };
+    let [a, b, ..] = factors else { return 0 };
+    const_int_of(func, ValueId::new(*b))
+        .or_else(|| const_int_of(func, ValueId::new(*a)))
+        .map_or(0, |(c, _)| zeros(c))
+}
+
 /// Unwraps `Not(x)` and `Xor(x, 1)` up to 2 levels, returning `(inner, inverted)`.
 fn unwrap_bool_neg(func: &Function, mut cond: ValueId) -> (ValueId, bool) {
     let mut inv = false;
@@ -449,6 +478,7 @@ fn match_unsigned_minmax_select(func: &Function, inst: &Inst, w: u8) -> Option<(
 struct DiffProver<'a> {
     func: &'a Function,
     dom: &'a DomTree,
+    ranges: std::cell::OnceCell<FxHashMap<ValueId, wz_ir::ValueRange>>,
     edges: FxHashMap<ValueId, Vec<DiffEdge>>,
     nonzero: FxHashMap<ValueId, Vec<NonZeroGuard>>,
     const_hi: FxHashMap<ValueId, Vec<(BlockId, u128)>>,
@@ -462,6 +492,7 @@ impl<'a> DiffProver<'a> {
         Self {
             func,
             dom,
+            ranges: std::cell::OnceCell::new(),
             edges: FxHashMap::default(),
             nonzero: FxHashMap::default(),
             const_hi: FxHashMap::default(),
@@ -469,6 +500,16 @@ impl<'a> DiffProver<'a> {
             ceil_shrs: FxHashMap::default(),
             rems: FxHashMap::default(),
         }
+    }
+
+    fn value_range(&self, v: ValueId) -> Option<wz_ir::ValueRange> {
+        if self.func.value_ranges.len() <= 8 {
+            return self.func.value_range(v);
+        }
+        self.ranges
+            .get_or_init(|| self.func.value_ranges.iter().copied().collect())
+            .get(&v)
+            .copied()
     }
 
     #[inline]
@@ -582,7 +623,7 @@ impl<'a> DiffProver<'a> {
     }
 
     fn dom_const_lo(&self, v: ValueId, bb: BlockId) -> u128 {
-        let mut best = self.func.value_range(v).map_or(0, |vr| vr.lo);
+        let mut best = self.value_range(v).map_or(0, |vr| vr.lo);
         if let Some(entries) = self.const_lo.get(&v) {
             for &(gbb, lo) in entries {
                 if self.dom.dominates(gbb, bb) { best = best.max(lo); }
@@ -592,7 +633,7 @@ impl<'a> DiffProver<'a> {
     }
 
     fn dom_const_hi(&self, v: ValueId, bb: BlockId) -> Option<u128> {
-        let mut best: Option<u128> = self.func.value_range(v).map(|vr| vr.hi);
+        let mut best: Option<u128> = self.value_range(v).map(|vr| vr.hi);
         if let Some(entries) = self.const_hi.get(&v) {
             for &(gbb, hi) in entries {
                 if self.dom.dominates(gbb, bb) {
@@ -607,7 +648,7 @@ impl<'a> DiffProver<'a> {
         if const_int_of(self.func, v).is_some_and(|(k, _)| k != 0) {
             return true;
         }
-        if self.func.value_range(v).is_some_and(|vr| vr.lo >= 1) {
+        if self.value_range(v).is_some_and(|vr| vr.lo >= 1) {
             return true;
         }
         if let Some(guards) = self.nonzero.get(&v)
@@ -711,7 +752,7 @@ impl<'a> DiffProver<'a> {
         if c <= 0 {
             return true;
         }
-        if let Some(vr) = self.func.value_range(x)
+        if let Some(vr) = self.value_range(x)
             && vr.hi <= max_w.saturating_sub(c as u128)
         {
             return true;
@@ -1044,19 +1085,14 @@ impl<'a> DiffProver<'a> {
         }
         match ov.op {
             Opcode::AddOverflow => {
-                if let Some((c, _)) = const_int_of(self.func, b)
-                    && (1..=64).contains(&c)
-                    && self.is_below_max_by(a, c as i128, bb, w)
-                {
-                    return true;
-                }
-                if let Some((c, _)) = const_int_of(self.func, a)
-                    && (1..=64).contains(&c)
-                    && self.is_below_max_by(b, c as i128, bb, w)
-                {
-                    return true;
-                }
-                self.sum_fits(a, b, None, bb, w)
+                let fits = |x, k| {
+                    const_int_of(self.func, k).is_some_and(|(c, _)| {
+                        // With t low zero bits, x is at most 2^w - 2^t.
+                        c < (1u128 << trailing_zero_bits(self.func, x, w))
+                            || (c <= 64 && self.is_below_max_by(x, c as i128, bb, w))
+                    })
+                };
+                fits(a, b) || fits(b, a) || self.sum_fits(a, b, None, bb, w)
             }
             Opcode::SubOverflow => {
                 if let Some((1, _)) = const_int_of(self.func, b) {
@@ -1248,11 +1284,15 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
 
     // Phase 1: Collect dominating non-critical branch constraints and global SSA structural edges.
     let mut has_query_cand = false;
+    let mut has_unsigned_add = false;
     for &bb in cfg.rpo() {
         record_enumerate_ptr_bounds(&mut prover, cfg, bb);
         for iid in func.block_insts(bb) {
             let inst = func.insts[iid.index()];
             match inst.op {
+                Opcode::AddOverflow if !inst.flags.contains(InstFlags::SIGNED) => {
+                    has_unsigned_add = true;
+                }
                 Opcode::ICmp if inst.result.is_valid() => {
                     has_query_cand = true;
                 }
@@ -1576,7 +1616,8 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
     }
 
     if !has_query_cand
-        || (prover.edges.is_empty()
+        || (!has_unsigned_add
+            && prover.edges.is_empty()
             && prover.nonzero.is_empty()
             && prover.rems.is_empty()
             && prover.const_lo.is_empty())

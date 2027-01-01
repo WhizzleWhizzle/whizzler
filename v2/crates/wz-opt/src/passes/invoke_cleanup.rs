@@ -4,8 +4,8 @@
 //! 1. **Constant-slot no-op guard elision:** eliminates direct `Call`/`Invoke` to defined
 //!    non-interposable single-pointer void callees (such as `drop_glue<Option<Notified>>`
 //!    in `Core::next_task` or `drop_glue<oneshot::Sender<T>>` in `oneshot::Sender::send`)
-//!    when the caller passes a non-escaping stack slot whose reaching constant bytes cause
-//!    the callee's pure entry guard to branch directly to a void `Return`.
+//!    when a non-escaping slot or a preceding store through the argument supplies
+//!    the constant bytes that select a side-effect-free void return.
 //! 2. **Empty cleanup landingpad folding:** converts an `Invoke` (direct or indirect) whose
 //!    Itanium `LandingPad { cleanup: true, clauses: [] }` unwind edge leads through purely
 //!    side-effect-free instructions directly to `Resume` of the same exception into a plain
@@ -90,7 +90,7 @@ fn is_candidate_const_slot_noop_callee(func: &Function) -> bool {
 }
 
 /// Eliminates provably no-op `Call`/`Invoke` sites targeting 1-ptr-arg void callees on
-/// non-escaping stack slots holding known constant bytes. Returns all modified `FuncId`s
+/// known constant bytes. Returns all modified `FuncId`s
 /// alongside whether any `Invoke` / CFG block was modified.
 pub(super) fn elide_noop_const_slot_calls(module: &mut Module) -> (Vec<FuncId>, bool) {
     let mut candidates: FxHashSet<FuncId> = FxHashSet::default();
@@ -108,9 +108,13 @@ pub(super) fn elide_noop_const_slot_calls(module: &mut Module) -> (Vec<FuncId>, 
         FoldInvoke(BlockId, InstId, BlockId, BlockId),
     }
 
+    let little_endian_64 = matches!(
+        module.target.arch,
+        wz_target::Arch::AArch64 | wz_target::Arch::X86_64
+    );
     let mut plans: Vec<(usize, Vec<Action>)> = Vec::new();
     for (fi, func) in module.functions.iter().enumerate() {
-        if func.slots.is_empty() {
+        if func.aux_calls.is_empty() {
             continue;
         }
         // Quick scan for any call/invoke to a candidate callee.
@@ -146,53 +150,72 @@ pub(super) fn elide_noop_const_slot_calls(module: &mut Module) -> (Vec<FuncId>, 
             continue;
         }
 
-        let safe_slots = compute_non_escaping_guard_slots(func, &candidates);
-        if safe_slots.is_empty() {
-            continue;
-        }
-        let cfg = CfgInfo::compute(func);
+        let safe_slots = if func.slots.is_empty() {
+            FxHashSet::default()
+        } else {
+            compute_non_escaping_guard_slots(func, &candidates)
+        };
+        let mut cfg = None;
         let mut actions: Vec<Action> = Vec::new();
         for (bb, iid, callee_id, arg0) in raw_sites {
-            if !cfg.is_reachable(bb) {
-                continue;
-            }
-            let d = decompose_ptr(func, None, arg0);
-            let BaseObj::Slot(slot) = d.base else {
-                continue;
-            };
-            if !d.exact_terms || !d.terms.is_empty() || d.const_off < 0 || !safe_slots.contains(&slot)
-            {
-                continue;
-            }
-            let Ok(base_off) = usize::try_from(d.const_off) else {
-                continue;
-            };
-            let slot_sz = func.slots[slot.index()].size as usize;
-            if slot_sz == 0 || slot_sz > 256 || base_off >= slot_sz {
-                continue;
-            }
-            let Some(known_bytes) = reaching_const_slot_bytes(func, &cfg, bb, iid, slot, slot_sz)
-            else {
-                continue;
-            };
             let Some(callee) = module.defined_func(callee_id) else {
                 continue;
             };
-            if eval_callee_noop_on_slot(callee, &known_bytes[base_off..]) {
-                let inst = func.insts[iid.index()];
-                if inst.op == Opcode::Call {
-                    actions.push(Action::DeleteCall(iid));
-                } else {
-                    let ops = func.inst_raw_operands(&inst);
-                    if ops.len() >= 2 {
-                        actions.push(Action::FoldInvoke(
-                            bb,
-                            iid,
-                            BlockId::new(ops[0]),
-                            BlockId::new(ops[1]),
-                        ));
-                    }
+            let stored = little_endian_64
+                && matches!(
+                    callee.meta.linkage,
+                    wz_ir::Linkage::Internal | wz_ir::Linkage::Private
+                )
+                && !callee.sig.variadic
+                && callee.sig.param_attr(0).kind == wz_ir::ParamKind::Plain
+                && preceding_store(func, iid, arg0)
+                    .is_some_and(|bytes| eval_callee_noop(callee, bytes));
+            if !stored && safe_slots.is_empty() {
+                continue;
+            }
+            let cfg = cfg.get_or_insert_with(|| CfgInfo::compute(func));
+            if !cfg.is_reachable(bb) {
+                continue;
+            }
+            if !stored {
+                let d = decompose_ptr(func, None, arg0);
+                let BaseObj::Slot(slot) = d.base else {
+                    continue;
+                };
+                if !d.exact_terms
+                    || !d.terms.is_empty()
+                    || d.const_off < 0
+                    || !safe_slots.contains(&slot)
+                {
+                    continue;
                 }
+                let Ok(base_off) = usize::try_from(d.const_off) else {
+                    continue;
+                };
+                let slot_sz = func.slots[slot.index()].size as usize;
+                if slot_sz == 0 || slot_sz > 256 || base_off >= slot_sz {
+                    continue;
+                }
+                let Some(known_bytes) =
+                    reaching_const_slot_bytes(func, cfg, bb, iid, slot, slot_sz)
+                else {
+                    continue;
+                };
+                if !eval_callee_noop(callee, GuardBytes::Slot(&known_bytes[base_off..])) {
+                    continue;
+                }
+            }
+            let inst = func.insts[iid.index()];
+            if inst.op == Opcode::Call {
+                actions.push(Action::DeleteCall(iid));
+            } else {
+                let ops = func.inst_raw_operands(&inst);
+                actions.push(Action::FoldInvoke(
+                    bb,
+                    iid,
+                    BlockId::new(ops[0]),
+                    BlockId::new(ops[1]),
+                ));
             }
         }
         if !actions.is_empty() {
@@ -243,13 +266,14 @@ pub(super) fn elide_noop_const_slot_calls(module: &mut Module) -> (Vec<FuncId>, 
 
 /// Identifies stack slots whose addresses never escape to any instruction other than
 /// `PtrOffset`, `Bitcast`, `LifetimeStart`/`LifetimeEnd`, `Load`, `Store` (as pointer),
-/// `Memset` (as dst), or a direct `Call`/`Invoke` to a candidate guard callee.
+/// `Memset` (as dst), or a single direct `Call`/`Invoke` to a candidate guard callee.
 fn compute_non_escaping_guard_slots(
     func: &Function,
     candidates: &FxHashSet<FuncId>,
 ) -> FxHashSet<SlotId> {
     let mut val_slot: FxHashMap<ValueId, SlotId> = FxHashMap::default();
     let mut escaped: Vec<bool> = vec![false; func.slots.len()];
+    let mut guard_slots = FxHashSet::default();
 
     // Pass 1: find direct `AddrOfSlot` definitions and propagate through `PtrOffset`/`Bitcast`.
     // Iterate until fixed point (at most 4 passes for nested `PtrOffset`).
@@ -299,7 +323,13 @@ fn compute_non_escaping_guard_slots(
             match inst.op {
                 Opcode::AddrOfSlot | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
                 Opcode::PtrOffset | Opcode::Bitcast => {
-                    // Base pointer (ops[0]) stays tracked; any other operand using a slot ptr escapes.
+                    // A bounded propagation may have missed a derived pointer.
+                    if let Some(&raw) = ops.first()
+                        && let Some(&s) = val_slot.get(&ValueId::new(raw))
+                        && !val_slot.contains_key(&inst.result)
+                    {
+                        escaped[s.index()] = true;
+                    }
                     for &raw in ops.iter().skip(1) {
                         if let Some(&s) = val_slot.get(&ValueId::new(raw)) {
                             escaped[s.index()] = true;
@@ -341,11 +371,13 @@ fn compute_non_escaping_guard_slots(
                             && matches!(cd.target, CallTarget::Direct(cid) if candidates.contains(&cid))
                     });
                     let arg_start = if inst.op == Opcode::Invoke { 2 } else { 0 };
-                    if !is_cand || ops.len() != arg_start + 1 {
-                        for &raw in ops.iter().skip(arg_start) {
-                            if let Some(&s) = val_slot.get(&ValueId::new(raw)) {
-                                escaped[s.index()] = true;
-                            }
+                    // A candidate may write or capture the pointer unless we prove
+                    // this particular call is a no-op. Never exempt a second site.
+                    for &raw in ops.iter().skip(arg_start) {
+                        if let Some(&s) = val_slot.get(&ValueId::new(raw))
+                            && (!is_cand || ops.len() != arg_start + 1 || !guard_slots.insert(s))
+                        {
+                            escaped[s.index()] = true;
                         }
                     }
                 }
@@ -360,11 +392,8 @@ fn compute_non_escaping_guard_slots(
         }
     }
 
-    val_slot
-        .values()
-        .copied()
-        .filter(|s| !escaped[s.index()])
-        .collect()
+    guard_slots.retain(|s| !escaped[s.index()]);
+    guard_slots
 }
 
 /// Computes the byte-level known constant state `[Option<u8>; slot_sz]` of non-escaping `slot`
@@ -399,6 +428,8 @@ fn reaching_const_slot_bytes(
         {
             return cached.clone();
         }
+        // The site block stays on the stack while we scan its predecessors.
+        // A backedge to it supplies no bytes from a previous call.
         if *visited_blocks >= MAX_SLOT_REACH_BLOCKS || !in_stack.insert(bb) {
             return vec![None; slot_sz];
         }
@@ -414,18 +445,26 @@ fn reaching_const_slot_bytes(
         while cur.is_valid() {
             let inst = func.insts[cur.index()];
             match inst.op {
+                Opcode::LifetimeStart | Opcode::LifetimeEnd
+                    if func.inst_raw_operands(&inst).first() == Some(&slot.raw()) =>
+                {
+                    written.fill(true);
+                }
                 Opcode::Store => {
                     let ops = func.inst_raw_operands(&inst);
                     if ops.len() >= 2 {
                         let d = decompose_ptr(func, None, ValueId::new(ops[0]));
-                        if d.base == BaseObj::Slot(slot) {
+                        if matches!(d.base, BaseObj::Value(_)) {
+                            // A deep pointer chain may have exceeded decompose_ptr's budget.
+                            written.fill(true);
+                        } else if d.base == BaseObj::Slot(slot) {
                             if d.exact_terms
                                 && d.terms.is_empty()
                                 && d.const_off >= 0
                                 && let Ok(off) = usize::try_from(d.const_off)
                                 && let Some(vty) = func.value_type(ValueId::new(ops[1]))
                                 && let Some(sz) = vty.byte_size(8).map(|s| s as usize)
-                                && off + sz <= slot_sz
+                                && off.checked_add(sz).is_some_and(|end| end <= slot_sz)
                             {
                                 let const_slice = const_value_le_bytes(func, ValueId::new(ops[1]), sz);
                                 for i in 0..sz {
@@ -445,14 +484,16 @@ fn reaching_const_slot_bytes(
                     let ops = func.inst_raw_operands(&inst);
                     if ops.len() >= 3 {
                         let d = decompose_ptr(func, None, ValueId::new(ops[0]));
-                        if d.base == BaseObj::Slot(slot) {
+                        if matches!(d.base, BaseObj::Value(_)) {
+                            written.fill(true);
+                        } else if d.base == BaseObj::Slot(slot) {
                             if d.exact_terms
                                 && d.terms.is_empty()
                                 && d.const_off >= 0
                                 && let Ok(off) = usize::try_from(d.const_off)
                                 && let Some((len_c, _)) = const_int_of(func, ValueId::new(ops[2]))
                                 && let Ok(len) = usize::try_from(len_c)
-                                && off + len <= slot_sz
+                                && off.checked_add(len).is_some_and(|end| end <= slot_sz)
                             {
                                 let fill = const_int_of(func, ValueId::new(ops[1]))
                                     .map(|(b, _)| (b & 0xff) as u8);
@@ -476,7 +517,7 @@ fn reaching_const_slot_bytes(
             cur = func.inst_links[cur.index()].prev;
         }
 
-        if written.iter().any(|&w| !w) {
+        if bb.index() != 0 && written.iter().any(|&w| !w) {
             let preds = cfg.preds(bb);
             let reach_preds: Vec<BlockId> =
                 preds.iter().copied().filter(|&p| cfg.is_reachable(p)).collect();
@@ -564,10 +605,76 @@ fn const_value_le_bytes(func: &Function, val: ValueId, sz: usize) -> Option<[u8;
     }
 }
 
-/// Abstractly executes `callee(param0)` where `param0` points to `slot_bytes` and returns
-/// `true` iff execution is guaranteed to hit a side-effect-free void `Return` within
-/// `MAX_GUARD_EVAL_BLOCKS` blocks.
-fn eval_callee_noop_on_slot(callee: &Function, slot_bytes: &[Option<u8>]) -> bool {
+enum GuardBytes<'a> {
+    Slot(&'a [Option<u8>]),
+    Store {
+        start: usize,
+        le: [u8; 16],
+        size: usize,
+    },
+}
+
+impl GuardBytes<'_> {
+    fn get(&self, offset: usize) -> Option<u8> {
+        match self {
+            Self::Slot(bytes) => *bytes.get(offset)?,
+            Self::Store { start, le, size } => {
+                le[..*size].get(offset.checked_sub(*start)?).copied()
+            }
+        }
+    }
+}
+
+/// Walk only across pure SSA instructions in this block. Stop at the first
+/// store even if its destination looks unrelated: it could alias the argument.
+fn preceding_store(func: &Function, site: InstId, arg: ValueId) -> Option<GuardBytes<'_>> {
+    let mut cur = site;
+    for _ in 0..8 {
+        cur = func.inst_links.get(cur.index())?.prev;
+        let inst = func.insts.get(cur.index())?;
+        match inst.op {
+            Opcode::ConstInt
+            | Opcode::ConstZero
+            | Opcode::Trunc
+            | Opcode::ZExt
+            | Opcode::SExt
+            | Opcode::Bitcast
+            | Opcode::PtrOffset => continue,
+            Opcode::Store if !inst.flags.contains(InstFlags::VOLATILE) => {}
+            _ => return None,
+        }
+        let &[dst, val, ..] = func.inst_raw_operands(inst) else {
+            return None;
+        };
+        let dst = ValueId::new(dst);
+        let start = if dst == arg {
+            0
+        } else {
+            let meta = func.value_meta(dst)?;
+            if meta.flags.contains(ValueFlags::IS_PARAM) {
+                return None;
+            }
+            let def = func.insts.get(meta.def as usize)?;
+            let &[base, offset] = func.inst_raw_operands(def) else {
+                return None;
+            };
+            if def.op != Opcode::PtrOffset || ValueId::new(base) != arg {
+                return None;
+            }
+            let (raw, bits) = const_int_of(func, ValueId::new(offset))?;
+            usize::try_from(sign_extend_bits(raw, bits)).ok()?
+        };
+        let val = ValueId::new(val);
+        let size = usize::from(func.value_type(val)?.int_bits()? / 8);
+        let le = const_value_le_bytes(func, val, size)?;
+        return Some(GuardBytes::Store { start, le, size });
+    }
+    None
+}
+
+/// Track offsets relative to the argument without assuming anything about
+/// its numeric address or nullness. Every executed load must be fully known.
+fn eval_callee_noop(callee: &Function, bytes: GuardBytes<'_>) -> bool {
     if callee.params.len() != 1 || !callee.sig.returns.is_empty() || callee.blocks.is_empty() {
         return false;
     }
@@ -578,18 +685,33 @@ fn eval_callee_noop_on_slot(callee: &Function, slot_bytes: &[Option<u8>]) -> boo
         NullPtr,
     }
 
+    let from_store = matches!(bytes, GuardBytes::Store { .. });
     let mut env: FxHashMap<ValueId, AbsVal> = FxHashMap::default();
     env.insert(callee.params[0], AbsVal::SlotPtr(0));
 
     let mut cur_bb = BlockId::new(0);
     let mut prev_bb = BlockId::INVALID;
     let mut total_insts = 0usize;
+    let mut visited = [BlockId::INVALID; MAX_GUARD_EVAL_BLOCKS];
 
-    for _ in 0..MAX_GUARD_EVAL_BLOCKS {
+    for depth in 0..MAX_GUARD_EVAL_BLOCKS {
+        // Re-entry would require simultaneous PHI updates from the previous iteration.
+        if visited[..depth].contains(&cur_bb) {
+            return false;
+        }
+        visited[depth] = cur_bb;
         let mut cur = callee.blocks[cur_bb.index()].first_inst;
         let last = callee.blocks[cur_bb.index()].last_inst;
         if cur.is_invalid() || last.is_invalid() {
             return false;
+        }
+        // The local store proof covers only the entry guard and an immediate
+        // return. Never interpret a join, a loop or any slow-path effects.
+        if from_store && prev_bb.is_valid() {
+            let term = &callee.insts[last.index()];
+            return cur == last
+                && term.op == Opcode::Return
+                && callee.inst_raw_operands(term).is_empty();
         }
         while cur.is_valid() {
             total_insts += 1;
@@ -632,6 +754,9 @@ fn eval_callee_noop_on_slot(callee: &Function, slot_bytes: &[Option<u8>]) -> boo
                         let Some(sw) = callee.aux_switches.get(inst.aux as usize) else {
                             return false;
                         };
+                        if from_store && sw.cases.len() > MAX_GUARD_EVAL_INSTS {
+                            return false;
+                        }
                         let next_bb = sw
                             .cases
                             .iter()
@@ -701,15 +826,16 @@ fn eval_callee_noop_on_slot(callee: &Function, slot_bytes: &[Option<u8>]) -> boo
                     let Some(sz) = rty.byte_size(8).map(|s| s as usize) else {
                         return false;
                     };
-                    if sz == 0 || sz > 16 || off + sz > slot_bytes.len() {
+                    if sz == 0 || sz > 16 || (from_store && rty.int_bits() != Some((sz * 8) as u8))
+                    {
                         return false;
                     }
                     let mut le = [0u8; 16];
-                    for i in 0..sz {
-                        let Some(b) = slot_bytes[off + i] else {
+                    for (i, dst) in le[..sz].iter_mut().enumerate() {
+                        let Some(b) = off.checked_add(i).and_then(|at| bytes.get(at)) else {
                             return false;
                         };
-                        le[i] = b;
+                        *dst = b;
                     }
                     if rty == TypeId::PTR {
                         if le[..sz].iter().all(|&b| b == 0) {
@@ -792,7 +918,8 @@ fn eval_callee_noop_on_slot(callee: &Function, slot_bytes: &[Option<u8>]) -> boo
                         env.insert(inst.result, AbsVal::Int(mask_bits(!a, wa), wa));
                     }
                 }
-                Opcode::Bitcast | Opcode::LifetimeStart | Opcode::LifetimeEnd => {}
+                Opcode::Bitcast => {}
+                Opcode::LifetimeStart | Opcode::LifetimeEnd if !from_store => {}
                 _ => return false,
             }
             cur = callee.inst_links[cur.index()].next;
@@ -1050,6 +1177,254 @@ mod tests {
     use wz_target::{CallingConv, OptLevel, TargetSpec};
 
     #[test]
+    fn guard_after_store_requires_a_known_return_path() {
+        use wz_ir::InstFlags;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Ready,
+            Switch,
+            Zero,
+            Pending,
+            Dynamic,
+            Alias,
+            Partial,
+            WrongBase,
+            Volatile,
+            Weak,
+            Address,
+        }
+        use Case::*;
+
+        for case in [
+            Ready, Switch, Zero, Pending, Dynamic, Alias, Partial, WrongBase, Volatile, Weak,
+            Address,
+        ] {
+            let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+            let mut mb = ModuleBuilder::new(target);
+            let sig = Signature::new(vec![], vec![], CallingConv::C);
+            let pers = mb.declare_extern("personality", sig.clone());
+            let slow = mb.declare_extern("slow", sig);
+            let guard = mb.declare_function("guard", vec![TypeId::PTR], vec![], CallingConv::Rust);
+            let offset = if matches!(case, Switch | Zero) {
+                160
+            } else {
+                88
+            };
+            {
+                let mut fb = mb.build_function(guard);
+                fb.func_mut().meta.linkage = if case == Weak {
+                    Linkage::WeakAny
+                } else {
+                    Linkage::Internal
+                };
+                let p = fb.param(0);
+                let entry = fb.create_block();
+                let done = fb.create_block();
+                let work = fb.create_block();
+                fb.switch_to_block(entry);
+                let off = fb.const_int(TypeId::I64, offset + 1);
+                let addr = fb.ptr_offset(p, off);
+                let flags = if case == Volatile {
+                    InstFlags::VOLATILE
+                } else {
+                    InstFlags::NONE
+                };
+                let tag = fb.load_with_flags(addr, TypeId::I8, 1, flags);
+                let tag = fb.cast(Opcode::ZExt, tag, TypeId::I32);
+                if matches!(case, Switch | Zero) {
+                    fb.switch(tag, done, vec![(0, work), (3, work)]);
+                } else {
+                    let cond = if case == Address {
+                        let null = fb.const_zero(TypeId::PTR);
+                        fb.icmp(ICmpPred::Eq, p, null)
+                    } else {
+                        let three = fb.const_int(TypeId::I32, 3);
+                        fb.icmp(ICmpPred::Eq, tag, three)
+                    };
+                    fb.branch(cond, work, done);
+                }
+                fb.switch_to_block(work);
+                fb.call(slow, &[], TypeId::VOID, None, None);
+                fb.ret(&[]);
+                fb.switch_to_block(done);
+                fb.ret(&[]);
+                fb.finish();
+            }
+            let caller = mb.declare_function(
+                "caller",
+                vec![TypeId::PTR, TypeId::PTR, TypeId::I16],
+                vec![TypeId::I1],
+                CallingConv::Rust,
+            );
+            {
+                let mut fb = mb.build_function(caller);
+                fb.func_mut().meta.personality = Some(pers);
+                let (p, q, input) = (fb.param(0), fb.param(1), fb.param(2));
+                let entry = fb.create_block();
+                let ok = fb.create_block();
+                let unwind = fb.create_block();
+                fb.switch_to_block(entry);
+                let off = fb.const_int(TypeId::I64, offset);
+                let addr = fb.ptr_offset(if case == WrongBase { q } else { p }, off);
+                let val = match case {
+                    Dynamic => input,
+                    Pending => fb.const_int(TypeId::I16, 0x0301),
+                    Zero => fb.const_int(TypeId::I16, 1),
+                    Partial => fb.const_int(TypeId::I8, 1),
+                    _ => fb.const_int(TypeId::I16, 0x0100),
+                };
+                fb.store(addr, val, 1);
+                if case == Alias {
+                    fb.store(q, input, 1);
+                }
+                let bit = fb.cast(Opcode::Trunc, input, TypeId::I1);
+                fb.invoke(guard, &[p], TypeId::VOID, ok, unwind, None, None);
+                fb.switch_to_block(ok);
+                if matches!(case, Switch | Zero) {
+                    fb.store(addr, val, 1);
+                    fb.call(guard, &[p], TypeId::VOID, None, None);
+                }
+                fb.ret(&[bit]);
+                fb.switch_to_block(unwind);
+                let (_, exn) = fb.landingpad(TypeId::PTR, pers, true, vec![]);
+                fb.resume(exn);
+                fb.finish();
+            }
+            let mut module = mb.finish();
+            verify_module(&module).unwrap();
+            super::elide_noop_const_slot_calls(&mut module);
+            verify_module(&module).unwrap();
+            let f = module.defined_func(caller).unwrap();
+            let count = |op| {
+                (0..f.blocks.len())
+                    .flat_map(|bi| f.block_insts(wz_ir::BlockId::from_usize(bi)))
+                    .filter(|iid| f.insts[iid.index()].op == op)
+                    .count()
+            };
+            let keep = !matches!(case, Ready | Switch);
+            assert_eq!(count(Opcode::Invoke), usize::from(keep), "{case:?}");
+            assert_eq!(count(Opcode::LandingPad), usize::from(keep), "{case:?}");
+            assert_eq!(count(Opcode::Call), usize::from(case == Zero), "{case:?}");
+            assert_eq!(
+                count(Opcode::Store),
+                1 + usize::from(matches!(case, Alias | Switch | Zero))
+            );
+            assert_eq!(count(Opcode::Trunc), 1);
+        }
+    }
+
+    #[test]
+    fn slot_guards_require_fresh_bytes_on_every_path() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Mutated,
+            Restarted,
+            Loop,
+            ResetLoop,
+            Single,
+        }
+        use Case::*;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let slow = mb.declare_extern("slow", Signature::new(vec![], vec![], CallingConv::C));
+        let mutate = mb.declare_function("mutate", vec![TypeId::PTR], vec![], CallingConv::Rust);
+        let guard = mb.declare_function("guard", vec![TypeId::PTR], vec![], CallingConv::Rust);
+        for id in [mutate, guard] {
+            let mut fb = mb.build_function(id);
+            fb.func_mut().meta.linkage = Linkage::Internal;
+            let p = fb.param(0);
+            let entry = fb.create_block();
+            let work = fb.create_block();
+            let done = fb.create_block();
+            fb.switch_to_block(entry);
+            let tag = fb.load(p, TypeId::I8, 1);
+            let zero = fb.const_int(TypeId::I8, 0);
+            let pred = if id == mutate {
+                ICmpPred::Eq
+            } else {
+                ICmpPred::Ne
+            };
+            let active = fb.icmp(pred, tag, zero);
+            fb.branch(active, work, done);
+            fb.switch_to_block(work);
+            if id == mutate {
+                let one = fb.const_int(TypeId::I8, 1);
+                fb.store(p, one, 1);
+            } else {
+                fb.call(slow, &[], TypeId::VOID, None, None);
+            }
+            fb.ret(&[]);
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+            fb.finish();
+        }
+
+        let mut callers = Vec::new();
+        for case in [Mutated, Restarted, Loop, ResetLoop, Single] {
+            let id = mb.declare_function(
+                format!("{case:?}"),
+                vec![TypeId::I1],
+                vec![],
+                CallingConv::Rust,
+            );
+            let mut fb = mb.build_function(id);
+            let repeat = fb.param(0);
+            let slot = fb.create_slot(1, 1);
+            let entry = fb.create_block();
+            let check = fb.create_block();
+            let exit = fb.create_block();
+            fb.switch_to_block(entry);
+            fb.lifetime_start(slot);
+            let p = fb.addr_of_slot(slot);
+            let zero = fb.const_int(TypeId::I8, 0);
+            fb.store(p, zero, 1);
+            if case == Restarted {
+                fb.lifetime_end(slot);
+                fb.lifetime_start(slot);
+            }
+            fb.jump(check);
+            fb.switch_to_block(check);
+            if case == Mutated {
+                fb.call(mutate, &[p], TypeId::VOID, None, None);
+            } else if case == ResetLoop {
+                fb.store(p, zero, 1);
+            }
+            fb.call(guard, &[p], TypeId::VOID, None, None);
+            if matches!(case, Loop | ResetLoop) {
+                let one = fb.const_int(TypeId::I8, 1);
+                fb.store(p, one, 1);
+                fb.branch(repeat, check, exit);
+            } else {
+                fb.jump(exit);
+            }
+            fb.switch_to_block(exit);
+            fb.lifetime_end(slot);
+            fb.ret(&[]);
+            fb.finish();
+            callers.push((case, id, check));
+        }
+        let mut module = mb.finish();
+        verify_module(&module).unwrap();
+        super::elide_noop_const_slot_calls(&mut module);
+        verify_module(&module).unwrap();
+        for (case, id, check) in callers {
+            let f = module.defined_func(id).unwrap();
+            let calls = f
+                .block_insts(check)
+                .filter(|iid| f.insts[iid.index()].op == Opcode::Call)
+                .count();
+            let expected = match case {
+                Mutated => 2,
+                Restarted | Loop => 1,
+                ResetLoop | Single => 0,
+            };
+            assert_eq!(calls, expected, "{case:?}");
+        }
+    }
+
+    #[test]
     fn elides_known_null_drop_glue_and_collapses_empty_cleanup_pad() {
         let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
         let mut mb = ModuleBuilder::new(target);
@@ -1144,6 +1519,56 @@ mod tests {
         assert!(!has_invoke, "empty cleanup invoke must collapse to plain call");
         assert!(!has_lp, "orphaned cleanup landingpad must be pruned");
         assert_eq!(f.meta.personality, None, "personality must clear once no EH pads remain");
+    }
+
+    #[test]
+    fn slot_guard_rejects_loop_carried_phi_swap() {
+        use super::{GuardBytes, eval_callee_noop};
+        use wz_ir::InstFlags;
+
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let effect = mb.declare_extern("effect", Signature::new(vec![], vec![], CallingConv::C));
+        let guard = mb.declare_function("guard", vec![TypeId::PTR], vec![], CallingConv::Rust);
+        {
+            let mut fb = mb.build_function(guard);
+            fb.func_mut().meta.linkage = Linkage::Internal;
+            let p = fb.param(0);
+            let entry = fb.create_block();
+            let header = fb.create_block();
+            let done = fb.create_block();
+            let work = fb.create_block();
+
+            fb.switch_to_block(entry);
+            let tag = fb.load(p, TypeId::I8, 1);
+            let one = fb.const_int(TypeId::I8, 1);
+            let two = fb.const_int(TypeId::I8, 2);
+            let enter = fb.icmp(ICmpPred::Eq, tag, one);
+            fb.branch(enter, header, done);
+
+            fb.switch_to_block(header);
+            let (phi_a, a) = fb.phi(TypeId::I8, &[(entry, one)]);
+            let (phi_b, b) = fb.phi(TypeId::I8, &[(entry, two)]);
+            fb.add_phi_incoming(phi_a, header, b);
+            fb.add_phi_incoming(phi_b, header, a);
+            let low = fb.binop(Opcode::And, InstFlags::NONE, b, one);
+            let key = fb.binop(Opcode::Or, InstFlags::NONE, a, low);
+            fb.switch(key, work, vec![(1, header), (2, done)]);
+
+            fb.switch_to_block(work);
+            fb.call(effect, &[], TypeId::VOID, None, None);
+            fb.ret(&[]);
+            fb.switch_to_block(done);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(guard).unwrap();
+        assert!(eval_callee_noop(f, GuardBytes::Slot(&[Some(0)])));
+        // Parallel PHIs swap (1, 2) to (2, 1), so key 3 calls effect.
+        // Sequential updates produce (2, 2) and incorrectly take the return.
+        assert!(!eval_callee_noop(f, GuardBytes::Slot(&[Some(1)])));
     }
 
     #[test]

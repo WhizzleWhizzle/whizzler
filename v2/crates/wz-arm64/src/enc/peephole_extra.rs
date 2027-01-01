@@ -12,13 +12,13 @@
 //!    pairs and forwards `and rD, rN, #1; [indep]; tst rD, #1` to `tst rN, #1`
 //!    (dropping the dead `and`).
 //! 4. **Immediate add/sub & 24-bit offset combining:** merges consecutive
-//!    `add/sub rD, rN, #imm1; add/sub rD, rD, #imm2` into a single instruction
+//!    `add/sub rT, rN, #imm1; add/sub rD, rT, #imm2` when the temporary dies
 //!    and folds `movz xD, #imm16; add xD, xBase, xD; add xD, xD, #imm12` into
 //!    `add xD, xBase, #hi, lsl #12; add xD, xD, #lo`.
 
 use super::asm::{
     Assembler, BranchKind, Item, Label, RET_WORD, RegEffect, drain_anchors_to, flags_dead_at,
-    is_brk_word, is_udf_word, word_gpr_effect,
+    is_brk_word, is_udf_word, reg_dead_at, word_gpr_effect,
 };
 use super::encode::encode;
 use super::inst::{A64Inst, AddSubOp, VecIndexedOp};
@@ -849,25 +849,25 @@ impl Assembler {
                 }
             }
 
-            // 5. Consecutive `add/sub rD, rN, #imm1; add/sub rD, rD, #imm2` -> single `add/sub`.
+            // 5. Combine offsets if the second operation overwrites the temporary or it dies soon.
             if i + 1 < n
                 && !dropped[i + 1]
                 && let Some((sf0, sub0, rd0, rn0, imm0)) = decode_add_sub_imm12(w0)
                 && let Item::Word(w1) = self.items[i + 1]
                 && let Some((sf1, sub1, rd1, rn1, imm1)) = decode_add_sub_imm12(w1)
                 && sf0 == sf1
-                && rd1 == rd0
                 && rn1 == rd0
+                && (rd1 == rd0 || reg_dead_at(&self.items, i + 2, rd0 as usize, 4))
             {
                 let s0 = if sub0 { -imm0 } else { imm0 };
                 let s1 = if sub1 { -imm1 } else { imm1 };
                 let delta = s0 + s1;
                 if (-4095..=4095).contains(&delta) {
                     let size = if sf0 == 1 { Size::X } else { Size::W };
-                    let g_rd = Gpr::new(rd0 as u8);
+                    let g_rd = Gpr::new(rd1 as u8);
                     let g_rn = Gpr::new(rn0 as u8);
                     if delta == 0 {
-                        if rd0 == rn0 && sf0 == 1 {
+                        if rd1 == rn0 && sf0 == 1 {
                             dropped[i] = true;
                             dropped[i + 1] = true;
                         } else {
@@ -1369,6 +1369,57 @@ mod tests {
             })
         );
         assert_eq!(ws[6], encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 0x668)));
+    }
+
+    #[test]
+    fn combines_offsets_into_the_final_register_when_the_temporary_dies() {
+        let (x0, x9, x21) = (Gpr::new(0), Gpr::new(9), Gpr::new(21));
+        let mut a = Assembler::new();
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x9, 0x80));
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x9, 0x250));
+        a.bl_sym(crate::enc::SymRef(0), 0);
+        a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x9, x0, 2));
+        a.emit(A64Inst::add_imm(AddSubOp::Sub, Size::X, x21, x9, 16));
+        let overwrite = A64Inst::add_reg(AddSubOp::Add, Size::X, x9, x0, x21);
+        a.emit(overwrite);
+        a.peephole_extra();
+        let ws = words(a);
+        assert_eq!(ws.len(), 4);
+        assert_eq!(ws[0], encode(&A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x9, 0x2d0)));
+        assert_eq!(ws[2], encode(&A64Inst::add_imm(AddSubOp::Sub, Size::X, x21, x0, 18)));
+        assert_eq!(ws[3], encode(&overwrite));
+    }
+
+    #[test]
+    fn cancelling_offsets_preserve_the_final_width_and_destination() {
+        let (x0, x9) = (Gpr::new(0), Gpr::new(9));
+        for size in [Size::X, Size::W] {
+            let mut a = Assembler::new();
+            a.emit(A64Inst::add_imm(AddSubOp::Add, size, x9, x0, 8));
+            a.emit(A64Inst::add_imm(AddSubOp::Sub, size, x0, x9, 8));
+            a.emit(A64Inst::ret());
+            a.peephole_extra();
+            let mut expected = Vec::new();
+            if size == Size::W {
+                expected.push(encode(&A64Inst::mov(Size::W, x0, x0)));
+            }
+            expected.push(encode(&A64Inst::ret()));
+            assert_eq!(words(a), expected);
+        }
+    }
+
+    #[test]
+    fn keeps_offset_temporary_when_read_before_overwrite_or_passed_to_call() {
+        let (x0, x1, x9) = (Gpr::new(0), Gpr::new(1), Gpr::new(9));
+        let mut a = Assembler::new();
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x9, x0, 8));
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x1, x9, 16));
+        a.emit(A64Inst::add_reg(AddSubOp::Add, Size::X, x9, x9, x1));
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x0, x9, 8));
+        a.emit(A64Inst::add_imm(AddSubOp::Add, Size::X, x1, x0, 16));
+        a.bl_sym(crate::enc::SymRef(0), 0);
+        a.peephole_extra();
+        assert_eq!(words(a).len(), 6);
     }
 
     #[test]

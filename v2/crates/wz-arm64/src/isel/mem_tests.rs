@@ -30,6 +30,103 @@ fn has_inline_copy_dyn(m: &wz_ir::Module, opt: OptLevel) -> bool {
 }
 
 #[test]
+fn pair_loads_after_copy_only_for_the_same_frame_object() {
+    for same_slot in [true, false] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let fid = mb.declare_function(
+            "copy_fields", vec![TypeId::PTR], vec![TypeId::I64], CallingConv::Aapcs64,
+        );
+        let mut fb = mb.build_function(fid);
+        let bb = fb.create_block();
+        fb.switch_to_block(bb);
+        let src = fb.param(0);
+        // Force both candidate objects beyond the signed LDP offset range.
+        let pad = fb.create_slot(512, 32);
+        let a = fb.create_slot(96, 8);
+        let b = fb.create_slot(96, 8);
+        let pad_ptr = fb.addr_of_slot(pad);
+        let a_ptr = fb.addr_of_slot(a);
+        let b_ptr = fb.addr_of_slot(b);
+        let n = fb.const_int(TypeId::I64, 96);
+        let lo = fb.const_int(TypeId::I64, 16);
+        let hi = fb.const_int(TypeId::I64, 24);
+        fb.store(pad_ptr, n, 8);
+        fb.memcpy(a_ptr, src, n, 8, false);
+        fb.memcpy(b_ptr, src, n, 8, false);
+        let base = if same_slot { b_ptr } else { a_ptr };
+        let p = fb.ptr_offset(base, lo);
+        let q = fb.ptr_offset(base, hi);
+        let x = fb.load(p, TypeId::I64, 8);
+        let y = fb.load(q, TypeId::I64, 8);
+        let sum = fb.add(x, y);
+        fb.ret(&[sum]);
+        fb.finish();
+        let mut m = mb.finish();
+        m.defined_func_mut(fid).unwrap().meta.opt_level = wz_ir::OptLevel::Aggressive;
+        let (lowered, words, _) =
+            crate::isel::tests::compile_and_lower_with_opt(&m, OptLevel::Aggressive);
+        let reg_loads = lowered.vcode.insts.iter().filter(|vi| matches!(
+            vi.kind, MKind::Mem { op: MemOp::Int(LdStOp::LdrX), base: MBase::Reg, .. }
+        )).count();
+        assert_eq!(reg_loads, if same_slot { 2 } else { 0 });
+        let paired = words.iter().any(|&w| w & 0xffff_8000 == 0xa941_0000 && (w >> 5) & 31 != 31);
+        assert_eq!(paired, same_slot, "{words:#x?}");
+    }
+}
+
+#[test]
+fn scalable_slot_keeps_scalar_accesses_on_its_base_across_copies() {
+    use wz_target::{Arm64Features, CpuFeatures};
+
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap());
+    let fid = mb.declare_function("copy_prefix", vec![], vec![TypeId::I64], CallingConv::Aapcs64);
+    let mut fb = mb.build_function(fid);
+    let bb = fb.create_block();
+    fb.switch_to_block(bb);
+    let fixed = fb.create_slot(96, 16);
+    let s = fb.create_scalable_slot(96, 16);
+    let src = fb.addr_of_slot(fixed);
+    let dst = fb.addr_of_slot(s);
+    let zero = fb.const_int(TypeId::I8, 0);
+    let full = fb.const_int(TypeId::I64, 96);
+    let prefix = fb.const_int(TypeId::I64, 64);
+    let value = fb.const_int(TypeId::I64, 42);
+    fb.memset(src, zero, full, 16, false);
+    fb.memcpy(dst, src, full, 16, false);
+    let field = fb.ptr_offset(dst, prefix);
+    fb.store(field, value, 8);
+    // The prefix copy leaves the field intact and can supply the next load's base.
+    fb.memcpy(dst, src, prefix, 16, false);
+    let result = fb.load(field, TypeId::I64, 8);
+    fb.ret(&[result]);
+    fb.finish();
+    let mut m = mb.finish();
+    let meta = &mut m.defined_func_mut(fid).unwrap().meta;
+    meta.opt_level = wz_ir::OptLevel::Aggressive;
+    meta.target_features = CpuFeatures::AArch64(Arm64Features {
+        sve: true,
+        ..Arm64Features::baseline()
+    });
+
+    let (lowered, _, _) = crate::isel::tests::compile_and_lower_with_opt(&m, OptLevel::Aggressive);
+    let vc = &lowered.vcode;
+    let frame = vc.insts.iter().position(|vi| matches!(
+        vi.kind, MKind::FrameAddr { obj, addend: 0 } if obj == s.raw()
+    )).expect("scalable slot address");
+    let [Operand::Def(base, _)] = vc.inst_ops(frame) else {
+        panic!("expected FrameAddr to define a base register");
+    };
+    for expected in [LdStOp::StrX, LdStOp::LdrX] {
+        assert!(vc.insts.iter().enumerate().any(|(i, vi)| {
+            matches!(vi.kind, MKind::Mem {
+                op: MemOp::Int(op), base: MBase::Reg, off: 64, ..
+            } if op == expected)
+                && matches!(vc.inst_ops(i), [_, Operand::Use(r, _)] if r == base)
+        }), "expected {expected:?} at the scalable slot base + 64");
+    }
+}
+
+#[test]
 fn inline_copy_dyn_skips_cold_blocks_and_keeps_hot_non_loop_copies() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
 
@@ -1236,6 +1333,46 @@ fn b1a_gates_cold_funcs_and_non_loop_slot_or_loop_bearing_dyn_memcpy_and_memmove
 }
 
 #[test]
+fn scalable_slot_does_not_bound_dynamic_memcpy() {
+    use wz_target::{Arm64Features, CpuFeatures};
+
+    let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-unknown-linux-gnu").unwrap());
+    let fid = mb.declare_function(
+        "copy_scalable",
+        vec![TypeId::PTR, TypeId::PTR, TypeId::I64, TypeId::I1],
+        vec![],
+        CallingConv::Aapcs64,
+    );
+    let mut fb = mb.build_function(fid);
+    let bb = fb.create_block();
+    fb.switch_to_block(bb);
+    let slot = fb.create_scalable_slot(16, 16);
+    let src = fb.addr_of_slot(slot);
+    let dst = fb.param(0);
+    let other = fb.param(1);
+    let len = fb.param(2);
+    let cond = fb.param(3);
+    fb.memcpy(dst, src, len, 1, false);
+    let four = fb.const_int(TypeId::I64, 4);
+    let eight = fb.const_int(TypeId::I64, 8);
+    let bounded = fb.select(cond, four, eight);
+    fb.memcpy(other, src, bounded, 1, false);
+    fb.ret(&[]);
+    fb.finish();
+
+    let mut m = mb.finish();
+    m.functions[0].meta.opt_level = wz_ir::OptLevel::Aggressive;
+    m.functions[0].meta.target_features = CpuFeatures::AArch64(Arm64Features {
+        sve: true,
+        ..Arm64Features::baseline()
+    });
+    let (lowered, _, _) = crate::isel::tests::compile_and_lower_with_opt(&m, OptLevel::Aggressive);
+    let insts = &lowered.vcode.insts;
+    assert!(insts.iter().any(|vi| matches!(vi.kind, MKind::InlineCopyDyn { .. })));
+    assert!(insts.iter().any(|vi| matches!(vi.kind, MKind::InlineCopySmall { max_len: 8 })));
+}
+
+#[test]
 fn subword_phi_masks_only_for_wide_uses() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     for (ty, align) in [(TypeId::I8, 1), (TypeId::I16, 2)] {
@@ -1341,6 +1478,9 @@ fn non_loop_192b_zero_memset_uses_inline_fill_and_lse_zero_uses_zr() {
         let (p, exp) = (fb.param(0), fb.param(1));
         fb.switch_to_block(b0);
         let z = fb.const_int(TypeId::I64, 0);
+        fb.atomic_store(p, z, 8, wz_ir::AtomicOrder::Relaxed);
+        fb.atomic_store(p, z, 8, wz_ir::AtomicOrder::Release);
+        fb.atomic_store(p, exp, 8, wz_ir::AtomicOrder::SeqCst);
         let old1 = fb.atomic_rmw(wz_ir::AtomicRmwOp::Xchg, p, z, 8, wz_ir::AtomicOrder::AcqRel);
         let cas = fb.atomic_cmpxchg(p, exp, z, 8, wz_ir::AtomicOrder::AcqRel, wz_ir::AtomicOrder::Acquire, false);
         let old2 = fb.extract_result(cas, 0);
@@ -1365,6 +1505,10 @@ fn non_loop_192b_zero_memset_uses_inline_fill_and_lse_zero_uses_zr() {
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
+    assert!(words.iter().any(|&w| w & 0xFFFF_FC1F == 0xF900_001F), "str xzr: {words:#x?}");
+    assert!(words.iter().any(|&w| w & 0xFFFF_FC1F == 0xC89F_FC1F), "stlr xzr: {words:#x?}");
+    assert!(words.iter().any(|&w| w & 0xFFFF_FC00 == 0xC89F_FC00 && w & 31 != 31),
+        "nonconstant seq-cst store requires a register: {words:#x?}");
     // SWPAL XZR, Xt, [Xn]: bits [20:16] == 31 (XZR).
     assert!(
         words.iter().any(|&w| (w & 0xFFE0_FC00) == 0xF8E0_8000 && ((w >> 16) & 0x1f) == 31),
@@ -1375,4 +1519,54 @@ fn non_loop_192b_zero_memset_uses_inline_fill_and_lse_zero_uses_zr() {
         words.iter().any(|&w| (w & 0xFFE0_FC00) == 0xC8E0_FC00 && (w & 0x1f) == 31),
         "casal with const 0 must encode rt=XZR: {words:#x?}"
     );
+}
+
+#[test]
+fn cas_success_compares_encodable_expected_values_as_immediates() {
+    for (ty, expected, encoding) in [
+        (TypeId::I64, 204, Some((Size::X, 204, false))),
+        (TypeId::I32, 4096, Some((Size::W, 1, true))),
+        (TypeId::I64, 4097, None),
+    ] {
+        let mut mb = ModuleBuilder::new(TargetSpec::parse("aarch64-apple-darwin").unwrap());
+        let id = mb.declare_function("cas", vec![TypeId::PTR], vec![TypeId::I1], CallingConv::Aapcs64);
+        let mut fb = mb.build_function(id);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let ptr = fb.param(0);
+        let exp = fb.const_int(ty, expected);
+        let desired = fb.const_int(ty, 0);
+        let pair = fb.atomic_cmpxchg(
+            ptr, exp, desired, 8, wz_ir::AtomicOrder::AcqRel, wz_ir::AtomicOrder::Acquire, false,
+        );
+        let ok = fb.extract_result(pair, 1);
+        fb.ret(&[ok]);
+        fb.finish();
+        let m = mb.finish();
+        let func_syms: Vec<SymRef> = (0..m.func_index.len()).map(|i| SymRef(i as u32)).collect();
+        let ctx = ModuleCtx {
+            func_syms: &func_syms,
+            data_syms: &[],
+            extern_data: &[],
+            first_free_sym: func_syms.len() as u32,
+            pic: true,
+            emit_debug: false,
+            verify_regalloc: false,
+            force_dwarf_unwind: false,
+            patchable_min_prefix: 0,
+            outline_size_opt: false,
+        };
+        let mi = ModuleInfo::new(&m, &ctx);
+        let l = lower_function_with_opt(&mi, &m.functions[0], OptLevel::Aggressive).unwrap();
+        let cmp = l.vcode.insts.iter().find_map(|i| match i.kind {
+            MKind::Real(A64Inst::AddSubImm { op: AddSubOp::Subs, size, imm12, lsl12, .. }) =>
+                Some((size, imm12, lsl12)),
+            _ => None,
+        });
+        assert_eq!(cmp, encoding);
+        if encoding.is_none() {
+            assert!(l.vcode.insts.iter().any(|i| matches!(i.kind,
+                MKind::Real(A64Inst::AddSubShifted { op: AddSubOp::Subs, .. }))));
+        }
+    }
 }

@@ -357,7 +357,8 @@ impl Lower<'_> {
         o.clobbers = Some(clobbers);
         self.emit(MKind::Call { tgt: call_tgt }, o);
         let ret_exts: Vec<AbiExt> = (0..sig.returns.len()).map(|k| sig.ret_attr(k).ext).collect();
-        let canon = self.canon_call_results(&results, &sig.returns, &ret_exts)?;
+        let result = inst.result.is_valid().then_some(inst.result);
+        let canon = self.call_results_for_use(result, &results, &sig.returns, &ret_exts)?;
 
         if inst.op == Opcode::TailCall {
             // Tail call lowered as call + return of the callee's results.
@@ -374,6 +375,28 @@ impl Lower<'_> {
             self.set(inst.result, canon);
         }
         Ok(())
+    }
+
+    /// A branch on a scalar i1 reads bit zero with TBZ/TBNZ. Only in this
+    /// single-use case may the ABI's unspecified upper bits reach the consumer.
+    pub(super) fn call_results_for_use(
+        &mut self,
+        result: Option<ValueId>,
+        results: &[VReg],
+        ret_tys: &[TypeId],
+        ret_exts: &[AbiExt],
+    ) -> Result<Vec<VReg>, CodegenError> {
+        if !self.is_o0 && ret_tys == [TypeId::I1]
+            && let Some(v) = result
+            && self.use_count(v) == 1
+            && let Some(bb) = self.cfg.blocks[self.cur as usize].ir
+            && let Some(term) = self.f.insts.get(self.f.blocks[bb.index()].last_inst.index())
+            && term.op == Opcode::Branch
+            && self.f.inst_raw_operands(term).first() == Some(&v.raw())
+        {
+            return Ok(results.to_vec());
+        }
+        self.canon_call_results(results, ret_tys, ret_exts)
     }
 
     /// Canonicalizes narrow integer call results (their upper bits are unspecified

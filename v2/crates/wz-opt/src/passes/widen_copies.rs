@@ -187,7 +187,11 @@ fn widen_load_all_store_all_in_block(
     let mut mem_prefix: Vec<u32> = vec![0];
     for iid in func.block_insts(bb) {
         let inst = &func.insts[iid.index()];
-        if is_segment_barrier_for_widen(inst.op, inst.flags) {
+        // A staging slot often ends after all its fields have been loaded,
+        // before they are stored into the destination. Keep the SSA copies
+        // paired, but forbid moving either memory operation across the end.
+        let lifetime_end = inst.op == Opcode::LifetimeEnd && !inst.flags.contains(InstFlags::VOLATILE);
+        if !lifetime_end && is_segment_barrier_for_widen(inst.op, inst.flags) {
             if seg_copies.len() >= 2 {
                 collect_load_all_store_all_rewrites(
                     func, module, ptr_bytes, &seg_insts, &seg_copies, &store_prefix,
@@ -204,8 +208,8 @@ fn widen_load_all_store_all_in_block(
         let pos = seg_insts.len();
         seg_insts.push(iid);
         let is_store = inst.op == Opcode::Store;
-        let is_mem = is_store || inst.op == Opcode::Load;
-        store_prefix.push(*store_prefix.last().unwrap() + u32::from(is_store));
+        let is_mem = is_store || lifetime_end || inst.op == Opcode::Load;
+        store_prefix.push(*store_prefix.last().unwrap() + u32::from(is_store || lifetime_end));
         mem_prefix.push(*mem_prefix.last().unwrap() + u32::from(is_mem));
         if inst.op == Opcode::Load
             && inst.result.is_valid()
@@ -350,6 +354,7 @@ fn can_coalesce_load_all_store_all(
     let first_store = if a.store_pos < b.store_pos { a } else { b };
     for &mid_iid in &seg_insts[(s_first + 1)..s_last] {
         let inst = &func.insts[mid_iid.index()];
+        if inst.op == Opcode::LifetimeEnd { return false; }
         if !matches!(inst.op, Opcode::Load | Opcode::Store) { continue; }
         let ops = func.inst_raw_operands(inst);
         let is_load = inst.op == Opcode::Load;
@@ -1100,6 +1105,49 @@ mod tests {
         InterpConfig, InterpStatus, InterpValue, Interpreter, ModuleBuilder, Pointer, verify_module,
     };
     use wz_target::CallingConv;
+
+    #[test]
+    fn widen_staged_fields_without_crossing_lifetime_end() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        for end_after in 1..=3 {
+            let mut mb = ModuleBuilder::new(target);
+            let id = mb.declare_function("stage", vec![TypeId::PTR, TypeId::PTR], vec![], CallingConv::Rust);
+            let mut b = mb.build_function(id);
+            let bb = b.create_block();
+            b.switch_to_block(bb);
+            let slot = b.create_slot(16, 8);
+            b.lifetime_start(slot);
+            let src = if end_after == 2 { b.addr_of_slot(slot) } else { b.param(0) };
+            let dst = b.param(1);
+            let step = b.const_int(TypeId::I64, 8);
+            let next = b.ptr_offset(src, step);
+            let out = b.ptr_offset(dst, step);
+            if end_after == 2 {
+                b.store(src, step, 8);
+                b.store(next, step, 8);
+            }
+            let lo = b.load(src, TypeId::I64, 8);
+            if end_after == 1 { b.lifetime_end(slot); }
+            let hi = b.load(next, TypeId::I64, 8);
+            if end_after == 2 { b.lifetime_end(slot); }
+            b.store(dst, lo, 8);
+            if end_after == 3 { b.lifetime_end(slot); }
+            b.store(out, hi, 8);
+            b.ret(&[]);
+            b.finish();
+            let mut m = mb.finish();
+            let f = m.defined_func_mut(id).unwrap();
+            assert_eq!(widen_adjacent_scalar_copies(f, None, target), end_after == 2);
+            if end_after == 2 {
+                let ops: Vec<_> = f.block_insts(bb)
+                    .map(|i| f.insts[i.index()].op)
+                    .filter(|op| matches!(op, Opcode::Load | Opcode::LifetimeEnd | Opcode::Store))
+                    .collect();
+                assert_eq!(ops, [Opcode::Store, Opcode::Store, Opcode::Load, Opcode::LifetimeEnd, Opcode::Store]);
+            }
+            verify_module(&m).unwrap();
+        }
+    }
 
     #[test]
     fn coalesces_eight_unaligned_bytes_but_keeps_forward_dependencies() {

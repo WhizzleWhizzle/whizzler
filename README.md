@@ -122,7 +122,7 @@ The first build fills a shared cache in `~/.whizzler/depot`. A fresh worktree ca
 | --- | ---: | ---: | ---: |
 | `ripgrep` · fresh worktree, warm depot | — | **0.024 s** | — |
 | `omp-diff` · fresh worktree, warm depot | — | **0.054 s** | — |
-| `helix` · cold release build | — | **32.95 s** | — |
+| `helix` · cold release build | — | **40.22 s** | — |
 | 2,897 crates · cold debug, total | 6,513.54 s | **4,625.69 s** | 1.41× |
 
 All 10 debug worktree checks on `omp-diff` and `ripgrep` passed with zero LLVM fallbacks.
@@ -142,10 +142,10 @@ In the [200-workload suite](bench/paired200/README.md), Whizzler beat LLVM on **
 | Runtime, single thread on Apple M4 Pro | Rust + LLVM | Blood | Rust + Whizzler |
 | --- | ---: | ---: | ---: |
 | [200 compute workloads](bench/paired200/README.md) · sum of medians | 69.85 ms | 72.98 ms | **49.98 ms** |
-| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 5.036 ms | — | **4.766 ms** (75/100 wins, 1.057×) |
+| [100 systems workloads](bench/systems100/README.md) · sum of medians (5 groups of 5 seeds) | 4.897 ms | — | **4.613 ms** (78/100 wins, 1.062×) |
 | [Mandelbrot zoom](bench/mandelbrot/README.md) · 180 frames | 4.96 s | 4.92 s | **1.32 s** |
 
-Whizzler saved **5.36%** overall on Systems 100 (1.144× geometric mean) and won all five seed groups on 60 workloads. All [900 checksum comparisons](bench/systems100/arm64-6ca45154.csv) passed.
+Whizzler saved **5.80%** overall on Systems 100 (1.150× geometric mean) and won all five seed groups on 66 workloads. All [900 checksum comparisons](bench/systems100/arm64-ts1968.csv) passed.
 
 In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for LLVM (1.91×) with matching traces. `levenshtein` took **149.18 ms** versus 489.43 ms (3.28×) with matching output. Both ran with zero LLVM fallbacks.
 

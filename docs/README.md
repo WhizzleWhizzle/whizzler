@@ -297,12 +297,12 @@ Whizzler isn't just faster at compiling and testing—its native optimizer also 
 | Benchmark Suite | Rust + LLVM (`cargo`) | Blood | Rust + Whizzler | Result |
 |---|---:|---:|---:|---|
 | **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical, `6ca45154`) | 69.85 ms | 72.98 ms | **49.98 ms** | **189/200 faster than LLVM (−28.4%) · 196/200 faster than Blood (−31.5%)** |
-| **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `6ca45154`) | 5.036 ms | — | **4.766 ms** | **75/100 wins (`1.057×`, 5.36% saved, `1.144×` geomean, 60 5-of-5 sweeps)** |
+| **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `TS-1968` working tree) | 4.897 ms | — | **4.613 ms** | **78/100 wins (`1.062×`, 5.80% saved, `1.150×` geomean, 66 5-of-5 sweeps)** |
 | **[180-frame 4,096× Mandelbrot zoom](../bench/mandelbrot/README.md)** (single-threaded, 180/180 checksums) | 4.96 s | 4.92 s | **1.32 s** | **3.76× faster than LLVM · 3.74× faster than Blood** |
 | **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro) | 489.43 ms | — | **149.18 ms** | **3.28× faster than LLVM** (bit-identical output, 0 fallbacks) |
 | **Track B BFS Maze** (250k solves, Apple M4 Pro) | 109.57 ms | — | **57.31 ms** | **1.91× faster than LLVM** (matching traces, 0 fallbacks) |
 | **Native SIMD suite ([`bench/assembly`](../bench/assembly/README.md))** (7 vector kernels, 30,312 checks) | baseline | — | **1.3×–29.0×** (ARM64) | **12/12 paired wins**, compiles **1.36×** faster on ARM64 (**1.44×** Windows) |
-| **Cold release build (`helix`, 358 crates)** | — | — | **32.95 s** | **0 LLVM fallbacks** (Apple M4 Pro) |
+| **Cold release build (`helix`, 358 crates)** | — | — | **40.22 s** | **0 LLVM fallbacks** (Apple M4 Pro) |
 | **Fresh git worktree (`omp-diff` / `ripgrep`)** | — | — | **0.054 s / 0.024 s** | **10/10 worktree checks PASS**, 0 LLVM fallbacks |
 
 ### 3. How to Run Every Benchmark Yourself

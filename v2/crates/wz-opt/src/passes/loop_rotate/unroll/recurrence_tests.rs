@@ -6,6 +6,92 @@ use wz_ir::{CallingConv, InterpConfig, InterpValue, ModuleBuilder, TargetSpec, v
 const I: TypeId = TypeId::I64;
 
 #[test]
+fn byte_lookup_preserves_aliases_tails_and_final_index() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    for (alias_lut, volatile, nonzero) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut m = ModuleBuilder::new(target);
+        let id = m.declare_function("translate", vec![I], vec![I], CallingConv::C);
+        let mut b = m.build_function(id);
+        let [pre, h, body, out] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(pre);
+        let n = b.param(0);
+        let zero = b.const_int(I, 0);
+        let one = b.const_int(I, 1);
+        let two = b.const_int(I, 2);
+        let size = b.const_int(I, 256);
+        let a = b.const_int(TypeId::I8, 1);
+        let c = b.const_int(TypeId::I8, 2);
+        let src_slot = b.create_slot(256, 1);
+        let lut_slot = b.create_slot(256, 1);
+        let src = b.addr_of_slot(src_slot);
+        let lut = b.addr_of_slot(lut_slot);
+        b.memset(src, a, size, 1, false);
+        b.memset(lut, a, size, 1, false);
+        b.store(src, c, 1);
+        let second = b.ptr_offset(lut, two);
+        b.store(second, c, 1);
+        // Lane zero writes 2 into the next source byte or the next lookup entry.
+        let dst = b.ptr_offset(if alias_lut { lut } else { src }, one);
+        b.jump(h);
+        b.switch_to_block(h);
+        let (phi, i) = b.phi(I, &[(pre, if nonzero { one } else { zero })]);
+        let more = b.icmp(ICmpPred::Ult, i, n);
+        b.branch(more, body, out);
+        b.switch_to_block(body);
+        let next = b.binop(Opcode::Add, InstFlags::NUW, i, one);
+        let p = b.ptr_offset(src, i);
+        let q = b.ptr_offset(dst, i);
+        let flags = if volatile { InstFlags::VOLATILE } else { InstFlags::NONE };
+        let ch = b.load_with_flags(p, TypeId::I8, 1, flags);
+        let index = b.cast(Opcode::ZExt, ch, I);
+        let entry = b.ptr_offset(lut, index);
+        let value = b.load(entry, TypeId::I8, 1);
+        b.store(q, value, 1);
+        b.add_phi_incoming(phi, body, next);
+        b.jump(h);
+        b.switch_to_block(out);
+        let mut hash = i;
+        let factor = b.const_int(I, 131);
+        for k in 0..9 {
+            let offset = b.const_int(I, k * 8);
+            let ptr = b.ptr_offset(dst, offset);
+            let word = b.load(ptr, I, 1);
+            let prev = b.mul(hash, factor);
+            hash = b.add(prev, word);
+        }
+        b.ret(&[hash]);
+        b.finish();
+        let before = m.finish();
+        let mut after = before.clone();
+        let f = after.defined_func_mut(id).unwrap();
+        let graph = CfgInfo::compute(f);
+        let dom = DomTree::compute(f, &graph);
+        let loops = LoopForest::compute(f, &graph, &dom);
+        assert_eq!(
+            counter_loop(f, &graph, &dom, &loops.loops[0]).is_some(),
+            !volatile && !nonzero
+        );
+        f.recompute_cfg();
+        verify_module(&after).unwrap();
+        for n in (0..=9).chain([12, 16, 63, 64, 65]) {
+            diff_check_module(
+                &before,
+                &after,
+                id,
+                &[InterpValue::i64(n)],
+                InterpConfig::default(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn forward_only_a_single_plain_store_in_nonempty_loops() {
     let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
     for (len, volatile, extra, earlier) in [

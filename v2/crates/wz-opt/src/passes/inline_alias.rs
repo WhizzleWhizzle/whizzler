@@ -334,7 +334,7 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
     callee_has_loop: bool,
     has_sret: bool,
     has_local_slot_arg: bool,
-    const_int_args: u8,
+    constant_inputs: u8,
     non_cold_calls: u32,
     non_cold_insts: usize,
     callee_inst_count: usize,
@@ -356,7 +356,7 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         && callee_has_loop
         && has_sret
         && has_local_slot_arg
-        && const_int_args >= 1
+        && constant_inputs >= 1
         && matches!(
             callee.meta.linkage,
             wz_ir::Linkage::Internal | wz_ir::Linkage::Private
@@ -569,7 +569,7 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         && has_sret
         && has_local_slot_arg
         && !callee_has_loop
-        && const_int_args >= 3
+        && constant_inputs >= 3
         && callee.blocks.len() <= 24
         && non_cold_calls <= 3
         && non_cold_insts <= 95
@@ -599,15 +599,15 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         && non_cold_insts <= 48
         && callee_inst_count <= if is_hot { 128 } else { 64 }
         && caller_non_cold_insts <= if is_hot { 600 } else { 36 };
-    // Pure call-free, EH-free, FP-free state-update leaves taking a local stack slot and at
-    // least one constant integer argument (e.g. `SipHasher::write(&mut state, buf, const_len)`):
-    // inlining exposes the local state slot to SROA and constant-folds fixed-width paths.
-    let const_len_local_slot_leaf = has_local_slot_arg
+    // A constant argument or a constant field controlling the entry branch
+    // lets a state-update leaf specialize after inlining. Keep the existing
+    // size limits for both opportunities.
+    let constant_local_slot_leaf = has_local_slot_arg
         && !has_sret
         && !has_eh
         && !has_calls
         && !has_invoke_or_dealloc
-        && const_int_args >= 1
+        && constant_inputs >= 1
         && callee.sig.params.len() <= 3
         && callee.sig.returns.is_empty()
         && non_cold_insts <= 260
@@ -623,7 +623,7 @@ pub(super) fn is_hot_leaf_or_alloc_ctor(
         || const_sret_alloc_ctor
         || call_free_local_slot_helper
         || tiny_caller_pure_leaf
-        || const_len_local_slot_leaf
+        || constant_local_slot_leaf
 }
 
 /// `-O3` size gate for single-caller internal `Tier::Default` callees (which vanish on
@@ -965,6 +965,29 @@ fn has_tiny_entry_fast_ret(callee: &Function) -> bool {
     false
 }
 
+/// A local aggregate returned by an invoke can be scalarized if the wrapper
+/// immediately reads its tag. Keep the loop shared unless it has a cheap exit.
+pub(super) fn reads_fast_sret_result(
+    caller: &Function,
+    callee: &Function,
+    targets: Option<(BlockId, BlockId)>,
+    args: &[u32],
+) -> bool {
+    let (Some((normal, _)), Some(&dst)) = (targets, args.first()) else {
+        return false;
+    };
+    if !callee.meta.inline_hint
+        || !matches!(callee.meta.linkage, wz_ir::Linkage::Internal | wz_ir::Linkage::Private)
+        || crate::analysis::ptr_base_slot(caller, ValueId::new(dst)).is_none()
+    {
+        return false;
+    }
+    caller.block_insts(normal).next().is_some_and(|iid| {
+        let load = &caller.insts[iid.index()];
+        load.op == Opcode::Load && caller.inst_raw_operands(load).first() == Some(&dst)
+    }) && has_tiny_entry_fast_ret(callee)
+}
+
 /// Returns `true` for small call-free, loop-free, non-FP `#[inline]` leaf helpers
 /// (e.g. `core::hash::sip::u8to64_le` ~36 insts, or fast-return leaves like
 /// `encode_utf8_raw_unchecked` ~66 insts) so multi-caller penalties do not keep them
@@ -1256,6 +1279,83 @@ pub(super) fn is_huge_cold_panic_single_caller(
                 && (caller_non_cold_insts > 200
                     || callee_inst_count > 1050
                     || non_cold_insts > 600)))
+}
+
+/// Count literal arguments as before. For a void leaf, a constant local field
+/// feeding the entry branch is also a specialization opportunity. This is only
+/// a cost estimate. GVN still has to prove forwarding after inlining.
+pub(super) fn constant_inputs(
+    caller: &Function,
+    site: InstId,
+    callee: &Function,
+    allow_local_guard: bool,
+) -> u8 {
+    let call = &caller.insts[site.index()];
+    let args = super::call_arg_operands(caller, call);
+    let literals = args.iter().skip(1)
+        .filter(|&&x| super::const_int_of(caller, ValueId::new(x)).is_some())
+        .count().min(255) as u8;
+    if literals != 0 || !allow_local_guard || call.op != Opcode::Call
+        || !callee.meta.inline_hint || callee.sig.sret_index().is_some()
+        || !callee.sig.returns.is_empty() || callee.sig.params.len() > 3
+        || callee.sig.params.first() != Some(&TypeId::PTR)
+    {
+        return literals;
+    }
+    u8::from(local_guard_matches(caller, site, callee, args).is_some())
+}
+
+fn local_guard_matches(
+    caller: &Function, site: InstId, callee: &Function, args: &[u32],
+) -> Option<()> {
+    use crate::analysis::alias::{BaseObj, decompose_ptr};
+
+    fn def(f: &Function, raw: u32, op: Opcode) -> Option<&wz_ir::Inst> {
+        let meta = f.value_meta(ValueId::new(raw))?;
+        if meta.flags.contains(ValueFlags::IS_PARAM) {
+            return None;
+        }
+        let inst = f.insts.get(meta.def as usize)?;
+        (inst.op == op && !inst.flags.contains(wz_ir::InstFlags::VOLATILE)).then_some(inst)
+    }
+
+    let branch = callee.insts.get(callee.blocks.first()?.last_inst.index())?;
+    if branch.op != Opcode::Branch {
+        return None;
+    }
+    let cond = *callee.inst_raw_operands(branch).first()?;
+    let cmp = def(callee, cond, Opcode::ICmp)?;
+    let [lhs, rhs] = *callee.inst_raw_operands(cmp) else { return None };
+    super::const_int_of(callee, ValueId::new(rhs))?;
+    let load = def(callee, lhs, Opcode::Load)?;
+    let ptr = ValueId::new(*callee.inst_raw_operands(load).first()?);
+    let (BaseObj::Param(0), off) = decompose_ptr(callee, None, ptr).exact_const_offset()?
+        else { return None };
+    let state = ValueId::new(*args.first()?);
+    let (base @ BaseObj::Slot(_), 0) = decompose_ptr(caller, None, state).exact_const_offset()?
+        else { return None };
+
+    // Only look through argument setup in this block. Stop at the first store.
+    let mut prev = caller.inst_links[site.index()].prev;
+    for _ in 0..8 {
+        let inst = caller.insts.get(prev.index())?;
+        match inst.op {
+            Opcode::Store if !inst.flags.contains(wz_ir::InstFlags::VOLATILE) => {
+                let [dst, val, ..] = *caller.inst_raw_operands(inst) else { return None };
+                let value = ValueId::new(val);
+                super::const_int_of(caller, value)?;
+                let field = decompose_ptr(caller, None, ValueId::new(dst)).exact_const_offset()?;
+                return (field == (base, off)
+                    && caller.value_type(value) == callee.value_type(ValueId::new(lhs)))
+                    .then_some(());
+            }
+            Opcode::AddrOfSlot | Opcode::PtrOffset | Opcode::Load
+            | Opcode::ConstInt | Opcode::ConstZero => {}
+            _ => return None,
+        }
+        prev = caller.inst_links[prev.index()].prev;
+    }
+    None
 }
 
 #[cfg(test)]

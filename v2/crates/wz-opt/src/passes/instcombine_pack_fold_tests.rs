@@ -17,6 +17,48 @@ pub(super) fn run_ic_and_dce(func: &mut wz_ir::Function, target: TargetSpec) {
 }
 
 #[test]
+fn guarded_payload_shift() {
+    let ty = TypeId::I32;
+    for (sentinel, shift, folds) in [(2, 8, true), (258, 8, false), (258, 16, true)] {
+        let target = TargetSpec::host();
+        let mut mb = ModuleBuilder::new(target);
+        let id = mb.declare_function("payload", vec![TypeId::I1, ty], vec![ty], CallingConv::Rust);
+        let mut b = mb.build_function(id);
+        let [entry, arm, join] = std::array::from_fn(|_| b.create_block());
+        b.switch_to_block(entry);
+        let empty = b.const_int(ty, sentinel);
+        let eight = b.const_int(ty, 8);
+        b.branch(b.param(0), arm, join);
+        b.switch_to_block(arm);
+        let packed = b.binop(Opcode::Shl, InstFlags::NONE, b.param(1), eight);
+        b.jump(join);
+        b.switch_to_block(join);
+        let (_, p) = b.phi(ty, &[(entry, empty), (arm, packed)]);
+        let tag = b.cast(Opcode::Trunc, p, TypeId::I8);
+        let key = b.const_int(TypeId::I8, 2);
+        let hit = b.icmp(wz_ir::ICmpPred::Eq, tag, key);
+        let zero = b.const_zero(ty);
+        let value = b.select(hit, zero, p);
+        let count = b.const_int(ty, shift);
+        let out = b.binop(Opcode::LShr, InstFlags::NONE, value, count);
+        b.ret(&[out]);
+        b.finish();
+        let orig = mb.finish();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        run_ic_and_dce(opt.defined_func_mut(id).unwrap(), target);
+        verify_module(&opt).unwrap();
+        let f = opt.defined_func(id).unwrap();
+        assert_eq!(f.block_insts(join).all(|i| f.insts[i.index()].op != Opcode::Select), folds);
+        for path in [0, 1] {
+            let args = [InterpValue::int(path, 1), InterpValue::int(0x123456, 32)];
+            let run = |m| Interpreter::new(m, InterpConfig::default()).run(id, &args).unwrap().status;
+            assert_eq!(run(&orig), run(&opt));
+        }
+    }
+}
+
+#[test]
 fn combines_only_lossless_logical_shift_pairs() {
     for (name, mask, narrow, widen_last, folds) in [
         ("plain", None, None, false, true),
