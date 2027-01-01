@@ -342,6 +342,15 @@ pub(crate) fn optimize_rpo_layout_for_func(
             false
         })
         .collect();
+    let is_unconditional_backedge = |s: usize| -> bool {
+        let d = blocks[s].loop_depth;
+        if blocks[s].succs.len() != 1 {
+            return false;
+        }
+        let sole = blocks[s].succs[0] as usize;
+        (dominates(&idom, sole as u32, s as u32) && blocks[sole].loop_depth == d)
+            || is_split_to_same_depth_backedge(sole, d)
+    };
     let raw_exit_or_call: Vec<bool> = (0..mcount)
         .map(|b| {
             let d = blocks[b].loop_depth;
@@ -352,8 +361,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
                 || enters_deeper_loop[b]
                 || blocks[b].succs.iter().any(|&t| {
                     let ti = t as usize;
-                    blocks[ti].cold
-                        || (!is_direct_backedge_or_latch[b] && blocks[ti].loop_depth < d)
+                    !blocks[ti].cold && !is_direct_backedge_or_latch[b] && blocks[ti].loop_depth < d
                 })
         })
         .collect();
@@ -417,18 +425,18 @@ pub(crate) fn optimize_rpo_layout_for_func(
                 })
         })
         .collect();
-    // Incrementally track warm same-depth predecessors so `is_deferred_merge` stays O(1)
-    // on high fan-in merge blocks.
+    // Incrementally track warm forward predecessors at depth >= s so `is_deferred_merge`
+    // stays O(1) on high fan-in merge blocks (including outer latches fed by inner loops).
     let mut warm_preds_at_depth = vec![0u32; mcount];
     for s in 0..mcount {
         let d = blocks[s].loop_depth;
         for &p in &blocks[s].preds {
             let pi = p as usize;
-            if pi != s
+            if pi < s
                 && keep_early[pi]
                 && !blocks[pi].cold
                 && !(detours.contains(pi) && !detours.contains(s))
-                && blocks[pi].loop_depth == d
+                && blocks[pi].loop_depth >= d
             {
                 warm_preds_at_depth[s] += 1;
             }
@@ -455,6 +463,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
             }
             if d > 0
                 && is_direct_backedge_or_latch[s]
+                && is_unconditional_backedge(s)
                 && blocks[s].preds.iter().all(|&p| {
                     let pi = p as usize;
                     pi == cur_b
@@ -480,6 +489,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
             };
             if d > 0
                 && is_direct_backedge_or_latch[s]
+                && is_unconditional_backedge(s)
                 && ir_is_small[s]
                 && let Some(br) = branch_for_cur
                 && blocks[br].succs.iter().all(|&alt| {
@@ -487,7 +497,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
                     ai == cur_b
                         || ai == s
                         || (edge_weights.get(&(br as u32, alt)).copied().unwrap_or(0) == 0
-                            && (is_loop_header[br] || has_loop_exit_or_call[ai])
+                            && has_loop_exit_or_call[ai]
                             && !(is_direct_backedge_or_latch[ai]
                                 || (blocks[ai].preds.len() == 1
                                     && blocks[ai].succs.len() == 1
@@ -504,12 +514,12 @@ pub(crate) fn optimize_rpo_layout_for_func(
             }
             blocks[s].preds.iter().any(|&p| {
                 let pi = p as usize;
-                pi != s
+                pi < s
                     && !placed[pi]
                     && keep_early[pi]
                     && !blocks[pi].cold
                     && !(detours.contains(pi) && !detours.contains(s))
-                    && blocks[pi].loop_depth == d
+                    && blocks[pi].loop_depth >= d
                     && max_in_weight_of[pi] >= cur_in_w
             })
         };
@@ -545,8 +555,8 @@ pub(crate) fn optimize_rpo_layout_for_func(
                 placed_max_in_w[s] = w;
             }
             if jp_warm
-                && s != just_placed
-                && blocks[s].loop_depth == jp_d
+                && just_placed < s
+                && jp_d >= blocks[s].loop_depth
                 && !(jp_detour && !detours.contains(s))
             {
                 unplaced_warm[s] = unplaced_warm[s].saturating_sub(1);
@@ -618,7 +628,7 @@ pub(crate) fn optimize_rpo_layout_for_func(
                     in_loop_unweighted && (has_loop_exit_or_call[s] || exits_past_cur);
                 let loop_latch = in_loop_unweighted
                     && blocks[s].loop_depth == cur_depth
-                    && is_direct_backedge_or_latch[s];
+                    && is_unconditional_backedge(s);
                 (
                     !blocks[s].cold,
                     w,
@@ -890,5 +900,192 @@ mod tests {
         assert_eq!(m_hot, 1, "hot arm must follow entry directly");
         assert!(m_merge < m_rare, "cold <1% arm must be sunk past hot merge");
         assert!(cfg.blocks[m_rare as usize].cold);
+    }
+
+    #[test]
+    fn conditional_exit_latch_stays_after_if_body_and_before_exit() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "cond_latch",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let (hdr, body, latch, exit) = {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let body = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (s_phi, s) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let is_odd = fb.icmp(ICmpPred::Ne, i, z);
+            fb.branch(is_odd, body, latch);
+
+            fb.switch_to_block(body);
+            let s1 = fb.add(s, i);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let (_, s2) = fb.phi(TypeId::I64, &[(hdr, s), (body, s1)]);
+            let i1 = fb.add(i, one);
+            let more = fb.icmp(ICmpPred::Slt, i1, n);
+            fb.add_phi_incoming(i_phi, latch, i1);
+            fb.add_phi_incoming(s_phi, latch, s2);
+            fb.branch(more, hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[s2]);
+            fb.finish();
+            (hdr, body, latch, exit)
+        };
+
+        let func = mb.module().defined_func(fid).unwrap();
+        let cfg = MachCfg::build(func).unwrap();
+        let m_hdr = cfg.map_block(hdr).unwrap();
+        let m_body = cfg.map_block(body).unwrap();
+        let m_latch = cfg.map_block(latch).unwrap();
+        let m_exit = cfg.map_block(exit).unwrap();
+
+        assert!(m_hdr < m_body, "body must follow header");
+        assert!(m_body < m_latch, "conditional-exit latch must stay after body");
+        assert!(m_latch < m_exit, "conditional-exit latch must sit immediately before exit");
+    }
+
+    #[test]
+    fn outer_conditional_latch_stays_after_inner_loop() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "nested_latch",
+            vec![TypeId::I64],
+            vec![TypeId::I64],
+            CallingConv::C,
+        );
+        let (outer_hdr, inner_hdr, outer_latch, exit) = {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let outer_hdr = fb.create_block();
+            let inner_hdr = fb.create_block();
+            let outer_latch = fb.create_block();
+            let exit = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(outer_hdr);
+
+            fb.switch_to_block(outer_hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let (s_phi, s) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let has_inner = fb.icmp(ICmpPred::Sgt, i, z);
+            fb.branch(has_inner, inner_hdr, outer_latch);
+
+            fb.switch_to_block(inner_hdr);
+            let (j_phi, j) = fb.phi(TypeId::I64, &[(outer_hdr, z)]);
+            let (sj_phi, sj) = fb.phi(TypeId::I64, &[(outer_hdr, s)]);
+            let sj1 = fb.add(sj, j);
+            let j1 = fb.add(j, one);
+            let j_more = fb.icmp(ICmpPred::Slt, j1, i);
+            fb.add_phi_incoming(j_phi, inner_hdr, j1);
+            fb.add_phi_incoming(sj_phi, inner_hdr, sj1);
+            fb.branch(j_more, inner_hdr, outer_latch);
+
+            fb.switch_to_block(outer_latch);
+            let (_, s_out) = fb.phi(TypeId::I64, &[(outer_hdr, s), (inner_hdr, sj1)]);
+            let i1 = fb.add(i, one);
+            let i_more = fb.icmp(ICmpPred::Slt, i1, n);
+            fb.add_phi_incoming(i_phi, outer_latch, i1);
+            fb.add_phi_incoming(s_phi, outer_latch, s_out);
+            fb.branch(i_more, outer_hdr, exit);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[s_out]);
+            fb.finish();
+            (outer_hdr, inner_hdr, outer_latch, exit)
+        };
+
+        let func = mb.module().defined_func(fid).unwrap();
+        let cfg = MachCfg::build(func).unwrap();
+        let m_outer_hdr = cfg.map_block(outer_hdr).unwrap();
+        let m_inner_hdr = cfg.map_block(inner_hdr).unwrap();
+        let m_outer_latch = cfg.map_block(outer_latch).unwrap();
+        let m_exit = cfg.map_block(exit).unwrap();
+
+        assert!(m_outer_hdr < m_inner_hdr);
+        assert!(
+            m_inner_hdr < m_outer_latch,
+            "outer conditional latch must stay after inner loop"
+        );
+        assert!(m_outer_latch < m_exit);
+    }
+
+    #[test]
+    fn unconditional_latch_still_places_early_before_call_detour() {
+        let target = TargetSpec::parse("x86_64-unknown-linux-gnu").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let helper = mb.declare_function("rare_helper", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let fid = mb.declare_function("scan_loop", vec![TypeId::I64], vec![TypeId::I64], CallingConv::C);
+        let (hdr, call_detour, latch) = {
+            let mut fb = mb.build_function(fid);
+            let entry = fb.create_block();
+            let hdr = fb.create_block();
+            let call_detour = fb.create_block();
+            let latch = fb.create_block();
+            let exit = fb.create_block();
+            let n = fb.param(0);
+
+            fb.switch_to_block(entry);
+            let z = fb.const_int(TypeId::I64, 0);
+            let one = fb.const_int(TypeId::I64, 1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(hdr);
+            let (i_phi, i) = fb.phi(TypeId::I64, &[(entry, z)]);
+            let done = fb.icmp(ICmpPred::Sge, i, n);
+            let check = fb.create_block();
+            fb.branch(done, exit, check);
+
+            fb.switch_to_block(check);
+            let hit = fb.icmp(ICmpPred::Eq, i, one);
+            fb.branch(hit, call_detour, latch);
+
+            fb.switch_to_block(call_detour);
+            let _ = fb.call(helper, &[i], TypeId::I64, None, None);
+            fb.jump(latch);
+
+            fb.switch_to_block(latch);
+            let i1 = fb.add(i, one);
+            fb.add_phi_incoming(i_phi, latch, i1);
+            fb.jump(hdr);
+
+            fb.switch_to_block(exit);
+            fb.ret(&[i]);
+            fb.finish();
+            (hdr, call_detour, latch)
+        };
+
+        let func = mb.module().defined_func(fid).unwrap();
+        let cfg = MachCfg::build(func).unwrap();
+        let m_hdr = cfg.map_block(hdr).unwrap();
+        let m_call = cfg.map_block(call_detour).unwrap();
+        let m_latch = cfg.map_block(latch).unwrap();
+
+        assert!(m_hdr < m_latch);
+        assert!(
+            m_latch < m_call,
+            "unconditional backedge latch should stay before call detour"
+        );
     }
 }
