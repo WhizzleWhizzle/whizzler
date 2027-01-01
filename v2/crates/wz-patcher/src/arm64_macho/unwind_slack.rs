@@ -724,6 +724,7 @@ pub(super) fn classify_patch_targets(
     exe: &ExeInfo,
     base_unwind: Option<&BaseUnwindInfo>,
     parsed_objs: &[ParsedObject],
+    primary_obj_count: usize,
     required_roots: &[&str],
     strict_unwind: bool,
 ) -> Result<ClassifiedTargets, String> {
@@ -738,6 +739,12 @@ pub(super) fn classify_patch_targets(
     let is_private_helper = |f: &ObjFunc| {
         driver_delta && !f.is_external && !is_required_root_name(&f.name, required_roots)
     };
+    let primary_global_names: FxHashSet<&str> = parsed_objs[..primary_obj_count]
+        .iter()
+        .flat_map(|o| o.funcs.iter())
+        .filter(|f| !is_private_helper(f))
+        .map(|f| f.name.as_str())
+        .collect();
     let new_func_names: FxHashSet<&str> = parsed_objs
         .iter()
         .flat_map(|obj| obj.funcs.iter())
@@ -751,8 +758,10 @@ pub(super) fn classify_patch_targets(
     let mut in_place_lsdas = Vec::new();
     let empty_rodata = FxHashMap::default();
     let empty_new_funcs = FxHashMap::default();
+    let mut demand_claimed: FxHashSet<&str> = FxHashSet::default();
 
     for (obj_idx, obj) in parsed_objs.iter().enumerate() {
+        let is_demand = obj_idx >= primary_obj_count;
         for (func_idx, func) in obj.funcs.iter().enumerate() {
             if is_private_helper(func) {
                 placed.push(PendingPlaced {
@@ -760,6 +769,19 @@ pub(super) fn classify_patch_targets(
                     func_idx,
                     trampoline_from: None,
                 });
+                continue;
+            }
+            if is_demand {
+                if !primary_global_names.contains(func.name.as_str())
+                    && !exe.text_slots.contains_key(&func.name)
+                    && demand_claimed.insert(func.name.as_str())
+                {
+                    placed.push(PendingPlaced {
+                        obj_idx,
+                        func_idx,
+                        trampoline_from: None,
+                    });
+                }
                 continue;
             }
             let Some(slot) = exe.text_slots.get(&func.name) else {

@@ -23,6 +23,7 @@ pub const FLAG_JOBS_FRONTEND: &str = "--jobs-frontend";
 pub const FLAG_EXPLAIN_MISSES: &str = "--explain-misses";
 pub const FLAG_ALL_TESTS: &str = "--all-tests";
 pub const FLAG_FAST_DEPS: &str = "--fast-deps";
+pub const FLAG_FULL_THROTTLE: &str = "--full-throttle";
 
 const EXPECT_LINKER: &str = "auto, ld64, wild, mold, lld or system";
 const EXPECT_FRONTEND_JOBS: &str = "a positive number of frontend threads";
@@ -48,7 +49,7 @@ pub fn strip_build_flags(args: &[OsString]) -> Result<(Vec<OsString>, BuildFlags
             _ => (text, None),
         };
         match name {
-            FLAG_LANDING_PADS | FLAG_UNCACHED | FLAG_ON_DEMAND | FLAG_NO_DEV_DYLIB | FLAG_EXPLAIN_MISSES | FLAG_ALL_TESTS | FLAG_FAST_DEPS => {
+            FLAG_LANDING_PADS | FLAG_UNCACHED | FLAG_ON_DEMAND | FLAG_NO_DEV_DYLIB | FLAG_EXPLAIN_MISSES | FLAG_ALL_TESTS | FLAG_FAST_DEPS | FLAG_FULL_THROTTLE => {
                 if let Some(value) = inline {
                     return Err(lines::bad_value(value, name, super::values::EXPECT_NO_VALUE));
                 }
@@ -59,7 +60,8 @@ pub fn strip_build_flags(args: &[OsString]) -> Result<(Vec<OsString>, BuildFlags
                     FLAG_NO_DEV_DYLIB => flags.no_dev_dylib = true,
                     FLAG_EXPLAIN_MISSES => flags.explain_misses = true,
                     FLAG_ALL_TESTS => flags.all_tests = true,
-                    _ => flags.fast_deps = true,
+                    FLAG_FAST_DEPS => flags.fast_deps = true,
+                    _ => flags.full_throttle = true,
                 }
             }
             FLAG_CODEGEN | FLAG_MACROS | FLAG_CPU | FLAG_LINKER | FLAG_JOBS_FRONTEND => {
@@ -213,16 +215,20 @@ mod tests {
     }
 
     #[test]
-    fn buildflags_strip_fast_deps_and_reject_inline_value() {
-        let (kept, flags) = strip_build_flags(&words(&["--fast-deps", "--lib", "--", "--fast-deps"])).unwrap();
-        assert_eq!(kept, words(&["--lib", "--", "--fast-deps"]));
+    fn buildflags_strip_fast_deps_and_full_throttle_and_reject_inline_value() {
+        let (kept, flags) = strip_build_flags(&words(&["--fast-deps", "--full-throttle", "--lib", "--", "--fast-deps", "--full-throttle"])).unwrap();
+        assert_eq!(kept, words(&["--lib", "--", "--fast-deps", "--full-throttle"]));
         assert!(flags.fast_deps);
+        assert!(flags.full_throttle);
 
         let (kept_default, default_flags) = strip_build_flags(&words(&["--lib"])).unwrap();
         assert_eq!(kept_default, words(&["--lib"]));
         assert!(!default_flags.fast_deps);
+        assert!(!default_flags.full_throttle);
 
         let err = strip_build_flags(&words(&["--fast-deps=1"])).unwrap_err();
         assert!(err.text.contains("--fast-deps"), "{err:?}");
+        let err_ft = strip_build_flags(&words(&["--full-throttle=1"])).unwrap_err();
+        assert!(err_ft.text.contains("--full-throttle"), "{err_ft:?}");
     }
 }

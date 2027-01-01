@@ -18,6 +18,8 @@ pub const POOL_EXE: &str = "WHIZZLER_POOL_EXE";
 pub const POOL_COLD: &str = "WHIZZLER_POOL_COLD";
 /// Disable early Zygote cold-pool worker pre-forking.
 pub const ZYGOTE_OFF: &str = "WHIZZLER_ZYGOTE_OFF";
+/// Opt-in full-throttle mode pushing Zygote cold workers to max RAM usage.
+pub const ZYGOTE_FULL_THROTTLE: &str = "WHIZZLER_ZYGOTE_FULL_THROTTLE";
 /// Path to the baseline artifact passed to direct `rustc` so the plugin writes `.whizzler-abi` / `.whizzler-inputs`.
 pub const DELTA_BASELINE: &str = "WHIZZLER_DELTA_BASELINE";
 pub const HOTEDIT_OFF: &str = "WHIZZLER_HOTEDIT_OFF";
@@ -178,6 +180,8 @@ pub const LTO_SKIP: &str = "__WHIZZLER_NO_LTO";
 pub const LIBS_LAZY_ONE: &str = "__WHIZZLER_LAZY_LIB";
 pub const CLOCK_RUN_ID: &str = "__WHIZZLER_TIMINGS_ID";
 pub const CPU_BACKEND_LANES: &str = "__WHIZZLER_BACKEND_THREADS";
+/// Build-start live available host RAM snapshot (MiB) shared between Zygote and pool requests.
+pub const ZYGOTE_AVAIL_MB: &str = "__WHIZZLER_ZYGOTE_AVAIL_MB";
 
 // ---- build path: contract knobs the front end derives (§3.2.1) -------------------
 pub const LTO: &str = "WHIZZLER_LTO";
@@ -320,6 +324,7 @@ pub const PUBLIC_KNOBS: &[PublicKnob] = &[
     knob(POOL_EXE, "discovered", "The whizzlerd executable to use"),
     knob(POOL_COLD, "off", "Route cold builds through the whizzlerd pool instead of direct rustc"),
     knob(ZYGOTE_OFF, "off", "Disable early Zygote cold-pool worker pre-forking"),
+    knob(ZYGOTE_FULL_THROTTLE, "off", "Opt-in full-throttle mode pushing Zygote to max RAM usage"),
     knob(HOTEDIT_OFF, "off", "Never skip Cargo for a fast edit"),
     knob(HOTEDIT_EXPLAIN, "off", "Explain fast-edit hits and misses"),
     knob(HOTEDIT_PRUNE_OFF, "off", "Compile whole bodies in fast-edit compiles"),

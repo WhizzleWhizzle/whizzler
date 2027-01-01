@@ -1468,7 +1468,14 @@ impl BuildErrand<'_> {
         let mut cpu = plan_cpu_for_build(budget, knobs, &host_load, cold);
         apply_frontend_jobs_override(&mut cpu, self.flags.jobs_frontend);
         let explicit_jobs = jobs_given(&sub, &words) || plan.env.present_value(names::CARGO_BUILD_JOBS).is_some();
-        let _ = apply_memory_ceiling(&mut cpu, probe_host_memory(), explicit_jobs);
+        let host_mem = probe_host_memory();
+        let _ = apply_memory_ceiling(&mut cpu, host_mem, explicit_jobs);
+        if self.flags.full_throttle || knobs.zygote_full_throttle {
+            plan.env.set(names::ZYGOTE_FULL_THROTTLE, "1");
+        }
+        if cold && let Some(mem) = host_mem {
+            plan.env.set(names::ZYGOTE_AVAIL_MB, (mem.available_bytes / (1024 * 1024)).max(1).to_string());
+        }
         cpu.export(&mut plan.env);
 
         // Fast-patch runs before session setup, SeatBoard, native C/C++ alias creation, or the

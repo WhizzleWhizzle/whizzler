@@ -325,10 +325,11 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
     {
         return false;
     }
-    if line.opt_level().is_some_and(|o| o != "0") {
+    let is_dev_tier = matches!(base_env.text(names::GEN_TIER), Some("dev" | "test"));
+    if !is_dev_tier && line.opt_level().is_some_and(|o| o != "0") {
         return true;
     }
-    if active_units >= COLD_WIDE_BURST_MIN_ACTIVE {
+    if active_units >= COLD_WIDE_BURST_MIN_ACTIVE || line.has_unstable("threads") {
         return false;
     }
     let extern_count = line.externs.len();
@@ -606,13 +607,23 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     };
     // Pending .rlib IDs matter for promotion too. A stale ID from a
     // previous build is equivalent to a missing one.
+    let links_depot_unit = route == UnitRoute::Depot && job.line.links_artifact();
+    let needs_dev_cutoff_wzids = depot_route::dev_cutoff_keying_eligible(&job);
     if depot.is_some()
-        && ((route == UnitRoute::Depot && job.line.links_artifact()) || depot_route::dev_cutoff_keying_eligible(&job))
+        && (links_depot_unit || needs_dev_cutoff_wzids)
         && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
         && line.externs.iter().any(|(_, path)| {
             path.as_deref().is_some_and(|p| {
                 p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
-                    && wzid::read_wzid(&job.cwd.join(p)).is_none_or(|id| id.pending.is_some())
+                    && match wzid::read_wzid(&job.cwd.join(p)) {
+                        None => true,
+                        // Linking units need complete transitive unit IDs, so a pipelined
+                        // pending recipe still warrants a flush; non-linking dev-cutoff units
+                        // key directly on `iface` when already present on disk.
+                        Some(id) => {
+                            id.pending.is_some() && (links_depot_unit || id.iface.is_none())
+                        }
+                    }
             })
         })
     {
@@ -1495,9 +1506,22 @@ mod tests {
         assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 2));
         assert!(!should_skip_pool_for_cold(&cold, &tiny_leaf, 4));
 
-        // Cold release units bypass the cold pool by default.
+        // Dev-tier `[profile.dev.package.*] opt-level = 3` crates stay in the live Zygote pool
+        // (`mimalloc` + warm `RmetaCache`/mono cache), while release/unknown-tier opt units skip it.
+        let cold_dev = ConductorEnv::seeded_with([
+            (names::TREE_COLD.into(), "1".into()),
+            (names::GEN_TIER.into(), "dev".into()),
+        ]);
+        assert!(!should_skip_pool_for_cold(&cold_dev, &release_unit, 8));
         assert!(should_skip_pool_for_cold(&cold, &release_unit, 8));
         assert!(should_skip_pool_for_cold(&cold, &release_unit, 1));
+
+        // Tail units with user-pinned `-Zthreads=N` cannot boost threads via direct `rustc`,
+        // so they stay in the warm Zygote pool instead of paying cold `rustc` startup.
+        let pinned_tail = line(
+            "--crate-name nsh_cli src/main.rs --crate-type bin -Zthreads=3 --extern a=a.rlib --extern b=b.rlib",
+        );
+        assert!(!should_skip_pool_for_cold(&cold_dev, &pinned_tail, 1));
 
         // Explicit `WHIZZLER_POOL_COLD=0` disables cold pooling even for wide bursts & tiny leaves.
         let cold_opt_out = ConductorEnv::seeded_with([

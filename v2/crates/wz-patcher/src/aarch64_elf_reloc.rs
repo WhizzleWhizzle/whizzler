@@ -1,14 +1,143 @@
 //! Linux ELF64 AArch64 (`EM_AARCH64`) low-level relocation, trampoline, `.plt`,
 //! and Variant I TLS helpers supporting [`crate::aarch64_elf`].
 
+use std::fs;
+use std::path::Path;
+
 use object::{SectionIndex, elf};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::PatchError;
 use crate::x86_64_elf::{
     ELF64_RELA_SIZE, ELF64_SYM_SIZE, Elf64Info, ElfPhdr, ElfShdr, ElfTextSlot, align_up_u64,
     align_up_usize, cstr_at, read_le_u16, read_le_u32, read_le_u64,
 };
-use crate::x86_64_elf_ext::{find_symtab_shndx_table, resolve_sym_shndx};
+use crate::x86_64_elf_ext::{PieRelaPatchPlan, find_symtab_shndx_table, resolve_sym_shndx};
+
+/// Read-only `mmap` (Unix) or owned `Vec<u8>` backing for `patch_elf_aarch64_into`,
+/// avoiding a full 500+ MiB heap read/copy when patching prepared ELF binaries into a
+/// separate destination file.
+pub(crate) enum ElfBinarySource {
+    Owned(Vec<u8>),
+    #[cfg(unix)]
+    Mmap(crate::arm64_macho::MmapRo),
+}
+
+impl ElfBinarySource {
+    pub(crate) fn open(src: &Path, prefer_mmap: bool) -> Result<Self, PatchError> {
+        #[cfg(unix)]
+        if prefer_mmap
+            && let Ok(m) = crate::arm64_macho::MmapRo::open(src)
+        {
+            return Ok(Self::Mmap(m));
+        }
+        #[cfg(not(unix))]
+        let _ = prefer_mmap;
+        fs::read(src)
+            .map(Self::Owned)
+            .map_err(|e| PatchError::io(format!("read {}", src.display()), e))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            #[cfg(unix)]
+            Self::Mmap(m) => m.as_slice(),
+        }
+    }
+
+    pub(crate) fn make_owned(&mut self) -> &mut Vec<u8> {
+        if !matches!(self, Self::Owned(_)) {
+            let v = self.as_slice().to_vec();
+            *self = Self::Owned(v);
+        }
+        match self {
+            Self::Owned(v) => v,
+            #[cfg(unix)]
+            Self::Mmap(_) => unreachable!(),
+        }
+    }
+}
+
+/// Copy `src_binary` -> `dst_binary` via kernel `FICLONE` / `copy_file_range` (`fs::copy`)
+/// and `pwrite` only the modified ELF slices so large binaries avoid userspace bounce I/O.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_aarch64_elf_pwrite(
+    src_binary: &Path,
+    dst_binary: &Path,
+    in_place_patches: &[(usize, usize, &[u8])],
+    patch_seg_write: Option<(usize, &[u8])>,
+    data_seg_write: Option<(usize, &[u8])>,
+    pie_rela_commit: Option<(&PieRelaPatchPlan, u64)>,
+    eh_hdr_phdr_update: Option<(u64, usize, u64, u64, u64)>,
+    eh_trailer_write: Option<(usize, &[u8])>,
+    trampolines: &[(usize, &[u8])],
+) -> Result<(), PatchError> {
+    use std::os::unix::fs::FileExt;
+    if let Some(parent) = dst_binary.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::remove_file(dst_binary);
+    fs::copy(src_binary, dst_binary).map_err(|e| {
+        PatchError::io(
+            format!("copy {} -> {}", src_binary.display(), dst_binary.display()),
+            e,
+        )
+    })?;
+    let res = (|| -> std::io::Result<()> {
+        let out = fs::OpenOptions::new().read(true).write(true).open(dst_binary)?;
+        for &(fileoff, slot_size, bytes) in in_place_patches {
+            out.write_all_at(bytes, fileoff as u64)?;
+            let tail_start = fileoff + bytes.len();
+            let tail_end = fileoff + slot_size;
+            if tail_start < tail_end {
+                let mut pad = vec![0u8; tail_end - tail_start];
+                fill_arm64_word(&mut pad, ARM64_NOP);
+                out.write_all_at(&pad, tail_start as u64)?;
+            }
+        }
+        if let Some((off, seg_bytes)) = patch_seg_write {
+            out.write_all_at(seg_bytes, off as u64)?;
+        }
+        if let Some((off, seg_bytes)) = data_seg_write {
+            out.write_all_at(seg_bytes, off as u64)?;
+        }
+        if let Some((plan, new_rela_vaddr)) = pie_rela_commit {
+            out.write_all_at(&new_rela_vaddr.to_le_bytes(), plan.dt_rela_val_off as u64)?;
+            out.write_all_at(
+                &(plan.rela_bytes.len() as u64).to_le_bytes(),
+                plan.dt_relasz_val_off as u64,
+            )?;
+            if let Some(count_off) = plan.dt_relacount_val_off {
+                out.write_all_at(&plan.total_relacount.to_le_bytes(), count_off as u64)?;
+            }
+        }
+        if let Some((e_phoff, phdr_idx, foff, vaddr, sz)) = eh_hdr_phdr_update {
+            let off = (e_phoff as usize) + phdr_idx * crate::x86_64_elf::ELF64_PHDR_SIZE;
+            let mut ph = [0u8; 48];
+            ph[0..8].copy_from_slice(&foff.to_le_bytes());
+            ph[8..16].copy_from_slice(&vaddr.to_le_bytes());
+            ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            ph[24..32].copy_from_slice(&sz.to_le_bytes());
+            ph[32..40].copy_from_slice(&sz.to_le_bytes());
+            ph[40..48].copy_from_slice(&4u64.to_le_bytes());
+            out.write_all_at(&ph, (off + 8) as u64)?;
+        }
+        if let Some((off, trailer)) = eh_trailer_write {
+            out.write_all_at(trailer, off as u64)?;
+        }
+        for &(off, tramp) in trampolines {
+            out.write_all_at(tramp, off as u64)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(dst_binary);
+        return Err(PatchError::io(format!("pwrite {}", dst_binary.display()), e));
+    }
+    Ok(())
+}
 
 /// AArch64 `NOP` instruction (`0xD503_201F`).
 pub(crate) const ARM64_NOP: u32 = 0xD503_201F;
@@ -892,12 +1021,12 @@ pub(crate) struct AArch64GotPool<'a> {
     pub(crate) data_buf: &'a mut Vec<u8>,
     pub(crate) is_pie: bool,
     pub(crate) pie_relatives: &'a mut Vec<(u64, u64)>,
-    pub(crate) slots: FxHashMap<String, u64>,
+    pub(crate) slots: FxHashMap<u64, u64>,
 }
 
 impl AArch64GotPool<'_> {
     fn get_or_alloc(&mut self, sym_name: &str, target_vaddr: u64) -> Result<u64, String> {
-        if let Some(&existing) = self.slots.get(sym_name) {
+        if let Some(&existing) = self.slots.get(&target_vaddr) {
             return Ok(existing);
         }
         let off = align_up_usize(self.data_buf.len(), 8);
@@ -912,7 +1041,7 @@ impl AArch64GotPool<'_> {
         if self.is_pie {
             self.pie_relatives.push((slot_vaddr, target_vaddr));
         }
-        self.slots.insert(sym_name.to_string(), slot_vaddr);
+        self.slots.insert(target_vaddr, slot_vaddr);
         Ok(slot_vaddr)
     }
 }
@@ -1424,4 +1553,95 @@ pub(crate) fn apply_aarch64_elf_relocs(
         }
     }
     Ok(())
+}
+
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn write_atomic_exec(
+    path: &std::path::Path,
+    bytes: &[u8],
+    perm_source: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::path::PathBuf::from(format!(
+        "{}.tmp-{}-{seq}",
+        path.display(),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(src) = perm_source {
+            if let Ok(meta) = std::fs::metadata(src) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            } else {
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = perm_source;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+pub(crate) fn is_ignorable_elf_section(name: &str, kind: object::SectionKind) -> bool {
+    matches!(
+        kind,
+        object::SectionKind::Debug
+            | object::SectionKind::DebugString
+            | object::SectionKind::Metadata
+            | object::SectionKind::Linker
+    ) || name.starts_with(".debug")
+        || name.starts_with(".note")
+        || name.starts_with(".comment")
+        || name == ".eh_frame_hdr"
+        || name.starts_with(".rela.")
+        || name == ".llvm_addrsig"
+        || name == ".shstrtab"
+        || name == ".symtab"
+        || name == ".strtab"
+        || name == ".group"
+}
+
+pub(crate) fn is_rodata_elf_section(name: &str, kind: object::SectionKind) -> bool {
+    name == ".rodata"
+        || name.starts_with(".rodata.")
+        || matches!(
+            kind,
+            object::SectionKind::ReadOnlyData | object::SectionKind::ReadOnlyString
+        )
+}
+
+pub(crate) fn is_relro_elf_section(name: &str, kind: object::SectionKind) -> bool {
+    name == ".data.rel.ro"
+        || name.starts_with(".data.rel.ro.")
+        || name.starts_with(".data.DW.ref.")
+        || name == ".gcc_except_table"
+        || name.starts_with(".gcc_except_table.")
+        || kind == object::SectionKind::ReadOnlyDataWithRel
+}
+
+pub(crate) fn parse_section_align(
+    raw_align: u64,
+    min_align: usize,
+    max_align: u64,
+    sec_name: &str,
+) -> Result<usize, String> {
+    if raw_align != 0 && !raw_align.is_power_of_two() {
+        return Err(format!(
+            "invalid non-power-of-two sh_addralign {raw_align} in section `{sec_name}`"
+        ));
+    }
+    if raw_align > max_align {
+        return Err(format!(
+            "unsupported sh_addralign {raw_align} (> {max_align}) in section `{sec_name}`"
+        ));
+    }
+    Ok((raw_align as usize).max(min_align))
 }

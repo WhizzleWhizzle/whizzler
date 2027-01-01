@@ -62,10 +62,11 @@ pub const DEV_EARLY_CUTOFF_NO_META_HASH_FLAG: &str = "-Zmetadata-crate-hash=no";
 
 /// Front-end-only variables §3.2.4 strips from plugin units by name: relocation-off,
 /// the host-macro defaults, and driver-only cold-pool/threading/shelving switches.
-const FRONT_END_ONLY: [&str; 7] = [
+const FRONT_END_ONLY: [&str; 8] = [
     names::REMAP_OFF,
     names::MACRO_FORCE,
     names::MACRO_OFF,
+    names::ZYGOTE_FULL_THROTTLE,
     RUSTC_THREADS_ENV,
     crate::pool::berth::POOL_WORKERS_ENV,
     "WHIZZLER_ASYNC_SHELVE",

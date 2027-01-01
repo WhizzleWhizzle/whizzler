@@ -49,16 +49,14 @@ const STAGE_MAX_THREADS: usize = 8;
 /// directory CoW cloning (APFS / Btrfs / XFS / ReFS) or via same-device Linux
 /// read-only hard-linking + tiny fingerprint copies.
 pub(super) fn supports_seed_tree_pair(src: &Path, dst: &Path) -> bool {
-    if supports_dir_cow_pair(src, dst) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
-        !clones_switched_off() && hardlink_deps_enabled() && !straddles_devices(src, dst)
+        supports_dir_cow_pair(src, dst)
+            || (!clones_switched_off() && hardlink_deps_enabled() && !straddles_devices(src, dst))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        supports_dir_cow_pair(src, dst)
     }
 }
 

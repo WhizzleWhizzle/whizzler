@@ -1143,6 +1143,78 @@ fn elf64_pie_wide_trampoline_and_on_demand_slack_insertion() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn elf64_x86_64_multi_object_shared_private_helpers_scoped_per_object() {
+    let dir = temp_dir("elf64-multi-priv");
+    let (src, prep, work, o1p, o2p, dup_o2p) = (
+        dir.join("m.prev"),
+        dir.join("m.prev.prepared"),
+        dir.join("m"),
+        dir.join("crate_a.o"),
+        dir.join("crate_b.o"),
+        dir.join("dup_global.o"),
+    );
+    fs::write(
+        &src,
+        build_test_elf64(&TestElfCfg {
+            text_syms: &[
+                ("root_a", 0x00, 16, elf::STB_GLOBAL),
+                ("root_b", 0x20, 16, elf::STB_GLOBAL),
+                ("shared_priv", 0x40, 8, elf::STB_LOCAL),
+                ("shared_priv", 0x50, 8, elf::STB_LOCAL),
+            ],
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert!(prepare_patchable_elf_base_with_sizes(&src, &prep, 0x4000, 0x2000).unwrap());
+
+    let build_obj = |root_name: &[u8], ret_val: u8| -> Vec<u8> {
+        let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let rsec = obj.add_section(vec![], [b".text.".as_slice(), root_name].concat(), SectionKind::Text);
+        let mut rcode = vec![0x90u8; 20];
+        rcode[0] = 0xE8;
+        rcode[5] = 0xC3;
+        obj.append_section_data(rsec, &rcode, 16);
+        add_def(&mut obj, root_name, rsec, 0, rcode.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
+
+        let hsec = obj.add_section(vec![], b".text.shared_priv".to_vec(), SectionKind::Text);
+        let hcode = [0xB8, ret_val, 0, 0, 0, 0xC3];
+        obj.append_section_data(hsec, &hcode, 16);
+        let hsym = add_def(&mut obj, b"shared_priv", hsec, 0, hcode.len() as u64, SymbolKind::Text, SymbolScope::Compilation, false);
+        add_rel(&mut obj, rsec, 1, hsym, -4, RelocationFlags::Elf { r_type: elf::R_X86_64_PLT32 });
+        obj.write().unwrap()
+    };
+
+    fs::write(&o1p, build_obj(b"root_a", 11)).unwrap();
+    fs::write(&o2p, build_obj(b"root_b", 22)).unwrap();
+    fs::write(&dup_o2p, build_obj(b"root_a", 33)).unwrap();
+
+    fs::copy(&prep, &work).unwrap();
+    match patch_elf_x86_64_with_roots(&work, &[o1p.as_path(), o2p.as_path()], &["root_a", "root_b"]).unwrap() {
+        PatchOutcome::Patched(rep) => assert_eq!(rep.functions_trampolined, 2),
+        PatchOutcome::Fallback(why) => panic!("x86-64 multi-object private helper patch failed: {why}"),
+    }
+    let patched = fs::read(&work).unwrap();
+    let (wz_va, wz_off, _) = find_elf_section(&patched, ".wz.patch").unwrap();
+    let follow = |base_off: usize, base_va: u64| -> u64 {
+        let d = i32::from_le_bytes(patched[base_off + 1..base_off + 5].try_into().unwrap());
+        (base_va as i64 + 5 + d as i64) as u64
+    };
+    let ra_va = follow(0x1000, 0x40_1000);
+    let rb_va = follow(0x1020, 0x40_1020);
+    let call_a = follow((wz_off + (ra_va - wz_va)) as usize, ra_va);
+    let call_b = follow((wz_off + (rb_va - wz_va)) as usize, rb_va);
+    assert_ne!(call_a, call_b);
+    assert_eq!(patched[(wz_off + (call_a - wz_va)) as usize + 1], 11);
+    assert_eq!(patched[(wz_off + (call_b - wz_va)) as usize + 1], 22);
+
+    fs::copy(&prep, &work).unwrap();
+    let dup = patch_elf_x86_64_with_roots(&work, &[o1p.as_path(), dup_o2p.as_path()], &["root_a"]).unwrap();
+    assert!(matches!(dup, PatchOutcome::Fallback(ref m) if m.contains("duplicate function definition `root_a`")), "got {dup:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ===========================================================================
 // PART 2: PE64 Hardening Tests
 // ===========================================================================
@@ -1634,4 +1706,97 @@ fn jit_patch_bundle_coff_tls_relocs_and_wj1_wj2_compat() {
         }],
     );
     assert!(parse_jit_patch_bundle(&bad).is_err());
+}
+
+#[test]
+fn elf64_x86_64_demand_archive_pruning_base_cutoff_and_mutable_fail_closed() {
+    use wz_patcher::DemandObject;
+    use wz_patcher::x86_64_elf::patch_elf_x86_64_with_demand;
+
+    let dir = temp_dir("elf64-demand-pull");
+    let (src, prep, work, primary_o) = (
+        dir.join("d.prev"),
+        dir.join("d.prev.prepared"),
+        dir.join("d"),
+        dir.join("main.o"),
+    );
+    fs::write(
+        &src,
+        build_test_elf64(&TestElfCfg {
+            text_syms: &[
+                ("root_main", 0x00, 16, elf::STB_GLOBAL),
+                ("live_base_fn", 0x20, 16, elf::STB_GLOBAL),
+            ],
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert!(prepare_patchable_elf_base_with_sizes(&src, &prep, 0x4000, 0x2000).unwrap());
+
+    // Primary delta: `root_main` calls `dead_lib_fn` via PLT32.
+    let mut main_obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let m_sec = main_obj.add_section(vec![], b".text.root_main".to_vec(), SectionKind::Text);
+    let mut m_code = vec![0x90u8; 20];
+    m_code[0] = 0xE8;
+    m_code[5] = 0xC3;
+    main_obj.append_section_data(m_sec, &m_code, 16);
+    add_def(&mut main_obj, b"root_main", m_sec, 0, m_code.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
+    let dead_u = add_undef(&mut main_obj, b"dead_lib_fn", SymbolKind::Text);
+    add_rel(&mut main_obj, m_sec, 1, dead_u, -4, RelocationFlags::Elf { r_type: elf::R_X86_64_PLT32 });
+    fs::write(&primary_o, main_obj.write().unwrap()).unwrap();
+
+    // Demand `.rcgu.o`: `dead_lib_fn` calls `live_base_fn` (which touches `.bss.argv` in the
+    // archive copy, stopped by base-symbol cutoff!), alongside unreachable `direct_mut_fn`.
+    let mut dem = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    let bss_sec = dem.add_section(vec![], b".bss.argv".to_vec(), SectionKind::UninitializedData);
+    dem.append_section_bss(bss_sec, 8, 8);
+    let bss_sym = add_def(&mut dem, b"argv", bss_sec, 0, 8, SymbolKind::Data, SymbolScope::Compilation, false);
+
+    let data_sec = dem.add_section(vec![], b".data.mut_g".to_vec(), SectionKind::Data);
+    dem.append_section_data(data_sec, &[1, 2, 3, 4], 4);
+    let data_sym = add_def(&mut dem, b"mut_g", data_sec, 0, 4, SymbolKind::Data, SymbolScope::Compilation, false);
+
+    let live_sec = dem.add_section(vec![], b".text.live_base_fn".to_vec(), SectionKind::Text);
+    let live_code = [0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3];
+    dem.append_section_data(live_sec, &live_code, 16);
+    let live_sym = add_def(&mut dem, b"live_base_fn", live_sec, 0, live_code.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
+    add_rel(&mut dem, live_sec, 3, bss_sym, -4, RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 });
+
+    let dead_sec = dem.add_section(vec![], b".text.dead_lib_fn".to_vec(), SectionKind::Text);
+    let dead_code = [0xE8, 0, 0, 0, 0, 0xB8, 42, 0, 0, 0, 0xC3];
+    dem.append_section_data(dead_sec, &dead_code, 16);
+    add_def(&mut dem, b"dead_lib_fn", dead_sec, 0, dead_code.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
+    add_rel(&mut dem, dead_sec, 1, live_sym, -4, RelocationFlags::Elf { r_type: elf::R_X86_64_PLT32 });
+
+    let mut_sec = dem.add_section(vec![], b".text.direct_mut_fn".to_vec(), SectionKind::Text);
+    dem.append_section_data(mut_sec, &[0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3], 16);
+    add_def(&mut dem, b"direct_mut_fn", mut_sec, 0, 8, SymbolKind::Text, SymbolScope::Dynamic, false);
+    add_rel(&mut dem, mut_sec, 3, data_sym, -4, RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 });
+    let dem_bytes = dem.write().unwrap();
+
+    fs::copy(&prep, &work).unwrap();
+    let d_req = [DemandObject { label: "libcore.rlib(cgu.o)", bytes: &dem_bytes, requested_syms: &["dead_lib_fn"] }];
+    match patch_elf_x86_64_with_demand(
+        &work, &[primary_o.as_path()], &d_req, &["root_main"], ElfPatchOptions::default(),
+    ).unwrap() {
+        PatchOutcome::Patched(rep) => assert_eq!(rep.functions_trampolined, 1),
+        PatchOutcome::Fallback(why) => panic!("x86-64 demand archive patch failed: {why}"),
+    }
+    let patched = fs::read(&work).unwrap();
+    let (wz_va, wz_off, _) = find_elf_section(&patched, ".wz.patch").unwrap();
+    let follow = |off: usize, va: u64| (va as i64 + 5 + i32::from_le_bytes(patched[off + 1..off + 5].try_into().unwrap()) as i64) as u64;
+    let main_va = follow(0x1000, 0x40_1000);
+    let dead_va = follow((wz_off + (main_va - wz_va)) as usize, main_va);
+    let call_target = follow((wz_off + (dead_va - wz_va)) as usize, dead_va);
+    assert_eq!(call_target, 0x40_1020, "dead_lib_fn must call base live_base_fn");
+
+    let work_bad = dir.join("d.bad");
+    fs::copy(&prep, &work_bad).unwrap();
+    let d_bad = [DemandObject { label: "libcore.rlib(cgu.o)", bytes: &dem_bytes, requested_syms: &["direct_mut_fn"] }];
+    let bad = patch_elf_x86_64_with_demand(
+        &work_bad, &[primary_o.as_path()], &d_bad, &["root_main"], ElfPatchOptions::default(),
+    ).unwrap();
+    assert!(matches!(bad, PatchOutcome::Fallback(ref m) if m.contains("mutable/TLS")), "got {bad:?}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

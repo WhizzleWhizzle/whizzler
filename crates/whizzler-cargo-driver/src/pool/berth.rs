@@ -774,8 +774,8 @@ mod tests {
 
     #[test]
     fn effective_berth_count_scales_cold_wide_bursts_with_ram_and_respects_override() {
-        // Cold wide bursts scale to 14 workers on >= 32 GiB hosts, 10 on 24 GiB (keeping
-        // >= 1024 MiB soft RSS/worker within ~42% RAM), 8 on 16 GiB, and <= 6 on <= 8 GiB.
+        // Cold wide bursts scale to 14 workers on >= 32 GiB hosts, 10 on 24 GiB,
+        // 8 on 16 GiB, and <= 6 on <= 8 GiB.
         assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(36 * 1024)), 14);
         assert_eq!(effective_berth_count(None, Some(14), Some(14), true, Some(24 * 1024)), 10);
         assert_eq!(effective_berth_count(None, Some(20), Some(20), true, Some(64 * 1024)), 14);

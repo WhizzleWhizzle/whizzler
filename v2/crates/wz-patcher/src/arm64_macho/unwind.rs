@@ -209,6 +209,7 @@ fn resolve_sect_reloc_off(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_obj_eh_frame(
     buf: &[u8],
     sections: &[RawSect],
@@ -217,6 +218,7 @@ fn parse_obj_eh_frame(
     text_idx: usize,
     tab_idx: Option<usize>,
     func_spans: &[(usize, usize, String)],
+    demand_subset: bool,
 ) -> Result<ObjMachoEhFrame, String> {
     let eh_sec = &sections[eh_idx];
     let eh_bytes = buf
@@ -253,6 +255,17 @@ fn parse_obj_eh_frame(
                     .iter()
                     .find(|&&(s, e, _)| text_off >= s && text_off < e)
                 else {
+                    if demand_subset {
+                        if !sym.name.is_empty() {
+                            relocs.push(ObjEhReloc {
+                                offset: r_address,
+                                r_type,
+                                target: ObjEhRelocTarget::Symbol(sym.name.clone()),
+                                addend,
+                            });
+                        }
+                        continue;
+                    }
                     return Err(format!("__eh_frame text symbol `{}` matches no function", sym.name));
                 };
                 ObjEhRelocTarget::Func {
@@ -361,24 +374,26 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
     let step_insns = |insns: &[u8],
                       state: &mut CfaState,
                       capture_body: bool|
-     -> Option<Option<CfaState>> {
+     -> Option<(Option<CfaState>, u64, u64)> {
         let mut cur = 0usize;
         let mut pc_off = 0u64;
         let mut has_frame_setup = false;
         let mut prologue_frozen = false;
         let mut last_prologue_pc: Option<u64> = None;
         let mut last_epilogue_pc: Option<u64> = None;
+        let mut max_pro_gap = 0u64;
+        let mut max_epi_gap = 0u64;
         let mut stack: Vec<CfaState> = Vec::new();
         let mut body_state: Option<CfaState> = None;
         let mut in_epilogue = false;
 
-        let check_prologue_mutation = |has_setup: &mut bool,
-                                       last_pc: &mut Option<u64>,
-                                       pc: u64,
-                                       frozen: bool,
-                                       stack_empty: bool,
-                                       in_epi: bool,
-                                       has_body: bool|
+        let mut check_prologue_mutation = |has_setup: &mut bool,
+                                           last_pc: &mut Option<u64>,
+                                           pc: u64,
+                                           frozen: bool,
+                                           stack_empty: bool,
+                                           in_epi: bool,
+                                           has_body: bool|
          -> bool {
             if !capture_body {
                 return true;
@@ -397,22 +412,20 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
             if pc > MAX_PROLOGUE_PC {
                 return false;
             }
-            if let Some(prev) = *last_pc
-                && pc.saturating_sub(prev) > MAX_PROLOGUE_STEP_GAP
-            {
-                return false;
+            if let Some(prev) = *last_pc {
+                max_pro_gap = max_pro_gap.max(pc.saturating_sub(prev));
             }
             *last_pc = Some(pc);
             true
         };
 
-        let enter_or_step_epilogue = |state: &CfaState,
-                                      has_setup: bool,
-                                      in_epi: &mut bool,
-                                      frozen: &mut bool,
-                                      last_epi_pc: &mut Option<u64>,
-                                      body: &mut Option<CfaState>,
-                                      pc: u64|
+        let mut enter_or_step_epilogue = |state: &CfaState,
+                                          has_setup: bool,
+                                          in_epi: &mut bool,
+                                          frozen: &mut bool,
+                                          last_epi_pc: &mut Option<u64>,
+                                          body: &mut Option<CfaState>,
+                                          pc: u64|
          -> bool {
             if !capture_body {
                 return true;
@@ -431,10 +444,8 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
                 *last_epi_pc = Some(pc);
                 true
             } else {
-                if let Some(prev) = *last_epi_pc
-                    && pc.saturating_sub(prev) > MAX_EPILOGUE_STEP_GAP
-                {
-                    return false;
+                if let Some(prev) = *last_epi_pc {
+                    max_epi_gap = max_epi_gap.max(pc.saturating_sub(prev));
                 }
                 *last_epi_pc = Some(pc);
                 true
@@ -747,7 +758,7 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
         {
             return None;
         }
-        Some(body_state)
+        Some((body_state, max_pro_gap, max_epi_gap))
     };
 
     let init_insns = cie.bytes.get(cie.initial_cfi_rel..)?;
@@ -758,11 +769,18 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
     }
 
     let fde_insns = fde.bytes.get(fde.cfi_rel..)?;
-    let body = step_insns(fde_insns, &mut state, true)??;
+    let (body_opt, max_pro_gap, max_epi_gap) = step_insns(fde_insns, &mut state, true)?;
+    let body = body_opt?;
 
     if body.cfa_reg == 29 && body.cfa_off == 16 {
         // Apple ARM64_FRAME: reg30 at CFA-8, reg29 at CFA-16, optional callee-saved pairs
         // contiguously below FP (starting at CFA-24) in Apple bit order.
+        let saved_pairs = (body.saved.len() / 2) as u64;
+        let allowed_pro_gap = ((saved_pairs + 1) * 4).max(MAX_PROLOGUE_STEP_GAP);
+        let allowed_epi_gap = ((saved_pairs + 1) * 4).max(MAX_EPILOGUE_STEP_GAP);
+        if max_pro_gap > allowed_pro_gap || max_epi_gap > allowed_epi_gap {
+            return None;
+        }
         let mut by_reg: FxHashMap<u64, i64> = body.saved.into_iter().collect();
         if by_reg.remove(&30) != Some(-8) || by_reg.remove(&29) != Some(-16) {
             return None;
@@ -797,6 +815,9 @@ fn synthesize_arm64_compact_from_fde(cie: &ParsedCie, fde: &ParsedFde) -> Option
     }
 
     if body.cfa_reg == 31 && body.saved.is_empty() && body.cfa_off >= 0 && body.cfa_off % 16 == 0 {
+        if max_pro_gap > MAX_PROLOGUE_STEP_GAP || max_epi_gap > MAX_EPILOGUE_STEP_GAP {
+            return None;
+        }
         let units = (body.cfa_off / 16) as u64;
         if units <= 0x0FFF {
             return Some(ARM64_FRAMELESS | ((units as u32) << 12));
@@ -859,10 +880,29 @@ impl ObjUnwindTable {
         func_spans: &[(usize, usize, String)],
         strict: bool,
     ) -> Result<Option<Self>, String> {
+        Self::parse_with_mode(buf, funcs, func_spans, strict, false)
+    }
+
+    pub(super) fn parse_demand(
+        buf: &[u8],
+        funcs: &[ObjFunc],
+        func_spans: &[(usize, usize, String)],
+        strict: bool,
+    ) -> Result<Option<Self>, String> {
+        Self::parse_with_mode(buf, funcs, func_spans, strict, true)
+    }
+
+    fn parse_with_mode(
+        buf: &[u8],
+        funcs: &[ObjFunc],
+        func_spans: &[(usize, usize, String)],
+        strict: bool,
+        demand_subset: bool,
+    ) -> Result<Option<Self>, String> {
         if funcs.is_empty() {
             return Ok(None);
         }
-        match Self::parse_inner(buf, func_spans) {
+        match Self::parse_inner(buf, func_spans, demand_subset) {
             Ok(Some(table)) => Ok(Some(table)),
             Ok(None) if strict => {
                 Err("delta Mach-O object lacks __LD,__compact_unwind metadata".into())
@@ -876,6 +916,7 @@ impl ObjUnwindTable {
     fn parse_inner(
         buf: &[u8],
         func_spans: &[(usize, usize, String)],
+        demand_subset: bool,
     ) -> Result<Option<Self>, String> {
         let (sections, syms) = parse_raw_macho_obj(buf)?;
         let Some(text_idx) = sections
@@ -971,6 +1012,11 @@ impl ObjUnwindTable {
             };
             let len = read_le_u32(records, rec_off + 8)? as usize;
             let raw_enc = read_le_u32(records, rec_off + 12)?;
+            if demand_subset
+                && !func_spans.iter().any(|&(s, e, _)| text_off >= s && text_off < e)
+            {
+                continue;
+            }
             if len == 0 {
                 return Err("compact unwind record has zero length".into());
             }
@@ -1057,7 +1103,7 @@ impl ObjUnwindTable {
 
         let eh_frame = if let Some(eidx) = eh_idx {
             if !dwarf_entries.is_empty() {
-                Some(parse_obj_eh_frame(buf, &sections, &syms, eidx, text_idx, tab_idx, func_spans)?)
+                Some(parse_obj_eh_frame(buf, &sections, &syms, eidx, text_idx, tab_idx, func_spans, demand_subset)?)
             } else {
                 None
             }
@@ -1257,7 +1303,7 @@ impl ObjUnwindTable {
                 func_spans.push((start, end, sym_starts[i].1.clone()));
             }
         }
-        let Ok(Some(table)) = Self::parse_inner(buf, &func_spans) else {
+        let Ok(Some(table)) = Self::parse_inner(buf, &func_spans, false) else {
             return false;
         };
         let non_empty: Vec<&str> = roots.iter().copied().filter(|r| !r.is_empty()).collect();
@@ -1521,5 +1567,31 @@ mod tests {
         let (mut cie_z, fde_z) = mk_cie_and_fde(&[0x41, 0x0E, 32, 0x48, 0x0E, 0]);
         cie_z.code_align = 0;
         assert_eq!(synthesize_arm64_compact_from_fde(&cie_z, &fde_z), None);
+    }
+
+    #[test]
+    fn synth_accepts_framed_multi_pair_prologue_and_early_epilogue() {
+        // Mirrors LLVM's standard ARM64 frame prologue for `std::env::Args::next`:
+        // pc=4: sub sp, #80; pc=20 (gap=16 for 3 stp + add x29): fp+16 & x30/x29/x19..x22;
+        // remember_state -> early epilogue (gap=16 for 3 ldp + add sp) -> restore_state.
+        let (cie, fde) = mk_cie_and_fde(&[
+            0x41, 0x0E, 80,           // pc=4:  CFA = SP + 80
+            0x44,                     // pc=20: advance 16 bytes (3 stp + add x29)
+            0x0C, 29, 16,             // CFA = FP + 16
+            0x9E, 1, 0x9D, 2,         // x30 @ -8, x29 @ -16
+            0x93, 3, 0x94, 4,         // x19 @ -24, x20 @ -32
+            0x95, 5, 0x96, 6,         // x21 @ -40, x22 @ -48
+            0x0A,                     // DW_CFA_remember_state
+            0x48,                     // body
+            0x0C, 31, 80,             // epilogue start: CFA = SP + 80
+            0x44,                     // epilogue advance 16 bytes (3 ldp + add sp)
+            0x0E, 0,                  // CFA = SP + 0
+            0xDE, 0xDD, 0xD3, 0xD4, 0xD5, 0xD6, // restore x30, x29, x19..x22
+            0x41, 0x0B,               // DW_CFA_restore_state for cold panic tail
+        ]);
+        assert_eq!(
+            synthesize_arm64_compact_from_fde(&cie, &fde),
+            Some(ARM64_FRAME | 0x0000_0001 | 0x0000_0002),
+        );
     }
 }

@@ -883,11 +883,18 @@ impl BaseBinarySymbols {
             });
         }
         if &header == b"\x7fELF" {
-            let bytes = fs::read(binary_path)
+            #[cfg(unix)]
+            let mmap = MmapRo::open(binary_path).map_err(PatchError::format)?;
+            #[cfg(unix)]
+            let bytes = mmap.as_slice();
+            #[cfg(not(unix))]
+            let owned = fs::read(binary_path)
                 .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
+            #[cfg(not(unix))]
+            let bytes = owned.as_slice();
             return Ok(Self {
                 inner: BaseInner::Elf(ElfIndex::from_bytes_with_symidx(
-                    &bytes,
+                    bytes,
                     Some(binary_path),
                     symidx_path,
                 )?),

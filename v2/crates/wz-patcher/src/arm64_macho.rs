@@ -26,13 +26,14 @@ use std::process::Command;
 
 use object::macho;
 
+mod demand;
 mod inputs;
 pub(crate) mod tls;
 mod unwind;
 mod unwind_slack;
 pub use inputs::{
     MachoArm64PatchOptions, has_driver_unwind_record, has_driver_unwind_records,
-    patch_driver_delta, patch_macho_arm64_with_options,
+    patch_driver_delta, patch_driver_delta_with_demand, patch_macho_arm64_with_options,
 };
 use inputs::{collect_needed_symbols, verify_required_roots};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2543,9 +2544,11 @@ fn references_new_func(func: &ObjFunc, new_func_names: &FxHashSet<&str>) -> bool
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn try_patch_mmap_in_place(
     binary_path: &Path,
     parsed_objs: &[ParsedObject],
+    primary_obj_count: usize,
     required_roots: &[&str],
     needed_syms: &FxHashSet<&[u8]>,
     symidx_path: Option<&Path>,
@@ -2582,7 +2585,7 @@ fn try_patch_mmap_in_place(
     if let Err(reason) = unwind_slack::verify_objects_unwind(parsed_objs, strict_unwind) {
         return Ok(Some(PatchOutcome::Fallback(reason)));
     }
-    let classified = match unwind_slack::classify_patch_targets(mmap.as_slice(), &exe, base_unwind.as_ref(), parsed_objs, required_roots, strict_unwind) {
+    let classified = match unwind_slack::classify_patch_targets(mmap.as_slice(), &exe, base_unwind.as_ref(), parsed_objs, primary_obj_count, required_roots, strict_unwind) {
         Ok(c) => c,
         Err(reason) => return Ok(Some(PatchOutcome::Fallback(reason))),
     };
@@ -2677,7 +2680,11 @@ fn try_patch_mmap_in_place(
                 let Some(addr) = seg_vmaddr.checked_add(func_offsets[idx] as u64) else {
                     return Ok(Some(PatchOutcome::Fallback("patch segment vmaddr overflow".into())));
                 };
-                new_func_addrs.insert(func.name.clone(), addr);
+                if t.obj_idx < primary_obj_count {
+                    new_func_addrs.insert(func.name.clone(), addr);
+                } else {
+                    new_func_addrs.entry(func.name.clone()).or_insert(addr);
+                }
             }
         }
 
@@ -3036,63 +3043,44 @@ pub fn patch_macho_arm64_with_roots_and_symbol_index(
     symidx_path: Option<&Path>,
     mutate_directly: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    patch_inner(binary_path, changed_objects, required_roots, symidx_path, mutate_directly, false)
+    patch_inner(binary_path, changed_objects, &[], required_roots, symidx_path, mutate_directly, false)
 }
 
 fn patch_inner(
     binary_path: &Path,
     changed_objects: &[&Path],
+    demand_objects: &[crate::DemandObject<'_>],
     required_roots: &[&str],
     symidx_path: Option<&Path>,
     mutate_directly: bool,
     require_unwind: bool,
 ) -> Result<PatchOutcome, PatchError> {
-    let parsed_objs = match inputs::read_objects(changed_objects, require_unwind) {
+    let primary_obj_count = changed_objects.len();
+    let parsed_objs = match inputs::read_objects_with_demand(changed_objects, demand_objects, require_unwind) {
         Ok(objects) => objects,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
-    let alt_roots: Vec<String> = required_roots
-        .iter()
-        .filter(|r| !r.is_empty() && !r.starts_with('_'))
-        .map(|r| format!("_{r}"))
-        .collect();
+    let alt_roots: Vec<String> = required_roots.iter().filter(|r| !r.is_empty() && !r.starts_with('_')).map(|r| format!("_{r}")).collect();
     let needed_syms = collect_needed_symbols(&parsed_objs, required_roots, &alt_roots);
 
     #[cfg(unix)]
-    if let Some(outcome) = try_patch_mmap_in_place(
-        binary_path,
-        &parsed_objs,
-        required_roots,
-        &needed_syms,
-        symidx_path,
-        mutate_directly,
-        require_unwind,
-    )? {
+    if let Some(outcome) = try_patch_mmap_in_place(binary_path, &parsed_objs, primary_obj_count, required_roots, &needed_syms, symidx_path, mutate_directly, require_unwind)? {
         return Ok(outcome);
     }
     #[cfg(not(unix))]
     let _ = mutate_directly;
 
-    let mut binary = std::fs::read(binary_path)
-        .map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
-
+    let mut binary = std::fs::read(binary_path).map_err(|e| PatchError::io(format!("read {}", binary_path.display()), e))?;
     let exe = match parse_executable_needed(&binary, Some(&needed_syms), symidx_path) {
         Ok(info) => info,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
-    if let Err(reason) = verify_required_roots(&exe, required_roots) {
-        return Ok(PatchOutcome::Fallback(reason));
-    }
+    if let Err(reason) = verify_required_roots(&exe, required_roots) { return Ok(PatchOutcome::Fallback(reason)); }
 
-    let strict_unwind = require_unwind
-        || parsed_objs
-            .iter()
-            .any(|o| o.unwind.as_ref().is_some_and(|u| u.has_except_tab));
+    let strict_unwind = require_unwind || parsed_objs.iter().any(|o| o.unwind.as_ref().is_some_and(|u| u.has_except_tab));
     let base_unwind = unwind_slack::BaseUnwindInfo::parse(&binary, &exe).ok();
-    if let Err(reason) = unwind_slack::verify_objects_unwind(&parsed_objs, strict_unwind) {
-        return Ok(PatchOutcome::Fallback(reason));
-    }
-    let classified = match unwind_slack::classify_patch_targets(&binary, &exe, base_unwind.as_ref(), &parsed_objs, required_roots, strict_unwind) {
+    if let Err(reason) = unwind_slack::verify_objects_unwind(&parsed_objs, strict_unwind) { return Ok(PatchOutcome::Fallback(reason)); }
+    let classified = match unwind_slack::classify_patch_targets(&binary, &exe, base_unwind.as_ref(), &parsed_objs, primary_obj_count, required_roots, strict_unwind) {
         Ok(c) => c,
         Err(reason) => return Ok(PatchOutcome::Fallback(reason)),
     };
@@ -3207,7 +3195,11 @@ fn patch_inner(
                 let Some(addr) = segs.code_vmaddr.checked_add(func_offsets[idx] as u64) else {
                     return Ok(PatchOutcome::Fallback("patch segment vmaddr overflow".into()));
                 };
-                new_func_addrs.insert(func.name.clone(), addr);
+                if t.obj_idx < primary_obj_count {
+                    new_func_addrs.insert(func.name.clone(), addr);
+                } else {
+                    new_func_addrs.entry(func.name.clone()).or_insert(addr);
+                }
             }
         }
 

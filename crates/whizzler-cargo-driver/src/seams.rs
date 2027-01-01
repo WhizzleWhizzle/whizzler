@@ -102,6 +102,7 @@ pub struct BuildFlags {
     pub explain_misses: bool,
     pub all_tests: bool,
     pub fast_deps: bool,
+    pub full_throttle: bool,
 }
 
 /// A Cargo-driving command as the user typed it.

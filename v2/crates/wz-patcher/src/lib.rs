@@ -43,6 +43,7 @@ pub mod arm64_macho;
 #[cfg(unix)]
 pub(crate) mod code_signature;
 pub(crate) mod eh_frame;
+pub mod elf_demand;
 pub mod jit_patch_bundle;
 #[cfg(unix)]
 pub mod live_loader;
@@ -59,6 +60,7 @@ pub(crate) mod x86_64_pe_ext;
 pub(crate) mod x86_64_pe_ext2;
 
 pub use arm64_macho::{PatchOutcome, PatchReport, prepared_base_matches_source};
+pub use elf_demand::DemandObject;
 pub use patch_error::PatchError;
 pub(crate) use patch_error::parse_symbol_name;
 pub use symbols::{

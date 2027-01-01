@@ -161,14 +161,44 @@ fn explicit_zthreads_override(env: &ConductorEnv) -> Option<u32> {
         })
 }
 
+#[cfg(any(unix, test))]
+fn explicit_rustflags_zthreads(env: &ConductorEnv) -> Option<u32> {
+    let words: Vec<&str> = if let Some(encoded) = env.text(names::CARGO_ENCODED_RUSTFLAGS) {
+        encoded.split('\x1f').collect()
+    } else {
+        env.text("RUSTFLAGS")?.split_whitespace().collect()
+    };
+    let mut found = None;
+    let mut i = 0;
+    while i < words.len() {
+        if let Some(rest) = words[i].strip_prefix("-Z") {
+            if rest.is_empty() {
+                if let Some(next) = words.get(i + 1) {
+                    if let Some(n) = next.strip_prefix("threads=").and_then(|v| v.trim().parse::<u32>().ok()) {
+                        found = Some(n);
+                    }
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(n) = rest.strip_prefix("threads=").and_then(|v| v.trim().parse::<u32>().ok()) {
+                found = Some(n);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Selects the cold-pool lane matching `rustcwrap::inject::resolve_pool_zthreads`,
-/// honoring `RUSTC_BOOTSTRAP=-1` and `SeatBoard::export`'s clamped `CPU_ZTHREADS`.
+/// honoring `RUSTC_BOOTSTRAP=-1`, explicit `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`
+/// `-Zthreads=N`, and `SeatBoard::export`'s clamped `CPU_ZTHREADS`.
 #[cfg(any(unix, test))]
 pub(crate) fn lane_for_cold_build(env: &ConductorEnv, cpu: &CpuPlan) -> Lane {
     if env.text(names::RUSTC_BOOTSTRAP).map(str::trim) == Some("-1") {
         return Lane::One;
     }
-    let zthreads = explicit_zthreads_override(env)
+    let zthreads = explicit_rustflags_zthreads(env)
+        .or_else(|| explicit_zthreads_override(env))
         .or_else(|| {
             env.text(names::CPU_ZTHREADS)
                 .and_then(|v| v.trim().parse::<u32>().ok())
@@ -318,13 +348,13 @@ fn maybe_start_cold_zygote_inner(
         });
         let berths = super::explicit_pool_workers(&plan.env, ctx.knobs.pool_size);
         let total_ram_mib = super::host_total_memory_mib();
-        let worker_cap = berth::effective_berth_count(
+        let cold_plan = super::resolve_cold_zygote_plan(
             berths,
             berth::host_berth_cpus(),
             active_seats,
-            true,
-            total_ram_mib,
+            &plan.env,
         );
+        let worker_cap = cold_plan.worker_cap;
         if worker_cap == 0 {
             return None;
         }
@@ -352,14 +382,14 @@ fn maybe_start_cold_zygote_inner(
         if let Some(core) = &resolved_core_lib {
             worker_env.set(names::CORE_LIB, core);
         }
-        super::apply_request_rss_budget(&mut worker_env, total_ram_mib, usize::from(worker_cap));
+        super::apply_zygote_plan_request_env(&mut worker_env, cold_plan);
         let mut birth_env = launch::worker_birth_env_with_sysroot(
             &worker_env,
             &ctx.home,
             plan.rustc.parent(),
             Some(&pick.lib_dir()),
         );
-        super::apply_worker_memory_env(&mut birth_env, super::worker_memory_budget_for_ram(total_ram_mib));
+        super::apply_zygote_plan_birth_env(&mut birth_env, total_ram_mib, cold_plan);
         let Ok(rendezvous_dir) = berth::ready_quarters(&ctx.home) else {
             return None;
         };
@@ -794,6 +824,16 @@ mod tests {
             (crate::rustcwrap::inject::RUSTC_THREADS_ENV, "4"),
         ]);
         assert_eq!(lane_for_cold_build(&rt_four, &test_cpu(1)), Lane::Many);
+        let rf_many = ConductorEnv::from_text_pairs(&[
+            (names::CPU_ZTHREADS, "1"),
+            ("RUSTFLAGS", "-C debuginfo=1 -Zthreads=3"),
+        ]);
+        assert_eq!(lane_for_cold_build(&rf_many, &test_cpu(1)), Lane::Many);
+        let rf_one = ConductorEnv::from_text_pairs(&[
+            (names::CPU_ZTHREADS, "3"),
+            (names::CARGO_ENCODED_RUSTFLAGS, "-Z\x1fthreads=1"),
+        ]);
+        assert_eq!(lane_for_cold_build(&rf_one, &test_cpu(3)), Lane::One);
     }
 
     #[test]

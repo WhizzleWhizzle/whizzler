@@ -5,6 +5,7 @@
 //! objects or delta sidecars) patches a private copy of the prepared base and publishes it. A stale rlib (one with a live delta) is never handed to the real
 //! linker: the link fails closed with exit 86 and the front end refreshes.
 
+pub(crate) mod archive_pull;
 pub mod args;
 pub mod image;
 #[cfg(unix)]
@@ -21,7 +22,7 @@ use crate::envplan::names;
 use crate::seams::{JournalEntry, LinkerRedirect, RunCode, RunDirLayout, RunJournal, UnitShape};
 use crate::voice::{Voice, cargo_style_row, lines};
 use args::{LinkLine, object_key, read_link_line, unfold_link_words};
-use image::{SpliceTicket, GraftVerdict, ImageDir, ImageLinks, LinkedRlib, graft, keep_snapshot, live_delta, shelf_of};
+use image::{SpliceTicket, GraftVerdict, ImageDir, ImageLinks, LinkedRlib, graft_with_rlibs, keep_snapshot, live_delta, shelf_of};
 
 /// More changed objects than this always means a real link.
 pub const PATCH_OBJECT_LIMIT_COUNT: usize = 32;
@@ -467,7 +468,10 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
     let dir = ImageDir::of(output);
     let statics = line.static_print(real);
     #[cfg(unix)]
-    let statics = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    let statics = if cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")),
+    )) {
         unlinked::link_stamp(statics, &line.words)
     } else {
         statics
@@ -501,7 +505,7 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
         return refuse_patch_link(voice, output, &now.deltas, "a delta names no roots");
     }
     // Preserve the complete stale list for refusal even if this image omits a library.
-    let (mut objects, roots) = image::library_inputs(output, now.deltas.clone());
+    let (mut objects, roots) = image::library_inputs(output, now.deltas.clone(), &reworked);
     let strays = !reworked.is_empty();
     objects.extend(reworked);
     if objects.len() > PATCH_OBJECT_LIMIT_COUNT {
@@ -510,7 +514,8 @@ fn splice_link(voice: &Voice, real: &Path, raw: &[OsString], line: &LinkLine, ou
     }
     let require_unwind = knob_on(names::GEN_EH) || knob_on(crate::hotedit::SPLICE_HARNESS_ENV)
         || links_rust_test_crate(line);
-    match graft(&dir, output, &objects, &roots, require_unwind) {
+    let rlib_paths: Vec<PathBuf> = now.rlibs.iter().map(|r| r.path.clone()).collect();
+    match graft_with_rlibs(&dir, output, &objects, &roots, &rlib_paths, require_unwind) {
         GraftVerdict::Patched { image, roots } => {
             if let Err(e) = crate::chores::deploy::swap_into_place(&image, output) {
                 let _ = std::fs::remove_file(&image);

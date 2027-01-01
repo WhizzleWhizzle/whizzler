@@ -38,7 +38,7 @@ use crate::rustcwrap::invocation::{RustcLine, drop_incremental, read_rustc_line}
 use diagnostics::DeltaSink;
 use modweb::{ModuleWeb, NotDiffable};
 use crate::seams::{BuildPlan, ClockLog, ClockRow, CompileAsk, Ctx, DiagSink, HotOutcome, PoolVerdict, RunDirLayout, UnitFacts};
-use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft, publish_copy, sidecar};
+use crate::splice::image::{self, SpliceTicket, GraftVerdict, ImageDir, ImageLinks, drop_sidecars, graft_with_rlibs, publish_copy, sidecar};
 use crate::toolfacts::cargo_layout::{canonical_clean, path_starts_with};
 use crate::voice::lines;
 use recipe::{
@@ -2050,8 +2050,8 @@ fn apply(
     for PatchTarget { bin, uplift } in &affected {
         let (objects, roots) = image::pending_inputs(bin, true);
         let verdict = match route {
-            PatchRoute::Splice => graft(
-                &ImageDir::of(&bin.output), &bin.output, &objects, &roots, requires_unwind(bin, &plan.env),
+            PatchRoute::Splice => graft_with_rlibs(
+                &ImageDir::of(&bin.output), &bin.output, &objects, &roots, &bin.rlibs, requires_unwind(bin, &plan.env),
             ),
             PatchRoute::Leaf => leaf::graft_leaf(bin, &objects, &roots),
         };
@@ -2724,8 +2724,8 @@ pub fn try_in_cargo_exe_splice(
     };
 
     let (objects, roots) = image::pending_inputs(&ready.bin, !ready.exact_revert);
-    let image = match graft(
-        &ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots, requires_unwind(&ready.bin, ask.env),
+    let image = match graft_with_rlibs(
+        &ImageDir::of(&ready.bin.output), &ready.bin.output, &objects, &roots, &ready.bin.rlibs, requires_unwind(&ready.bin, ask.env),
     ) {
         GraftVerdict::Patched { image, .. } => image,
         GraftVerdict::Refused(why) => {

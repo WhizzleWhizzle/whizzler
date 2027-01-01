@@ -113,36 +113,206 @@ fn is_cold_tree_env(env: &ConductorEnv) -> bool {
     env.get(names::TREE_FRESH).is_some() || env.get(names::TREE_COLD).is_some()
 }
 
-/// Computes per-request `(soft_rss_mb, max_rss_mb)` ceilings so `worker_cap * soft_rss_mb`
-/// stays within ~40% of physical host RAM while keeping `>= 1024 MiB` soft RSS on `>= 24 GiB`
-/// hosts (avoiding mid-build worker recycling on large cold builds).
-pub(crate) fn dynamic_request_rss_budget_mb(total_ram_mib: Option<u64>, worker_cap: usize) -> (u32, u32) {
-    let workers = worker_cap.max(1) as u64;
-    let Some(ram_mib) = total_ram_mib.filter(|&r| r > 0) else {
-        let fallback = worker_memory_budget_for_ram(None);
-        return (fallback.soft_rss_mb, fallback.max_rss_mb);
-    };
-    let aggregate_budget_mib = (ram_mib.saturating_mul(40)) / 100;
-    let per_worker_share = aggregate_budget_mib / workers;
-    let floor = if ram_mib >= RAM_TIER_HIGH_MIB { 1024 } else { 256 };
-    let soft = per_worker_share.clamp(floor, 1536) as u32;
-    let max = ((u64::from(soft).saturating_mul(3)) / 2).clamp(u64::from(soft) + 256, 2048) as u32;
-    (soft, max)
+/// Target per-worker hard RSS ceiling (MiB) used to choose default cold Zygote worker
+/// concurrency while keeping aggregate `worker_cap * max_rss_mb <= 50%` of live available RAM.
+const DEFAULT_COLD_WORKER_MAX_RSS_MIB: u64 = 640;
+/// Minimum aggregate RAM budget (MiB) needed to run even 1 cold Zygote worker without
+/// exceeding 50% of live available host RAM.
+const MIN_COLD_WORKER_BUDGET_MIB: u64 = 256;
+/// Minimum per-worker hard RSS ceiling (MiB) before capping automatic worker count to 1.
+const MIN_COLD_WORKER_MAX_RSS_MIB: u64 = 384;
+
+/// Unified cold-pool Zygote worker count and memory policy.
+///
+/// In default mode (`full_throttle == false`), automatic sizing guarantees
+/// `worker_cap * max_rss_mb <= 50%` of live available host RAM. In opt-in full-throttle
+/// mode (`--full-throttle` / `WHIZZLER_ZYGOTE_FULL_THROTTLE=1`), Zygote scales to full
+/// CPU/seat concurrency and pushes aggregate worker RSS to max usable host RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ZygoteRamPlan {
+    pub worker_cap: u8,
+    pub soft_rss_mb: u32,
+    pub max_rss_mb: u32,
+    pub rmeta_cache_mb: u32,
+    pub purge_delay_ms: Option<u32>,
+    pub full_throttle: bool,
 }
 
-/// Injects dynamic per-request `WHIZZLER_WORKER_SOFT_RSS_MB` and `WHIZZLER_WORKER_MAX_RSS_MB`
-/// into a pool request's environment unless explicitly set by the user (preserving `"0"`).
-pub(crate) fn apply_request_rss_budget(
-    env: &mut ConductorEnv,
+pub(crate) fn plan_zygote_ram_budget(
+    knob: Option<u32>,
+    cpus: Option<usize>,
+    seats: Option<usize>,
     total_ram_mib: Option<u64>,
-    worker_cap: usize,
-) {
-    let (soft, max) = dynamic_request_rss_budget_mb(total_ram_mib, worker_cap);
+    avail_ram_mib: Option<u64>,
+    full_throttle: bool,
+) -> ZygoteRamPlan {
+    let total = total_ram_mib.filter(|&r| r > 0);
+    let avail = avail_ram_mib.filter(|&r| r > 0);
+    if full_throttle {
+        let budget_mib = match (total, avail) {
+            (Some(t), Some(a)) => ((a.saturating_mul(90)) / 100)
+                .max((t.saturating_mul(85)) / 100)
+                .min((t.saturating_mul(90)) / 100),
+            (None, Some(a)) => (a.saturating_mul(90)) / 100,
+            (Some(t), None) => (t.saturating_mul(85)) / 100,
+            (None, None) => 16 * 1024,
+        };
+        let worker_cap = match knob {
+            Some(n) => n.clamp(1, u32::from(crate::poolmap::BERTH_LIMIT_COUNT)) as u8,
+            None => cpus
+                .unwrap_or(2)
+                .min(seats.unwrap_or(usize::MAX))
+                .clamp(2, usize::from(crate::poolmap::BERTH_LIMIT_COUNT)) as u8,
+        };
+        let per_worker = budget_mib / u64::from(worker_cap.max(1));
+        let max_rss_mb = per_worker.clamp(1024, 4096) as u32;
+        let soft_rss_mb = ((u64::from(max_rss_mb).saturating_mul(3)) / 4).clamp(768, 3072) as u32;
+        return ZygoteRamPlan {
+            worker_cap,
+            soft_rss_mb,
+            max_rss_mb,
+            rmeta_cache_mb: 256,
+            purge_delay_ms: None,
+            full_throttle: true,
+        };
+    }
+
+    // Default mode: strictly <= 50% of live available host RAM (and <= 50% of total RAM).
+    let Some(budget_mib) = (match (avail, total) {
+        (Some(a), Some(t)) => Some((a / 2).min(t / 2)),
+        (Some(a), None) => Some(a / 2),
+        (None, Some(t)) => Some((t.saturating_mul(40)) / 100),
+        (None, None) => None,
+    }) else {
+        let worker_cap = match knob {
+            Some(n) => n.clamp(1, u32::from(crate::poolmap::BERTH_LIMIT_COUNT)) as u8,
+            None => berth_count(None, cpus, seats).min(4),
+        };
+        return ZygoteRamPlan {
+            worker_cap,
+            soft_rss_mb: 360,
+            max_rss_mb: 576,
+            rmeta_cache_mb: 32,
+            purge_delay_ms: Some(500),
+            full_throttle: false,
+        };
+    };
+
+    let max_ceiling: u64 = if total.is_some_and(|r| r < RAM_TIER_MID_MIB) { 576 } else { 1536 };
+    if knob.is_none() && budget_mib < MIN_COLD_WORKER_BUDGET_MIB {
+        return ZygoteRamPlan {
+            worker_cap: 0,
+            soft_rss_mb: 192,
+            max_rss_mb: budget_mib.max(1) as u32,
+            rmeta_cache_mb: 32,
+            purge_delay_ms: Some(100),
+            full_throttle: false,
+        };
+    }
+    let cpu_cap = cpus
+        .unwrap_or(2)
+        .min(seats.unwrap_or(usize::MAX))
+        .clamp(1, berth::MAX_COLD_AUTO_BERTHS);
+    let worker_cap = match knob {
+        Some(n) => n.clamp(1, u32::from(crate::poolmap::BERTH_LIMIT_COUNT)) as u8,
+        None if budget_mib < MIN_COLD_WORKER_MAX_RSS_MIB * 2 => 1,
+        None => {
+            let ram_workers = usize::try_from(budget_mib / DEFAULT_COLD_WORKER_MAX_RSS_MIB)
+                .unwrap_or(berth::MAX_COLD_AUTO_BERTHS)
+                .max(1);
+            cpu_cap.min(ram_workers).clamp(1, berth::MAX_COLD_AUTO_BERTHS) as u8
+        }
+    };
+    let per_worker = budget_mib / u64::from(worker_cap.max(1));
+    let max_rss_mb = if knob.is_some() {
+        per_worker.clamp(MIN_COLD_WORKER_BUDGET_MIB, max_ceiling) as u32
+    } else {
+        // Never round above `per_worker`: guarantees `worker_cap * max_rss_mb <= budget_mib <= avail / 2`.
+        per_worker.min(max_ceiling).max(MIN_COLD_WORKER_BUDGET_MIB) as u32
+    };
+    let soft_rss_mb = ((u64::from(max_rss_mb).saturating_mul(2)) / 3)
+        .clamp(192, u64::from(max_rss_mb)) as u32;
+    let rmeta_cache_mb = if max_rss_mb >= 1024 {
+        128
+    } else if max_rss_mb >= 640 {
+        64
+    } else {
+        32
+    };
+    ZygoteRamPlan {
+        worker_cap,
+        soft_rss_mb,
+        max_rss_mb,
+        rmeta_cache_mb,
+        purge_delay_ms: Some(100),
+        full_throttle: false,
+    }
+}
+
+pub(crate) fn zygote_full_throttle_enabled(env: &ConductorEnv) -> bool {
+    wz_runtime::conductor::env_registry::flag_is_on(env.get(names::ZYGOTE_FULL_THROTTLE))
+        || wz_runtime::conductor::env_registry::flag_is_on(
+            std::env::var_os(names::ZYGOTE_FULL_THROTTLE).as_deref(),
+        )
+}
+
+fn cold_zygote_avail_ram_mib(env: &ConductorEnv) -> Option<u64> {
+    env.text(names::ZYGOTE_AVAIL_MB)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .or_else(|| {
+            crate::budget::probe_host_memory()
+                .map(|m| (m.available_bytes / (1024 * 1024)).max(1))
+        })
+}
+
+pub(crate) fn resolve_cold_zygote_plan(
+    knob: Option<u32>,
+    cpus: Option<usize>,
+    seats: Option<usize>,
+    env: &ConductorEnv,
+) -> ZygoteRamPlan {
+    plan_zygote_ram_budget(
+        knob,
+        cpus,
+        seats,
+        host_total_memory_mib(),
+        cold_zygote_avail_ram_mib(env),
+        zygote_full_throttle_enabled(env),
+    )
+}
+
+/// Injects per-request `WHIZZLER_WORKER_SOFT_RSS_MB`, `WHIZZLER_WORKER_MAX_RSS_MB`,
+/// and `WHIZZLER_RMETA_CACHE_MB` from `plan` unless explicitly overridden by the user.
+pub(crate) fn apply_zygote_plan_request_env(env: &mut ConductorEnv, plan: ZygoteRamPlan) {
     if env.present_value(names::WORKER_SOFT_RSS_MB).is_none() {
-        env.set(names::WORKER_SOFT_RSS_MB, soft.to_string());
+        env.set(names::WORKER_SOFT_RSS_MB, plan.soft_rss_mb.to_string());
     }
     if env.present_value(names::WORKER_MAX_RSS_MB).is_none() {
-        env.set(names::WORKER_MAX_RSS_MB, max.to_string());
+        env.set(names::WORKER_MAX_RSS_MB, plan.max_rss_mb.to_string());
+    }
+    if env.present_value(names::RMETA_CACHE_MB).is_none() {
+        env.set(names::RMETA_CACHE_MB, plan.rmeta_cache_mb.to_string());
+    }
+}
+
+/// Injects birth-time RSS ceilings, rmeta budget, and mimalloc page-purge defaults for
+/// cold Zygote workers while preserving explicit user overrides.
+pub(crate) fn apply_zygote_plan_birth_env(
+    birth_env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    total_ram_mib: Option<u64>,
+    plan: ZygoteRamPlan,
+) {
+    inject_default_env(birth_env, names::RMETA_CACHE_MB, plan.rmeta_cache_mb);
+    inject_default_env(birth_env, names::WORKER_SOFT_RSS_MB, plan.soft_rss_mb);
+    inject_default_env(birth_env, names::WORKER_MAX_RSS_MB, plan.max_rss_mb);
+    let low_ram = total_ram_mib.is_none_or(|r| r < RAM_TIER_MID_MIB);
+    if !plan.full_throttle && low_ram {
+        inject_default_env(birth_env, "MIMALLOC_ARENA_RESERVE", 0);
+        inject_default_env(birth_env, "MIMALLOC_DISALLOW_ARENA_ALLOC", 1);
+    }
+    if let Some(purge_ms) = plan.purge_delay_ms {
+        inject_default_env(birth_env, "MIMALLOC_PURGE_DELAY", purge_ms);
     }
 }
 
@@ -174,17 +344,10 @@ pub fn compile(ask: &CompileAsk<'_>, sink: &mut dyn DiagSink) -> PoolVerdict {
         let parsed = raw.trim().parse::<usize>().ok()?;
         (parsed > 0).then_some(parsed)
     });
-    let total_ram_mib = host_total_memory_mib();
     let cold_tree = is_cold_tree_env(&shaped.env);
     if cold_tree {
-        let worker_cap = usize::from(effective_berth_count(
-            berths,
-            berth::host_berth_cpus(),
-            active_seats,
-            true,
-            total_ram_mib,
-        ));
-        apply_request_rss_budget(&mut shaped.env, total_ram_mib, worker_cap);
+        let cold_plan = resolve_cold_zygote_plan(berths, berth::host_berth_cpus(), active_seats, &shaped.env);
+        apply_zygote_plan_request_env(&mut shaped.env, cold_plan);
     }
     let ram_cache_mb = read_ram_cache_mb(&shaped.env);
     let force_vault = std::env::var_os("WHIZZLER_FORCE_PRUNE_VAULT").is_some_and(|v| v == "1");
@@ -293,6 +456,26 @@ pub fn crew_permitted() -> bool {
     !crate::envplan::knobs::Knobs::read(&ConductorEnv::inherit()).pool_off
 }
 
+fn order_has_nonzero_opt(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == "-C" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            args[i].strip_prefix("-C")
+        };
+        if let Some(v) = val.and_then(|s| s.strip_prefix("opt-level=").or_else(|| s.strip_prefix("opt_level="))) {
+            return v != "0";
+        }
+        if args[i] == "-O" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Claims an immediately-live berth on a cold build, or polls briefly while an early
 /// Zygote boot holds `zygote-<lane>.lock` so wave-1 crates grab forked workers as soon
 /// as `OK` unlocks them (strictly capped at [`COLD_ZYGOTE_CLAIM_CAP`]).
@@ -302,24 +485,48 @@ fn claim_cold_live_berth(
     order: &[u8],
     mark: &str,
 ) -> Option<berth::BerthHold> {
-    if let Ok(hold) = berth::try_claim_live_or_partition(home, lane, order, mark) {
-        return Some(hold);
+    claim_cold_live_berth_with_wait(home, lane, order, mark, Duration::ZERO)
+}
+
+fn claim_cold_live_berth_with_wait(
+    home: &Path,
+    lane: crate::poolmap::Lane,
+    order: &[u8],
+    mark: &str,
+    busy_wait: Duration,
+) -> Option<berth::BerthHold> {
+    let live = match berth::try_claim_live_or_partition(home, lane, order, mark) {
+        Ok(hold) => return Some(hold),
+        Err((live, _)) => live,
+    };
+    if zygote::is_boot_in_flight(home, lane) {
+        let deadline = std::time::Instant::now() + COLD_ZYGOTE_CLAIM_CAP;
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            std::thread::sleep(COLD_ZYGOTE_CLAIM_POLL.min(deadline - now));
+            if let Ok(hold) = berth::try_claim_live_or_partition(home, lane, order, mark) {
+                return Some(hold);
+            }
+            if !zygote::is_boot_in_flight(home, lane) {
+                return berth::try_claim_live_or_partition(home, lane, order, mark).ok();
+            }
+        }
     }
-    if !zygote::is_boot_in_flight(home, lane) {
+    if live.is_empty() || busy_wait.is_zero() {
         return None;
     }
-    let deadline = std::time::Instant::now() + COLD_ZYGOTE_CLAIM_CAP;
+    let deadline = std::time::Instant::now() + busy_wait;
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             return None;
         }
-        std::thread::sleep(COLD_ZYGOTE_CLAIM_POLL.min(deadline - now));
+        std::thread::sleep(Duration::from_millis(3).min(deadline - now));
         if let Ok(hold) = berth::try_claim_live_or_partition(home, lane, order, mark) {
             return Some(hold);
-        }
-        if !zygote::is_boot_in_flight(home, lane) {
-            return berth::try_claim_live_or_partition(home, lane, order, mark).ok();
         }
     }
 }
@@ -360,7 +567,15 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
         (parsed > 0).then_some(parsed)
     });
     let host_cpus = berth::host_berth_cpus();
-    let count = effective_berth_count(job.berths, host_cpus, active_seats, cold_tree, host_total_memory_mib());
+    let count = if cold_tree {
+        let plan = resolve_cold_zygote_plan(job.berths, host_cpus, active_seats, job.env);
+        if plan.worker_cap == 0 {
+            return Err(None);
+        }
+        plan.worker_cap
+    } else {
+        effective_berth_count(job.berths, host_cpus, active_seats, false, host_total_memory_mib())
+    };
     let key = affinity_key(job.krate, &job.order.args, job.order.delta_rlib.as_deref());
     let mark_for = |(whizzlerd, loaded): &(PathBuf, PathBuf)| {
         CrewIdentity {
@@ -384,11 +599,15 @@ pub fn run_job_with_detail(job: &CrewJob<'_>, sink: &mut dyn DiagSink) -> Result
         BUSY_WAIT_TIMEOUT
     };
     let Some((hold, mut spawn_gate)) = (if cold_live_only {
-        // Automatic cold pooling claims an already-live worker immediately, or briefly
-        // waits (up to 2 s in 15 ms steps) while an early cold Zygote boot is in flight
-        // so wave-1 crates grab forked workers as soon as `OK` unlocks them, failing
-        // closed to direct `rustc` otherwise.
-        claim_cold_live_berth(job.home, lane, &order, &mark).map(|h| (h, None))
+        // Automatic cold pooling claims an already-live worker immediately, polls up to 2 s
+        // while an early Zygote boot is in flight, or waits briefly (25 ms normal / 200 ms
+        // for `-O2/-O3` dev deps) for a busy live worker before overflowing to direct `rustc`.
+        let overflow_wait = if order_has_nonzero_opt(&job.order.args) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(25)
+        };
+        claim_cold_live_berth_with_wait(job.home, lane, &order, &mark, overflow_wait).map(|h| (h, None))
     } else if cold_tree && !job.order.prewarm && zygote::is_boot_in_flight(job.home, lane) {
         // Forced cold pooling (`WHIZZLER_POOL_COLD=1` / `WHIZZLER_POOL_SIZE=N`) must
         // also wait for an in-flight Zygote boot before `acquire_berth_paced` so wave-1
@@ -706,7 +925,16 @@ fn summon_worker(
     mark: &str,
 ) -> Result<CrewLine, Option<String>> {
     let mut env = launch::worker_birth_env_with_sysroot(job.env, job.home, job.rustc.parent(), None);
-    apply_worker_memory_env(&mut env, worker_memory_budget_for_ram(host_total_memory_mib()));
+    if is_cold_tree_env(job.env) {
+        let active_seats = job.env.text(names::SLOT_COUNT).and_then(|raw| {
+            let parsed = raw.trim().parse::<usize>().ok()?;
+            (parsed > 0).then_some(parsed)
+        });
+        let cold_plan = resolve_cold_zygote_plan(job.berths, berth::host_berth_cpus(), active_seats, job.env);
+        apply_zygote_plan_birth_env(&mut env, host_total_memory_mib(), cold_plan);
+    } else {
+        apply_worker_memory_env(&mut env, worker_memory_budget_for_ram(host_total_memory_mib()));
+    }
     let idle_secs = if usize::from(files.berth) >= WARM_RESERVE_BERTHS {
         launch::SURPLUS_IDLE_SECS
     } else {
@@ -1505,38 +1733,89 @@ mod prewarm_tests {
     }
 
     #[test]
-    fn dynamic_request_rss_budget_scales_to_40_percent_host_ram_and_respects_overrides() {
-        // 36 GiB M4 Pro with 14 workers: 40% = 14745 MiB -> 1053 soft / 1579 max.
-        let (soft36, max36) = dynamic_request_rss_budget_mb(Some(36 * 1024), 14);
-        assert!((1024..=1280).contains(&soft36), "36 GiB / 14w soft={soft36}");
-        assert!(u64::from(soft36) * 14 <= (36 * 1024 * 40) / 100);
-        assert!((1536..=2048).contains(&max36), "36 GiB / 14w max={max36}");
+    fn zygote_ram_plan_caps_default_at_50_percent_available_ram_and_supports_full_throttle() {
+        // Default mode across 1/8/16/24/36/64 GiB hosts strictly obeys `worker_cap * max_rss_mb <= avail / 2`.
+        for (cpus, seats, total_mib, avail_mib) in [
+            (8, 8, 8 * 1024, 400),
+            (8, 8, 8 * 1024, 1024),
+            (8, 8, 8 * 1024, 4 * 1024),
+            (10, 10, 16 * 1024, 10 * 1024),
+            (14, 14, 24 * 1024, 8 * 1024),
+            (14, 14, 24 * 1024, 13_500),
+            (14, 14, 36 * 1024, 24 * 1024),
+            (16, 16, 64 * 1024, 48 * 1024),
+        ] {
+            let plan = plan_zygote_ram_budget(None, Some(cpus), Some(seats), Some(total_mib), Some(avail_mib), false);
+            assert!(!plan.full_throttle);
+            let agg = u64::from(plan.worker_cap) * u64::from(plan.max_rss_mb);
+            assert!(
+                agg <= avail_mib / 2,
+                "default Zygote exceeded 50% avail RAM on ({cpus}c, total={total_mib}, avail={avail_mib}): {plan:?} agg={agg}"
+            );
+            assert!(plan.soft_rss_mb <= plan.max_rss_mb);
+            assert_eq!(plan.purge_delay_ms, Some(100));
+        }
+        // Extreme memory pressure (< 512 MiB available) disables Zygote (`worker_cap == 0`).
+        let tiny = plan_zygote_ram_budget(None, Some(8), Some(8), Some(8 * 1024), Some(400), false);
+        assert_eq!(tiny.worker_cap, 0);
 
-        // 24 GiB MBP with 10 workers: keeps >= 1024 MiB soft / 1536 MiB max to avoid mid-build recycles.
-        let (soft24, max24) = dynamic_request_rss_budget_mb(Some(24 * 1024), 10);
-        assert!(soft24 >= 1024 && max24 >= 1536, "24 GiB / 10w soft={soft24} max={max24}");
+        // 24 GiB M4 Pro with ~13.5 GiB available -> 10 workers x 675 MiB max (450 soft), <= 50% avail.
+        let mac24 = plan_zygote_ram_budget(None, Some(14), Some(14), Some(24 * 1024), Some(13_500), false);
+        assert_eq!(mac24.worker_cap, 10);
+        assert_eq!(mac24.max_rss_mb, 675);
+        assert_eq!(mac24.soft_rss_mb, 450);
+        assert_eq!(mac24.rmeta_cache_mb, 64);
 
-        // 16 GiB with 8 workers & 8 GiB with 8 workers scale cleanly.
-        let (soft16, _) = dynamic_request_rss_budget_mb(Some(16 * 1024), 8);
-        let (soft8, _) = dynamic_request_rss_budget_mb(Some(8 * 1024), 8);
-        assert!(soft16 > soft8 && soft8 >= 360, "soft16={soft16} soft8={soft8}");
+        // Unknown RAM falls back cleanly to conservative cap.
+        let unknown = plan_zygote_ram_budget(None, Some(14), Some(14), None, None, false);
+        assert_eq!(unknown.worker_cap, 4);
+        assert_eq!((unknown.soft_rss_mb, unknown.max_rss_mb), (360, 576));
 
-        // Unknown RAM falls back cleanly to conservative floor.
-        assert_eq!(dynamic_request_rss_budget_mb(None, 10), (360, 576));
+        // Opt-in full-throttle scales to full CPU/seat concurrency and pushes RAM ceilings to max.
+        let full24 = plan_zygote_ram_budget(None, Some(14), Some(14), Some(24 * 1024), Some(13_500), true);
+        assert!(full24.full_throttle);
+        assert_eq!(full24.worker_cap, 14);
+        assert!(full24.max_rss_mb >= 1400 && full24.soft_rss_mb >= 1000, "{full24:?}");
+        assert_eq!(full24.rmeta_cache_mb, 256);
+        assert_eq!(full24.purge_delay_ms, None);
 
-        // `apply_request_rss_budget` injects defaults without clobbering explicit user overrides.
+        let full64 = plan_zygote_ram_budget(None, Some(24), Some(24), Some(64 * 1024), Some(48 * 1024), true);
+        assert_eq!(full64.worker_cap, 24);
+        assert!(u64::from(full64.worker_cap) * u64::from(full64.max_rss_mb) > (48 * 1024) / 2);
+
+        // Explicit worker count knob is always respected in both modes.
+        let pinned_knob = plan_zygote_ram_budget(Some(6), Some(14), Some(14), Some(24 * 1024), Some(13_500), false);
+        assert_eq!(pinned_knob.worker_cap, 6);
+
+        // Request/birth helpers inject plan defaults without clobbering explicit user overrides.
         let mut auto_env = ConductorEnv::default();
-        apply_request_rss_budget(&mut auto_env, Some(36 * 1024), 14);
-        assert_eq!(auto_env.text(names::WORKER_SOFT_RSS_MB), Some(soft36.to_string().as_str()));
-        assert_eq!(auto_env.text(names::WORKER_MAX_RSS_MB), Some(max36.to_string().as_str()));
+        apply_zygote_plan_request_env(&mut auto_env, mac24);
+        assert_eq!(auto_env.text(names::WORKER_SOFT_RSS_MB), Some("450"));
+        assert_eq!(auto_env.text(names::WORKER_MAX_RSS_MB), Some("675"));
+        assert_eq!(auto_env.text(names::RMETA_CACHE_MB), Some("64"));
 
         let mut pinned = ConductorEnv::from_text_pairs(&[
             (names::WORKER_SOFT_RSS_MB, "0"),
             (names::WORKER_MAX_RSS_MB, "4096"),
+            (names::RMETA_CACHE_MB, "256"),
         ]);
-        apply_request_rss_budget(&mut pinned, Some(36 * 1024), 14);
+        apply_zygote_plan_request_env(&mut pinned, mac24);
         assert_eq!(pinned.text(names::WORKER_SOFT_RSS_MB), Some("0"));
         assert_eq!(pinned.text(names::WORKER_MAX_RSS_MB), Some("4096"));
+        assert_eq!(pinned.text(names::RMETA_CACHE_MB), Some("256"));
+
+        let find = |env: &[(std::ffi::OsString, std::ffi::OsString)], key: &str| {
+            env.iter().find(|(k, _)| k == key).map(|(_, v)| v.to_str().unwrap().to_string())
+        };
+        let mut default_birth = Vec::new();
+        apply_zygote_plan_birth_env(&mut default_birth, Some(24 * 1024), mac24);
+        assert_eq!(find(&default_birth, "MIMALLOC_PURGE_DELAY").as_deref(), Some("100"));
+        assert_eq!(find(&default_birth, "MIMALLOC_DISALLOW_ARENA_ALLOC"), None);
+
+        let mut full_birth = Vec::new();
+        apply_zygote_plan_birth_env(&mut full_birth, Some(24 * 1024), full24);
+        assert_eq!(find(&full_birth, "MIMALLOC_PURGE_DELAY"), None);
+        assert_eq!(find(&full_birth, names::RMETA_CACHE_MB).as_deref(), Some("256"));
     }
 
     #[test]

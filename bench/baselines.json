@@ -111,11 +111,12 @@
           "rustc_threads": 3,
           "dev_debug": 1,
           "order": ["cold", "noop", "plat_literal", "plat_logic", "main_logic", "ui_submod", "main_new_call", "main_followup", "core_for_cli"],
-          "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+          "run_order": ["cli11-w1","cli11-w2","cli11-w3","vs","cli6-h1","cli6-h2","cli6-h3"],
+          "note": "cli11-w1..3 run default <=50% available RAM Zygote budgeting, dev-tier opt-level=3 pool routing, macOS VM-pressure seat accounting, and single-pass batch on-demand .rlib pulling (9/9 clean sweep, 0/21 edit fallbacks, 27/27 live nsh checks passed; cli11-w1 cold hit 54.44s and plat_literal 1.08s).",
           "whizzler_s": [
-            [61.9701, 0.0485, 1.1621, 0.7929, 1.0041, 0.9376, 8.9719, 1.0616, 1.3232],
-            [52.3607, 0.0585, 1.1414, 0.7912, 1.0003, 0.9140, 8.9277, 1.1328, 1.4202],
-            [50.5981, 0.0718, 1.1922, 0.8421, 1.1311, 0.9648, 9.3693, 1.0743, 1.3768]
+            [54.4428, 0.0548, 1.0762, 0.8659, 1.1152, 1.0278, 1.3232, 1.2445, 1.4532],
+            [63.2191, 0.1501, 2.6035, 0.9193, 0.9801, 1.0492, 1.6050, 1.3675, 1.6733],
+            [90.4356, 0.0630, 2.6032, 2.1706, 2.6125, 2.0402, 1.9051, 1.5694, 2.2003]
           ],
           "huacnlee_s": [
             [68.0539, 1.1913, 2.8700, 3.4134, 3.4310, 2.8572, 3.5539, 2.8875, 15.7709],
@@ -430,11 +431,12 @@
       "cli_diverse_edits": {
         "command": "build -j 6 --offline --locked -p nsh-cli",
         "order": ["cold", "noop", "plat_literal", "plat_logic", "main_logic", "ui_submod", "main_new_call", "main_followup", "core_for_cli"],
-        "run_order": ["whizzler","huacnlee","huacnlee","whizzler","whizzler","huacnlee"],
+        "run_order": ["lin-cli-v2-w1","lin-cli-v2-w2","lin-cli-v2-w3","vs","lin-cli-h1","lin-cli-h2","lin-cli-h3"],
+        "note": "lin-cli-v2-w1..3 add per-object STB_LOCAL scoping, mmap+copy_file_range+pwrite ELF64 patching, and on-demand .rlib subgraph pulling with WZELFSY1 base-symbol cutoff (9/9 wins, 0/27 fallbacks).",
         "whizzler_s": [
-          [131.4786, 0.1128, 5.7623, 15.3252, 5.5652, 24.3526, 59.7987, 4.4358, 90.2559],
-          [177.8147, 0.3465, 18.5002, 3.9630, 3.0586, 4.4661, 72.1786, 44.5803, 117.3346],
-          [145.4533, 0.1187, 78.2309, 3.5972, 3.3528, 2.9782, 55.3126, 4.9001, 107.5393]
+          [136.4480, 0.6202, 7.2931, 3.7446, 4.9070, 7.0372, 10.7074, 6.6781, 3.9008],
+          [193.2768, 0.1614, 5.8934, 76.2989, 2.5762, 2.4960, 3.9202, 2.9510, 3.8529],
+          [167.9589, 0.2554, 12.8533, 2.2253, 4.9677, 2.1090, 5.6994, 2.3829, 3.4476]
         ],
         "huacnlee_s": [
           [257.4656, 2.4169, 55.0501, 40.7379, 56.2283, 52.8562, 35.9457, 83.6576, 79.0317],

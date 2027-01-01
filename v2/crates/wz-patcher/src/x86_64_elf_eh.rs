@@ -795,6 +795,96 @@ fn apply_extra_elf_eh_reloc(
     }
 }
 
+/// Validate delta function uniqueness: non-private functions must be globally unique
+/// across primary delta objects (`obj_idx < primary_obj_count`), while driver-delta
+/// `STB_LOCAL` private helpers are scoped per object. Any non-private function from an
+/// on-demand archive member (`obj_idx >= primary_obj_count`) that duplicates a primary
+/// delta or earlier demand definition is returned in the skipped `(obj_idx, func_idx)` set
+/// so primary deltas always take precedence over baseline archive code.
+pub(crate) type DeltaUniqueness<'a> = (FxHashSet<&'a str>, FxHashSet<(usize, usize)>);
+pub(crate) type PerObjFuncAddrMaps = (Vec<FxHashMap<String, u64>>, Vec<FxHashMap<String, u64>>);
+
+pub(crate) fn check_delta_func_uniqueness<'a, O, F: 'a>(
+    parsed_objs: &'a [O],
+    primary_obj_count: usize,
+    funcs_of: impl Fn(&'a O) -> &'a [F],
+    name_of: impl Fn(&'a F) -> &'a str,
+    is_private: impl Fn(&'a F) -> bool,
+) -> Result<DeltaUniqueness<'a>, String> {
+    let mut delta_defined_names: FxHashSet<&'a str> = FxHashSet::default();
+    let mut demand_claimed_names: FxHashSet<&'a str> = FxHashSet::default();
+    let mut skipped_demand: FxHashSet<(usize, usize)> = FxHashSet::default();
+    for (obj_idx, obj) in parsed_objs.iter().enumerate() {
+        let mut obj_private_names: FxHashSet<&'a str> = FxHashSet::default();
+        for (func_idx, func) in funcs_of(obj).iter().enumerate() {
+            let name = name_of(func);
+            if is_private(func) {
+                if !obj_private_names.insert(name) {
+                    return Err(format!("duplicate function definition `{name}` in delta object"));
+                }
+            } else if obj_idx < primary_obj_count {
+                if !delta_defined_names.insert(name) {
+                    return Err(format!(
+                        "duplicate function definition `{name}` across delta objects"
+                    ));
+                }
+            } else if delta_defined_names.contains(name) || !demand_claimed_names.insert(name) {
+                skipped_demand.insert((obj_idx, func_idx));
+            }
+        }
+    }
+    Ok((delta_defined_names, skipped_demand))
+}
+
+/// Build per-object sets of new/private function names (shared new non-private functions
+/// union each object's own private helpers) for in-place eligibility checks.
+pub(crate) fn build_per_obj_new_func_names<'a, O, F: 'a>(
+    parsed_objs: &'a [O],
+    funcs_of: impl Fn(&'a O) -> &'a [F],
+    name_of: impl Fn(&'a F) -> &'a str,
+    is_private: impl Fn(&'a F) -> bool,
+    in_base_text: impl Fn(&'a str) -> bool,
+) -> Vec<FxHashSet<&'a str>> {
+    let shared: FxHashSet<&'a str> = parsed_objs
+        .iter()
+        .flat_map(|o| funcs_of(o).iter())
+        .filter(|f| !is_private(f) && !in_base_text(name_of(f)))
+        .map(&name_of)
+        .collect();
+    parsed_objs
+        .iter()
+        .map(|o| {
+            let mut set = shared.clone();
+            for f in funcs_of(o) {
+                if is_private(f) {
+                    set.insert(name_of(f));
+                }
+            }
+            set
+        })
+        .collect()
+}
+
+/// Overlay each object's private-helper vaddrs onto the shared placed and patched maps
+/// so relocations and `.eh_frame` FDEs in object `i` resolve only object `i`'s private helpers.
+pub(crate) fn build_per_obj_func_maps(
+    shared_placed: &FxHashMap<String, u64>,
+    shared_all_patched: &FxHashMap<String, u64>,
+    private_per_obj: &[FxHashMap<String, u64>],
+) -> PerObjFuncAddrMaps {
+    let mut placed = Vec::with_capacity(private_per_obj.len());
+    let mut all = Vec::with_capacity(private_per_obj.len());
+    for priv_map in private_per_obj {
+        let mut p = shared_placed.clone();
+        p.extend(priv_map.iter().map(|(k, &v)| (k.clone(), v)));
+        let mut a = shared_all_patched.clone();
+        a.extend(priv_map.iter().map(|(k, &v)| (k.clone(), v)));
+        placed.push(p);
+        all.push(a);
+    }
+    (placed, all)
+}
+
 /// Relocate all delta `.eh_frame` CIE and FDE records targeting placed/patched functions,
 /// returning the relocated `.eh_frame` bytes and `(initial_loc, fde_vaddr)` pairs for
 /// `.eh_frame_hdr` rebuilding.
@@ -804,7 +894,7 @@ pub(crate) fn build_relocated_elf_eh_frame(
     eh_base_vaddr: u64,
     exe: &Elf64Info,
     local_sec_addrs: &[FxHashMap<SectionIndex, u64>],
-    patched_func_vaddrs: &FxHashMap<String, u64>,
+    patched_func_vaddrs_per_obj: &[FxHashMap<String, u64>],
     placed_data_addrs: &FxHashMap<String, u64>,
     is_pie: bool,
     pie_relatives: Option<&mut Vec<(u64, u64)>>,
@@ -816,7 +906,7 @@ pub(crate) fn build_relocated_elf_eh_frame(
         eh_base_vaddr,
         exe,
         local_sec_addrs,
-        patched_func_vaddrs,
+        patched_func_vaddrs_per_obj,
         placed_data_addrs,
         is_pie,
         pie_relatives,
@@ -831,7 +921,7 @@ pub(crate) fn build_relocated_elf_eh_frame_slices(
     eh_base_vaddr: u64,
     exe: &Elf64Info,
     local_sec_addrs: &[FxHashMap<SectionIndex, u64>],
-    patched_func_vaddrs: &FxHashMap<String, u64>,
+    patched_func_vaddrs_per_obj: &[FxHashMap<String, u64>],
     placed_data_addrs: &FxHashMap<String, u64>,
     is_pie: bool,
     mut pie_relatives: Option<&mut Vec<(u64, u64)>>,
@@ -845,6 +935,7 @@ pub(crate) fn build_relocated_elf_eh_frame_slices(
         let Some(eh) = *eh_opt else {
             continue;
         };
+        let patched_func_vaddrs = &patched_func_vaddrs_per_obj[obj_idx];
         let mut emitted_cie_off: FxHashMap<usize, usize> = FxHashMap::default();
         for fde in &eh.parsed.fdes {
             let Some(pc_reloc) = eh.relocs.iter().find(|r| r.offset == fde.pc_begin_off) else {
@@ -988,6 +1079,7 @@ pub(crate) fn parse_delta_elf_eh_frame(
     text_func_ranges: &FxHashMap<SectionIndex, Vec<(usize, usize, String)>>,
     rodata_indices: &FxHashSet<SectionIndex>,
     relro_indices: &FxHashSet<SectionIndex>,
+    demand_filter: Option<&crate::elf_demand::ElfDemandFilter>,
 ) -> Result<ElfObjEhFrame, String> {
     let sec = obj
         .section_by_index(eh_idx)
@@ -1038,7 +1130,18 @@ pub(crate) fn parse_delta_elf_eh_frame(
                         }
                     }
                 } else if let Some(sec_idx) = sym.section_index() {
-                    if let Some(ranges) = text_func_ranges.get(&sec_idx) {
+                    if demand_filter.is_some_and(|df| !df.keeps_section(sec_idx)) {
+                        if !is_fde_pc_begin && sym.kind() != SymbolKind::Section {
+                            let name = sym.name().unwrap_or("");
+                            if !name.is_empty() {
+                                (ElfEhRelocTarget::Symbol(name.to_string()), addend)
+                            } else {
+                                (ElfEhRelocTarget::SkippedComdat, 0)
+                            }
+                        } else {
+                            (ElfEhRelocTarget::SkippedComdat, 0)
+                        }
+                    } else if let Some(ranges) = text_func_ranges.get(&sec_idx) {
                         let raw_off = (sym.address() as i128) + (addend as i128);
                         let text_off = usize::try_from(raw_off).map_err(|_| {
                             format!(".eh_frame text relocation offset out of range: {raw_off}")
@@ -1050,6 +1153,17 @@ pub(crate) fn parse_delta_elf_eh_frame(
                                 ElfEhRelocTarget::FuncName(f_name.clone()),
                                 (text_off - *f_start) as i64,
                             )
+                        } else if demand_filter.is_some() {
+                            if !is_fde_pc_begin && sym.kind() != SymbolKind::Section {
+                                let name = sym.name().unwrap_or("");
+                                if !name.is_empty() {
+                                    (ElfEhRelocTarget::Symbol(name.to_string()), addend)
+                                } else {
+                                    (ElfEhRelocTarget::SkippedComdat, 0)
+                                }
+                            } else {
+                                (ElfEhRelocTarget::SkippedComdat, 0)
+                            }
                         } else {
                             return Err(format!(
                                 ".eh_frame relocation at {offset:#x} targets .text+{text_off:#x} outside any defined function"
@@ -1096,6 +1210,8 @@ pub(crate) fn parse_delta_elf_eh_frame(
                     } else {
                         (ElfEhRelocTarget::SkippedComdat, 0)
                     }
+                } else if demand_filter.is_some_and(|df| !df.keeps_section(sec_idx)) {
+                    (ElfEhRelocTarget::SkippedComdat, 0)
                 } else if let Some(ranges) = text_func_ranges.get(&sec_idx) {
                     let text_off = usize::try_from(addend).map_err(|_| {
                         format!(".eh_frame section relocation offset out of range: {addend}")
@@ -1107,6 +1223,8 @@ pub(crate) fn parse_delta_elf_eh_frame(
                             ElfEhRelocTarget::FuncName(f_name.clone()),
                             (text_off - *f_start) as i64,
                         )
+                    } else if demand_filter.is_some() {
+                        (ElfEhRelocTarget::SkippedComdat, 0)
                     } else {
                         return Err(format!(
                             ".eh_frame section relocation at {offset:#x} targets .text+{text_off:#x} outside any defined function"

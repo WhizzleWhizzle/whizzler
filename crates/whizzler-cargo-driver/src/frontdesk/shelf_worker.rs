@@ -64,6 +64,7 @@ pub struct ShelvePayload {
 #[cfg(any(unix, windows))]
 mod imp {
     use super::*;
+    use std::collections::BTreeSet;
     use std::io::{Read, Write};
     #[cfg(windows)]
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -73,7 +74,7 @@ mod imp {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Component;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Condvar, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -617,11 +618,10 @@ mod imp {
 
     #[cfg(unix)]
     fn cc_pool_threads() -> usize {
-        // C/C++ builds (e.g. aws-lc-sys, jemalloc-sys) emit hundreds of small `.o` files in
-        // parallel; scale the lazy CC shelving lane to 4..=8 threads so `drain()` never
-        // bottlenecks on 2 threads after Cargo finishes.
+        // Keep background C/C++ shelving to 2..=4 threads so header/object hashing overlaps
+        // cleanly without stealing half the machine's P-cores from active C/Rust compiles.
         thread::available_parallelism()
-            .map_or(4, |n| (n.get() / 2).clamp(4, 8))
+            .map_or(2, |n| (n.get() / 4).clamp(2, 4))
     }
 
     #[cfg(unix)]
@@ -720,19 +720,78 @@ mod imp {
         }
     }
 
+    /// Non-blocking, starvation-free Rust shelve barrier tracker: each `"flush"` captures
+    /// the current `next_id` watermark and hands its stream to the worker pool so the
+    /// listener thread never stalls accepting `"shelve"` or `WCC1` C-shelve frames.
+    struct FlushTracker {
+        next_id: u64,
+        pending_ids: BTreeSet<u64>,
+        waiters: Vec<(u64, ShelfStream)>,
+    }
+
+    impl FlushTracker {
+        fn new() -> Self {
+            Self { next_id: 1, pending_ids: BTreeSet::new(), waiters: Vec::new() }
+        }
+
+        fn register_job(&mut self) -> u64 {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            self.pending_ids.insert(id);
+            id
+        }
+
+        fn complete_job(&mut self, id: u64) -> Vec<ShelfStream> {
+            self.pending_ids.remove(&id);
+            let min_active = self.pending_ids.first().copied().unwrap_or(u64::MAX);
+            let mut ready = Vec::new();
+            let mut remaining = Vec::with_capacity(self.waiters.len());
+            for (target, stream) in self.waiters.drain(..) {
+                if target <= min_active {
+                    ready.push(stream);
+                } else {
+                    remaining.push((target, stream));
+                }
+            }
+            self.waiters = remaining;
+            ready
+        }
+
+        fn register_flush(&mut self, stream: ShelfStream) -> Option<ShelfStream> {
+            let target = self.next_id;
+            let min_active = self.pending_ids.first().copied().unwrap_or(u64::MAX);
+            if target <= min_active {
+                Some(stream)
+            } else {
+                self.waiters.push((target, stream));
+                None
+            }
+        }
+
+        fn drain_all_waiters(&mut self) -> Vec<ShelfStream> {
+            self.waiters.drain(..).map(|(_, s)| s).collect()
+        }
+    }
+
+    fn reply_drained(mut stream: ShelfStream) {
+        let _ = stream.set_write_timeout(Some(DRAIN_IO_TIMEOUT));
+        let _ = stream.write_all(&[ACK_DRAINED]);
+        let _ = stream.flush();
+    }
+
     fn run_listener(
         listener: ShelfListener,
         allowed_depot_root: Option<PathBuf>,
         shutdown: Arc<AtomicBool>,
     ) {
-        let (tx, rx) = mpsc::sync_channel::<ShelveJob>(QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<(u64, ShelveJob)>(QUEUE_CAPACITY);
         let shared_rx = Arc::new(Mutex::new(rx));
-        let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let tracker = Arc::new(Mutex::new(FlushTracker::new()));
         let worker_count = shelf_pool_threads();
         let mut workers = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let rx_clone = Arc::clone(&shared_rx);
-            let flight_clone = Arc::clone(&in_flight);
+            let tracker_clone = Arc::clone(&tracker);
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("wz-shelf-{idx}"))
                 .spawn(move || loop {
@@ -740,17 +799,18 @@ mod imp {
                         let Ok(guard) = rx_clone.lock() else { break };
                         guard.recv()
                     };
-                    let Ok(job) = next else { break };
+                    let Ok((job_id, job)) = next else { break };
                     let depot = Depot::at(job.depot_root.clone());
                     let res = shelve_owned_staged_unit(&depot, &job.unit);
                     write_deferred_wzids(&job, res.ok().flatten().as_ref());
                     // Dropping `job` here removes `job.stage_dir` unconditionally.
                     drop(job);
-                    let (lock, cvar) = &*flight_clone;
-                    let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        cvar.notify_all();
+                    let ready = {
+                        let mut guard = tracker_clone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.complete_job(job_id)
+                    };
+                    for stream in ready {
+                        reply_drained(stream);
                     }
                 })
             {
@@ -758,7 +818,7 @@ mod imp {
             }
         }
         // Dedicated C/C++ shelving lane (Unix), started lazily on the first `"shelve_cc"` message
-        // so pure-Rust builds spawn zero CC threads. Kept separate from Rust `in_flight` so `flush`
+        // so pure-Rust builds spawn zero CC threads. Kept separate from Rust `tracker` so `flush`
         // (Rust link barriers) never stalls on C TUs, while `drain` joins both pools cleanly.
         let mut sender = Some(tx);
         #[cfg(unix)]
@@ -819,46 +879,45 @@ mod imp {
                     for w in workers.drain(..) {
                         let _ = w.join();
                     }
+                    let leftover = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain_all_waiters();
+                    for waiter in leftover {
+                        reply_drained(waiter);
+                    }
                     #[cfg(unix)]
                     if let Some(lane) = cc_to_drain {
                         lane.drain();
                     }
-                    let _ = stream.set_write_timeout(Some(DRAIN_IO_TIMEOUT));
-                    let _ = stream.write_all(&[ACK_DRAINED]);
-                    let _ = stream.flush();
+                    reply_drained(stream);
                     break;
                 }
                 Some("flush") => {
-                    // Wait for all currently queued/active Rust jobs to finish (including
-                    // deferred `.rlib.wzid` writes) without stopping the worker pool.
-                    let (lock, cvar) = &*in_flight;
-                    let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while *count > 0 {
-                        count = cvar
-                            .wait(count)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Register a non-blocking barrier for all Rust jobs already queued before
+                    // this flush (without stalling listener intake or starving behind later jobs).
+                    let ready = {
+                        let mut guard = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.register_flush(stream)
+                    };
+                    if let Some(stream) = ready {
+                        reply_drained(stream);
                     }
-                    drop(count);
-                    let _ = stream.set_write_timeout(Some(DRAIN_IO_TIMEOUT));
-                    let _ = stream.write_all(&[ACK_DRAINED]);
-                    let _ = stream.flush();
                 }
                 Some("shelve") => {
                     let Some(job) = decode_shelve_job(&val, allowed_depot_root.as_deref()) else {
                         stream.reply_error_and_finish();
                         continue;
                     };
-                    let (lock, cvar) = &*in_flight;
-                    {
-                        let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *count += 1;
-                    }
-                    let accepted = sender.as_ref().is_some_and(|s| s.send(job).is_ok());
+                    let job_id = {
+                        let mut guard = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.register_job()
+                    };
+                    let accepted = sender.as_ref().is_some_and(|s| s.send((job_id, job)).is_ok());
                     if !accepted {
-                        let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            cvar.notify_all();
+                        let ready = {
+                            let mut guard = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.complete_job(job_id)
+                        };
+                        for waiter in ready {
+                            reply_drained(waiter);
                         }
                     }
                     if accepted {
@@ -876,6 +935,10 @@ mod imp {
         drop(sender.take());
         for w in workers {
             let _ = w.join();
+        }
+        let leftover = tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain_all_waiters();
+        for waiter in leftover {
+            reply_drained(waiter);
         }
         #[cfg(unix)]
         if let Some(lane) = cc_lane.take() {

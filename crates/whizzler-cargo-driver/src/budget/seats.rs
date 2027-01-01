@@ -134,6 +134,79 @@ pub fn probe_host_memory() -> Option<MemorySnapshot> {
     }
 }
 
+/// macOS `kern.memorystatus_vm_pressure_level` values (`<sys/kern_memorystatus.h>`).
+#[cfg(any(target_os = "macos", test))]
+const VM_MEMORY_STATUS_LEVEL_NORMAL: i32 = 1;
+#[cfg(any(target_os = "macos", test))]
+const VM_MEMORY_STATUS_LEVEL_CRITICAL: i32 = 4;
+
+/// Computes available memory in bytes from macOS `vm_statistics64` page counts and
+/// `kern.memorystatus_vm_pressure_level` (`1` = normal, `2` = warn, `4` = critical).
+///
+/// Under normal VM pressure, macOS keeps cold anonymous pages in the compressor and
+/// clean file cache resident until needed; crediting `compressor_pages` alongside
+/// file-backed reclaimable pages (bounded by `total - wired - internal`) prevents
+/// healthy 16–24+ GiB Macs from falsely throttling seats, while `WARN` drops
+/// compressor credit and `CRITICAL` halves available headroom.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn macos_available_bytes(
+    total_bytes: u64,
+    page_bytes: u64,
+    free_pages: u64,
+    inactive_pages: u64,
+    purgeable_pages: u64,
+    speculative_pages: u64,
+    external_pages: u64,
+    wired_pages: u64,
+    internal_pages: u64,
+    compressor_pages: u64,
+    pressure_level: Option<i32>,
+) -> u64 {
+    let vm_reclaimable = free_pages
+        .saturating_add(inactive_pages)
+        .saturating_add(purgeable_pages)
+        .saturating_add(speculative_pages);
+    let file_reclaimable = free_pages
+        .saturating_add(external_pages)
+        .saturating_add(purgeable_pages)
+        .saturating_add(speculative_pages);
+    let base = vm_reclaimable.max(file_reclaimable).saturating_mul(page_bytes);
+    let avail = match pressure_level {
+        Some(VM_MEMORY_STATUS_LEVEL_NORMAL) => {
+            let with_compressor = file_reclaimable
+                .saturating_add(compressor_pages)
+                .saturating_mul(page_bytes);
+            let non_resident_bound = total_bytes.saturating_sub(
+                wired_pages
+                    .saturating_add(internal_pages)
+                    .saturating_mul(page_bytes),
+            );
+            base.max(with_compressor.min(non_resident_bound))
+        }
+        Some(level) if level >= VM_MEMORY_STATUS_LEVEL_CRITICAL => base / 2,
+        _ => base,
+    };
+    avail.min(total_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_vm_pressure_level() -> Option<i32> {
+    let mut level: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: valid NUL-terminated sysctl name and writable i32 buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::addr_of_mut!(level).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<i32>() && level > 0).then_some(level)
+}
+
 #[cfg(target_os = "macos")]
 fn probe_macos_memory() -> Option<MemorySnapshot> {
     let mut total_bytes: u64 = 0;
@@ -203,18 +276,20 @@ fn probe_macos_memory() -> Option<MemorySnapshot> {
         )
     };
     let available_bytes = if kr == 0 {
-        // Account for reclaimable APFS/Mach file-backed buffer cache (`external_page_count`)
-        // alongside `free` + `inactive` + `purgeable` + `speculative` so warm macOS caches
-        // never falsely throttle normal release or dev builds.
-        let vm_reclaimable = u64::from(vm.free_count)
-            .saturating_add(u64::from(vm.inactive_count))
-            .saturating_add(u64::from(vm.purgeable_count))
-            .saturating_add(u64::from(vm.speculative_count));
-        let file_reclaimable = u64::from(vm.free_count)
-            .saturating_add(u64::from(vm.external_page_count))
-            .saturating_add(u64::from(vm.purgeable_count))
-            .saturating_add(u64::from(vm.speculative_count));
-        vm_reclaimable.max(file_reclaimable).saturating_mul(page_bytes).min(total_bytes)
+        let pressure_level = probe_macos_vm_pressure_level();
+        macos_available_bytes(
+            total_bytes,
+            page_bytes,
+            u64::from(vm.free_count),
+            u64::from(vm.inactive_count),
+            u64::from(vm.purgeable_count),
+            u64::from(vm.speculative_count),
+            u64::from(vm.external_page_count),
+            u64::from(vm.wire_count),
+            u64::from(vm.internal_page_count),
+            u64::from(vm.compressor_page_count),
+            pressure_level,
+        )
     } else {
         total_bytes / 2
     };
@@ -1158,5 +1233,74 @@ mod tests {
             assert!(host.total_bytes > 0);
             assert!(host.available_bytes <= host.total_bytes);
         }
+
+        // Healthy 24 GiB macOS host under NORMAL pressure (compressed pages reclaimable)
+        // keeps all 14 seats, while WARN/CRITICAL pressure or heavy anonymous RAM throttles.
+        let page = 16 * 1024u64;
+        let pages_of_gib = |g: u64| (g * gib) / page;
+        let healthy_24 = macos_available_bytes(
+            24 * gib,
+            page,
+            pages_of_gib(2),
+            pages_of_gib(5),
+            0,
+            0,
+            pages_of_gib(5),
+            pages_of_gib(4),
+            pages_of_gib(6),
+            pages_of_gib(7),
+            Some(VM_MEMORY_STATUS_LEVEL_NORMAL),
+        );
+        assert_eq!(healthy_24, 14 * gib);
+        assert_eq!(memory_capped_seats(14, healthy_24, DEFAULT_SEAT_MEMORY_BYTES), (14, false));
+
+        // WARN drops compressor credit; CRITICAL halves base reclaimable headroom.
+        let warn_24 = macos_available_bytes(
+            24 * gib,
+            page,
+            pages_of_gib(2),
+            pages_of_gib(5),
+            0,
+            0,
+            pages_of_gib(5),
+            pages_of_gib(4),
+            pages_of_gib(6),
+            pages_of_gib(7),
+            Some(2),
+        );
+        assert_eq!(warn_24, 7 * gib);
+        assert!(memory_capped_seats(14, warn_24, DEFAULT_SEAT_MEMORY_BYTES).1);
+
+        let crit_24 = macos_available_bytes(
+            24 * gib,
+            page,
+            pages_of_gib(2),
+            pages_of_gib(5),
+            0,
+            0,
+            pages_of_gib(5),
+            pages_of_gib(4),
+            pages_of_gib(6),
+            pages_of_gib(7),
+            Some(VM_MEMORY_STATUS_LEVEL_CRITICAL),
+        );
+        assert_eq!(crit_24, (7 * gib) / 2);
+
+        // Heavy anonymous RAM footprint caps even under NORMAL pressure.
+        let heavy_anon_24 = macos_available_bytes(
+            24 * gib,
+            page,
+            pages_of_gib(1),
+            pages_of_gib(2),
+            0,
+            0,
+            pages_of_gib(2),
+            pages_of_gib(4),
+            pages_of_gib(15),
+            pages_of_gib(2),
+            Some(VM_MEMORY_STATUS_LEVEL_NORMAL),
+        );
+        assert_eq!(heavy_anon_24, 5 * gib);
+        assert_eq!(memory_capped_seats(14, heavy_anon_24, DEFAULT_SEAT_MEMORY_BYTES), (6, true));
     }
 }

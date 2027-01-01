@@ -409,11 +409,15 @@ pub fn pending_delta(artifact: &Path, older_than: Option<&Path>) -> Option<(Path
 }
 
 /// Keep archive provenance until roots have been checked for this particular image.
-pub(super) fn library_inputs(output: &Path, deltas: Vec<super::LiveDelta>) -> (Vec<PathBuf>, Vec<String>) {
+pub(super) fn library_inputs(
+    output: &Path,
+    deltas: Vec<super::LiveDelta>,
+    peer_objects: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<String>) {
     #[cfg(unix)]
-    let deltas = super::unlinked::active(output, deltas);
+    let deltas = super::unlinked::active(output, deltas, peer_objects);
     #[cfg(not(unix))]
-    let _ = output;
+    let _ = (output, peer_objects);
 
     let mut objects = Vec::with_capacity(deltas.len());
     let mut roots = Vec::new();
@@ -425,15 +429,19 @@ pub(super) fn library_inputs(output: &Path, deltas: Vec<super::LiveDelta>) -> (V
 }
 
 pub(crate) fn pending_inputs(bin: &SpliceTicket, include_exe: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let exe_delta = include_exe.then(|| pending_delta(&bin.output, None)).flatten();
+    let peer_objects: Vec<PathBuf> = exe_delta.as_ref().map(|(obj, _)| obj.clone()).into_iter().collect();
     let libraries = bin.rlibs.iter().filter_map(|r| live_delta(r).map(|(obj, names)| (r.clone(), obj, names))).collect();
-    let (mut objects, mut roots) = library_inputs(&bin.output, libraries);
+    let (mut objects, mut roots) = library_inputs(&bin.output, libraries, &peer_objects);
     // An executable's own roots are always mandatory.
-    if include_exe && let Some((obj, names)) = pending_delta(&bin.output, None) {
+    if let Some((obj, names)) = exe_delta {
         objects.push(obj);
         roots.extend(names);
     }
     (objects, roots)
 }
+
+pub use super::archive_pull::graft_with_rlibs;
 
 /// What applying objects to an image produced.
 #[derive(Debug)]
@@ -448,6 +456,19 @@ pub enum GraftVerdict {
 /// background preparer has not finished) with `objects`. With no objects at all the
 /// copy is the snapshot itself.
 pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+    graft_with_demand(dir, publish_next_to, objects, &[], roots, require_unwind)
+}
+
+/// Internal variant of [`graft`] that also threads on-demand `.rlib` member
+/// subgraphs (`demand`) through the platform binary patcher.
+pub(super) fn graft_with_demand(
+    dir: &ImageDir,
+    publish_next_to: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
     let twin = whizzler_depot::scratch_twin(publish_next_to);
     let ensure_exec = |path: &Path| {
         #[cfg(unix)]
@@ -458,7 +479,7 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
         #[cfg(not(unix))]
         let _ = path;
     };
-    if objects.is_empty() {
+    if objects.is_empty() && demand.is_empty() {
         return match whizzler_depot::duplicate_into(&dir.snap, &twin)
             .and_then(|_| whizzler_depot::refresh_mtime(&twin).map(|_| ()))
         {
@@ -472,7 +493,7 @@ pub fn graft(dir: &ImageDir, publish_next_to: &Path, objects: &[PathBuf], roots:
             }
         };
     }
-    let verdict = graft_objects(dir, &twin, objects, roots, require_unwind);
+    let verdict = graft_objects(dir, &twin, objects, demand, roots, require_unwind);
     if matches!(verdict, GraftVerdict::Patched { .. }) {
         ensure_exec(&twin);
     } else {
@@ -491,8 +512,15 @@ pub fn elf_patch_options(require_unwind: bool) -> wz_patcher::x86_64_elf::ElfPat
 }
 
 #[cfg(target_os = "macos")]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
-    use wz_patcher::arm64_macho::{PatchOutcome, patch_driver_delta, prepared_base_matches_source};
+fn graft_objects(
+    dir: &ImageDir,
+    twin: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
+    use wz_patcher::arm64_macho::{PatchOutcome, patch_driver_delta_with_demand, prepared_base_matches_source};
     if !cfg!(target_arch = "aarch64") {
         return GraftVerdict::Refused("no patcher for this host".to_string());
     }
@@ -511,7 +539,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_driver_delta(twin, &objs, &root_refs, symidx.as_deref(), require_unwind) {
+    match patch_driver_delta_with_demand(twin, &objs, demand, &root_refs, symidx.as_deref(), require_unwind) {
         Ok(PatchOutcome::Patched(_)) => GraftVerdict::Patched { image: twin.to_path_buf(), roots: roots.len() },
         Ok(PatchOutcome::Fallback(why)) => GraftVerdict::Refused(why),
         Err(e) => GraftVerdict::Refused(e.to_string()),
@@ -519,9 +547,19 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+fn graft_objects(
+    dir: &ImageDir,
+    twin: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     use wz_patcher::x86_64_pe::{PePatchOptions, patch_pe_amd64_with_options};
+    if !demand.is_empty() {
+        return GraftVerdict::Refused("on-demand archive pulling is not yet supported on PE64".to_string());
+    }
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -548,9 +586,16 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+fn graft_objects(
+    dir: &ImageDir,
+    twin: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
-    use wz_patcher::x86_64_elf::patch_elf_x86_64_with_options;
+    use wz_patcher::x86_64_elf::patch_elf_x86_64_with_demand;
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -562,7 +607,7 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     }
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-    match patch_elf_x86_64_with_options(twin, &objs, &root_refs, elf_patch_options(require_unwind)) {
+    match patch_elf_x86_64_with_demand(twin, &objs, demand, &root_refs, elf_patch_options(require_unwind)) {
         Ok(PatchOutcome::Patched(rep)) => {
             let patched = rep.functions_trampolined + rep.functions_patched_in_place;
             if patched == 0 {
@@ -594,9 +639,19 @@ fn stage_with_lock(prev: &Path, prepared: &Path, prepare: impl FnOnce()) {
 }
 
 #[cfg(all(windows, target_arch = "aarch64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
+fn graft_objects(
+    dir: &ImageDir,
+    twin: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
     use wz_patcher::aarch64_pe::{PePatchOptions, patch_pe_arm64_with_options, prepare_patchable_pe_arm64_base};
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
+    if !demand.is_empty() {
+        return GraftVerdict::Refused("on-demand archive pulling is not yet supported on PE64 ARM64".to_string());
+    }
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
         if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
@@ -628,8 +683,15 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[String], require_unwind: bool) -> GraftVerdict {
-    use wz_patcher::aarch64_elf::{patch_elf_aarch64_into, prepare_patchable_elf_aarch64_base_sidecar};
+fn graft_objects(
+    dir: &ImageDir,
+    twin: &Path,
+    objects: &[PathBuf],
+    demand: &[wz_patcher::DemandObject<'_>],
+    roots: &[String],
+    require_unwind: bool,
+) -> GraftVerdict {
+    use wz_patcher::aarch64_elf::{patch_elf_aarch64_into_with_demand, prepare_patchable_elf_aarch64_base_sidecar};
     use wz_patcher::arm64_macho::{PatchOutcome, prepared_base_matches_source};
     if !prepared_base_matches_source(&dir.snap, &dir.prepared) {
         crate::selfmodes::stage_now(&dir.snap, &dir.prepared);
@@ -645,10 +707,11 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     let objs: Vec<&Path> = objects.iter().map(PathBuf::as_path).collect();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
     let symidx = dir.symidx();
-    match patch_elf_aarch64_into(
+    match patch_elf_aarch64_into_with_demand(
         &dir.prepared,
         twin,
         &objs,
+        demand,
         &root_refs,
         symidx.is_file().then_some(symidx.as_path()),
         elf_patch_options(require_unwind),
@@ -669,7 +732,14 @@ fn graft_objects(dir: &ImageDir, twin: &Path, objects: &[PathBuf], roots: &[Stri
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
 )))]
-fn graft_objects(_dir: &ImageDir, _twin: &Path, _objects: &[PathBuf], _roots: &[String], _require_unwind: bool) -> GraftVerdict {
+fn graft_objects(
+    _dir: &ImageDir,
+    _twin: &Path,
+    _objects: &[PathBuf],
+    _demand: &[wz_patcher::DemandObject<'_>],
+    _roots: &[String],
+    _require_unwind: bool,
+) -> GraftVerdict {
     GraftVerdict::Refused("no patcher for this host".to_string())
 }
 
@@ -946,6 +1016,90 @@ mod tests {
             fs::write(&bin.rlibs[0], replacement).unwrap();
             let obj = delta(&bin.rlibs[0], "_Rdead");
             assert_eq!(pending_inputs(&bin, true), (vec![obj], vec!["_Rdead".into()]));
+        }
+
+        fn peer_obj_calling(format: BinaryFormat, undef_sym: &str) -> Vec<u8> {
+            let mut obj = Object::new(format, Architecture::Aarch64, Endianness::Little);
+            let text = obj.section_id(StandardSection::Text);
+            obj.append_section_data(text, &[0; 4], 4);
+            obj.add_symbol(Symbol {
+                name: b"_Rmain".to_vec(), value: 0, size: 4, kind: SymbolKind::Text,
+                scope: SymbolScope::Dynamic, weak: false,
+                section: SymbolSection::Section(text), flags: SymbolFlags::None,
+            });
+            obj.add_symbol(Symbol {
+                name: undef_sym.as_bytes().to_vec(), value: 0, size: 0, kind: SymbolKind::Text,
+                scope: SymbolScope::Unknown, weak: false,
+                section: SymbolSection::Undefined, flags: SymbolFlags::None,
+            });
+            obj.write().unwrap()
+        }
+
+        #[test]
+        fn unlinked_dead_root_retained_when_referenced_by_peer_exe_delta_on_macho_and_elf() {
+            // 1. Mach-O ARM64: peer exe delta references `_Rdead` (emitted as `__Rdead`
+            //    by `object::write` on Mach-O) -> library `.o` retained, `_Rdead` dropped
+            //    from required roots so patcher places it in slack.
+            let bin = fixture("macho-peer", "__.SYMDEF", "__Rdead", true);
+            let lib_obj = delta(&bin.rlibs[0], "_Rdead");
+            let exe_files = delta_sidecars(&bin.output);
+            fs::write(&exe_files.object, peer_obj_calling(BinaryFormat::MachO, "_Rdead")).unwrap();
+            fs::write(&exe_files.roots, "_Rmain\n").unwrap();
+            assert_eq!(
+                pending_inputs(&bin, true),
+                (vec![lib_obj, exe_files.object], vec!["_Rmain".into()]),
+            );
+
+            // 2. Linux ELF64 PIE (`ET_DYN`) with both local and global `.text` symbols.
+            let deps = scratch("elf-pie-peer");
+            let output = deps.join("app");
+            let dir = ImageDir::of(&output);
+            let rlib = deps.join("libgear.rlib");
+            fs::write(&rlib, archive("/", "_Rdead")).unwrap();
+            let mut elf_file = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+            let text = elf_file.section_id(StandardSection::Text);
+            elf_file.append_section_data(text, &[0; 16], 4);
+            elf_file.add_symbol(Symbol {
+                name: b"_Rlocal".to_vec(), value: 0, size: 4, kind: SymbolKind::Text,
+                scope: SymbolScope::Compilation, weak: false,
+                section: SymbolSection::Section(text), flags: SymbolFlags::None,
+            });
+            elf_file.add_symbol(Symbol {
+                name: b"_Rmain".to_vec(), value: 4, size: 4, kind: SymbolKind::Text,
+                scope: SymbolScope::Dynamic, weak: false,
+                section: SymbolSection::Section(text), flags: SymbolFlags::None,
+            });
+            let mut elf_bytes = elf_file.write().unwrap();
+            elf_bytes[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN (PIE)
+            fs::write(&output, elf_bytes).unwrap();
+            let links = ImageLinks {
+                output: output.clone(), statics: link_stamp("hash".into(), &["-Wl,--gc-sections".into()]),
+                objects: vec![], rlibs: vec![LinkedRlib { path: rlib.clone(), stamp: rlib_identity(&rlib), digest: None }],
+                cold_compile: true, snap_stamp: String::new(),
+            };
+            keep_snapshot(&dir, &output, links).unwrap();
+            Recipe {
+                rlib: output.clone(), exe: true, krate: "app".into(), cwd: deps, rustc: "rustc".into(),
+                argv: ["--crate-name", "app", "--crate-type=bin", "--target=aarch64-unknown-linux-gnu", "main.rs", "-Cstrip=none"].map(String::from).into(),
+                rlib_stamp: artifact_stamp(&output), abi_stamp: String::new(), depinfo: None, metadata_copy: None,
+                pkg_home: None, tree_top: None, setup_print: String::new(), envs: vec![], env_deps: vec![],
+                base_stamps: Default::default(), macro_hashes: Default::default(), extern_stamps: Default::default(), extern_digests: Default::default(),
+            }.write().unwrap();
+            let elf_bin = SpliceTicket {
+                output: output.clone(), rlibs: vec![rlib], prev_bin: dir.snap, prep_bin: None,
+                target: None, setup: String::new(), stamp: String::new(),
+            };
+            let elf_lib_obj = delta(&elf_bin.rlibs[0], "_Rdead");
+            // Without exe reference, unlinked dead root is omitted.
+            assert!(pending_inputs(&elf_bin, true).0.is_empty());
+            // With exe delta calling `_Rdead`, library `.o` is retained with empty library roots.
+            let elf_exe_files = delta_sidecars(&elf_bin.output);
+            fs::write(&elf_exe_files.object, peer_obj_calling(BinaryFormat::Elf, "_Rdead")).unwrap();
+            fs::write(&elf_exe_files.roots, "_Rmain\n").unwrap();
+            assert_eq!(
+                pending_inputs(&elf_bin, true),
+                (vec![elf_lib_obj, elf_exe_files.object], vec!["_Rmain".into()]),
+            );
         }
     }
 

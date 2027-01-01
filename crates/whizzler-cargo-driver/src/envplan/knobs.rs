@@ -57,6 +57,7 @@ pub struct Knobs {
     pub pool_size: Option<u32>,
     pub pool_exe: Option<PathBuf>,
     pub zygote_off: bool,
+    pub zygote_full_throttle: bool,
     pub hotedit_off: bool,
     pub hotedit_explain: bool,
     pub hotedit_prune_off: bool,
@@ -112,6 +113,7 @@ impl Knobs {
             pool_size: count(names::POOL_SIZE).map(|n| n.min(POOL_SIZE_LIMIT_COUNT)),
             pool_exe: path(names::POOL_EXE),
             zygote_off: on(names::ZYGOTE_OFF),
+            zygote_full_throttle: on(names::ZYGOTE_FULL_THROTTLE),
             hotedit_off: on(names::HOTEDIT_OFF),
             hotedit_explain: on(names::HOTEDIT_EXPLAIN),
             hotedit_prune_off: on(names::HOTEDIT_PRUNE_OFF),
@@ -176,6 +178,8 @@ mod tests {
         assert!(Knobs::read(&env_of(&[("WHIZZLER_POOL_OFF", "yes")])).pool_off);
         assert!(!Knobs::read(&env_of(&[])).zygote_off);
         assert!(Knobs::read(&env_of(&[(names::ZYGOTE_OFF, "1")])).zygote_off);
+        assert!(!Knobs::read(&env_of(&[])).zygote_full_throttle);
+        assert!(Knobs::read(&env_of(&[(names::ZYGOTE_FULL_THROTTLE, "1")])).zygote_full_throttle);
     }
 
     #[test]

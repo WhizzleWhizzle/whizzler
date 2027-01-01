@@ -163,6 +163,7 @@ const WHIZZLER_VARS: &[CanonicalWhizzlerSpec] = &[
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_EXE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "The whizzlerd executable to use" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_POOL_COLD", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Route cold builds through the whizzlerd pool instead of direct rustc" },
     CanonicalWhizzlerSpec { name: "WHIZZLER_ZYGOTE_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Disable early Zygote cold-pool worker pre-forking" },
+    CanonicalWhizzlerSpec { name: "WHIZZLER_ZYGOTE_FULL_THROTTLE", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Opt-in full-throttle mode pushing Zygote cold workers to max RAM usage" },
     CanonicalWhizzlerSpec { name: "WHIZZLERD_SOCK", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER.union(Readers::COMPILER), lto_cache_safe: true, description: "Explicit whizzlerd daemon socket or endpoint file" },
     // --- Hot-edit & binary patching ---
     CanonicalWhizzlerSpec { name: "WHIZZLER_HOTEDIT_OFF", kind: CanonicalKind::DriverOnly, readers: Readers::DRIVER, lto_cache_safe: true, description: "Never skip Cargo for a fast edit" },
@@ -487,6 +488,12 @@ const STANDARD_VARS: &[EnvSpec] = &[
         class: NEUTRAL,
         disables_lto_object_cache: false,
         description: "Driver-resolved macOS Xcode/CLT ld64 path bypassing clang driver overhead",
+    },
+    EnvSpec {
+        name: "__WHIZZLER_ZYGOTE_AVAIL_MB",
+        class: NEUTRAL,
+        disables_lto_object_cache: false,
+        description: "Build-start live available host RAM snapshot in MiB for consistent Zygote sizing",
     },
 ];
 
@@ -973,6 +980,12 @@ mod tests {
         assert_eq!(class_of("WHIZZLER_ZYGOTE_OFF"), Some(EnvClass::CacheKeyNeutral));
         assert!(!affects_codegen("WHIZZLER_ZYGOTE_OFF"));
         assert!(!disables_lto_object_cache("WHIZZLER_ZYGOTE_OFF"));
+        assert_eq!(class_of("WHIZZLER_ZYGOTE_FULL_THROTTLE"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("WHIZZLER_ZYGOTE_FULL_THROTTLE"));
+        assert!(!disables_lto_object_cache("WHIZZLER_ZYGOTE_FULL_THROTTLE"));
+        assert_eq!(class_of("__WHIZZLER_ZYGOTE_AVAIL_MB"), Some(EnvClass::CacheKeyNeutral));
+        assert!(!affects_codegen("__WHIZZLER_ZYGOTE_AVAIL_MB"));
+        assert!(!disables_lto_object_cache("__WHIZZLER_ZYGOTE_AVAIL_MB"));
         assert_eq!(class_of("__WHIZZLER_BACKEND_BLAKE3"), Some(EnvClass::CacheKeyNeutral));
         assert!(!affects_codegen("__WHIZZLER_BACKEND_BLAKE3"));
         assert!(!disables_lto_object_cache("__WHIZZLER_BACKEND_BLAKE3"));

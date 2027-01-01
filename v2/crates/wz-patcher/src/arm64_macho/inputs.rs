@@ -44,7 +44,7 @@ pub fn patch_macho_arm64_with_options(
     required_roots: &[&str],
     options: MachoArm64PatchOptions,
 ) -> Result<PatchOutcome, PatchError> {
-    patch_inner(binary_path, changed_objects, required_roots, None, false, options.require_unwind)
+    patch_inner(binary_path, changed_objects, &[], required_roots, None, false, options.require_unwind)
 }
 
 /// Early rejection only. A successful parse still needs full verification
@@ -72,6 +72,27 @@ pub fn patch_driver_delta(
     symidx_path: Option<&Path>,
     require_unwind: bool,
 ) -> Result<PatchOutcome, PatchError> {
+    patch_driver_delta_with_demand(
+        binary_path,
+        changed_objects,
+        &[],
+        required_roots,
+        symidx_path,
+        require_unwind,
+    )
+}
+
+/// Variant of [`patch_driver_delta`] that also accepts on-demand archive members
+/// (`demand_objects`) pulled from unchanged linked `.rlib`s, keeping ONLY their
+/// transitively reachable text/const subgraph for symbols absent from base `__TEXT,__text`.
+pub fn patch_driver_delta_with_demand(
+    binary_path: &Path,
+    changed_objects: &[&Path],
+    demand_objects: &[crate::DemandObject<'_>],
+    required_roots: &[&str],
+    symidx_path: Option<&Path>,
+    require_unwind: bool,
+) -> Result<PatchOutcome, PatchError> {
     if require_unwind && required_roots.iter().all(|r| r.is_empty()) {
         return Ok(PatchOutcome::Fallback(
             "unwind verification requires at least one non-empty driver root".into(),
@@ -80,6 +101,7 @@ pub fn patch_driver_delta(
     patch_inner(
         binary_path,
         changed_objects,
+        demand_objects,
         required_roots,
         symidx_path,
         true,
@@ -106,21 +128,27 @@ pub(super) fn verify_required_roots(exe: &ExeInfo, required_roots: &[&str]) -> R
     Ok(())
 }
 
-pub(super) fn read_objects(
+pub(super) fn read_objects_with_demand(
     paths: &[&Path],
+    demand_objects: &[crate::DemandObject<'_>],
     require_unwind: bool,
 ) -> Result<Vec<ParsedObject>, String> {
     if paths.is_empty() {
         return Err("no changed object files".into());
     }
-    paths
-        .iter()
-        .map(|path| {
-            let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-            parse_object_file(&bytes, require_unwind)
-                .map_err(|e| format!("{}: {e}", path.display()))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(paths.len() + demand_objects.len());
+    for path in paths {
+        let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let obj = parse_object_file(&bytes, require_unwind)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        out.push(obj);
+    }
+    for dobj in demand_objects {
+        let obj = super::demand::parse_demand_object_file(dobj.bytes, dobj.requested_syms, require_unwind)
+            .map_err(|e| format!("{}: {e}", dobj.label))?;
+        out.push(obj);
+    }
+    Ok(out)
 }
 
 /// Read-only bytes can be reached directly from instructions or indirectly

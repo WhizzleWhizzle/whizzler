@@ -36,6 +36,7 @@ argument is forwarded to Cargo unchanged, in order.
       --explain-misses            Explain why unit cache keys missed after the build
       --all-tests                 Run the full test suite (bypass call-graph test scoping)
       --fast-deps                 Skip redundant checks on -O0 registry dependencies (opt-in)
+      --full-throttle             Push Zygote cold workers to max RAM usage (opt-in)
 
 Commands:
   kit                 Show the installation
@@ -238,6 +239,7 @@ mod tests {
         let flags = build_flags_help("build");
         assert!(flags.contains("--codegen <whizzler|whizzler-v2|llvm>") && flags.contains("--cpu <BUDGET>"));
         assert!(flags.contains("--fast-deps"));
+        assert!(flags.contains("--full-throttle"));
     }
 
     #[test]
@@ -254,6 +256,7 @@ mod tests {
         assert!(text.contains("WHIZZLER_FALLBACK"));
         assert!(text.contains("WHIZZLER_CPU_BUDGET"));
         assert!(text.contains("WHIZZLER_ZYGOTE_OFF"));
+        assert!(text.contains("WHIZZLER_ZYGOTE_FULL_THROTTLE"));
         assert!(text.contains("WHIZZLER_FAST_DEPS_SKIP"));
         assert!(text.contains("(default: 150ms)"));
         assert!(!text.contains("__WHIZZLER_"), "internal names are never documented");
