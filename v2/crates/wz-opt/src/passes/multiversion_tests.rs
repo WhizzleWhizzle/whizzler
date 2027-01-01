@@ -144,17 +144,22 @@ fn multiversion_simd_loops_clones_wide_reduce_to_v3_and_keeps_sse2_fallback() {
             && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I32))
     }));
 
-    // Original entry function has SSE2 `V128(I32)` `VecSDot` fallback (and no `V256`).
-    assert!(func_has_inst(&m, "screlu_eval", |f, inst| {
+    // Outlined `.__wz_v1` fallback has SSE2 `V128(I32)` `VecSDot` (and no `V256`), while
+    // the public entry `screlu_eval` is a frameless 3-block `TailCall` dispatcher thunk.
+    assert!(func_has_inst(&m, "screlu_eval.__wz_v1", |f, inst| {
         inst.op == Opcode::VecSDot
             && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I32))
     }));
-    assert!(!func_has_inst(&m, "screlu_eval", |f, inst| {
+    assert!(!func_has_inst(&m, "screlu_eval.__wz_v1", |f, inst| {
         inst.result.is_valid()
             && f.value_type(inst.result)
                 .and_then(|t| t.vec_info())
                 .is_some_and(|(w, _, _)| w == VecWidth::V256)
     }));
+    let thunk = m.functions.iter().find(|f| f.name == "screlu_eval").unwrap();
+    assert_eq!(thunk.blocks.len(), 3, "entry thunk must be 3-block fast dispatcher");
+    assert!(thunk.insts.iter().any(|i| i.op == Opcode::TailCall));
+    assert!(!thunk.insts.iter().any(|i| i.op == Opcode::Call));
 
     // Interpreter executes baseline fallback path (`probe -> 1`) bit-exact!
     let got_sse2 = wz_ir::Interpreter::new(&m, InterpConfig::default())
@@ -257,10 +262,12 @@ fn multiversion_simd_loops_clones_elem_map_and_skips_static_avx2() {
         inst.op == Opcode::Add
             && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I16))
     }));
-    assert!(func_has_inst(&m, "vec_add", |f, inst| {
+    assert!(func_has_inst(&m, "vec_add.__wz_v1", |f, inst| {
         inst.op == Opcode::Add
             && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I16))
     }));
+    assert!(func_has_inst(&m, "vec_add", |_f, inst| inst.op == Opcode::TailCall));
+    assert!(!func_has_inst(&m, "vec_add", |_f, inst| inst.op == Opcode::Call));
     let res = wz_ir::Interpreter::new(&m, InterpConfig::default())
         .run(entry, &[])
         .unwrap()
@@ -498,13 +505,20 @@ fn multiversion_simd_loops_supports_two_return_scalar_pairs_with_few_and_many_pa
             inst.op == Opcode::VecSDot
                 && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V256, LaneType::I32))
         }));
-        assert!(func_has_inst(&m, fn_name, |f, inst| {
+        let v1_name = format!("{fn_name}{V1_FUNC_SUFFIX}");
+        assert!(func_has_inst(&m, &v1_name, |f, inst| {
             inst.op == Opcode::VecSDot
                 && f.value_type(inst.result) == Some(TypeId::vec(VecWidth::V128, LaneType::I32))
         }));
-        assert!(func_has_inst(&m, fn_name, |_f, inst| {
-            inst.op == Opcode::ExtractResult
-        }));
+        if extra_params {
+            assert!(func_has_inst(&m, fn_name, |_f, inst| {
+                inst.op == Opcode::ExtractResult
+            }));
+        } else {
+            assert!(func_has_inst(&m, fn_name, |_f, inst| {
+                inst.op == Opcode::TailCall
+            }));
+        }
 
         // SSE2 fallback path (`probe -> 1`) matches bit-exact `(r0, r1)`.
         let got_sse2 = wz_ir::Interpreter::new(&m, InterpConfig::default())
@@ -617,4 +631,105 @@ fn multiversion_v3_clone_skips_dead_avx2_scalar_tail_for_aligned_length() {
         "v3 clone must eliminate the dead scalar tail loop when trip count is 32-byte aligned:\n{}",
         wz_ir::print_function(&module, v3_fn)
     );
+}
+
+#[test]
+fn multiversion_win64_two_return_seh_emits_frameless_tailcall_thunk() {
+    let mut target = TargetSpec::parse("x86_64-pc-windows-msvc").unwrap();
+    target.features = CpuFeatures::X86_64(X86_64Features::baseline());
+    let cfg = OptPipelineConfig::for_level(OptLevel::Aggressive, target);
+
+    let mut mb = ModuleBuilder::new(target);
+    let panic_fn = mb.declare_extern(
+        "rust_panic_stub",
+        Signature::new(vec![], vec![], CallingConv::Win64),
+    );
+    let fid = mb.declare_function_with_meta(
+        "win64_seh_pair",
+        Signature::new(
+            vec![TypeId::PTR, TypeId::I64],
+            vec![TypeId::I64, TypeId::I64],
+            CallingConv::Rust,
+        ),
+        FunctionMeta::new(target.features),
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let p = fb.param(0);
+        let len = fb.param(1);
+        let entry = fb.create_block();
+        let cold_panic = fb.create_block();
+        let pre = fb.create_block();
+        let hdr = fb.create_block();
+        let body = fb.create_block();
+        let exit = fb.create_block();
+        let cleanup = fb.create_block();
+
+        fb.switch_to_block(entry);
+        let z = fb.const_int(TypeId::I64, 0);
+        let one = fb.const_int(TypeId::I64, 1);
+        let is_zero = fb.icmp(ICmpPred::Eq, len, z);
+        fb.branch(is_zero, cold_panic, pre);
+
+        fb.switch_to_block(cold_panic);
+        fb.invoke(panic_fn, &[], TypeId::VOID, exit, cleanup, None, None);
+
+        fb.switch_to_block(cleanup);
+        let (_, pad) = fb.cleanup_pad(None, &[]);
+        fb.cleanup_ret(pad, None);
+
+        fb.switch_to_block(pre);
+        fb.jump(hdr);
+
+        fb.switch_to_block(hdr);
+        let (ip, iv) = fb.phi(TypeId::I64, &[(pre, z)]);
+        let (sp, sum) = fb.phi(TypeId::I64, &[(pre, z)]);
+        let more = fb.icmp(ICmpPred::Ult, iv, len);
+        fb.branch(more, body, exit);
+
+        fb.switch_to_block(body);
+        let bp = fb.ptr_offset(p, iv);
+        let bv = fb.load(bp, TypeId::I8, 1);
+        let b64 = fb.cast(Opcode::ZExt, bv, TypeId::I64);
+        let sum_next = fb.add(sum, b64);
+        let iv_next = fb.add(iv, one);
+        fb.add_phi_incoming(ip, body, iv_next);
+        fb.add_phi_incoming(sp, body, sum_next);
+        fb.jump(hdr);
+
+        fb.switch_to_block(exit);
+        let (_, out_sum) = fb.phi(TypeId::I64, &[(hdr, sum), (cold_panic, z)]);
+        fb.ret(&[out_sum, len]);
+        fb.finish();
+    }
+
+    let mut module = mb.finish();
+    verify_module(&module).expect("initial Win64 SEH module must verify");
+
+    let mut analyses = AnalysisCache::new();
+    let pres = MultiversionX86Pass
+        .run(&mut module, &cfg, &mut analyses, None)
+        .unwrap();
+    assert_eq!(pres, PreservedAnalyses::NONE);
+    verify_module(&module).expect("multiversioned Win64 SEH module must verify");
+
+    let thunk = module
+        .functions
+        .iter()
+        .find(|f| f.name == "win64_seh_pair")
+        .expect("entry thunk exists");
+    assert_eq!(thunk.blocks.len(), 3);
+    assert!(
+        thunk.insts.iter().any(|i| i.op == Opcode::TailCall),
+        "Win64 2-return SEH entry thunk must tail-call v3/v1"
+    );
+    assert!(
+        !thunk.insts.iter().any(|i| matches!(
+            i.op,
+            Opcode::Call | Opcode::Invoke | Opcode::CleanupPad | Opcode::CleanupRet
+        )),
+        "entry thunk must contain zero calls or EH instructions"
+    );
+    assert!(module.functions.iter().any(|f| f.name == "win64_seh_pair.__wz_v1"));
+    assert!(module.functions.iter().any(|f| f.name == "win64_seh_pair.__wz_v3"));
 }

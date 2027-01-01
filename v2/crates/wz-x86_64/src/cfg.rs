@@ -8,6 +8,14 @@ use std::collections::HashMap;
 
 use wz_ir::{BlockId, Function, Opcode};
 
+mod branch_guess;
+mod cold_layout;
+mod detours;
+mod dispatch;
+mod hot_layout;
+
+pub(crate) use hot_layout::{optimize_rpo_layout_for_func, propagate_cold_blocks};
+
 /// Machine basic block index (numbered densely in RPO; `0` is function entry).
 pub type MachineBlock = u32;
 
@@ -206,37 +214,9 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
                 )
         })
         .collect();
-    // Propagate coldness across reachable IR blocks:
-    // - Forward: a non-entry block whose every incoming edge is from a cold block or an `Invoke`
-    //   unwind edge can only be entered on a cold/unwinding path.
-    // - Backward: a non-entry block whose every successor is cold always terminates in a cold path.
-    let mut cold_changed = true;
-    while cold_changed {
-        cold_changed = false;
-        for b in 1..n {
-            if !reach[b] || node_cold[b] {
-                continue;
-            }
-            let all_succs_cold =
-                !succs[b].is_empty() && succs[b].iter().all(|&s| node_cold[s.index()]);
-            let all_preds_cold_or_unwind = !ir_preds[b].is_empty()
-                && ir_preds[b].iter().all(|&p| {
-                    let pi = p.index();
-                    if node_cold[pi] {
-                        return true;
-                    }
-                    let last = f.blocks[pi].last_inst;
-                    last.is_valid()
-                        && f.insts[last.index()].op == Opcode::Invoke
-                        && succs[pi].len() == 2
-                        && succs[pi][1].index() == b
-                });
-            if all_succs_cold || all_preds_cold_or_unwind {
-                node_cold[b] = true;
-                cold_changed = true;
-            }
-        }
-    }
+    // Propagate coldness across reachable IR blocks (cold preds, `Invoke` unwind edges,
+    // `< 1%` branch weights, and all-cold successors).
+    propagate_cold_blocks(f, 0, &reach, &succs, &ir_preds, &mut node_cold);
     let mut node_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut edge_node: HashMap<(u32, u32), usize> = HashMap::new();
     for b in 0..n {
@@ -306,7 +286,7 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
     let mcount = blocks.len();
     let mut remap: Vec<u32> = (0..mcount as u32).collect();
     if !has_seh {
-        optimize_rpo_layout(&mut blocks, &mut remap);
+        optimize_rpo_layout_for_func(f, &mut blocks, &mut remap);
     } else {
         compute_loop_depth(&mut blocks);
     }
@@ -331,144 +311,8 @@ pub fn build(f: &Function) -> Result<MachCfg, CfgError> {
     })
 }
 
-/// Computes natural loop depths, reorders an RPO machine CFG into loop-contiguous RPO
-/// (keeping loop bodies and backedge split blocks adjacent before loop exits), and sinks
-/// non-dominating cold blocks to the end of the function while preserving valid RPO.
-pub(crate) fn optimize_rpo_layout(blocks: &mut Vec<MBlockInfo>, remap: &mut [u32]) {
-    let mcount = blocks.len();
-    if mcount == 0 {
-        return;
-    }
-    let mut idom = dominators(blocks);
-    compute_loop_depth(blocks);
-
-    if mcount > 2 {
-        let mut lvis = vec![false; mcount];
-        let mut lpost: Vec<usize> = Vec::with_capacity(mcount);
-        let mut lst: Vec<(usize, Vec<usize>, usize)> = Vec::with_capacity(mcount);
-        let sorted_succs = |b: usize, blks: &[MBlockInfo]| -> Vec<usize> {
-            let mut ss: Vec<usize> = blks[b].succs.iter().map(|&s| s as usize).collect();
-            ss.sort_by_key(|&s| (!blks[s].cold, blks[s].loop_depth));
-            ss
-        };
-        lvis[0] = true;
-        lst.push((0, sorted_succs(0, blocks), 0));
-        while let Some(&mut (b, ref ss, ref mut idx)) = lst.last_mut() {
-            if *idx < ss.len() {
-                let s = ss[*idx];
-                *idx += 1;
-                if !lvis[s] {
-                    lvis[s] = true;
-                    lst.push((s, sorted_succs(s, blocks), 0));
-                }
-            } else {
-                lpost.push(b);
-                lst.pop();
-            }
-        }
-        lpost.reverse();
-        if lpost.len() == mcount {
-            let mut lremap = vec![0u32; mcount];
-            for (new_idx, &old_idx) in lpost.iter().enumerate() {
-                lremap[old_idx] = new_idx as u32;
-            }
-            let mut new_blocks: Vec<MBlockInfo> = lpost
-                .iter()
-                .map(|&old_idx| {
-                    let mut blk = blocks[old_idx].clone();
-                    for s in &mut blk.succs {
-                        *s = lremap[*s as usize];
-                    }
-                    blk.preds.clear();
-                    blk.loop_depth = 0;
-                    blk
-                })
-                .collect();
-            for i in 0..mcount {
-                let ss = new_blocks[i].succs.clone();
-                for s in ss {
-                    new_blocks[s as usize].preds.push(i as u32);
-                }
-            }
-            for r in remap.iter_mut() {
-                *r = lremap[*r as usize];
-            }
-            *blocks = new_blocks;
-            idom = dominators(blocks);
-            compute_loop_depth(blocks);
-        }
-    }
-
-    let mut keep_early = vec![false; mcount];
-    keep_early[0] = true;
-    let mark_dom_chain = |mut cur: usize, keep: &mut [bool], idom: &[u32]| {
-        while !keep[cur] {
-            keep[cur] = true;
-            if cur == 0 {
-                break;
-            }
-            cur = idom[cur] as usize;
-        }
-    };
-    for (b, blk) in blocks.iter().enumerate().take(mcount) {
-        if !blk.cold {
-            mark_dom_chain(b, &mut keep_early, &idom);
-        }
-    }
-    for b in (1..mcount).rev() {
-        if keep_early[b] {
-            let has_earlier = blocks[b]
-                .preds
-                .iter()
-                .any(|&p| (p as usize) < b && keep_early[p as usize]);
-            if !has_earlier
-                && let Some(p_min) = blocks[b]
-                    .preds
-                    .iter()
-                    .copied()
-                    .filter(|&p| (p as usize) < b)
-                    .min()
-            {
-                mark_dom_chain(p_min as usize, &mut keep_early, &idom);
-            }
-        }
-    }
-    if (1..mcount).any(|b| !keep_early[b]) {
-        let mut new_blocks = Vec::with_capacity(mcount);
-        let mut cold_remap = vec![0u32; mcount];
-        for b in 0..mcount {
-            if keep_early[b] {
-                cold_remap[b] = new_blocks.len() as u32;
-                new_blocks.push(blocks[b].clone());
-            }
-        }
-        for b in 1..mcount {
-            if !keep_early[b] {
-                cold_remap[b] = new_blocks.len() as u32;
-                new_blocks.push(blocks[b].clone());
-            }
-        }
-        for blk in &mut new_blocks {
-            for s in &mut blk.succs {
-                *s = cold_remap[*s as usize];
-            }
-            blk.preds.clear();
-        }
-        for i in 0..new_blocks.len() {
-            let ss = new_blocks[i].succs.clone();
-            for s in ss {
-                new_blocks[s as usize].preds.push(i as u32);
-            }
-        }
-        for r in remap.iter_mut() {
-            *r = cold_remap[*r as usize];
-        }
-        *blocks = new_blocks;
-    }
-}
-
 /// Iterative dominators (Cooper–Harvey–Kennedy) over RPO-numbered blocks.
-fn dominators(blocks: &[MBlockInfo]) -> Vec<u32> {
+pub(super) fn dominators(blocks: &[MBlockInfo]) -> Vec<u32> {
     let n = blocks.len();
     let mut idom = vec![u32::MAX; n];
     idom[0] = 0;
@@ -505,7 +349,7 @@ fn dominators(blocks: &[MBlockInfo]) -> Vec<u32> {
     idom
 }
 
-fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
+pub(super) fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
     loop {
         if a == b {
             return true;
@@ -520,11 +364,15 @@ fn dominates(idom: &[u32], a: u32, mut b: u32) -> bool {
 /// Computes natural loop nesting depth for each block via backedges `(u -> h)` where `h dom u`.
 fn compute_loop_depth(blocks: &mut [MBlockInfo]) {
     let idom = dominators(blocks);
+    compute_loop_depth_with_idom(blocks, &idom);
+}
+
+pub(super) fn compute_loop_depth_with_idom(blocks: &mut [MBlockInfo], idom: &[u32]) {
     let n = blocks.len();
     let mut bodies: HashMap<u32, Vec<bool>> = HashMap::new();
     for u in 0..n as u32 {
         for &h in &blocks[u as usize].succs {
-            if dominates(&idom, h, u) {
+            if dominates(idom, h, u) {
                 let body = bodies.entry(h).or_insert_with(|| vec![false; n]);
                 body[h as usize] = true;
                 let mut work = vec![u];

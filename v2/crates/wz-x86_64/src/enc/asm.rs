@@ -11,8 +11,9 @@ use core::ops::{Deref, DerefMut};
 use wz_obj::{ObjSymbolId, RelocKind, Relocation};
 use wz_target::ObjectFormat;
 
+use crate::enc::branch_peephole::{RelaxableJump, SavedFenwick, run_branch_peephole};
 use crate::enc::encode::{EncodeError, Encoder, PendingFixup, RelocFixup};
-use crate::enc::regs::{Cc, Gpr, GprSize, LabelId, SymRef, SymReloc};
+use crate::enc::regs::{Gpr, GprSize, LabelId, SymRef, SymReloc};
 
 /// Deduplicated function-local constant pool entry emitted after the function body.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -530,6 +531,7 @@ impl Assembler {
                         target: label,
                         cc: None,
                         is_short: false,
+                        eliminated: false,
                     });
                 }
                 PendingFixup::LabelJcc { offset, cc, label } => {
@@ -541,12 +543,16 @@ impl Assembler {
                         target: label,
                         cc: Some(cc),
                         is_short: false,
+                        eliminated: false,
                     });
                 }
                 _ => {}
             }
         }
         relaxables.sort_by_key(|r| r.orig_off);
+
+        let mut saved = SavedFenwick::new(relaxables.len());
+        run_branch_peephole(&mut relaxables, &mut saved, &self.labels, &self.code_aligns);
 
         let apply_aligns = !self.code_aligns.is_empty()
             && !opt_size
@@ -559,13 +565,13 @@ impl Assembler {
         loop {
             let mut changed = false;
             for i in 0..relaxables.len() {
-                if relaxables[i].is_short {
+                if relaxables[i].is_short || relaxables[i].eliminated {
                     continue;
                 }
                 let src_orig = relaxables[i].orig_off;
                 let target_orig = code_label_off(relaxables[i].target)?;
-                let src_new = remapped_offset(src_orig, &relaxables);
-                let mut dst_new = remapped_offset(target_orig, &relaxables);
+                let src_new = saved.remap(src_orig, &relaxables);
+                let mut dst_new = saved.remap(target_orig, &relaxables);
                 if target_orig > src_orig {
                     dst_new -= relaxables[i].shrink_bytes;
                 }
@@ -592,6 +598,7 @@ impl Assembler {
                 };
                 if fits {
                     relaxables[i].is_short = true;
+                    saved.add(i, relaxables[i].shrink_bytes);
                     changed = true;
                 }
             }
@@ -607,29 +614,36 @@ impl Assembler {
             let start = r.orig_off as usize;
             let end = start + r.orig_len as usize;
             code.extend_from_slice(&raw_bytes[cursor..start]);
-            if r.is_short {
+            if r.eliminated {
+                // Emits zero bytes.
+            } else if r.is_short {
                 match r.cc {
                     None => code.extend_from_slice(&[0xEB, 0x00]),
                     Some(cc) => code.extend_from_slice(&[0x70 + cc.code(), 0x00]),
                 }
             } else {
-                code.extend_from_slice(&raw_bytes[start..end]);
+                match r.cc {
+                    None => code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]),
+                    Some(cc) => {
+                        code.extend_from_slice(&[0x0F, 0x80 + cc.code(), 0x00, 0x00, 0x00, 0x00]);
+                    }
+                }
             }
             cursor = end;
         }
         code.extend_from_slice(&raw_bytes[cursor..]);
 
-        // Map `fixup_idx -> is_short` for fast lookup.
-        let mut relax_short_by_fixup = vec![false; raw_fixups.len()];
-        for r in &relaxables {
-            relax_short_by_fixup[r.fixup_idx] = r.is_short;
+        // Map `fixup_idx -> relaxable_idx` for fast lookup (preserves inverted `cc`/target).
+        let mut relax_by_fixup: Vec<Option<usize>> = vec![None; raw_fixups.len()];
+        for (ri, r) in relaxables.iter().enumerate() {
+            relax_by_fixup[r.fixup_idx] = Some(ri);
         }
 
         // Remap all bound code label offsets.
         let mut label_offsets = vec![0u32; label_count];
         for (idx, maybe_off) in self.labels.iter().enumerate() {
             if let Some(off) = *maybe_off {
-                label_offsets[idx] = remapped_offset(off, &relaxables);
+                label_offsets[idx] = saved.remap(off, &relaxables);
             }
         }
 
@@ -639,43 +653,51 @@ impl Assembler {
         );
         for (idx, fixup) in raw_fixups.into_iter().enumerate() {
             match fixup {
-                PendingFixup::LabelJmp { offset, label } => {
-                    let new_off = remapped_offset(offset, &relaxables);
-                    if relax_short_by_fixup[idx] {
+                PendingFixup::LabelJmp { offset, .. } => {
+                    let r = &relaxables[relax_by_fixup[idx].expect("LabelJmp tracked")];
+                    if r.eliminated {
+                        continue;
+                    }
+                    let new_off = saved.remap(offset, &relaxables);
+                    if r.is_short {
                         resolved_fixups.push(ResolvedFixup::Rel8 {
                             offset: new_off + 1,
-                            label,
+                            label: r.target,
                         });
                     } else {
                         resolved_fixups.push(ResolvedFixup::Rel32 {
                             offset: new_off + 1,
-                            label,
+                            label: r.target,
                         });
                     }
                 }
-                PendingFixup::LabelJcc { offset, label, .. } => {
-                    let new_off = remapped_offset(offset, &relaxables);
-                    if relax_short_by_fixup[idx] {
+                PendingFixup::LabelJcc { offset, .. } => {
+                    let r = &relaxables[relax_by_fixup[idx].expect("LabelJcc tracked")];
+                    if r.eliminated {
+                        continue;
+                    }
+                    let new_off = saved.remap(offset, &relaxables);
+                    if r.is_short {
                         resolved_fixups.push(ResolvedFixup::Rel8 {
                             offset: new_off + 1,
-                            label,
+                            label: r.target,
                         });
                     } else {
                         resolved_fixups.push(ResolvedFixup::Rel32 {
                             offset: new_off + 2,
-                            label,
+                            label: r.target,
                         });
                     }
                 }
                 PendingFixup::LabelRel8 { offset, label } => {
                     resolved_fixups.push(ResolvedFixup::Rel8 {
-                        offset: remapped_offset(offset, &relaxables),
+                        offset: saved.remap(offset, &relaxables),
                         label,
                     });
                 }
                 PendingFixup::LabelRel32 { offset, label } => {
                     resolved_fixups.push(ResolvedFixup::Rel32 {
-                        offset: remapped_offset(offset, &relaxables),
+                        offset: saved.remap(offset, &relaxables),
                         label,
                     });
                 }
@@ -686,25 +708,25 @@ impl Assembler {
                     imm_bytes,
                 } => {
                     resolved_fixups.push(ResolvedFixup::RipRel32 {
-                        offset: remapped_offset(offset, &relaxables),
+                        offset: saved.remap(offset, &relaxables),
                         label,
                         addend,
                         imm_bytes,
                     });
                 }
                 PendingFixup::SymReloc(mut r) => {
-                    r.offset = remapped_offset(r.offset, &relaxables);
+                    r.offset = saved.remap(r.offset, &relaxables);
                     resolved_fixups.push(ResolvedFixup::Sym(r));
                 }
             }
         }
         for mut r in self.extra_sym_relocs {
-            r.offset = remapped_offset(r.offset, &relaxables);
+            r.offset = saved.remap(r.offset, &relaxables);
             resolved_fixups.push(ResolvedFixup::Sym(r));
         }
         for (offset, label, addend, imm_bytes) in self.extra_rip_label_fixups {
             resolved_fixups.push(ResolvedFixup::RipRel32 {
-                offset: remapped_offset(offset, &relaxables),
+                offset: saved.remap(offset, &relaxables),
                 label,
                 addend,
                 imm_bytes,
@@ -718,7 +740,7 @@ impl Assembler {
                 Vec::with_capacity(code.len() + self.code_aligns.len() * 16);
             let mut cursor = 0usize;
             for (epoch_idx, &(orig_off, align)) in self.code_aligns.iter().enumerate() {
-                let post_off = remapped_offset(orig_off, &relaxables);
+                let post_off = saved.remap(orig_off, &relaxables);
                 let po = post_off as usize;
                 if po > cursor {
                     aligned_code.extend_from_slice(&code[cursor..po]);
@@ -972,16 +994,6 @@ pub(crate) fn translate_const_pool_reloc(
     )
 }
 
-struct RelaxableJump {
-    fixup_idx: usize,
-    orig_off: u32,
-    orig_len: u32,
-    shrink_bytes: u32,
-    target: LabelId,
-    cc: Option<Cc>,
-    is_short: bool,
-}
-
 enum ResolvedFixup {
     Rel8 {
         offset: u32,
@@ -1019,17 +1031,6 @@ impl ResolvedFixup {
             Self::Sym(r) => r.offset += delta,
         }
     }
-}
-
-#[inline]
-fn remapped_offset(orig_off: u32, relaxables: &[RelaxableJump]) -> u32 {
-    let mut delta = 0u32;
-    for r in relaxables {
-        if r.orig_off < orig_off && r.is_short {
-            delta += r.shrink_bytes;
-        }
-    }
-    orig_off - delta
 }
 
 fn translate_sym_reloc(
@@ -1100,7 +1101,7 @@ fn translate_sym_reloc(
 mod tests {
     use super::*;
     use crate::enc::encode::AluOp;
-    use crate::enc::regs::{Gpr, GprSize, Mem, Scale, SymRef, VecReg, VecRm};
+    use crate::enc::regs::{Cc, Gpr, GprSize, Mem, Scale, SymRef, VecReg, VecRm};
 
     #[test]
     fn g1_rip_relative_trailing_immediates_elf_macho_coff() {
