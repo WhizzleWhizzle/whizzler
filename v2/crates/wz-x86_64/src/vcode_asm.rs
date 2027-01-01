@@ -13,28 +13,31 @@ use super::{
 /// Full x86-64 inline assembly memory addressing mode (SIB, RIP-relative, `fs:`/`gs:` overrides).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum AsmMem {
-    /// `[base + disp]` with optional `fs:`/`gs:` segment override.
+    /// `[base + disp]` with optional `fs:`/`gs:` segment override and optional 32-bit addressing (`0x67`).
     Base {
         base: AsmRegRef,
         disp: i32,
         seg: Option<Segment>,
+        addr32: bool,
         size: Option<GprSize>,
     },
-    /// `[base + index*scale + disp]` with optional `fs:`/`gs:` segment override.
+    /// `[base + index*scale + disp]` with optional `fs:`/`gs:` segment override and optional 32-bit addressing (`0x67`).
     BaseIndex {
         base: AsmRegRef,
         index: AsmRegRef,
         scale: Scale,
         disp: i32,
         seg: Option<Segment>,
+        addr32: bool,
         size: Option<GprSize>,
     },
-    /// `[index*scale + disp32]` (no base register) with optional `fs:`/`gs:` segment override.
+    /// `[index*scale + disp32]` (no base register) with optional `fs:`/`gs:` segment override and optional 32-bit addressing (`0x67`).
     IndexDisp {
         index: AsmRegRef,
         scale: Scale,
         disp: i32,
         seg: Option<Segment>,
+        addr32: bool,
         size: Option<GprSize>,
     },
     /// Segment-relative absolute disp32 (`fs:[0x28]`, `gs:[0x30]`, `%fs:0x28`, `%gs:0x30`).
@@ -76,7 +79,14 @@ impl AsmMem {
     /// unsegmented `[base + disp]`.
     #[inline]
     pub const fn is_extended(self) -> bool {
-        !matches!(self, Self::Base { seg: None, .. })
+        !matches!(
+            self,
+            Self::Base {
+                seg: None,
+                addr32: false,
+                ..
+            }
+        )
     }
 }
 
