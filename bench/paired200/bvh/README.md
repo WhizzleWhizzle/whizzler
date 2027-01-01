@@ -4,9 +4,9 @@ Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with 
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `bvh` | 267.7 µs | 299.6 µs | **256.1 µs** |
+| `bvh` | 279.4 µs | 307.3 µs | **269.0 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Graphics & Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Graphics & Geometry**.
 
 ## Run with the suite runner
 

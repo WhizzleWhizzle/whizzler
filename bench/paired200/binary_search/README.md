@@ -4,9 +4,9 @@ Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with 
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `binary_search` | 65.8 µs | 67.2 µs | **51.2 µs** |
+| `binary_search` | 73.5 µs | 80.0 µs | **56.3 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Sorting & Selection**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Sorting & Selection**.
 
 ## Run with the suite runner
 

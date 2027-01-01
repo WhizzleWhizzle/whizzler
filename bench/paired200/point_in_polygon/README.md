@@ -6,9 +6,9 @@ Even-odd containment in a star-shaped polygon.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `point_in_polygon` | 112.2 µs | 89.5 µs | **78.5 µs** |
+| `point_in_polygon` | 125.0 µs | 90.8 µs | **49.7 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Computational Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Computational Geometry**.
 
 ## Run with the suite runner
 

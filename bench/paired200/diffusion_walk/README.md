@@ -6,9 +6,9 @@ Histogram of endpoints of independent two-dimensional walks.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `diffusion_walk` | 1,187.0 µs | 1,777.9 µs | **461.1 µs** |
+| `diffusion_walk` | 1,223.3 µs | 1,835.6 µs | **450.5 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Simulation & Control**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Simulation & Control**.
 
 ## Run with the suite runner
 

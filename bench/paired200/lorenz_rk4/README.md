@@ -6,9 +6,9 @@ Fourth-order Runge-Kutta integration of the Lorenz system.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `lorenz_rk4` | 155.9 µs | 151.1 µs | **142.7 µs** |
+| `lorenz_rk4` | 166.7 µs | **160.4 µs** | 162.1 µs |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Numerical Methods**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Numerical Methods**.
 
 ## Run with the suite runner
 

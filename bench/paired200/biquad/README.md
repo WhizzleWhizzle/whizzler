@@ -6,9 +6,9 @@ Second-order IIR in transposed direct form II.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `biquad` | 114.3 µs | 111.8 µs | **75.8 µs** |
+| `biquad` | 131.2 µs | 134.3 µs | **87.6 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Signal Processing**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Signal Processing**.
 
 ## Run with the suite runner
 

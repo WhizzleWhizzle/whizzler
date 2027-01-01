@@ -4,9 +4,9 @@ Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with 
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `sudoku` | 478.6 µs | 636.4 µs | **457.0 µs** |
+| `sudoku` | 549.4 µs | 724.7 µs | **477.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Recursion & Search**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Recursion & Search**.
 
 ## Run with the suite runner
 

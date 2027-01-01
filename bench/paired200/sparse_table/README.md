@@ -6,9 +6,9 @@ Static range maxima via two overlapping blocks of equal power-of-two width.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `sparse_table` | 154.1 µs | 156.1 µs | **113.3 µs** |
+| `sparse_table` | 201.3 µs | 198.7 µs | **157.8 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Data Structures**.
 
 ## Run with the suite runner
 

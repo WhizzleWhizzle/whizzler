@@ -6,9 +6,9 @@ Power-eight bulb. Triple angle doubling avoids platform-specific trig.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `mandelbulb` | 1,589.0 µs | 1,545.2 µs | **987.8 µs** |
+| `mandelbulb` | 1,850.7 µs | 1,823.0 µs | **1,107.3 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Fractals**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Fractals**.
 
 ## Run with the suite runner
 

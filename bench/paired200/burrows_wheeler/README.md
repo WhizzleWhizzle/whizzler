@@ -6,9 +6,9 @@ Sort cyclic rotations by prefix doubling, then emit the last column.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `burrows_wheeler` | **65.2 µs** | 107.0 µs | 66.7 µs |
+| `burrows_wheeler` | 72.5 µs | 122.4 µs | **67.8 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Text & Compression**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Text & Compression**.
 
 ## Run with the suite runner
 

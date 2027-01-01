@@ -6,9 +6,9 @@ Density-based clustering. Each point enters a flood queue at most once.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `dbscan` | 110.5 µs | 186.0 µs | **100.8 µs** |
+| `dbscan` | 110.6 µs | 200.0 µs | **102.8 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Machine Learning**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Machine Learning**.
 
 ## Run with the suite runner
 

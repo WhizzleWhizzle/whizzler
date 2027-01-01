@@ -6,9 +6,9 @@ Newton iteration for z^3 - 1.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `newton` | 282.0 µs | 273.3 µs | **225.1 µs** |
+| `newton` | 365.5 µs | 381.7 µs | **302.5 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Fractals**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Fractals**.
 
 ## Run with the suite runner
 

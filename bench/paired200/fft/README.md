@@ -4,9 +4,9 @@ Standalone Rust and Blood benchmark comparing [main.rs](main.rs) (compiled with 
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `fft` | 68.0 µs | 86.3 µs | **54.9 µs** |
+| `fft` | 78.1 µs | 80.7 µs | **60.4 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Numerics & Linear Algebra**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Numerics & Linear Algebra**.
 
 ## Run with the suite runner
 

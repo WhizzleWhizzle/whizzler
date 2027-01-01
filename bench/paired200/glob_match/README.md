@@ -6,9 +6,9 @@ Streaming glob matcher. Token 4 consumes a symbol and token 5 consumes any span.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `glob_match` | 146.9 µs | 136.1 µs | **64.3 µs** |
+| `glob_match` | 102.7 µs | 148.2 µs | **65.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Text & Compression**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Text & Compression**.
 
 ## Run with the suite runner
 

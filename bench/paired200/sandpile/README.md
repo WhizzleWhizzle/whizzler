@@ -6,9 +6,9 @@ Distribute groups of four grains in parallel. Grains at the edges can escape.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `sandpile` | 147.4 µs | 177.0 µs | **81.8 µs** |
+| `sandpile` | 146.6 µs | 193.5 µs | **87.4 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Simulation & Control**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Simulation & Control**.
 
 ## Run with the suite runner
 

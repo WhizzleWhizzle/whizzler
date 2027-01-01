@@ -6,9 +6,9 @@ Iterative polyline simplification by distance from the line through endpoints.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `simplify_path` | 108.9 µs | 218.9 µs | **95.2 µs** |
+| `simplify_path` | 122.3 µs | 244.5 µs | **102.4 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Computational Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Computational Geometry**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ March a sphere. Link crossings on the six cube faces, then triangulate each cont
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `marching_cubes` | 112.5 µs | 100.8 µs | **97.2 µs** |
+| `marching_cubes` | 130.1 µs | 123.4 µs | **116.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Graphics & Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Graphics & Geometry**.
 
 ## Run with the suite runner
 

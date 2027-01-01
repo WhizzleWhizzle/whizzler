@@ -6,9 +6,9 @@ Liang-Barsky clipping to a square, hashing surviving parameter intervals.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `line_clip` | 318.0 µs | 248.1 µs | **172.2 µs** |
+| `line_clip` | 358.3 µs | 279.7 µs | **188.0 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Computational Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Computational Geometry**.
 
 ## Run with the suite runner
 

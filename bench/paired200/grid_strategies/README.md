@@ -6,9 +6,9 @@ Parallel independent inventory strategies on a single shared price path.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `grid_strategies` | **255.3 µs** | 271.7 µs | 257.3 µs |
+| `grid_strategies` | 277.7 µs | 296.4 µs | **264.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Markets & Backtesting**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Markets & Backtesting**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ Intrusive list indexed by key. The sentinel is both the head and the tail link.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `lru_cache` | 102.6 µs | 107.6 µs | **87.7 µs** |
+| `lru_cache` | 118.4 µs | 114.5 µs | **86.0 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Data Structures**.
 
 ## Run with the suite runner
 

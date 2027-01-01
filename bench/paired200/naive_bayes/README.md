@@ -6,9 +6,9 @@ Bernoulli naive Bayes with Laplace smoothing.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `naive_bayes` | **58.5 µs** | 85.9 µs | 58.9 µs |
+| `naive_bayes` | 58.1 µs | 93.5 µs | **33.4 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Machine Learning**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Machine Learning**.
 
 ## Run with the suite runner
 

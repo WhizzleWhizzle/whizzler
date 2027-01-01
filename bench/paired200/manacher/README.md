@@ -6,9 +6,9 @@ Manacher's algorithm for odd palindrome radii.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `manacher` | 139.9 µs | 143.8 µs | **99.7 µs** |
+| `manacher` | 166.3 µs | 171.6 µs | **113.6 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Text & Compression**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Text & Compression**.
 
 ## Run with the suite runner
 

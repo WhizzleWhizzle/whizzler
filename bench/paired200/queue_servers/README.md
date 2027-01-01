@@ -6,9 +6,9 @@ First available server, with ties resolved by server ID.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `queue_servers` | 357.5 µs | 346.9 µs | **172.6 µs** |
+| `queue_servers` | 354.8 µs | 357.0 µs | **169.7 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Simulation & Control**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Simulation & Control**.
 
 ## Run with the suite runner
 

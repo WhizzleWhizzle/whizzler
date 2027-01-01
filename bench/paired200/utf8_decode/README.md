@@ -6,9 +6,9 @@ Decode a stream with malformed sequences, consuming one byte on an error.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `utf8_decode` | 202.0 µs | 208.3 µs | **179.3 µs** |
+| `utf8_decode` | 212.4 µs | 216.1 µs | **185.5 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Text & Compression**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Text & Compression**.
 
 ## Run with the suite runner
 

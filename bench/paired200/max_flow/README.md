@@ -6,9 +6,9 @@ Edmonds-Karp residual capacities.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `max_flow` | 49.4 µs | 52.4 µs | **48.8 µs** |
+| `max_flow` | 46.7 µs | 50.0 µs | **40.5 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Networks**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Networks**.
 
 ## Run with the suite runner
 

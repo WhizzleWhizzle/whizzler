@@ -6,9 +6,9 @@ Wilder smoothing of gains and losses with a 14-tick warmup.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `rsi` | 66.6 µs | 66.3 µs | **51.4 µs** |
+| `rsi` | 72.7 µs | 68.4 µs | **51.1 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Markets & Backtesting**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Markets & Backtesting**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ Measure underwater depth and duration separately for each session.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `drawdown` | 105.6 µs | 105.9 µs | **40.8 µs** |
+| `drawdown` | 108.2 µs | 106.9 µs | **37.0 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Markets & Backtesting**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Markets & Backtesting**.
 
 ## Run with the suite runner
 

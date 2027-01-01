@@ -6,9 +6,9 @@ D2Q9 lattice with relaxation time one and periodic boundaries.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `lattice_boltzmann` | 264.9 µs | 267.6 µs | **235.2 µs** |
+| `lattice_boltzmann` | 288.9 µs | 289.8 µs | **249.0 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Physics**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Physics**.
 
 ## Run with the suite runner
 

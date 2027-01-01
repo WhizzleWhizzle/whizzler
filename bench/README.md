@@ -10,7 +10,7 @@ In the macOS ARM64 push check, `bfs_maze` took **57.31 ms** versus 109.57 ms for
 
 Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLVM (1.36×). All **30,312/30,312** output checks passed. Each of the seven SIMD kernels won **12/12** pairs.
 
-The standalone library, fresh-worktree, and Linux ELF changes passed all 10 worktree checks on `omp-diff` and `ripgrep` with zero LLVM fallbacks (both on `ba074814` with Helix cold release at **32.20 s** and re-verified on `96273155` with `omp-diff`/`ripgrep` 10/10 PASS and Helix `fb=0` PASS at **40.37 s**).
+All 10 debug worktree checks on `omp-diff` and `ripgrep` passed with zero LLVM fallbacks (`0.054 s` and `0.024 s` fresh worktrees).
 
 In the [nsh debug comparison](../docs/benchmarks.md#standalone-archive-rebuilds), Whizzler now **sweeps all 8/8 `nsh-core` workflows against `huacnlee/cargo` (`v0.103.0-6`) on both macOS ARM64 and Linux ARM64**: macOS 5-pair medians hit **1.318 s vs 2.965 s** (**2.25×**) on edit 1, **1.104 s vs 2.924 s** (**2.65×**) on later edits, **0.106 s vs 0.279 s** (**2.64×**) on identical fresh worktrees, and **1.488 s vs 2.918 s** (**1.96×**) on fresh-worktree new edits; Linux ARM64 3-pair medians hit **1.863 s vs 5.283 s** (**2.84×**) on edit 1, **0.132 s vs 0.436 s** (**3.32×**) on identical fresh worktrees, and **2.137 s vs 5.821 s** (**2.72×**) on fresh-worktree new edits.
 

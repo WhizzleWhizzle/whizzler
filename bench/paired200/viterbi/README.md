@@ -6,9 +6,9 @@ Maximum-score hidden-state path with traceback and integer log scores.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `viterbi` | 124.3 µs | 134.0 µs | **107.5 µs** |
+| `viterbi` | 109.0 µs | 124.0 µs | **100.6 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Machine Learning**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Machine Learning**.
 
 ## Run with the suite runner
 

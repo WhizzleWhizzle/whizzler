@@ -6,9 +6,9 @@ Single-site Metropolis updates with exp(-4 beta) equal to one half.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `ising` | 1,720.0 µs | 1,738.4 µs | **1,291.5 µs** |
+| `ising` | 1,711.7 µs | 1,749.4 µs | **1,190.1 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Simulation & Control**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Simulation & Control**.
 
 ## Run with the suite runner
 

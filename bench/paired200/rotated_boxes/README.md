@@ -6,9 +6,9 @@ Separating-axis test for an axis-aligned and a rotated rectangle.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `rotated_boxes` | 159.8 µs | 146.5 µs | **131.7 µs** |
+| `rotated_boxes` | 155.6 µs | 157.4 µs | **108.5 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Computational Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Computational Geometry**.
 
 ## Run with the suite runner
 

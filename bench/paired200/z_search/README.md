@@ -6,9 +6,9 @@ Z boxes over a small alphabet with a repeated prefix every 97 symbols.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `z_search` | 238.3 µs | 235.6 µs | **152.9 µs** |
+| `z_search` | 275.1 µs | 270.4 µs | **170.9 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Text & Compression**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Text & Compression**.
 
 ## Run with the suite runner
 

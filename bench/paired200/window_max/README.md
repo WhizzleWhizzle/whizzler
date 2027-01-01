@@ -6,9 +6,9 @@ Monotone deque of positions for sliding maxima.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `window_max` | 143.0 µs | 144.7 µs | **118.2 µs** |
+| `window_max` | 159.6 µs | 162.0 µs | **125.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Data Structures**.
 
 ## Run with the suite runner
 

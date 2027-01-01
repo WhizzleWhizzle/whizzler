@@ -299,11 +299,11 @@ Whizzler isn't just faster at compiling and testing—its native optimizer also 
 | **[Paired 200 compute workloads](../bench/paired200/README.md)** (total median, 200/200 bit-identical, `6ca45154`) | 69.85 ms | 72.98 ms | **49.98 ms** | **189/200 faster than LLVM (−28.4%) · 196/200 faster than Blood (−31.5%)** |
 | **[Systems 100 everyday Rust](../bench/systems100/README.md)** (sum of medians, 900/900 checks, `6ca45154`) | 5.036 ms | — | **4.766 ms** | **75/100 wins (`1.057×`, 5.36% saved, `1.144×` geomean, 60 5-of-5 sweeps)** |
 | **[180-frame 4,096× Mandelbrot zoom](../bench/mandelbrot/README.md)** (single-threaded, 180/180 checksums) | 4.96 s | 4.92 s | **1.32 s** | **3.76× faster than LLVM · 3.74× faster than Blood** |
-| **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro, `00193707`) | 485.4 ms | — | **147.7 ms** | **3.29× faster than LLVM · 3.02× vs `clang -O3`** (bit-identical SHA-256) |
-| **Track B BFS Maze** (250k solves, Apple M4 `00193707` / Linux x86-64) | 108.4 ms | — | **56.5 ms / 75.7 ms** | **1.92× ARM64 · 2.38×–3.04× x86-64** |
-| **Native SIMD suite ([`bench/assembly`](../bench/assembly/README.md))** (7 vector kernels, 30,312 checks) | baseline | — | **4.1×–27.9×** (ARM64) | **12/12 paired wins**, compiles **1.35×–1.44×** faster |
-| **Cold release build (`helix`, 358 crates)** | 42.56 s | — | **29.11 s** | **1.46× faster** (−59% CPU, −45% RAM, 0 fallbacks) |
-| **Fresh git worktree (`omp-diff` / `ripgrep`)** | 1.45 s / 3.69 s | — | **0.20 s / 0.64 s** | **5.77×–7.27× faster** (−78% disk via shared depot) |
+| **Track B Levenshtein** (7,656 word pairs, Apple M4 Pro) | 489.43 ms | — | **149.18 ms** | **3.28× faster than LLVM** (bit-identical output, 0 fallbacks) |
+| **Track B BFS Maze** (250k solves, Apple M4 Pro) | 109.57 ms | — | **57.31 ms** | **1.91× faster than LLVM** (matching traces, 0 fallbacks) |
+| **Native SIMD suite ([`bench/assembly`](../bench/assembly/README.md))** (7 vector kernels, 30,312 checks) | baseline | — | **1.3×–29.0×** (ARM64) | **12/12 paired wins**, compiles **1.36×** faster on ARM64 (**1.44×** Windows) |
+| **Cold release build (`helix`, 358 crates)** | — | — | **32.95 s** | **0 LLVM fallbacks** (Apple M4 Pro) |
+| **Fresh git worktree (`omp-diff` / `ripgrep`)** | — | — | **0.054 s / 0.024 s** | **10/10 worktree checks PASS**, 0 LLVM fallbacks |
 
 ### 3. How to Run Every Benchmark Yourself
 

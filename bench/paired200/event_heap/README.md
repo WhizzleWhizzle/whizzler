@@ -6,9 +6,9 @@ Periodic events. Reschedule the earliest item and restore heap order.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `event_heap` | 173.2 µs | 172.5 µs | **162.0 µs** |
+| `event_heap` | **174.3 µs** | 184.1 µs | 190.0 µs |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Data Structures**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ Online structures. Feed the query answers into the result as they are produced.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `fenwick` | 205.1 µs | 203.6 µs | **187.0 µs** |
+| `fenwick` | 220.1 µs | 220.8 µs | **202.3 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Data Structures**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Data Structures**.
 
 ## Run with the suite runner
 

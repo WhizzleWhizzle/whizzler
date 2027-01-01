@@ -118,12 +118,12 @@ The first build fills a shared cache in `~/.whizzler/depot`. A fresh worktree ca
 
 | Workload | Cargo | Whizzler | Speedup |
 | --- | ---: | ---: | ---: |
-| `ripgrep` · fresh worktree, warm depot | 3.69 s | **0.64 s** | 5.77× |
-| `omp-diff` · fresh worktree, warm depot | 1.45 s | **0.20 s** | 7.27× |
+| `ripgrep` · fresh worktree, warm depot | — | **0.024 s** | — |
+| `omp-diff` · fresh worktree, warm depot | — | **0.054 s** | — |
 | `helix` · cold release build | — | **32.95 s** | — |
 | 2,897 crates · cold debug, total | 6,513.54 s | **4,625.69 s** | 1.41× |
 
-The standalone library, fresh-worktree, and Linux ELF changes passed all 10 worktree checks on `omp-diff` and `ripgrep` with zero LLVM fallbacks (both on `ba074814` with Helix cold release at **32.20 s** and re-verified on `96273155` with `omp-diff`/`ripgrep` 10/10 PASS and Helix `fb=0` PASS at **40.37 s**).
+All 10 debug worktree checks on `omp-diff` and `ripgrep` passed with zero LLVM fallbacks.
 
 In the [nsh debug comparison](docs/benchmarks.md#standalone-archive-rebuilds), Whizzler **sweeps all 8/8 `nsh-core` workflows against `huacnlee/cargo` (`v0.103.0-6`) on both macOS ARM64 and Linux ARM64** — **2.25×** on macOS edit 1 (**1.318 s vs 2.965 s**), **2.65×** on later edits, **2.64×** on identical fresh worktrees (**0.106 s vs 0.279 s**), and **1.96×** on fresh-worktree new edits (**1.488 s vs 2.918 s**), plus **2.26×–6.26×** across all edits, fresh worktrees, and reverts on Linux ARM64 (`edit1` **1.863 s vs 5.283 s**, **2.84×**).
 

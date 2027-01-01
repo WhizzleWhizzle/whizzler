@@ -6,9 +6,9 @@ Closest pair under squared Euclidean distance, retaining the first tie.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `closest_pair` | 65.3 µs | 99.7 µs | **47.6 µs** |
+| `closest_pair` | **50.1 µs** | 109.4 µs | 51.1 µs |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Computational Geometry**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Computational Geometry**.
 
 ## Run with the suite runner
 

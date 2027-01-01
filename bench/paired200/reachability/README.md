@@ -6,9 +6,9 @@ Packed transitive closure with 32 vertices per word.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `reachability` | 82.4 µs | 56.2 µs | **46.2 µs** |
+| `reachability` | 92.8 µs | 61.6 µs | **54.4 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Networks**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Networks**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ Online top-five selection and majority vote for each query.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `k_neighbors` | 57.8 µs | 81.3 µs | **49.4 µs** |
+| `k_neighbors` | **61.7 µs** | 84.1 µs | 64.4 µs |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Machine Learning**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Machine Learning**.
 
 ## Run with the suite runner
 

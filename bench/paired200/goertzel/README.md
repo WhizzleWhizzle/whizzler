@@ -6,9 +6,9 @@ Goertzel power for 48 equally spaced bins.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `goertzel` | 378.3 µs | 365.0 µs | **354.2 µs** |
+| `goertzel` | **398.8 µs** | 407.8 µs | 401.2 µs |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Signal Processing**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Signal Processing**.
 
 ## Run with the suite runner
 

@@ -6,9 +6,9 @@ Peak envelope follower with separate attack and release rates.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `compressor` | 159.2 µs | 110.4 µs | **76.1 µs** |
+| `compressor` | 182.0 µs | 136.1 µs | **89.8 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Signal Processing**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Signal Processing**.
 
 ## Run with the suite runner
 

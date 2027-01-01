@@ -6,9 +6,9 @@ Johnson's rule for a two-machine flow shop.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `flow_shop` | 289.6 µs | 293.8 µs | **254.6 µs** |
+| `flow_shop` | 299.9 µs | 300.0 µs | **245.2 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Planning & Scheduling**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Planning & Scheduling**.
 
 ## Run with the suite runner
 

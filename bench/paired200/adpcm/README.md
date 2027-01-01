@@ -6,9 +6,9 @@ Four-bit adaptive differential PCM with a saturating predictor.
 
 | Name | Rust time | Blood time | Whizzler time |
 | --- | ---: | ---: | ---: |
-| `adpcm` | 162.9 µs | 190.0 µs | **143.9 µs** |
+| `adpcm` | 175.7 µs | 203.1 µs | **151.8 µs** |
 
-Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.23 --release --opt 3`, Whizzler `v1.0.6` preview). Category: **Signal Processing**.
+Single-threaded median time per call on Apple M4 Pro (`rustc 1.101.0 -Copt-level=3`, Blood `0.0.20 --release --opt 3`, Whizzler `6ca45154`, 2027-01-01). Category: **Signal Processing**.
 
 ## Run with the suite runner
 

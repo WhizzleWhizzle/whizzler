@@ -66,20 +66,6 @@ Every counter summary produced by `hw_metrics.summarize_hw_samples` emits the sa
 
 ---
 
-## Verified Measurements (Apple M4 Pro & Colima Linux x86-64)
-
-Measured with zero LLVM fallbacks (`WHIZZLER_STRICT=1`) and bit-identical output/trace parity on Apple M4 Pro (macOS 27.2.1, Rust `1.101.0`) and Colima Docker (`29.5.2`, `debian:bookworm-slim`):
-
-| Suite / Workload | Platform | Stock LLVM | Whizzler v2 | Instruction Delta |
-|---|---|---|---:|---:|
-| `runtime_arena` · `bfs_maze` (250k solves) | macOS ARM64 | `122.14 ms` · `2.82B` insns · `486.9M` cyc · `5.79` IPC · `2.0 MB` RSS | `60.80 ms` · **`1.23B` insns** · `246.6M` cyc · `4.98` IPC · `1.9 MB` RSS | **-56.4%** |
-| `runtime_arena` · `bfs_maze` (250k solves) | Colima Linux `x86_64` | `995.89 ms` · `insns=-` · `6.2 MB` RSS (`linux_docker_wait4`) | `260.80 ms` · `insns=-` · `6.2 MB` RSS (`linux_docker_wait4`) | *(PMU restricted in VM)* |
-| `assembly` · `wz_find` (per 64 KiB call) | macOS ARM64 (in-process) | `17.54 µs` · `393.3K` insns · `65.9K` cyc · `5.97` IPC · `1.8 MB` RSS | `0.62 µs` · **`17.5K` insns** · `2.4K` cyc · `7.38` IPC · `1.8 MB` RSS | **-95.6%** |
-| `assembly` · `wz_sum` (per 64 KiB call) | macOS ARM64 (in-process) | `3.29 µs` · `57.4K` insns · `12.3K` cyc · `4.66` IPC · `1.9 MB` RSS | `0.80 µs` · **`10.3K` insns** · `3.0K` cyc · `3.43` IPC · `1.9 MB` RSS | **-82.1%** |
-| `systems100` · `json_typed` (workload only) | macOS ARM64 (in-process) | `80.29 µs` · `1.30M` insns · `338.4K` cyc · `3.84` IPC · `3.2 MB` RSS | `81.29 µs` · `1.30M` insns · `334.5K` cyc · `3.88` IPC · `3.4 MB` RSS | -0.1% |
-
----
-
 ## How to Run
 
 ```bash
