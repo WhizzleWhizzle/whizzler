@@ -57,19 +57,19 @@ Whizzler now **sweeps all 8/8 `nsh-core` workflows on both macOS ARM64 (5 altern
 
 ### Diverse `nsh-cli` edits (macOS ARM64 & Linux ARM64)
 
-Across 3 runs of 7 diverse edit types on `nsh-cli` (live `nsh` binary output verified on every step, 27/27 checks per platform, **zero fallbacks** on either OS), Whizzler **sweeps all 9/9 workflows on both macOS ARM64 (1.08×–18.91×, including cold build at 63.22 s [min 54.44 s] vs 68.05 s, `main_new_call` at 1.61 s vs 3.55 s, and `core_for_cli` at 1.67 s vs 16.66 s)** and **Linux ARM64 (1.20×–23.08×, including 7.55×–23.08× across all 7 edit types to the 530 MB ELF64 PIE binary)**.
+Across 3 interleaved idle-host pairs of 7 diverse edit types on `nsh-cli` (live `nsh` binary output verified on every step, 27/27 checks per tool per platform, **zero fallbacks** on either OS, **0.0 MiB swapouts** across all 6 macOS passes), Whizzler **sweeps all 9/9 workflows on both macOS ARM64 (1.20×–16.51×, including cold build at 58.77 s [min 56.44 s] vs 70.24 s, 2.55×–10.86× across all 7 edit types, `main_new_call` at 1.31 s vs 3.74 s, and `core_for_cli` at 1.50 s vs 16.25 s)** and **Linux ARM64 (1.20×–23.08×, including 7.55×–23.08× across all 7 edit types to the 530 MB ELF64 PIE binary)**.
 
 | `nsh-cli` workflow | macOS Whizzler (s) | macOS huacnlee (s) | macOS H/W | Linux ARM64 Whizzler (s) | Linux ARM64 huacnlee (s) | Linux H/W |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cold build | **63.2191** | 68.0539 | **1.08×** | **167.9589** | 200.8393 | **1.20×** |
-| No changes | **0.0630** | 1.1913 | **18.91×** | **0.2554** | 2.4053 | **9.42×** |
-| `plat_literal` (first edit, 1 root) | **2.6032** | 2.8901 | **1.11×** | **7.2931** | 55.0501 | **7.55×** |
-| `plat_logic` (branching + format, 1 root) | **0.9193** | 3.4479 | **3.75×** | **3.7446** | 42.8617 | **11.45×** |
-| `main_logic` (closure reshaping, 2 roots) | **1.1152** | 3.4437 | **3.09×** | **4.9070** | 65.8233 | **13.41×** |
-| `ui_submod` (submodule + caller, 3 roots) | **1.0492** | 2.8572 | **2.72×** | **2.4960** | 57.5985 | **23.08×** |
-| `main_new_call` (new dead-stripped cross-crate call) | **1.6050** | 3.5539 | **2.21×** | **5.6994** | 62.8773 | **11.03×** |
-| `main_followup` (follow-up edit, 1 root) | **1.3675** | 2.8875 | **2.11×** | **2.9510** | 60.1627 | **20.39×** |
-| `core_for_cli` (cross-crate `nsh-core` edit -> `nsh`) | **1.6733** | 16.6578 | **9.96×** | **3.8529** | 79.0317 | **20.51×** |
+| Cold build | **58.7668** | 70.2361 | **1.20×** | **167.9589** | 200.8393 | **1.20×** |
+| No changes | **0.0581** | 0.9593 | **16.51×** | **0.2554** | 2.4053 | **9.42×** |
+| `plat_literal` (first edit, 1 root) | **1.1775** | 3.0633 | **2.60×** | **7.2931** | 55.0501 | **7.55×** |
+| `plat_logic` (branching + format, 1 root) | **0.8658** | 3.6594 | **4.23×** | **3.7446** | 42.8617 | **11.45×** |
+| `main_logic` (closure reshaping, 2 roots) | **1.1443** | 3.6444 | **3.18×** | **4.9070** | 65.8233 | **13.41×** |
+| `ui_submod` (submodule + caller, 3 roots) | **1.0936** | 3.2296 | **2.95×** | **2.4960** | 57.5985 | **23.08×** |
+| `main_new_call` (new dead-stripped cross-crate call) | **1.3090** | 3.7446 | **2.86×** | **5.6994** | 62.8773 | **11.03×** |
+| `main_followup` (follow-up edit, 1 root) | **1.2009** | 3.0566 | **2.55×** | **2.9510** | 60.1627 | **20.39×** |
+| `core_for_cli` (cross-crate `nsh-core` edit -> `nsh`) | **1.4956** | 16.2464 | **10.86×** | **3.8529** | 79.0317 | **20.51×** |
 
 macOS runs used an Apple M4 Pro (`14` jobs, `RUSTFLAGS=-Zthreads=3`, `CARGO_PROFILE_DEV_DEBUG=1`, Rust `1.101.0`, SDK `26.5`); Linux runs used native `aarch64-unknown-linux-gnu` in a 6-CPU Colima container (`ext4`, `6` jobs, same `RUSTFLAGS`/`DEBUG`/Rust `1.101.0`). Both tools built `nsh` at `6286a6c2f` against `huacnlee/cargo` `v0.103.0-6` (`50f80389b`) with fresh per-run caches and preloaded offline crates. Every `nsh-core` archive was verified by an independent stock-`rustc` consumer outside the timer; every Whizzler `fresh` archive matched `edit3` byte-for-byte and every `revert` matched `cold` byte-for-byte. Raw arrays for all series (including preliminary macOS `archive_only`, `parallel_return_types`, and `parallel_owners_and_return_types`) live in [the raw data](../bench/baselines.json) under `macos_arm64.nsh_debug` and `linux_arm64.nsh_debug`.
 

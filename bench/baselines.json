@@ -111,17 +111,17 @@
           "rustc_threads": 3,
           "dev_debug": 1,
           "order": ["cold", "noop", "plat_literal", "plat_logic", "main_logic", "ui_submod", "main_new_call", "main_followup", "core_for_cli"],
-          "run_order": ["cli11-w1","cli11-w2","cli11-w3","vs","cli6-h1","cli6-h2","cli6-h3"],
-          "note": "cli11-w1..3 run default <=50% available RAM Zygote budgeting, dev-tier opt-level=3 pool routing, macOS VM-pressure seat accounting, and single-pass batch on-demand .rlib pulling (9/9 clean sweep, 0/21 edit fallbacks, 27/27 live nsh checks passed; cli11-w1 cold hit 54.44s and plat_literal 1.08s).",
+          "run_order": ["cli12-w1","cli12-h1","cli12-h2","cli12-w2","cli12-w3","cli12-h3"],
+          "note": "Interleaved idle-host 3-pair macOS ARM64 run (cli12-w1..3 vs cli12-h1..3; Whizzler default <=50% available RAM Zygote budgeting, dev-tier opt-level=3 pool routing, macOS VM-pressure seat accounting, and single-pass batch on-demand .rlib pulling; 9/9 clean sweep at 1.20x-16.51x, 0/21 edit fallbacks, 54/54 live nsh checks passed, 0.0 MiB swapouts across all 6 passes).",
           "whizzler_s": [
-            [54.4428, 0.0548, 1.0762, 0.8659, 1.1152, 1.0278, 1.3232, 1.2445, 1.4532],
-            [63.2191, 0.1501, 2.6035, 0.9193, 0.9801, 1.0492, 1.6050, 1.3675, 1.6733],
-            [90.4356, 0.0630, 2.6032, 2.1706, 2.6125, 2.0402, 1.9051, 1.5694, 2.2003]
+            [58.7668, 0.0581, 1.1775, 0.8442, 1.1443, 1.0936, 1.2952, 1.2009, 1.4956],
+            [61.3660, 0.0938, 1.4352, 1.0910, 1.4115, 1.1688, 1.4042, 1.2912, 1.6523],
+            [56.4448, 0.0522, 1.1321, 0.8658, 1.0796, 1.0684, 1.3090, 1.1904, 1.4919]
           ],
           "huacnlee_s": [
-            [68.0539, 1.1913, 2.8700, 3.4134, 3.4310, 2.8572, 3.5539, 2.8875, 15.7709],
-            [72.4319, 1.1807, 2.8901, 3.4479, 3.4437, 2.8251, 3.5405, 2.8778, 17.1968],
-            [67.6140, 1.2060, 3.1131, 3.5350, 3.5650, 2.9748, 3.7507, 3.0686, 16.6578]
+            [70.0363, 0.9117, 3.4317, 3.6594, 3.6444, 3.2296, 3.8431, 3.1041, 17.4990],
+            [70.2361, 0.9593, 3.0633, 3.9599, 3.6010, 3.2575, 3.7446, 2.8932, 16.2464],
+            [73.1426, 1.2493, 3.0063, 3.6162, 3.7274, 3.0906, 3.6262, 3.0566, 16.0025]
           ]
         },
         "matched": {
