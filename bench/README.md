@@ -61,12 +61,44 @@ Across 7 diverse [`nsh-cli` edit types](../docs/benchmarks.md#diverse-nsh-cli-ed
 
 - **[`fast_dev_loop.py`](fast_dev_loop.py)** — Public-repo fast testing, warm `check`, lock-free target slots, dev `.rmeta` early cutoff, and `whizzler budget` benchmark (`casey/just` `1.40.0`, `sharkdp/bat` `v0.27.0`, `BurntSushi/ripgrep` `14.1.1`, plus a 3-crate workspace) under `WHIZZLER_STRICT=1`. Run with `python3 bench/fast_dev_loop.py`.
 - **[`multi_tool.py`](multi_tool.py)** — Track A cold debug/release and worktree scaling (`omp-diff`, `ripgrep`, `just`, `helix`).
+- **[`ripgrep_brr.py`](ripgrep_brr.py)** compares Cargo, Whizzler and optionally rustc-brr on [clean and edited ripgrep executables](#ripgrep-executable-rebuilds).
 - **[`crates.py`](crates.py)** — Flagship crate build, binary size, replay, and runtime suite (`ripgrep`, `just`, `bat`, `serde_json`).
 - **[`bevy.py`](bevy.py)** — Bevy `3d_scene` cold debug, incremental edit, replay, and binary size harness.
 - **[`edit_paths.py`](edit_paths.py)** — Paired warm-edit latency comparisons.
 - **[`live_reload.py`](live_reload.py)** — In-process hot-reload latency and state preservation checks against [`workloads/`](workloads/).
 - **[`large.py`](large.py)** & **[`lto_reachability.py`](lto_reachability.py)** — Locked release build and LTO reachability benchmarks.
 - **[`baselines.json`](baselines.json)**, **[`build_report.py`](build_report.py)**, **[`generate_readme_charts.py`](generate_readme_charts.py)** & **[`report/`](report/)** — Checked-in baselines and report/chart generators (all ephemeral run outputs go to git-ignored `bench/out/`).
+
+### Ripgrep executable rebuilds
+
+On [Linux ARM64](../docs/benchmarks.md#ripgrep-executable-rebuilds), Whizzler won 29 of 30 edits against BRR. The median `main.rs` edit took 0.195 s with Whizzler and 0.345 s with BRR after three library edits. Directly after a clean build, it took 0.152 s and 0.394 s, respectively. BRR won eight of 12 clean builds.
+
+On [native macOS](../docs/benchmarks.md#native-macos-arm64-with-cargo-and-whizzler), median clean builds took 2.027 s with Whizzler and 4.714 s with Cargo. The executable edit took 0.175 s and 0.512 s, respectively. Other work shared the Mac during both comparisons.
+
+Run `python3 bench/ripgrep_brr.py --trials 6` on macOS or Linux after [building the release kit](../README.md#build-from-source). Use `--build-root` to select a different built Whizzler checkout. The benchmark uses the [BRR edit sites](https://github.com/eisbaw/rustc-brr/blob/269823b4e88cb1e26860574392698353fa1a9cdb/candidates/suite/bench.py#L27-L28) in Track A’s pinned ripgrep 16.0.0.
+
+For a three-way Linux run, install mold and point `--brr` at the [optimized BRR launcher](https://github.com/eisbaw/rustc-brr/tree/269823b4e88cb1e26860574392698353fa1a9cdb/candidates/rustc-brr#build-and-use). This runs BRR with its own patched compiler and Cargo. The default two-tool run uses the same pinned upstream Rust for Cargo and Whizzler.
+
+```sh
+python3 bench/ripgrep_brr.py --brr /path/to/kit/brr --trials 6 --jobs 8 --out bench/out/ripgrep_brr_linux_arm64.json
+python3 bench/ripgrep_brr.py --brr /path/to/kit/brr --trials 6 --jobs 8 --executable-only --out bench/out/ripgrep_brr_linux_arm64_executable_only.json
+```
+
+Each trial starts with separate pristine trees, isolated Cargo homes, empty targets and a fresh private Whizzler kit and depot. All tools use the same job count (`--jobs` defaults to logical CPUs), offline dependencies, lockfile and `build -p ripgrep --bin rg` arguments. Six trials cover all six orders for three tools or alternate the two-tool order. The timer covers the build command, excluding setup, edits and validation.
+
+With `--brr`, all three tools request `CARGO_PROFILE_DEV_DEBUG=line-tables-only` to match BRR's default. The two-tool run keeps Cargo's profile defaults. The first command measures the full sequence below. The second uses fresh trials and measures only `clean` and `executable_first`, applying the identical `run` edit without changing the library.
+
+| Sample | Change since the previous build |
+| --- | --- |
+| `clean` | Build the unmodified executable from an empty target. |
+| `library_first` | Insert a unique `black_box` string in `ignore::WalkBuilder::build`. |
+| `library_body` | Change just the marker, preserving file size and line positions. |
+| `library_lines` | Change the marker and add a blank line. |
+| `executable_body` | Edit `rg`'s `run` function, keeping the library unchanged. |
+
+Every build must pass `rg --version` and a single-threaded search. The executable must contain every current marker, including the library marker after the final edit. A missing marker, failed build or Whizzler LLVM fallback invalidates the run. Raw samples, compiler versions, per-scenario medians in seconds and speedups against Cargo go to `bench/out/ripgrep_brr.json` or `--out PATH`.
+
+The three-tool report also includes `brr_vs_whizzler`, Whizzler's median divided by BRR's. A value above one means BRR finished faster.
 
 ### Native save-to-use latency
 

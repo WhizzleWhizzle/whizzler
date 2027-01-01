@@ -116,6 +116,10 @@ whizzler test --workspace --all-tests  # Full workspace, with scoping disabled
 
 ### Builds and worktrees
 
+**Ripgrep on Linux ARM64.** Whizzler finished [29 of 30 edits](docs/benchmarks.md#ripgrep-executable-rebuilds) faster than BRR. BRR won eight of 12 clean builds. A clean build followed by four edits took a median **3.754 s** with Whizzler, 4.676 s with BRR and 8.759 s with Cargo. All 126 reported builds passed validation.
+
+**Ripgrep on native macOS.** In [six paired trials](docs/benchmarks.md#native-macos-arm64-with-cargo-and-whizzler), Whizzler built clean in 2.027 s and Cargo in 4.714 s. A same-line library edit took 0.176 s and 0.716 s, respectively. All 60 reported builds passed validation. Other work shared the Mac during both comparisons.
+
 The first build fills a shared cache in `~/.whizzler/depot`. A fresh worktree can reuse matching artifacts even with an empty `target/`. A cold build starts without those artifacts. These Apple M4 Pro results come from separate worktree and cold-build runs.
 
 | Workload | Cargo | Whizzler | Speedup |
@@ -159,6 +163,7 @@ Start in the repository root with Python 3.10+ and the [preview toolchain](#buil
 
 ```sh
 python3 bench/fast_dev_loop.py --only workspace,just,ripgrep --trials 5
+python3 bench/ripgrep_brr.py --trials 6
 python3 bench/multi_tool.py --repos omp-diff,ripgrep,just,helix --tools cargo,whizzler
 python3 bench/paired200 --engines llvm,whizzler --trials 6
 python3 bench/systems100 --seed 101 202 303 404 505 --repeat 5 --trials 5

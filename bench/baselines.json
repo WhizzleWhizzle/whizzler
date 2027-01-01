@@ -49,6 +49,48 @@
       "passed": 10,
       "llvm_fallbacks": 0
     },
+    "ripgrep_brr": {
+      "measured_at": "2027-01-02",
+      "whizzler": "1a4a600c",
+      "ripgrep": "16.0.0",
+      "ripgrep_commit": "669cb4c755db20b26c3af3d923c042ae224c7496",
+      "rustc": "1.101.0",
+      "machine": "Apple M4 Pro",
+      "jobs": 14,
+      "trials": 6,
+      "note": "Six paired trials on a shared host. Cargo ran first in odd trials. Arrays follow tool_order, with six samples in trial order. An additional Whizzler control ran adjacent to the measured kit in alternating order. Only the current kit is reported.",
+      "tool_order": ["cargo", "whizzler"],
+      "validated_builds": 60,
+      "llvm_fallbacks": 0,
+      "wall_s": {
+        "clean": [
+          [4.584890125, 4.052467167, 3.931514375, 5.271419459, 5.408598583, 4.8429015],
+          [1.963734708, 2.490690625, 2.284465792, 1.787133583, 2.089512791, 1.938140875]
+        ],
+        "library_first": [
+          [0.821260042, 0.942533959, 0.96319525, 0.741016958, 0.865791291, 0.966406291],
+          [0.178881209, 0.159240042, 0.178740542, 0.158920209, 0.21435, 0.178605958]
+        ],
+        "library_body": [
+          [0.628452459, 0.722491, 0.924964792, 0.664846458, 0.709573416, 0.743114375],
+          [0.163021625, 0.207125875, 0.176891125, 0.156467959, 0.174437625, 0.194549666]
+        ],
+        "library_lines": [
+          [0.884141042, 0.881576041, 0.804298333, 0.742163875, 1.001232625, 0.775547334],
+          [0.157488417, 0.180269208, 0.167356167, 0.15898225, 0.176823667, 0.181104625]
+        ],
+        "executable_body": [
+          [0.482129708, 0.505022625, 0.534848667, 0.6275225, 0.519156375, 0.47601825],
+          [0.216604292, 0.180365083, 0.178649208, 0.170767, 0.170479167, 0.163615583]
+        ]
+      },
+      "whizzler_sha256": {
+        "whizzler": "d312a48f91531f54f8a838b3a00132c970ca6bcd035f4e956121d02317cef0d4",
+        "librustc_codegen_whizzler_v2.dylib": "0c37a20af85f58c46765141d2fd6eeb87385f968cd68f3754871d422cb17990f",
+        "whizzlerd-v2": "546bd7a27a27d674c34b35c420e80f86ca9ce69e7996f66e33c903ae572b5322"
+      },
+      "validated_edits": 48
+    },
     "nsh_debug": {
       "measured_at": "2026-12-31",
       "whizzler": "f8262206",
@@ -500,6 +542,78 @@
         "whizzler/brr",
         "brr/whizzler"
       ]
+    },
+    "ripgrep_brr": {
+      "measured_at": "2027-01-02",
+      "whizzler": "1a4a600c",
+      "ripgrep": "16.0.0",
+      "ripgrep_commit": "669cb4c755db20b26c3af3d923c042ae224c7496",
+      "rustc": "1.101.0 (4fe83d837)",
+      "cargo": "1.101.0 (6b5fa4792)",
+      "brr": "269823b4e88cb1e26860574392698353fa1a9cdb",
+      "brr_rustc": "1.101.0-dev",
+      "brr_cargo": "1.101.0 (4f3fb2428)",
+      "brr_backend": "Cranelift, PGO for both rustc and backend, mold 2.30.0",
+      "machine": "Apple M4 Pro, Colima Linux-6.8.0-117-generic-aarch64-with-glibc2.39, 8 vCPUs, 13 GiB",
+      "jobs": 8,
+      "dev_debug": "line-tables-only",
+      "build_args": ["build", "--offline", "-j", "8", "--locked", "-p", "ripgrep", "--bin", "rg"],
+      "trials": 6,
+      "note": "Shared host, guest disk on internal storage. Each series covers all six tool orders. Arrays follow tool_order, with six samples in trial order. The executable_only control starts from independent clean targets. An additional Whizzler control ran adjacent to the measured kit in alternating order. Only the current kit is reported.",
+      "tool_order": ["cargo", "whizzler", "brr"],
+      "validated_builds": 90,
+      "validated_edits": 72,
+      "llvm_fallbacks": 0,
+      "wall_s": {
+        "clean": [
+          [4.03149113, 4.162171273, 4.265078316, 4.476937006, 4.631853624, 3.883766083],
+          [3.458413312, 2.941767871, 2.382207489, 2.954332516, 2.881624305, 2.169999832],
+          [2.745936443, 2.415520875, 3.6922862, 4.532230671, 3.683721904, 2.371538799]
+        ],
+        "library_first": [
+          [1.420484925, 1.308746443, 1.41015234, 1.013048814, 1.304703151, 0.921761713],
+          [0.221506769, 0.294246259, 0.310373918, 0.216713246, 0.23272154, 0.163230192],
+          [0.395973139, 0.564022495, 0.426053919, 0.40568827, 0.670423628, 0.381240672]
+        ],
+        "library_body": [
+          [0.995936627, 1.137521596, 1.120589723, 2.131366532, 1.091382436, 0.855749977],
+          [0.174975366, 0.207376102, 0.24967858, 0.190982007, 0.172635747, 0.148326517],
+          [0.206542878, 0.289067653, 0.209102688, 0.432021435, 0.292235216, 0.183975931]
+        ],
+        "library_lines": [
+          [1.034687534, 1.046894123, 1.661748495, 1.38882937, 1.069298063, 0.971097236],
+          [0.157547138, 0.176113967, 0.227521513, 0.356353679, 0.211800499, 0.150456917],
+          [0.34566751, 0.3548304, 0.621239517, 0.936403368, 0.365597172, 0.309746681]
+        ],
+        "executable_body": [
+          [0.793373999, 0.887379343, 1.159597621, 0.983618009, 0.878620595, 0.760454393],
+          [0.181400327, 0.225152878, 0.272239615, 0.207600908, 0.164772073, 0.15272054],
+          [0.309739434, 0.413917696, 0.365655886, 0.505065259, 0.325125246, 0.276202067]
+        ]
+      },
+      "executable_only": {
+        "trials": 6,
+        "validated_builds": 36,
+        "validated_edits": 18,
+        "llvm_fallbacks": 0,
+        "wall_s": {
+          "clean": [
+            [3.331289059, 3.435614815, 4.287208136, 4.938998905, 5.175679608, 4.642773654],
+            [1.929317888, 1.970653958, 2.896837542, 3.2539572, 2.231923619, 3.074612431],
+            [1.881359623, 1.658001062, 2.297903285, 2.643994841, 1.800927602, 3.030073091]
+          ],
+          "executable_first": [
+            [0.703401884, 0.858108153, 0.855368319, 1.014539503, 1.050543411, 1.034070607],
+            [0.107802276, 0.196390953, 0.175575212, 0.167676983, 0.136143265, 0.122204053],
+            [0.262800642, 0.58669815, 0.350246743, 0.539198568, 0.393836868, 0.394811146]
+          ]
+        }
+      },
+      "whizzler_sha256": {
+        "whizzler": "e2883c545a0f898eaaab7ab04b7c32bd44fb38e634ee65012de973587314f745",
+        "librustc_codegen_whizzler_v2.so": "220c91ced096ef0e7767c2b5bdd95c68ff7b5871d09b53b6c9ffb2621bfac56c",
+        "whizzlerd-v2": "2904af60667a0dddd33535b3fb4b313b2d55e4c7cee73c3b243cfca975fa5431"
+      }
     },
     "nsh_debug": {
       "measured_at": "2027-01-01",

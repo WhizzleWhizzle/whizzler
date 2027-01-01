@@ -29,8 +29,45 @@ Whizzler compiled the assembly suite in **46.13 ms** versus **62.79 ms** for LLV
 
 [Systems 100](../bench/systems100/README.md) · 4.613 ms for Whizzler versus 4.897 ms for LLVM (1.062× overall, 5.80% less time, 1.150× geometric mean). Whizzler won 78/100 workloads and swept all five seed groups on 66. All [900 checks](../bench/systems100/arm64-ts1968.csv) passed.
 
+[Ripgrep executable rebuilds](#ripgrep-executable-rebuilds) · [Track A worktree verification](#track-a-worktree-verification) · [nsh debug builds](#nsh-debug-builds) · [Top 3,000 Crates Benchmark](benchmarks-top3000.md) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)
 
-[Track A worktree verification](#track-a-worktree-verification) · [nsh debug builds](#nsh-debug-builds) · [Top 3,000 Crates Benchmark](benchmarks-top3000.md) · [Compilation speed](#compilation-speed) · [Binary sizes](#binary-sizes) · [Edits & replays](#edits--replays) · [Runtimes](#runtimes) · [Reproduce](#reproduce)
+## Ripgrep executable rebuilds
+
+### Linux ARM64 with Cargo, Whizzler and rustc-brr
+
+On 2027-01-02, **Whizzler finished 29 of 30 edits faster than BRR**. BRR won eight of 12 clean builds. Whizzler won four of six clean builds in the first series and none in the independent control. Other work shared the Apple M4 Pro, so the clean-build timings varied.
+
+| Build | Cargo | Whizzler | BRR | Faster of Whizzler and BRR |
+| --- | ---: | ---: | ---: | --- |
+| Clean target | 4.214 s | **2.912 s** | 3.215 s | Whizzler 1.10× |
+| First library edit | 1.307 s | **0.227 s** | 0.416 s | Whizzler 1.83× |
+| Same-line library edit | 1.106 s | **0.183 s** | 0.249 s | Whizzler 1.36× |
+| Library edit that shifts lines | 1.058 s | **0.194 s** | 0.360 s | Whizzler 1.86× |
+| Executable edit after library edits | 0.883 s | **0.195 s** | 0.345 s | Whizzler 1.78× |
+| Clean target in the independent control | 4.465 s | 2.564 s | **2.090 s** | BRR 1.23× |
+| Executable edit directly after clean | 0.936 s | **0.152 s** | 0.394 s | Whizzler 2.60× |
+
+The first five rows form one sequence. Adding those five build times within each trial and then taking the median gives **3.754 s for Whizzler**, 4.676 s for BRR and 8.759 s for Cargo. Whizzler finished first in five of six trials. The last two rows are an independent control with the same `main.rs` edit and no library changes. Separate traces confirmed that Whizzler patched the executable directly in both cases.
+
+The [harness](../bench/README.md#ripgrep-executable-rebuilds) used ripgrep 16.0.0 (`669cb4c7`) in one Linux ARM64 Colima guest on internal storage, eight virtual CPUs, 13 GiB of memory, eight jobs, locked offline dependencies and `CARGO_PROFILE_DEV_DEBUG=line-tables-only`. Cargo and Whizzler (`1a4a600c`) used Rust 1.101.0. [BRR `269823b4`](https://github.com/eisbaw/rustc-brr/tree/269823b4e88cb1e26860574392698353fa1a9cdb/candidates/rustc-brr) used its patched Cargo, profile-optimized rustc and Cranelift, and mold 2.30.0.
+
+Each row shows the median of six trials covering all six tool orders. Each trial used fresh targets and private tool state. Ratios use unrounded medians. On both platforms an additional Whizzler control ran immediately before or after the measured kit in alternating order. Only the current kit appears in the tables and validation counts.
+
+All 126 reported builds passed version and search checks. All 90 edited binaries contained the expected markers. Whizzler ran in strict mode with zero reported LLVM fallbacks. [Raw seconds](../bench/baselines.json) are under `linux_arm64.ripgrep_brr.wall_s` and `linux_arm64.ripgrep_brr.executable_only.wall_s`.
+
+### Native macOS ARM64 with Cargo and Whizzler
+
+On 2027-01-02 we ran six paired trials of [BRR-style edits](../bench/README.md#ripgrep-executable-rebuilds) on ripgrep 16.0.0 (`669cb4c7`) using Rust 1.101.0 and Whizzler `1a4a600c` on a 14-core Apple M4 Pro. Both tools built the debug `rg` executable offline with 14 jobs and the same locked dependencies. Speedup divides Cargo's median wall time by Whizzler's.
+
+| Build | Cargo | Whizzler | Speedup |
+| --- | ---: | ---: | ---: |
+| Clean target and empty depot | 4.714 s | 2.027 s | 2.33× |
+| First library edit | 0.904 s | 0.179 s | 5.06× |
+| Same-line library edit | 0.716 s | 0.176 s | 4.08× |
+| Library edit that shifts lines | 0.843 s | 0.172 s | 4.90× |
+| Executable edit after library edits | 0.512 s | 0.175 s | 2.93× |
+
+All 60 reported builds passed version and search checks. All 48 edited binaries contained the expected markers. Whizzler ran in strict mode with zero reported LLVM fallbacks. Other work shared the host. See [raw samples](../bench/baselines.json) under `macos_arm64.ripgrep_brr`. BRR supplied the workload design and was timed only on Linux.
 
 ## Track A worktree verification
 
