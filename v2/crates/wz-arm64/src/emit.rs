@@ -928,7 +928,7 @@ pub fn emit_function_with_opt_syms_and_scratch(
         );
         e.a.peephole_misc_cleanup();
         e.a.peephole_size_and_bool_cleanup();
-        e.a.peephole_extra();
+        e.a.peephole_extra_with_no_alias_sp(layout.no_alias_sp_range(l, alloc));
         e.a.peephole_adrp_add_ldst_and_cse(&mi.data_sym_aligns);
         if opt_level == OptLevel::Aggressive && !func_is_cold && !e.has_inline_asm {
             let max_lbl = (0..nb).filter(|&b| !skip_block[b]).map(|b| e.labels[b].index() as usize + 1).max().unwrap_or(0);

@@ -527,9 +527,13 @@ impl Assembler {
     /// flag fusion, redundant `and #1` / `tst #1` cleanup, and immediate add/offset combining)
     /// with a zero-allocation fast exit when no candidate matches.
     pub fn peephole_extra(&mut self) {
+        self.peephole_extra_with_no_alias_sp(0..0);
+    }
+
+    pub fn peephole_extra_with_no_alias_sp(&mut self, no_alias_sp: std::ops::Range<u64>) {
         self.peephole_range_and_cmp();
         self.peephole_ordering_and_sign();
-        self.peephole_sp_pair();
+        self.peephole_sp_pair_with_no_alias(no_alias_sp);
         let n = self.items.len();
         if n < 2 {
             return;

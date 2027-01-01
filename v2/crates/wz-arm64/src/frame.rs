@@ -191,6 +191,78 @@ impl FrameLayout {
         (self.obj_offsets[obj] as i64) - (self.locals_size as i64) - i64::from(self.csr_size)
     }
 
+    /// Returns a contiguous `[sp + start .. sp + end)` byte range of the local stack frame
+    /// that is provably non-address-taken (register-allocator spill slots plus any contiguous
+    /// non-escaping directly-accessed frame objects immediately above `spill_base`).
+    ///
+    /// Accesses inside this range cannot alias general-pointer (`rn != sp/x17/x29`) loads or
+    /// stores, allowing post-emit windowed `ldp`/`stp` pairing across them.
+    pub fn no_alias_sp_range(&self, l: &Lowered, alloc: &AllocOutput) -> std::ops::Range<u64> {
+        if l.is_naked || l.has_inline_asm {
+            return 0..0;
+        }
+        let start = self.spill_base;
+        let spill_end = start.saturating_add(u64::from(alloc.spill_slots.frame_size));
+        if l.frame_objs.is_empty() || (self.os == Os::Windows && !l.landing_pads.is_empty()) {
+            return start..spill_end;
+        }
+        let mut used = vec![false; l.frame_objs.len()];
+        let mut addr_taken = vec![false; l.frame_objs.len()];
+        for vi in &l.vcode.insts {
+            match vi.kind {
+                MKind::FrameAddr { obj, .. } => {
+                    if let Some(u) = used.get_mut(obj as usize) {
+                        *u = true;
+                    }
+                    if let Some(a) = addr_taken.get_mut(obj as usize) {
+                        *a = true;
+                    }
+                }
+                MKind::Mem {
+                    base: MBase::Frame(obj),
+                    volatile,
+                    ..
+                } => {
+                    if let Some(u) = used.get_mut(obj as usize) {
+                        *u = true;
+                    }
+                    if volatile
+                        && let Some(a) = addr_taken.get_mut(obj as usize)
+                    {
+                        *a = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(obj, _) in &l.vcode.remat_tables.frame {
+            if let Some(u) = used.get_mut(obj as usize) {
+                *u = true;
+            }
+            if let Some(a) = addr_taken.get_mut(obj as usize) {
+                *a = true;
+            }
+        }
+        if let Some(crate::vcode::VariadicInfo::LinuxAapcs64 { save_obj, .. }) = l.vcode.variadic
+            && let Some(u) = used.get_mut(save_obj as usize)
+        {
+            *u = true;
+            addr_taken[save_obj as usize] = true;
+        }
+        let mut min_escaped_off = self.locals_size;
+        for idx in 0..l.frame_objs.len() {
+            if used[idx] && !l.frame_objs[idx].scalable && addr_taken[idx] {
+                min_escaped_off = min_escaped_off.min(self.obj_offsets[idx]);
+            }
+        }
+        let end = if min_escaped_off < spill_end {
+            spill_end
+        } else {
+            min_escaped_off.min(self.locals_size)
+        };
+        start..end
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compute_inner(
         l: &Lowered,
@@ -227,16 +299,30 @@ impl FrameLayout {
         // Only allocate frame space for frame objects actually referenced by the lowered
         // VCode (IR stack slots promoted away by mem2reg leave zero references and need no space).
         let mut obj_used = vec![false; l.frame_objs.len()];
+        let mut obj_addr_taken = vec![l.has_inline_asm; l.frame_objs.len()];
         let mut obj_mem_weight = vec![0u32; l.frame_objs.len()];
         for vi in &l.vcode.insts {
             match vi.kind {
-                MKind::FrameAddr { obj, .. }
-                | MKind::Mem {
+                MKind::FrameAddr { obj, .. } => {
+                    if let Some(u) = obj_used.get_mut(obj as usize) {
+                        *u = true;
+                    }
+                    if let Some(a) = obj_addr_taken.get_mut(obj as usize) {
+                        *a = true;
+                    }
+                }
+                MKind::Mem {
                     base: MBase::Frame(obj),
+                    volatile,
                     ..
                 } => {
                     if let Some(u) = obj_used.get_mut(obj as usize) {
                         *u = true;
+                    }
+                    if volatile
+                        && let Some(a) = obj_addr_taken.get_mut(obj as usize)
+                    {
+                        *a = true;
                     }
                 }
                 _ => {}
@@ -270,11 +356,15 @@ impl FrameLayout {
             if let Some(u) = obj_used.get_mut(obj as usize) {
                 *u = true;
             }
+            if let Some(a) = obj_addr_taken.get_mut(obj as usize) {
+                *a = true;
+            }
         }
         if let Some(crate::vcode::VariadicInfo::LinuxAapcs64 { save_obj, .. }) = l.vcode.variadic
             && let Some(u) = obj_used.get_mut(save_obj as usize)
         {
             *u = true;
+            obj_addr_taken[save_obj as usize] = true;
         }
         let win_varargs_home_size = if matches!(
             l.vcode.variadic,
@@ -285,8 +375,13 @@ impl FrameLayout {
             0
         };
         if let Some(extra) = force_used_objs {
-            for (dst, &src) in obj_used.iter_mut().zip(extra.iter()) {
+            for ((dst, escaped), &src) in obj_used
+                .iter_mut()
+                .zip(obj_addr_taken.iter_mut())
+                .zip(extra.iter())
+            {
                 *dst |= src;
+                *escaped |= src;
             }
         }
 
@@ -327,27 +422,32 @@ impl FrameLayout {
             };
             if no_realign { a.min(16) } else { a }
         };
-        // Keep directly `sp`-accessed small/medium objects (hot-loop first) before large
-        // buffers and address-only slots so `ldr`/`str` bursts stay <= 504 B, while keeping
-        // descending-alignment packing inside each tier to avoid padding waste.
+        // Keep non-escaping directly `sp`-accessed small/medium objects immediately above
+        // `spill_base` so `no_alias_sp_range()` covers both spills and non-escaping locals,
+        // while keeping descending-alignment packing inside each tier.
         let obj_tier = |idx: usize| -> u8 {
             let sz = l.frame_objs[idx].size;
             let w = obj_mem_weight[idx];
-            if w >= 16 && sz <= 128 {
+            let escaped = obj_addr_taken[idx];
+            if !escaped && w >= 16 && sz <= 128 {
                 0
-            } else if w > 0 && sz <= 128 {
+            } else if !escaped && w > 0 && sz <= 128 {
                 1
-            } else if w == 0 && sz <= 64 {
+            } else if w >= 16 && sz <= 128 {
                 2
-            } else if w > 0 {
+            } else if w > 0 && sz <= 128 {
                 3
-            } else {
+            } else if w == 0 && sz <= 64 {
                 4
+            } else if w > 0 {
+                5
+            } else {
+                6
             }
         };
         used_indices.sort_unstable_by_key(|&idx| {
             let tier = obj_tier(idx);
-            let size_order = if tier >= 3 { l.frame_objs[idx].size } else { 0 };
+            let size_order = if tier >= 5 { l.frame_objs[idx].size } else { 0 };
             (tier, size_order, Reverse(eff_align(idx)), idx)
         });
         for idx in used_indices {
@@ -1201,5 +1301,10 @@ mod tests {
         assert_eq!(layout.obj_offsets[0], 112, "1024B addr-only buffer must sit last");
         assert!(layout.obj_offsets[2] <= 504 && layout.obj_offsets[1] <= 504);
         assert_eq!(layout.locals_size, 1136);
+        assert_eq!(
+            layout.no_alias_sp_range(&lowered, &alloc),
+            0..112,
+            "no_alias_sp_range must cover spills (0..16) + non-escaping locals (16..112) and stop before addr-taken obj 0 (112)"
+        );
     }
 }

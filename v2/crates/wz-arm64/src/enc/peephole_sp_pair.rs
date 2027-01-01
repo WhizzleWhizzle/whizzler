@@ -23,6 +23,8 @@
 //! loads that overlap a recent narrower or misaligned stack store) and never crosses
 //! `PinnedWord`, label bindings, calls, or control-flow boundaries.
 
+use std::ops::Range;
+
 use super::asm::{
     Assembler, BranchKind, Item, PoolDst, RET_WORD, RegEffect, is_brk_word, is_udf_word,
     word_gpr_effect,
@@ -531,6 +533,9 @@ struct WordEff {
     writes_mem: bool,
     /// Exact `[sp, #off .. off + sz)` range when memory access is strictly `sp`-relative.
     sp_mem: Option<(i32, i32)>,
+    /// True when a non-`sp` memory op uses `x17` (scratch base) or `x29` (frame pointer),
+    /// which may address stack slots inside `no_alias_sp`.
+    maybe_stack_base: bool,
     unknown: bool,
 }
 
@@ -544,8 +549,19 @@ impl WordEff {
         reads_mem: false,
         writes_mem: false,
         sp_mem: None,
+        maybe_stack_base: false,
         unknown: true,
     };
+}
+
+#[inline]
+fn is_no_alias_sp(off: i32, step: i32, no_alias_sp: &Range<u64>) -> bool {
+    if off < 0 || no_alias_sp.is_empty() {
+        return false;
+    }
+    let lo = off as u64;
+    let hi = lo.saturating_add(step as u64);
+    lo >= no_alias_sp.start && hi <= no_alias_sp.end
 }
 
 #[inline]
@@ -720,6 +736,8 @@ fn classify_word_effect(w: u32) -> WordEff {
         }
         if rn == 31 {
             e.sp_mem = Some((off, sz));
+        } else if rn == X17 || rn == 29 {
+            e.maybe_stack_base = true;
         }
         return e;
     }
@@ -754,6 +772,8 @@ fn classify_word_effect(w: u32) -> WordEff {
         }
         if rn == 31 {
             e.sp_mem = Some((imm9, sz));
+        } else if rn == X17 || rn == 29 {
+            e.maybe_stack_base = true;
         }
         return e;
     }
@@ -787,6 +807,8 @@ fn classify_word_effect(w: u32) -> WordEff {
         }
         if rn == 31 {
             e.sp_mem = Some((imm7 * step, step * 2));
+        } else if rn == X17 || rn == 29 {
+            e.maybe_stack_base = true;
         }
         return e;
     }
@@ -796,7 +818,15 @@ fn classify_word_effect(w: u32) -> WordEff {
 /// Returns `true` iff a `[sp, #off .. off + step)` load/store on `rt` can safely move
 /// across an intervening instruction summarized by `mid`.
 #[inline]
-fn can_move_sp_across(is_load: bool, is_fp: bool, rt: u8, off: i32, step: i32, mid: WordEff) -> bool {
+fn can_move_sp_across(
+    is_load: bool,
+    is_fp: bool,
+    rt: u8,
+    off: i32,
+    step: i32,
+    mid: WordEff,
+    no_alias_sp: &Range<u64>,
+) -> bool {
     if mid.unknown || mid.writes_sp {
         return false;
     }
@@ -813,7 +843,7 @@ fn can_move_sp_across(is_load: bool, is_fp: bool, rt: u8, off: i32, step: i32, m
             if let Some((mo, msz)) = mid.sp_mem {
                 return mo.saturating_add(msz) <= off || off.saturating_add(step) <= mo;
             }
-            return false;
+            return !mid.maybe_stack_base && is_no_alias_sp(off, step, no_alias_sp);
         }
         true
     } else {
@@ -829,7 +859,7 @@ fn can_move_sp_across(is_load: bool, is_fp: bool, rt: u8, off: i32, step: i32, m
             if let Some((mo, msz)) = mid.sp_mem {
                 return mo.saturating_add(msz) <= off || off.saturating_add(step) <= mo;
             }
-            return false;
+            return !mid.maybe_stack_base && is_no_alias_sp(off, step, no_alias_sp);
         }
         true
     }
@@ -842,8 +872,15 @@ impl Assembler {
     ///
     /// Zero-allocation fast exit when neither phase has a candidate.
     pub fn peephole_sp_pair(&mut self) {
+        self.peephole_sp_pair_with_no_alias(0..0);
+    }
+
+    /// Runs [`Self::peephole_sp_pair`] with an optional provably non-address-taken `[sp]`
+    /// byte range (`no_alias_sp`) whose slots cannot alias general-pointer (`rn != sp/x17/x29`)
+    /// loads or stores.
+    pub fn peephole_sp_pair_with_no_alias(&mut self, no_alias_sp: Range<u64>) {
         self.peephole_sp_pair_bursts();
-        self.peephole_sp_pair_windowed();
+        self.peephole_sp_pair_windowed(&no_alias_sp);
     }
 
     fn peephole_sp_pair_bursts(&mut self) {
@@ -1087,7 +1124,7 @@ impl Assembler {
     /// independent instructions (including materialized regalloc moves/remats, pure ALU,
     /// disjoint `[sp]` loads/stores/pairs, and general loads across stack loads) by either
     /// hoisting the second access or sinking the first.
-    fn peephole_sp_pair_windowed(&mut self) {
+    fn peephole_sp_pair_windowed(&mut self, no_alias_sp: &Range<u64>) {
         const MAX_GAP: usize = 3;
         let n = self.items.len();
         if n < 2 {
@@ -1189,11 +1226,11 @@ impl Assembler {
                         None
                     };
                     if let Some((rn, disp, uses_x17)) = addr_choice {
-                        let can_hoist = mid_effs[..live_gap]
-                            .iter()
-                            .all(|&m| can_move_sp_across(is_load, is_fp, rt2, o2, step, m));
+                        let can_hoist = mid_effs[..live_gap].iter().all(|&m| {
+                            can_move_sp_across(is_load, is_fp, rt2, o2, step, m, no_alias_sp)
+                        });
                         let can_sink = mid_effs[..live_gap].iter().all(|&m| {
-                            can_move_sp_across(is_load, is_fp, rt1, o1, step, m)
+                            can_move_sp_across(is_load, is_fp, rt1, o1, step, m, no_alias_sp)
                                 && (!uses_x17 || (m.gpr_w & gpr_bit(X17)) == 0)
                         });
                         if can_hoist
@@ -1677,5 +1714,62 @@ mod tests {
         let before_d = collect_words(&d);
         d.peephole_sp_pair();
         assert_eq!(collect_words(&d), before_d, "narrow store hazard must block windowed ldp");
+    }
+
+    #[test]
+    fn windowed_pairs_no_alias_spill_stores_and_loads_across_heap_mem_but_guards_x17_and_fp() {
+        // 1. Spill stores inside `no_alias_sp = 0..64` pair across general-pointer `ldr [x5]`:
+        //    `str x9, [sp, #16]; ldr x10, [x5, #0]; str x10, [sp, #24]`
+        //    -> sink `str x9` -> `ldr x10, [x5, #0]; stp x9, x10, [sp, #16]`.
+        let mut a = Assembler::new();
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(16)));
+        a.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), Gpr::new(5), AddrMode::Scaled(0)));
+        a.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(10), Gpr::SP, AddrMode::Scaled(24)));
+        a.emit(A64Inst::ret());
+        a.peephole_sp_pair_with_no_alias(0..64);
+        let words_a = collect_words(&a);
+        assert_eq!(words_a.len(), 3, "ldr [x5] + stp [sp, #16] + ret");
+        assert_eq!(
+            words_a[1],
+            encode(&A64Inst::LoadStorePair {
+                op: PairOp::StpX,
+                rt: Gpr::new(9),
+                rt2: Gpr::new(10),
+                rn: Gpr::SP,
+                mode: PairMode::Offset,
+                offset: 16,
+            })
+        );
+
+        // 2. Spill loads inside `no_alias_sp = 0..64` pair across general-pointer `str [x5]`:
+        let mut b = Assembler::new();
+        b.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(0), Gpr::SP, AddrMode::Scaled(16)));
+        b.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(6), Gpr::new(5), AddrMode::Scaled(0)));
+        b.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(1), Gpr::SP, AddrMode::Scaled(24)));
+        b.emit(A64Inst::ret());
+        b.peephole_sp_pair_with_no_alias(0..64);
+        assert_eq!(collect_words(&b).len(), 3, "ldp [sp, #16] + str [x5] + ret");
+
+        // 3. Slots OUTSIDE `no_alias_sp` (e.g., [sp, #80..96) with range 0..64) stay blocked.
+        let mut c = Assembler::new();
+        c.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(80)));
+        c.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), Gpr::new(5), AddrMode::Scaled(0)));
+        c.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(10), Gpr::SP, AddrMode::Scaled(88)));
+        c.emit(A64Inst::ret());
+        let before_c = collect_words(&c);
+        c.peephole_sp_pair_with_no_alias(0..64);
+        assert_eq!(collect_words(&c), before_c, "escaped slot must stay blocked across ldr [x5]");
+
+        // 4. `x17` and `x29` bases are conservatively treated as potential stack bases even in range.
+        for base in [Gpr::IP1, Gpr::FP] {
+            let mut d = Assembler::new();
+            d.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(9), Gpr::SP, AddrMode::Scaled(16)));
+            d.emit(A64Inst::ldst(LdStOp::LdrX, Gpr::new(10), base, AddrMode::Scaled(0)));
+            d.emit(A64Inst::ldst(LdStOp::StrX, Gpr::new(11), Gpr::SP, AddrMode::Scaled(24)));
+            d.emit(A64Inst::ret());
+            let before_d = collect_words(&d);
+            d.peephole_sp_pair_with_no_alias(0..64);
+            assert_eq!(collect_words(&d), before_d, "x17/x29 memory ops must not be reordered across");
+        }
     }
 }
