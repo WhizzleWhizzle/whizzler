@@ -1051,6 +1051,30 @@ fn compile_one(
         external_const_pool,
     };
     let details = emit_function_detailed(&lowered.vcode, alloc, &frame, &emit_cfg)?;
+    if crate::enc::peephole_mine::enabled() {
+        let blocks: Vec<crate::enc::peephole_mine::BlockMeta> = details
+            .block_offsets
+            .iter()
+            .enumerate()
+            .map(|(bi, &offset)| {
+                let blk = &lowered.vcode.blocks[bi];
+                crate::enc::peephole_mine::BlockMeta {
+                    offset,
+                    loop_depth: blk.loop_depth,
+                    cold: blk.cold,
+                }
+            })
+            .collect();
+        crate::enc::peephole_mine::mine_function(
+            &details.emitted.bytes,
+            details.code_end as usize,
+            f.meta.opt_level,
+            f.meta.cold,
+            frame.abi,
+            &f.name,
+            &blocks,
+        );
+    }
     Ok(CompiledOne {
         cf: CompiledFunction {
             func: f.id,
