@@ -1053,7 +1053,7 @@ fn has_any_combinable_inst(func: &Function, has_module: bool) -> bool {
                 | Opcode::SExt
                 | Opcode::ICmp
                 | Opcode::FCmp
-                | Opcode::Select => true,
+                | Opcode::Select | Opcode::Bswap => true,
                 Opcode::Memcpy => !inst.flags.contains(InstFlags::VOLATILE),
                 Opcode::Load => {
                     has_module && !inst.flags.contains(InstFlags::VOLATILE)
@@ -3536,6 +3536,7 @@ fn try_combine_inst(
             }
             None
         }
+        Opcode::Bswap => mul_fold::fold_bswap(func, inst, res_ty),
         Opcode::ICmp if res_ty == TypeId::I1 && ops.len() >= 2 => {
             let pred = ICmpPred::from_u16(inst.aux)?;
             let a = ValueId::new(ops[0]);
@@ -6786,13 +6787,12 @@ fn try_fold_select_cmp_const(
     b: ValueId,
     bits: u8,
 ) -> Option<Action> {
-    let (val, ck, eff_pred) = if let Some((c, _)) = const_int_of(func, b) {
-        (a, c, pred)
-    } else if let Some((c, _)) = const_int_of(func, a) {
-        (b, c, swap_icmp_pred(pred))
-    } else {
-        return None;
-    };
+    let (val, ck, eff_pred) = if let Some((c, _)) = const_int_of(func, b) { (a, c, pred) }
+    else if let Some((c, _)) = const_int_of(func, a) { (b, c, swap_icmp_pred(pred)) }
+    else { return None; };
+    if let Some(res) = eval_icmp_known_const(func, kb, eff_pred, val, ck, bits) {
+        return Some(Action::ReplaceWithConst(TypeId::I1, u128::from(res)));
+    }
     let (sel_val, sel_bits) = if let Some(d) = defining_inst(func, val)
         && d.op == Opcode::ZExt
         && matches!(

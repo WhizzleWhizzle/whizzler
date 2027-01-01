@@ -691,9 +691,10 @@ pub(crate) fn can_skip_pass(
         }
         "merge-cold-panics" => {
             matches!(cfg.level, OptLevel::None | OptLevel::Less)
-                || feat.block_count <= 2
-                || (!feat.has_flag(F_TRAP_OR_UNREACH_GE2) && !feat.has_flag(F_RESUME_GE2))
-                || (!feat.has_flag(F_RESUME_GE2) && !feat.has(Opcode::Call))
+                || (!(feat.has(Opcode::Sub) && feat.has(Opcode::ICmp))
+                    && (feat.block_count <= 2
+                        || (!feat.has_flag(F_TRAP_OR_UNREACH_GE2) && !feat.has_flag(F_RESUME_GE2))
+                        || (!feat.has_flag(F_RESUME_GE2) && !feat.has(Opcode::Call))))
         }
         "fill-memset" => {
             feat.block_count < 3

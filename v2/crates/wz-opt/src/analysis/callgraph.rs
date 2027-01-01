@@ -285,6 +285,15 @@ impl ColdTierMap {
             }
         }
 
+        // Pass 3b: mark warm non-cold blocks belonging to irreducible cycles (e.g. loops
+        // containing `.await` in async state machines where resume enters from a switch)
+        // so they receive `Tier::Hot` just like natural loops.
+        let in_warm_cycle = if has_pgo {
+            Vec::new()
+        } else {
+            compute_warm_cycle_blocks(func, cfg, &warm, &hard_cold, &callee_cold)
+        };
+
         // Pass 4: assign final tiers.
         let mut tiers = vec![Tier::Default; n];
         for (bb_idx, tier_slot) in tiers.iter_mut().enumerate() {
@@ -300,7 +309,7 @@ impl ColdTierMap {
                 } else {
                     *tier_slot = Tier::Default;
                 }
-            } else if loops.loop_depth(bb) > 0 {
+            } else if loops.loop_depth(bb) > 0 || in_warm_cycle[bb_idx] {
                 *tier_slot = Tier::Hot;
             } else {
                 *tier_slot = Tier::Default;
@@ -323,6 +332,91 @@ impl ColdTierMap {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Marks warm non-cold blocks belonging to any cycle (non-trivial Tarjan SCC) in the
+/// warm CFG subgraph (excluding `< 1%` cold branch edges) in O(B + E) time.
+fn compute_warm_cycle_blocks(
+    func: &Function,
+    cfg: &CfgInfo,
+    warm: &[bool],
+    hard_cold: &[bool],
+    callee_cold: &[bool],
+) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut in_cycle = vec![false; n];
+    if n == 0 {
+        return in_cycle;
+    }
+    let is_live = |i: usize| i < n && warm[i] && !hard_cold[i] && !callee_cold[i];
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_stack: Vec<usize> = Vec::new();
+    let mut scc_members: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_idx: u32 = 0;
+
+    for start in 0..n {
+        if !is_live(start) || index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = next_idx;
+        lowlink[start] = next_idx;
+        next_idx += 1;
+        scc_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some(&mut (u, ref mut k)) = call_stack.last_mut() {
+            let u_bb = BlockId::from_usize(u);
+            let succs = cfg.succs(u_bb);
+            if *k < succs.len() {
+                let v_bb = succs[*k];
+                *k += 1;
+                if v_bb.is_invalid() {
+                    continue;
+                }
+                let v = v_bb.index();
+                if !is_live(v) || is_cold_branch_edge(func, u_bb, v_bb) {
+                    continue;
+                }
+                if v == u {
+                    in_cycle[u] = true;
+                } else if index[v] == u32::MAX {
+                    index[v] = next_idx;
+                    lowlink[v] = next_idx;
+                    next_idx += 1;
+                    scc_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    lowlink[u] = lowlink[u].min(index[v]);
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[u] == index[u] {
+                    scc_members.clear();
+                    while let Some(w) = scc_stack.pop() {
+                        on_stack[w] = false;
+                        scc_members.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    if scc_members.len() > 1 {
+                        for &w in &scc_members {
+                            in_cycle[w] = true;
+                        }
+                    }
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
+            }
+        }
+    }
+    in_cycle
+}
 
 /// Iterative Tarjan's strongly connected components algorithm producing SCCs in deterministic
 /// bottom-up topological order (callees before callers).
@@ -853,6 +947,52 @@ mod tests {
         assert_eq!(tiers.tier(unwind_bb), Tier::Cold);
         assert_eq!(tiers.tier(invoke_bb), Tier::Default);
         assert_eq!(tiers.tier(normal_bb), Tier::Default);
+    }
+
+    #[test]
+    fn irreducible_warm_cycle_is_hot_while_entry_and_exit_stay_default() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function(
+            "async_irreducible_loop",
+            vec![TypeId::I1, TypeId::I1, TypeId::I1],
+            vec![],
+            CallingConv::Rust,
+        );
+        let (entry, cyc_a, cyc_b, exit);
+        {
+            let mut fb = mb.build_function(fid);
+            let (c0, c1, c2) = (fb.param(0), fb.param(1), fb.param(2));
+            entry = fb.create_block();
+            cyc_a = fb.create_block();
+            cyc_b = fb.create_block();
+            exit = fb.create_block();
+            // Irreducible cycle {cyc_a, cyc_b} entered from both `entry -> cyc_a` and `entry -> cyc_b`.
+            fb.switch_to_block(entry);
+            fb.branch(c0, cyc_a, cyc_b);
+            fb.switch_to_block(cyc_a);
+            fb.branch(c1, cyc_b, exit);
+            fb.switch_to_block(cyc_b);
+            fb.branch(c2, cyc_a, exit);
+            fb.switch_to_block(exit);
+            fb.ret(&[]);
+            fb.finish();
+        }
+        let module = mb.finish();
+        verify_module(&module).unwrap();
+        let f = module.defined_func(fid).unwrap();
+        let cfg = CfgInfo::compute(f);
+        let dom = DomTree::compute(f, &cfg);
+        let pdom = PostDomTree::compute(f, &cfg);
+        let loops = LoopForest::compute(f, &cfg, &dom);
+        // Natural-loop forest sees no loops on the irreducible cycle.
+        assert_eq!(loops.loop_depth(cyc_a), 0);
+        assert_eq!(loops.loop_depth(cyc_b), 0);
+        let tiers = ColdTierMap::compute(f, Some(&module), &cfg, &pdom, &loops);
+        assert_eq!(tiers.tier(entry), Tier::Default);
+        assert_eq!(tiers.tier(cyc_a), Tier::Hot);
+        assert_eq!(tiers.tier(cyc_b), Tier::Hot);
+        assert_eq!(tiers.tier(exit), Tier::Default);
     }
 
     #[test]

@@ -63,9 +63,28 @@ impl FunctionPass for MergeColdPanicsPass {
         cfg_opt: &OptPipelineConfig,
         _analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
-        if matches!(cfg_opt.level, OptLevel::None | OptLevel::Less) || func.blocks.len() <= 2 {
+        if matches!(cfg_opt.level, OptLevel::None | OptLevel::Less) || func.blocks.is_empty() {
             return Ok(PreservedAnalyses::ALL);
         }
+        let mut changed = if func.blocks.len() > 2 {
+            merge_cold_panics_inner(func)
+        } else {
+            false
+        };
+        // Run subword unsigned range promotion AFTER all loop/SIMD vectorizers and GVN so
+        // NEON byte vectorizers stay intact and CSE'd/duplicate digit subtractions fold cleanly.
+        if crate::passes::cfg_simplify::subword_range::run_late(func) {
+            changed = true;
+        }
+        Ok(if changed {
+            PreservedAnalyses::NONE
+        } else {
+            PreservedAnalyses::ALL
+        })
+    }
+}
+
+fn merge_cold_panics_inner(func: &mut Function) -> bool {
         let mut trap_count = 0usize;
         let mut resume_count = 0usize;
         let mut jump_count = 0usize;
@@ -112,7 +131,7 @@ impl FunctionPass for MergeColdPanicsPass {
         }
         let check_jump_calls = jump_count >= 2 || ret_count >= 2;
         if trap_count < 2 && resume_count < 2 && !check_jump_calls && !has_switch {
-            return Ok(PreservedAnalyses::ALL);
+            return false;
         }
 
         let mut has_jump_call_pair = false;
@@ -264,7 +283,7 @@ impl FunctionPass for MergeColdPanicsPass {
             }
         }
         if !has_parametric_pair && resume_count < 2 && !has_jump_call_pair && !has_switch {
-            return Ok(PreservedAnalyses::ALL);
+            return false;
         }
 
         let mut cfg = CfgInfo::compute(func);
@@ -307,11 +326,10 @@ impl FunctionPass for MergeColdPanicsPass {
             if super::prune_dead_blocks_and_eh_pads(func).is_none() {
                 func.recompute_cfg();
             }
-            Ok(PreservedAnalyses::NONE)
+            true
         } else {
-            Ok(PreservedAnalyses::ALL)
+            false
         }
-    }
 }
 
 /// Lowers 2-outcome `Switch` terminators with `>= 3` cases spanning `<= 64` values

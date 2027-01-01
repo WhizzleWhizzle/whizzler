@@ -1016,7 +1016,7 @@ impl<'a> Lower<'a> {
                             self.fuse_icmp_operands(bb, inst, false);
                         }
                     }
-                    Opcode::Ctz => {
+                    Opcode::Ctz | Opcode::Clz => {
                         if ops.len() == 1
                             && let Some((m, _)) = self.match_shrn_movemask(bb, ValueId::new(ops[0]))
                         {
@@ -1272,8 +1272,7 @@ impl<'a> Lower<'a> {
                             if let Some(c) = self.ir_const_int(v) {
                                 let bits = int_bits(self.ty(v)).unwrap_or(64);
                                 let size = if bits == 64 { Size::X } else { Size::W };
-                                let ok = c <= u128::from(u64::MAX)
-                                    && crate::enc::encode_bitmask(c as u64, size).is_some();
+                                let ok = c <= u128::from(u64::MAX) && (crate::enc::encode_bitmask(c as u64, size).is_some() || (inst.op == Opcode::And && Self::subword_and_ext_imm(bits, c).is_some()));
                                 note_if_reg_const(v, ok, false);
                             }
                         }
@@ -1607,15 +1606,10 @@ impl<'a> Lower<'a> {
                         let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
                         if let Some(bits) = int_bits(res_ty)
                             && matches!(bits, 8 | 16)
+                            && ((self.ir_const_int(b_v).is_some_and(|c| Self::subword_and_clears_high(bits, c)) && self.ty(a) == res_ty)
+                                || (self.ir_const_int(a).is_some_and(|c| Self::subword_and_clears_high(bits, c)) && self.ty(b_v) == res_ty))
                         {
-                            let limit = u128::from(mask64(bits));
-                            if (self.ir_const_int(b_v).is_some_and(|c| c <= limit)
-                                && self.ty(a) == res_ty)
-                                || (self.ir_const_int(a).is_some_and(|c| c <= limit)
-                                    && self.ty(b_v) == res_ty)
-                            {
-                                continue;
-                            }
+                            continue;
                         }
                         for &raw in &ops[..2] {
                             let v = ValueId::new(raw);
@@ -1678,9 +1672,9 @@ impl<'a> Lower<'a> {
                 }
                 Opcode::And if ops.len() >= 2 => {
                     let (a, b_v) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
-                    let limit = u128::from(mask64(int_bits(res_ty).unwrap_or(8)));
-                    let masked_by_const = self.ir_const_int(b_v).is_some_and(|c| c <= limit)
-                        || self.ir_const_int(a).is_some_and(|c| c <= limit);
+                    let bits = int_bits(res_ty).unwrap_or(8);
+                    let masked_by_const = self.ir_const_int(b_v).is_some_and(|c| Self::subword_and_clears_high(bits, c))
+                        || self.ir_const_int(a).is_some_and(|c| Self::subword_and_clears_high(bits, c));
                     if !masked_by_const {
                         mark(a);
                         mark(b_v);
@@ -1824,7 +1818,7 @@ impl<'a> Lower<'a> {
                             disallow(b_v);
                         }
                     }
-                    Opcode::Ctz if ops.len() == 1 => {}
+                    Opcode::Ctz | Opcode::Clz if ops.len() == 1 => {}
                     Opcode::ZExt
                         if ops.len() == 1
                             && inst.result.is_valid()
@@ -4588,7 +4582,7 @@ mod tests {
         (lowered, words, compiled.functions[0].relocs.clone())
     }
 
-    fn compile_and_lower(m: &Module) -> (Lowered, Vec<u32>) {
+    pub(super) fn compile_and_lower(m: &Module) -> (Lowered, Vec<u32>) {
         verify_module(m).expect("test IR must verify");
         let func_syms: Vec<SymRef> = (0..m.func_index.len() as u32).map(SymRef).collect();
         let data_syms: Vec<SymRef> =

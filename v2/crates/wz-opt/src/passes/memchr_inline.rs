@@ -15,7 +15,6 @@ use crate::passes::util::{
 
 const PARAMS: [TypeId; 3] = [TypeId::I8, TypeId::PTR, TypeId::I64];
 const RETURNS: [TypeId; 2] = [TypeId::I64; 2];
-const REV16: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SearchDir {
@@ -291,6 +290,11 @@ fn emit_scan(
     let scan_hit = block();
     let tail_hit = block();
     let short = block();
+    let swar8 = block();
+    let swar8_hit0 = block();
+    let swar8_second = block();
+    let swar8_hit1 = block();
+    let short_lt8 = block();
     let scalar = block();
     let step = block();
     let miss = block();
@@ -298,6 +302,7 @@ fn emit_scan(
     b.switch_to_block(entry);
     let zero = b.const_int(TypeId::I64, 0);
     let one = b.const_int(TypeId::I64, 1);
+    let eight = b.const_int(TypeId::I64, 8);
     let width = b.const_int(TypeId::I64, 16);
     let full = b.icmp(ICmpPred::Uge, len, width);
     b.branch(full, setup, short);
@@ -346,11 +351,54 @@ fn emit_scan(
     b.jump(merge);
 
     b.switch_to_block(short);
+    let has8 = b.icmp(ICmpPred::Uge, len, eight);
+    b.branch(has8, swar8, short_lt8);
+
+    // 8..=15 byte fast path: two overlapping 64-bit SWAR zero-byte checks.
+    b.switch_to_block(swar8);
+    let lo_mask = b.const_int(TypeId::I64, 0x0101_0101_0101_0101);
+    let hi_mask = b.const_int(TypeId::I64, 0x8080_8080_8080_8080);
+    let three = b.const_int(TypeId::I64, 3);
+    let n64 = b.cast(Opcode::ZExt, needle, TypeId::I64);
+    let splat64 = b.binop(Opcode::Mul, InstFlags::NONE, n64, lo_mask);
+    let w0 = b.load(base, TypeId::I64, 1);
+    let x0 = b.binop(Opcode::Xor, InstFlags::NONE, w0, splat64);
+    let m0_a = b.sub(x0, lo_mask);
+    let m0_b = b.unop(Opcode::Not, InstFlags::NONE, x0);
+    let m0_c = b.binop(Opcode::And, InstFlags::NONE, m0_a, m0_b);
+    let m0 = b.binop(Opcode::And, InstFlags::NONE, m0_c, hi_mask);
+    let hit0 = b.icmp(ICmpPred::Ne, m0, zero);
+    b.branch(hit0, swar8_hit0, swar8_second);
+
+    b.switch_to_block(swar8_hit0);
+    let tz0 = b.unop(Opcode::Ctz, InstFlags::NONE, m0);
+    let swar0_index = b.binop(Opcode::LShr, InstFlags::NONE, tz0, three);
+    b.jump(merge);
+
+    b.switch_to_block(swar8_second);
+    let off8 = b.sub(len, eight);
+    let addr1 = b.ptr_offset(base, off8);
+    let w1 = b.load(addr1, TypeId::I64, 1);
+    let x1 = b.binop(Opcode::Xor, InstFlags::NONE, w1, splat64);
+    let m1_a = b.sub(x1, lo_mask);
+    let m1_b = b.unop(Opcode::Not, InstFlags::NONE, x1);
+    let m1_c = b.binop(Opcode::And, InstFlags::NONE, m1_a, m1_b);
+    let m1 = b.binop(Opcode::And, InstFlags::NONE, m1_c, hi_mask);
+    let hit1 = b.icmp(ICmpPred::Ne, m1, zero);
+    b.branch(hit1, swar8_hit1, miss);
+
+    b.switch_to_block(swar8_hit1);
+    let tz1 = b.unop(Opcode::Ctz, InstFlags::NONE, m1);
+    let lane1 = b.binop(Opcode::LShr, InstFlags::NONE, tz1, three);
+    let swar1_index = b.add(off8, lane1);
+    b.jump(merge);
+
+    b.switch_to_block(short_lt8);
     let is_empty = b.icmp(ICmpPred::Eq, len, zero);
     b.branch(is_empty, miss, scalar);
 
     b.switch_to_block(scalar);
-    let (i_phi, i) = b.phi(TypeId::I64, &[(short, zero)]);
+    let (i_phi, i) = b.phi(TypeId::I64, &[(short_lt8, zero)]);
     let addr = b.ptr_offset(base, i);
     let byte = b.load(addr, TypeId::I8, 1);
     let equal = b.icmp(ICmpPred::Eq, byte, needle);
@@ -368,11 +416,25 @@ fn emit_scan(
     b.switch_to_block(merge);
     let (_, tag) = b.phi(
         TypeId::I64,
-        &[(scan_hit, one), (tail_hit, one), (scalar, one), (miss, zero)],
+        &[
+            (scan_hit, one),
+            (tail_hit, one),
+            (swar8_hit0, one),
+            (swar8_hit1, one),
+            (scalar, one),
+            (miss, zero),
+        ],
     );
     let (_, idx) = b.phi(
         TypeId::I64,
-        &[(scan_hit, scan_index), (tail_hit, tail_index), (scalar, i), (miss, zero)],
+        &[
+            (scan_hit, scan_index),
+            (tail_hit, tail_index),
+            (swar8_hit0, swar0_index),
+            (swar8_hit1, swar1_index),
+            (scalar, i),
+            (miss, zero),
+        ],
     );
     b.jump(dest);
     [tag, idx]
@@ -400,6 +462,11 @@ fn emit_rscan(
     let scan_hit = block();
     let tail_hit = block();
     let short = block();
+    let swar8 = block();
+    let swar8_hit1 = block();
+    let swar8_second = block();
+    let swar8_hit0 = block();
+    let short_lt8 = block();
     let scalar = block();
     let step = block();
     let miss = block();
@@ -407,6 +474,8 @@ fn emit_rscan(
     b.switch_to_block(entry);
     let zero = b.const_int(TypeId::I64, 0);
     let one = b.const_int(TypeId::I64, 1);
+    let seven = b.const_int(TypeId::I64, 7);
+    let eight = b.const_int(TypeId::I64, 8);
     let fifteen = b.const_int(TypeId::I64, 15);
     let width = b.const_int(TypeId::I64, 16);
     let full = b.icmp(ICmpPred::Uge, len, width);
@@ -448,33 +517,76 @@ fn emit_rscan(
     let head_found = b.icmp(ICmpPred::Ne, head_mask, empty);
     b.branch(head_found, tail_hit, miss);
 
-    // Reverse only once on a hit so `Ctz` also keeps the fast `shrn.8b + fmov x` lowering.
+    // Extract highest matching lane directly from the shared `VecMovemask` via `Clz`
+    // (`clz64(shrn) >> 2 == 15 - highest_lane`, zero vector reverse or NEON round-trip).
     b.switch_to_block(scan_hit);
-    let rev = b.vec_shuffle(bytes, bytes, &REV16);
-    let req = b.icmp(ICmpPred::Eq, rev, splat);
-    let rmask = b.vec_movemask(req, TypeId::I16);
-    let rlane = b.unop(Opcode::Ctz, InstFlags::NONE, rmask);
+    let rlane = b.unop(Opcode::Clz, InstFlags::NONE, mask);
     let rlane = b.cast(Opcode::ZExt, rlane, TypeId::I64);
     let lane = b.sub(fifteen, rlane);
     let scan_index = b.add(off, lane);
     b.jump(merge);
 
     b.switch_to_block(tail_hit);
-    let hrev = b.vec_shuffle(head_bytes, head_bytes, &REV16);
-    let hreq = b.icmp(ICmpPred::Eq, hrev, splat);
-    let hrmask = b.vec_movemask(hreq, TypeId::I16);
-    let hrlane = b.unop(Opcode::Ctz, InstFlags::NONE, hrmask);
+    let hrlane = b.unop(Opcode::Clz, InstFlags::NONE, head_mask);
     let hrlane = b.cast(Opcode::ZExt, hrlane, TypeId::I64);
     let tail_index = b.sub(fifteen, hrlane);
     b.jump(merge);
 
     b.switch_to_block(short);
+    let has8 = b.icmp(ICmpPred::Uge, len, eight);
+    b.branch(has8, swar8, short_lt8);
+
+    // 8..=15 byte reverse fast path: byte-swap each overlapping 8-byte word so the
+    // highest matching byte becomes the lowest byte (100% borrow-free under SWAR + Ctz).
+    b.switch_to_block(swar8);
+    let lo_mask = b.const_int(TypeId::I64, 0x0101_0101_0101_0101);
+    let hi_mask = b.const_int(TypeId::I64, 0x8080_8080_8080_8080);
+    let three = b.const_int(TypeId::I64, 3);
+    let n64 = b.cast(Opcode::ZExt, needle, TypeId::I64);
+    let splat64 = b.binop(Opcode::Mul, InstFlags::NONE, n64, lo_mask);
+    let off8 = b.sub(len, eight);
+    let addr1 = b.ptr_offset(base, off8);
+    let w1_raw = b.load(addr1, TypeId::I64, 1);
+    let w1 = b.unop(Opcode::Bswap, InstFlags::NONE, w1_raw);
+    let x1 = b.binop(Opcode::Xor, InstFlags::NONE, w1, splat64);
+    let m1_a = b.sub(x1, lo_mask);
+    let m1_b = b.unop(Opcode::Not, InstFlags::NONE, x1);
+    let m1_c = b.binop(Opcode::And, InstFlags::NONE, m1_a, m1_b);
+    let m1 = b.binop(Opcode::And, InstFlags::NONE, m1_c, hi_mask);
+    let hit1 = b.icmp(ICmpPred::Ne, m1, zero);
+    b.branch(hit1, swar8_hit1, swar8_second);
+
+    b.switch_to_block(swar8_hit1);
+    let tz1 = b.unop(Opcode::Ctz, InstFlags::NONE, m1);
+    let rev_lane1 = b.binop(Opcode::LShr, InstFlags::NONE, tz1, three);
+    let last_idx = b.sub(len, one);
+    let swar1_index = b.sub(last_idx, rev_lane1);
+    b.jump(merge);
+
+    b.switch_to_block(swar8_second);
+    let w0_raw = b.load(base, TypeId::I64, 1);
+    let w0 = b.unop(Opcode::Bswap, InstFlags::NONE, w0_raw);
+    let x0 = b.binop(Opcode::Xor, InstFlags::NONE, w0, splat64);
+    let m0_a = b.sub(x0, lo_mask);
+    let m0_b = b.unop(Opcode::Not, InstFlags::NONE, x0);
+    let m0_c = b.binop(Opcode::And, InstFlags::NONE, m0_a, m0_b);
+    let m0 = b.binop(Opcode::And, InstFlags::NONE, m0_c, hi_mask);
+    let hit0 = b.icmp(ICmpPred::Ne, m0, zero);
+    b.branch(hit0, swar8_hit0, miss);
+
+    b.switch_to_block(swar8_hit0);
+    let tz0 = b.unop(Opcode::Ctz, InstFlags::NONE, m0);
+    let rev_lane0 = b.binop(Opcode::LShr, InstFlags::NONE, tz0, three);
+    let swar0_index = b.sub(seven, rev_lane0);
+    b.jump(merge);
+
+    b.switch_to_block(short_lt8);
     let is_empty = b.icmp(ICmpPred::Eq, len, zero);
     let init_i = b.sub(len, one);
     b.branch(is_empty, miss, scalar);
 
     b.switch_to_block(scalar);
-    let (i_phi, i) = b.phi(TypeId::I64, &[(short, init_i)]);
+    let (i_phi, i) = b.phi(TypeId::I64, &[(short_lt8, init_i)]);
     let saddr = b.ptr_offset(base, i);
     let byte = b.load(saddr, TypeId::I8, 1);
     let seq = b.icmp(ICmpPred::Eq, byte, needle);
@@ -492,11 +604,25 @@ fn emit_rscan(
     b.switch_to_block(merge);
     let (_, tag) = b.phi(
         TypeId::I64,
-        &[(scan_hit, one), (tail_hit, one), (scalar, one), (miss, zero)],
+        &[
+            (scan_hit, one),
+            (tail_hit, one),
+            (swar8_hit1, one),
+            (swar8_hit0, one),
+            (scalar, one),
+            (miss, zero),
+        ],
     );
     let (_, idx) = b.phi(
         TypeId::I64,
-        &[(scan_hit, scan_index), (tail_hit, tail_index), (scalar, i), (miss, zero)],
+        &[
+            (scan_hit, scan_index),
+            (tail_hit, tail_index),
+            (swar8_hit1, swar1_index),
+            (swar8_hit0, swar0_index),
+            (scalar, i),
+            (miss, zero),
+        ],
     );
     b.jump(dest);
     [tag, idx]
@@ -662,9 +788,10 @@ mod tests {
             assert!(f.aux_calls.is_empty());
             assert!(f.insts.iter().any(|i| i.op == Opcode::VecMovemask));
             assert!(f.aux_eh.is_empty());
-            for len in [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
-                for needle in [0, 0xff] {
-                    let mut bytes = vec![0x55; len];
+            for len in [0, 1, 2, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                for needle in [0, 0x2f, 0xff] {
+                    let fill = if needle == 0x2f { 0x2e } else { 0x55 };
+                    let mut bytes = vec![fill; len];
                     check_dir(&m, fid, &bytes, needle, true);
                     for pos in 0..len {
                         bytes[pos] = needle;
@@ -672,9 +799,9 @@ mod tests {
                         if pos > 0 {
                             bytes[0] = needle;
                             check_dir(&m, fid, &bytes, needle, true);
-                            bytes[0] = 0x55;
+                            bytes[0] = fill;
                         }
-                        bytes[pos] = 0x55;
+                        bytes[pos] = fill;
                     }
                 }
             }
@@ -690,9 +817,10 @@ mod tests {
             assert!(f.aux_calls.is_empty());
             assert!(f.insts.iter().any(|i| i.op == Opcode::VecMovemask));
             assert!(f.aux_eh.is_empty());
-            for len in [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
-                for needle in [0, 0xff] {
-                    let mut bytes = vec![0x55; len];
+            for len in [0, 1, 2, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                for needle in [0, 0x2f, 0xff] {
+                    let fill = if needle == 0x2f { 0x2e } else { 0x55 };
+                    let mut bytes = vec![fill; len];
                     check(&m, fid, &bytes, needle);
                     for pos in 0..len {
                         bytes[pos] = needle;
@@ -700,9 +828,9 @@ mod tests {
                         if pos + 1 < len {
                             bytes[len - 1] = needle;
                             check(&m, fid, &bytes, needle);
-                            bytes[len - 1] = 0x55;
+                            bytes[len - 1] = fill;
                         }
-                        bytes[pos] = 0x55;
+                        bytes[pos] = fill;
                     }
                 }
             }

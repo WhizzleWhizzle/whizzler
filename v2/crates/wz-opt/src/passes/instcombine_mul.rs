@@ -5,6 +5,67 @@ use super::{
     count_live_uses_with_users, defining_inst, mask_bits,
 };
 
+fn bswap_const(c: u128, bits: u8) -> Option<u128> {
+    match bits {
+        16 => Some(u128::from((c as u16).swap_bytes())),
+        32 => Some(u128::from((c as u32).swap_bytes())),
+        64 => Some(u128::from((c as u64).swap_bytes())),
+        _ => None,
+    }
+}
+
+/// Folds byte-swap identities: `Bswap(const)`, `Bswap(Bswap(x)) -> x`, and
+/// `Bswap(And|Or|Xor(Bswap(x), C)) -> And|Or|Xor(x, bswap(C))`.
+pub(super) fn fold_bswap(f: &Function, inst: &Inst, ty: TypeId) -> Option<Action> {
+    let bits = ty.int_bits()?;
+    if !matches!(bits, 16 | 32 | 64) {
+        return None;
+    }
+    let &raw = f.inst_raw_operands(inst).first()?;
+    let src = ValueId::new(raw);
+    if let Some((c, _)) = const_int_of(f, src) {
+        return Some(Action::ReplaceWithConst(ty, bswap_const(c, bits)?));
+    }
+    let prev = defining_inst(f, src)?;
+    match prev.op {
+        Opcode::Bswap => {
+            let &inner = f.inst_raw_operands(&prev).first()?;
+            (f.value_type(ValueId::new(inner)) == Some(ty))
+                .then_some(Action::ReplaceWithValue(ValueId::new(inner)))
+        }
+        op @ (Opcode::And | Opcode::Or | Opcode::Xor) => {
+            let &[a, b] = f.inst_raw_operands(&prev) else {
+                return None;
+            };
+            let (a, b) = (ValueId::new(a), ValueId::new(b));
+            let (non_const, c) = if let Some((c, _)) = const_int_of(f, b) {
+                (a, c)
+            } else if let Some((c, _)) = const_int_of(f, a) {
+                (b, c)
+            } else {
+                return None;
+            };
+            let inner_inst = defining_inst(f, non_const)?;
+            if inner_inst.op != Opcode::Bswap {
+                return None;
+            }
+            let &x_raw = f.inst_raw_operands(&inner_inst).first()?;
+            let x = ValueId::new(x_raw);
+            if f.value_type(x) != Some(ty) {
+                return None;
+            }
+            Some(Action::RewriteBinary {
+                op,
+                flags: InstFlags::NONE,
+                lhs: x,
+                rhs_const: bswap_const(c, bits)?,
+                ty,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn operands(f: &Function, inst: &Inst) -> Option<(ValueId, u128)> {
     let &[a, b] = f.inst_raw_operands(inst) else {
         return None;
@@ -38,21 +99,37 @@ pub(super) fn fold(
         // intermediate product can change which inputs produce poison.
         if c > 1
             && let Some(prev) = defining_inst(f, x)
-            && prev.op == Opcode::Mul
             && prev.flags == InstFlags::NONE
-            && let Some((base, factor)) = operands(f, &prev)
             && count_live_uses_with_users(f, users.get_or_build(f), seen, stamp, x) == 1
         {
-            c = mask_bits(factor.wrapping_mul(c), bits);
-            x = base;
-            if c > 1 && !c.is_power_of_two() {
-                return Some(Action::RewriteBinary {
-                    op: Opcode::Mul,
-                    flags: InstFlags::NONE,
-                    lhs: x,
-                    rhs_const: c,
-                    ty,
-                });
+            let combined = match prev.op {
+                Opcode::Mul => operands(f, &prev)
+                    .map(|(base, factor)| (base, mask_bits(factor.wrapping_mul(c), bits))),
+                Opcode::Shl => {
+                    let ops = f.inst_raw_operands(&prev);
+                    if ops.len() >= 2
+                        && let Some((shift, _)) = const_int_of(f, ValueId::new(ops[1]))
+                        && shift < u128::from(bits)
+                    {
+                        Some((ValueId::new(ops[0]), mask_bits(c.wrapping_shl(shift as u32), bits)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((base, new_c)) = combined {
+                c = new_c;
+                x = base;
+                if c > 1 && !c.is_power_of_two() {
+                    return Some(Action::RewriteBinary {
+                        op: Opcode::Mul,
+                        flags: InstFlags::NONE,
+                        lhs: x,
+                        rhs_const: c,
+                        ty,
+                    });
+                }
             }
         }
     }
@@ -221,5 +298,111 @@ mod tests {
             let lhs = ValueId::new(f.inst_raw_operands(&def)[0]);
             assert_eq!(lhs == x, first == wrap && second == wrap && !shared);
         }
+    }
+
+    #[test]
+    fn folds_wrapping_mul_of_shl_and_nonneg_srem_lt_zero() {
+        let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+        // 1. `(x << 24) * 0xcf_1bbc_dcbb` -> `x * (0xcf_1bbc_dcbb << 24)` (single Mul).
+        let mut mb = ModuleBuilder::new(target);
+        let fid = mb.declare_function("hash_mul_shl", vec![TypeId::I64], vec![TypeId::I64], CallingConv::Rust);
+        let x;
+        {
+            let mut f = mb.build_function(fid);
+            let bb = f.create_block();
+            f.switch_to_block(bb);
+            x = f.param(0);
+            let c24 = f.const_int(TypeId::I64, 24);
+            let prime = f.const_int(TypeId::I64, 0xcf_1bbc_dcbb);
+            let sh = f.binop(Opcode::Shl, InstFlags::NONE, x, c24);
+            let prod = f.binop(Opcode::Mul, InstFlags::NONE, sh, prime);
+            f.ret(&[prod]);
+            f.finish();
+        }
+        let m = diff_check_pass(
+            &mb.finish(),
+            &InstCombinePass,
+            fid,
+            &[InterpValue::int(0x1234_5678_9abc_def0, 64)],
+            OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let func = m.defined_func(fid).unwrap();
+        let ret = &func.insts[func.block_insts(BlockId::new(0)).last().unwrap().index()];
+        let ret_val = ValueId::new(func.inst_raw_operands(ret)[0]);
+        let def = defining_inst(func, ret_val).unwrap();
+        assert_eq!(def.op, Opcode::Mul, "wrapping Mul(Shl(x, 24), prime) must fold into a single Mul");
+        let (lhs, factor) = operands(func, &def).unwrap();
+        assert_eq!(lhs, x);
+        assert_eq!(factor, (0xcf_1bbc_dcbbu128 << 24) & u128::from(u64::MAX));
+
+        // 2. `SRem(ZExt(u16 -> i32), 400) <s 0` -> `false` (rem_euclid fixup elimination).
+        let mut mb2 = ModuleBuilder::new(target);
+        let fid2 = mb2.declare_function("rem_nonneg", vec![TypeId::I16], vec![TypeId::I1], CallingConv::Rust);
+        {
+            let mut f = mb2.build_function(fid2);
+            let bb = f.create_block();
+            f.switch_to_block(bb);
+            let y16 = f.param(0);
+            let y32 = f.cast(Opcode::ZExt, y16, TypeId::I32);
+            let c400 = f.const_int(TypeId::I32, 400);
+            let c0 = f.const_int(TypeId::I32, 0);
+            let rem = f.binop(Opcode::SRem, InstFlags::NONE, y32, c400);
+            let neg = f.icmp(wz_ir::ICmpPred::Slt, rem, c0);
+            f.ret(&[neg]);
+            f.finish();
+        }
+        let m2 = diff_check_pass(
+            &mb2.finish(),
+            &InstCombinePass,
+            fid2,
+            &[InterpValue::int(2026, 16)],
+            OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f2 = m2.defined_func(fid2).unwrap();
+        let ret2 = &f2.insts[f2.block_insts(BlockId::new(0)).last().unwrap().index()];
+        assert_eq!(const_int_of(f2, ValueId::new(f2.inst_raw_operands(ret2)[0])), Some((0, 1)));
+
+        // 3. `Bswap(And(Bswap(x), 0xffff0000)) -> And(x, 0x0000ffff)` and `LShr(Bswap(x), 24) -> And(x, 0xff)`.
+        let mut mb3 = ModuleBuilder::new(target);
+        let fid3 = mb3.declare_function(
+            "ipv4_octets",
+            vec![TypeId::I32],
+            vec![TypeId::I32, TypeId::I32],
+            CallingConv::Rust,
+        );
+        {
+            let mut f = mb3.build_function(fid3);
+            let bb = f.create_block();
+            f.switch_to_block(bb);
+            let ip = f.param(0);
+            let sw = f.unop(Opcode::Bswap, InstFlags::NONE, ip);
+            let c24 = f.const_int(TypeId::I32, 24);
+            let o0 = f.binop(Opcode::LShr, InstFlags::NONE, sw, c24);
+            let hi = f.const_int(TypeId::I32, 0xffff_0000);
+            let masked = f.binop(Opcode::And, InstFlags::NONE, sw, hi);
+            let back = f.unop(Opcode::Bswap, InstFlags::NONE, masked);
+            f.ret(&[o0, back]);
+            f.finish();
+        }
+        let m3 = diff_check_pass(
+            &mb3.finish(),
+            &InstCombinePass,
+            fid3,
+            &[InterpValue::int(0x0403_020a, 32)],
+            OptPipelineConfig::for_level(OptLevel::Aggressive, target),
+            InterpConfig::default(),
+        )
+        .unwrap();
+        let f3 = m3.defined_func(fid3).unwrap();
+        let ret3 = &f3.insts[f3.block_insts(BlockId::new(0)).last().unwrap().index()];
+        let rops3 = f3.inst_raw_operands(ret3);
+        let d0 = defining_inst(f3, ValueId::new(rops3[0])).unwrap();
+        let d1 = defining_inst(f3, ValueId::new(rops3[1])).unwrap();
+        assert_eq!(d0.op, Opcode::And, "LShr(Bswap(ip), 24) must fold to And(ip, 0xff)");
+        assert_eq!(d1.op, Opcode::And, "Bswap(And(Bswap(ip), 0xffff0000)) must fold to And(ip, 0x0000ffff)");
     }
 }

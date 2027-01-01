@@ -206,7 +206,7 @@ impl Lower<'_> {
         Ok(d)
     }
 
-    fn rrr(&mut self, build: impl FnOnce(Gpr, Gpr, Gpr) -> A64Inst, a: VReg, b: VReg) -> VReg {
+    pub(super) fn rrr(&mut self, build: impl FnOnce(Gpr, Gpr, Gpr) -> A64Inst, a: VReg, b: VReg) -> VReg {
         let d = self.new_g();
         self.real(|o| {
             let rd = o.dg(d);
@@ -470,7 +470,7 @@ impl Lower<'_> {
                     self.zext_subword(t, bits)
                 }
             }
-            Opcode::And => self.logic(LogicOp::And, LogicImmOp::And, size, ra, b)?,
+            Opcode::And => self.try_subword_and_ext_imm(bits, a, ra, b, res).map_or_else(|| self.logic(LogicOp::And, LogicImmOp::And, size, ra, b), Ok)?,
             Opcode::Or => self.logic(LogicOp::Orr, LogicImmOp::Orr, size, ra, b)?,
             Opcode::Xor => self.logic(LogicOp::Eor, LogicImmOp::Eor, size, ra, b)?,
             Opcode::UDiv | Opcode::URem => {
@@ -1012,36 +1012,11 @@ impl Lower<'_> {
         if bits == 128 {
             return self.lower_i128_unop(op, a, res);
         }
-        // Fast 4-bit-per-lane `shrn` movemask + `ctz`:
-        // `shrn vT.8b, vMask.8h, #4; fmov xD, dT; rbit xTmp, xD; clz xTmp, xTmp; lsr xIdx, xTmp, #2`.
-        if op == Opcode::Ctz {
-            let shrn_x = if let Some((_, vmask)) = self.match_shrn_movemask(self.cur_ir(), a) {
-                Some(self.emit_shrn_movemask_x(vmask)?)
-            } else if self.is_shrn_movemask_val(a) {
-                Some(self.reg(a)?)
-            } else {
-                None
-            };
-            if let Some(x) = shrn_x {
-                let rb = self.rr(|d, s| dp1(DataProc1Op::Rbit, Size::X, d, s), x);
-                let cz = self.rr(|d, s| dp1(DataProc1Op::Clz, Size::X, d, s), rb);
-                let idx = self.rr(|d, s| A64Inst::lsr_imm(Size::X, d, s, 2), cz);
-                // `shrn` packs 16 lanes into 64 bits (`clz(0) >> 2 == 16`), which is exact for
-                // `i16` but must produce `bits` (`32` / `64`) for wider integer widths on zero mask.
-                let fixed = if bits != 16 {
-                    let k_bits = self.iconst(u64::from(bits));
-                    self.real(|o| A64Inst::cmp_imm(Size::X, o.ug(x), 0));
-                    self.rrr(
-                        |d, t, f| A64Inst::csel(CondSelOp::Csel, Size::X, d, t, f, Cond::Eq),
-                        k_bits,
-                        idx,
-                    )
-                } else {
-                    idx
-                };
-                self.set1(res, fixed);
-                return Ok(());
-            }
+        // Fast 4-bit-per-lane `shrn` movemask + `ctz`/`clz`.
+        if matches!(op, Opcode::Ctz | Opcode::Clz)
+            && self.try_lower_shrn_ctz_clz(op, bits, a, res)?
+        {
+            return Ok(());
         }
         // Avoid GPR<->NEON round-trips when `Popcnt(I64)` consumes a value already in a
         // SIMD `D` register (optionally masked by a repeating byte constant such as

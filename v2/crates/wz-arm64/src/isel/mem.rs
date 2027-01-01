@@ -1637,16 +1637,28 @@ impl Lower<'_> {
         if self.use_count(res) == 0 {
             return Ok(());
         }
-        if self.use_count(res) == 1
-            && let Some(i) = self.cur_ir_inst
-            && let Some(next) = self.f.insts.get(self.f.inst_links[i as usize].next.index())
-            && next.op == Opcode::ExtractResult
-            && next.aux == 0
-            && self.f.inst_raw_operands(next).first() == Some(&res.raw())
-        {
-            let old = if bits == 1 { self.zext_from(old, 1) } else { old };
-            self.set(res, vec![old]);
-            return Ok(());
+        if let Some(i) = self.cur_ir_inst {
+            let need = self.use_count(res);
+            let mut old_only_uses = 0u32;
+            let mut cur = self.f.inst_links[i as usize].next;
+            while cur.is_valid() {
+                let u = &self.f.insts[cur.index()];
+                if u.op == Opcode::ExtractResult
+                    && u.aux == 0
+                    && self.f.inst_raw_operands(u).first() == Some(&res.raw())
+                {
+                    old_only_uses += 1;
+                    if old_only_uses == need {
+                        break;
+                    }
+                }
+                cur = self.f.inst_links[cur.index()].next;
+            }
+            if old_only_uses == need {
+                let old = if bits == 1 { self.zext_from(old, 1) } else { old };
+                self.set(res, vec![old]);
+                return Ok(());
+            }
         }
         let csz = if bits == 64 { Size::X } else { Size::W };
         // LSE CAS overwrites its expected operand. Comparing against an

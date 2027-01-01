@@ -1008,6 +1008,7 @@ impl WzThinData {
             // wrappers and hot cross-CGU helpers import ahead of large single-caller bodies.
             let mut call_stats: FxHashMap<&'a str, CallSiteStats> = FxHashMap::default();
             let mut fn_ref_externs: FxHashSet<&'a str> = FxHashSet::default();
+            let mut addr_ref_non_cold: FxHashSet<&'a str> = FxHashSet::default();
             if let Some((dst_ir, _, _, _)) = mods_ref[dst_idx] {
                 for f in &dst_ir.functions {
                     let block_weights =
@@ -1048,7 +1049,11 @@ impl WzThinData {
                                 {
                                     let raw = f.operand_pool[inst.ops_start as usize];
                                     if let Some(FuncEntry::Extern(ei)) = dst_ir.func_index.get(FuncId::new(raw).index()) {
-                                        fn_ref_externs.insert(dst_ir.extern_funcs[*ei as usize].name.as_str());
+                                        let name = dst_ir.extern_funcs[*ei as usize].name.as_str();
+                                        fn_ref_externs.insert(name);
+                                        if bw > partition::WEIGHT_COLD {
+                                            addr_ref_non_cold.insert(name);
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -1086,10 +1091,18 @@ impl WzThinData {
                     // pressure, tiny non-cold wrappers rescue to Tier 5 and hot multi-callers to
                     // Tier 3 (below sole_caller Tier 4 so hot single-caller parsers never starve).
                     // At `-O2`: unchanged (3 = always, 2/1 = single-caller, 0).
-                    let tier = if prioritize_single_caller && freq > 0 {
+                    let is_tiny_hint_addr = freq == 0
+                        && opt_level == OptLevel::Aggressive
+                        && !callee_cold
+                        && hinted
+                        && eff_sz <= TINY_HELPER_MAX_INSTS
+                        && addr_ref_non_cold.contains(ext_sym.as_str());
+                    let tier = if prioritize_single_caller && (freq > 0 || is_tiny_hint_addr) {
                         if opt_level == OptLevel::Aggressive {
                             if always {
                                 6
+                            } else if is_tiny_hint_addr {
+                                3
                             } else if callee_cold || stats.non_cold == 0 {
                                 0
                             } else {
@@ -1108,8 +1121,8 @@ impl WzThinData {
                         0
                     };
                     initial.push(InitialImportCand {
-                        tier, freq, non_cold: stats.non_cold, in_loop: stats.in_loop,
-                        hinted, callee_cold, eff_sz, name: ext_sym.clone(),
+                        tier, freq, non_cold: stats.non_cold.max(usize::from(is_tiny_hint_addr)),
+                        in_loop: stats.in_loop, hinted, callee_cold, eff_sz, name: ext_sym.clone(),
                     });
                 }
             }
@@ -1285,6 +1298,7 @@ impl WzThinData {
                 // cleanly into `dst_idx`.
                 let mut keep_syms: Vec<String> = Vec::new();
                 let mut transitive_callees: Vec<String> = Vec::new();
+                let mut transitive_addr_callees: Vec<String> = Vec::new();
                 let mut visited_helpers: HashSet<FuncId> = HashSet::new();
                 visited_helpers.insert(func.id);
                 let mut helper_insts = 0usize;
@@ -1305,6 +1319,7 @@ impl WzThinData {
                     &mut visited_helpers,
                     &mut keep_syms,
                     &mut transitive_callees,
+                    &mut transitive_addr_callees,
                     cold_syms_ref,
                 );
                 if !refs_ok || budget_insts + live_insts + helper_insts > max_insts_per_cgu {
@@ -1319,6 +1334,29 @@ impl WzThinData {
                     && (from_tiny_loop_wrapper
                         || (depth == 0
                             && call_stats.get(sym_name.as_str()).is_some_and(|s| s.in_loop)));
+                if opt_level == OptLevel::Aggressive && depth < max_depth {
+                    for callee in transitive_addr_callees {
+                        if let Some(&callee_owner) = symbol_owners_ref.get(&callee)
+                            && callee_owner != dst_idx
+                            && !visited.contains(&callee)
+                            && mods_ref[callee_owner].is_some_and(|(cir, _, _, _)| {
+                                func_indices_ref[callee_owner]
+                                    .as_ref()
+                                    .and_then(|m| m.get(callee.as_str()).copied())
+                                    .is_some_and(|cfi| {
+                                        let cf = &cir.functions[cfi];
+                                        !cf.meta.cold
+                                            && (cf.meta.always_inline || cf.meta.inline_hint)
+                                            && !cf.blocks.is_empty()
+                                            && count_import_insts(cir, cf, cold_syms_ref)
+                                                <= TINY_HELPER_MAX_INSTS
+                                    })
+                            })
+                        {
+                            tiny_transitive.push_back((callee, depth + 1, propagate_loop));
+                        }
+                    }
+                }
                 for callee in transitive_callees {
                     if let Some(&callee_owner) = symbol_owners_ref.get(&callee)
                         && callee_owner != dst_idx
@@ -1465,12 +1503,14 @@ fn verify_import_fn_refs(
     visited_helpers: &mut HashSet<FuncId>,
     keep_syms: &mut Vec<String>,
     transitive_callees: &mut Vec<String>,
+    transitive_addr_callees: &mut Vec<String>,
     cold_syms: &FxHashSet<&str>,
 ) -> bool {
     let (direct_fids, addr_fids, ref_dids) = collect_function_global_refs(func);
 
     // Address-taken / EH / inline-asm function references must stay globally visible
-    // (never cloned, preserving function-pointer identity across CGUs).
+    // (never cloned, preserving function-pointer identity across CGUs). Tiny `#[inline]`
+    // callbacks (e.g. `catch_unwind::do_call`) are also queued for devirtualization inlining.
     for sfid in addr_fids {
         match src_ir.func_index.get(sfid.index()).copied() {
             Some(FuncEntry::Defined(rfi)) => {
@@ -1482,9 +1522,16 @@ fn verify_import_fn_refs(
                     return false;
                 }
                 keep_syms.push(rf.name.clone());
+                if cross_depth < max_cross_depth && rf.name != root_name {
+                    transitive_addr_callees.push(rf.name.clone());
+                }
             }
             Some(FuncEntry::Extern(rei)) => {
-                keep_syms.push(src_ir.extern_funcs[rei as usize].name.clone());
+                let ext = &src_ir.extern_funcs[rei as usize];
+                keep_syms.push(ext.name.clone());
+                if cross_depth < max_cross_depth && ext.name != root_name {
+                    transitive_addr_callees.push(ext.name.clone());
+                }
             }
             None => return false,
         }
@@ -1539,6 +1586,7 @@ fn verify_import_fn_refs(
                         visited_helpers,
                         keep_syms,
                         transitive_callees,
+                        transitive_addr_callees,
                         cold_syms,
                     ) {
                         return false;

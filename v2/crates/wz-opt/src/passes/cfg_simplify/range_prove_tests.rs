@@ -741,3 +741,113 @@ fn a_sum_behind_an_overflow_check_does_not_prove_the_check() {
     let opt = run_cfg_simplify(&mb.finish());
     assert_eq!(count_traps(&opt.functions[0]), 1, "the overflow check was removed");
 }
+
+#[test]
+fn eliminates_masked_add_sub_bounds_and_add_overflow_via_sub_range_guard() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "dict_probe_bce",
+        vec![TypeId::I64, TypeId::I64],
+        vec![TypeId::I64],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let (pos, best_len) = (fb.param(0), fb.param(1));
+        let [entry, in_range, ok1, ok2, ok3, trap1, trap2, trap3, bail] =
+            std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let c0 = fb.const_int(TypeId::I64, 0);
+        let c1 = fb.const_int(TypeId::I64, 1);
+        let c8 = fb.const_int(TypeId::I64, 8);
+        let cmask = fb.const_int(TypeId::I64, 0x7fff);
+        let c258 = fb.const_int(TypeId::I64, 0x102);
+        let clim = fb.const_int(TypeId::I64, 0x8102);
+        // Guard: `(best_len - 1) <u 0x102` proves `1 <= best_len <= 0x102`.
+        let bm1 = fb.sub(best_len, c1);
+        let ok_len = fb.icmp(ICmpPred::Ult, bm1, c258);
+        fb.branch(ok_len, in_range, bail);
+        fb.switch_to_block(in_range);
+        let idx = fb.binop(Opcode::And, InstFlags::NONE, pos, cmask);
+        let sum = fb.add(idx, best_len);
+        let off0 = fb.sub(sum, c1);
+        let chk0 = fb.icmp(ICmpPred::Ult, off0, clim);
+        fb.branch(chk0, ok1, trap1);
+        fb.switch_to_block(ok1);
+        let off1 = fb.add(off0, c1);
+        let chk1 = fb.icmp(ICmpPred::Ult, off1, clim);
+        fb.branch(chk1, ok2, trap2);
+        fb.switch_to_block(ok2);
+        // Masked `idx + 8` cannot overflow unsigned 64-bit arithmetic.
+        let ov = fb.int_overflow(Opcode::AddOverflow, false, idx, c8);
+        let ov_flag = fb.extract_result(ov, 1);
+        let idx8 = fb.extract_result(ov, 0);
+        fb.branch(ov_flag, trap3, ok3);
+        fb.switch_to_block(ok3);
+        let out = fb.add(off1, idx8);
+        fb.ret(&[out]);
+        for tr in [trap1, trap2, trap3] {
+            fb.switch_to_block(tr);
+            fb.trap(wz_ir::TrapCode::BoundsCheck);
+        }
+        fb.switch_to_block(bail);
+        fb.ret(&[c0]);
+        fb.finish();
+    }
+    let orig = mb.finish();
+    assert_eq!(count_traps(&orig.functions[0]), 3);
+    let opt = run_cfg_simplify(&orig);
+    assert_eq!(count_traps(&opt.functions[0]), 0, "all three bounds/overflow checks should fold");
+}
+
+#[test]
+fn eliminates_bounds_via_umin_select_and_csinc_nonzero() {
+    let target = TargetSpec::parse("aarch64-apple-darwin").unwrap();
+    let mut mb = ModuleBuilder::new(target);
+    let fid = mb.declare_function(
+        "dict_preloop_bce",
+        vec![TypeId::I64, TypeId::I32, TypeId::I32],
+        vec![TypeId::I64],
+        CallingConv::C,
+    );
+    {
+        let mut fb = mb.build_function(fid);
+        let (pos, lookahead, cur_len) = (fb.param(0), fb.param(1), fb.param(2));
+        let [entry, body, ok, trap, bail] = std::array::from_fn(|_| fb.create_block());
+        fb.switch_to_block(entry);
+        let c0_32 = fb.const_int(TypeId::I32, 0);
+        let c1_32 = fb.const_int(TypeId::I32, 1);
+        let c258_a = fb.const_int(TypeId::I32, 0x102);
+        let c258_b = fb.const_int(TypeId::I32, 0x102);
+        let c0_64 = fb.const_int(TypeId::I64, 0);
+        let c1_64 = fb.const_int(TypeId::I64, 1);
+        let cmask = fb.const_int(TypeId::I64, 0x7fff);
+        let clim = fb.const_int(TypeId::I64, 0x8102);
+        // `max_len = min(lookahead, 0x102)`, `best = if cur_len == 0 { 1 } else { cur_len }`.
+        let gt = fb.icmp(ICmpPred::Ugt, lookahead, c258_a);
+        let max_len = fb.select(gt, c258_b, lookahead);
+        let is_z = fb.icmp(ICmpPred::Eq, cur_len, c0_32);
+        let best = fb.select(is_z, c1_32, cur_len);
+        let can_probe = fb.icmp(ICmpPred::Ugt, max_len, best);
+        fb.branch(can_probe, body, bail);
+        fb.switch_to_block(body);
+        let best64 = fb.cast(Opcode::ZExt, best, TypeId::I64);
+        let idx = fb.binop(Opcode::And, InstFlags::NONE, pos, cmask);
+        let sum = fb.add(idx, best64);
+        let off = fb.sub(sum, c1_64);
+        let chk = fb.icmp(ICmpPred::Ult, off, clim);
+        fb.branch(chk, ok, trap);
+        fb.switch_to_block(ok);
+        fb.ret(&[off]);
+        fb.switch_to_block(trap);
+        fb.trap(wz_ir::TrapCode::BoundsCheck);
+        fb.switch_to_block(bail);
+        fb.ret(&[c0_64]);
+        fb.finish();
+    }
+    let orig = mb.finish();
+    assert_eq!(count_traps(&orig.functions[0]), 1);
+    let opt = run_cfg_simplify(&orig);
+    assert_eq!(count_traps(&opt.functions[0]), 0, "pre-loop min+csinc bounds check should fold");
+}

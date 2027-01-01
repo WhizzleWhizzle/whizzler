@@ -7,7 +7,7 @@ mod byte_cmp_fold;
 #[path = "range_fold.rs"]
 mod range_fold;
 #[path = "range_prove.rs"]
-mod range_prove;
+pub(super) mod range_prove;
 pub(super) use range_fold::fold_dominated_const_range_icmps;
 
 use rustc_hash::{FxHashMap, FxHashSet};

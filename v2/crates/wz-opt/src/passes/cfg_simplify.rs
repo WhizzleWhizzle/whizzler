@@ -1,6 +1,6 @@
 //! CFG simplification, unreachable block pruning, trivial phi cleanup,
 //! tiny pure diamond/triangle-to-`Select` conversion, and safe jump threading (`06-wz-opt.md` §3.6).
-mod assume; mod guarded_fp; mod single_trip; mod spec_load_diamond;
+mod assume; mod cond_rmw; mod guarded_fp; mod single_trip; mod spec_load_diamond; pub(crate) mod subword_range;
 #[cfg(test)]
 #[path = "cfg_shared_arm_facts_tests.rs"]
 mod shared_arm_facts_tests;
@@ -132,7 +132,7 @@ impl FunctionPass for CfgSimplifyPass {
     fn run(
         &self,
         func: &mut Function,
-        _module: Option<&Module>,
+        module: Option<&Module>,
         cfg: &OptPipelineConfig,
         analyses: &mut FunctionAnalysisCache,
     ) -> Result<PreservedAnalyses, String> {
@@ -359,7 +359,7 @@ impl FunctionPass for CfgSimplifyPass {
                         func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
                     ) || fold_identical_diamond_arms(
                         func, &mut shared_cfg, &mut shared_val_uses, &mut dirty_bw, &mut dirty_vr,
-                    ) || spec_load_diamond::run(func, &mut shared_cfg, u32::from(ptr_bits / 8), &mut dirty_vr, &mut dirty_bw))
+                    ) || spec_load_diamond::run(func, module, &mut shared_cfg, u32::from(ptr_bits / 8), &mut dirty_vr, &mut dirty_bw))
                 {
                     shared_cfg = None;
                     shared_dom = None;

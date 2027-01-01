@@ -388,6 +388,24 @@ pub(super) fn try_fold_shift_pack(
             // - `LShr(And(x, M), sh) -> LShr(x, sh)` when `M` keeps all bits >= `sh`.
             if let Some(def) = defining_inst(func, a) {
                 let dops = func.inst_raw_operands(&def);
+                // `LShr(Bswap(x), bits - 8) -> And(x, 0xff)` (top byte of bswap is original low byte).
+                if def.op == Opcode::Bswap
+                    && inst.flags == InstFlags::NONE
+                    && matches!(bits, 16 | 32 | 64)
+                    && sh == u32::from(bits) - 8
+                    && let Some(&x_raw) = dops.first()
+                {
+                    let x = ValueId::new(x_raw);
+                    if func.value_type(x) == Some(res_ty) {
+                        return Some(Action::RewriteBinary {
+                            op: Opcode::And,
+                            flags: InstFlags::NONE,
+                            lhs: x,
+                            rhs_const: 0xff,
+                            ty: res_ty,
+                        });
+                    }
+                }
                 if def.op == Opcode::Select && inst.flags == InstFlags::NONE
                     && let Some(lhs) = unguarded_payload(func, kb, dops, hi_mask)
                 {

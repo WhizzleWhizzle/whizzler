@@ -595,6 +595,21 @@ impl<'a> DiffProver<'a> {
             if list.len() < 8 {
                 list.push((gbb, hi));
             }
+            // Wrapping-sound range inversion: `(x - c_sub) mod 2^w <= hi` with `c_sub >= 1`
+            // and `c_sub + hi <= 2^w - 1` holds iff `c_sub <= x <= c_sub + hi`.
+            let max_w = mask_bits(u128::MAX, w);
+            if let Some((base, c_sub_i, _)) = match_sub_small_const(self.func, val, w)
+                && c_sub_i >= 1
+                && let c_sub = c_sub_i as u128
+                && let Some(max_base) = c_sub.checked_add(hi)
+                && max_base <= max_w
+            {
+                self.add_nonzero(base, gbb, false);
+                let lo_list = self.const_lo.entry(base).or_default();
+                if lo_list.len() < 8 { lo_list.push((gbb, c_sub)); }
+                let hi_list = self.const_hi.entry(base).or_default();
+                if hi_list.len() < 8 { hi_list.push((gbb, max_base)); }
+            }
         }
         let lo_opt = match pred {
             ICmpPred::Uge | ICmpPred::Eq if c > 0 => Some(c),
@@ -645,6 +660,10 @@ impl<'a> DiffProver<'a> {
     }
 
     fn is_nonzero(&self, v: ValueId, bb: BlockId) -> bool {
+        self.is_nonzero_depth(v, bb, 4)
+    }
+
+    fn is_nonzero_depth(&self, v: ValueId, bb: BlockId, depth: u8) -> bool {
         if const_int_of(self.func, v).is_some_and(|(k, _)| k != 0) {
             return true;
         }
@@ -662,21 +681,64 @@ impl<'a> DiffProver<'a> {
         {
             return true;
         }
+        if depth == 0 {
+            return false;
+        }
         if let Some(inst) = def_inst(self.func, v) {
             let ops = self.func.inst_raw_operands(inst);
-            if inst.op == Opcode::Or && ops.len() >= 2 {
-                if const_int_of(self.func, ValueId::new(ops[0])).is_some_and(|(k, _)| k != 0)
-                    || const_int_of(self.func, ValueId::new(ops[1])).is_some_and(|(k, _)| k != 0)
-                {
-                    return true;
+            match inst.op {
+                Opcode::ZExt if !ops.is_empty() => {
+                    return self.is_nonzero_depth(ValueId::new(ops[0]), bb, depth - 1);
                 }
-            } else if inst.op == Opcode::Add
-                && inst.flags.contains(InstFlags::NUW)
-                && ops.len() >= 2
-                && (const_int_of(self.func, ValueId::new(ops[0])).is_some_and(|(k, _)| k != 0)
-                    || const_int_of(self.func, ValueId::new(ops[1])).is_some_and(|(k, _)| k != 0))
-            {
-                return true;
+                Opcode::Or if ops.len() >= 2 => {
+                    if self.is_nonzero_depth(ValueId::new(ops[0]), bb, depth - 1)
+                        || self.is_nonzero_depth(ValueId::new(ops[1]), bb, depth - 1)
+                    {
+                        return true;
+                    }
+                }
+                Opcode::Add if ops.len() >= 2 => {
+                    let (a, b) = (ValueId::new(ops[0]), ValueId::new(ops[1]));
+                    let nz = self.is_nonzero_depth(a, bb, depth - 1)
+                        || self.is_nonzero_depth(b, bb, depth - 1);
+                    if nz {
+                        if inst.flags.contains(InstFlags::NUW) {
+                            return true;
+                        }
+                        if let Some(w) = int_width_2_64(self.func, v)
+                            && let max_w = mask_bits(u128::MAX, w)
+                            && let Some(ha) = self.eval_const_upper_bound(a, bb, depth - 1)
+                            && let Some(hb) = self.eval_const_upper_bound(b, bb, depth - 1)
+                            && ha.checked_add(hb).is_some_and(|s| s <= max_w)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Opcode::Select if ops.len() >= 3 => {
+                    let (cv, tv, fv) = (ValueId::new(ops[0]), ValueId::new(ops[1]), ValueId::new(ops[2]));
+                    if self.is_nonzero_depth(tv, bb, depth - 1)
+                        && self.is_nonzero_depth(fv, bb, depth - 1)
+                    {
+                        return true;
+                    }
+                    // `Select(x == 0, k != 0, x)` / `Select(x != 0, x, k != 0)` is always non-zero.
+                    if let Some(cinst) = def_inst(self.func, cv)
+                        && let Some((cl, cr, cp, _)) = extract_int_icmp(self.func, cinst)
+                    {
+                        let (x, is_eq_zero) = match (const_int_of(self.func, cl), const_int_of(self.func, cr)) {
+                            (None, Some((0, _))) if matches!(cp, ICmpPred::Eq | ICmpPred::Ne) => (cl, cp == ICmpPred::Eq),
+                            (Some((0, _)), None) if matches!(cp, ICmpPred::Eq | ICmpPred::Ne) => (cr, cp == ICmpPred::Eq),
+                            _ => return false,
+                        };
+                        if (is_eq_zero && fv == x && self.is_nonzero_depth(tv, bb, depth - 1))
+                            || (!is_eq_zero && tv == x && self.is_nonzero_depth(fv, bb, depth - 1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         false
@@ -754,6 +816,11 @@ impl<'a> DiffProver<'a> {
         }
         if let Some(vr) = self.value_range(x)
             && vr.hi <= max_w.saturating_sub(c as u128)
+        {
+            return true;
+        }
+        if let Some(hi) = self.eval_const_upper_bound(x, bb, 6)
+            && hi <= max_w.saturating_sub(c as u128)
         {
             return true;
         }
@@ -897,171 +964,6 @@ impl<'a> DiffProver<'a> {
                     && (fits(count) || matches!(min, Some((true, x, y)) if fits(x) || fits(y)))
             })
         })
-    }
-
-    /// Returns `true` iff `v` is provably free of `undef`/`poison` (conservatively rejecting
-    /// poison-producing flags like `EXACT`/`NSW`/`NUW` unless proven non-overflowing).
-    fn is_defined_int(&self, v: ValueId, depth: u8) -> bool {
-        let Some(meta) = self.func.value_meta(v) else { return false };
-        if meta.flags.contains(ValueFlags::IS_PARAM) { return true; }
-        let Some(inst) = self.func.insts.get(meta.def as usize) else { return false };
-        let ops = self.func.inst_raw_operands(inst);
-        match inst.op {
-            Opcode::ConstInt | Opcode::ConstZero | Opcode::Load | Opcode::Call | Opcode::IndirectCall => true,
-            Opcode::ConstUndef | Opcode::ConstPoison => false,
-            _ if depth == 0 => false,
-            Opcode::ZExt | Opcode::SExt | Opcode::Trunc | Opcode::Not => {
-                ops.first().is_some_and(|&a| self.is_defined_int(ValueId::new(a), depth - 1))
-            }
-            Opcode::And | Opcode::Or | Opcode::Xor | Opcode::ICmp => {
-                ops.len() >= 2
-                    && self.is_defined_int(ValueId::new(ops[0]), depth - 1)
-                    && self.is_defined_int(ValueId::new(ops[1]), depth - 1)
-            }
-            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Neg => {
-                inst.flags == InstFlags::NONE
-                    && ops.iter().all(|&a| self.is_defined_int(ValueId::new(a), depth - 1))
-            }
-            Opcode::Shl | Opcode::LShr | Opcode::AShr => {
-                if inst.flags != InstFlags::NONE || ops.len() < 2 { return false; }
-                let Some(w) = int_width_2_64(self.func, v) else { return false };
-                const_int_of(self.func, ValueId::new(ops[1])).is_some_and(|(k, _)| k < u128::from(w))
-                    && self.is_defined_int(ValueId::new(ops[0]), depth - 1)
-            }
-            Opcode::UDiv | Opcode::URem => {
-                inst.flags == InstFlags::NONE
-                    && ops.len() >= 2
-                    && const_int_of(self.func, ValueId::new(ops[1])).is_some_and(|(c, _)| c >= 1)
-                    && self.is_defined_int(ValueId::new(ops[0]), depth - 1)
-            }
-            Opcode::SDiv | Opcode::SRem => {
-                let Some(w) = int_width_2_64(self.func, v) else { return false };
-                let s_max = (1u128 << (w - 1)) - 1;
-                inst.flags == InstFlags::NONE
-                    && ops.len() >= 2
-                    && const_int_of(self.func, ValueId::new(ops[1])).is_some_and(|(c, _)| c >= 1 && c <= s_max)
-                    && self.is_defined_int(ValueId::new(ops[0]), depth - 1)
-            }
-            Opcode::Select => {
-                ops.len() >= 3
-                    && self.is_defined_int(ValueId::new(ops[0]), depth - 1)
-                    && self.is_defined_int(ValueId::new(ops[1]), depth - 1)
-                    && self.is_defined_int(ValueId::new(ops[2]), depth - 1)
-            }
-            _ => false,
-        }
-    }
-
-    /// Evaluates a proven unsigned constant upper bound on `v` at `bb` through dominating
-    /// guards, `URem` / `rem_euclid`, `ZExt`, `Shl`, `LShr`, `And`, and `Or`.
-    fn eval_const_upper_bound(&self, v: ValueId, bb: BlockId, depth: u8) -> Option<u128> {
-        let w = int_width_2_64(self.func, v)?;
-        let max_w = mask_bits(u128::MAX, w);
-        if let Some((c, cw)) = const_int_of(self.func, v) && cw == w {
-            return Some(c & max_w);
-        }
-        if !self.is_defined_int(v, 16) {
-            return None;
-        }
-        let mut best: Option<u128> = self.dom_const_hi(v, bb);
-        if let Some(vr) = self.value_range(v) {
-            best = Some(best.map_or(vr.hi, |b| b.min(vr.hi)));
-        }
-        if depth == 0 {
-            return best;
-        }
-        if let Some(inst) = def_inst(self.func, v) {
-            let ops = self.func.inst_raw_operands(inst);
-            let derived = match inst.op {
-                Opcode::ZExt if !ops.is_empty() => {
-                    let src = ValueId::new(ops[0]);
-                    let sw = int_width_2_64(self.func, src)?;
-                    let smax = mask_bits(u128::MAX, sw);
-                    Some(self.eval_const_upper_bound(src, bb, depth - 1).map_or(smax, |h| h.min(smax)))
-                }
-                Opcode::SExt if !ops.is_empty() => {
-                    let src = ValueId::new(ops[0]);
-                    let sw = int_width_2_64(self.func, src)?;
-                    let s_max = (1u128 << (sw - 1)) - 1;
-                    self.eval_const_upper_bound(src, bb, depth - 1).filter(|&h| h <= s_max)
-                }
-                Opcode::URem if ops.len() >= 2 => const_int_of(self.func, ValueId::new(ops[1]))
-                    .filter(|&(c, cw)| cw == w && c >= 1)
-                    .map(|(c, _)| (c & max_w) - 1),
-                Opcode::And if ops.len() >= 2 => {
-                    match (
-                        self.eval_const_upper_bound(ValueId::new(ops[0]), bb, depth - 1),
-                        self.eval_const_upper_bound(ValueId::new(ops[1]), bb, depth - 1),
-                    ) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (Some(x), None) | (None, Some(x)) => Some(x),
-                        (None, None) => None,
-                    }
-                }
-                Opcode::LShr if ops.len() >= 2 && inst.flags == InstFlags::NONE => {
-                    let (k, _) = const_int_of(self.func, ValueId::new(ops[1]))?;
-                    (k < u128::from(w)).then(|| {
-                        self.eval_const_upper_bound(ValueId::new(ops[0]), bb, depth - 1).unwrap_or(max_w) >> k
-                    })
-                }
-                Opcode::Shl if ops.len() >= 2 && inst.flags == InstFlags::NONE => {
-                    let (k, _) = const_int_of(self.func, ValueId::new(ops[1]))?;
-                    let ha = self.eval_const_upper_bound(ValueId::new(ops[0]), bb, depth - 1)?;
-                    (k < u128::from(w) && ha <= (max_w >> k)).then_some(ha << k)
-                }
-                Opcode::Or if ops.len() >= 2 => {
-                    let ha = self.eval_const_upper_bound(ValueId::new(ops[0]), bb, depth - 1)?;
-                    let hb = self.eval_const_upper_bound(ValueId::new(ops[1]), bb, depth - 1)?;
-                    let lmask = |x: u128| {
-                        if x == 0 { 0u128 } else {
-                            let b = 128 - x.leading_zeros();
-                            if b >= 128 { u128::MAX } else { (1u128 << b) - 1 }
-                        }
-                    };
-                    Some((ha | lmask(hb)).min(hb | lmask(ha)).min(ha.saturating_add(hb)).min(max_w))
-                }
-                Opcode::Sub if ops.len() >= 2 => match_fused_urem(self.func, inst, w).and_then(|(_, d, _)| {
-                    const_int_of(self.func, d).filter(|&(c, cw)| cw == w && c >= 1).map(|(c, _)| (c & max_w) - 1)
-                }),
-                Opcode::Select if ops.len() >= 3 => {
-                    let (cv, tv, fv) = (ValueId::new(ops[0]), ValueId::new(ops[1]), ValueId::new(ops[2]));
-                    let s_max = (1u128 << (w - 1)) - 1;
-                    let euclid = (|| {
-                        let (cl, cr, cp, cw) = extract_int_icmp(self.func, def_inst(self.func, cv)?)?;
-                        if cw != w { return None; }
-                        let (r, add_arm) = match (cp, const_int_of(self.func, cr), const_int_of(self.func, cl)) {
-                            (ICmpPred::Slt, Some((0, _)), _) if cl == fv => (fv, tv),
-                            (ICmpPred::Sge, Some((0, _)), _) if cl == tv => (tv, fv),
-                            (ICmpPred::Sgt, _, Some((0, _))) if cr == fv => (fv, tv),
-                            (ICmpPred::Sle, _, Some((0, _))) if cr == tv => (tv, fv),
-                            _ => return None,
-                        };
-                        let rinst = def_inst(self.func, r)?;
-                        if rinst.op != Opcode::SRem { return None; }
-                        let rops = self.func.inst_raw_operands(rinst);
-                        let (d, dw) = const_int_of(self.func, ValueId::new(*rops.get(1)?))?;
-                        let dm = d & max_w;
-                        if dw != w || dm == 0 || dm > s_max { return None; }
-                        let ainst = def_inst(self.func, add_arm)?;
-                        if ainst.op != Opcode::Add { return None; }
-                        let aops = self.func.inst_raw_operands(ainst);
-                        if aops.len() < 2 { return None; }
-                        let (aa, ab) = (ValueId::new(aops[0]), ValueId::new(aops[1]));
-                        let ok = (aa == r && const_int_of(self.func, ab).is_some_and(|(k, kw)| kw == w && (k & max_w) == dm))
-                            || (ab == r && const_int_of(self.func, aa).is_some_and(|(k, kw)| kw == w && (k & max_w) == dm));
-                        ok.then_some(dm - 1)
-                    })();
-                    euclid.or_else(|| {
-                        Some(self.eval_const_upper_bound(tv, bb, depth - 1)?.max(self.eval_const_upper_bound(fv, bb, depth - 1)?))
-                    })
-                }
-                _ => None,
-            };
-            if let Some(d) = derived {
-                best = Some(best.map_or(d, |b| b.min(d)));
-            }
-        }
-        best
     }
 
     fn sum_pair(&self, v: ValueId) -> Option<(ValueId, ValueId)> {
@@ -1383,7 +1285,8 @@ fn record_enumerate_ptr_bounds(prover: &mut DiffProver<'_>, cfg: &CfgInfo, hdr: 
             if rotated {
                 let guarded = |from, to| unequal_edge(func, from).is_some_and(|(x, y, dest)| {
                     dest == to && [(x, y), (y, x)].into_iter().any(|(u, v)| {
-                        (u, v) == (base, end) || (u == n && const_int_of(func, v) == Some((0, 64)))
+                        (u, v) == (base, end)
+                            || ((u == n || u == extent) && const_int_of(func, v) == Some((0, 64)))
                     })
                 });
                 // Only the initial entry edge may share its destination with the backedge.
@@ -1443,19 +1346,11 @@ fn edge_const_lo(func: &Function, pred: BlockId, dest: BlockId, val: ValueId, w:
     }
 }
 
-/// Folds dominated redundant unsigned bounds checks (`ICmp`) and unsigned `*Overflow`
-/// overflow-flag extracts using a bounded SSA difference-constraint + structural prover.
-pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
-    func: &mut Function,
-    shared_cfg: &mut Option<CfgInfo>,
-    shared_dom: &mut Option<DomTree>,
-) -> bool {
-    if func.blocks.is_empty() || func.blocks.len() > MAX_BLOCKS {
-        return false;
-    }
-
-    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
-    let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+fn populate_prover<'a>(
+    func: &'a Function,
+    cfg: &CfgInfo,
+    dom: &'a DomTree,
+) -> (DiffProver<'a>, bool, bool) {
     let entry_bb = BlockId::new(0);
     let mut prover = DiffProver::new(func, dom);
 
@@ -1792,6 +1687,41 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
         }
     }
 
+    (prover, has_query_cand, has_unsigned_add)
+}
+
+/// Evaluates a batch of `(at_bb, lhs, rhs, width)` unsigned `<` queries against the same
+/// dominating-guard + structural `DiffProver` used by `prove_dominated_unsigned_relations`.
+pub(in crate::passes::cfg_simplify) fn prove_ult_queries(
+    func: &Function,
+    cfg: &CfgInfo,
+    dom: &DomTree,
+    queries: &[(BlockId, ValueId, ValueId, u8)],
+) -> Vec<bool> {
+    if func.blocks.is_empty() || func.blocks.len() > MAX_BLOCKS || queries.is_empty() {
+        return vec![false; queries.len()];
+    }
+    let (prover, _, _) = populate_prover(func, cfg, dom);
+    queries
+        .iter()
+        .map(|&(bb, lhs, rhs, w)| prover.eval_icmp(lhs, rhs, ICmpPred::Ult, w, bb) == Some(true))
+        .collect()
+}
+
+/// Folds dominated redundant unsigned bounds checks (`ICmp`) and unsigned `*Overflow`
+/// overflow-flag extracts using a bounded SSA difference-constraint + structural prover.
+pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
+    func: &mut Function,
+    shared_cfg: &mut Option<CfgInfo>,
+    shared_dom: &mut Option<DomTree>,
+) -> bool {
+    if func.blocks.is_empty() || func.blocks.len() > MAX_BLOCKS {
+        return false;
+    }
+    let cfg = shared_cfg.get_or_insert_with(|| CfgInfo::compute(func));
+    let dom = shared_dom.get_or_insert_with(|| DomTree::compute(func, cfg));
+    let (prover, has_query_cand, has_unsigned_add) = populate_prover(func, cfg, dom);
+
     if !has_query_cand
         || (!has_unsigned_add
             && prover.edges.is_empty()
@@ -1845,6 +1775,9 @@ pub(in crate::passes::cfg_simplify) fn prove_dominated_unsigned_relations(
     batch_unlink_insts_clean(func, &dead_iids);
     true
 }
+
+#[path = "range_prove_bounds.rs"]
+mod bounds;
 
 #[cfg(test)]
 #[path = "range_prove_tests.rs"]

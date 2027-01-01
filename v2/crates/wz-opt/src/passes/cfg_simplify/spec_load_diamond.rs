@@ -12,7 +12,7 @@
 //! with branchless `Select` / `And` -> ARM64 `cmp` + `ccmp` + `cinc`.
 
 use rustc_hash::FxHashSet;
-use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Opcode, TypeId, ValueFlags, ValueId};
+use wz_ir::{BlockId, Function, Inst, InstFlags, InstId, Module, Opcode, TypeId, ValueFlags, ValueId};
 
 use super::{
     hoist_inst_before, insert_select_before, is_safe_to_speculate, replace_block_with_unreachable,
@@ -206,11 +206,15 @@ fn inspect_arm(
 /// proven-same-aligned-word non-volatile load (plus up to 3 pure ops) into `Select`.
 pub(super) fn run(
     func: &mut Function,
+    module: Option<&Module>,
     shared_cfg: &mut Option<CfgInfo>,
     ptr_bytes: u32,
     dirty_vr: &mut FxHashSet<ValueId>,
     dirty_bw: &mut FxHashSet<BlockId>,
 ) -> bool {
+    if super::cond_rmw::run(func, module, shared_cfg, ptr_bytes, dirty_vr, dirty_bw) {
+        return true;
+    }
     let num_blocks = func.blocks.len();
     if num_blocks < 4 {
         return false;

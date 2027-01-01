@@ -892,7 +892,7 @@ pub(super) fn is_small_guarded_dealloc_drop(
     callee_inst_count: usize,
     caller_non_cold_insts: usize,
 ) -> bool {
-    opt_default_or_aggr
+    if !(opt_default_or_aggr
         && tier != crate::Tier::Cold
         && !caller_cold
         && !caller_rec
@@ -900,11 +900,23 @@ pub(super) fn is_small_guarded_dealloc_drop(
         && is_drop_glue
         && !has_switch
         && !has_eh
-        && !callee_has_loop
+        && non_cold_calls <= 1)
+    {
+        return false;
+    }
+    if !callee_has_loop
         && entry_early_ret
-        && non_cold_calls <= 1
         && callee_inst_count <= if has_invoke_or_dealloc { 24 } else { 28 }
         && caller_non_cold_insts <= if has_invoke_or_dealloc { 1400 } else { 2000 }
+    {
+        return true;
+    }
+    // Hot small non-EH lock-guard/refcount `Drop::drop` fast paths (e.g. `RwLockReadGuard::drop`,
+    // `MutexGuard::drop` with an atomic CAS unlock loop and a cold contended tail call).
+    tier == crate::Tier::Hot
+        && !has_invoke_or_dealloc
+        && callee_inst_count <= 64
+        && caller_non_cold_insts <= 1400
 }
 
 /// Returns `true` when `callee` begins with a tiny call-free entry guard (`<= 8` non-const

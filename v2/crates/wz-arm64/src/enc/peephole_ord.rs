@@ -91,6 +91,30 @@ fn decode_cond_sel_cond(w: u32) -> Option<Cond> {
     (cond < 14).then(|| Cond::from_bits(cond))
 }
 
+/// Decodes `sxtb/sxth xD, wN` (`sbfm xD, xN, #0, #7/#15`) -> `(is_half, rd, rn)`.
+#[inline]
+fn decode_sxtbh_x(w: u32) -> Option<(bool, usize, usize)> {
+    let is_half = match w & 0xFFFF_FC00 {
+        0x9340_1C00 => false,
+        0x9340_3C00 => true,
+        _ => return None,
+    };
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    (rd < 31 && rn < 31).then_some((is_half, rd, rn))
+}
+
+/// Decodes `mov wD, wM` (`orr wD, wzr, wM`) -> `(rd, rm)`.
+#[inline]
+fn decode_mov_w(w: u32) -> Option<(usize, usize)> {
+    if (w & 0xFFE0_FFE0) != 0x2A00_03E0 {
+        return None;
+    }
+    let rd = (w & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    (rd < 31 && rm < 31).then_some((rd, rm))
+}
+
 /// Decodes `sxtw xD, wN` (`sbfm xD, xN, #0, #31`) -> `(rd, rn)`.
 #[inline]
 fn decode_sxtw(w: u32) -> Option<(usize, usize)> {
@@ -421,6 +445,11 @@ impl Assembler {
                 {
                     has_cand = true;
                     needs_labels = true;
+                } else if decode_sxtbh_x(w).is_some()
+                    && let Item::Word(w1) = self.items[i + 1]
+                    && decode_mov_w(w1).is_some()
+                {
+                    has_cand = true;
                 }
             }
         }
@@ -908,6 +937,22 @@ impl Assembler {
                 }
             }
 
+            // Rule 7: `sxtb/sxth xD, wN; mov wD, wD` -> `sxtb/sxth wD, wN` (2 -> 1 insn).
+            // Writing 32-bit `wD` sign-extends byte/half into `wD[31:0]` and zeros `xD[63:32]`,
+            // which is bit-identical on all 64 bits to 64-bit sign-extend followed by `mov wD, wD`.
+            if i + 1 < n
+                && let (Item::Word(w0), Item::Word(w1)) = (&self.items[i], &self.items[i + 1])
+                && let Some((is_half, rd, rn)) = decode_sxtbh_x(*w0)
+                && decode_mov_w(*w1) == Some((rd, rd))
+            {
+                let base = if is_half { 0x1300_3C00u32 } else { 0x1300_1C00u32 };
+                self.items[i] = Item::Word(base | ((rn as u32) << 5) | (rd as u32));
+                keep[i + 1] = false;
+                changed = true;
+                i += 2;
+                continue;
+            }
+
             // Rule 6a: `movz rT, #0; sub rD1, rT, rM1[, lsl #s]` ->
             //   - if `s == 0` and followed by `add/sub rD2, rN2, rD1, lsl #s2` (same size,
             //     `rN2 != rD1`, `rD1` dead after): fuse `3 -> 1` into `sub/add rD2, rN2, rM1, lsl #s2`.
@@ -1391,5 +1436,21 @@ mod tests {
             a.items[3],
             Item::Branch { kind: BranchKind::BCond(Cond::Lo), target } if target == l_lt
         ));
+    }
+
+    #[test]
+    fn folds_sxtb_sxth_x_followed_by_mov_w_same_reg() {
+        let mut a = Assembler::new();
+        // `sxtb x9, w10; mov w9, w9` -> `sxtb w9, w10`
+        a.items.push(Item::Word(0x9340_1C00 | (10 << 5) | 9));
+        a.items.push(Item::Word(0x2A00_03E0 | (9 << 16) | 9));
+        // `sxth x10, w9; mov w10, w10` -> `sxth w10, w9`
+        a.items.push(Item::Word(0x9340_3C00 | (9 << 5) | 10));
+        a.items.push(Item::Word(0x2A00_03E0 | (10 << 16) | 10));
+        a.emit(A64Inst::ret());
+        a.peephole_ordering_and_sign();
+        assert_eq!(a.items.len(), 3);
+        assert!(matches!(a.items[0], Item::Word(w) if w == (0x1300_1C00 | (10 << 5) | 9)));
+        assert!(matches!(a.items[1], Item::Word(w) if w == (0x1300_3C00 | (9 << 5) | 10)));
     }
 }
