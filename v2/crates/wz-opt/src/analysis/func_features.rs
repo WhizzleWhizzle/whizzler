@@ -885,6 +885,28 @@ pub(crate) fn can_skip_pass(
                 || !has_module
                 || !analyses.has_rpo_back_edge(func)
         }
+        "soa-array-pack" => {
+            cfg.level != OptLevel::Aggressive
+                || optimize_for_size(cfg.level)
+                || func.aux_calls.len() < 2
+                || !has_module
+                || !feat.has(Opcode::PtrOffset)
+                || !feat.has_flag(F_NON_VOLATILE_LOAD)
+                || !feat.has_flag(F_NON_VOLATILE_STORE)
+        }
+        "quad-heap" => {
+            cfg.level != OptLevel::Aggressive
+                || optimize_for_size(cfg.level)
+                || feat.block_count < 6
+                || func.aux_calls.is_empty()
+                || !has_module
+                || !feat.has(Opcode::LShr)
+                || !feat.has(Opcode::Shl)
+                || !feat.has(Opcode::PtrOffset)
+                || !feat.has_flag(F_NON_VOLATILE_LOAD)
+                || !feat.has_flag(F_NON_VOLATILE_STORE)
+                || !analyses.has_rpo_back_edge(func)
+        }
         "str-len-switch" => {
             !cfg.level.is_optimized()
                 || feat.block_count < 12

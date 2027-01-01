@@ -1598,11 +1598,11 @@ impl OptPipeline {
     fn add_post_lto_late_stages(pipe: &mut Self, level: OptLevel, target: TargetSpec) {
         use crate::passes::{
             AllocZeroedFoldPass, BisimulationIcfPass, BufferAppendBatchPass, ByteReductionsPass, CallArgCopyElidePass, CarriedValuesPass,
-            CfgSimplifyPass, ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
+            CfgSimplifyPass, CoAllocatedArrayPackPass, ColdSlotPromotePass, DseAdcePass, FastTailDispatchPass, FillMemsetPass,
             FormatOptPass, FuseProducerConsumerPass, GvnPass, HeapOptPass, InstCombinePass, InvokeToCallPass,
             LatePgoInlinePass, LicmPass, LoadJoinPass, LoopRotatePass, MergeColdPanicsPass,
             MultiversionX86Pass, NarrowCopiesPass, NarrowLoopArrayPass, OnceLockCsePass,
-            PrefixScanPass, PtrIvFoldPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
+            PrefixScanPass, PtrIvFoldPass, QuadHeapPass, RangeInclusiveOptPass, ReassocPass, ScanUnrollPass, SccpPass,
             SimdLoopVecPass, SinkColdDefsPass, SlpVectorizePass, SmallConstLoopUnrollPass,
             SroaMem2RegPass, StackColoringPass, StrLenSwitchPass, SwitchBitTestPass, SwitchLutPass,
             TailRecPass, TinyConstLoopUnrollPass, X86VecExtPass, MemcmpInlinePass, SwarToSimdPass,
@@ -1661,10 +1661,7 @@ impl OptPipeline {
             pipe.add_function_then_cleanup(PrefixScanPass, vec![Box::new(GvnPass)]);
             pipe.add_function_then_cleanup(FillMemsetPass, vec![Box::new(GvnPass)]);
             pipe.add_module_then_cleanup(AllocZeroedFoldPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
-            pipe.add_function_then_cleanup(
-                InstCombinePass,
-                vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)],
-            );
+            pipe.add_function_then_cleanup(InstCombinePass, vec![Box::new(SroaMem2RegPass), Box::new(GvnPass)]);
         } else {
             pipe.add_function_pass(PrefixScanPass);
             pipe.add_function_pass(FillMemsetPass);
@@ -1753,14 +1750,10 @@ impl OptPipeline {
                 crate::passes::FramelessFastPathSplitPass,
                 vec![Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
             );
-            pipe.add_function_then_cleanup(
-                NarrowLoopArrayPass,
-                vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
-            pipe.add_function_then_cleanup(
-                StrLenSwitchPass,
-                vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)],
-            );
+            pipe.add_function_then_cleanup(CoAllocatedArrayPackPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(NarrowLoopArrayPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(QuadHeapPass, vec![Box::new(InstCombinePass), Box::new(GvnPass), Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
+            pipe.add_function_then_cleanup(StrLenSwitchPass, vec![Box::new(CfgSimplifyPass), Box::new(DseAdcePass)]);
         }
         if level == OptLevel::Aggressive && matches!(target.arch, Arch::AArch64 | Arch::X86_64) {
             pipe.add_function_then_cleanup(
