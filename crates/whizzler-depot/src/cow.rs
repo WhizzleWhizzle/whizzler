@@ -27,6 +27,16 @@ pub enum Duplication {
     Copied,
 }
 
+/// Attempts a copy-on-write clone of `src` to the new path `dst` without falling back
+/// to a byte copy. Returns `Err` when clones are switched off or unsupported (e.g. `ext4`,
+/// NTFS), leaving `dst` absent on failure.
+pub fn try_reflink_into(src: &Path, dst: &Path) -> io::Result<()> {
+    if clones_switched_off() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "clones switched off"));
+    }
+    reflink_or_fail(src, dst)
+}
+
 /// Copies `src` to the **new** path `dst`: a copy-on-write clone where supported,
 /// otherwise a byte copy that keeps the source's permission bits. Fails if `dst`
 /// exists; a failed byte copy removes the partial destination.

@@ -14,6 +14,8 @@ use crate::pool::berth::artifact_stamp;
 pub const SPLICE_DIR: &str = ".wz-splice";
 const SNAP_LEAF: &str = "image.snap";
 const LINKS_LEAF: &str = "image.links";
+const PENDING_LINKS_LEAF: &str = "image.links.pending";
+const SNAP_LOCK_LEAF: &str = "image.snap.lock";
 const PREPARED_LEAF: &str = "image.prepared";
 const MAP_LEAF: &str = "image.snap.map";
 const STRAYED_LEAF: &str = "image.strayed";
@@ -59,8 +61,29 @@ impl ImageDir {
         self.prepared.with_extension("prepared.symidx")
     }
 
+    pub fn pending_links(&self) -> PathBuf {
+        self.dir.join(PENDING_LINKS_LEAF)
+    }
+
+    pub fn snap_lock(&self) -> PathBuf {
+        self.dir.join(SNAP_LOCK_LEAF)
+    }
+
     /// Removes the snapshot and the manifest (the pair goes together).
     pub fn forget(&self) {
+        let pending = self.pending_links();
+        let _lock = pending.exists().then(|| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(self.snap_lock())
+                .ok()
+                .inspect(|f| {
+                    let _ = f.lock();
+                })
+        });
+        let _ = std::fs::remove_file(&pending);
         let _ = std::fs::remove_file(&self.links);
         let _ = std::fs::remove_file(&self.snap);
         let _ = std::fs::remove_file(&self.strayed);
@@ -180,10 +203,132 @@ impl ImageLinks {
     }
 
     pub fn read(dir: &ImageDir) -> Option<ImageLinks> {
+        if dir.pending_links().exists() {
+            complete_pending_snapshot(dir);
+        }
         let links = ImageLinks::parse(&std::fs::read_to_string(&dir.links).ok()?)?;
         // The snapshot must be the very file the manifest was written with.
         (artifact_stamp(&dir.snap) == links.snap_stamp).then_some(links)
     }
+}
+
+fn render_pending_snapshot(output_stamp: &str, links: &ImageLinks) -> String {
+    let links_val: Value = serde_json::from_str(&links.render()).unwrap_or(Value::Null);
+    json!({
+        "format": LINKS_FORMAT,
+        "output_stamp": output_stamp,
+        "links": links_val,
+    })
+    .to_string()
+}
+
+fn parse_pending_snapshot(text: &str) -> Option<(String, ImageLinks)> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v.get("format")?.as_u64()? != LINKS_FORMAT {
+        return None;
+    }
+    let output_stamp = v.get("output_stamp")?.as_str()?.to_string();
+    let links_text = v.get("links")?.to_string();
+    let links = ImageLinks::parse(&links_text)?;
+    Some((output_stamp, links))
+}
+
+/// Fast path for `link_cold`: tries zero-copy CoW reflink first (instant on APFS/Btrfs/XFS).
+/// On non-CoW Unix filesystems (`ext4`), defers the synchronous multi-megabyte byte copy
+/// to the detached `__stage-base` worker via a lock-coordinated `image.links.pending` note
+/// so linking returns immediately while any immediate warm edit completes or awaits it safely.
+/// Returns `Ok(true)` when deferred, `Ok(false)` when completed synchronously.
+pub fn defer_snapshot_if_non_cow(dir: &ImageDir, output: &Path, mut links: ImageLinks) -> std::io::Result<bool> {
+    if cfg!(test) || !cfg!(unix) {
+        keep_snapshot(dir, output, links)?;
+        return Ok(false);
+    }
+    whizzler_depot::mint_owner_dirs(&dir.dir)?;
+    dir.forget();
+    let snap_twin = whizzler_depot::scratch_twin(&dir.snap);
+    if whizzler_depot::try_reflink_into(output, &snap_twin).is_ok() {
+        let links_twin = whizzler_depot::scratch_twin(&dir.links);
+        let res = (|| {
+            std::fs::rename(&snap_twin, &dir.snap)?;
+            links.snap_stamp = artifact_stamp(&dir.snap);
+            std::fs::write(&links_twin, links.render())?;
+            std::fs::rename(&links_twin, &dir.links)
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&snap_twin);
+            let _ = std::fs::remove_file(&links_twin);
+            dir.forget();
+            return Err(e);
+        }
+        return Ok(false);
+    }
+    let _ = std::fs::remove_file(&snap_twin);
+    let output_stamp = artifact_stamp(output);
+    if output_stamp == "missing" {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "linked executable is missing"));
+    }
+    let body = render_pending_snapshot(&output_stamp, &links);
+    whizzler_depot::swap_in_owner_note(&dir.pending_links(), body.as_bytes())?;
+    Ok(true)
+}
+
+/// Idempotently completes a deferred non-CoW snapshot under `image.snap.lock`.
+/// Called both by detached `whizzler __stage-base` and on-demand by `ImageLinks::read` /
+/// `graft_with_demand` so instant back-to-back edits never race the background copy.
+pub fn complete_pending_snapshot(dir: &ImageDir) -> bool {
+    complete_pending_snapshot_in_dir(&dir.dir)
+}
+
+/// Like [`complete_pending_snapshot`], given only the `.wz-splice/<tag>` directory path.
+pub fn complete_pending_snapshot_in_dir(dir_path: &Path) -> bool {
+    let pending_path = dir_path.join(PENDING_LINKS_LEAF);
+    if !pending_path.exists() {
+        return false;
+    }
+    let lock_path = dir_path.join(SNAP_LOCK_LEAF);
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    if lock.lock().is_err() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&pending_path) else {
+        return false;
+    };
+    let Some((expected_stamp, mut links)) = parse_pending_snapshot(&raw) else {
+        let _ = std::fs::remove_file(&pending_path);
+        return false;
+    };
+    if artifact_stamp(&links.output) != expected_stamp {
+        let _ = std::fs::remove_file(&pending_path);
+        return false;
+    }
+    let snap_path = dir_path.join(SNAP_LEAF);
+    let links_path = dir_path.join(LINKS_LEAF);
+    let snap_twin = whizzler_depot::scratch_twin(&snap_path);
+    let links_twin = whizzler_depot::scratch_twin(&links_path);
+    let res = (|| -> std::io::Result<()> {
+        whizzler_depot::duplicate_into(&links.output, &snap_twin)?;
+        std::fs::rename(&snap_twin, &snap_path)?;
+        links.snap_stamp = artifact_stamp(&snap_path);
+        std::fs::write(&links_twin, links.render())?;
+        std::fs::rename(&links_twin, &links_path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&snap_twin);
+        let _ = std::fs::remove_file(&links_twin);
+        let _ = std::fs::remove_file(&links_path);
+        let _ = std::fs::remove_file(&snap_path);
+        let _ = std::fs::remove_file(&pending_path);
+        return false;
+    }
+    let _ = std::fs::remove_file(&pending_path);
+    true
 }
 
 /// Stores a fresh snapshot of `output` and its manifest as a pair: both temps are
@@ -469,6 +614,9 @@ pub(super) fn graft_with_demand(
     roots: &[String],
     require_unwind: bool,
 ) -> GraftVerdict {
+    if dir.pending_links().exists() {
+        complete_pending_snapshot(dir);
+    }
     let twin = whizzler_depot::scratch_twin(publish_next_to);
     let ensure_exec = |path: &Path| {
         #[cfg(unix)]
@@ -1235,5 +1383,46 @@ mod tests {
         let twin_mtime = std::fs::metadata(&image).unwrap().modified().unwrap();
         assert!(twin_mtime > snap_mtime, "expected twin mtime ({twin_mtime:?}) > snap mtime ({snap_mtime:?})");
         let _ = std::fs::remove_file(&image);
+    }
+
+    #[test]
+    fn pending_snapshot_completes_on_demand_and_fails_closed_if_output_changed() {
+        let deps = scratch("pending-snap");
+        let out = deps.join("app-pending");
+        std::fs::write(&out, b"linked-exe-v1").unwrap();
+        let dir = ImageDir::of(&out);
+        whizzler_depot::mint_owner_dirs(&dir.dir).unwrap();
+        let links = ImageLinks {
+            output: out.clone(),
+            statics: "stat-1".into(),
+            objects: vec![("main.o".into(), "aa".repeat(32))],
+            rlibs: Vec::new(),
+            cold_compile: true,
+            snap_stamp: String::new(),
+        };
+        let stamp = artifact_stamp(&out);
+        whizzler_depot::swap_in_owner_note(
+            &dir.pending_links(),
+            render_pending_snapshot(&stamp, &links).as_bytes(),
+        )
+        .unwrap();
+        assert!(dir.pending_links().exists() && !dir.links.exists() && !dir.snap.exists());
+
+        // `ImageLinks::read` completes the deferred snapshot on demand and cleans up pending file.
+        let read = ImageLinks::read(&dir).expect("pending snapshot must complete on read");
+        assert_eq!(read.statics, "stat-1");
+        assert!(dir.snap.exists() && dir.links.exists() && !dir.pending_links().exists());
+        assert_eq!(std::fs::read(&dir.snap).unwrap(), b"linked-exe-v1");
+
+        // If `output` changed before completion, pending snapshot must fail closed.
+        dir.forget();
+        whizzler_depot::swap_in_owner_note(
+            &dir.pending_links(),
+            render_pending_snapshot(&stamp, &links).as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(&out, b"overwritten-exe-v2-longer").unwrap();
+        assert!(ImageLinks::read(&dir).is_none(), "mutated output must fail closed");
+        assert!(!dir.pending_links().exists() && !dir.links.exists());
     }
 }

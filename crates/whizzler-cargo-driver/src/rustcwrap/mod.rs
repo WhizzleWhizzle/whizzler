@@ -353,7 +353,11 @@ fn should_skip_pool_for_cold(base_env: &ConductorEnv, line: &RustcLine, active_u
 
 /// Publish the metadata identity before Cargo can launch a consumer. The
 /// transitive link ID is only known after successful compilation.
-fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) -> bool {
+fn publish_metadata_into(
+    job: &UnitJob<'_>,
+    line: &[u8],
+    published: &mut Option<(PathBuf, whizzler_depot::HexKey)>,
+) -> bool {
     if memchr::memmem::find(line, b"artifact").is_none() {
         return false;
     }
@@ -364,8 +368,15 @@ fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) -> bool {
     let iface = compiled_unit_iface(job, std::slice::from_ref(&path)).map(|(_, id)| id);
     if let Ok((sha, _)) = depot_route::digest_file_process_memoized(&path) {
         wzid::write_wzid_with_iface(&path, &sha, None, false, iface.as_ref());
+        *published = Some((path, sha));
     }
     true
+}
+
+#[cfg(test)]
+fn publish_metadata(job: &UnitJob<'_>, line: &[u8]) -> bool {
+    let mut ignored = None;
+    publish_metadata_into(job, line, &mut ignored)
 }
 
 #[derive(Clone, Copy)]
@@ -384,14 +395,15 @@ fn run_compile(
     env: &ConductorEnv,
     keep: bool,
     active_units: usize,
-) -> (CompileVerdict, bool) {
+) -> (CompileVerdict, bool, Option<(PathBuf, whizzler_depot::HexKey)>) {
     let direct = should_skip_pool_for_cold(job.base_env, compile_line, active_units);
     let mut wide = if direct { None } else { cold::wide_frontend(job) };
     let schedule = FrontendSchedule { active_units, direct, wide_threads: wide.as_ref().map(|(_, n)| *n) };
+    let mut published_rmeta: Option<(PathBuf, whizzler_depot::HexKey)> = None;
     // This callback runs before Cargo receives the artifact. A dependent can
     // start a wide frontend while its producer is still emitting object code.
     let mut publish = |line: &[u8]| {
-        if publish_metadata(job, line) {
+        if publish_metadata_into(job, line, &mut published_rmeta) {
             drop(wide.take());
         }
     };
@@ -400,10 +412,13 @@ fn run_compile(
     let attempt = |line: &RustcLine, args: &[OsString], relay: &mut DiagRelay<'_>| {
         run_attempt(job, line, args, route, env, relay, schedule)
     };
-    if compile_line.incremental() {
-        return incr_guard::run(job, words, &mut relay, attempt);
-    }
-    attempt(compile_line, words, &mut relay)
+    let (outcome, pooled) = if compile_line.incremental() {
+        incr_guard::run(job, words, &mut relay, attempt)
+    } else {
+        attempt(compile_line, words, &mut relay)
+    };
+    drop(relay);
+    (outcome, pooled, published_rmeta)
 }
 
 fn run_attempt(
@@ -649,24 +664,35 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         plugin_unit,
     };
     // Pending .rlib IDs matter for promotion too. A stale ID from a
-    // previous build is equivalent to a missing one.
-    let links_depot_unit = route == UnitRoute::Depot && job.line.links_artifact();
+    // previous build is equivalent to a missing one. Skip flushing when the
+    // linker is redirected (uncacheable executables never key against deps),
+    // and for non-linking dev-cutoff units only flush when a sibling `.wz-iface`
+    // sidecar actually exists (so cold registry crates without `.wz-iface` never
+    // stall downstream libraries behind the whole `ShelfWorker` queue).
+    let links_depot_unit = route == UnitRoute::Depot && job.line.links_artifact() && !job.dress.redirected;
     let needs_dev_cutoff_wzids = depot_route::dev_cutoff_keying_eligible(&job);
     if depot.is_some()
         && (links_depot_unit || needs_dev_cutoff_wzids)
         && let Some(sock) = env.present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
         && line.externs.iter().any(|(_, path)| {
             path.as_deref().is_some_and(|p| {
-                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib"))
-                    && match wzid::read_wzid(&job.cwd.join(p)) {
-                        None => true,
-                        // Linking units need complete transitive unit IDs, so a pipelined
-                        // pending recipe still warrants a flush; non-linking dev-cutoff units
-                        // key directly on `iface` when already present on disk.
-                        Some(id) => {
-                            id.pending.is_some() && (links_depot_unit || id.iface.is_none())
-                        }
+                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rlib")) {
+                    return false;
+                }
+                let rlib_abs = job.cwd.join(p);
+                let has_iface_sidecar = || {
+                    wzid::iface_sidecar_path(&rlib_abs.with_extension("rmeta")).is_file()
+                };
+                match wzid::read_wzid(&rlib_abs) {
+                    None => links_depot_unit || has_iface_sidecar(),
+                    // Linking units need complete transitive unit IDs, so a pipelined
+                    // pending recipe still warrants a flush; non-linking dev-cutoff units
+                    // only wait when a sibling `.wz-iface` sidecar can actually populate `iface`.
+                    Some(id) => {
+                        id.pending.is_some()
+                            && (links_depot_unit || (id.iface.is_none() && has_iface_sidecar()))
                     }
+                }
             })
         })
     {
@@ -813,7 +839,7 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
     let compile_line = stripped_line.as_ref().unwrap_or(job.line);
     let stripped_rest = strip_inc.then(|| strip_incremental_args(&split.rest));
     let compile_args = stripped_rest.as_deref().unwrap_or(&split.rest);
-    let (outcome, pooled) = run_compile(
+    let (outcome, pooled, published_rmeta) = run_compile(
         &job, compile_line, compile_args, compile_route, &child_env, capture_diag, active_units,
     );
     drop(seat);
@@ -841,12 +867,41 @@ fn drive_unit(split: &ProgramWords, line: &RustcLine, handoff: &Handoff, env: &C
         let harvested = (|| -> Result<(), String> {
             let text = depinfo_text.as_deref().ok_or("the dep-info file is missing")?;
             let path = depinfo_path.as_deref().ok_or("no dep-info")?;
-            let variant = gather_variant(&job, text, Some(started))?;
             produced = reap_outputs(&job, started)?;
             let (iface_sidecar, unit_iface) = match compiled_unit_iface(&job, &produced) {
                 Some((sidecar, iface)) => (Some(sidecar), Some(iface)),
                 None => (None, None),
             };
+            // Off-path cold/warm shelving: defer level-2 `.rs` hashing (`gather_variant`),
+            // transitive link-unit resolution, depot ingestion, and post-unlink `.wzid`
+            // stamping into `ShelfWorker` so `rustcwrap` returns to Cargo immediately.
+            if depot_route::can_async_shelve_deferred(
+                &job,
+                &produced,
+                outcome.stdout.is_empty(),
+                uses_proc_macro_extern,
+            ) && !(active_units <= 2 && job.line.links_artifact())
+                && let Some(total_len) = depot_route::try_async_shelve_deferred(
+                    depot,
+                    &job,
+                    key,
+                    started,
+                    path,
+                    text,
+                    &outcome.stderr,
+                    &outcome.stdout,
+                    &produced,
+                    iface_sidecar.as_deref(),
+                    unit_iface.as_ref(),
+                    published_rmeta.as_ref(),
+                    outcome.millis,
+                )?
+            {
+                stored = true;
+                bytes = total_len;
+                return Ok(());
+            }
+            let variant = gather_variant(&job, text, Some(started))?;
             let variant_key = variant.key();
             if uses_proc_macro_extern
                 && let Some(out_dir) = job.line.out_dir.as_deref()

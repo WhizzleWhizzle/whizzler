@@ -22,7 +22,7 @@ use crate::envplan::names;
 use crate::seams::{JournalEntry, LinkerRedirect, RunCode, RunDirLayout, RunJournal, UnitShape};
 use crate::voice::{Voice, cargo_style_row, lines};
 use args::{LinkLine, object_key, read_link_line, unfold_link_words};
-use image::{SpliceTicket, GraftVerdict, ImageDir, ImageLinks, LinkedRlib, graft_with_rlibs, keep_snapshot, live_delta, shelf_of};
+use image::{SpliceTicket, GraftVerdict, ImageDir, ImageLinks, LinkedRlib, defer_snapshot_if_non_cow, graft_with_rlibs, live_delta, shelf_of};
 
 /// More changed objects than this always means a real link.
 pub const PATCH_OBJECT_LIMIT_COUNT: usize = 32;
@@ -590,7 +590,7 @@ fn link_cold(
         cold_compile: knob_on(names::SPLICE_COLD),
         snap_stamp: String::new(),
     };
-    if let Err(e) = keep_snapshot(dir, output, links) {
+    if let Err(e) = defer_snapshot_if_non_cow(dir, output, links) {
         if knob_on(names::SPLICE_REPORT) || knob_on("WHIZZLER_DELTA_TRACE") {
             voice.note(&format!("splice snapshot failed for {}: {e}", shown_bin(output)));
         }

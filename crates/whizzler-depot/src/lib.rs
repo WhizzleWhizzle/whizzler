@@ -35,7 +35,7 @@ pub use cast::{
 };
 pub use cow::{
     bytecopy_into, clones_switched_off, duplicate_into, frozen_exec_leaf, hardlink_deps_enabled, readonly_dep_leaf,
-    stage_for_shelve, Duplication,
+    stage_for_shelve, try_reflink_into, Duplication,
 };
 pub use edition::{claim_root_dir, inspect_root, RootState, EDITION, EDITION_AREA, EDITION_MARKER, EDITION_TEXT};
 pub use fault::{DepotError, DepotResult, IntegrityFault, PinFault};

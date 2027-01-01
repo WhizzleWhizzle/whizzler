@@ -764,8 +764,26 @@ fn is_relocated_env_dep(name: &str) -> bool {
     matches!(name, "OUT_DIR" | "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH")
 }
 
-/// Reads the inputs and env-deps of a compile from its (unmodified) dep-info.
-pub fn gather_variant(job: &UnitJob<'_>, depinfo: &str, started: Option<SystemTime>) -> Result<VariantFacts, String> {
+/// Digests a crate source input: `.rs` files belong to a single crate so they use
+/// only the in-process RAM memo (avoiding wasted `<dev>-<ino>.sha` temp+rename
+/// disk files on `RunDir/memos/sha256`), while non-`.rs` inputs keep the cross-process memo.
+pub(crate) fn digest_source_input(path: &Path) -> std::io::Result<(HexKey, u64)> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rs")) {
+        digest_file_process_memoized(path)
+    } else {
+        digest_file_memoized(path)
+    }
+}
+
+/// Pre-templated dep-info inputs `(real_path, templated_path)` and env-deps.
+pub(crate) type TemplatedDepInfo = (Vec<(PathBuf, String)>, Vec<(String, Option<String>)>);
+
+/// Parses dep-info and templates input paths and env-deps without touching the filesystem.
+/// Returns `((real_path, templated_path) list, templated env_deps)`.
+pub(crate) fn template_depinfo_inputs_and_env(
+    job: &UnitJob<'_>,
+    depinfo: &str,
+) -> Result<TemplatedDepInfo, String> {
     let t = &job.relocation.templates;
     let info = read_depinfo(depinfo);
     let env = info
@@ -784,23 +802,33 @@ pub fn gather_variant(job: &UnitJob<'_>, depinfo: &str, started: Option<SystemTi
             }
         })
         .collect();
-    let mut facts = VariantFacts { settled: true, env, ..VariantFacts::default() };
+    let mut inputs = Vec::with_capacity(info.inputs.len());
     for input in info.inputs {
         if input.contains(TEMPLATE_MARK) {
             return Err(format!("the input {input} cannot be templated"));
         }
-        let path = job.cwd.join(&input);
-        let meta = std::fs::metadata(&path).map_err(|_| format!("the input {input} is missing"))?;
+        let real = job.cwd.join(&input);
+        inputs.push((real, t.apply(&input)));
+    }
+    Ok((inputs, env))
+}
+
+/// Reads the inputs and env-deps of a compile from its (unmodified) dep-info.
+pub fn gather_variant(job: &UnitJob<'_>, depinfo: &str, started: Option<SystemTime>) -> Result<VariantFacts, String> {
+    let (raw_inputs, env) = template_depinfo_inputs_and_env(job, depinfo)?;
+    let mut facts = VariantFacts { settled: true, env, ..VariantFacts::default() };
+    for (path, templated) in raw_inputs {
+        let meta = std::fs::metadata(&path).map_err(|_| format!("the input {} is missing", path.display()))?;
         if !meta.is_file() {
-            return Err(format!("the input {input} is not a file"));
+            return Err(format!("the input {} is not a file", path.display()));
         }
         if let Some(start) = started
             && !whizzler_depot::has_quiesced(&meta, start)
         {
             facts.settled = false;
         }
-        let (sha, _) = digest_file_memoized(&path).map_err(|e| format!("cannot read {input}: {e}"))?;
-        facts.inputs.push((t.apply(&input), sha.as_str().to_string()));
+        let (sha, _) = digest_source_input(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        facts.inputs.push((templated, sha.as_str().to_string()));
     }
     Ok(facts)
 }
@@ -810,7 +838,7 @@ fn variant_matches(job: &UnitJob<'_>, record: &UnitRecord) -> bool {
     let t = &job.relocation.templates;
     for (path, sha) in &record.inputs {
         let real = job.cwd.join(t.expand(path));
-        match digest_file_memoized(&real) {
+        match digest_source_input(&real) {
             Ok((now, _)) if now.as_str() == sha => {}
             _ => return false,
         }
@@ -1068,8 +1096,8 @@ fn collect_dsym_bundle_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), 
 }
 
 pub use crate::rustcwrap::staged_shelve::{
-    can_async_shelve, shelve_owned_staged_unit, shelve_staged_unit, shelve_unit, try_async_shelve, Harvest,
-    ShelvedUnit, StagedOutput, StagedUnit,
+    can_async_shelve, can_async_shelve_deferred, shelve_owned_staged_unit, shelve_staged_unit, shelve_unit,
+    try_async_shelve, try_async_shelve_deferred, DeferredVariant, Harvest, ShelvedUnit, StagedOutput, StagedUnit,
 };
 
 /// The unit ID recorded next to this unit's outputs.
@@ -1089,6 +1117,78 @@ fn finish_link_unit(base: &HexKey, dep_units: &[(&str, &str, HexKey, Option<HexK
         }
     }
     keyer.finish().0
+}
+
+/// Collects the extern dependency triples `(name, leaf, abs_path)` needed to compute
+/// transitive link units without performing any filesystem I/O.
+pub(crate) fn collect_link_unit_deps(job: &UnitJob<'_>) -> Vec<(String, String, PathBuf)> {
+    if job.line.links_artifact() {
+        return Vec::new();
+    }
+    let dev_cutoff = dev_cutoff_keying_eligible(job);
+    let mut deps = Vec::new();
+    for (name, path) in &job.line.externs {
+        let Some(path) = path else { continue };
+        let abs = job.cwd.join(path);
+        let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
+        if !is_rmeta && !dev_cutoff {
+            continue;
+        }
+        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+        deps.push((name.clone(), leaf, abs));
+    }
+    deps
+}
+
+/// Shared transitive link-unit resolver used identically by foreground `rustcwrap` and
+/// background `ShelfWorker` deferred-variant finalization.
+pub(crate) fn resolve_link_unit_from_deps(
+    primary: &HexKey,
+    variant_key: &HexKey,
+    key_complete: bool,
+    links_artifact: bool,
+    dev_cutoff: bool,
+    all_deps: &[(String, String, PathBuf)],
+) -> (Option<HexKey>, bool, Option<PendingLinkUnit>) {
+    if !key_complete {
+        return (None, false, None);
+    }
+    let base = unit_ident(primary, variant_key);
+    if links_artifact {
+        return (Some(base), true, None);
+    }
+    let mut dep_units: Vec<(&str, &str, HexKey, Option<HexKey>)> = Vec::new();
+    let mut any_incomplete = false;
+    for (name, leaf, abs) in all_deps {
+        if any_incomplete {
+            break;
+        }
+        let Some(id) = extern_record(abs, dev_cutoff) else {
+            any_incomplete = true;
+            break;
+        };
+        if !id.complete {
+            any_incomplete = true;
+            break;
+        }
+        let Some(unit) = id.unit else {
+            any_incomplete = true;
+            break;
+        };
+        dep_units.push((name.as_str(), leaf.as_str(), unit, id.iface.is_some().then_some(id.sha)));
+    }
+    if any_incomplete {
+        let pending = (!all_deps.is_empty()).then(|| PendingLinkUnit {
+            base,
+            probe_rmeta_iface: dev_cutoff,
+            deps: all_deps.to_vec(),
+        });
+        return (None, false, pending);
+    }
+    if dep_units.is_empty() {
+        return (Some(base), true, None);
+    }
+    (Some(finish_link_unit(&base, &dep_units)), true, None)
 }
 
 /// Resolves the transitive `(unit_id, complete)` identity written into `<output>.wzid`
@@ -1113,56 +1213,15 @@ pub fn resolve_link_unit_or_pending(
     if !key.complete {
         return (None, false, None);
     }
-    let base = unit_ident(&key.primary, variant_key);
-    if job.line.links_artifact() {
-        return (Some(base), true, None);
-    }
-    let dev_cutoff = dev_cutoff_keying_eligible(job);
-    let mut dep_units: Vec<(&str, String, HexKey, Option<HexKey>)> = Vec::new();
-    let mut all_deps: Vec<(String, String, PathBuf)> = Vec::new();
-    let mut any_incomplete = false;
-    for (name, path) in &job.line.externs {
-        let Some(path) = path else { continue };
-        let abs = job.cwd.join(path);
-        let is_rmeta = abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("rmeta"));
-        if !is_rmeta && !dev_cutoff {
-            continue;
-        }
-        let leaf = abs.file_name().map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
-        all_deps.push((name.clone(), leaf.clone(), abs.clone()));
-        if any_incomplete {
-            continue;
-        }
-        let Some(id) = extern_record(&abs, dev_cutoff) else {
-            any_incomplete = true;
-            continue;
-        };
-        if !id.complete {
-            any_incomplete = true;
-            continue;
-        }
-        let Some(unit) = id.unit else {
-            any_incomplete = true;
-            continue;
-        };
-        dep_units.push((name.as_str(), leaf, unit, id.iface.is_some().then_some(id.sha)));
-    }
-    if any_incomplete {
-        let pending = (!all_deps.is_empty()).then_some(PendingLinkUnit {
-            base,
-            probe_rmeta_iface: dev_cutoff,
-            deps: all_deps,
-        });
-        return (None, false, pending);
-    }
-    if dep_units.is_empty() {
-        return (Some(base), true, None);
-    }
-    let refs: Vec<(&str, &str, HexKey, Option<HexKey>)> = dep_units
-        .iter()
-        .map(|(n, l, u, s)| (*n, l.as_str(), *u, *s))
-        .collect();
-    (Some(finish_link_unit(&base, &refs)), true, None)
+    let deps = collect_link_unit_deps(job);
+    resolve_link_unit_from_deps(
+        &key.primary,
+        variant_key,
+        key.complete,
+        job.line.links_artifact(),
+        dev_cutoff_keying_eligible(job),
+        &deps,
+    )
 }
 
 #[cfg(test)]

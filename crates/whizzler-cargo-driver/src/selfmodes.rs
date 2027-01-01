@@ -40,7 +40,11 @@ pub fn record_cast_job(args: &[OsString]) -> RunCode {
 /// index next to the snapshot. Always exits 0: a failure only means the base is unused.
 pub fn stage_base(args: Vec<OsString>) -> RunCode {
     if let [prev, prepared] = args.as_slice() {
-        stage_now(Path::new(prev), Path::new(prepared));
+        let prev_path = Path::new(prev);
+        if let Some(dir) = prev_path.parent() {
+            crate::splice::image::complete_pending_snapshot_in_dir(dir);
+        }
+        stage_now(prev_path, Path::new(prepared));
     }
     RunCode::OK
 }

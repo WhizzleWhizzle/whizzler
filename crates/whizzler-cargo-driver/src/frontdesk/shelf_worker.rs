@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use crate::envplan::child::ConductorEnv;
 #[cfg(any(unix, windows))]
 use crate::rustcwrap::depot_route::{StagedOutput, StagedUnit};
+use crate::rustcwrap::staged_shelve::DeferredVariant;
+use crate::rustcwrap::wzid::PendingLinkUnit;
 use whizzler_depot::HexKey;
 
 /// Internal env var exporting the frontdesk shelf worker's socket path (Unix) or
@@ -59,6 +61,9 @@ pub struct ShelvePayload {
     pub wzid_targets: Vec<(String, PathBuf)>,
     pub unit_id: Option<HexKey>,
     pub complete: bool,
+    pub unit_iface: Option<HexKey>,
+    pub pending_link_unit: Option<PendingLinkUnit>,
+    pub deferred_variant: Option<DeferredVariant>,
 }
 
 #[cfg(any(unix, windows))]
@@ -85,7 +90,10 @@ mod imp {
     use crate::nativecc::async_shelve::{
         execute_cc_shelve_frame, CcShelfCache, RawCcFrame, CC_SHELVE_MAGIC,
     };
-    use crate::rustcwrap::staged_shelve::{join_rel_path, shelve_owned_staged_unit};
+    use crate::rustcwrap::staged_shelve::{
+        decode_deferred_variant_json, decode_pending_link_unit_json, encode_deferred_variant_json,
+        encode_pending_link_unit_json, finalize_deferred_variant, join_rel_path, shelve_owned_staged_unit,
+    };
 
     const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
     #[cfg(windows)]
@@ -455,6 +463,9 @@ mod imp {
         wzid_targets: Vec<(String, PathBuf)>,
         unit_id: Option<HexKey>,
         complete: bool,
+        unit_iface: Option<HexKey>,
+        pending_link_unit: Option<PendingLinkUnit>,
+        deferred_variant: Option<DeferredVariant>,
     }
 
     impl Drop for ShelveJob {
@@ -481,6 +492,14 @@ mod imp {
         if wzid_targets.len() != req.wzid_targets.len() {
             return None;
         }
+        let deferred_variant = match &req.deferred_variant {
+            Some(dv) => Some(encode_deferred_variant_json(dv)?),
+            None => None,
+        };
+        let pending_link_unit = match &req.pending_link_unit {
+            Some(p) => Some(encode_pending_link_unit_json(p)?),
+            None => None,
+        };
         let val = json!({
             "op": "shelve",
             "depot_root": depot_root,
@@ -499,6 +518,9 @@ mod imp {
             "wzid_targets": wzid_targets,
             "unit_id": req.unit_id.as_ref().map(HexKey::as_str),
             "complete": req.complete,
+            "unit_iface": req.unit_iface.as_ref().map(HexKey::as_str),
+            "pending_link_unit": pending_link_unit,
+            "deferred_variant": deferred_variant,
         });
         serde_json::to_vec(&val).ok()
     }
@@ -587,6 +609,18 @@ mod imp {
             _ => None,
         };
         let complete = val.get("complete").and_then(Value::as_bool).unwrap_or(false);
+        let unit_iface = match val.get("unit_iface") {
+            Some(Value::String(s)) => Some(HexKey::parse(s)?),
+            _ => None,
+        };
+        let pending_link_unit = match val.get("pending_link_unit") {
+            Some(v) if !v.is_null() => Some(decode_pending_link_unit_json(v)?),
+            _ => None,
+        };
+        let deferred_variant = match val.get("deferred_variant") {
+            Some(v) if !v.is_null() => Some(decode_deferred_variant_json(v)?),
+            _ => None,
+        };
 
         Some(ShelveJob {
             depot_root,
@@ -607,7 +641,38 @@ mod imp {
             wzid_targets,
             unit_id,
             complete,
+            unit_iface,
+            pending_link_unit,
+            deferred_variant,
         })
+    }
+
+    fn lower_shelf_worker_thread_priority() {
+        #[cfg(target_os = "macos")]
+        {
+            // QOS_CLASS_UTILITY (0x11) steers background depot hashing onto Apple Silicon
+            // efficiency cores so it does not preempt performance cores running `rustc`.
+            const QOS_CLASS_UTILITY: u32 = 0x11;
+            unsafe extern "C" {
+                fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int) -> libc::c_int;
+            }
+            // SAFETY: pure thread-local QoS hint with valid Apple QoS constant.
+            unsafe {
+                let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Lower ONLY this worker thread's nice value (explicit kernel `tid`) so background
+            // depot hashing yields CPU to active `rustc -Zthreads=N` compiles on the critical path.
+            // SAFETY: `gettid` and `setpriority` on the current thread ID are always safe.
+            unsafe {
+                let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                if tid != 0 {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+                }
+            }
+        }
     }
 
     fn shelf_pool_threads() -> usize {
@@ -666,13 +731,10 @@ mod imp {
         }
     }
 
-    fn write_deferred_wzids(
+    fn collect_deferred_wzid_identities(
         job: &ShelveJob,
         shelved: Option<&crate::rustcwrap::depot_route::ShelvedUnit>,
-    ) {
-        if job.wzid_targets.is_empty() {
-            return;
-        }
+    ) -> Vec<(PathBuf, HexKey)> {
         let mut ids: Vec<(PathBuf, HexKey)> = Vec::with_capacity(job.wzid_targets.len());
         for (rel, orig_path) in &job.wzid_targets {
             let staged_path = join_rel_path(&job.stage_dir, rel);
@@ -684,7 +746,49 @@ mod imp {
                 ids.push((orig_path.clone(), sha));
             }
         }
-        crate::rustcwrap::postunit::record_ids(&ids, job.unit_id.as_ref(), job.complete);
+        ids
+    }
+
+    fn execute_shelve_job(mut job: ShelveJob, depot: &Depot) {
+        let (unit_id, complete, pending, res) = if let Some(dv) = job.deferred_variant.take() {
+            match finalize_deferred_variant(&mut job.unit, &dv) {
+                Some((u, c, p)) => {
+                    let res = shelve_owned_staged_unit(depot, &job.unit).ok().flatten();
+                    (u, c, p, res)
+                }
+                None => (None, false, None, None),
+            }
+        } else {
+            let res = shelve_owned_staged_unit(depot, &job.unit).ok().flatten();
+            (job.unit_id, job.complete, job.pending_link_unit.take(), res)
+        };
+        let ids = collect_deferred_wzid_identities(&job, res.as_ref());
+        let unit_iface = job.unit_iface;
+        // Remove `job.stage_dir` BEFORE writing `.wzid` sidecars! On non-CoW Unix (`ext4`),
+        // unlinking the hard-linked files inside `stage_dir` decrements `st_nlink` and bumps
+        // `st_ctime` on the original `target/` artifacts; writing `.wzid` afterward guarantees
+        // `FileStamp::at(orig_path)` records the final, settled `ctime`.
+        drop(job);
+        if !ids.is_empty() {
+            for (path, sha) in &ids {
+                let is_lib = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rmeta") || e.eq_ignore_ascii_case("rlib"));
+                if is_lib && (unit_iface.is_some() || pending.is_some()) {
+                    crate::rustcwrap::wzid::write_wzid_with_pending(
+                        path,
+                        sha,
+                        unit_id.as_ref(),
+                        complete,
+                        unit_iface.as_ref(),
+                        pending.as_ref(),
+                    );
+                } else {
+                    crate::rustcwrap::wzid::write_wzid(path, sha, unit_id.as_ref(), complete);
+                }
+            }
+        }
     }
 
     /// Accepts the next stream resiliently: transient `accept()` errors (`EINTR`,
@@ -794,23 +898,28 @@ mod imp {
             let tracker_clone = Arc::clone(&tracker);
             if let Ok(handle) = thread::Builder::new()
                 .name(format!("wz-shelf-{idx}"))
-                .spawn(move || loop {
-                    let next = {
-                        let Ok(guard) = rx_clone.lock() else { break };
-                        guard.recv()
-                    };
-                    let Ok((job_id, job)) = next else { break };
-                    let depot = Depot::at(job.depot_root.clone());
-                    let res = shelve_owned_staged_unit(&depot, &job.unit);
-                    write_deferred_wzids(&job, res.ok().flatten().as_ref());
-                    // Dropping `job` here removes `job.stage_dir` unconditionally.
-                    drop(job);
-                    let ready = {
-                        let mut guard = tracker_clone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.complete_job(job_id)
-                    };
-                    for stream in ready {
-                        reply_drained(stream);
+                .spawn(move || {
+                    lower_shelf_worker_thread_priority();
+                    // Reuse `Depot` (and its `CloneMemo`) per worker thread so non-CoW filesystems
+                    // (`ext4`, NTFS) probe `FICLONE` once instead of once per shelved crate.
+                    let mut depots: std::collections::HashMap<PathBuf, Depot> = std::collections::HashMap::new();
+                    loop {
+                        let next = {
+                            let Ok(guard) = rx_clone.lock() else { break };
+                            guard.recv()
+                        };
+                        let Ok((job_id, job)) = next else { break };
+                        let depot = depots
+                            .entry(job.depot_root.clone())
+                            .or_insert_with(|| Depot::at(job.depot_root.clone()));
+                        execute_shelve_job(job, depot);
+                        let ready = {
+                            let mut guard = tracker_clone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.complete_job(job_id)
+                        };
+                        for stream in ready {
+                            reply_drained(stream);
+                        }
                     }
                 })
             {
@@ -1117,8 +1226,7 @@ mod imp {
         let Ok(val) = serde_json::from_slice::<Value>(&raw) else { return };
         let Some(job) = decode_shelve_job(&val, None) else { return };
         let depot = Depot::at(job.depot_root.clone());
-        let _ = shelve_owned_staged_unit(&depot, &job.unit);
-        // Dropping `job` deletes `job.stage_dir` (including `job_file`).
+        execute_shelve_job(job, &depot);
     }
 }
 
@@ -1536,6 +1644,9 @@ mod tests {
             wzid_targets: Vec::new(),
             unit_id: None,
             complete: false,
+            unit_iface: None,
+            pending_link_unit: None,
+            deferred_variant: None,
         };
 
         // 1. Outside directory directly.
@@ -1707,6 +1818,9 @@ mod tests {
             wzid_targets: vec![("libntfsdemo-1.rlib".into(), rlib.clone())],
             unit_id: Some(whizzler_depot::hash_of_bytes(b"ntfs-unit-id")),
             complete: true,
+            unit_iface: None,
+            pending_link_unit: None,
+            deferred_variant: None,
         };
 
         assert!(enqueue_shelve(&sock, &payload), "authenticated NTFS shelve must be accepted");

@@ -8,10 +8,16 @@
 
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use whizzler_depot::{Depot, HexKey, UnitOutput, UnitRecord, WriteOutcome};
+use serde_json::{json, Value};
+use whizzler_depot::{Depot, Duplication, HexKey, UnitOutput, UnitRecord, WriteOutcome};
 
-use crate::rustcwrap::depot_route::{UnitKey, VariantFacts};
+use crate::rustcwrap::depot_route::{
+    collect_link_unit_deps, dev_cutoff_keying_eligible, digest_source_input, resolve_link_unit_from_deps,
+    template_depinfo_inputs_and_env, UnitKey, VariantFacts,
+};
+use crate::rustcwrap::wzid::{self, PendingLinkUnit};
 use crate::rustcwrap::UnitJob;
 
 /// Joins a slash-separated relative path onto `base` using platform-native separators
@@ -71,6 +77,143 @@ pub struct StagedOutput {
     pub source_path: PathBuf,
     pub rel_path: String,
     pub executable: bool,
+}
+
+/// Deferred level-2 inputs hashed inside the background `ShelfWorker` off the hot
+/// compile return path. Produces the bit-identical `VariantFacts`, `variant` key, and
+/// transitive link-unit / `PendingLinkUnit` identity as foreground `gather_variant`.
+#[derive(Clone, Debug)]
+pub struct DeferredVariant {
+    pub started_unix_ns: u128,
+    pub inputs: Vec<(PathBuf, String)>,
+    pub key_complete: bool,
+    pub links_artifact: bool,
+    pub dev_cutoff: bool,
+    pub link_deps: Vec<(String, String, PathBuf)>,
+}
+
+/// Resolves deferred source input digests, checks `has_quiesced(&meta, started)`,
+/// computes `unit.variant`, and resolves `(unit_id, complete, pending)` off the critical path.
+/// Returns `None` (fail-closed, skip depot store) if any input is missing, non-file, or
+/// changed after `started`.
+pub(crate) fn finalize_deferred_variant(
+    unit: &mut StagedUnit,
+    dv: &DeferredVariant,
+) -> Option<(Option<HexKey>, bool, Option<PendingLinkUnit>)> {
+    let secs = u64::try_from(dv.started_unix_ns / 1_000_000_000).ok()?;
+    let nanos = (dv.started_unix_ns % 1_000_000_000) as u32;
+    let started = UNIX_EPOCH.checked_add(Duration::new(secs, nanos))?;
+    let mut hashed = Vec::with_capacity(dv.inputs.len());
+    for (real_path, templated) in &dv.inputs {
+        let meta = std::fs::metadata(real_path).ok()?;
+        if !meta.is_file() || !whizzler_depot::has_quiesced(&meta, started) {
+            return None;
+        }
+        let (sha, _) = digest_source_input(real_path).ok()?;
+        hashed.push((templated.clone(), sha.as_str().to_string()));
+    }
+    unit.inputs = hashed;
+    unit.variant = crate::keys::variant_key(&unit.inputs, &unit.env);
+    Some(resolve_link_unit_from_deps(
+        &unit.primary,
+        &unit.variant,
+        dv.key_complete,
+        dv.links_artifact,
+        dv.dev_cutoff,
+        &dv.link_deps,
+    ))
+}
+
+pub(crate) fn encode_deferred_variant_json(dv: &DeferredVariant) -> Option<Value> {
+    let inputs: Vec<Value> = dv
+        .inputs
+        .iter()
+        .map(|(real, tmpl)| Some(json!([real.to_str()?, tmpl])))
+        .collect::<Option<Vec<_>>>()?;
+    let link_deps: Vec<Value> = dv
+        .link_deps
+        .iter()
+        .map(|(name, leaf, abs)| Some(json!([name, leaf, abs.to_str()?])))
+        .collect::<Option<Vec<_>>>()?;
+    Some(json!({
+        "started_secs": (dv.started_unix_ns / 1_000_000_000) as u64,
+        "started_nanos": (dv.started_unix_ns % 1_000_000_000) as u32,
+        "inputs": inputs,
+        "key_complete": dv.key_complete,
+        "links_artifact": dv.links_artifact,
+        "dev_cutoff": dv.dev_cutoff,
+        "link_deps": link_deps,
+    }))
+}
+
+pub(crate) fn decode_deferred_variant_json(val: &Value) -> Option<DeferredVariant> {
+    let secs = val.get("started_secs")?.as_u64()?;
+    let nanos = val.get("started_nanos")?.as_u64()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let inputs = val
+        .get("inputs")?
+        .as_array()?
+        .iter()
+        .map(|pair| {
+            let arr = pair.as_array()?;
+            Some((PathBuf::from(arr.first()?.as_str()?), arr.get(1)?.as_str()?.to_string()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let link_deps = val
+        .get("link_deps")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let arr = item.as_array()?;
+            Some((
+                arr.first()?.as_str()?.to_string(),
+                arr.get(1)?.as_str()?.to_string(),
+                PathBuf::from(arr.get(2)?.as_str()?),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(DeferredVariant {
+        started_unix_ns: u128::from(secs) * 1_000_000_000 + u128::from(nanos),
+        inputs,
+        key_complete: val.get("key_complete")?.as_bool()?,
+        links_artifact: val.get("links_artifact")?.as_bool()?,
+        dev_cutoff: val.get("dev_cutoff")?.as_bool()?,
+        link_deps,
+    })
+}
+
+pub(crate) fn encode_pending_link_unit_json(p: &PendingLinkUnit) -> Option<Value> {
+    let deps: Vec<Value> = p
+        .deps
+        .iter()
+        .map(|(name, leaf, abs)| Some(json!([name, leaf, abs.to_str()?])))
+        .collect::<Option<Vec<_>>>()?;
+    Some(json!({
+        "base": p.base.as_str(),
+        "probe_rmeta_iface": p.probe_rmeta_iface,
+        "deps": deps,
+    }))
+}
+
+pub(crate) fn decode_pending_link_unit_json(val: &Value) -> Option<PendingLinkUnit> {
+    let base = HexKey::parse(val.get("base")?.as_str()?)?;
+    let probe_rmeta_iface = val.get("probe_rmeta_iface")?.as_bool()?;
+    let deps = val
+        .get("deps")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let arr = item.as_array()?;
+            Some((
+                arr.first()?.as_str()?.to_string(),
+                arr.get(1)?.as_str()?.to_string(),
+                PathBuf::from(arr.get(2)?.as_str()?),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(PendingLinkUnit { base, probe_rmeta_iface, deps })
 }
 
 /// Validated, self-contained inputs for storing one compiled unit into a [`Depot`].
@@ -340,7 +483,7 @@ pub fn try_async_shelve(
     let mut guard = StageDirGuard { path: stage_dir.clone(), armed: true };
 
     let mut staged_outputs = Vec::with_capacity(prepared.outputs.len());
-    let mut wzid_targets = Vec::with_capacity(deferred_wzids.len());
+    let mut wzid_targets = Vec::with_capacity(prepared.outputs.len());
     for out in &prepared.outputs {
         let dest = join_rel_path(&stage_dir, &out.rel_path);
         if let Some(parent) = dest.parent()
@@ -349,10 +492,14 @@ pub fn try_async_shelve(
         {
             return Ok(false);
         }
-        if whizzler_depot::stage_for_shelve(&out.source_path, &dest, out.executable).is_err() {
+        let Ok(dup) = whizzler_depot::stage_for_shelve(&out.source_path, &dest, out.executable) else {
             return Ok(false);
-        }
-        if deferred_wzids.iter().any(|p| p == &out.source_path) {
+        };
+        // Hard-linking into `stage_dir` on non-CoW Unix (`ext4`) bumps `st_ctime` both now and
+        // when `stage_dir` is unlinked; always re-stamp hard-linked artifacts in `ShelfWorker`
+        // after `stage_dir` removal so `.rmeta.wzid` / `.rlib.wzid` never go stale.
+        let is_deferred = deferred_wzids.iter().any(|p| p == &out.source_path);
+        if is_deferred || (dup == Duplication::HardLinked && !wzid::is_iface_sidecar(&out.source_path)) {
             wzid_targets.push((out.rel_path.clone(), out.source_path.clone()));
         }
         staged_outputs.push((out.rel_path.clone(), out.executable));
@@ -375,12 +522,217 @@ pub fn try_async_shelve(
         wzid_targets,
         unit_id: unit_id.copied(),
         complete,
+        unit_iface: None,
+        pending_link_unit: None,
+        deferred_variant: None,
     };
     if crate::frontdesk::shelf_worker::enqueue_shelve(&sock_path, &payload) {
         guard.armed = false;
         Ok(true)
     } else {
         Ok(false)
+    }
+}
+
+/// True when this unit may defer level-2 source hashing (`gather_variant`) AND shelving
+/// off the hot return path into `ShelfWorker`.
+pub fn can_async_shelve_deferred(
+    job: &UnitJob<'_>,
+    outputs: &[PathBuf],
+    stdout_empty: bool,
+    uses_proc_macro_extern: bool,
+) -> bool {
+    !uses_proc_macro_extern
+        && stdout_empty
+        && crate::frontdesk::shelf_worker::async_shelve_enabled(job.base_env)
+        && job
+            .base_env
+            .present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+            .is_some()
+        && !crate::rustcwrap::postunit::requires_sync_shelve(job, outputs)
+}
+
+/// Stages compiled outputs into `$depot/ed1/dock/stage-<pid>-<seq>/` and enqueues BOTH
+/// level-2 source hashing (`gather_variant` + `resolve_link_unit_or_pending`) AND depot
+/// ingestion onto `ShelfWorker`, eliminating synchronous `.rs` SHA-256 and `.rlib`/`.rmeta`
+/// re-hashing from `rustcwrap`'s hot return path.
+#[allow(clippy::too_many_arguments)]
+pub fn try_async_shelve_deferred(
+    depot: &Depot,
+    job: &UnitJob<'_>,
+    key: &UnitKey,
+    started: SystemTime,
+    depinfo_path: &Path,
+    depinfo_text: &str,
+    stderr: &[u8],
+    stdout: &[u8],
+    produced: &[PathBuf],
+    iface_sidecar: Option<&Path>,
+    unit_iface: Option<&HexKey>,
+    published_rmeta: Option<&(PathBuf, HexKey)>,
+    compile_ms: u64,
+) -> Result<Option<u64>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DEFERRED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let Some(sock_path) = job
+        .base_env
+        .present_value(crate::frontdesk::shelf_worker::SHELF_SOCK_ENV)
+        .map(PathBuf::from)
+    else {
+        return Ok(None);
+    };
+    if !stdout.is_empty() {
+        return Err("the compiler wrote to stdout".into());
+    }
+    let t = &job.relocation.templates;
+    let out_dir = job.line.out_dir.as_deref().ok_or("no --out-dir")?;
+    let stderr_str = std::str::from_utf8(stderr).map_err(|_| "stderr is not UTF-8".to_string())?;
+    let stderr_text = t.apply(stderr_str);
+    let templated_depinfo = t.apply(depinfo_text);
+    if job.relocation.relocated
+        && (t.mentions_any(stderr_text.as_bytes()) || t.mentions_any(templated_depinfo.as_bytes()))
+    {
+        return Err("diagnostics name a path that cannot be relocated".into());
+    }
+    let depinfo_name = depinfo_path
+        .strip_prefix(out_dir)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or("the dep-info file is outside the output directory")?
+        .to_string();
+    let (raw_inputs, env) = template_depinfo_inputs_and_env(job, depinfo_text)?;
+    let leak_needles: Vec<String> = if job.relocation.relocated {
+        job.relocation
+            .leak_marks
+            .iter()
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut outputs_meta = Vec::with_capacity(produced.len() + usize::from(iface_sidecar.is_some()));
+    let mut total_bytes = 0u64;
+    for path in produced {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        total_bytes = total_bytes.saturating_add(meta.len());
+        let rel_path = path
+            .strip_prefix(out_dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or("an output is outside the output directory")?;
+        outputs_meta.push(StagedOutput {
+            source_path: path.clone(),
+            rel_path: rel_path.replace('\\', "/"),
+            executable: executable(&meta),
+        });
+    }
+    if let Some(sidecar) = iface_sidecar {
+        let meta = std::fs::metadata(sidecar).map_err(|e| e.to_string())?;
+        let rel_path = sidecar
+            .strip_prefix(out_dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or("an output is outside the output directory")?;
+        outputs_meta.push(StagedOutput {
+            source_path: sidecar.to_path_buf(),
+            rel_path: rel_path.replace('\\', "/"),
+            executable: executable(&meta),
+        });
+    }
+
+    struct StageDirGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for StageDirGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    let dock_root = depot.base().join("dock");
+    if whizzler_depot::mint_owner_dirs(&dock_root).is_err() {
+        return Ok(None);
+    }
+    let seq = DEFERRED_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = dock_root.join(format!("stage-dv-{}-{seq}", std::process::id()));
+    if whizzler_depot::mint_owner_dirs(&stage_dir).is_err() {
+        return Ok(None);
+    }
+    let mut guard = StageDirGuard { path: stage_dir.clone(), armed: true };
+
+    let mut staged_outputs = Vec::with_capacity(outputs_meta.len());
+    let mut wzid_targets = Vec::with_capacity(produced.len());
+    for out in &outputs_meta {
+        let dest = join_rel_path(&stage_dir, &out.rel_path);
+        if let Some(parent) = dest.parent()
+            && parent != stage_dir
+            && whizzler_depot::mint_owner_dirs(parent).is_err()
+        {
+            return Ok(None);
+        }
+        let Ok(dup) = whizzler_depot::stage_for_shelve(&out.source_path, &dest, out.executable) else {
+            return Ok(None);
+        };
+        if !wzid::is_iface_sidecar(&out.source_path) {
+            // If hard-linking bumped `.rmeta` `st_ctime` on non-CoW Unix (`ext4`), immediately
+            // refresh the provisional `.rmeta.wzid` stamp using the already-computed `sha` so
+            // any concurrent downstream crate avoids re-hashing `.rmeta` before `ShelfWorker` finishes.
+            if dup == Duplication::HardLinked
+                && let Some((pub_path, pub_sha)) = published_rmeta
+                && *pub_path == out.source_path
+            {
+                wzid::write_wzid_with_iface(&out.source_path, pub_sha, None, false, unit_iface);
+            }
+            wzid_targets.push((out.rel_path.clone(), out.source_path.clone()));
+        }
+        staged_outputs.push((out.rel_path.clone(), out.executable));
+    }
+
+    let started_unix_ns = started
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let link_deps = collect_link_unit_deps(job);
+    let payload = crate::frontdesk::shelf_worker::ShelvePayload {
+        depot_root: depot.root().to_path_buf(),
+        stage_dir,
+        primary: key.primary,
+        // Placeholder until `finalize_deferred_variant` computes the true level-2 key.
+        variant: key.primary,
+        label: job.krate.clone(),
+        compile_ms,
+        inputs: Vec::new(),
+        env,
+        depinfo_name,
+        depinfo_text: templated_depinfo,
+        stderr_text,
+        leak_needles,
+        outputs: staged_outputs,
+        wzid_targets,
+        unit_id: None,
+        complete: false,
+        unit_iface: unit_iface.copied(),
+        pending_link_unit: None,
+        deferred_variant: Some(DeferredVariant {
+            started_unix_ns,
+            inputs: raw_inputs,
+            key_complete: key.complete,
+            links_artifact: job.line.links_artifact(),
+            dev_cutoff: dev_cutoff_keying_eligible(job),
+            link_deps,
+        }),
+    };
+    if crate::frontdesk::shelf_worker::enqueue_shelve(&sock_path, &payload) {
+        guard.armed = false;
+        Ok(Some(total_bytes))
+    } else {
+        Ok(None)
     }
 }
 
@@ -456,6 +808,9 @@ pub fn try_detached_shelve(
         wzid_targets: Vec::new(),
         unit_id: unit_id.copied(),
         complete,
+        unit_iface: None,
+        pending_link_unit: None,
+        deferred_variant: None,
     };
     let Some(bytes) = crate::frontdesk::shelf_worker::encode_detached_shelve_payload(&payload) else {
         return Ok(false);
@@ -566,5 +921,139 @@ mod tests {
             assert_eq!(shelved.identities[1], (rmeta.clone(), digest_file(&rmeta).unwrap().0));
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn deferred_variant_shelving_matches_sync_and_preserves_wzids_and_unsettled_guard() {
+        use crate::frontdesk::shelf_worker::{flush_pending, ShelfWorker, SHELF_SOCK_ENV};
+        use crate::rustcwrap::depot_route::{gather_variant, seek_hit};
+
+        let base = if cfg!(unix) { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let scratch = crate::chores::burrow::scratch_den_in(&base, "dv-shelve-test");
+        let run_dir = scratch.join("run");
+        let depot_root = scratch.join("depot");
+        let out_dir = scratch.join("out");
+        let src_dir = scratch.join("src");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        whizzler_depot::claim_root_dir(&depot_root).unwrap();
+        let depot = Depot::at(depot_root.clone());
+
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::write(&lib_rs, b"pub fn answer() -> u32 { 42 }\n").unwrap();
+        // Use a `started` timestamp safely ahead of the file's creation `mtime`/`ctime`
+        // so `has_quiesced(&meta, started)` succeeds deterministically on both APFS and `ext4`.
+        let started = SystemTime::now() + Duration::from_secs(10);
+
+        let rlib = out_dir.join("libdemo-1.rlib");
+        let rmeta = out_dir.join("libdemo-1.rmeta");
+        let depinfo = out_dir.join("demo-1.d");
+        std::fs::write(&rlib, vec![b'R'; 32 * 1024]).unwrap();
+        std::fs::write(&rmeta, vec![b'M'; 8 * 1024]).unwrap();
+        let depinfo_text = format!("{}: src/lib.rs\n", depinfo.display());
+        std::fs::write(&depinfo, &depinfo_text).unwrap();
+
+        let worker = ShelfWorker::start_for_depot(&run_dir, &depot_root).expect("shelf worker");
+        let sock = worker.sock_path().to_path_buf();
+        let env = ConductorEnv::seeded_with([
+            ("__WHIZZLER_GEN_ENGINE".into(), "llvm".into()),
+            (SHELF_SOCK_ENV.into(), sock.as_os_str().to_os_string()),
+        ]);
+        let handoff = read_handoff(&env).unwrap();
+        let line = read_rustc_line(vec![
+            "--crate-name".into(),
+            "demo".into(),
+            "src/lib.rs".into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let programs = [PathBuf::from("/nonexistent-wz/rustc")];
+        let job = UnitJob {
+            handoff: &handoff,
+            line: &line,
+            programs: &programs,
+            cwd: scratch.clone(),
+            base_env: &env,
+            dress: Default::default(),
+            relocation: Default::default(),
+            krate: "demo".into(),
+            engine: crate::keys::LLVM_ENGINE.into(),
+            rustc_id: "r1".into(),
+            target: if cfg!(windows) {
+                "x86_64-pc-windows-msvc".into()
+            } else {
+                "aarch64-apple-darwin".into()
+            },
+            plugin_unit: false,
+        };
+        let expected_variant = gather_variant(&job, &depinfo_text, Some(started)).unwrap();
+        assert!(expected_variant.settled);
+
+        let key = UnitKey { primary: whizzler_depot::hash_of_bytes(b"dv-primary"), complete: true };
+        let iface = whizzler_depot::hash_of_bytes(b"dv-iface");
+        let produced = vec![rlib.clone(), rmeta.clone()];
+        let pub_rmeta = (rmeta.clone(), digest_file(&rmeta).unwrap().0);
+        let enqueued = try_async_shelve_deferred(
+            &depot,
+            &job,
+            &key,
+            started,
+            &depinfo,
+            &depinfo_text,
+            b"",
+            b"",
+            &produced,
+            None,
+            Some(&iface),
+            Some(&pub_rmeta),
+            12,
+        )
+        .unwrap();
+        assert!(enqueued.is_some());
+        flush_pending(&sock);
+
+        // Both `.rlib.wzid` and `.rmeta.wzid` must carry valid post-unlink stamps + iface + complete unit ID.
+        let rlib_id = wzid::read_wzid(&rlib).expect("rlib wzid must be valid after stage_dir unlink");
+        let rmeta_id = wzid::read_wzid(&rmeta).expect("rmeta wzid must be valid after stage_dir unlink");
+        assert!(rlib_id.complete && rlib_id.unit.is_some());
+        assert_eq!(rlib_id.iface, Some(iface));
+        assert!(rmeta_id.complete && rmeta_id.unit == rlib_id.unit);
+        assert_eq!(rmeta_id.iface, Some(iface));
+
+        let found = seek_hit(&depot, &key, &job).expect("deferred variant must match sync seek_hit");
+        assert_eq!(found.spot.variant, expected_variant.key());
+
+        // Unsettled input (`started` earlier than file mtime/ctime) must fail closed without storing.
+        let key_unsettled = UnitKey { primary: whizzler_depot::hash_of_bytes(b"dv-unsettled"), complete: true };
+        let old_start = SystemTime::now() - Duration::from_secs(60);
+        let enqueued_u = try_async_shelve_deferred(
+            &depot,
+            &job,
+            &key_unsettled,
+            old_start,
+            &depinfo,
+            &depinfo_text,
+            b"",
+            b"",
+            &produced,
+            None,
+            None,
+            None,
+            5,
+        )
+        .unwrap();
+        assert!(enqueued_u.is_some());
+        worker.drain();
+        assert!(
+            seek_hit(&depot, &key_unsettled, &job).is_none(),
+            "unsettled deferred input must fail closed and never populate depot"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
