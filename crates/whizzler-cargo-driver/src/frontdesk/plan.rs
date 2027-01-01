@@ -656,6 +656,46 @@ pub fn dev_dylib_eligible_for_unit(
 
 pub(super) const SHELF_CONFIG_ID_LEAF: &str = ".wz-config-id";
 
+/// Match the explicit opt-outs in splice::redirect_for_with_ld64. In particular,
+/// an auto-selected ELF linker ("auto:lld", etc.) still runs through splice.
+fn ordinary_link(env: &ConductorEnv) -> bool {
+    use crate::seams::LinkerChoice;
+    use wz_runtime::conductor::env_registry::flag_is_on;
+
+    flag_is_on(env.get(names::SPLICE_OFF))
+        || [names::LINKER, names::FAST_LINKER].iter().any(|key| {
+            matches!(
+                env.text(key).and_then(LinkerChoice::parse),
+                Some(LinkerChoice::Wild | LinkerChoice::Mold | LinkerChoice::Lld)
+            )
+        })
+}
+
+/// Finish setup before replay, fast edit or Cargo can reuse a previous build.
+pub(super) fn finish_setup(plan: &mut crate::seams::BuildPlan, mut print: String, mut shelf_id: String) -> String {
+    if plan.plugin.is_some()
+        && matches!(plan.profile.as_str(), "dev" | "test")
+        && matches!(plan.host.as_str(), "aarch64-apple-darwin" | "x86_64-unknown-linux-gnu")
+        && plan.targets.iter().all(|t| t == &plan.host)
+        && ordinary_link(&plan.env)
+    {
+        // A delta can leave the old archive in place. Only splice reads the
+        // replacement object. Force full archives even for an explicit DELTA=1.
+        plan.env.set(names::DELTA, "0");
+
+        // SPLICE_OFF and DELTA are driver-only and absent from setup_print.
+        // Change the Cargo env-dep / replay key and the incremental stamp on
+        // transitions, including from older drivers with unmarked archives.
+        // The normal post-unit path retires each rebuilt unit's old sidecars.
+        let full = |id: &str| whizzler_depot::hash_of_bytes(format!("full-rlib/v1:{id}").as_bytes()).as_str().to_owned();
+        print = full(&print);
+        shelf_id = full(&shelf_id);
+    }
+    plan.env.set(names::SETUP_PRINT_ID, &print);
+    plan.setup_print = print;
+    shelf_id
+}
+
 /// Computes the shelf-level configuration ID written to `<shelf>/.wz-config-id` for
 /// [`sync_shelf_config_id`].
 ///
@@ -821,6 +861,15 @@ mod tests {
 
     fn env_of(pairs: &[(&str, &str)]) -> ConductorEnv {
         ConductorEnv::seeded_with(pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))))
+    }
+
+    #[test]
+    fn ordinary_link_respects_auto_selection_and_explicit_overrides() {
+        assert!(!ordinary_link(&env_of(&[])));
+        assert!(!ordinary_link(&env_of(&[(names::SPLICE_OFF, "0"), (names::FAST_LINKER, "auto:lld")])));
+        assert!(ordinary_link(&env_of(&[(names::SPLICE_OFF, "1"), (names::DELTA, "1")])));
+        assert!(ordinary_link(&env_of(&[(names::LINKER, " LLD ")])));
+        assert!(ordinary_link(&env_of(&[(names::FAST_LINKER, "mold")])));
     }
 
     #[test]

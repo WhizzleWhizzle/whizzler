@@ -762,9 +762,7 @@ fn refresh_setup(plan: &mut BuildPlan, policy: &Policy) -> String {
     };
     let print = setup_print(&facts);
     let shelf_id = shelf_config_id(&facts, policy.explicit_eh);
-    plan.env.set(names::SETUP_PRINT_ID, &print);
-    plan.setup_print = print;
-    shelf_id
+    plan::finish_setup(plan, print, shelf_id)
 }
 
 fn put_switch(env: &mut ConductorEnv, name: &str, on: bool) {

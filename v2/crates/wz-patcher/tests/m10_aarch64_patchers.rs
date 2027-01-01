@@ -1707,8 +1707,8 @@ fn aarch64_elf_multi_object_shared_private_helpers_and_mmap_parity() {
     let build_crate_obj = |root_name: &[u8], priv_imm: u16| -> Vec<u8> {
         let mut obj = Object::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
         let rsec = obj.add_section(vec![], [b".text.".as_slice(), root_name].concat(), SectionKind::Text);
-        // `BL shared_priv; ADRP X1, shared_priv@GOT; LDR X1, [X1, shared_priv@GOT]; RET; NOP`
-        let rcode = words(&[0x9400_0000, 0x9000_0001, 0xF940_0021, ARM64_RET, ARM64_NOP]);
+        // A named call and a section-relative tail jump must reach the same local helper.
+        let rcode = words(&[0x9400_0000, 0x9000_0001, 0xF940_0021, 0x1400_0000, ARM64_NOP]);
         obj.append_section_data(rsec, &rcode, 4);
         let rsym = add_def(&mut obj, root_name, rsec, 0, rcode.len() as u64, SymbolKind::Text, SymbolScope::Dynamic, false);
 
@@ -1720,6 +1720,8 @@ fn aarch64_elf_multi_object_shared_private_helpers_and_mmap_parity() {
         add_rel(&mut obj, rsec, 0, hsym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_CALL26 });
         add_rel(&mut obj, rsec, 4, hsym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_ADR_GOT_PAGE });
         add_rel(&mut obj, rsec, 8, hsym, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_LD64_GOT_LO12_NC });
+        let helper_section = obj.section_symbol(hsec);
+        add_rel(&mut obj, rsec, 12, helper_section, 0, RelocationFlags::Elf { r_type: elf::R_AARCH64_JUMP26 });
 
         let (eh_bytes, eh_locs) = build_arm64_eh_frame(
             &[(0, rcode.len() as u32, None, &[0x41, 0x0E, 0x20]), (0, hcode.len() as u32, None, &[0x41, 0x0E, 0x10])],
@@ -1771,6 +1773,12 @@ fn aarch64_elf_multi_object_shared_private_helpers_and_mmap_parity() {
     let call_a = decode_b26(root_a_va, r32(&patched, (wz_off + (root_a_va - wz_va)) as usize));
     let call_b = decode_b26(root_b_va, r32(&patched, (wz_off + (root_b_va - wz_va)) as usize));
     assert_ne!(call_a, call_b, "two objects' private helpers must get distinct addresses");
+    for (root, helper) in [(root_a_va, call_a), (root_b_va, call_b)] {
+        let pc = root + 12;
+        let jump = r32(&patched, (wz_off + (pc - wz_va)) as usize);
+        assert_eq!(jump >> 26, 0b000101);
+        assert_eq!(decode_b26(pc, jump), helper);
+    }
     assert_eq!(r32(&patched, (wz_off + (call_a - wz_va)) as usize), movz_w0(11));
     assert_eq!(r32(&patched, (wz_off + (call_b - wz_va)) as usize), movz_w0(22));
 
@@ -1793,6 +1801,15 @@ fn aarch64_elf_multi_object_shared_private_helpers_and_mmap_parity() {
         ElfArm64PatchOptions::default(),
     ).unwrap();
     assert!(matches!(dup, PatchOutcome::Fallback(ref m) if m.contains("duplicate function definition `root_a`")), "got {dup:?}");
+
+    // Local functions cannot be treated as private when explicitly requested as
+    // patch roots or when the caller supplies no root list.
+    for roots in [&["root_a", "root_b", "shared_priv"][..], &[]] {
+        fs::copy(&prep, &work_inplace).unwrap();
+        let outcome = patch_elf_aarch64_with_roots(&work_inplace, &[&o1p, &o2p], roots).unwrap();
+        assert!(matches!(outcome, PatchOutcome::Fallback(ref m) if m.contains("duplicate function definition `shared_priv`")), "got {outcome:?}");
+        assert_eq!(fs::read(&work_inplace).unwrap(), fs::read(&prep).unwrap());
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -43,7 +43,7 @@ pub enum Role {
     NativeCompiler,
     /// Row 2: argv[0] is `whizzler-cc-id` and the native-wrapper marker is set.
     CompilerIdentity,
-    /// Row 3: rustdoc marker set and the first argument is a flag.
+    /// Row 3: rustdoc marker set and a flag or response file outside a linker redirect.
     RustdocWrapper,
     /// Row 5: `--whizzler-build-script <real> <root> [args…]`.
     BuildScriptShim,
@@ -63,7 +63,7 @@ pub enum Role {
     SweepTarget,
     /// Row 5: `__shelve-staged <job>`.
     ShelveStaged,
-    /// Row 6: linker marker set and the first argument is not rustc.
+    /// Row 6: linker marker set outside an explicit compiler or internal invocation.
     Linker,
     /// Row 7: wrapper marker set and the first argument names rustc or clippy-driver, or
     /// the second does (Cargo put a user workspace wrapper first).
@@ -146,12 +146,19 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
         return Role::BuildScriptSymlink;
     }
     let first = argv.get(1).map(OsString::as_os_str);
-    let internal_mode = first.and_then(internal_mode_of);
-    if marker(names::ROLE_RUSTDOC) && internal_mode.is_none() && first.is_some_and(starts_with_dash_or_at) {
-        return Role::RustdocWrapper;
-    }
-    if let Some(mode) = internal_mode {
+    if let Some(mode) = first.and_then(internal_mode_of) {
         return mode;
+    }
+    // Tests set ROLE_RUSTDOC for all of Cargo. Direct rustc inherits it
+    // alongside the unit's ROLE_LINK. Both tools accept flags and @response files.
+    let link = marker(names::ROLE_LINK);
+    if first.is_some_and(starts_with_dash_or_at) {
+        if link {
+            return Role::Linker;
+        }
+        if marker(names::ROLE_RUSTDOC) {
+            return Role::RustdocWrapper;
+        }
     }
     let first_is_rustc = first.is_some_and(names_rustc);
     let first_is_rustdoc = first.is_some_and(names_rustdoc);
@@ -161,12 +168,12 @@ pub fn classify_role(argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) 
     {
         return Role::RustdocWrapper;
     }
-    if marker(names::ROLE_LINK) && !first_is_rustc && !first_is_rustdoc {
-        return Role::Linker;
-    }
     let layered = argv.get(2).is_some_and(|second| names_rustc(second));
     if marker(names::ROLE_WRAPPER) && (first_is_rustc || layered) {
         return Role::RustcWrapper;
+    }
+    if link && !first_is_rustc && !first_is_rustdoc {
+        return Role::Linker;
     }
     // Ruling on §2.1 vs §2.4: argv shape wins. A hand-set `RUSTC_WRAPPER=whizzler` makes
     // Cargo run `whizzler <path to rustc> …` without the marker; that is wrapper mode too.
@@ -405,6 +412,33 @@ mod tests {
         let link = with_env(&[("__WHIZZLER_ROLE_LINK", "1"), ("__WHIZZLER_WRAPPER", "1")]);
         assert_eq!(classify_role(&argv(&["w", "-o", "out", "a.o"]), &link), Role::Linker);
         assert_eq!(classify_role(&argv(&["w", "/tc/rustc", "-vV"]), &link), Role::RustcWrapper);
+    }
+
+    #[test]
+    fn routing_direct_test_link_overrides_inherited_rustdoc() {
+        let cargo = with_env(&[(names::ROLE_WRAPPER, "1"), (names::ROLE_RUSTDOC, "1")]);
+        let role = |args: &[&str]| classify_role(&argv(args), &cargo);
+        assert_eq!(role(&["whizzler", "/tc/rustc", "--test", "src/main.rs"]), Role::RustcWrapper);
+        assert_eq!(role(&["whizzler", "--test", "src/lib.rs"]), Role::RustdocWrapper);
+        assert_eq!(role(&["whizzler", "test", "--no-run"]), Role::UserCommand);
+
+        for value in ["1", "capture"] {
+            let child = |key: &str| match key {
+                names::ROLE_LINK => Some(OsString::from(value)),
+                names::REAL_LINKER => Some(OsString::from("/usr/bin/cc")),
+                _ => cargo(key),
+            };
+            let role = |args: &[&str]| classify_role(&argv(args), &child);
+            assert_eq!(role(&["whizzler", "-m64", "symbols.o", "-o", "probe"]), Role::Linker);
+            assert_eq!(role(&["whizzler", "-arch", "arm64", "main.o"]), Role::Linker);
+            assert_eq!(role(&["whizzler", "@/tmp/linker-arguments"]), Role::Linker);
+            assert_eq!(role(&["whizzler", "-o", "rustc", "main.o"]), Role::Linker);
+            assert_eq!(role(&["whizzler", "/tc/rustc", "-vV"]), Role::RustcWrapper);
+            assert_eq!(role(&["whizzler", "/u/ws-wrap", "/tc/rustc", "-vV"]), Role::RustcWrapper);
+            assert_eq!(role(&["whizzler", "/tc/rustdoc", "-vV"]), Role::RustdocWrapper);
+            assert_eq!(role(&["whizzler", MODE_BUILD_SCRIPT, "real", "root"]), Role::BuildScriptShim);
+            assert_eq!(role(&["whizzler", MODE_STAGE_BASE, "a", "b"]), Role::StageBase);
+        }
     }
 
     #[test]

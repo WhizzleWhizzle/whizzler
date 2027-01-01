@@ -10,6 +10,8 @@
 //!   resolver (`TPOFF32`, `GOTTPOFF`, `TLSGD` GD->LE, `TLSLD` LD->LE, `DTPOFF32`, `DTPOFF64`)
 //! - On-demand & prepared ELF64 `.wz.patch` / `.wz.data` `PT_LOAD` segment insertion
 
+mod layout;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1643,24 +1645,14 @@ pub(crate) fn append_elf_slack_segments(
         .iter()
         .rposition(|p| p.p_type == elf::PT_LOAD)
         .ok_or_else(|| "ELF64 binary has no PT_LOAD segment for .wz.patch insertion".to_string())?;
-    let mut max_vaddr_end = ELF_PAGE_SIZE;
-    for p in info.phdrs.iter().filter(|p| p.p_type == elf::PT_LOAD) {
-        let seg_end = p
-            .p_vaddr
-            .checked_add(p.p_memsz)
-            .ok_or_else(|| "ELF64 PT_LOAD vaddr + memsz overflow".to_string())?;
-        let aligned = seg_end
-            .checked_add(ELF_PAGE_SIZE - 1)
-            .map(|v| v & !(ELF_PAGE_SIZE - 1))
-            .ok_or_else(|| "ELF64 aligned PT_LOAD vaddr overflow".to_string())?;
-        max_vaddr_end = max_vaddr_end.max(aligned);
-    }
-
     let new_phnum_usize = (info.e_phnum as usize) + 2;
     let new_phnum = u16::try_from(new_phnum_usize).map_err(|_| {
         "ELF64 binary is not prepared with .wz.patch slack segment (e_phnum overflow)".to_string()
     })?;
     let new_ph_bytes = (new_phnum_usize * ELF64_PHDR_SIZE) as u64;
+    if new_ph_bytes > 65536 {
+        return Err("ELF64 program header table exceeds Linux limit".into());
+    }
     let old_ph_end = info.e_phoff + (info.e_phnum as u64) * (ELF64_PHDR_SIZE as u64);
     let new_ph_end_inplace = info.e_phoff + new_ph_bytes;
 
@@ -1675,11 +1667,11 @@ pub(crate) fn append_elf_slack_segments(
             && buf[old_ph_end as usize..new_ph_end_inplace as usize]
                 .iter()
                 .all(|&b| b == 0);
-        let covered_by_load = info.phdrs.iter().any(|p| {
-            p.p_type == elf::PT_LOAD
-                && info.e_phoff >= p.p_offset
-                && new_ph_end_inplace <= p.p_offset.saturating_add(p.p_filesz)
-        });
+        let covered_by_load = info.phdrs.iter()
+            .find(|p| p.p_type == elf::PT_LOAD)
+            .is_some_and(|p| {
+                p.p_offset == 0 && new_ph_end_inplace <= p.p_filesz
+            });
         no_section_overlap && zero_padding && covered_by_load
     };
 
@@ -1702,25 +1694,15 @@ pub(crate) fn append_elf_slack_segments(
         .iter()
         .find(|p| p.p_type == elf::PT_GNU_EH_FRAME)
         .map_or(0, |p| p.p_filesz);
-    let patch_code_size = align_up_u64(
-        (patch_text_size as u64).saturating_add(extra_eh_hdr_sz),
-        ELF_PAGE_SIZE,
-    )
-    .max(ELF_PAGE_SIZE);
+    let patch_code_size = layout::segment_size(patch_text_size, extra_eh_hdr_sz)?;
     let extra_rela_sz = if info.e_type == elf::ET_DYN {
         existing_dt_rela_size(buf, &info.phdrs)
     } else {
         0
     };
-    let data_seg_size = align_up_u64(
-        (patch_data_size as u64).saturating_add(extra_rela_sz),
-        ELF_PAGE_SIZE,
-    )
-    .max(ELF_PAGE_SIZE);
-
-    let append_base = align_up_u64(buf.len() as u64, ELF_PAGE_SIZE);
-    let patch_seg_fileoff = append_base;
-    let patch_seg_vaddr = max_vaddr_end;
+    let data_seg_size = layout::segment_size(patch_data_size, extra_rela_sz)?;
+    let (patch_seg_fileoff, patch_seg_vaddr) =
+        layout::patch_start(info, buf.len(), can_expand_phdr_in_place)?;
 
     let (new_phoff, phdr_reserved) = if can_expand_phdr_in_place {
         (info.e_phoff, 0u64)
@@ -1728,9 +1710,20 @@ pub(crate) fn append_elf_slack_segments(
         (patch_seg_fileoff, align_up_u64(new_ph_bytes, ELF_PAGE_SIZE))
     };
 
+    let patch_seg_size = phdr_reserved
+        .checked_add(patch_code_size)
+        .ok_or("ELF64 RX segment overflow")?;
+    let total = patch_seg_size.checked_add(data_seg_size).ok_or("ELF64 slack overflow")?;
+    patch_seg_vaddr.checked_add(total).ok_or("ELF64 slack address overflow")?;
+    let file_end = patch_seg_fileoff
+        .checked_add(total)
+        .filter(|&n| n <= isize::MAX as u64)
+        .ok_or("ELF64 slack file overflow")?;
+    buf.try_reserve(file_end as usize - buf.len())
+        .map_err(|_| "cannot reserve ELF64 slack")?;
+
     let patch_sec_fileoff = patch_seg_fileoff + phdr_reserved;
     let patch_sec_vaddr = patch_seg_vaddr + phdr_reserved;
-    let patch_seg_size = align_up_u64(phdr_reserved + patch_code_size, ELF_PAGE_SIZE);
 
     let data_seg_fileoff = patch_seg_fileoff + patch_seg_size;
     let data_seg_vaddr = patch_seg_vaddr + patch_seg_size;
